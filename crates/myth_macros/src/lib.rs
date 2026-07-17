@@ -72,12 +72,12 @@ mod parse;
 ///
 /// 1. **Uniform struct** — `{Name}Uniforms` with std140 padding, `Pod`/`Zeroable`/`GpuData`/`WgslStruct`
 /// 2. **TextureSet struct** — `{Name}TextureSet` containing all texture slots
-/// 3. **Material struct** — Rewritten with `CpuBuffer`, `RwLock`, `AtomicU64` internals
+/// 3. **Material struct** — Rewritten with private `CpuBuffer`, `RwLock`, and `AtomicU64` internals
 /// 4. **Material defaults** — `Default` backed by the generated uniform defaults
 /// 5. **Constructor** — `from_uniforms(uniforms) -> Self`
 /// 6. **Settings API** — `set_xxx` / `with_xxx` for simple render-state toggles
 /// 7. **Uniform accessors** — Per-field `set_xxx` / `xxx` / `with_xxx`
-/// 8. **Texture accessors** — Per-slot `set_xxx`, `xxx`, `with_xxx`, `configure_xxx`
+/// 8. **Texture accessors** — Per-slot `set_xxx`, `xxx`, `with_xxx`, `configure_xxx`, and transactional `try_configure_xxx`
 /// 9. **Clone impl** — Deep clone with atomic version snapshot
 /// 10. **Trait impls** — `MaterialTrait` + `RenderableMaterialTrait`
 #[proc_macro_attribute]

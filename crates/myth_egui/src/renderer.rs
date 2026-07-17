@@ -7,10 +7,95 @@ use std::{
 
 use bytemuck::Zeroable as _;
 use egui::epaint::{self, Primitive, Vertex};
+use myth_render::graph::core::RdgQueueWrites;
 use rustc_hash::FxHashMap;
 use wgpu::util::DeviceExt as _;
 
 static CALLBACK_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
+
+/// Common write-only surface for standalone wgpu users and the RDG prepare
+/// capability. Keeping this private preserves the public raw-Queue API without
+/// admitting a raw Queue into `PassNode::prepare`.
+trait QueueWriteCapability {
+    fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]);
+
+    fn write_texture(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        data_layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    );
+
+    fn with_buffer_write<R, F>(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        size: wgpu::BufferSize,
+        fill: F,
+    ) -> Option<R>
+    where
+        F: for<'staging> FnOnce(wgpu::WriteOnly<'staging, [u8]>) -> R;
+}
+
+impl QueueWriteCapability for wgpu::Queue {
+    fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        wgpu::Queue::write_buffer(self, buffer, offset, data);
+    }
+
+    fn write_texture(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        data_layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    ) {
+        wgpu::Queue::write_texture(self, texture, data, data_layout, size);
+    }
+
+    fn with_buffer_write<R, F>(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        size: wgpu::BufferSize,
+        fill: F,
+    ) -> Option<R>
+    where
+        F: for<'staging> FnOnce(wgpu::WriteOnly<'staging, [u8]>) -> R,
+    {
+        let mut staging = self.write_buffer_with(buffer, offset, size)?;
+        Some(fill(staging.slice(..)))
+    }
+}
+
+impl QueueWriteCapability for RdgQueueWrites<'_> {
+    fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        RdgQueueWrites::write_buffer(self, buffer, offset, data);
+    }
+
+    fn write_texture(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        data_layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    ) {
+        RdgQueueWrites::write_texture(self, texture, data, data_layout, size);
+    }
+
+    fn with_buffer_write<R, F>(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        size: wgpu::BufferSize,
+        fill: F,
+    ) -> Option<R>
+    where
+        F: for<'staging> FnOnce(wgpu::WriteOnly<'staging, [u8]>) -> R,
+    {
+        RdgQueueWrites::with_buffer_write(self, buffer, offset, size, fill)
+    }
+}
 
 /// Information about the screen used for rendering.
 pub struct ScreenDescriptor {
@@ -404,6 +489,26 @@ impl Renderer {
         id: epaint::TextureId,
         image_delta: &epaint::ImageDelta,
     ) {
+        self.update_texture_with(device, queue, id, image_delta);
+    }
+
+    pub(crate) fn update_texture_rdg(
+        &mut self,
+        device: &wgpu::Device,
+        queue_writes: &RdgQueueWrites<'_>,
+        id: epaint::TextureId,
+        image_delta: &epaint::ImageDelta,
+    ) {
+        self.update_texture_with(device, queue_writes, id, image_delta);
+    }
+
+    fn update_texture_with<Q: QueueWriteCapability + ?Sized>(
+        &mut self,
+        device: &wgpu::Device,
+        queue_writes: &Q,
+        id: epaint::TextureId,
+        image_delta: &epaint::ImageDelta,
+    ) {
         let width = image_delta.image.width() as u32;
         let height = image_delta.image.height() as u32;
         let size = wgpu::Extent3d {
@@ -482,7 +587,7 @@ impl Renderer {
             })
         });
 
-        queue.write_texture(
+        queue_writes.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
@@ -612,13 +717,33 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
+        self.update_buffers_with(device, queue, paint_jobs, screen_descriptor);
+    }
+
+    pub(crate) fn update_buffers_rdg(
+        &mut self,
+        device: &wgpu::Device,
+        queue_writes: &RdgQueueWrites<'_>,
+        paint_jobs: &[epaint::ClippedPrimitive],
+        screen_descriptor: &ScreenDescriptor,
+    ) {
+        self.update_buffers_with(device, queue_writes, paint_jobs, screen_descriptor);
+    }
+
+    fn update_buffers_with<Q: QueueWriteCapability + ?Sized>(
+        &mut self,
+        device: &wgpu::Device,
+        queue_writes: &Q,
+        paint_jobs: &[epaint::ClippedPrimitive],
+        screen_descriptor: &ScreenDescriptor,
+    ) {
         let uniform_buffer_content = UniformBuffer {
             screen_size_in_points: screen_descriptor.screen_size_in_points(),
             dithering: u32::from(self.options.dithering),
             predictable_texture_filtering: u32::from(self.options.predictable_texture_filtering),
         };
         if uniform_buffer_content != self.previous_uniform_buffer_content {
-            queue.write_buffer(
+            queue_writes.write_buffer(
                 &self.uniform_buffer,
                 0,
                 bytemuck::cast_slice(&[uniform_buffer_content]),
@@ -645,29 +770,31 @@ impl Renderer {
                 self.index_buffer.buffer = create_index_buffer(device, self.index_buffer.capacity);
             }
 
-            let Some(mut staging) = queue.write_buffer_with(
+            let index_slices = &mut self.index_buffer.slices;
+            let Some(()) = queue_writes.with_buffer_write(
                 &self.index_buffer.buffer,
                 0,
                 NonZeroU64::new(required_index_buffer_size).expect("non-zero index buffer size"),
+                |mut staging| {
+                    let mut index_offset = 0;
+                    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+                        if let Primitive::Mesh(mesh) = primitive {
+                            let size = mesh.indices.len() * std::mem::size_of::<u32>();
+                            let slice = index_offset..(size + index_offset);
+                            staging
+                                .slice(slice.clone())
+                                .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
+                            index_slices.push(slice);
+                            index_offset += size;
+                        }
+                    }
+                },
             ) else {
                 panic!(
                     "Failed to create staging buffer for egui index data. Required: {required_index_buffer_size}; capacity: {}",
                     self.index_buffer.capacity
                 );
             };
-
-            let mut index_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                if let Primitive::Mesh(mesh) = primitive {
-                    let size = mesh.indices.len() * std::mem::size_of::<u32>();
-                    let slice = index_offset..(size + index_offset);
-                    staging
-                        .slice(slice.clone())
-                        .copy_from_slice(bytemuck::cast_slice(&mesh.indices));
-                    self.index_buffer.slices.push(slice);
-                    index_offset += size;
-                }
-            }
         }
 
         self.vertex_buffer.slices.clear();
@@ -680,29 +807,31 @@ impl Renderer {
                     create_vertex_buffer(device, self.vertex_buffer.capacity);
             }
 
-            let Some(mut staging) = queue.write_buffer_with(
+            let vertex_slices = &mut self.vertex_buffer.slices;
+            let Some(()) = queue_writes.with_buffer_write(
                 &self.vertex_buffer.buffer,
                 0,
                 NonZeroU64::new(required_vertex_buffer_size).expect("non-zero vertex buffer size"),
+                |mut staging| {
+                    let mut vertex_offset = 0;
+                    for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
+                        if let Primitive::Mesh(mesh) = primitive {
+                            let size = mesh.vertices.len() * std::mem::size_of::<Vertex>();
+                            let slice = vertex_offset..(size + vertex_offset);
+                            staging
+                                .slice(slice.clone())
+                                .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
+                            vertex_slices.push(slice);
+                            vertex_offset += size;
+                        }
+                    }
+                },
             ) else {
                 panic!(
                     "Failed to create staging buffer for egui vertex data. Required: {required_vertex_buffer_size}; capacity: {}",
                     self.vertex_buffer.capacity
                 );
             };
-
-            let mut vertex_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                if let Primitive::Mesh(mesh) = primitive {
-                    let size = mesh.vertices.len() * std::mem::size_of::<Vertex>();
-                    let slice = vertex_offset..(size + vertex_offset);
-                    staging
-                        .slice(slice.clone())
-                        .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
-                    self.vertex_buffer.slices.push(slice);
-                    vertex_offset += size;
-                }
-            }
         }
     }
 }

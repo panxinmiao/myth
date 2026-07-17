@@ -52,6 +52,123 @@ bitflags! {
     }
 }
 
+/// Copy-only material state captured under one publication read transaction.
+///
+/// One entry is shared by every render item using the same material during a
+/// rebuild/update transaction. This both prevents mixed classification state
+/// and keeps the future parallel gather path from taking a publication lock
+/// once per object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoherentMaterialFacts {
+    pub(crate) material_version: u64,
+    pub(crate) classification: MaterialClassification,
+    pub(crate) casts_shadows: bool,
+    pub(crate) gpu_scene_compatible: bool,
+    available: bool,
+}
+
+impl CoherentMaterialFacts {
+    const UNAVAILABLE: Self = Self {
+        material_version: 0,
+        classification: MaterialClassification::empty(),
+        casts_shadows: false,
+        gpu_scene_compatible: false,
+        available: false,
+    };
+}
+
+/// Capacity-retaining unique-material join for one extraction transaction.
+///
+/// `HashMap::clear` is O(capacity), which makes a historical 100k-material
+/// rebuild poison every later one-object transform update. This scratch tracks
+/// only the handles inserted by the current transaction and removes those
+/// entries in O(unique active) while retaining capacity for the next rebuild.
+#[derive(Default)]
+struct MaterialFactScratch {
+    captures: FxHashMap<MaterialHandle, CoherentMaterialFacts>,
+    touched: Vec<MaterialHandle>,
+    last_unique_count: usize,
+}
+
+impl MaterialFactScratch {
+    fn begin(&mut self) {
+        self.finish();
+    }
+
+    fn capture(
+        &mut self,
+        handle: MaterialHandle,
+        material: &AssetEntry<Material>,
+        capture_gpu_driven_facts: bool,
+    ) -> Option<CoherentMaterialFacts> {
+        let Self {
+            captures, touched, ..
+        } = self;
+        match captures.entry(handle) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let facts = *entry.get();
+                facts.available.then_some(facts)
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let facts = capture_coherent_material_facts(material, capture_gpu_driven_facts);
+                entry.insert(facts.unwrap_or(CoherentMaterialFacts::UNAVAILABLE));
+                touched.push(handle);
+                facts
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        self.last_unique_count = self.touched.len();
+        let Self {
+            captures, touched, ..
+        } = self;
+        if touched.len().saturating_mul(2) >= captures.capacity() {
+            // At ordinary load factors this is the same O(unique) work with a
+            // cheaper linear control-byte walk than hashing every key again.
+            captures.clear();
+            touched.clear();
+            return;
+        }
+        for handle in touched.drain(..) {
+            debug_assert!(captures.remove(&handle).is_some());
+        }
+        debug_assert!(captures.is_empty());
+    }
+
+    fn note_idle(&mut self) {
+        // A caller may recover from a panic that interrupted the prior
+        // transaction. Reuse is still a safe boundary to discard its
+        // attempt-local join without trusting debug-only cleanup.
+        if !self.captures.is_empty() || !self.touched.is_empty() {
+            self.finish();
+        }
+        self.last_unique_count = 0;
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.captures.capacity().saturating_mul(
+            std::mem::size_of::<MaterialHandle>() + std::mem::size_of::<CoherentMaterialFacts>(),
+        ) + self
+            .touched
+            .capacity()
+            .saturating_mul(std::mem::size_of::<MaterialHandle>())
+    }
+
+    fn is_underutilized(&self) -> bool {
+        (self.captures.capacity() > 1024
+            && self.last_unique_count.saturating_mul(4) < self.captures.capacity())
+            || (self.touched.capacity() > 1024
+                && self.last_unique_count.saturating_mul(4) < self.touched.capacity())
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.finish();
+        self.captures.shrink_to_fit();
+        self.touched.shrink_to_fit();
+    }
+}
+
 bitflags! {
     /// Canonical two-bit object shader variant captured during extraction.
     ///
@@ -244,6 +361,9 @@ pub struct ExtractedScene {
     render_world_ordered_changes: Vec<(NodeHandle, myth_scene::SceneMutationFlags)>,
     render_world_changed_sources: Vec<RenderWorldSourceUpdate>,
     submitted_previous_scratch: FxHashMap<NodeHandle, Mat4>,
+    /// Unique-material transaction scratch. It is cleared only when render
+    /// items are actually refreshed, so a static warm frame remains O(1).
+    material_fact_scratch: MaterialFactScratch,
     submitted_world_history: SubmittedWorldHistoryMarker,
     render_world_scratch_underutilized_frames: u32,
     /// Whether the current snapshot carries the extra coherent topology and
@@ -407,6 +527,7 @@ impl ExtractedScene {
             render_world_ordered_changes: Vec::new(),
             render_world_changed_sources: Vec::new(),
             submitted_previous_scratch: FxHashMap::default(),
+            material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
             render_world_scratch_underutilized_frames: 0,
             gpu_driven_facts_captured: false,
@@ -456,6 +577,7 @@ impl ExtractedScene {
             render_world_ordered_changes: Vec::new(),
             render_world_changed_sources: Vec::new(),
             submitted_previous_scratch: FxHashMap::default(),
+            material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
             render_world_scratch_underutilized_frames: 0,
             gpu_driven_facts_captured: false,
@@ -593,6 +715,7 @@ impl ExtractedScene {
                 self.render_items.clear();
                 let extraction = Self::extract_render_items(
                     &mut self.render_items,
+                    &mut self.material_fact_scratch,
                     capture_gpu_driven_facts,
                     scene,
                     camera,
@@ -614,6 +737,7 @@ impl ExtractedScene {
                 );
             }
             RenderWorldSyncPlan::UpdateTransforms => {
+                self.material_fact_scratch.begin();
                 for &mutation in self.render_world.mutations() {
                     let entry = self.render_world_pending.entry(mutation.node).or_default();
                     let propagate_transform = mutation
@@ -712,6 +836,14 @@ impl ExtractedScene {
                         structural_fallback = true;
                         continue;
                     };
+                    let Some(material_facts) = self.material_fact_scratch.capture(
+                        mesh.material,
+                        material,
+                        capture_gpu_driven_facts,
+                    ) else {
+                        structural_fallback = true;
+                        continue;
+                    };
                     let Some(mut next_item) = extract_render_item(
                         scene,
                         node_handle,
@@ -719,6 +851,7 @@ impl ExtractedScene {
                         mesh,
                         geometry,
                         material,
+                        material_facts,
                         capture_gpu_driven_facts,
                         Some(previous_item.prev_world_matrix),
                     ) else {
@@ -751,6 +884,7 @@ impl ExtractedScene {
                             });
                     }
                 }
+                self.material_fact_scratch.finish();
                 drop(geo_guard);
                 drop(mat_guard);
 
@@ -764,6 +898,7 @@ impl ExtractedScene {
                     self.render_items.clear();
                     let extraction = Self::extract_render_items(
                         &mut self.render_items,
+                        &mut self.material_fact_scratch,
                         capture_gpu_driven_facts,
                         scene,
                         camera,
@@ -800,6 +935,7 @@ impl ExtractedScene {
                 }
             }
             RenderWorldSyncPlan::Reuse => {
+                self.material_fact_scratch.note_idle();
                 self.render_world.commit_reuse(&self.render_items);
             }
         }
@@ -890,7 +1026,8 @@ impl ExtractedScene {
                 )
                 .saturating_add(self.submitted_previous_scratch.capacity().saturating_mul(
                     std::mem::size_of::<NodeHandle>() + std::mem::size_of::<Mat4>(),
-                ));
+                ))
+                .saturating_add(self.material_fact_scratch.retained_bytes());
         stats
     }
 
@@ -1163,6 +1300,7 @@ impl ExtractedScene {
         self.render_world_ordered_changes.shrink_to_fit();
         self.render_world_changed_sources.shrink_to_fit();
         self.submitted_previous_scratch.shrink_to_fit();
+        self.material_fact_scratch.shrink_to_fit();
         self.render_world_scratch_underutilized_frames = 0;
     }
 
@@ -1171,7 +1309,8 @@ impl ExtractedScene {
             || vec_underutilized(&self.render_world_hierarchy_stack)
             || vec_underutilized(&self.render_world_ordered_changes)
             || vec_underutilized(&self.render_world_changed_sources)
-            || map_underutilized(&self.submitted_previous_scratch);
+            || map_underutilized(&self.submitted_previous_scratch)
+            || self.material_fact_scratch.is_underutilized();
         if !underutilized {
             self.render_world_scratch_underutilized_frames = 0;
             return;
@@ -1196,12 +1335,14 @@ impl ExtractedScene {
     #[allow(clippy::too_many_lines)]
     fn extract_render_items(
         render_items: &mut Vec<ExtractedRenderItem>,
+        material_facts: &mut MaterialFactScratch,
         capture_gpu_driven_facts: bool,
         scene: &Scene,
         _camera: &RenderCamera,
         assets: &AssetServer,
         submitted_previous: &FxHashMap<NodeHandle, Mat4>,
     ) -> RenderItemExtractionStatus {
+        material_facts.begin();
         let geo_guard = assets.geometries.read_lock();
         let mat_guard = assets.materials.read_lock();
         let mut status = RenderItemExtractionStatus::default();
@@ -1221,6 +1362,12 @@ impl ExtractedScene {
                 status.has_unresolved_assets = true;
                 continue;
             };
+            let Some(facts) =
+                material_facts.capture(mesh.material, material, capture_gpu_driven_facts)
+            else {
+                status.has_unstable_authority = true;
+                continue;
+            };
             let previous = submitted_previous.get(&node_handle).copied();
             if let Some(item) = extract_render_item(
                 scene,
@@ -1229,6 +1376,7 @@ impl ExtractedScene {
                 mesh,
                 geometry,
                 material,
+                facts,
                 capture_gpu_driven_facts,
                 previous,
             ) {
@@ -1240,6 +1388,7 @@ impl ExtractedScene {
                 status.has_unstable_authority = true;
             }
         }
+        material_facts.finish();
         status
     }
 
@@ -1292,6 +1441,34 @@ impl Default for ExtractedScene {
     }
 }
 
+#[inline]
+pub(crate) fn capture_coherent_material_facts(
+    material: &AssetEntry<Material>,
+    capture_gpu_driven_facts: bool,
+) -> Option<CoherentMaterialFacts> {
+    // Never wait for a gameplay/editor writer from the render front end. A
+    // busy material is retried through RenderWorld's unstable-authority latch.
+    let _publication = material.try_read_publication()?;
+    let settings = material.settings();
+    let mut classification = MaterialClassification::empty();
+    classification.set(
+        MaterialClassification::TRANSPARENT,
+        matches!(settings.alpha_mode, AlphaMode::Blend | AlphaMode::BlendMask),
+    );
+    classification.set(
+        MaterialClassification::USES_TRANSMISSION,
+        material.use_transmission(),
+    );
+    Some(CoherentMaterialFacts {
+        material_version: material.data.version(),
+        classification,
+        casts_shadows: settings.alpha_mode != AlphaMode::Blend,
+        gpu_scene_compatible: capture_gpu_driven_facts
+            && !matches!(&material.data, MaterialType::Custom(_)),
+        available: true,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_render_item(
     scene: &Scene,
@@ -1300,6 +1477,7 @@ fn extract_render_item(
     mesh: &myth_resources::mesh::Mesh,
     geometry: &AssetEntry<Geometry>,
     material: &AssetEntry<Material>,
+    material_facts: CoherentMaterialFacts,
     capture_gpu_driven_facts: bool,
     submitted_previous: Option<Mat4>,
 ) -> Option<ExtractedRenderItem> {
@@ -1341,18 +1519,8 @@ fn extract_render_item(
         geometry.bounding_box.transform(&node_world)
     };
 
-    let material_version = material.data.version();
     let material_index = mesh.material.data().as_ffi() as u32;
-    let mut material_classification = MaterialClassification::empty();
-    material_classification.set(
-        MaterialClassification::TRANSPARENT,
-        material.is_transparent(),
-    );
-    material_classification.set(
-        MaterialClassification::USES_TRANSMISSION,
-        material.use_transmission(),
-    );
-    let cast_shadows = mesh.cast_shadows && material.alpha_mode() != AlphaMode::Blend;
+    let cast_shadows = mesh.cast_shadows && material_facts.casts_shadows;
 
     let mut item_shader_features = ItemShaderFeatures::empty();
     if skeleton_key.is_some() {
@@ -1386,7 +1554,7 @@ fn extract_render_item(
                 .attributes()
                 .values()
                 .any(|attribute| attribute.step_mode == wgpu::VertexStepMode::Instance),
-            !matches!(&material.data, MaterialType::Custom(_)),
+            material_facts.gpu_scene_compatible,
         )
     } else {
         (
@@ -1401,10 +1569,6 @@ fn extract_render_item(
             false,
         )
     };
-    if material.data.version() != material_version {
-        return None;
-    }
-
     Some(ExtractedRenderItem {
         node_handle,
         world_matrix,
@@ -1423,10 +1587,10 @@ fn extract_render_item(
         geometry_has_instanced_attributes,
         material_asset_version: material.version,
         material_asset_identity: material.identity,
-        material_version,
+        material_version: material_facts.material_version,
         material_gpu_scene_compatible,
         material_index,
-        material_classification,
+        material_classification: material_facts.classification,
         skeleton: skeleton_key,
         item_variant_flags,
         item_shader_features,

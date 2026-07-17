@@ -332,18 +332,6 @@ impl GpuIndirectPlanDescriptor {
             .zip(self.checked_indirect_window_end())
             .is_some_and(|(record_end, window_end)| record_end <= window_end)
     }
-
-    /// Every logical buffer mentioned by the descriptor, including topology
-    /// metadata that is intentionally not a direct draw dependency.
-    pub(super) fn referenced_resources(self) -> impl Iterator<Item = ErasedResourceNodeId> + Clone {
-        [
-            self.instance_table.erase(),
-            self.candidate_instances.erase(),
-            self.visible_instances.erase(),
-            self.indirect_arguments.erase(),
-        ]
-        .into_iter()
-    }
 }
 
 /// Backend selection is deliberately private. Features cannot match or branch
@@ -1431,10 +1419,10 @@ mod tests {
         GpuIndirectPlanDescriptor::new_multi_bin(
             SceneSubmissionKey::Opaque,
             FrameSourceId::from_index(0),
-            BufferNodeId::new(3, 0),
-            BufferNodeId::new(3, 0),
-            BufferNodeId::new(7, 0),
-            BufferNodeId::new(11, 0),
+            BufferNodeId::for_test(3, 0),
+            BufferNodeId::for_test(3, 0),
+            BufferNodeId::for_test(7, 0),
+            BufferNodeId::for_test(11, 0),
             0,
             0,
             4 * GpuIndirectPlanDescriptor::INDEXED_ARGUMENT_SIZE,
@@ -1603,7 +1591,7 @@ mod tests {
         let mut draw_plans = DrawPlanStore::new();
         let direct = draw_plans.reserve_plan(DrawPlanKey::Opaque);
         let descriptor = test_gpu_descriptor();
-        let texture = TextureNodeId::new(19, 0);
+        let texture = TextureNodeId::for_test(19, 0);
         let mut store = SceneSubmissionStore::new();
         let hybrid =
             store.reserve_hybrid_with_textures(&draw_plans, direct, descriptor, &[texture]);
@@ -1774,9 +1762,9 @@ mod tests {
 
     #[test]
     fn gpu_descriptor_is_idempotent_but_conflicting_identity_is_rejected() {
-        let candidates = BufferNodeId::new(3, 0);
-        let visible = BufferNodeId::new(7, 1);
-        let arguments = BufferNodeId::new(11, 2);
+        let candidates = BufferNodeId::for_test(3, 0);
+        let visible = BufferNodeId::for_test(7, 0);
+        let arguments = BufferNodeId::for_test(11, 0);
         let descriptor = GpuIndirectPlanDescriptor::new(
             SceneSubmissionKey::Opaque,
             candidates,
@@ -1817,7 +1805,7 @@ mod tests {
                 SceneSubmissionKey::Opaque,
                 candidates,
                 visible,
-                BufferNodeId::new(13, 2),
+                BufferNodeId::for_test(13, 0),
             ));
         }));
         assert!(conflict.is_err(), "conflicting descriptor was accepted");
@@ -1847,9 +1835,9 @@ mod tests {
                         light_id: 7,
                         layer_index: 0,
                     },
-                    BufferNodeId::new(13, 0),
-                    BufferNodeId::new(17, 0),
-                    BufferNodeId::new(19, 0),
+                    BufferNodeId::for_test(13, 0),
+                    BufferNodeId::for_test(17, 0),
+                    BufferNodeId::for_test(19, 0),
                 ));
                 store.mark_live(other);
                 Some(
@@ -2006,9 +1994,9 @@ mod tests {
                     light_id: u64::from(index),
                     layer_index: index,
                 },
-                BufferNodeId::new(index * 3, 0),
-                BufferNodeId::new(index * 3 + 1, 0),
-                BufferNodeId::new(index * 3 + 2, 0),
+                BufferNodeId::for_test(index * 3, 0),
+                BufferNodeId::for_test(index * 3 + 1, 0),
+                BufferNodeId::for_test(index * 3 + 2, 0),
             ));
         }
         let plan_capacity = store.gpu_indirect_plans.capacity();

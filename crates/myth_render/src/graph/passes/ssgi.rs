@@ -949,7 +949,7 @@ impl<'a> PassNode<'a> for SsgiRawNode<'a> {
         self.feature
             .ensure_resources(ctx, self.global_state_key, self.max_steps);
         self.pipeline_id = Some(self.feature.pipeline_id(self.max_steps));
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.uniforms),
             0,
             bytemuck::bytes_of(&self.uniforms_data),

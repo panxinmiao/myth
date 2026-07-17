@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use wgpu::ShaderStages;
 
-use myth_assets::{AssetServer, TextureHandle};
+use myth_assets::TextureHandle;
 use myth_resources::buffer::BufferRef;
 use myth_resources::texture::TextureSource;
 use myth_resources::uniforms::WgslStruct;
@@ -173,26 +173,6 @@ impl ResourceManager {
         }
     }
 
-    // ========================================================================
-    // Unified prepare_mesh entry point
-    // ========================================================================
-
-    /// Prepare basic resources for a Mesh
-    ///
-    /// Uses an "Ensure -> Collect IDs -> Check Fingerprint -> Rebind" pattern.
-    /// The caller must allocate every model slot and call
-    /// [`ResourceManager::flush_model_buffers`] first; this guarantees the
-    /// physical model buffer cannot change after the returned BindGroup is
-    /// captured by a draw command.
-    pub fn prepare_mesh(
-        &mut self,
-        assets: &AssetServer,
-        mesh: &Mesh,
-        skeleton: Option<&Skeleton>,
-    ) -> Option<BindGroupContext> {
-        self.prepare_mesh_internal(assets, mesh, skeleton, true)
-    }
-
     /// Prepare one graph-planned draw from the exact retained Geometry asset.
     ///
     /// The caller owns the asset keep-alive and the stamps captured by the
@@ -223,35 +203,6 @@ impl ResourceManager {
         }
 
         Some(self.prepare_object_bindings_id(mesh, skeleton, geometry))
-    }
-
-    fn prepare_mesh_internal(
-        &mut self,
-        assets: &AssetServer,
-        mesh: &Mesh,
-        skeleton: Option<&Skeleton>,
-        prepare_material: bool,
-    ) -> Option<BindGroupContext> {
-        // Object bindings are valid only after every source item has reserved
-        // its dynamic slot and the model buffer can no longer grow this frame.
-        self.model_allocator.assert_frozen();
-
-        // === Ensure phase: ensure all resources are uploaded ===
-        if !self.prepare_geometry(assets, mesh.geometry) {
-            return None;
-        }
-        if prepare_material {
-            self.prepare_material(assets, mesh.material);
-        } else if self.get_material(mesh.material).is_none() {
-            return None;
-        }
-
-        let geometry = assets.geometries.get(mesh.geometry)?;
-        if skeleton.is_some() || geometry.has_morph_targets() {
-            self.ensure_buffer(&mesh.morph_uniforms);
-        }
-        let bind_group_id = self.prepare_object_bindings_id(mesh, skeleton, &geometry);
-        self.bind_groups.cached_bind_group(bind_group_id).cloned()
     }
 
     fn prepare_object_bindings_id(
@@ -438,28 +389,6 @@ impl ResourceManager {
     // ========================================================================
     // BindGroup common operations
     // ========================================================================
-
-    pub(crate) fn prepare_binding_resources(
-        &mut self,
-        assets: &AssetServer,
-        bindings: &[Binding<'_>],
-    ) {
-        self.prepare_binding_buffers(bindings);
-
-        for b in bindings {
-            match &b.resource {
-                BindingResource::Texture(Some(source)) => match source {
-                    TextureSource::Asset(handle) => {
-                        self.prepare_texture(assets, *handle);
-                    }
-                    TextureSource::Attachment(_, _) => {}
-                },
-                BindingResource::Buffer { .. }
-                | BindingResource::Texture(None)
-                | BindingResource::_Phantom(_) => {}
-            }
-        }
-    }
 
     /// Prepare only buffers referenced by a binding recipe.
     ///

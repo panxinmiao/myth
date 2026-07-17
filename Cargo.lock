@@ -2180,6 +2180,7 @@ version = "0.3.0"
 dependencies = [
  "bitflags 2.11.1",
  "bytemuck",
+ "getrandom 0.4.2",
  "glam",
  "half",
  "log",

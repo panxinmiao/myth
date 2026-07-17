@@ -782,7 +782,7 @@ impl<'a> PassNode<'a> for ClusterParamsPassNode<'a> {
             self.snapshot.camera_near,
             self.snapshot.camera_far,
         );
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.params_buffer),
             0,
             bytemuck::bytes_of(&params),

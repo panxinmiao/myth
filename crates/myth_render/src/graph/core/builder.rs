@@ -79,13 +79,15 @@ impl PassBuilder<'_, '_> {
 
     pub fn read<T: GraphResourceType>(&mut self, id: ResourceNodeId<T>) -> ResourceNodeId<T> {
         let raw = id.erase();
+        self.graph.storage.validate_resource_node(id, "pass read");
         self.graph.storage.append_pass_read(self.pass_index, raw);
         id
     }
 
     pub fn write<T: GraphResourceType>(&mut self, id: ResourceNodeId<T>) -> ResourceNodeId<T> {
         let raw = id.erase();
-        let res = &mut self.graph.storage.resources[raw.index() as usize];
+        let resource_index = self.graph.storage.validate_resource_node(id, "pass write");
+        let res = &mut self.graph.storage.resources[resource_index];
         let resource_class = match res.class() {
             ResourceClass::Texture => "Texture",
             ResourceClass::Buffer => "Buffer",

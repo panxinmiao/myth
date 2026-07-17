@@ -168,7 +168,7 @@ pub struct HologramMaterial {
 impl HologramMaterial {
     #[must_use]
     pub fn with_fresnel(self, power: f32, intensity: f32) -> Self {
-        let mut uniforms = self.uniforms.write();
+        let mut uniforms = self.uniforms_mut();
         uniforms.fresnel_power = power;
         uniforms.fresnel_intensity = intensity;
         drop(uniforms);

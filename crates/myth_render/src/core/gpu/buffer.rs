@@ -21,6 +21,8 @@
 //! consumers (e.g. `ResourceIdSet` fingerprints) that the physical resource has
 //! changed and dependent `BindGroup`s must be rebuilt.
 
+use std::{marker::PhantomData, rc::Rc};
+
 use myth_assets::AssetServer;
 use myth_resources::buffer::{BufferRef, CpuBufferStamp};
 use myth_resources::texture::TextureSource;
@@ -37,13 +39,26 @@ use super::{
 /// This context borrows the GPU resource store plus an immutable internal
 /// texture registry. It can update persistent buffers, materialize a ready
 /// asset texture, or resolve an attachment without exposing the monolithic
-/// [`ResourceManager`] to live pass preparation.
+/// [`ResourceManager`] to live pass preparation. Like the raw RDG Queue-write
+/// facade, it is deliberately neither `Send` nor `Sync`: typed uploads still
+/// schedule Queue work and belong to the serial Composer owner.
+///
+/// ```compile_fail
+/// use myth_render::core::gpu::BufferUploadContext;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<BufferUploadContext<'static>>();
+/// ```
 pub struct BufferUploadContext<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     frame_index: u64,
     resources: &'a mut super::GpuResourceStore,
     internal_textures: &'a InternalTextureRegistry,
+    /// Typed uploads are still Queue writes and therefore remain owned by the
+    /// serial Composer thread. Keep a sub-borrow of this public capability
+    /// from becoming a worker-thread escape hatch on native or WASM targets.
+    _owner_thread: PhantomData<Rc<()>>,
 }
 
 /// Physical texture binding resolved during live pass preparation.
@@ -182,6 +197,7 @@ impl<'a> BufferUploadContext<'a> {
             frame_index,
             resources,
             internal_textures,
+            _owner_thread: PhantomData,
         }
     }
 

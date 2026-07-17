@@ -15,8 +15,8 @@ use myth_engine::renderer::wgpu;
 use myth_engine::resources::buffer::{BufferRef, CpuBuffer};
 use myth_engine::resources::builder::ResourceBuilder;
 use myth_engine::resources::material::{
-    AlphaMode, Material, MaterialSettings, MaterialTrait, RenderableMaterialTrait,
-    ShaderTemplateMode, Side, TextureSlot,
+    AlphaMode, Material, MaterialPublicationGate, MaterialSettings, MaterialTrait,
+    RenderableMaterialTrait, ShaderTemplateMode, Side, TextureSlot,
 };
 use myth_engine::resources::shader_defines::ShaderDefines;
 use myth_engine::resources::texture::TextureSource;
@@ -164,6 +164,7 @@ struct PyShaderMaterialRuntime {
     shader_name: &'static str,
     shader_source: Option<&'static str>,
     shader_mode: ShaderTemplateMode,
+    publication: MaterialPublicationGate,
     uniforms: CpuBuffer<ShaderMaterialUniforms>,
     settings: parking_lot::RwLock<MaterialSettings>,
     version: AtomicU64,
@@ -183,6 +184,7 @@ impl PyShaderMaterialRuntime {
             shader_name,
             shader_source,
             shader_mode,
+            publication: MaterialPublicationGate::new(),
             uniforms: CpuBuffer::new(
                 uniforms,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -194,41 +196,44 @@ impl PyShaderMaterialRuntime {
         }
     }
 
-    fn bump_version(&self) {
-        self.version.fetch_add(1, Ordering::Relaxed);
-    }
-
     fn set_base_color(&self, value: [f32; 4]) {
+        let _publication = self.publication.write();
         let mut uniforms = self.uniforms.write();
         uniforms.base_color = Vec4::from_array(value);
     }
 
     fn set_accent_color(&self, value: [f32; 4]) {
+        let _publication = self.publication.write();
         let mut uniforms = self.uniforms.write();
         uniforms.accent_color = Vec4::from_array(value);
     }
 
     fn set_edge_color(&self, value: [f32; 4]) {
+        let _publication = self.publication.write();
         let mut uniforms = self.uniforms.write();
         uniforms.edge_color = Vec4::from_array(value);
     }
 
     fn set_emissive_color(&self, value: [f32; 4]) {
+        let _publication = self.publication.write();
         let mut uniforms = self.uniforms.write();
         uniforms.emissive_color = Vec4::from_array(value);
     }
 
     fn set_opacity(&self, value: f32) {
+        let _publication = self.publication.write();
         let mut uniforms = self.uniforms.write();
         uniforms.opacity = value;
     }
 
     fn set_alpha_test(&self, value: f32) {
+        let _publication = self.publication.write();
         let mut uniforms = self.uniforms.write();
         uniforms.alpha_test = value;
     }
 
     fn set_params(&self, slot: usize, value: [f32; 4]) {
+        let _publication = self.publication.write();
         let mut uniforms = self.uniforms.write();
         let vec = Vec4::from_array(value);
         match slot {
@@ -241,56 +246,62 @@ impl PyShaderMaterialRuntime {
     }
 
     fn set_side(&self, value: Side) {
+        let publication = self.publication.write();
         let mut settings = self.settings.write();
         if settings.side != value {
             settings.side = value;
             drop(settings);
-            self.bump_version();
+            publication.publish_epoch(&self.version);
         }
     }
 
     fn set_alpha_mode(&self, value: AlphaMode) {
+        let publication = self.publication.write();
         let mut settings = self.settings.write();
         if settings.alpha_mode != value {
             settings.alpha_mode = value;
             drop(settings);
-            self.bump_version();
+            publication.publish_epoch(&self.version);
         }
     }
 
     fn set_depth_write(&self, value: bool) {
+        let publication = self.publication.write();
         let mut settings = self.settings.write();
         if settings.depth_write != value {
             settings.depth_write = value;
             drop(settings);
-            self.bump_version();
+            publication.publish_epoch(&self.version);
         }
     }
 
     fn set_depth_test(&self, value: bool) {
+        let publication = self.publication.write();
         let mut settings = self.settings.write();
         if settings.depth_test != value {
             settings.depth_test = value;
             drop(settings);
-            self.bump_version();
+            publication.publish_epoch(&self.version);
         }
     }
 
     fn set_map(&self, texture: Option<TextureHandle>) {
-        let matrix = {
+        let publication = self.publication.write();
+        let (changed, matrix) = {
             let mut slot = self.map.write();
             let changed = slot.texture != texture;
             slot.set_texture(texture);
             let matrix = slot.compute_matrix();
-            drop(slot);
-            if changed {
-                self.bump_version();
-            }
-            matrix
+            (changed, matrix)
         };
 
-        let mut uniforms = self.uniforms.write();
-        uniforms.map_transform = matrix;
+        {
+            let mut uniforms = self.uniforms.write();
+            uniforms.map_transform = matrix;
+        }
+        if changed {
+            publication.publish_epoch(&self.version);
+        }
     }
 }
 
@@ -305,6 +316,10 @@ impl MaterialTrait for PyShaderMaterialRuntime {
 }
 
 impl RenderableMaterialTrait for PyShaderMaterialRuntime {
+    fn publication_gate(&self) -> &MaterialPublicationGate {
+        &self.publication
+    }
+
     fn shader_name(&self) -> &'static str {
         self.shader_name
     }
@@ -318,7 +333,7 @@ impl RenderableMaterialTrait for PyShaderMaterialRuntime {
     }
 
     fn version(&self) -> u64 {
-        self.version.load(Ordering::Relaxed)
+        self.version.load(Ordering::Acquire)
     }
 
     fn shader_defines(&self) -> ShaderDefines {

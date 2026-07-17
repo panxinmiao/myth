@@ -16,11 +16,10 @@
 //! 3. **Pipeline state (`RenderPipeline`)**: Tracked by `Material.version()`
 //!    - Depth write/transparency/double-sided rendering changes -> switch Pipeline
 
-use std::{mem::size_of, num::NonZeroU32, sync::Arc};
+use std::{mem::size_of, num::NonZeroU32, ops::Range, sync::Arc};
 
-use crate::core::gpu::texture::ResourceState;
-use crate::core::gpu::{AssetTexturePhysicalBinding, AssetTextureStateSnapshot, EnsureResult};
-use myth_assets::{AssetServer, MaterialHandle};
+use crate::core::gpu::{AssetTexturePhysicalBinding, AssetTextureStateSnapshot};
+use myth_assets::MaterialHandle;
 use myth_resources::material::{
     CanonicalMaterialBindingStamp, Material, MaterialSettings, RenderableMaterialTrait,
     ShaderTemplateMode,
@@ -28,7 +27,9 @@ use myth_resources::material::{
 use myth_resources::shader_defines::ShaderDefines;
 
 use myth_resources::texture::TextureSource;
-use myth_resources::{BindingDesc, BindingResource, ResourceBuilder};
+use myth_resources::{
+    Binding, BindingDesc, BindingResource, BufferRef, ResourceBuilder, WgslStructName,
+};
 
 use super::{ResourceIdSet, ResourceManager, hash_layout_entries};
 
@@ -100,6 +101,366 @@ impl MaterialPipelineSnapshot {
     pub(crate) const fn shader_defines(&self) -> &ShaderDefines {
         &self.shader_defines
     }
+}
+
+/// Typed reason why one live Material could not publish an immutable CPU
+/// preparation recipe for this graph attempt.
+///
+/// `PublicationBusy` is deliberately distinct from epoch/topology drift: a
+/// future worker scheduler may retry the former at a scheduling boundary,
+/// while the current serial coordinator fails both cases closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlannedMaterialRecipeCaptureError {
+    PublicationBusy,
+    EpochDrift,
+    TopologyDrift,
+}
+
+enum PlannedMaterialBindingResource {
+    Buffer {
+        buffer: BufferRef,
+        offset: u64,
+        size: Option<u64>,
+        data: Option<Range<usize>>,
+    },
+    Texture(Option<TextureSource>),
+}
+
+struct PlannedMaterialBinding {
+    resource: PlannedMaterialBindingResource,
+    visibility: wgpu::ShaderStages,
+    name: Range<usize>,
+    struct_name: Option<PlannedMaterialStructName>,
+    desc: BindingDesc,
+}
+
+enum PlannedMaterialStructName {
+    Generator(fn(&str) -> String),
+    Name(Range<usize>),
+}
+
+/// Attempt-owned immutable CPU recipe copied from one coherent Material read
+/// window.
+///
+/// The publication guard never escapes [`Self::capture`]. Buffer bytes and
+/// binding metadata are copied into retained flat arenas, so subsequent
+/// upload/layout/BindGroup/WGPU work cannot observe owner-local mutation and
+/// never needs to hold either the Material gate or AssetStorage gate.
+pub(crate) struct PlannedMaterialRecipe {
+    pipeline_snapshot: Option<Arc<MaterialPipelineSnapshot>>,
+    canonical_binding_stamp: Option<CanonicalMaterialBindingStamp>,
+    canonical_fast_path: bool,
+    uniform_buffer: Option<BufferRef>,
+    uniform_bytes: Vec<u8>,
+    topology_sources: Vec<TextureSource>,
+    bindings: Vec<PlannedMaterialBinding>,
+    binding_strings: String,
+    binding_bytes: Vec<u8>,
+}
+
+const MATERIAL_RECIPE_BINDING_BASELINE: usize = 24;
+const MATERIAL_RECIPE_BYTE_BASELINE: usize = 256;
+
+impl PlannedMaterialRecipe {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            pipeline_snapshot: None,
+            canonical_binding_stamp: None,
+            canonical_fast_path: false,
+            uniform_buffer: None,
+            uniform_bytes: Vec::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
+            topology_sources: Vec::with_capacity(MATERIAL_RECIPE_BINDING_BASELINE),
+            bindings: Vec::with_capacity(MATERIAL_RECIPE_BINDING_BASELINE),
+            binding_strings: String::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
+            binding_bytes: Vec::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
+        }
+    }
+
+    /// Capture every mutable Material input needed by live preparation under
+    /// one non-blocking publication read. Exact canonical warm generations
+    /// retain the zero-ResourceBuilder path; generic/cold generations copy the
+    /// complete builder recipe and inline bytes before releasing the guard.
+    pub(crate) fn capture(
+        &mut self,
+        material: &Material,
+        expected_version: u64,
+        expected_topology: &[TextureSource],
+        cached_pipeline: Option<Arc<MaterialPipelineSnapshot>>,
+        cached_canonical_stamp: Option<CanonicalMaterialBindingStamp>,
+    ) -> Result<(), PlannedMaterialRecipeCaptureError> {
+        self.clear();
+
+        let Some(publication) = material.try_read_publication() else {
+            return Err(PlannedMaterialRecipeCaptureError::PublicationBusy);
+        };
+        let version = material.data.version();
+        if version != expected_version {
+            return Err(PlannedMaterialRecipeCaptureError::EpochDrift);
+        }
+
+        material.data.visit_textures(&mut |source| {
+            self.topology_sources.push(*source);
+        });
+        if self.topology_sources != expected_topology {
+            drop(publication);
+            self.clear();
+            return Err(PlannedMaterialRecipeCaptureError::TopologyDrift);
+        }
+
+        let canonical_binding_stamp = material
+            .data
+            .canonical_binding_stamp()
+            .filter(|stamp| stamp.topology_epoch == expected_version);
+        self.canonical_binding_stamp = canonical_binding_stamp;
+        let has_exact_cached_pipeline = cached_pipeline.is_some();
+        self.pipeline_snapshot = Some(
+            cached_pipeline
+                .unwrap_or_else(|| Arc::new(MaterialPipelineSnapshot::capture(material))),
+        );
+
+        // Only an exact resident canonical stamp may omit the generic recipe.
+        // If the uniform content stamp changed, capture its bytes below so the
+        // post-guard phase can upload it without reopening the Material.
+        self.canonical_fast_path = has_exact_cached_pipeline
+            && canonical_binding_stamp.is_some()
+            && canonical_binding_stamp == cached_canonical_stamp;
+        if !self.canonical_fast_path {
+            let mut builder = ResourceBuilder::new();
+            material.define_bindings(&mut builder);
+            if !builder_texture_topology_matches(&builder, expected_topology) {
+                drop(publication);
+                self.clear();
+                return Err(PlannedMaterialRecipeCaptureError::TopologyDrift);
+            }
+
+            self.uniform_buffer = Some(material.data.uniform_buffer());
+            material.data.with_uniform_bytes(&mut |bytes| {
+                self.uniform_bytes.extend_from_slice(bytes);
+            });
+            for binding in builder.bindings {
+                let Binding {
+                    resource,
+                    visibility,
+                    name,
+                    struct_name,
+                    desc,
+                } = binding;
+                let name = append_recipe_string(&mut self.binding_strings, name);
+                let struct_name = struct_name.map(|name| match name {
+                    WgslStructName::Generator(generator) => {
+                        PlannedMaterialStructName::Generator(generator)
+                    }
+                    WgslStructName::Name(name) => PlannedMaterialStructName::Name(
+                        append_recipe_string(&mut self.binding_strings, &name),
+                    ),
+                });
+                let resource = match resource {
+                    BindingResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                        data,
+                    } => {
+                        let data = data.map(|bytes| {
+                            let start = self.binding_bytes.len();
+                            self.binding_bytes.extend_from_slice(bytes);
+                            start..self.binding_bytes.len()
+                        });
+                        PlannedMaterialBindingResource::Buffer {
+                            buffer,
+                            offset,
+                            size,
+                            data,
+                        }
+                    }
+                    BindingResource::Texture(source) => {
+                        PlannedMaterialBindingResource::Texture(source)
+                    }
+                    BindingResource::_Phantom(_) => unreachable!(),
+                };
+                self.bindings.push(PlannedMaterialBinding {
+                    resource,
+                    visibility,
+                    name,
+                    struct_name,
+                    desc,
+                });
+            }
+        }
+
+        if material.data.version() != expected_version {
+            drop(publication);
+            self.clear();
+            return Err(PlannedMaterialRecipeCaptureError::EpochDrift);
+        }
+        drop(publication);
+        Ok(())
+    }
+
+    #[inline]
+    fn pipeline_snapshot(&self) -> &Arc<MaterialPipelineSnapshot> {
+        self.pipeline_snapshot
+            .as_ref()
+            .expect("captured Material recipe lost its pipeline snapshot")
+    }
+
+    pub(crate) fn take_pipeline_snapshot(&mut self) -> Arc<MaterialPipelineSnapshot> {
+        self.pipeline_snapshot
+            .take()
+            .expect("captured Material recipe lost its pipeline snapshot")
+    }
+
+    fn borrowed_builder(&self, full_metadata: bool) -> ResourceBuilder<'_> {
+        let mut builder = ResourceBuilder::new();
+        for binding in &self.bindings {
+            let resource = match &binding.resource {
+                PlannedMaterialBindingResource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                    data,
+                } => BindingResource::Buffer {
+                    buffer: buffer.clone(),
+                    offset: *offset,
+                    size: *size,
+                    data: data
+                        .as_ref()
+                        .map(|range| &self.binding_bytes[range.clone()]),
+                },
+                PlannedMaterialBindingResource::Texture(source) => {
+                    BindingResource::Texture(*source)
+                }
+            };
+            let (name, struct_name) = if full_metadata {
+                let name = &self.binding_strings[binding.name.clone()];
+                let struct_name = binding.struct_name.as_ref().map(|name| match name {
+                    PlannedMaterialStructName::Generator(generator) => {
+                        WgslStructName::Generator(*generator)
+                    }
+                    PlannedMaterialStructName::Name(range) => {
+                        WgslStructName::Name(self.binding_strings[range.clone()].to_owned())
+                    }
+                });
+                (name, struct_name)
+            } else {
+                ("captured_material_binding", None)
+            };
+            builder.bindings.push(Binding {
+                resource,
+                visibility: binding.visibility,
+                name,
+                struct_name,
+                desc: copy_binding_desc(&binding.desc),
+            });
+        }
+        builder
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pipeline_snapshot = None;
+        self.canonical_binding_stamp = None;
+        self.canonical_fast_path = false;
+        self.uniform_buffer = None;
+        self.uniform_bytes.clear();
+        self.topology_sources.clear();
+        self.bindings.clear();
+        self.binding_strings.clear();
+        self.binding_bytes.clear();
+    }
+
+    pub(crate) fn active_bytes(&self) -> usize {
+        self.uniform_bytes.len()
+            + self
+                .topology_sources
+                .len()
+                .saturating_mul(size_of::<TextureSource>())
+            + self
+                .bindings
+                .len()
+                .saturating_mul(size_of::<PlannedMaterialBinding>())
+            + self.binding_strings.len()
+            + self.binding_bytes.len()
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.uniform_bytes.capacity()
+            + self
+                .topology_sources
+                .capacity()
+                .saturating_mul(size_of::<TextureSource>())
+            + self
+                .bindings
+                .capacity()
+                .saturating_mul(size_of::<PlannedMaterialBinding>())
+            + self.binding_strings.capacity()
+            + self.binding_bytes.capacity()
+    }
+
+    pub(crate) const fn baseline_bytes() -> usize {
+        MATERIAL_RECIPE_BYTE_BASELINE * 3
+            + MATERIAL_RECIPE_BINDING_BASELINE * size_of::<TextureSource>()
+            + MATERIAL_RECIPE_BINDING_BASELINE * size_of::<PlannedMaterialBinding>()
+    }
+
+    /// Hysteretic family trimming is decided by `MaterialPlanStore`; once it
+    /// fires, return this serial scratch recipe to its small warm baseline.
+    pub(crate) fn trim_capacity(&mut self) {
+        debug_assert_eq!(self.active_bytes(), 0);
+        self.uniform_bytes.shrink_to(MATERIAL_RECIPE_BYTE_BASELINE);
+        self.topology_sources
+            .shrink_to(MATERIAL_RECIPE_BINDING_BASELINE);
+        self.bindings.shrink_to(MATERIAL_RECIPE_BINDING_BASELINE);
+        self.binding_strings
+            .shrink_to(MATERIAL_RECIPE_BYTE_BASELINE);
+        self.binding_bytes.shrink_to(MATERIAL_RECIPE_BYTE_BASELINE);
+    }
+}
+
+fn append_recipe_string(storage: &mut String, value: &str) -> Range<usize> {
+    let start = storage.len();
+    storage.push_str(value);
+    start..storage.len()
+}
+
+fn copy_binding_desc(desc: &BindingDesc) -> BindingDesc {
+    match desc {
+        BindingDesc::Buffer {
+            ty,
+            has_dynamic_offset,
+            min_binding_size,
+        } => BindingDesc::Buffer {
+            ty: *ty,
+            has_dynamic_offset: *has_dynamic_offset,
+            min_binding_size: *min_binding_size,
+        },
+        BindingDesc::Texture {
+            sample_type,
+            view_dimension,
+            sampler_binding_type,
+        } => BindingDesc::Texture {
+            sample_type: *sample_type,
+            view_dimension: *view_dimension,
+            sampler_binding_type: *sampler_binding_type,
+        },
+    }
+}
+
+fn builder_texture_topology_matches(
+    builder: &ResourceBuilder<'_>,
+    expected: &[TextureSource],
+) -> bool {
+    let mut index = 0usize;
+    for binding in &builder.bindings {
+        let BindingResource::Texture(Some(source)) = &binding.resource else {
+            continue;
+        };
+        if expected.get(index) != Some(source) {
+            return false;
+        }
+        index += 1;
+    }
+    index == expected.len()
 }
 
 const PLANNED_MATERIAL_CANDIDATE_BASELINE: usize = 128;
@@ -403,86 +764,6 @@ pub struct GpuMaterial {
 }
 
 impl ResourceManager {
-    /// Prepare Material GPU resources
-    ///
-    /// Three-dimensional change detection:
-    /// - Resource topology change -> rebuild BindGroup (detected by `ResourceIdSet`)
-    /// - Resource content change -> upload Buffer (handled automatically by `BufferRef`)
-    /// - Pipeline state change -> switch Pipeline (recorded by version, used externally)
-    ///
-    /// # Lagging Synchronization
-    ///
-    /// When any dependent texture is still in `Loading` state and a valid
-    /// `BindGroup` already exists, the rebuild is **deferred** — the previous
-    /// frame's GPU state is retained so that no visual flicker occurs.
-    /// `last_verified_frame` is intentionally *not* updated, ensuring the
-    /// material is re-checked on the next frame.
-    pub(crate) fn prepare_material(&mut self, assets: &AssetServer, handle: MaterialHandle) {
-        let Some((material, asset_version, asset_identity)) =
-            assets.materials.get_entry_with_identity(handle)
-        else {
-            return;
-        };
-
-        // [Fast Path] Per-frame cache check
-        if let Some(gpu_mat) = self.resources.material(handle)
-            && gpu_mat.last_verified_frame == self.frame_index
-            && gpu_mat.asset_version == asset_version
-            && gpu_mat.asset_identity == asset_identity
-            && gpu_mat.version == material.data.version()
-        {
-            return;
-        }
-
-        // 1. Ensure phase: ensure all resources exist with up-to-date data, collect physical resource IDs
-        let (mut current_resource_ids, has_pending_textures) =
-            self.ensure_material_resources(assets, &material);
-
-        let needs_rebuild_bindgroup = if let Some(gpu_mat) = self.resources.material(handle) {
-            let same_asset =
-                gpu_mat.asset_version == asset_version && gpu_mat.asset_identity == asset_identity;
-            let same_pipeline_state = gpu_mat.version == material.data.version();
-            if has_pending_textures && same_asset && same_pipeline_state {
-                // Retaining the old physical group is valid only while the
-                // exact material's shader/binding topology is unchanged.
-                // A version change must rebuild against fallback textures.
-                false
-            } else if !same_asset || !same_pipeline_state {
-                true
-            } else {
-                let mut cached_ids = gpu_mat.resource_ids.clone();
-                !current_resource_ids.matches(&mut cached_ids)
-            }
-        } else {
-            true
-        };
-
-        if needs_rebuild_bindgroup {
-            // 3. Rebuild phase: rebuild BindGroup (expensive operation)
-            self.rebuild_material_bindgroup(
-                assets,
-                handle,
-                &material,
-                current_resource_ids,
-                asset_version,
-                asset_identity,
-            );
-        }
-
-        // 4. Update version number and frame counter (very fast operation)
-        if let Some(gpu_mat) = self.resources.material_mut(handle) {
-            gpu_mat.version = material.data.version();
-            gpu_mat.asset_version = asset_version;
-            gpu_mat.asset_identity = asset_identity;
-            gpu_mat.last_used_frame = self.frame_index;
-            // If textures are pending (first-time creation with fallbacks),
-            // do not mark as verified so we re-check next frame.
-            if !has_pending_textures {
-                gpu_mat.last_verified_frame = self.frame_index;
-            }
-        }
-    }
-
     /// Build one unpublished exact Material candidate from retained CPU state.
     ///
     /// AssetStorage currency is owned by the graph coordinator's batched
@@ -495,21 +776,13 @@ impl ResourceManager {
         &mut self,
         batch: &mut PlannedMaterialCandidateBatch,
         handle: MaterialHandle,
-        material: &Material,
         asset_version: u32,
         asset_identity: u64,
         material_version: u64,
-        pipeline_snapshot: &Arc<MaterialPipelineSnapshot>,
+        recipe: &PlannedMaterialRecipe,
         textures: &[PlannedMaterialTexture],
     ) -> PlannedMaterialCandidateId {
-        if material.data.version() != material_version {
-            return batch.push_unavailable(handle, asset_version, asset_identity, material_version);
-        }
-
-        let canonical_binding_stamp = material
-            .data
-            .canonical_binding_stamp()
-            .filter(|stamp| stamp.topology_epoch == material_version);
+        let canonical_binding_stamp = recipe.canonical_binding_stamp;
         if let Some(stamp) = canonical_binding_stamp
             && let Some(candidate) = self.try_prepare_exact_canonical_material(
                 batch,
@@ -524,24 +797,23 @@ impl ResourceManager {
             return candidate;
         }
 
-        let mut builder = ResourceBuilder::new();
-        material.define_bindings(&mut builder);
-        if !binding_recipe_matches_plan(&builder, textures)
-            || material.data.version() != material_version
-        {
+        // A canonical-fast recipe deliberately owns no generic builder or CPU
+        // bytes. If its exact resident cache changed after coherent capture,
+        // fail closed rather than reopening the Material outside its gate.
+        if recipe.canonical_fast_path {
             return batch.push_unavailable(handle, asset_version, asset_identity, material_version);
         }
+        let builder = recipe.borrowed_builder(false);
 
         // Upload the canonical material uniform before the buffer-only recipe
-        // preparation below. Custom bindings with inline bytes are handled by
-        // `prepare_binding_buffers` from the same coherent builder.
-        material.data.with_uniform_bytes(&mut |bytes| {
-            self.ensure_buffer_ref(&material.data.uniform_buffer(), bytes);
-        });
+        // preparation below. Both the primary uniform and custom inline bytes
+        // are immutable copies from the already-released publication window.
+        let uniform_buffer = recipe
+            .uniform_buffer
+            .as_ref()
+            .expect("generic Material recipe lost its uniform buffer");
+        self.ensure_buffer_ref(uniform_buffer, &recipe.uniform_bytes);
         self.prepare_binding_buffers(&builder.bindings);
-        if material.data.version() != material_version {
-            return batch.push_unavailable(handle, asset_version, asset_identity, material_version);
-        }
 
         let has_pending_textures = self.planned_material_has_pending(textures);
         if has_pending_textures
@@ -617,19 +889,17 @@ impl ResourceManager {
             .resources
             .material(handle)
             .map(|material| material.bind_group_id);
+        let full_builder = recipe.borrowed_builder(true);
         let candidate = Box::new(self.build_material_from_builder(
-            &builder,
+            &full_builder,
             current_resource_ids,
             asset_version,
             asset_identity,
             material_version,
             has_pending_textures,
-            Arc::clone(pipeline_snapshot),
+            Arc::clone(recipe.pipeline_snapshot()),
             canonical_binding_stamp,
         ));
-        if material.data.version() != material_version {
-            return batch.push_unavailable(handle, asset_version, asset_identity, material_version);
-        }
         let private_slot = batch.private_materials.len();
         batch.private_materials.push(Some(candidate));
         batch.push_with_stamp(
@@ -869,11 +1139,23 @@ impl ResourceManager {
                         let private = batch.private_materials[private_slot]
                             .take()
                             .expect("Material rebuild candidate was already published");
-                        let retired = self.resources.swap_material(candidate.handle, private);
-                        // Defer old WGPU-owner destruction until the candidate
-                        // batch is cleared outside the publication guard.
-                        batch.private_materials[private_slot] = retired;
-                        true
+                        match self.resources.try_swap_material(candidate.handle, private) {
+                            Ok(retired) => {
+                                // Defer old WGPU-owner destruction until the
+                                // candidate batch is cleared outside the
+                                // publication guard.
+                                batch.private_materials[private_slot] = retired;
+                                true
+                            }
+                            Err(private) => {
+                                // A later reservation for the same slot index
+                                // may have displaced this generation. Preserve
+                                // the unpublished owner and reject it instead
+                                // of panicking or overwriting the newer slot.
+                                batch.private_materials[private_slot] = Some(private);
+                                false
+                            }
+                        }
                     } else {
                         false
                     }
@@ -999,89 +1281,6 @@ impl ResourceManager {
         })
     }
 
-    /// Ensure Material resources and return the resource ID set.
-    ///
-    /// Returns `(resource_ids, has_pending_textures)` where
-    /// `has_pending_textures` is `true` when at least one texture dependency
-    /// is still in `Loading` state.
-    fn ensure_material_resources(
-        &mut self,
-        assets: &AssetServer,
-        material: &Material,
-    ) -> (ResourceIdSet, bool) {
-        let mut uniform_result = EnsureResult::existing(0);
-
-        // 2. Call with_uniform_bytes, passing a closure
-        material.data.with_uniform_bytes(&mut |bytes| {
-            (_, uniform_result) = self.ensure_buffer_ref(&material.data.uniform_buffer(), bytes);
-        });
-
-        // Collect resource IDs
-        let mut resource_ids = ResourceIdSet::with_capacity(16);
-        resource_ids.push(uniform_result.resource_id);
-
-        let mut has_pending = false;
-
-        // Use visit_textures to iterate over all texture resources
-        material
-            .data
-            .visit_textures(&mut |tex_source| match tex_source {
-                TextureSource::Asset(tex_handle) => {
-                    let state = self.prepare_texture(assets, *tex_handle);
-                    if matches!(state, ResourceState::Pending) {
-                        has_pending = true;
-                    }
-                    if let Some(binding) = self.resources.texture_binding(*tex_handle) {
-                        resource_ids.push(binding.view_id);
-                        resource_ids.push(binding.sampler_id as u64);
-                    } else {
-                        resource_ids.push(self.system_textures.black_cube.id());
-                        resource_ids.push(self.sampler_registry.default_sampler().0 as u64);
-                    }
-                }
-                TextureSource::Attachment(id, _) => {
-                    if let Some(view_id) = self.internal_textures.view_id(*id) {
-                        resource_ids.push(view_id);
-                    } else {
-                        has_pending = true;
-                        resource_ids.push(self.system_textures.black_2d.id());
-                    }
-                    resource_ids.push(self.sampler_registry.default_sampler().0 as u64);
-                }
-            });
-
-        (resource_ids, has_pending)
-    }
-
-    /// Rebuild Material's BindGroup (may include Layout)
-    fn rebuild_material_bindgroup(
-        &mut self,
-        assets: &AssetServer,
-        handle: MaterialHandle,
-        material: &Material,
-        resource_ids: ResourceIdSet,
-        asset_version: u32,
-        asset_identity: u64,
-    ) {
-        let mut builder = ResourceBuilder::new();
-        material.define_bindings(&mut builder);
-        let pipeline_snapshot = Arc::new(MaterialPipelineSnapshot::capture(material));
-
-        self.prepare_binding_resources(assets, &builder.bindings);
-
-        let gpu_mat = self.build_material_from_builder(
-            &builder,
-            resource_ids,
-            asset_version,
-            asset_identity,
-            material.data.version(),
-            false,
-            pipeline_snapshot,
-            material.data.canonical_binding_stamp(),
-        );
-        self.resources.insert_material(handle, gpu_mat);
-    }
-
     /// Build a candidate from an already prepared exact binding recipe.
     /// Callers decide when its logical snapshot is safe to publish.
     #[allow(clippy::too_many_arguments)]
@@ -1138,43 +1337,71 @@ impl ResourceManager {
         self.resources.material(handle)
     }
 
-    /// Return the persistent immutable pipeline snapshot only when the cached
-    /// Material belongs to the exact graph-attempt generation.
+    /// Return immutable cache metadata for one exact Material generation.
+    /// The caller uses the canonical stamp only to decide whether coherent
+    /// capture may retain the zero-ResourceBuilder warm path.
     #[must_use]
-    pub(crate) fn exact_material_pipeline_snapshot(
+    pub(crate) fn exact_material_recipe_cache(
         &self,
         handle: MaterialHandle,
         asset_version: u32,
         asset_identity: u64,
         material_version: u64,
-    ) -> Option<Arc<MaterialPipelineSnapshot>> {
+        textures: &[PlannedMaterialTexture],
+    ) -> Option<(
+        Arc<MaterialPipelineSnapshot>,
+        Option<CanonicalMaterialBindingStamp>,
+    )> {
         self.resources.material(handle).and_then(|material| {
             (material.asset_version == asset_version
                 && material.asset_identity == asset_identity
                 && material.version == material_version)
-                .then(|| Arc::clone(&material.pipeline_snapshot))
+                .then(|| {
+                    // A matching Material stamp alone cannot select the
+                    // zero-builder path: independent Buffer TTL or an
+                    // Image/Texture rematerialization may require a fresh
+                    // Group 1 while the Material topology epoch remains
+                    // unchanged. Suppress the cached stamp unless the uniform
+                    // and every canonical physical texture pair remain exact.
+                    let resource_ids = material.resource_ids.as_slice();
+                    let physical_uniform_is_exact = material
+                        .canonical_binding_stamp
+                        .and_then(|stamp| {
+                            resource_ids
+                                .first()
+                                .map(|&physical_id| (stamp.uniform, physical_id))
+                        })
+                        .is_some_and(|(stamp, physical_id)| {
+                            self.resources.buffer_is_exact(stamp, physical_id)
+                        });
+                    let physical_textures_are_exact = resource_ids.len()
+                        == 1 + textures.len().saturating_mul(2)
+                        && textures.iter().enumerate().all(|(index, texture)| {
+                            let TextureSource::Asset(handle) = texture.source else {
+                                return false;
+                            };
+                            let Some(state) = texture.asset else {
+                                return false;
+                            };
+                            let Some(physical) = texture.physical else {
+                                return false;
+                            };
+                            if state.texture_handle != handle || state.ready.is_none() {
+                                return false;
+                            }
+                            let resource_index = 1 + index * 2;
+                            resource_ids[resource_index] == physical.generation_key.allocation
+                                && resource_ids[resource_index + 1] == physical.sampler_id as u64
+                        });
+                    (
+                        Arc::clone(&material.pipeline_snapshot),
+                        (physical_uniform_is_exact && physical_textures_are_exact)
+                            .then_some(material.canonical_binding_stamp)
+                            .flatten(),
+                    )
+                })
         })
     }
-}
-
-fn binding_recipe_matches_plan(
-    builder: &ResourceBuilder<'_>,
-    textures: &[PlannedMaterialTexture],
-) -> bool {
-    let mut texture_index = 0usize;
-    for binding in &builder.bindings {
-        let BindingResource::Texture(Some(source)) = &binding.resource else {
-            continue;
-        };
-        if textures
-            .get(texture_index)
-            .is_none_or(|planned| planned.source != *source)
-        {
-            return false;
-        }
-        texture_index += 1;
-    }
-    texture_index == textures.len()
 }
 
 #[cfg(test)]
@@ -1489,6 +1716,242 @@ mod tests {
             !resources
                 .resources
                 .reserve_material_slot(MaterialHandle::default())
+        );
+
+        // Worker-local batches may eventually merge two generations of the
+        // same slot index. Reserving the later generation displaces the older
+        // empty slot; publication of the older candidate must fail closed and
+        // preserve its private owner, while the exact later candidate wins.
+        let displaced_handle = test_material_handle_generation(16_384, 1);
+        let winning_handle = test_material_handle_generation(16_384, 3);
+        let mut merged_batch = PlannedMaterialCandidateBatch::new();
+        let displaced = stage_rebuild(
+            &mut resources,
+            &mut merged_batch,
+            displaced_handle,
+            &[601],
+            None,
+        );
+        let winner = stage_rebuild(
+            &mut resources,
+            &mut merged_batch,
+            winning_handle,
+            &[602],
+            None,
+        );
+        let mut merged_current = [true, true];
+        let displaced_owner = merged_batch.private_materials[0]
+            .as_deref()
+            .expect("displaced private owner missing")
+            as *const GpuMaterial;
+        let displaced_bind_group_id = merged_batch.private_materials[0]
+            .as_ref()
+            .expect("displaced private owner missing")
+            .bind_group_id;
+        resources.reserve_planned_material_candidate_slots(&merged_batch, &mut merged_current);
+        assert_eq!(merged_current, [true, true]);
+
+        assert!(!resources.publish_planned_material_candidate(&mut merged_batch, displaced, true,));
+        let retained_displaced = merged_batch.private_materials[0]
+            .as_deref()
+            .expect("failed publication lost its private owner");
+        assert_eq!(retained_displaced.bind_group_id, displaced_bind_group_id);
+        assert!(std::ptr::eq(retained_displaced, displaced_owner));
+        assert!(resources.publish_planned_material_candidate(&mut merged_batch, winner, true,));
+        assert!(merged_batch.private_materials[1].is_none());
+        assert!(merged_batch.all_published());
+        assert!(resources.get_material(displaced_handle).is_none());
+        assert_eq!(
+            resources
+                .get_material(winning_handle)
+                .expect("winning generation was not published")
+                .resource_ids,
+            resource_ids(&[602])
+        );
+
+        // Reversing candidate order must reject the obsolete reservation
+        // before publication without disturbing the already-reserved winner.
+        let reverse_winner_handle = test_material_handle_generation(20_480, 3);
+        let reverse_obsolete_handle = test_material_handle_generation(20_480, 1);
+        let mut reverse_batch = PlannedMaterialCandidateBatch::new();
+        let reverse_winner = stage_rebuild(
+            &mut resources,
+            &mut reverse_batch,
+            reverse_winner_handle,
+            &[701],
+            None,
+        );
+        let reverse_obsolete = stage_rebuild(
+            &mut resources,
+            &mut reverse_batch,
+            reverse_obsolete_handle,
+            &[702],
+            None,
+        );
+        let mut reverse_current = [true, true];
+        resources.reserve_planned_material_candidate_slots(&reverse_batch, &mut reverse_current);
+        assert_eq!(reverse_current, [true, false]);
+
+        assert!(resources.publish_planned_material_candidate(
+            &mut reverse_batch,
+            reverse_winner,
+            reverse_current[0],
+        ));
+        assert!(!resources.publish_planned_material_candidate(
+            &mut reverse_batch,
+            reverse_obsolete,
+            reverse_current[1],
+        ));
+        assert!(reverse_batch.private_materials[0].is_none());
+        assert!(reverse_batch.private_materials[1].is_some());
+        assert!(reverse_batch.all_published());
+        assert_eq!(
+            resources
+                .get_material(reverse_winner_handle)
+                .expect("reverse-order winner was not published")
+                .resource_ids,
+            resource_ids(&[701])
+        );
+        assert!(resources.get_material(reverse_obsolete_handle).is_none());
+    }
+
+    #[test]
+    fn coherent_recipe_capture_fails_fast_for_writer_and_never_mixes_epochs() {
+        let material = Material::new_unlit(glam::Vec4::ONE);
+        let version = material.data.version();
+        let mut recipe = PlannedMaterialRecipe::new();
+
+        let writer = material.publication_gate().write();
+        assert_eq!(
+            recipe.capture(&material, version, &[], None, None),
+            Err(PlannedMaterialRecipeCaptureError::PublicationBusy)
+        );
+        drop(writer);
+
+        recipe
+            .capture(&material, version, &[], None, None)
+            .expect("stable Material recipe capture failed");
+        assert_eq!(
+            recipe.pipeline_snapshot().settings().alpha_mode,
+            myth_resources::material::AlphaMode::Opaque
+        );
+
+        material
+            .as_unlit()
+            .expect("expected Unlit material")
+            .set_alpha_mode(myth_resources::material::AlphaMode::Blend);
+        assert_eq!(
+            recipe.capture(&material, version, &[], None, None),
+            Err(PlannedMaterialRecipeCaptureError::EpochDrift)
+        );
+
+        let new_version = material.data.version();
+        recipe
+            .capture(&material, new_version, &[], None, None)
+            .expect("new Material generation recipe capture failed");
+        assert_eq!(
+            recipe.pipeline_snapshot().settings().alpha_mode,
+            myth_resources::material::AlphaMode::Blend
+        );
+    }
+
+    #[test]
+    fn canonical_cache_keeps_pipeline_but_suppresses_fast_path_for_inexact_uniform() {
+        let mut resources = test_resource_manager();
+        let handle = test_material_handle(77);
+        let material = Material::new_unlit(glam::Vec4::ONE);
+        let stamp = material
+            .data
+            .canonical_binding_stamp()
+            .expect("built-in Material must expose a canonical binding stamp");
+
+        let uniform = material.data.uniform_buffer();
+        let mut uniform_bytes = Vec::new();
+        material.data.with_uniform_bytes(&mut |bytes| {
+            uniform_bytes.extend_from_slice(bytes);
+        });
+        let (uniform_handle, uniform_result) =
+            resources.ensure_buffer_ref(&uniform, &uniform_bytes);
+
+        let mut builder = ResourceBuilder::new();
+        material.define_bindings(&mut builder);
+        resources.prepare_binding_buffers(&builder.bindings);
+        let pipeline = Arc::new(MaterialPipelineSnapshot::capture(&material));
+        let gpu_material = resources.build_material_from_builder(
+            &builder,
+            resource_ids(&[uniform_result.resource_id]),
+            ASSET_VERSION,
+            ASSET_IDENTITY,
+            stamp.topology_epoch,
+            false,
+            Arc::clone(&pipeline),
+            Some(stamp),
+        );
+        resources.resources.insert_material(handle, gpu_material);
+
+        let (warm_pipeline, warm_stamp) = resources
+            .exact_material_recipe_cache(
+                handle,
+                ASSET_VERSION,
+                ASSET_IDENTITY,
+                stamp.topology_epoch,
+                &[],
+            )
+            .expect("exact Material cache metadata missing");
+        assert!(Arc::ptr_eq(&pipeline, &warm_pipeline));
+        assert_eq!(warm_stamp, Some(stamp));
+
+        // Material and buffer TTL are currently independent arenas. Reproduce
+        // the structural edge explicitly: retain the persistent Group 1 while
+        // its canonical uniform allocation is reclaimed.
+        resources
+            .resources
+            .material_mut(handle)
+            .expect("cached Material disappeared")
+            .last_used_frame = 1;
+        resources.resources.prune(1);
+        assert!(resources.resources.buffer(uniform_handle).is_none());
+
+        let (reused_pipeline, fast_stamp) = resources
+            .exact_material_recipe_cache(
+                handle,
+                ASSET_VERSION,
+                ASSET_IDENTITY,
+                stamp.topology_epoch,
+                &[],
+            )
+            .expect("pipeline metadata should remain reusable");
+        assert!(Arc::ptr_eq(&pipeline, &reused_pipeline));
+        assert_eq!(fast_stamp, None);
+
+        let mut recipe = PlannedMaterialRecipe::new();
+        recipe
+            .capture(
+                &material,
+                stamp.topology_epoch,
+                &[],
+                Some(reused_pipeline),
+                fast_stamp,
+            )
+            .expect("inexact warm cache must fall back to an owned recipe");
+        assert!(!recipe.canonical_fast_path);
+        let mut candidates = PlannedMaterialCandidateBatch::new();
+        let candidate = resources.prepare_planned_material_candidate(
+            &mut candidates,
+            handle,
+            ASSET_VERSION,
+            ASSET_IDENTITY,
+            stamp.topology_epoch,
+            &recipe,
+            &[],
+        );
+        resources.publish_planned_material_candidates(&mut candidates, &[true]);
+        assert!(candidates.result(candidate));
+        assert!(
+            resources
+                .resources
+                .buffer_by_cpu_id(stamp.uniform.id)
+                .is_some()
         );
     }
 

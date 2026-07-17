@@ -232,7 +232,7 @@ pub struct PhysicalMaterial {
         default = "parking_lot::RwLock::new(PhysicalFeatures::default())",
         clone_with = "|s: &Self| parking_lot::RwLock::new(*s.features.read())"
     )]
-    pub(crate) features: RwLock<PhysicalFeatures>,
+    features: RwLock<PhysicalFeatures>,
 }
 
 impl PhysicalMaterial {
@@ -249,6 +249,7 @@ impl PhysicalMaterial {
     #[must_use]
     pub fn with_emissive(self, color: Vec3, intensity: f32) -> Self {
         {
+            let _publication = self.publication.write();
             let mut u = self.uniforms.write();
             u.emissive = color;
             u.emissive_intensity = intensity;
@@ -292,7 +293,17 @@ impl PhysicalMaterial {
 
     // -- Feature toggle --
 
-    fn toggle_feature(&self, feature: PhysicalFeatures, enabled: bool) {
+    /// Returns whether a PBR feature is enabled.
+    pub fn has_feature(&self, feature: PhysicalFeatures) -> bool {
+        self.features.read().contains(feature)
+    }
+
+    /// Updates a feature while the caller holds `self.publication.write()`.
+    ///
+    /// Keeping this primitive lock-free at the publication layer lets
+    /// composite mutators update uniforms and feature topology atomically
+    /// without attempting to re-enter the non-reentrant write gate.
+    fn toggle_feature_under_publication(&self, feature: PhysicalFeatures, enabled: bool) -> bool {
         let mut guard = self.features.write();
         let old = *guard;
         if enabled {
@@ -301,9 +312,13 @@ impl PhysicalMaterial {
             guard.remove(feature);
         }
 
-        if *guard != old {
-            self.version
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *guard != old
+    }
+
+    fn toggle_feature(&self, feature: PhysicalFeatures, enabled: bool) {
+        let publication = self.publication.write();
+        if self.toggle_feature_under_publication(feature, enabled) {
+            publication.publish_epoch(&self.version);
         }
     }
 
@@ -323,11 +338,16 @@ impl PhysicalMaterial {
     #[must_use]
     pub fn with_clearcoat(self, factor: f32, roughness: f32) -> Self {
         {
-            let mut uniforms = self.uniforms_mut();
-            uniforms.clearcoat = factor;
-            uniforms.clearcoat_roughness = roughness;
+            let publication = self.publication.write();
+            {
+                let mut uniforms = self.uniforms.write_checked();
+                uniforms.clearcoat = factor;
+                uniforms.clearcoat_roughness = roughness;
+            }
+            if self.toggle_feature_under_publication(PhysicalFeatures::CLEARCOAT, true) {
+                publication.publish_epoch(&self.version);
+            }
         }
-        self.toggle_feature(PhysicalFeatures::CLEARCOAT, true);
         self
     }
 
@@ -335,11 +355,16 @@ impl PhysicalMaterial {
     #[must_use]
     pub fn with_sheen(self, color: Vec3, roughness: f32) -> Self {
         {
-            let mut uniforms = self.uniforms_mut();
-            uniforms.sheen_color = color;
-            uniforms.sheen_roughness = roughness;
+            let publication = self.publication.write();
+            {
+                let mut uniforms = self.uniforms.write_checked();
+                uniforms.sheen_color = color;
+                uniforms.sheen_roughness = roughness;
+            }
+            if self.toggle_feature_under_publication(PhysicalFeatures::SHEEN, true) {
+                publication.publish_epoch(&self.version);
+            }
         }
-        self.toggle_feature(PhysicalFeatures::SHEEN, true);
         self
     }
 
@@ -353,13 +378,18 @@ impl PhysicalMaterial {
         thickness_max: f32,
     ) -> Self {
         {
-            let mut uniforms = self.uniforms_mut();
-            uniforms.iridescence = intensity;
-            uniforms.iridescence_ior = ior;
-            uniforms.iridescence_thickness_min = thickness_min;
-            uniforms.iridescence_thickness_max = thickness_max;
+            let publication = self.publication.write();
+            {
+                let mut uniforms = self.uniforms.write_checked();
+                uniforms.iridescence = intensity;
+                uniforms.iridescence_ior = ior;
+                uniforms.iridescence_thickness_min = thickness_min;
+                uniforms.iridescence_thickness_max = thickness_max;
+            }
+            if self.toggle_feature_under_publication(PhysicalFeatures::IRIDESCENCE, true) {
+                publication.publish_epoch(&self.version);
+            }
         }
-        self.toggle_feature(PhysicalFeatures::IRIDESCENCE, true);
         self
     }
 
@@ -367,11 +397,16 @@ impl PhysicalMaterial {
     #[must_use]
     pub fn with_anisotropy(self, anisotropy: f32, rotation: f32) -> Self {
         {
-            let mut uniforms = self.uniforms_mut();
-            let direction = Vec2::new(rotation.cos(), rotation.sin()) * anisotropy;
-            uniforms.anisotropy_vector = direction;
+            let publication = self.publication.write();
+            {
+                let mut uniforms = self.uniforms.write_checked();
+                let direction = Vec2::new(rotation.cos(), rotation.sin()) * anisotropy;
+                uniforms.anisotropy_vector = direction;
+            }
+            if self.toggle_feature_under_publication(PhysicalFeatures::ANISOTROPY, true) {
+                publication.publish_epoch(&self.version);
+            }
         }
-        self.toggle_feature(PhysicalFeatures::ANISOTROPY, true);
         self
     }
 
@@ -385,13 +420,18 @@ impl PhysicalMaterial {
         attenuation_color: Vec3,
     ) -> Self {
         {
-            let mut uniforms = self.uniforms_mut();
-            uniforms.transmission = transmission;
-            uniforms.thickness = thickness;
-            uniforms.attenuation_distance = attenuation_distance;
-            uniforms.attenuation_color = attenuation_color;
+            let publication = self.publication.write();
+            {
+                let mut uniforms = self.uniforms.write_checked();
+                uniforms.transmission = transmission;
+                uniforms.thickness = thickness;
+                uniforms.attenuation_distance = attenuation_distance;
+                uniforms.attenuation_color = attenuation_color;
+            }
+            if self.toggle_feature_under_publication(PhysicalFeatures::TRANSMISSION, true) {
+                publication.publish_epoch(&self.version);
+            }
         }
-        self.toggle_feature(PhysicalFeatures::TRANSMISSION, true);
         self
     }
 
@@ -399,10 +439,15 @@ impl PhysicalMaterial {
     #[must_use]
     pub fn with_dispersion(self, dispersion: f32) -> Self {
         {
-            let mut uniforms = self.uniforms_mut();
-            uniforms.dispersion = dispersion;
+            let publication = self.publication.write();
+            {
+                let mut uniforms = self.uniforms.write_checked();
+                uniforms.dispersion = dispersion;
+            }
+            if self.toggle_feature_under_publication(PhysicalFeatures::DISPERSION, true) {
+                publication.publish_epoch(&self.version);
+            }
         }
-        self.toggle_feature(PhysicalFeatures::DISPERSION, true);
         self
     }
 
@@ -410,11 +455,14 @@ impl PhysicalMaterial {
 
     /// Sets the subsurface scattering feature ID.
     pub fn set_sss_id(&self, id: Option<FeatureId>) {
-        let mut u = self.uniforms.write();
-        u.sss_id = id.map_or(0, FeatureId::to_u32);
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.toggle_feature(PhysicalFeatures::SSS, id.is_some());
+        let publication = self.publication.write();
+        {
+            let mut uniforms = self.uniforms.write_checked();
+            uniforms.sss_id = id.map_or(0, FeatureId::to_u32);
+        }
+        if self.toggle_feature_under_publication(PhysicalFeatures::SSS, id.is_some()) {
+            publication.publish_epoch(&self.version);
+        }
     }
 
     /// Returns the subsurface scattering feature ID.
@@ -425,11 +473,14 @@ impl PhysicalMaterial {
 
     /// Sets the screen-space reflections feature ID.
     pub fn set_ssr_id(&self, id: Option<FeatureId>) {
-        let mut u = self.uniforms.write();
-        u.ssr_id = id.map_or(0, FeatureId::to_u32);
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.toggle_feature(PhysicalFeatures::SSR, id.is_some());
+        let publication = self.publication.write();
+        {
+            let mut uniforms = self.uniforms.write_checked();
+            uniforms.ssr_id = id.map_or(0, FeatureId::to_u32);
+        }
+        if self.toggle_feature_under_publication(PhysicalFeatures::SSR, id.is_some()) {
+            publication.publish_epoch(&self.version);
+        }
     }
 
     /// Returns the screen-space reflections feature ID.

@@ -1179,37 +1179,83 @@ impl GltfLoader {
             let mat = PhysicalMaterial::new(base_color_factor);
 
             {
-                let mut uniforms = mat.uniforms.write();
-                let mut textures = mat.textures.write();
-                let mut settings = mat.settings.write();
-
+                let mut uniforms = mat.uniforms_mut();
                 uniforms.metalness = pbr.metallic_factor();
                 uniforms.roughness = pbr.roughness_factor();
                 uniforms.emissive = Vec3::from_array(material.emissive_factor());
 
-                if let Some(info) = pbr.base_color_texture() {
-                    self.setup_texture_map(&mut textures.map, &info, ColorSpace::Srgb)?;
-                }
-
-                if let Some(info) = pbr.metallic_roughness_texture() {
-                    self.setup_texture_map(&mut textures.roughness_map, &info, ColorSpace::Linear)?;
-                    self.setup_texture_map(&mut textures.metalness_map, &info, ColorSpace::Linear)?;
-                }
-
                 if let Some(info) = material.normal_texture() {
+                    uniforms.normal_scale = Vec2::splat(info.scale());
+                }
+
+                if let Some(info) = material.occlusion_texture() {
+                    uniforms.ao_map_intensity = info.strength();
+                }
+
+                if matches!(material.alpha_mode(), gltf::material::AlphaMode::Mask) {
+                    uniforms.alpha_test = material.alpha_cutoff().unwrap_or(0.5);
+                }
+
+                if let Some(info) = material.emissive_strength() {
+                    uniforms.emissive_intensity = info;
+                }
+
+                if let Some(info) = material.ior() {
+                    uniforms.ior = info;
+                }
+
+                if let Some(specular) = material.specular() {
+                    uniforms.specular_color = Vec3::from_array(specular.specular_color_factor());
+                    uniforms.specular_intensity = specular.specular_factor();
+                }
+            }
+
+            {
+                let mut settings = mat.settings_mut();
+                settings.side = if material.double_sided() {
+                    myth_resources::material::Side::Double
+                } else {
+                    myth_resources::material::Side::Front
+                };
+                settings.alpha_mode = match material.alpha_mode() {
+                    gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+                    gltf::material::AlphaMode::Mask => AlphaMode::Mask,
+                    gltf::material::AlphaMode::Blend => {
+                        settings.depth_write = false;
+                        AlphaMode::Blend
+                    }
+                };
+            }
+
+            if let Some(info) = pbr.base_color_texture() {
+                mat.try_configure_map(|slot| {
+                    self.setup_texture_map(slot, &info, ColorSpace::Srgb)
+                })?;
+            }
+
+            if let Some(info) = pbr.metallic_roughness_texture() {
+                mat.try_configure_roughness_map(|slot| {
+                    self.setup_texture_map(slot, &info, ColorSpace::Linear)
+                })?;
+                mat.try_configure_metalness_map(|slot| {
+                    self.setup_texture_map(slot, &info, ColorSpace::Linear)
+                })?;
+            }
+
+            if let Some(info) = material.normal_texture() {
+                mat.try_configure_normal_map(|slot| {
                     let tex_handle =
                         self.get_or_create_texture(info.texture().index(), ColorSpace::Linear)?;
-                    textures.normal_map.texture = Some(tex_handle);
-                    textures.normal_map.channel = info.tex_coord() as u8;
-                    uniforms.normal_scale = Vec2::splat(info.scale());
+                    slot.texture = Some(tex_handle);
+                    slot.channel = info.tex_coord() as u8;
 
                     if let Some(transform) = info.texture_transform() {
-                        textures.normal_map.transform.offset = Vec2::from_array(transform.offset());
-                        textures.normal_map.transform.scale = Vec2::from_array(transform.scale());
-                        textures.normal_map.transform.rotation = transform.rotation();
+                        slot.transform.offset = Vec2::from_array(transform.offset());
+                        slot.transform.scale = Vec2::from_array(transform.scale());
+                        slot.transform.rotation = transform.rotation();
 
                         if let Some(tex_coord) = transform.tex_coord() {
-                            textures.normal_map.channel = tex_coord as u8;
+                            slot.channel = tex_coord as u8;
                         }
                     }
 
@@ -1223,24 +1269,26 @@ impl GltfLoader {
                             .extensions()
                             .and_then(|exts| exts.get("KHR_texture_transform"))
                     {
-                        parse_transform_from_json(&mut textures.normal_map, transform_val);
+                        parse_transform_from_json(slot, transform_val);
                     }
-                }
+                    Ok::<(), Error>(())
+                })?;
+            }
 
-                if let Some(info) = material.occlusion_texture() {
+            if let Some(info) = material.occlusion_texture() {
+                mat.try_configure_ao_map(|slot| {
                     let tex_handle =
                         self.get_or_create_texture(info.texture().index(), ColorSpace::Linear)?;
-                    textures.ao_map.texture = Some(tex_handle);
-                    textures.ao_map.channel = info.tex_coord() as u8;
-                    uniforms.ao_map_intensity = info.strength();
+                    slot.texture = Some(tex_handle);
+                    slot.channel = info.tex_coord() as u8;
 
                     if let Some(transform) = info.texture_transform() {
-                        textures.ao_map.transform.offset = Vec2::from_array(transform.offset());
-                        textures.ao_map.transform.scale = Vec2::from_array(transform.scale());
-                        textures.ao_map.transform.rotation = transform.rotation();
+                        slot.transform.offset = Vec2::from_array(transform.offset());
+                        slot.transform.scale = Vec2::from_array(transform.scale());
+                        slot.transform.rotation = transform.rotation();
 
                         if let Some(tex_coord) = transform.tex_coord() {
-                            textures.ao_map.channel = tex_coord as u8;
+                            slot.channel = tex_coord as u8;
                         }
                     }
 
@@ -1254,62 +1302,29 @@ impl GltfLoader {
                             .extensions()
                             .and_then(|exts| exts.get("KHR_texture_transform"))
                     {
-                        parse_transform_from_json(&mut textures.ao_map, transform_val);
+                        parse_transform_from_json(slot, transform_val);
                     }
+                    Ok::<(), Error>(())
+                })?;
+            }
+
+            if let Some(info) = material.emissive_texture() {
+                mat.try_configure_emissive_map(|slot| {
+                    self.setup_texture_map(slot, &info, ColorSpace::Srgb)
+                })?;
+            }
+
+            if let Some(specular) = material.specular() {
+                if let Some(info) = specular.specular_color_texture() {
+                    mat.try_configure_specular_map(|slot| {
+                        self.setup_texture_map(slot, &info, ColorSpace::Srgb)
+                    })?;
                 }
 
-                if let Some(info) = material.emissive_texture() {
-                    self.setup_texture_map(&mut textures.emissive_map, &info, ColorSpace::Srgb)?;
-                }
-
-                settings.side = if material.double_sided() {
-                    myth_resources::material::Side::Double
-                } else {
-                    myth_resources::material::Side::Front
-                };
-
-                let alpha_mode = match material.alpha_mode() {
-                    gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
-                    gltf::material::AlphaMode::Mask => {
-                        let cut_off = material.alpha_cutoff().unwrap_or(0.5);
-                        uniforms.alpha_test = cut_off;
-                        AlphaMode::Mask
-                    }
-                    gltf::material::AlphaMode::Blend => {
-                        settings.depth_write = false;
-                        AlphaMode::Blend
-                    }
-                };
-
-                settings.alpha_mode = alpha_mode;
-
-                if let Some(info) = material.emissive_strength() {
-                    uniforms.emissive_intensity = info;
-                }
-
-                if let Some(info) = material.ior() {
-                    uniforms.ior = info;
-                }
-
-                if let Some(specular) = material.specular() {
-                    uniforms.specular_color = Vec3::from_array(specular.specular_color_factor());
-                    uniforms.specular_intensity = specular.specular_factor();
-
-                    if let Some(info) = specular.specular_color_texture() {
-                        self.setup_texture_map(
-                            &mut textures.specular_map,
-                            &info,
-                            ColorSpace::Srgb,
-                        )?;
-                    }
-
-                    if let Some(info) = specular.specular_texture() {
-                        self.setup_texture_map(
-                            &mut textures.specular_intensity_map,
-                            &info,
-                            ColorSpace::Linear,
-                        )?;
-                    }
+                if let Some(info) = specular.specular_texture() {
+                    mat.try_configure_specular_intensity_map(|slot| {
+                        self.setup_texture_map(slot, &info, ColorSpace::Linear)
+                    })?;
                 }
             }
 
@@ -1347,7 +1362,6 @@ impl GltfLoader {
             }
 
             mat.flush_texture_transforms();
-            mat.notify_pipeline_dirty();
 
             let mut engine_mat = Material::from(mat);
             engine_mat.name = material.name().map(|s| Cow::Owned(s.to_string()));
@@ -2178,7 +2192,7 @@ impl GltfExtensionParser for KhrMaterialsPbrSpecularGlossiness {
         if let Some(diffuse_tex) = sg.diffuse_texture() {
             let tex_handle =
                 ctx.get_or_create_texture(diffuse_tex.texture().index(), ColorSpace::Srgb)?;
-            physical_mat.textures.write().map.texture = Some(tex_handle);
+            physical_mat.configure_map(|slot| slot.texture = Some(tex_handle));
         }
 
         if let Some(sg_tex_info) = sg.specular_glossiness_texture() {
@@ -2262,18 +2276,21 @@ impl GltfExtensionParser for KhrMaterialsPbrSpecularGlossiness {
                 TextureTransform::default()
             };
 
-            let mut textures_set = physical_mat.textures.write();
-
-            textures_set.specular_map.texture = Some(specular_handle);
-            textures_set.specular_map.channel = uv_channel as u8;
-            textures_set.specular_map.transform = transform;
-            textures_set.roughness_map.texture = Some(roughness_handle);
-            textures_set.roughness_map.channel = uv_channel as u8;
-            textures_set.roughness_map.transform = transform;
-
-            textures_set.metalness_map.texture = Some(roughness_handle);
-            textures_set.metalness_map.channel = uv_channel as u8;
-            textures_set.metalness_map.transform = transform;
+            physical_mat.configure_specular_map(|slot| {
+                slot.texture = Some(specular_handle);
+                slot.channel = uv_channel as u8;
+                slot.transform = transform;
+            });
+            physical_mat.configure_roughness_map(|slot| {
+                slot.texture = Some(roughness_handle);
+                slot.channel = uv_channel as u8;
+                slot.transform = transform;
+            });
+            physical_mat.configure_metalness_map(|slot| {
+                slot.texture = Some(roughness_handle);
+                slot.channel = uv_channel as u8;
+                slot.transform = transform;
+            });
         } else {
             let glossiness_factor = sg.glossiness_factor();
             let mut uniforms = physical_mat.uniforms_mut();
@@ -2320,34 +2337,38 @@ impl GltfExtensionParser for KhrMaterialsClearcoat {
             uniforms.clearcoat_roughness = clearcoat_roughness;
         }
 
-        let mut textures = physical_mat.textures.write();
-
         if let Some(clearcoat_tex_info) = clearcoat_info.get("clearcoatTexture") {
-            self.setup_texture_map_from_extension(
-                ctx,
-                clearcoat_tex_info,
-                &mut textures.clearcoat_map,
-                ColorSpace::Linear,
-            );
+            physical_mat.configure_clearcoat_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    clearcoat_tex_info,
+                    slot,
+                    ColorSpace::Linear,
+                );
+            });
         }
 
         if let Some(clearcoat_roughness_tex_info) = clearcoat_info.get("clearcoatRoughnessTexture")
         {
-            self.setup_texture_map_from_extension(
-                ctx,
-                clearcoat_roughness_tex_info,
-                &mut textures.clearcoat_roughness_map,
-                ColorSpace::Linear,
-            );
+            physical_mat.configure_clearcoat_roughness_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    clearcoat_roughness_tex_info,
+                    slot,
+                    ColorSpace::Linear,
+                );
+            });
         }
 
         if let Some(clearcoat_normal_tex_info) = clearcoat_info.get("clearcoatNormalTexture") {
-            self.setup_texture_map_from_extension(
-                ctx,
-                clearcoat_normal_tex_info,
-                &mut textures.clearcoat_normal_map,
-                ColorSpace::Linear,
-            );
+            physical_mat.configure_clearcoat_normal_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    clearcoat_normal_tex_info,
+                    slot,
+                    ColorSpace::Linear,
+                );
+            });
         }
 
         physical_mat.enable_feature(PhysicalFeatures::CLEARCOAT);
@@ -2403,24 +2424,26 @@ impl GltfExtensionParser for KhrMaterialsSheen {
             uniforms.sheen_roughness = sheen_roughness_factor;
         }
 
-        let mut textures = physical_mat.textures.write();
-
         if let Some(sheen_color_tex_info) = sheen_info.get("sheenColorTexture") {
-            self.setup_texture_map_from_extension(
-                ctx,
-                sheen_color_tex_info,
-                &mut textures.sheen_color_map,
-                ColorSpace::Srgb,
-            );
+            physical_mat.configure_sheen_color_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    sheen_color_tex_info,
+                    slot,
+                    ColorSpace::Srgb,
+                );
+            });
         }
 
         if let Some(sheen_roughness_tex_info) = sheen_info.get("sheenRoughnessTexture") {
-            self.setup_texture_map_from_extension(
-                ctx,
-                sheen_roughness_tex_info,
-                &mut textures.sheen_roughness_map,
-                ColorSpace::Linear,
-            );
+            physical_mat.configure_sheen_roughness_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    sheen_roughness_tex_info,
+                    slot,
+                    ColorSpace::Linear,
+                );
+            });
         }
 
         physical_mat.enable_feature(PhysicalFeatures::SHEEN);
@@ -2477,26 +2500,28 @@ impl GltfExtensionParser for KhrMaterialsIridescence {
             uniforms.iridescence_thickness_max = iridescence_thickness_max;
         }
 
-        let mut textures = physical_mat.textures.write();
-
         if let Some(iridescence_tex_info) = iridescence_info.get("iridescenceTexture") {
-            self.setup_texture_map_from_extension(
-                ctx,
-                iridescence_tex_info,
-                &mut textures.iridescence_map,
-                ColorSpace::Linear,
-            );
+            physical_mat.configure_iridescence_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    iridescence_tex_info,
+                    slot,
+                    ColorSpace::Linear,
+                );
+            });
         }
 
         if let Some(iridescence_thickness_tex_info) =
             iridescence_info.get("iridescenceThicknessTexture")
         {
-            self.setup_texture_map_from_extension(
-                ctx,
-                iridescence_thickness_tex_info,
-                &mut textures.iridescence_thickness_map,
-                ColorSpace::Linear,
-            );
+            physical_mat.configure_iridescence_thickness_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    iridescence_thickness_tex_info,
+                    slot,
+                    ColorSpace::Linear,
+                );
+            });
         }
 
         physical_mat.enable_feature(PhysicalFeatures::IRIDESCENCE);
@@ -2542,15 +2567,15 @@ impl GltfExtensionParser for KhrMaterialsAnisotropy {
             uniforms.anisotropy_vector = direction;
         }
 
-        let mut textures = physical_mat.textures.write();
-
         if let Some(anisotropy_tex_info) = anisotropy_info.get("anisotropyTexture") {
-            self.setup_texture_map_from_extension(
-                ctx,
-                anisotropy_tex_info,
-                &mut textures.anisotropy_map,
-                ColorSpace::Linear,
-            );
+            physical_mat.configure_anisotropy_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    anisotropy_tex_info,
+                    slot,
+                    ColorSpace::Linear,
+                );
+            });
         }
 
         physical_mat.enable_feature(PhysicalFeatures::ANISOTROPY);
@@ -2589,15 +2614,15 @@ impl GltfExtensionParser for KhrMaterialsTransmission {
             uniforms.transmission = transmission_factor;
         }
 
-        let mut textures = physical_mat.textures.write();
-
         if let Some(transmission_tex_info) = transmission_info.get("transmissionTexture") {
-            self.setup_texture_map_from_extension(
-                ctx,
-                transmission_tex_info,
-                &mut textures.transmission_map,
-                ColorSpace::Linear,
-            );
+            physical_mat.configure_transmission_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    transmission_tex_info,
+                    slot,
+                    ColorSpace::Linear,
+                );
+            });
         }
         physical_mat.enable_feature(PhysicalFeatures::TRANSMISSION);
         Ok(())
@@ -2657,15 +2682,15 @@ impl GltfExtensionParser for KhrMaterialsVolume {
             uniforms.attenuation_distance = attenuation_distance;
         }
 
-        let mut textures = physical_mat.textures.write();
-
         if let Some(thickness_tex_info) = volume_info.get("thicknessTexture") {
-            self.setup_texture_map_from_extension(
-                ctx,
-                thickness_tex_info,
-                &mut textures.thickness_map,
-                ColorSpace::Linear,
-            );
+            physical_mat.configure_thickness_map(|slot| {
+                self.setup_texture_map_from_extension(
+                    ctx,
+                    thickness_tex_info,
+                    slot,
+                    ColorSpace::Linear,
+                );
+            });
         }
 
         Ok(())

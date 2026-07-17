@@ -1,7 +1,7 @@
 mod phong;
 mod physical;
 mod unlit;
-use parking_lot::RwLockWriteGuard;
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub use phong::{PhongMaterial, PhongUniforms};
 pub use physical::{PhysicalFeatures, PhysicalMaterial, PhysicalUniforms};
@@ -243,6 +243,262 @@ impl From<Option<TextureSource>> for TextureSlot {
     }
 }
 
+// ============================================================================
+// Material publication protocol
+// ============================================================================
+
+/// Per-material gate that makes a render snapshot coherent across the
+/// material's independently locked settings, texture, feature, and uniform
+/// state.
+///
+/// Mutation APIs take the write side before touching any component lock. The
+/// renderer takes the read side only while copying the immutable CPU recipe it
+/// needs for a frame, and must release it before performing GPU work. Keeping
+/// this gate on each material avoids a resource-manager-wide lock and lets
+/// unrelated materials publish concurrently.
+///
+/// Custom [`RenderableMaterialTrait`] implementations must store exactly one
+/// gate per material instance. Every operation that can affect rendering must
+/// take [`Self::write`] before acquiring its component locks. A completed
+/// topology or pipeline-state change must publish its epoch with
+/// [`MaterialPublicationWriteGuard::publish_epoch`]. Readers pair that Release
+/// with [`MaterialPublicationReadGuard::acquire_epoch`]. `Clone` and `Default`
+/// implementations must create a fresh gate for the new logical material;
+/// separate material instances must never share a publication domain.
+#[derive(Default)]
+pub struct MaterialPublicationGate {
+    lock: RwLock<()>,
+}
+
+impl std::fmt::Debug for MaterialPublicationGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never try to acquire the gate from Debug: formatting a material from
+        // inside one of its mutation transactions must remain non-reentrant.
+        f.debug_struct("MaterialPublicationGate")
+            .finish_non_exhaustive()
+    }
+}
+
+impl MaterialPublicationGate {
+    /// Creates an independent publication domain for one material instance.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            lock: RwLock::new(()),
+        }
+    }
+
+    /// Waits for any in-flight mutation and enters a coherent read window.
+    #[inline]
+    #[must_use]
+    pub fn read(&self) -> MaterialPublicationReadGuard<'_> {
+        MaterialPublicationReadGuard {
+            _guard: self.lock.read(),
+        }
+    }
+
+    /// Enters a coherent read window without blocking a render worker.
+    ///
+    /// A `None` result means a writer is publishing and the caller should
+    /// fail closed or retry at a higher-level scheduling boundary.
+    #[inline]
+    #[must_use]
+    pub fn try_read(&self) -> Option<MaterialPublicationReadGuard<'_>> {
+        self.lock
+            .try_read()
+            .map(|guard| MaterialPublicationReadGuard { _guard: guard })
+    }
+
+    /// Begins one material mutation transaction.
+    ///
+    /// Component locks must always be acquired after this guard. Mutation
+    /// code must not call another public material mutator while it is held;
+    /// composite operations should instead mutate their component state
+    /// directly inside this single transaction.
+    #[inline]
+    #[must_use]
+    pub fn write(&self) -> MaterialPublicationWriteGuard<'_> {
+        MaterialPublicationWriteGuard {
+            _guard: self.lock.write(),
+        }
+    }
+}
+
+/// Read side of a coherent material publication window.
+pub struct MaterialPublicationReadGuard<'a> {
+    _guard: RwLockReadGuard<'a, ()>,
+}
+
+impl MaterialPublicationReadGuard<'_> {
+    /// Acquires the epoch paired with a writer's Release publication.
+    #[inline]
+    #[must_use]
+    pub fn acquire_epoch(&self, epoch: &AtomicU64) -> u64 {
+        epoch.load(Ordering::Acquire)
+    }
+}
+
+/// Write side of a coherent material publication transaction.
+pub struct MaterialPublicationWriteGuard<'a> {
+    _guard: RwLockWriteGuard<'a, ()>,
+}
+
+impl MaterialPublicationWriteGuard<'_> {
+    /// Publishes a completed topology or pipeline-state mutation.
+    #[inline]
+    pub fn publish_epoch(&self, epoch: &AtomicU64) {
+        epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Publication-aware uniform guard returned by generated material APIs.
+///
+/// Field order is intentional: the CPU buffer guard (and therefore its
+/// content-version update) is dropped before the outer publication guard.
+#[doc(hidden)]
+pub struct MaterialUniformGuard<'a, T>
+where
+    T: crate::buffer::GpuData + Clone + PartialEq,
+{
+    guard: crate::buffer::CheckedBufferGuard<'a, T>,
+    _publication: MaterialPublicationWriteGuard<'a>,
+}
+
+impl<'a, T> MaterialUniformGuard<'a, T>
+where
+    T: crate::buffer::GpuData + Clone + PartialEq,
+{
+    #[doc(hidden)]
+    #[inline]
+    pub fn new(
+        publication: MaterialPublicationWriteGuard<'a>,
+        guard: crate::buffer::CheckedBufferGuard<'a, T>,
+    ) -> Self {
+        Self {
+            guard,
+            _publication: publication,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for MaterialUniformGuard<'_, T>
+where
+    T: crate::buffer::GpuData + Clone + PartialEq,
+{
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for MaterialUniformGuard<'_, T>
+where
+    T: crate::buffer::GpuData + Clone + PartialEq,
+{
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn publication_gate_fails_fast_while_writing_and_acquires_epoch_after_publish() {
+        let gate = MaterialPublicationGate::new();
+        let epoch = AtomicU64::new(7);
+
+        let writer = gate.write();
+        assert!(gate.try_read().is_none());
+        writer.publish_epoch(&epoch);
+        drop(writer);
+
+        let reader = gate
+            .try_read()
+            .expect("published material should be readable");
+        assert_eq!(reader.acquire_epoch(&epoch), 8);
+    }
+
+    #[test]
+    fn material_uniform_guard_releases_after_buffer_version_is_committed() {
+        let gate = MaterialPublicationGate::new();
+        let uniforms = crate::buffer::CpuBuffer::new(
+            vec![1_u32],
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            Some("publication guard drop-order test"),
+        );
+
+        let publication = gate.write();
+        let buffer = uniforms.write_checked();
+        let mut guard = MaterialUniformGuard::new(publication, buffer);
+        guard[0] = 2;
+        assert!(gate.try_read().is_none());
+        drop(guard);
+
+        let _reader = gate
+            .try_read()
+            .expect("publication gate must release after the buffer guard");
+        assert_eq!(uniforms.version(), 1);
+        assert_eq!(uniforms.read()[0], 2);
+    }
+
+    #[test]
+    fn cloned_generated_material_owns_an_independent_gate() {
+        let source = UnlitMaterial::default();
+        let cloned = source.clone();
+        let _source_writer = source.publication_gate().write();
+
+        assert!(source.publication_gate().try_read().is_none());
+        assert!(cloned.publication_gate().try_read().is_some());
+    }
+
+    #[test]
+    fn publication_gate_debug_does_not_reenter_its_lock() {
+        let gate = MaterialPublicationGate::new();
+        let _writer = gate.write();
+        assert_eq!(format!("{gate:?}"), "MaterialPublicationGate { .. }");
+    }
+
+    #[test]
+    fn generated_try_configure_commits_only_a_successful_candidate() {
+        let material = UnlitMaterial::default();
+        let texture = TextureHandle::system_reserved(7);
+        let initial_epoch = material.version();
+
+        let failed: std::result::Result<(), ()> = material.try_configure_map(|slot| {
+            slot.texture = Some(texture);
+            Err(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(material.map(), None);
+        assert_eq!(material.version(), initial_epoch);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: std::result::Result<(), ()> = material.try_configure_map(|slot| {
+                slot.texture = Some(texture);
+                panic!("candidate mutation must not leak");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(material.map(), None);
+        assert_eq!(material.version(), initial_epoch);
+
+        material
+            .try_configure_map(|slot| {
+                slot.texture = Some(texture);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(material.map(), Some(texture));
+        assert_eq!(material.version(), initial_epoch + 1);
+    }
+}
+
 /// Base trait for all material types.
 ///
 /// This is the user-facing interface for materials. For everyday use,
@@ -260,22 +516,7 @@ pub trait MaterialTrait: Any + Send + Sync + std::fmt::Debug {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
-/// Advanced rendering interface for materials.
-///
-/// This trait is for internal use by the rendering system and for
-/// implementing custom material types. Regular users don't need to
-/// import or use this trait directly.
-///
-/// # Implementing Custom Materials
-///
-/// To create a custom material type:
-///
-/// 1. Implement [`MaterialTrait`] for basic type support
-/// 2. Implement this trait for rendering capabilities
-/// 3. Define your uniform struct with `#[repr(C)]` and `bytemuck`
-/// 4. Create a corresponding shader template
-///
-/// See `PhysicalMaterial` for a reference implementation.
+/// Selects how a material-provided shader source is composed by the renderer.
 #[derive(PartialEq, Eq, Clone, Debug, Copy, Default, Hash)]
 pub enum ShaderTemplateMode {
     /// The embedded source is a complete WGSL template and is rendered as-is.
@@ -302,6 +543,32 @@ pub struct CanonicalMaterialBindingStamp {
     pub uniform: crate::buffer::CpuBufferStamp,
 }
 
+/// Advanced rendering interface for materials.
+///
+/// This trait is for internal use by the rendering system and for implementing
+/// custom material types. Regular users don't need to import it directly.
+///
+/// # Implementing custom materials
+///
+/// 1. Implement [`MaterialTrait`] for basic type support.
+/// 2. Implement this trait for rendering capabilities.
+/// 3. Store one [`MaterialPublicationGate`] and return it from
+///    [`RenderableMaterialTrait::publication_gate`].
+/// 4. Put every rendering-relevant mutation behind the gate's write side.
+/// 5. Define the uniform struct with `#[repr(C)]` and `bytemuck`.
+/// 6. Create a corresponding shader template.
+///
+/// See `PhysicalMaterial` for a reference implementation.
+///
+/// # Read-callback locking contract
+///
+/// The renderer invokes this trait's state-reading callbacks while it already
+/// owns `publication_gate().try_read()`. Implementations may take their private
+/// component locks, but must not acquire the publication gate again, enter
+/// AssetStorage, or invoke unrelated user callbacks. In particular, a recursive
+/// publication read can deadlock when a writer is queued. `visit_textures` and
+/// `with_uniform_bytes` must invoke only the renderer-provided visitor while the
+/// component borrow is valid.
 pub trait RenderableMaterialTrait: MaterialTrait {
     /// Creates a material from its generated defaults.
     #[must_use]
@@ -324,9 +591,16 @@ pub trait RenderableMaterialTrait: MaterialTrait {
     fn shader_template_mode(&self) -> ShaderTemplateMode {
         ShaderTemplateMode::Template
     }
+    /// Returns this material's publication gate.
+    ///
+    /// Custom materials must return the same per-instance gate for their
+    /// entire lifetime. All rendering-relevant mutation must hold its write
+    /// side; the renderer uses `try_read()` to capture a coherent immutable
+    /// recipe without blocking.
+    fn publication_gate(&self) -> &MaterialPublicationGate;
     /// Returns the material version (used for cache invalidation).
     ///
-    /// This must be a non-blocking epoch read, normally an atomic load. The
+    /// This must be a non-blocking Acquire epoch read. The
     /// renderer may call it while holding a bounded asset-publication read
     /// guard, so implementations must not acquire locks, re-enter asset
     /// storage, or run user callbacks here.
@@ -444,16 +718,23 @@ impl MaterialSettings {
 /// triggering pipeline cache invalidation.
 pub struct SettingsGuard<'a> {
     guard: RwLockWriteGuard<'a, MaterialSettings>,
+    publication: MaterialPublicationWriteGuard<'a>,
     version: &'a AtomicU64,
     initial_settings: MaterialSettings,
 }
 
 impl<'a> SettingsGuard<'a> {
-    pub fn new(guard: RwLockWriteGuard<'a, MaterialSettings>, version: &'a AtomicU64) -> Self {
+    #[doc(hidden)]
+    pub fn new(
+        publication: MaterialPublicationWriteGuard<'a>,
+        guard: RwLockWriteGuard<'a, MaterialSettings>,
+        version: &'a AtomicU64,
+    ) -> Self {
         // Save snapshot (MaterialSettings must implement Clone)
         let initial_settings = *guard;
         Self {
             guard,
+            publication,
             version,
             initial_settings,
         }
@@ -476,7 +757,7 @@ impl std::ops::DerefMut for SettingsGuard<'_> {
 impl Drop for SettingsGuard<'_> {
     fn drop(&mut self) {
         if *self.guard != self.initial_settings {
-            self.version.fetch_add(1, Ordering::Relaxed);
+            self.publication.publish_epoch(self.version);
         }
     }
 }
@@ -530,6 +811,15 @@ impl MaterialTrait for MaterialType {
 }
 
 impl RenderableMaterialTrait for MaterialType {
+    fn publication_gate(&self) -> &MaterialPublicationGate {
+        match self {
+            Self::Unlit(m) => m.publication_gate(),
+            Self::Phong(m) => m.publication_gate(),
+            Self::Physical(m) => m.publication_gate(),
+            Self::Custom(m) => m.publication_gate(),
+        }
+    }
+
     fn shader_name(&self) -> &'static str {
         match self {
             Self::Unlit(m) => m.shader_name(),
@@ -702,6 +992,18 @@ impl Material {
         &self.data
     }
 
+    /// Returns this material's per-instance publication gate.
+    #[inline]
+    pub fn publication_gate(&self) -> &MaterialPublicationGate {
+        self.data.publication_gate()
+    }
+
+    /// Attempts to enter a coherent render-read window without blocking.
+    #[inline]
+    pub fn try_read_publication(&self) -> Option<MaterialPublicationReadGuard<'_>> {
+        self.publication_gate().try_read()
+    }
+
     /// Gets a reference to the custom material
     pub fn as_custom<T: MaterialTrait + 'static>(&self) -> Option<&T> {
         self.data.as_custom::<T>()
@@ -826,9 +1128,9 @@ impl Material {
     #[inline]
     pub fn auto_sync_texture_to_uniforms(&self) -> bool {
         match &self.data {
-            MaterialType::Unlit(m) => m.auto_sync_texture_to_uniforms,
-            MaterialType::Phong(m) => m.auto_sync_texture_to_uniforms,
-            MaterialType::Physical(m) => m.auto_sync_texture_to_uniforms,
+            MaterialType::Unlit(m) => m.auto_sync_texture_to_uniforms(),
+            MaterialType::Phong(m) => m.auto_sync_texture_to_uniforms(),
+            MaterialType::Physical(m) => m.auto_sync_texture_to_uniforms(),
             MaterialType::Custom(_) => false,
         }
     }
@@ -851,7 +1153,7 @@ impl Material {
     #[inline]
     pub fn use_transmission(&self) -> bool {
         match &self.data {
-            MaterialType::Physical(m) => m.features.read().contains(PhysicalFeatures::TRANSMISSION),
+            MaterialType::Physical(m) => m.has_feature(PhysicalFeatures::TRANSMISSION),
             _ => false,
         }
     }

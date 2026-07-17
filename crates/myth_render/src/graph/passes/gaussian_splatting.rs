@@ -24,7 +24,7 @@ use crate::graph::composer::GraphBuilderContext;
 use crate::graph::core::gaussian::{GaussianFrameBatchId, GaussianFrameCloud};
 use crate::graph::core::{
     BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RawBufferBinding,
-    RenderTargetOps, TextureDesc, TextureNodeId,
+    RdgQueueWrites, RenderTargetOps, TextureDesc, TextureNodeId,
 };
 use crate::pipeline::{
     ColorTargetKey, ComputePipelineId, ComputePipelineKey, DepthStencilKey, FullscreenPipelineKey,
@@ -959,7 +959,7 @@ impl GaussianComputeResources {
 
     fn create_cloud_gpu_data(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue_writes: &RdgQueueWrites<'_>,
         cloud: &GaussianCloud,
     ) -> CloudGpuData {
         let upload_count = cloud.num_points.max(cloud.gaussians.len()).max(1);
@@ -971,7 +971,7 @@ impl GaussianComputeResources {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        queue.write_buffer(&gaussian_buf, 0, bytemuck::cast_slice(&cloud.gaussians));
+        queue_writes.write_buffer(&gaussian_buf, 0, bytemuck::cast_slice(&cloud.gaussians));
 
         let sh_buf = Tracked::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("GS SH Coefficients"),
@@ -979,7 +979,7 @@ impl GaussianComputeResources {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        queue.write_buffer(&sh_buf, 0, bytemuck::cast_slice(&cloud.sh_coefficients));
+        queue_writes.write_buffer(&sh_buf, 0, bytemuck::cast_slice(&cloud.sh_coefficients));
 
         CloudGpuData {
             gaussian_buf,
@@ -990,7 +990,7 @@ impl GaussianComputeResources {
     fn ensure_cloud(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue_writes: &RdgQueueWrites<'_>,
         frame_index: u64,
         frame_cloud: &GaussianFrameCloud,
     ) {
@@ -1000,7 +1000,7 @@ impl GaussianComputeResources {
                 || !Weak::ptr_eq(&cached.asset_identity, &asset_identity)
         });
         if needs_rebuild {
-            let gpu = Self::create_cloud_gpu_data(device, queue, &frame_cloud.asset);
+            let gpu = Self::create_cloud_gpu_data(device, queue_writes, &frame_cloud.asset);
             self.clouds.insert(
                 frame_cloud.handle,
                 CachedCloudGpuData {
@@ -1514,8 +1514,12 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 .cloud(self.batch, cloud.plan.asset_index);
             assert_eq!(frame_cloud.handle, cloud.plan.handle);
             assert_eq!(frame_cloud.version, cloud.plan.version);
-            self.resources
-                .ensure_cloud(ctx.device, ctx.queue, self.frame_index, frame_cloud);
+            self.resources.ensure_cloud(
+                ctx.device,
+                &ctx.queue_writes,
+                self.frame_index,
+                frame_cloud,
+            );
         }
 
         let preprocess_layout_g1 = self.resources.preprocess_layout_g1.clone().unwrap();
@@ -1524,18 +1528,18 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
         let sort_layout = self.resources.sort_layout.clone().unwrap();
 
         for cloud in self.clouds.iter_mut() {
-            ctx.queue.write_buffer(
+            ctx.queue_writes.write_buffer(
                 ctx.views.get_buffer(cloud.buffers.sort_infos_buf),
                 0,
                 bytemuck::bytes_of(&cloud.buffers.sort_infos_init),
             );
-            ctx.queue.write_buffer(
+            ctx.queue_writes.write_buffer(
                 ctx.views.get_buffer(cloud.buffers.draw_indirect_buf),
                 0,
                 bytemuck::bytes_of(&cloud.buffers.draw_indirect_init),
             );
             let render_settings = GaussianComputeResources::render_settings(cloud.plan);
-            ctx.queue.write_buffer(
+            ctx.queue_writes.write_buffer(
                 ctx.views.get_buffer(cloud.buffers.render_settings_buf),
                 0,
                 bytemuck::bytes_of(&render_settings),
@@ -1841,7 +1845,7 @@ impl<'a> PassNode<'a> for GaussianCompositePassNode<'a> {
             self.color_format,
             self.msaa_samples,
         ));
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.composite_settings_buf),
             0,
             bytemuck::bytes_of(&self.settings),

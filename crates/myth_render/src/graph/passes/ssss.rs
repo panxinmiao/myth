@@ -230,8 +230,11 @@ impl SsssSharedResources {
 
         if self.last_uploaded_registry_version.load(Ordering::Acquire) != snapshot.registry_version
         {
-            ctx.queue
-                .write_buffer(profiles_buffer, 0, bytemuck::cast_slice(snapshot.profiles));
+            ctx.queue_writes.write_buffer(
+                profiles_buffer,
+                0,
+                bytemuck::cast_slice(snapshot.profiles),
+            );
             self.last_uploaded_registry_version
                 .store(snapshot.registry_version, Ordering::Release);
         }

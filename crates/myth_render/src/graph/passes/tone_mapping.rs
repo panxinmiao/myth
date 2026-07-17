@@ -355,7 +355,7 @@ impl<'a> PassNode<'a> for ToneMapPassNode<'a> {
                 .get_or_create_pipeline(ctx, self.snapshot, has_lut),
         );
 
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.params_buffer),
             0,
             bytemuck::bytes_of(&self.snapshot.uniforms),

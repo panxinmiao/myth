@@ -108,6 +108,17 @@ impl GpuSceneCapacityLedger {
         self.governor.request_trim();
     }
 
+    /// Whether the next safe renderer-attempt boundary must service queued
+    /// capacity work even when GPU-driven rendering has never been enabled.
+    ///
+    /// Explicit requests remain visible while cooling down; pending targets
+    /// remain visible until the owner consumes them. Both checks are O(1).
+    #[must_use]
+    pub(crate) const fn has_queued_maintenance(&self) -> bool {
+        let stats = self.governor.stats();
+        stats.explicit_request_queued || stats.pending.is_some()
+    }
+
     #[must_use]
     pub(crate) fn authority_usage(gpu_scene: &GpuScene) -> CapacityUsage {
         gpu_scene.authority_capacity_usage()
@@ -232,5 +243,33 @@ mod tests {
             stats.estimated_gpu_scene_scratch_bytes(),
             scratch.retained_bytes
         );
+    }
+
+    #[test]
+    fn explicit_request_keeps_maintenance_visible_until_it_is_resolved() {
+        let mut gpu_scene = GpuScene::new();
+        let mut render = GpuSceneRenderFeature::new();
+        gpu_scene.reserve_capacity_probe(16_384, 16);
+
+        let mut ledger = GpuSceneCapacityLedger::with_policy(CapacityPolicy {
+            cooldown_attempts: 2,
+            ..test_policy()
+        });
+        assert!(!ledger.has_queued_maintenance());
+
+        ledger.request_trim();
+        assert!(ledger.has_queued_maintenance());
+        ledger.maintain(&mut gpu_scene, &mut render);
+        assert!(!ledger.has_queued_maintenance());
+
+        ledger.request_trim();
+        assert!(ledger.has_queued_maintenance());
+        ledger.maintain(&mut gpu_scene, &mut render);
+        assert!(
+            ledger.has_queued_maintenance(),
+            "cooldown must not hide an explicit request from future boundaries"
+        );
+        ledger.maintain(&mut gpu_scene, &mut render);
+        assert!(!ledger.has_queued_maintenance());
     }
 }

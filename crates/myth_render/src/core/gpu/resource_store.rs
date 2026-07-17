@@ -419,13 +419,16 @@ impl GpuResourceStore {
             .and_then(Option::as_deref_mut)
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(super) fn insert_material(&mut self, handle: MaterialHandle, material: GpuMaterial) {
         assert!(
             self.reserve_material_slot(handle),
             "cannot insert an obsolete or null Material handle"
         );
-        drop(self.swap_material(handle, Box::new(material)));
+        let Ok(retired) = self.try_swap_material(handle, Box::new(material)) else {
+            unreachable!("reserved Material cache slot disappeared before insertion")
+        };
+        drop(retired);
     }
 
     /// Reserve the exact generational cache slot before entering a bounded
@@ -458,15 +461,15 @@ impl GpuResourceStore {
     /// Replace a pre-reserved Material owner without allocation or destruction.
     /// The caller retains the returned owner until after its publication guard.
     #[inline]
-    pub(super) fn swap_material(
+    pub(super) fn try_swap_material(
         &mut self,
         handle: MaterialHandle,
         material: Box<GpuMaterial>,
-    ) -> Option<Box<GpuMaterial>> {
-        self.gpu_materials
-            .get_mut(handle)
-            .expect("Material cache slot must be reserved before publication")
-            .replace(material)
+    ) -> Result<Option<Box<GpuMaterial>>, Box<GpuMaterial>> {
+        let Some(slot) = self.gpu_materials.get_mut(handle) else {
+            return Err(material);
+        };
+        Ok(slot.replace(material))
     }
 
     #[cfg(test)]
@@ -1536,6 +1539,26 @@ impl GpuResourceStore {
         false
     }
 
+    /// Check a resident buffer without touching its residency timestamp.
+    ///
+    /// Canonical material cache discovery uses this before it omits the owned
+    /// generic recipe. A stale reverse index, recycled physical allocation,
+    /// descriptor drift, or content-version drift must all force the
+    /// self-healing upload path instead.
+    #[inline]
+    pub(super) fn buffer_is_exact(&self, stamp: CpuBufferStamp, expected_physical_id: u64) -> bool {
+        let Some(&handle) = self.buffer_index.get(&stamp.id) else {
+            return false;
+        };
+        self.gpu_buffers.get(handle).is_some_and(|buffer| {
+            buffer.logical_id == stamp.id
+                && buffer.id == expected_physical_id
+                && buffer.usage == stamp.usage
+                && buffer.size >= stamp.size as u64
+                && buffer.last_uploaded_version == stamp.version
+        })
+    }
+
     /// Touch a resident buffer only when its complete logical stamp and
     /// physical allocation match a canonical warm-path expectation.
     #[inline]
@@ -1552,7 +1575,8 @@ impl GpuResourceStore {
             self.buffer_index.remove(&stamp.id);
             return false;
         };
-        if buffer.id != expected_physical_id
+        if buffer.logical_id != stamp.id
+            || buffer.id != expected_physical_id
             || buffer.usage != stamp.usage
             || buffer.size < stamp.size as u64
             || buffer.last_uploaded_version != stamp.version

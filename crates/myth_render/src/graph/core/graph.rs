@@ -59,8 +59,8 @@ use super::scene_submission::{
     GpuIndirectPlanDescriptor, SceneSubmissionKey, SceneSubmissionPlanId, SceneSubmissionStore,
 };
 use super::types::{
-    BufferDesc, BufferNodeId, ErasedResourceNodeId, GraphResourceType, ResourceClass, ResourceKind,
-    ResourceNodeId, ResourceRecord, TextureDesc, TextureNodeId,
+    BufferDesc, BufferNodeId, ErasedResourceNodeId, GraphAttemptId, GraphResourceType,
+    ResourceClass, ResourceKind, ResourceNodeId, ResourceRecord, TextureDesc, TextureNodeId,
 };
 use smallvec::SmallVec;
 use wgpu::Device;
@@ -389,6 +389,27 @@ pub(crate) struct PersistentBufferAttemptIdentity(u64);
 /// ABA hole without adding any work to graphs that never register a commit
 /// group. Allocation happens exactly once on the first group registration.
 static NEXT_PERSISTENT_BUFFER_ATTEMPT_ID: AtomicU64 = AtomicU64::new(1);
+
+static NEXT_RESOURCE_GRAPH_ATTEMPT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_resource_graph_attempt_identity() -> GraphAttemptId {
+    let mut current = NEXT_RESOURCE_GRAPH_ATTEMPT_ID.load(AtomicOrdering::Relaxed);
+    loop {
+        assert!(
+            current <= GraphAttemptId::MAX,
+            "RDG graph-attempt identity space exhausted"
+        );
+        match NEXT_RESOURCE_GRAPH_ATTEMPT_ID.compare_exchange_weak(
+            current,
+            current + 1,
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            Ok(_) => return GraphAttemptId::new(current),
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 fn allocate_persistent_buffer_attempt_identity() -> PersistentBufferAttemptIdentity {
     let id = NEXT_PERSISTENT_BUFFER_ATTEMPT_ID
@@ -749,6 +770,8 @@ impl GraphCompilePhase {
 /// require reconstructing them every frame, wasting the capacity
 /// that `Vec::clear()` preserves for free.
 pub struct GraphStorage {
+    /// Process-unique identity of the currently building graph attempt.
+    resource_attempt: GraphAttemptId,
     /// Attempt lifecycle and zero-allocation health counters. This is not
     /// cleared with topology or frame-owned physical resources.
     pub(crate) diagnostics: RdgStandaloneDiagnosticsStore,
@@ -901,6 +924,7 @@ impl GraphStorage {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            resource_attempt: allocate_resource_graph_attempt_identity(),
             diagnostics: RdgStandaloneDiagnosticsStore::default(),
             capacity_governor: CapacityGovernor::default(),
             capacity_sample: [CapacityUsage::default(); GRAPH_CAPACITY_FAMILY_COUNT],
@@ -1311,10 +1335,15 @@ impl GraphStorage {
             .complete_trim(retained_before, retained_after);
     }
 
-    /// Clears all per-frame data. Heap capacity is normally retained; a single
-    /// governor-selected cold family may be trimmed here after sustained low
-    /// utilization or an explicit pressure request.
+    /// Clears all per-frame data and starts a fresh resource-identity attempt.
+    /// Every previously returned `ResourceNodeId` becomes stale even when the
+    /// retained vectors reuse the same numeric slots. Heap capacity is normally
+    /// retained; a single governor-selected cold family may be trimmed here
+    /// after sustained low utilization or an explicit pressure request.
     pub fn clear(&mut self) {
+        // Allocate before touching retained state. Exhaustion therefore fails
+        // atomically and can never make an old ID appear current again.
+        self.resource_attempt = allocate_resource_graph_attempt_identity();
         if self.capacity_governor.needs_requested_trim_resolution() {
             let visible_capacity = self.capacity_snapshot();
             self.capacity_governor
@@ -1368,6 +1397,39 @@ impl GraphStorage {
     #[must_use]
     pub fn pass_reads(&self, pass_index: usize) -> &[ErasedResourceNodeId] {
         &self.logical_reads[self.passes[pass_index].logical_read_range.clone()]
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn resource_attempt(&self) -> GraphAttemptId {
+        self.resource_attempt
+    }
+
+    /// Validate attempt ownership, bounds, and the marker's sealed resource
+    /// class before an API entry point reads or mutates graph state.
+    #[track_caller]
+    pub(crate) fn validate_resource_node<T: GraphResourceType>(
+        &self,
+        id: ResourceNodeId<T>,
+        operation: &str,
+    ) -> usize {
+        let raw = id.erase();
+        assert_eq!(
+            raw.attempt(),
+            self.resource_attempt(),
+            "RDG {operation} received a stale or foreign resource-node ID"
+        );
+        let index = raw.index() as usize;
+        assert!(
+            index < self.resources.len(),
+            "RDG {operation} received an out-of-bounds resource-node ID"
+        );
+        assert_eq!(
+            self.resources[index].class(),
+            T::CLASS,
+            "RDG {operation} received a resource-node ID with the wrong class"
+        );
+        index
     }
 
     /// Enumerates consumer pass indices for one resource in pass/read
@@ -2349,21 +2411,12 @@ impl<'a> RenderGraph<'a> {
         &self,
         descriptor: GpuIndirectPlanDescriptor,
     ) {
-        for dependency in descriptor.referenced_resources() {
-            assert!(
-                (dependency.index() as usize) < self.storage.resources.len(),
-                "GPU-indirect descriptor resource index is not registered in this graph"
-            );
-        }
-
         let validate_storage = |node: BufferNodeId, role: &str| {
-            let resource = &self.storage.resources[node.index() as usize];
-            let desc = resource.kind.buffer_desc().unwrap_or_else(|| {
-                panic!(
-                    "GPU-indirect {role} resource '{}' is not a buffer",
-                    resource.name
-                )
-            });
+            let index = self
+                .storage
+                .validate_resource_node(node, "GPU-indirect descriptor validation");
+            let resource = &self.storage.resources[index];
+            let desc = resource.buffer_desc();
             assert!(
                 desc.usage.contains(wgpu::BufferUsages::STORAGE),
                 "GPU-indirect {role} buffer '{}' must include STORAGE usage",
@@ -2550,11 +2603,9 @@ impl<'a> RenderGraph<'a> {
     /// Append one first-occurrence dependency to the active flat recipe.
     pub(crate) fn push_scene_submission_texture_dependency(&mut self, dependency: TextureNodeId) {
         self.assert_topology_mutable();
-        let resource_index = dependency.index() as usize;
-        assert!(
-            resource_index < self.storage.resources.len(),
-            "scene-submission texture dependency belongs to another graph"
-        );
+        let resource_index = self
+            .storage
+            .validate_resource_node(dependency, "scene-submission texture dependency");
         // Importing this dependency may have appended a resource after the
         // recipe began. Keep the current generation and extend only its
         // addressable domain so earlier first-occurrence marks remain valid.
@@ -2643,7 +2694,9 @@ impl<'a> RenderGraph<'a> {
         version: u32,
     ) -> ErasedResourceNodeId {
         self.assert_topology_mutable();
-        let id = ErasedResourceNodeId::new(self.storage.resources.len() as u32, version);
+        let index = u32::try_from(self.storage.resources.len())
+            .expect("RDG resource-node index does not fit in u32");
+        let id = ErasedResourceNodeId::from_parts(self.storage.resource_attempt(), index);
         self.storage.resources.push(ResourceRecord {
             name,
             is_external,
@@ -2653,6 +2706,7 @@ impl<'a> RenderGraph<'a> {
             first_use: usize::MAX,
             last_use: 0,
             physical_index: None,
+            ssa_version: version,
             kind,
             alias_of: None,
         });
@@ -2686,6 +2740,28 @@ impl<'a> RenderGraph<'a> {
             is_external,
             0,
         ))
+    }
+
+    /// Return the logical texture descriptor after validating that the ID was
+    /// created by this exact graph attempt.
+    #[inline]
+    #[must_use]
+    pub fn texture_desc(&self, id: TextureNodeId) -> TextureDesc {
+        let index = self
+            .storage
+            .validate_resource_node(id, "texture descriptor lookup");
+        self.storage.resources[index].texture_desc()
+    }
+
+    /// Return the logical buffer descriptor after validating attempt, bounds,
+    /// and resource class before indexing retained storage.
+    #[inline]
+    #[must_use]
+    pub fn buffer_desc(&self, id: BufferNodeId) -> BufferDesc {
+        let index = self
+            .storage
+            .validate_resource_node(id, "buffer descriptor lookup");
+        self.storage.resources[index].buffer_desc()
     }
 
     pub fn import_external_texture(
@@ -2884,6 +2960,8 @@ impl<'a> RenderGraph<'a> {
         ready: TextureNodeId,
     ) {
         self.storage
+            .validate_resource_node(ready, "planned Asset Texture publication");
+        self.storage
             .asset_texture_imports
             .set_planned_ready(owner_plan, ready);
     }
@@ -3002,7 +3080,10 @@ impl<'a> RenderGraph<'a> {
                 }),
                 "persistent Buffer commit group contains duplicate members"
             );
-            let resource = &self.storage.resources[node.index() as usize];
+            let resource_index = self
+                .storage
+                .validate_resource_node(node, "persistent Buffer commit registration");
+            let resource = &self.storage.resources[resource_index];
             assert_eq!(
                 resource.persistent_buffer_id(),
                 Some(token.buffer_id),
@@ -3491,7 +3572,10 @@ impl<'a> RenderGraph<'a> {
             self.storage.compile_phase == GraphCompilePhase::TopologyCompiled,
             "late external texture binding requires compiled, non-materialized topology"
         );
-        let root_idx = self.resolve_alias_root(id.index() as usize);
+        let resource_index = self
+            .storage
+            .validate_resource_node(id, "late external texture binding");
+        let root_idx = self.resolve_alias_root(resource_index);
         let resource = &mut self.storage.resources[root_idx];
         assert!(
             resource.is_external && resource.is_output_root,
@@ -3541,8 +3625,11 @@ impl<'a> RenderGraph<'a> {
             "history commit requires writers"
         );
         for &id in required_writes {
+            let resource_index = self
+                .storage
+                .validate_resource_node(id, "history commit registration");
             assert!(
-                self.storage.resources[id.index() as usize]
+                self.storage.resources[resource_index]
                     .persistent_texture_id()
                     .is_some(),
                 "history commit output must be a persistent texture"
@@ -3576,8 +3663,11 @@ impl<'a> RenderGraph<'a> {
             "cache commit writer set contains duplicates"
         );
         for &id in required_writes {
+            let resource_index = self
+                .storage
+                .validate_resource_node(id, "cache commit registration");
             assert!(
-                self.storage.resources[id.index() as usize]
+                self.storage.resources[resource_index]
                     .persistent_texture_id()
                     .is_some(),
                 "cache commit output must be a persistent texture"
@@ -3619,8 +3709,15 @@ impl<'a> RenderGraph<'a> {
         input_id: ResourceNodeId<T>,
         name: &'static str,
     ) -> ResourceNodeId<T> {
-        let root_idx = self.resolve_alias_root(input_id.index() as usize);
-        let root_id = ErasedResourceNodeId::new(root_idx as u32, 0);
+        self.assert_topology_mutable();
+        let input_idx = self
+            .storage
+            .validate_resource_node(input_id, "alias creation");
+        let root_idx = self.resolve_alias_root(input_idx);
+        let root_id = ErasedResourceNodeId::from_parts(
+            self.storage.resource_attempt(),
+            u32::try_from(root_idx).expect("validated RDG resource index no longer fits u32"),
+        );
 
         let root_res = &self.storage.resources[root_idx];
         assert!(
@@ -3639,13 +3736,12 @@ impl<'a> RenderGraph<'a> {
         let is_external = root_res.is_external;
         let is_output_root = root_res.is_output_root;
 
-        let new_id = self.register_resource_with_root(
-            name,
-            kind,
-            is_external,
-            is_output_root,
-            input_id.version().saturating_add(1),
-        );
+        let version = self.storage.resources[input_idx]
+            .ssa_version()
+            .checked_add(1)
+            .expect("RDG resource SSA version space exhausted");
+        let new_id =
+            self.register_resource_with_root(name, kind, is_external, is_output_root, version);
         self.storage.resources[new_id.index() as usize].alias_of = Some(root_id);
         ResourceNodeId::from_erased(new_id)
     }
@@ -4079,7 +4175,11 @@ impl<'a> RenderGraph<'a> {
             // ── Edge contraction ──
             // Resolve the destination's physical root (the surface) that the
             // producer must ultimately render into.
-            let dst_root_id = ErasedResourceNodeId::new(dst_root_idx as u32, 0);
+            let dst_root_id = ErasedResourceNodeId::from_parts(
+                self.storage.resource_attempt(),
+                u32::try_from(dst_root_idx)
+                    .expect("validated RDG resource index no longer fits u32"),
+            );
             let dst_root_external = self.storage.resources[dst_root_idx].is_external;
             let dst_root_output = self.storage.resources[dst_root_idx].is_output_root;
 
@@ -5157,7 +5257,10 @@ mod tests {
 
         assert_eq!(
             storage.pass_reads(0),
-            &[ErasedResourceNodeId::new(0, 0)],
+            &[ErasedResourceNodeId::from_parts(
+                storage.resource_attempt(),
+                0,
+            )],
             "completed pass prefix must survive later setup unwind"
         );
         assert!(storage.pass_reads(1).is_empty());
@@ -5197,6 +5300,65 @@ mod tests {
     struct MockExec;
     impl PassNode<'_> for MockExec {
         fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+    }
+
+    #[test]
+    fn foreign_same_index_id_fails_before_pass_topology_mutation() {
+        let first_arena = FrameArena::new();
+        let mut first_storage = GraphStorage::new();
+        let foreign = {
+            let mut graph = RenderGraph::new(&mut first_storage, &first_arena);
+            graph.register_texture("Foreign", dummy_desc(), false)
+        };
+
+        let second_arena = FrameArena::new();
+        let mut second_storage = GraphStorage::new();
+        let mut graph = RenderGraph::new(&mut second_storage, &second_arena);
+        let current = graph.register_texture("Current", dummy_desc(), false);
+        assert_eq!(foreign.index(), current.index());
+
+        graph.add_pass("Atomic_Foreign_Validation", |builder| {
+            assert_panics_with("stale or foreign", || {
+                builder.read_texture(foreign);
+            });
+            assert_panics_with("stale or foreign", || {
+                builder.write_texture(foreign);
+            });
+            (MockExec, ())
+        });
+
+        assert!(graph.storage.pass_reads(0).is_empty());
+        assert!(graph.storage.passes[0].writes.is_empty());
+        let current_record = &graph.storage.resources[current.index() as usize];
+        assert_eq!(current_record.consumer_edge_count(), 0);
+        assert!(current_record.producer.is_none());
+    }
+
+    #[test]
+    fn same_storage_next_attempt_rejects_stale_descriptor_and_alias_atomically() {
+        let arena = FrameArena::new();
+        let mut storage = GraphStorage::new();
+        let stale = {
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            graph.register_texture("Previous_Attempt", dummy_desc(), false)
+        };
+
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let current = graph.register_texture("Current_Attempt", dummy_desc(), false);
+        assert_eq!(stale.index(), current.index());
+
+        assert_panics_with("stale or foreign", || {
+            let _ = graph.texture_desc(stale);
+        });
+        let resource_count = graph.storage.resources.len();
+        assert_panics_with("stale or foreign", || {
+            graph.create_alias(stale, "Must_Not_Be_Created");
+        });
+        assert_eq!(graph.storage.resources.len(), resource_count);
+        assert_eq!(
+            graph.storage.resources[current.index() as usize].ssa_version(),
+            0
+        );
     }
 
     #[test]
@@ -5419,7 +5581,7 @@ mod tests {
 
     #[test]
     fn gpu_indirect_descriptor_validation_reports_precise_failures() {
-        assert_panics_with("resource index is not registered in this graph", || {
+        assert_panics_with("out-of-bounds resource-node ID", || {
             let mut storage = GraphStorage::new();
             let arena = FrameArena::new();
             let mut graph = begin_test_frame(&mut storage, &arena);
@@ -5440,42 +5602,42 @@ mod tests {
             );
             graph.reserve_gpu_indirect_scene_submission(GpuIndirectPlanDescriptor::new(
                 SceneSubmissionKey::Opaque,
-                BufferNodeId::new(99, 0),
+                BufferNodeId::from_erased(ErasedResourceNodeId::from_parts(
+                    graph.storage.resource_attempt(),
+                    99,
+                )),
                 visible,
                 arguments,
             ));
         });
 
-        assert_panics_with(
-            "GPU-indirect instance-table resource 'Not_A_Buffer' is not a buffer",
-            || {
-                let mut storage = GraphStorage::new();
-                let arena = FrameArena::new();
-                let mut graph = begin_test_frame(&mut storage, &arena);
-                let texture = graph.register_texture("Not_A_Buffer", dummy_desc(), false);
-                let visible = graph.register_buffer(
-                    "Submission_Visible",
-                    BufferDesc::new(64, wgpu::BufferUsages::STORAGE),
-                    false,
-                );
-                let arguments = graph.register_buffer(
-                    "Submission_Arguments",
-                    BufferDesc::new(
-                        64,
-                        wgpu::BufferUsages::STORAGE
-                            | wgpu::BufferUsages::INDIRECT
-                            | wgpu::BufferUsages::COPY_DST,
-                    ),
-                    false,
-                );
-                graph.reserve_gpu_indirect_scene_submission(GpuIndirectPlanDescriptor::new(
-                    SceneSubmissionKey::Opaque,
-                    BufferNodeId::new(texture.index(), texture.version()),
-                    visible,
-                    arguments,
-                ));
-            },
-        );
+        assert_panics_with("wrong class", || {
+            let mut storage = GraphStorage::new();
+            let arena = FrameArena::new();
+            let mut graph = begin_test_frame(&mut storage, &arena);
+            let texture = graph.register_texture("Not_A_Buffer", dummy_desc(), false);
+            let visible = graph.register_buffer(
+                "Submission_Visible",
+                BufferDesc::new(64, wgpu::BufferUsages::STORAGE),
+                false,
+            );
+            let arguments = graph.register_buffer(
+                "Submission_Arguments",
+                BufferDesc::new(
+                    64,
+                    wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::COPY_DST,
+                ),
+                false,
+            );
+            graph.reserve_gpu_indirect_scene_submission(GpuIndirectPlanDescriptor::new(
+                SceneSubmissionKey::Opaque,
+                BufferNodeId::from_erased(texture.erase()),
+                visible,
+                arguments,
+            ));
+        });
 
         for (size, usage, expected) in [
             (
@@ -5983,7 +6145,10 @@ mod tests {
             (MockExec, ())
         });
         let second_read = graph.storage.passes[2].logical_read_range.start + 1;
-        graph.storage.logical_reads[second_read] = ErasedResourceNodeId::new(u32::MAX, 0);
+        graph.storage.logical_reads[second_read] = ErasedResourceNodeId::from_parts(
+            graph.storage.resource_attempt(),
+            ErasedResourceNodeId::MAX_INDEX,
+        );
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             graph.compile_topology();
@@ -7035,6 +7200,12 @@ mod tests {
             graph.storage.resources[color_v2.index() as usize].alias_of,
             Some(color_v0.erase()),
             "v2 aliases v0 (root)"
+        );
+        assert_eq!(
+            [color_v0, color_v1, color_v2]
+                .map(|id| { graph.storage.resources[id.index() as usize].ssa_version() }),
+            [0, 1, 2],
+            "SSA generations belong to ResourceRecord metadata, not the packed ID"
         );
 
         graph.add_pass("ToneMap", |builder| {

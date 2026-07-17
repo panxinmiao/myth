@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::pipeline::vertex::GeneratedVertexLayout;
-use myth_assets::{AssetServer, GeometryHandle};
+use myth_assets::GeometryHandle;
 use myth_resources::geometry::Geometry;
 use myth_resources::shader_defines::ShaderDefines;
 
@@ -33,25 +33,6 @@ pub struct GpuGeometry {
 }
 
 impl ResourceManager {
-    /// Prepare Geometry GPU resources
-    ///
-    /// Returns `false` only when the asset is unavailable or preparation did
-    /// not publish a GPU entry. Callers resolve exact physical IDs from the
-    /// persistent `GpuGeometry` after all shared buffers are frozen.
-    pub(crate) fn prepare_geometry(
-        &mut self,
-        assets: &AssetServer,
-        handle: GeometryHandle,
-    ) -> bool {
-        let Some((geometry, asset_version, asset_identity)) =
-            assets.geometries.get_entry_with_identity(handle)
-        else {
-            return false;
-        };
-
-        self.prepare_geometry_exact(handle, &geometry, asset_version, asset_identity)
-    }
-
     /// Prepare one exact, already-retained Geometry asset revision.
     ///
     /// Post-DPE draw preparation uses the same retained asset for validation,

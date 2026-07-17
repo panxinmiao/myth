@@ -176,6 +176,10 @@ struct RendererState {
     pub(crate) history_registry: HistoryRegistry,
     pub(crate) persistent_buffer_registry: PersistentBufferRegistry,
     pub(crate) gpu_scene_capacity: GpuSceneCapacityLedger,
+    /// Becomes sticky after the first valid Auto/Required renderer attempt.
+    /// Fresh CPU-only renderers can then skip every GPU Scene maintenance
+    /// scan, while a later switch to Off still ages previously retained state.
+    gpu_scene_maintenance_armed: bool,
     /// Persistent CPU authority and static backend state for the first
     /// executable GPU-driven scene-submission slice.
     pub(crate) gpu_scene: GpuScene,
@@ -374,6 +378,7 @@ impl Renderer {
             history_registry: HistoryRegistry::new(),
             persistent_buffer_registry: PersistentBufferRegistry::new(),
             gpu_scene_capacity: GpuSceneCapacityLedger::new(),
+            gpu_scene_maintenance_armed: false,
             gpu_scene: GpuScene::new(),
             gpu_scene_cull: GpuSceneCullFeature::new(),
             gpu_scene_render: GpuSceneRenderFeature::new(),
@@ -483,13 +488,20 @@ impl Renderer {
         // Invalidate every arena node before GPU Scene maintenance can clear
         // or shrink slices borrowed by the previous graph's pass payloads.
         state.graph_storage.clear();
-        state.gpu_scene.maintain_residency(
-            &mut state.persistent_buffer_registry,
-            f64::from(frame_time.time),
-        );
-        state
-            .gpu_scene_capacity
-            .maintain(&mut state.gpu_scene, &mut state.gpu_scene_render);
+        if self.settings.gpu_driven != GpuDrivenMode::Off {
+            state.gpu_scene_maintenance_armed = true;
+        }
+        if state.gpu_scene_maintenance_armed {
+            state.gpu_scene.maintain_residency(
+                &mut state.persistent_buffer_registry,
+                f64::from(frame_time.time),
+            );
+        }
+        if state.gpu_scene_maintenance_armed || state.gpu_scene_capacity.has_queued_maintenance() {
+            state
+                .gpu_scene_capacity
+                .maintain(&mut state.gpu_scene, &mut state.gpu_scene_render);
+        }
         // Reset the arena in O(1) — all previous PassNodes are trivially
         // forgotten (no Drop needed).
         state.frame_arena.reset();
@@ -1803,6 +1815,114 @@ mod tests {
             )
             .expect("frame composer must exist")
             .render();
+    }
+
+    #[test]
+    fn gpu_scene_maintenance_is_zero_cost_until_armed_or_explicitly_requested() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+
+        drop(
+            renderer
+                .begin_frame(&mut scene, make_camera(), &assets, FrameTime::default())
+                .expect("fresh Off composer missing"),
+        );
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert!(!state.gpu_scene_maintenance_armed);
+            assert_eq!(state.gpu_scene_capacity.stats().attempts, 0);
+        }
+
+        renderer.request_rdg_retained_capacity_trim();
+        drop(
+            renderer
+                .begin_frame(
+                    &mut scene,
+                    make_camera(),
+                    &assets,
+                    FrameTime {
+                        frame_count: 1,
+                        ..FrameTime::default()
+                    },
+                )
+                .expect("explicit-maintenance composer missing"),
+        );
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert!(!state.gpu_scene_maintenance_armed);
+            assert_eq!(state.gpu_scene_capacity.stats().attempts, 1);
+            assert!(!state.gpu_scene_capacity.has_queued_maintenance());
+        }
+
+        drop(
+            renderer
+                .begin_frame(
+                    &mut scene,
+                    make_camera(),
+                    &assets,
+                    FrameTime {
+                        frame_count: 2,
+                        ..FrameTime::default()
+                    },
+                )
+                .expect("post-request Off composer missing"),
+        );
+        assert_eq!(
+            renderer
+                .context
+                .as_ref()
+                .expect("renderer state missing")
+                .gpu_scene_capacity
+                .stats()
+                .attempts,
+            1,
+            "a consumed request must restore the pristine Off fast path"
+        );
+
+        renderer.set_gpu_driven_mode(GpuDrivenMode::Auto);
+        drop(
+            renderer
+                .begin_frame(
+                    &mut scene,
+                    make_camera(),
+                    &assets,
+                    FrameTime {
+                        time: f32::NAN,
+                        frame_count: 3,
+                        ..FrameTime::default()
+                    },
+                )
+                .expect("Auto composer missing"),
+        );
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert!(state.gpu_scene_maintenance_armed);
+            assert_eq!(state.gpu_scene_capacity.stats().attempts, 2);
+        }
+
+        renderer.set_gpu_driven_mode(GpuDrivenMode::Off);
+        drop(
+            renderer
+                .begin_frame(
+                    &mut scene,
+                    make_camera(),
+                    &assets,
+                    FrameTime {
+                        time: 1.0,
+                        frame_count: 4,
+                        ..FrameTime::default()
+                    },
+                )
+                .expect("armed Off composer missing"),
+        );
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(state.gpu_scene_maintenance_armed);
+        assert_eq!(
+            state.gpu_scene_capacity.stats().attempts,
+            3,
+            "Off must continue aging state after a real GPU Scene attempt"
+        );
     }
 
     #[test]

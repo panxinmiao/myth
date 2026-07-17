@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
-use std::{borrow::Cow, sync::Arc};
+#[cfg(any(not(target_arch = "wasm32"), feature = "http"))]
+use std::sync::Arc;
 
 #[cfg(feature = "http")]
 use myth_core::AssetError;
@@ -120,11 +122,19 @@ pub enum AssetReaderVariant {
     File(Arc<FileAssetReader>),
     #[cfg(feature = "http")]
     Http(Arc<HttpAssetReader>),
+    /// Keeps the no-HTTP WebAssembly feature combination well-formed. The
+    /// constructor and reads both report `FeatureNotEnabled` in this mode.
+    #[doc(hidden)]
+    #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+    Unsupported,
 }
 
 impl AssetReaderVariant {
     /// Automatically creates the appropriate reader from a path or URL.
     pub fn new(source: &impl AssetSource) -> Result<Self> {
+        #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+        let _ = source;
+        #[cfg(any(not(target_arch = "wasm32"), feature = "http"))]
         let uri = source.uri();
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -148,59 +158,64 @@ impl AssetReaderVariant {
 
         #[cfg(target_arch = "wasm32")]
         {
-            // WASM always uses HTTP reader
             #[cfg(not(feature = "http"))]
             {
-                return Err(Error::Platform(
+                Err(Error::Platform(
                     myth_core::PlatformError::FeatureNotEnabled("http".to_string()),
-                ));
+                ))
             }
 
-            let full_uri = if !source.is_http() {
-                let window = web_sys::window().ok_or_else(|| {
-                    Error::Platform(myth_core::PlatformError::Wasm(
-                        "No window found".to_string(),
-                    ))
-                })?;
+            #[cfg(feature = "http")]
+            {
+                let full_uri = if !source.is_http() {
+                    let window = web_sys::window().ok_or_else(|| {
+                        Error::Platform(myth_core::PlatformError::Wasm(
+                            "No window found".to_string(),
+                        ))
+                    })?;
 
-                let location = window.location();
-                let href = location.href().map_err(|e| {
-                    Error::Platform(myth_core::PlatformError::Wasm(format!(
-                        "Failed to get href: {:?}",
-                        e
-                    )))
-                })?;
-
-                let base = url::Url::parse(&href).map_err(|e| {
-                    Error::Platform(myth_core::PlatformError::Wasm(format!(
-                        "Invalid base URL: {}",
-                        e
-                    )))
-                })?;
-
-                base.join(&uri)
-                    .map_err(|e| {
+                    let location = window.location();
+                    let href = location.href().map_err(|e| {
                         Error::Platform(myth_core::PlatformError::Wasm(format!(
-                            "Failed to join URL: {}",
-                            e
+                            "Failed to get href: {e:?}"
                         )))
-                    })?
-                    .to_string()
-            } else {
-                uri.to_string()
-            };
+                    })?;
 
-            Ok(Self::Http(Arc::new(HttpAssetReader::new(&full_uri)?)))
+                    let base = url::Url::parse(&href).map_err(|e| {
+                        Error::Platform(myth_core::PlatformError::Wasm(format!(
+                            "Invalid base URL: {e}"
+                        )))
+                    })?;
+
+                    base.join(&uri)
+                        .map_err(|e| {
+                            Error::Platform(myth_core::PlatformError::Wasm(format!(
+                                "Failed to join URL: {e}"
+                            )))
+                        })?
+                        .to_string()
+                } else {
+                    uri.to_string()
+                };
+
+                Ok(Self::Http(Arc::new(HttpAssetReader::new(&full_uri)?)))
+            }
         }
     }
 
     /// Asynchronously reads byte data.
     pub async fn read_bytes(&self, uri: &str) -> Result<Vec<u8>> {
+        #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+        let _ = uri;
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(r) => r.read_bytes(uri).await,
             #[cfg(feature = "http")]
             Self::Http(r) => r.read_bytes(uri).await,
+            #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+            Self::Unsupported => Err(Error::Platform(
+                myth_core::PlatformError::FeatureNotEnabled("http".to_string()),
+            )),
         }
     }
 }

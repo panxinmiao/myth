@@ -10,8 +10,7 @@ use bitflags::bitflags;
 use myth_assets::storage::AssetEntry;
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
 use myth_resources::BoundingBox;
-use myth_resources::RenderableMaterialTrait;
-use myth_resources::material::{Material, MaterialType};
+use myth_resources::material::Material;
 use myth_scene::{
     NodeHandle, SceneFullRebuildReasons, SceneMutation, SceneMutationBatch, SceneMutationCursor,
     SceneMutationFlags,
@@ -19,7 +18,9 @@ use myth_scene::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::Key;
 
-use super::extracted::{ExtractedRenderItem, MaterialClassification};
+use super::extracted::{
+    ExtractedRenderItem, MaterialClassification, capture_coherent_material_facts,
+};
 use super::frame::ExtractedSourceId;
 use super::gpu_driven_policy::{GpuDrivenWorkloadSynopsis, mix64};
 
@@ -358,8 +359,7 @@ impl RenderWorldDomain {
                 self.asset_authority_drifted = true;
                 return;
             };
-            let Some(actual) = capture_material_authority_stamp(current, capture_gpu_facts, || {})
-            else {
+            let Some(actual) = capture_material_authority_stamp(current, capture_gpu_facts) else {
                 // Never publish a stamp assembled from two material states.
                 // The next sync takes the typed conservative rebuild path.
                 self.asset_authority_drifted = true;
@@ -1545,23 +1545,14 @@ fn set_underutilized<T>(values: &FxHashSet<T>) -> bool {
 fn capture_material_authority_stamp(
     current: &AssetEntry<Material>,
     capture_gpu_facts: bool,
-    between_version_reads: impl FnOnce(),
 ) -> Option<MaterialAuthorityStamp> {
-    let version_before = current.data.version();
-    // Test instrumentation uses this exact seam to prove that a concurrent
-    // interior mutation cannot produce a mixed classification/version stamp.
-    // The production closure is empty and inlines away.
-    between_version_reads();
-    let classification =
-        u8::from(current.is_transparent()) | (u8::from(current.use_transmission()) << 1);
-    let gpu_compatible = capture_gpu_facts && !matches!(&current.data, MaterialType::Custom(_));
-    let version_after = current.data.version();
-    (version_before == version_after).then_some(MaterialAuthorityStamp {
+    let facts = capture_coherent_material_facts(current, capture_gpu_facts)?;
+    Some(MaterialAuthorityStamp {
         asset_version: current.version,
         asset_identity: current.identity,
-        material_version: version_after,
-        classification,
-        gpu_compatible,
+        material_version: facts.material_version,
+        classification: facts.classification.bits(),
+        gpu_compatible: facts.gpu_scene_compatible,
         gpu_facts_valid: capture_gpu_facts,
     })
 }
@@ -1703,8 +1694,7 @@ mod tests {
     use glam::{Mat4, Vec3};
     use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
     use myth_resources::BoundingBox;
-    use myth_resources::RenderableMaterialTrait;
-    use myth_resources::material::{AlphaMode, Material};
+    use myth_resources::material::Material;
     use myth_scene::NodeHandle;
     use slotmap::KeyData;
 
@@ -1753,22 +1743,16 @@ mod tests {
     }
 
     #[test]
-    fn material_authority_bracket_rejects_mid_snapshot_version_drift() {
+    fn material_authority_capture_fails_closed_while_publication_is_busy() {
         let assets = AssetServer::new();
         let handle = assets.materials.add(Material::new_unlit(glam::Vec4::ONE));
         let guard = assets.materials.read_lock();
         let material = guard.get_loaded(handle).expect("material missing");
-        let before = material.data.version();
-
-        let stamp = capture_material_authority_stamp(material, true, || {
-            material
-                .as_unlit()
-                .expect("expected unlit material")
-                .set_alpha_mode(AlphaMode::Blend);
-        });
-
+        let writer = material.publication_gate().write();
+        let stamp = capture_material_authority_stamp(material, true);
         assert!(stamp.is_none());
-        assert_ne!(material.data.version(), before);
+        drop(writer);
+        assert!(capture_material_authority_stamp(material, true).is_some());
     }
 
     #[test]

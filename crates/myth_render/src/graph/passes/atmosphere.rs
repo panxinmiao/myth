@@ -903,7 +903,7 @@ struct AtmosphereParamsUploadNode {
 
 impl PassNode<'_> for AtmosphereParamsUploadNode {
     fn prepare(&mut self, ctx: &mut PrepareContext<'_>) {
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.output),
             0,
             bytemuck::bytes_of(&self.params),
@@ -920,7 +920,7 @@ struct AtmosphereBakeParamsUploadNode {
 
 impl PassNode<'_> for AtmosphereBakeParamsUploadNode {
     fn prepare(&mut self, ctx: &mut PrepareContext<'_>) {
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.output),
             0,
             bytemuck::bytes_of(&self.params),
@@ -1087,7 +1087,7 @@ impl<'a> PassNode<'a> for AtmosphereSkyToCubeNode<'a> {
             star_rotation: 0.0,
             ..self.snapshot.bake_params
         };
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.canonical_bake_params),
             0,
             bytemuck::bytes_of(&canonical),

@@ -301,9 +301,9 @@ impl PrepassFeature {
             feature: self,
             snapshot,
             scene_depth,
-            scene_normals: scene_normals.unwrap_or(TextureNodeId::from_index(0)),
-            feature_id: feature_id.unwrap_or(TextureNodeId::from_index(0)),
-            velocity_buffer: velocity_buffer.unwrap_or(TextureNodeId::from_index(0)),
+            scene_normals,
+            feature_id,
+            velocity_buffer,
             scene_submission,
         };
         ctx.graph.add_pass("Pre_Pass", |builder| {
@@ -346,9 +346,9 @@ pub struct PrepassPassNode<'a> {
 
     // ─── RDG Resource Slots (filled in setup) ──────────────────────
     scene_depth: TextureNodeId,
-    scene_normals: TextureNodeId,
-    feature_id: TextureNodeId,
-    velocity_buffer: TextureNodeId,
+    scene_normals: Option<TextureNodeId>,
+    feature_id: Option<TextureNodeId>,
+    velocity_buffer: Option<TextureNodeId>,
 
     scene_submission: SceneSubmissionPlanId,
 }
@@ -379,27 +379,24 @@ impl<'a> PassNode<'a> for PrepassPassNode<'a> {
             b: 1.0,
             a: 0.0,
         };
-        if self.snapshot.needs_normal
-            && let Some(att) = ctx.get_color_attachment(
-                self.scene_normals,
-                RenderTargetOps::Clear(normal_clear),
-                None,
-            )
+        if let Some(scene_normals) = self.scene_normals
+            && let Some(att) =
+                ctx.get_color_attachment(scene_normals, RenderTargetOps::Clear(normal_clear), None)
         {
             color_attachments.push(Some(att));
         }
-        if self.snapshot.needs_feature_id
+        if let Some(feature_id) = self.feature_id
             && let Some(att) = ctx.get_color_attachment(
-                self.feature_id,
+                feature_id,
                 RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
                 None,
             )
         {
             color_attachments.push(Some(att));
         }
-        if self.snapshot.needs_velocity
+        if let Some(velocity_buffer) = self.velocity_buffer
             && let Some(att) = ctx.get_color_attachment(
-                self.velocity_buffer,
+                velocity_buffer,
                 RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
                 None,
             )

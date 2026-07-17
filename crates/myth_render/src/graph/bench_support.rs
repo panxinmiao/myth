@@ -9,7 +9,7 @@ use myth_resources::{
     BoundingBox, BufferRef, MaterialTrait, RenderableMaterialTrait, ResourceBuilder,
     geometry::Geometry,
     image::{Image, ImageDimension, PixelFormat},
-    material::{Material, MaterialSettings, PhysicalMaterial},
+    material::{Material, MaterialPublicationGate, MaterialSettings, PhysicalMaterial},
     mesh::Mesh,
     shader_defines::ShaderDefines,
     texture::{Texture, TextureSource},
@@ -397,6 +397,7 @@ impl DrawDemandBenchHarness {
             let d2_plan_count = spec.plan_count / 4;
             DrawDemandBenchObservation {
                 d2: observe_pass(
+                    &graph.storage.resources,
                     graph.storage.pass_reads(indices.d2),
                     graph.storage.pass_physical_dependencies(indices.d2),
                     graph.storage.pass_scene_submission_demands(indices.d2),
@@ -404,6 +405,7 @@ impl DrawDemandBenchHarness {
                     d2_plan_count,
                 ),
                 cube: observe_pass(
+                    &graph.storage.resources,
                     graph.storage.pass_reads(indices.cube),
                     graph.storage.pass_physical_dependencies(indices.cube),
                     graph.storage.pass_scene_submission_demands(indices.cube),
@@ -660,6 +662,7 @@ fn add_output_root(
 }
 
 fn observe_pass(
+    resources: &[crate::graph::core::ResourceRecord],
     reads: &[ErasedResourceNodeId],
     physical_dependencies: &[usize],
     demands: &[SceneSubmissionPlanId],
@@ -667,7 +670,10 @@ fn observe_pass(
     d2_plan_count: usize,
 ) -> DrawDemandPassObservation {
     DrawDemandPassObservation {
-        logical_reads: reads.iter().map(|id| (id.index(), id.version())).collect(),
+        logical_reads: reads
+            .iter()
+            .map(|id| (id.index(), resources[id.index() as usize].ssa_version()))
+            .collect(),
         demanded_plans: demands
             .iter()
             .map(|&id| resolve_plan_key(plan_ids, d2_plan_count, id))
@@ -1113,6 +1119,7 @@ pub struct MaterialSceneCpuRunToken {
 /// AssetTexture transaction.
 #[derive(Debug)]
 struct ManyTextureBenchMaterial {
+    publication: MaterialPublicationGate,
     textures: Vec<TextureSource>,
     uniform: BufferRef,
 }
@@ -1120,6 +1127,7 @@ struct ManyTextureBenchMaterial {
 impl ManyTextureBenchMaterial {
     fn new(textures: &[TextureHandle]) -> Self {
         Self {
+            publication: MaterialPublicationGate::new(),
             textures: textures.iter().copied().map(TextureSource::Asset).collect(),
             uniform: BufferRef::empty(wgpu::BufferUsages::UNIFORM, Some("M6.5 bench uniform")),
         }
@@ -1137,6 +1145,10 @@ impl MaterialTrait for ManyTextureBenchMaterial {
 }
 
 impl RenderableMaterialTrait for ManyTextureBenchMaterial {
+    fn publication_gate(&self) -> &MaterialPublicationGate {
+        &self.publication
+    }
+
     fn shader_name(&self) -> &'static str {
         "m65_many_texture_bench"
     }

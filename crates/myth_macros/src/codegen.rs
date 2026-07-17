@@ -254,14 +254,16 @@ fn gen_material_struct(def: &MaterialDef) -> TokenStream {
         #[derive(Debug)]
         #vis struct #name {
             #[doc(hidden)]
-            pub uniforms: #cr::buffer::CpuBuffer<#uniforms_type>,
+            publication: #cr::material::MaterialPublicationGate,
             #[doc(hidden)]
-            pub settings: parking_lot::RwLock<#cr::material::MaterialSettings>,
+            uniforms: #cr::buffer::CpuBuffer<#uniforms_type>,
             #[doc(hidden)]
-            pub textures: parking_lot::RwLock<#texture_set_name>,
-            pub(crate) version: std::sync::atomic::AtomicU64,
+            settings: parking_lot::RwLock<#cr::material::MaterialSettings>,
+            #[doc(hidden)]
+            textures: parking_lot::RwLock<#texture_set_name>,
+            version: std::sync::atomic::AtomicU64,
             /// When `true`, texture transforms are automatically flushed to uniforms.
-            pub auto_sync_texture_to_uniforms: bool,
+            auto_sync_texture_to_uniforms: bool,
             #(#internal_fields)*
         }
     }
@@ -319,6 +321,7 @@ fn gen_constructor(def: &MaterialDef) -> TokenStream {
         /// Creates a new material instance from uniform data with default settings.
         pub fn from_uniforms(uniforms: #uniforms_type) -> Self {
             Self {
+                publication: #cr::material::MaterialPublicationGate::new(),
                 uniforms: #cr::buffer::CpuBuffer::new(
                     uniforms,
                     wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -361,8 +364,11 @@ fn gen_settings_api(def: &MaterialDef) -> TokenStream {
         ///
         /// The guard automatically increments the material version on drop
         /// if any settings changed, triggering pipeline cache invalidation.
+        /// Drop it before invoking another mutating method on this material.
         pub fn settings_mut(&self) -> #cr::material::SettingsGuard<'_> {
+            let publication = self.publication.write();
             #cr::material::SettingsGuard::new(
+                publication,
                 self.settings.write(),
                 &self.version,
             )
@@ -371,6 +377,26 @@ fn gen_settings_api(def: &MaterialDef) -> TokenStream {
         /// Returns a snapshot of the current material settings.
         pub fn settings(&self) -> #cr::material::MaterialSettings {
             *self.settings.read()
+        }
+
+        /// Returns whether texture transforms should be flushed to uniforms automatically.
+        pub fn auto_sync_texture_to_uniforms(&self) -> bool {
+            self.auto_sync_texture_to_uniforms
+        }
+
+        /// Controls automatic texture-transform synchronization.
+        ///
+        /// This is construction-time policy rather than mutable render state, so changing it
+        /// requires exclusive access to the material.
+        pub fn set_auto_sync_texture_to_uniforms(&mut self, enabled: bool) {
+            self.auto_sync_texture_to_uniforms = enabled;
+        }
+
+        /// Controls automatic texture-transform synchronization (builder).
+        #[must_use]
+        pub fn with_auto_sync_texture_to_uniforms(mut self, enabled: bool) -> Self {
+            self.set_auto_sync_texture_to_uniforms(enabled);
+            self
         }
 
         /// Sets the alpha blending mode.
@@ -477,10 +503,13 @@ fn gen_uniform_accessors(def: &MaterialDef) -> TokenStream {
             #(#docs)*
             #[allow(clippy::float_cmp)]
             pub fn #setter_name(&self, value: #ty) {
-                // Fast path: shared read lock — minimal contention
+                // Lock-free-at-the-publication-layer hint for the common
+                // repeated-setter path. A real mutation rechecks after taking
+                // the gate, so all writes remain coherent.
                 if self.uniforms.read().#name == value {
                     return;
                 }
+                let _publication = self.publication.write();
                 // Slow path: exclusive write lock only when modification is needed
                 let mut guard = self.uniforms.write();
                 // Double-check under write lock to prevent concurrent races
@@ -505,8 +534,11 @@ fn gen_uniform_accessors(def: &MaterialDef) -> TokenStream {
         ///
         /// The guard automatically marks data as dirty on drop,
         /// triggering GPU buffer synchronization.
-        pub fn uniforms_mut(&self) -> #cr::buffer::CheckedBufferGuard<'_, #uniforms_type> {
-            self.uniforms.write_checked()
+        /// Drop it before invoking another mutating method on this material.
+        pub fn uniforms_mut(&self) -> #cr::material::MaterialUniformGuard<'_, #uniforms_type> {
+            let publication = self.publication.write();
+            let uniforms = self.uniforms.write_checked();
+            #cr::material::MaterialUniformGuard::new(publication, uniforms)
         }
 
         /// Returns a read guard for accessing uniform parameters.
@@ -532,15 +564,17 @@ fn gen_texture_accessors(def: &MaterialDef) -> TokenStream {
         let builder_name = format_ident!("with_{}", name);
         let transform_setter = format_ident!("set_{}_transform", name);
         let configure_name = format_ident!("configure_{}", name);
+        let try_configure_name = format_ident!("try_configure_{}", name);
         let docs = &f.docs;
 
         quote! {
             #(#docs)*
             pub fn #setter_name(&self, value: Option<#cr::TextureHandle>) {
+                let publication = self.publication.write();
                 let mut tex_data = self.textures.write();
                 if tex_data.#name.texture != value {
                     tex_data.#name.texture = value;
-                    self.version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    publication.publish_epoch(&self.version);
                 }
             }
 
@@ -558,6 +592,7 @@ fn gen_texture_accessors(def: &MaterialDef) -> TokenStream {
 
             /// Sets the UV transform for this texture slot.
             pub fn #transform_setter(&self, transform: #cr::material::TextureTransform) {
+                let _publication = self.publication.write();
                 self.textures.write().#name.transform = transform;
             }
 
@@ -565,18 +600,54 @@ fn gen_texture_accessors(def: &MaterialDef) -> TokenStream {
             ///
             /// The closure receives a mutable reference to the [`TextureSlot`].
             /// Version is automatically bumped if the texture or UV channel changes.
+            /// The closure must not call any API that acquires this material's publication
+            /// gate (including mutation, cloning, or another configure operation).
             pub fn #configure_name<F>(&self, f: F)
             where
                 F: FnOnce(&mut #cr::material::TextureSlot),
             {
+                let publication = self.publication.write();
+                // Mutate a private candidate first so unwinding from user code
+                // cannot publish half of a texture-slot update.
+                let mut updated = self.textures.read().#name.clone();
+                f(&mut updated);
                 let mut tex_data = self.textures.write();
                 let slot = &mut tex_data.#name;
                 let old_texture = slot.texture.clone();
                 let old_channel = slot.channel;
-                f(slot);
+                *slot = updated;
                 if slot.texture != old_texture || slot.channel != old_channel {
-                    self.version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    publication.publish_epoch(&self.version);
                 }
+            }
+
+            /// Tries to configure this texture slot via a closure.
+            ///
+            /// The closure edits a private candidate. The candidate is committed only when the
+            /// closure returns `Ok`, so both errors and unwinding leave the material unchanged.
+            /// The closure must not call any API that acquires this material's publication
+            /// gate (including mutation, cloning, or another configure operation).
+            pub fn #try_configure_name<F, R, E>(
+                &self,
+                f: F,
+            ) -> std::result::Result<R, E>
+            where
+                F: FnOnce(
+                    &mut #cr::material::TextureSlot,
+                ) -> std::result::Result<R, E>,
+            {
+                let publication = self.publication.write();
+                let mut updated = self.textures.read().#name.clone();
+                let result = f(&mut updated)?;
+                let mut tex_data = self.textures.write();
+                let slot = &mut tex_data.#name;
+                let old_texture = slot.texture.clone();
+                let old_channel = slot.channel;
+                *slot = updated;
+                if slot.texture != old_texture || slot.channel != old_channel {
+                    publication.publish_epoch(&self.version);
+                }
+                std::result::Result::Ok(result)
             }
         }
     });
@@ -619,6 +690,7 @@ fn gen_flush_transforms(def: &MaterialDef) -> TokenStream {
         /// Only writes when values actually change, avoiding unnecessary
         /// version bumps. Returns whether any data was updated.
         pub fn flush_texture_transforms(&self) -> bool {
+            let _publication = self.publication.write();
             let mut changed = false;
             let tex_data = self.textures.read();
             let mut uniforms = self.uniforms.write();
@@ -637,6 +709,7 @@ fn gen_flush_transforms(def: &MaterialDef) -> TokenStream {
 
 /// Generates `configure` and `notify_pipeline_dirty` methods.
 fn gen_utility_methods(def: &MaterialDef) -> TokenStream {
+    let cr = &def.crate_path;
     let uniforms_type = def.uniform_struct_name();
 
     quote! {
@@ -645,19 +718,28 @@ fn gen_utility_methods(def: &MaterialDef) -> TokenStream {
         where
             F: FnOnce(&#uniforms_type),
         {
+            let _publication = self.publication.write();
             let guard = self.uniforms.write();
             f(&*guard);
+        }
+
+        /// Returns the per-instance publication gate used to coordinate
+        /// coherent renderer snapshots with material mutations.
+        #[inline]
+        pub fn publication_gate(&self) -> &#cr::material::MaterialPublicationGate {
+            &self.publication
         }
 
         /// Manually marks the material pipeline as dirty, forcing a rebuild.
         ///
         /// In most cases this is not needed, as the standard API automatically
-        /// tracks version changes. Use this only when:
-        /// - After directly modifying internal fields (e.g., in loader code)
-        /// - When material configuration has changed but version wasn't updated
+        /// tracks version changes. This method is only an invalidation signal for
+        /// pipeline-affecting external state that is not stored in generated material
+        /// fields. It does not make direct, unsynchronized field writes safe.
         #[inline]
         pub fn notify_pipeline_dirty(&self) {
-            self.version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let publication = self.publication.write();
+            publication.publish_epoch(&self.version);
         }
     }
 }
@@ -668,6 +750,7 @@ fn gen_utility_methods(def: &MaterialDef) -> TokenStream {
 
 /// Generates a manual `Clone` impl with atomic version snapshot and custom field cloning.
 fn gen_clone_impl(def: &MaterialDef) -> TokenStream {
+    let cr = &def.crate_path;
     let name = &def.name;
 
     let internal_clones = def.internal_fields.iter().map(|f| {
@@ -682,17 +765,19 @@ fn gen_clone_impl(def: &MaterialDef) -> TokenStream {
     quote! {
         impl Clone for #name {
             fn clone(&self) -> Self {
-                use std::sync::atomic::Ordering;
-                Self {
+                let publication = self.publication.read();
+                let version = publication.acquire_epoch(&self.version);
+                let cloned = Self {
+                    publication: #cr::material::MaterialPublicationGate::new(),
                     uniforms: self.uniforms.clone(),
                     settings: parking_lot::RwLock::new(self.settings.read().clone()),
                     textures: parking_lot::RwLock::new(self.textures.read().clone()),
-                    version: std::sync::atomic::AtomicU64::new(
-                        self.version.load(Ordering::Relaxed),
-                    ),
+                    version: std::sync::atomic::AtomicU64::new(version),
                     auto_sync_texture_to_uniforms: self.auto_sync_texture_to_uniforms,
                     #(#internal_clones)*
-                }
+                };
+                drop(publication);
+                cloned
             }
         }
     }
@@ -816,6 +901,10 @@ fn gen_renderable_trait(def: &MaterialDef) -> TokenStream {
 
     quote! {
         impl #cr::material::RenderableMaterialTrait for #name {
+            fn publication_gate(&self) -> &#cr::material::MaterialPublicationGate {
+                &self.publication
+            }
+
             fn shader_name(&self) -> &'static str {
                 #shader
             }
@@ -823,7 +912,7 @@ fn gen_renderable_trait(def: &MaterialDef) -> TokenStream {
             #shader_template_impl
 
             fn version(&self) -> u64 {
-                self.version.load(std::sync::atomic::Ordering::Relaxed)
+                self.version.load(std::sync::atomic::Ordering::Acquire)
             }
 
             fn settings(&self) -> #cr::material::MaterialSettings {
@@ -845,7 +934,7 @@ fn gen_renderable_trait(def: &MaterialDef) -> TokenStream {
             ) -> Option<#cr::material::CanonicalMaterialBindingStamp> {
                 Some(#cr::material::CanonicalMaterialBindingStamp {
                     topology_epoch: self.version.load(
-                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Acquire,
                     ),
                     uniform: self.uniforms.stamp(),
                 })

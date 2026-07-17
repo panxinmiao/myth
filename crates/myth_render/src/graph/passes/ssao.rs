@@ -399,7 +399,7 @@ impl<'a> PassNode<'a> for SsaoRawNode<'a> {
         self.feature
             .ensure_resources(ctx, self.snapshot.global_state_key);
 
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.uniforms_buffer),
             0,
             bytemuck::bytes_of(&self.snapshot.uniforms),

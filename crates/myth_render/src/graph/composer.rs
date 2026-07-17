@@ -74,10 +74,11 @@ use crate::graph::core::{
     GlobalStateSources, GraphBlackboard, HistoryRegistry, HookStage, PersistentBufferRegistry,
     PersistentBufferResolver, PrepareContext, RdgCommandEncodingFailure, RdgComposerAttemptGuard,
     RdgDiagnosticsRecorder, RdgFramePhase, RdgGpuDrivenFailure, RdgGpuDrivenPolicySnapshot,
-    RdgPostSubmitPublicationFailure, RdgRenderTargetKind, RdgRenderWorldRebuildReason,
-    RdgResourceMaterializationFailure, RdgSceneSubmissionBackend, RdgSceneSubmissionFamily,
-    RdgSceneSubmissionSelectionReason, RenderGraph, SceneBufferMaterializationFailure,
-    SceneBufferSources, SceneDrawPrepareContext, TextureDesc, TransientPool, ViewResolver,
+    RdgPostSubmitPublicationFailure, RdgQueueWrites, RdgRenderTargetKind,
+    RdgRenderWorldRebuildReason, RdgResourceMaterializationFailure, RdgSceneSubmissionBackend,
+    RdgSceneSubmissionFamily, RdgSceneSubmissionSelectionReason, RenderGraph,
+    SceneBufferMaterializationFailure, SceneBufferSources, SceneDrawPrepareContext, TextureDesc,
+    TransientPool, ViewResolver,
 };
 use crate::graph::extracted::SceneFeatures;
 use crate::graph::frame::{RenderLists, ShadowLightInstance};
@@ -258,7 +259,7 @@ impl GraphBuilderContext<'_, '_> {
     #[inline]
     #[must_use]
     pub fn buffer_desc(&self, id: BufferNodeId) -> BufferDesc {
-        self.graph.storage.resources[id.index() as usize].buffer_desc()
+        self.graph.buffer_desc(id)
     }
 
     /// Returns the extracted CPU local-light count for the current frame.
@@ -3414,6 +3415,7 @@ impl<'a> FrameComposer<'a> {
                 let finalized_global_state_key = graph.finalized_global_state_key();
                 let mut prepare_ctx = PrepareContext {
                     views: ViewResolver {
+                        resource_attempt: graph.storage.resource_attempt(),
                         resources: &graph.storage.resources,
                         pool: self.ctx.transient_pool,
                         persistent_resources: self.ctx.history_registry,
@@ -3425,7 +3427,7 @@ impl<'a> FrameComposer<'a> {
                         scene_buffers: graph.storage.scene_buffer_imports.resolver(),
                     },
                     device: &self.ctx.wgpu_ctx.device,
-                    queue: &self.ctx.wgpu_ctx.queue,
+                    queue_writes: RdgQueueWrites::new(&self.ctx.wgpu_ctx.queue),
                     pipeline_cache: self.ctx.pipeline_cache,
                     shader_manager: self.ctx.shader_manager,
                     assets: self.ctx.assets,
@@ -3571,6 +3573,7 @@ impl<'a> FrameComposer<'a> {
                 let passes = graph.storage.passes.as_mut_ptr();
                 let finalized_global_bind_group = graph.finalized_global_bind_group().cloned();
                 let mut execute_ctx = ExecuteContext {
+                    resource_attempt: graph.storage.resource_attempt(),
                     resources: &graph.storage.resources,
                     pool: self.ctx.transient_pool,
                     persistent_resources: self.ctx.history_registry,
@@ -3582,7 +3585,6 @@ impl<'a> FrameComposer<'a> {
                     asset_textures: graph.storage.asset_texture_imports.resolver(),
                     scene_buffers: graph.storage.scene_buffer_imports.resolver(),
                     device: &self.ctx.wgpu_ctx.device,
-                    queue: &self.ctx.wgpu_ctx.queue,
                     pipeline_cache: self.ctx.pipeline_cache,
                     prepared_bind_groups: &graph.storage.prepared_bind_groups,
                     mipmap_generator: &*mipmap_generator,
@@ -3594,7 +3596,6 @@ impl<'a> FrameComposer<'a> {
                     )
                     .with_prepared_bind_groups(&graph.storage.prepared_bind_groups),
                     global_bind_group: finalized_global_bind_group.as_ref(),
-                    wgpu_ctx: &*self.ctx.wgpu_ctx,
                     current_timeline_index: 0,
                 };
 

@@ -216,7 +216,7 @@ impl<'a> PassNode<'a> for CasPassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         self.feature.prepare_resources(ctx, self.snapshot);
         let params = [self.snapshot.sharpness, 0.0, 0.0, 0.0];
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.params_buffer),
             0,
             bytemuck::cast_slice(&params),

@@ -23,7 +23,8 @@ use crate::pipeline::{PipelineCache, ShaderManager};
 use myth_assets::AssetServer;
 use myth_scene::RenderCamera;
 use smallvec::SmallVec;
-use wgpu::{Device, Queue, TextureView};
+use std::{marker::PhantomData, rc::Rc};
+use wgpu::{Device, TextureView};
 
 use super::allocator::{SubViewKey, TransientPool};
 #[cfg(feature = "3dgs")]
@@ -38,8 +39,8 @@ use super::scene_submission::{
     SceneSubmissionPlanId, SceneSubmissionResolver, SceneSubmissionStore,
 };
 use super::types::{
-    BufferNodeId, GraphResourceType, RenderTargetOps, ResourceKind, ResourceNodeId, ResourceRecord,
-    TextureNodeId,
+    BufferNodeId, GraphAttemptId, GraphResourceType, RenderTargetOps, ResourceNodeId,
+    ResourceRecord, TextureNodeId,
 };
 use super::{AssetTextureImportId, AssetTextureResolver, SceneBufferResolver};
 #[cfg(feature = "rdg_bench_support")]
@@ -74,6 +75,96 @@ pub struct ExtractContext<'a> {
     pub render_state: &'a RenderState,
     pub assets: &'a AssetServer,
     pub render_camera: &'a RenderCamera,
+}
+
+/// Owner-thread capability for CPU-to-GPU writes during deferred preparation.
+///
+/// The facade intentionally exposes only writes that are queued before the
+/// Composer-owned frame submission. It cannot submit or present work, inspect
+/// the queue timeline, or reveal the underlying [`wgpu::Queue`]. The
+/// zero-sized [`Rc`] marker keeps the capability `!Send + !Sync` on every
+/// target, including WASM builds that enable wgpu's fragile Send/Sync shim.
+///
+/// The write-only slice used by [`Self::with_buffer_write`] cannot outlive the
+/// callback. A caller may fill that slice with scoped parallel work when the
+/// backend permits it, but the outer Queue staging owner remains here and is
+/// dropped on the Composer thread to schedule the write deterministically.
+///
+/// ```compile_fail
+/// use myth_render::graph::core::RdgQueueWrites;
+///
+/// fn submit_is_not_a_pass_capability(
+///     writes: &RdgQueueWrites<'_>,
+///     command_buffer: wgpu::CommandBuffer,
+/// ) {
+///     writes.submit([command_buffer]);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use myth_render::graph::core::RdgQueueWrites;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<RdgQueueWrites<'static>>();
+/// ```
+///
+/// ```compile_fail
+/// use myth_render::graph::core::RdgQueueWrites;
+///
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<RdgQueueWrites<'static>>();
+/// ```
+#[repr(transparent)]
+pub struct RdgQueueWrites<'a> {
+    queue: &'a wgpu::Queue,
+    _owner_thread: PhantomData<Rc<()>>,
+}
+
+impl<'a> RdgQueueWrites<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(queue: &'a wgpu::Queue) -> Self {
+        Self {
+            queue,
+            _owner_thread: PhantomData,
+        }
+    }
+
+    /// Copies `data` into `buffer` before the next Composer-owned submission.
+    #[inline]
+    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        self.queue.write_buffer(buffer, offset, data);
+    }
+
+    /// Copies CPU texels into `texture` before the next Composer-owned submission.
+    #[inline]
+    pub fn write_texture(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        data_layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    ) {
+        self.queue.write_texture(texture, data, data_layout, size);
+    }
+
+    /// Fills queue-owned staging memory without allowing the staging view to
+    /// escape the owner thread.
+    #[inline]
+    #[must_use]
+    pub fn with_buffer_write<R, F>(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        size: wgpu::BufferSize,
+        fill: F,
+    ) -> Option<R>
+    where
+        F: for<'staging> FnOnce(wgpu::WriteOnly<'staging, [u8]>) -> R,
+    {
+        let mut staging = self.queue.write_buffer_with(buffer, offset, size)?;
+        Some(fill(staging.slice(..)))
+    }
 }
 
 // ─── Prepare Context (Post-Compile Deferred Preparation) ─────────────────────
@@ -289,8 +380,8 @@ pub struct PrepareContext<'a> {
     pub views: ViewResolver<'a>,
     /// GPU device for creating bind groups and sub-views.
     pub device: &'a wgpu::Device,
-    /// GPU queue for immediate buffer uploads (rare in prepare).
-    pub queue: &'a wgpu::Queue,
+    /// Owner-thread CPU-to-GPU writes. Submission remains Composer-owned.
+    pub queue_writes: RdgQueueWrites<'a>,
     /// Cached pipelines and their tracked bind-group layouts. Mutable only so
     /// surviving passes can lazily compile missing variants.
     pub pipeline_cache: &'a mut PipelineCache,
@@ -397,6 +488,7 @@ impl ClusteredScreenBindings {
 }
 
 pub struct ViewResolver<'a> {
+    pub(crate) resource_attempt: GraphAttemptId,
     pub resources: &'a [ResourceRecord],
     pub pool: &'a mut TransientPool,
     pub persistent_resources: &'a HistoryRegistry,
@@ -650,7 +742,7 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         size: wgpu::BufferSize,
     ) -> Self {
         let views = self.views;
-        let (_, resource) = resolve_buffer_resource(views.resources, id);
+        let (_, resource) = resolve_buffer_resource(views.resources, views.resource_attempt, id);
         let end = offset
             .checked_add(size.get())
             .expect("RDG buffer binding range overflow");
@@ -1015,49 +1107,84 @@ impl<'frame> PrepareContext<'frame> {
     }
 }
 
-#[must_use]
-pub fn resolve_root_id<T: GraphResourceType>(
+#[track_caller]
+fn validate_resource_node<T: GraphResourceType>(
     resources: &[ResourceRecord],
+    attempt: GraphAttemptId,
+    id: ResourceNodeId<T>,
+    operation: &str,
+) -> usize {
+    assert_eq!(
+        id.erase().attempt(),
+        attempt,
+        "RDG {operation} received a stale or foreign resource-node ID"
+    );
+    let index = id.index() as usize;
+    assert!(
+        index < resources.len(),
+        "RDG {operation} received an out-of-bounds resource-node ID"
+    );
+    assert_eq!(
+        resources[index].class(),
+        T::CLASS,
+        "RDG {operation} received a resource-node ID with the wrong class"
+    );
+    index
+}
+
+#[must_use]
+fn resolve_root_id<T: GraphResourceType>(
+    resources: &[ResourceRecord],
+    attempt: GraphAttemptId,
     mut id: ResourceNodeId<T>,
 ) -> ResourceNodeId<T> {
-    while let Some(parent) = resources[id.index() as usize].alias_of {
+    let mut remaining = resources.len().saturating_add(1);
+    loop {
+        let index = validate_resource_node(resources, attempt, id, "resource resolution");
+        let Some(parent) = resources[index].alias_of else {
+            return id;
+        };
+        remaining = remaining
+            .checked_sub(1)
+            .filter(|&remaining| remaining != 0)
+            .expect("RDG resource alias chain contains a cycle");
         id = ResourceNodeId::from_erased(parent);
     }
-    id
 }
 
 #[inline]
 fn resolve_texture_resource(
     resources: &[ResourceRecord],
+    attempt: GraphAttemptId,
     id: TextureNodeId,
 ) -> (TextureNodeId, &ResourceRecord) {
-    let root_id = resolve_root_id(resources, id);
+    let root_id = resolve_root_id(resources, attempt, id);
     let res = &resources[root_id.index() as usize];
-    debug_assert!(matches!(res.kind, ResourceKind::Texture { .. }));
     (root_id, res)
 }
 
 #[inline]
 fn resolve_buffer_resource(
     resources: &[ResourceRecord],
+    attempt: GraphAttemptId,
     id: BufferNodeId,
 ) -> (BufferNodeId, &ResourceRecord) {
-    let root_id = resolve_root_id(resources, id);
+    let root_id = resolve_root_id(resources, attempt, id);
     let res = &resources[root_id.index() as usize];
-    debug_assert!(matches!(res.kind, ResourceKind::Buffer { .. }));
     (root_id, res)
 }
 
 #[inline]
 fn is_graph_resource_allocated<T: GraphResourceType>(
     resources: &[ResourceRecord],
+    attempt: GraphAttemptId,
     persistent_resources: &HistoryRegistry,
     persistent_buffers: PersistentBufferResolver<'_>,
     asset_textures: AssetTextureResolver<'_>,
     scene_buffers: SceneBufferResolver<'_>,
     id: ResourceNodeId<T>,
 ) -> bool {
-    let root_id = resolve_root_id(resources, id);
+    let root_id = resolve_root_id(resources, attempt, id);
     let res = &resources[root_id.index() as usize];
     if let Some(id) = res.asset_texture_import_id() {
         return asset_textures.view(id).is_some();
@@ -1080,7 +1207,7 @@ impl ViewResolver<'_> {
         &self,
         id: TextureNodeId,
     ) -> Option<AssetTextureImportId> {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         res.asset_texture_import_id()
     }
 
@@ -1090,7 +1217,7 @@ impl ViewResolver<'_> {
     /// For transient resources, the **default** view is obtained from the pool.
     #[must_use]
     pub fn get_texture_view(&self, id: TextureNodeId) -> &Tracked<wgpu::TextureView> {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             if let Some(id) = res.asset_texture_import_id() {
@@ -1119,7 +1246,7 @@ impl ViewResolver<'_> {
         &self,
         id: TextureNodeId,
     ) -> Option<&Tracked<wgpu::TextureView>> {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             if let Some(id) = res.asset_texture_import_id() {
@@ -1142,7 +1269,7 @@ impl ViewResolver<'_> {
     /// the physical texture is the same and derived state can be reused.
     #[must_use]
     pub fn get_physical_texture_uid(&self, id: TextureNodeId) -> u64 {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         if res.is_external {
             return self.get_texture_view(id).id();
         }
@@ -1155,7 +1282,7 @@ impl ViewResolver<'_> {
     /// Useful for passes that need to create custom views (e.g. Bloom mip chain).
     #[must_use]
     pub fn get_texture(&self, id: TextureNodeId) -> &wgpu::Texture {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         if res.is_external {
             return self.get_texture_view(id).texture();
         }
@@ -1172,7 +1299,7 @@ impl ViewResolver<'_> {
         id: TextureNodeId,
         key: &SubViewKey,
     ) -> &Tracked<wgpu::TextureView> {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         assert!(
             res.asset_texture_import_id().is_none(),
             "asset texture sub-views require an explicit GraphStorage-owned view slot"
@@ -1187,7 +1314,7 @@ impl ViewResolver<'_> {
         id: TextureNodeId,
         key: &SubViewKey,
     ) -> Option<&Tracked<wgpu::TextureView>> {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         if res.asset_texture_import_id().is_some() {
             return None;
         }
@@ -1198,7 +1325,7 @@ impl ViewResolver<'_> {
     /// Resolve a virtual [`BufferNodeId`] to its tracked physical buffer.
     #[must_use]
     pub fn get_tracked_buffer(&self, id: BufferNodeId) -> &Tracked<wgpu::Buffer> {
-        let (_, res) = resolve_buffer_resource(self.resources, id);
+        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             if let Some(id) = res.persistent_buffer_id() {
@@ -1232,7 +1359,7 @@ impl ViewResolver<'_> {
     /// Returns the physical-buffer allocation UID for the given node.
     #[must_use]
     pub fn get_physical_buffer_uid(&self, id: BufferNodeId) -> u64 {
-        let (_, res) = resolve_buffer_resource(self.resources, id);
+        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             self.get_tracked_buffer(id).id()
@@ -1250,7 +1377,7 @@ impl ViewResolver<'_> {
         &self,
         id: BufferNodeId,
     ) -> Option<super::persistent_buffer::PersistentBufferPhysicalToken> {
-        let (_, res) = resolve_buffer_resource(self.resources, id);
+        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         let persistent = res.persistent_buffer_id()?;
         self.persistent_buffers
             .materialization(persistent)
@@ -1260,7 +1387,7 @@ impl ViewResolver<'_> {
     /// Returns a buffer binding truncated to the resource's logical size.
     #[must_use]
     pub fn get_buffer_binding(&self, id: BufferNodeId) -> wgpu::BufferBinding<'_> {
-        let (_, res) = resolve_buffer_resource(self.resources, id);
+        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         let desc = res.buffer_desc();
         let size = desc.logical_binding_size().unwrap_or_else(|| {
             panic!(
@@ -1279,7 +1406,7 @@ impl ViewResolver<'_> {
     /// Returns a buffer slice truncated to the resource's logical size.
     #[must_use]
     pub fn get_buffer_slice(&self, id: BufferNodeId) -> wgpu::BufferSlice<'_> {
-        let (_, res) = resolve_buffer_resource(self.resources, id);
+        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         self.get_buffer(id).slice(0..res.buffer_desc().logical_size)
     }
 
@@ -1294,6 +1421,7 @@ impl ViewResolver<'_> {
     pub fn is_resource_allocated<T: GraphResourceType>(&self, id: ResourceNodeId<T>) -> bool {
         is_graph_resource_allocated(
             self.resources,
+            self.resource_attempt,
             self.persistent_resources,
             self.persistent_buffers,
             self.asset_textures,
@@ -1541,6 +1669,7 @@ pub fn build_screen_bind_group(
 /// pool, pipeline cache, scene submissions, and any external views injected before
 /// execution.
 pub struct ExecuteContext<'a> {
+    pub(crate) resource_attempt: GraphAttemptId,
     pub resources: &'a [ResourceRecord],
     pub pool: &'a TransientPool,
     pub persistent_resources: &'a HistoryRegistry,
@@ -1549,12 +1678,6 @@ pub struct ExecuteContext<'a> {
     pub(crate) asset_textures: AssetTextureResolver<'a>,
     pub(crate) scene_buffers: SceneBufferResolver<'a>,
     pub device: &'a Device,
-    /// Compatibility access for execute-time `write_buffer`/`write_texture`
-    /// operations. Pass nodes must not call [`wgpu::Queue::submit`]: Composer
-    /// owns the frame's single submission and all post-submit publication
-    /// transactions. This raw queue is scheduled to become a write-only facade
-    /// before parallel command recording.
-    pub queue: &'a Queue,
     pub pipeline_cache: &'a PipelineCache,
     pub(crate) prepared_bind_groups: &'a PreparedBindGroupStore,
 
@@ -1579,9 +1702,6 @@ pub struct ExecuteContext<'a> {
     /// one DPE-live pass explicitly demanded the frame's GlobalState plan.
     /// Shadow and local-Group-0-only graphs deliberately leave this absent.
     pub global_bind_group: Option<&'a wgpu::BindGroup>,
-
-    /// Full wgpu context — depth format, render path, etc.
-    pub wgpu_ctx: &'a WgpuContext,
 
     /// Index of the currently executing pass within the compiled execution
     /// queue timeline.  Used by [`get_color_attachment`] and
@@ -1633,7 +1753,7 @@ impl ExecuteContext<'_> {
         &self,
         id: TextureNodeId,
     ) -> Option<AssetTextureImportId> {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         res.asset_texture_import_id()
     }
 
@@ -1643,7 +1763,7 @@ impl ExecuteContext<'_> {
     /// For transient resources, the view is obtained from the physical pool.
     #[must_use]
     pub fn get_texture_view(&self, id: TextureNodeId) -> &TextureView {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             if let Some(id) = res.asset_texture_import_id() {
@@ -1670,7 +1790,7 @@ impl ExecuteContext<'_> {
     /// Returns the [`Tracked<TextureView>`] for cache-key use during execute.
     #[must_use]
     pub fn get_tracked_texture_view(&self, id: TextureNodeId) -> &Tracked<wgpu::TextureView> {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             if let Some(id) = res.asset_texture_import_id() {
@@ -1701,7 +1821,7 @@ impl ExecuteContext<'_> {
     /// (e.g. per-layer shadow map views from a 2D-array texture).
     #[must_use]
     pub fn get_texture(&self, id: TextureNodeId) -> &wgpu::Texture {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             if let Some(id) = res.asset_texture_import_id() {
@@ -1735,7 +1855,7 @@ impl ExecuteContext<'_> {
     /// optimized out.
     #[must_use]
     pub fn try_get_texture_view(&self, id: TextureNodeId) -> Option<&TextureView> {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             if let Some(id) = res.asset_texture_import_id() {
@@ -1754,7 +1874,7 @@ impl ExecuteContext<'_> {
 
     #[must_use]
     pub fn try_get_base_mip_view(&self, id: TextureNodeId) -> Option<&TextureView> {
-        let (_, res) = resolve_texture_resource(self.resources, id);
+        let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             if let Some(id) = res.asset_texture_import_id() {
@@ -1775,7 +1895,7 @@ impl ExecuteContext<'_> {
     /// Returns the tracked buffer handle for the given node.
     #[must_use]
     pub fn get_tracked_buffer(&self, id: BufferNodeId) -> &Tracked<wgpu::Buffer> {
-        let (_, res) = resolve_buffer_resource(self.resources, id);
+        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             if let Some(id) = res.persistent_buffer_id() {
@@ -1811,7 +1931,7 @@ impl ExecuteContext<'_> {
     /// Returns a buffer binding truncated to the resource's logical size.
     #[must_use]
     pub fn get_buffer_binding(&self, id: BufferNodeId) -> wgpu::BufferBinding<'_> {
-        let (_, res) = resolve_buffer_resource(self.resources, id);
+        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         let desc = res.buffer_desc();
         let size = desc.logical_binding_size().unwrap_or_else(|| {
             panic!(
@@ -1830,14 +1950,14 @@ impl ExecuteContext<'_> {
     /// Returns a buffer slice truncated to the resource's logical size.
     #[must_use]
     pub fn get_buffer_slice(&self, id: BufferNodeId) -> wgpu::BufferSlice<'_> {
-        let (_, res) = resolve_buffer_resource(self.resources, id);
+        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         self.get_buffer(id).slice(0..res.buffer_desc().logical_size)
     }
 
     /// Returns the physical-buffer allocation UID for the given node.
     #[must_use]
     pub fn get_physical_buffer_uid(&self, id: BufferNodeId) -> u64 {
-        let (_, res) = resolve_buffer_resource(self.resources, id);
+        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
             self.get_tracked_buffer(id).id()
@@ -1858,6 +1978,7 @@ impl ExecuteContext<'_> {
     pub fn is_resource_allocated<T: GraphResourceType>(&self, id: ResourceNodeId<T>) -> bool {
         is_graph_resource_allocated(
             self.resources,
+            self.resource_attempt,
             self.persistent_resources,
             self.persistent_buffers,
             self.asset_textures,
@@ -1906,7 +2027,13 @@ impl ExecuteContext<'_> {
     ) -> Option<wgpu::RenderPassColorAttachment<'_>> {
         let view = self.try_get_base_mip_view(id)?;
 
-        let res = &self.resources[id.index() as usize];
+        let index = validate_resource_node(
+            self.resources,
+            self.resource_attempt,
+            id,
+            "color attachment lookup",
+        );
+        let res = &self.resources[index];
         let ti = self.current_timeline_index;
 
         let is_first_write = res.first_use == ti && !res.is_external && res.alias_of.is_none();
@@ -1966,7 +2093,13 @@ impl ExecuteContext<'_> {
         clear_depth: f32,
     ) -> Option<wgpu::RenderPassDepthStencilAttachment<'_>> {
         let view = self.try_get_texture_view(id)?;
-        let res = &self.resources[id.index() as usize];
+        let index = validate_resource_node(
+            self.resources,
+            self.resource_attempt,
+            id,
+            "depth attachment lookup",
+        );
+        let res = &self.resources[index];
         let ti = self.current_timeline_index;
 
         let load = if res.first_use == ti && res.alias_of.is_none() {
@@ -1992,8 +2125,8 @@ impl ExecuteContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PersistentBufferResolver, ViewResolver, is_graph_resource_allocated,
-        with_buffer_binding_identity,
+        PersistentBufferResolver, RdgQueueWrites, ViewResolver, is_graph_resource_allocated,
+        resolve_buffer_resource, resolve_texture_resource, with_buffer_binding_identity,
     };
     use crate::core::binding::BindGroupKey;
     use crate::core::gpu::{AssetTextureMaterialization, AssetTextureSnapshot};
@@ -2001,6 +2134,14 @@ mod tests {
         FrameArena, GraphStorage, HistoryRegistry, PersistentBufferRegistry, RenderGraph,
         SubViewKey, TransientPool,
     };
+
+    #[test]
+    fn queue_write_capability_is_pointer_sized() {
+        assert_eq!(
+            std::mem::size_of::<RdgQueueWrites<'_>>(),
+            std::mem::size_of::<&wgpu::Queue>()
+        );
+    }
 
     fn unavailable_asset_snapshot() -> AssetTextureSnapshot {
         AssetTextureSnapshot {
@@ -2040,6 +2181,49 @@ mod tests {
     }
 
     #[test]
+    fn resolver_rejects_stale_and_wrong_class_ids_before_indexing() {
+        let arena = FrameArena::new();
+        let mut storage = GraphStorage::new();
+        let stale = {
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            graph.register_texture(
+                "Stale",
+                super::super::types::TextureDesc::new_2d(
+                    1,
+                    1,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureUsages::TEXTURE_BINDING,
+                ),
+                false,
+            )
+        };
+
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let current = graph.register_texture(
+            "Current",
+            super::super::types::TextureDesc::new_2d(
+                1,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
+            false,
+        );
+        let attempt = graph.storage.resource_attempt();
+
+        let stale_failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resolve_texture_resource(&graph.storage.resources, attempt, stale);
+        }));
+        assert!(stale_failure.is_err());
+
+        let wrong_class = super::super::types::BufferNodeId::from_erased(current.erase());
+        let class_failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resolve_buffer_resource(&graph.storage.resources, attempt, wrong_class);
+        }));
+        assert!(class_failure.is_err());
+    }
+
+    #[test]
     fn unavailable_asset_import_is_unallocated_and_has_no_sub_view() {
         let mut storage = GraphStorage::new();
         let arena = FrameArena::new();
@@ -2059,6 +2243,7 @@ mod tests {
             PersistentBufferResolver::new(&persistent_buffers, &persistent_buffer_tokens);
         let mut pool = TransientPool::new();
         let views = ViewResolver {
+            resource_attempt: graph.storage.resource_attempt(),
             resources: &graph.storage.resources,
             pool: &mut pool,
             persistent_resources: &histories,
@@ -2070,6 +2255,7 @@ mod tests {
         assert!(!views.is_resource_allocated(asset));
         assert!(!is_graph_resource_allocated(
             &graph.storage.resources,
+            graph.storage.resource_attempt(),
             &histories,
             persistent_buffer_resolver,
             asset_textures,

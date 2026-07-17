@@ -18,7 +18,6 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use myth::renderer::graph::core::{
     ExecuteContext, FrameArena, GraphStorage, PassBuilder, PassNode, RenderGraph, TextureDesc,
 };
-use myth_render::graph::core::ResourceNodeId;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Mock Infrastructure
@@ -209,7 +208,7 @@ fn bench_diamond_dag(c: &mut Criterion) {
 
                     let backbuffer = graph.register_texture("Backbuffer", bench_desc(), true);
 
-                    let mut final_color = ResourceNodeId::from_index(0); // Placeholder for the final color texture node ID
+                    let mut final_color = None;
 
                     for r in 0..reps {
                         // Depth prepass
@@ -241,17 +240,20 @@ fn bench_diamond_dag(c: &mut Criterion) {
                         });
 
                         // ToneMap (reads scene color + bloom)
-                        final_color = graph.add_pass("ToneMap", |builder: &mut PassBuilder| {
-                            builder.read_texture(scene_color);
-                            builder.read_texture(bloom_tex);
-                            let out = builder.create_texture("Final", bench_desc());
-                            (MockNode { tag: r * 10 + 4 }, out)
-                        });
+                        final_color =
+                            Some(graph.add_pass("ToneMap", |builder: &mut PassBuilder| {
+                                builder.read_texture(scene_color);
+                                builder.read_texture(bloom_tex);
+                                let out = builder.create_texture("Final", bench_desc());
+                                (MockNode { tag: r * 10 + 4 }, out)
+                            }));
                     }
 
                     // Final write to backbuffer
                     graph.add_pass("Present", |builder: &mut PassBuilder| {
-                        builder.read_texture(final_color);
+                        builder.read_texture(
+                            final_color.expect("the benchmark always builds at least one pipeline"),
+                        );
                         builder.write_texture(backbuffer);
                         (MockNode { tag: u32::MAX }, ())
                     });

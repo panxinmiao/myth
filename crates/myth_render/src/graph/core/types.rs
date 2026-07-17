@@ -1,4 +1,5 @@
 use std::marker::PhantomData;
+use std::num::NonZeroU64;
 
 use crate::core::gpu::Tracked;
 
@@ -7,44 +8,113 @@ use super::persistent::PersistentTextureId;
 use super::persistent_buffer::PersistentBufferId;
 use super::scene_buffer::SceneBufferImportId;
 
-pub trait GraphResourceType: 'static + Send + Sync + Copy + Clone {}
+mod private {
+    pub trait Sealed {}
+}
+
+/// Marker implemented only by RDG's built-in logical resource classes.
+///
+/// Sealing this trait prevents downstream code from manufacturing a typed ID
+/// whose class the graph cannot validate.
+pub trait GraphResourceType: private::Sealed + 'static + Send + Sync + Copy + Clone {
+    const CLASS: ResourceClass;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Texture;
 
-impl GraphResourceType for Texture {}
+impl private::Sealed for Texture {}
+
+impl GraphResourceType for Texture {
+    const CLASS: ResourceClass = ResourceClass::Texture;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Buffer;
 
-impl GraphResourceType for Buffer {}
+impl private::Sealed for Buffer {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ErasedResourceNodeId {
-    index: u32,
-    version: u32,
+impl GraphResourceType for Buffer {
+    const CLASS: ResourceClass = ResourceClass::Buffer;
 }
 
-impl ErasedResourceNodeId {
+/// Process-unique identity of one logical graph construction attempt.
+///
+/// The packed resource ID reserves 44 bits for this value. Exhaustion is a
+/// terminal invariant failure rather than an opportunity to recycle stale
+/// identities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct GraphAttemptId(NonZeroU64);
+
+impl GraphAttemptId {
+    pub(crate) const MAX: u64 = (1_u64 << ErasedResourceNodeId::ATTEMPT_BITS) - 1;
+
     #[inline]
     #[must_use]
-    pub const fn new(index: u32, version: u32) -> Self {
-        Self { index, version }
+    pub(crate) const fn new(raw: u64) -> Self {
+        assert!(
+            raw > 0 && raw <= Self::MAX,
+            "RDG graph-attempt ID is out of range"
+        );
+        let Some(raw) = NonZeroU64::new(raw) else {
+            unreachable!()
+        };
+        Self(raw)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ErasedResourceNodeId(NonZeroU64);
+
+impl ErasedResourceNodeId {
+    pub(crate) const INDEX_BITS: u32 = 20;
+    pub(crate) const ATTEMPT_BITS: u32 = 64 - Self::INDEX_BITS;
+    const INDEX_MASK: u64 = (1_u64 << Self::INDEX_BITS) - 1;
+    /// Largest zero-based resource index representable after reserving zero
+    /// in the packed index field for the `NonZeroU64` niche.
+    pub(crate) const MAX_INDEX: u32 = (Self::INDEX_MASK - 1) as u32;
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_parts(attempt: GraphAttemptId, index: u32) -> Self {
+        assert!(
+            index <= Self::MAX_INDEX,
+            "RDG resource-node index space exhausted"
+        );
+        let packed = (attempt.get() << Self::INDEX_BITS) | (index as u64 + 1);
+        let Some(packed) = NonZeroU64::new(packed) else {
+            unreachable!()
+        };
+        Self(packed)
     }
 
     #[inline]
     #[must_use]
     pub const fn index(self) -> u32 {
-        self.index
+        ((self.0.get() & Self::INDEX_MASK) - 1) as u32
     }
 
     #[inline]
     #[must_use]
-    pub const fn version(self) -> u32 {
-        self.version
+    pub(crate) const fn attempt(self) -> GraphAttemptId {
+        GraphAttemptId::new(self.0.get() >> Self::INDEX_BITS)
     }
 }
 
+/// Typed logical handle owned by exactly one graph-construction attempt.
+///
+/// The packed identity deliberately excludes SSA metadata: aliases receive a
+/// distinct node index, while their semantic generation lives on the
+/// corresponding [`ResourceRecord`]. Keeping the handle to one non-zero word
+/// also preserves the null niche for `Option<ResourceNodeId<_>>`.
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceNodeId<T: GraphResourceType> {
     raw: ErasedResourceNodeId,
@@ -52,21 +122,6 @@ pub struct ResourceNodeId<T: GraphResourceType> {
 }
 
 impl<T: GraphResourceType> ResourceNodeId<T> {
-    #[inline]
-    #[must_use]
-    pub const fn new(index: u32, version: u32) -> Self {
-        Self {
-            raw: ErasedResourceNodeId::new(index, version),
-            _marker: PhantomData,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn from_index(index: u32) -> Self {
-        Self::new(index, 0)
-    }
-
     #[inline]
     #[must_use]
     pub(crate) const fn from_erased(raw: ErasedResourceNodeId) -> Self {
@@ -88,10 +143,16 @@ impl<T: GraphResourceType> ResourceNodeId<T> {
         self.raw.index()
     }
 
+    /// Test-only fabrication for isolated ID-store tests. Runtime graph code
+    /// cannot construct an ID without the current attempt token.
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub const fn version(self) -> u32 {
-        self.raw.version()
+    pub(crate) const fn for_test(index: u32, attempt_discriminator: u32) -> Self {
+        Self::from_erased(ErasedResourceNodeId::from_parts(
+            GraphAttemptId::new(attempt_discriminator as u64 + 1),
+            index,
+        ))
     }
 }
 
@@ -563,6 +624,10 @@ pub struct ResourceRecord {
     pub last_use: usize,
     pub physical_index: Option<usize>,
 
+    /// Logical SSA generation. Node identity deliberately excludes this
+    /// semantic metadata so the hot handle remains one packed machine word.
+    pub(crate) ssa_version: u32,
+
     pub kind: ResourceKind,
 
     /// If this resource is a versioned alias produced by
@@ -574,6 +639,12 @@ pub struct ResourceRecord {
 }
 
 impl ResourceRecord {
+    #[inline]
+    #[must_use]
+    pub const fn ssa_version(&self) -> u32 {
+        self.ssa_version
+    }
+
     /// Number of logical read edges that currently target this resource.
     ///
     /// This is an edge count, not a unique-pass count: repeated reads declared
@@ -674,6 +745,33 @@ impl ResourceRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_node_id_is_one_word_and_preserves_the_option_niche() {
+        assert_eq!(std::mem::size_of::<ErasedResourceNodeId>(), 8);
+        assert_eq!(std::mem::size_of::<Option<ErasedResourceNodeId>>(), 8);
+        assert_eq!(std::mem::size_of::<TextureNodeId>(), 8);
+        assert_eq!(std::mem::size_of::<BufferNodeId>(), 8);
+        assert_eq!(std::mem::size_of::<Option<TextureNodeId>>(), 8);
+        assert_eq!(std::mem::size_of::<Option<BufferNodeId>>(), 8);
+    }
+
+    #[test]
+    fn packed_resource_node_id_enforces_attempt_and_index_limits() {
+        let attempt = GraphAttemptId::new(GraphAttemptId::MAX);
+        let id = ErasedResourceNodeId::from_parts(attempt, ErasedResourceNodeId::MAX_INDEX);
+        assert_eq!(id.attempt(), attempt);
+        assert_eq!(id.index(), ErasedResourceNodeId::MAX_INDEX);
+
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _ =
+                    ErasedResourceNodeId::from_parts(attempt, ErasedResourceNodeId::MAX_INDEX + 1);
+            })
+            .is_err(),
+            "the 20-bit index field must fail fast instead of wrapping"
+        );
+    }
 
     #[test]
     fn test_buffer_desc_rounds_to_power_of_two() {

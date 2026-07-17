@@ -790,7 +790,7 @@ impl<'a> PassNode<'a> for BloomUpsampleNode<'a> {
         };
         self.pipeline_id = Some(resources.pipeline_id);
         if self.upload_params {
-            ctx.queue.write_buffer(
+            ctx.queue_writes.write_buffer(
                 ctx.views.get_buffer(self.params_buffer),
                 0,
                 bytemuck::bytes_of(&self.uniforms),
@@ -851,7 +851,7 @@ impl<'a> PassNode<'a> for BloomCompositeNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         let resources = self.feature.ensure_composite_resources(ctx);
         self.pipeline_id = Some(resources.pipeline_id);
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.params_buffer),
             0,
             bytemuck::bytes_of(&self.uniforms),

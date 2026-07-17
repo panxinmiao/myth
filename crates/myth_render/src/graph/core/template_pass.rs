@@ -499,6 +499,33 @@ impl TemplatePassDescriptor {
             return (slots, 0);
         }
 
+        // Validate the complete descriptor before sorting or copying any
+        // binding recipe into the frame arena. Raw/tracked bindings are not
+        // graph-owned; typed logical IDs must belong to this exact attempt.
+        for binding in &bindings {
+            match binding.resource {
+                GraphBinding::Buffer(id) => {
+                    builder
+                        .graph
+                        .storage
+                        .validate_resource_node(id, "template-pass Buffer binding");
+                }
+                GraphBinding::Texture(id) => {
+                    builder
+                        .graph
+                        .storage
+                        .validate_resource_node(id, "template-pass Texture binding");
+                }
+                GraphBinding::TrackedBuffer(_)
+                | GraphBinding::TrackedTextureView(_)
+                | GraphBinding::TrackedSampler(_)
+                | GraphBinding::RawBuffer(_)
+                | GraphBinding::RawTextureView(_)
+                | GraphBinding::Sampler(_)
+                | GraphBinding::CommonSampler(_) => {}
+            }
+        }
+
         let mut sorted = bindings;
         sorted.sort_by_key(|binding| (binding.group, binding.binding));
 
@@ -546,6 +573,10 @@ impl TemplatePassDescriptor {
     where
         F: FnOnce(&mut TemplatePassBindingsBuilder<'a>),
     {
+        builder
+            .graph
+            .storage
+            .validate_resource_node(output_tex, "template fullscreen output");
         let mut binding_builder = TemplatePassBindingsBuilder::new();
         configure(&mut binding_builder);
         let (bind_groups, bind_group_count) =

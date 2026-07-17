@@ -55,7 +55,8 @@ pub(crate) use crate::core::gpu::environment::{
 pub(crate) use crate::core::gpu::geometry::GpuGeometry;
 pub(crate) use crate::core::gpu::material::{
     GpuMaterial, MaterialPipelineSnapshot, PlannedMaterialCandidateBatch,
-    PlannedMaterialCandidateId, PlannedMaterialTexture,
+    PlannedMaterialCandidateId, PlannedMaterialRecipe, PlannedMaterialRecipeCaptureError,
+    PlannedMaterialTexture,
 };
 #[cfg(test)]
 pub(crate) use crate::core::gpu::texture::snapshot_asset_texture;

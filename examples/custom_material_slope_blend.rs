@@ -148,7 +148,7 @@ pub struct SlopeBlendMaterial {
 impl SlopeBlendMaterial {
     #[must_use]
     pub fn with_height_range(self, start: f32, end: f32) -> Self {
-        let mut uniforms = self.uniforms.write();
+        let mut uniforms = self.uniforms_mut();
         uniforms.height_start = start;
         uniforms.height_end = end;
         drop(uniforms);

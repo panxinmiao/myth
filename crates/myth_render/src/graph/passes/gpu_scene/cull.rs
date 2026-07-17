@@ -17,7 +17,7 @@ use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::Tracked;
 use crate::core::gpu::binding_layout::{storage_buffer, uniform_buffer};
 use crate::graph::core::{
-    BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RenderGraph,
+    BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RdgQueueWrites, RenderGraph,
 };
 use crate::graph::gpu_scene::{GpuSceneActiveBatchDescriptor, GpuSceneActiveBatchSet};
 use crate::pipeline::{
@@ -364,7 +364,7 @@ fn fill_gpu_scene_multi_bin_cull_parameters(
 }
 
 fn upload_gpu_scene_multi_bin_cull_parameters(
-    queue: &wgpu::Queue,
+    queue_writes: &RdgQueueWrites<'_>,
     buffer: &wgpu::Buffer,
     layout: GpuSceneMultiBinCullParameterLayout,
     active_batches: &[GpuSceneMultiBinCullActiveBatch],
@@ -373,19 +373,20 @@ fn upload_gpu_scene_multi_bin_cull_parameters(
 ) {
     let size = NonZeroU64::new(layout.total_size)
         .expect("GPU Scene Cull packed parameter upload is empty");
-    let Some(mut upload) = queue.write_buffer_with(buffer, 0, size) else {
+    let Some(()) = queue_writes.with_buffer_write(buffer, 0, size, |mut upload| {
+        fill_gpu_scene_multi_bin_cull_parameters(
+            upload.slice(..),
+            layout,
+            active_batches,
+            views,
+            domain,
+        );
+    }) else {
         panic!(
             "GPU Scene Cull could not stage its {}-byte packed parameter upload",
             layout.total_size
         );
     };
-    fill_gpu_scene_multi_bin_cull_parameters(
-        upload.slice(..),
-        layout,
-        active_batches,
-        views,
-        domain,
-    );
 }
 
 /// Copy-only graph-build recipe for one constrained rigid indexed batch.
@@ -1214,7 +1215,7 @@ impl<'a> PassNode<'a> for GpuSceneCullNode<'a> {
         );
 
         let resources = self.feature.resources(ctx, self.mode);
-        ctx.queue.write_buffer(
+        ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.params_buffer),
             0,
             bytemuck::cast_slice(self.params),
@@ -1284,7 +1285,7 @@ impl<'a> PassNode<'a> for GpuSceneMultiBinCullNode<'a> {
             &ctx.device.limits(),
         );
         upload_gpu_scene_multi_bin_cull_parameters(
-            ctx.queue,
+            &ctx.queue_writes,
             ctx.views.get_buffer(self.parameter_buffer),
             self.parameter_layout,
             self.active_batches,

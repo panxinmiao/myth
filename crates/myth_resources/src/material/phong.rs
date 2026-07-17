@@ -68,6 +68,7 @@ impl PhongMaterial {
     #[must_use]
     pub fn with_emissive(self, color: Vec3, intensity: f32) -> Self {
         {
+            let _publication = self.publication.write();
             let mut u = self.uniforms.write();
             u.emissive = color;
             u.emissive_intensity = intensity;

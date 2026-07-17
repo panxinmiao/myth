@@ -80,7 +80,11 @@ impl MipmapFeature {
         needs_mipmap_generation: bool,
     ) -> TextureNodeId {
         ctx.graph.assert_topology_mutable();
-        let import = ctx.graph.storage.resources[imported.index() as usize]
+        let resource_index = ctx
+            .graph
+            .storage
+            .validate_resource_node(imported, "Asset Texture mip-chain construction");
+        let import = ctx.graph.storage.resources[resource_index]
             .asset_texture_import_id()
             .expect("asset texture chain target is not an asset import");
         if !needs_mipmap_generation {

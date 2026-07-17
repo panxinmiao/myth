@@ -29,7 +29,7 @@ pub(crate) use context::SceneDrawPrepareContext;
 pub use context::{
     BindGroupBuilder, BindableResource, ClusteredScreenBindings, ExecuteContext, ExtractContext,
     GraphBinding, PrepareContext, RawBufferBinding, RawSamplerBinding, RawTextureViewBinding,
-    ViewResolver, build_screen_bind_group,
+    RdgQueueWrites, ViewResolver, build_screen_bind_group,
 };
 #[cfg(feature = "rdg_bench_support")]
 pub use diagnostics::RdgDetailPhase;
@@ -79,6 +79,6 @@ pub use template_pass::{
     TemplatePassBindingsBuilder, TemplatePassDescriptor, TemplateShaderSource,
 };
 pub use types::{
-    Buffer, BufferDesc, BufferNodeId, GraphResourceType, RenderTargetOps, ResourceKind,
-    ResourceNodeId, ResourceRecord, Texture, TextureDesc, TextureNodeId,
+    Buffer, BufferDesc, BufferNodeId, GraphResourceType, RenderTargetOps, ResourceClass,
+    ResourceKind, ResourceNodeId, ResourceRecord, Texture, TextureDesc, TextureNodeId,
 };

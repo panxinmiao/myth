@@ -19,7 +19,7 @@ use rustc_hash::FxHashMap;
 use crate::core::gpu::snapshot_asset_texture_state;
 use crate::core::gpu::{
     AssetTextureSnapshot, MaterialPipelineSnapshot, PlannedMaterialCandidateBatch,
-    PlannedMaterialCandidateId, PlannedMaterialTexture,
+    PlannedMaterialCandidateId, PlannedMaterialRecipe, PlannedMaterialTexture,
 };
 use crate::core::{BindingInterfaceId, ResourceManager};
 
@@ -232,6 +232,9 @@ pub(crate) struct MaterialPlanStore {
     selected_texture_plan_ids: Vec<AssetTextureBatchId>,
     selected_texture_current: Vec<bool>,
     candidate_textures: Vec<PlannedMaterialTexture>,
+    /// One retained attempt-owned CPU recipe reused serially for every live
+    /// unique Material. Candidate owners copy only what survives this scratch.
+    candidate_recipe: PlannedMaterialRecipe,
     candidates: PlannedMaterialCandidateBatch,
     live_candidates: Vec<Option<PlannedMaterialCandidateId>>,
     candidate_current: Vec<bool>,
@@ -432,6 +435,7 @@ impl MaterialPlanStore {
             selected_texture_plan_ids: Vec::with_capacity(MATERIAL_PLAN_BASELINE),
             selected_texture_current: Vec::with_capacity(MATERIAL_PLAN_BASELINE),
             candidate_textures: Vec::with_capacity(MATERIAL_TEXTURE_SCRATCH_BASELINE),
+            candidate_recipe: PlannedMaterialRecipe::new(),
             candidates: PlannedMaterialCandidateBatch::new(),
             live_candidates: Vec::with_capacity(MATERIAL_PLAN_BASELINE),
             candidate_current: Vec::with_capacity(MATERIAL_PLAN_BASELINE),
@@ -482,6 +486,7 @@ impl MaterialPlanStore {
         debug_assert!(self.selected_texture_current.is_empty());
         debug_assert!(self.selected_texture_lookup.slots.is_empty());
         debug_assert!(self.candidate_textures.is_empty());
+        debug_assert_eq!(self.candidate_recipe.active_bytes(), 0);
         debug_assert!(self.candidates.is_empty());
         debug_assert!(self.live_candidates.is_empty());
         debug_assert!(self.candidate_current.is_empty());
@@ -552,8 +557,11 @@ impl MaterialPlanStore {
             }
             if self.snapshot_plans[snapshot_id.index()].is_none()
                 && !self.failed_snapshots[snapshot_id.index()]
+                && self
+                    .capture_snapshot_plan(asset_textures, snapshot_id, item)
+                    .is_err()
             {
-                self.capture_snapshot_plan(asset_textures, snapshot_id, item);
+                self.failed_snapshots[snapshot_id.index()] = true;
             }
         }
 
@@ -670,12 +678,14 @@ impl MaterialPlanStore {
         asset_textures: &mut AssetTextureBatch,
         snapshot_id: MaterialAssetSnapshotId,
         item: &ExtractedRenderItem,
-    ) {
+    ) -> Result<(), crate::core::gpu::PlannedMaterialRecipeCaptureError> {
         let Some(loaded) = self.asset_snapshots[snapshot_id.index()].loaded() else {
-            self.failed_snapshots[snapshot_id.index()] = true;
-            return;
+            return Err(crate::core::gpu::PlannedMaterialRecipeCaptureError::EpochDrift);
         };
         let material = loaded.asset();
+        let Some(publication) = material.try_read_publication() else {
+            return Err(crate::core::gpu::PlannedMaterialRecipeCaptureError::PublicationBusy);
+        };
         let material_version = material.data.version();
         let key = MaterialPlanKey {
             handle: self.asset_snapshots[snapshot_id.index()].handle(),
@@ -684,8 +694,7 @@ impl MaterialPlanStore {
             material_version,
         };
         if !key.matches_item(item) {
-            self.failed_snapshots[snapshot_id.index()] = true;
-            return;
+            return Err(crate::core::gpu::PlannedMaterialRecipeCaptureError::EpochDrift);
         }
 
         let texture_plan_start = self.texture_sources.len();
@@ -698,9 +707,11 @@ impl MaterialPlanStore {
         // orphan Texture requests to the shared batch.
         if material.data.version() != material_version {
             self.texture_sources.truncate(texture_plan_start);
-            self.failed_snapshots[snapshot_id.index()] = true;
-            return;
+            return Err(crate::core::gpu::PlannedMaterialRecipeCaptureError::EpochDrift);
         }
+        // No Asset Texture lookup or request may extend the Material's
+        // coherent topology read window.
+        drop(publication);
 
         debug_assert_eq!(self.texture_plan_ids.len(), texture_plan_start);
         for &source in &self.texture_sources[texture_plan_start..] {
@@ -728,6 +739,7 @@ impl MaterialPlanStore {
                 .replace(id)
                 .is_none()
         );
+        Ok(())
     }
 
     #[inline]
@@ -879,6 +891,7 @@ impl MaterialPlanStore {
         self.selected_texture_current.clear();
         self.live_candidates.clear();
         self.candidate_current.clear();
+        debug_assert_eq!(self.candidate_recipe.active_bytes(), 0);
         debug_assert!(self.candidates.is_empty());
         self.selected_texture_lookup.begin();
         for &source in live_sources {
@@ -925,7 +938,11 @@ impl MaterialPlanStore {
                 continue;
             }
             let id = self.live_plans[live_index];
-            let Some(material) = self.material_owner(id) else {
+            let snapshot_id = self.plan_snapshots[id.index()];
+            let Some(material) = self.asset_snapshots[snapshot_id.index()]
+                .loaded()
+                .map(myth_assets::LoadedAssetSnapshot::asset)
+            else {
                 self.selected_current[live_index] = false;
                 continue;
             };
@@ -945,18 +962,6 @@ impl MaterialPlanStore {
             let key = record.key;
             let texture_plan_range = record.texture_plan_range.clone();
 
-            let pipeline_snapshot = resource_manager
-                .exact_material_pipeline_snapshot(
-                    key.handle,
-                    key.asset_version,
-                    key.asset_identity,
-                    key.material_version,
-                )
-                .unwrap_or_else(|| Arc::new(MaterialPipelineSnapshot::capture(material)));
-            if material.data.version() != key.material_version {
-                self.selected_current[live_index] = false;
-                continue;
-            }
             self.candidate_textures.clear();
             for (&source, &texture) in self.texture_sources[texture_plan_range.clone()]
                 .iter()
@@ -968,25 +973,43 @@ impl MaterialPlanStore {
                     physical: texture.and_then(|texture| asset_textures.physical_binding(texture)),
                 });
             }
-            let snapshot_id = self.plan_snapshots[id.index()];
-            let material = self.asset_snapshots[snapshot_id.index()]
-                .loaded()
-                .expect("live Material plan lost its retained owner")
-                .asset();
+            let (cached_pipeline, cached_canonical_stamp) = resource_manager
+                .exact_material_recipe_cache(
+                    key.handle,
+                    key.asset_version,
+                    key.asset_identity,
+                    key.material_version,
+                    &self.candidate_textures,
+                )
+                .map_or((None, None), |(pipeline, stamp)| (Some(pipeline), stamp));
+            if self
+                .candidate_recipe
+                .capture(
+                    material,
+                    key.material_version,
+                    texture_sources,
+                    cached_pipeline,
+                    cached_canonical_stamp,
+                )
+                .is_err()
+            {
+                self.selected_current[live_index] = false;
+                continue;
+            }
             let candidate = resource_manager.prepare_planned_material_candidate(
                 &mut self.candidates,
                 key.handle,
-                material,
                 key.asset_version,
                 key.asset_identity,
                 key.material_version,
-                &pipeline_snapshot,
+                &self.candidate_recipe,
                 &self.candidate_textures,
             );
-            // The candidate borrows the coherent Arc and clones it only on a
-            // real rebuild. Moving our sole warm-cache clone into the frame
-            // plan removes one per-unique increment/decrement pair.
-            self.plans[id.index()].pipeline = Some(pipeline_snapshot);
+            // Rebuild candidates clone this Arc into their unpublished owner;
+            // warm candidates do not. Move the recipe's sole remaining owner
+            // into the frame plan without another atomic increment/decrement.
+            self.plans[id.index()].pipeline = Some(self.candidate_recipe.take_pipeline_snapshot());
+            self.candidate_recipe.clear();
             debug_assert_eq!(candidate.index(), self.candidate_current.len());
             self.candidate_current.push(false);
             self.live_candidates[live_index] = Some(candidate);
@@ -1072,14 +1095,11 @@ impl MaterialPlanStore {
                         let final_epoch_is_current = asset_snapshots[snapshot_id.index()]
                             .loaded()
                             .is_some_and(|loaded| {
-                                loaded.asset().data.version()
-                                    == plans[id.index()].key.material_version
-                                    && candidates.canonical_binding_stamp(candidate).is_none_or(
-                                        |expected| {
-                                            loaded.asset().data.canonical_binding_stamp()
-                                                == Some(expected)
-                                        },
-                                    )
+                                material_publication_is_current(
+                                    loaded.asset(),
+                                    plans[id.index()].key.material_version,
+                                    candidates.canonical_binding_stamp(candidate),
+                                )
                             });
                         let current = candidate_current[candidate.index()]
                             && asset_is_current
@@ -1136,6 +1156,7 @@ impl MaterialPlanStore {
         }
 
         self.candidate_textures.clear();
+        self.candidate_recipe.clear();
         self.candidate_current.clear();
         self.live_candidates.clear();
         self.selected_texture_current.clear();
@@ -1200,6 +1221,7 @@ impl MaterialPlanStore {
         self.candidates.clear();
         self.candidate_current.clear();
         self.live_candidates.clear();
+        self.candidate_recipe.clear();
         self.candidate_textures.clear();
         self.selected_texture_current.clear();
         self.selected_texture_plan_ids.clear();
@@ -1245,6 +1267,11 @@ impl MaterialPlanStore {
             + vec_footprint(&self.selected_texture_plan_ids, MATERIAL_PLAN_BASELINE)
             + vec_footprint(&self.selected_texture_current, MATERIAL_PLAN_BASELINE)
             + vec_footprint(&self.candidate_textures, MATERIAL_TEXTURE_SCRATCH_BASELINE)
+            + CapacityUsage::new(
+                self.candidate_recipe.active_bytes(),
+                self.candidate_recipe.retained_bytes(),
+                PlannedMaterialRecipe::baseline_bytes(),
+            )
             + CapacityUsage::new(
                 self.candidates.active_bytes(),
                 self.candidates.retained_bytes(),
@@ -1383,6 +1410,7 @@ impl MaterialPlanStore {
             target_bytes,
             retained_bytes,
         );
+        self.candidate_recipe.trim_capacity();
         self.candidates.trim_capacity(target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(
             &mut self.live_candidates,
@@ -1463,6 +1491,7 @@ impl MaterialPlanStore {
             && self.selected_texture_current.is_empty()
             && self.selected_texture_lookup.slots.is_empty()
             && self.candidate_textures.is_empty()
+            && self.candidate_recipe.active_bytes() == 0
             && self.candidates.is_empty()
             && self.live_candidates.is_empty()
             && self.candidate_current.is_empty()
@@ -1607,6 +1636,22 @@ fn material_plan_is_current(
             })
 }
 
+/// Final non-blocking owner-local publication gate. This helper returns before
+/// the cache-side CAS runs, so neither a Material read guard nor mutable asset
+/// component lock can extend cache mutation/destructor work.
+fn material_publication_is_current(
+    material: &Material,
+    expected_version: u64,
+    expected_canonical_stamp: Option<myth_resources::material::CanonicalMaterialBindingStamp>,
+) -> bool {
+    let Some(_publication) = material.try_read_publication() else {
+        return false;
+    };
+    material.data.version() == expected_version
+        && expected_canonical_stamp
+            .is_none_or(|expected| material.data.canonical_binding_stamp() == Some(expected))
+}
+
 /// Validate the owner-local Material epoch and binding order against the
 /// already sealed cross-storage batch. This is the graph-publication path: it
 /// performs no per-binding AssetStorage query.
@@ -1617,6 +1662,9 @@ fn material_record_content_matches_batch(
     texture_plan_ids: &[Option<AssetTextureBatchId>],
     asset_textures: &AssetTextureBatch,
 ) -> bool {
+    let Some(_publication) = material.try_read_publication() else {
+        return false;
+    };
     if material.data.version() != record.key.material_version
         || texture_sources.len() != texture_plan_ids.len()
     {
@@ -1685,6 +1733,9 @@ fn material_record_content_is_current(
     record: &MaterialFrameRecord,
     textures: &[PlannedMaterialTexture],
 ) -> bool {
+    let Some(_publication) = material.try_read_publication() else {
+        return false;
+    };
     if material.data.version() != record.key.material_version {
         return false;
     }
@@ -1925,6 +1976,71 @@ mod tests {
             interface: None,
         };
         (material, record, textures)
+    }
+
+    #[test]
+    fn final_material_publication_gate_is_nonblocking_and_epoch_exact() {
+        let material = Material::new_unlit(glam::Vec4::ONE);
+        let version = material.data.version();
+        let stamp = material.data.canonical_binding_stamp();
+
+        let writer = material.publication_gate().write();
+        assert!(!material_publication_is_current(&material, version, stamp));
+        drop(writer);
+        assert!(material_publication_is_current(&material, version, stamp));
+
+        material
+            .as_unlit()
+            .expect("expected Unlit material")
+            .set_alpha_mode(AlphaMode::Blend);
+        assert!(!material_publication_is_current(&material, version, stamp));
+    }
+
+    #[test]
+    fn pregraph_topology_capture_fails_closed_while_material_writer_is_active() {
+        let assets = AssetServer::new();
+        let geometry = assets.geometries.add(Geometry::new());
+        let (_, geometry_version, geometry_identity) = assets
+            .geometries
+            .get_entry_with_identity(geometry)
+            .expect("geometry missing");
+        let material = assets.materials.add(Material::new_unlit(glam::Vec4::ONE));
+        let (owner, asset_version, asset_identity) = assets
+            .materials
+            .get_entry_with_identity(material)
+            .expect("material missing");
+        let material_version = owner.data.version();
+
+        let mut scene = ExtractedScene::new();
+        scene.render_items.push(extracted_item(
+            geometry,
+            geometry_version,
+            geometry_identity,
+            material,
+            asset_version,
+            asset_identity,
+            material_version,
+        ));
+        let mut render_lists = RenderLists::new();
+        render_lists.intern_frame_source(super::super::frame::ExtractedSourceId::from_index(0));
+        let mut geometry_frames = super::super::asset_frame::GeometryFrameStore::new();
+        geometry_frames.capture_visible(&assets, &scene, &render_lists);
+
+        let writer = owner.publication_gate().write();
+        let mut store = MaterialPlanStore::new();
+        let mut asset_textures = AssetTextureBatch::new();
+        store.capture(
+            &assets,
+            &scene,
+            &render_lists,
+            geometry_frames.eligibility(&scene, &render_lists),
+            &mut asset_textures,
+        );
+        drop(writer);
+
+        assert!(store.plans.is_empty());
+        assert_eq!(store.failed_snapshots, [true]);
+        assert!(store.source_plans.get(0).is_none());
     }
 
     #[test]
@@ -2881,15 +2997,25 @@ mod tests {
             .texture
             .as_ref()
             .map(|texture| texture.physical_binding());
+        let topology: Vec<_> = textures.iter().map(|texture| texture.source).collect();
+        let mut recipe = PlannedMaterialRecipe::new();
+        recipe
+            .capture(
+                &material_owner,
+                record.key.material_version,
+                &topology,
+                None,
+                None,
+            )
+            .expect("cold material recipe capture failed");
         let mut candidates = PlannedMaterialCandidateBatch::new();
         let candidate = resource_manager.prepare_planned_material_candidate(
             &mut candidates,
             record.key.handle,
-            &material_owner,
             record.key.asset_version,
             record.key.asset_identity,
             record.key.material_version,
-            record.pipeline.as_ref().unwrap(),
+            &recipe,
             &textures,
         );
         resource_manager.publish_planned_material_candidates(&mut candidates, &[true]);
@@ -2901,17 +3027,51 @@ mod tests {
         );
 
         let mut warm_candidates = PlannedMaterialCandidateBatch::new();
+        let (pipeline, canonical_stamp) = resource_manager
+            .exact_material_recipe_cache(
+                record.key.handle,
+                record.key.asset_version,
+                record.key.asset_identity,
+                record.key.material_version,
+                &textures,
+            )
+            .expect("published Material cache metadata missing");
+        assert!(canonical_stamp.is_some());
+        recipe
+            .capture(
+                &material_owner,
+                record.key.material_version,
+                &topology,
+                Some(pipeline),
+                canonical_stamp,
+            )
+            .expect("warm material recipe capture failed");
         let warm = resource_manager.prepare_planned_material_candidate(
             &mut warm_candidates,
             record.key.handle,
-            &material_owner,
             record.key.asset_version,
             record.key.asset_identity,
             record.key.material_version,
-            record.pipeline.as_ref().unwrap(),
+            &recipe,
             &textures,
         );
         assert!(warm_candidates.used_canonical_fast_path(warm));
         assert!(warm_candidates.reuses_existing(warm));
+
+        let mut changed_physical = textures.clone();
+        changed_physical[0].physical = None;
+        let (_, fast_stamp) = resource_manager
+            .exact_material_recipe_cache(
+                record.key.handle,
+                record.key.asset_version,
+                record.key.asset_identity,
+                record.key.material_version,
+                &changed_physical,
+            )
+            .expect("exact pipeline metadata should remain reusable");
+        assert!(
+            fast_stamp.is_none(),
+            "a changed Texture physical generation must force generic Group 1 preparation"
+        );
     }
 }

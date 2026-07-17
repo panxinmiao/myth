@@ -199,15 +199,17 @@ pub struct UiPassNode<'a> {
 impl<'a> PassNode<'a> for UiPassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         let device = ctx.device;
-        let queue = ctx.queue;
+        let queue_writes = &ctx.queue_writes;
 
         for (id, delta) in &self.pass.textures_delta.0.set {
-            self.pass.renderer.update_texture(device, queue, *id, delta);
+            self.pass
+                .renderer
+                .update_texture_rdg(device, queue_writes, *id, delta);
         }
 
-        self.pass.renderer.update_buffers(
+        self.pass.renderer.update_buffers_rdg(
             device,
-            queue,
+            queue_writes,
             &self.pass.clipped_primitives,
             &self.pass.screen_descriptor,
         );

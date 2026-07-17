@@ -161,12 +161,12 @@ impl OpaqueFeature {
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                     );
                     let specular_msaa = builder.create_texture("Specular_MRT_MSAA", msaa_spec_desc);
-                    (specular_msaa, Some(specular_single))
+                    (Some(specular_msaa), Some(specular_single))
                 } else {
-                    (specular_single, None)
+                    (Some(specular_single), None)
                 }
             } else {
-                (TextureNodeId::from_index(0), None)
+                (None, None)
             };
 
             let (material_tex, material_resolved) = if needs_material_data {
@@ -194,12 +194,12 @@ impl OpaqueFeature {
                     );
                     let material_msaa =
                         builder.create_texture("Material_MRT_MSAA", msaa_material_desc);
-                    (material_msaa, Some(material_single))
+                    (Some(material_msaa), Some(material_single))
                 } else {
-                    (material_single, None)
+                    (Some(material_single), None)
                 }
             } else {
-                (TextureNodeId::from_index(0), None)
+                (None, None)
             };
 
             // ── Read dependencies ──────────────────────────────────────
@@ -257,17 +257,9 @@ impl OpaqueFeature {
                 scene_submission,
             );
 
-            let specular_mrt = if needs_specular_data {
-                Some(specular_resolved.unwrap_or(specular_tex))
-            } else {
-                None
-            };
+            let specular_mrt = specular_resolved.or(specular_tex);
 
-            let material_mrt = if needs_material_data {
-                Some(material_resolved.unwrap_or(material_tex))
-            } else {
-                None
-            };
+            let material_mrt = material_resolved.or(material_tex);
 
             (
                 node,
@@ -295,9 +287,9 @@ pub struct OpaquePassNode {
     // ─── RDG Resource Slots ────────────────────────────────────────
     pub color_target: TextureNodeId,
     pub depth_target: TextureNodeId,
-    pub specular_tex: TextureNodeId,
+    pub specular_tex: Option<TextureNodeId>,
     pub specular_resolve_target: Option<TextureNodeId>,
-    pub material_tex: TextureNodeId,
+    pub material_tex: Option<TextureNodeId>,
     pub material_resolve_target: Option<TextureNodeId>,
 
     // ─── Push Parameters ───────────────────────────────────────────
@@ -325,9 +317,9 @@ impl OpaquePassNode {
         ssao_input: Option<TextureNodeId>,
         shadow_input: Option<TextureNodeId>,
         shadow_cube_input: Option<TextureNodeId>,
-        specular_tex: TextureNodeId,
+        specular_tex: Option<TextureNodeId>,
         specular_resolve_target: Option<TextureNodeId>,
-        material_tex: TextureNodeId,
+        material_tex: Option<TextureNodeId>,
         material_resolve_target: Option<TextureNodeId>,
         scene_lighting: ClusteredScreenBindings,
         scene_submission: SceneSubmissionPlanId,
@@ -382,9 +374,9 @@ impl<'a> PassNode<'a> for OpaquePassNode {
         // Specular MRT — may have been culled if no downstream consumer
         // (e.g. SSSS disabled).  `get_color_attachment` returns `None`
         // for dead resources, naturally shrinking the MRT footprint.
-        if self.needs_specular_data
+        if let Some(specular_tex) = self.specular_tex
             && let Some(att) = ctx.get_color_attachment(
-                self.specular_tex,
+                specular_tex,
                 RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
                 self.specular_resolve_target,
             )
@@ -392,9 +384,9 @@ impl<'a> PassNode<'a> for OpaquePassNode {
             color_attachments.push(Some(att));
         }
 
-        if self.needs_material_data
+        if let Some(material_tex) = self.material_tex
             && let Some(att) = ctx.get_color_attachment(
-                self.material_tex,
+                material_tex,
                 RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
                 self.material_resolve_target,
             )
