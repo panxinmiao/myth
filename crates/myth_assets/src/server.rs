@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
 
+#[cfg(feature = "3dgs")]
+use crate::io::OwnedAssetSource;
 use crate::io::{AssetReaderVariant, AssetSource};
 use crate::prefab::SharedPrefab;
 use crate::storage::AssetStorage;
@@ -611,7 +613,8 @@ impl AssetServer {
     #[cfg(feature = "3dgs")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn load_gaussian_ply(&self, source: impl AssetSource) -> GaussianCloudHandle {
-        let uri = source.uri().to_string();
+        let source = OwnedAssetSource::new(&source);
+        let uri = source.uri().into_owned();
         let uuid = Self::generate_asset_uuid("GaussianPly", &uri, "");
         let (handle, is_new) = self.gaussian_clouds.reserve_with_uuid(uuid);
         if !is_new {
@@ -623,7 +626,7 @@ impl AssetServer {
         let source_str = uri.clone();
 
         spawn_asset_task(async move {
-            let result = crate::load_gaussian_ply_from_source_async(uri).await;
+            let result = crate::load_gaussian_ply_from_source_async(source).await;
             let event = GaussianLoadEvent {
                 handle,
                 source: source_str,
@@ -644,7 +647,8 @@ impl AssetServer {
     #[cfg(feature = "gaussian-npz")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn load_gaussian_npz(&self, source: impl AssetSource) -> GaussianCloudHandle {
-        let uri = source.uri().to_string();
+        let source = OwnedAssetSource::new(&source);
+        let uri = source.uri().into_owned();
         let uuid = Self::generate_asset_uuid("GaussianNpz", &uri, "");
         let (handle, is_new) = self.gaussian_clouds.reserve_with_uuid(uuid);
         if !is_new {
@@ -656,7 +660,7 @@ impl AssetServer {
         let source_str = uri.clone();
 
         spawn_asset_task(async move {
-            let result = crate::load_gaussian_npz_from_source_async(uri).await;
+            let result = crate::load_gaussian_npz_from_source_async(source).await;
             let event = GaussianLoadEvent {
                 handle,
                 source: source_str,
@@ -677,7 +681,8 @@ impl AssetServer {
     #[cfg(feature = "gaussian-spz")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn load_gaussian_spz(&self, source: impl AssetSource) -> GaussianCloudHandle {
-        let uri = source.uri().to_string();
+        let source = OwnedAssetSource::new(&source);
+        let uri = source.uri().into_owned();
         let uuid = Self::generate_asset_uuid("GaussianSpz", &uri, "");
         let (handle, is_new) = self.gaussian_clouds.reserve_with_uuid(uuid);
         if !is_new {
@@ -689,11 +694,45 @@ impl AssetServer {
         let source_str = uri.clone();
 
         spawn_asset_task(async move {
-            let result = crate::load_gaussian_spz_from_source_async(uri).await;
+            let result = crate::load_gaussian_spz_from_source_async(source).await;
             let event = GaussianLoadEvent {
                 handle,
                 source: source_str,
                 result: result.map_err(|e| e.to_string()),
+            };
+            let _ = tx.send(event);
+        });
+
+        handle
+    }
+
+    /// Loads an official PlayCanvas SOG v2 asset, returning a handle immediately.
+    ///
+    /// `source` may name a bundled `.sog` archive or an unbundled `meta.json`.
+    /// The underlying I/O and decode run on a background task and completed
+    /// loads are promoted by [`process_loading_events`](Self::process_loading_events).
+    /// Duplicate requests for the same URI return the same handle.
+    #[cfg(feature = "gaussian-sog")]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn load_gaussian_sog(&self, source: impl AssetSource) -> GaussianCloudHandle {
+        let source = OwnedAssetSource::new(&source);
+        let uri = source.uri().into_owned();
+        let uuid = Self::generate_asset_uuid("GaussianSog", &uri, "");
+        let (handle, is_new) = self.gaussian_clouds.reserve_with_uuid(uuid);
+        if !is_new {
+            return handle;
+        }
+
+        self.begin_background_load();
+        let tx = self.loading.gaussian_channel.sender();
+        let source_str = uri.clone();
+
+        spawn_asset_task(async move {
+            let result = crate::load_gaussian_sog_from_source_async(source).await;
+            let event = GaussianLoadEvent {
+                handle,
+                source: source_str,
+                result: result.map_err(|error| error.to_string()),
             };
             let _ = tx.send(event);
         });
@@ -745,7 +784,7 @@ impl AssetServer {
     /// Processes all completed background loads (images and prefabs),
     /// promoting `Loading` slots to `Loaded` (or `Failed`).
     ///
-    /// This is called automatically by [`Engine::update`] each frame.
+    /// This is called automatically by the engine's `Engine::update` each frame.
     pub fn process_loading_events(&self) {
         // Drain image completions.
         while let Ok(event) = self.loading.image_channel.rx.try_recv() {
@@ -967,6 +1006,18 @@ impl AssetServer {
         Ok(handle)
     }
 
+    /// Asynchronously loads an official PlayCanvas SOG v2 asset and waits
+    /// for it to finish decoding.
+    #[cfg(feature = "gaussian-sog")]
+    pub async fn load_gaussian_sog_async(
+        &self,
+        source: impl AssetSource,
+    ) -> Result<GaussianCloudHandle> {
+        let handle = self.load_gaussian_sog(source);
+        self.wait_for_gaussian_cloud(handle).await?;
+        Ok(handle)
+    }
+
     /// Loads a 2D texture from raw bytes.
     ///
     /// Bytes-based loads cannot be URI-deduplicated, but still honour the
@@ -1113,7 +1164,7 @@ impl AssetServer {
     /// Invalidates a cached texture so a fresh reload can be dispatched.
     ///
     /// Use this when the underlying file has been replaced on disk (same URI
-    /// but different content). The next call to [`load_texture`] with the
+    /// but different content). The next call to [`load_texture`](Self::load_texture) with the
     /// same parameters will trigger a new background I/O task.
     pub fn invalidate_texture(&self, type_tag: &str, uri: &str, params: &str) {
         let uuid = Self::generate_asset_uuid(type_tag, uri, params);

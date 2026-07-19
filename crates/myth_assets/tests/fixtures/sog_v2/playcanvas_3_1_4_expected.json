@@ -1,0 +1,8 @@
+{
+  "generator": "splat-transform v3.1.4",
+  "count": 16,
+  "sh_degree": 0,
+  "antialias": false,
+  "aabb_min": [-1.0, 0.0, -2.0],
+  "aabb_max": [2.0, 0.0, 1.0]
+}

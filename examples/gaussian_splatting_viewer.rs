@@ -1,9 +1,9 @@
 //! [gallery]
 //! name = "3D Gaussian Splatting Viewer"
 //! category = "Gaussian Splatting"
-//! description = "Interactive 3DGS viewer with a bundled startup cloud and custom NPZ/PLY/SPZ loading."
+//! description = "Interactive 3DGS viewer with a bundled startup cloud and custom NPZ/PLY/SPZ/SOG loading."
 //! order = 520
-//! features = ["3dgs", "gaussian-npz", "gaussian-spz"]
+//! features = ["3dgs", "gaussian-npz", "gaussian-spz", "gaussian-sog"]
 //!
 
 use std::any::Any;
@@ -38,6 +38,7 @@ enum CloudFormat {
     Npz,
     Ply,
     Spz,
+    Sog,
 }
 
 impl CloudFormat {
@@ -51,6 +52,7 @@ impl CloudFormat {
             Some("npz") => Some(Self::Npz),
             Some("ply") => Some(Self::Ply),
             Some("spz") => Some(Self::Spz),
+            Some("sog") => Some(Self::Sog),
             _ => None,
         }
     }
@@ -68,6 +70,7 @@ impl CloudFormat {
             Self::Npz => assets.load_gaussian_npz(path),
             Self::Ply => assets.load_gaussian_ply(path),
             Self::Spz => assets.load_gaussian_spz(path),
+            Self::Sog => assets.load_gaussian_sog(path),
         }
     }
 
@@ -81,6 +84,7 @@ impl CloudFormat {
             Self::Npz => myth::load_gaussian_npz(Cursor::new(data))?,
             Self::Ply => myth::load_gaussian_ply(Cursor::new(data))?,
             Self::Spz => myth::load_gaussian_spz(Cursor::new(data))?,
+            Self::Sog => myth::load_gaussian_sog(Cursor::new(data))?,
         };
 
         Ok(assets.gaussian_clouds.add(cloud))
@@ -290,7 +294,7 @@ impl GaussianSplattingDemo {
             .show(ctx, |ui| {
                 ui.label("Bundled startup cloud: examples/assets/3dgs/point_cloud.npz");
 
-                if ui.button("Open .npz / .ply / .spz...").clicked() {
+                if ui.button("Open .npz / .ply / .spz / .sog...").clicked() {
                     self.open_cloud_file(assets.clone());
                 }
 
@@ -313,7 +317,7 @@ impl GaussianSplattingDemo {
                 ui.separator();
                 ui.label("Orbit: drag mouse");
                 ui.label("Zoom: mouse wheel / touchpad");
-                ui.label("You can also drag a .npz, .ply, or .spz file into the window.");
+                ui.label("You can also drag a .npz, .ply, .spz, or .sog file into the window.");
 
                 #[cfg(target_arch = "wasm32")]
                 ui.label("Web build supports file picker and in-window drop.");
@@ -325,7 +329,7 @@ impl GaussianSplattingDemo {
 
         execute_future(async move {
             let file = rfd::AsyncFileDialog::new()
-                .add_filter("3D Gaussian Splatting", &["npz", "ply", "spz"])
+                .add_filter("3D Gaussian Splatting", &["npz", "ply", "spz", "sog"])
                 .pick_file()
                 .await;
 
@@ -357,7 +361,7 @@ impl GaussianSplattingDemo {
             painter.text(
                 screen_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop .npz / .ply / .spz file here",
+                "Drop .npz / .ply / .spz / .sog file here",
                 egui::FontId::proportional(28.0),
                 egui::Color32::WHITE,
             );

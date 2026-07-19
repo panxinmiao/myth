@@ -47,7 +47,8 @@ function sidebarEn() {
         { text: 'Render Paths & Frame Composer', link: '/architecture/rendering-pipeline' },
         { text: 'Render Graph', link: '/architecture/render-graph' },
         { text: 'Async Asset Pipeline', link: '/architecture/asset-pipeline' },
-        { text: 'Material System', link: '/architecture/material-system' }
+        { text: 'Material System', link: '/architecture/material-system' },
+        { text: 'Gaussian Runtime', link: '/architecture/gaussian-runtime' }
       ]
     },
     {
@@ -87,7 +88,8 @@ function sidebarZh() {
         { text: '渲染路径与帧合成', link: '/zh/architecture/rendering-pipeline' },
         { text: 'Render Graph 渲染图', link: '/zh/architecture/render-graph' },
         { text: '异步资源与加载管线', link: '/zh/architecture/asset-pipeline' },
-        { text: '高性能材质系统', link: '/zh/architecture/material-system' }
+        { text: '高性能材质系统', link: '/zh/architecture/material-system' },
+        { text: 'Gaussian Runtime 架构', link: '/zh/architecture/gaussian-runtime' }
       ]
     },
     {

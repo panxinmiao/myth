@@ -243,6 +243,7 @@ pub(crate) fn pack2x16float(a: f32, b: f32) -> u32 {
 ///
 /// Returns an error if the file is not a valid binary PLY, or if required
 /// vertex properties are missing.
+#[allow(clippy::many_single_char_names)]
 pub fn load_gaussian_ply<R: Read + Seek>(reader: R) -> Result<GaussianCloud> {
     let mut buf = BufReader::new(reader);
     let header = parse_header(&mut buf)?;

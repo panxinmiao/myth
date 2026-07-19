@@ -7,6 +7,18 @@ use std::sync::Arc;
 #[cfg(feature = "http")]
 use myth_core::AssetError;
 use myth_core::{Error, Result};
+#[cfg(all(not(target_arch = "wasm32"), feature = "gaussian-sog"))]
+use tokio::io::AsyncReadExt;
+
+#[cfg(all(
+    feature = "gaussian-sog",
+    any(not(target_arch = "wasm32"), feature = "http")
+))]
+fn size_limit_error(uri: &str, actual: u64, max_bytes: u64) -> Error {
+    Error::Asset(myth_core::AssetError::InvalidData(format!(
+        "asset '{uri}' has {actual} bytes, exceeding the {max_bytes} byte limit"
+    )))
+}
 
 /// Asset reader trait.
 /// Supports asynchronous reading of local files and network resources.
@@ -42,6 +54,35 @@ impl FileAssetReader {
     #[must_use]
     pub fn root_path(&self) -> &Path {
         &self.root_path
+    }
+
+    #[cfg(feature = "gaussian-sog")]
+    async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let path = self.root_path.join(uri);
+        let file = tokio::fs::File::open(&path).await?;
+        let declared_size = file.metadata().await?.len();
+        if declared_size > max_bytes {
+            return Err(size_limit_error(uri, declared_size, max_bytes));
+        }
+
+        let initial_capacity = usize::try_from(declared_size.min(1024 * 1024)).map_err(|_| {
+            Error::Asset(myth_core::AssetError::InvalidData(format!(
+                "asset '{uri}' size does not fit in usize"
+            )))
+        })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(initial_capacity).map_err(|error| {
+            Error::Asset(myth_core::AssetError::InvalidData(format!(
+                "unable to allocate bounded read for asset '{uri}': {error}"
+            )))
+        })?;
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(size_limit_error(uri, bytes.len() as u64, max_bytes));
+        }
+        Ok(bytes)
     }
 }
 
@@ -93,25 +134,59 @@ impl HttpAssetReader {
     pub fn root_url(&self) -> &url::Url {
         &self.root_url
     }
+
+    fn resolve_url(&self, uri: &str) -> Result<url::Url> {
+        let inherit_query = !uri.starts_with('/') && url::Url::parse(uri).is_err();
+        let mut url = self
+            .root_url
+            .join(uri)
+            .map_err(|e| Error::Asset(AssetError::Format(format!("URL join error: {e}"))))?;
+        if inherit_query && url.query().is_none() {
+            url.set_query(self.root_url.query());
+        }
+        Ok(url)
+    }
+
+    async fn fetch_response(&self, uri: &str) -> Result<ehttp::Response> {
+        let url = self.resolve_url(uri)?;
+        let request = ehttp::Request::get(url.as_str());
+        let response = ehttp::fetch_async(request)
+            .await
+            .map_err(|e| Error::Asset(AssetError::Network(e)))?;
+        if !response.ok {
+            return Err(Error::Asset(AssetError::HttpResponse {
+                status: response.status,
+            }));
+        }
+        Ok(response)
+    }
+
+    #[cfg(feature = "gaussian-sog")]
+    async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let response = self.fetch_response(uri).await?;
+        if let Some(content_length) = response
+            .headers
+            .get("content-length")
+            .and_then(|value| value.parse::<u64>().ok())
+            && content_length > max_bytes
+        {
+            return Err(size_limit_error(uri, content_length, max_bytes));
+        }
+        if response.bytes.len() as u64 > max_bytes {
+            return Err(size_limit_error(
+                uri,
+                response.bytes.len() as u64,
+                max_bytes,
+            ));
+        }
+        Ok(response.bytes)
+    }
 }
 
 #[cfg(feature = "http")]
 impl AssetReader for HttpAssetReader {
     async fn read_bytes(&self, uri: &str) -> Result<Vec<u8>> {
-        let url = self
-            .root_url
-            .join(uri)
-            .map_err(|e| Error::Asset(AssetError::Format(format!("URL join error: {e}"))))?;
-        let request = ehttp::Request::get(url.as_str());
-        let resp = ehttp::fetch_async(request)
-            .await
-            .map_err(|e| Error::Asset(AssetError::Network(e)))?;
-        if !resp.ok {
-            return Err(Error::Asset(AssetError::HttpResponse {
-                status: resp.status,
-            }));
-        }
-        Ok(resp.bytes)
+        Ok(self.fetch_response(uri).await?.bytes)
     }
 }
 
@@ -218,6 +293,28 @@ impl AssetReaderVariant {
             )),
         }
     }
+
+    /// Reads an asset while enforcing a caller-supplied encoded byte limit.
+    ///
+    /// Native file reads are capped while streaming from disk. The current
+    /// `ehttp` transport returns a complete response body, so HTTP/WASM can
+    /// validate declared and actual sizes but cannot prevent the transport's
+    /// own response allocation; streamed assets need a bounded transport.
+    #[cfg(feature = "gaussian-sog")]
+    pub(crate) async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+        let _ = (uri, max_bytes);
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(reader) => reader.read_bytes_limited(uri, max_bytes).await,
+            #[cfg(feature = "http")]
+            Self::Http(reader) => reader.read_bytes_limited(uri, max_bytes).await,
+            #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+            Self::Unsupported => Err(Error::Platform(
+                myth_core::PlatformError::FeatureNotEnabled("http".to_string()),
+            )),
+        }
+    }
 }
 
 pub trait AssetSource: std::fmt::Debug + Send + Sync {
@@ -226,6 +323,41 @@ pub trait AssetSource: std::fmt::Debug + Send + Sync {
     fn filename(&self) -> Option<Cow<'_, str>>;
 
     fn is_http(&self) -> bool;
+}
+
+/// Owned snapshot of an [`AssetSource`] for background asset tasks.
+#[cfg(feature = "3dgs")]
+#[derive(Clone, Debug)]
+pub(crate) struct OwnedAssetSource {
+    uri: String,
+    filename: Option<String>,
+    is_http: bool,
+}
+
+#[cfg(feature = "3dgs")]
+impl OwnedAssetSource {
+    pub(crate) fn new(source: &impl AssetSource) -> Self {
+        Self {
+            uri: source.uri().into_owned(),
+            filename: source.filename().map(Cow::into_owned),
+            is_http: source.is_http(),
+        }
+    }
+}
+
+#[cfg(feature = "3dgs")]
+impl AssetSource for OwnedAssetSource {
+    fn uri(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.uri)
+    }
+
+    fn filename(&self) -> Option<Cow<'_, str>> {
+        self.filename.as_deref().map(Cow::Borrowed)
+    }
+
+    fn is_http(&self) -> bool {
+        self.is_http
+    }
 }
 
 impl AssetSource for str {
@@ -337,5 +469,72 @@ impl AssetSource for &PathBuf {
 
     fn is_http(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "3dgs")]
+    use std::borrow::Cow;
+
+    #[cfg(feature = "3dgs")]
+    use super::{AssetSource, OwnedAssetSource};
+
+    #[cfg(feature = "http")]
+    use super::HttpAssetReader;
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn signed_http_source_query_is_inherited_only_by_relative_assets() {
+        let reader =
+            HttpAssetReader::new("https://example.com/scenes/meta.json?token=abc&v=1").unwrap();
+
+        assert_eq!(
+            reader.resolve_url("means_l.webp").unwrap().as_str(),
+            "https://example.com/scenes/means_l.webp?token=abc&v=1"
+        );
+        assert_eq!(
+            reader.resolve_url("means_l.webp?part=2").unwrap().as_str(),
+            "https://example.com/scenes/means_l.webp?part=2"
+        );
+        assert_eq!(
+            reader
+                .resolve_url("https://cdn.example.net/means_l.webp")
+                .unwrap()
+                .as_str(),
+            "https://cdn.example.net/means_l.webp"
+        );
+        assert_eq!(
+            reader.resolve_url("/shared/means_l.webp").unwrap().as_str(),
+            "https://example.com/shared/means_l.webp"
+        );
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[derive(Debug)]
+    struct CustomSource;
+
+    #[cfg(feature = "3dgs")]
+    impl AssetSource for CustomSource {
+        fn uri(&self) -> Cow<'_, str> {
+            Cow::Borrowed("opaque-source-identity")
+        }
+
+        fn filename(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed("meta.json"))
+        }
+
+        fn is_http(&self) -> bool {
+            true
+        }
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn owned_source_preserves_custom_background_task_semantics() {
+        let source = OwnedAssetSource::new(&CustomSource);
+        assert_eq!(source.uri(), "opaque-source-identity");
+        assert_eq!(source.filename().as_deref(), Some("meta.json"));
+        assert!(source.is_http());
     }
 }

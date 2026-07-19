@@ -43,7 +43,7 @@ zip = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = ["fs", "rt-multi-thread", "time", "macros"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "time", "macros"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
@@ -64,6 +64,7 @@ gltf-meshopt = ["gltf", "dep:meshopt"]
 http = ["dep:ehttp", "dep:url"]
 gaussian-npz = ["3dgs", "dep:zip"]
 gaussian-spz = ["3dgs", "dep:zstd"]
+gaussian-sog = ["3dgs", "dep:zip"]
 
 [lints]
 workspace = true

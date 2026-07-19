@@ -42,6 +42,8 @@ pub use io::FileAssetReader;
 #[cfg(feature = "http")]
 pub use io::HttpAssetReader;
 
+#[cfg(feature = "gaussian-sog")]
+use futures::{StreamExt as _, TryStreamExt as _};
 use myth_core::{AssetError, Error, Result};
 use myth_resources::image::{Image, ImageDimension, PixelFormat};
 use myth_resources::texture::TextureSampler;
@@ -292,4 +294,135 @@ pub fn load_gaussian_spz_from_source(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
     server::get_asset_runtime().block_on(load_gaussian_spz_from_source_async(source))
+}
+
+/// Loads an official PlayCanvas SOG v2 asset using [`AssetReader`].
+///
+/// `source` may name either a bundled `.sog` ZIP archive or an unbundled
+/// `meta.json`. For unbundled assets, the image streams referenced by the
+/// metadata are fetched concurrently relative to the metadata URI.
+///
+/// Bundles must be self-contained. Unbundled metadata may reference safe
+/// relative stream paths only, and stream images must be lossless WebP or PNG.
+/// This compatibility path does not follow absolute/external fallback URLs.
+#[cfg(feature = "gaussian-sog")]
+pub async fn load_gaussian_sog_from_source_async(
+    source: impl io::AssetSource,
+) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
+    let uri = source.uri().into_owned();
+    let filename = source
+        .filename()
+        .unwrap_or(Cow::Borrowed("unknown"))
+        .into_owned();
+    let reader = AssetReaderVariant::new(&source)?;
+    let extension = Path::new(&filename)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str);
+    let archive_filename = extension.is_some_and(|value| value.eq_ignore_ascii_case("sog"));
+    let source_limit = if extension.is_some_and(|value| value.eq_ignore_ascii_case("json")) {
+        loaders::sog::MAX_SOG_METADATA_BYTES
+    } else {
+        loaders::sog::MAX_SOG_ARCHIVE_BYTES
+    };
+    let bytes = reader
+        .read_bytes_limited(&filename, source_limit)
+        .await
+        .map_err(|error| {
+            Error::Asset(AssetError::Format(format!(
+                "Failed to read Gaussian SOG '{uri}': {error}"
+            )))
+        })?;
+
+    let is_archive = archive_filename
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08");
+
+    if is_archive {
+        #[cfg(not(target_arch = "wasm32"))]
+        let cloud =
+            tokio::task::spawn_blocking(move || loaders::load_gaussian_sog(Cursor::new(bytes)))
+                .await
+                .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+
+        #[cfg(target_arch = "wasm32")]
+        let cloud = loaders::load_gaussian_sog(Cursor::new(bytes));
+
+        return cloud.map_err(|error| {
+            Error::Asset(AssetError::Format(format!(
+                "Failed to parse bundled Gaussian SOG '{uri}': {error}"
+            )))
+        });
+    }
+
+    let meta = loaders::sog::parse_gaussian_sog_meta(&bytes).map_err(|error| {
+        Error::Asset(AssetError::Format(format!(
+            "Failed to parse Gaussian SOG metadata '{uri}': {error}"
+        )))
+    })?;
+    let stream_files = meta
+        .stream_files()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let stream_count = stream_files.len();
+    let (streams, _) = futures::stream::iter(stream_files.into_iter().map(|stream_file| {
+        let reader = reader.clone();
+        let uri = uri.clone();
+        async move {
+            let bytes = reader
+                .read_bytes_limited(&stream_file, loaders::sog::MAX_SOG_ENCODED_STREAM_BYTES)
+                .await
+                .map_err(|error| {
+                    Error::Asset(AssetError::Format(format!(
+                        "Failed to read Gaussian SOG stream '{stream_file}' for '{uri}': {error}"
+                    )))
+                })?;
+            Ok::<_, Error>((stream_file, bytes))
+        }
+    }))
+    .buffer_unordered(3)
+    .try_fold(
+        (Vec::with_capacity(stream_count), 0u64),
+        |(mut streams, total), (stream_file, bytes)| async move {
+            let next_total = total.checked_add(bytes.len() as u64).ok_or_else(|| {
+                Error::Asset(AssetError::Format(
+                    "Gaussian SOG stream byte total overflowed".to_string(),
+                ))
+            })?;
+            if next_total > loaders::sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES {
+                return Err(Error::Asset(AssetError::Format(format!(
+                    "Gaussian SOG streams have {next_total} encoded bytes, exceeding the {} byte limit",
+                    loaders::sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES
+                ))));
+            }
+            streams.push((stream_file, bytes));
+            Ok((streams, next_total))
+        },
+    )
+    .await?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let cloud = tokio::task::spawn_blocking(move || {
+        loaders::sog::decode_gaussian_sog_streams(meta, streams)
+    })
+    .await
+    .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+
+    #[cfg(target_arch = "wasm32")]
+    let cloud = loaders::sog::decode_gaussian_sog_streams(meta, streams);
+
+    cloud.map_err(|error| {
+        Error::Asset(AssetError::Format(format!(
+            "Failed to decode Gaussian SOG '{uri}': {error}"
+        )))
+    })
+}
+
+/// Native blocking wrapper around [`load_gaussian_sog_from_source_async`].
+#[cfg(all(feature = "gaussian-sog", not(target_arch = "wasm32")))]
+pub fn load_gaussian_sog_from_source(
+    source: impl io::AssetSource,
+) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
+    server::get_asset_runtime().block_on(load_gaussian_sog_from_source_async(source))
 }

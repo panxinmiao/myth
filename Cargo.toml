@@ -274,7 +274,7 @@ required-features = ["3dgs", "gaussian-npz"]
 
 [[example]]
 name = "gaussian_splatting_viewer"
-required-features = ["3dgs", "gaussian-npz", "gaussian-spz"]
+required-features = ["3dgs", "gaussian-npz", "gaussian-spz", "gaussian-sog"]
 
 [features]
 default = ["winit", "gltf", "http", "advanced_noise"]
@@ -289,6 +289,7 @@ gltf = ["myth_assets/gltf"]
 3dgs = ["myth_resources/3dgs", "myth_scene/3dgs", "myth_assets/3dgs", "myth_render/3dgs"]
 gaussian-npz = ["3dgs", "myth_assets/gaussian-npz"]
 gaussian-spz = ["3dgs", "myth_assets/gaussian-spz"]
+gaussian-sog = ["3dgs", "myth_assets/gaussian-sog"]
 rdg_inspector = ["myth_render/rdg_inspector"]
 rdg_bench_support = ["myth_render/rdg_bench_support"]
 egui = ["dep:myth_egui"]

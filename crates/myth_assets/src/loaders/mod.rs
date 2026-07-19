@@ -17,3 +17,8 @@ pub use npz::load_gaussian_npz;
 pub mod spz;
 #[cfg(feature = "gaussian-spz")]
 pub use spz::load_gaussian_spz;
+
+#[cfg(feature = "gaussian-sog")]
+pub mod sog;
+#[cfg(feature = "gaussian-sog")]
+pub use sog::load_gaussian_sog;

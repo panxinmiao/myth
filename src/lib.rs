@@ -241,6 +241,10 @@ pub use myth_assets::load_gaussian_npz_from_source_async;
 pub use myth_assets::load_gaussian_ply_from_source;
 #[cfg(feature = "3dgs")]
 pub use myth_assets::load_gaussian_ply_from_source_async;
+#[cfg(all(feature = "gaussian-sog", not(target_arch = "wasm32")))]
+pub use myth_assets::load_gaussian_sog_from_source;
+#[cfg(feature = "gaussian-sog")]
+pub use myth_assets::load_gaussian_sog_from_source_async;
 #[cfg(all(feature = "gaussian-spz", not(target_arch = "wasm32")))]
 pub use myth_assets::load_gaussian_spz_from_source;
 #[cfg(feature = "gaussian-spz")]
@@ -249,6 +253,8 @@ pub use myth_assets::load_gaussian_spz_from_source_async;
 pub use myth_assets::loaders::npz::load_gaussian_npz;
 #[cfg(feature = "3dgs")]
 pub use myth_assets::loaders::ply::load_gaussian_ply;
+#[cfg(feature = "gaussian-sog")]
+pub use myth_assets::loaders::sog::load_gaussian_sog;
 #[cfg(feature = "gaussian-spz")]
 pub use myth_assets::loaders::spz::load_gaussian_spz;
 pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
