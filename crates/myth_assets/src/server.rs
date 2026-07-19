@@ -11,14 +11,14 @@ use crate::prefab::SharedPrefab;
 use crate::storage::AssetStorage;
 use myth_core::{AssetError, Error, Result};
 #[cfg(feature = "3dgs")]
-use myth_resources::GaussianCloudHandle;
-#[cfg(feature = "3dgs")]
-use myth_resources::gaussian_splat::GaussianCloud;
+use myth_resources::gaussian_splat::GaussianAsset;
 use myth_resources::geometry::Geometry;
 use myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
 use myth_resources::material::Material;
 use myth_resources::ssss::SssRegistry;
 use myth_resources::texture::Texture;
+#[cfg(feature = "3dgs")]
+use myth_resources::{GaussianAssetHandle, GaussianCloudHandle};
 use myth_resources::{GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,12 +69,12 @@ struct PrefabLoadEvent {
     result: std::result::Result<SharedPrefab, String>,
 }
 
-/// Completed 3D Gaussian cloud load event.
+/// Completed 3D Gaussian runtime-asset load event.
 #[cfg(feature = "3dgs")]
 struct GaussianLoadEvent {
     handle: GaussianCloudHandle,
     source: String,
-    result: std::result::Result<GaussianCloud, String>,
+    result: std::result::Result<GaussianAsset, String>,
 }
 
 /// Internal channel pair for background → main thread communication.
@@ -216,7 +216,7 @@ pub struct AssetServer {
     pub textures: Arc<AssetStorage<TextureHandle, Texture>>,
     pub prefabs: Arc<AssetStorage<PrefabHandle, SharedPrefab>>,
     #[cfg(feature = "3dgs")]
-    pub gaussian_clouds: Arc<AssetStorage<GaussianCloudHandle, GaussianCloud>>,
+    pub gaussian_clouds: Arc<AssetStorage<GaussianCloudHandle, GaussianAsset>>,
 
     pub sss_registry: Arc<RwLock<SssRegistry>>,
 
@@ -704,6 +704,16 @@ impl AssetServer {
         });
 
         handle
+    }
+
+    /// Preferred encoding-aware view of the Gaussian asset storage.
+    ///
+    /// The public [`Self::gaussian_clouds`] field remains available as a
+    /// compatibility name for existing callers.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn gaussian_assets(&self) -> &Arc<AssetStorage<GaussianAssetHandle, GaussianAsset>> {
+        &self.gaussian_clouds
     }
 
     /// Loads an official PlayCanvas SOG v2 asset, returning a handle immediately.
@@ -1470,7 +1480,7 @@ impl AssetServer {
         }
     }
 
-    /// Polls the loading channel and waits until the [`GaussianCloud`] behind
+    /// Polls the loading channel and waits until the [`GaussianAsset`] behind
     /// `handle` transitions out of the `Loading` state.
     #[cfg(feature = "3dgs")]
     async fn wait_for_gaussian_cloud(&self, handle: GaussianCloudHandle) -> Result<()> {

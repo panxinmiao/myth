@@ -624,6 +624,10 @@ class Engine:
         """Load an SPZ v4 compressed ``.spz`` file containing 3D Gaussian Splatting data."""
         ...
 
+    def load_gaussian_sog(self, path: str) -> GaussianCloud:
+        """Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset."""
+        ...
+
     def set_title(self, title: str) -> None:
         """Set the window title (only works when using ``App``)."""
         ...
@@ -1765,8 +1769,8 @@ class TextureHandle:
 class GaussianCloud:
     """A loaded 3D Gaussian Splatting point cloud.
 
-    Obtain via ``engine.load_gaussian_ply()``, ``engine.load_gaussian_npz()``, or
-    ``engine.load_gaussian_spz()``.
+    Obtain via ``engine.load_gaussian_ply()``, ``engine.load_gaussian_npz()``,
+    ``engine.load_gaussian_spz()``, or ``engine.load_gaussian_sog()``.
     Add it to a scene with ``scene.add_gaussian_cloud(name, cloud)``.
     """
 
@@ -1797,7 +1801,7 @@ class GaussianCloud:
 
     @property
     def center(self) -> list[float]:
-        """Point cloud centroid as ``[x, y, z]``."""
+        """Center of the point cloud's axis-aligned bounds as ``[x, y, z]``."""
         ...
 
     @property

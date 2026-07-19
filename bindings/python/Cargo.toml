@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.28.1", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
 # Standalone / CI: use the git dependency instead:
-myth_engine = { path = "../../", package = "myth-engine" }
+myth_engine = { path = "../../", package = "myth-engine", features = ["3dgs"] }
 
 slotmap = "1"
 raw-window-handle = "0.6"
@@ -27,6 +27,7 @@ parking_lot = "0.12"
 # myth-engine = { path = "../../" }
 
 [features]
-default = ["gaussian-npz", "gaussian-spz"]
+default = ["gaussian-npz", "gaussian-spz", "gaussian-sog"]
 gaussian-npz = ["myth_engine/gaussian-npz"]
 gaussian-spz = ["myth_engine/gaussian-spz"]
+gaussian-sog = ["myth_engine/gaussian-sog"]

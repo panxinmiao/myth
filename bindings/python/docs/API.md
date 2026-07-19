@@ -184,6 +184,8 @@ Primary methods:
 | `load_gltf(path)` | Load and instantiate a glTF/GLB asset into the active scene |
 | `load_gaussian_ply(path)` | Load a Gaussian splat cloud from PLY |
 | `load_gaussian_npz(path)` | Load a Gaussian splat cloud from NPZ |
+| `load_gaussian_spz(path)` | Load a Gaussian splat cloud from SPZ v4 |
+| `load_gaussian_sog(path)` | Load a bundled PlayCanvas / SuperSplat SOG v2 asset |
 | `set_title(title)` | Update the built-in window title when App mode is active |
 
 `Renderer` exposes the same scene-creation and asset-loading surface once it is initialized.

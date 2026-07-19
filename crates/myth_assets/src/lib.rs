@@ -18,7 +18,8 @@ pub mod skeleton_asset;
 pub mod storage;
 
 pub use myth_resources::{
-    GaussianCloudHandle, GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle,
+    GaussianAssetHandle, GaussianCloudHandle, GeometryHandle, ImageHandle, MaterialHandle,
+    PrefabHandle, TextureHandle,
 };
 pub use server::{AssetLoadingProgress, AssetServer};
 
@@ -191,6 +192,7 @@ pub fn load_lut_texture_from_file(path: impl AsRef<Path>) -> Result<(Image, Text
 async fn read_gaussian_source_bytes(
     source: impl io::AssetSource,
     format_name: &str,
+    max_bytes: u64,
 ) -> Result<(Vec<u8>, String)> {
     let uri = source.uri().into_owned();
     let filename = source
@@ -198,11 +200,14 @@ async fn read_gaussian_source_bytes(
         .unwrap_or(Cow::Borrowed("unknown"))
         .into_owned();
     let reader = AssetReaderVariant::new(&source)?;
-    let bytes = reader.read_bytes(&filename).await.map_err(|e| {
-        Error::Asset(AssetError::Format(format!(
-            "Failed to read Gaussian {format_name} '{uri}': {e}"
-        )))
-    })?;
+    let bytes = reader
+        .read_bytes_limited(&filename, max_bytes)
+        .await
+        .map_err(|e| {
+            Error::Asset(AssetError::Format(format!(
+                "Failed to read Gaussian {format_name} '{uri}': {e}"
+            )))
+        })?;
     Ok((bytes, uri))
 }
 
@@ -210,8 +215,9 @@ async fn read_gaussian_source_bytes(
 #[cfg(feature = "3dgs")]
 pub async fn load_gaussian_ply_from_source_async(
     source: impl io::AssetSource,
-) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
-    let (bytes, uri) = read_gaussian_source_bytes(source, "PLY").await?;
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
+    let (bytes, uri) =
+        read_gaussian_source_bytes(source, "PLY", loaders::ply::MAX_PLY_SOURCE_BYTES).await?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let cloud = tokio::task::spawn_blocking(move || loaders::load_gaussian_ply(Cursor::new(bytes)))
@@ -232,7 +238,7 @@ pub async fn load_gaussian_ply_from_source_async(
 #[cfg(all(feature = "3dgs", not(target_arch = "wasm32")))]
 pub fn load_gaussian_ply_from_source(
     source: impl io::AssetSource,
-) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     server::get_asset_runtime().block_on(load_gaussian_ply_from_source_async(source))
 }
 
@@ -240,8 +246,9 @@ pub fn load_gaussian_ply_from_source(
 #[cfg(feature = "gaussian-npz")]
 pub async fn load_gaussian_npz_from_source_async(
     source: impl io::AssetSource,
-) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
-    let (bytes, uri) = read_gaussian_source_bytes(source, "NPZ").await?;
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
+    let (bytes, uri) =
+        read_gaussian_source_bytes(source, "NPZ", loaders::npz::MAX_NPZ_ARCHIVE_BYTES).await?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let cloud = tokio::task::spawn_blocking(move || loaders::load_gaussian_npz(Cursor::new(bytes)))
@@ -262,7 +269,7 @@ pub async fn load_gaussian_npz_from_source_async(
 #[cfg(all(feature = "gaussian-npz", not(target_arch = "wasm32")))]
 pub fn load_gaussian_npz_from_source(
     source: impl io::AssetSource,
-) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     server::get_asset_runtime().block_on(load_gaussian_npz_from_source_async(source))
 }
 
@@ -270,8 +277,10 @@ pub fn load_gaussian_npz_from_source(
 #[cfg(feature = "gaussian-spz")]
 pub async fn load_gaussian_spz_from_source_async(
     source: impl io::AssetSource,
-) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
-    let (bytes, uri) = read_gaussian_source_bytes(source, "SPZ").await?;
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
+    let (bytes, uri) =
+        read_gaussian_source_bytes(source, "SPZ", loaders::spz::MAX_SPZ_ENCODED_SOURCE_BYTES)
+            .await?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let cloud = tokio::task::spawn_blocking(move || loaders::load_gaussian_spz(Cursor::new(bytes)))
@@ -292,7 +301,7 @@ pub async fn load_gaussian_spz_from_source_async(
 #[cfg(all(feature = "gaussian-spz", not(target_arch = "wasm32")))]
 pub fn load_gaussian_spz_from_source(
     source: impl io::AssetSource,
-) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     server::get_asset_runtime().block_on(load_gaussian_spz_from_source_async(source))
 }
 
@@ -308,7 +317,7 @@ pub fn load_gaussian_spz_from_source(
 #[cfg(feature = "gaussian-sog")]
 pub async fn load_gaussian_sog_from_source_async(
     source: impl io::AssetSource,
-) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     let uri = source.uri().into_owned();
     let filename = source
         .filename()
@@ -423,6 +432,6 @@ pub async fn load_gaussian_sog_from_source_async(
 #[cfg(all(feature = "gaussian-sog", not(target_arch = "wasm32")))]
 pub fn load_gaussian_sog_from_source(
     source: impl io::AssetSource,
-) -> Result<myth_resources::gaussian_splat::GaussianCloud> {
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     server::get_asset_runtime().block_on(load_gaussian_sog_from_source_async(source))
 }

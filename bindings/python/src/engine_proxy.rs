@@ -199,4 +199,12 @@ impl PyEngine {
     fn load_gaussian_spz(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianCloud> {
         crate::gaussian::load_gaussian_spz_impl(path)
     }
+
+    /// Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset.
+    ///
+    /// Returns a ``GaussianCloud`` object that can be added to a scene.
+    #[cfg(feature = "gaussian-sog")]
+    fn load_gaussian_sog(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianCloud> {
+        crate::gaussian::load_gaussian_sog_impl(path)
+    }
 }

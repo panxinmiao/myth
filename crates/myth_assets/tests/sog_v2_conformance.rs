@@ -9,12 +9,39 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use myth_assets::ColorSpace;
 use myth_assets::loaders::sog::load_gaussian_sog;
+use myth_resources::gaussian_splat::{GaussianAsset, GaussianPageEncoding};
 use serde::Deserialize;
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/sog_v2/playcanvas_3_1_4_minimal.sog");
 const EXPECTED: &str = include_str!("fixtures/sog_v2/playcanvas_3_1_4_expected.json");
 const SH3_FIXTURE: &[u8] = include_bytes!("fixtures/sog_v2/playcanvas_3_1_4_sh3.sog");
 const SH3_EXPECTED: &str = include_str!("fixtures/sog_v2/playcanvas_3_1_4_sh3_expected.json");
+
+fn assert_compact_sog_payload(asset: &GaussianAsset, expected_stride_words: usize) {
+    let mut page_payload_bytes = 0usize;
+    let mut table_identity = None;
+    let mut table_bytes = 0usize;
+    for page in asset.pages() {
+        let GaussianPageEncoding::SogV2Native(page) = page.encoding() else {
+            panic!("SOG fixture did not produce SogV2Native pages");
+        };
+        assert_eq!(page.point_stride_words() as usize, expected_stride_words);
+        page_payload_bytes += std::mem::size_of_val(page.positions());
+        page_payload_bytes += std::mem::size_of_val(page.point_stream());
+        let identity = std::sync::Arc::as_ptr(page.tables());
+        if let Some(expected) = table_identity {
+            assert_eq!(identity, expected);
+        } else {
+            table_identity = Some(identity);
+            table_bytes = page.tables().resident_bytes();
+        }
+    }
+    assert_eq!(
+        asset.resident_source_bytes(),
+        page_payload_bytes + table_bytes
+    );
+    assert!(page_payload_bytes < asset.num_points() * 128);
+}
 
 #[derive(Debug, Deserialize)]
 struct ExpectedFixture {
@@ -143,7 +170,13 @@ fn decodes_playcanvas_splat_transform_3_1_4_oracle() {
         Some(expected.generator.as_str())
     );
 
-    let cloud = load_gaussian_sog(Cursor::new(FIXTURE)).unwrap();
+    let asset = load_gaussian_sog(Cursor::new(FIXTURE)).unwrap();
+    assert_eq!(asset.num_points(), expected.count);
+    assert_eq!(asset.sh_degree(), expected.sh_degree);
+    assert_eq!(asset.settings().mip_splatting, expected.antialias);
+    assert_eq!(asset.settings().color_space, ColorSpace::Srgb);
+    assert_compact_sog_payload(&asset, 3);
+    let cloud = asset.expand_for_reference().unwrap();
     assert_eq!(cloud.num_points, expected.count);
     assert_eq!(cloud.gaussians.len(), expected.count);
     assert_eq!(cloud.sh_coefficients.len(), expected.count);
@@ -167,7 +200,11 @@ fn decodes_playcanvas_splat_transform_3_1_4_oracle() {
 #[test]
 fn decodes_playcanvas_sh3_semantic_oracle() {
     let expected: Sh3Expected = serde_json::from_str(SH3_EXPECTED).unwrap();
-    let cloud = load_gaussian_sog(Cursor::new(SH3_FIXTURE)).unwrap();
+    let asset = load_gaussian_sog(Cursor::new(SH3_FIXTURE)).unwrap();
+    assert_eq!(asset.num_points(), expected.decoded.count);
+    assert_eq!(asset.sh_degree(), expected.decoded.sh_degree);
+    assert_compact_sog_payload(&asset, 4);
+    let cloud = asset.expand_for_reference().unwrap();
 
     assert_eq!(expected.metadata.count, expected.decoded.count);
     assert_eq!(expected.metadata.sh_degree, expected.decoded.sh_degree);
@@ -263,10 +300,10 @@ async fn asset_source_loads_bundled_and_unbundled_layouts() {
         .await
         .unwrap();
 
-    assert_eq!(bundled.num_points, 16);
-    assert_eq!(unbundled.num_points, bundled.num_points);
-    assert_vec3_near(unbundled.aabb_min, bundled.aabb_min.to_array(), 1.0e-6);
-    assert_vec3_near(unbundled.aabb_max, bundled.aabb_max.to_array(), 1.0e-6);
+    assert_eq!(bundled.num_points(), 16);
+    assert_eq!(unbundled.num_points(), bundled.num_points());
+    assert_vec3_near(unbundled.aabb_min(), bundled.aabb_min().to_array(), 1.0e-6);
+    assert_vec3_near(unbundled.aabb_max(), bundled.aabb_max().to_array(), 1.0e-6);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -285,7 +322,7 @@ async fn asset_server_settles_success_failure_and_deduplicated_requests() {
     assert_eq!(awaited, first);
     assert_eq!(assets.loading_progress().pending, 0);
     assert_eq!(assets.loading_progress().completed, 1);
-    assert_eq!(assets.gaussian_clouds.get(first).unwrap().num_points, 16);
+    assert_eq!(assets.gaussian_clouds.get(first).unwrap().num_points(), 16);
 
     let failed_assets = myth_assets::AssetServer::new();
     let error = failed_assets

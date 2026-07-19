@@ -10,21 +10,20 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::sync::Arc;
 
 use glam::Vec3;
-use half::f16;
 use image::{ImageFormat, ImageReader, Limits};
 use myth_core::{AssetError, Error, Result};
-use myth_resources::gaussian_splat::{GaussianCloud, GaussianSHCoefficients, GaussianSplat};
+use myth_resources::gaussian_splat::{
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianPage,
+    GaussianPageEncoding, GaussianPageId, GaussianSogV2Page, GaussianSogV2Tables,
+};
 use myth_resources::image::ColorSpace;
 use serde::{Deserialize, Deserializer};
 
-use super::ply::{build_covariance, pack2x16float};
-
 const SOG_VERSION: u32 = 2;
 const META_FILE: &str = "meta.json";
-const QUAT_NORM: f32 = std::f32::consts::SQRT_2;
-const MAX_F16_FINITE: f32 = 65_504.0;
 pub(crate) const MAX_SOG_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_SOG_ENCODED_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -39,36 +38,19 @@ pub(crate) const MAX_SOG_TOTAL_ENCODED_STREAM_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_SOG_TOTAL_ENCODED_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_STATIC_SOG_SPLATS: u32 = 1_000_000;
-#[cfg(target_arch = "wasm32")]
-const MAX_STATIC_SOG_SPLATS: u32 = 500_000;
-
-// The compatibility adapter expands every point to 128 bytes and the current
-// renderer binds the complete 96-byte SH record table as one storage buffer.
-// Keep static imports below portable binding/memory budgets; large assets
-// belong in the paged Gaussian runtime rather than one GaussianCloud.
-
-// The compatibility adapter expands every point to 128 bytes and the current
-// renderer binds the complete 96-byte SH record table as one storage buffer.
-// Keep static imports below portable binding/memory budgets; large assets
-// belong in the paged Gaussian runtime rather than one GaussianCloud.
-
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_TOTAL_DECODED_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
 const MAX_TOTAL_DECODED_IMAGE_BYTES: u64 = 96 * 1024 * 1024;
 
-/// Conservative limits for a single, fully expanded SOG asset.
+/// Conservative archive and image limits for a static SOG asset.
 ///
-/// Streamed SOG has separate residency budgets and must not expand every LOD
-/// into one [`GaussianCloud`]. These limits protect this compatibility loader
-/// from hostile metadata, image allocation bombs, and oversized ZIP entries.
+/// Splat count is deliberately governed by the encoded/decoded image budgets
+/// rather than an expanded-cloud compatibility cap.
 #[derive(Clone, Copy, Debug)]
 #[allow(clippy::struct_field_names)]
 struct SogDecodeLimits {
     max_archive_bytes: u64,
     max_metadata_bytes: u64,
-    max_splats: u32,
     max_archive_entries: usize,
     max_encoded_stream_bytes: u64,
     max_total_encoded_stream_bytes: u64,
@@ -82,7 +64,6 @@ impl Default for SogDecodeLimits {
         Self {
             max_archive_bytes: MAX_SOG_ARCHIVE_BYTES,
             max_metadata_bytes: MAX_SOG_METADATA_BYTES,
-            max_splats: MAX_STATIC_SOG_SPLATS,
             max_archive_entries: 32,
             max_encoded_stream_bytes: MAX_SOG_ENCODED_STREAM_BYTES,
             max_total_encoded_stream_bytes: MAX_SOG_TOTAL_ENCODED_STREAM_BYTES,
@@ -266,11 +247,11 @@ fn parse_gaussian_sog_meta_with_limits(bytes: &[u8], limits: SogDecodeLimits) ->
 
     let meta: SogMeta = serde_json::from_slice(bytes)
         .map_err(|error| format_asset_error(format!("Invalid SOG meta.json: {error}")))?;
-    validate_gaussian_sog_meta(&meta, limits)?;
+    validate_gaussian_sog_meta(&meta)?;
     Ok(meta)
 }
 
-/// Loads a bundled `.sog` ZIP archive into the current GPU-ready cloud format.
+/// Loads a bundled `.sog` ZIP archive into compact, paged runtime storage.
 ///
 /// The archive must contain `meta.json` at its root and every image referenced
 /// by that metadata. Entries are read in memory and are never extracted to the
@@ -280,14 +261,14 @@ fn parse_gaussian_sog_meta_with_limits(bytes: &[u8], limits: SogDecodeLimits) ->
 ///
 /// Returns an error if the ZIP, metadata, image streams, or decoded Gaussian
 /// values violate SOG v2 or the loader's resource limits.
-pub fn load_gaussian_sog<R: Read + Seek>(reader: R) -> Result<GaussianCloud> {
+pub fn load_gaussian_sog<R: Read + Seek>(reader: R) -> Result<GaussianAsset> {
     load_gaussian_sog_with_limits(reader, SogDecodeLimits::default())
 }
 
 fn load_gaussian_sog_with_limits<R: Read + Seek>(
     mut reader: R,
     limits: SogDecodeLimits,
-) -> Result<GaussianCloud> {
+) -> Result<GaussianAsset> {
     let archive_start = reader.stream_position().map_err(|error| {
         format_asset_error(format!("Unable to inspect SOG archive position: {error}"))
     })?;
@@ -355,7 +336,7 @@ fn load_gaussian_sog_with_limits<R: Read + Seek>(
     decode_gaussian_sog_streams_with_limits(&meta, streams, limits)
 }
 
-/// Decodes bytes fetched for an unbundled SOG into a complete cloud.
+/// Decodes bytes fetched for an unbundled SOG into compact, paged storage.
 ///
 /// Each tuple key must exactly match one of [`SogMeta::stream_files`]. This is
 /// crate-visible because I/O is owned by the asset source layer. Metadata is
@@ -365,7 +346,7 @@ fn load_gaussian_sog_with_limits<R: Read + Seek>(
 pub(crate) fn decode_gaussian_sog_streams(
     meta: SogMeta,
     streams: Vec<(String, Vec<u8>)>,
-) -> Result<GaussianCloud> {
+) -> Result<GaussianAsset> {
     decode_gaussian_sog_streams_with_limits(&meta, streams, SogDecodeLimits::default())
 }
 
@@ -373,22 +354,23 @@ fn decode_gaussian_sog_streams_with_limits(
     meta: &SogMeta,
     streams: Vec<(String, Vec<u8>)>,
     limits: SogDecodeLimits,
-) -> Result<GaussianCloud> {
-    validate_gaussian_sog_meta(meta, limits)?;
+) -> Result<GaussianAsset> {
+    validate_gaussian_sog_meta(meta)?;
     let decoded = decode_gaussian_sog_images(meta, streams, limits)?;
     decode_gaussian_sog_range(meta, &decoded, 0..meta.count as usize)
 }
 
-/// Expands a validated splat-index range into a self-contained cloud.
+/// Converts a validated splat-index range into a self-contained paged asset.
 ///
-/// The returned cloud uses local SH indices beginning at zero. This is the
-/// primitive needed later by Streamed SOG leaves, whose manifest ranges select
-/// only part of a source SOG chunk.
+/// Only positions are expanded to `f32`; scale, quaternion, SH0 and optional
+/// palette labels remain in their source RGBA8 representation. Page offsets
+/// are local to the selected range, which also makes this suitable for
+/// Streamed SOG leaves selecting part of a source chunk.
 pub(crate) fn decode_gaussian_sog_range(
     meta: &SogMeta,
     streams: &DecodedGaussianSogStreams,
     range: Range<usize>,
-) -> Result<GaussianCloud> {
+) -> Result<GaussianAsset> {
     let count = meta.count as usize;
     if range.start > range.end || range.end > count {
         return format_error(format!(
@@ -398,110 +380,167 @@ pub(crate) fn decode_gaussian_sog_range(
     }
 
     let num_points = range.end - range.start;
-    let mut gaussians = Vec::new();
-    let mut sh_coefficients = Vec::new();
-    gaussians
-        .try_reserve_exact(num_points)
-        .map_err(|error| format_asset_error(format!("Unable to allocate SOG splats: {error}")))?;
-    sh_coefficients
-        .try_reserve_exact(num_points)
-        .map_err(|error| {
-            format_asset_error(format!("Unable to allocate SOG SH coefficients: {error}"))
-        })?;
+    let tables = build_sog_tables(meta, streams)?;
+    let page_count = num_points.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS);
+    let mut pages = Vec::new();
+    pages.try_reserve_exact(page_count).map_err(|error| {
+        format_asset_error(format!("Unable to allocate SOG page table: {error}"))
+    })?;
 
-    let mut aabb_min = Vec3::splat(f32::INFINITY);
-    let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
-
-    for (local_index, source_index) in range.enumerate() {
-        let means_l = streams.means_l.texel(source_index);
-        let means_u = streams.means_u.texel(source_index);
-        let x = decode_sog_mean(
-            meta.means.mins[0],
-            meta.means.maxs[0],
-            means_l[0],
-            means_u[0],
-        )?;
-        let y = decode_sog_mean(
-            meta.means.mins[1],
-            meta.means.maxs[1],
-            means_l[1],
-            means_u[1],
-        )?;
-        let z = decode_sog_mean(
-            meta.means.mins[2],
-            meta.means.maxs[2],
-            means_l[2],
-            means_u[2],
-        )?;
-        let position = Vec3::new(x, y, z);
-        aabb_min = aabb_min.min(position);
-        aabb_max = aabb_max.max(position);
-
-        let quaternion = decode_sog_quat(streams.quats.texel(source_index))?;
-        let scale = decode_sog_scale(&meta.scales, streams.scales.texel(source_index))?;
-        let covariance = build_covariance(quaternion, scale);
-        validate_f16_values("covariance", &covariance)?;
-
-        let sh0_texel = streams.sh0.texel(source_index);
-        let opacity = f32::from(sh0_texel[3]) / 255.0;
-        let sh_idx = u32::try_from(local_index)
-            .map_err(|_| format_asset_error("SOG local SH index does not fit u32"))?;
-        gaussians.push(GaussianSplat {
-            x,
-            y,
-            z,
-            opacity: pack2x16float(opacity, 0.0),
-            sh_idx,
-            cov: [
-                pack2x16float(covariance[0], covariance[1]),
-                pack2x16float(covariance[2], covariance[3]),
-                pack2x16float(covariance[4], covariance[5]),
-            ],
-        });
-
-        let mut sh = [[0.0f32; 3]; 16];
-        sh[0] = decode_codebook_rgb("sh0", &meta.sh0.codebook, sh0_texel)?;
-        if let (Some(sh_n), Some((centroids, labels))) = (&meta.sh_n, &streams.sh_n) {
-            decode_sog_sh_n(sh_n, centroids, labels.texel(source_index), &mut sh)?;
-        }
-        sh_coefficients.push(pack_sh_coefficients(&sh)?);
+    for (page_index, source_start) in (range.start..range.end)
+        .step_by(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+        .enumerate()
+    {
+        let source_end = source_start
+            .saturating_add(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+            .min(range.end);
+        let point_offset = (source_start - range.start) as u64;
+        pages.push(decode_gaussian_sog_page(
+            meta,
+            streams,
+            source_start..source_end,
+            page_index,
+            point_offset,
+            Arc::clone(&tables),
+        )?);
     }
 
-    let (aabb_min, aabb_max, center) = if num_points == 0 {
-        (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
-    } else {
-        (aabb_min, aabb_max, (aabb_min + aabb_max) * 0.5)
-    };
-
-    Ok(GaussianCloud {
-        gaussians,
-        sh_coefficients,
-        sh_degree: meta.sh_degree(),
-        num_points,
-        aabb_min,
-        aabb_max,
-        center,
+    let settings = GaussianAssetSettings {
         mip_splatting: meta.antialias,
         kernel_size: 0.3,
         color_space: ColorSpace::Srgb,
         opacity_compensation: 1.0,
-    })
+    };
+    GaussianAsset::new(pages, settings)
+        .map_err(|error| format_asset_error(format!("Invalid SOG runtime asset: {error}")))
 }
 
-fn validate_gaussian_sog_meta(meta: &SogMeta, limits: SogDecodeLimits) -> Result<()> {
+fn build_sog_tables(
+    meta: &SogMeta,
+    streams: &DecodedGaussianSogStreams,
+) -> Result<Arc<GaussianSogV2Tables>> {
+    let (sh_n_codebook, sh_centroids, palette_count) =
+        if let (Some(desc), Some((centroids, _))) = (&meta.sh_n, &streams.sh_n) {
+            let coefficient_count = sh_coeff_count(desc.bands)?;
+            let centroid_count = (desc.count as usize)
+                .checked_mul(coefficient_count)
+                .ok_or_else(|| format_asset_error("SOG SH centroid count overflowed"))?;
+            let mut label_major = Vec::new();
+            label_major
+                .try_reserve_exact(centroid_count)
+                .map_err(|error| {
+                    format_asset_error(format!("Unable to allocate SOG SH palette: {error}"))
+                })?;
+            for label in 0..desc.count as usize {
+                let source_x = (label % 64) * coefficient_count;
+                let source_y = label / 64;
+                for coefficient in 0..coefficient_count {
+                    label_major.push(pack_rgba8(
+                        centroids.texel_xy(source_x + coefficient, source_y),
+                    ));
+                }
+            }
+            (desc.codebook.clone(), label_major, desc.count)
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+
+    GaussianSogV2Tables::new(
+        meta.scales.codebook.clone(),
+        meta.sh0.codebook.clone(),
+        sh_n_codebook,
+        sh_centroids,
+        meta.sh_degree(),
+        palette_count,
+    )
+    .map(Arc::new)
+    .map_err(|error| format_asset_error(format!("Invalid SOG shared tables: {error}")))
+}
+
+fn decode_gaussian_sog_page(
+    meta: &SogMeta,
+    streams: &DecodedGaussianSogStreams,
+    range: Range<usize>,
+    page_index: usize,
+    point_offset: u64,
+    tables: Arc<GaussianSogV2Tables>,
+) -> Result<GaussianPage> {
+    let point_count = range.end - range.start;
+    let point_stride = if meta.sh_n.is_some() { 4 } else { 3 };
+    let point_word_count = point_count
+        .checked_mul(point_stride)
+        .ok_or_else(|| format_asset_error("SOG page point stream size overflowed"))?;
+    let mut positions = Vec::new();
+    positions.try_reserve_exact(point_count).map_err(|error| {
+        format_asset_error(format!("Unable to allocate SOG page positions: {error}"))
+    })?;
+    let mut point_stream = Vec::new();
+    point_stream
+        .try_reserve_exact(point_word_count)
+        .map_err(|error| {
+            format_asset_error(format!("Unable to allocate SOG page stream: {error}"))
+        })?;
+
+    let mut aabb_min = Vec3::splat(f32::INFINITY);
+    let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+    for source_index in range {
+        let means_l = streams.means_l.texel(source_index);
+        let means_u = streams.means_u.texel(source_index);
+        let position = [
+            decode_sog_mean(
+                meta.means.mins[0],
+                meta.means.maxs[0],
+                means_l[0],
+                means_u[0],
+            )?,
+            decode_sog_mean(
+                meta.means.mins[1],
+                meta.means.maxs[1],
+                means_l[1],
+                means_u[1],
+            )?,
+            decode_sog_mean(
+                meta.means.mins[2],
+                meta.means.maxs[2],
+                means_l[2],
+                means_u[2],
+            )?,
+        ];
+        let position_vec = Vec3::from_array(position);
+        aabb_min = aabb_min.min(position_vec);
+        aabb_max = aabb_max.max(position_vec);
+        positions.push(position);
+
+        point_stream.push(pack_rgba8(streams.scales.texel(source_index)));
+        point_stream.push(pack_rgba8(streams.quats.texel(source_index)));
+        point_stream.push(pack_rgba8(streams.sh0.texel(source_index)));
+        if let Some((_, labels)) = &streams.sh_n {
+            point_stream.push(pack_rgba8(labels.texel(source_index)));
+        }
+    }
+
+    let page_id = u32::try_from(page_index)
+        .map(GaussianPageId::new)
+        .map_err(|_| format_asset_error("SOG page count exceeds the u32 runtime ABI"))?;
+    let encoding = GaussianSogV2Page::new(positions, point_stream, tables)
+        .map(GaussianPageEncoding::SogV2Native)
+        .map_err(|error| format_asset_error(format!("Invalid SOG page {page_index}: {error}")))?;
+    GaussianPage::new(page_id, point_offset, aabb_min, aabb_max, 0, encoding)
+        .map_err(|error| format_asset_error(format!("Invalid SOG page {page_index}: {error}")))
+}
+
+#[inline]
+fn pack_rgba8(texel: [u8; 4]) -> u32 {
+    u32::from_le_bytes(texel)
+}
+
+fn validate_gaussian_sog_meta(meta: &SogMeta) -> Result<()> {
     if meta.version != SOG_VERSION {
         return format_error(format!(
             "Unsupported SOG version {}; expected {SOG_VERSION}",
             meta.version
         ));
     }
-    if meta.count > limits.max_splats {
-        return format_error(format!(
-            "SOG contains {} splats, exceeding the {} splat compatibility-loader limit",
-            meta.count, limits.max_splats
-        ));
-    }
-
     for axis in 0..3 {
         let min = meta.means.mins[axis];
         let max = meta.means.maxs[axis];
@@ -1006,74 +1045,6 @@ fn decode_sog_mean(min: f64, max: f64, low: u8, high: u8) -> Result<f32> {
     Ok(value as f32)
 }
 
-fn decode_sog_quat(texel: [u8; 4]) -> Result<[f32; 4]> {
-    let a = (f32::from(texel[0]) / 255.0 - 0.5) * QUAT_NORM;
-    let b = (f32::from(texel[1]) / 255.0 - 0.5) * QUAT_NORM;
-    let c = (f32::from(texel[2]) / 255.0 - 0.5) * QUAT_NORM;
-    let omitted = (1.0 - (a * a + b * b + c * c)).max(0.0).sqrt();
-    match texel[3].checked_sub(252) {
-        Some(0) => Ok([omitted, a, b, c]),
-        Some(1) => Ok([a, omitted, b, c]),
-        Some(2) => Ok([a, b, omitted, c]),
-        Some(3) => Ok([a, b, c, omitted]),
-        _ => format_error(format!(
-            "Invalid SOG quaternion mode {}; expected 252..=255",
-            texel[3]
-        )),
-    }
-}
-
-fn decode_sog_scale(desc: &SogCodebookStreamDesc, texel: [u8; 4]) -> Result<[f32; 3]> {
-    let mut scale = [0.0; 3];
-    for channel in 0..3 {
-        let log_scale = desc.codebook[usize::from(texel[channel])];
-        scale[channel] = log_scale.exp();
-        if !scale[channel].is_finite() || scale[channel] <= 0.0 {
-            return format_error(format!(
-                "Decoded SOG scale channel {channel} is invalid ({})",
-                scale[channel]
-            ));
-        }
-    }
-    Ok(scale)
-}
-
-fn decode_codebook_rgb(name: &str, codebook: &[f32], texel: [u8; 4]) -> Result<[f32; 3]> {
-    let values = [
-        codebook[usize::from(texel[0])],
-        codebook[usize::from(texel[1])],
-        codebook[usize::from(texel[2])],
-    ];
-    validate_f16_values(name, &values)?;
-    Ok(values)
-}
-
-fn decode_sog_sh_n(
-    desc: &SogShNDesc,
-    centroids: &SogRgba8Image,
-    label_texel: [u8; 4],
-    coefficients: &mut [[f32; 3]; 16],
-) -> Result<()> {
-    let coefficient_count = sh_coeff_count(desc.bands)?;
-    let label = usize::from(label_texel[0]) | (usize::from(label_texel[1]) << 8);
-    if label >= desc.count as usize {
-        return format_error(format!(
-            "SOG shN label {label} is outside palette count {}",
-            desc.count
-        ));
-    }
-    let base_x = (label % 64) * coefficient_count;
-    let y = label / 64;
-    for coefficient in 0..coefficient_count {
-        coefficients[coefficient + 1] = decode_codebook_rgb(
-            "shN",
-            &desc.codebook,
-            centroids.texel_xy(base_x + coefficient, y),
-        )?;
-    }
-    Ok(())
-}
-
 fn sh_coeff_count(bands: u8) -> Result<usize> {
     match bands {
         1 => Ok(3),
@@ -1081,31 +1052,6 @@ fn sh_coeff_count(bands: u8) -> Result<usize> {
         3 => Ok(15),
         _ => format_error(format!("Unsupported SOG shN band count {bands}")),
     }
-}
-
-fn pack_sh_coefficients(coefficients: &[[f32; 3]; 16]) -> Result<GaussianSHCoefficients> {
-    let mut data = [0u32; 24];
-    for (coefficient_index, coefficient) in coefficients.iter().enumerate() {
-        validate_f16_values("SH coefficient", coefficient)?;
-        for (channel, value) in coefficient.iter().copied().enumerate() {
-            let half_index = coefficient_index * 3 + channel;
-            let word_index = half_index / 2;
-            let bit_offset = (half_index % 2) * 16;
-            data[word_index] |= u32::from(f16::from_f32(value).to_bits()) << bit_offset;
-        }
-    }
-    Ok(GaussianSHCoefficients { data })
-}
-
-fn validate_f16_values(name: &str, values: &[f32]) -> Result<()> {
-    for (index, value) in values.iter().copied().enumerate() {
-        if !value.is_finite() || value.abs() > MAX_F16_FINITE {
-            return format_error(format!(
-                "SOG {name} value {index} ({value}) cannot be represented as finite f16"
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn format_asset_error(message: impl Into<String>) -> Error {
@@ -1184,6 +1130,37 @@ mod tests {
         ]
     }
 
+    fn basic_decoded_streams(count: usize) -> DecodedGaussianSogStreams {
+        let width = u32::try_from(count).unwrap();
+        let zeroes = vec![0; count * 4];
+        let mut quats = Vec::with_capacity(count * 4);
+        let mut sh0 = Vec::with_capacity(count * 4);
+        for index in 0..count {
+            quats.extend_from_slice(&[128, 128, 128, 252]);
+            sh0.extend_from_slice(&[0, 0, 0, if index == 0 { 255 } else { 128 }]);
+        }
+        let image = |bytes| SogRgba8Image {
+            bytes,
+            width,
+            height: 1,
+        };
+        DecodedGaussianSogStreams {
+            means_l: image(zeroes.clone()),
+            means_u: image(zeroes.clone()),
+            scales: image(zeroes.clone()),
+            quats: image(quats),
+            sh0: image(sh0),
+            sh_n: None,
+        }
+    }
+
+    fn sog_page(asset: &GaussianAsset, index: usize) -> &GaussianSogV2Page {
+        let GaussianPageEncoding::SogV2Native(page) = asset.pages()[index].encoding() else {
+            panic!("SOG loader returned a non-SOG page encoding");
+        };
+        page
+    }
+
     fn bundle(meta: &str, streams: &[(String, Vec<u8>)]) -> Vec<u8> {
         let cursor = Cursor::new(Vec::new());
         let mut writer = zip::ZipWriter::new(cursor);
@@ -1205,6 +1182,10 @@ mod tests {
         assert_eq!(meta.count, 2);
         assert!(!meta.antialias);
         assert_eq!(meta.stream_files().len(), 5);
+
+        let uncapped =
+            parse_gaussian_sog_meta(meta_json(u32::MAX, false, None).as_bytes()).unwrap();
+        assert_eq!(uncapped.count, u32::MAX);
     }
 
     #[test]
@@ -1254,17 +1235,51 @@ mod tests {
         let streams = basic_streams(2, 1);
         let decoded =
             decode_gaussian_sog_images(&meta, streams.clone(), SogDecodeLimits::default()).unwrap();
-        let cloud = decode_gaussian_sog_range(&meta, &decoded, 1..2).unwrap();
+        let asset = decode_gaussian_sog_range(&meta, &decoded, 1..2).unwrap();
 
-        assert_eq!(cloud.num_points, 1);
-        assert_eq!(cloud.gaussians[0].sh_idx, 0);
-        assert!(cloud.mip_splatting);
-        assert_eq!(cloud.sh_degree, 0);
-        let opacity = f16::from_bits((cloud.gaussians[0].opacity & 0xffff) as u16).to_f32();
-        assert!((opacity - 128.0 / 255.0).abs() < 0.001);
+        assert_eq!(asset.num_points(), 1);
+        assert_eq!(asset.pages().len(), 1);
+        assert_eq!(asset.pages()[0].point_offset(), 0);
+        assert!(asset.settings().mip_splatting);
+        assert_eq!(asset.sh_degree(), 0);
+        let page = sog_page(&asset, 0);
+        assert_eq!(page.positions(), &[[0.0; 3]]);
+        assert_eq!(page.point_stride_words(), 3);
+        assert_eq!(
+            page.point_stream(),
+            &[0, u32::from_le_bytes([128, 128, 128, 252]), 0x8000_0000]
+        );
+        assert_eq!(asset.resident_source_bytes(), 2 * 256 * 4 + 24);
 
         let full = decode_gaussian_sog_streams(meta, streams).unwrap();
-        assert_eq!(full.num_points, 2);
+        assert_eq!(full.num_points(), 2);
+        assert_eq!(full.resident_source_bytes(), 2 * 256 * 4 + 2 * 24);
+    }
+
+    #[test]
+    fn splits_native_storage_into_65536_point_pages() {
+        let count = DEFAULT_GAUSSIAN_PAGE_SPLATS + 1;
+        let meta =
+            parse_gaussian_sog_meta(meta_json(count as u32, false, None).as_bytes()).unwrap();
+        let decoded = basic_decoded_streams(count);
+        let asset = decode_gaussian_sog_range(&meta, &decoded, 0..count).unwrap();
+
+        assert_eq!(asset.pages().len(), 2);
+        assert_eq!(asset.pages()[0].point_count(), DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        assert_eq!(asset.pages()[1].point_count(), 1);
+        assert_eq!(asset.pages()[0].point_offset(), 0);
+        assert_eq!(
+            asset.pages()[1].point_offset(),
+            DEFAULT_GAUSSIAN_PAGE_SPLATS as u64
+        );
+        assert!(Arc::ptr_eq(
+            sog_page(&asset, 0).tables(),
+            sog_page(&asset, 1).tables()
+        ));
+
+        let expected_bytes = 2 * 256 * 4 + count * (3 * 4 + 3 * 4);
+        assert_eq!(asset.resident_source_bytes(), expected_bytes);
+        assert!(asset.resident_source_bytes() < count * 32);
     }
 
     #[test]
@@ -1272,14 +1287,14 @@ mod tests {
         let meta = meta_json(2, true, None);
         let streams = basic_streams(2, 1);
         let bytes = bundle(&meta, &streams);
-        let cloud = load_gaussian_sog(Cursor::new(bytes)).unwrap();
+        let asset = load_gaussian_sog(Cursor::new(bytes)).unwrap();
 
-        assert_eq!(cloud.num_points, 2);
-        assert_eq!(cloud.gaussians.len(), 2);
-        assert_eq!(cloud.sh_coefficients.len(), 2);
-        assert!(cloud.mip_splatting);
-        assert_eq!(cloud.aabb_min, Vec3::ZERO);
-        assert_eq!(cloud.aabb_max, Vec3::ZERO);
+        assert_eq!(asset.num_points(), 2);
+        assert_eq!(asset.pages().len(), 1);
+        assert_eq!(sog_page(&asset, 0).positions().len(), 2);
+        assert!(asset.settings().mip_splatting);
+        assert_eq!(asset.aabb_min(), Vec3::ZERO);
+        assert_eq!(asset.aabb_max(), Vec3::ZERO);
     }
 
     #[test]
@@ -1356,7 +1371,60 @@ mod tests {
     }
 
     #[test]
-    fn enforces_static_expansion_and_aggregate_stream_budgets() {
+    fn stores_sh_palette_label_major_and_preserves_label_rgba8() {
+        let codebook = zero_codebook();
+        let sh_n = format!(
+            r#", "shN": {{
+                "count": 65,
+                "bands": 1,
+                "codebook": [{codebook}],
+                "files": ["shN_centroids.webp", "shN_labels.webp"]
+            }}"#
+        );
+        let meta = parse_gaussian_sog_meta(meta_json(1, false, Some(&sh_n)).as_bytes()).unwrap();
+        let mut streams = basic_streams(1, 1);
+        let centroid_width = 192usize;
+        let mut centroids = vec![0; centroid_width * 2 * 4];
+        let label_zero = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]];
+        let label_sixty_four = [
+            [101, 102, 103, 104],
+            [105, 106, 107, 108],
+            [109, 110, 111, 112],
+        ];
+        for (coefficient, texel) in label_zero.into_iter().enumerate() {
+            let offset = coefficient * 4;
+            centroids[offset..offset + 4].copy_from_slice(&texel);
+        }
+        for (coefficient, texel) in label_sixty_four.into_iter().enumerate() {
+            let offset = (centroid_width + coefficient) * 4;
+            centroids[offset..offset + 4].copy_from_slice(&texel);
+        }
+        streams.push((
+            "shN_centroids.webp".into(),
+            encode_webp(centroid_width as u32, 2, &centroids),
+        ));
+        let raw_label = [64, 0, 77, 255];
+        streams.push(("shN_labels.webp".into(), encode_webp(1, 1, &raw_label)));
+
+        let asset = decode_gaussian_sog_streams(meta, streams).unwrap();
+        let page = sog_page(&asset, 0);
+        assert_eq!(asset.sh_degree(), 1);
+        assert_eq!(page.point_stride_words(), 4);
+        assert_eq!(page.point_stream()[3], u32::from_le_bytes(raw_label));
+        assert_eq!(page.tables().palette_count(), 65);
+        assert_eq!(page.tables().sh_centroids().len(), 65 * 3);
+        assert_eq!(
+            &page.tables().sh_centroids()[0..3],
+            &label_zero.map(u32::from_le_bytes)
+        );
+        assert_eq!(
+            &page.tables().sh_centroids()[64 * 3..65 * 3],
+            &label_sixty_four.map(u32::from_le_bytes)
+        );
+    }
+
+    #[test]
+    fn enforces_archive_and_aggregate_stream_budgets() {
         let meta_bytes = meta_json(2, false, None);
 
         let archive_limits = SogDecodeLimits {
@@ -1368,14 +1436,6 @@ mod tests {
             panic!("archive source budget unexpectedly accepted");
         };
         assert!(error.to_string().contains("archive has 2 bytes"));
-
-        let splat_limits = SogDecodeLimits {
-            max_splats: 1,
-            ..SogDecodeLimits::default()
-        };
-        let error =
-            parse_gaussian_sog_meta_with_limits(meta_bytes.as_bytes(), splat_limits).unwrap_err();
-        assert!(error.to_string().contains("compatibility-loader limit"));
 
         let meta = parse_gaussian_sog_meta(meta_bytes.as_bytes()).unwrap();
         let encoded_limits = SogDecodeLimits {
@@ -1399,5 +1459,19 @@ mod tests {
             panic!("decoded image budget unexpectedly accepted");
         };
         assert!(error.to_string().contains("total bytes"));
+    }
+
+    #[test]
+    #[ignore = "set MYTH_SOG_TEST_ASSET to a local .sog file to run"]
+    fn loads_external_multi_million_sog_asset() {
+        let path = std::env::var("MYTH_SOG_TEST_ASSET").expect("MYTH_SOG_TEST_ASSET must be set");
+        let file = std::fs::File::open(path).unwrap();
+        let asset = load_gaussian_sog(file).unwrap();
+
+        assert!(asset.num_points() > 1_000_000);
+        assert!(asset.pages().len() > 1);
+        assert!(asset.resident_source_bytes() < asset.num_points() * 128);
+        assert!(asset.pages().windows(2).all(|pages| pages[1].point_offset()
+            == pages[0].point_offset() + pages[0].point_count() as u64));
     }
 }

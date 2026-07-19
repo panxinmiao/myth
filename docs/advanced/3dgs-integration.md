@@ -1,13 +1,13 @@
 # 3D Gaussian Splatting (3DGS) Hybrid Rendering
 
-Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release provides a practical static Gaussian pipeline, with the PlayCanvas / SuperSplat SOG v2 ecosystem as its first compatibility target.
+Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release provides a paged, encoding-aware static Gaussian pipeline, with the PlayCanvas / SuperSplat SOG v2 ecosystem as its first compatibility target.
 
 ## 1. Enabling 3DGS
 
-`3dgs` enables the core data and rendering support. File formats are separate features, so applications only need to enable the formats they use:
+`3dgs` enables the core data model, PLY loading, and rendering support. Other file formats are separate features, so applications only need to enable the formats they use:
 
 ```toml
-myth = {
+myth-engine = {
     git = "...",
     branch = "main",
     features = ["3dgs", "gaussian-npz", "gaussian-spz", "gaussian-sog"]
@@ -16,14 +16,14 @@ myth = {
 
 | Feature | Purpose |
 | --- | --- |
-| `3dgs` | Gaussian scene components and rendering pipeline |
+| `3dgs` | Gaussian scene components, PLY loading, and rendering pipeline |
 | `gaussian-npz` | Compressed NPZ clouds |
 | `gaussian-spz` | SPZ v4 clouds |
 | `gaussian-sog` | Static PlayCanvas / SuperSplat SOG v2 assets |
 
 ## 2. Loading and Rendering
 
-Loading through `AssetServer` returns a handle immediately. The asset enters the scene once parsing completes:
+Loading through `AssetServer` returns a handle immediately. The parsed result enters asset storage when loading completes:
 
 ```rust
 let npz_cloud = engine
@@ -47,7 +47,7 @@ scene.edit_node(node).set_rotation_euler(
 Use the async API when you need to wait for parsing to finish:
 
 ```rust
-let cloud = engine
+let handle = engine
     .assets
     .load_gaussian_sog_async("assets/3dgs/scene.sog")
     .await?;
@@ -56,37 +56,61 @@ let cloud = engine
 `gaussian-sog` accepts both static SOG v2 layouts:
 
 - a bundled `.sog` ZIP exported by SuperSplat;
-- an unpacked `meta.json`, with its lossless WebP / PNG streams resolved relative to the metadata file. Local paths and HTTP / WASM asset sources use the same entry point.
+- an unpacked `meta.json`, with its lossless WebP/PNG streams resolved relative to the metadata file. Local paths and HTTP/WASM asset sources use the same entry point.
 
-If the bytes are already in memory, call the low-level decoder directly:
+If the bytes are already in memory, call the low-level decoder directly. All low-level PLY, NPZ, SPZ, and SOG decoders now return a paged `GaussianAsset`:
 
 ```rust
 use std::io::Cursor;
 
-let cloud = myth::load_gaussian_sog(Cursor::new(sog_bytes))?;
-let handle = engine.assets.gaussian_clouds.add(cloud);
+let asset = myth::load_gaussian_sog(Cursor::new(sog_bytes))?;
+let handle = engine.assets.gaussian_assets().add(asset);
 ```
 
-The low-level `load_gaussian_sog` function only decodes bundled `.sog` archives. Use `AssetServer` for an unpacked layout and its related streams.
+The low-level `load_gaussian_sog` function only decodes bundled `.sog` archives. Use `AssetServer` for an unpacked layout and its related streams. `gaussian_clouds`, `GaussianCloudHandle`, and `add_gaussian_cloud` are temporarily retained naming and handle compatibility APIs; the payload stored behind each handle is now `GaussianAsset`. Convert raw `GaussianCloud` data explicitly with `GaussianAsset::from_legacy`.
 
 ::: warning High-Fidelity Path Required
 3DGS depends on a high-precision depth buffer and post-processing compositing. Explicitly use `RenderPath::HighFidelity` when initializing the `App`.
 :::
 
-## 3. SOG v2 Compatibility Boundary
+## 3. `GaussianAsset` Memory and Render Model
 
-The current slice strictly targets static SOG v2 assets. The loader validates the metadata version, stream dimensions, palettes, and index ranges, then decodes means, quaternions, scales, SH data, and the antialias flag. The result is converted into the existing `GaussianCloud`, so it can reuse today's scene component and hybrid rendering path.
+Formats share the semantic and page interfaces of `GaussianAsset` without being forced into one physical memory layout:
 
-Because this compatibility path expands every point to a fixed 128 B and uploads the full SH table through one storage buffer, its default budget is one million splats on native targets and 500,000 on WASM. Self-contained `.sog` archives must contain every referenced stream; unpacked metadata accepts safe relative paths only and does not follow absolute URLs or missing-bundle external fallbacks. Very large scenes, extreme scales, and paged residency belong in the next runtime stage rather than a larger static-loader limit.
+| Source | Page encoding | Current representation |
+| --- | --- | --- |
+| PLY / SPZ | `MythPackedV1` | 24-byte compact geometry record plus an f16 appearance table sized for the actual SH degree |
+| NPZ | `MythPackedV1` | Compact geometry, with an indexed SH table that can be shared across pages |
+| SOG v2 | `SogV2Native` | f32 position; compact scale/quaternion/SH0/label streams, with codebooks/palette shared across pages |
 
-Official **Streamed SOG** is not “download a static SOG in full and then load it.” It also requires an LOD manifest, hierarchy tree, node range requests, caching, and residency state. Myth will implement it as a separate streaming asset pipeline; the current `gaussian-sog` feature does not claim those capabilities.
+Official SPZ v4 files with SH degree 4 can be loaded, but the current Myth shaders evaluate at most degree 3. The loader therefore warns and omits the highest `l=4` band while preserving degree 0–3 data.
 
-## 4. Hybrid Rendering Pipeline
+Each page holds at most 65,536 splats by default. The renderer selects a GPU preprocess variant for each encoding and reconstructs quaternion, scale, covariance, and appearance data on the GPU. Every page for one scene instance appends into the same active workset, followed by one global sort and one draw. Pages are not sorted or blended independently.
+
+The original expanded `GaussianCloud`/`LegacyExpanded` path exists only for explicit programmatic compatibility, reference expansion, and conformance tools. `GaussianAsset::expand_for_reference()` recreates the complete roughly 128 B/splat CPU structure. It is expensive and must not be used in the normal loading or rendering path.
+
+## 4. Point Count, Workset, and Residency Boundaries
+
+There is no longer a SOG-specific one-million-native / 500,000-WASM splat limit. That old cap came from the removed expanded compatibility path and was never a SOG v2 format limit. The static SOG loader still validates archive bytes, compressed streams, image dimensions, and aggregate decoded-image bytes to prevent uncontrolled allocations. Those safety budgets are distinct from a point-count compatibility cap.
+
+The renderer has a separate **per-instance active workset budget**: the current defaults are four million splats on native targets and two million on WASM, further constrained by the device's storage-buffer capabilities. It limits the number preprocessed, sorted, and drawn in one frame, not the number the asset loader can parse. Compact assets above the budget select a deterministic, evenly distributed subset.
+
+::: warning Static Full Residency for Now
+Paging means source uploads no longer depend on one giant expanded buffer, but the first render still uploads and caches every source page in the asset. Camera-driven page requests, eviction, cross-frame upload budgets, LOD selection, and parent-node fallback are not implemented yet. The active workset budget reduces per-frame scratch and sorting cost; it is not out-of-core source residency.
+:::
+
+## 5. SOG v2 Compatibility Boundary
+
+The current static SOG v2 loader validates metadata versions, stream dimensions, palettes, and index ranges. It decodes means while preserving rotation, scale, opacity, SH data, and antialias settings in a compact `SogV2Native` asset. Self-contained `.sog` archives must contain every referenced stream. Unpacked metadata accepts safe relative paths only and does not follow absolute URLs or missing-bundle external fallbacks.
+
+Official **Streamed SOG** is not “download a static SOG in full and then load it.” It also requires an LOD manifest, hierarchy tree, node range requests, caching, and residency state. Myth will implement it with a separate streaming asset lifecycle; the current `gaussian-sog` feature does not claim those capabilities.
+
+## 6. Hybrid Rendering Pipeline
 
 Myth's 3DGS pipeline shares depth and color conventions with PBR frame composition:
 
 1. **Depth occlusion:** Gaussian rasterization reads the depth buffer produced by opaque geometry, allowing meshes and Gaussian scenes to occlude one another correctly.
-2. **Color space:** Projection, color conversion, and composition happen in linear space before the result goes through shared post-processing such as Bloom and Tone Mapping.
+2. **Color space:** Linear assets accumulate directly in linear space. sRGB assets accumulate in the conventional 3DGS source space, then the composite pass unpremultiplies, converts to linear, and premultiplies again before shared Bloom and Tone Mapping. All Gaussian clouds in the current frame's accumulation batch must use the same `color_space`; mixing them logs a warning and uses the first visible cloud's setting, so normalize the asset settings or split the composition batches. The sRGB path applies each asset's `opacity_compensation` exponent.
 
 ## Next Steps
 

@@ -2,7 +2,7 @@
 //!
 //! Parses the binary PLY format exported by standard 3DGS training pipelines
 //! (e.g. the original "3D Gaussian Splatting" by Kerbl et al.) and produces
-//! a [`GaussianCloud`] asset ready for GPU upload.
+//! a paged [`GaussianAsset`] using the compact Myth-owned runtime encoding.
 //!
 //! # Supported Properties
 //!
@@ -17,11 +17,16 @@
 //! | `rot_0..3`         | Quaternion rotation |
 
 use std::io::{BufRead, BufReader, Read, Seek};
+use std::sync::Arc;
 
 use glam::Vec3;
 use half::f16;
 use myth_core::{AssetError, Error, Result};
-use myth_resources::gaussian_splat::{GaussianCloud, GaussianSHCoefficients, GaussianSplat};
+use myth_resources::gaussian_splat::{
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianPackedV1Page,
+    GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable,
+    MAX_SH_DEGREE, sh_words_per_record,
+};
 use myth_resources::image::ColorSpace;
 
 // ─── PLY Header Parsing ────────────────────────────────────────────────────
@@ -44,34 +49,114 @@ struct PlyHeader {
 
 /// Byte offsets of known properties within a single vertex element.
 struct PropertyOffsets {
-    x: usize,
+    position: [usize; 3],
     opacity: usize,
-    scale_0: usize,
-    rot_0: usize,
-    f_dc_0: usize,
-    f_rest_start: usize,
+    scale: [usize; 3],
+    rotation: [usize; 4],
+    f_dc: [usize; 3],
+    /// Channel-first higher-order SH offsets, indexed by the numeric suffix
+    /// in `f_rest_0..M-1` rather than by their declaration order.
+    f_rest: Vec<usize>,
+}
+
+const MAX_PLY_HEADER_BYTES: usize = 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_PLY_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_PLY_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlyScalarType {
+    Int8,
+    Uint8,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+}
+
+impl PlyScalarType {
+    fn parse(type_name: &str) -> Option<Self> {
+        match type_name {
+            "char" | "int8" => Some(Self::Int8),
+            "uchar" | "uint8" => Some(Self::Uint8),
+            "short" | "int16" => Some(Self::Int16),
+            "ushort" | "uint16" => Some(Self::Uint16),
+            "int" | "int32" => Some(Self::Int32),
+            "uint" | "uint32" => Some(Self::Uint32),
+            "float" | "float32" => Some(Self::Float32),
+            "double" | "float64" => Some(Self::Float64),
+            _ => None,
+        }
+    }
+
+    const fn byte_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 => 8,
+        }
+    }
+}
+
+struct PlyProperty {
+    name: String,
+    scalar_type: PlyScalarType,
+    offset: usize,
+}
+
+fn read_header_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    header_bytes: &mut usize,
+) -> Result<bool> {
+    line.clear();
+    let remaining = MAX_PLY_HEADER_BYTES.saturating_sub(*header_bytes);
+    // Limit the read itself, rather than checking only afterwards, so a
+    // malformed header containing an unterminated giant line cannot make the
+    // temporary String grow without bound.
+    let mut limited = (&mut *reader).take((remaining as u64).saturating_add(1));
+    let bytes_read = limited
+        .read_line(line)
+        .map_err(|e| Error::Asset(AssetError::Io(e)))?;
+    if bytes_read == 0 {
+        return Ok(false);
+    }
+    *header_bytes = header_bytes
+        .checked_add(bytes_read)
+        .ok_or_else(|| Error::Asset(AssetError::Format("PLY header size overflow".into())))?;
+    if *header_bytes > MAX_PLY_HEADER_BYTES {
+        return Err(Error::Asset(AssetError::Format(format!(
+            "PLY header exceeds the {MAX_PLY_HEADER_BYTES}-byte limit"
+        ))));
+    }
+    Ok(true)
 }
 
 fn parse_header<R: BufRead>(reader: &mut R) -> Result<PlyHeader> {
     let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| Error::Asset(AssetError::Io(e)))?;
-    if !line.trim().starts_with("ply") {
+    let mut header_bytes = 0usize;
+    if !read_header_line(reader, &mut line, &mut header_bytes)? || line.trim() != "ply" {
         return Err(Error::Asset(AssetError::Format("not a PLY file".into())));
     }
 
     let mut format = None;
     let mut vertex_count = 0usize;
+    let mut saw_vertex_element = false;
     let mut in_vertex_element = false;
-    let mut properties: Vec<(String, usize)> = Vec::new(); // (name, byte_size)
+    let mut properties = Vec::<PlyProperty>::new();
     let mut current_offset = 0usize;
 
     loop {
-        line.clear();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| Error::Asset(AssetError::Io(e)))?;
+        if !read_header_line(reader, &mut line, &mut header_bytes)? {
+            return Err(Error::Asset(AssetError::Format(
+                "PLY header ended before end_header".into(),
+            )));
+        }
         let trimmed = line.trim();
 
         if trimmed == "end_header" {
@@ -96,28 +181,62 @@ fn parse_header<R: BufRead>(reader: &mut R) -> Result<PlyHeader> {
                 };
             }
             "element" if parts.get(1) == Some(&"vertex") => {
+                if saw_vertex_element {
+                    return Err(Error::Asset(AssetError::Format(
+                        "PLY contains more than one vertex element".into(),
+                    )));
+                }
                 vertex_count = parts
                     .get(2)
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| Error::Asset(AssetError::Format("bad vertex count".into())))?;
+                saw_vertex_element = true;
                 in_vertex_element = true;
                 current_offset = 0;
-                properties.clear();
             }
             "element" => {
+                let element_name = parts.get(1).ok_or_else(|| {
+                    Error::Asset(AssetError::Format(
+                        "malformed PLY element declaration".into(),
+                    ))
+                })?;
+                if !saw_vertex_element {
+                    return Err(Error::Asset(AssetError::Format(format!(
+                        "PLY element '{element_name}' precedes the vertex element; pre-vertex payload is not supported"
+                    ))));
+                }
                 in_vertex_element = false;
             }
             "property" if in_vertex_element => {
-                let type_name = parts.get(1).unwrap_or(&"");
-                let prop_name = parts.get(2).unwrap_or(&"").to_string();
-                let byte_size = match *type_name {
-                    "double" | "float64" => 8,
-                    "uchar" | "uint8" => 1,
-                    "short" | "int16" | "ushort" | "uint16" => 2,
-                    _ => 4, // float/int/uint and the default assumption
-                };
-                properties.push((prop_name, current_offset));
-                current_offset += byte_size;
+                if parts.len() != 3 {
+                    return Err(Error::Asset(AssetError::Format(
+                        "malformed PLY vertex property declaration".into(),
+                    )));
+                }
+                let type_name = parts[1];
+                let prop_name = parts[2];
+                let scalar_type = PlyScalarType::parse(type_name).ok_or_else(|| {
+                    Error::Asset(AssetError::Format(format!(
+                        "unsupported PLY scalar type '{type_name}' for vertex property '{prop_name}'"
+                    )))
+                })?;
+                if properties.iter().any(|property| property.name == prop_name) {
+                    return Err(Error::Asset(AssetError::Format(format!(
+                        "duplicate PLY vertex property: {prop_name}"
+                    ))));
+                }
+                properties.push(PlyProperty {
+                    name: prop_name.to_owned(),
+                    scalar_type,
+                    offset: current_offset,
+                });
+                current_offset = current_offset
+                    .checked_add(scalar_type.byte_size())
+                    .ok_or_else(|| {
+                        Error::Asset(AssetError::Format(
+                            "PLY vertex stride exceeds the platform limit".into(),
+                        ))
+                    })?;
             }
             _ => {}
         }
@@ -128,36 +247,90 @@ fn parse_header<R: BufRead>(reader: &mut R) -> Result<PlyHeader> {
 
     let vertex_byte_size = current_offset;
 
-    // Locate known properties
-    let find = |name: &str| -> Result<usize> {
-        properties
+    let required_float32 = |name: &str| -> Result<usize> {
+        let property = properties
             .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, off)| *off)
-            .ok_or_else(|| Error::Asset(AssetError::Format(format!("missing property: {name}"))))
+            .find(|property| property.name == name)
+            .ok_or_else(|| Error::Asset(AssetError::Format(format!("missing property: {name}"))))?;
+        if property.scalar_type != PlyScalarType::Float32 {
+            return Err(Error::Asset(AssetError::Format(format!(
+                "PLY property '{name}' must be float32"
+            ))));
+        }
+        Ok(property.offset)
     };
 
-    let x = find("x")?;
-    let opacity = find("opacity")?;
-    let scale_0 = find("scale_0")?;
-    let rot_0 = find("rot_0")?;
-    let f_dc_0 = find("f_dc_0")?;
+    let position = [
+        required_float32("x")?,
+        required_float32("y")?,
+        required_float32("z")?,
+    ];
+    let opacity = required_float32("opacity")?;
+    let scale = [
+        required_float32("scale_0")?,
+        required_float32("scale_1")?,
+        required_float32("scale_2")?,
+    ];
+    let rotation = [
+        required_float32("rot_0")?,
+        required_float32("rot_1")?,
+        required_float32("rot_2")?,
+        required_float32("rot_3")?,
+    ];
+    let f_dc = [
+        required_float32("f_dc_0")?,
+        required_float32("f_dc_1")?,
+        required_float32("f_dc_2")?,
+    ];
 
-    // Count SH rest coefficients
-    let num_rest = properties
+    // Resolve the higher-order coefficients by numeric suffix. Property order
+    // is legal to vary, but the declared names must describe exactly one
+    // contiguous `f_rest_0..M-1` sequence.
+    let mut f_rest_properties = Vec::new();
+    for property in properties
         .iter()
-        .filter(|(n, _)| n.starts_with("f_rest_"))
-        .count();
+        .filter(|property| property.name.starts_with("f_rest_"))
+    {
+        let suffix = &property.name["f_rest_".len()..];
+        let index = suffix.parse::<usize>().map_err(|_| {
+            Error::Asset(AssetError::Format(format!(
+                "invalid PLY SH property name: {}",
+                property.name
+            )))
+        })?;
+        if property.name != format!("f_rest_{index}") {
+            return Err(Error::Asset(AssetError::Format(format!(
+                "invalid PLY SH property name: {}",
+                property.name
+            ))));
+        }
+        if property.scalar_type != PlyScalarType::Float32 {
+            return Err(Error::Asset(AssetError::Format(format!(
+                "PLY property '{}' must be float32",
+                property.name
+            ))));
+        }
+        f_rest_properties.push((index, property.offset));
+    }
+    f_rest_properties.sort_unstable_by_key(|(index, _)| *index);
+    for (expected, (actual, _)) in f_rest_properties.iter().enumerate() {
+        if *actual != expected {
+            return Err(Error::Asset(AssetError::Format(format!(
+                "PLY SH properties must be the contiguous sequence f_rest_0..M-1; expected f_rest_{expected}, found f_rest_{actual}"
+            ))));
+        }
+    }
+    let f_rest: Vec<usize> = f_rest_properties
+        .into_iter()
+        .map(|(_, offset)| offset)
+        .collect();
+    let num_rest = f_rest.len();
+    if !num_rest.is_multiple_of(3) {
+        return Err(Error::Asset(AssetError::Format(format!(
+            "PLY has {num_rest} f_rest properties, which is not divisible by the three color channels"
+        ))));
+    }
     let num_sh_per_channel = 1 + num_rest / 3;
-
-    let f_rest_start = if num_rest > 0 {
-        properties
-            .iter()
-            .find(|(n, _)| n == "f_rest_0")
-            .map_or(f_dc_0 + 12, |(_, off)| *off) // 3 floats after f_dc
-    } else {
-        f_dc_0 + 12
-    };
 
     Ok(PlyHeader {
         format,
@@ -165,12 +338,12 @@ fn parse_header<R: BufRead>(reader: &mut R) -> Result<PlyHeader> {
         num_sh_coeffs: num_sh_per_channel,
         vertex_byte_size,
         property_offsets: PropertyOffsets {
-            x,
+            position,
             opacity,
-            scale_0,
-            rot_0,
-            f_dc_0,
-            f_rest_start,
+            scale,
+            rotation,
+            f_dc,
+            f_rest,
         },
     })
 }
@@ -188,46 +361,8 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
     }
 }
 
-/// Builds the upper triangle of the 3×3 covariance matrix from a normalised
-/// quaternion and linear scale.
-///
-/// Returns `[c00, c01, c02, c11, c12, c22]`.
-pub(crate) fn build_covariance(rotation: [f32; 4], scale: [f32; 3]) -> [f32; 6] {
-    // Rotation matrix from quaternion (w, x, y, z)
-    let (w, x, y, z) = (rotation[0], rotation[1], rotation[2], rotation[3]);
-    let r00 = 1.0 - 2.0 * (y * y + z * z);
-    let r01 = 2.0 * (x * y - w * z);
-    let r02 = 2.0 * (x * z + w * y);
-    let r10 = 2.0 * (x * y + w * z);
-    let r11 = 1.0 - 2.0 * (x * x + z * z);
-    let r12 = 2.0 * (y * z - w * x);
-    let r20 = 2.0 * (x * z - w * y);
-    let r21 = 2.0 * (y * z + w * x);
-    let r22 = 1.0 - 2.0 * (x * x + y * y);
-
-    // L = R * S  (S is diagonal)
-    let l00 = r00 * scale[0];
-    let l01 = r01 * scale[1];
-    let l02 = r02 * scale[2];
-    let l10 = r10 * scale[0];
-    let l11 = r11 * scale[1];
-    let l12 = r12 * scale[2];
-    let l20 = r20 * scale[0];
-    let l21 = r21 * scale[1];
-    let l22 = r22 * scale[2];
-
-    // M = L * L^T  (symmetric)
-    let m00 = l00 * l00 + l01 * l01 + l02 * l02;
-    let m01 = l00 * l10 + l01 * l11 + l02 * l12;
-    let m02 = l00 * l20 + l01 * l21 + l02 * l22;
-    let m11 = l10 * l10 + l11 * l11 + l12 * l12;
-    let m12 = l10 * l20 + l11 * l21 + l12 * l22;
-    let m22 = l20 * l20 + l21 * l21 + l22 * l22;
-
-    [m00, m01, m02, m11, m12, m22]
-}
-
 /// Packs two `f32` values into a single `u32` via `f16` conversion.
+#[cfg(test)]
 #[inline]
 pub(crate) fn pack2x16float(a: f32, b: f32) -> u32 {
     let lo = f16::from_f32(a).to_bits();
@@ -237,14 +372,13 @@ pub(crate) fn pack2x16float(a: f32, b: f32) -> u32 {
 
 // ─── PLY Loader ────────────────────────────────────────────────────────────
 
-/// Loads a 3DGS `.ply` file into a [`GaussianCloud`].
+/// Loads a 3DGS `.ply` file into a paged [`GaussianAsset`].
 ///
 /// # Errors
 ///
 /// Returns an error if the file is not a valid binary PLY, or if required
 /// vertex properties are missing.
-#[allow(clippy::many_single_char_names)]
-pub fn load_gaussian_ply<R: Read + Seek>(reader: R) -> Result<GaussianCloud> {
+pub fn load_gaussian_ply<R: Read + Seek>(reader: R) -> Result<GaussianAsset> {
     let mut buf = BufReader::new(reader);
     let header = parse_header(&mut buf)?;
 
@@ -254,193 +388,282 @@ pub fn load_gaussian_ply<R: Read + Seek>(reader: R) -> Result<GaussianCloud> {
         )));
     }
 
+    let sh_degree = sh_degree_from_coeffs(header.num_sh_coeffs)?;
+    let sh_words_per_record = sh_words_per_record(sh_degree).map_err(invalid_gaussian_data)?;
+
     let vertex_count = header.vertex_count;
+    u32::try_from(vertex_count).map_err(|_| {
+        Error::Asset(AssetError::InvalidData(
+            "PLY point count exceeds the u32 Gaussian runtime ABI".into(),
+        ))
+    })?;
     let offsets = &header.property_offsets;
     let stride = header.vertex_byte_size;
-
-    let mut gaussians = Vec::with_capacity(vertex_count);
-    let mut sh_coefficients = Vec::with_capacity(vertex_count);
-
-    let mut aabb_min = Vec3::splat(f32::INFINITY);
-    let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
-
-    let num_rest = (header.num_sh_coeffs - 1) * 3;
     let num_sh_coeffs = header.num_sh_coeffs;
 
-    // Read all vertex data into a flat buffer for efficient parsing
-    let total_bytes = vertex_count * stride;
-    let mut raw = vec![0u8; total_bytes];
-    buf.read_exact(&mut raw)
-        .map_err(|e| Error::Asset(AssetError::Io(e)))?;
+    // Keep only one source vertex plus one output page live at a time. This
+    // avoids retaining the complete N × source-stride buffer alongside the
+    // final compact asset.
+    let mut vertex = vec![0u8; stride];
+    let mut pages = Vec::with_capacity(vertex_count.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS));
 
-    for i in 0..vertex_count {
-        let base = i * stride;
-        let vertex = &raw[base..base + stride];
+    for page_start in (0..vertex_count).step_by(DEFAULT_GAUSSIAN_PAGE_SPLATS) {
+        let page_count = (vertex_count - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        let mut splats = Vec::with_capacity(page_count);
+        let mut sh_words = Vec::with_capacity(page_count * sh_words_per_record);
+        let mut page_aabb_min = Vec3::splat(f32::INFINITY);
+        let mut page_aabb_max = Vec3::splat(f32::NEG_INFINITY);
 
-        // Position
-        let x = f32::from_le_bytes(vertex[offsets.x..offsets.x + 4].try_into().unwrap());
-        let y = f32::from_le_bytes(vertex[offsets.x + 4..offsets.x + 8].try_into().unwrap());
-        let z = f32::from_le_bytes(vertex[offsets.x + 8..offsets.x + 12].try_into().unwrap());
+        for _ in 0..page_count {
+            buf.read_exact(&mut vertex)
+                .map_err(|e| Error::Asset(AssetError::Io(e)))?;
 
-        let pos = Vec3::new(x, y, z);
-        aabb_min = aabb_min.min(pos);
-        aabb_max = aabb_max.max(pos);
+            // Position
+            let x = read_f32(&vertex, offsets.position[0])?;
+            let y = read_f32(&vertex, offsets.position[1])?;
+            let z = read_f32(&vertex, offsets.position[2])?;
+            let position = [x, y, z];
+            let pos = Vec3::from_array(position);
+            page_aabb_min = page_aabb_min.min(pos);
+            page_aabb_max = page_aabb_max.max(pos);
 
-        // Opacity (sigmoid activation)
-        let raw_opacity = f32::from_le_bytes(
-            vertex[offsets.opacity..offsets.opacity + 4]
-                .try_into()
-                .unwrap(),
-        );
-        let opacity = sigmoid(raw_opacity);
+            // Opacity is stored in logit space and scale in log space.
+            let opacity = sigmoid(read_f32(&vertex, offsets.opacity)?);
+            let scale = [
+                read_f32(&vertex, offsets.scale[0])?.exp(),
+                read_f32(&vertex, offsets.scale[1])?.exp(),
+                read_f32(&vertex, offsets.scale[2])?.exp(),
+            ];
 
-        // Scale (exponentiate from log-space)
-        let s0 = f32::from_le_bytes(
-            vertex[offsets.scale_0..offsets.scale_0 + 4]
-                .try_into()
-                .unwrap(),
-        )
-        .exp();
-        let s1 = f32::from_le_bytes(
-            vertex[offsets.scale_0 + 4..offsets.scale_0 + 8]
-                .try_into()
-                .unwrap(),
-        )
-        .exp();
-        let s2 = f32::from_le_bytes(
-            vertex[offsets.scale_0 + 8..offsets.scale_0 + 12]
-                .try_into()
-                .unwrap(),
-        )
-        .exp();
+            // PLY stores quaternion components as (w, x, y, z). Normalize
+            // explicitly before handing them to the compact geometry encoder.
+            let raw_quaternion = [
+                read_f32(&vertex, offsets.rotation[0])?,
+                read_f32(&vertex, offsets.rotation[1])?,
+                read_f32(&vertex, offsets.rotation[2])?,
+                read_f32(&vertex, offsets.rotation[3])?,
+            ];
+            let length_sq = raw_quaternion
+                .iter()
+                .map(|component| component * component)
+                .sum::<f32>();
+            let quaternion = if length_sq.is_finite() && length_sq > 1e-20 {
+                let inv_length = length_sq.sqrt().recip();
+                raw_quaternion.map(|component| component * inv_length)
+            } else {
+                raw_quaternion
+            };
 
-        // Rotation quaternion (w, x, y, z) — normalise
-        let r0 = f32::from_le_bytes(vertex[offsets.rot_0..offsets.rot_0 + 4].try_into().unwrap());
-        let r1 = f32::from_le_bytes(
-            vertex[offsets.rot_0 + 4..offsets.rot_0 + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let r2 = f32::from_le_bytes(
-            vertex[offsets.rot_0 + 8..offsets.rot_0 + 12]
-                .try_into()
-                .unwrap(),
-        );
-        let r3 = f32::from_le_bytes(
-            vertex[offsets.rot_0 + 12..offsets.rot_0 + 16]
-                .try_into()
-                .unwrap(),
-        );
-        let len = (r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3).sqrt();
-        let inv_len = if len > 1e-12 { 1.0 / len } else { 0.0 };
-        let rotation = [r0 * inv_len, r1 * inv_len, r2 * inv_len, r3 * inv_len];
+            splats.push(
+                GaussianPackedV1Splat::try_from_components(position, quaternion, scale, opacity)
+                    .map_err(invalid_gaussian_data)?,
+            );
 
-        // Build covariance and pack to f16
-        let cov = build_covariance(rotation, [s0, s1, s2]);
-        let packed_cov = [
-            pack2x16float(cov[0], cov[1]),
-            pack2x16float(cov[2], cov[3]),
-            pack2x16float(cov[4], cov[5]),
-        ];
+            // SH coefficients are packed in the legacy 24-word scratch record,
+            // then only the degree-dependent prefix is retained in the page.
+            let mut sh_data = [0u32; 24];
+            let mut sh_flat = [[0.0f32; 3]; 16];
+            sh_flat[0] = [
+                read_f32(&vertex, offsets.f_dc[0])?,
+                read_f32(&vertex, offsets.f_dc[1])?,
+                read_f32(&vertex, offsets.f_dc[2])?,
+            ];
 
-        gaussians.push(GaussianSplat {
-            x,
-            y,
-            z,
-            opacity: pack2x16float(opacity, 0.0),
-            sh_idx: i as u32,
-            cov: packed_cov,
-        });
-
-        // SH coefficients: DC (f_dc_0..2) + rest (interleaved channel-first)
-        let mut sh_data = [0u32; 24];
-
-        // DC component
-        let dc0 = f32::from_le_bytes(
-            vertex[offsets.f_dc_0..offsets.f_dc_0 + 4]
-                .try_into()
-                .unwrap(),
-        );
-        let dc1 = f32::from_le_bytes(
-            vertex[offsets.f_dc_0 + 4..offsets.f_dc_0 + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let dc2 = f32::from_le_bytes(
-            vertex[offsets.f_dc_0 + 8..offsets.f_dc_0 + 12]
-                .try_into()
-                .unwrap(),
-        );
-
-        // Pack SH as [[f16;3];16] into [u32;24]
-        // Each coefficient c has 3 channel values (R, G, B).
-        // Two f16 values are packed per u32.
-        let mut sh_flat = [[0.0f32; 3]; 16];
-        sh_flat[0] = [dc0, dc1, dc2];
-
-        // Read rest coefficients — stored channel-first in PLY:
-        //   f_rest_0..N-1 for channel 0, then channel 1, then channel 2
-        if num_rest > 0 {
-            let rest_base = offsets.f_rest_start;
+            // Higher-order coefficients are channel-first in standard 3DGS
+            // PLY files: all R values, then all G values, then all B values.
             let coeffs_per_channel = num_sh_coeffs - 1;
             for (c_idx, coefficient) in sh_flat[1..].iter_mut().take(coeffs_per_channel).enumerate()
             {
-                for (ch, channel) in coefficient.iter_mut().enumerate() {
-                    let off = rest_base + (ch * coeffs_per_channel + c_idx) * 4;
-                    if off + 4 <= vertex.len() {
-                        *channel = f32::from_le_bytes(vertex[off..off + 4].try_into().unwrap());
-                    }
+                for (channel, value) in coefficient.iter_mut().enumerate() {
+                    let offset = offsets.f_rest[channel * coeffs_per_channel + c_idx];
+                    *value = read_f32(&vertex, offset)?;
                 }
             }
-        }
 
-        // Pack into u32 array: 16 coefficients × 3 channels = 48 f16 = 24 u32
-        for (c_idx, coeff) in sh_flat.iter().enumerate() {
-            // channel_idx -> which u32 and which half
-            // half_idx = c_idx * 3 + ch  (0..48)
-            // u32_idx = half_idx / 2, sub_idx = half_idx % 2
-            for (ch, channel) in coeff.iter().enumerate() {
-                let half_idx = c_idx * 3 + ch;
-                let u32_idx = half_idx / 2;
-                let sub_idx = half_idx % 2;
-                let half = f16::from_f32(*channel).to_bits();
-                sh_data[u32_idx] |= u32::from(half) << (sub_idx * 16);
+            for (coefficient_index, coefficient) in sh_flat.iter().take(num_sh_coeffs).enumerate() {
+                for (channel, value) in coefficient.iter().copied().enumerate() {
+                    let half_index = coefficient_index * 3 + channel;
+                    let word_index = half_index / 2;
+                    let half_shift = (half_index % 2) * 16;
+                    sh_data[word_index] |= u32::from(f16::from_f32(value).to_bits()) << half_shift;
+                }
             }
+            sh_words.extend_from_slice(&sh_data[..sh_words_per_record]);
         }
 
-        sh_coefficients.push(GaussianSHCoefficients { data: sh_data });
+        let sh_table =
+            Arc::new(GaussianShTable::new(sh_degree, sh_words).map_err(invalid_gaussian_data)?);
+        let encoding = GaussianPageEncoding::MythPackedV1(
+            GaussianPackedV1Page::new(splats, sh_table, None).map_err(invalid_gaussian_data)?,
+        );
+        let page_id = u32::try_from(pages.len()).map_err(|_| {
+            Error::Asset(AssetError::InvalidData(
+                "PLY produces more pages than the u32 runtime ABI can address".into(),
+            ))
+        })?;
+        let point_offset = u64::try_from(page_start).map_err(|_| {
+            Error::Asset(AssetError::InvalidData(
+                "PLY point offset exceeds the u64 runtime ABI".into(),
+            ))
+        })?;
+        pages.push(
+            GaussianPage::new(
+                GaussianPageId::new(page_id),
+                point_offset,
+                page_aabb_min,
+                page_aabb_max,
+                0,
+                encoding,
+            )
+            .map_err(invalid_gaussian_data)?,
+        );
     }
 
-    let center = (aabb_min + aabb_max) * 0.5;
-
-    Ok(GaussianCloud {
-        gaussians,
-        sh_coefficients,
-        sh_degree: sh_degree_from_coeffs(num_sh_coeffs as u32),
-        num_points: vertex_count,
-        aabb_min,
-        aabb_max,
-        center,
-        mip_splatting: false,
-        kernel_size: 0.3,
-        color_space: ColorSpace::Srgb,
-        opacity_compensation: 1.0,
-    })
+    GaussianAsset::new(
+        pages,
+        GaussianAssetSettings {
+            mip_splatting: false,
+            kernel_size: 0.3,
+            color_space: ColorSpace::Srgb,
+            opacity_compensation: 1.0,
+        },
+    )
+    .map_err(invalid_gaussian_data)
 }
 
 /// Derives the SH degree from the total number of coefficients per channel.
-fn sh_degree_from_coeffs(n: u32) -> u32 {
-    let sqrt = (n as f32).sqrt();
-    if sqrt.fract() == 0.0 {
-        (sqrt as u32).saturating_sub(1)
-    } else {
-        0
+fn sh_degree_from_coeffs(n: usize) -> Result<u32> {
+    let coefficient_side = (n as f64).sqrt() as usize;
+    if coefficient_side == 0 || coefficient_side.checked_mul(coefficient_side) != Some(n) {
+        return Err(Error::Asset(AssetError::Format(format!(
+            "PLY has {n} SH coefficients per channel; expected a non-zero perfect square"
+        ))));
     }
+
+    let degree = u32::try_from(coefficient_side - 1).map_err(|_| {
+        Error::Asset(AssetError::Format(
+            "PLY SH degree exceeds the u32 runtime ABI".into(),
+        ))
+    })?;
+    if degree > MAX_SH_DEGREE {
+        return Err(Error::Asset(AssetError::Format(format!(
+            "PLY SH degree {degree} exceeds maximum supported degree {MAX_SH_DEGREE}"
+        ))));
+    }
+    Ok(degree)
+}
+
+#[inline]
+fn read_f32(bytes: &[u8], offset: usize) -> Result<f32> {
+    let end = offset.checked_add(4).ok_or_else(|| {
+        Error::Asset(AssetError::InvalidData(
+            "PLY vertex property offset overflow".into(),
+        ))
+    })?;
+    let encoded = bytes.get(offset..end).ok_or_else(|| {
+        Error::Asset(AssetError::InvalidData(
+            "PLY vertex property lies outside the declared vertex stride".into(),
+        ))
+    })?;
+    let mut value = [0u8; 4];
+    value.copy_from_slice(encoded);
+    Ok(f32::from_le_bytes(value))
+}
+
+fn invalid_gaussian_data(error: impl std::fmt::Display) -> Error {
+    Error::Asset(AssetError::InvalidData(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
     use super::*;
+
+    fn ply_header(vertex_count: usize, rest_property_count: usize) -> Vec<u8> {
+        let mut header = format!(
+            "ply\nformat binary_little_endian 1.0\nelement vertex {vertex_count}\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        );
+        for index in 0..rest_property_count {
+            let _ = writeln!(header, "property float f_rest_{index}");
+        }
+        header.push_str(
+            "property float opacity\n\
+             property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+             property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+             end_header\n",
+        );
+        header.into_bytes()
+    }
+
+    fn degree_zero_ply(vertex_count: usize) -> Vec<u8> {
+        let mut bytes = ply_header(vertex_count, 0);
+        for index in 0..vertex_count {
+            for value in [
+                index as f32,
+                -2.0,
+                3.0,
+                1.0,
+                2.0,
+                3.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                2.0,
+                0.0,
+                0.0,
+                0.0,
+            ] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn one_vertex_float_ply(properties: &[(&str, f32)]) -> Vec<u8> {
+        let mut header = String::from("ply\nformat binary_little_endian 1.0\nelement vertex 1\n");
+        for (name, _) in properties {
+            let _ = writeln!(header, "property float {name}");
+        }
+        header.push_str("end_header\n");
+        let mut bytes = header.into_bytes();
+        for (_, value) in properties {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn zero_vertex_typed_ply(properties: &[(&str, &str)]) -> Vec<u8> {
+        let mut header = String::from("ply\nformat binary_little_endian 1.0\nelement vertex 0\n");
+        for (scalar_type, name) in properties {
+            let _ = writeln!(header, "property {scalar_type} {name}");
+        }
+        header.push_str("end_header\n");
+        header.into_bytes()
+    }
+
+    fn required_typed_properties() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("float", "x"),
+            ("float", "y"),
+            ("float", "z"),
+            ("float", "f_dc_0"),
+            ("float", "f_dc_1"),
+            ("float", "f_dc_2"),
+            ("float", "opacity"),
+            ("float", "scale_0"),
+            ("float", "scale_1"),
+            ("float", "scale_2"),
+            ("float", "rot_0"),
+            ("float", "rot_1"),
+            ("float", "rot_2"),
+            ("float", "rot_3"),
+        ]
+    }
 
     #[test]
     fn test_sigmoid() {
@@ -451,10 +674,12 @@ mod tests {
 
     #[test]
     fn test_sh_degree() {
-        assert_eq!(sh_degree_from_coeffs(1), 0);
-        assert_eq!(sh_degree_from_coeffs(4), 1);
-        assert_eq!(sh_degree_from_coeffs(9), 2);
-        assert_eq!(sh_degree_from_coeffs(16), 3);
+        assert_eq!(sh_degree_from_coeffs(1).unwrap(), 0);
+        assert_eq!(sh_degree_from_coeffs(4).unwrap(), 1);
+        assert_eq!(sh_degree_from_coeffs(9).unwrap(), 2);
+        assert_eq!(sh_degree_from_coeffs(16).unwrap(), 3);
+        assert!(sh_degree_from_coeffs(2).is_err());
+        assert!(sh_degree_from_coeffs(25).is_err());
     }
 
     #[test]
@@ -464,5 +689,195 @@ mod tests {
         let hi = f16::from_bits(((packed >> 16) & 0xFFFF) as u16);
         assert!((lo.to_f32() - 1.0).abs() < 0.01);
         assert!((hi.to_f32() + 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn empty_ply_has_zero_bounds() {
+        let asset = load_gaussian_ply(Cursor::new(degree_zero_ply(0))).unwrap();
+
+        assert_eq!(asset.num_points(), 0);
+        assert!(asset.pages().is_empty());
+        assert_eq!(asset.aabb_min(), Vec3::ZERO);
+        assert_eq!(asset.aabb_max(), Vec3::ZERO);
+        assert_eq!(asset.center(), Vec3::ZERO);
+    }
+
+    #[test]
+    fn degree_zero_ply_uses_compact_packed_page() {
+        let asset = load_gaussian_ply(Cursor::new(degree_zero_ply(1))).unwrap();
+
+        assert_eq!(asset.num_points(), 1);
+        assert_eq!(asset.sh_degree(), 0);
+        assert_eq!(asset.pages().len(), 1);
+        let GaussianPageEncoding::MythPackedV1(page) = asset.pages()[0].encoding() else {
+            panic!("PLY did not produce MythPackedV1");
+        };
+        let expected = GaussianPackedV1Splat::try_from_components(
+            [0.0, -2.0, 3.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(page.splats(), &[expected]);
+        assert_eq!(page.sh_table().words_per_record(), 2);
+        assert_eq!(page.sh_table().record_count(), 1);
+        assert_eq!(
+            page.sh_table().words(),
+            &[
+                pack2x16float(1.0, 2.0),
+                u32::from(f16::from_f32(3.0).to_bits())
+            ]
+        );
+        assert_eq!(asset.resident_source_bytes(), 32);
+    }
+
+    #[test]
+    fn ply_is_split_into_default_sized_pages() {
+        let vertex_count = DEFAULT_GAUSSIAN_PAGE_SPLATS + 1;
+        let asset = load_gaussian_ply(Cursor::new(degree_zero_ply(vertex_count))).unwrap();
+
+        assert_eq!(asset.pages().len(), 2);
+        assert_eq!(asset.pages()[0].point_count(), DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        assert_eq!(asset.pages()[1].point_count(), 1);
+        assert_eq!(
+            asset.pages()[1].point_offset(),
+            DEFAULT_GAUSSIAN_PAGE_SPLATS as u64
+        );
+        assert_eq!(asset.aabb_min(), Vec3::new(0.0, -2.0, 3.0));
+        assert_eq!(
+            asset.aabb_max(),
+            Vec3::new((vertex_count - 1) as f32, -2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn rejects_sh_degree_above_three() {
+        let bytes = ply_header(0, 3 * (25 - 1));
+        assert!(load_gaussian_ply(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn rejects_eof_before_end_header() {
+        let bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 0\n";
+        assert!(load_gaussian_ply(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_header() {
+        let mut bytes = b"ply\nformat binary_little_endian 1.0\n".to_vec();
+        bytes.extend(std::iter::repeat_n(b' ', MAX_PLY_HEADER_BYTES));
+        assert!(load_gaussian_ply(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn reordered_required_and_sh_properties_use_their_actual_offsets() {
+        let properties = [
+            ("f_rest_8", 18.0),
+            ("rot_2", 0.0),
+            ("y", -2.0),
+            ("f_dc_1", 2.0),
+            ("scale_2", 0.0),
+            ("f_rest_1", 11.0),
+            ("opacity", 0.0),
+            ("rot_0", 1.0),
+            ("f_rest_6", 16.0),
+            ("x", 4.0),
+            ("scale_0", 0.0),
+            ("f_dc_0", 1.0),
+            ("f_rest_3", 13.0),
+            ("rot_3", 0.0),
+            ("f_rest_0", 10.0),
+            ("z", 7.0),
+            ("scale_1", 0.0),
+            ("f_rest_5", 15.0),
+            ("f_dc_2", 3.0),
+            ("f_rest_2", 12.0),
+            ("rot_1", 0.0),
+            ("f_rest_7", 17.0),
+            ("f_rest_4", 14.0),
+        ];
+        let asset = load_gaussian_ply(Cursor::new(one_vertex_float_ply(&properties))).unwrap();
+
+        assert_eq!(asset.sh_degree(), 1);
+        let GaussianPageEncoding::MythPackedV1(page) = asset.pages()[0].encoding() else {
+            panic!("PLY did not produce MythPackedV1");
+        };
+        let expected_splat = GaussianPackedV1Splat::try_from_components(
+            [4.0, -2.0, 7.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(page.splats(), &[expected_splat]);
+
+        // PLY higher-order SH is channel-first. Numeric property suffixes,
+        // rather than declaration order, define the coefficient mapping.
+        let coefficient_order = [
+            1.0, 2.0, 3.0, 10.0, 13.0, 16.0, 11.0, 14.0, 17.0, 12.0, 15.0, 18.0,
+        ];
+        let expected_words: Vec<u32> = coefficient_order
+            .chunks_exact(2)
+            .map(|pair| pack2x16float(pair[0], pair[1]))
+            .collect();
+        assert_eq!(page.sh_table().words(), expected_words);
+    }
+
+    #[test]
+    fn rejects_gapped_or_duplicate_sh_properties() {
+        let mut gapped = required_typed_properties();
+        gapped.extend([
+            ("float", "f_rest_0"),
+            ("float", "f_rest_2"),
+            ("float", "f_rest_3"),
+        ]);
+        assert!(load_gaussian_ply(Cursor::new(zero_vertex_typed_ply(&gapped))).is_err());
+
+        let mut duplicate = required_typed_properties();
+        duplicate.extend([
+            ("float", "f_rest_0"),
+            ("float", "f_rest_0"),
+            ("float", "f_rest_1"),
+        ]);
+        assert!(load_gaussian_ply(Cursor::new(zero_vertex_typed_ply(&duplicate))).is_err());
+    }
+
+    #[test]
+    fn rejects_non_float_required_or_sh_properties() {
+        let mut wrong_required = required_typed_properties();
+        wrong_required[0] = ("double", "x");
+        assert!(load_gaussian_ply(Cursor::new(zero_vertex_typed_ply(&wrong_required))).is_err());
+
+        let mut wrong_sh = required_typed_properties();
+        wrong_sh.extend([
+            ("float", "f_rest_0"),
+            ("int", "f_rest_1"),
+            ("float", "f_rest_2"),
+        ]);
+        assert!(load_gaussian_ply(Cursor::new(zero_vertex_typed_ply(&wrong_sh))).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_vertex_scalar_type() {
+        let mut properties = required_typed_properties();
+        properties.push(("half", "vendor_data"));
+        assert!(load_gaussian_ply(Cursor::new(zero_vertex_typed_ply(&properties))).is_err());
+    }
+
+    #[test]
+    fn rejects_payload_elements_before_vertex() {
+        let mut bytes = String::from(
+            "ply\nformat binary_little_endian 1.0\n\
+             element metadata 1\nproperty float value\n\
+             element vertex 0\n",
+        );
+        for (scalar_type, name) in required_typed_properties() {
+            let _ = writeln!(bytes, "property {scalar_type} {name}");
+        }
+        bytes.push_str("end_header\n");
+
+        let error = load_gaussian_ply(Cursor::new(bytes.into_bytes())).unwrap_err();
+        assert!(error.to_string().contains("pre-vertex payload"));
     }
 }

@@ -60,6 +60,7 @@
 //! | `3dgs` | no | 3D Gaussian Splatting support |
 //! | `gaussian-npz` | no | NPZ loader for 3D Gaussian Splatting (requires `3dgs`) |
 //! | `gaussian-spz` | no | SPZ v4 loader for 3D Gaussian Splatting (requires `3dgs`) |
+//! | `gaussian-sog` | no | Static PlayCanvas / SuperSplat SOG v2 loader (requires `3dgs`) |
 
 // ============================================================================
 // Sub-crate re-exports (facade modules matching the old monolith paths)
@@ -219,7 +220,11 @@ pub use myth_scene::{
 
 // Resources
 #[cfg(feature = "3dgs")]
-pub use myth_resources::gaussian_splat::GaussianCloud;
+pub use myth_resources::gaussian_splat::{
+    GaussianAsset, GaussianAssetSettings, GaussianCloud, GaussianDataError, GaussianLegacyPage,
+    GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
+    GaussianPageId, GaussianShTable, GaussianSogV2Page, GaussianSogV2Tables,
+};
 pub use myth_resources::primitives::{
     ConeOptions, CylinderOptions, PlaneOptions, SphereOptions, TorusOptions, create_box,
     create_cone, create_cylinder, create_plane, create_sphere, create_torus,
@@ -259,8 +264,8 @@ pub use myth_assets::loaders::sog::load_gaussian_sog;
 pub use myth_assets::loaders::spz::load_gaussian_spz;
 pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
 pub use myth_assets::{
-    AssetSource, ColorSpace, GaussianCloudHandle, GeometryQuery, ResolveGeometry, ResolveMaterial,
-    SceneExt,
+    AssetSource, ColorSpace, GaussianAssetHandle, GaussianCloudHandle, GeometryQuery,
+    ResolveGeometry, ResolveMaterial, SceneExt,
 };
 
 // Animation

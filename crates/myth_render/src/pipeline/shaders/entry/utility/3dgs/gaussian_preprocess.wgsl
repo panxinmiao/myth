@@ -1,14 +1,24 @@
-// Gaussian Splatting Preprocess Shader
+// Encoding-aware Gaussian splatting preprocess shader.
 //
 // Projects 3D Gaussians into 2D screen-space splats, evaluates view-dependent
 // SH colour, and emits reverse-Z sort keys for front-to-back compositing.
-// Sort dispatch granularity is generated into the WGSL source. Avoid pipeline
-// overrides here because Safari/WebKit can miscompile specialization variants.
+// Every selected source page appends into one instance workset. The source
+// decoder is specialized by GS_SOURCE_ENCODING while projection, SH
+// evaluation, sorting keys and the render ABI stay common.
+// Both source encoding and sort dispatch granularity are generated into the
+// WGSL source. Avoid pipeline overrides here because Safari/WebKit can
+// miscompile specialization variants.
 
 {{ binding_code }}
 {{ scene_lighting_structs }}
 
-const gs_sort_keys_per_wg: u32 = {{ GS_SORT_KEYS_PER_WG }}u;
+const GS_SORT_KEYS_PER_WG: u32 = {{ GS_SORT_KEYS_PER_WG }}u;
+const GS_SOURCE_ENCODING: u32 = {{ GS_SOURCE_ENCODING }}u;
+
+const GS_LEGACY_EXPANDED: u32 = 0u;
+const GS_MYTH_PACKED_V1: u32 = 1u;
+const GS_SOG_V2_NATIVE: u32 = 2u;
+const INV_SQRT_2: f32 = 0.7071067811865476;
 
 const SH_C0: f32 = 0.28209479177387814;
 const SH_C1: f32 = 0.4886025119029199;
@@ -29,13 +39,14 @@ const SH_C3 = array<f32, 7>(
     -0.5900435899266435
 );
 
-struct GaussianSplat {
-    x: f32,
-    y: f32,
-    z: f32,
-    opacity: u32,
-    sh_idx: u32,
-    cov: array<u32, 3>,
+struct DecodedGaussian {
+    opacity: f32,
+    covariance: array<f32, 6>,
+};
+
+struct ShAddress {
+    record_base: u32,
+    sog_stream_base: u32,
 };
 
 struct Splat2D {
@@ -66,14 +77,17 @@ struct RenderSettings {
     color_space_flag: u32,
     opacity_compensation: f32,
     _pad0: u32,
+    active_splat_capacity: u32,
+    total_splats: u32,
+    _pad1: vec2<u32>,
     model_matrix: mat4x4<f32>,
     model_inv_matrix: mat4x4<f32>,
 };
 
 @group(1) @binding(0)
-var<storage, read> gaussians: array<GaussianSplat>;
+var<storage, read> source_points: array<u32>;
 @group(1) @binding(1)
-var<storage, read> sh_coefs: array<array<u32, 24>>;
+var<storage, read> source_tables: array<u32>;
 @group(1) @binding(2)
 var<storage, read_write> points: array<Splat2D>;
 
@@ -87,57 +101,264 @@ var<storage, read_write> sort_indices: array<u32>;
 @group(3) @binding(0)
 var<uniform> render_settings: RenderSettings;
 
-fn sh_coef(sh_idx: u32, c_idx: u32) -> vec3<f32> {
-    let a = unpack2x16float(sh_coefs[sh_idx][(c_idx * 3u + 0u) / 2u])[(c_idx * 3u + 0u) % 2u];
-    let b = unpack2x16float(sh_coefs[sh_idx][(c_idx * 3u + 1u) / 2u])[(c_idx * 3u + 1u) % 2u];
-    let c = unpack2x16float(sh_coefs[sh_idx][(c_idx * 3u + 2u) / 2u])[(c_idx * 3u + 2u) % 2u];
+fn rgba8_byte(word: u32, channel: u32) -> u32 {
+    return (word >> (channel * 8u)) & 0xffu;
+}
+
+fn source_point_count() -> u32 {
+    return source_points[0];
+}
+
+fn source_point_selected(index: u32) -> bool {
+    let page_count = source_points[0];
+    let selected_count = source_points[6];
+    if selected_count == 0u || page_count == 0u {
+        return false;
+    }
+    if selected_count >= page_count {
+        return true;
+    }
+
+    // The CPU assigns each page an exact share of the instance budget using
+    // u64 prefix arithmetic. Because selected_count < page_count <= 65,536,
+    // these products fit u32 and distribute that share without float aliases.
+    let before = index * selected_count / page_count;
+    let after = (index + 1u) * selected_count / page_count;
+    return after > before;
+}
+
+fn covariance_from_quaternion_scale(q: array<f32, 4>, s: vec3<f32>) -> array<f32, 6> {
+    let w = q[0];
+    let x = q[1];
+    let y = q[2];
+    let z = q[3];
+    let r00 = 1.0 - 2.0 * (y * y + z * z);
+    let r01 = 2.0 * (x * y - w * z);
+    let r02 = 2.0 * (x * z + w * y);
+    let r10 = 2.0 * (x * y + w * z);
+    let r11 = 1.0 - 2.0 * (x * x + z * z);
+    let r12 = 2.0 * (y * z - w * x);
+    let r20 = 2.0 * (x * z - w * y);
+    let r21 = 2.0 * (y * z + w * x);
+    let r22 = 1.0 - 2.0 * (x * x + y * y);
+
+    let l00 = r00 * s.x;
+    let l01 = r01 * s.y;
+    let l02 = r02 * s.z;
+    let l10 = r10 * s.x;
+    let l11 = r11 * s.y;
+    let l12 = r12 * s.z;
+    let l20 = r20 * s.x;
+    let l21 = r21 * s.y;
+    let l22 = r22 * s.z;
+
+    return array<f32, 6>(
+        l00 * l00 + l01 * l01 + l02 * l02,
+        l00 * l10 + l01 * l11 + l02 * l12,
+        l00 * l20 + l01 * l21 + l02 * l22,
+        l10 * l10 + l11 * l11 + l12 * l12,
+        l10 * l20 + l11 * l21 + l12 * l22,
+        l20 * l20 + l21 * l21 + l22 * l22,
+    );
+}
+
+fn decode_packed_quaternion(word: u32) -> array<f32, 4> {
+    let omitted = word >> 30u;
+    let a = (f32(word & 0x3ffu) / 1023.0 * 2.0 - 1.0) * INV_SQRT_2;
+    let b = (f32((word >> 10u) & 0x3ffu) / 1023.0 * 2.0 - 1.0) * INV_SQRT_2;
+    let c = (f32((word >> 20u) & 0x3ffu) / 1023.0 * 2.0 - 1.0) * INV_SQRT_2;
+    let reconstructed = sqrt(max(0.0, 1.0 - (a * a + b * b + c * c)));
+    if omitted == 0u {
+        return array<f32, 4>(reconstructed, a, b, c);
+    }
+    if omitted == 1u {
+        return array<f32, 4>(a, reconstructed, b, c);
+    }
+    if omitted == 2u {
+        return array<f32, 4>(a, b, reconstructed, c);
+    }
+    return array<f32, 4>(a, b, c, reconstructed);
+}
+
+fn decode_sog_quaternion(word: u32) -> array<f32, 4> {
+    let a = (f32(rgba8_byte(word, 0u)) / 255.0 - 0.5) * sqrt(2.0);
+    let b = (f32(rgba8_byte(word, 1u)) / 255.0 - 0.5) * sqrt(2.0);
+    let c = (f32(rgba8_byte(word, 2u)) / 255.0 - 0.5) * sqrt(2.0);
+    // Runtime assets reject selectors outside this range. Clamp as a final
+    // robustness guard for externally supplied/corrupted storage buffers.
+    let omitted_index = clamp(rgba8_byte(word, 3u), 252u, 255u) - 252u;
+    let omitted = sqrt(max(0.0, 1.0 - (a * a + b * b + c * c)));
+    var q = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var source_index = 0u;
+    let values = array<f32, 3>(a, b, c);
+    for (var component = 0u; component < 4u; component += 1u) {
+        if component == omitted_index {
+            q[component] = omitted;
+        } else {
+            q[component] = values[source_index];
+            source_index += 1u;
+        }
+    }
+    return q;
+}
+
+fn decode_position(index: u32) -> vec3<f32> {
+    if GS_SOURCE_ENCODING == GS_LEGACY_EXPANDED {
+        let base = 8u + index * 8u;
+        return vec3<f32>(
+            bitcast<f32>(source_points[base]),
+            bitcast<f32>(source_points[base + 1u]),
+            bitcast<f32>(source_points[base + 2u]),
+        );
+    }
+
+    if GS_SOURCE_ENCODING == GS_MYTH_PACKED_V1 {
+        let base = 8u + index * 6u;
+        return vec3<f32>(
+            bitcast<f32>(source_points[base]),
+            bitcast<f32>(source_points[base + 1u]),
+            bitcast<f32>(source_points[base + 2u]),
+        );
+    }
+
+    let position_base = source_points[4] + index * 3u;
+    return vec3<f32>(
+        bitcast<f32>(source_points[position_base]),
+        bitcast<f32>(source_points[position_base + 1u]),
+        bitcast<f32>(source_points[position_base + 2u]),
+    );
+}
+
+fn decode_gaussian(index: u32) -> DecodedGaussian {
+    if GS_SOURCE_ENCODING == GS_LEGACY_EXPANDED {
+        let base = 8u + index * 8u;
+        let a = unpack2x16float(source_points[base + 3u]);
+        let c0 = unpack2x16float(source_points[base + 5u]);
+        let c1 = unpack2x16float(source_points[base + 6u]);
+        let c2 = unpack2x16float(source_points[base + 7u]);
+        return DecodedGaussian(
+            a.x,
+            array<f32, 6>(c0.x, c0.y, c1.x, c1.y, c2.x, c2.y),
+        );
+    }
+
+    if GS_SOURCE_ENCODING == GS_MYTH_PACKED_V1 {
+        let base = 8u + index * 6u;
+        let q = decode_packed_quaternion(source_points[base + 3u]);
+        let scale_xy = unpack2x16float(source_points[base + 4u]);
+        let scale_z_opacity = unpack2x16float(source_points[base + 5u]);
+        let scale = vec3<f32>(scale_xy, scale_z_opacity.x);
+        return DecodedGaussian(
+            scale_z_opacity.y,
+            covariance_from_quaternion_scale(q, scale),
+        );
+    }
+
+    let stream_base = source_points[5] + index * source_points[3];
+    let scale_word = source_points[stream_base];
+    let quaternion_word = source_points[stream_base + 1u];
+    let sh0_word = source_points[stream_base + 2u];
+    let scale_codebook = source_tables[3];
+    let scale = vec3<f32>(
+        exp(bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 0u)])),
+        exp(bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 1u)])),
+        exp(bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 2u)])),
+    );
+    return DecodedGaussian(
+        f32(rgba8_byte(sh0_word, 3u)) / 255.0,
+        covariance_from_quaternion_scale(decode_sog_quaternion(quaternion_word), scale),
+    );
+}
+
+fn codebook_rgb(word: u32, codebook_offset: u32) -> vec3<f32> {
+    return vec3<f32>(
+        bitcast<f32>(source_tables[codebook_offset + rgba8_byte(word, 0u)]),
+        bitcast<f32>(source_tables[codebook_offset + rgba8_byte(word, 1u)]),
+        bitcast<f32>(source_tables[codebook_offset + rgba8_byte(word, 2u)]),
+    );
+}
+
+fn resolve_sh_address(point_index: u32) -> ShAddress {
+    if GS_SOURCE_ENCODING == GS_LEGACY_EXPANDED {
+        let point_base = 8u + point_index * 8u;
+        let sh_index = source_points[point_base + 4u];
+        return ShAddress(sh_index * 24u, 0u);
+    }
+
+    if GS_SOURCE_ENCODING == GS_MYTH_PACKED_V1 {
+        let words_per_record = source_points[3];
+        var sh_index = point_index;
+        if source_points[4] != 0u {
+            sh_index = source_points[source_points[5] + point_index];
+        }
+        return ShAddress(sh_index * words_per_record, 0u);
+    }
+
+    return ShAddress(0u, source_points[5] + point_index * source_points[3]);
+}
+
+fn sh_coef(address: ShAddress, coefficient_index: u32) -> vec3<f32> {
+    if GS_SOURCE_ENCODING == GS_SOG_V2_NATIVE {
+        if coefficient_index == 0u {
+            return codebook_rgb(
+                source_points[address.sog_stream_base + 2u],
+                source_tables[4],
+            );
+        }
+        let label_word = source_points[address.sog_stream_base + 3u];
+        let label = rgba8_byte(label_word, 0u) | (rgba8_byte(label_word, 1u) << 8u);
+        let centroid_word = source_tables[
+            source_tables[6] + label * source_tables[2] + coefficient_index - 1u
+        ];
+        return codebook_rgb(centroid_word, source_tables[5]);
+    }
+
+    let half_index = coefficient_index * 3u;
+    let a = unpack2x16float(source_tables[address.record_base + half_index / 2u])[half_index % 2u];
+    let b_index = half_index + 1u;
+    let c_index = half_index + 2u;
+    let b = unpack2x16float(source_tables[address.record_base + b_index / 2u])[b_index % 2u];
+    let c = unpack2x16float(source_tables[address.record_base + c_index / 2u])[c_index % 2u];
     return vec3<f32>(a, b, c);
 }
 
-fn evaluate_sh(dir: vec3<f32>, sh_idx: u32, sh_deg: u32) -> vec3<f32> {
-    var result = SH_C0 * sh_coef(sh_idx, 0u);
+fn evaluate_sh(dir: vec3<f32>, point_index: u32, sh_degree: u32) -> vec3<f32> {
+    let address = resolve_sh_address(point_index);
+    var result = SH_C0 * sh_coef(address, 0u);
 
-    if sh_deg > 0u {
+    if sh_degree > 0u {
         let x = dir.x;
         let y = dir.y;
         let z = dir.z;
-        result += -SH_C1 * y * sh_coef(sh_idx, 1u)
-                + SH_C1 * z * sh_coef(sh_idx, 2u)
-                - SH_C1 * x * sh_coef(sh_idx, 3u);
+        result += -SH_C1 * y * sh_coef(address, 1u)
+                + SH_C1 * z * sh_coef(address, 2u)
+                - SH_C1 * x * sh_coef(address, 3u);
 
-        if sh_deg > 1u {
+        if sh_degree > 1u {
             let xx = x * x;
             let yy = y * y;
             let zz = z * z;
             let xy = x * y;
             let yz = y * z;
             let xz = x * z;
-            result += SH_C2[0] * xy * sh_coef(sh_idx, 4u)
-                    + SH_C2[1] * yz * sh_coef(sh_idx, 5u)
-                    + SH_C2[2] * (2.0 * zz - xx - yy) * sh_coef(sh_idx, 6u)
-                    + SH_C2[3] * xz * sh_coef(sh_idx, 7u)
-                    + SH_C2[4] * (xx - yy) * sh_coef(sh_idx, 8u);
+            result += SH_C2[0] * xy * sh_coef(address, 4u)
+                    + SH_C2[1] * yz * sh_coef(address, 5u)
+                    + SH_C2[2] * (2.0 * zz - xx - yy) * sh_coef(address, 6u)
+                    + SH_C2[3] * xz * sh_coef(address, 7u)
+                    + SH_C2[4] * (xx - yy) * sh_coef(address, 8u);
 
-            if sh_deg > 2u {
-                result += SH_C3[0] * y * (3.0 * xx - yy) * sh_coef(sh_idx, 9u)
-                        + SH_C3[1] * xy * z * sh_coef(sh_idx, 10u)
-                        + SH_C3[2] * y * (4.0 * zz - xx - yy) * sh_coef(sh_idx, 11u)
-                        + SH_C3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * sh_coef(sh_idx, 12u)
-                        + SH_C3[4] * x * (4.0 * zz - xx - yy) * sh_coef(sh_idx, 13u)
-                        + SH_C3[5] * z * (xx - yy) * sh_coef(sh_idx, 14u)
-                        + SH_C3[6] * x * (xx - 3.0 * yy) * sh_coef(sh_idx, 15u);
+            if sh_degree > 2u {
+                result += SH_C3[0] * y * (3.0 * xx - yy) * sh_coef(address, 9u)
+                        + SH_C3[1] * xy * z * sh_coef(address, 10u)
+                        + SH_C3[2] * y * (4.0 * zz - xx - yy) * sh_coef(address, 11u)
+                        + SH_C3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * sh_coef(address, 12u)
+                        + SH_C3[4] * x * (4.0 * zz - xx - yy) * sh_coef(address, 13u)
+                        + SH_C3[5] * z * (xx - yy) * sh_coef(address, 14u)
+                        + SH_C3[6] * x * (xx - 3.0 * yy) * sh_coef(address, 15u);
             }
         }
     }
-    result += 0.5;
-    return result;
-}
-
-fn cov_coefs(v_idx: u32) -> array<f32, 6> {
-    let a = unpack2x16float(gaussians[v_idx].cov[0]);
-    let b = unpack2x16float(gaussians[v_idx].cov[1]);
-    let c = unpack2x16float(gaussians[v_idx].cov[2]);
-    return array<f32, 6>(a.x, a.y, b.x, b.y, c.x, c.y);
+    return result + 0.5;
 }
 
 fn safe_normalize(v: vec2<f32>) -> vec2<f32> {
@@ -156,19 +377,29 @@ fn safe_normalize3(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0, 0.0, 1.0);
 }
 
+fn reserve_output_splat() -> u32 {
+    // CPU page selection assigns at most `capacity` candidates to this
+    // instance, and frustum culling can only reduce that count. A single
+    // atomic add is therefore sufficient. Do not turn this into a CAS retry
+    // loop: every visible splat contends on this one global counter.
+    let output_index = atomicAdd(&sort_infos.keys_size, 1u);
+    if (output_index % GS_SORT_KEYS_PER_WG) == 0u {
+        atomicAdd(&sort_infos.dispatch_x, 1u);
+    }
+    return output_index;
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if idx >= arrayLength(&gaussians) {
+    let index = gid.x;
+    if index >= source_point_count() || !source_point_selected(index) {
         return;
     }
 
     let focal = u_render_state.focal;
     let viewport = u_render_state.viewport;
-    let vertex = gaussians[idx];
-    let a = unpack2x16float(vertex.opacity);
-    let local_xyz = vec3<f32>(vertex.x, -vertex.y, -vertex.z);
-    var opacity = a.x;
+    let source_position = decode_position(index);
+    let local_xyz = vec3<f32>(source_position.x, -source_position.y, -source_position.z);
 
     let world_pos = render_settings.model_matrix * vec4<f32>(local_xyz, 1.0);
     let camspace = u_render_state.view_matrix * world_pos;
@@ -176,20 +407,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bounds = 1.2 * pos2d.w;
     let center_depth = pos2d.z / pos2d.w;
 
-    // Frustum culling
     if center_depth <= 0.0 || center_depth > 1.0
         || pos2d.x < -bounds || pos2d.x > bounds
         || pos2d.y < -bounds || pos2d.y > bounds {
         return;
     }
 
-    let raw_c = cov_coefs(idx);
+    let source = decode_gaussian(index);
+    var opacity = source.opacity;
+    let raw_c = source.covariance;
     let cov_sparse = array<f32, 6>(
-        raw_c[0], -raw_c[1], -raw_c[2], // c00, -c01, -c02
-        raw_c[3], raw_c[4], raw_c[5]    // c11, c12, c22
+        raw_c[0], -raw_c[1], -raw_c[2],
+        raw_c[3], raw_c[4], raw_c[5]
     );
     let scaling = render_settings.gaussian_scaling;
-
     let Vrk = mat3x3<f32>(
         cov_sparse[0], cov_sparse[1], cov_sparse[2],
         cov_sparse[1], cov_sparse[3], cov_sparse[4],
@@ -201,7 +432,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         0.0, focal.y / camspace.z, -(focal.y * camspace.y) / (camspace.z * camspace.z),
         0.0, 0.0, 0.0
     );
-
     let view_linear = mat3x3<f32>(
         u_render_state.view_matrix[0].xyz,
         u_render_state.view_matrix[1].xyz,
@@ -216,48 +446,53 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let T = W * J;
     let cov = transpose(T) * Vrk * T;
 
-    // let kernel_size = render_settings.kernel_size;
     var kernel_size = 0.0;
     if render_settings.mip_splatting != 0u {
         kernel_size = render_settings.kernel_size;
         let det_0 = max(1e-6, cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1]);
         let det_1 = max(1e-6, (cov[0][0] + kernel_size) * (cov[1][1] + kernel_size) - cov[0][1] * cov[0][1]);
-        var coef = sqrt(det_0 / (det_1 + 1e-6) + 1e-6);
+        var coefficient = sqrt(det_0 / (det_1 + 1e-6) + 1e-6);
         if det_0 <= 1e-6 || det_1 <= 1e-6 {
-            coef = 0.0;
+            coefficient = 0.0;
         }
-        opacity *= coef;
+        opacity *= coefficient;
     }
 
     let diagonal1 = cov[0][0] + kernel_size;
-    let offDiagonal = cov[0][1];
+    let off_diagonal = cov[0][1];
     let diagonal2 = cov[1][1] + kernel_size;
-
     let mid = 0.5 * (diagonal1 + diagonal2);
-    let radius = length(vec2<f32>((diagonal1 - diagonal2) / 2.0, offDiagonal));
+    let radius = length(vec2<f32>((diagonal1 - diagonal2) / 2.0, off_diagonal));
     let lambda1 = mid + radius;
     let lambda2 = max(mid - radius, 0.1);
-
-    let diagonalVector = safe_normalize(vec2<f32>(offDiagonal, lambda1 - diagonal1));
-    let v1 = sqrt(2.0 * lambda1) * diagonalVector;
-    let v2 = sqrt(2.0 * lambda2) * vec2<f32>(diagonalVector.y, -diagonalVector.x);
-
+    let diagonal_vector = safe_normalize(vec2<f32>(off_diagonal, lambda1 - diagonal1));
+    let v1 = sqrt(2.0 * lambda1) * diagonal_vector;
+    let v2 = sqrt(2.0 * lambda2) * vec2<f32>(diagonal_vector.y, -diagonal_vector.x);
     let center_ndc = pos2d.xy / pos2d.w;
 
     let dir_world = safe_normalize3(world_pos.xyz - u_render_state.camera_position);
     let dir_local = safe_normalize3(
         (render_settings.model_inv_matrix * vec4<f32>(dir_world, 0.0)).xyz
     );
-    let sh_idx = min(vertex.sh_idx, max(arrayLength(&sh_coefs), 1u) - 1u);
-
     let dir_colmap = vec3<f32>(dir_local.x, -dir_local.y, -dir_local.z);
-
-    let raw_sh_color = max(vec3<f32>(0.0), evaluate_sh(dir_colmap, sh_idx, render_settings.max_sh_deg));
+    let raw_sh_color = max(
+        vec3<f32>(0.0),
+        evaluate_sh(dir_colmap, index, render_settings.max_sh_deg)
+    );
+    // Match the original Myth sRGB path: alpha can be compensated when the
+    // fitted appearance is accumulated in its source (non-linear) space and
+    // converted during the later composite pass.
+    if render_settings.color_space_flag != 0u {
+        opacity = clamp(opacity, 0.0, 1.0);
+        if render_settings.opacity_compensation != 1.0 {
+            opacity = pow(opacity, render_settings.opacity_compensation);
+        }
+    }
     let color = vec4<f32>(raw_sh_color, opacity);
 
-    let store_idx = atomicAdd(&sort_infos.keys_size, 1u);
+    let store_index = reserve_output_splat();
     let v = vec4<f32>(v1 / viewport, v2 / viewport);
-    points[store_idx] = Splat2D(
+    points[store_index] = Splat2D(
         center_ndc,
         pack2x16float(v.xy),
         pack2x16float(v.zw),
@@ -266,12 +501,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         pack2x16float(color.ba),
         0u,
     );
-
     // Radix sort is ascending, so invert reverse-Z depth to place near splats first.
-    sort_depths[store_idx] = 0xffffffffu - bitcast<u32>(center_depth);
-    sort_indices[store_idx] = store_idx;
-
-    if (store_idx % gs_sort_keys_per_wg) == 0u {
-        atomicAdd(&sort_infos.dispatch_x, 1u);
-    }
+    sort_depths[store_index] = 0xffffffffu - bitcast<u32>(center_depth);
+    sort_indices[store_index] = store_index;
 }

@@ -12,8 +12,8 @@ use crate::{with_active_scene, with_engine};
 
 /// A loaded Gaussian Splatting point cloud.
 ///
-/// Create one via ``engine.load_gaussian_ply(path)`` (or ``engine.load_gaussian_npz(path)``)
-/// and add it to a scene with ``scene.add_gaussian_cloud(name, cloud)``.
+/// Create one via an ``engine.load_gaussian_*`` method and add it to a scene
+/// with ``scene.add_gaussian_cloud(name, cloud)``.
 #[pyclass(name = "GaussianCloud")]
 pub struct PyGaussianCloud {
     pub(crate) handle: myth_engine::GaussianCloudHandle,
@@ -35,7 +35,7 @@ impl PyGaussianCloud {
                 .assets
                 .gaussian_clouds
                 .get(self.handle)
-                .map(|c| c.num_points)
+                .map(|c| c.num_points())
                 .unwrap_or(0)
         })
     }
@@ -48,7 +48,7 @@ impl PyGaussianCloud {
                 .assets
                 .gaussian_clouds
                 .get(self.handle)
-                .map(|c| c.sh_degree)
+                .map(|c| c.sh_degree())
                 .unwrap_or(0)
         })
     }
@@ -61,7 +61,7 @@ impl PyGaussianCloud {
                 .assets
                 .gaussian_clouds
                 .get(self.handle)
-                .map(|c| c.aabb_min.to_array())
+                .map(|c| c.aabb_min().to_array())
                 .unwrap_or([0.0; 3])
         })
     }
@@ -74,12 +74,12 @@ impl PyGaussianCloud {
                 .assets
                 .gaussian_clouds
                 .get(self.handle)
-                .map(|c| c.aabb_max.to_array())
+                .map(|c| c.aabb_max().to_array())
                 .unwrap_or([0.0; 3])
         })
     }
 
-    /// Centroid of the point cloud ``[x, y, z]``.
+    /// Center of the axis-aligned bounds ``[x, y, z]``.
     #[getter]
     fn center(&self) -> PyResult<[f32; 3]> {
         with_engine(|engine| {
@@ -87,7 +87,7 @@ impl PyGaussianCloud {
                 .assets
                 .gaussian_clouds
                 .get(self.handle)
-                .map(|c| c.center.to_array())
+                .map(|c| c.center().to_array())
                 .unwrap_or([0.0; 3])
         })
     }
@@ -113,7 +113,7 @@ impl PyGaussianCloud {
                 .assets
                 .gaussian_clouds
                 .get(self.handle)
-                .map(|c| match c.color_space {
+                .map(|c| match c.settings().color_space {
                     myth_engine::ColorSpace::Linear => "linear",
                     myth_engine::ColorSpace::Srgb => "srgb",
                 })
@@ -142,19 +142,7 @@ impl PyGaussianCloud {
                     pyo3::exceptions::PyRuntimeError::new_err("GaussianCloud asset not found")
                 })?;
 
-            let updated_cloud = myth_engine::GaussianCloud {
-                gaussians: cloud.gaussians.clone(),
-                sh_coefficients: cloud.sh_coefficients.clone(),
-                sh_degree: cloud.sh_degree,
-                num_points: cloud.num_points,
-                aabb_min: cloud.aabb_min,
-                aabb_max: cloud.aabb_max,
-                center: cloud.center,
-                mip_splatting: cloud.mip_splatting,
-                kernel_size: cloud.kernel_size,
-                color_space,
-                opacity_compensation: cloud.opacity_compensation,
-            };
+            let updated_cloud = cloud.with_color_space(color_space);
 
             engine
                 .assets
@@ -172,7 +160,8 @@ impl PyGaussianCloud {
             if let Some(c) = engine.assets.gaussian_clouds.get(self.handle) {
                 format!(
                     "GaussianCloud(count={}, sh_degree={})",
-                    c.num_points, c.sh_degree
+                    c.num_points(),
+                    c.sh_degree()
                 )
             } else {
                 "GaussianCloud(<released>)".to_string()
@@ -182,7 +171,7 @@ impl PyGaussianCloud {
 }
 
 // ============================================================================
-// PyEngine extensions (load_gaussian_ply / load_gaussian_npz / load_gaussian_spz)
+// PyEngine extensions (PLY / NPZ / SPZ / SOG)
 // ============================================================================
 
 /// Load a ``.ply`` file containing 3D Gaussian Splatting data.
@@ -194,7 +183,7 @@ pub fn load_gaussian_ply_impl(path: &str) -> PyResult<PyGaussianCloud> {
             "Failed to load Gaussian PLY '{path}': {e}"
         ))
     })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_clouds.add(cloud))?;
+    let handle = with_engine(|engine| engine.assets.gaussian_assets().add(cloud))?;
     Ok(PyGaussianCloud { handle })
 }
 
@@ -208,7 +197,7 @@ pub fn load_gaussian_npz_impl(path: &str) -> PyResult<PyGaussianCloud> {
             "Failed to load Gaussian NPZ '{path}': {e}"
         ))
     })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_clouds.add(cloud))?;
+    let handle = with_engine(|engine| engine.assets.gaussian_assets().add(cloud))?;
     Ok(PyGaussianCloud { handle })
 }
 
@@ -222,7 +211,21 @@ pub fn load_gaussian_spz_impl(path: &str) -> PyResult<PyGaussianCloud> {
             "Failed to load Gaussian SPZ '{path}': {e}"
         ))
     })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_clouds.add(cloud))?;
+    let handle = with_engine(|engine| engine.assets.gaussian_assets().add(cloud))?;
+    Ok(PyGaussianCloud { handle })
+}
+
+/// Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset.
+///
+/// Returns a ``GaussianCloud`` object.
+#[cfg(feature = "gaussian-sog")]
+pub fn load_gaussian_sog_impl(path: &str) -> PyResult<PyGaussianCloud> {
+    let asset = myth_engine::load_gaussian_sog_from_source(path).map_err(|error| {
+        pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "Failed to load Gaussian SOG '{path}': {error}"
+        ))
+    })?;
+    let handle = with_engine(|engine| engine.assets.gaussian_assets().add(asset))?;
     Ok(PyGaussianCloud { handle })
 }
 

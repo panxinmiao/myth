@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use myth_resources::GaussianCloudHandle;
-use myth_resources::gaussian_splat::GaussianCloud;
+use myth_resources::gaussian_splat::GaussianAsset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct GaussianFrameBatchId(u32);
@@ -30,7 +30,7 @@ impl GaussianFrameBatchId {
 pub(crate) struct GaussianFrameCloud {
     pub(crate) handle: GaussianCloudHandle,
     pub(crate) version: u32,
-    pub(crate) asset: Arc<GaussianCloud>,
+    pub(crate) asset: Arc<GaussianAsset>,
 }
 
 pub(crate) struct GaussianFrameBatch {
@@ -73,26 +73,12 @@ impl<'a> GaussianFrameResolver<'a> {
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
-
     use super::*;
     use crate::graph::core::{FrameArena, GraphStorage, RenderGraph};
-    use myth_resources::image::ColorSpace;
+    use myth_resources::gaussian_splat::GaussianAssetSettings;
 
-    fn empty_cloud() -> GaussianCloud {
-        GaussianCloud {
-            gaussians: Vec::new(),
-            sh_coefficients: Vec::new(),
-            sh_degree: 0,
-            num_points: 0,
-            aabb_min: Vec3::ZERO,
-            aabb_max: Vec3::ZERO,
-            center: Vec3::ZERO,
-            mip_splatting: false,
-            kernel_size: 0.0,
-            color_space: ColorSpace::Linear,
-            opacity_compensation: 1.0,
-        }
+    fn empty_cloud() -> GaussianAsset {
+        GaussianAsset::new(Vec::new(), GaussianAssetSettings::default()).unwrap()
     }
 
     #[test]

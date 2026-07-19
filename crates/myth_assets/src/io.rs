@@ -7,13 +7,10 @@ use std::sync::Arc;
 #[cfg(feature = "http")]
 use myth_core::AssetError;
 use myth_core::{Error, Result};
-#[cfg(all(not(target_arch = "wasm32"), feature = "gaussian-sog"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "3dgs"))]
 use tokio::io::AsyncReadExt;
 
-#[cfg(all(
-    feature = "gaussian-sog",
-    any(not(target_arch = "wasm32"), feature = "http")
-))]
+#[cfg(all(feature = "3dgs", any(not(target_arch = "wasm32"), feature = "http")))]
 fn size_limit_error(uri: &str, actual: u64, max_bytes: u64) -> Error {
     Error::Asset(myth_core::AssetError::InvalidData(format!(
         "asset '{uri}' has {actual} bytes, exceeding the {max_bytes} byte limit"
@@ -56,7 +53,7 @@ impl FileAssetReader {
         &self.root_path
     }
 
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs")]
     async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
         let path = self.root_path.join(uri);
         let file = tokio::fs::File::open(&path).await?;
@@ -161,7 +158,7 @@ impl HttpAssetReader {
         Ok(response)
     }
 
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs")]
     async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
         let response = self.fetch_response(uri).await?;
         if let Some(content_length) = response
@@ -300,7 +297,7 @@ impl AssetReaderVariant {
     /// `ehttp` transport returns a complete response body, so HTTP/WASM can
     /// validate declared and actual sizes but cannot prevent the transport's
     /// own response allocation; streamed assets need a bounded transport.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs")]
     pub(crate) async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
         #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
         let _ = (uri, max_bytes);

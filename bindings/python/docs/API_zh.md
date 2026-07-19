@@ -184,6 +184,8 @@ Engine 是传入 App 回调的代理对象。
 | load_gltf(path) | 加载并实例化 glTF/GLB 到当前场景 |
 | load_gaussian_ply(path) | 从 PLY 加载 Gaussian splat 云 |
 | load_gaussian_npz(path) | 从 NPZ 加载 Gaussian splat 云 |
+| load_gaussian_spz(path) | 从 SPZ v4 加载 Gaussian splat 云 |
+| load_gaussian_sog(path) | 加载打包的 PlayCanvas / SuperSplat SOG v2 资产 |
 | set_title(title) | 在 App 模式下更新窗口标题 |
 
 一旦 Renderer 完成初始化，它也会暴露同样的场景创建与资产加载接口。

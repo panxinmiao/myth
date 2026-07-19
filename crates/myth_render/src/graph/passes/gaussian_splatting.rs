@@ -15,7 +15,9 @@
 
 use std::sync::{Arc, Weak};
 
-use glam::{Mat4, Vec3, Vec3A};
+#[cfg(test)]
+use glam::Vec3;
+use glam::{Mat4, Vec3A};
 use rustc_hash::FxHashMap;
 
 use crate::core::binding::PreparedBindGroupId;
@@ -33,8 +35,13 @@ use crate::pipeline::{
 };
 use myth_assets::AssetServer;
 use myth_resources::GaussianCloudHandle;
+#[cfg(test)]
 use myth_resources::gaussian_splat::{
-    GaussianCloud, GaussianSHCoefficients, GaussianSplat, Splat2D,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianCloud, GaussianShTable,
+};
+use myth_resources::gaussian_splat::{
+    GaussianAsset, GaussianLegacyPage, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
+    GaussianPageEncoding, GaussianSHCoefficients, GaussianSplat, Splat2D,
 };
 use myth_resources::image::ColorSpace;
 use myth_scene::{RenderCamera, Scene};
@@ -68,6 +75,28 @@ const SPLAT_VERTEX_COUNT: u32 = 4;
 const SORT_DISPATCH_INDIRECT_OFFSET: u64 = std::mem::size_of::<[u32; 3]>() as u64;
 const GS_ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_ACTIVE_SPLAT_BUDGET: usize = 4_000_000;
+#[cfg(target_arch = "wasm32")]
+const DEFAULT_ACTIVE_SPLAT_BUDGET: usize = 2_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+enum GaussianSourceKind {
+    LegacyExpanded = 0,
+    MythPackedV1 = 1,
+    SogV2Native = 2,
+}
+
+impl GaussianSourceKind {
+    const ALL: [Self; 3] = [Self::LegacyExpanded, Self::MythPackedV1, Self::SogV2Native];
+
+    #[inline]
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuCompositeSettings {
@@ -85,6 +114,9 @@ struct GpuRenderSettings {
     color_space_flag: u32,
     opacity_compensation: f32,
     _pad0: u32,
+    active_splat_capacity: u32,
+    total_splats: u32,
+    _pad1: [u32; 2],
     model_matrix: [f32; 16],
     model_inv_matrix: [f32; 16],
 }
@@ -114,6 +146,7 @@ struct GaussianPreprocessPipelineKey {
     global_layout_id: u64,
     shader_identity: u64,
     sort_config: GaussianSortConfig,
+    source_kind: GaussianSourceKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +376,146 @@ struct GaussianRadixPassPipelines {
     scatter: ComputePipelineId,
 }
 
+fn active_splat_capacity(device: &wgpu::Device, total_splats: usize) -> usize {
+    if total_splats == 0 {
+        return 0;
+    }
+    let limits = device.limits();
+    let by_binding =
+        limits.max_storage_buffer_binding_size as usize / std::mem::size_of::<Splat2D>();
+    let by_buffer = usize::try_from(limits.max_buffer_size).unwrap_or(usize::MAX)
+        / std::mem::size_of::<Splat2D>();
+    total_splats
+        .min(DEFAULT_ACTIVE_SPLAT_BUDGET)
+        .min(by_binding)
+        .min(by_buffer)
+        .max(1)
+}
+
+/// Whether fully resident indexed PackedV1 pages can share one GPU dispatch.
+///
+/// CPU pages remain the streaming/residency unit. This only removes redundant
+/// GPU bindings and dispatches when every page already shares one appearance
+/// table and the combined compact source fits one storage-buffer binding.
+fn can_batch_packed_asset(device: &wgpu::Device, asset: &GaussianAsset) -> bool {
+    if asset.pages().len() < 2
+        || active_splat_capacity(device, asset.num_points()) < asset.num_points()
+        || asset.num_points().div_ceil(PREPROCESS_WG_SIZE as usize)
+            > device.limits().max_compute_workgroups_per_dimension as usize
+    {
+        return false;
+    }
+
+    let binding_limit = device
+        .limits()
+        .max_buffer_size
+        .min(device.limits().max_storage_buffer_binding_size);
+    let mut shared_table = None;
+    let mut source_bytes = 8usize * std::mem::size_of::<u32>();
+
+    for page in asset.pages() {
+        let GaussianPageEncoding::MythPackedV1(packed) = page.encoding() else {
+            return false;
+        };
+        let Some(indices) = packed.sh_indices() else {
+            return false;
+        };
+        if let Some(table) = shared_table {
+            if !Arc::ptr_eq(table, packed.sh_table()) {
+                return false;
+            }
+        } else {
+            shared_table = Some(packed.sh_table());
+        }
+        let Some(next_bytes) = source_bytes
+            .checked_add(std::mem::size_of_val(packed.splats()))
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of_val(indices)))
+        else {
+            return false;
+        };
+        source_bytes = next_bytes;
+    }
+
+    let Some(table) = shared_table else {
+        return false;
+    };
+    source_bytes as u64 <= binding_limit && table.resident_bytes() as u64 <= binding_limit
+}
+
+fn page_active_splat_count(
+    point_offset: u32,
+    point_count: u32,
+    total_splats: u32,
+    active_capacity: u32,
+) -> u32 {
+    if total_splats == 0 || active_capacity == 0 {
+        return 0;
+    }
+    if active_capacity >= total_splats {
+        return point_count;
+    }
+    let capacity = u64::from(active_capacity);
+    let total = u64::from(total_splats);
+    let start = u64::from(point_offset) * capacity / total;
+    let end = (u64::from(point_offset) + u64::from(point_count)) * capacity / total;
+    u32::try_from(end - start).expect("Gaussian page active count exceeds u32")
+}
+
+/// Builds a bounded page-local appearance table for an indexed packed page.
+///
+/// This is used when the shared CPU table cannot fit one device storage-buffer
+/// binding. Records referenced more than once in the page remain deduplicated.
+fn localize_packed_sh_table(page: &GaussianPackedV1Page) -> (Vec<u32>, Vec<u32>) {
+    let indices = page
+        .sh_indices()
+        .expect("only indexed packed pages require SH table localization");
+    let stride = page.sh_table().words_per_record() as usize;
+    let source_words = page.sh_table().words();
+    let mut remap = FxHashMap::default();
+    let mut local_words = Vec::new();
+    let mut local_indices = Vec::with_capacity(indices.len());
+
+    for &source_index in indices {
+        let local_index = if let Some(&local_index) = remap.get(&source_index) {
+            local_index
+        } else {
+            let local_index = u32::try_from(remap.len())
+                .expect("Gaussian page-local SH record count exceeds u32");
+            let start = source_index as usize * stride;
+            local_words.extend_from_slice(&source_words[start..start + stride]);
+            remap.insert(source_index, local_index);
+            local_index
+        };
+        local_indices.push(local_index);
+    }
+
+    (local_words, local_indices)
+}
+
+/// Remaps a legacy page to a bounded page-local SH table.
+fn localize_legacy_sh_table(
+    page: &GaussianLegacyPage,
+) -> (Vec<GaussianSplat>, Vec<GaussianSHCoefficients>) {
+    let mut remap = FxHashMap::default();
+    let mut local_splats = Vec::with_capacity(page.splats().len());
+    let mut local_table = Vec::new();
+    for source in page.splats().iter().copied() {
+        let local_index = if let Some(&local_index) = remap.get(&source.sh_idx) {
+            local_index
+        } else {
+            let local_index = u32::try_from(remap.len())
+                .expect("Gaussian page-local legacy SH record count exceeds u32");
+            local_table.push(page.sh_table()[source.sh_idx as usize]);
+            remap.insert(source.sh_idx, local_index);
+            local_index
+        };
+        let mut splat = source;
+        splat.sh_idx = local_index;
+        local_splats.push(splat);
+    }
+    (local_splats, local_table)
+}
+
 #[derive(Clone, Copy)]
 struct GaussianSortPipelines {
     radix_passes: [GaussianRadixPassPipelines; SORT_PASSES],
@@ -351,13 +524,21 @@ struct GaussianSortPipelines {
 }
 
 struct CloudGpuData {
-    gaussian_buf: Tracked<wgpu::Buffer>,
-    sh_buf: Tracked<wgpu::Buffer>,
+    pages: Vec<GaussianPageGpuData>,
+}
+
+struct GaussianPageGpuData {
+    source_kind: GaussianSourceKind,
+    point_count: u32,
+    source_points: Arc<Tracked<wgpu::Buffer>>,
+    source_tables: Arc<Tracked<wgpu::Buffer>>,
+    source_points_size: u64,
+    source_tables_size: u64,
 }
 
 struct CachedCloudGpuData {
     version: u32,
-    asset_identity: Weak<GaussianCloud>,
+    source_identity: Weak<[GaussianPage]>,
     last_used_frame: u64,
     gpu: CloudGpuData,
 }
@@ -368,7 +549,9 @@ struct GaussianCloudPlan {
     handle: GaussianCloudHandle,
     version: u32,
     num_points: u32,
-    num_sh_coefficients: u32,
+    active_capacity: u32,
+    page_plan_start: u32,
+    page_plan_count: u32,
     sort_layout: SortBufferLayout,
     sh_degree: u32,
     mip_splatting: bool,
@@ -379,9 +562,19 @@ struct GaussianCloudPlan {
     model_matrix: [f32; 16],
 }
 
+#[derive(Clone, Copy)]
+struct GaussianPageDispatchPlan {
+    cloud_plan_index: u32,
+    asset_index: u32,
+    page_index: u32,
+    source_kind: GaussianSourceKind,
+    point_count: u32,
+}
+
 pub(crate) struct GaussianExtract {
     assets: Vec<GaussianFrameCloud>,
     plans: Vec<GaussianCloudPlan>,
+    page_plans: Vec<GaussianPageDispatchPlan>,
     composite_settings: GpuCompositeSettings,
     sort_config: GaussianSortConfig,
 }
@@ -405,6 +598,7 @@ impl GaussianExtract {
 pub(crate) struct GaussianSnapshot<'a> {
     batch: GaussianFrameBatchId,
     plans: &'a [GaussianCloudPlan],
+    page_plans: &'a [GaussianPageDispatchPlan],
     composite_settings: GpuCompositeSettings,
     sort_config: GaussianSortConfig,
     global_state_key: GlobalStateKey,
@@ -430,7 +624,6 @@ struct CloudGraphBuffers {
     sort_indices_b_buf: BufferNodeId,
     draw_indirect_buf: BufferNodeId,
     render_settings_buf: BufferNodeId,
-    num_points: u32,
     sort_layout: SortBufferLayout,
     sort_infos_init: GpuSortInfos,
     draw_indirect_init: GpuDrawIndirect,
@@ -440,11 +633,16 @@ struct CloudGraphBuffers {
 struct CloudComputeState {
     buffers: CloudGraphBuffers,
     plan: GaussianCloudPlan,
-    preprocess_bg1: Option<PreparedBindGroupId>,
     preprocess_bg2: Option<PreparedBindGroupId>,
     preprocess_bg3: Option<PreparedBindGroupId>,
     sort_bg_a_to_b: Option<PreparedBindGroupId>,
     sort_bg_b_to_a: Option<PreparedBindGroupId>,
+}
+
+#[derive(Clone, Copy)]
+struct PageComputeState {
+    plan: GaussianPageDispatchPlan,
+    preprocess_bg1: Option<PreparedBindGroupId>,
 }
 
 #[derive(Clone, Copy)]
@@ -454,8 +652,8 @@ struct CloudRenderState {
 }
 
 struct GaussianComputeResources {
-    preprocess_pipeline: Option<ComputePipelineId>,
-    preprocess_pipeline_key: Option<GaussianPreprocessPipelineKey>,
+    preprocess_pipelines: [Option<ComputePipelineId>; 3],
+    preprocess_pipeline_keys: [Option<GaussianPreprocessPipelineKey>; 3],
     sort_pipelines: Option<GaussianSortPipelines>,
     sort_pipeline_key: Option<GaussianSortPipelineKey>,
     preprocess_layout_g1: Option<Tracked<wgpu::BindGroupLayout>>,
@@ -487,7 +685,7 @@ pub struct GaussianSplattingFeature {
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GaussianStaticCacheIdentity {
-    preprocess_pipeline: Option<usize>,
+    preprocess_pipelines: [Option<usize>; 3],
     sort_pipelines: Option<[usize; SORT_PIPELINE_COUNT]>,
     render_pipeline: Option<usize>,
     composite_pipeline: Option<usize>,
@@ -505,8 +703,8 @@ impl GaussianSplattingFeature {
     pub fn new() -> Self {
         Self {
             compute: GaussianComputeResources {
-                preprocess_pipeline: None,
-                preprocess_pipeline_key: None,
+                preprocess_pipelines: [None; 3],
+                preprocess_pipeline_keys: [None; 3],
                 sort_pipelines: None,
                 sort_pipeline_key: None,
                 preprocess_layout_g1: None,
@@ -575,20 +773,15 @@ impl GaussianSplattingFeature {
                 (index, version, cloud)
             };
 
-            let num_points =
-                u32::try_from(cloud.num_points).expect("Gaussian cloud exceeds u32 capacity");
-            let num_sh_coefficients = u32::try_from(cloud.sh_coefficients.len())
-                .expect("Gaussian SH coefficient table exceeds u32 capacity");
-            let sort_layout = GaussianSortConfig::buffer_layout(cloud.num_points);
-            let preprocess_workgroups = num_points.div_ceil(PREPROCESS_WG_SIZE);
-            assert!(
-                preprocess_workgroups <= limits.max_compute_workgroups_per_dimension,
-                "Gaussian cloud requires {preprocess_workgroups} preprocess workgroups, exceeding the device limit of {}",
-                limits.max_compute_workgroups_per_dimension
-            );
+            let num_points = u32::try_from(cloud.num_points())
+                .expect("Gaussian asset exceeds u32 point capacity");
+            let active_capacity = u32::try_from(active_splat_capacity(device, cloud.num_points()))
+                .expect("Gaussian active capacity exceeds u32");
+            let settings = cloud.settings();
+            let sort_layout = GaussianSortConfig::buffer_layout(active_capacity as usize);
             assert!(
                 sort_layout.max_workgroups <= limits.max_compute_workgroups_per_dimension as usize,
-                "Gaussian cloud requires {} sort workgroups, exceeding the device limit of {}",
+                "Gaussian active workset requires {} sort workgroups, exceeding the device limit of {}",
                 sort_layout.max_workgroups,
                 limits.max_compute_workgroups_per_dimension
             );
@@ -611,7 +804,7 @@ impl GaussianSplattingFeature {
                 limits.max_storage_buffer_binding_size
             );
             let model_matrix = Mat4::from(*node.world_matrix());
-            let local_center = Vec3::new(cloud.center.x, cloud.center.y, cloud.center.z);
+            let local_center = cloud.center();
             let world_center = Vec3A::from(model_matrix.transform_point3(local_center));
             let distance_sq = camera.position.distance_squared(world_center);
 
@@ -621,17 +814,19 @@ impl GaussianSplattingFeature {
                     handle: *cloud_handle,
                     version,
                     num_points,
-                    num_sh_coefficients,
+                    active_capacity,
+                    page_plan_start: 0,
+                    page_plan_count: 0,
                     sort_layout,
-                    sh_degree: cloud.sh_degree,
-                    mip_splatting: cloud.mip_splatting,
-                    kernel_size: cloud.kernel_size,
+                    sh_degree: cloud.sh_degree(),
+                    mip_splatting: settings.mip_splatting,
+                    kernel_size: settings.kernel_size,
                     scene_extent: cloud.scene_extent().max(1e-5),
-                    color_space_flag: match cloud.color_space {
+                    color_space_flag: match settings.color_space {
                         ColorSpace::Linear => 0,
                         ColorSpace::Srgb => 1,
                     },
-                    opacity_compensation: cloud.opacity_compensation,
+                    opacity_compensation: settings.opacity_compensation,
                     model_matrix: model_matrix.to_cols_array(),
                 },
                 distance_sq,
@@ -647,7 +842,46 @@ impl GaussianSplattingFeature {
                 .partial_cmp(&right.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let plans: Vec<_> = ordered_plans.into_iter().map(|(plan, _)| plan).collect();
+        let mut plans: Vec<_> = ordered_plans.into_iter().map(|(plan, _)| plan).collect();
+        let mut page_plans = Vec::new();
+        for (cloud_plan_index, plan) in plans.iter_mut().enumerate() {
+            plan.page_plan_start =
+                u32::try_from(page_plans.len()).expect("Gaussian page plan count exceeds u32");
+            let asset = &frame_assets[plan.asset_index as usize].asset;
+            if can_batch_packed_asset(device, asset) {
+                page_plans.push(GaussianPageDispatchPlan {
+                    cloud_plan_index: u32::try_from(cloud_plan_index)
+                        .expect("Gaussian cloud plan count exceeds u32"),
+                    asset_index: plan.asset_index,
+                    page_index: 0,
+                    source_kind: GaussianSourceKind::MythPackedV1,
+                    point_count: plan.num_points,
+                });
+            } else {
+                for (page_index, page) in asset.pages().iter().enumerate() {
+                    let source_kind = match page.encoding() {
+                        GaussianPageEncoding::LegacyExpanded(_) => {
+                            GaussianSourceKind::LegacyExpanded
+                        }
+                        GaussianPageEncoding::MythPackedV1(_) => GaussianSourceKind::MythPackedV1,
+                        GaussianPageEncoding::SogV2Native(_) => GaussianSourceKind::SogV2Native,
+                    };
+                    page_plans.push(GaussianPageDispatchPlan {
+                        cloud_plan_index: u32::try_from(cloud_plan_index)
+                            .expect("Gaussian cloud plan count exceeds u32"),
+                        asset_index: plan.asset_index,
+                        page_index: u32::try_from(page_index)
+                            .expect("Gaussian page index exceeds u32"),
+                        source_kind,
+                        point_count: u32::try_from(page.point_count())
+                            .expect("Gaussian page point count exceeds u32"),
+                    });
+                }
+            }
+            plan.page_plan_count = u32::try_from(page_plans.len())
+                .expect("Gaussian page plan count exceeds u32")
+                - plan.page_plan_start;
+        }
 
         let first_color_space = plans[0].color_space_flag;
         let mixed_color_space = plans
@@ -663,6 +897,7 @@ impl GaussianSplattingFeature {
         Some(GaussianExtract {
             assets: frame_assets,
             plans,
+            page_plans,
             composite_settings: GpuCompositeSettings {
                 flags: [first_color_space, 0, 0, 0],
             },
@@ -681,9 +916,11 @@ impl GaussianSplattingFeature {
             .stage_gaussian_frame_batch(extract.assets)
             .expect("non-empty Gaussian extract must own at least one asset");
         let plans = ctx.graph.alloc_slice(&extract.plans);
+        let page_plans = ctx.graph.alloc_slice(&extract.page_plans);
         GaussianSnapshot {
             batch,
             plans,
+            page_plans,
             composite_settings: extract.composite_settings,
             sort_config: extract.sort_config,
             global_state_key,
@@ -704,8 +941,15 @@ impl GaussianSplattingFeature {
 
     #[cfg(test)]
     pub(crate) fn cache_is_empty(&self) -> bool {
-        self.compute.preprocess_pipeline.is_none()
-            && self.compute.preprocess_pipeline_key.is_none()
+        self.compute
+            .preprocess_pipelines
+            .iter()
+            .all(Option::is_none)
+            && self
+                .compute
+                .preprocess_pipeline_keys
+                .iter()
+                .all(Option::is_none)
             && self.compute.sort_pipelines.is_none()
             && self.compute.sort_pipeline_key.is_none()
             && self.compute.preprocess_layout_g1.is_none()
@@ -742,10 +986,10 @@ impl GaussianSplattingFeature {
             identities
         });
         GaussianStaticCacheIdentity {
-            preprocess_pipeline: self
+            preprocess_pipelines: self
                 .compute
-                .preprocess_pipeline
-                .map(ComputePipelineId::index),
+                .preprocess_pipelines
+                .map(|pipeline| pipeline.map(ComputePipelineId::index)),
             sort_pipelines,
             render_pipeline: self.render.pipeline.map(RenderPipelineId::index),
             composite_pipeline: self.composite.pipeline.map(RenderPipelineId::index),
@@ -763,7 +1007,7 @@ impl GaussianSplattingFeature {
     #[cfg(test)]
     pub(crate) fn static_cache_is_initialized(&self) -> bool {
         let identity = self.static_cache_identity();
-        identity.preprocess_pipeline.is_some()
+        identity.preprocess_pipelines.iter().all(Option::is_some)
             && identity.sort_pipelines.is_some()
             && identity.render_pipeline.is_some()
             && identity.composite_pipeline.is_some()
@@ -775,13 +1019,13 @@ impl GaussianSplattingFeature {
         &self,
         handle: GaussianCloudHandle,
     ) -> Option<(u32, u64, u64)> {
-        self.compute.clouds.get(&handle).map(|cached| {
-            (
-                cached.version,
-                cached.gpu.gaussian_buf.id(),
-                cached.gpu.sh_buf.id(),
-            )
-        })
+        let cached = self.compute.clouds.get(&handle)?;
+        let page = cached.gpu.pages.first()?;
+        Some((
+            cached.version,
+            page.source_points.id(),
+            page.source_tables.id(),
+        ))
     }
 
     #[cfg(test)]
@@ -857,7 +1101,7 @@ impl GaussianComputeResources {
         ctx: &mut PrepareContext<'_>,
         global_state_key: GlobalStateKey,
         sort_config: GaussianSortConfig,
-    ) -> (ComputePipelineId, GaussianSortPipelines) {
+    ) -> ([ComputePipelineId; 3], GaussianSortPipelines) {
         self.ensure_layouts(ctx.device);
         let (global_layout, global_layout_id, global_binding_wgsl) = {
             let global = ctx
@@ -871,60 +1115,82 @@ impl GaussianComputeResources {
             )
         };
 
-        let mut preprocess_options = ShaderCompilationOptions::default();
-        preprocess_options.add_define(
+        let mut preprocess_base_options = ShaderCompilationOptions::default();
+        preprocess_base_options.add_define(
             "GS_SORT_KEYS_PER_WG",
             &GaussianSortConfig::keys_per_wg_u32().to_string(),
         );
-        preprocess_options.inject_code("binding_code", global_binding_wgsl.as_str());
-        preprocess_options.inject_code(
+        preprocess_base_options.inject_code("binding_code", global_binding_wgsl.as_str());
+        preprocess_base_options.inject_code(
             "scene_lighting_structs",
             myth_resources::uniforms::scene_lighting_structs_wgsl(),
         );
-        let preprocess_shader_identity = ctx.shader_manager.pipeline_shader_hash(
-            ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
-            &preprocess_options,
-        );
-        let preprocess_key = GaussianPreprocessPipelineKey {
-            global_layout_id,
-            shader_identity: preprocess_shader_identity,
-            sort_config,
-        };
-
-        if self.preprocess_pipeline.is_none()
-            || self.preprocess_pipeline_key != Some(preprocess_key)
-        {
-            let (module, shader_hash) = ctx.shader_manager.get_or_compile(
-                ctx.device,
-                ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
-                &preprocess_options,
-            );
-
-            let layout = ctx
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("GS Preprocess Pipeline Layout"),
-                    bind_group_layouts: &[
-                        Some(&global_layout),
-                        self.preprocess_layout_g1.as_deref(),
-                        self.preprocess_layout_g2.as_deref(),
-                        self.preprocess_layout_g3.as_deref(),
-                    ],
-                    immediate_size: 0,
-                });
-
-            let compilation_options = wgpu::PipelineCompilationOptions::default();
-            let canonical_key = ComputePipelineKey::new(shader_hash);
-            let pipeline_id = ctx.pipeline_cache.get_or_create_compute(
-                ctx.device,
-                module,
-                &layout,
-                &canonical_key,
-                &compilation_options,
-                "GS Preprocess Pipeline",
-            );
-            self.preprocess_pipeline = Some(pipeline_id);
-            self.preprocess_pipeline_key = Some(preprocess_key);
+        let preprocess_options = GaussianSourceKind::ALL.map(|source_kind| {
+            let mut options = preprocess_base_options.clone();
+            options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
+            options
+        });
+        let preprocess_keys: [GaussianPreprocessPipelineKey; 3] = std::array::from_fn(|index| {
+            let source_kind = GaussianSourceKind::ALL[index];
+            GaussianPreprocessPipelineKey {
+                global_layout_id,
+                shader_identity: ctx.shader_manager.pipeline_shader_hash(
+                    ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                    &preprocess_options[index],
+                ),
+                sort_config,
+                source_kind,
+            }
+        });
+        let preprocess_needs_rebuild = preprocess_keys.iter().enumerate().any(|(index, key)| {
+            self.preprocess_pipelines[index].is_none()
+                || self.preprocess_pipeline_keys[index] != Some(*key)
+        });
+        if preprocess_needs_rebuild {
+            let preprocess_layout =
+                ctx.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("GS Preprocess Pipeline Layout"),
+                        bind_group_layouts: &[
+                            Some(&global_layout),
+                            self.preprocess_layout_g1.as_deref(),
+                            self.preprocess_layout_g2.as_deref(),
+                            self.preprocess_layout_g3.as_deref(),
+                        ],
+                        immediate_size: 0,
+                    });
+            let preprocess_labels = [
+                "GS Legacy Preprocess Pipeline",
+                "GS MythPackedV1 Preprocess Pipeline",
+                "GS SOG v2 Preprocess Pipeline",
+            ];
+            for (index, source_kind) in GaussianSourceKind::ALL.into_iter().enumerate() {
+                let preprocess_key = preprocess_keys[index];
+                let index = source_kind.index();
+                if self.preprocess_pipelines[index].is_some()
+                    && self.preprocess_pipeline_keys[index] == Some(preprocess_key)
+                {
+                    continue;
+                }
+                let (preprocess_module, preprocess_shader_hash) =
+                    ctx.shader_manager.get_or_compile(
+                        ctx.device,
+                        ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                        &preprocess_options[index],
+                    );
+                let compilation_options = wgpu::PipelineCompilationOptions::default();
+                let canonical_key = ComputePipelineKey::new(preprocess_shader_hash);
+                let pipeline_id = ctx.pipeline_cache.get_or_create_compute(
+                    ctx.device,
+                    preprocess_module,
+                    &preprocess_layout,
+                    &canonical_key,
+                    &compilation_options,
+                    preprocess_labels[index],
+                );
+                self.preprocess_pipelines[index] = Some(pipeline_id);
+                self.preprocess_pipeline_keys[index] = Some(preprocess_key);
+            }
         }
 
         let sort_options = build_sort_shader_options();
@@ -950,41 +1216,373 @@ impl GaussianComputeResources {
         }
 
         (
-            self.preprocess_pipeline
-                .expect("GS preprocess pipeline missing after prepare"),
+            self.preprocess_pipelines
+                .map(|pipeline| pipeline.expect("GS preprocess pipeline missing after prepare")),
             self.sort_pipelines
                 .expect("GS sort pipelines missing after prepare"),
         )
     }
 
+    fn create_source_buffer(
+        device: &wgpu::Device,
+        queue_writes: &RdgQueueWrites<'_>,
+        label: &str,
+        words: &[u32],
+    ) -> (Arc<Tracked<wgpu::Buffer>>, u64) {
+        let size = std::mem::size_of_val(words).max(4) as u64;
+        let buffer = Self::create_empty_source_buffer(device, label, size);
+        if !words.is_empty() {
+            queue_writes.write_buffer(&buffer, 0, bytemuck::cast_slice(words));
+        }
+        (buffer, size)
+    }
+
+    fn create_empty_source_buffer(
+        device: &wgpu::Device,
+        label: &str,
+        size: u64,
+    ) -> Arc<Tracked<wgpu::Buffer>> {
+        Arc::new(Tracked::new(device.create_buffer(
+            &wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size.max(4),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        )))
+    }
+
     fn create_cloud_gpu_data(
         device: &wgpu::Device,
         queue_writes: &RdgQueueWrites<'_>,
-        cloud: &GaussianCloud,
+        asset: &GaussianAsset,
     ) -> CloudGpuData {
-        let upload_count = cloud.num_points.max(cloud.gaussians.len()).max(1);
-        let sh_upload_count = cloud.sh_coefficients.len().max(1);
+        let total_points =
+            u32::try_from(asset.num_points()).expect("Gaussian asset exceeds the u32 source ABI");
+        let active_capacity = u32::try_from(active_splat_capacity(device, asset.num_points()))
+            .expect("Gaussian active capacity exceeds u32");
+        let limits = device.limits();
+        let table_binding_limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
 
-        let gaussian_buf = Tracked::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("GS Gaussian Data"),
-            size: (upload_count * std::mem::size_of::<GaussianSplat>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        queue_writes.write_buffer(&gaussian_buf, 0, bytemuck::cast_slice(&cloud.gaussians));
+        if can_batch_packed_asset(device, asset) {
+            let GaussianPageEncoding::MythPackedV1(first) = asset.pages()[0].encoding() else {
+                unreachable!("batchable PackedV1 asset changed encoding");
+            };
+            let words_per_splat =
+                std::mem::size_of::<GaussianPackedV1Splat>() / std::mem::size_of::<u32>();
+            debug_assert_eq!(words_per_splat, 6);
+            let geometry_word_count = asset
+                .num_points()
+                .checked_mul(words_per_splat)
+                .expect("Gaussian packed batch geometry size overflowed usize");
+            let indices_offset = 8usize
+                .checked_add(geometry_word_count)
+                .expect("Gaussian packed batch index offset overflowed usize");
+            let source_word_count = indices_offset
+                .checked_add(asset.num_points())
+                .expect("Gaussian packed batch source size overflowed usize");
+            let source_points_size = u64::try_from(
+                source_word_count
+                    .checked_mul(std::mem::size_of::<u32>())
+                    .expect("Gaussian packed batch source byte size overflowed usize"),
+            )
+            .expect("Gaussian packed batch source byte size exceeds u64");
+            let source_points = Self::create_empty_source_buffer(
+                device,
+                "GS MythPackedV1 Batched Points",
+                source_points_size,
+            );
+            let header = [
+                total_points,
+                0,
+                total_points,
+                first.sh_table().words_per_record(),
+                1,
+                u32::try_from(indices_offset)
+                    .expect("Gaussian packed batch word offset exceeds u32"),
+                total_points,
+                0,
+            ];
+            queue_writes.write_buffer(&source_points, 0, bytemuck::cast_slice(&header));
 
-        let sh_buf = Tracked::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("GS SH Coefficients"),
-            size: (sh_upload_count * std::mem::size_of::<GaussianSHCoefficients>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        queue_writes.write_buffer(&sh_buf, 0, bytemuck::cast_slice(&cloud.sh_coefficients));
+            let mut write_offset = std::mem::size_of_val(&header) as u64;
+            for page in asset.pages() {
+                let GaussianPageEncoding::MythPackedV1(packed) = page.encoding() else {
+                    unreachable!("batchable PackedV1 asset changed encoding");
+                };
+                let geometry = bytemuck::cast_slice(packed.splats());
+                queue_writes.write_buffer(&source_points, write_offset, geometry);
+                write_offset += geometry.len() as u64;
+            }
+            debug_assert_eq!(write_offset, indices_offset as u64 * 4);
+            for page in asset.pages() {
+                let GaussianPageEncoding::MythPackedV1(packed) = page.encoding() else {
+                    unreachable!("batchable PackedV1 asset changed encoding");
+                };
+                let indices = bytemuck::cast_slice(
+                    packed
+                        .sh_indices()
+                        .expect("batchable PackedV1 page lost its indices"),
+                );
+                queue_writes.write_buffer(&source_points, write_offset, indices);
+                write_offset += indices.len() as u64;
+            }
+            debug_assert_eq!(write_offset, source_points_size);
 
-        CloudGpuData {
-            gaussian_buf,
-            sh_buf,
+            let (source_tables, source_tables_size) = Self::create_source_buffer(
+                device,
+                queue_writes,
+                "GS MythPackedV1 Batched SH",
+                first.sh_table().words(),
+            );
+            return CloudGpuData {
+                pages: vec![GaussianPageGpuData {
+                    source_kind: GaussianSourceKind::MythPackedV1,
+                    point_count: total_points,
+                    source_points,
+                    source_tables,
+                    source_points_size,
+                    source_tables_size,
+                }],
+            };
         }
+
+        let mut packed_tables = FxHashMap::default();
+        let mut sog_tables = FxHashMap::default();
+        let mut legacy_tables = FxHashMap::default();
+        let mut pages = Vec::with_capacity(asset.pages().len());
+
+        for page in asset.pages() {
+            let point_count = u32::try_from(page.point_count())
+                .expect("Gaussian page exceeds the u32 source ABI");
+            let point_offset = u32::try_from(page.point_offset())
+                .expect("Gaussian page offset exceeds the u32 source ABI");
+            let page_active_count =
+                page_active_splat_count(point_offset, point_count, total_points, active_capacity);
+            match page.encoding() {
+                GaussianPageEncoding::LegacyExpanded(legacy) => {
+                    let table_bytes = legacy
+                        .sh_table()
+                        .len()
+                        .saturating_mul(std::mem::size_of::<GaussianSHCoefficients>());
+                    let needs_page_local_table = table_bytes as u64 > table_binding_limit;
+                    let (localized_splats, localized_table) = if needs_page_local_table {
+                        let (splats, table) = localize_legacy_sh_table(legacy);
+                        (Some(splats), Some(table))
+                    } else {
+                        (None, None)
+                    };
+                    let splats = localized_splats
+                        .as_deref()
+                        .unwrap_or_else(|| legacy.splats());
+                    let geometry_words: &[u32] = bytemuck::cast_slice(splats);
+                    let mut point_words = Vec::with_capacity(8 + geometry_words.len());
+                    point_words.extend_from_slice(&[
+                        point_count,
+                        point_offset,
+                        total_points,
+                        0,
+                        0,
+                        0,
+                        page_active_count,
+                        0,
+                    ]);
+                    point_words.extend_from_slice(geometry_words);
+                    let (source_points, source_points_size) = Self::create_source_buffer(
+                        device,
+                        queue_writes,
+                        "GS Legacy Expanded Points",
+                        &point_words,
+                    );
+                    let (source_tables, source_tables_size) =
+                        if let Some(table) = localized_table.as_deref() {
+                            Self::create_source_buffer(
+                                device,
+                                queue_writes,
+                                "GS Legacy Page-local SH",
+                                bytemuck::cast_slice(table),
+                            )
+                        } else {
+                            let table_identity = Arc::as_ptr(legacy.cloud()) as usize;
+                            let source_tables = legacy_tables
+                                .entry(table_identity)
+                                .or_insert_with(|| {
+                                    Self::create_source_buffer(
+                                        device,
+                                        queue_writes,
+                                        "GS Legacy Expanded SH",
+                                        bytemuck::cast_slice(legacy.sh_table()),
+                                    )
+                                    .0
+                                })
+                                .clone();
+                            (source_tables, table_bytes.max(4) as u64)
+                        };
+                    pages.push(GaussianPageGpuData {
+                        source_kind: GaussianSourceKind::LegacyExpanded,
+                        point_count,
+                        source_points,
+                        source_tables,
+                        source_points_size,
+                        source_tables_size,
+                    });
+                }
+                GaussianPageEncoding::MythPackedV1(packed) => {
+                    let localize_table = packed.sh_indices().is_some()
+                        && packed.sh_table().resident_bytes() as u64 > table_binding_limit;
+                    let (localized_table_words, localized_indices) = if localize_table {
+                        let (words, indices) = localize_packed_sh_table(packed);
+                        (Some(words), Some(indices))
+                    } else {
+                        (None, None)
+                    };
+                    let page_indices = localized_indices.as_deref().or_else(|| packed.sh_indices());
+                    let geometry_words: &[u32] = bytemuck::cast_slice(packed.splats());
+                    let header_words = 8usize;
+                    let indices_offset = header_words + geometry_words.len();
+                    let mut point_words =
+                        Vec::with_capacity(indices_offset + page_indices.map_or(0, <[u32]>::len));
+                    point_words.extend_from_slice(&[
+                        point_count,
+                        point_offset,
+                        total_points,
+                        packed.sh_table().words_per_record(),
+                        u32::from(page_indices.is_some()),
+                        u32::try_from(indices_offset)
+                            .expect("Gaussian packed page word offset exceeds u32"),
+                        page_active_count,
+                        0,
+                    ]);
+                    point_words.extend_from_slice(geometry_words);
+                    if let Some(indices) = page_indices {
+                        point_words.extend_from_slice(indices);
+                    }
+                    let (source_points, source_points_size) = Self::create_source_buffer(
+                        device,
+                        queue_writes,
+                        "GS MythPackedV1 Points",
+                        &point_words,
+                    );
+
+                    let (source_tables, source_tables_size) = if let Some(words) =
+                        localized_table_words.as_deref()
+                    {
+                        Self::create_source_buffer(
+                            device,
+                            queue_writes,
+                            "GS MythPackedV1 Page-local SH",
+                            words,
+                        )
+                    } else {
+                        let table_identity = Arc::as_ptr(packed.sh_table()) as usize;
+                        let source_tables = packed_tables
+                            .entry(table_identity)
+                            .or_insert_with(|| {
+                                Self::create_source_buffer(
+                                    device,
+                                    queue_writes,
+                                    "GS MythPackedV1 SH",
+                                    packed.sh_table().words(),
+                                )
+                                .0
+                            })
+                            .clone();
+                        let source_tables_size = (packed.sh_table().resident_bytes().max(4)) as u64;
+                        (source_tables, source_tables_size)
+                    };
+                    pages.push(GaussianPageGpuData {
+                        source_kind: GaussianSourceKind::MythPackedV1,
+                        point_count,
+                        source_points,
+                        source_tables,
+                        source_points_size,
+                        source_tables_size,
+                    });
+                }
+                GaussianPageEncoding::SogV2Native(sog) => {
+                    let header_words = 8usize;
+                    let positions: &[u32] = bytemuck::cast_slice(sog.positions());
+                    let stream_offset = header_words + positions.len();
+                    let mut point_words =
+                        Vec::with_capacity(stream_offset + sog.point_stream().len());
+                    point_words.extend_from_slice(&[
+                        point_count,
+                        point_offset,
+                        total_points,
+                        sog.point_stride_words(),
+                        header_words as u32,
+                        u32::try_from(stream_offset)
+                            .expect("SOG point stream word offset exceeds u32"),
+                        page_active_count,
+                        0,
+                    ]);
+                    point_words.extend_from_slice(positions);
+                    point_words.extend_from_slice(sog.point_stream());
+                    let (source_points, source_points_size) = Self::create_source_buffer(
+                        device,
+                        queue_writes,
+                        "GS SOG v2 Points",
+                        &point_words,
+                    );
+
+                    let table_identity = Arc::as_ptr(sog.tables()) as usize;
+                    let source_tables = sog_tables
+                        .entry(table_identity)
+                        .or_insert_with(|| {
+                            let tables = sog.tables();
+                            let header_words = 8usize;
+                            let scale_offset = header_words;
+                            let sh0_offset = scale_offset + tables.scale_codebook().len();
+                            let sh_n_offset = sh0_offset + tables.sh0_codebook().len();
+                            let centroid_offset = sh_n_offset + tables.sh_n_codebook().len();
+                            let mut words =
+                                Vec::with_capacity(centroid_offset + tables.sh_centroids().len());
+                            words.extend_from_slice(&[
+                                tables.sh_degree(),
+                                tables.palette_count(),
+                                ((tables.sh_degree() + 1).pow(2) - 1),
+                                scale_offset as u32,
+                                sh0_offset as u32,
+                                sh_n_offset as u32,
+                                centroid_offset as u32,
+                                0,
+                            ]);
+                            words.extend(
+                                tables.scale_codebook().iter().map(|value| value.to_bits()),
+                            );
+                            words.extend(tables.sh0_codebook().iter().map(|value| value.to_bits()));
+                            words
+                                .extend(tables.sh_n_codebook().iter().map(|value| value.to_bits()));
+                            words.extend_from_slice(tables.sh_centroids());
+                            Self::create_source_buffer(
+                                device,
+                                queue_writes,
+                                "GS SOG v2 Tables",
+                                &words,
+                            )
+                            .0
+                        })
+                        .clone();
+                    let table_words = 8
+                        + sog.tables().scale_codebook().len()
+                        + sog.tables().sh0_codebook().len()
+                        + sog.tables().sh_n_codebook().len()
+                        + sog.tables().sh_centroids().len();
+                    pages.push(GaussianPageGpuData {
+                        source_kind: GaussianSourceKind::SogV2Native,
+                        point_count,
+                        source_points,
+                        source_tables,
+                        source_points_size,
+                        source_tables_size: (table_words * std::mem::size_of::<u32>()) as u64,
+                    });
+                }
+            }
+        }
+
+        CloudGpuData { pages }
     }
 
     fn ensure_cloud(
@@ -994,27 +1592,30 @@ impl GaussianComputeResources {
         frame_index: u64,
         frame_cloud: &GaussianFrameCloud,
     ) {
-        let asset_identity = Arc::downgrade(&frame_cloud.asset);
-        let needs_rebuild = self.clouds.get(&frame_cloud.handle).is_none_or(|cached| {
-            cached.version != frame_cloud.version
-                || !Weak::ptr_eq(&cached.asset_identity, &asset_identity)
-        });
+        let source_identity = frame_cloud.asset.page_storage_identity();
+        let needs_rebuild = self
+            .clouds
+            .get(&frame_cloud.handle)
+            .is_none_or(|cached| !Weak::ptr_eq(&cached.source_identity, &source_identity));
         if needs_rebuild {
             let gpu = Self::create_cloud_gpu_data(device, queue_writes, &frame_cloud.asset);
             self.clouds.insert(
                 frame_cloud.handle,
                 CachedCloudGpuData {
                     version: frame_cloud.version,
-                    asset_identity,
+                    source_identity,
                     last_used_frame: frame_index,
                     gpu,
                 },
             );
         } else {
-            self.clouds
+            let cached = self
+                .clouds
                 .get_mut(&frame_cloud.handle)
-                .expect("checked Gaussian cache entry missing")
-                .last_used_frame = frame_index;
+                .expect("checked Gaussian cache entry missing");
+            cached.version = frame_cloud.version;
+            cached.source_identity = source_identity;
+            cached.last_used_frame = frame_index;
         }
     }
 
@@ -1043,6 +1644,9 @@ impl GaussianComputeResources {
             color_space_flag: plan.color_space_flag,
             opacity_compensation: plan.opacity_compensation,
             _pad0: 0,
+            active_splat_capacity: plan.active_capacity,
+            total_splats: plan.num_points,
+            _pad1: [0; 2],
             model_matrix: plan.model_matrix,
             model_inv_matrix: model_matrix.inverse().to_cols_array(),
         }
@@ -1251,6 +1855,7 @@ impl GaussianCompositeResources {
 }
 
 impl GaussianSplattingFeature {
+    #[allow(clippy::similar_names)]
     pub(crate) fn add_to_graph<'a>(
         &'a mut self,
         ctx: &mut GraphBuilderContext<'a, '_>,
@@ -1271,7 +1876,7 @@ impl GaussianSplattingFeature {
             let mut compute_states = Vec::with_capacity(snapshot.plans.len());
 
             for &plan in snapshot.plans {
-                let upload_count = usize::try_from(plan.num_points.max(1))
+                let upload_count = usize::try_from(plan.active_capacity.max(1))
                     .expect("Gaussian point count exceeds usize capacity");
                 let sort_key_buffer_size =
                     (plan.sort_layout.key_capacity * std::mem::size_of::<u32>()) as u64;
@@ -1353,7 +1958,6 @@ impl GaussianSplattingFeature {
                     sort_indices_b_buf: alternate_indices,
                     draw_indirect_buf,
                     render_settings_buf,
-                    num_points: plan.num_points,
                     sort_layout: plan.sort_layout,
                     sort_infos_init: GpuSortInfos {
                         keys_size: 0,
@@ -1376,7 +1980,6 @@ impl GaussianSplattingFeature {
                 compute_states.push(CloudComputeState {
                     buffers,
                     plan,
-                    preprocess_bg1: None,
                     preprocess_bg2: None,
                     preprocess_bg3: None,
                     sort_bg_a_to_b: None,
@@ -1386,6 +1989,16 @@ impl GaussianSplattingFeature {
 
             let graph_buffers = builder.graph.alloc_slice(&graph_buffers);
             let compute_states = builder.graph.alloc_slice_mut(&compute_states);
+            let page_states: Vec<_> = snapshot
+                .page_plans
+                .iter()
+                .copied()
+                .map(|plan| PageComputeState {
+                    plan,
+                    preprocess_bg1: None,
+                })
+                .collect();
+            let page_states = builder.graph.alloc_slice_mut(&page_states);
             (
                 GaussianComputePassNode {
                     resources: compute,
@@ -1393,9 +2006,10 @@ impl GaussianSplattingFeature {
                     global_state_key: snapshot.global_state_key,
                     sort_config: snapshot.sort_config,
                     frame_index: snapshot.frame_index,
-                    preprocess_pipeline: None,
+                    preprocess_pipelines: None,
                     sort_pipelines: None,
                     clouds: compute_states,
+                    pages: page_states,
                 },
                 graph_buffers,
             )
@@ -1495,17 +2109,18 @@ struct GaussianComputePassNode<'a> {
     global_state_key: GlobalStateKey,
     sort_config: GaussianSortConfig,
     frame_index: u64,
-    preprocess_pipeline: Option<ComputePipelineId>,
+    preprocess_pipelines: Option<[ComputePipelineId; 3]>,
     sort_pipelines: Option<GaussianSortPipelines>,
     clouds: &'a mut [CloudComputeState],
+    pages: &'a mut [PageComputeState],
 }
 
 impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
-        let (preprocess_pipeline, sort_pipelines) =
+        let (preprocess_pipelines, sort_pipelines) =
             self.resources
                 .ensure_pipelines(ctx, self.global_state_key, self.sort_config);
-        self.preprocess_pipeline = Some(preprocess_pipeline);
+        self.preprocess_pipelines = Some(preprocess_pipelines);
         self.sort_pipelines = Some(sort_pipelines);
 
         for cloud in self.clouds.iter() {
@@ -1545,29 +2160,6 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 bytemuck::bytes_of(&render_settings),
             );
 
-            let gpu = self.resources.cloud(cloud.plan.handle, cloud.plan.version);
-            let gaussian_size = wgpu::BufferSize::new(
-                u64::from(cloud.plan.num_points.max(1))
-                    * std::mem::size_of::<GaussianSplat>() as u64,
-            );
-            let sh_size = wgpu::BufferSize::new(
-                u64::from(cloud.plan.num_sh_coefficients.max(1))
-                    * std::mem::size_of::<GaussianSHCoefficients>() as u64,
-            );
-
-            let preprocess_bg1 = ctx
-                .build_bind_group(&preprocess_layout_g1, Some("GS Preprocess BG1"))
-                .bind_raw_buffer(
-                    0,
-                    RawBufferBinding::new(&gpu.gaussian_buf, gpu.gaussian_buf.id(), gaussian_size),
-                )
-                .bind_raw_buffer(
-                    1,
-                    RawBufferBinding::new(&gpu.sh_buf, gpu.sh_buf.id(), sh_size),
-                )
-                .bind_buffer(2, cloud.buffers.splat_buf)
-                .build();
-
             let preprocess_bg2 = ctx
                 .build_bind_group(&preprocess_layout_g2, Some("GS Preprocess BG2"))
                 .bind_buffer(0, cloud.buffers.sort_infos_buf)
@@ -1599,31 +2191,55 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 .bind_buffer(5, cloud.buffers.sort_indices_a_buf)
                 .build();
 
-            cloud.preprocess_bg1 = Some(preprocess_bg1);
             cloud.preprocess_bg2 = Some(preprocess_bg2);
             cloud.preprocess_bg3 = Some(preprocess_bg3);
             cloud.sort_bg_a_to_b = Some(sort_bg_a_to_b);
             cloud.sort_bg_b_to_a = Some(sort_bg_b_to_a);
         }
+
+        for page_state in self.pages.iter_mut() {
+            let cloud = &self.clouds[page_state.plan.cloud_plan_index as usize];
+            assert_eq!(page_state.plan.asset_index, cloud.plan.asset_index);
+            let gpu_asset = self.resources.cloud(cloud.plan.handle, cloud.plan.version);
+            let gpu_page = &gpu_asset.pages[page_state.plan.page_index as usize];
+            assert_eq!(gpu_page.source_kind, page_state.plan.source_kind);
+            assert_eq!(gpu_page.point_count, page_state.plan.point_count);
+            let source_points_size = wgpu::BufferSize::new(gpu_page.source_points_size);
+            let source_tables_size = wgpu::BufferSize::new(gpu_page.source_tables_size);
+            page_state.preprocess_bg1 = Some(
+                ctx.build_bind_group(&preprocess_layout_g1, Some("GS Page Preprocess BG1"))
+                    .bind_raw_buffer(
+                        0,
+                        RawBufferBinding::new(
+                            &gpu_page.source_points,
+                            gpu_page.source_points.id(),
+                            source_points_size,
+                        ),
+                    )
+                    .bind_raw_buffer(
+                        1,
+                        RawBufferBinding::new(
+                            &gpu_page.source_tables,
+                            gpu_page.source_tables.id(),
+                            source_tables_size,
+                        ),
+                    )
+                    .bind_buffer(2, cloud.buffers.splat_buf)
+                    .build(),
+            );
+        }
     }
 
     fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
-        let preprocess_pipeline_id = self
-            .preprocess_pipeline
-            .expect("GS preprocess pipeline missing");
+        let preprocess_pipeline_ids = self
+            .preprocess_pipelines
+            .expect("GS preprocess pipelines missing");
         let sort_pipelines = self.sort_pipelines.expect("GS sort pipelines missing");
-        let preprocess_pipeline = ctx
-            .pipeline_cache
-            .get_compute_pipeline(preprocess_pipeline_id);
         let global_bind_group = ctx.global_bind_group.expect(
             "GS_Compute scene Global Group 0 is missing; its demand was not declared or finalized",
         );
 
         for cloud in self.clouds.iter() {
-            let preprocess_workgroups = cloud.buffers.num_points.div_ceil(PREPROCESS_WG_SIZE);
-            let preprocess_bg1 = ctx.resolve_prepared_bind_group(
-                cloud.preprocess_bg1.expect("GS preprocess BG1 missing"),
-            );
             let preprocess_bg2 = ctx.resolve_prepared_bind_group(
                 cloud.preprocess_bg2.expect("GS preprocess BG2 missing"),
             );
@@ -1636,12 +2252,28 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                     label: Some("GS Preprocess"),
                     timestamp_writes: None,
                 });
-                cpass.set_pipeline(preprocess_pipeline);
                 cpass.set_bind_group(0, global_bind_group, &[]);
-                cpass.set_bind_group(1, preprocess_bg1, &[]);
                 cpass.set_bind_group(2, preprocess_bg2, &[]);
                 cpass.set_bind_group(3, preprocess_bg3, &[]);
-                cpass.dispatch_workgroups(preprocess_workgroups, 1, 1);
+                let page_start = cloud.plan.page_plan_start as usize;
+                let page_end = page_start + cloud.plan.page_plan_count as usize;
+                for page_state in &self.pages[page_start..page_end] {
+                    if page_state.plan.point_count == 0 {
+                        continue;
+                    }
+                    let pipeline = ctx.pipeline_cache.get_compute_pipeline(
+                        preprocess_pipeline_ids[page_state.plan.source_kind.index()],
+                    );
+                    let preprocess_bg1 = ctx.resolve_prepared_bind_group(
+                        page_state
+                            .preprocess_bg1
+                            .expect("GS page preprocess BG1 missing"),
+                    );
+                    cpass.set_pipeline(pipeline);
+                    cpass.set_bind_group(1, preprocess_bg1, &[]);
+                    let workgroups = page_state.plan.point_count.div_ceil(PREPROCESS_WG_SIZE);
+                    cpass.dispatch_workgroups(workgroups, 1, 1);
+                }
             }
 
             encoder.copy_buffer_to_buffer(
@@ -2266,8 +2898,8 @@ mod tests {
         fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
     }
 
-    fn tiny_cloud() -> GaussianCloud {
-        GaussianCloud {
+    fn tiny_cloud() -> GaussianAsset {
+        GaussianAsset::from_legacy(GaussianCloud {
             gaussians: vec![GaussianSplat {
                 x: 0.0,
                 y: 0.0,
@@ -2286,7 +2918,8 @@ mod tests {
             kernel_size: 0.3,
             color_space: ColorSpace::Linear,
             opacity_compensation: 1.0,
-        }
+        })
+        .unwrap()
     }
 
     fn frame_config() -> FrameConfig {
@@ -2301,6 +2934,40 @@ mod tests {
     }
 
     #[test]
+    fn page_local_sh_remap_deduplicates_referenced_records() {
+        let table = Arc::new(GaussianShTable::new(0, vec![10, 11, 20, 21, 30, 31]).unwrap());
+        let splat = GaussianPackedV1Splat::try_from_components(
+            [0.0; 3],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0; 3],
+            1.0,
+        )
+        .unwrap();
+        let page = GaussianPackedV1Page::new(vec![splat, splat, splat], table, Some(vec![2, 0, 2]))
+            .unwrap();
+
+        let (words, indices) = localize_packed_sh_table(&page);
+        assert_eq!(words, [30, 31, 10, 11]);
+        assert_eq!(indices, [0, 1, 0]);
+    }
+
+    #[test]
+    fn page_active_counts_preserve_large_global_budget_exactly() {
+        const TOTAL: u32 = 20_000_003;
+        const CAPACITY: u32 = 4_000_000;
+        let mut selected = 0_u64;
+        let mut offset = 0_u32;
+        while offset < TOTAL {
+            let count = DEFAULT_GAUSSIAN_PAGE_SPLATS.min((TOTAL - offset) as usize) as u32;
+            let page_selected = page_active_splat_count(offset, count, TOTAL, CAPACITY);
+            assert!(page_selected <= count);
+            selected += u64::from(page_selected);
+            offset += count;
+        }
+        assert_eq!(selected, u64::from(CAPACITY));
+    }
+
+    #[test]
     fn gaussian_pass_nodes_form_three_stage_chain() {
         let assets = AssetServer::new();
         let cloud_handle = assets.gaussian_clouds.add(tiny_cloud());
@@ -2310,7 +2977,9 @@ mod tests {
             handle: cloud_handle,
             version: 1,
             num_points: 1,
-            num_sh_coefficients: 1,
+            active_capacity: 1,
+            page_plan_start: 0,
+            page_plan_count: 1,
             sort_layout: GaussianSortConfig::buffer_layout(1),
             sh_degree: 0,
             mip_splatting: false,
@@ -2348,9 +3017,17 @@ mod tests {
                 true,
             );
             let plans = arena.alloc_slice_copy(&[plan]);
+            let page_plans = arena.alloc_slice_copy(&[GaussianPageDispatchPlan {
+                cloud_plan_index: 0,
+                asset_index: 0,
+                page_index: 0,
+                source_kind: GaussianSourceKind::LegacyExpanded,
+                point_count: 1,
+            }]);
             let snapshot = GaussianSnapshot {
                 batch: GaussianFrameBatchId::from_index(0),
                 plans,
+                page_plans,
                 composite_settings: GpuCompositeSettings { flags: [0; 4] },
                 sort_config,
                 global_state_key: GlobalStateKey::new(1, 1),

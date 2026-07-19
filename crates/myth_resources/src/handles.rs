@@ -24,6 +24,12 @@ new_key_type! {
     pub struct GaussianCloudHandle;
 }
 
+/// Preferred name for a handle to the encoding-aware Gaussian runtime asset.
+///
+/// This remains an alias so existing scenes and serialized handle plumbing do
+/// not need a disruptive key-type migration.
+pub type GaussianAssetHandle = GaussianCloudHandle;
+
 const DUMMY_ENV_MAP_ID: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
 impl TextureHandle {

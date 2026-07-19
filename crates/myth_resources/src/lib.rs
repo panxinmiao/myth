@@ -45,8 +45,8 @@ pub mod version_tracker;
 
 // Re-export handle types
 pub use handles::{
-    GaussianCloudHandle, GeometryHandle, GpuBufferHandle, ImageHandle, MaterialHandle,
-    PrefabHandle, TextureHandle,
+    GaussianAssetHandle, GaussianCloudHandle, GeometryHandle, GpuBufferHandle, ImageHandle,
+    MaterialHandle, PrefabHandle, TextureHandle,
 };
 
 // Re-export common resource types
@@ -68,7 +68,12 @@ pub use bloom::BloomSettings;
 pub use buffer::BufferRef;
 pub use fxaa::{FxaaQuality, FxaaSettings};
 #[cfg(feature = "3dgs")]
-pub use gaussian_splat::{GaussianCloud, GaussianSHCoefficients, GaussianSplat, Splat2D};
+pub use gaussian_splat::{
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianCloud,
+    GaussianDataError, GaussianLegacyPage, GaussianPackedV1Page, GaussianPackedV1Splat,
+    GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianSHCoefficients, GaussianShTable,
+    GaussianSogV2Page, GaussianSogV2Tables, GaussianSplat, Splat2D,
+};
 pub use geometry::{
     Attribute, BoundingBox, BoundingSphere, Geometry, IndexAttribute, IndexFormat, VertexFormat,
 };
