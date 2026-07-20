@@ -10,8 +10,11 @@
 //!    non-linear accumulation target, then composite that result back into
 //!    Myth's linear HDR scene colour.
 //!
-//! Multiple Gaussian clouds are supported simultaneously. Each cloud owns its
-//! own preprocess buffers, sort buffers, and indirect draw buffer.
+//! Multiple compatible Gaussian instances append into one per-view transient
+//! workset. The workset is globally sorted and rendered with one indirect draw,
+//! so overlapping instances have point-level depth order instead of relying on
+//! instance bounds. Source pages remain independently resident and instances
+//! retain their own transforms and appearance settings during preprocess.
 
 use std::sync::Arc;
 
@@ -58,6 +61,7 @@ use myth_assets::gaussian_stream::{
 #[cfg(feature = "gaussian-sog")]
 use myth_assets::loaders::streamed_sog::{StreamedSogLeaf, StreamedSogRange, StreamedSogRangeId};
 use myth_resources::GaussianCloudHandle;
+use myth_resources::gaussian_splat::gaussian_source_to_render_local_transform;
 #[cfg(test)]
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianCloud, GaussianShTable,
@@ -98,6 +102,10 @@ const _: () = {
 };
 
 const SPLAT_VERTEX_COUNT: u32 = 4;
+// Static page ids are dense and every page is non-empty. Because one asset is
+// capped at u32::MAX splats, u32::MAX can never be a real page index and is a
+// stable residency key for the optional whole-asset PackedV1 fast path.
+const BATCHED_STATIC_PAGE_ID: GaussianPageId = GaussianPageId::new(u32::MAX);
 const SORT_DISPATCH_INDIRECT_OFFSET: u64 = std::mem::size_of::<[u32; 3]>() as u64;
 const GS_ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -249,6 +257,34 @@ impl SortBufferLayout {
             scan_workgroups,
         }
     }
+}
+
+fn validate_sort_layout(device: &wgpu::Device, sort_layout: SortBufferLayout) {
+    let limits = device.limits();
+    assert!(
+        sort_layout.max_workgroups <= limits.max_compute_workgroups_per_dimension as usize,
+        "Gaussian active workset requires {} sort workgroups, exceeding the device limit of {}",
+        sort_layout.max_workgroups,
+        limits.max_compute_workgroups_per_dimension
+    );
+    let key_buffer_size = sort_layout
+        .key_capacity
+        .checked_mul(std::mem::size_of::<u32>())
+        .expect("Gaussian sort key buffer size overflow");
+    let internal_buffer_size = sort_layout
+        .internal_buffer_words
+        .checked_mul(std::mem::size_of::<u32>())
+        .expect("Gaussian sort scratch buffer size overflow");
+    assert!(
+        key_buffer_size <= limits.max_storage_buffer_binding_size as usize,
+        "Gaussian sort key buffer ({key_buffer_size} bytes) exceeds the device storage binding limit ({})",
+        limits.max_storage_buffer_binding_size
+    );
+    assert!(
+        internal_buffer_size <= limits.max_storage_buffer_binding_size as usize,
+        "Gaussian sort scratch buffer ({internal_buffer_size} bytes) exceeds the device storage binding limit ({})",
+        limits.max_storage_buffer_binding_size
+    );
 }
 
 /// Compatibility shell carried through the deferred Gaussian plan. The
@@ -422,6 +458,22 @@ fn active_splat_capacity(device: &wgpu::Device, total_splats: usize) -> usize {
         .max(1)
 }
 
+fn view_workset_active_capacity(device: &wgpu::Device, candidate_count: u64) -> u32 {
+    if candidate_count == 0 {
+        return 0;
+    }
+    let limits = device.limits();
+    let splat_size = std::mem::size_of::<Splat2D>() as u64;
+    let by_binding = limits.max_storage_buffer_binding_size / splat_size;
+    let by_buffer = limits.max_buffer_size / splat_size;
+    let capacity = candidate_count
+        .min(DEFAULT_ACTIVE_SPLAT_BUDGET as u64)
+        .min(by_binding)
+        .min(by_buffer)
+        .max(1);
+    u32::try_from(capacity).expect("Gaussian view-workset capacity exceeds u32")
+}
+
 #[cfg(feature = "gaussian-sog")]
 fn streaming_policy_from_settings(
     settings: GaussianStreamingSettings,
@@ -483,7 +535,7 @@ fn streamed_instance_view(
     // The preprocess shader maps original COLMAP/SOG coordinates with
     // `(x, -y, -z)` before applying the scene-node transform. LOD distance and
     // leaf culling must use exactly the same source-to-world transform.
-    let source_to_world = model_matrix * Mat4::from_scale(Vec3::new(1.0, -1.0, -1.0));
+    let source_to_world = model_matrix * Mat4::from(gaussian_source_to_render_local_transform());
     let determinant = source_to_world.determinant();
     if !source_to_world.is_finite() || !determinant.is_finite() || determinant.abs() <= 1e-12 {
         return None;
@@ -715,7 +767,6 @@ fn append_streamed_payload_segments(
                 .expect("Gaussian physical stream page exceeds u32"),
             source_start: segment.source_start(),
             source_count: segment.count(),
-            selected_count: 0,
             source_kind: gaussian_source_kind(segment.page()),
         });
     }
@@ -824,21 +875,21 @@ fn can_batch_packed_asset(device: &wgpu::Device, asset: &GaussianAsset) -> bool 
 }
 
 fn page_active_splat_count(
-    point_offset: u32,
+    point_offset: u64,
     point_count: u32,
-    total_splats: u32,
+    total_splats: u64,
     active_capacity: u32,
 ) -> u32 {
     if total_splats == 0 || active_capacity == 0 {
         return 0;
     }
-    if active_capacity >= total_splats {
+    if u64::from(active_capacity) >= total_splats {
         return point_count;
     }
-    let capacity = u64::from(active_capacity);
-    let total = u64::from(total_splats);
-    let start = u64::from(point_offset) * capacity / total;
-    let end = (u64::from(point_offset) + u64::from(point_count)) * capacity / total;
+    let capacity = u128::from(active_capacity);
+    let total = u128::from(total_splats);
+    let start = u128::from(point_offset) * capacity / total;
+    let end = u128::from(point_offset + u64::from(point_count)) * capacity / total;
     u32::try_from(end - start).expect("Gaussian page active count exceeds u32")
 }
 
@@ -936,14 +987,14 @@ struct GaussianSortPipelines {
 }
 
 #[derive(Clone, Copy)]
-struct GaussianCloudPlan {
+struct GaussianInstancePlan {
+    workset_index: u32,
     asset_index: u32,
     handle: GaussianCloudHandle,
     num_points: u32,
     active_capacity: u32,
     page_plan_start: u32,
     page_plan_count: u32,
-    sort_layout: SortBufferLayout,
     sh_degree: u32,
     mip_splatting: bool,
     kernel_size: f32,
@@ -953,9 +1004,25 @@ struct GaussianCloudPlan {
     model_matrix: [f32; 16],
 }
 
+/// One camera-dependent, compatibility-homogeneous projected-splat domain.
+///
+/// Source pages from every referenced instance append into the same buffers;
+/// consequently `active_capacity` is a view-workset cap, not a per-instance
+/// allowance. The workset remains RDG-transient because its splats contain
+/// screen-space projection and camera-dependent SH colour.
+#[derive(Clone, Copy)]
+struct GaussianViewWorksetPlan {
+    color_space_flag: u32,
+    candidate_count: u64,
+    active_capacity: u32,
+    instance_plan_start: u32,
+    instance_plan_count: u32,
+    sort_layout: SortBufferLayout,
+}
+
 #[derive(Clone, Copy)]
 struct GaussianPageDispatchPlan {
-    cloud_plan_index: u32,
+    instance_plan_index: u32,
     asset_index: u32,
     /// Frame-owner lookup. This is deliberately distinct from residency key.
     frame_page_index: u32,
@@ -972,6 +1039,11 @@ struct GaussianPageDispatchPlan {
     /// residency prefetch and is never executed.
     source_start: u32,
     source_count: u32,
+    /// Candidate offset in the owning instance's stable logical order.
+    ///
+    /// Upload-priority ordering may differ from source ordering, so global
+    /// budget distribution cannot derive this value from page-plan position.
+    selection_offset: u64,
     selected_count: u32,
 }
 
@@ -1050,12 +1122,11 @@ struct StreamedPagePlan {
     point_count: u32,
     source_start: u32,
     source_count: u32,
-    selected_count: u32,
     source_kind: GaussianSourceKind,
 }
 
 struct OrderedGaussianPlan {
-    plan: GaussianCloudPlan,
+    plan: GaussianInstancePlan,
     distance_sq: f32,
     #[cfg(feature = "gaussian-sog")]
     streamed_pages: Option<Vec<StreamedPagePlan>>,
@@ -1070,7 +1141,8 @@ struct ReusableGaussianTable {
 
 pub(crate) struct GaussianExtract {
     assets: Vec<GaussianFrameCloud>,
-    plans: Vec<GaussianCloudPlan>,
+    worksets: Vec<GaussianViewWorksetPlan>,
+    plans: Vec<GaussianInstancePlan>,
     page_plans: Vec<GaussianPageDispatchPlan>,
     composite_settings: GpuCompositeSettings,
     sort_config: GaussianSortConfig,
@@ -1095,7 +1167,8 @@ impl GaussianExtract {
 #[derive(Clone, Copy)]
 pub(crate) struct GaussianSnapshot<'a> {
     batch: GaussianFrameBatchId,
-    plans: &'a [GaussianCloudPlan],
+    worksets: &'a [GaussianViewWorksetPlan],
+    plans: &'a [GaussianInstancePlan],
     page_plans: &'a [GaussianPageDispatchPlan],
     composite_settings: GpuCompositeSettings,
     sort_config: GaussianSortConfig,
@@ -1111,7 +1184,7 @@ impl GaussianSnapshot<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct CloudGraphBuffers {
+struct GaussianViewWorksetBuffers {
     splat_buf: BufferNodeId,
     sort_infos_buf: BufferNodeId,
     sort_dispatch_buf: BufferNodeId,
@@ -1121,20 +1194,25 @@ struct CloudGraphBuffers {
     sort_indices_a_buf: BufferNodeId,
     sort_indices_b_buf: BufferNodeId,
     draw_indirect_buf: BufferNodeId,
-    render_settings_buf: BufferNodeId,
     sort_layout: SortBufferLayout,
     sort_infos_init: GpuSortInfos,
     draw_indirect_init: GpuDrawIndirect,
 }
 
 #[derive(Clone, Copy)]
-struct CloudComputeState {
-    buffers: CloudGraphBuffers,
-    plan: GaussianCloudPlan,
+struct GaussianViewWorksetComputeState {
+    buffers: GaussianViewWorksetBuffers,
+    plan: GaussianViewWorksetPlan,
     preprocess_bg2: Option<PreparedBindGroupId>,
-    preprocess_bg3: Option<PreparedBindGroupId>,
     sort_bg_a_to_b: Option<PreparedBindGroupId>,
     sort_bg_b_to_a: Option<PreparedBindGroupId>,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianInstanceComputeState {
+    plan: GaussianInstancePlan,
+    render_settings_buf: BufferNodeId,
+    preprocess_bg3: Option<PreparedBindGroupId>,
 }
 
 #[derive(Clone, Copy)]
@@ -1145,8 +1223,8 @@ struct PageComputeState {
 }
 
 #[derive(Clone, Copy)]
-struct CloudRenderState {
-    buffers: CloudGraphBuffers,
+struct GaussianViewWorksetRenderState {
+    buffers: GaussianViewWorksetBuffers,
     render_bg: Option<PreparedBindGroupId>,
 }
 
@@ -1290,14 +1368,13 @@ impl GaussianSplattingFeature {
         }
 
         let sort_config = GaussianSortConfig::for_device(device);
-        let limits = device.limits();
         let mut frame_assets = Vec::new();
         let mut asset_indices = FxHashMap::default();
         let mut ordered_plans: Vec<OrderedGaussianPlan> = Vec::new();
         #[cfg(feature = "gaussian-sog")]
         let mut pending_streamed = Vec::new();
         #[cfg(feature = "gaussian-sog")]
-        let mut static_splat_count = 0_u64;
+        let mut static_candidate_counts = [0_u64; 2];
 
         for instance in scene.gaussian_instances() {
             if !instance.visible {
@@ -1341,12 +1418,19 @@ impl GaussianSplattingFeature {
                     let index = u32::try_from(frame_assets.len())
                         .expect("Gaussian frame asset count exceeds u32");
                     let batched = can_batch_packed_asset(device, &cloud);
-                    let fully_resident = batched
-                        || self.compute.residency.source_is_fully_resident(
+                    let fully_resident = if batched {
+                        self.compute.residency.source_has_resident_pages(
                             cloud_handle,
                             cloud.source_identity(),
-                            cloud.pages().len(),
-                        );
+                            [BATCHED_STATIC_PAGE_ID.into()],
+                        )
+                    } else {
+                        self.compute.residency.source_has_resident_pages(
+                            cloud_handle,
+                            cloud.source_identity(),
+                            cloud.pages().iter().map(|page| page.id().into()),
+                        )
+                    };
                     frame_assets.push(GaussianFrameCloud {
                         handle: cloud_handle,
                         version,
@@ -1392,58 +1476,38 @@ impl GaussianSplattingFeature {
                 .expect("Gaussian asset exceeds u32 point capacity");
             let active_capacity = u32::try_from(active_splat_capacity(device, cloud.num_points()))
                 .expect("Gaussian active capacity exceeds u32");
+            let settings = cloud.settings();
+            let model_matrix = instance.world_matrix;
+            let source_to_world =
+                model_matrix * Mat4::from(gaussian_source_to_render_local_transform());
+            let local_center = cloud.center();
+            let world_center = Vec3A::from(source_to_world.transform_point3(local_center));
+            let distance_sq = camera.position.distance_squared(world_center);
+            let color_space_flag = match settings.color_space {
+                ColorSpace::Linear => 0,
+                ColorSpace::Srgb => 1,
+            };
             #[cfg(feature = "gaussian-sog")]
             {
-                static_splat_count = static_splat_count.saturating_add(u64::from(active_capacity));
+                static_candidate_counts[color_space_flag as usize] = static_candidate_counts
+                    [color_space_flag as usize]
+                    .saturating_add(u64::from(num_points));
             }
-            let settings = cloud.settings();
-            let sort_layout = GaussianSortConfig::buffer_layout(active_capacity as usize);
-            assert!(
-                sort_layout.max_workgroups <= limits.max_compute_workgroups_per_dimension as usize,
-                "Gaussian active workset requires {} sort workgroups, exceeding the device limit of {}",
-                sort_layout.max_workgroups,
-                limits.max_compute_workgroups_per_dimension
-            );
-            let key_buffer_size = sort_layout
-                .key_capacity
-                .checked_mul(std::mem::size_of::<u32>())
-                .expect("Gaussian sort key buffer size overflow");
-            let internal_buffer_size = sort_layout
-                .internal_buffer_words
-                .checked_mul(std::mem::size_of::<u32>())
-                .expect("Gaussian sort scratch buffer size overflow");
-            assert!(
-                key_buffer_size <= limits.max_storage_buffer_binding_size as usize,
-                "Gaussian sort key buffer ({key_buffer_size} bytes) exceeds the device storage binding limit ({})",
-                limits.max_storage_buffer_binding_size
-            );
-            assert!(
-                internal_buffer_size <= limits.max_storage_buffer_binding_size as usize,
-                "Gaussian sort scratch buffer ({internal_buffer_size} bytes) exceeds the device storage binding limit ({})",
-                limits.max_storage_buffer_binding_size
-            );
-            let model_matrix = instance.world_matrix;
-            let local_center = cloud.center();
-            let world_center = Vec3A::from(model_matrix.transform_point3(local_center));
-            let distance_sq = camera.position.distance_squared(world_center);
 
             ordered_plans.push(OrderedGaussianPlan {
-                plan: GaussianCloudPlan {
+                plan: GaussianInstancePlan {
+                    workset_index: 0,
                     asset_index,
                     handle: cloud_handle,
                     num_points,
                     active_capacity,
                     page_plan_start: 0,
                     page_plan_count: 0,
-                    sort_layout,
                     sh_degree: cloud.sh_degree(),
                     mip_splatting: settings.mip_splatting,
                     kernel_size: settings.kernel_size,
                     scene_extent: cloud.scene_extent().max(1e-5),
-                    color_space_flag: match settings.color_space {
-                        ColorSpace::Linear => 0,
-                        ColorSpace::Srgb => 1,
-                    },
+                    color_space_flag,
                     opacity_compensation: settings.opacity_compensation,
                     model_matrix: model_matrix.to_cols_array(),
                 },
@@ -1455,6 +1519,14 @@ impl GaussianSplattingFeature {
 
         #[cfg(feature = "gaussian-sog")]
         {
+            // Static instances consume the same per-view compatibility workset
+            // caps as streamed instances. Count each colour-space domain once;
+            // summing a full cap per instance would make the logical LOD budget
+            // disagree with the buffers and selections built later in this frame.
+            let static_splat_count = static_candidate_counts
+                .into_iter()
+                .map(|count| u64::from(view_workset_active_capacity(device, count)))
+                .sum();
             let scene_evaluation_key = (scene.scene_id, camera.camera_id);
             let current_instance_keys: FxHashSet<_> =
                 pending_streamed.iter().map(|pending| pending.key).collect();
@@ -1740,24 +1812,6 @@ impl GaussianSplattingFeature {
                     .expect("active Streamed SOG interval total overflowed u64");
                 let num_points = u32::try_from(num_points_u64)
                     .expect("active Streamed SOG instance exceeds u32 point capacity");
-                let active_capacity = u32::try_from(active_splat_capacity(
-                    device,
-                    usize::try_from(num_points_u64)
-                        .expect("active Streamed SOG count exceeds host capacity"),
-                ))
-                .expect("Gaussian active capacity exceeds u32");
-                let mut point_offset = 0_u32;
-                for page in &mut streamed_pages {
-                    page.selected_count = page_active_splat_count(
-                        point_offset,
-                        page.source_count,
-                        num_points,
-                        active_capacity,
-                    );
-                    point_offset = point_offset
-                        .checked_add(page.source_count)
-                        .expect("Streamed SOG interval offset overflowed u32");
-                }
 
                 // Active dispatches already touch their physical page. Add at
                 // most one zero-dispatch prefetch for every other target page.
@@ -1770,7 +1824,6 @@ impl GaussianSplattingFeature {
                     if requested_keys.insert(target.source_page_key) {
                         target.source_start = 0;
                         target.source_count = 0;
-                        target.selected_count = 0;
                         streamed_pages.push(target);
                     }
                 }
@@ -1781,14 +1834,15 @@ impl GaussianSplattingFeature {
                 let metadata = &frame_cloud.asset;
                 let settings = metadata.settings();
                 ordered_plans.push(OrderedGaussianPlan {
-                    plan: GaussianCloudPlan {
+                    plan: GaussianInstancePlan {
+                        workset_index: 0,
                         asset_index: pending.asset_index,
                         handle: frame_cloud.handle,
                         num_points,
-                        active_capacity,
+                        // Assigned from the complete compatibility workset.
+                        active_capacity: 0,
                         page_plan_start: 0,
                         page_plan_count: 0,
-                        sort_layout: sort_config.buffer_layout(active_capacity as usize),
                         sh_degree: metadata.sh_degree(),
                         mip_splatting: settings.mip_splatting,
                         kernel_size: settings.kernel_size,
@@ -1830,132 +1884,271 @@ impl GaussianSplattingFeature {
             return None;
         }
 
-        let mut plans = Vec::with_capacity(ordered_plans.len());
-        let mut page_plans = Vec::new();
-        for ordered in ordered_plans {
-            let mut plan = ordered.plan;
-            let cloud_plan_index = plans.len();
-            plan.page_plan_start =
-                u32::try_from(page_plans.len()).expect("Gaussian page plan count exceeds u32");
-
-            #[cfg(feature = "gaussian-sog")]
-            if let Some(streamed_pages) = ordered.streamed_pages {
-                for page in streamed_pages {
-                    page_plans.push(GaussianPageDispatchPlan {
-                        cloud_plan_index: u32::try_from(cloud_plan_index)
-                            .expect("Gaussian cloud plan count exceeds u32"),
-                        asset_index: plan.asset_index,
-                        frame_page_index: page.page_index,
-                        stream_payload_index: page.payload_index,
-                        source_page_key: page.source_page_key,
-                        batched: false,
-                        source_kind: page.source_kind,
-                        point_count: page.point_count,
-                        source_start: page.source_start,
-                        source_count: page.source_count,
-                        selected_count: page.selected_count,
-                    });
-                }
-                plan.page_plan_count = u32::try_from(page_plans.len())
-                    .expect("Gaussian page plan count exceeds u32")
-                    - plan.page_plan_start;
-                plans.push(plan);
-                continue;
-            }
-
-            let asset = &frame_assets[plan.asset_index as usize].asset;
-            if frame_assets[plan.asset_index as usize].batched {
-                page_plans.push(GaussianPageDispatchPlan {
-                    cloud_plan_index: u32::try_from(cloud_plan_index)
-                        .expect("Gaussian cloud plan count exceeds u32"),
-                    asset_index: plan.asset_index,
-                    frame_page_index: 0,
-                    #[cfg(feature = "gaussian-sog")]
-                    stream_payload_index: 0,
-                    source_page_key: GaussianPageId::new(0).into(),
-                    batched: true,
-                    source_kind: GaussianSourceKind::MythPackedV1,
-                    point_count: plan.num_points,
-                    source_start: 0,
-                    source_count: plan.num_points,
-                    selected_count: plan.num_points,
-                });
-            } else {
-                let model_matrix = Mat4::from_cols_array(&plan.model_matrix);
-                let mut append_page = |page_index: usize, page: &GaussianPage| {
-                    let source_kind = gaussian_source_kind(page);
-                    page_plans.push(GaussianPageDispatchPlan {
-                        cloud_plan_index: u32::try_from(cloud_plan_index)
-                            .expect("Gaussian cloud plan count exceeds u32"),
-                        asset_index: plan.asset_index,
-                        frame_page_index: u32::try_from(page_index)
-                            .expect("Gaussian page index exceeds u32"),
-                        #[cfg(feature = "gaussian-sog")]
-                        stream_payload_index: 0,
-                        source_page_key: page.id().into(),
-                        batched: false,
-                        source_kind,
-                        point_count: u32::try_from(page.point_count())
-                            .expect("Gaussian page point count exceeds u32"),
-                        source_start: 0,
-                        source_count: u32::try_from(page.point_count())
-                            .expect("Gaussian page point count exceeds u32"),
-                        selected_count: page_active_splat_count(
-                            u32::try_from(page.point_offset())
-                                .expect("Gaussian page offset exceeds u32"),
-                            u32::try_from(page.point_count())
-                                .expect("Gaussian page point count exceeds u32"),
-                            plan.num_points,
-                            plan.active_capacity,
-                        ),
-                    });
-                };
-                if frame_assets[plan.asset_index as usize].fully_resident {
-                    for (page_index, page) in asset.pages().iter().enumerate() {
-                        append_page(page_index, page);
-                    }
-                } else {
-                    let mut page_order: Vec<_> = asset
-                        .pages()
-                        .iter()
-                        .enumerate()
-                        .map(|(page_index, page)| {
-                            let local = page.aabb_min() * 0.5 + page.aabb_max() * 0.5;
-                            let distance = camera.position.distance_squared(Vec3A::from(
-                                model_matrix.transform_point3(local),
-                            ));
-                            (page_index, distance)
-                        })
-                        .collect();
-                    page_order.sort_unstable_by(|left, right| {
-                        left.1
-                            .total_cmp(&right.1)
-                            .then_with(|| left.0.cmp(&right.0))
-                    });
-                    for (page_index, _) in page_order {
-                        append_page(page_index, &asset.pages()[page_index]);
-                    }
-                }
-            }
-            plan.page_plan_count = u32::try_from(page_plans.len())
-                .expect("Gaussian page plan count exceeds u32")
-                - plan.page_plan_start;
-            plans.push(plan);
-        }
-
-        let first_color_space = plans[0].color_space_flag;
-        let mixed_color_space = plans
+        let first_color_space = ordered_plans[0].plan.color_space_flag;
+        let mixed_color_space = ordered_plans
             .iter()
-            .any(|plan| plan.color_space_flag != first_color_space);
+            .any(|ordered| ordered.plan.color_space_flag != first_color_space);
         if mixed_color_space && !self.mixed_color_space_warned {
             log::warn!(
-                "Gaussian splatting accumulation expects a consistent cloud color space; mixed clouds will use the first visible cloud"
+                "Gaussian splatting accumulation expects a consistent cloud color space; mixed clouds are globally sorted only within compatible color-space worksets and composite using the nearest workset's color space"
             );
             self.mixed_color_space_warned = true;
         }
 
+        // Keep the nearest workset first so composite behaviour for mixed
+        // colour spaces remains compatible with the previous implementation.
+        // `sort_by_key` is stable, retaining near-to-far instance order inside
+        // each compatibility group.
+        ordered_plans.sort_by_key(|ordered| {
+            (
+                u8::from(ordered.plan.color_space_flag != first_color_space),
+                ordered.plan.color_space_flag,
+            )
+        });
+
+        let mut compatibility_candidate_counts = [0_u64; 2];
+        for ordered in &ordered_plans {
+            let color_index = ordered.plan.color_space_flag as usize;
+            compatibility_candidate_counts[color_index] = compatibility_candidate_counts
+                [color_index]
+                .checked_add(u64::from(ordered.plan.num_points))
+                .expect("Gaussian compatibility-workset candidate count overflowed u64");
+        }
+        for ordered in &ordered_plans {
+            let color_index = ordered.plan.color_space_flag as usize;
+            let active_capacity =
+                view_workset_active_capacity(device, compatibility_candidate_counts[color_index]);
+            let frame_cloud = &mut frame_assets[ordered.plan.asset_index as usize];
+            if frame_cloud.batched
+                && compatibility_candidate_counts[color_index] > u64::from(active_capacity)
+            {
+                // The whole-asset path may only dispatch a fully selected
+                // source. Fall back to the original bounded pages for this
+                // view, and recompute both upload priority and table reuse from
+                // the actual packing mode used by the page plans below.
+                frame_cloud.batched = false;
+                frame_cloud.fully_resident = self.compute.residency.source_has_resident_pages(
+                    frame_cloud.handle,
+                    frame_cloud.residency_identity(),
+                    frame_cloud
+                        .asset
+                        .pages()
+                        .iter()
+                        .map(|page| page.id().into()),
+                );
+            }
+        }
+
+        let mut worksets = Vec::new();
+        let mut plans = Vec::with_capacity(ordered_plans.len());
+        let mut page_plans = Vec::new();
+        let mut ordered_plans = ordered_plans.into_iter().peekable();
+        while let Some(color_space_flag) = ordered_plans
+            .peek()
+            .map(|ordered| ordered.plan.color_space_flag)
+        {
+            let compatibility_candidate_count =
+                compatibility_candidate_counts[color_space_flag as usize];
+            let compatibility_active_capacity =
+                view_workset_active_capacity(device, compatibility_candidate_count);
+            let workset_index =
+                u32::try_from(worksets.len()).expect("Gaussian view-workset count exceeds u32");
+            let instance_plan_start =
+                u32::try_from(plans.len()).expect("Gaussian instance plan count exceeds u32");
+            let workset_page_start = page_plans.len();
+            let mut candidate_count = 0_u64;
+
+            while ordered_plans
+                .peek()
+                .is_some_and(|ordered| ordered.plan.color_space_flag == color_space_flag)
+            {
+                let ordered = ordered_plans
+                    .next()
+                    .expect("peeked Gaussian instance plan vanished");
+                let mut plan = ordered.plan;
+                plan.workset_index = workset_index;
+                let instance_plan_index =
+                    u32::try_from(plans.len()).expect("Gaussian instance plan count exceeds u32");
+                plan.page_plan_start =
+                    u32::try_from(page_plans.len()).expect("Gaussian page plan count exceeds u32");
+
+                #[cfg(feature = "gaussian-sog")]
+                if let Some(streamed_pages) = ordered.streamed_pages {
+                    let mut selection_offset = 0_u64;
+                    for page in streamed_pages {
+                        page_plans.push(GaussianPageDispatchPlan {
+                            instance_plan_index,
+                            asset_index: plan.asset_index,
+                            frame_page_index: page.page_index,
+                            stream_payload_index: page.payload_index,
+                            source_page_key: page.source_page_key,
+                            batched: false,
+                            source_kind: page.source_kind,
+                            point_count: page.point_count,
+                            source_start: page.source_start,
+                            source_count: page.source_count,
+                            selection_offset,
+                            // Reassigned across the complete view workset below.
+                            selected_count: page.source_count,
+                        });
+                        selection_offset = selection_offset
+                            .checked_add(u64::from(page.source_count))
+                            .expect("Gaussian streamed selection offset overflowed u64");
+                    }
+                    debug_assert_eq!(selection_offset, u64::from(plan.num_points));
+                    plan.page_plan_count = u32::try_from(page_plans.len())
+                        .expect("Gaussian page plan count exceeds u32")
+                        - plan.page_plan_start;
+                    candidate_count = candidate_count
+                        .checked_add(u64::from(plan.num_points))
+                        .expect("Gaussian view-workset candidate count overflowed u64");
+                    plans.push(plan);
+                    continue;
+                }
+
+                let asset = &frame_assets[plan.asset_index as usize].asset;
+                // A whole-asset dispatch is safe only when no global workset
+                // sampling is required. Sampled pages rely on the shader's
+                // <=65,536-point overflow bound, while a batched asset may be
+                // millions of points.
+                if frame_assets[plan.asset_index as usize].batched {
+                    page_plans.push(GaussianPageDispatchPlan {
+                        instance_plan_index,
+                        asset_index: plan.asset_index,
+                        frame_page_index: 0,
+                        #[cfg(feature = "gaussian-sog")]
+                        stream_payload_index: 0,
+                        source_page_key: BATCHED_STATIC_PAGE_ID.into(),
+                        batched: true,
+                        source_kind: GaussianSourceKind::MythPackedV1,
+                        point_count: plan.num_points,
+                        source_start: 0,
+                        source_count: plan.num_points,
+                        selection_offset: 0,
+                        selected_count: plan.num_points,
+                    });
+                } else {
+                    let model_matrix = Mat4::from_cols_array(&plan.model_matrix);
+                    let source_to_world =
+                        model_matrix * Mat4::from(gaussian_source_to_render_local_transform());
+                    let mut append_page = |page_index: usize, page: &GaussianPage| {
+                        let point_count = u32::try_from(page.point_count())
+                            .expect("Gaussian page point count exceeds u32");
+                        page_plans.push(GaussianPageDispatchPlan {
+                            instance_plan_index,
+                            asset_index: plan.asset_index,
+                            frame_page_index: u32::try_from(page_index)
+                                .expect("Gaussian page index exceeds u32"),
+                            #[cfg(feature = "gaussian-sog")]
+                            stream_payload_index: 0,
+                            source_page_key: page.id().into(),
+                            batched: false,
+                            source_kind: gaussian_source_kind(page),
+                            point_count,
+                            source_start: 0,
+                            source_count: point_count,
+                            selection_offset: page.point_offset(),
+                            selected_count: point_count,
+                        });
+                    };
+                    if frame_assets[plan.asset_index as usize].fully_resident {
+                        for (page_index, page) in asset.pages().iter().enumerate() {
+                            append_page(page_index, page);
+                        }
+                    } else {
+                        let mut page_order: Vec<_> = asset
+                            .pages()
+                            .iter()
+                            .enumerate()
+                            .map(|(page_index, page)| {
+                                let local = page.aabb_min() * 0.5 + page.aabb_max() * 0.5;
+                                let distance = camera.position.distance_squared(Vec3A::from(
+                                    source_to_world.transform_point3(local),
+                                ));
+                                (page_index, distance)
+                            })
+                            .collect();
+                        page_order.sort_unstable_by(|left, right| {
+                            left.1
+                                .total_cmp(&right.1)
+                                .then_with(|| left.0.cmp(&right.0))
+                        });
+                        for (page_index, _) in page_order {
+                            append_page(page_index, &asset.pages()[page_index]);
+                        }
+                    }
+                }
+                plan.page_plan_count = u32::try_from(page_plans.len())
+                    .expect("Gaussian page plan count exceeds u32")
+                    - plan.page_plan_start;
+                candidate_count = candidate_count
+                    .checked_add(u64::from(plan.num_points))
+                    .expect("Gaussian view-workset candidate count overflowed u64");
+                plans.push(plan);
+            }
+
+            let instance_plan_end = plans.len();
+            debug_assert_eq!(candidate_count, compatibility_candidate_count);
+            let active_capacity = compatibility_active_capacity;
+            let mut instance_offset = 0_u64;
+            let mut selected_total = 0_u64;
+            for instance in &mut plans[instance_plan_start as usize..instance_plan_end] {
+                let page_start = instance.page_plan_start as usize;
+                let page_end = page_start + instance.page_plan_count as usize;
+                let mut instance_selected = 0_u64;
+                for page in &mut page_plans[page_start..page_end] {
+                    page.selected_count = page_active_splat_count(
+                        instance_offset
+                            .checked_add(page.selection_offset)
+                            .expect("Gaussian global selection offset overflowed u64"),
+                        page.source_count,
+                        candidate_count,
+                        active_capacity,
+                    );
+                    assert!(
+                        !page.batched || page.selected_count == page.source_count,
+                        "a batched Gaussian dispatch must never enter the sampled-page shader path"
+                    );
+                    instance_selected = instance_selected
+                        .checked_add(u64::from(page.selected_count))
+                        .expect("Gaussian instance selected count overflowed u64");
+                }
+                instance.active_capacity = u32::try_from(instance_selected)
+                    .expect("Gaussian instance selected count exceeds u32");
+                selected_total = selected_total
+                    .checked_add(instance_selected)
+                    .expect("Gaussian view-workset selected count overflowed u64");
+                instance_offset = instance_offset
+                    .checked_add(u64::from(instance.num_points))
+                    .expect("Gaussian instance prefix overflowed u64");
+            }
+            debug_assert_eq!(instance_offset, candidate_count);
+            debug_assert_eq!(selected_total, u64::from(active_capacity));
+            debug_assert_eq!(
+                page_plans[workset_page_start..]
+                    .iter()
+                    .map(|page| u64::from(page.source_count))
+                    .sum::<u64>(),
+                candidate_count
+            );
+
+            let sort_layout = GaussianSortConfig::buffer_layout(active_capacity as usize);
+            validate_sort_layout(device, sort_layout);
+            worksets.push(GaussianViewWorksetPlan {
+                color_space_flag,
+                candidate_count,
+                active_capacity,
+                instance_plan_start,
+                instance_plan_count: u32::try_from(instance_plan_end)
+                    .expect("Gaussian instance plan count exceeds u32")
+                    - instance_plan_start,
+                sort_layout,
+            });
+        }
+
         Some(GaussianExtract {
             assets: frame_assets,
+            worksets,
             plans,
             page_plans,
             composite_settings: GpuCompositeSettings {
@@ -1980,10 +2173,12 @@ impl GaussianSplattingFeature {
             .graph
             .stage_gaussian_frame_batch(extract.assets, residency)
             .expect("non-empty Gaussian extract must own at least one asset");
+        let worksets = ctx.graph.alloc_slice(&extract.worksets);
         let plans = ctx.graph.alloc_slice(&extract.plans);
         let page_plans = ctx.graph.alloc_slice(&extract.page_plans);
         GaussianSnapshot {
             batch,
+            worksets,
             plans,
             page_plans,
             composite_settings: extract.composite_settings,
@@ -2784,7 +2979,7 @@ impl GaussianComputeResources {
     }
 
     #[must_use]
-    fn render_settings(plan: GaussianCloudPlan) -> GpuRenderSettings {
+    fn render_settings(plan: GaussianInstancePlan) -> GpuRenderSettings {
         let model_matrix = Mat4::from_cols_array(&plan.model_matrix);
         GpuRenderSettings {
             gaussian_scaling: 1.0,
@@ -3021,10 +3216,10 @@ impl GaussianSplattingFeature {
             ..
         } = self;
 
-        let cloud_buffers = ctx.graph.add_pass("GS_Compute", |builder| {
+        let workset_buffers = ctx.graph.add_pass("GS_Compute", |builder| {
             builder.demand_global_state(snapshot.global_state_key);
-            let mut graph_buffers = Vec::with_capacity(snapshot.plans.len());
-            let mut compute_states = Vec::with_capacity(snapshot.plans.len());
+            let mut graph_buffers = Vec::with_capacity(snapshot.worksets.len());
+            let mut workset_states = Vec::with_capacity(snapshot.worksets.len());
             let page_dispatch_buffer_size = snapshot
                 .page_dispatch_stride
                 .checked_mul(snapshot.page_plans.len().max(1) as u64)
@@ -3037,7 +3232,15 @@ impl GaussianSplattingFeature {
                 ),
             );
 
-            for &plan in snapshot.plans {
+            for &plan in snapshot.worksets {
+                debug_assert!(u64::from(plan.active_capacity) <= plan.candidate_count);
+                let instance_start = plan.instance_plan_start as usize;
+                let instance_end = instance_start + plan.instance_plan_count as usize;
+                debug_assert!(
+                    snapshot.plans[instance_start..instance_end]
+                        .iter()
+                        .all(|instance| instance.color_space_flag == plan.color_space_flag)
+                );
                 let upload_count = usize::try_from(plan.active_capacity.max(1))
                     .expect("Gaussian point count exceeds usize capacity");
                 let sort_key_buffer_size =
@@ -3101,15 +3304,7 @@ impl GaussianSplattingFeature {
                             | wgpu::BufferUsages::COPY_SRC,
                     ),
                 );
-                let render_settings_buf = builder.create_buffer(
-                    "GS_Render_Settings",
-                    BufferDesc::new(
-                        std::mem::size_of::<GpuRenderSettings>() as u64,
-                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    ),
-                );
-
-                let buffers = CloudGraphBuffers {
+                let buffers = GaussianViewWorksetBuffers {
                     splat_buf,
                     sort_infos_buf,
                     sort_dispatch_buf,
@@ -3119,7 +3314,6 @@ impl GaussianSplattingFeature {
                     sort_indices_a_buf,
                     sort_indices_b_buf: alternate_indices,
                     draw_indirect_buf,
-                    render_settings_buf,
                     sort_layout: plan.sort_layout,
                     sort_infos_init: GpuSortInfos {
                         keys_size: 0,
@@ -3139,18 +3333,34 @@ impl GaussianSplattingFeature {
                     },
                 };
                 graph_buffers.push(buffers);
-                compute_states.push(CloudComputeState {
+                workset_states.push(GaussianViewWorksetComputeState {
                     buffers,
                     plan,
                     preprocess_bg2: None,
-                    preprocess_bg3: None,
                     sort_bg_a_to_b: None,
                     sort_bg_b_to_a: None,
                 });
             }
 
+            let instance_states = snapshot
+                .plans
+                .iter()
+                .copied()
+                .map(|plan| GaussianInstanceComputeState {
+                    plan,
+                    render_settings_buf: builder.create_buffer(
+                        "GS_Instance_Settings",
+                        BufferDesc::new(
+                            std::mem::size_of::<GpuRenderSettings>() as u64,
+                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        ),
+                    ),
+                    preprocess_bg3: None,
+                })
+                .collect::<Vec<_>>();
             let graph_buffers = builder.graph.alloc_slice(&graph_buffers);
-            let compute_states = builder.graph.alloc_slice_mut(&compute_states);
+            let workset_states = builder.graph.alloc_slice_mut(&workset_states);
+            let instance_states = builder.graph.alloc_slice_mut(&instance_states);
             let page_states: Vec<_> = snapshot
                 .page_plans
                 .iter()
@@ -3175,7 +3385,8 @@ impl GaussianSplattingFeature {
                     sort_config: snapshot.sort_config,
                     preprocess_pipelines: None,
                     sort_pipelines: None,
-                    clouds: compute_states,
+                    worksets: workset_states,
+                    instances: instance_states,
                     pages: page_states,
                     page_dispatch_buf,
                     page_dispatch_stride: snapshot.page_dispatch_stride,
@@ -3185,10 +3396,10 @@ impl GaussianSplattingFeature {
         });
 
         let gs_accumulation = ctx.graph.add_pass("GS_Render", |builder| {
-            for &cloud in cloud_buffers {
-                builder.read_buffer(cloud.splat_buf);
-                builder.read_buffer(cloud.sort_indices_a_buf);
-                builder.read_buffer(cloud.draw_indirect_buf);
+            for &workset in workset_buffers {
+                builder.read_buffer(workset.splat_buf);
+                builder.read_buffer(workset.sort_indices_a_buf);
+                builder.read_buffer(workset.draw_indirect_buf);
             }
             builder.read_texture(active_depth);
 
@@ -3219,10 +3430,10 @@ impl GaussianSplattingFeature {
             } else {
                 accumulation_resolved
             };
-            let render_states: Vec<_> = cloud_buffers
+            let render_states: Vec<_> = workset_buffers
                 .iter()
                 .copied()
-                .map(|buffers| CloudRenderState {
+                .map(|buffers| GaussianViewWorksetRenderState {
                     buffers,
                     render_bg: None,
                 })
@@ -3234,7 +3445,7 @@ impl GaussianSplattingFeature {
                     pipeline: None,
                     msaa_samples: ctx.frame_config.msaa_samples,
                     depth_format: ctx.frame_config.depth_format,
-                    clouds: render_states,
+                    worksets: render_states,
                     color_target: accumulation_target,
                     resolve_target: (ctx.frame_config.msaa_samples > 1)
                         .then_some(accumulation_resolved),
@@ -3279,7 +3490,8 @@ struct GaussianComputePassNode<'a> {
     sort_config: GaussianSortConfig,
     preprocess_pipelines: Option<[ComputePipelineId; 3]>,
     sort_pipelines: Option<GaussianSortPipelines>,
-    clouds: &'a mut [CloudComputeState],
+    worksets: &'a mut [GaussianViewWorksetComputeState],
+    instances: &'a mut [GaussianInstanceComputeState],
     pages: &'a mut [PageComputeState],
     page_dispatch_buf: BufferNodeId,
     page_dispatch_stride: u64,
@@ -3438,64 +3650,67 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             );
         }
 
-        for cloud in self.clouds.iter_mut() {
+        for workset in self.worksets.iter_mut() {
             ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(cloud.buffers.sort_infos_buf),
+                ctx.views.get_buffer(workset.buffers.sort_infos_buf),
                 0,
-                bytemuck::bytes_of(&cloud.buffers.sort_infos_init),
+                bytemuck::bytes_of(&workset.buffers.sort_infos_init),
             );
             ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(cloud.buffers.draw_indirect_buf),
+                ctx.views.get_buffer(workset.buffers.draw_indirect_buf),
                 0,
-                bytemuck::bytes_of(&cloud.buffers.draw_indirect_init),
-            );
-            let render_settings = GaussianComputeResources::render_settings(cloud.plan);
-            ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(cloud.buffers.render_settings_buf),
-                0,
-                bytemuck::bytes_of(&render_settings),
+                bytemuck::bytes_of(&workset.buffers.draw_indirect_init),
             );
 
             let preprocess_bg2 = ctx
                 .build_bind_group(&preprocess_layout_g2, Some("GS Preprocess BG2"))
-                .bind_buffer(0, cloud.buffers.sort_infos_buf)
-                .bind_buffer(1, cloud.buffers.sort_depths_a_buf)
-                .bind_buffer(2, cloud.buffers.sort_indices_a_buf)
-                .build();
-
-            let preprocess_bg3 = ctx
-                .build_bind_group(&preprocess_layout_g3, Some("GS Preprocess BG3"))
-                .bind_buffer(0, cloud.buffers.render_settings_buf)
+                .bind_buffer(0, workset.buffers.sort_infos_buf)
+                .bind_buffer(1, workset.buffers.sort_depths_a_buf)
+                .bind_buffer(2, workset.buffers.sort_indices_a_buf)
                 .build();
 
             let sort_bg_a_to_b = ctx
                 .build_bind_group(&sort_layout, Some("GS Sort BG A to B"))
-                .bind_buffer(0, cloud.buffers.sort_infos_buf)
-                .bind_buffer(1, cloud.buffers.sort_internal_buf)
-                .bind_buffer(2, cloud.buffers.sort_depths_a_buf)
-                .bind_buffer(3, cloud.buffers.sort_depths_b_buf)
-                .bind_buffer(4, cloud.buffers.sort_indices_a_buf)
-                .bind_buffer(5, cloud.buffers.sort_indices_b_buf)
+                .bind_buffer(0, workset.buffers.sort_infos_buf)
+                .bind_buffer(1, workset.buffers.sort_internal_buf)
+                .bind_buffer(2, workset.buffers.sort_depths_a_buf)
+                .bind_buffer(3, workset.buffers.sort_depths_b_buf)
+                .bind_buffer(4, workset.buffers.sort_indices_a_buf)
+                .bind_buffer(5, workset.buffers.sort_indices_b_buf)
                 .build();
             let sort_bg_b_to_a = ctx
                 .build_bind_group(&sort_layout, Some("GS Sort BG B to A"))
-                .bind_buffer(0, cloud.buffers.sort_infos_buf)
-                .bind_buffer(1, cloud.buffers.sort_internal_buf)
-                .bind_buffer(2, cloud.buffers.sort_depths_b_buf)
-                .bind_buffer(3, cloud.buffers.sort_depths_a_buf)
-                .bind_buffer(4, cloud.buffers.sort_indices_b_buf)
-                .bind_buffer(5, cloud.buffers.sort_indices_a_buf)
+                .bind_buffer(0, workset.buffers.sort_infos_buf)
+                .bind_buffer(1, workset.buffers.sort_internal_buf)
+                .bind_buffer(2, workset.buffers.sort_depths_b_buf)
+                .bind_buffer(3, workset.buffers.sort_depths_a_buf)
+                .bind_buffer(4, workset.buffers.sort_indices_b_buf)
+                .bind_buffer(5, workset.buffers.sort_indices_a_buf)
                 .build();
 
-            cloud.preprocess_bg2 = Some(preprocess_bg2);
-            cloud.preprocess_bg3 = Some(preprocess_bg3);
-            cloud.sort_bg_a_to_b = Some(sort_bg_a_to_b);
-            cloud.sort_bg_b_to_a = Some(sort_bg_b_to_a);
+            workset.preprocess_bg2 = Some(preprocess_bg2);
+            workset.sort_bg_a_to_b = Some(sort_bg_a_to_b);
+            workset.sort_bg_b_to_a = Some(sort_bg_b_to_a);
+        }
+
+        for instance in self.instances.iter_mut() {
+            let render_settings = GaussianComputeResources::render_settings(instance.plan);
+            ctx.queue_writes.write_buffer(
+                ctx.views.get_buffer(instance.render_settings_buf),
+                0,
+                bytemuck::bytes_of(&render_settings),
+            );
+            instance.preprocess_bg3 = Some(
+                ctx.build_bind_group(&preprocess_layout_g3, Some("GS Preprocess BG3"))
+                    .bind_buffer(0, instance.render_settings_buf)
+                    .build(),
+            );
         }
 
         for page_state in self.pages.iter_mut() {
-            let cloud = &self.clouds[page_state.plan.cloud_plan_index as usize];
-            assert_eq!(page_state.plan.asset_index, cloud.plan.asset_index);
+            let instance = &self.instances[page_state.plan.instance_plan_index as usize];
+            assert_eq!(page_state.plan.asset_index, instance.plan.asset_index);
+            let workset = &self.worksets[instance.plan.workset_index as usize];
             let frame_cloud = ctx
                 .gaussian_frames
                 .cloud(self.batch, page_state.plan.asset_index);
@@ -3513,8 +3728,11 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 assert_eq!(GaussianSourcePageKey::from(source_page.id()), page_key);
                 GaussianComputeResources::shared_table_identity(ctx.device, source_page)
             };
-            let reusable_table = shared_table_identity
-                .and_then(|identity| reusable_tables.get(&(cloud.plan.handle, identity)).cloned());
+            let reusable_table = shared_table_identity.and_then(|identity| {
+                reusable_tables
+                    .get(&(instance.plan.handle, identity))
+                    .cloned()
+            });
             let upload_bytes = if page_state.plan.batched {
                 GaussianComputeResources::batched_upload_bytes(asset)
             } else {
@@ -3524,36 +3742,37 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                     reusable_table.is_some(),
                 )
             };
-            let gpu_page = match residency.request_page(cloud.plan.handle, page_key, upload_bytes) {
-                GaussianPageRequest::Resident(page) => page,
-                GaussianPageRequest::UploadAllowed { .. } => {
-                    let page = if page_state.plan.batched {
-                        GaussianComputeResources::create_batched_gpu_page(
-                            ctx.device,
-                            &ctx.queue_writes,
-                            asset,
-                        )
-                    } else {
-                        GaussianComputeResources::create_gpu_page(
-                            ctx.device,
-                            &ctx.queue_writes,
-                            dispatch_source_page(frame_cloud, &page_state.plan),
-                            reusable_table.as_ref(),
-                        )
-                    };
-                    let charges = GaussianComputeResources::physical_charges(&page);
-                    residency
-                        .publish_page(cloud.plan.handle, page_key, page.clone(), &charges)
-                        .expect("reserved Gaussian page upload failed publication");
-                    page
-                }
-                GaussianPageRequest::PendingUpload | GaussianPageRequest::Deferred => continue,
-            };
+            let gpu_page =
+                match residency.request_page(instance.plan.handle, page_key, upload_bytes) {
+                    GaussianPageRequest::Resident(page) => page,
+                    GaussianPageRequest::UploadAllowed { .. } => {
+                        let page = if page_state.plan.batched {
+                            GaussianComputeResources::create_batched_gpu_page(
+                                ctx.device,
+                                &ctx.queue_writes,
+                                asset,
+                            )
+                        } else {
+                            GaussianComputeResources::create_gpu_page(
+                                ctx.device,
+                                &ctx.queue_writes,
+                                dispatch_source_page(frame_cloud, &page_state.plan),
+                                reusable_table.as_ref(),
+                            )
+                        };
+                        let charges = GaussianComputeResources::physical_charges(&page);
+                        residency
+                            .publish_page(instance.plan.handle, page_key, page.clone(), &charges)
+                            .expect("reserved Gaussian page upload failed publication");
+                        page
+                    }
+                    GaussianPageRequest::PendingUpload | GaussianPageRequest::Deferred => continue,
+                };
             assert_eq!(gpu_page.source_kind, page_state.plan.source_kind);
             assert_eq!(gpu_page.point_count, page_state.plan.point_count);
             if let Some(identity) = gpu_page.shared_table_identity {
                 reusable_tables
-                    .entry((cloud.plan.handle, identity))
+                    .entry((instance.plan.handle, identity))
                     .or_insert_with(|| ReusableGaussianTable {
                         identity,
                         buffer: gpu_page.source_tables.clone(),
@@ -3590,7 +3809,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                             source_tables_size,
                         ),
                     )
-                    .bind_buffer(2, cloud.buffers.splat_buf)
+                    .bind_buffer(2, workset.buffers.splat_buf)
                     .bind_buffer_range(
                         3,
                         self.page_dispatch_buf,
@@ -3612,12 +3831,9 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             "GS_Compute scene Global Group 0 is missing; its demand was not declared or finalized",
         );
 
-        for cloud in self.clouds.iter() {
+        for workset in self.worksets.iter() {
             let preprocess_bg2 = ctx.resolve_prepared_bind_group(
-                cloud.preprocess_bg2.expect("GS preprocess BG2 missing"),
-            );
-            let preprocess_bg3 = ctx.resolve_prepared_bind_group(
-                cloud.preprocess_bg3.expect("GS preprocess BG3 missing"),
+                workset.preprocess_bg2.expect("GS preprocess BG2 missing"),
             );
 
             {
@@ -3627,49 +3843,61 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 });
                 cpass.set_bind_group(0, global_bind_group, &[]);
                 cpass.set_bind_group(2, preprocess_bg2, &[]);
-                cpass.set_bind_group(3, preprocess_bg3, &[]);
-                let page_start = cloud.plan.page_plan_start as usize;
-                let page_end = page_start + cloud.plan.page_plan_count as usize;
-                for page_state in &self.pages[page_start..page_end] {
-                    if page_state.plan.selected_count == 0 || page_state.plan.source_count == 0 {
-                        continue;
-                    }
-                    let Some(preprocess_bg1) = page_state.preprocess_bg1 else {
-                        continue;
-                    };
-                    let pipeline = ctx.pipeline_cache.get_compute_pipeline(
-                        preprocess_pipeline_ids[page_state.plan.source_kind.index()],
+                let instance_start = workset.plan.instance_plan_start as usize;
+                let instance_end = instance_start + workset.plan.instance_plan_count as usize;
+                for instance in &self.instances[instance_start..instance_end] {
+                    let preprocess_bg3 = ctx.resolve_prepared_bind_group(
+                        instance.preprocess_bg3.expect("GS preprocess BG3 missing"),
                     );
-                    let preprocess_bg1 = ctx.resolve_prepared_bind_group(preprocess_bg1);
-                    cpass.set_pipeline(pipeline);
-                    cpass.set_bind_group(1, preprocess_bg1, &[page_state.dispatch_dynamic_offset]);
-                    let workgroups = page_state.plan.source_count.div_ceil(PREPROCESS_WG_SIZE);
-                    cpass.dispatch_workgroups(workgroups, 1, 1);
+                    cpass.set_bind_group(3, preprocess_bg3, &[]);
+                    let page_start = instance.plan.page_plan_start as usize;
+                    let page_end = page_start + instance.plan.page_plan_count as usize;
+                    for page_state in &self.pages[page_start..page_end] {
+                        if page_state.plan.selected_count == 0 || page_state.plan.source_count == 0
+                        {
+                            continue;
+                        }
+                        let Some(preprocess_bg1) = page_state.preprocess_bg1 else {
+                            continue;
+                        };
+                        let pipeline = ctx.pipeline_cache.get_compute_pipeline(
+                            preprocess_pipeline_ids[page_state.plan.source_kind.index()],
+                        );
+                        let preprocess_bg1 = ctx.resolve_prepared_bind_group(preprocess_bg1);
+                        cpass.set_pipeline(pipeline);
+                        cpass.set_bind_group(
+                            1,
+                            preprocess_bg1,
+                            &[page_state.dispatch_dynamic_offset],
+                        );
+                        let workgroups = page_state.plan.source_count.div_ceil(PREPROCESS_WG_SIZE);
+                        cpass.dispatch_workgroups(workgroups, 1, 1);
+                    }
                 }
             }
 
             encoder.copy_buffer_to_buffer(
-                ctx.get_buffer(cloud.buffers.sort_infos_buf),
+                ctx.get_buffer(workset.buffers.sort_infos_buf),
                 SORT_DISPATCH_INDIRECT_OFFSET,
-                ctx.get_buffer(cloud.buffers.sort_dispatch_buf),
+                ctx.get_buffer(workset.buffers.sort_dispatch_buf),
                 0,
                 std::mem::size_of::<[u32; 3]>() as u64,
             );
 
             let sort_bg_a_to_b = ctx.resolve_prepared_bind_group(
-                cloud
+                workset
                     .sort_bg_a_to_b
                     .expect("GS sort A-to-B bind group missing"),
             );
             let sort_bg_b_to_a = ctx.resolve_prepared_bind_group(
-                cloud
+                workset
                     .sort_bg_b_to_a
                     .expect("GS sort B-to-A bind group missing"),
             );
-            let sort_dispatch = ctx.get_buffer(cloud.buffers.sort_dispatch_buf);
-            let sort_internal = ctx.get_buffer(cloud.buffers.sort_internal_buf);
+            let sort_dispatch = ctx.get_buffer(workset.buffers.sort_dispatch_buf);
+            let sort_internal = ctx.get_buffer(workset.buffers.sort_internal_buf);
             let histogram_bytes = u64::try_from(
-                cloud
+                workset
                     .buffers
                     .sort_layout
                     .histogram_words
@@ -3704,7 +3932,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         cpass.dispatch_workgroups_indirect(sort_dispatch, 0);
                     }
 
-                    for level in 0..cloud.buffers.sort_layout.scan_level_count {
+                    for level in 0..workset.buffers.sort_layout.scan_level_count {
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("GS Sort Prefix Scan"),
                             timestamp_writes: None,
@@ -3715,13 +3943,17 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         );
                         cpass.set_bind_group(0, sort_bg_a_to_b, &[]);
                         cpass.dispatch_workgroups(
-                            cloud.buffers.sort_layout.scan_workgroups[level],
+                            workset.buffers.sort_layout.scan_workgroups[level],
                             1,
                             1,
                         );
                     }
-                    for level in
-                        (0..cloud.buffers.sort_layout.scan_level_count.saturating_sub(1)).rev()
+                    for level in (0..workset
+                        .buffers
+                        .sort_layout
+                        .scan_level_count
+                        .saturating_sub(1))
+                        .rev()
                     {
                         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("GS Sort Prefix Add"),
@@ -3733,7 +3965,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         );
                         cpass.set_bind_group(0, sort_bg_a_to_b, &[]);
                         cpass.dispatch_workgroups(
-                            cloud.buffers.sort_layout.scan_workgroups[level],
+                            workset.buffers.sort_layout.scan_workgroups[level],
                             1,
                             1,
                         );
@@ -3754,9 +3986,9 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             }
 
             encoder.copy_buffer_to_buffer(
-                ctx.get_buffer(cloud.buffers.sort_infos_buf),
+                ctx.get_buffer(workset.buffers.sort_infos_buf),
                 0,
-                ctx.get_buffer(cloud.buffers.draw_indirect_buf),
+                ctx.get_buffer(workset.buffers.draw_indirect_buf),
                 4,
                 4,
             );
@@ -3769,7 +4001,7 @@ struct GaussianRenderPassNode<'a> {
     pipeline: Option<RenderPipelineId>,
     depth_format: wgpu::TextureFormat,
     msaa_samples: u32,
-    clouds: &'a mut [CloudRenderState],
+    worksets: &'a mut [GaussianViewWorksetRenderState],
     color_target: TextureNodeId,
     resolve_target: Option<TextureNodeId>,
     depth_target: TextureNodeId,
@@ -3783,11 +4015,11 @@ impl<'a> PassNode<'a> for GaussianRenderPassNode<'a> {
             self.msaa_samples,
         ));
         let layout = self.resources.layout().clone();
-        for cloud in self.clouds.iter_mut() {
-            cloud.render_bg = Some(
+        for workset in self.worksets.iter_mut() {
+            workset.render_bg = Some(
                 ctx.build_bind_group(&layout, Some("GS Render BG"))
-                    .bind_buffer(0, cloud.buffers.splat_buf)
-                    .bind_buffer(1, cloud.buffers.sort_indices_a_buf)
+                    .bind_buffer(0, workset.buffers.splat_buf)
+                    .bind_buffer(1, workset.buffers.sort_indices_a_buf)
                     .build(),
             );
         }
@@ -3819,13 +4051,13 @@ impl<'a> PassNode<'a> for GaussianRenderPassNode<'a> {
 
         rpass.set_pipeline(render_pipeline);
 
-        for cloud in self.clouds.iter() {
+        for workset in self.worksets.iter() {
             rpass.set_bind_group(
                 0,
-                ctx.resolve_prepared_bind_group(cloud.render_bg.expect("GS render BG missing")),
+                ctx.resolve_prepared_bind_group(workset.render_bg.expect("GS render BG missing")),
                 &[],
             );
-            rpass.draw_indirect(ctx.get_buffer(cloud.buffers.draw_indirect_buf), 0);
+            rpass.draw_indirect(ctx.get_buffer(workset.buffers.draw_indirect_buf), 0);
         }
     }
 }
@@ -4324,18 +4556,27 @@ mod tests {
     }
 
     #[test]
-    fn page_active_counts_preserve_large_global_budget_exactly() {
-        const TOTAL: u32 = 20_000_003;
+    fn view_workset_page_selection_preserves_exact_global_budget() {
+        const INSTANCE_COUNTS: [u32; 3] = [7_000_001, 5_000_002, 8_000_000];
         const CAPACITY: u32 = 4_000_000;
+        let total = INSTANCE_COUNTS.iter().map(|&count| u64::from(count)).sum();
         let mut selected = 0_u64;
-        let mut offset = 0_u32;
-        while offset < TOTAL {
-            let count = DEFAULT_GAUSSIAN_PAGE_SPLATS.min((TOTAL - offset) as usize) as u32;
-            let page_selected = page_active_splat_count(offset, count, TOTAL, CAPACITY);
-            assert!(page_selected <= count);
-            selected += u64::from(page_selected);
-            offset += count;
+        let mut instance_offset = 0_u64;
+        for instance_count in INSTANCE_COUNTS {
+            let mut page_offset = 0_u64;
+            while page_offset < u64::from(instance_count) {
+                let count = DEFAULT_GAUSSIAN_PAGE_SPLATS
+                    .min((u64::from(instance_count) - page_offset) as usize)
+                    as u32;
+                let page_selected =
+                    page_active_splat_count(instance_offset + page_offset, count, total, CAPACITY);
+                assert!(page_selected <= count);
+                selected += u64::from(page_selected);
+                page_offset += u64::from(count);
+            }
+            instance_offset += u64::from(instance_count);
         }
+        assert_eq!(instance_offset, total);
         assert_eq!(selected, u64::from(CAPACITY));
     }
 
@@ -4386,8 +4627,8 @@ mod tests {
     #[test]
     fn shared_source_page_keeps_per_instance_selection_in_frame_dispatch() {
         let source_page_key = GaussianSourcePageKey::from(GaussianPageId::new(7));
-        let plan = |cloud_plan_index, selected_count| GaussianPageDispatchPlan {
-            cloud_plan_index,
+        let plan = |instance_plan_index, selected_count| GaussianPageDispatchPlan {
+            instance_plan_index,
             asset_index: 0,
             frame_page_index: 7,
             #[cfg(feature = "gaussian-sog")]
@@ -4398,6 +4639,7 @@ mod tests {
             point_count: 64,
             source_start: 0,
             source_count: 64,
+            selection_offset: 0,
             selected_count,
         };
         let plans = [plan(0, 11), plan(1, 37)];
@@ -4425,14 +4667,14 @@ mod tests {
         let assets = AssetServer::new();
         let cloud_handle = assets.gaussian_clouds.add(tiny_cloud());
         let sort_config = GaussianSortConfig;
-        let plan = GaussianCloudPlan {
+        let plan = GaussianInstancePlan {
+            workset_index: 0,
             asset_index: 0,
             handle: cloud_handle,
             num_points: 1,
             active_capacity: 1,
             page_plan_start: 0,
             page_plan_count: 1,
-            sort_layout: GaussianSortConfig::buffer_layout(1),
             sh_degree: 0,
             mip_splatting: false,
             kernel_size: 0.3,
@@ -4469,8 +4711,16 @@ mod tests {
                 true,
             );
             let plans = arena.alloc_slice_copy(&[plan]);
+            let worksets = arena.alloc_slice_copy(&[GaussianViewWorksetPlan {
+                color_space_flag: 0,
+                candidate_count: 1,
+                active_capacity: 1,
+                instance_plan_start: 0,
+                instance_plan_count: 1,
+                sort_layout: GaussianSortConfig::buffer_layout(1),
+            }]);
             let page_plans = arena.alloc_slice_copy(&[GaussianPageDispatchPlan {
-                cloud_plan_index: 0,
+                instance_plan_index: 0,
                 asset_index: 0,
                 frame_page_index: 0,
                 #[cfg(feature = "gaussian-sog")]
@@ -4481,10 +4731,12 @@ mod tests {
                 point_count: 1,
                 source_start: 0,
                 source_count: 1,
+                selection_offset: 0,
                 selected_count: 1,
             }]);
             let snapshot = GaussianSnapshot {
                 batch: GaussianFrameBatchId::from_index(0),
+                worksets,
                 plans,
                 page_plans,
                 composite_settings: GpuCompositeSettings { flags: [0; 4] },

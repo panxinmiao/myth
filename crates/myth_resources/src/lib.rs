@@ -42,11 +42,13 @@ pub mod texture;
 pub mod tone_mapping;
 pub mod uniforms;
 pub mod version_tracker;
+#[cfg(feature = "gaussian-voxel")]
+pub mod voxel_collision;
 
 // Re-export handle types
 pub use handles::{
     GaussianAssetHandle, GaussianCloudHandle, GeometryHandle, GpuBufferHandle, ImageHandle,
-    MaterialHandle, PrefabHandle, TextureHandle,
+    MaterialHandle, PrefabHandle, TextureHandle, VoxelCollisionHandle,
 };
 
 // Re-export common resource types
@@ -69,10 +71,12 @@ pub use buffer::BufferRef;
 pub use fxaa::{FxaaQuality, FxaaSettings};
 #[cfg(feature = "3dgs")]
 pub use gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianCloud,
-    GaussianDataError, GaussianLegacyPage, GaussianPackedV1Page, GaussianPackedV1Splat,
-    GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianSHCoefficients, GaussianShTable,
-    GaussianSogV2Page, GaussianSogV2Tables, GaussianSplat, Splat2D,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE, GaussianAsset,
+    GaussianAssetSettings, GaussianCloud, GaussianDataError, GaussianLegacyPage,
+    GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
+    GaussianPageId, GaussianSHCoefficients, GaussianShTable, GaussianSogV2Page,
+    GaussianSogV2Tables, GaussianSplat, Splat2D, gaussian_source_to_render_local_point,
+    gaussian_source_to_render_local_transform,
 };
 pub use geometry::{
     Attribute, BoundingBox, BoundingSphere, Geometry, IndexAttribute, IndexFormat, VertexFormat,
@@ -89,6 +93,13 @@ pub use taa::TaaSettings;
 pub use texture::{Texture, TextureSampler};
 pub use tone_mapping::{AgxLook, ToneMappingMode, ToneMappingSettings};
 pub use uniforms::{Mat3Uniform, WgslType};
+#[cfg(feature = "gaussian-voxel")]
+pub use voxel_collision::{
+    CollisionQuery, CollisionRayHit, MAX_VOXEL_TREE_ITEMS,
+    PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE, PLAYCANVAS_VOXEL_VERSION,
+    TransformedCollision, VOXEL_LEAF_SIZE, VoxelCollisionAsset, VoxelCollisionDescriptor,
+    VoxelCollisionError, playcanvas_voxel_to_gaussian_render_local_transform,
+};
 
 // Re-export binding/builder types for myth_render
 pub use binding::BindingResource;

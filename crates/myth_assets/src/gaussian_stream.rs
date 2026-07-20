@@ -9,6 +9,12 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use flume::{Receiver, Sender};
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -318,6 +324,78 @@ pub struct GaussianStreamStats {
     pub retries: u64,
     pub cache_bytes: u64,
     pub evictions: u64,
+    /// Chunk attempts whose metadata and every encoded stream were fetched.
+    ///
+    /// The top-level `lod-meta.json` request is not a chunk fetch. A retried or
+    /// reloaded chunk contributes again because this counter represents actual
+    /// completed IO work, not unique chunk identities.
+    pub successful_fetches: u64,
+    /// Metadata plus encoded stream bytes from successful chunk fetches.
+    pub fetched_encoded_bytes: u64,
+    /// Chunk attempts that produced a complete decoded compact asset.
+    pub successful_decodes: u64,
+    /// Compact source bytes produced by successful chunk decodes.
+    ///
+    /// This is cumulative work and is therefore distinct from `cache_bytes`,
+    /// which reports the currently retained CPU cache.
+    pub decoded_resident_bytes: u64,
+    /// Wall-clock nanoseconds spent in accepted chunk fetch attempts.
+    ///
+    /// Successful and failed current-generation attempts are included. Work
+    /// from cancelled or otherwise stale generations is excluded.
+    pub fetch_wall_time_ns: u64,
+    /// Wall-clock nanoseconds spent in accepted chunk decode attempts.
+    ///
+    /// On native targets this includes time waiting for the blocking decode
+    /// task to run. Successful and failed current-generation attempts are
+    /// included; cancelled or stale generations are excluded.
+    pub decode_wall_time_ns: u64,
+    /// Current-generation chunk attempts that failed before fetch completed.
+    pub fetch_failures: u64,
+    /// Current-generation chunk attempts whose fetch completed but decode failed.
+    pub decode_failures: u64,
+    /// In-flight chunk requests explicitly cancelled after their demand cooled down.
+    ///
+    /// Their eventual completions are generation-rejected and do not contribute
+    /// fetch/decode counts, bytes, failures, or wall time.
+    pub cancelled_requests: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChunkLoadTelemetry {
+    successful_fetches: u64,
+    fetched_encoded_bytes: u64,
+    successful_decodes: u64,
+    decoded_resident_bytes: u64,
+    fetch_wall_time_ns: u64,
+    decode_wall_time_ns: u64,
+    fetch_failures: u64,
+    decode_failures: u64,
+}
+
+impl ChunkLoadTelemetry {
+    fn accumulate(&mut self, other: Self) {
+        self.successful_fetches = self
+            .successful_fetches
+            .saturating_add(other.successful_fetches);
+        self.fetched_encoded_bytes = self
+            .fetched_encoded_bytes
+            .saturating_add(other.fetched_encoded_bytes);
+        self.successful_decodes = self
+            .successful_decodes
+            .saturating_add(other.successful_decodes);
+        self.decoded_resident_bytes = self
+            .decoded_resident_bytes
+            .saturating_add(other.decoded_resident_bytes);
+        self.fetch_wall_time_ns = self
+            .fetch_wall_time_ns
+            .saturating_add(other.fetch_wall_time_ns);
+        self.decode_wall_time_ns = self
+            .decode_wall_time_ns
+            .saturating_add(other.decode_wall_time_ns);
+        self.fetch_failures = self.fetch_failures.saturating_add(other.fetch_failures);
+        self.decode_failures = self.decode_failures.saturating_add(other.decode_failures);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -392,6 +470,8 @@ struct SourceState {
     cache_bytes: u64,
     retries: u64,
     evictions: u64,
+    telemetry: ChunkLoadTelemetry,
+    cancelled_requests: u64,
     cached_snapshot: Option<Arc<CacheSnapshot>>,
     top_settled: bool,
 }
@@ -408,6 +488,15 @@ impl SourceState {
             retries: self.retries,
             cache_bytes: self.cache_bytes,
             evictions: self.evictions,
+            successful_fetches: self.telemetry.successful_fetches,
+            fetched_encoded_bytes: self.telemetry.fetched_encoded_bytes,
+            successful_decodes: self.telemetry.successful_decodes,
+            decoded_resident_bytes: self.telemetry.decoded_resident_bytes,
+            fetch_wall_time_ns: self.telemetry.fetch_wall_time_ns,
+            decode_wall_time_ns: self.telemetry.decode_wall_time_ns,
+            fetch_failures: self.telemetry.fetch_failures,
+            decode_failures: self.telemetry.decode_failures,
+            cancelled_requests: self.cancelled_requests,
             ..GaussianStreamStats::default()
         };
         for record in self.chunks.values() {
@@ -525,6 +614,7 @@ pub(crate) enum Completion {
         request_id: u64,
         request_generation: u64,
         key: ChunkKey,
+        telemetry: ChunkLoadTelemetry,
         result: std::result::Result<Arc<ChunkPayload>, ChunkFailure>,
     },
 }
@@ -594,6 +684,8 @@ impl GaussianStreamManager {
             cache_bytes: 0,
             retries: 0,
             evictions: 0,
+            telemetry: ChunkLoadTelemetry::default(),
+            cancelled_requests: 0,
             cached_snapshot: None,
             top_settled: false,
         };
@@ -884,6 +976,7 @@ fn apply_completion(
             request_id,
             request_generation,
             key,
+            telemetry,
             result,
         } => {
             state.active_requests.remove(&(identity, request_id));
@@ -901,6 +994,10 @@ fn apply_completion(
             {
                 return;
             }
+            // IO/decode workers may finish after cancellation or replacement.
+            // Publish cumulative work only after both source and request
+            // generations have passed their authoritative state checks.
+            source.telemetry.accumulate(telemetry);
             let mut bootstrap_failure = None;
             match result {
                 Ok(payload) => {
@@ -1149,6 +1246,7 @@ fn maintain_sources(state: &mut ManagerState, now: u64) {
                     }
                     ChunkStatus::Loading { cancellation, .. } => {
                         cancellation.cancel();
+                        source.cancelled_requests = source.cancelled_requests.saturating_add(1);
                         record.request_generation = record.request_generation.saturating_add(1);
                         record.status = ChunkStatus::Absent;
                         record.attempts = 0;
@@ -1323,7 +1421,7 @@ pub(crate) async fn run_chunk_job(job: ChunkJob, tx: Sender<Completion>) {
     let request_id = job.request_id;
     let request_generation = job.request_generation;
     let key = job.key;
-    let result = load_chunk(job).await;
+    let (result, telemetry) = load_chunk(job).await;
     let _ = tx.send(Completion::Chunk {
         handle,
         identity,
@@ -1331,35 +1429,87 @@ pub(crate) async fn run_chunk_job(job: ChunkJob, tx: Sender<Completion>) {
         request_id,
         request_generation,
         key,
+        telemetry,
         result,
     });
 }
 
-async fn load_chunk(job: ChunkJob) -> std::result::Result<Arc<ChunkPayload>, ChunkFailure> {
-    let fetched = fetch_unbundled_sog(&job.reader, &job.descriptor.path, job.cancellation.clone())
-        .await
-        .map_err(|error| ChunkFailure {
-            retryable: is_retryable(&error),
-            message: error.to_string(),
-        })?;
+async fn load_chunk(
+    job: ChunkJob,
+) -> (
+    std::result::Result<Arc<ChunkPayload>, ChunkFailure>,
+    ChunkLoadTelemetry,
+) {
+    let mut telemetry = ChunkLoadTelemetry::default();
+    let fetch_start = Instant::now();
+    let fetched =
+        fetch_unbundled_sog(&job.reader, &job.descriptor.path, job.cancellation.clone()).await;
+    telemetry.fetch_wall_time_ns = duration_ns(fetch_start.elapsed());
+    let fetched = match fetched {
+        Ok(fetched) => {
+            telemetry.successful_fetches = 1;
+            telemetry.fetched_encoded_bytes = fetched.encoded_bytes;
+            fetched
+        }
+        Err(error) => {
+            telemetry.fetch_failures = 1;
+            return (
+                Err(ChunkFailure {
+                    retryable: is_retryable(&error),
+                    message: error.to_string(),
+                }),
+                telemetry,
+            );
+        }
+    };
     let key = job.key;
     let descriptor = job.descriptor;
+    let decode_start = Instant::now();
 
     #[cfg(not(target_arch = "wasm32"))]
-    let payload = tokio::task::spawn_blocking(move || materialize_chunk(key, &descriptor, fetched))
-        .await
-        .map_err(|error| ChunkFailure {
-            message: format!("Streamed SOG chunk decode task failed: {error}"),
-            retryable: true,
-        })?;
+    let payload =
+        match tokio::task::spawn_blocking(move || materialize_chunk(key, &descriptor, fetched))
+            .await
+        {
+            Ok(payload) => payload,
+            Err(error) => {
+                telemetry.decode_wall_time_ns = duration_ns(decode_start.elapsed());
+                telemetry.decode_failures = 1;
+                return (
+                    Err(ChunkFailure {
+                        message: format!("Streamed SOG chunk decode task failed: {error}"),
+                        retryable: true,
+                    }),
+                    telemetry,
+                );
+            }
+        };
 
     #[cfg(target_arch = "wasm32")]
     let payload = materialize_chunk(key, &descriptor, fetched);
 
-    payload.map(Arc::new).map_err(|error| ChunkFailure {
-        message: error.to_string(),
-        retryable: false,
-    })
+    telemetry.decode_wall_time_ns = duration_ns(decode_start.elapsed());
+    match payload {
+        Ok(payload) => {
+            telemetry.successful_decodes = 1;
+            telemetry.decoded_resident_bytes = payload.resident_bytes;
+            (Ok(Arc::new(payload)), telemetry)
+        }
+        Err(error) => {
+            telemetry.decode_failures = 1;
+            (
+                Err(ChunkFailure {
+                    message: error.to_string(),
+                    retryable: false,
+                }),
+                telemetry,
+            )
+        }
+    }
+}
+
+fn duration_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn is_retryable(error: &Error) -> bool {
@@ -1374,11 +1524,17 @@ fn is_retryable(error: &Error) -> bool {
     )
 }
 
+struct FetchedSogChunk {
+    meta: SogMeta,
+    streams: Vec<(String, Vec<u8>)>,
+    encoded_bytes: u64,
+}
+
 async fn fetch_unbundled_sog(
     root_reader: &AssetReaderVariant,
     metadata_path: &str,
     cancellation: AssetReadCancellation,
-) -> Result<(SogMeta, Vec<(String, Vec<u8>)>)> {
+) -> Result<FetchedSogChunk> {
     let reader = root_reader.scoped_to_resource(metadata_path)?;
     let metadata_name = metadata_path.rsplit('/').next().unwrap_or(metadata_path);
     let meta_bytes = reader
@@ -1388,6 +1544,7 @@ async fn fetch_unbundled_sog(
             cancellation.clone(),
         )
         .await?;
+    let metadata_bytes = meta_bytes.len() as u64;
     let meta = parse_gaussian_sog_meta(&meta_bytes)?;
     let files: Vec<_> = meta.stream_files().into_iter().map(str::to_owned).collect();
     let stream_count = files.len();
@@ -1425,21 +1582,31 @@ async fn fetch_unbundled_sog(
         },
     )
     .await;
-    let (streams, _) = match stream_result {
+    let (streams, stream_bytes) = match stream_result {
         Ok(streams) => streams,
         Err(error) => {
             cancellation.cancel();
             return Err(error);
         }
     };
-    Ok((meta, streams))
+    let encoded_bytes = metadata_bytes.checked_add(stream_bytes).ok_or_else(|| {
+        Error::Asset(AssetError::InvalidData(
+            "Streamed SOG encoded chunk byte total overflowed".to_string(),
+        ))
+    })?;
+    Ok(FetchedSogChunk {
+        meta,
+        streams,
+        encoded_bytes,
+    })
 }
 
 fn materialize_chunk(
     key: ChunkKey,
     descriptor: &ChunkDescriptor,
-    (meta, streams): (SogMeta, Vec<(String, Vec<u8>)>),
+    fetched: FetchedSogChunk,
 ) -> Result<ChunkPayload> {
+    let FetchedSogChunk { meta, streams, .. } = fetched;
     if let Some(expected) = descriptor.expected_count
         && u64::from(meta.count()) != expected
     {
@@ -1785,7 +1952,8 @@ mod tests {
     }
 
     fn fake_chunk_payload(job: &ChunkJob) -> Arc<ChunkPayload> {
-        let count = usize::try_from(job.descriptor.expected_count.unwrap()).unwrap();
+        let expected_count = job.descriptor.expected_count.unwrap();
+        let count = usize::try_from(expected_count).unwrap();
         let asset = Arc::new(
             GaussianAsset::new_streaming_metadata(
                 count,
@@ -1811,11 +1979,28 @@ mod tests {
             .collect();
         Arc::new(ChunkPayload {
             entries,
-            resident_bytes: 0,
+            resident_bytes: expected_count.saturating_mul(16),
         })
     }
 
-    fn finish_fake_chunk(manager: &GaussianStreamManager, job: &ChunkJob) {
+    fn fake_success_telemetry(job: &ChunkJob) -> ChunkLoadTelemetry {
+        let expected_count = job.descriptor.expected_count.unwrap();
+        ChunkLoadTelemetry {
+            successful_fetches: 1,
+            fetched_encoded_bytes: expected_count.saturating_mul(8).saturating_add(5),
+            successful_decodes: 1,
+            decoded_resident_bytes: expected_count.saturating_mul(16),
+            fetch_wall_time_ns: 11,
+            decode_wall_time_ns: 13,
+            ..ChunkLoadTelemetry::default()
+        }
+    }
+
+    fn finish_fake_chunk_with_telemetry(
+        manager: &GaussianStreamManager,
+        job: &ChunkJob,
+        telemetry: ChunkLoadTelemetry,
+    ) {
         let payload = fake_chunk_payload(job);
         manager
             .sender()
@@ -1826,13 +2011,18 @@ mod tests {
                 request_id: job.request_id,
                 request_generation: job.request_generation,
                 key: job.key,
+                telemetry,
                 result: Ok(payload),
             })
             .unwrap();
     }
 
+    fn finish_fake_chunk(manager: &GaussianStreamManager, job: &ChunkJob) {
+        finish_fake_chunk_with_telemetry(manager, job, fake_success_telemetry(job));
+    }
+
     #[test]
-    fn demand_epochs_bound_requests_and_discard_cancelled_late_publication() {
+    fn demand_epochs_publish_only_current_generation_work_and_telemetry() {
         let storage = AssetStorage::<GaussianCloudHandle, GaussianAsset>::new();
         let handle = storage.reserve();
         let manager = GaussianStreamManager::new();
@@ -1864,13 +2054,28 @@ mod tests {
         assert_eq!(bootstrapped.settlements.len(), 1);
 
         let snapshot = manager.snapshot(handle).unwrap();
-        let fine_range = snapshot.manifest().leaves()[0].lod(0).unwrap();
+        let bootstrap_stats = snapshot.stats();
+        assert_eq!(
+            (
+                bootstrap_stats.successful_fetches,
+                bootstrap_stats.fetched_encoded_bytes,
+                bootstrap_stats.successful_decodes,
+                bootstrap_stats.decoded_resident_bytes,
+                bootstrap_stats.fetch_wall_time_ns,
+                bootstrap_stats.decode_wall_time_ns,
+                bootstrap_stats.fetch_failures,
+                bootstrap_stats.decode_failures,
+                bootstrap_stats.cancelled_requests,
+            ),
+            (3, 63, 3, 96, 33, 39, 0, 0, 0),
+        );
+        let fine_range = snapshot.manifest().leaves()[0].lod(0).unwrap().id();
         assert!(manager.begin_demand_epoch(1));
         assert!(manager.submit_demands(
             handle,
             1,
             &[GaussianStreamLodDemand {
-                range: fine_range.id(),
+                range: fine_range,
                 references: 1,
                 priority: 1.0,
             }],
@@ -1885,23 +2090,37 @@ mod tests {
             assert!(update.jobs.is_empty());
         }
         assert!(cancelled_job.cancellation.is_cancelled());
-        finish_fake_chunk(&manager, &cancelled_job);
+        finish_fake_chunk_with_telemetry(
+            &manager,
+            &cancelled_job,
+            ChunkLoadTelemetry {
+                successful_fetches: u64::MAX,
+                fetched_encoded_bytes: u64::MAX,
+                successful_decodes: u64::MAX,
+                decoded_resident_bytes: u64::MAX,
+                fetch_wall_time_ns: u64::MAX,
+                decode_wall_time_ns: u64::MAX,
+                fetch_failures: u64::MAX,
+                decode_failures: u64::MAX,
+            },
+        );
         let late = manager.update();
         assert!(late.jobs.is_empty());
-        assert!(
-            manager
-                .snapshot(handle)
-                .unwrap()
-                .ready_range(fine_range.id())
-                .is_none()
-        );
+        let snapshot = manager.snapshot(handle).unwrap();
+        assert!(snapshot.ready_range(fine_range).is_none());
+        let after_rejection = snapshot.stats();
+        let expected_after_rejection = GaussianStreamStats {
+            cancelled_requests: 1,
+            ..bootstrap_stats
+        };
+        assert_eq!(after_rejection, expected_after_rejection);
 
         assert!(manager.begin_demand_epoch(3));
         assert!(manager.submit_demands(
             handle,
             3,
             &[GaussianStreamLodDemand {
-                range: fine_range.id(),
+                range: fine_range,
                 references: 1,
                 priority: 1.0,
             }],

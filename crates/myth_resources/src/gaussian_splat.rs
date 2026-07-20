@@ -11,10 +11,33 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Affine3A, Vec3};
 use half::f16;
 
 use crate::image::ColorSpace;
+
+/// Converts decoded Gaussian source coordinates into Myth's render-local frame.
+///
+/// Gaussian loaders retain positions in their source frame. Both the CPU
+/// streaming path and the GPU preprocessing path must apply this one 180°
+/// rotation about the X axis before the scene-node transform. Keeping this
+/// convention explicit prevents asset-side helpers (collision, picking, and
+/// authoring tools) from silently choosing a different local frame.
+pub const GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE: Vec3 = Vec3::new(1.0, -1.0, -1.0);
+
+/// Maps one decoded Gaussian source-space point into render-local space.
+#[inline]
+#[must_use]
+pub fn gaussian_source_to_render_local_point(point: Vec3) -> Vec3 {
+    point * GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE
+}
+
+/// Returns the affine source-to-render-local transform used for Gaussians.
+#[inline]
+#[must_use]
+pub fn gaussian_source_to_render_local_transform() -> Affine3A {
+    Affine3A::from_scale(GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE)
+}
 
 /// Process-wide identity for one immutable encoded Gaussian source payload.
 static NEXT_GAUSSIAN_SOURCE_IDENTITY: AtomicU64 = AtomicU64::new(1);
@@ -980,9 +1003,7 @@ impl GaussianPage {
                 "Gaussian assets must omit empty pages",
             ));
         }
-        if !matches!(&encoding, GaussianPageEncoding::LegacyExpanded(_))
-            && count > DEFAULT_GAUSSIAN_PAGE_SPLATS
-        {
+        if count > DEFAULT_GAUSSIAN_PAGE_SPLATS {
             return Err(GaussianDataError::new(format!(
                 "Gaussian page has {count} splats, exceeding the {DEFAULT_GAUSSIAN_PAGE_SPLATS} page limit"
             )));

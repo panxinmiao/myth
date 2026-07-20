@@ -21,7 +21,7 @@ pub mod storage;
 
 pub use myth_resources::{
     GaussianAssetHandle, GaussianCloudHandle, GeometryHandle, ImageHandle, MaterialHandle,
-    PrefabHandle, TextureHandle,
+    PrefabHandle, TextureHandle, VoxelCollisionHandle,
 };
 pub use server::{AssetLoadingProgress, AssetServer};
 
@@ -55,6 +55,11 @@ use std::path::Path;
 use std::{borrow::Cow, io::Cursor};
 
 pub use myth_resources::ColorSpace;
+#[cfg(feature = "gaussian-voxel")]
+pub use myth_resources::{
+    CollisionQuery, CollisionRayHit, TransformedCollision, VoxelCollisionAsset,
+    VoxelCollisionDescriptor, VoxelCollisionError,
+};
 
 pub fn load_image_from_file(path: impl AsRef<Path>) -> Result<(Vec<u8>, u32, u32)> {
     use image::GenericImageView;
@@ -436,4 +441,85 @@ pub fn load_gaussian_sog_from_source(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     server::get_asset_runtime().block_on(load_gaussian_sog_from_source_async(source))
+}
+
+/// Loads a PlayCanvas/SplatTransform 1.1 `.voxel.json` and its sibling
+/// `.voxel.bin` through [`AssetReader`].
+#[cfg(feature = "gaussian-voxel")]
+pub async fn load_voxel_collision_from_source_async(
+    source: impl io::AssetSource,
+) -> Result<myth_resources::VoxelCollisionAsset> {
+    const JSON_SUFFIX: &str = ".voxel.json";
+
+    let uri = source.uri().into_owned();
+    let filename = source
+        .filename()
+        .ok_or_else(|| {
+            Error::Asset(AssetError::Format(format!(
+                "voxel collision source '{uri}' has no filename"
+            )))
+        })?
+        .into_owned();
+    let Some(suffix_start) = filename.len().checked_sub(JSON_SUFFIX.len()) else {
+        return Err(Error::Asset(AssetError::Format(format!(
+            "voxel collision source must end in '{JSON_SUFFIX}': '{uri}'"
+        ))));
+    };
+    if !filename
+        .get(suffix_start..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(JSON_SUFFIX))
+    {
+        return Err(Error::Asset(AssetError::Format(format!(
+            "voxel collision source must end in '{JSON_SUFFIX}': '{uri}'"
+        ))));
+    }
+    let binary_filename = format!("{}.voxel.bin", &filename[..suffix_start]);
+    let reader = AssetReaderVariant::new(&source)?;
+    let metadata_bytes = reader
+        .read_bytes_limited(&filename, loaders::voxel::MAX_VOXEL_METADATA_BYTES)
+        .await
+        .map_err(|error| {
+            Error::Asset(AssetError::Format(format!(
+                "failed to read voxel metadata '{uri}': {error}"
+            )))
+        })?;
+    let metadata =
+        loaders::voxel::parse_voxel_collision_metadata(&metadata_bytes).map_err(|error| {
+            Error::Asset(AssetError::Format(format!(
+                "failed to parse voxel metadata '{uri}': {error}"
+            )))
+        })?;
+    let expected_binary_bytes = metadata.binary_byte_len();
+    let binary_bytes = reader
+        .read_bytes_limited(&binary_filename, expected_binary_bytes)
+        .await
+        .map_err(|error| {
+            Error::Asset(AssetError::Format(format!(
+                "failed to read voxel companion '{binary_filename}' for '{uri}': {error}"
+            )))
+        })?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let collision = tokio::task::spawn_blocking(move || {
+        loaders::voxel::decode_parsed_voxel_collision(metadata, &binary_bytes)
+    })
+    .await
+    .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+
+    #[cfg(target_arch = "wasm32")]
+    let collision = loaders::voxel::decode_parsed_voxel_collision(metadata, &binary_bytes);
+
+    collision.map_err(|error| {
+        Error::Asset(AssetError::Format(format!(
+            "failed to decode voxel collision '{uri}': {error}"
+        )))
+    })
+}
+
+/// Native blocking wrapper around [`load_voxel_collision_from_source_async`].
+#[cfg(all(feature = "gaussian-voxel", not(target_arch = "wasm32")))]
+pub fn load_voxel_collision_from_source(
+    source: impl io::AssetSource,
+) -> Result<myth_resources::VoxelCollisionAsset> {
+    server::get_asset_runtime().block_on(load_voxel_collision_from_source_async(source))
 }

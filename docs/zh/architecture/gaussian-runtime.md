@@ -17,9 +17,10 @@ flowchart TB
     G --> R["GaussianRenderDomain<br/>提交事务化 source-page 驻留"]
     L["PersistentRenderWorld<br/>handle · visible · world matrix"] --> R
     R --> H["编码专用 GPU preprocess"]
-    H --> I["每实例共享 active workset<br/>统一排序与一次 draw"]
+    H --> I["每视图兼容实例共享 active workset<br/>逐点全局排序与一次 draw"]
     J["Streamed SOG sidecar<br/>lod-meta · tree · chunk lifecycle"] --> K["视锥 · camera LOD · CPU cache<br/>同叶粗层 fallback"]
     K --> R
+    V["PlayCanvas voxel 1.1 companion"] --> Q["压缩 SVO<br/>无分配碰撞查询"]
 ```
 
 ### Source-format 与物理编码层
@@ -45,11 +46,13 @@ flowchart TB
 
 渲染器从持久驻留域请求 source pages，按 `LegacyExpanded`、`MythPackedV1` 或 `SogV2Native` 选择对应的 GPU preprocess。紧凑格式的 quaternion、scale、covariance 和外观数据在 GPU 上展开为当前帧需要的 `Splat2D`。上传预算暂时推迟的页面不会进入本帧 preprocess，会在后续成功提交的帧中继续补齐。
 
-同一场景实例本帧可用的驻留页面会依次 append 到一个共享 active workset，之后统一进行一次深度排序和一次 draw；页面不会各自排序或独立混合。这个工作集有单独的逐实例上限：当前默认 native 为 400 万、WASM 为 200 万 splats，并会进一步受设备 storage-buffer 限制约束。超过预算的紧凑资产会在 preprocess 前选择确定、均匀的子集。
+同一视图中具有兼容累积语义的 Gaussian 实例会把本帧可用页面依次 append 到一个 camera-dependent `GaussianViewWorkset`，随后只进行一次深度排序和一次 indirect draw。页面和实例都不再各自排序；相互穿插的实例因此获得逐点深度顺序。该工作集是 RDG transient 资源，不进入 `PersistentRenderWorld`，因为 `Splat2D` 已包含屏幕投影、相机相关 SH 颜色和深度。
 
-当前排序域仍以场景实例为边界：多个相互重叠的 Gaussian 实例会按实例包围盒中心排序，但不会把各实例的 splats 合并成一个逐点全局深度序。单实例与单资产分页的透明度顺序是正确的；跨实例深度交错可能出现混合顺序伪影，后续需要单独的跨实例排序域解决。
+工作集拥有整个视图共享的硬上限：当前默认 native 为 400 万、WASM 为 200 万 splats，并进一步受设备 storage-buffer 限制约束。renderer 先以 u64 逻辑前缀汇总所有候选，再把容量精确、确定地分配到各实例和页面，所有 `selected_count` 之和不会超过工作集容量。这样，多实例场景不再让每个实例各自占用一套 400 万点的 projected/sort buffers，transient 显存也不会按大实例数量线性倍增。
 
-这个 **active workset budget 不是文件格式或加载点数上限**。例如，多于 400 万点的 SOG 可以通过静态加载器完成解析，但单个 native 实例在一帧中最多 preprocess、排序和绘制预算允许的点数。
+当前兼容键首先包含资产的累积色彩空间。相同色彩空间的实例会完整全局排序；混合 linear/sRGB 时会拆成多个 workset，并保留一次性兼容警告。跨这些 workset 的透明度顺序仍是明确的降级路径，长期应统一工作集颜色语义或分离合成域。
+
+这个 **active workset budget 不是文件格式或加载点数上限**。例如，多于 400 万点的 SOG 可以正常解析和流式驻留，但一个 native 视图在一帧中最多 preprocess、排序和绘制预算允许的点数。
 
 ### 静态页面驻留闭环与边界
 
@@ -85,14 +88,22 @@ renderer-owned `GaussianRenderDomain` 以 source identity + page id 管理紧凑
 2. 首次完成只请求可选 environment 与每个叶节点最粗表示涉及的 chunk。顶层 handle 在这一 bootstrap 完整解码后进入 loaded；更细数据由相机驱动继续到达。
 3. 每个 `filenames[]` 项是一个标准未打包 SOG v2 子资源。`offset` 是该 chunk 解码后的 **splat 索引**，不是 HTTP 字节偏移；本实现和官方管线一样获取完整 chunk，不伪造 byte-range 请求。
 4. 一个 chunk 只解码为一个紧凑 `SogV2Native` 物理资产和约 65K splat 的物理页面；该 chunk 内所有叶/LOD range 只是 `(page, source_start, count)` 区间视图，共享 point stream 与 codebook/palette，不创建每叶副本。
-5. 全局请求器最多同时运行两个 chunk job；顶层 URI/handle 会去重，每个清单为每个唯一 chunk 维护一份状态，并提供优先级、两次重试、逻辑取消、迟到结果代际淘汰和 100 update 冷却。不同清单间尚不合并相同的 chunk URL。HTTP transport 在响应头到达前未必能物理中止，因此正确性依赖取消标记加代际校验，而不是假定 abort 必然即时生效。
+5. 全局请求器最多同时运行两个 chunk job；顶层 URI/handle 会去重，每个清单为每个唯一 chunk 维护一份状态，并提供优先级、两次重试、逻辑取消、迟到结果代际淘汰和 100 update 冷却。不同清单间尚不合并相同的 chunk URL。HTTP transport 在响应头到达前未必能物理中止，因此正确性依赖取消标记加代际校验，而不是假定 abort 必然即时生效。`GaussianStreamStats` 还累计当前 generation 已接受的完整 fetch/decode 次数、编码字节、紧凑解码字节、wall time 与失败；已取消或迟到的结果不会污染这些值，并单独统计逻辑取消次数。
 6. 解码后的 CPU chunk 进入全局 LRU（native 512 MiB、WASM 128 MiB）。bootstrap chunk 被固定；无需求数据经过冷却且超预算后才可淘汰。删除或替换顶层 handle 会取消并清理相应 sidecar。
+
+`GaussianStreamSnapshot::stats()` 除当前请求/缓存状态外，还累计报告实际完成的 chunk fetch/decode 次数、编码输入字节、解码后驻留字节、fetch/decode wall time，以及 fetch 失败、decode 失败和逻辑取消数。bootstrap 与相机需求加载走同一统计路径；工作结果只有在 source generation 和 request generation 都验证通过后才会发布，因此取消后的迟到完成或已被替换的请求不会污染累计值。
 
 渲染器在 source-local 空间用叶 AABB 到相机的最近距离选择几何 LOD，并应用 FOV 修正、可选 behind-camera penalty、视锥裁剪和包含静态 Gaussian 的 scene-wide splat budget。LOD 0 是最细层；清单可以缺层。超预算时从远到近逐级降质，有余量时仅在完整更细层能容纳时从近到远升级。重型叶遍历最多复用 10 帧，但会定期强制刷新，避免原地旋转后可见性永久陈旧。
 
 内部节点不包含可绘制数据，所以回退不是“画父节点”。每个叶节点保留自己的 active range：新 range 只有在其所有 GPU source pages 完整提交后才原子切换；加载期间继续画同叶的旧 LOD。若 active CPU chunk 被淘汰，则优先使用同叶已就绪的更粗 range。renderer 还预取一个实际存在的更细层级。environment 始终请求和绘制，并与官方行为一样不参与逻辑 LOD budget。
 
 静态 SOG 与 Streamed SOG 共享量化、codebook、SH、页面编码和 GPU preprocess，但拥有不同的资产身份与 CPU 生命周期。`GaussianAsset` 因此仍是静态资产边界；流式顶层只保存语义元数据，物理 chunk 页面由 sidecar snapshot 按帧交给渲染器。
+
+### Walk voxel 边界
+
+Walk 碰撞不是 `GaussianAsset` 的另一种页面 encoding。`gaussian-voxel` 把 PlayCanvas/SplatTransform 1.1 双文件伴随资产保留为独立的压缩 `VoxelCollisionAsset`，由自己的 handle/storage 管理，并通过固定栈、直接 SVO 遍历的 `CollisionQuery` 暴露 occupancy、near-first raycast、sphere 与竖直 capsule 查询。这样 Gaussian source residency、camera-dependent workset 与导航碰撞的生命周期互不污染。
+
+格式 1.1 的 bounds 位于 PlayCanvas render frame；Myth 用唯一的 `playcanvas_voxel_to_gaussian_render_local_transform()` 再接 Gaussian node-to-world。运行时不隐式猜测 entity transform，也拒绝会破坏 sphere/capsule 语义的 non-uniform scale、shear 或倾斜竖直轴。当前只完成 asset/query foundation；Walk controller 与真实 sidecar 场景验证仍待实现。
 
 ## 4. 依赖关系与并行化
 
@@ -105,8 +116,9 @@ renderer-owned `GaussianRenderDomain` 以 source identity + page id 管理紧凑
 1. **静态资产迁移（已完成）：** PLY、NPZ、SPZ、SOG 直接生成分页 `GaussianAsset`，渲染器按 encoding GPU 解码，并建立统一的实例 workset。
 2. **静态驻留闭环（已完成）：** 建立 RenderWorld instance authority、提交事务化 GPU source-page 驻留、上传预算、物理字节去重计费、TTL/LRU eviction 与运行时遥测。
 3. **Streamed SOG 基础运行时（已完成）：** 加入 `lod-meta.json`/tree/range 语义、受限请求生命周期、chunk-shared CPU cache、相机 LOD、同叶粗层回退和预算化 GPU 提交。
-4. **流式性能闭环（进行中）：** 测量真实超大场景的网络/图像解码峰值、预算适配、transient workset 与端到端帧时间，再以基准数据决定 adaptive budget、CPU 并行、Web Worker/SIMD、GPU 解码/排序和移动端降级策略。
-5. **第二种表示：** 用真实实现检验共享边界，再决定 Myth 的神经渲染基础设施和公共 API。
+4. **流式性能闭环（进行中）：** 已加入无窗口、有限阶段、自然退出的真实资产 camera trace，按 accepted generation 统计 fetch/decode 字节与时间，并完成跨实例 per-view 全局 workset。仍需完成 HTTP 冷/暖缓存矩阵、WASM 浏览器 trace、Hotel 级超大场景、workset 容量向 LOD 的自适应反馈与移动端门禁，再依据数据决定 Rayon、Web Worker/SIMD 和更深的 GPU decode/sort 优化。
+5. **Walk（底座已完成）：** 已接入官方 voxel 1.1 压缩资产、坐标 adapter 与无分配 SVO 查询；下一步实现 controller 状态机、用真实 sidecar 验证 grounding/step/spawn/recovery，并消除极限大 sidecar 解码时 input bytes 与 word tree 的短时双驻留。
+6. **第二种表示：** 用真实实现检验共享边界，再决定 Myth 的神经渲染基础设施和公共 API。
 
 ## 相关文档
 

@@ -50,6 +50,7 @@ wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = ["Window", "Location"] }
 js-sys = { workspace = true }
+web-time = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -64,7 +65,8 @@ gltf-meshopt = ["gltf", "dep:meshopt"]
 http = ["dep:ehttp", "dep:url"]
 gaussian-npz = ["3dgs", "dep:zip"]
 gaussian-spz = ["3dgs", "dep:zstd"]
-gaussian-sog = ["3dgs", "dep:zip"]
+gaussian-sog = ["3dgs", "dep:zip", "dep:web-time"]
+gaussian-voxel = ["3dgs", "myth_resources/gaussian-voxel"]
 
 [lints]
 workspace = true

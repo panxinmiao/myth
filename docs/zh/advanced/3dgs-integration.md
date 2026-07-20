@@ -10,7 +10,7 @@ Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR �
 myth-engine = {
     git = "...",
     branch = "main",
-    features = ["3dgs", "gaussian-npz", "gaussian-spz", "gaussian-sog"]
+    features = ["3dgs", "gaussian-npz", "gaussian-spz", "gaussian-sog", "gaussian-voxel"]
 }
 ```
 
@@ -20,6 +20,7 @@ myth-engine = {
 | `gaussian-npz` | 压缩 NPZ 点云 |
 | `gaussian-spz` | SPZ v4 点云 |
 | `gaussian-sog` | PlayCanvas / SuperSplat 静态 SOG v2 与 Streamed SOG |
+| `gaussian-voxel` | SplatTransform / PlayCanvas 1.1 压缩 voxel 碰撞伴随资产 |
 
 ## 2. 加载与渲染
 
@@ -91,7 +92,7 @@ let handle = engine.assets.gaussian_assets().add(asset);
 
 SPZ v4 的官方 SH degree 4 文件可以加载，但当前 Myth shader 最高计算 degree 3，因此加载器会发出警告并省略最高的 `l=4` band；其余 degree 0–3 数据保持不变。
 
-默认页面包含最多 65,536 splats。渲染器为每个 encoding 选择对应的 GPU preprocess，在 GPU 上重建 quaternion、scale、covariance 和外观数据。一个场景实例本帧可用的驻留页面 append 到同一个 active workset，再统一排序并绘制一次；页面不会各自排序或独立混合。满足设备限制的 fully-active indexed `MythPackedV1` 小资产可把多个 CPU 页面合并成一个物理 GPU 上传/驻留单元，以保留快速路径。
+默认页面包含最多 65,536 splats。渲染器为每个 encoding 选择对应的 GPU preprocess，在 GPU 上重建 quaternion、scale、covariance 和外观数据。同一视图中累积语义兼容的场景实例会把可用页面 append 到同一个 camera-dependent workset，再进行一次逐点全局排序和一次 indirect draw；页面和实例都不会各自排序。满足设备限制的 fully-active indexed `MythPackedV1` 小资产可把多个 CPU 页面合并成一个物理 GPU 上传/驻留单元，以保留快速路径。
 
 原始展开的 `GaussianCloud`/`LegacyExpanded` 只用于显式的程序化兼容、参考展开和 conformance 工具。`GaussianAsset::expand_for_reference()` 会重新生成完整的约 128 B/splat CPU 结构，成本很高，不应放在正常加载或渲染路径中。
 
@@ -99,7 +100,7 @@ SPZ v4 的官方 SH degree 4 文件可以加载，但当前 Myth shader 最高�
 
 当前没有 SOG 特有的 100 万（native）/50 万（WASM）splat 上限。该旧限制来自已经移除的展开兼容路径，并不是 SOG v2 格式限制。静态 SOG 加载器仍会检查 archive、压缩流、图像尺寸与解码图像总字节数，以避免不受控的资源分配；这些安全预算与点数兼容上限是两回事。
 
-渲染器另有**逐实例 active workset budget**：当前默认 native 400 万、WASM 200 万 splats，并会受设备 storage-buffer 能力进一步约束。它限制一帧内 preprocess、排序和绘制的数量，不限制资产能够解析的点数；超过预算的紧凑资产会确定性地选取均匀子集。
+渲染器另有**逐视图 active workset budget**：当前默认 native 400 万、WASM 200 万 splats，并会受设备 storage-buffer 能力进一步约束。它限制一个兼容 workset 在一帧内 preprocess、排序和绘制的总数，不限制资产能够解析的点数。renderer 使用 u64 全局前缀把容量确定、精确地分配到各实例/页面，因此多实例不会各自获得一份完整预算，也不会各自分配整套 projected/sort buffers。
 
 ::: info 静态页面驻留与 Streamed SOG 生命周期不同
 静态资产的 source pages 会按页面中心到相机的距离近优先请求，但 CPU 完整持有资产且可见页面最终全部请求。Streamed SOG 则先做叶 AABB 视锥裁剪与 camera LOD，只在 CPU cache 中保留受需求和预算控制的完整 chunks；两条路径最终进入同一个预算化 GPU source-page 驻留域。
@@ -124,7 +125,7 @@ Gaussian scene instance 的 handle、visibility 和 world matrix 由 `Persistent
 
 官方 **Streamed SOG** 并不是“把静态 SOG 全部下载后再加载”。当前实现解析正式 v1 与 SuperSplat 预发布 `lod-meta.json`，获取完整 SOG chunk 子资源，并把清单中的 `offset/count` 解释为解码后的 splat-index 区间，而非 HTTP byte range。一个 chunk 只产生一组物理页面；其所有叶/LOD 区间共享这些页面和 codebook/palette。
 
-请求器全局最多并发两个 chunk job，失败最多重试两次，支持逻辑取消、迟到结果代际丢弃和冷却后的 LRU 淘汰。CPU cache 默认 native 512 MiB、WASM 128 MiB。相机选择使用视锥、最近 AABB 距离、FOV 修正、稀疏 LOD 与 scene-wide splat budget；切换保持同叶旧层，直到新层的所有 GPU pages 已成功提交。内部树节点没有 splat，因此回退使用同一叶节点的更粗层，而不是父节点。
+请求器全局最多并发两个 chunk job，失败最多重试两次，支持逻辑取消、迟到结果代际丢弃和冷却后的 LRU 淘汰。CPU cache 默认 native 512 MiB、WASM 128 MiB。`GaussianStreamSnapshot::stats()` 同时提供 accepted-generation 的完整 fetch/decode 次数、编码/紧凑字节、wall time、失败与逻辑取消统计；迟到或已取消 completion 不计入工作量。相机选择使用视锥、最近 AABB 距离、FOV 修正、稀疏 LOD 与 scene-wide splat budget；切换保持同叶旧层，直到新层的所有 GPU pages 已成功提交。内部树节点没有 splat，因此回退使用同一叶节点的更粗层，而不是父节点。
 
 可通过 `RendererSettings::gaussian_streaming` 调整 `lod_base_distance`、`lod_multiplier`、`behind_penalty` 和 `scene_splat_budget`。默认距离阈值为 5、层级倍率为 3、behind penalty 为 1；`scene_splat_budget = 0` 表示不做额外的逻辑 LOD budget 调整，逐实例 active workset 与 GPU residency budgets 仍然生效。
 
@@ -133,7 +134,54 @@ Gaussian scene instance 的 handle、visibility 和 world matrix 由 `Persistent
 Myth 的 3DGS 管线与 PBR 帧合成共享深度和色彩约定：
 
 1. **深度遮挡：** Gaussian 光栅化读取不透明几何阶段产生的深度缓冲，使传统模型与 Gaussian 场景正确互相遮挡。
-2. **色彩空间：** 线性资产直接在线性空间累积；sRGB 资产先按标准 3DGS 的源空间累积，再在合成时去预乘、转换为线性并重新预乘，之后统一进入 Bloom 和 Tone Mapping。当前同一帧的 Gaussian accumulation batch 必须使用一致的 `color_space`；若混用，运行时会警告并采用第一个可见 cloud 的设置，因此应先统一资产设置或拆分合成批次。sRGB 路径会应用资产的 `opacity_compensation` 指数。
+2. **色彩空间：** 线性资产直接在线性空间累积；sRGB 资产先按标准 3DGS 的源空间累积，再在合成时去预乘、转换为线性并重新预乘，之后统一进入 Bloom 和 Tone Mapping。相同 `color_space` 的 Gaussian 实例共享一个全局排序 workset；若混用，运行时会拆分兼容 workset、发出警告，并继续采用最近 workset 的合成设置。跨不同色彩空间 workset 的透明度顺序仍是兼容性降级，因此生产资产应统一设置或拆分合成域。sRGB 路径会应用资产的 `opacity_compensation` 指数。
+
+## 7. Walk 碰撞基础（P0）
+
+`gaussian-voxel` 可通过 `AssetServer::load_voxel_collision` 加载官方 1.1 `scene.voxel.json` 与同 stem 的 `scene.voxel.bin`。运行时严格校验 metadata、精确文件长度、24-bit 索引和 breadth-first sparse voxel octree，并原样保留压缩 node/bitmask；不会把它展开成密集 voxel grid。`CollisionQuery` 提供无分配的 occupancy、raycast、sphere penetration 与竖直 capsule penetration。查询使用固定 64 层栈直接遍历 SVO：ray 按 node entry 近到远并可提前结束，sphere/capsule 只访问相交 node 和 mixed leaf 中置位的体素。面向导航的查询把 `gridBounds` 外视为 solid，与 SuperSplat Walk 数据的裁剪约定一致。
+
+voxel 1.1 的 bounds 已处于 PlayCanvas render frame，而 Myth 的 Gaussian shader 使用自己的 render-local frame。不要直接把两者当成同一坐标系；用 `playcanvas_voxel_to_gaussian_render_local_transform()` 把 voxel local 接到 Gaussian node transform：
+
+```rust
+let voxel_handle = engine
+    .assets
+    .load_voxel_collision_async("assets/3dgs/scene.voxel.json")
+    .await?;
+let voxel_asset = engine
+    .assets
+    .voxel_collisions
+    .get(voxel_handle)
+    .expect("voxel handle 已完成异步加载");
+
+// gaussian_node_to_world 为同一 Gaussian scene node 的 Affine3A world transform。
+let voxel_to_world = gaussian_node_to_world
+    * playcanvas_voxel_to_gaussian_render_local_transform();
+let world_query = TransformedCollision::new(voxel_asset.as_ref(), voxel_to_world)?;
+```
+
+这个 adapter 等价于绕 Y 轴 180°：PlayCanvas voxel 1.1 相对源 PLY 绕 Z 轴 180°，Myth Gaussian render-local 相对源 PLY 绕 X 轴 180°。`TransformedCollision` 当前只接受 uniform scale、无 shear 且保持 local Y 与 world Y 平行的 node transform，以保证 sphere/竖直 capsule 语义不被悄悄扭曲。
+
+本阶段交付的是 Walk 的资产与碰撞查询底座，不代表 Walk controller 已完成。输入映射、重力/grounding、step climbing、spawn/recovery、相机舒适性，以及带真实不对称 voxel sidecar 的端到端场景仍属于下一实现切片。当前 loader 在 decode 期间会同时持有原始 binary bytes 与最终 `u32` tree；在宣称移动端可加载接近 24-bit 极限的病理大 sidecar 前，还需改为 owned-byte backing 或分段解码，消除约 2 倍 binary 大小的短时峰值。
+
+## 8. 可重复性能与流式 trace
+
+`gaussian_splatting` 默认仍是无 egui 的窗口示例。Native 下显式设置 `MYTH_GAUSSIAN_PROBE=1` 后，同一个 binary 会改走 1280×720 headless 路径，使用真实加载器、场景提取、RDG、GPU preprocess/sort/render 与最终 readback；所有等待阶段都有 deadline，完成后正常返回，不发送窗口消息或调用 `process::exit`。`0/false/no/off` 都表示关闭探针。
+
+```powershell
+$env:MYTH_GAUSSIAN_PROBE = '1'
+$env:MYTH_GAUSSIAN_ASSET = 'E:\3dgs\Apartment Pool'
+$env:MYTH_GAUSSIAN_PROBE_WARMUP_FRAMES = '120'
+$env:MYTH_GAUSSIAN_PROBE_TRACE_FRAMES = '600'
+$env:MYTH_GAUSSIAN_PROBE_TIMEOUT_SECS = '120'
+$env:MYTH_GAUSSIAN_PROBE_INSTANCES = '1'
+$env:MYTH_GAUSSIAN_PROBE_GPU_SYNC_FRAMES = '4'
+cargo run --release --example gaussian_splatting --features 'gaussian-npz,gaussian-spz,gaussian-sog,rdg_bench_support'
+Remove-Item Env:MYTH_GAUSSIAN_PROBE
+```
+
+Streamed SOG 的 cold camera trace 以 60 Hz pacing 驱动，给网络/解码/LOD 生命周期真实的推进时间；warm trace 从同一个 far-camera 样本重新开始并使用已缓存数据。静态资产两阶段不 pacing。settle 阶段会等待 fetch/decode 空闲，并要求 stream/residency 快照连续若干个提交帧不再变化；因此，因常驻预算而永久 deferred 的页面不会被误判成超时。默认每 4 帧做一次同步 headless readback，把 in-flight GPU 工作限制在接近正常 swapchain 的窗口内；这个同步点计入 phase wall/CPU-active time，避免 CPU submit loop 超前后制造 OOM 或虚高 FPS。`MYTH_GAUSSIAN_PROBE_GPU_SYNC_FRAMES=0` 只适合帧数已严格受限、并且明确只比较 CPU submission 的诊断，不应用于正式 GPU 回归结论。
+
+输出分别报告 coarse-ready/settle、CPU-active p50/p95/p99、异步 RDG GPU timing、**本 phase 增量**的请求重试/取消与 fetch/decode 字节/时间、CPU/GPU source residency 峰值；最终还会把可见 Gaussian 帧与隐藏所有 cloud 后的背景帧做 readback 差分，若 Gaussian 没有贡献任何像素则失败。`MYTH_GAUSSIAN_PROBE_INSTANCES` 可用于 2/8/32 实例的全局 workset 压力验证，但单实例基线与多实例扩展必须分别比较；不同 probe 版本或不同 sync interval 的数值不能直接当作同一 A/B 样本。
 
 ## 下一步
 

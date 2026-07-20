@@ -25,6 +25,8 @@ use myth_resources::texture::Texture;
 #[cfg(feature = "3dgs")]
 use myth_resources::{GaussianAssetHandle, GaussianCloudHandle};
 use myth_resources::{GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle};
+#[cfg(feature = "gaussian-voxel")]
+use myth_resources::{VoxelCollisionAsset, VoxelCollisionHandle};
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
@@ -80,6 +82,14 @@ struct GaussianLoadEvent {
     handle: GaussianCloudHandle,
     source: String,
     result: std::result::Result<GaussianAsset, String>,
+}
+
+/// Completed voxel collision companion load event.
+#[cfg(feature = "gaussian-voxel")]
+struct VoxelCollisionLoadEvent {
+    handle: VoxelCollisionHandle,
+    source: String,
+    result: std::result::Result<VoxelCollisionAsset, String>,
 }
 
 /// Internal channel pair for background → main thread communication.
@@ -173,6 +183,8 @@ struct LoadingPipeline {
     prefab_channel: LoadingChannel<PrefabLoadEvent>,
     #[cfg(feature = "3dgs")]
     gaussian_channel: LoadingChannel<GaussianLoadEvent>,
+    #[cfg(feature = "gaussian-voxel")]
+    voxel_collision_channel: LoadingChannel<VoxelCollisionLoadEvent>,
     stats: LoadingStats,
 }
 
@@ -222,6 +234,8 @@ pub struct AssetServer {
     pub prefabs: Arc<AssetStorage<PrefabHandle, SharedPrefab>>,
     #[cfg(feature = "3dgs")]
     pub gaussian_clouds: Arc<AssetStorage<GaussianCloudHandle, GaussianAsset>>,
+    #[cfg(feature = "gaussian-voxel")]
+    pub voxel_collisions: Arc<AssetStorage<VoxelCollisionHandle, VoxelCollisionAsset>>,
     #[cfg(feature = "gaussian-sog")]
     gaussian_streams: Arc<GaussianStreamManager>,
 
@@ -273,6 +287,8 @@ impl AssetServer {
             prefabs: Arc::new(AssetStorage::new()),
             #[cfg(feature = "3dgs")]
             gaussian_clouds: Arc::new(AssetStorage::new()),
+            #[cfg(feature = "gaussian-voxel")]
+            voxel_collisions: Arc::new(AssetStorage::new()),
             #[cfg(feature = "gaussian-sog")]
             gaussian_streams: Arc::new(GaussianStreamManager::new()),
 
@@ -283,6 +299,8 @@ impl AssetServer {
                 prefab_channel: LoadingChannel::new(),
                 #[cfg(feature = "3dgs")]
                 gaussian_channel: LoadingChannel::new(),
+                #[cfg(feature = "gaussian-voxel")]
+                voxel_collision_channel: LoadingChannel::new(),
                 stats: LoadingStats::new(),
             }),
 
@@ -725,6 +743,39 @@ impl AssetServer {
         &self.gaussian_clouds
     }
 
+    /// Loads a PlayCanvas/SplatTransform 1.1 voxel collision companion,
+    /// returning a handle immediately.
+    ///
+    /// `source` names the `.voxel.json`; the sibling `.voxel.bin` is resolved
+    /// by the loader. Duplicate requests for the same metadata URI share one
+    /// background load and storage slot.
+    #[cfg(feature = "gaussian-voxel")]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn load_voxel_collision(&self, source: impl AssetSource) -> VoxelCollisionHandle {
+        let source = OwnedAssetSource::new(&source);
+        let uri = source.uri().into_owned();
+        let uuid = Self::generate_asset_uuid("VoxelCollision11", &uri, "");
+        let (handle, is_new) = self.voxel_collisions.reserve_with_uuid(uuid);
+        if !is_new {
+            return handle;
+        }
+
+        self.begin_background_load();
+        let tx = self.loading.voxel_collision_channel.sender();
+        let source_str = uri.clone();
+        spawn_asset_task(async move {
+            let result = crate::load_voxel_collision_from_source_async(source).await;
+            let event = VoxelCollisionLoadEvent {
+                handle,
+                source: source_str,
+                result: result.map_err(|error| error.to_string()),
+            };
+            let _ = tx.send(event);
+        });
+
+        handle
+    }
+
     /// Loads an official PlayCanvas SOG v2 asset, returning a handle immediately.
     ///
     /// `source` may name a bundled `.sog` archive or an unbundled `meta.json`.
@@ -905,6 +956,23 @@ impl AssetServer {
                 Err(ref msg) => {
                     log::error!("Gaussian cloud load failed ({}): {msg}", event.source);
                     self.gaussian_clouds.mark_failed(event.handle, msg.clone());
+                }
+            }
+
+            self.finish_background_load();
+        }
+
+        #[cfg(feature = "gaussian-voxel")]
+        while let Ok(event) = self.loading.voxel_collision_channel.rx.try_recv() {
+            match event.result {
+                Ok(collision) => {
+                    self.voxel_collisions.insert_ready(event.handle, collision);
+                    log::info!("Voxel collision loaded: {}", event.source);
+                }
+                Err(ref message) => {
+                    log::error!("Voxel collision load failed ({}): {message}", event.source);
+                    self.voxel_collisions
+                        .mark_failed(event.handle, message.clone());
                 }
             }
 
@@ -1149,6 +1217,18 @@ impl AssetServer {
     ) -> Result<GaussianCloudHandle> {
         let handle = self.load_gaussian_sog(source);
         self.wait_for_gaussian_cloud(handle).await?;
+        Ok(handle)
+    }
+
+    /// Asynchronously loads a voxel collision companion and waits for it to
+    /// become available in [`Self::voxel_collisions`].
+    #[cfg(feature = "gaussian-voxel")]
+    pub async fn load_voxel_collision_async(
+        &self,
+        source: impl AssetSource,
+    ) -> Result<VoxelCollisionHandle> {
+        let handle = self.load_voxel_collision(source);
+        self.wait_for_voxel_collision(handle).await?;
         Ok(handle)
     }
 
@@ -1616,6 +1696,34 @@ impl AssetServer {
             }
             if let Some(msg) = self.gaussian_clouds.get_error(handle) {
                 return Err(Error::Asset(AssetError::Format(msg)));
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+            #[cfg(target_arch = "wasm32")]
+            {
+                let promise = js_sys::Promise::new(&mut |resolve, _| {
+                    web_sys::window()
+                        .unwrap()
+                        .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 5)
+                        .unwrap();
+                });
+                wasm_bindgen_futures::JsFuture::from(promise).await.ok();
+            }
+        }
+    }
+
+    #[cfg(feature = "gaussian-voxel")]
+    async fn wait_for_voxel_collision(&self, handle: VoxelCollisionHandle) -> Result<()> {
+        loop {
+            self.process_loading_events();
+
+            if self.voxel_collisions.is_loaded(handle) {
+                return Ok(());
+            }
+            if let Some(message) = self.voxel_collisions.get_error(handle) {
+                return Err(Error::Asset(AssetError::Format(message)));
             }
 
             #[cfg(not(target_arch = "wasm32"))]

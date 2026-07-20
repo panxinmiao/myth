@@ -22,6 +22,8 @@ new_key_type! {
     pub struct GpuBufferHandle;
     /// Handle to a 3D Gaussian Splatting point cloud asset.
     pub struct GaussianCloudHandle;
+    /// Handle to a compressed voxel collision companion asset.
+    pub struct VoxelCollisionHandle;
 }
 
 /// Preferred name for a handle to the encoding-aware Gaussian runtime asset.

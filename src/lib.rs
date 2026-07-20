@@ -166,6 +166,12 @@ pub mod prelude {
         SsaoSettings, SsgiQuality, SsgiSettings, SsrQuality, SsrSettings, SsssSettings,
         TaaSettings, Texture, TextureSlot, UnlitMaterial,
     };
+    #[cfg(feature = "gaussian-voxel")]
+    pub use myth_resources::{
+        CollisionQuery, CollisionRayHit, TransformedCollision, VoxelCollisionAsset,
+        VoxelCollisionDescriptor, VoxelCollisionHandle,
+        playcanvas_voxel_to_gaussian_render_local_transform,
+    };
 
     // Assets
     pub use myth_assets::ColorSpace;
@@ -233,9 +239,11 @@ pub use myth_scene::{
 // Resources
 #[cfg(feature = "3dgs")]
 pub use myth_resources::gaussian_splat::{
-    GaussianAsset, GaussianAssetSettings, GaussianCloud, GaussianDataError, GaussianLegacyPage,
-    GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
-    GaussianPageId, GaussianShTable, GaussianSogV2Page, GaussianSogV2Tables,
+    GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE, GaussianAsset, GaussianAssetSettings, GaussianCloud,
+    GaussianDataError, GaussianLegacyPage, GaussianPackedV1Page, GaussianPackedV1Splat,
+    GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable, GaussianSogV2Page,
+    GaussianSogV2Tables, gaussian_source_to_render_local_point,
+    gaussian_source_to_render_local_transform,
 };
 pub use myth_resources::primitives::{
     ConeOptions, CylinderOptions, PlaneOptions, SphereOptions, TorusOptions, create_box,
@@ -248,8 +256,16 @@ pub use myth_resources::{
     SsgiSettings, SsrQuality, SsrSettings, SsssSettings, TaaSettings, Texture, TextureSlot,
     TextureTransform, ToneMappingMode, ToneMappingSettings, UnlitMaterial, VertexFormat,
 };
+#[cfg(feature = "gaussian-voxel")]
+pub use myth_resources::{
+    CollisionQuery, CollisionRayHit, PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE,
+    TransformedCollision, VoxelCollisionAsset, VoxelCollisionDescriptor, VoxelCollisionError,
+    playcanvas_voxel_to_gaussian_render_local_transform,
+};
 
 // Assets
+#[cfg(feature = "gaussian-voxel")]
+pub use myth_assets::VoxelCollisionHandle;
 #[cfg(all(feature = "gaussian-npz", not(target_arch = "wasm32")))]
 pub use myth_assets::load_gaussian_npz_from_source;
 #[cfg(feature = "gaussian-npz")]
@@ -266,6 +282,10 @@ pub use myth_assets::load_gaussian_sog_from_source_async;
 pub use myth_assets::load_gaussian_spz_from_source;
 #[cfg(feature = "gaussian-spz")]
 pub use myth_assets::load_gaussian_spz_from_source_async;
+#[cfg(all(feature = "gaussian-voxel", not(target_arch = "wasm32")))]
+pub use myth_assets::load_voxel_collision_from_source;
+#[cfg(feature = "gaussian-voxel")]
+pub use myth_assets::load_voxel_collision_from_source_async;
 #[cfg(feature = "gaussian-npz")]
 pub use myth_assets::loaders::npz::load_gaussian_npz;
 #[cfg(feature = "3dgs")]

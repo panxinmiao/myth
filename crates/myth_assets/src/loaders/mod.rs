@@ -27,3 +27,8 @@ pub use sog::load_gaussian_sog;
 pub mod streamed_sog;
 #[cfg(feature = "gaussian-sog")]
 pub use streamed_sog::{StreamedSogManifest, parse_streamed_sog_manifest};
+
+#[cfg(feature = "gaussian-voxel")]
+pub mod voxel;
+#[cfg(feature = "gaussian-voxel")]
+pub use voxel::decode_voxel_collision;

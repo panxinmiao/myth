@@ -17,9 +17,10 @@ flowchart TB
     G --> R["GaussianRenderDomain<br/>submission-transactional source-page residency"]
     L["PersistentRenderWorld<br/>handle · visible · world matrix"] --> R
     R --> H["Encoding-specific GPU preprocess"]
-    H --> I["Shared per-instance active workset<br/>one sort and one draw"]
+    H --> I["Shared per-view compatible workset<br/>point-global sort and one draw"]
     J["Streamed SOG sidecar<br/>lod-meta · tree · chunk lifecycle"] --> K["Frustum · camera LOD · CPU cache<br/>same-leaf coarse fallback"]
     K --> R
+    V["PlayCanvas voxel 1.1 companion"] --> Q["Compressed SVO<br/>allocation-free collision queries"]
 ```
 
 ### Source formats and physical encodings
@@ -45,11 +46,13 @@ Scene and handle APIs temporarily retain names such as `GaussianCloudHandle`, `g
 
 The renderer requests source pages from a persistent residency domain and selects a GPU preprocess variant for `LegacyExpanded`, `MythPackedV1`, or `SogV2Native`. Compact quaternion, scale, covariance, and appearance data are expanded on the GPU into the `Splat2D` records needed for the current frame. Pages deferred by the upload budget do not enter preprocess in that frame and continue filling in across later successful submissions.
 
-The resident pages available to one scene instance in the current frame append into one shared active workset, followed by one global depth sort and one draw. Pages are not sorted or blended independently. This workset has a separate per-instance capacity: the current defaults are four million splats on native targets and two million on WASM, further capped by the device's storage-buffer limits. Compact assets above that budget select a deterministic, evenly distributed subset before preprocess.
+Compatible Gaussian instances in one view append their available pages into a camera-dependent `GaussianViewWorkset`, followed by one point-global depth sort and one indirect draw. Neither pages nor instances are sorted independently, so depth-interleaved instances now share one point sequence. The workset remains an RDG transient rather than entering `PersistentRenderWorld`, because `Splat2D` already contains screen projection, camera-dependent SH colour, and depth.
 
-The current sort domain still ends at the scene-instance boundary. Overlapping Gaussian instances are ordered by their bounds centers, but their splats are not merged into one point-level global depth order. Transparency ordering is correct within one instance and across all of its pages; depth-interleaved instances can still show blending-order artifacts. A separate cross-instance sorting domain is needed in a later milestone.
+The complete view shares one hard workset cap: currently four million splats on native targets and two million on WASM, further constrained by device storage-buffer limits. The renderer totals candidates with a u64 logical prefix and distributes capacity exactly and deterministically across instances and pages. Multiple large instances therefore no longer receive separate four-million-splat projected/sort allocations, avoiding transient memory growth proportional to instance count.
 
-This **active workset budget is not a file-format or load-count limit**. For example, a SOG with more than four million splats may be parsed by the static loader, while a single native instance preprocesses, sorts, and draws only as many splats as its per-frame budget allows.
+The first compatibility key is accumulation colour space. Instances with the same colour space are globally sorted together. Mixed linear/sRGB input is split into multiple worksets and emits a one-time compatibility warning; transparency order across those worksets remains an explicit fallback until colour semantics or composition domains are unified.
+
+This **active workset budget is not a file-format or load-count limit**. For example, a SOG with more than four million splats may still be parsed and streamed, while one native view preprocesses, sorts, and draws only as many splats as its per-frame workset budget allows.
 
 ### Static page residency and its boundary
 
@@ -85,14 +88,22 @@ Official Streamed SOG cannot degrade into “recursively download every file and
 2. Bootstrap fetches only the optional environment and chunks needed by each leaf's coarsest representation. The top-level handle becomes loaded after that complete set decodes; finer data remains camera-driven.
 3. Each `filenames[]` entry names a standard unpacked SOG v2 subresource. A range `offset` is a **decoded splat index**, never an HTTP byte offset. Myth fetches a whole chunk, matching the official pipeline, rather than inventing byte-range semantics.
 4. A chunk decodes once into one compact `SogV2Native` asset and roughly 65K-splat physical pages. Every leaf/LOD range in that chunk is only a `(page, source_start, count)` interval view, sharing point streams and codebooks/palettes instead of allocating per-leaf copies.
-5. The global requester runs at most two chunk jobs. Top-level URI/handles are deduplicated and each manifest keeps one state record per unique chunk, with priority, two retries, logical cancellation, generation rejection of late results, and a 100-update cooldown. Identical chunk URLs are not yet coalesced across different manifests. A transport may not physically abort before response headers arrive, so correctness never assumes immediate cancellation.
+5. The global requester runs at most two chunk jobs. Top-level URI/handles are deduplicated and each manifest keeps one state record per unique chunk, with priority, two retries, logical cancellation, generation rejection of late results, and a 100-update cooldown. Identical chunk URLs are not yet coalesced across different manifests. A transport may not physically abort before response headers arrive, so correctness never assumes immediate cancellation. `GaussianStreamStats` accumulates complete fetch/decode counts, encoded and compact decoded bytes, wall time, and failures only for accepted generations; logical cancellations are counted separately and late completions cannot contaminate the work totals.
 6. Decoded chunks enter a global LRU (512 MiB native, 128 MiB WASM). Bootstrap chunks remain pinned; unused data becomes evictable only after cooldown and budget pressure. Removing or replacing the top-level handle cancels and prunes its sidecar.
+
+In addition to current request/cache state, `GaussianStreamSnapshot::stats()` cumulatively reports completed chunk fetch/decode counts, encoded input bytes, decoded resident bytes, fetch/decode wall time, and distinct fetch-failure, decode-failure, and logical-cancellation counts. Bootstrap and camera-demand loads use the same accounting path. Work is published only after both source and request generations validate, so late completions from cancelled or replaced requests cannot pollute the totals.
 
 The renderer chooses geometric LOD from nearest camera-to-leaf-AABB distance in source-local space, with FOV compensation, optional behind-camera penalty, frustum culling, sparse-level resolution, and a scene-wide splat budget that includes static Gaussian occupancy. Over budget, far leaves degrade first; with spare capacity, near leaves upgrade only when the complete finer level fits. Heavy leaf evaluation is cached for at most ten frames and periodically forced, preventing visibility from remaining stale after an in-place camera rotation.
 
 Internal tree nodes contain no renderable data, so fallback does not draw a parent node. Each leaf retains an active range; a replacement becomes active only after all of its GPU source pages have committed, while the old same-leaf LOD continues rendering. If the active CPU chunk was evicted, the nearest ready coarser range in that leaf is preferred. The renderer also prefetches one actually available finer level. Environment data is requested and rendered unconditionally and, like PlayCanvas, is outside the logical LOD budget.
 
 Static and Streamed SOG share quantization, codebooks, SH, page encoding, and GPU preprocess while keeping separate asset identities and CPU lifecycles. `GaussianAsset` remains the static-asset boundary; a streamed top-level asset stores semantic metadata only, and the sidecar snapshot lends physical chunk pages to the renderer per frame.
+
+### Walk voxel boundary
+
+Walk collision is not another `GaussianAsset` page encoding. `gaussian-voxel` retains the PlayCanvas/SplatTransform 1.1 two-file companion as an independent compressed `VoxelCollisionAsset`, managed by its own handle/storage and exposed through fixed-stack, direct-SVO `CollisionQuery` operations for occupancy, near-first raycast, sphere, and vertical-capsule queries. Gaussian source residency, camera-dependent worksets, and navigation collision therefore keep independent lifecycles.
+
+Format 1.1 bounds are in PlayCanvas render space. Myth applies the single `playcanvas_voxel_to_gaussian_render_local_transform()` before the Gaussian node-to-world transform. The runtime does not guess entity transforms and rejects non-uniform scale, shear, or vertical-axis tilt that would invalidate sphere/capsule semantics. This slice completes only the asset/query foundation; the Walk controller and real-sidecar scene validation remain pending.
 
 ## 4. Dependencies and Parallelism
 
@@ -105,8 +116,9 @@ Static and Streamed SOG share quantization, codebooks, SH, page encoding, and GP
 1. **Static asset migration (complete):** PLY, NPZ, SPZ, and SOG produce paged `GaussianAsset` directly; the renderer decodes each encoding on the GPU and uses one instance workset.
 2. **Static residency loop (complete):** Retain RenderWorld instance authority and add submission-transactional GPU source-page residency, upload budgets, deduplicated physical-byte accounting, TTL/LRU eviction, and runtime telemetry.
 3. **Streamed SOG foundation (complete):** Add `lod-meta.json`/tree/range semantics, bounded request lifecycles, a chunk-shared CPU cache, camera LOD, same-leaf coarse fallback, and budgeted GPU submission.
-4. **Streaming performance loop (in progress):** Measure network/image-decode peaks, budget adaptation, transient workset cost, and end-to-end frame time in real large scenes, then use those results to choose adaptive budgets, CPU parallelism, Web Workers/SIMD, GPU decoding/sorting, and mobile fallback strategies.
-5. **Second representation:** Test the shared boundary with a real implementation before defining Myth's neural-rendering infrastructure and public API.
+4. **Streaming performance loop (in progress):** A window-free, finite, naturally terminating real-asset camera trace now records accepted-generation fetch/decode bytes and time, and cross-instance rendering uses a per-view global workset. Remaining closure work includes an HTTP cold/warm cache matrix, browser/WASM traces, Hotel-scale stress, feeding workset capacity back into adaptive LOD, and mobile gates before choosing Rayon, Web Workers/SIMD, or deeper GPU decode/sort work.
+5. **Walk (foundation complete):** Official voxel 1.1 compressed assets, the coordinate adapter, and allocation-free SVO queries are available. Next, implement the controller state machine, validate grounding/stepping/spawn/recovery with a real sidecar, and eliminate temporary input-byte plus word-tree double residency when decoding limit-scale sidecars.
+6. **Second representation:** Test the shared boundary with a real implementation before defining Myth's neural-rendering infrastructure and public API.
 
 ## Related Documentation
 

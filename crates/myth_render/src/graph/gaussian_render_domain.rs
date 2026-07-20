@@ -411,19 +411,23 @@ impl<P: Clone> GaussianRenderDomain<P> {
     }
 
     /// Read-only warm-path probe used to skip camera-priority sorting when an
-    /// exact source already has every physical residency unit available.
+    /// exact source already contains every requested physical residency key.
+    /// Extra keys from another legal packing mode do not affect the result.
     #[must_use]
-    pub(crate) fn source_is_fully_resident(
+    pub(crate) fn source_has_resident_pages(
         &self,
         source: GaussianCloudHandle,
         identity: u64,
-        residency_units: usize,
+        pages: impl IntoIterator<Item = GaussianSourcePageKey>,
     ) -> bool {
-        self.state
-            .lock()
-            .sources
-            .get(&source)
-            .is_some_and(|entry| entry.identity == identity && entry.pages.len() == residency_units)
+        let state = self.state.lock();
+        let Some(entry) = state.sources.get(&source) else {
+            return false;
+        };
+        entry.identity == identity
+            && pages
+                .into_iter()
+                .all(|page| entry.pages.contains_key(&page))
     }
 
     #[must_use]
