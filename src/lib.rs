@@ -122,6 +122,8 @@ pub mod math {
 pub mod render {
     pub use myth_render::graph::{FrameComposer, RenderState};
     pub use myth_render::renderer::Renderer;
+    #[cfg(feature = "gaussian-sog")]
+    pub use myth_render::settings::GaussianStreamingSettings;
     pub use myth_render::settings::{
         ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
     };
@@ -192,6 +194,8 @@ pub mod prelude {
 
     // Renderer
     pub use myth_render::graph::FrameComposer;
+    #[cfg(feature = "gaussian-sog")]
+    pub use myth_render::settings::GaussianStreamingSettings;
     pub use myth_render::settings::{
         AntiAliasingMode, ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig,
         RendererSettings,
@@ -213,6 +217,8 @@ pub use myth_app::{AppHandler, Window};
 pub use myth_app::{Engine, FrameState};
 pub use myth_macros::main;
 pub use myth_render::ClusteredShadingMode;
+#[cfg(feature = "gaussian-sog")]
+pub use myth_render::GaussianStreamingSettings;
 #[cfg(feature = "3dgs")]
 pub use myth_render::{GaussianResidencyPolicy, GaussianResidencyStats};
 pub use myth_render::{GpuDrivenCapabilities, GpuDrivenMode, GpuDrivenTier};

@@ -1,8 +1,21 @@
 use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
-#[cfg(any(not(target_arch = "wasm32"), feature = "http"))]
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    feature = "http",
+    feature = "gaussian-sog"
+))]
 use std::sync::Arc;
+#[cfg(all(
+    feature = "3dgs",
+    any(
+        not(target_arch = "wasm32"),
+        feature = "http",
+        feature = "gaussian-sog"
+    )
+))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "http")]
 use myth_core::AssetError;
@@ -10,7 +23,39 @@ use myth_core::{Error, Result};
 #[cfg(all(not(target_arch = "wasm32"), feature = "3dgs"))]
 use tokio::io::AsyncReadExt;
 
-#[cfg(all(feature = "3dgs", any(not(target_arch = "wasm32"), feature = "http")))]
+/// Cooperative cancellation flag for bounded asset reads.
+///
+/// File reads and streamed HTTP response bodies observe this flag between
+/// chunks. The `ehttp` transport cannot abort a request while it is still
+/// waiting for the initial response, so callers must also reject late results
+/// with their own request generation.
+#[cfg(feature = "3dgs")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AssetReadCancellation {
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "http",
+        feature = "gaussian-sog"
+    ))]
+    cancelled: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "3dgs")]
+impl AssetReadCancellation {
+    #[inline]
+    #[cfg(feature = "gaussian-sog")]
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "http"))]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(feature = "3dgs", not(target_arch = "wasm32")))]
 fn size_limit_error(uri: &str, actual: u64, max_bytes: u64) -> Error {
     Error::Asset(myth_core::AssetError::InvalidData(format!(
         "asset '{uri}' has {actual} bytes, exceeding the {max_bytes} byte limit"
@@ -54,9 +99,14 @@ impl FileAssetReader {
     }
 
     #[cfg(feature = "3dgs")]
-    async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    async fn read_bytes_limited(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+        cancellation: &AssetReadCancellation,
+    ) -> Result<Vec<u8>> {
         let path = self.root_path.join(uri);
-        let file = tokio::fs::File::open(&path).await?;
+        let mut file = tokio::fs::File::open(&path).await?;
         let declared_size = file.metadata().await?.len();
         if declared_size > max_bytes {
             return Err(size_limit_error(uri, declared_size, max_bytes));
@@ -73,11 +123,31 @@ impl FileAssetReader {
                 "unable to allocate bounded read for asset '{uri}': {error}"
             )))
         })?;
-        file.take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(size_limit_error(uri, bytes.len() as u64, max_bytes));
+        let mut chunk = vec![0_u8; 64 * 1024];
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(Error::Asset(myth_core::AssetError::Network(format!(
+                    "asset read cancelled: '{uri}'"
+                ))));
+            }
+            let read = file.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            let next_len = bytes.len().checked_add(read).ok_or_else(|| {
+                Error::Asset(myth_core::AssetError::InvalidData(format!(
+                    "asset '{uri}' byte length overflowed usize"
+                )))
+            })?;
+            if next_len as u64 > max_bytes {
+                return Err(size_limit_error(uri, next_len as u64, max_bytes));
+            }
+            bytes.try_reserve(read).map_err(|error| {
+                Error::Asset(myth_core::AssetError::InvalidData(format!(
+                    "unable to grow bounded read for asset '{uri}': {error}"
+                )))
+            })?;
+            bytes.extend_from_slice(&chunk[..read]);
         }
         Ok(bytes)
     }
@@ -159,24 +229,118 @@ impl HttpAssetReader {
     }
 
     #[cfg(feature = "3dgs")]
-    async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
-        let response = self.fetch_response(uri).await?;
-        if let Some(content_length) = response
-            .headers
-            .get("content-length")
-            .and_then(|value| value.parse::<u64>().ok())
-            && content_length > max_bytes
-        {
-            return Err(size_limit_error(uri, content_length, max_bytes));
+    async fn read_bytes_limited(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+        cancellation: AssetReadCancellation,
+    ) -> Result<Vec<u8>> {
+        use std::ops::ControlFlow;
+
+        struct Accumulator {
+            bytes: Vec<u8>,
+            settled: bool,
         }
-        if response.bytes.len() as u64 > max_bytes {
-            return Err(size_limit_error(
-                uri,
-                response.bytes.len() as u64,
-                max_bytes,
-            ));
-        }
-        Ok(response.bytes)
+
+        let url = self.resolve_url(uri)?;
+        let request = ehttp::Request::get(url.as_str());
+        let state = Arc::new(parking_lot::Mutex::new(Accumulator {
+            bytes: Vec::new(),
+            settled: false,
+        }));
+        let callback_state = Arc::clone(&state);
+        let (tx, rx) = flume::bounded(1);
+        let label = uri.to_owned();
+
+        ehttp::streaming::fetch(request, move |part| {
+            let mut state = callback_state.lock();
+            if state.settled {
+                return ControlFlow::Break(());
+            }
+            if tx.is_disconnected() {
+                state.settled = true;
+                state.bytes.clear();
+                return ControlFlow::Break(());
+            }
+            let finish = |state: &mut Accumulator, result: std::result::Result<Vec<u8>, String>| {
+                state.settled = true;
+                let _ = tx.try_send(result);
+            };
+            if cancellation.is_cancelled() {
+                finish(&mut state, Err(format!("asset read cancelled: '{label}'")));
+                return ControlFlow::Break(());
+            }
+
+            match part {
+                Err(error) => {
+                    finish(&mut state, Err(error));
+                    ControlFlow::Break(())
+                }
+                Ok(ehttp::streaming::Part::Response(response)) => {
+                    if !response.ok {
+                        finish(
+                            &mut state,
+                            Err(format!("HTTP response error: status {}", response.status)),
+                        );
+                        return ControlFlow::Break(());
+                    }
+                    if let Some(content_length) = response
+                        .headers
+                        .get("content-length")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        && content_length > max_bytes
+                    {
+                        finish(
+                            &mut state,
+                            Err(format!(
+                                "asset '{label}' has {content_length} bytes, exceeding the {max_bytes} byte limit"
+                            )),
+                        );
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                }
+                Ok(ehttp::streaming::Part::Chunk(chunk)) if chunk.is_empty() => {
+                    let bytes = std::mem::take(&mut state.bytes);
+                    finish(&mut state, Ok(bytes));
+                    ControlFlow::Break(())
+                }
+                Ok(ehttp::streaming::Part::Chunk(chunk)) => {
+                    let Some(next_len) = state.bytes.len().checked_add(chunk.len()) else {
+                        finish(
+                            &mut state,
+                            Err(format!("asset '{label}' byte length overflowed usize")),
+                        );
+                        return ControlFlow::Break(());
+                    };
+                    if next_len as u64 > max_bytes {
+                        finish(
+                            &mut state,
+                            Err(format!(
+                                "asset '{label}' has {next_len} bytes, exceeding the {max_bytes} byte limit"
+                            )),
+                        );
+                        return ControlFlow::Break(());
+                    }
+                    if let Err(error) = state.bytes.try_reserve(chunk.len()) {
+                        finish(
+                            &mut state,
+                            Err(format!(
+                                "unable to grow bounded HTTP read for asset '{label}': {error}"
+                            )),
+                        );
+                        return ControlFlow::Break(());
+                    }
+                    state.bytes.extend_from_slice(&chunk);
+                    ControlFlow::Continue(())
+                }
+            }
+        });
+
+        rx.recv_async()
+            .await
+            .map_err(|error| Error::Asset(AssetError::Network(error.to_string())))?
+            .map_err(|error| Error::Asset(AssetError::Network(error)))
     }
 }
 
@@ -291,21 +455,70 @@ impl AssetReaderVariant {
         }
     }
 
-    /// Reads an asset while enforcing a caller-supplied encoded byte limit.
-    ///
-    /// Native file reads are capped while streaming from disk. The current
-    /// `ehttp` transport returns a complete response body, so HTTP/WASM can
-    /// validate declared and actual sizes but cannot prevent the transport's
-    /// own response allocation; streamed assets need a bounded transport.
-    #[cfg(feature = "3dgs")]
-    pub(crate) async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    /// Creates a reader whose base directory is the directory containing a
+    /// child metadata resource. This is required for nested manifests such as
+    /// Streamed SOG's `0_0/meta.json` chunks.
+    #[cfg(feature = "gaussian-sog")]
+    #[allow(clippy::unnecessary_wraps)] // HTTP URL scoping is fallible in feature-complete builds.
+    pub(crate) fn scoped_to_resource(&self, uri: &str) -> Result<Self> {
         #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
-        let _ = (uri, max_bytes);
+        let _ = uri;
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::File(reader) => reader.read_bytes_limited(uri, max_bytes).await,
+            Self::File(reader) => {
+                let resource = reader.root_path.join(uri);
+                let root_path = resource.parent().unwrap_or(Path::new(".")).to_path_buf();
+                Ok(Self::File(Arc::new(FileAssetReader { root_path })))
+            }
             #[cfg(feature = "http")]
-            Self::Http(reader) => reader.read_bytes_limited(uri, max_bytes).await,
+            Self::Http(reader) => {
+                let resource = reader.resolve_url(uri)?;
+                Ok(Self::Http(Arc::new(HttpAssetReader::new(
+                    resource.as_str(),
+                )?)))
+            }
+            #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+            Self::Unsupported => Err(Error::Platform(
+                myth_core::PlatformError::FeatureNotEnabled("http".to_string()),
+            )),
+        }
+    }
+
+    /// Reads an asset while enforcing a caller-supplied encoded byte limit.
+    ///
+    /// Native file reads and HTTP response bodies are both capped while they
+    /// stream, before an unbounded response allocation can occur.
+    #[cfg(feature = "3dgs")]
+    pub(crate) async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        self.read_bytes_limited_cancellable(uri, max_bytes, AssetReadCancellation::default())
+            .await
+    }
+
+    /// Reads a complete resource with an encoded-byte cap and cooperative
+    /// cancellation. Callers must additionally reject late results by request
+    /// generation because cancellation cannot interrupt every transport phase.
+    #[cfg(feature = "3dgs")]
+    pub(crate) async fn read_bytes_limited_cancellable(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+        cancellation: AssetReadCancellation,
+    ) -> Result<Vec<u8>> {
+        #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+        let _ = (uri, max_bytes, cancellation);
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(reader) => {
+                reader
+                    .read_bytes_limited(uri, max_bytes, &cancellation)
+                    .await
+            }
+            #[cfg(feature = "http")]
+            Self::Http(reader) => {
+                reader
+                    .read_bytes_limited(uri, max_bytes, cancellation)
+                    .await
+            }
             #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
             Self::Unsupported => Err(Error::Platform(
                 myth_core::PlatformError::FeatureNotEnabled("http".to_string()),
@@ -325,6 +538,7 @@ pub trait AssetSource: std::fmt::Debug + Send + Sync {
 /// Owned snapshot of an [`AssetSource`] for background asset tasks.
 #[cfg(feature = "3dgs")]
 #[derive(Clone, Debug)]
+#[cfg(feature = "3dgs")]
 pub(crate) struct OwnedAssetSource {
     uri: String,
     filename: Option<String>,
@@ -366,7 +580,7 @@ impl AssetSource for str {
         // Simple URL/path splitting logic
         // For URL "http://example.com/foo/bar.png" -> "bar.png"
         // For path "assets/bar.png" -> "bar.png"
-        let name = self.rsplit('/').next().unwrap_or(self);
+        let name = self.rsplit(['/', '\\']).next().unwrap_or(self);
         // Handle possible URL query parameters "bar.png?v=1" -> "bar.png"
         let name = name.split('?').next().unwrap_or(name);
         if name.is_empty() {
@@ -509,6 +723,7 @@ mod tests {
 
     #[cfg(feature = "3dgs")]
     #[derive(Debug)]
+    #[cfg(feature = "3dgs")]
     struct CustomSource;
 
     #[cfg(feature = "3dgs")]
@@ -528,6 +743,7 @@ mod tests {
 
     #[cfg(feature = "3dgs")]
     #[test]
+    #[cfg(feature = "3dgs")]
     fn owned_source_preserves_custom_background_task_semantics() {
         let source = OwnedAssetSource::new(&CustomSource);
         assert_eq!(source.uri(), "opaque-source-identity");

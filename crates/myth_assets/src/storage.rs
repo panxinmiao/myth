@@ -432,7 +432,9 @@ impl<H: Key, T> AssetStorage<H, T> {
             return None;
         }
         self.begin_mutation();
-        guard.map.remove(handle)
+        let removed = guard.map.remove(handle);
+        guard.lookup.retain(|_, mapped| *mapped != handle);
+        removed
     }
 
     // ── Read accessors ─────────────────────────────────────────────────

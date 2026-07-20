@@ -173,6 +173,11 @@ impl SogMeta {
     }
 
     #[inline]
+    pub(crate) const fn count(&self) -> u32 {
+        self.count
+    }
+
+    #[inline]
     fn sh_degree(&self) -> u32 {
         self.sh_n.as_ref().map_or(0, |sh_n| u32::from(sh_n.bands))
     }
@@ -223,6 +228,14 @@ pub(crate) struct DecodedGaussianSogStreams {
     quats: SogRgba8Image,
     sh0: SogRgba8Image,
     sh_n: Option<(SogRgba8Image, SogRgba8Image)>,
+}
+
+/// One fully decoded unbundled SOG chunk whose shared tables can be reused
+/// while materializing several Streamed SOG leaf ranges.
+pub(crate) struct DecodedGaussianSogChunk {
+    meta: SogMeta,
+    streams: DecodedGaussianSogStreams,
+    tables: Arc<GaussianSogV2Tables>,
 }
 
 /// Parses and validates an official SOG v2 `meta.json` document.
@@ -355,21 +368,62 @@ fn decode_gaussian_sog_streams_with_limits(
     streams: Vec<(String, Vec<u8>)>,
     limits: SogDecodeLimits,
 ) -> Result<GaussianAsset> {
-    validate_gaussian_sog_meta(meta)?;
-    let decoded = decode_gaussian_sog_images(meta, streams, limits)?;
-    decode_gaussian_sog_range(meta, &decoded, 0..meta.count as usize)
+    let chunk = decode_gaussian_sog_chunk_with_limits(meta.clone(), streams, limits)?;
+    decode_gaussian_sog_chunk_range(&chunk, 0..meta.count as usize, 0)
 }
 
-/// Converts a validated splat-index range into a self-contained paged asset.
-///
-/// Only positions are expanded to `f32`; scale, quaternion, SH0 and optional
-/// palette labels remain in their source RGBA8 representation. Page offsets
-/// are local to the selected range, which also makes this suitable for
-/// Streamed SOG leaves selecting part of a source chunk.
-pub(crate) fn decode_gaussian_sog_range(
+/// Decodes all image streams for one standard SOG v2 chunk exactly once.
+/// Leaf ranges can subsequently share both the decoded images during
+/// materialization and one immutable codebook/palette allocation.
+pub(crate) fn decode_gaussian_sog_chunk(
+    meta: SogMeta,
+    streams: Vec<(String, Vec<u8>)>,
+) -> Result<DecodedGaussianSogChunk> {
+    decode_gaussian_sog_chunk_with_limits(meta, streams, SogDecodeLimits::default())
+}
+
+fn decode_gaussian_sog_chunk_with_limits(
+    meta: SogMeta,
+    streams: Vec<(String, Vec<u8>)>,
+    limits: SogDecodeLimits,
+) -> Result<DecodedGaussianSogChunk> {
+    validate_gaussian_sog_meta(&meta)?;
+    let decoded = decode_gaussian_sog_images(&meta, streams, limits)?;
+    let tables = build_sog_tables(&meta, &decoded)?;
+    Ok(DecodedGaussianSogChunk {
+        meta,
+        streams: decoded,
+        tables,
+    })
+}
+
+/// Materializes one splat-index range from a decoded chunk. `lod` is semantic
+/// metadata only; the outer Streamed SOG page key remains responsible for
+/// stable cache and GPU identity.
+pub(crate) fn decode_gaussian_sog_chunk_range(
+    chunk: &DecodedGaussianSogChunk,
+    range: Range<usize>,
+    lod: u16,
+) -> Result<GaussianAsset> {
+    decode_gaussian_sog_range_with_tables(&chunk.meta, &chunk.streams, range, lod, &chunk.tables)
+}
+
+#[cfg(test)]
+fn decode_gaussian_sog_range(
     meta: &SogMeta,
     streams: &DecodedGaussianSogStreams,
     range: Range<usize>,
+) -> Result<GaussianAsset> {
+    let tables = build_sog_tables(meta, streams)?;
+    decode_gaussian_sog_range_with_tables(meta, streams, range, 0, &tables)
+}
+
+fn decode_gaussian_sog_range_with_tables(
+    meta: &SogMeta,
+    streams: &DecodedGaussianSogStreams,
+    range: Range<usize>,
+    lod: u16,
+    tables: &Arc<GaussianSogV2Tables>,
 ) -> Result<GaussianAsset> {
     let count = meta.count as usize;
     if range.start > range.end || range.end > count {
@@ -380,7 +434,6 @@ pub(crate) fn decode_gaussian_sog_range(
     }
 
     let num_points = range.end - range.start;
-    let tables = build_sog_tables(meta, streams)?;
     let page_count = num_points.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS);
     let mut pages = Vec::new();
     pages.try_reserve_exact(page_count).map_err(|error| {
@@ -401,7 +454,8 @@ pub(crate) fn decode_gaussian_sog_range(
             source_start..source_end,
             page_index,
             point_offset,
-            Arc::clone(&tables),
+            lod,
+            Arc::clone(tables),
         )?);
     }
 
@@ -463,6 +517,7 @@ fn decode_gaussian_sog_page(
     range: Range<usize>,
     page_index: usize,
     point_offset: u64,
+    lod: u16,
     tables: Arc<GaussianSogV2Tables>,
 ) -> Result<GaussianPage> {
     let point_count = range.end - range.start;
@@ -525,7 +580,7 @@ fn decode_gaussian_sog_page(
     let encoding = GaussianSogV2Page::new(positions, point_stream, tables)
         .map(GaussianPageEncoding::SogV2Native)
         .map_err(|error| format_asset_error(format!("Invalid SOG page {page_index}: {error}")))?;
-    GaussianPage::new(page_id, point_offset, aabb_min, aabb_max, 0, encoding)
+    GaussianPage::new(page_id, point_offset, aabb_min, aabb_max, lod, encoding)
         .map_err(|error| format_asset_error(format!("Invalid SOG page {page_index}: {error}")))
 }
 

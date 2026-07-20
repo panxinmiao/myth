@@ -18,6 +18,7 @@ use crate::image::ColorSpace;
 
 /// Process-wide identity for one immutable encoded Gaussian source payload.
 static NEXT_GAUSSIAN_SOURCE_IDENTITY: AtomicU64 = AtomicU64::new(1);
+static NEXT_GAUSSIAN_TABLE_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 fn allocate_gaussian_source_identity() -> u64 {
@@ -26,6 +27,15 @@ fn allocate_gaussian_source_identity() -> u64 {
             identity.checked_add(1)
         })
         .expect("Gaussian source identity space exhausted")
+}
+
+#[inline]
+fn allocate_gaussian_table_identity() -> u64 {
+    NEXT_GAUSSIAN_TABLE_IDENTITY
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |identity| {
+            identity.checked_add(1)
+        })
+        .expect("Gaussian table identity space exhausted")
 }
 
 // ─── GPU Structures ────────────────────────────────────────────────────────
@@ -166,6 +176,65 @@ impl GaussianPageId {
     }
 }
 
+/// Stable identity of one physical source page inside a Gaussian source.
+///
+/// Static assets use their existing [`GaussianPageId`] without ambiguity.
+/// Streamed assets reserve the high bit and use the remaining 63 bits for a
+/// manifest-stable page key, so CPU cache eviction and re-decoding do not
+/// change GPU residency identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GaussianSourcePageKey(u64);
+
+impl GaussianSourcePageKey {
+    const STREAMED_BIT: u64 = 1 << 63;
+
+    /// Constructs a stable streamed-page key.
+    pub fn streamed(stable_key: u64) -> Result<Self, GaussianDataError> {
+        if stable_key & Self::STREAMED_BIT != 0 {
+            return Err(GaussianDataError::new(
+                "Gaussian streamed page key exceeds the 63-bit source-page namespace",
+            ));
+        }
+        Ok(Self(Self::STREAMED_BIT | stable_key))
+    }
+
+    /// Returns the packed key used by renderer caches and deterministic order.
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Returns the static asset-local page id, if this is a static page key.
+    #[inline]
+    #[must_use]
+    pub const fn static_page_id(self) -> Option<GaussianPageId> {
+        if self.0 & Self::STREAMED_BIT == 0 {
+            Some(GaussianPageId::new(self.0 as u32))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the manifest-stable streamed key, if this is a streamed page.
+    #[inline]
+    #[must_use]
+    pub const fn streamed_key(self) -> Option<u64> {
+        if self.0 & Self::STREAMED_BIT != 0 {
+            Some(self.0 & !Self::STREAMED_BIT)
+        } else {
+            None
+        }
+    }
+}
+
+impl From<GaussianPageId> for GaussianSourcePageKey {
+    #[inline]
+    fn from(page: GaussianPageId) -> Self {
+        Self(u64::from(page.index()))
+    }
+}
+
 /// Validation error raised while constructing a Gaussian runtime asset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GaussianDataError {
@@ -282,6 +351,7 @@ impl GaussianPackedV1Splat {
 /// Degree-aware packed f16 spherical-harmonic record table.
 #[derive(Debug)]
 pub struct GaussianShTable {
+    identity: u64,
     degree: u32,
     words_per_record: u32,
     record_count: u32,
@@ -312,11 +382,19 @@ impl GaussianShTable {
             GaussianDataError::new("Gaussian SH record count exceeds the u32 runtime ABI")
         })?;
         Ok(Self {
+            identity: allocate_gaussian_table_identity(),
             degree,
             words_per_record: words_per_record as u32,
             record_count,
             words: words.into_boxed_slice(),
         })
+    }
+
+    /// Process-unique immutable table identity used by renderer caches.
+    #[inline]
+    #[must_use]
+    pub const fn identity(&self) -> u64 {
+        self.identity
     }
 
     /// Spherical-harmonic degree represented by every record.
@@ -460,6 +538,7 @@ impl GaussianPackedV1Page {
 /// Shared SOG v2 codebooks and higher-order SH palette.
 #[derive(Debug)]
 pub struct GaussianSogV2Tables {
+    identity: u64,
     scale_codebook: Box<[f32]>,
     sh0_codebook: Box<[f32]>,
     sh_n_codebook: Box<[f32]>,
@@ -533,6 +612,7 @@ impl GaussianSogV2Tables {
         }
 
         Ok(Self {
+            identity: allocate_gaussian_table_identity(),
             scale_codebook: scale_codebook.into_boxed_slice(),
             sh0_codebook: sh0_codebook.into_boxed_slice(),
             sh_n_codebook: sh_n_codebook.into_boxed_slice(),
@@ -540,6 +620,13 @@ impl GaussianSogV2Tables {
             sh_degree,
             palette_count,
         })
+    }
+
+    /// Process-unique immutable table identity used by renderer caches.
+    #[inline]
+    #[must_use]
+    pub const fn identity(&self) -> u64 {
+        self.identity
     }
 
     /// Log-scale lookup table.
@@ -694,11 +781,20 @@ impl GaussianSogV2Page {
 pub struct GaussianLegacyPage {
     cloud: Arc<GaussianCloud>,
     range: Range<usize>,
+    table_identity: u64,
 }
 
 impl GaussianLegacyPage {
     /// Constructs and validates a page-sized range of a legacy cloud.
     pub fn new(cloud: Arc<GaussianCloud>, range: Range<usize>) -> Result<Self, GaussianDataError> {
+        Self::new_with_table_identity(cloud, range, allocate_gaussian_table_identity())
+    }
+
+    fn new_with_table_identity(
+        cloud: Arc<GaussianCloud>,
+        range: Range<usize>,
+        table_identity: u64,
+    ) -> Result<Self, GaussianDataError> {
         if cloud.num_points != cloud.gaussians.len() {
             return Err(GaussianDataError::new(format!(
                 "Legacy Gaussian count {} does not match geometry length {}",
@@ -767,7 +863,11 @@ impl GaussianLegacyPage {
                 )));
             }
         }
-        Ok(Self { cloud, range })
+        Ok(Self {
+            cloud,
+            range,
+            table_identity,
+        })
     }
 
     /// Shared legacy allocation retained by this page.
@@ -789,6 +889,13 @@ impl GaussianLegacyPage {
     #[must_use]
     pub fn sh_table(&self) -> &[GaussianSHCoefficients] {
         &self.cloud.sh_coefficients
+    }
+
+    /// Stable identity shared by pages which reference the same legacy table.
+    #[inline]
+    #[must_use]
+    pub const fn table_identity(&self) -> u64 {
+        self.table_identity
     }
 }
 
@@ -964,6 +1071,7 @@ impl GaussianPage {
 pub struct GaussianAsset {
     pages: Arc<[GaussianPage]>,
     source_identity: u64,
+    streaming_metadata: bool,
     num_points: usize,
     sh_degree: u32,
     aabb_min: Vec3,
@@ -1032,11 +1140,58 @@ impl GaussianAsset {
         Ok(Self {
             pages: pages.into(),
             source_identity: allocate_gaussian_source_identity(),
+            streaming_metadata: false,
             num_points,
             sh_degree,
             aabb_min,
             aabb_max,
             center,
+            settings,
+        })
+    }
+
+    /// Constructs the immutable metadata authority for an out-of-core source.
+    ///
+    /// Physical pages are supplied later by the streaming runtime and therefore
+    /// deliberately remain absent here. Static construction invariants in
+    /// [`Self::new`] are unchanged.
+    pub fn new_streaming_metadata(
+        logical_full_detail_points: usize,
+        sh_degree: u32,
+        aabb_min: Vec3,
+        aabb_max: Vec3,
+        settings: GaussianAssetSettings,
+    ) -> Result<Self, GaussianDataError> {
+        validate_asset_settings(settings)?;
+        if logical_full_detail_points == 0 {
+            return Err(GaussianDataError::new(
+                "Gaussian streaming metadata must describe at least one logical splat",
+            ));
+        }
+        u32::try_from(logical_full_detail_points).map_err(|_| {
+            GaussianDataError::new(
+                "Gaussian streaming logical point count exceeds the u32 runtime ABI",
+            )
+        })?;
+        if sh_degree > MAX_SH_DEGREE {
+            return Err(GaussianDataError::new(format!(
+                "Gaussian streaming SH degree {sh_degree} exceeds maximum {MAX_SH_DEGREE}"
+            )));
+        }
+        if !aabb_min.is_finite() || !aabb_max.is_finite() || !aabb_min.cmple(aabb_max).all() {
+            return Err(GaussianDataError::new(
+                "Gaussian streaming metadata has invalid axis-aligned bounds",
+            ));
+        }
+        Ok(Self {
+            pages: Arc::from([]),
+            source_identity: allocate_gaussian_source_identity(),
+            streaming_metadata: true,
+            num_points: logical_full_detail_points,
+            sh_degree,
+            aabb_min,
+            aabb_max,
+            center: aabb_min * 0.5 + aabb_max * 0.5,
             settings,
         })
     }
@@ -1068,6 +1223,7 @@ impl GaussianAsset {
             opacity_compensation: cloud.opacity_compensation,
         };
         let cloud = Arc::new(cloud);
+        let table_identity = allocate_gaussian_table_identity();
         let mut pages =
             Vec::with_capacity(cloud.gaussians.len().div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS));
         for page_start in (0..cloud.gaussians.len()).step_by(DEFAULT_GAUSSIAN_PAGE_SPLATS) {
@@ -1081,10 +1237,12 @@ impl GaussianAsset {
             }
             let page_id = u32::try_from(pages.len())
                 .map_err(|_| GaussianDataError::new("Legacy Gaussian page count exceeds u32"))?;
-            let encoding = GaussianPageEncoding::LegacyExpanded(GaussianLegacyPage::new(
-                Arc::clone(&cloud),
-                page_start..page_end,
-            )?);
+            let encoding =
+                GaussianPageEncoding::LegacyExpanded(GaussianLegacyPage::new_with_table_identity(
+                    Arc::clone(&cloud),
+                    page_start..page_end,
+                    table_identity,
+                )?);
             pages.push(GaussianPage::new(
                 GaussianPageId::new(page_id),
                 page_start as u64,
@@ -1114,6 +1272,13 @@ impl GaussianAsset {
     #[must_use]
     pub const fn source_identity(&self) -> u64 {
         self.source_identity
+    }
+
+    /// Whether this value is metadata for a separately managed streamed source.
+    #[inline]
+    #[must_use]
+    pub const fn is_streaming_metadata(&self) -> bool {
+        self.streaming_metadata
     }
 
     /// Total number of source splats across all pages.
@@ -1167,6 +1332,7 @@ impl GaussianAsset {
         Ok(Self {
             pages: Arc::clone(&self.pages),
             source_identity: self.source_identity,
+            streaming_metadata: self.streaming_metadata,
             num_points: self.num_points,
             sh_degree: self.sh_degree,
             aabb_min: self.aabb_min,
@@ -1208,7 +1374,7 @@ impl GaussianAsset {
             match page.encoding() {
                 GaussianPageEncoding::LegacyExpanded(page) => {
                     let cloud = page.cloud();
-                    let identity = Arc::as_ptr(cloud) as usize;
+                    let identity = page.table_identity();
                     if legacy_clouds.insert(identity) {
                         bytes += cloud.gaussians.len() * std::mem::size_of::<GaussianSplat>();
                         bytes += cloud.sh_coefficients.len()
@@ -1217,14 +1383,14 @@ impl GaussianAsset {
                 }
                 GaussianPageEncoding::MythPackedV1(page) => {
                     bytes += page.resident_unique_bytes();
-                    let identity = Arc::as_ptr(page.sh_table()) as usize;
+                    let identity = page.sh_table().identity();
                     if packed_tables.insert(identity) {
                         bytes += page.sh_table().resident_bytes();
                     }
                 }
                 GaussianPageEncoding::SogV2Native(page) => {
                     bytes += page.resident_unique_bytes();
-                    let identity = Arc::as_ptr(page.tables()) as usize;
+                    let identity = page.tables().identity();
                     if sog_tables.insert(identity) {
                         bytes += page.tables().resident_bytes();
                     }
@@ -1240,6 +1406,11 @@ impl GaussianAsset {
     /// defeats the runtime memory model and must not be used as a render upload
     /// path for large assets.
     pub fn expand_for_reference(&self) -> Result<GaussianCloud, GaussianDataError> {
+        if self.streaming_metadata {
+            return Err(GaussianDataError::new(
+                "Gaussian streaming metadata has no resident pages to expand",
+            ));
+        }
         let mut gaussians = Vec::with_capacity(self.num_points);
         let mut sh_coefficients = Vec::new();
         let mut legacy_sh_bases = HashMap::new();
@@ -1249,7 +1420,7 @@ impl GaussianAsset {
             match page.encoding() {
                 GaussianPageEncoding::LegacyExpanded(page) => {
                     let cloud = page.cloud();
-                    let identity = Arc::as_ptr(cloud) as usize;
+                    let identity = page.table_identity();
                     let sh_base = if let Some(&base) = legacy_sh_bases.get(&identity) {
                         base
                     } else {
@@ -1272,7 +1443,7 @@ impl GaussianAsset {
                 GaussianPageEncoding::MythPackedV1(packed) => {
                     let table = packed.sh_table();
                     let stride = table.words_per_record() as usize;
-                    let identity = Arc::as_ptr(table) as usize;
+                    let identity = table.identity();
                     let sh_base = if let Some(&base) = packed_sh_bases.get(&identity) {
                         base
                     } else {

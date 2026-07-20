@@ -22,3 +22,8 @@ pub use spz::load_gaussian_spz;
 pub mod sog;
 #[cfg(feature = "gaussian-sog")]
 pub use sog::load_gaussian_sog;
+
+#[cfg(feature = "gaussian-sog")]
+pub mod streamed_sog;
+#[cfg(feature = "gaussian-sog")]
+pub use streamed_sog::{StreamedSogManifest, parse_streamed_sog_manifest};

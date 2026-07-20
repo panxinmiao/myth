@@ -21,6 +21,8 @@ pub(crate) mod test_support;
 
 pub use core::{GpuDrivenCapabilities, GpuDrivenTier};
 pub use renderer::Renderer;
+#[cfg(feature = "gaussian-sog")]
+pub use settings::GaussianStreamingSettings;
 pub use settings::{
     ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
 };

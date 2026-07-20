@@ -1,7 +1,7 @@
 //! [gallery]
 //! name = "3D Gaussian Splatting Viewer"
 //! category = "Gaussian Splatting"
-//! description = "Interactive 3DGS viewer with a bundled startup cloud and custom NPZ/PLY/SPZ/SOG loading."
+//! description = "Interactive 3DGS viewer with static and streamed Gaussian asset loading."
 //! order = 520
 //! features = ["3dgs", "gaussian-npz", "gaussian-spz", "gaussian-sog"]
 //!
@@ -13,8 +13,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use myth::GaussianCloudHandle;
 use myth::prelude::*;
+use myth::{GaussianAsset, GaussianCloudHandle};
 use myth_dev_utils::FpsCounter;
 use myth_egui::{UiPass, UiPassNode, egui};
 use winit::event::WindowEvent;
@@ -25,6 +25,16 @@ const ASSET_PATH: &str = match option_env!("MYTH_ASSET_PATH") {
 };
 
 const DEFAULT_CLOUD_NAME: &str = "point_cloud.npz";
+
+#[cfg(not(target_arch = "wasm32"))]
+const CLOUD_PICKER_LABEL: &str = "Open .npz / .ply / .spz / .sog / lod-meta.json...";
+#[cfg(target_arch = "wasm32")]
+const CLOUD_PICKER_LABEL: &str = "Open .npz / .ply / .spz / .sog...";
+
+#[cfg(not(target_arch = "wasm32"))]
+const CLOUD_FILTER_EXTENSIONS: &[&str] = &["npz", "ply", "spz", "sog", "json"];
+#[cfg(target_arch = "wasm32")]
+const CLOUD_FILTER_EXTENSIONS: &[&str] = &["npz", "ply", "spz", "sog"];
 
 #[derive(Debug, Clone)]
 enum LoadingState {
@@ -59,6 +69,13 @@ impl CloudFormat {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn from_path(path: &Path) -> Option<Self> {
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("lod-meta.json"))
+        {
+            return Some(Self::Sog);
+        }
         path.extension()
             .and_then(|ext| ext.to_str())
             .and_then(Self::from_name)
@@ -270,10 +287,10 @@ impl GaussianSplattingDemo {
         }
 
         if let Some((name, handle)) = self.pending_cloud.clone() {
-            if assets.gaussian_clouds.get(handle).is_some() {
+            if let Some(asset) = assets.gaussian_clouds.get(handle) {
                 self.pending_cloud = None;
                 self.loading_state = LoadingState::Idle;
-                self.apply_loaded_cloud(scene, name, handle);
+                self.apply_loaded_cloud(scene, name, handle, &asset);
             } else if let Some(error) = assets.gaussian_clouds.get_error(handle) {
                 self.pending_cloud = None;
                 self.loading_state =
@@ -282,8 +299,25 @@ impl GaussianSplattingDemo {
         }
     }
 
-    fn apply_loaded_cloud(&mut self, scene: &mut Scene, name: String, handle: GaussianCloudHandle) {
+    fn apply_loaded_cloud(
+        &mut self,
+        scene: &mut Scene,
+        name: String,
+        handle: GaussianCloudHandle,
+        asset: &GaussianAsset,
+    ) {
         scene.set_gaussian_cloud(self.cloud_node, handle);
+        let center = asset.center();
+        let target = Vec3::new(center.x, -center.y, -center.z);
+        let radius = asset.scene_extent().max(0.1);
+        let camera_position = target + Vec3::new(0.0, radius * 0.15, radius * 2.8);
+        if let Some(camera_node) = scene.active_camera {
+            scene
+                .edit_node(camera_node)
+                .set_position(camera_position.x, camera_position.y, camera_position.z)
+                .look_at(target);
+            self.controls = OrbitControls::new(camera_position, target);
+        }
         self.current_cloud_name = Some(name);
     }
 
@@ -294,7 +328,7 @@ impl GaussianSplattingDemo {
             .show(ctx, |ui| {
                 ui.label("Bundled startup cloud: examples/assets/3dgs/point_cloud.npz");
 
-                if ui.button("Open .npz / .ply / .spz / .sog...").clicked() {
+                if ui.button(CLOUD_PICKER_LABEL).clicked() {
                     self.open_cloud_file(assets.clone());
                 }
 
@@ -317,6 +351,10 @@ impl GaussianSplattingDemo {
                 ui.separator();
                 ui.label("Orbit: drag mouse");
                 ui.label("Zoom: mouse wheel / touchpad");
+                #[cfg(not(target_arch = "wasm32"))]
+                ui.label("You can also drag a static Gaussian asset or Streamed SOG lod-meta.json into the window.");
+
+                #[cfg(target_arch = "wasm32")]
                 ui.label("You can also drag a .npz, .ply, .spz, or .sog file into the window.");
 
                 #[cfg(target_arch = "wasm32")]
@@ -329,7 +367,7 @@ impl GaussianSplattingDemo {
 
         execute_future(async move {
             let file = rfd::AsyncFileDialog::new()
-                .add_filter("3D Gaussian Splatting", &["npz", "ply", "spz", "sog"])
+                .add_filter("3D Gaussian Splatting", CLOUD_FILTER_EXTENSIONS)
                 .pick_file()
                 .await;
 
@@ -361,7 +399,7 @@ impl GaussianSplattingDemo {
             painter.text(
                 screen_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop .npz / .ply / .spz / .sog file here",
+                "Drop a Gaussian asset or lod-meta.json here",
                 egui::FontId::proportional(28.0),
                 egui::Color32::WHITE,
             );

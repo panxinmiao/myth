@@ -22,7 +22,7 @@ Myth is modular, and many heavyweight capabilities are hidden behind feature fla
 * `3dgs`: Enable 3D Gaussian Splatting rendering support
 * `gaussian-npz`: Load compressed NPZ-format Gaussian point clouds
 * `gaussian-spz`: Load SPZ v4 Gaussian point clouds
-* `gaussian-sog`: Load static PlayCanvas / SuperSplat SOG v2 assets
+* `gaussian-sog`: Load static SOG v2 assets and streamed `lod-meta.json` scenes from PlayCanvas / SuperSplat
 * `debug_view`: Enable debug views and the render-graph inspector tooling
 :::
 

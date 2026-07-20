@@ -6,6 +6,8 @@
 //! various formats (glTF, textures, HDR), and scene prefab/instantiation
 //! helpers.
 
+#[cfg(feature = "gaussian-sog")]
+pub mod gaussian_stream;
 pub mod handle;
 pub mod io;
 pub mod loaders;

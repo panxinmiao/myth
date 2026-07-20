@@ -15,10 +15,12 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "gaussian-sog"))]
 use glam::Vec3;
 use glam::{Mat4, Vec3A};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "gaussian-sog")]
+use rustc_hash::FxHashSet;
 
 use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::{CommonSampler, GlobalStateKey, Tracked};
@@ -35,13 +37,26 @@ use crate::graph::gaussian_render_domain::{
     GaussianResidencyTelemetry, GaussianSharedTableIdentity, GaussianSourceKind,
     ResolvedGaussianResidencyPolicy,
 };
+#[cfg(feature = "gaussian-sog")]
+use crate::graph::gaussian_streaming::{
+    GaussianStreamingPolicy, GaussianStreamingSceneInput, GaussianStreamingView,
+    plan_streamed_sog_scene_lods,
+};
 use crate::pipeline::{
     ColorTargetKey, ComputePipelineId, ComputePipelineKey, DepthStencilKey, FullscreenPipelineKey,
     MultisampleKey, PipelineCache, RenderPipelineId, ShaderCompilationOptions, ShaderManager,
     ShaderSource,
 };
+#[cfg(feature = "gaussian-sog")]
+use crate::settings::GaussianStreamingSettings;
 use crate::settings::{GaussianResidencyPolicy, GaussianResidencyStats};
 use myth_assets::AssetServer;
+#[cfg(feature = "gaussian-sog")]
+use myth_assets::gaussian_stream::{
+    GaussianStreamLodDemand, GaussianStreamPayloadId, GaussianStreamSnapshot,
+};
+#[cfg(feature = "gaussian-sog")]
+use myth_assets::loaders::streamed_sog::{StreamedSogLeaf, StreamedSogRange, StreamedSogRangeId};
 use myth_resources::GaussianCloudHandle;
 #[cfg(test)]
 use myth_resources::gaussian_splat::{
@@ -49,10 +64,12 @@ use myth_resources::gaussian_splat::{
 };
 use myth_resources::gaussian_splat::{
     GaussianAsset, GaussianLegacyPage, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
-    GaussianPageEncoding, GaussianPageId, GaussianSHCoefficients, GaussianSogV2Page, GaussianSplat,
-    Splat2D,
+    GaussianPageEncoding, GaussianPageId, GaussianSHCoefficients, GaussianSogV2Page,
+    GaussianSourcePageKey, GaussianSplat, Splat2D,
 };
 use myth_resources::image::ColorSpace;
+#[cfg(feature = "gaussian-sog")]
+use myth_scene::NodeHandle;
 use myth_scene::RenderCamera;
 
 const PREPROCESS_WG_SIZE: u32 = 256;
@@ -84,6 +101,15 @@ const SPLAT_VERTEX_COUNT: u32 = 4;
 const SORT_DISPATCH_INDIRECT_OFFSET: u64 = std::mem::size_of::<[u32; 3]>() as u64;
 const GS_ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+#[cfg(feature = "gaussian-sog")]
+const STREAMED_EVALUATION_INTERVAL_FRAMES: u64 = 10;
+#[cfg(feature = "gaussian-sog")]
+const STREAMED_CAMERA_MOVE_THRESHOLD: f32 = 1.0;
+#[cfg(feature = "gaussian-sog")]
+const STREAMED_FOV_RELATIVE_THRESHOLD: f32 = 0.02;
+#[cfg(feature = "gaussian-sog")]
+const STREAMED_INSTANCE_STATE_TTL_FRAMES: u64 = 600;
+
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_ACTIVE_SPLAT_BUDGET: usize = 4_000_000;
 #[cfg(target_arch = "wasm32")]
@@ -112,6 +138,18 @@ struct GpuRenderSettings {
     model_matrix: [f32; 16],
     model_inv_matrix: [f32; 16],
 }
+
+/// Per-instance, per-frame selection for one immutable source page.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuPageDispatch {
+    source_start: u32,
+    source_count: u32,
+    selected_count: u32,
+    _pad: u32,
+}
+
+const GPU_PAGE_DISPATCH_SIZE: u64 = std::mem::size_of::<GpuPageDispatch>() as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -384,6 +422,357 @@ fn active_splat_capacity(device: &wgpu::Device, total_splats: usize) -> usize {
         .max(1)
 }
 
+#[cfg(feature = "gaussian-sog")]
+fn streaming_policy_from_settings(
+    settings: GaussianStreamingSettings,
+) -> Option<GaussianStreamingPolicy> {
+    (settings.lod_base_distance.is_finite()
+        && settings.lod_base_distance > 0.0
+        && settings.lod_multiplier.is_finite()
+        && settings.lod_multiplier >= 1.2
+        && settings.behind_penalty.is_finite()
+        && settings.behind_penalty >= 1.0)
+        .then_some(GaussianStreamingPolicy {
+            lod_base_distance: settings.lod_base_distance,
+            lod_multiplier: settings.lod_multiplier,
+            behind_penalty: settings.behind_penalty,
+            splat_budget: settings.scene_splat_budget,
+        })
+}
+
+#[inline]
+fn gaussian_source_kind(page: &GaussianPage) -> GaussianSourceKind {
+    match page.encoding() {
+        GaussianPageEncoding::LegacyExpanded(_) => GaussianSourceKind::LegacyExpanded,
+        GaussianPageEncoding::MythPackedV1(_) => GaussianSourceKind::MythPackedV1,
+        GaussianPageEncoding::SogV2Native(_) => GaussianSourceKind::SogV2Native,
+    }
+}
+
+#[inline]
+fn dispatch_source_asset<'a>(
+    frame_cloud: &'a GaussianFrameCloud,
+    plan: &GaussianPageDispatchPlan,
+) -> &'a GaussianAsset {
+    #[cfg(not(feature = "gaussian-sog"))]
+    let _ = plan;
+    #[cfg(feature = "gaussian-sog")]
+    if frame_cloud.stream.is_some() {
+        return frame_cloud.stream_payload_asset(plan.stream_payload_index);
+    }
+    &frame_cloud.asset
+}
+
+#[inline]
+fn dispatch_source_page<'a>(
+    frame_cloud: &'a GaussianFrameCloud,
+    plan: &GaussianPageDispatchPlan,
+) -> &'a GaussianPage {
+    #[cfg(feature = "gaussian-sog")]
+    if frame_cloud.stream.is_some() {
+        return frame_cloud.stream_page(plan.stream_payload_index, plan.frame_page_index);
+    }
+    &frame_cloud.asset.pages()[plan.frame_page_index as usize]
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn streamed_instance_view(
+    model_matrix: Mat4,
+    camera: &RenderCamera,
+) -> Option<(Mat4, GaussianStreamingView)> {
+    // The preprocess shader maps original COLMAP/SOG coordinates with
+    // `(x, -y, -z)` before applying the scene-node transform. LOD distance and
+    // leaf culling must use exactly the same source-to-world transform.
+    let source_to_world = model_matrix * Mat4::from_scale(Vec3::new(1.0, -1.0, -1.0));
+    let determinant = source_to_world.determinant();
+    if !source_to_world.is_finite() || !determinant.is_finite() || determinant.abs() <= 1e-12 {
+        return None;
+    }
+    let world_to_source = source_to_world.inverse();
+    let camera_world = camera.view_matrix.inverse();
+    let world_forward = camera_world.transform_vector3(-Vec3::Z).normalize_or_zero();
+    let source_forward = world_to_source
+        .transform_vector3(world_forward)
+        .normalize_or_zero();
+    if source_forward == Vec3::ZERO {
+        return None;
+    }
+
+    let projection = camera.unjittered_projection;
+    let tan_half_horizontal_fov = projection.x_axis.x.abs().recip();
+    let tan_half_vertical_fov = projection.y_axis.y.abs().recip();
+    let uniform_scale = source_to_world
+        .x_axis
+        .truncate()
+        .length()
+        .max(source_to_world.y_axis.truncate().length())
+        .max(source_to_world.z_axis.truncate().length());
+    if !tan_half_horizontal_fov.is_finite()
+        || !tan_half_vertical_fov.is_finite()
+        || !uniform_scale.is_finite()
+        || tan_half_horizontal_fov <= 0.0
+        || tan_half_vertical_fov <= 0.0
+        || uniform_scale <= 0.0
+    {
+        return None;
+    }
+
+    let camera_position = Vec3::from(camera.position);
+    let view = GaussianStreamingView {
+        position: world_to_source.transform_point3(camera_position),
+        forward: source_forward,
+        tan_half_vertical_fov,
+        tan_half_horizontal_fov,
+        uniform_scale,
+    };
+    Some((source_to_world, view))
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn streamed_leaf_visibility(
+    snapshot: &GaussianStreamSnapshot,
+    source_to_world: Mat4,
+    camera: &RenderCamera,
+) -> Vec<bool> {
+    snapshot
+        .manifest()
+        .leaves()
+        .iter()
+        .map(|leaf| {
+            let (min, max) = transformed_streamed_bounds(leaf.bounds(), source_to_world);
+            camera.frustum.intersects_box(min, max)
+        })
+        .collect()
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn transformed_streamed_bounds(
+    bounds: myth_assets::loaders::streamed_sog::StreamedSogBounds,
+    transform: Mat4,
+) -> (Vec3, Vec3) {
+    let source_min = Vec3::from(bounds.min());
+    let source_max = Vec3::from(bounds.max());
+    let mut world_min = Vec3::splat(f32::INFINITY);
+    let mut world_max = Vec3::splat(f32::NEG_INFINITY);
+    for x in [source_min.x, source_max.x] {
+        for y in [source_min.y, source_max.y] {
+            for z in [source_min.z, source_max.z] {
+                let corner = transform.transform_point3(Vec3::new(x, y, z));
+                world_min = world_min.min(corner);
+                world_max = world_max.max(corner);
+            }
+        }
+    }
+    (world_min, world_max)
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn streamed_model_signature(model: Mat4) -> [u32; 16] {
+    model.to_cols_array().map(f32::to_bits)
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn streamed_evaluation_required(
+    state: Option<&StreamedGaussianInstanceState>,
+    pending: &PendingStreamedInstance,
+    asset_version: u32,
+    leaf_count: usize,
+    policy: GaussianStreamingPolicy,
+    camera_position: Vec3,
+    frame_epoch: u64,
+) -> bool {
+    let Some(cache) = state.and_then(|state| state.evaluation.as_ref()) else {
+        return true;
+    };
+    if cache.asset_version != asset_version
+        || cache.model_signature != streamed_model_signature(pending.model_matrix)
+        || cache.policy != policy
+        || cache.leaves.len() != leaf_count
+    {
+        return true;
+    }
+    let camera_moved =
+        cache.camera_position.distance(camera_position) > STREAMED_CAMERA_MOVE_THRESHOLD;
+    let relative_change = |current: f32, previous: f32| {
+        (current - previous).abs() / previous.abs().max(f32::EPSILON)
+            > STREAMED_FOV_RELATIVE_THRESHOLD
+    };
+    let camera_changed = camera_moved
+        || relative_change(
+            pending.view.tan_half_vertical_fov,
+            cache.tan_half_vertical_fov,
+        )
+        || relative_change(
+            pending.view.tan_half_horizontal_fov,
+            cache.tan_half_horizontal_fov,
+        );
+    camera_changed
+        || frame_epoch.saturating_sub(cache.frame_epoch) >= STREAMED_EVALUATION_INTERVAL_FRAMES
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn streamed_transition_candidate(
+    state: StreamedLeafState,
+    leaf: &StreamedSogLeaf,
+    desired: StreamedSogRangeId,
+) -> Option<StreamedSogRangeId> {
+    let Some(active) = state.active else {
+        return leaf.coarsest_lod().map(StreamedSogRange::id);
+    };
+    if active == desired {
+        return None;
+    }
+    if desired.lod_level() < active.lod_level() {
+        return (0..active.lod_level())
+            .rev()
+            .find_map(|lod| leaf.lod(lod))
+            .map(StreamedSogRange::id);
+    }
+    Some(desired)
+}
+
+/// Updates one leaf exactly once for the frame. A completed target becomes
+/// active now, but a subsequent finer target is deliberately deferred until
+/// the next call/frame.
+#[cfg(feature = "gaussian-sog")]
+fn update_streamed_leaf_state(
+    state: &mut StreamedLeafState,
+    leaf: &StreamedSogLeaf,
+    desired: StreamedSogRangeId,
+    target_is_ready: impl FnOnce(StreamedSogRangeId) -> bool,
+) {
+    let candidate = streamed_transition_candidate(*state, leaf, desired);
+    if state.target != candidate {
+        state.target = candidate;
+    }
+    if let Some(target) = state.target
+        && target_is_ready(target)
+    {
+        state.active = Some(target);
+        state.target = None;
+        state.active_gpu_valid = true;
+    }
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn streamed_ready_fallback(
+    leaf: &StreamedSogLeaf,
+    active: StreamedSogRangeId,
+    mut is_ready: impl FnMut(StreamedSogRangeId) -> bool,
+) -> Option<StreamedSogRangeId> {
+    // Prefer the nearest coarser representation. The final reverse scan also
+    // handles sparse/non-monotonic manifests defensively; validated streamed
+    // sources normally keep the coarsest bootstrap range CPU-ready.
+    for lod in active.lod_level() + 1..leaf.lods().len() as u32 {
+        if let Some(range) = leaf.lod(lod)
+            && is_ready(range.id())
+        {
+            return Some(range.id());
+        }
+    }
+    leaf.lods()
+        .iter()
+        .rev()
+        .flatten()
+        .map(|range| range.id())
+        .find(|range| *range != active && is_ready(*range))
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn streamed_payload_is_gpu_resident(
+    snapshot: &GaussianStreamSnapshot,
+    id: GaussianStreamPayloadId,
+    residency: &GaussianRenderAttemptView<GaussianGpuPage>,
+    handle: GaussianCloudHandle,
+) -> bool {
+    snapshot.payload(id).is_some_and(|payload| {
+        payload
+            .pages()
+            .all(|segment| residency.page(handle, segment.key()).is_some())
+    })
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn append_streamed_payload_segments(
+    snapshot: &GaussianStreamSnapshot,
+    id: GaussianStreamPayloadId,
+    output: &mut Vec<StreamedPagePlan>,
+) {
+    let Some(payload_index) = snapshot.payload_index(id) else {
+        return;
+    };
+    let payload_index =
+        u32::try_from(payload_index).expect("Gaussian stream payload index exceeds u32");
+    let payload = snapshot
+        .payload_at(payload_index as usize)
+        .expect("indexed Gaussian stream payload vanished");
+    for segment in payload.pages() {
+        output.push(StreamedPagePlan {
+            payload_index,
+            page_index: segment.physical_page_index(),
+            source_page_key: segment.key(),
+            point_count: u32::try_from(segment.page().point_count())
+                .expect("Gaussian physical stream page exceeds u32"),
+            source_start: segment.source_start(),
+            source_count: segment.count(),
+            selected_count: 0,
+            source_kind: gaussian_source_kind(segment.page()),
+        });
+    }
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn merge_streamed_active_segments(mut pages: Vec<StreamedPagePlan>) -> Vec<StreamedPagePlan> {
+    pages.sort_unstable_by(|left, right| {
+        (left.source_page_key, left.source_start).cmp(&(right.source_page_key, right.source_start))
+    });
+    let mut merged: Vec<StreamedPagePlan> = Vec::with_capacity(pages.len());
+    for page in pages {
+        if let Some(previous) = merged.last_mut()
+            && previous.source_page_key == page.source_page_key
+        {
+            let previous_end = previous
+                .source_start
+                .checked_add(previous.source_count)
+                .expect("Gaussian stream segment end overflowed u32");
+            let page_end = page
+                .source_start
+                .checked_add(page.source_count)
+                .expect("Gaussian stream segment end overflowed u32");
+            if page.source_start <= previous_end {
+                debug_assert_eq!(previous.point_count, page.point_count);
+                debug_assert_eq!(previous.source_kind, page.source_kind);
+                previous.source_count = previous_end.max(page_end) - previous.source_start;
+                continue;
+            }
+        }
+        merged.push(page);
+    }
+    merged
+}
+
+#[cfg(feature = "gaussian-sog")]
+#[derive(Clone, Copy, Default)]
+struct StreamDemandAccumulator {
+    references: u32,
+    priority: f32,
+}
+
+#[cfg(feature = "gaussian-sog")]
+fn add_stream_demand(
+    demands: &mut FxHashMap<
+        GaussianCloudHandle,
+        FxHashMap<StreamedSogRangeId, StreamDemandAccumulator>,
+    >,
+    handle: GaussianCloudHandle,
+    range: StreamedSogRangeId,
+    priority: f32,
+) {
+    let demand = demands.entry(handle).or_default().entry(range).or_default();
+    demand.references = demand.references.saturating_add(1);
+    demand.priority = demand.priority.max(priority);
+}
+
 /// Whether fully active indexed PackedV1 pages can share one GPU dispatch.
 ///
 /// This fast path coalesces all CPU pages into one upload/residency unit when
@@ -451,6 +840,37 @@ fn page_active_splat_count(
     let start = u64::from(point_offset) * capacity / total;
     let end = (u64::from(point_offset) + u64::from(point_count)) * capacity / total;
     u32::try_from(end - start).expect("Gaussian page active count exceeds u32")
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    debug_assert!(alignment > 0);
+    value.div_ceil(alignment) * alignment
+}
+
+fn pack_page_dispatch_settings<I>(dispatches: I, stride: u64) -> Vec<u8>
+where
+    I: ExactSizeIterator<Item = (u32, u32, u32)>,
+{
+    let packed_size = stride
+        .checked_mul(dispatches.len() as u64)
+        .and_then(|size| usize::try_from(size).ok())
+        .expect("Gaussian page dispatch settings exceed host capacity");
+    let mut packed = vec![0u8; packed_size];
+    for (index, (source_start, source_count, selected_count)) in dispatches.enumerate() {
+        let offset = usize::try_from(stride)
+            .expect("Gaussian page dispatch stride exceeds host capacity")
+            .checked_mul(index)
+            .expect("Gaussian page dispatch offset overflowed usize");
+        let settings = GpuPageDispatch {
+            source_start,
+            source_count,
+            selected_count,
+            _pad: 0,
+        };
+        packed[offset..offset + std::mem::size_of::<GpuPageDispatch>()]
+            .copy_from_slice(bytemuck::bytes_of(&settings));
+    }
+    packed
 }
 
 /// Builds a bounded page-local appearance table for an indexed packed page.
@@ -537,10 +957,108 @@ struct GaussianCloudPlan {
 struct GaussianPageDispatchPlan {
     cloud_plan_index: u32,
     asset_index: u32,
-    page_index: u32,
+    /// Frame-owner lookup. This is deliberately distinct from residency key.
+    frame_page_index: u32,
+    #[cfg(feature = "gaussian-sog")]
+    /// Index into the frame's exact streamed payload snapshot. Static pages do
+    /// not consult this field.
+    stream_payload_index: u32,
+    source_page_key: GaussianSourcePageKey,
     batched: bool,
     source_kind: GaussianSourceKind,
+    /// Full physical page size used to validate/reuse its resident GPU buffer.
     point_count: u32,
+    /// Page-local interval consumed by this dispatch. A zero count is a pure
+    /// residency prefetch and is never executed.
+    source_start: u32,
+    source_count: u32,
+    selected_count: u32,
+}
+
+#[cfg(feature = "gaussian-sog")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StreamedGaussianInstanceKey {
+    scene_id: u32,
+    camera_id: u128,
+    node_handle: NodeHandle,
+    handle: GaussianCloudHandle,
+    source_identity: u64,
+}
+
+#[cfg(feature = "gaussian-sog")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StreamedLeafState {
+    active: Option<StreamedSogRangeId>,
+    target: Option<StreamedSogRangeId>,
+    active_gpu_valid: bool,
+}
+
+#[cfg(feature = "gaussian-sog")]
+#[derive(Debug, Default)]
+struct StreamedGaussianInstanceState {
+    leaves: Vec<StreamedLeafState>,
+    environment_active: bool,
+    last_seen_epoch: u64,
+    evaluation: Option<StreamedEvaluationCache>,
+}
+
+#[cfg(feature = "gaussian-sog")]
+#[derive(Clone, Copy, Debug)]
+struct CachedStreamedLeafSelection {
+    visible: bool,
+    desired: Option<StreamedSogRangeId>,
+    world_distance: f32,
+}
+
+#[cfg(feature = "gaussian-sog")]
+#[derive(Debug)]
+struct StreamedEvaluationCache {
+    frame_epoch: u64,
+    asset_version: u32,
+    model_signature: [u32; 16],
+    camera_position: Vec3,
+    tan_half_vertical_fov: f32,
+    tan_half_horizontal_fov: f32,
+    policy: GaussianStreamingPolicy,
+    leaves: Vec<CachedStreamedLeafSelection>,
+}
+
+#[cfg(feature = "gaussian-sog")]
+#[derive(Debug, Default)]
+struct StreamedSceneEvaluationState {
+    instance_keys: FxHashSet<StreamedGaussianInstanceKey>,
+    static_splat_count: u64,
+    last_seen_epoch: u64,
+}
+
+#[cfg(feature = "gaussian-sog")]
+struct PendingStreamedInstance {
+    key: StreamedGaussianInstanceKey,
+    asset_index: u32,
+    model_matrix: Mat4,
+    source_to_world: Mat4,
+    view: GaussianStreamingView,
+    distance_sq: f32,
+}
+
+#[cfg(feature = "gaussian-sog")]
+#[derive(Clone, Copy)]
+struct StreamedPagePlan {
+    payload_index: u32,
+    page_index: u32,
+    source_page_key: GaussianSourcePageKey,
+    point_count: u32,
+    source_start: u32,
+    source_count: u32,
+    selected_count: u32,
+    source_kind: GaussianSourceKind,
+}
+
+struct OrderedGaussianPlan {
+    plan: GaussianCloudPlan,
+    distance_sq: f32,
+    #[cfg(feature = "gaussian-sog")]
+    streamed_pages: Option<Vec<StreamedPagePlan>>,
 }
 
 #[derive(Clone)]
@@ -556,6 +1074,7 @@ pub(crate) struct GaussianExtract {
     page_plans: Vec<GaussianPageDispatchPlan>,
     composite_settings: GpuCompositeSettings,
     sort_config: GaussianSortConfig,
+    page_dispatch_stride: u64,
 }
 
 #[cfg(test)]
@@ -580,6 +1099,7 @@ pub(crate) struct GaussianSnapshot<'a> {
     page_plans: &'a [GaussianPageDispatchPlan],
     composite_settings: GpuCompositeSettings,
     sort_config: GaussianSortConfig,
+    page_dispatch_stride: u64,
     global_state_key: GlobalStateKey,
 }
 
@@ -620,6 +1140,7 @@ struct CloudComputeState {
 #[derive(Clone, Copy)]
 struct PageComputeState {
     plan: GaussianPageDispatchPlan,
+    dispatch_dynamic_offset: u32,
     preprocess_bg1: Option<PreparedBindGroupId>,
 }
 
@@ -658,6 +1179,14 @@ pub struct GaussianSplattingFeature {
     render: GaussianRenderResources,
     composite: GaussianCompositeResources,
     mixed_color_space_warned: bool,
+    #[cfg(feature = "gaussian-sog")]
+    streaming_policy: GaussianStreamingPolicy,
+    #[cfg(feature = "gaussian-sog")]
+    streaming_policy_warning_emitted: bool,
+    #[cfg(feature = "gaussian-sog")]
+    streamed_instances: FxHashMap<StreamedGaussianInstanceKey, StreamedGaussianInstanceState>,
+    #[cfg(feature = "gaussian-sog")]
+    streamed_scenes: FxHashMap<(u32, u128), StreamedSceneEvaluationState>,
 }
 
 #[cfg(test)]
@@ -707,7 +1236,27 @@ impl GaussianSplattingFeature {
                 composite_layout: None,
             },
             mixed_color_space_warned: false,
+            #[cfg(feature = "gaussian-sog")]
+            streaming_policy: streaming_policy_from_settings(GaussianStreamingSettings::default())
+                .expect("default Gaussian streaming settings must be valid"),
+            #[cfg(feature = "gaussian-sog")]
+            streaming_policy_warning_emitted: false,
+            #[cfg(feature = "gaussian-sog")]
+            streamed_instances: FxHashMap::default(),
+            #[cfg(feature = "gaussian-sog")]
+            streamed_scenes: FxHashMap::default(),
         }
+    }
+
+    #[cfg(feature = "gaussian-sog")]
+    #[must_use]
+    pub(crate) fn with_policies(
+        residency: GaussianResidencyPolicy,
+        streaming: GaussianStreamingSettings,
+    ) -> Self {
+        let mut feature = Self::with_residency_policy(residency);
+        feature.set_streaming_policy(streaming);
+        feature
     }
 
     /// Captures only graph-shaping metadata plus exact-version Arc owners.
@@ -719,12 +1268,36 @@ impl GaussianSplattingFeature {
         assets: &AssetServer,
         camera: &RenderCamera,
         device: &wgpu::Device,
+        residency: &GaussianRenderAttemptView<GaussianGpuPage>,
+        frame_epoch: u64,
     ) -> Option<GaussianExtract> {
+        #[cfg(not(feature = "gaussian-sog"))]
+        let _ = (residency, frame_epoch);
+        #[cfg(feature = "gaussian-sog")]
+        {
+            // This call is authoritative even when the scene contains no
+            // visible streamed instance. Repeating it for another view in the
+            // same renderer frame is intentionally idempotent.
+            let _ = assets.begin_gaussian_stream_demand_epoch(frame_epoch);
+            self.streamed_instances.retain(|_, state| {
+                frame_epoch.saturating_sub(state.last_seen_epoch)
+                    <= STREAMED_INSTANCE_STATE_TTL_FRAMES
+            });
+            self.streamed_scenes.retain(|_, state| {
+                frame_epoch.saturating_sub(state.last_seen_epoch)
+                    <= STREAMED_INSTANCE_STATE_TTL_FRAMES
+            });
+        }
+
         let sort_config = GaussianSortConfig::for_device(device);
         let limits = device.limits();
         let mut frame_assets = Vec::new();
         let mut asset_indices = FxHashMap::default();
-        let mut ordered_plans = Vec::new();
+        let mut ordered_plans: Vec<OrderedGaussianPlan> = Vec::new();
+        #[cfg(feature = "gaussian-sog")]
+        let mut pending_streamed = Vec::new();
+        #[cfg(feature = "gaussian-sog")]
+        let mut static_splat_count = 0_u64;
 
         for instance in scene.gaussian_instances() {
             if !instance.visible {
@@ -734,37 +1307,95 @@ impl GaussianSplattingFeature {
             // Capture one exact asset version per handle for the whole graph.
             // A concurrent replacement between two instances must not make one
             // frame contain two versions that compete for the same cache slot.
-            let (asset_index, cloud) = if let Some(&index) = asset_indices.get(&cloud_handle) {
-                let captured: &GaussianFrameCloud = &frame_assets[index as usize];
-                (index, captured.asset.clone())
+            let asset_index = if let Some(&index) = asset_indices.get(&cloud_handle) {
+                index
             } else {
                 let Some((cloud, version)) = assets.gaussian_clouds.get_entry(cloud_handle) else {
                     continue;
                 };
-                let index = u32::try_from(frame_assets.len())
-                    .expect("Gaussian frame asset count exceeds u32");
-                let batched = can_batch_packed_asset(device, &cloud);
-                let fully_resident = batched
-                    || self.compute.residency.source_is_fully_resident(
-                        cloud_handle,
-                        cloud.source_identity(),
-                        cloud.pages().len(),
-                    );
-                frame_assets.push(GaussianFrameCloud {
-                    handle: cloud_handle,
-                    version,
-                    batched,
-                    fully_resident,
-                    asset: cloud.clone(),
-                });
-                asset_indices.insert(cloud_handle, index);
-                (index, cloud)
+                if cloud.is_streaming_metadata() {
+                    #[cfg(not(feature = "gaussian-sog"))]
+                    continue;
+                    #[cfg(feature = "gaussian-sog")]
+                    {
+                        let Some(stream) = assets.gaussian_stream_snapshot(cloud_handle) else {
+                            continue;
+                        };
+                        debug_assert_eq!(stream.source_identity(), cloud.source_identity());
+                        let index = u32::try_from(frame_assets.len())
+                            .expect("Gaussian frame asset count exceeds u32");
+                        frame_assets.push(GaussianFrameCloud {
+                            handle: cloud_handle,
+                            // GPU replacement authority is the top-level
+                            // AssetStorage generation, never cache_revision().
+                            version,
+                            batched: false,
+                            fully_resident: false,
+                            asset: cloud.clone(),
+                            stream: Some(stream),
+                        });
+                        asset_indices.insert(cloud_handle, index);
+                        index
+                    }
+                } else {
+                    let index = u32::try_from(frame_assets.len())
+                        .expect("Gaussian frame asset count exceeds u32");
+                    let batched = can_batch_packed_asset(device, &cloud);
+                    let fully_resident = batched
+                        || self.compute.residency.source_is_fully_resident(
+                            cloud_handle,
+                            cloud.source_identity(),
+                            cloud.pages().len(),
+                        );
+                    frame_assets.push(GaussianFrameCloud {
+                        handle: cloud_handle,
+                        version,
+                        batched,
+                        fully_resident,
+                        asset: cloud.clone(),
+                        #[cfg(feature = "gaussian-sog")]
+                        stream: None,
+                    });
+                    asset_indices.insert(cloud_handle, index);
+                    index
+                }
             };
+            let cloud = frame_assets[asset_index as usize].asset.clone();
+
+            #[cfg(feature = "gaussian-sog")]
+            if let Some(snapshot) = frame_assets[asset_index as usize].stream.as_ref() {
+                let Some((source_to_world, view)) =
+                    streamed_instance_view(instance.world_matrix, camera)
+                else {
+                    continue;
+                };
+                let local_center = cloud.center();
+                let world_center = source_to_world.transform_point3(local_center);
+                pending_streamed.push(PendingStreamedInstance {
+                    key: StreamedGaussianInstanceKey {
+                        scene_id: scene.scene_id,
+                        camera_id: camera.camera_id,
+                        node_handle: instance.node_handle,
+                        handle: cloud_handle,
+                        source_identity: snapshot.source_identity(),
+                    },
+                    asset_index,
+                    model_matrix: instance.world_matrix,
+                    source_to_world,
+                    view,
+                    distance_sq: Vec3::from(camera.position).distance_squared(world_center),
+                });
+                continue;
+            }
 
             let num_points = u32::try_from(cloud.num_points())
                 .expect("Gaussian asset exceeds u32 point capacity");
             let active_capacity = u32::try_from(active_splat_capacity(device, cloud.num_points()))
                 .expect("Gaussian active capacity exceeds u32");
+            #[cfg(feature = "gaussian-sog")]
+            {
+                static_splat_count = static_splat_count.saturating_add(u64::from(active_capacity));
+            }
             let settings = cloud.settings();
             let sort_layout = GaussianSortConfig::buffer_layout(active_capacity as usize);
             assert!(
@@ -796,8 +1427,8 @@ impl GaussianSplattingFeature {
             let world_center = Vec3A::from(model_matrix.transform_point3(local_center));
             let distance_sq = camera.position.distance_squared(world_center);
 
-            ordered_plans.push((
-                GaussianCloudPlan {
+            ordered_plans.push(OrderedGaussianPlan {
+                plan: GaussianCloudPlan {
                     asset_index,
                     handle: cloud_handle,
                     num_points,
@@ -817,54 +1448,466 @@ impl GaussianSplattingFeature {
                     model_matrix: model_matrix.to_cols_array(),
                 },
                 distance_sq,
-            ));
+                #[cfg(feature = "gaussian-sog")]
+                streamed_pages: None,
+            });
         }
 
+        #[cfg(feature = "gaussian-sog")]
+        {
+            let scene_evaluation_key = (scene.scene_id, camera.camera_id);
+            let current_instance_keys: FxHashSet<_> =
+                pending_streamed.iter().map(|pending| pending.key).collect();
+            let scene_changed =
+                self.streamed_scenes
+                    .get(&scene_evaluation_key)
+                    .is_none_or(|cached| {
+                        cached.static_splat_count != static_splat_count
+                            || cached.instance_keys != current_instance_keys
+                    });
+            let camera_position = Vec3::from(camera.position);
+            let evaluation_required = !pending_streamed.is_empty()
+                && (scene_changed
+                    || pending_streamed.iter().any(|pending| {
+                        let frame_cloud = &frame_assets[pending.asset_index as usize];
+                        let leaf_count = frame_cloud
+                            .stream
+                            .as_ref()
+                            .expect("pending streamed instance lost its frame snapshot")
+                            .manifest()
+                            .leaves()
+                            .len();
+                        streamed_evaluation_required(
+                            self.streamed_instances.get(&pending.key),
+                            pending,
+                            frame_cloud.version,
+                            leaf_count,
+                            self.streaming_policy,
+                            camera_position,
+                            frame_epoch,
+                        )
+                    }));
+
+            if evaluation_required {
+                let visible_masks = pending_streamed
+                    .iter()
+                    .map(|pending| {
+                        let snapshot = frame_assets[pending.asset_index as usize]
+                            .stream
+                            .as_ref()
+                            .expect("pending streamed instance lost its frame snapshot");
+                        streamed_leaf_visibility(snapshot, pending.source_to_world, camera)
+                    })
+                    .collect::<Vec<_>>();
+                let inputs = pending_streamed
+                    .iter()
+                    .zip(&visible_masks)
+                    .map(|(pending, visible_leaves)| {
+                        let snapshot = frame_assets[pending.asset_index as usize]
+                            .stream
+                            .as_ref()
+                            .expect("pending streamed instance lost its frame snapshot");
+                        GaussianStreamingSceneInput {
+                            manifest: snapshot.manifest(),
+                            view: pending.view,
+                            visible_leaves,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                match plan_streamed_sog_scene_lods(
+                    &inputs,
+                    static_splat_count,
+                    self.streaming_policy,
+                ) {
+                    Ok(scene_plan) => {
+                        for (pending, plan) in
+                            pending_streamed.iter().zip(scene_plan.into_instances())
+                        {
+                            let frame_cloud = &frame_assets[pending.asset_index as usize];
+                            let snapshot = frame_cloud
+                                .stream
+                                .as_ref()
+                                .expect("pending streamed instance lost its frame snapshot");
+                            let leaves = snapshot
+                                .manifest()
+                                .leaves()
+                                .iter()
+                                .zip(plan.selections())
+                                .map(|(leaf, selection)| CachedStreamedLeafSelection {
+                                    visible: selection.visible,
+                                    desired: selection.budgeted_lod.map(|lod| {
+                                        leaf.lod(lod)
+                                            .expect(
+                                                "planner returned an unavailable Streamed SOG LOD",
+                                            )
+                                            .id()
+                                    }),
+                                    world_distance: selection.world_distance,
+                                })
+                                .collect();
+                            self.streamed_instances
+                                .entry(pending.key)
+                                .or_default()
+                                .evaluation = Some(StreamedEvaluationCache {
+                                frame_epoch,
+                                asset_version: frame_cloud.version,
+                                model_signature: streamed_model_signature(pending.model_matrix),
+                                camera_position,
+                                tan_half_vertical_fov: pending.view.tan_half_vertical_fov,
+                                tan_half_horizontal_fov: pending.view.tan_half_horizontal_fov,
+                                policy: self.streaming_policy,
+                                leaves,
+                            });
+                        }
+                        self.streamed_scenes.insert(
+                            scene_evaluation_key,
+                            StreamedSceneEvaluationState {
+                                instance_keys: current_instance_keys,
+                                static_splat_count,
+                                last_seen_epoch: frame_epoch,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        log::warn!("Skipping invalid Streamed SOG frame plan: {error}");
+                    }
+                }
+            } else if pending_streamed.is_empty() {
+                self.streamed_scenes.insert(
+                    scene_evaluation_key,
+                    StreamedSceneEvaluationState {
+                        instance_keys: current_instance_keys,
+                        static_splat_count,
+                        last_seen_epoch: frame_epoch,
+                    },
+                );
+            }
+            if let Some(cached) = self.streamed_scenes.get_mut(&scene_evaluation_key) {
+                cached.last_seen_epoch = frame_epoch;
+            }
+
+            let mut demands: FxHashMap<
+                GaussianCloudHandle,
+                FxHashMap<StreamedSogRangeId, StreamDemandAccumulator>,
+            > = FxHashMap::default();
+            for pending in pending_streamed {
+                let frame_cloud = &frame_assets[pending.asset_index as usize];
+                let snapshot = frame_cloud
+                    .stream
+                    .as_ref()
+                    .expect("streamed frame cloud lost its exact snapshot")
+                    .clone();
+                residency.observe_source(
+                    frame_cloud.handle,
+                    frame_cloud.version,
+                    frame_cloud.residency_identity(),
+                );
+                let state = self.streamed_instances.entry(pending.key).or_default();
+                if frame_epoch.saturating_sub(state.last_seen_epoch) > 1 {
+                    state.environment_active = false;
+                    for leaf in &mut state.leaves {
+                        leaf.active_gpu_valid = false;
+                    }
+                }
+                state.last_seen_epoch = frame_epoch;
+                let Some(evaluation) = state.evaluation.as_ref() else {
+                    continue;
+                };
+                if state.leaves.len() != snapshot.manifest().leaves().len() {
+                    state.leaves =
+                        vec![StreamedLeafState::default(); snapshot.manifest().leaves().len()];
+                    state.environment_active = false;
+                }
+                debug_assert_eq!(evaluation.leaves.len(), state.leaves.len());
+
+                let mut active_segments = Vec::new();
+                let mut target_segments = Vec::new();
+                if snapshot.manifest().environment().is_some() {
+                    if !state.environment_active {
+                        state.environment_active = streamed_payload_is_gpu_resident(
+                            &snapshot,
+                            GaussianStreamPayloadId::Environment,
+                            residency,
+                            frame_cloud.handle,
+                        );
+                    }
+                    append_streamed_payload_segments(
+                        &snapshot,
+                        GaussianStreamPayloadId::Environment,
+                        if state.environment_active {
+                            &mut active_segments
+                        } else {
+                            &mut target_segments
+                        },
+                    );
+                }
+
+                for leaf_index in 0..state.leaves.len() {
+                    let leaf = &snapshot.manifest().leaves()[leaf_index];
+                    let selection = evaluation.leaves[leaf_index];
+                    if !selection.visible {
+                        state.leaves[leaf_index].active_gpu_valid = false;
+                        continue;
+                    }
+                    let desired = selection
+                        .desired
+                        .expect("visible streamed leaf must have a desired LOD");
+                    let leaf_state = &mut state.leaves[leaf_index];
+                    update_streamed_leaf_state(leaf_state, leaf, desired, |target| {
+                        streamed_payload_is_gpu_resident(
+                            &snapshot,
+                            GaussianStreamPayloadId::Range(target),
+                            residency,
+                            frame_cloud.handle,
+                        )
+                    });
+
+                    let priority = (1.0 + selection.world_distance.max(0.0)).recip();
+                    if let Some(active) = leaf_state.active {
+                        add_stream_demand(&mut demands, frame_cloud.handle, active, priority);
+                        let active_id = GaussianStreamPayloadId::Range(active);
+                        let cpu_payload_available = snapshot.payload(active_id).is_some();
+                        let resident_for_draw = cpu_payload_available
+                            && (leaf_state.active_gpu_valid
+                                || streamed_payload_is_gpu_resident(
+                                    &snapshot,
+                                    active_id,
+                                    residency,
+                                    frame_cloud.handle,
+                                ));
+                        leaf_state.active_gpu_valid = resident_for_draw;
+                        if resident_for_draw {
+                            append_streamed_payload_segments(
+                                &snapshot,
+                                active_id,
+                                &mut active_segments,
+                            );
+                        } else {
+                            // Re-establish an evicted logical active atomically;
+                            // never expose only the subset uploaded this frame.
+                            if cpu_payload_available {
+                                append_streamed_payload_segments(
+                                    &snapshot,
+                                    active_id,
+                                    &mut target_segments,
+                                );
+                            }
+                            if let Some(fallback) = streamed_ready_fallback(leaf, active, |range| {
+                                snapshot
+                                    .payload(GaussianStreamPayloadId::Range(range))
+                                    .is_some()
+                            }) {
+                                add_stream_demand(
+                                    &mut demands,
+                                    frame_cloud.handle,
+                                    fallback,
+                                    priority,
+                                );
+                                let fallback_id = GaussianStreamPayloadId::Range(fallback);
+                                append_streamed_payload_segments(
+                                    &snapshot,
+                                    fallback_id,
+                                    if streamed_payload_is_gpu_resident(
+                                        &snapshot,
+                                        fallback_id,
+                                        residency,
+                                        frame_cloud.handle,
+                                    ) {
+                                        &mut active_segments
+                                    } else {
+                                        &mut target_segments
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    if let Some(target) = leaf_state.target {
+                        add_stream_demand(&mut demands, frame_cloud.handle, target, priority);
+                        append_streamed_payload_segments(
+                            &snapshot,
+                            GaussianStreamPayloadId::Range(target),
+                            &mut target_segments,
+                        );
+                    }
+                }
+
+                let mut streamed_pages = merge_streamed_active_segments(active_segments);
+                let num_points_u64 = streamed_pages
+                    .iter()
+                    .try_fold(0_u64, |total, page| {
+                        total.checked_add(u64::from(page.source_count))
+                    })
+                    .expect("active Streamed SOG interval total overflowed u64");
+                let num_points = u32::try_from(num_points_u64)
+                    .expect("active Streamed SOG instance exceeds u32 point capacity");
+                let active_capacity = u32::try_from(active_splat_capacity(
+                    device,
+                    usize::try_from(num_points_u64)
+                        .expect("active Streamed SOG count exceeds host capacity"),
+                ))
+                .expect("Gaussian active capacity exceeds u32");
+                let mut point_offset = 0_u32;
+                for page in &mut streamed_pages {
+                    page.selected_count = page_active_splat_count(
+                        point_offset,
+                        page.source_count,
+                        num_points,
+                        active_capacity,
+                    );
+                    point_offset = point_offset
+                        .checked_add(page.source_count)
+                        .expect("Streamed SOG interval offset overflowed u32");
+                }
+
+                // Active dispatches already touch their physical page. Add at
+                // most one zero-dispatch prefetch for every other target page.
+                let mut requested_keys: FxHashSet<_> = streamed_pages
+                    .iter()
+                    .map(|page| page.source_page_key)
+                    .collect();
+                target_segments.sort_unstable_by_key(|page| page.source_page_key);
+                for mut target in target_segments {
+                    if requested_keys.insert(target.source_page_key) {
+                        target.source_start = 0;
+                        target.source_count = 0;
+                        target.selected_count = 0;
+                        streamed_pages.push(target);
+                    }
+                }
+                if streamed_pages.is_empty() {
+                    continue;
+                }
+
+                let metadata = &frame_cloud.asset;
+                let settings = metadata.settings();
+                ordered_plans.push(OrderedGaussianPlan {
+                    plan: GaussianCloudPlan {
+                        asset_index: pending.asset_index,
+                        handle: frame_cloud.handle,
+                        num_points,
+                        active_capacity,
+                        page_plan_start: 0,
+                        page_plan_count: 0,
+                        sort_layout: sort_config.buffer_layout(active_capacity as usize),
+                        sh_degree: metadata.sh_degree(),
+                        mip_splatting: settings.mip_splatting,
+                        kernel_size: settings.kernel_size,
+                        scene_extent: metadata.scene_extent().max(1e-5),
+                        color_space_flag: match settings.color_space {
+                            ColorSpace::Linear => 0,
+                            ColorSpace::Srgb => 1,
+                        },
+                        opacity_compensation: settings.opacity_compensation,
+                        // Shader performs the source `(x,-y,-z)` transform.
+                        model_matrix: pending.model_matrix.to_cols_array(),
+                    },
+                    distance_sq: pending.distance_sq,
+                    streamed_pages: Some(streamed_pages),
+                });
+            }
+
+            for (handle, source_demands) in demands {
+                let mut source_demands = source_demands.into_iter().collect::<Vec<_>>();
+                source_demands.sort_unstable_by_key(|(range, _)| *range);
+                let source_demands = source_demands
+                    .into_iter()
+                    .map(|(range, demand)| GaussianStreamLodDemand {
+                        range,
+                        references: demand.references,
+                        priority: demand.priority,
+                    })
+                    .collect::<Vec<_>>();
+                let _ = assets.submit_gaussian_stream_demands(handle, frame_epoch, &source_demands);
+            }
+        }
+
+        ordered_plans.sort_by(|left, right| {
+            left.distance_sq
+                .partial_cmp(&right.distance_sq)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         if ordered_plans.is_empty() {
             return None;
         }
 
-        ordered_plans.sort_by(|left, right| {
-            left.1
-                .partial_cmp(&right.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let mut plans: Vec<_> = ordered_plans.into_iter().map(|(plan, _)| plan).collect();
+        let mut plans = Vec::with_capacity(ordered_plans.len());
         let mut page_plans = Vec::new();
-        for (cloud_plan_index, plan) in plans.iter_mut().enumerate() {
+        for ordered in ordered_plans {
+            let mut plan = ordered.plan;
+            let cloud_plan_index = plans.len();
             plan.page_plan_start =
                 u32::try_from(page_plans.len()).expect("Gaussian page plan count exceeds u32");
+
+            #[cfg(feature = "gaussian-sog")]
+            if let Some(streamed_pages) = ordered.streamed_pages {
+                for page in streamed_pages {
+                    page_plans.push(GaussianPageDispatchPlan {
+                        cloud_plan_index: u32::try_from(cloud_plan_index)
+                            .expect("Gaussian cloud plan count exceeds u32"),
+                        asset_index: plan.asset_index,
+                        frame_page_index: page.page_index,
+                        stream_payload_index: page.payload_index,
+                        source_page_key: page.source_page_key,
+                        batched: false,
+                        source_kind: page.source_kind,
+                        point_count: page.point_count,
+                        source_start: page.source_start,
+                        source_count: page.source_count,
+                        selected_count: page.selected_count,
+                    });
+                }
+                plan.page_plan_count = u32::try_from(page_plans.len())
+                    .expect("Gaussian page plan count exceeds u32")
+                    - plan.page_plan_start;
+                plans.push(plan);
+                continue;
+            }
+
             let asset = &frame_assets[plan.asset_index as usize].asset;
             if frame_assets[plan.asset_index as usize].batched {
                 page_plans.push(GaussianPageDispatchPlan {
                     cloud_plan_index: u32::try_from(cloud_plan_index)
                         .expect("Gaussian cloud plan count exceeds u32"),
                     asset_index: plan.asset_index,
-                    page_index: 0,
+                    frame_page_index: 0,
+                    #[cfg(feature = "gaussian-sog")]
+                    stream_payload_index: 0,
+                    source_page_key: GaussianPageId::new(0).into(),
                     batched: true,
                     source_kind: GaussianSourceKind::MythPackedV1,
                     point_count: plan.num_points,
+                    source_start: 0,
+                    source_count: plan.num_points,
+                    selected_count: plan.num_points,
                 });
             } else {
                 let model_matrix = Mat4::from_cols_array(&plan.model_matrix);
                 let mut append_page = |page_index: usize, page: &GaussianPage| {
-                    let source_kind = match page.encoding() {
-                        GaussianPageEncoding::LegacyExpanded(_) => {
-                            GaussianSourceKind::LegacyExpanded
-                        }
-                        GaussianPageEncoding::MythPackedV1(_) => GaussianSourceKind::MythPackedV1,
-                        GaussianPageEncoding::SogV2Native(_) => GaussianSourceKind::SogV2Native,
-                    };
+                    let source_kind = gaussian_source_kind(page);
                     page_plans.push(GaussianPageDispatchPlan {
                         cloud_plan_index: u32::try_from(cloud_plan_index)
                             .expect("Gaussian cloud plan count exceeds u32"),
                         asset_index: plan.asset_index,
-                        page_index: u32::try_from(page_index)
+                        frame_page_index: u32::try_from(page_index)
                             .expect("Gaussian page index exceeds u32"),
+                        #[cfg(feature = "gaussian-sog")]
+                        stream_payload_index: 0,
+                        source_page_key: page.id().into(),
                         batched: false,
                         source_kind,
                         point_count: u32::try_from(page.point_count())
                             .expect("Gaussian page point count exceeds u32"),
+                        source_start: 0,
+                        source_count: u32::try_from(page.point_count())
+                            .expect("Gaussian page point count exceeds u32"),
+                        selected_count: page_active_splat_count(
+                            u32::try_from(page.point_offset())
+                                .expect("Gaussian page offset exceeds u32"),
+                            u32::try_from(page.point_count())
+                                .expect("Gaussian page point count exceeds u32"),
+                            plan.num_points,
+                            plan.active_capacity,
+                        ),
                     });
                 };
                 if frame_assets[plan.asset_index as usize].fully_resident {
@@ -897,6 +1940,7 @@ impl GaussianSplattingFeature {
             plan.page_plan_count = u32::try_from(page_plans.len())
                 .expect("Gaussian page plan count exceeds u32")
                 - plan.page_plan_start;
+            plans.push(plan);
         }
 
         let first_color_space = plans[0].color_space_flag;
@@ -918,6 +1962,11 @@ impl GaussianSplattingFeature {
                 flags: [first_color_space, 0, 0, 0],
             },
             sort_config,
+            page_dispatch_stride: align_up(
+                GPU_PAGE_DISPATCH_SIZE,
+                u64::from(device.limits().min_uniform_buffer_offset_alignment)
+                    .max(GPU_PAGE_DISPATCH_SIZE),
+            ),
         })
     }
 
@@ -939,6 +1988,7 @@ impl GaussianSplattingFeature {
             page_plans,
             composite_settings: extract.composite_settings,
             sort_config: extract.sort_config,
+            page_dispatch_stride: extract.page_dispatch_stride,
             global_state_key,
         }
     }
@@ -960,6 +2010,21 @@ impl GaussianSplattingFeature {
         self.compute
             .residency
             .set_policy(ResolvedGaussianResidencyPolicy::from(policy));
+    }
+
+    /// Applies a validated Streamed SOG policy. Invalid runtime settings keep
+    /// the last valid policy so one bad UI/script value cannot blank a frame.
+    #[cfg(feature = "gaussian-sog")]
+    pub(crate) fn set_streaming_policy(&mut self, settings: GaussianStreamingSettings) {
+        if let Some(policy) = streaming_policy_from_settings(settings) {
+            self.streaming_policy = policy;
+            self.streaming_policy_warning_emitted = false;
+        } else if !self.streaming_policy_warning_emitted {
+            log::warn!(
+                "Ignoring invalid Gaussian streaming settings: base distance must be positive, LOD multiplier at least 1.2, and behind penalty at least one"
+            );
+            self.streaming_policy_warning_emitted = true;
+        }
     }
 
     #[must_use]
@@ -1070,7 +2135,7 @@ impl GaussianSplattingFeature {
         let page = self
             .compute
             .residency
-            .resident_payload(handle, GaussianPageId::new(0))?;
+            .resident_payload(handle, GaussianPageId::new(0).into())?;
         Some((
             self.compute.residency.source_version(handle)?,
             page.source_points.id(),
@@ -1086,7 +2151,7 @@ impl GaussianSplattingFeature {
 
 impl GaussianComputeResources {
     fn ensure_layouts(&mut self, device: &wgpu::Device) {
-        use crate::core::gpu::binding_layout::{storage_buffer, uniform_buffer};
+        use crate::core::gpu::binding_layout::{buffer, storage_buffer, uniform_buffer};
 
         if self.preprocess_layout_g1.is_some() {
             return;
@@ -1101,6 +2166,13 @@ impl GaussianComputeResources {
                     storage_buffer(0, cs, true),
                     storage_buffer(1, cs, true),
                     storage_buffer(2, cs, false),
+                    buffer(
+                        3,
+                        cs,
+                        wgpu::BufferBindingType::Uniform,
+                        true,
+                        wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE),
+                    ),
                 ],
             },
         )));
@@ -1321,7 +2393,7 @@ impl GaussianComputeResources {
                     .saturating_mul(std::mem::size_of::<GaussianSHCoefficients>());
                 (bytes as u64 <= table_binding_limit).then_some(GaussianSharedTableIdentity {
                     source_kind: GaussianSourceKind::LegacyExpanded,
-                    source_pointer: Arc::as_ptr(legacy.cloud()) as usize,
+                    table_identity: legacy.table_identity(),
                 })
             }
             GaussianPageEncoding::MythPackedV1(packed) => {
@@ -1329,12 +2401,12 @@ impl GaussianComputeResources {
                     && packed.sh_table().resident_bytes() as u64 > table_binding_limit;
                 (!localized).then_some(GaussianSharedTableIdentity {
                     source_kind: GaussianSourceKind::MythPackedV1,
-                    source_pointer: Arc::as_ptr(packed.sh_table()) as usize,
+                    table_identity: packed.sh_table().identity(),
                 })
             }
             GaussianPageEncoding::SogV2Native(sog) => Some(GaussianSharedTableIdentity {
                 source_kind: GaussianSourceKind::SogV2Native,
-                source_pointer: Arc::as_ptr(sog.tables()) as usize,
+                table_identity: sog.tables().identity(),
             }),
         }
     }
@@ -1459,11 +2531,11 @@ impl GaussianComputeResources {
         let header = [
             total_points,
             0,
-            total_points,
+            0,
             first.sh_table().words_per_record(),
             1,
             u32::try_from(indices_offset).expect("Gaussian packed batch word offset exceeds u32"),
-            total_points,
+            0,
             0,
         ];
         queue_writes.write_buffer(&source_points, 0, bytemuck::cast_slice(&header));
@@ -1507,7 +2579,7 @@ impl GaussianComputeResources {
             source_tables_size,
             shared_table_identity: Some(GaussianSharedTableIdentity {
                 source_kind: GaussianSourceKind::MythPackedV1,
-                source_pointer: Arc::as_ptr(first.sh_table()) as usize,
+                table_identity: first.sh_table().identity(),
             }),
         }
     }
@@ -1515,21 +2587,11 @@ impl GaussianComputeResources {
     fn create_gpu_page(
         device: &wgpu::Device,
         queue_writes: &RdgQueueWrites<'_>,
-        asset: &GaussianAsset,
-        page_index: usize,
+        page: &GaussianPage,
         reusable_table: Option<&ReusableGaussianTable>,
     ) -> GaussianGpuPage {
-        let total_points =
-            u32::try_from(asset.num_points()).expect("Gaussian asset exceeds the u32 source ABI");
-        let active_capacity = u32::try_from(active_splat_capacity(device, asset.num_points()))
-            .expect("Gaussian active capacity exceeds u32");
-        let page = &asset.pages()[page_index];
         let point_count =
             u32::try_from(page.point_count()).expect("Gaussian page exceeds the u32 source ABI");
-        let point_offset = u32::try_from(page.point_offset())
-            .expect("Gaussian page offset exceeds the u32 source ABI");
-        let page_active_count =
-            page_active_splat_count(point_offset, point_count, total_points, active_capacity);
         let shared_table_identity = Self::shared_table_identity(device, page);
         if let (Some(expected), Some(reusable)) = (shared_table_identity, reusable_table) {
             assert_eq!(expected, reusable.identity);
@@ -1549,16 +2611,7 @@ impl GaussianComputeResources {
                     .unwrap_or_else(|| legacy.splats());
                 let geometry_words: &[u32] = bytemuck::cast_slice(splats);
                 let mut point_words = Vec::with_capacity(8 + geometry_words.len());
-                point_words.extend_from_slice(&[
-                    point_count,
-                    point_offset,
-                    total_points,
-                    0,
-                    0,
-                    0,
-                    page_active_count,
-                    0,
-                ]);
+                point_words.extend_from_slice(&[point_count, 0, 0, 0, 0, 0, 0, 0]);
                 point_words.extend_from_slice(geometry_words);
                 let (source_points, source_points_size) = Self::create_source_buffer(
                     device,
@@ -1609,13 +2662,13 @@ impl GaussianComputeResources {
                     Vec::with_capacity(indices_offset + page_indices.map_or(0, <[u32]>::len));
                 point_words.extend_from_slice(&[
                     point_count,
-                    point_offset,
-                    total_points,
+                    0,
+                    0,
                     packed.sh_table().words_per_record(),
                     u32::from(page_indices.is_some()),
                     u32::try_from(indices_offset)
                         .expect("Gaussian packed page word offset exceeds u32"),
-                    page_active_count,
+                    0,
                     0,
                 ]);
                 point_words.extend_from_slice(geometry_words);
@@ -1662,12 +2715,12 @@ impl GaussianComputeResources {
                 let mut point_words = Vec::with_capacity(stream_offset + sog.point_stream().len());
                 point_words.extend_from_slice(&[
                     point_count,
-                    point_offset,
-                    total_points,
+                    0,
+                    0,
                     sog.point_stride_words(),
                     header_words as u32,
                     u32::try_from(stream_offset).expect("SOG point stream word offset exceeds u32"),
-                    page_active_count,
+                    0,
                     0,
                 ]);
                 point_words.extend_from_slice(positions);
@@ -1972,6 +3025,17 @@ impl GaussianSplattingFeature {
             builder.demand_global_state(snapshot.global_state_key);
             let mut graph_buffers = Vec::with_capacity(snapshot.plans.len());
             let mut compute_states = Vec::with_capacity(snapshot.plans.len());
+            let page_dispatch_buffer_size = snapshot
+                .page_dispatch_stride
+                .checked_mul(snapshot.page_plans.len().max(1) as u64)
+                .expect("Gaussian page dispatch buffer size overflowed u64");
+            let page_dispatch_buf = builder.create_buffer(
+                "GS_Page_Dispatch",
+                BufferDesc::new(
+                    page_dispatch_buffer_size,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                ),
+            );
 
             for &plan in snapshot.plans {
                 let upload_count = usize::try_from(plan.active_capacity.max(1))
@@ -2091,8 +3155,14 @@ impl GaussianSplattingFeature {
                 .page_plans
                 .iter()
                 .copied()
-                .map(|plan| PageComputeState {
+                .enumerate()
+                .map(|(index, plan)| PageComputeState {
                     plan,
+                    dispatch_dynamic_offset: snapshot
+                        .page_dispatch_stride
+                        .checked_mul(index as u64)
+                        .and_then(|offset| u32::try_from(offset).ok())
+                        .expect("Gaussian page dispatch dynamic offset exceeds u32"),
                     preprocess_bg1: None,
                 })
                 .collect();
@@ -2107,6 +3177,8 @@ impl GaussianSplattingFeature {
                     sort_pipelines: None,
                     clouds: compute_states,
                     pages: page_states,
+                    page_dispatch_buf,
+                    page_dispatch_stride: snapshot.page_dispatch_stride,
                 },
                 graph_buffers,
             )
@@ -2209,6 +3281,8 @@ struct GaussianComputePassNode<'a> {
     sort_pipelines: Option<GaussianSortPipelines>,
     clouds: &'a mut [CloudComputeState],
     pages: &'a mut [PageComputeState],
+    page_dispatch_buf: BufferNodeId,
+    page_dispatch_stride: u64,
 }
 
 impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
@@ -2225,7 +3299,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             residency.observe_source(
                 frame_cloud.handle,
                 frame_cloud.version,
-                frame_cloud.asset.source_identity(),
+                frame_cloud.residency_identity(),
             );
         }
 
@@ -2235,6 +3309,10 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
         // overhead on a partially resident warm frame.
         let mut table_ref_counts = FxHashMap::default();
         for frame_cloud in frame_clouds {
+            #[cfg(feature = "gaussian-sog")]
+            if frame_cloud.stream.is_some() {
+                continue;
+            }
             if frame_cloud.batched || frame_cloud.fully_resident {
                 continue;
             }
@@ -2250,9 +3328,29 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 *count = count.saturating_add(1);
             }
         }
+        #[cfg(feature = "gaussian-sog")]
+        for page_state in self.pages.iter() {
+            let frame_cloud = &frame_clouds[page_state.plan.asset_index as usize];
+            if frame_cloud.stream.is_none() {
+                continue;
+            }
+            let source_page = dispatch_source_page(frame_cloud, &page_state.plan);
+            if let Some(identity) =
+                GaussianComputeResources::shared_table_identity(ctx.device, source_page)
+            {
+                let count = table_ref_counts
+                    .entry((frame_cloud.handle, identity))
+                    .or_insert(0usize);
+                *count = count.saturating_add(1);
+            }
+        }
 
         let mut reusable_tables = FxHashMap::default();
         for frame_cloud in frame_clouds {
+            #[cfg(feature = "gaussian-sog")]
+            if frame_cloud.stream.is_some() {
+                continue;
+            }
             if frame_cloud.batched || frame_cloud.fully_resident {
                 continue;
             }
@@ -2268,7 +3366,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 {
                     continue;
                 }
-                let Some(gpu) = residency.page(frame_cloud.handle, source_page.id()) else {
+                let Some(gpu) = residency.page(frame_cloud.handle, source_page.id().into()) else {
                     continue;
                 };
                 if gpu.shared_table_identity == Some(identity) {
@@ -2283,11 +3381,62 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 }
             }
         }
+        #[cfg(feature = "gaussian-sog")]
+        for page_state in self.pages.iter() {
+            let frame_cloud = &frame_clouds[page_state.plan.asset_index as usize];
+            if frame_cloud.stream.is_none() {
+                continue;
+            }
+            let source_page = dispatch_source_page(frame_cloud, &page_state.plan);
+            let Some(identity) =
+                GaussianComputeResources::shared_table_identity(ctx.device, source_page)
+            else {
+                continue;
+            };
+            let key = (frame_cloud.handle, identity);
+            if table_ref_counts.get(&key).copied().unwrap_or_default() < 2
+                || reusable_tables.contains_key(&key)
+            {
+                continue;
+            }
+            let Some(gpu) = residency.page(frame_cloud.handle, page_state.plan.source_page_key)
+            else {
+                continue;
+            };
+            if gpu.shared_table_identity == Some(identity) {
+                reusable_tables.insert(
+                    key,
+                    ReusableGaussianTable {
+                        identity,
+                        buffer: gpu.source_tables,
+                        size: gpu.source_tables_size,
+                    },
+                );
+            }
+        }
 
         let preprocess_layout_g1 = self.resources.preprocess_layout_g1.clone().unwrap();
         let preprocess_layout_g2 = self.resources.preprocess_layout_g2.clone().unwrap();
         let preprocess_layout_g3 = self.resources.preprocess_layout_g3.clone().unwrap();
         let sort_layout = self.resources.sort_layout.clone().unwrap();
+
+        let packed_page_dispatch = pack_page_dispatch_settings(
+            self.pages.iter().map(|page| {
+                (
+                    page.plan.source_start,
+                    page.plan.source_count,
+                    page.plan.selected_count,
+                )
+            }),
+            self.page_dispatch_stride,
+        );
+        if !packed_page_dispatch.is_empty() {
+            ctx.queue_writes.write_buffer(
+                ctx.views.get_buffer(self.page_dispatch_buf),
+                0,
+                &packed_page_dispatch,
+            );
+        }
 
         for cloud in self.clouds.iter_mut() {
             ctx.queue_writes.write_buffer(
@@ -2350,13 +3499,18 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             let frame_cloud = ctx
                 .gaussian_frames
                 .cloud(self.batch, page_state.plan.asset_index);
-            let asset = &frame_cloud.asset;
-            let page_id = GaussianPageId::new(page_state.plan.page_index);
+            let asset = dispatch_source_asset(frame_cloud, &page_state.plan);
+            let page_key = page_state.plan.source_page_key;
             let shared_table_identity = if page_state.plan.batched {
                 None
             } else {
-                let source_page = &asset.pages()[page_state.plan.page_index as usize];
-                assert_eq!(source_page.id(), page_id);
+                let source_page = dispatch_source_page(frame_cloud, &page_state.plan);
+                #[cfg(feature = "gaussian-sog")]
+                if frame_cloud.stream.is_none() {
+                    assert_eq!(GaussianSourcePageKey::from(source_page.id()), page_key);
+                }
+                #[cfg(not(feature = "gaussian-sog"))]
+                assert_eq!(GaussianSourcePageKey::from(source_page.id()), page_key);
                 GaussianComputeResources::shared_table_identity(ctx.device, source_page)
             };
             let reusable_table = shared_table_identity
@@ -2366,11 +3520,11 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             } else {
                 GaussianComputeResources::page_upload_upper_bound(
                     ctx.device,
-                    &asset.pages()[page_state.plan.page_index as usize],
+                    dispatch_source_page(frame_cloud, &page_state.plan),
                     reusable_table.is_some(),
                 )
             };
-            let gpu_page = match residency.request_page(cloud.plan.handle, page_id, upload_bytes) {
+            let gpu_page = match residency.request_page(cloud.plan.handle, page_key, upload_bytes) {
                 GaussianPageRequest::Resident(page) => page,
                 GaussianPageRequest::UploadAllowed { .. } => {
                     let page = if page_state.plan.batched {
@@ -2383,14 +3537,13 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         GaussianComputeResources::create_gpu_page(
                             ctx.device,
                             &ctx.queue_writes,
-                            asset,
-                            page_state.plan.page_index as usize,
+                            dispatch_source_page(frame_cloud, &page_state.plan),
                             reusable_table.as_ref(),
                         )
                     };
                     let charges = GaussianComputeResources::physical_charges(&page);
                     residency
-                        .publish_page(cloud.plan.handle, page_id, page.clone(), &charges)
+                        .publish_page(cloud.plan.handle, page_key, page.clone(), &charges)
                         .expect("reserved Gaussian page upload failed publication");
                     page
                 }
@@ -2407,6 +3560,16 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         size: gpu_page.source_tables_size,
                     });
             }
+            if page_state.plan.selected_count == 0 || page_state.plan.source_count == 0 {
+                continue;
+            }
+            debug_assert!(
+                page_state
+                    .plan
+                    .source_start
+                    .checked_add(page_state.plan.source_count)
+                    .is_some_and(|end| end <= page_state.plan.point_count)
+            );
             let source_points_size = wgpu::BufferSize::new(gpu_page.source_points_size);
             let source_tables_size = wgpu::BufferSize::new(gpu_page.source_tables_size);
             page_state.preprocess_bg1 = Some(
@@ -2428,6 +3591,13 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         ),
                     )
                     .bind_buffer(2, cloud.buffers.splat_buf)
+                    .bind_buffer_range(
+                        3,
+                        self.page_dispatch_buf,
+                        0,
+                        wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE)
+                            .expect("Gaussian page dispatch binding must be non-zero"),
+                    )
                     .build(),
             );
         }
@@ -2461,6 +3631,9 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 let page_start = cloud.plan.page_plan_start as usize;
                 let page_end = page_start + cloud.plan.page_plan_count as usize;
                 for page_state in &self.pages[page_start..page_end] {
+                    if page_state.plan.selected_count == 0 || page_state.plan.source_count == 0 {
+                        continue;
+                    }
                     let Some(preprocess_bg1) = page_state.preprocess_bg1 else {
                         continue;
                     };
@@ -2469,8 +3642,8 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                     );
                     let preprocess_bg1 = ctx.resolve_prepared_bind_group(preprocess_bg1);
                     cpass.set_pipeline(pipeline);
-                    cpass.set_bind_group(1, preprocess_bg1, &[]);
-                    let workgroups = page_state.plan.point_count.div_ceil(PREPROCESS_WG_SIZE);
+                    cpass.set_bind_group(1, preprocess_bg1, &[page_state.dispatch_dynamic_offset]);
+                    let workgroups = page_state.plan.source_count.div_ceil(PREPROCESS_WG_SIZE);
                     cpass.dispatch_workgroups(workgroups, 1, 1);
                 }
             }
@@ -3166,6 +4339,87 @@ mod tests {
         assert_eq!(selected, u64::from(CAPACITY));
     }
 
+    #[cfg(feature = "gaussian-sog")]
+    #[test]
+    fn streamed_lod_switch_is_atomic_and_evicted_active_has_coarse_fallback() {
+        let manifest = myth_assets::loaders::parse_streamed_sog_manifest(
+            br#"{
+                "version": 1,
+                "count": 180,
+                "counts": [100, 60, 20],
+                "lodLevels": 3,
+                "filenames": ["0/meta.json", "1/meta.json", "2/meta.json"],
+                "tree": {
+                    "bound": { "min": [0, 0, 0], "max": [1, 1, 1] },
+                    "lods": {
+                        "0": { "file": 0, "offset": 0, "count": 100 },
+                        "1": { "file": 1, "offset": 0, "count": 60 },
+                        "2": { "file": 2, "offset": 0, "count": 20 }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let leaf = &manifest.leaves()[0];
+        let fine = leaf.lod(0).unwrap().id();
+        let middle = leaf.lod(1).unwrap().id();
+        let coarse = leaf.lod(2).unwrap().id();
+        let mut state = StreamedLeafState {
+            active: Some(coarse),
+            target: None,
+            active_gpu_valid: true,
+        };
+
+        update_streamed_leaf_state(&mut state, leaf, fine, |_| false);
+        assert_eq!(state.active, Some(coarse));
+        assert_eq!(state.target, Some(middle));
+
+        update_streamed_leaf_state(&mut state, leaf, fine, |range| range == middle);
+        assert_eq!(state.active, Some(middle));
+        assert_eq!(state.target, None);
+        assert_eq!(
+            streamed_ready_fallback(leaf, middle, |range| range == coarse),
+            Some(coarse)
+        );
+    }
+
+    #[test]
+    fn shared_source_page_keeps_per_instance_selection_in_frame_dispatch() {
+        let source_page_key = GaussianSourcePageKey::from(GaussianPageId::new(7));
+        let plan = |cloud_plan_index, selected_count| GaussianPageDispatchPlan {
+            cloud_plan_index,
+            asset_index: 0,
+            frame_page_index: 7,
+            #[cfg(feature = "gaussian-sog")]
+            stream_payload_index: 0,
+            source_page_key,
+            batched: false,
+            source_kind: GaussianSourceKind::MythPackedV1,
+            point_count: 64,
+            source_start: 0,
+            source_count: 64,
+            selected_count,
+        };
+        let plans = [plan(0, 11), plan(1, 37)];
+        assert_eq!(plans[0].source_page_key, plans[1].source_page_key);
+
+        let stride = 256;
+        let packed = pack_page_dispatch_settings(
+            plans
+                .iter()
+                .map(|page| (page.source_start, page.source_count, page.selected_count)),
+            stride,
+        );
+        let first = bytemuck::from_bytes::<GpuPageDispatch>(
+            &packed[..std::mem::size_of::<GpuPageDispatch>()],
+        );
+        let second_offset = stride as usize;
+        let second = bytemuck::from_bytes::<GpuPageDispatch>(
+            &packed[second_offset..second_offset + std::mem::size_of::<GpuPageDispatch>()],
+        );
+        assert_eq!((first.selected_count, second.selected_count), (11, 37));
+    }
+
     #[test]
     fn gaussian_pass_nodes_form_three_stage_chain() {
         let assets = AssetServer::new();
@@ -3218,10 +4472,16 @@ mod tests {
             let page_plans = arena.alloc_slice_copy(&[GaussianPageDispatchPlan {
                 cloud_plan_index: 0,
                 asset_index: 0,
-                page_index: 0,
+                frame_page_index: 0,
+                #[cfg(feature = "gaussian-sog")]
+                stream_payload_index: 0,
+                source_page_key: GaussianPageId::new(0).into(),
                 batched: false,
                 source_kind: GaussianSourceKind::LegacyExpanded,
                 point_count: 1,
+                source_start: 0,
+                source_count: 1,
+                selected_count: 1,
             }]);
             let snapshot = GaussianSnapshot {
                 batch: GaussianFrameBatchId::from_index(0),
@@ -3229,6 +4489,7 @@ mod tests {
                 page_plans,
                 composite_settings: GpuCompositeSettings { flags: [0; 4] },
                 sort_config,
+                page_dispatch_stride: 256,
                 global_state_key: GlobalStateKey::new(1, 1),
             };
             let output = {

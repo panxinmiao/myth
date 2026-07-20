@@ -84,12 +84,21 @@ struct RenderSettings {
     model_inv_matrix: mat4x4<f32>,
 };
 
+struct PageDispatch {
+    source_start: u32,
+    source_count: u32,
+    selected_count: u32,
+    _pad: u32,
+};
+
 @group(1) @binding(0)
 var<storage, read> source_points: array<u32>;
 @group(1) @binding(1)
 var<storage, read> source_tables: array<u32>;
 @group(1) @binding(2)
 var<storage, read_write> points: array<Splat2D>;
+@group(1) @binding(3)
+var<uniform> page_dispatch: PageDispatch;
 
 @group(2) @binding(0)
 var<storage, read_write> sort_infos: SortInfos;
@@ -110,8 +119,8 @@ fn source_point_count() -> u32 {
 }
 
 fn source_point_selected(index: u32) -> bool {
-    let page_count = source_points[0];
-    let selected_count = source_points[6];
+    let page_count = page_dispatch.source_count;
+    let selected_count = page_dispatch.selected_count;
     if selected_count == 0u || page_count == 0u {
         return false;
     }
@@ -391,8 +400,12 @@ fn reserve_output_splat() -> u32 {
 
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let index = gid.x;
-    if index >= source_point_count() || !source_point_selected(index) {
+    let segment_index = gid.x;
+    if segment_index >= page_dispatch.source_count || !source_point_selected(segment_index) {
+        return;
+    }
+    let index = page_dispatch.source_start + segment_index;
+    if index < page_dispatch.source_start || index >= source_point_count() {
         return;
     }
 

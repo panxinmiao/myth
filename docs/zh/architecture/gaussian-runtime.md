@@ -1,6 +1,6 @@
 # Gaussian Runtime 架构与路线
 
-Myth 的近期目标是先做出高质量、可测量、可流式扩展的 Gaussian runtime，再由第二种神经表示检验并提炼通用抽象。静态资产迁移与静态 source-page 驻留闭环已经落地：格式入口和渲染路径使用分页、编码感知的 `GaussianAsset`，renderer-owned `GaussianRenderDomain` 管理跨帧 GPU 驻留。Myth 不会为了覆盖尚未实现的表示而提前发布笼统的 `Neural*` 公共 API。
+Myth 的近期目标是先做出高质量、可测量、可流式扩展的 Gaussian runtime，再由第二种神经表示检验并提炼通用抽象。静态资产迁移、Streamed SOG 生命周期和 source-page 驻留闭环已经落地：格式入口和渲染路径使用编码感知的页面，renderer-owned `GaussianRenderDomain` 管理跨帧 GPU 驻留，流式资产则由独立 sidecar 保存清单、请求和 CPU cache。Myth 不会为了覆盖尚未实现的表示而提前发布笼统的 `Neural*` 公共 API。
 
 ## 1. 架构边界
 
@@ -18,7 +18,7 @@ flowchart TB
     L["PersistentRenderWorld<br/>handle · visible · world matrix"] --> R
     R --> H["编码专用 GPU preprocess"]
     H --> I["每实例共享 active workset<br/>统一排序与一次 draw"]
-    J["下一里程碑：Streamed SOG<br/>lod-meta · tree · range fetch"] --> K["节点选择 · CPU cache · LOD fallback"]
+    J["Streamed SOG sidecar<br/>lod-meta · tree · chunk lifecycle"] --> K["视锥 · camera LOD · CPU cache<br/>同叶粗层 fallback"]
     K --> R
 ```
 
@@ -61,7 +61,7 @@ renderer-owned `GaussianRenderDomain` 以 source identity + page id 管理紧凑
 
 `RendererSettings::gaussian_residency` 暴露 GPU source budget 与逐帧上传 budget，`Renderer::gaussian_residency_stats()` 报告最近一次成功提交的 resident/requested/miss/uploaded/deferred/evicted residency units 与 source bytes。一个单元通常对应一个 CPU 页面；fully-active indexed `MythPackedV1` 快速路径会把多个 CPU 页面合并成一个单元。resident/evicted bytes 是物理 buffer 去重后的精确值，request/miss/upload/deferred bytes 是预算计费估算。这些数据不包括 allocator slack、输入 archive、图像解码峰值或 transient active workset。
 
-这个闭环仍不是空间 LOD 或网络流式系统：当前只有 instance visibility gate 和页面中心近优先，没有 page-frustum culling、projected-error selection 或父级 fallback；可见静态资产的全部页面最终仍会被请求。CPU 也仍完整持有静态 `GaussianAsset`。因此它降低并约束 GPU source residency，却不是 Streamed SOG 的 out-of-core 生命周期。
+对**静态资产**而言，这个闭环仍不是空间 LOD 或网络流式系统：当前只有 instance visibility gate 和页面中心近优先，可见静态资产的全部页面最终仍会被请求，CPU 也完整持有静态 `GaussianAsset`。Streamed SOG 在此驻留域之上增加了独立的 out-of-core 生命周期，而没有改变静态格式的行为。
 
 ## 2. 当前切片：静态 SOG v2
 
@@ -77,17 +77,22 @@ renderer-owned `GaussianRenderDomain` 以 source identity + page id 管理紧凑
 
 这一阶段证明的是**格式语义、紧凑资产入口、编码感知渲染兼容和静态 GPU source-page 驻留**，不是完整的 out-of-core runtime。当前只接受自包含 `.sog`，或由安全相对路径组成的未打包 streams；不跟随 bundle 缺失项指向的外部 URL，也不允许 metadata 注入绝对 URL。数据图必须是保留原始 8-bit 通道的 lossless WebP 或 PNG。
 
-## 3. Streamed SOG 是独立生命周期
+## 3. Streamed SOG 的独立生命周期
 
-官方 Streamed SOG 需要保留流式语义，不能降级成“递归下载全部文件后创建一个静态 `GaussianAsset`”。后续实现至少包括：
+官方 Streamed SOG 不能降级成“递归下载全部文件后创建一个静态 `GaussianAsset`”。`load_gaussian_sog(".../lod-meta.json")` 现在建立一个 metadata-only 顶层资产和独立 sidecar：
 
-- 读取并验证 `lod-meta.json`、层级树及节点文件/范围映射；
-- 按视锥、投影误差和预算决定节点请求；
-- 支持 HTTP range 或子资源请求、取消、重试和去重；
-- 增加 CPU 解码缓存和父节点回退，并复用已落地的 GPU 页面驻留与逐帧上传预算；
-- 让叶节点直接进入 encoding-aware preprocess，而不创建整场景展开副本。
+1. 严格解析正式 v1 `lod-meta.json`，同时兼容缺少 `version`/`count`/`counts` 的 SuperSplat 预发布清单；校验树、包围盒、稀疏 LOD、chunk 内连续 splat-index 范围和安全相对路径。
+2. 首次完成只请求可选 environment 与每个叶节点最粗表示涉及的 chunk。顶层 handle 在这一 bootstrap 完整解码后进入 loaded；更细数据由相机驱动继续到达。
+3. 每个 `filenames[]` 项是一个标准未打包 SOG v2 子资源。`offset` 是该 chunk 解码后的 **splat 索引**，不是 HTTP 字节偏移；本实现和官方管线一样获取完整 chunk，不伪造 byte-range 请求。
+4. 一个 chunk 只解码为一个紧凑 `SogV2Native` 物理资产和约 65K splat 的物理页面；该 chunk 内所有叶/LOD range 只是 `(page, source_start, count)` 区间视图，共享 point stream 与 codebook/palette，不创建每叶副本。
+5. 全局请求器最多同时运行两个 chunk job；顶层 URI/handle 会去重，每个清单为每个唯一 chunk 维护一份状态，并提供优先级、两次重试、逻辑取消、迟到结果代际淘汰和 100 update 冷却。不同清单间尚不合并相同的 chunk URL。HTTP transport 在响应头到达前未必能物理中止，因此正确性依赖取消标记加代际校验，而不是假定 abort 必然即时生效。
+6. 解码后的 CPU chunk 进入全局 LRU（native 512 MiB、WASM 128 MiB）。bootstrap chunk 被固定；无需求数据经过冷却且超预算后才可淘汰。删除或替换顶层 handle 会取消并清理相应 sidecar。
 
-静态 SOG 与 Streamed SOG 会共享量化、codebook、SH 和页面编码逻辑，但拥有不同的资产身份与生命周期。
+渲染器在 source-local 空间用叶 AABB 到相机的最近距离选择几何 LOD，并应用 FOV 修正、可选 behind-camera penalty、视锥裁剪和包含静态 Gaussian 的 scene-wide splat budget。LOD 0 是最细层；清单可以缺层。超预算时从远到近逐级降质，有余量时仅在完整更细层能容纳时从近到远升级。重型叶遍历最多复用 10 帧，但会定期强制刷新，避免原地旋转后可见性永久陈旧。
+
+内部节点不包含可绘制数据，所以回退不是“画父节点”。每个叶节点保留自己的 active range：新 range 只有在其所有 GPU source pages 完整提交后才原子切换；加载期间继续画同叶的旧 LOD。若 active CPU chunk 被淘汰，则优先使用同叶已就绪的更粗 range。renderer 还预取一个实际存在的更细层级。environment 始终请求和绘制，并与官方行为一样不参与逻辑 LOD budget。
+
+静态 SOG 与 Streamed SOG 共享量化、codebook、SH、页面编码和 GPU preprocess，但拥有不同的资产身份与 CPU 生命周期。`GaussianAsset` 因此仍是静态资产边界；流式顶层只保存语义元数据，物理 chunk 页面由 sidecar snapshot 按帧交给渲染器。
 
 ## 4. 依赖关系与并行化
 
@@ -99,8 +104,8 @@ renderer-owned `GaussianRenderDomain` 以 source identity + page id 管理紧凑
 
 1. **静态资产迁移（已完成）：** PLY、NPZ、SPZ、SOG 直接生成分页 `GaussianAsset`，渲染器按 encoding GPU 解码，并建立统一的实例 workset。
 2. **静态驻留闭环（已完成）：** 建立 RenderWorld instance authority、提交事务化 GPU source-page 驻留、上传预算、物理字节去重计费、TTL/LRU eviction 与运行时遥测。
-3. **Streamed SOG（下一里程碑）：** 加入 `lod-meta.json`/tree/range 资产、请求生命周期、CPU cache、空间节点选择、LOD/父级回退，并复用现有预算化上传。
-4. **性能闭环：** 测量 archive/图像解码峰值、transient workset 成本和端到端帧时间，再以基准数据决定 CPU 并行、GPU 解码/排序、压缩驻留和移动端降级策略。
+3. **Streamed SOG 基础运行时（已完成）：** 加入 `lod-meta.json`/tree/range 语义、受限请求生命周期、chunk-shared CPU cache、相机 LOD、同叶粗层回退和预算化 GPU 提交。
+4. **流式性能闭环（进行中）：** 测量真实超大场景的网络/图像解码峰值、预算适配、transient workset 与端到端帧时间，再以基准数据决定 adaptive budget、CPU 并行、Web Worker/SIMD、GPU 解码/排序和移动端降级策略。
 5. **第二种表示：** 用真实实现检验共享边界，再决定 Myth 的神经渲染基础设施和公共 API。
 
 ## 相关文档

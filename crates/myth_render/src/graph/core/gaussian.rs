@@ -9,6 +9,11 @@ use std::sync::Arc;
 
 use myth_resources::GaussianCloudHandle;
 use myth_resources::gaussian_splat::GaussianAsset;
+#[cfg(feature = "gaussian-sog")]
+use myth_resources::gaussian_splat::GaussianPage;
+
+#[cfg(feature = "gaussian-sog")]
+use myth_assets::gaussian_stream::GaussianStreamSnapshot;
 
 use crate::graph::gaussian_render_domain::{GaussianGpuPage, GaussianRenderAttemptView};
 
@@ -35,6 +40,41 @@ pub(crate) struct GaussianFrameCloud {
     pub(crate) batched: bool,
     pub(crate) fully_resident: bool,
     pub(crate) asset: Arc<GaussianAsset>,
+    /// Exact ready-set snapshot for an out-of-core source. The top-level
+    /// `asset` remains the authoritative settings/bounds/version metadata.
+    #[cfg(feature = "gaussian-sog")]
+    pub(crate) stream: Option<GaussianStreamSnapshot>,
+}
+
+impl GaussianFrameCloud {
+    #[inline]
+    #[must_use]
+    pub(crate) fn residency_identity(&self) -> u64 {
+        #[cfg(feature = "gaussian-sog")]
+        if let Some(stream) = &self.stream {
+            return stream.source_identity();
+        }
+        self.asset.source_identity()
+    }
+
+    #[cfg(feature = "gaussian-sog")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn stream_payload_asset(&self, payload_index: u32) -> &GaussianAsset {
+        self.stream
+            .as_ref()
+            .expect("streamed Gaussian page references a static frame cloud")
+            .payload_at(payload_index as usize)
+            .expect("streamed Gaussian payload vanished from its frame snapshot")
+            .asset()
+    }
+
+    #[cfg(feature = "gaussian-sog")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn stream_page(&self, payload_index: u32, page_index: u32) -> &GaussianPage {
+        &self.stream_payload_asset(payload_index).pages()[page_index as usize]
+    }
 }
 
 pub(crate) struct GaussianFrameBatch {
@@ -135,6 +175,8 @@ mod tests {
                 batched: false,
                 fully_resident: false,
                 asset,
+                #[cfg(feature = "gaussian-sog")]
+                stream: None,
             }],
             attempt.view(),
         ))];
@@ -171,6 +213,8 @@ mod tests {
                         batched: false,
                         fully_resident: false,
                         asset: retained.clone(),
+                        #[cfg(feature = "gaussian-sog")]
+                        stream: None,
                     }],
                     attempt.view(),
                 )

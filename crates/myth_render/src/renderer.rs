@@ -414,9 +414,14 @@ impl Renderer {
             clustered_lighting_pass: ClusteredLightingFeature::new(),
             mipmap_pass,
 
-            #[cfg(feature = "3dgs")]
+            #[cfg(all(feature = "3dgs", not(feature = "gaussian-sog")))]
             gaussian_splatting_pass: GaussianSplattingFeature::with_residency_policy(
                 self.settings.gaussian_residency,
+            ),
+            #[cfg(feature = "gaussian-sog")]
+            gaussian_splatting_pass: GaussianSplattingFeature::with_policies(
+                self.settings.gaussian_residency,
+                self.settings.gaussian_streaming,
             ),
 
             #[cfg(feature = "debug_view")]
@@ -855,6 +860,13 @@ impl Renderer {
                     "Gaussian residency policy changed to {:?}",
                     self.settings.gaussian_residency
                 );
+            }
+
+            #[cfg(feature = "gaussian-sog")]
+            if old.gaussian_streaming != self.settings.gaussian_streaming {
+                state
+                    .gaussian_splatting_pass
+                    .set_streaming_policy(self.settings.gaussian_streaming);
             }
         }
     }
@@ -2532,11 +2544,16 @@ mod tests {
 
         let state = renderer.context.as_mut().expect("renderer state missing");
         assert!(state.gaussian_splatting_pass.cache_is_empty());
+        let attempt = state
+            .gaussian_splatting_pass
+            .begin_residency_attempt(0, 0.0);
         let extract = state.gaussian_splatting_pass.extract(
             &state.render_frame.extracted_scene,
             &assets,
             &camera,
             &state.wgpu_ctx.device,
+            &attempt.view(),
+            0,
         );
 
         let extract = extract.expect("the visible loaded cloud must be extracted");

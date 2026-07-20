@@ -1,6 +1,6 @@
 # 3D Gaussian Splatting (3DGS) Hybrid Rendering
 
-Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR 管线。当前版本提供分页、编码感知并具有持久 GPU source-page 驻留的静态 Gaussian 管线，以 PlayCanvas / SuperSplat 的 SOG v2 生态作为首个兼容目标。
+Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR 管线。当前版本同时提供分页、编码感知的静态 Gaussian 管线，以及兼容 PlayCanvas / SuperSplat `lod-meta.json` 的 out-of-core Streamed SOG 运行时；两者共享 GPU preprocess 与持久 source-page 驻留。
 
 ## 1. Enabling the 3DGS Feature
 
@@ -19,7 +19,7 @@ myth-engine = {
 | `3dgs` | Gaussian 场景组件、PLY 加载与渲染管线 |
 | `gaussian-npz` | 压缩 NPZ 点云 |
 | `gaussian-spz` | SPZ v4 点云 |
-| `gaussian-sog` | PlayCanvas / SuperSplat 静态 SOG v2 |
+| `gaussian-sog` | PlayCanvas / SuperSplat 静态 SOG v2 与 Streamed SOG |
 
 ## 2. 加载与渲染
 
@@ -35,6 +35,9 @@ let spz_cloud = engine
 let sog_cloud = engine
     .assets
     .load_gaussian_sog("assets/3dgs/scene.sog");
+let streamed_cloud = engine
+    .assets
+    .load_gaussian_sog("assets/3dgs/city/lod-meta.json");
 
 let node = scene.add_gaussian_cloud("gaussian_cloud", sog_cloud);
 scene.edit_node(node).set_rotation_euler(
@@ -53,10 +56,13 @@ let handle = engine
     .await?;
 ```
 
-`gaussian-sog` 接受两种静态 SOG v2 布局：
+`gaussian-sog` 接受两种静态 SOG v2 布局和一种流式入口：
 
 - SuperSplat 导出的单文件 `.sog` ZIP；
 - 未打包的 `meta.json`，其引用的 lossless WebP/PNG 数据流会相对于元数据文件解析。本地路径与 HTTP/WASM 资产源使用同一入口。
+- Streamed SOG 的 `lod-meta.json`；其 `filenames[]` 子资源及各自 WebP/PNG streams 会按相机需求加载。本地也可把包含该文件的目录传给 `gaussian_splatting` 示例的 `MYTH_GAUSSIAN_ASSET`。
+
+对 Streamed SOG，顶层 handle 在 environment 与最粗 LOD bootstrap chunks 完整就绪后变为 loaded；这不代表全场景已下载。异步入口等待的也是这个可渲染 bootstrap 边界，后续细层由 renderer 自动请求。
 
 如果字节已经在内存中，可直接调用低层解码器。所有低层 PLY、NPZ、SPZ 和 SOG 解码器现在都返回分页 `GaussianAsset`：
 
@@ -95,8 +101,8 @@ SPZ v4 的官方 SH degree 4 文件可以加载，但当前 Myth shader 最高�
 
 渲染器另有**逐实例 active workset budget**：当前默认 native 400 万、WASM 200 万 splats，并会受设备 storage-buffer 能力进一步约束。它限制一帧内 preprocess、排序和绘制的数量，不限制资产能够解析的点数；超过预算的紧凑资产会确定性地选取均匀子集。
 
-::: info 静态页面驻留不等于 Streamed SOG
-可见实例的 source pages 会按页面中心到相机的距离近优先请求，缺页受跨帧上传预算约束；预算推迟的页面本帧不参与 preprocess，并在后续成功提交的帧中继续补齐。当前只有 instance visibility gate，没有 page-frustum culling、projected-error LOD 或父节点回退。CPU 仍完整持有静态 `GaussianAsset`，可见资产的全部页面最终仍会被请求。
+::: info 静态页面驻留与 Streamed SOG 生命周期不同
+静态资产的 source pages 会按页面中心到相机的距离近优先请求，但 CPU 完整持有资产且可见页面最终全部请求。Streamed SOG 则先做叶 AABB 视锥裁剪与 camera LOD，只在 CPU cache 中保留受需求和预算控制的完整 chunks；两条路径最终进入同一个预算化 GPU source-page 驻留域。
 :::
 
 `RendererSettings::gaussian_residency` 提供两个独立配置：持久 compact GPU source buffer 的 soft budget，以及每提交帧的 source upload byte budget。默认值如下：
@@ -116,7 +122,11 @@ Gaussian scene instance 的 handle、visibility 和 world matrix 由 `Persistent
 
 当前静态 SOG v2 加载器验证元数据版本、流尺寸、调色板与索引范围，解码 means，并让 rotation、scale、opacity、SH 和 antialias 设置进入紧凑的 `SogV2Native` 资产。自包含 `.sog` 必须实际包含所有引用流；未打包 metadata 只接受安全相对路径，不跟随绝对 URL 或 bundle 缺失项的外部回退。
 
-官方 **Streamed SOG** 并不是“把静态 SOG 全部下载后再加载”。当前 `gaussian-sog` 只复用静态格式解码和已落地的 GPU 页面驻留；它尚未实现 `lod-meta.json`、层级树、range/subresource fetch、请求取消/重试/去重、CPU 节点缓存、空间节点选择或 LOD/父节点回退。这些能力将在独立的流式资产生命周期中实现。
+官方 **Streamed SOG** 并不是“把静态 SOG 全部下载后再加载”。当前实现解析正式 v1 与 SuperSplat 预发布 `lod-meta.json`，获取完整 SOG chunk 子资源，并把清单中的 `offset/count` 解释为解码后的 splat-index 区间，而非 HTTP byte range。一个 chunk 只产生一组物理页面；其所有叶/LOD 区间共享这些页面和 codebook/palette。
+
+请求器全局最多并发两个 chunk job，失败最多重试两次，支持逻辑取消、迟到结果代际丢弃和冷却后的 LRU 淘汰。CPU cache 默认 native 512 MiB、WASM 128 MiB。相机选择使用视锥、最近 AABB 距离、FOV 修正、稀疏 LOD 与 scene-wide splat budget；切换保持同叶旧层，直到新层的所有 GPU pages 已成功提交。内部树节点没有 splat，因此回退使用同一叶节点的更粗层，而不是父节点。
+
+可通过 `RendererSettings::gaussian_streaming` 调整 `lod_base_distance`、`lod_multiplier`、`behind_penalty` 和 `scene_splat_budget`。默认距离阈值为 5、层级倍率为 3、behind penalty 为 1；`scene_splat_budget = 0` 表示不做额外的逻辑 LOD budget 调整，逐实例 active workset 与 GPU residency budgets 仍然生效。
 
 ## 6. 混合渲染管线
 

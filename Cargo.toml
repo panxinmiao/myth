@@ -81,7 +81,7 @@ base64 = "0.22"
 meshopt = { version = "0.6" }
 
 # Networking (HTTP)
-ehttp = { version = "0.7.1", default-features = false, features = ["native-async"] }
+ehttp = { version = "0.7.1", default-features = false, features = ["native-async", "streaming"] }
 url = "2.5"
 
 # Utilities
@@ -289,7 +289,7 @@ gltf = ["myth_assets/gltf"]
 3dgs = ["myth_resources/3dgs", "myth_scene/3dgs", "myth_assets/3dgs", "myth_render/3dgs"]
 gaussian-npz = ["3dgs", "myth_assets/gaussian-npz"]
 gaussian-spz = ["3dgs", "myth_assets/gaussian-spz"]
-gaussian-sog = ["3dgs", "myth_assets/gaussian-sog"]
+gaussian-sog = ["3dgs", "myth_assets/gaussian-sog", "myth_render/gaussian-sog"]
 rdg_inspector = ["myth_render/rdg_inspector"]
 rdg_bench_support = ["myth_render/rdg_bench_support"]
 egui = ["dep:myth_egui"]

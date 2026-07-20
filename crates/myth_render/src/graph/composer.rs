@@ -1598,6 +1598,11 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.resource_manager.frame_index(),
                 f64::from(self.ctx.frame_time.time),
             ));
+        #[cfg(feature = "gaussian-sog")]
+        let _ = self
+            .ctx
+            .assets
+            .begin_gaussian_stream_demand_epoch(self.ctx.resource_manager.frame_index());
         #[cfg(feature = "3dgs")]
         let gaussian_snapshot = if is_high_fidelity {
             let attempt = gaussian_residency_attempt
@@ -1610,6 +1615,8 @@ impl<'a> FrameComposer<'a> {
                     self.ctx.assets,
                     &self.ctx.camera,
                     &self.ctx.wgpu_ctx.device,
+                    &attempt.view(),
+                    self.ctx.resource_manager.frame_index(),
                 )
                 .map(|extract| {
                     GaussianSplattingFeature::stage_snapshot(

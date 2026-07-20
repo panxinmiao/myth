@@ -22,7 +22,7 @@ Myth 采用模块化设计，许多重型能力默认隐藏在 Feature Flag 之�
 * `3dgs`: 启用 3D 高斯溅射（Gaussian Splatting）渲染支持
 * `gaussian-npz`: 支持加载压缩的 NPZ 格式高斯点云
 * `gaussian-spz`: 支持加载 SPZ v4 格式高斯点云
-* `gaussian-sog`: 支持加载 PlayCanvas / SuperSplat 静态 SOG v2 资产
+* `gaussian-sog`: 支持 PlayCanvas / SuperSplat 静态 SOG v2 与 `lod-meta.json` 流式场景
 * `debug_view`: 开启调试视图和渲染图检查器辅助工具
 :::
 

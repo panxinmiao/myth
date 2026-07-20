@@ -1,6 +1,6 @@
 # Gaussian Runtime Architecture & Roadmap
 
-Myth's near-term goal is to build a high-quality, measurable, streaming-ready Gaussian runtime first, then let a second neural representation test and shape the shared abstraction. Static asset migration and the static source-page residency loop have now landed: format entry points and the render path use the paged, encoding-aware `GaussianAsset`, while the renderer-owned `GaussianRenderDomain` manages persistent GPU residency. Myth will not publish a broad `Neural*` public API today to cover representations it has not implemented.
+Myth's near-term goal is to build a high-quality, measurable, streaming-ready Gaussian runtime first, then let a second neural representation test and shape the shared abstraction. Static asset migration, the Streamed SOG lifecycle, and source-page residency have now landed. Format entry points and the render path use encoding-aware pages, the renderer-owned `GaussianRenderDomain` manages persistent GPU residency, and a separate streaming sidecar owns manifests, requests, and the CPU cache. Myth will not publish a broad `Neural*` public API today to cover representations it has not implemented.
 
 ## 1. Architectural Boundaries
 
@@ -18,7 +18,7 @@ flowchart TB
     L["PersistentRenderWorld<br/>handle · visible · world matrix"] --> R
     R --> H["Encoding-specific GPU preprocess"]
     H --> I["Shared per-instance active workset<br/>one sort and one draw"]
-    J["Next milestone: Streamed SOG<br/>lod-meta · tree · range fetch"] --> K["Node selection · CPU cache · LOD fallback"]
+    J["Streamed SOG sidecar<br/>lod-meta · tree · chunk lifecycle"] --> K["Frustum · camera LOD · CPU cache<br/>same-leaf coarse fallback"]
     K --> R
 ```
 
@@ -61,7 +61,7 @@ Residency maintenance always uses elapsed-time TTL to retire expired units. Sepa
 
 `RendererSettings::gaussian_residency` exposes the GPU-source and per-frame upload budgets. `Renderer::gaussian_residency_stats()` reports resident/requested/missed/uploaded/deferred/evicted residency units and source bytes for the latest successful submission. A unit normally corresponds to one CPU page; the fully active indexed `MythPackedV1` fast path coalesces several CPU pages into one unit. Resident/evicted bytes are exact after physical-buffer deduplication, while requested/missed/uploaded/deferred bytes are budget-charge estimates. These values exclude allocator slack, the input archive, image-decode peak memory, and the transient active workset.
 
-This loop is still not spatial LOD or network streaming. It currently has an instance-visibility gate and nearest-page-center priority, not page-frustum culling, projected-error selection, or parent fallback; every page of a visible static asset is eventually requested. The CPU also continues to own the complete static `GaussianAsset`. Static page residency therefore bounds GPU source residency, but it is not the out-of-core lifecycle required by Streamed SOG.
+For **static assets**, this loop is still not spatial LOD or network streaming. It has an instance-visibility gate and nearest-page-center priority; every page of a visible static asset is eventually requested and the CPU keeps the complete `GaussianAsset`. Streamed SOG adds a separate out-of-core lifecycle above the same residency domain without changing static-format behavior.
 
 ## 2. Current Slice: Static SOG v2
 
@@ -79,15 +79,20 @@ This stage proves **format semantics, a compact asset entry point, encoding-awar
 
 ## 3. Streamed SOG Has a Separate Lifecycle
 
-Official Streamed SOG must preserve its streaming semantics. It cannot degrade into “recursively download every file and create one static `GaussianAsset`.” The later implementation requires at least:
+Official Streamed SOG cannot degrade into “recursively download every file and create one static `GaussianAsset`.” `load_gaussian_sog(".../lod-meta.json")` now creates a metadata-only top-level asset plus an independent sidecar:
 
-- parsing and validating `lod-meta.json`, the hierarchy tree, and node file/range mappings;
-- selecting node requests by frustum, projected error, and budgets;
-- HTTP range or subresource requests with cancellation, retries, and deduplication;
-- CPU decode caching and parent fallback, reusing the existing GPU page residency and per-frame upload budgets;
-- feeding leaf nodes directly into encoding-aware preprocess without a full-scene expanded copy.
+1. It strictly parses formal v1 manifests and also accepts the SuperSplat prerelease shape that omits `version`/`count`/`counts`. Tree structure, finite nested bounds, sparse LODs, contiguous per-chunk splat-index ranges, counts, and safe relative paths are validated before requests begin.
+2. Bootstrap fetches only the optional environment and chunks needed by each leaf's coarsest representation. The top-level handle becomes loaded after that complete set decodes; finer data remains camera-driven.
+3. Each `filenames[]` entry names a standard unpacked SOG v2 subresource. A range `offset` is a **decoded splat index**, never an HTTP byte offset. Myth fetches a whole chunk, matching the official pipeline, rather than inventing byte-range semantics.
+4. A chunk decodes once into one compact `SogV2Native` asset and roughly 65K-splat physical pages. Every leaf/LOD range in that chunk is only a `(page, source_start, count)` interval view, sharing point streams and codebooks/palettes instead of allocating per-leaf copies.
+5. The global requester runs at most two chunk jobs. Top-level URI/handles are deduplicated and each manifest keeps one state record per unique chunk, with priority, two retries, logical cancellation, generation rejection of late results, and a 100-update cooldown. Identical chunk URLs are not yet coalesced across different manifests. A transport may not physically abort before response headers arrive, so correctness never assumes immediate cancellation.
+6. Decoded chunks enter a global LRU (512 MiB native, 128 MiB WASM). Bootstrap chunks remain pinned; unused data becomes evictable only after cooldown and budget pressure. Removing or replacing the top-level handle cancels and prunes its sidecar.
 
-Static SOG and Streamed SOG will share quantization, codebook, SH, and page-encoding logic while retaining different asset identities and lifecycles.
+The renderer chooses geometric LOD from nearest camera-to-leaf-AABB distance in source-local space, with FOV compensation, optional behind-camera penalty, frustum culling, sparse-level resolution, and a scene-wide splat budget that includes static Gaussian occupancy. Over budget, far leaves degrade first; with spare capacity, near leaves upgrade only when the complete finer level fits. Heavy leaf evaluation is cached for at most ten frames and periodically forced, preventing visibility from remaining stale after an in-place camera rotation.
+
+Internal tree nodes contain no renderable data, so fallback does not draw a parent node. Each leaf retains an active range; a replacement becomes active only after all of its GPU source pages have committed, while the old same-leaf LOD continues rendering. If the active CPU chunk was evicted, the nearest ready coarser range in that leaf is preferred. The renderer also prefetches one actually available finer level. Environment data is requested and rendered unconditionally and, like PlayCanvas, is outside the logical LOD budget.
+
+Static and Streamed SOG share quantization, codebooks, SH, page encoding, and GPU preprocess while keeping separate asset identities and CPU lifecycles. `GaussianAsset` remains the static-asset boundary; a streamed top-level asset stores semantic metadata only, and the sidecar snapshot lends physical chunk pages to the renderer per frame.
 
 ## 4. Dependencies and Parallelism
 
@@ -99,8 +104,8 @@ Static SOG and Streamed SOG will share quantization, codebook, SH, and page-enco
 
 1. **Static asset migration (complete):** PLY, NPZ, SPZ, and SOG produce paged `GaussianAsset` directly; the renderer decodes each encoding on the GPU and uses one instance workset.
 2. **Static residency loop (complete):** Retain RenderWorld instance authority and add submission-transactional GPU source-page residency, upload budgets, deduplicated physical-byte accounting, TTL/LRU eviction, and runtime telemetry.
-3. **Streamed SOG (next milestone):** Add `lod-meta.json`/tree/range assets, request lifecycles, CPU caching, spatial node selection, LOD/parent fallback, and reuse the existing budgeted upload path.
-4. **Performance loop:** Measure archive/image-decode peaks, transient workset cost, and end-to-end frame time, then use benchmarks to choose CPU parallelism, GPU decoding/sorting, compressed residency, and mobile fallback strategies.
+3. **Streamed SOG foundation (complete):** Add `lod-meta.json`/tree/range semantics, bounded request lifecycles, a chunk-shared CPU cache, camera LOD, same-leaf coarse fallback, and budgeted GPU submission.
+4. **Streaming performance loop (in progress):** Measure network/image-decode peaks, budget adaptation, transient workset cost, and end-to-end frame time in real large scenes, then use those results to choose adaptive budgets, CPU parallelism, Web Workers/SIMD, GPU decoding/sorting, and mobile fallback strategies.
 5. **Second representation:** Test the shared boundary with a real implementation before defining Myth's neural-rendering infrastructure and public API.
 
 ## Related Documentation

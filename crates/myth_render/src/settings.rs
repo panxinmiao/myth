@@ -263,6 +263,57 @@ impl Default for GaussianResidencyPolicy {
     }
 }
 
+// ---------------------------------------------------------------------------
+// GaussianStreamingSettings
+// ---------------------------------------------------------------------------
+
+/// Runtime LOD policy for out-of-core Streamed SOG scenes.
+///
+/// The defaults match PlayCanvas: the first distance transition is at five
+/// source-space units, successive transitions are three times farther apart,
+/// and behind-camera selection is not penalized. A zero scene budget disables
+/// budget-driven LOD adjustment while preserving the renderer's existing
+/// per-instance active-splat device cap.
+#[cfg(feature = "gaussian-sog")]
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct GaussianStreamingSettings {
+    /// Positive source-space distance of the LOD0-to-LOD1 transition.
+    pub lod_base_distance: f32,
+    /// Geometric ratio between transitions; must be finite and at least 1.2.
+    pub lod_multiplier: f32,
+    /// Multiplier applied directly behind the camera; must be finite and at least one.
+    pub behind_penalty: f32,
+    /// Total visible scene budget including static Gaussian splats; zero disables it.
+    pub scene_splat_budget: u64,
+}
+
+#[cfg(feature = "gaussian-sog")]
+impl PartialEq for GaussianStreamingSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.lod_base_distance.to_bits() == other.lod_base_distance.to_bits()
+            && self.lod_multiplier.to_bits() == other.lod_multiplier.to_bits()
+            && self.behind_penalty.to_bits() == other.behind_penalty.to_bits()
+            && self.scene_splat_budget == other.scene_splat_budget
+    }
+}
+
+#[cfg(feature = "gaussian-sog")]
+impl Eq for GaussianStreamingSettings {}
+
+#[cfg(feature = "gaussian-sog")]
+impl Default for GaussianStreamingSettings {
+    fn default() -> Self {
+        Self {
+            lod_base_distance:
+                crate::graph::gaussian_streaming::DEFAULT_STREAMED_SOG_LOD_BASE_DISTANCE,
+            lod_multiplier: crate::graph::gaussian_streaming::DEFAULT_STREAMED_SOG_LOD_MULTIPLIER,
+            behind_penalty: crate::graph::gaussian_streaming::DEFAULT_STREAMED_SOG_BEHIND_PENALTY,
+            scene_splat_budget: 0,
+        }
+    }
+}
+
 /// Snapshot of the last submitted Gaussian source-residency transaction.
 ///
 /// These counters describe compact, persistent source buffers. They do not
@@ -512,6 +563,10 @@ pub struct RendererSettings {
     /// Compact Gaussian source-page upload and residency policy.
     #[cfg(feature = "3dgs")]
     pub gaussian_residency: GaussianResidencyPolicy,
+
+    /// Streamed SOG distance and scene-budget policy.
+    #[cfg(feature = "gaussian-sog")]
+    pub gaussian_streaming: GaussianStreamingSettings,
 }
 
 impl Default for RendererSettings {
@@ -524,6 +579,8 @@ impl Default for RendererSettings {
             gpu_driven: GpuDrivenMode::default(),
             #[cfg(feature = "3dgs")]
             gaussian_residency: GaussianResidencyPolicy::default(),
+            #[cfg(feature = "gaussian-sog")]
+            gaussian_streaming: GaussianStreamingSettings::default(),
         }
     }
 }

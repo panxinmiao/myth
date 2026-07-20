@@ -1,0 +1,1918 @@
+//! Runtime lifecycle for PlayCanvas Streamed SOG sources.
+//!
+//! The immutable v1 manifest, asynchronous chunk requests and CPU chunk cache
+//! live here instead of being folded into the static [`GaussianAsset`] model.
+//! Chunk offsets are splat indices inside standard unbundled SOG images; they
+//! are deliberately not treated as HTTP byte ranges.
+
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use flume::{Receiver, Sender};
+use futures::{StreamExt as _, TryStreamExt as _};
+use myth_core::{AssetError, Error, Result};
+use myth_resources::GaussianCloudHandle;
+use myth_resources::gaussian_splat::{
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianPage,
+    GaussianSourcePageKey,
+};
+use parking_lot::Mutex;
+
+use crate::io::{AssetReadCancellation, AssetReaderVariant};
+use crate::loaders::sog::{
+    self, SogMeta, decode_gaussian_sog_chunk, decode_gaussian_sog_chunk_range,
+    parse_gaussian_sog_meta,
+};
+use crate::loaders::streamed_sog::{
+    StreamedSogChunkId, StreamedSogManifest, StreamedSogRange, StreamedSogRangeId,
+    parse_streamed_sog_manifest,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_STREAMED_SOG_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_STREAMED_SOG_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+const STREAMED_SOG_CACHE_BUDGET: u64 = 512 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+const STREAMED_SOG_CACHE_BUDGET: u64 = 128 * 1024 * 1024;
+
+const MAX_CHUNK_REQUESTS: usize = 2;
+const MAX_CHUNK_RETRIES: u8 = 2;
+const UNUSED_COOLDOWN_UPDATES: u64 = 100;
+const RETRY_BACKOFF_UPDATES: [u64; MAX_CHUNK_RETRIES as usize] = [15, 60];
+const RETRY_RECOVERY_UPDATES: u64 = 300;
+const ENVIRONMENT_PAGE_NAMESPACE: u64 = 1 << 62;
+
+static NEXT_STREAM_SOURCE_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+/// Process-local identity of one immutable streamed manifest generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GaussianStreamSourceIdentity(u64);
+
+impl GaussianStreamSourceIdentity {
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Logical payload represented by one cached standard-SOG decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum GaussianStreamPayloadId {
+    /// The optional, unconditionally rendered environment SOG.
+    Environment,
+    /// One leaf at one LOD level.
+    Range(StreamedSogRangeId),
+}
+
+/// One camera-selected leaf/LOD demand. Calls for one source and epoch are
+/// authoritative, so callers should aggregate all visible instances first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaussianStreamLodDemand {
+    pub range: StreamedSogRangeId,
+    pub references: u32,
+    pub priority: f32,
+}
+
+/// Immutable decoded leaf/environment payload exposed to the renderer.
+#[derive(Clone, Debug)]
+pub struct GaussianStreamPayloadSnapshot {
+    id: GaussianStreamPayloadId,
+    asset: Arc<GaussianAsset>,
+    page_keys: Arc<[GaussianSourcePageKey]>,
+    segments: Arc<[GaussianStreamPageSegment]>,
+    range_offset: u64,
+    range_count: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GaussianStreamPageSegment {
+    page_index: u32,
+    source_start: u32,
+    count: u32,
+}
+
+impl GaussianStreamPayloadSnapshot {
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> GaussianStreamPayloadId {
+        self.id
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn asset(&self) -> &Arc<GaussianAsset> {
+        &self.asset
+    }
+
+    /// The leaf/LOD range represented by this atomic payload.
+    #[inline]
+    #[must_use]
+    pub const fn range(&self) -> Option<StreamedSogRangeId> {
+        match self.id {
+            GaussianStreamPayloadId::Environment => None,
+            GaussianStreamPayloadId::Range(range) => Some(range),
+        }
+    }
+
+    /// All pages are present because ranges are published only after their
+    /// complete source chunk has decoded successfully.
+    #[inline]
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn page_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Chunk-local splat offset of this complete logical payload.
+    #[inline]
+    #[must_use]
+    pub const fn range_offset(&self) -> u64 {
+        self.range_offset
+    }
+
+    /// Number of splats in this complete logical payload.
+    #[inline]
+    #[must_use]
+    pub const fn range_count(&self) -> u64 {
+        self.range_count
+    }
+
+    /// Iterates ready pages with a stable renderer key and range-local index.
+    #[must_use]
+    pub fn pages(&self) -> impl ExactSizeIterator<Item = GaussianStreamPageSnapshot<'_>> {
+        self.segments
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(range_page_index, segment)| GaussianStreamPageSnapshot {
+                key: self.page_keys[segment.page_index as usize],
+                range_page_index: range_page_index as u32,
+                physical_page_index: segment.page_index,
+                page: &self.asset.pages()[segment.page_index as usize],
+                source_start: segment.source_start,
+                count: segment.count,
+            })
+    }
+}
+
+/// One CPU-ready page inside an atomically published environment or leaf/LOD range.
+#[derive(Clone, Copy, Debug)]
+pub struct GaussianStreamPageSnapshot<'a> {
+    key: GaussianSourcePageKey,
+    range_page_index: u32,
+    physical_page_index: u32,
+    page: &'a GaussianPage,
+    source_start: u32,
+    count: u32,
+}
+
+impl<'a> GaussianStreamPageSnapshot<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn key(self) -> GaussianSourcePageKey {
+        self.key
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn range_page_index(self) -> u32 {
+        self.range_page_index
+    }
+
+    /// Index of the shared physical page inside the decoded chunk asset.
+    #[inline]
+    #[must_use]
+    pub const fn physical_page_index(self) -> u32 {
+        self.physical_page_index
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn page(self) -> &'a GaussianPage {
+        self.page
+    }
+
+    /// First selected splat inside the shared physical page.
+    #[inline]
+    #[must_use]
+    pub const fn source_start(self) -> u32 {
+        self.source_start
+    }
+
+    /// Number of consecutive selected splats inside the physical page.
+    #[inline]
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+}
+
+#[derive(Debug, Default)]
+struct CacheSnapshot {
+    payloads: Vec<GaussianStreamPayloadSnapshot>,
+    lookup: HashMap<GaussianStreamPayloadId, usize>,
+}
+
+/// Read-only streamed source snapshot. The payload allocation changes only
+/// when a whole chunk is published or evicted.
+#[derive(Clone, Debug)]
+pub struct GaussianStreamSnapshot {
+    metadata: Arc<GaussianAsset>,
+    cache_revision: u64,
+    manifest: Arc<StreamedSogManifest>,
+    coarse_ready: bool,
+    cache: Arc<CacheSnapshot>,
+    stats: GaussianStreamStats,
+}
+
+impl GaussianStreamSnapshot {
+    #[inline]
+    #[must_use]
+    pub fn source_identity(&self) -> u64 {
+        self.metadata.source_identity()
+    }
+
+    /// Monotonically advances whenever the ready CPU page set changes. This is
+    /// not the top-level AssetStorage version and must not invalidate GPU pages.
+    #[inline]
+    #[must_use]
+    pub const fn cache_revision(&self) -> u64 {
+        self.cache_revision
+    }
+
+    /// Metadata-only asset stored in the top-level handle.
+    #[inline]
+    #[must_use]
+    pub const fn metadata(&self) -> &Arc<GaussianAsset> {
+        &self.metadata
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn manifest(&self) -> &Arc<StreamedSogManifest> {
+        &self.manifest
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn coarse_ready(&self) -> bool {
+        self.coarse_ready
+    }
+
+    #[must_use]
+    pub fn payload(&self, id: GaussianStreamPayloadId) -> Option<&GaussianStreamPayloadSnapshot> {
+        self.payload_index(id)
+            .and_then(|index| self.payload_at(index))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn payload_index(&self, id: GaussianStreamPayloadId) -> Option<usize> {
+        self.cache.lookup.get(&id).copied()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn payload_at(&self, index: usize) -> Option<&GaussianStreamPayloadSnapshot> {
+        self.cache.payloads.get(index)
+    }
+
+    #[must_use]
+    pub fn payloads(&self) -> impl ExactSizeIterator<Item = &GaussianStreamPayloadSnapshot> {
+        self.cache.payloads.iter()
+    }
+
+    /// Returns a range only after every one of its CPU pages is ready.
+    #[inline]
+    #[must_use]
+    pub fn ready_range(&self, range: StreamedSogRangeId) -> Option<&GaussianStreamPayloadSnapshot> {
+        self.payload(GaussianStreamPayloadId::Range(range))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn stats(&self) -> GaussianStreamStats {
+        self.stats
+    }
+}
+
+/// Per-source chunk lifecycle and cache telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GaussianStreamStats {
+    pub requested: u32,
+    pub queued: u32,
+    pub loading: u32,
+    pub ready: u32,
+    pub failed: u32,
+    pub retries: u64,
+    pub cache_bytes: u64,
+    pub evictions: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum ChunkKey {
+    Environment,
+    Data(StreamedSogChunkId),
+}
+
+#[derive(Clone)]
+struct ChunkDescriptor {
+    path: String,
+    expected_count: Option<u64>,
+    lod_level: u32,
+    stable_page_base: u64,
+    ranges: Arc<[StreamedSogRange]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ChunkPayload {
+    entries: Vec<GaussianStreamPayloadSnapshot>,
+    resident_bytes: u64,
+}
+
+enum ChunkStatus {
+    Absent,
+    Queued,
+    Loading {
+        request_id: u64,
+        generation: u64,
+        cancellation: AssetReadCancellation,
+    },
+    RetryAt(u64),
+    Ready {
+        payload: Arc<ChunkPayload>,
+        last_used_update: u64,
+    },
+    Failed,
+}
+
+struct ChunkRecord {
+    descriptor: ChunkDescriptor,
+    bootstrap: bool,
+    references: u32,
+    priority: f32,
+    last_demand_update: u64,
+    attempts: u8,
+    request_generation: u64,
+    status: ChunkStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourcePhase {
+    ManifestLoading,
+    Bootstrapping,
+    Ready,
+    Failed,
+}
+
+struct SourceState {
+    identity: GaussianStreamSourceIdentity,
+    generation: u64,
+    source: String,
+    reader: AssetReaderVariant,
+    phase: SourcePhase,
+    manifest_cancellation: Option<AssetReadCancellation>,
+    manifest: Option<Arc<StreamedSogManifest>>,
+    metadata: Option<Arc<GaussianAsset>>,
+    cache_revision: u64,
+    profile: Option<GaussianStreamProfile>,
+    chunks: HashMap<ChunkKey, ChunkRecord>,
+    demand_epoch: Option<u64>,
+    cache_bytes: u64,
+    retries: u64,
+    evictions: u64,
+    cached_snapshot: Option<Arc<CacheSnapshot>>,
+    top_settled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianStreamProfile {
+    sh_degree: u32,
+    settings: GaussianAssetSettings,
+}
+
+impl SourceState {
+    fn stats(&self) -> GaussianStreamStats {
+        let mut stats = GaussianStreamStats {
+            retries: self.retries,
+            cache_bytes: self.cache_bytes,
+            evictions: self.evictions,
+            ..GaussianStreamStats::default()
+        };
+        for record in self.chunks.values() {
+            if record.bootstrap || record.references > 0 {
+                stats.requested = stats.requested.saturating_add(1);
+            }
+            match record.status {
+                ChunkStatus::Queued | ChunkStatus::RetryAt(_) => {
+                    stats.queued = stats.queued.saturating_add(1);
+                }
+                ChunkStatus::Loading { .. } => {
+                    stats.loading = stats.loading.saturating_add(1);
+                }
+                ChunkStatus::Ready { .. } => {
+                    stats.ready = stats.ready.saturating_add(1);
+                }
+                ChunkStatus::Failed => {
+                    stats.failed = stats.failed.saturating_add(1);
+                }
+                ChunkStatus::Absent => {}
+            }
+        }
+        stats
+    }
+
+    fn coarse_ready(&self) -> bool {
+        self.phase == SourcePhase::Ready
+    }
+
+    fn bootstrap_complete(&self) -> bool {
+        self.chunks
+            .values()
+            .filter(|record| record.bootstrap)
+            .all(|record| matches!(record.status, ChunkStatus::Ready { .. }))
+    }
+
+    fn invalidate_snapshot(&mut self) {
+        self.cached_snapshot = None;
+    }
+
+    fn cache_snapshot(&mut self) -> Arc<CacheSnapshot> {
+        if let Some(snapshot) = &self.cached_snapshot {
+            return Arc::clone(snapshot);
+        }
+        let mut payloads = Vec::new();
+        for record in self.chunks.values() {
+            if let ChunkStatus::Ready { payload, .. } = &record.status {
+                payloads.extend(payload.entries.iter().cloned());
+            }
+        }
+        payloads.sort_by_key(GaussianStreamPayloadSnapshot::id);
+        let lookup = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, payload)| (payload.id(), index))
+            .collect();
+        let snapshot = Arc::new(CacheSnapshot { payloads, lookup });
+        self.cached_snapshot = Some(Arc::clone(&snapshot));
+        snapshot
+    }
+}
+
+struct ManagerState {
+    update: u64,
+    next_request_id: u64,
+    demand_epoch: Option<u64>,
+    storage_epoch: Option<u64>,
+    sources: HashMap<GaussianCloudHandle, SourceState>,
+    active_requests: HashSet<(GaussianStreamSourceIdentity, u64)>,
+}
+
+pub(crate) struct GaussianStreamManager {
+    state: Mutex<ManagerState>,
+    tx: Sender<Completion>,
+    rx: Receiver<Completion>,
+}
+
+pub(crate) struct ManifestJob {
+    handle: GaussianCloudHandle,
+    identity: GaussianStreamSourceIdentity,
+    generation: u64,
+    reader: AssetReaderVariant,
+    filename: String,
+    cancellation: AssetReadCancellation,
+}
+
+pub(crate) struct ChunkJob {
+    handle: GaussianCloudHandle,
+    identity: GaussianStreamSourceIdentity,
+    generation: u64,
+    request_id: u64,
+    request_generation: u64,
+    key: ChunkKey,
+    reader: AssetReaderVariant,
+    descriptor: ChunkDescriptor,
+    cancellation: AssetReadCancellation,
+}
+
+pub(crate) struct ChunkFailure {
+    message: String,
+    retryable: bool,
+}
+
+pub(crate) enum Completion {
+    Manifest {
+        handle: GaussianCloudHandle,
+        identity: GaussianStreamSourceIdentity,
+        generation: u64,
+        result: std::result::Result<StreamedSogManifest, String>,
+    },
+    Chunk {
+        handle: GaussianCloudHandle,
+        identity: GaussianStreamSourceIdentity,
+        generation: u64,
+        request_id: u64,
+        request_generation: u64,
+        key: ChunkKey,
+        result: std::result::Result<Arc<ChunkPayload>, ChunkFailure>,
+    },
+}
+
+pub(crate) struct GaussianStreamSettlement {
+    pub(crate) handle: GaussianCloudHandle,
+    pub(crate) source: String,
+    pub(crate) result: std::result::Result<GaussianAsset, String>,
+}
+
+pub(crate) struct GaussianStreamTrackedSource {
+    pub(crate) handle: GaussianCloudHandle,
+    pub(crate) top_settled: bool,
+    pub(crate) metadata_source_identity: Option<u64>,
+}
+
+pub(crate) struct GaussianStreamManagerUpdate {
+    pub(crate) jobs: Vec<ChunkJob>,
+    pub(crate) settlements: Vec<GaussianStreamSettlement>,
+}
+
+impl GaussianStreamManager {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = flume::unbounded();
+        Self {
+            state: Mutex::new(ManagerState {
+                update: 0,
+                next_request_id: 1,
+                demand_epoch: None,
+                storage_epoch: None,
+                sources: HashMap::new(),
+                active_requests: HashSet::new(),
+            }),
+            tx,
+            rx,
+        }
+    }
+
+    pub(crate) fn begin_source(
+        &self,
+        handle: GaussianCloudHandle,
+        source: String,
+        reader: AssetReaderVariant,
+        filename: String,
+    ) -> ManifestJob {
+        let identity = GaussianStreamSourceIdentity(
+            NEXT_STREAM_SOURCE_IDENTITY
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |identity| {
+                    identity.checked_add(1)
+                })
+                .expect("Gaussian stream source identity exhausted"),
+        );
+        let cancellation = AssetReadCancellation::default();
+        let state_source = SourceState {
+            identity,
+            generation: 1,
+            source,
+            reader: reader.clone(),
+            phase: SourcePhase::ManifestLoading,
+            manifest_cancellation: Some(cancellation.clone()),
+            manifest: None,
+            metadata: None,
+            cache_revision: 0,
+            profile: None,
+            chunks: HashMap::new(),
+            demand_epoch: None,
+            cache_bytes: 0,
+            retries: 0,
+            evictions: 0,
+            cached_snapshot: None,
+            top_settled: false,
+        };
+        let mut state = self.state.lock();
+        state.storage_epoch = None;
+        state.sources.insert(handle, state_source);
+        ManifestJob {
+            handle,
+            identity,
+            generation: 1,
+            reader,
+            filename,
+            cancellation,
+        }
+    }
+
+    pub(crate) fn sender(&self) -> Sender<Completion> {
+        self.tx.clone()
+    }
+
+    pub(crate) fn snapshot(&self, handle: GaussianCloudHandle) -> Option<GaussianStreamSnapshot> {
+        let mut state = self.state.lock();
+        let source = state.sources.get_mut(&handle)?;
+        let manifest = Arc::clone(source.manifest.as_ref()?);
+        let metadata = Arc::clone(source.metadata.as_ref()?);
+        let cache = source.cache_snapshot();
+        Some(GaussianStreamSnapshot {
+            metadata,
+            cache_revision: source.cache_revision,
+            manifest,
+            coarse_ready: source.coarse_ready(),
+            cache,
+            stats: source.stats(),
+        })
+    }
+
+    pub(crate) fn tracked_sources(&self, storage_epoch: u64) -> Vec<GaussianStreamTrackedSource> {
+        let mut state = self.state.lock();
+        if state.storage_epoch == Some(storage_epoch) {
+            return Vec::new();
+        }
+        state.storage_epoch = Some(storage_epoch);
+        state
+            .sources
+            .iter()
+            .map(|(handle, source)| GaussianStreamTrackedSource {
+                handle: *handle,
+                top_settled: source.top_settled,
+                metadata_source_identity: source
+                    .metadata
+                    .as_ref()
+                    .map(|metadata| metadata.source_identity()),
+            })
+            .collect()
+    }
+
+    /// Cancels and drops sources whose top-level storage slots were removed or replaced.
+    pub(crate) fn prune_sources(&self, handles: &[GaussianCloudHandle]) -> usize {
+        let mut state = self.state.lock();
+        let mut unsettled = 0;
+        for handle in handles {
+            let Some(mut source) = state.sources.remove(handle) else {
+                continue;
+            };
+            unsettled += usize::from(!source.top_settled);
+            cancel_source_reads(&mut source);
+        }
+        unsettled
+    }
+
+    pub(crate) fn submit_demands(
+        &self,
+        handle: GaussianCloudHandle,
+        epoch: u64,
+        demands: &[GaussianStreamLodDemand],
+    ) -> bool {
+        let mut state = self.state.lock();
+        if state.demand_epoch.is_none_or(|current| epoch > current) {
+            begin_demand_epoch(&mut state, epoch);
+        }
+        if state.demand_epoch != Some(epoch) {
+            return false;
+        }
+        let now = state.update;
+        let Some(source) = state.sources.get_mut(&handle) else {
+            return false;
+        };
+        let Some(manifest) = source.manifest.as_ref().map(Arc::clone) else {
+            return false;
+        };
+        if source.demand_epoch != Some(epoch) {
+            for record in source.chunks.values_mut() {
+                record.references = 0;
+                record.priority = 0.0;
+            }
+            source.demand_epoch = Some(epoch);
+        }
+
+        for demand in demands {
+            if demand.references == 0 {
+                continue;
+            }
+            let Some(range) = manifest
+                .leaf(demand.range.leaf())
+                .and_then(|leaf| leaf.lod(demand.range.lod_level()))
+                .filter(|range| range.id() == demand.range)
+            else {
+                continue;
+            };
+            let Some(record) = source.chunks.get_mut(&ChunkKey::Data(range.chunk())) else {
+                continue;
+            };
+            record.references = record.references.saturating_add(demand.references);
+            if demand.priority.is_finite() {
+                record.priority = record.priority.max(demand.priority);
+            }
+            record.last_demand_update = now;
+            match &mut record.status {
+                ChunkStatus::Absent => record.status = ChunkStatus::Queued,
+                ChunkStatus::Ready {
+                    last_used_update, ..
+                } => *last_used_update = now,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Starts an authoritative renderer demand epoch, including an empty one.
+    pub(crate) fn begin_demand_epoch(&self, epoch: u64) -> bool {
+        let mut state = self.state.lock();
+        if state.demand_epoch.is_some_and(|current| epoch <= current) {
+            return state.demand_epoch == Some(epoch);
+        }
+        begin_demand_epoch(&mut state, epoch);
+        true
+    }
+
+    pub(crate) fn update(&self) -> GaussianStreamManagerUpdate {
+        let completions: Vec<_> = self.rx.try_iter().collect();
+        let mut state = self.state.lock();
+        state.update = state.update.saturating_add(1);
+        let now = state.update;
+        let mut settlements = Vec::new();
+        for completion in completions {
+            apply_completion(&mut state, completion, &mut settlements);
+        }
+        maintain_sources(&mut state, now);
+        let jobs = schedule_jobs(&mut state);
+        GaussianStreamManagerUpdate { jobs, settlements }
+    }
+}
+
+fn begin_demand_epoch(state: &mut ManagerState, epoch: u64) {
+    state.demand_epoch = Some(epoch);
+    for source in state.sources.values_mut() {
+        source.demand_epoch = None;
+        for record in source.chunks.values_mut() {
+            record.references = 0;
+            record.priority = 0.0;
+        }
+    }
+}
+
+fn install_manifest(
+    source: &mut SourceState,
+    manifest: StreamedSogManifest,
+    now: u64,
+) -> std::result::Result<(), String> {
+    let manifest = Arc::new(manifest);
+    let mut ranges_by_chunk = vec![Vec::new(); manifest.chunks().len()];
+    let page_capacity = NonZeroU32::new(DEFAULT_GAUSSIAN_PAGE_SPLATS as u32)
+        .expect("Gaussian page capacity is non-zero and fits u32");
+    let mut next_stable_page = 0_u64;
+    let mut stable_page_bases = Vec::with_capacity(manifest.chunks().len());
+    for chunk in manifest.chunks() {
+        stable_page_bases.push(next_stable_page);
+        let page_count = chunk.count().div_ceil(u64::from(page_capacity.get()));
+        next_stable_page = next_stable_page
+            .checked_add(page_count)
+            .ok_or_else(|| "Streamed SOG stable page identity space overflowed u64".to_string())?;
+        if next_stable_page > ENVIRONMENT_PAGE_NAMESPACE {
+            return Err(format!(
+                "Streamed SOG requires {next_stable_page} data pages, exceeding the 62-bit stable page namespace"
+            ));
+        }
+    }
+    for leaf in manifest.leaves() {
+        for range in leaf.lods().iter().flatten().copied() {
+            ranges_by_chunk[range.chunk().index() as usize].push(range);
+        }
+    }
+    let bootstrap: HashSet<_> = manifest.bootstrap_chunks().collect();
+    let mut chunks = HashMap::with_capacity(manifest.chunks().len() + 1);
+    if let Some(environment) = manifest.environment() {
+        chunks.insert(
+            ChunkKey::Environment,
+            ChunkRecord {
+                descriptor: ChunkDescriptor {
+                    path: environment.to_owned(),
+                    expected_count: None,
+                    lod_level: 0,
+                    stable_page_base: ENVIRONMENT_PAGE_NAMESPACE,
+                    ranges: Arc::<[StreamedSogRange]>::from([]),
+                },
+                bootstrap: true,
+                references: 0,
+                priority: f32::MAX,
+                last_demand_update: now,
+                attempts: 0,
+                request_generation: 0,
+                status: ChunkStatus::Queued,
+            },
+        );
+    }
+    for chunk in manifest.chunks() {
+        let is_bootstrap = bootstrap.contains(&chunk.id());
+        chunks.insert(
+            ChunkKey::Data(chunk.id()),
+            ChunkRecord {
+                descriptor: ChunkDescriptor {
+                    path: chunk.path().to_owned(),
+                    expected_count: Some(chunk.count()),
+                    lod_level: chunk.lod_level(),
+                    stable_page_base: stable_page_bases[chunk.id().index() as usize],
+                    ranges: ranges_by_chunk[chunk.id().index() as usize].clone().into(),
+                },
+                bootstrap: is_bootstrap,
+                references: 0,
+                priority: if is_bootstrap { f32::MAX } else { 0.0 },
+                last_demand_update: now,
+                attempts: 0,
+                request_generation: 0,
+                status: if is_bootstrap {
+                    ChunkStatus::Queued
+                } else {
+                    ChunkStatus::Absent
+                },
+            },
+        );
+    }
+    source.manifest = Some(manifest);
+    source.metadata = None;
+    source.profile = None;
+    source.chunks = chunks;
+    source.phase = SourcePhase::Bootstrapping;
+    source.invalidate_snapshot();
+    Ok(())
+}
+
+fn apply_completion(
+    state: &mut ManagerState,
+    completion: Completion,
+    settlements: &mut Vec<GaussianStreamSettlement>,
+) {
+    match completion {
+        Completion::Manifest {
+            handle,
+            identity,
+            generation,
+            result,
+        } => {
+            let now = state.update;
+            let Some(source) = state.sources.get_mut(&handle) else {
+                return;
+            };
+            if source.identity != identity || source.generation != generation {
+                return;
+            }
+            source.manifest_cancellation = None;
+            match result {
+                Ok(manifest) => {
+                    if let Err(error) = install_manifest(source, manifest, now) {
+                        transition_source_failed(source);
+                        settle_source(source, handle, Err(error), settlements);
+                    }
+                }
+                Err(error) => {
+                    transition_source_failed(source);
+                    settle_source(source, handle, Err(error), settlements);
+                }
+            }
+        }
+        Completion::Chunk {
+            handle,
+            identity,
+            generation,
+            request_id,
+            request_generation,
+            key,
+            result,
+        } => {
+            state.active_requests.remove(&(identity, request_id));
+            let now = state.update;
+            let Some(source) = state.sources.get_mut(&handle) else {
+                return;
+            };
+            if source.identity != identity || source.generation != generation {
+                return;
+            }
+            let Some(record) = source.chunks.get(&key) else {
+                return;
+            };
+            if !matches!(record.status, ChunkStatus::Loading { request_id: active, generation: active_generation, .. } if active == request_id && active_generation == request_generation)
+            {
+                return;
+            }
+            let mut bootstrap_failure = None;
+            match result {
+                Ok(payload) => {
+                    if let Err(message) = accept_chunk_profile(source, key, &payload) {
+                        let record = source
+                            .chunks
+                            .get_mut(&key)
+                            .expect("validated streamed chunk vanished");
+                        record.status = ChunkStatus::Failed;
+                        if record.bootstrap {
+                            bootstrap_failure = Some(format!(
+                                "Streamed SOG bootstrap chunk '{}' is incompatible: {message}",
+                                record.descriptor.path
+                            ));
+                        }
+                    } else {
+                        source.cache_bytes =
+                            source.cache_bytes.saturating_add(payload.resident_bytes);
+                        source
+                            .chunks
+                            .get_mut(&key)
+                            .expect("validated streamed chunk vanished")
+                            .status = ChunkStatus::Ready {
+                            payload,
+                            last_used_update: now,
+                        };
+                        source
+                            .chunks
+                            .get_mut(&key)
+                            .expect("published streamed chunk vanished")
+                            .attempts = 0;
+                        source.cache_revision = source.cache_revision.saturating_add(1);
+                        source.invalidate_snapshot();
+                    }
+                }
+                Err(failure) => {
+                    let record = source
+                        .chunks
+                        .get_mut(&key)
+                        .expect("completed streamed chunk vanished");
+                    let retries_used = record.attempts.saturating_sub(1);
+                    if failure.retryable && retries_used < MAX_CHUNK_RETRIES {
+                        let delay = RETRY_BACKOFF_UPDATES[retries_used as usize];
+                        record.status = ChunkStatus::RetryAt(now.saturating_add(delay));
+                    } else if failure.retryable && !record.bootstrap {
+                        record.attempts = 0;
+                        record.status =
+                            ChunkStatus::RetryAt(now.saturating_add(RETRY_RECOVERY_UPDATES));
+                    } else {
+                        record.status = ChunkStatus::Failed;
+                        if record.bootstrap {
+                            bootstrap_failure = Some(format!(
+                                "Streamed SOG bootstrap chunk '{}' failed: {}",
+                                record.descriptor.path, failure.message
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(failure) = bootstrap_failure {
+                transition_source_failed(source);
+                settle_source(source, handle, Err(failure), settlements);
+                return;
+            }
+            if source.phase == SourcePhase::Bootstrapping && source.bootstrap_complete() {
+                match build_streaming_metadata(source) {
+                    Ok(metadata) => {
+                        source.metadata = Some(Arc::new(metadata.clone()));
+                        source.phase = SourcePhase::Ready;
+                        settle_source(source, handle, Ok(metadata), settlements);
+                    }
+                    Err(error) => {
+                        transition_source_failed(source);
+                        settle_source(source, handle, Err(error), settlements);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn transition_source_failed(source: &mut SourceState) {
+    source.phase = SourcePhase::Failed;
+    source.generation = source.generation.saturating_add(1);
+    cancel_source_reads(source);
+    for record in source.chunks.values_mut() {
+        record.status = ChunkStatus::Failed;
+        record.attempts = 0;
+        record.request_generation = record.request_generation.saturating_add(1);
+    }
+    source.cache_bytes = 0;
+    source.metadata = None;
+    source.profile = None;
+    source.cache_revision = source.cache_revision.saturating_add(1);
+    source.invalidate_snapshot();
+}
+
+fn cancel_source_reads(source: &mut SourceState) {
+    if let Some(cancellation) = source.manifest_cancellation.take() {
+        cancellation.cancel();
+    }
+    for record in source.chunks.values() {
+        if let ChunkStatus::Loading { cancellation, .. } = &record.status {
+            cancellation.cancel();
+        }
+    }
+}
+
+fn accept_chunk_profile(
+    source: &mut SourceState,
+    _key: ChunkKey,
+    payload: &ChunkPayload,
+) -> std::result::Result<(), String> {
+    let Some(first) = payload.entries.first() else {
+        return Err("chunk did not materialize any environment or leaf/LOD payload".to_string());
+    };
+    let profile = GaussianStreamProfile {
+        sh_degree: first.asset().sh_degree(),
+        settings: first.asset().settings(),
+    };
+    if payload.entries.iter().any(|entry| {
+        entry.asset().sh_degree() != profile.sh_degree
+            || entry.asset().settings() != profile.settings
+    }) {
+        return Err("ranges inside one chunk disagree on SH degree or render settings".to_string());
+    }
+    if let Some(expected) = source.profile {
+        if profile.sh_degree != expected.sh_degree || profile.settings != expected.settings {
+            return Err(format!(
+                "chunk profile (SH degree {}, settings {:?}) differs from source profile (SH degree {}, settings {:?})",
+                profile.sh_degree, profile.settings, expected.sh_degree, expected.settings
+            ));
+        }
+    } else {
+        source.profile = Some(profile);
+    }
+    Ok(())
+}
+
+fn build_streaming_metadata(source: &SourceState) -> std::result::Result<GaussianAsset, String> {
+    let manifest = source
+        .manifest
+        .as_ref()
+        .ok_or_else(|| "Streamed SOG bootstrap completed without a manifest".to_string())?;
+    let profile = source.profile.ok_or_else(|| {
+        "Streamed SOG bootstrap completed without a decoded data profile".to_string()
+    })?;
+    let leaf_selection_points = manifest.leaves().iter().try_fold(0_u64, |total, leaf| {
+        let leaf_max = leaf
+            .lods()
+            .iter()
+            .flatten()
+            .map(|range| range.count())
+            .max()
+            .ok_or_else(|| "Streamed SOG leaf has no selectable LOD".to_string())?;
+        total
+            .checked_add(leaf_max)
+            .ok_or_else(|| "Streamed SOG maximum selected leaf count overflowed u64".to_string())
+    })?;
+    let environment_points = if manifest.environment().is_some() {
+        let record = source
+            .chunks
+            .get(&ChunkKey::Environment)
+            .ok_or_else(|| "Streamed SOG manifest environment has no runtime chunk".to_string())?;
+        let ChunkStatus::Ready { payload, .. } = &record.status else {
+            return Err("Streamed SOG metadata built before its environment was ready".to_string());
+        };
+        payload
+            .entries
+            .iter()
+            .find(|entry| entry.id() == GaussianStreamPayloadId::Environment)
+            .map_or(0, GaussianStreamPayloadSnapshot::range_count)
+    } else {
+        0
+    };
+    let max_instance_points = leaf_selection_points
+        .checked_add(environment_points)
+        .ok_or_else(|| "Streamed SOG maximum logical instance count overflowed u64".to_string())?;
+    u32::try_from(max_instance_points).map_err(|_| {
+        format!(
+            "Streamed SOG maximum logical instance count {max_instance_points} exceeds the u32 renderer workset ABI"
+        )
+    })?;
+    let logical_full_detail_points = manifest
+        .counts()
+        .first()
+        .copied()
+        .ok_or_else(|| "Streamed SOG manifest has no full-detail count".to_string())?;
+    u32::try_from(logical_full_detail_points).map_err(|_| {
+        format!(
+            "Streamed SOG full-detail count {logical_full_detail_points} exceeds the u32 runtime ABI"
+        )
+    })?;
+    let logical_full_detail_points = usize::try_from(logical_full_detail_points).map_err(|_| {
+        "Streamed SOG full-detail count does not fit the host usize capacity".to_string()
+    })?;
+    let bounds = manifest.bounds();
+    GaussianAsset::new_streaming_metadata(
+        logical_full_detail_points,
+        profile.sh_degree,
+        bounds.min().into(),
+        bounds.max().into(),
+        profile.settings,
+    )
+    .map_err(|error| format!("Invalid Streamed SOG metadata asset: {error}"))
+}
+
+fn settle_source(
+    source: &mut SourceState,
+    handle: GaussianCloudHandle,
+    result: std::result::Result<GaussianAsset, String>,
+    settlements: &mut Vec<GaussianStreamSettlement>,
+) {
+    if source.top_settled {
+        return;
+    }
+    source.top_settled = true;
+    settlements.push(GaussianStreamSettlement {
+        handle,
+        source: source.source.clone(),
+        result,
+    });
+}
+
+fn maintain_sources(state: &mut ManagerState, now: u64) {
+    for source in state.sources.values_mut() {
+        for record in source.chunks.values_mut() {
+            if let ChunkStatus::RetryAt(retry_at) = record.status
+                && now >= retry_at
+            {
+                if record.bootstrap || record.references > 0 {
+                    record.status = ChunkStatus::Queued;
+                } else {
+                    record.status = ChunkStatus::Absent;
+                    record.attempts = 0;
+                }
+            }
+            let unused = !record.bootstrap
+                && record.references == 0
+                && now.saturating_sub(record.last_demand_update) >= UNUSED_COOLDOWN_UPDATES;
+            if unused {
+                match &record.status {
+                    ChunkStatus::Queued | ChunkStatus::RetryAt(_) | ChunkStatus::Failed => {
+                        record.status = ChunkStatus::Absent;
+                        record.attempts = 0;
+                    }
+                    ChunkStatus::Loading { cancellation, .. } => {
+                        cancellation.cancel();
+                        record.request_generation = record.request_generation.saturating_add(1);
+                        record.status = ChunkStatus::Absent;
+                        record.attempts = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    evict_cache(state, now);
+}
+
+fn evict_cache(state: &mut ManagerState, now: u64) {
+    let mut resident_bytes = state
+        .sources
+        .values()
+        .map(|source| source.cache_bytes)
+        .fold(0_u64, u64::saturating_add);
+    while resident_bytes > STREAMED_SOG_CACHE_BUDGET {
+        let candidate = state
+            .sources
+            .iter()
+            .flat_map(|(handle, source)| {
+                source.chunks.iter().filter_map(move |(key, record)| {
+                    if record.bootstrap || record.references > 0 {
+                        return None;
+                    }
+                    let ChunkStatus::Ready {
+                        last_used_update, ..
+                    } = record.status
+                    else {
+                        return None;
+                    };
+                    if now.saturating_sub(last_used_update) < UNUSED_COOLDOWN_UPDATES {
+                        return None;
+                    }
+                    Some((*handle, source.identity, *key, last_used_update))
+                })
+            })
+            .min_by_key(|(_, identity, key, last_used)| (*last_used, *identity, *key));
+        let Some((handle, _, key, _)) = candidate else {
+            break;
+        };
+        let source = state
+            .sources
+            .get_mut(&handle)
+            .expect("global cache candidate source vanished");
+        let record = source
+            .chunks
+            .get_mut(&key)
+            .expect("cache candidate vanished");
+        let ChunkStatus::Ready { payload, .. } = &record.status else {
+            unreachable!();
+        };
+        resident_bytes = resident_bytes.saturating_sub(payload.resident_bytes);
+        source.cache_bytes = source.cache_bytes.saturating_sub(payload.resident_bytes);
+        record.status = ChunkStatus::Absent;
+        record.attempts = 0;
+        source.evictions = source.evictions.saturating_add(1);
+        source.cache_revision = source.cache_revision.saturating_add(1);
+        source.invalidate_snapshot();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    handle: GaussianCloudHandle,
+    identity: GaussianStreamSourceIdentity,
+    key: ChunkKey,
+    bootstrap: bool,
+    priority: f32,
+}
+
+fn schedule_jobs(state: &mut ManagerState) -> Vec<ChunkJob> {
+    let mut jobs = Vec::new();
+    while state.active_requests.len() < MAX_CHUNK_REQUESTS {
+        let mut best: Option<Candidate> = None;
+        for (handle, source) in &state.sources {
+            if source.phase == SourcePhase::Failed {
+                continue;
+            }
+            for (key, record) in &source.chunks {
+                if !matches!(record.status, ChunkStatus::Queued)
+                    || (!record.bootstrap && record.references == 0)
+                {
+                    continue;
+                }
+                let candidate = Candidate {
+                    handle: *handle,
+                    identity: source.identity,
+                    key: *key,
+                    bootstrap: record.bootstrap,
+                    priority: record.priority,
+                };
+                let replace = best.is_none_or(|current| {
+                    (candidate.bootstrap && !current.bootstrap)
+                        || (candidate.bootstrap == current.bootstrap
+                            && (candidate.priority.total_cmp(&current.priority).is_gt()
+                                || (candidate.priority.total_cmp(&current.priority).is_eq()
+                                    && (candidate.identity, candidate.key)
+                                        < (current.identity, current.key))))
+                });
+                if replace {
+                    best = Some(candidate);
+                }
+            }
+        }
+        let Some(candidate) = best else {
+            break;
+        };
+        let request_id = state.next_request_id;
+        state.next_request_id = state.next_request_id.saturating_add(1);
+        let source = state
+            .sources
+            .get_mut(&candidate.handle)
+            .expect("scheduled source vanished");
+        let record = source
+            .chunks
+            .get_mut(&candidate.key)
+            .expect("scheduled chunk vanished");
+        if record.attempts > 0 {
+            source.retries = source.retries.saturating_add(1);
+        }
+        record.attempts = record.attempts.saturating_add(1);
+        record.request_generation = record.request_generation.saturating_add(1);
+        let request_generation = record.request_generation;
+        let cancellation = AssetReadCancellation::default();
+        record.status = ChunkStatus::Loading {
+            request_id,
+            generation: request_generation,
+            cancellation: cancellation.clone(),
+        };
+        state.active_requests.insert((source.identity, request_id));
+        jobs.push(ChunkJob {
+            handle: candidate.handle,
+            identity: source.identity,
+            generation: source.generation,
+            request_id,
+            request_generation,
+            key: candidate.key,
+            reader: source.reader.clone(),
+            descriptor: record.descriptor.clone(),
+            cancellation,
+        });
+    }
+    jobs
+}
+
+pub(crate) async fn run_manifest_job(job: ManifestJob, tx: Sender<Completion>) {
+    let result = job
+        .reader
+        .read_bytes_limited_cancellable(
+            &job.filename,
+            MAX_STREAMED_SOG_MANIFEST_BYTES,
+            job.cancellation,
+        )
+        .await
+        .and_then(|bytes| parse_streamed_sog_manifest(&bytes))
+        .map_err(|error| error.to_string());
+    let _ = tx.send(Completion::Manifest {
+        handle: job.handle,
+        identity: job.identity,
+        generation: job.generation,
+        result,
+    });
+}
+
+pub(crate) async fn run_chunk_job(job: ChunkJob, tx: Sender<Completion>) {
+    let handle = job.handle;
+    let identity = job.identity;
+    let generation = job.generation;
+    let request_id = job.request_id;
+    let request_generation = job.request_generation;
+    let key = job.key;
+    let result = load_chunk(job).await;
+    let _ = tx.send(Completion::Chunk {
+        handle,
+        identity,
+        generation,
+        request_id,
+        request_generation,
+        key,
+        result,
+    });
+}
+
+async fn load_chunk(job: ChunkJob) -> std::result::Result<Arc<ChunkPayload>, ChunkFailure> {
+    let fetched = fetch_unbundled_sog(&job.reader, &job.descriptor.path, job.cancellation.clone())
+        .await
+        .map_err(|error| ChunkFailure {
+            retryable: is_retryable(&error),
+            message: error.to_string(),
+        })?;
+    let key = job.key;
+    let descriptor = job.descriptor;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let payload = tokio::task::spawn_blocking(move || materialize_chunk(key, &descriptor, fetched))
+        .await
+        .map_err(|error| ChunkFailure {
+            message: format!("Streamed SOG chunk decode task failed: {error}"),
+            retryable: true,
+        })?;
+
+    #[cfg(target_arch = "wasm32")]
+    let payload = materialize_chunk(key, &descriptor, fetched);
+
+    payload.map(Arc::new).map_err(|error| ChunkFailure {
+        message: error.to_string(),
+        retryable: false,
+    })
+}
+
+fn is_retryable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Asset(
+            AssetError::Io(_)
+                | AssetError::Network(_)
+                | AssetError::HttpResponse { .. }
+                | AssetError::TaskJoin(_)
+        )
+    )
+}
+
+async fn fetch_unbundled_sog(
+    root_reader: &AssetReaderVariant,
+    metadata_path: &str,
+    cancellation: AssetReadCancellation,
+) -> Result<(SogMeta, Vec<(String, Vec<u8>)>)> {
+    let reader = root_reader.scoped_to_resource(metadata_path)?;
+    let metadata_name = metadata_path.rsplit('/').next().unwrap_or(metadata_path);
+    let meta_bytes = reader
+        .read_bytes_limited_cancellable(
+            metadata_name,
+            sog::MAX_SOG_METADATA_BYTES,
+            cancellation.clone(),
+        )
+        .await?;
+    let meta = parse_gaussian_sog_meta(&meta_bytes)?;
+    let files: Vec<_> = meta.stream_files().into_iter().map(str::to_owned).collect();
+    let stream_count = files.len();
+    let stream_result = futures::stream::iter(files.into_iter().map(|file| {
+        let reader = reader.clone();
+        let cancellation = cancellation.clone();
+        async move {
+            let bytes = reader
+                .read_bytes_limited_cancellable(
+                    &file,
+                    sog::MAX_SOG_ENCODED_STREAM_BYTES,
+                    cancellation,
+                )
+                .await?;
+            Ok::<_, Error>((file, bytes))
+        }
+    }))
+    .buffer_unordered(3)
+    .try_fold(
+        (Vec::with_capacity(stream_count), 0_u64),
+        |(mut streams, total), (file, bytes)| async move {
+            let total = total.checked_add(bytes.len() as u64).ok_or_else(|| {
+                Error::Asset(AssetError::InvalidData(
+                    "Streamed SOG encoded chunk byte total overflowed".to_string(),
+                ))
+            })?;
+            if total > sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES {
+                return Err(Error::Asset(AssetError::InvalidData(format!(
+                    "Streamed SOG chunk streams have {total} bytes, exceeding the {} byte limit",
+                    sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES
+                ))));
+            }
+            streams.push((file, bytes));
+            Ok((streams, total))
+        },
+    )
+    .await;
+    let (streams, _) = match stream_result {
+        Ok(streams) => streams,
+        Err(error) => {
+            cancellation.cancel();
+            return Err(error);
+        }
+    };
+    Ok((meta, streams))
+}
+
+fn materialize_chunk(
+    key: ChunkKey,
+    descriptor: &ChunkDescriptor,
+    (meta, streams): (SogMeta, Vec<(String, Vec<u8>)>),
+) -> Result<ChunkPayload> {
+    if let Some(expected) = descriptor.expected_count
+        && u64::from(meta.count()) != expected
+    {
+        return Err(Error::Asset(AssetError::InvalidData(format!(
+            "Streamed SOG chunk '{}' declares {} splats; lod-meta expects {expected}",
+            descriptor.path,
+            meta.count()
+        ))));
+    }
+    let count = meta.count() as usize;
+    let decoded = decode_gaussian_sog_chunk(meta, streams)?;
+    let lod = match key {
+        ChunkKey::Environment => 0,
+        ChunkKey::Data(_) => u16::try_from(descriptor.lod_level).map_err(|_| {
+            Error::Asset(AssetError::InvalidData(format!(
+                "Streamed SOG LOD {} exceeds the Gaussian page ABI",
+                descriptor.lod_level
+            )))
+        })?,
+    };
+    let asset = Arc::new(decode_gaussian_sog_chunk_range(&decoded, 0..count, lod)?);
+    let page_keys = stable_page_keys(descriptor.stable_page_base, asset.pages().len(), "chunk")?;
+    let resident_bytes = asset.resident_source_bytes() as u64;
+    let mut entries = Vec::new();
+    match key {
+        ChunkKey::Environment => {
+            let range_count = count as u64;
+            let segments = page_segments(&asset, 0, range_count)?;
+            entries.push(GaussianStreamPayloadSnapshot {
+                id: GaussianStreamPayloadId::Environment,
+                asset,
+                page_keys,
+                segments,
+                range_offset: 0,
+                range_count,
+            });
+        }
+        ChunkKey::Data(_) => {
+            for range in descriptor.ranges.iter().copied() {
+                let segments = page_segments(&asset, range.offset(), range.count())?;
+                entries.push(GaussianStreamPayloadSnapshot {
+                    id: GaussianStreamPayloadId::Range(range.id()),
+                    asset: Arc::clone(&asset),
+                    page_keys: Arc::clone(&page_keys),
+                    segments,
+                    range_offset: range.offset(),
+                    range_count: range.count(),
+                });
+            }
+        }
+    }
+    Ok(ChunkPayload {
+        entries,
+        resident_bytes,
+    })
+}
+
+fn page_segments(
+    asset: &GaussianAsset,
+    range_offset: u64,
+    range_count: u64,
+) -> Result<Arc<[GaussianStreamPageSegment]>> {
+    let range_end = range_offset.checked_add(range_count).ok_or_else(|| {
+        Error::Asset(AssetError::InvalidData(
+            "Streamed SOG range end overflowed u64".to_string(),
+        ))
+    })?;
+    if range_end > asset.num_points() as u64 {
+        return Err(Error::Asset(AssetError::InvalidData(format!(
+            "Streamed SOG range {range_offset}..{range_end} exceeds decoded chunk count {}",
+            asset.num_points()
+        ))));
+    }
+    let mut segments = Vec::new();
+    for (page_index, page) in asset.pages().iter().enumerate() {
+        let page_start = page.point_offset();
+        let page_end = page_start.saturating_add(page.point_count() as u64);
+        let segment_start = page_start.max(range_offset);
+        let segment_end = page_end.min(range_end);
+        if segment_start >= segment_end {
+            continue;
+        }
+        segments.push(GaussianStreamPageSegment {
+            page_index: u32::try_from(page_index).map_err(|_| {
+                Error::Asset(AssetError::InvalidData(
+                    "Streamed SOG physical page index exceeds u32".to_string(),
+                ))
+            })?,
+            source_start: u32::try_from(segment_start - page_start).map_err(|_| {
+                Error::Asset(AssetError::InvalidData(
+                    "Streamed SOG page-local range offset exceeds u32".to_string(),
+                ))
+            })?,
+            count: u32::try_from(segment_end - segment_start).map_err(|_| {
+                Error::Asset(AssetError::InvalidData(
+                    "Streamed SOG page-local range count exceeds u32".to_string(),
+                ))
+            })?,
+        });
+    }
+    let covered = segments
+        .iter()
+        .map(|segment| u64::from(segment.count))
+        .sum::<u64>();
+    if covered != range_count {
+        return Err(Error::Asset(AssetError::InvalidData(format!(
+            "Streamed SOG page segments cover {covered} splats; range declares {range_count}"
+        ))));
+    }
+    Ok(segments.into())
+}
+
+fn stable_page_keys(
+    base: u64,
+    page_count: usize,
+    payload_kind: &str,
+) -> Result<Arc<[GaussianSourcePageKey]>> {
+    (0..page_count)
+        .map(|page_index| {
+            let page_index = u64::try_from(page_index).map_err(|_| {
+                Error::Asset(AssetError::InvalidData(format!(
+                    "Streamed SOG {payload_kind} page index does not fit u64"
+                )))
+            })?;
+            let stable_key = base.checked_add(page_index).ok_or_else(|| {
+                Error::Asset(AssetError::InvalidData(format!(
+                    "Streamed SOG {payload_kind} stable page key overflowed u64"
+                )))
+            })?;
+            GaussianSourcePageKey::streamed(stable_key).map_err(|error| {
+                Error::Asset(AssetError::InvalidData(format!(
+                    "Invalid Streamed SOG {payload_kind} page key: {error}"
+                )))
+            })
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Arc::from)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::io::{Cursor, Read as _};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use glam::Vec3;
+
+    use crate::AssetServer;
+    use crate::storage::AssetStorage;
+
+    use super::*;
+
+    const SOG_FIXTURE: &[u8] =
+        include_bytes!("../tests/fixtures/sog_v2/playcanvas_3_1_4_minimal.sog");
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    struct FixtureDirectory(PathBuf);
+
+    impl Drop for FixtureDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn streamed_fixture() -> FixtureDirectory {
+        let root = std::env::temp_dir().join(format!(
+            "myth-streamed-sog-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let chunk_root = root.join("chunks").join("coarse");
+        std::fs::create_dir_all(&chunk_root).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(SOG_FIXTURE)).unwrap();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let output = chunk_root.join(entry.name());
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            std::fs::write(output, bytes).unwrap();
+        }
+        let manifest = r#"{
+            "version": 1,
+            "asset": { "generator": "myth-test" },
+            "count": 16,
+            "counts": [16],
+            "lodLevels": 1,
+            "environment": null,
+            "filenames": ["chunks/coarse/meta.json"],
+            "tree": {
+                "bound": { "min": [-1, 0, -2], "max": [2, 0, 1] },
+                "children": [
+                    {
+                        "bound": { "min": [-1, 0, -2], "max": [0.5, 0, 1] },
+                        "lods": { "0": { "file": 0, "offset": 0, "count": 8 } }
+                    },
+                    {
+                        "bound": { "min": [0.5, 0, -2], "max": [2, 0, 1] },
+                        "lods": { "0": { "file": 0, "offset": 8, "count": 8 } }
+                    }
+                ]
+            }
+        }"#;
+        std::fs::write(root.join("lod-meta.json"), manifest).unwrap();
+        FixtureDirectory(root)
+    }
+
+    fn wait_for_stream(assets: &AssetServer, handle: GaussianCloudHandle) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !assets.gaussian_clouds.is_loaded(handle) {
+            assets.process_loading_events();
+            if let Some(error) = assets.gaussian_clouds.get_error(handle) {
+                panic!("Streamed SOG fixture failed: {error}");
+            }
+            assert!(Instant::now() < deadline, "Streamed SOG fixture timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn nested_streamed_source_settles_only_with_complete_chunk_segments() {
+        let fixture = streamed_fixture();
+        let assets = AssetServer::new();
+        // A String retains Windows backslashes, exercising exact lod-meta recognition.
+        let source = fixture
+            .0
+            .join("lod-meta.json")
+            .to_string_lossy()
+            .into_owned();
+        let handle = assets.load_gaussian_sog(source);
+        wait_for_stream(&assets, handle);
+
+        let metadata = assets.gaussian_clouds.get(handle).unwrap();
+        assert!(metadata.is_streaming_metadata());
+        assert_eq!(metadata.num_points(), 16);
+        assert!(metadata.pages().is_empty());
+
+        let snapshot = assets.gaussian_stream_snapshot(handle).unwrap();
+        assert!(snapshot.coarse_ready());
+        assert_eq!(snapshot.source_identity(), metadata.source_identity());
+        let first_range = snapshot.manifest().leaves()[0].lod(0).unwrap();
+        let second_range = snapshot.manifest().leaves()[1].lod(0).unwrap();
+        let first = snapshot
+            .payload(GaussianStreamPayloadId::Range(first_range.id()))
+            .unwrap();
+        let second = snapshot
+            .payload(GaussianStreamPayloadId::Range(second_range.id()))
+            .unwrap();
+        assert!(first.is_complete() && second.is_complete());
+        assert_eq!((first.range_offset(), first.range_count()), (0, 8));
+        assert_eq!((second.range_offset(), second.range_count()), (8, 8));
+        assert!(Arc::ptr_eq(first.asset(), second.asset()));
+        let first_page = first.pages().next().unwrap();
+        let second_page = second.pages().next().unwrap();
+        assert_eq!(first_page.key(), second_page.key());
+        assert_eq!((first_page.source_start(), first_page.count()), (0, 8));
+        assert_eq!((second_page.source_start(), second_page.count()), (8, 8));
+        assert!(first_page.key().streamed_key().is_some());
+
+        assets.gaussian_clouds.remove(handle).unwrap();
+        assets.process_loading_events();
+        assert!(assets.gaussian_stream_snapshot(handle).is_none());
+        let reloaded = assets.load_gaussian_sog(
+            fixture
+                .0
+                .join("lod-meta.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        assert_ne!(reloaded, handle);
+        wait_for_stream(&assets, reloaded);
+        assert!(assets.gaussian_stream_snapshot(reloaded).is_some());
+
+        let pending_assets = AssetServer::new();
+        let pending = pending_assets.load_gaussian_sog(
+            fixture
+                .0
+                .join("lod-meta.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        assert_eq!(pending_assets.loading_progress().pending, 1);
+        pending_assets
+            .gaussian_clouds
+            .mark_failed(pending, "external replacement".to_string());
+        pending_assets.process_loading_events();
+        assert_eq!(pending_assets.loading_progress().pending, 0);
+        assert_eq!(pending_assets.loading_progress().completed, 1);
+        assert!(pending_assets.gaussian_stream_snapshot(pending).is_none());
+    }
+
+    fn lifecycle_manifest() -> StreamedSogManifest {
+        parse_streamed_sog_manifest(
+            br#"{
+                "version": 1,
+                "count": 36,
+                "counts": [30, 6],
+                "lodLevels": 2,
+                "environment": null,
+                "filenames": [
+                    "coarse/a/meta.json",
+                    "coarse/b/meta.json",
+                    "coarse/c/meta.json",
+                    "fine/meta.json"
+                ],
+                "tree": {
+                    "bound": { "min": [0, 0, 0], "max": [3, 1, 1] },
+                    "children": [
+                        {
+                            "bound": { "min": [0, 0, 0], "max": [1, 1, 1] },
+                            "lods": {
+                                "0": { "file": 3, "offset": 0, "count": 10 },
+                                "1": { "file": 0, "offset": 0, "count": 2 }
+                            }
+                        },
+                        {
+                            "bound": { "min": [1, 0, 0], "max": [3, 1, 1] },
+                            "children": [
+                                {
+                                    "bound": { "min": [1, 0, 0], "max": [2, 1, 1] },
+                                    "lods": {
+                                        "0": { "file": 3, "offset": 10, "count": 10 },
+                                        "1": { "file": 1, "offset": 0, "count": 2 }
+                                    }
+                                },
+                                {
+                                    "bound": { "min": [2, 0, 0], "max": [3, 1, 1] },
+                                    "lods": {
+                                        "0": { "file": 3, "offset": 20, "count": 10 },
+                                        "1": { "file": 2, "offset": 0, "count": 2 }
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn fake_chunk_payload(job: &ChunkJob) -> Arc<ChunkPayload> {
+        let count = usize::try_from(job.descriptor.expected_count.unwrap()).unwrap();
+        let asset = Arc::new(
+            GaussianAsset::new_streaming_metadata(
+                count,
+                0,
+                Vec3::ZERO,
+                Vec3::ONE,
+                GaussianAssetSettings::default(),
+            )
+            .unwrap(),
+        );
+        let entries = job
+            .descriptor
+            .ranges
+            .iter()
+            .map(|range| GaussianStreamPayloadSnapshot {
+                id: GaussianStreamPayloadId::Range(range.id()),
+                asset: Arc::clone(&asset),
+                page_keys: Arc::from([]),
+                segments: Arc::from([]),
+                range_offset: range.offset(),
+                range_count: range.count(),
+            })
+            .collect();
+        Arc::new(ChunkPayload {
+            entries,
+            resident_bytes: 0,
+        })
+    }
+
+    fn finish_fake_chunk(manager: &GaussianStreamManager, job: &ChunkJob) {
+        let payload = fake_chunk_payload(job);
+        manager
+            .sender()
+            .send(Completion::Chunk {
+                handle: job.handle,
+                identity: job.identity,
+                generation: job.generation,
+                request_id: job.request_id,
+                request_generation: job.request_generation,
+                key: job.key,
+                result: Ok(payload),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn demand_epochs_bound_requests_and_discard_cancelled_late_publication() {
+        let storage = AssetStorage::<GaussianCloudHandle, GaussianAsset>::new();
+        let handle = storage.reserve();
+        let manager = GaussianStreamManager::new();
+        let source = String::from(r"C:\virtual\lod-meta.json");
+        let reader = AssetReaderVariant::new(&source).unwrap();
+        let manifest_job =
+            manager.begin_source(handle, source, reader, "lod-meta.json".to_string());
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: manifest_job.identity,
+                generation: manifest_job.generation,
+                result: Ok(lifecycle_manifest()),
+            })
+            .unwrap();
+
+        let first_wave = manager.update();
+        assert_eq!(first_wave.jobs.len(), MAX_CHUNK_REQUESTS);
+        assert!(first_wave.settlements.is_empty());
+        for job in first_wave.jobs {
+            finish_fake_chunk(&manager, &job);
+        }
+        let second_wave = manager.update();
+        assert_eq!(second_wave.jobs.len(), 1);
+        assert!(second_wave.settlements.is_empty());
+        finish_fake_chunk(&manager, &second_wave.jobs.into_iter().next().unwrap());
+        let bootstrapped = manager.update();
+        assert_eq!(bootstrapped.settlements.len(), 1);
+
+        let snapshot = manager.snapshot(handle).unwrap();
+        let fine_range = snapshot.manifest().leaves()[0].lod(0).unwrap();
+        assert!(manager.begin_demand_epoch(1));
+        assert!(manager.submit_demands(
+            handle,
+            1,
+            &[GaussianStreamLodDemand {
+                range: fine_range.id(),
+                references: 1,
+                priority: 1.0,
+            }],
+        ));
+        let requested = manager.update();
+        assert_eq!(requested.jobs.len(), 1);
+        let cancelled_job = requested.jobs.into_iter().next().unwrap();
+
+        assert!(manager.begin_demand_epoch(2));
+        for _ in 0..UNUSED_COOLDOWN_UPDATES {
+            let update = manager.update();
+            assert!(update.jobs.is_empty());
+        }
+        assert!(cancelled_job.cancellation.is_cancelled());
+        finish_fake_chunk(&manager, &cancelled_job);
+        let late = manager.update();
+        assert!(late.jobs.is_empty());
+        assert!(
+            manager
+                .snapshot(handle)
+                .unwrap()
+                .ready_range(fine_range.id())
+                .is_none()
+        );
+
+        assert!(manager.begin_demand_epoch(3));
+        assert!(manager.submit_demands(
+            handle,
+            3,
+            &[GaussianStreamLodDemand {
+                range: fine_range.id(),
+                references: 1,
+                priority: 1.0,
+            }],
+        ));
+        let reloaded = manager.update();
+        assert_eq!(reloaded.jobs.len(), 1);
+        let reloaded_job = reloaded.jobs.into_iter().next().unwrap();
+        assert_eq!(manager.prune_sources(&[handle]), 0);
+        assert!(reloaded_job.cancellation.is_cancelled());
+        assert!(manager.snapshot(handle).is_none());
+        finish_fake_chunk(&manager, &reloaded_job);
+        assert!(manager.update().jobs.is_empty());
+    }
+}

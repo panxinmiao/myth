@@ -4,6 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
 
+#[cfg(feature = "gaussian-sog")]
+use crate::gaussian_stream::{
+    GaussianStreamLodDemand, GaussianStreamManager, GaussianStreamSnapshot, run_chunk_job,
+    run_manifest_job,
+};
 #[cfg(feature = "3dgs")]
 use crate::io::OwnedAssetSource;
 use crate::io::{AssetReaderVariant, AssetSource};
@@ -217,6 +222,8 @@ pub struct AssetServer {
     pub prefabs: Arc<AssetStorage<PrefabHandle, SharedPrefab>>,
     #[cfg(feature = "3dgs")]
     pub gaussian_clouds: Arc<AssetStorage<GaussianCloudHandle, GaussianAsset>>,
+    #[cfg(feature = "gaussian-sog")]
+    gaussian_streams: Arc<GaussianStreamManager>,
 
     pub sss_registry: Arc<RwLock<SssRegistry>>,
 
@@ -266,6 +273,8 @@ impl AssetServer {
             prefabs: Arc::new(AssetStorage::new()),
             #[cfg(feature = "3dgs")]
             gaussian_clouds: Arc::new(AssetStorage::new()),
+            #[cfg(feature = "gaussian-sog")]
+            gaussian_streams: Arc::new(GaussianStreamManager::new()),
 
             sss_registry: Arc::new(RwLock::new(SssRegistry::new())),
 
@@ -734,6 +743,30 @@ impl AssetServer {
         }
 
         self.begin_background_load();
+        if source.filename().as_deref() == Some("lod-meta.json") {
+            match AssetReaderVariant::new(&source) {
+                Ok(reader) => {
+                    let job = self.gaussian_streams.begin_source(
+                        handle,
+                        uri,
+                        reader,
+                        "lod-meta.json".to_string(),
+                    );
+                    let tx = self.gaussian_streams.sender();
+                    spawn_asset_task(run_manifest_job(job, tx));
+                }
+                Err(error) => {
+                    let event = GaussianLoadEvent {
+                        handle,
+                        source: uri,
+                        result: Err(error.to_string()),
+                    };
+                    let _ = self.loading.gaussian_channel.sender().send(event);
+                }
+            }
+            return handle;
+        }
+
         let tx = self.loading.gaussian_channel.sender();
         let source_str = uri.clone();
 
@@ -748,6 +781,38 @@ impl AssetServer {
         });
 
         handle
+    }
+
+    /// Returns the immutable runtime view of a Streamed SOG source.
+    #[cfg(feature = "gaussian-sog")]
+    #[must_use]
+    pub fn gaussian_stream_snapshot(
+        &self,
+        handle: GaussianCloudHandle,
+    ) -> Option<GaussianStreamSnapshot> {
+        self.gaussian_streams.snapshot(handle)
+    }
+
+    /// Replaces the renderer demand set for `epoch` with aggregated leaf/LOD requests.
+    #[cfg(feature = "gaussian-sog")]
+    #[must_use]
+    pub fn submit_gaussian_stream_demands(
+        &self,
+        handle: GaussianCloudHandle,
+        epoch: u64,
+        demands: &[GaussianStreamLodDemand],
+    ) -> bool {
+        self.gaussian_streams.submit_demands(handle, epoch, demands)
+    }
+
+    /// Begins one authoritative streamed-Gaussian demand epoch.
+    ///
+    /// Call this once per render frame even when no streamed sources are
+    /// visible, then submit every visible source with the same `epoch`.
+    #[cfg(feature = "gaussian-sog")]
+    #[must_use]
+    pub fn begin_gaussian_stream_demand_epoch(&self, epoch: u64) -> bool {
+        self.gaussian_streams.begin_demand_epoch(epoch)
     }
 
     /// Loads a glTF/GLB model, returning a [`PrefabHandle`] immediately.
@@ -796,6 +861,9 @@ impl AssetServer {
     ///
     /// This is called automatically by the engine's `Engine::update` each frame.
     pub fn process_loading_events(&self) {
+        #[cfg(feature = "gaussian-sog")]
+        self.prune_gaussian_streams();
+
         // Drain image completions.
         while let Ok(event) = self.loading.image_channel.rx.try_recv() {
             match event.result {
@@ -840,6 +908,62 @@ impl AssetServer {
                 }
             }
 
+            self.finish_background_load();
+        }
+
+        #[cfg(feature = "gaussian-sog")]
+        {
+            let update = self.gaussian_streams.update();
+            for job in update.jobs {
+                let tx = self.gaussian_streams.sender();
+                spawn_asset_task(run_chunk_job(job, tx));
+            }
+            for settlement in update.settlements {
+                match settlement.result {
+                    Ok(metadata) => {
+                        self.gaussian_clouds
+                            .insert_ready(settlement.handle, metadata);
+                        log::info!("Streamed Gaussian coarse set loaded: {}", settlement.source);
+                    }
+                    Err(message) => {
+                        log::error!(
+                            "Streamed Gaussian load failed ({}): {message}",
+                            settlement.source
+                        );
+                        self.gaussian_clouds.mark_failed(settlement.handle, message);
+                    }
+                }
+                self.finish_background_load();
+            }
+        }
+    }
+
+    #[cfg(feature = "gaussian-sog")]
+    fn prune_gaussian_streams(&self) {
+        let tracked = self
+            .gaussian_streams
+            .tracked_sources(self.gaussian_clouds.global_version());
+        if tracked.is_empty() {
+            return;
+        }
+        let removed: Vec<_> = tracked
+            .into_iter()
+            .filter_map(|source| {
+                let keep = if source.top_settled {
+                    self.gaussian_clouds
+                        .get(source.handle)
+                        .is_some_and(|asset| {
+                            asset.is_streaming_metadata()
+                                && Some(asset.source_identity()) == source.metadata_source_identity
+                        })
+                } else {
+                    self.gaussian_clouds.is_loading(source.handle)
+                };
+                (!keep).then_some(source.handle)
+            })
+            .collect();
+        let unsettled = self.gaussian_streams.prune_sources(&removed);
+        for _ in 0..unsettled {
             self.finish_background_load();
         }
     }

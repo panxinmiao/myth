@@ -1,6 +1,6 @@
 # 3D Gaussian Splatting (3DGS) Hybrid Rendering
 
-Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release provides a paged, encoding-aware static Gaussian pipeline with persistent GPU source-page residency, using the PlayCanvas / SuperSplat SOG v2 ecosystem as its first compatibility target.
+Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release provides both a paged, encoding-aware static Gaussian pipeline and an out-of-core Streamed SOG runtime compatible with PlayCanvas / SuperSplat `lod-meta.json`. Both paths share GPU preprocess and persistent source-page residency.
 
 ## 1. Enabling 3DGS
 
@@ -19,7 +19,7 @@ myth-engine = {
 | `3dgs` | Gaussian scene components, PLY loading, and rendering pipeline |
 | `gaussian-npz` | Compressed NPZ clouds |
 | `gaussian-spz` | SPZ v4 clouds |
-| `gaussian-sog` | Static PlayCanvas / SuperSplat SOG v2 assets |
+| `gaussian-sog` | Static and Streamed PlayCanvas / SuperSplat SOG v2 assets |
 
 ## 2. Loading and Rendering
 
@@ -35,6 +35,9 @@ let spz_cloud = engine
 let sog_cloud = engine
     .assets
     .load_gaussian_sog("assets/3dgs/scene.sog");
+let streamed_cloud = engine
+    .assets
+    .load_gaussian_sog("assets/3dgs/city/lod-meta.json");
 
 let node = scene.add_gaussian_cloud("gaussian_cloud", sog_cloud);
 scene.edit_node(node).set_rotation_euler(
@@ -53,10 +56,13 @@ let handle = engine
     .await?;
 ```
 
-`gaussian-sog` accepts both static SOG v2 layouts:
+`gaussian-sog` accepts two static SOG v2 layouts and one streaming entry point:
 
 - a bundled `.sog` ZIP exported by SuperSplat;
 - an unpacked `meta.json`, with its lossless WebP/PNG streams resolved relative to the metadata file. Local paths and HTTP/WASM asset sources use the same entry point.
+- a Streamed SOG `lod-meta.json`, whose `filenames[]` subresources and WebP/PNG streams are loaded on camera demand. On native builds, the `gaussian_splatting` example also accepts its containing directory through `MYTH_GAUSSIAN_ASSET`.
+
+For Streamed SOG, the top-level handle becomes loaded when the environment and coarsest-LOD bootstrap chunks are complete. This does not mean the whole scene has downloaded. The async entry point waits for the same renderable bootstrap boundary; finer levels continue streaming under renderer demand.
 
 If the bytes are already in memory, call the low-level decoder directly. All low-level PLY, NPZ, SPZ, and SOG decoders now return a paged `GaussianAsset`:
 
@@ -95,8 +101,8 @@ There is no longer a SOG-specific one-million-native / 500,000-WASM splat limit.
 
 The renderer has a separate **per-instance active workset budget**: the current defaults are four million splats on native targets and two million on WASM, further constrained by the device's storage-buffer capabilities. It limits the number preprocessed, sorted, and drawn in one frame, not the number the asset loader can parse. Compact assets above the budget select a deterministic, evenly distributed subset.
 
-::: info Static Page Residency Is Not Streamed SOG
-Source pages for visible instances are requested nearest-first by page-center distance to the camera. Misses obey a cross-frame upload budget; deferred pages do not enter preprocess in that frame and continue filling in across later successful submissions. The current system has an instance-visibility gate, not page-frustum culling, projected-error LOD, or parent fallback. The CPU still owns the complete static `GaussianAsset`, and every page of a visible asset is eventually requested.
+::: info Static Residency and Streamed SOG Have Different Lifecycles
+Static source pages are requested nearest-first, but the CPU owns the complete asset and all visible pages are eventually requested. Streamed SOG first performs leaf-AABB frustum culling and camera LOD, retaining only demand- and budget-controlled complete chunks in its CPU cache. Both paths then enter the same budgeted GPU source-page residency domain.
 :::
 
 `RendererSettings::gaussian_residency` exposes two independent controls: a soft budget for persistent compact GPU source buffers and a source-upload byte budget per submitted frame. Defaults are:
@@ -116,7 +122,11 @@ Residency changes are submission-transactional: source replacement, upload, last
 
 The current static SOG v2 loader validates metadata versions, stream dimensions, palettes, and index ranges. It decodes means while preserving rotation, scale, opacity, SH data, and antialias settings in a compact `SogV2Native` asset. Self-contained `.sog` archives must contain every referenced stream. Unpacked metadata accepts safe relative paths only and does not follow absolute URLs or missing-bundle external fallbacks.
 
-Official **Streamed SOG** is not “download a static SOG in full and then load it.” The current `gaussian-sog` path reuses static format decoding and the landed GPU page residency, but does not yet implement `lod-meta.json`, the hierarchy tree, range/subresource fetch, request cancellation/retry/deduplication, CPU node caching, spatial node selection, or LOD/parent fallback. Those capabilities will use a separate streaming asset lifecycle.
+Official **Streamed SOG** is not “download a static SOG in full and then load it.” The current implementation parses formal v1 and SuperSplat prerelease `lod-meta.json`, fetches complete SOG chunk subresources, and interprets manifest `offset/count` as decoded splat-index intervals rather than HTTP byte ranges. One chunk produces one set of physical pages; all of its leaf/LOD intervals share those pages and their codebooks/palettes.
+
+The requester runs at most two global chunk jobs, retries failures twice, and supports logical cancellation, generation rejection of late results, and cooldown-based LRU eviction. CPU-cache defaults are 512 MiB native and 128 MiB WASM. Camera selection combines frustum culling, nearest-AABB distance, FOV compensation, sparse LODs, and a scene-wide splat budget. A switch retains the old same-leaf level until every page of the replacement has committed to GPU residency. Internal tree nodes contain no splats, so fallback uses a coarser level of the same leaf rather than a parent node.
+
+`RendererSettings::gaussian_streaming` exposes `lod_base_distance`, `lod_multiplier`, `behind_penalty`, and `scene_splat_budget`. Defaults are 5, 3, 1, and 0 respectively. A zero scene budget disables additional logical LOD balancing; the per-instance active-workset and GPU-residency budgets remain active.
 
 ## 6. Hybrid Rendering Pipeline
 

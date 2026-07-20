@@ -10,7 +10,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::core::gpu::Tracked;
-use myth_resources::{GaussianCloudHandle, GaussianPageId};
+use myth_resources::GaussianCloudHandle;
+use myth_resources::gaussian_splat::GaussianSourcePageKey;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::Key;
@@ -38,7 +39,7 @@ impl GaussianSourceKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GaussianSharedTableIdentity {
     pub(crate) source_kind: GaussianSourceKind,
-    pub(crate) source_pointer: usize,
+    pub(crate) table_identity: u64,
 }
 
 /// Persistent compact GPU payload for one independently resident source page.
@@ -250,7 +251,7 @@ impl fmt::Display for GaussianAttemptCommitError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PageKey {
     source: GaussianCloudHandle,
-    page: GaussianPageId,
+    page: GaussianSourcePageKey,
 }
 
 #[derive(Clone)]
@@ -265,7 +266,7 @@ struct ResidentSource<P> {
     identity: u64,
     version: u32,
     last_submitted_observation_seconds: f64,
-    pages: FxHashMap<GaussianPageId, ResidentPage<P>>,
+    pages: FxHashMap<GaussianSourcePageKey, ResidentPage<P>>,
 }
 
 #[derive(Clone, Copy)]
@@ -458,7 +459,7 @@ impl<P: Clone> GaussianRenderDomain<P> {
     pub(crate) fn resident_payload(
         &self,
         source: GaussianCloudHandle,
-        page: GaussianPageId,
+        page: GaussianSourcePageKey,
     ) -> Option<P> {
         self.state
             .lock()
@@ -474,8 +475,8 @@ struct WorkingSource<P> {
     identity: u64,
     version: u32,
     reuse_committed: bool,
-    pending_pages: FxHashMap<GaussianPageId, ResidentPage<P>>,
-    touched_pages: FxHashSet<GaussianPageId>,
+    pending_pages: FxHashMap<GaussianSourcePageKey, ResidentPage<P>>,
+    touched_pages: FxHashSet<GaussianSourcePageKey>,
 }
 
 struct WorkingAttempt<P> {
@@ -558,7 +559,11 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
 
     /// Queries a payload without changing its submitted-use age.
     #[must_use]
-    pub(crate) fn page(&self, source: GaussianCloudHandle, page: GaussianPageId) -> Option<P> {
+    pub(crate) fn page(
+        &self,
+        source: GaussianCloudHandle,
+        page: GaussianSourcePageKey,
+    ) -> Option<P> {
         let working = self.working.lock();
         assert!(!working.closed, "Gaussian attempt is already closed");
         let observed = working.sources.get(&source)?;
@@ -589,7 +594,7 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
     pub(crate) fn request_page(
         &self,
         source: GaussianCloudHandle,
-        page: GaussianPageId,
+        page: GaussianSourcePageKey,
         upload_bytes: u64,
     ) -> GaussianPageRequest<P> {
         let key = PageKey { source, page };
@@ -673,7 +678,7 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
     pub(crate) fn publish_page(
         &self,
         source: GaussianCloudHandle,
-        page: GaussianPageId,
+        page: GaussianSourcePageKey,
         payload: P,
         charges: &[GaussianPhysicalBufferCharge],
     ) -> Result<(), GaussianPagePublishError> {
@@ -949,7 +954,7 @@ fn commit_attempt<P: Clone>(
                         page.last_submitted_use_seconds,
                         page.last_submitted_use_frame,
                         source.data().as_ffi(),
-                        page_id.index(),
+                        page_id.bits(),
                         key,
                     ))
                 })
@@ -1001,6 +1006,7 @@ fn commit_attempt<P: Clone>(
 
 #[cfg(test)]
 mod tests {
+    use myth_resources::GaussianPageId;
     use slotmap::KeyData;
 
     use super::*;
@@ -1019,7 +1025,7 @@ mod tests {
             1_000, 800, 1_000, 10, 100.0,
         ));
         let source = handle(1);
-        let page = GaussianPageId::new(0);
+        let page = GaussianPageId::new(0).into();
         let identity_a = 1;
 
         {
@@ -1091,9 +1097,9 @@ mod tests {
             GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(100, 50, 10, 1, 100.0));
         let source = handle(1);
         let pages = [
-            GaussianPageId::new(0),
-            GaussianPageId::new(1),
-            GaussianPageId::new(2),
+            GaussianPageId::new(0).into(),
+            GaussianPageId::new(1).into(),
+            GaussianPageId::new(2).into(),
         ];
         let source_identity = 1;
 
