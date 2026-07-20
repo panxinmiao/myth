@@ -57,10 +57,12 @@
 //! | `egui` | no | Optional Myth-native egui integration |
 //! | `debug_view` | no | Render graph debug view targets |
 //! | `rdg_inspector` | no | Render graph inspector |
-//! | `3dgs` | no | 3D Gaussian Splatting support |
-//! | `gaussian-npz` | no | NPZ loader for 3D Gaussian Splatting (requires `3dgs`) |
-//! | `gaussian-spz` | no | SPZ v4 loader for 3D Gaussian Splatting (requires `3dgs`) |
-//! | `gaussian-sog` | no | Static PlayCanvas / SuperSplat SOG v2 loader (requires `3dgs`) |
+//! | `3dgs` | no | Core 3D Gaussian Splatting support, including PLY loading |
+//! | `3dgs-full` | no | All 3DGS formats plus voxel-collision support |
+//! | `3dgs-npz` | no | NPZ loader for 3D Gaussian Splatting (includes `3dgs`) |
+//! | `3dgs-spz` | no | SPZ v4 loader for 3D Gaussian Splatting (includes `3dgs`) |
+//! | `3dgs-sog` | no | Static and streamed PlayCanvas / SuperSplat SOG v2 support (includes `3dgs`) |
+//! | `3dgs-voxel` | no | Voxel collision sidecars for 3DGS navigation (includes `3dgs`) |
 
 // ============================================================================
 // Sub-crate re-exports (facade modules matching the old monolith paths)
@@ -105,6 +107,12 @@ pub mod engine {
 
 pub mod utils {
     pub use myth_app::OrbitControls;
+    #[cfg(feature = "3dgs-voxel")]
+    pub use myth_app::{
+        VoxelWalkSpawnPolicy, WalkCommand, WalkControls, WalkControlsConfig, WalkEvents, WalkMode,
+        WalkTargetNavigator, WalkTargetNavigatorConfig, WalkTargetNavigatorError, WalkTargetStatus,
+        WalkTargetUpdate, WalkUpdate,
+    };
 }
 
 // ============================================================================
@@ -122,7 +130,7 @@ pub mod math {
 pub mod render {
     pub use myth_render::graph::{FrameComposer, RenderState};
     pub use myth_render::renderer::Renderer;
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     pub use myth_render::settings::GaussianStreamingSettings;
     pub use myth_render::settings::{
         ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
@@ -148,7 +156,7 @@ pub mod prelude {
     // Application
     #[cfg(feature = "winit")]
     pub use myth_app::winit::App;
-    pub use myth_app::{AppHandler, Window};
+    pub use myth_app::{AppHandler, CursorCaptureMode, Window};
     pub use myth_app::{Engine, FrameState};
 
     // Scene graph
@@ -162,14 +170,15 @@ pub mod prelude {
     // Resources
     pub use myth_resources::{
         AlphaMode, BloomSettings, FxaaQuality, FxaaSettings, Geometry, Image, Material,
-        MaterialType, Mesh, PhongMaterial, PhysicalMaterial, RenderableMaterialTrait, Side,
+        MaterialType, Mesh, PhongMaterial, PhysicalMaterial, Ray3, RenderableMaterialTrait, Side,
         SsaoSettings, SsgiQuality, SsgiSettings, SsrQuality, SsrSettings, SsssSettings,
         TaaSettings, Texture, TextureSlot, UnlitMaterial,
     };
-    #[cfg(feature = "gaussian-voxel")]
+    #[cfg(feature = "3dgs-voxel")]
     pub use myth_resources::{
-        CollisionQuery, CollisionRayHit, TransformedCollision, VoxelCollisionAsset,
-        VoxelCollisionDescriptor, VoxelCollisionHandle,
+        CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
+        CollisionQuery, CollisionRayHit, TransformedCollision, VerticalCapsule,
+        VoxelCollisionAsset, VoxelCollisionDescriptor, VoxelCollisionHandle,
         playcanvas_voxel_to_gaussian_render_local_transform,
     };
 
@@ -193,6 +202,12 @@ pub mod prelude {
 
     // Utilities
     pub use myth_app::OrbitControls;
+    #[cfg(feature = "3dgs-voxel")]
+    pub use myth_app::{
+        VoxelWalkSpawnPolicy, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
+        WalkEvents, WalkMode, WalkTargetNavigator, WalkTargetNavigatorConfig,
+        WalkTargetNavigatorError, WalkTargetStatus, WalkTargetUpdate, WalkUpdate,
+    };
 
     // Optional egui integration
     #[cfg(feature = "egui")]
@@ -200,7 +215,7 @@ pub mod prelude {
 
     // Renderer
     pub use myth_render::graph::FrameComposer;
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     pub use myth_render::settings::GaussianStreamingSettings;
     pub use myth_render::settings::{
         AntiAliasingMode, ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig,
@@ -219,11 +234,11 @@ pub mod prelude {
 // Application
 #[cfg(feature = "winit")]
 pub use myth_app::winit::App;
-pub use myth_app::{AppHandler, Window};
+pub use myth_app::{AppHandler, CursorCaptureMode, Window};
 pub use myth_app::{Engine, FrameState};
 pub use myth_macros::main;
 pub use myth_render::ClusteredShadingMode;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub use myth_render::GaussianStreamingSettings;
 #[cfg(feature = "3dgs")]
 pub use myth_render::{GaussianResidencyPolicy, GaussianResidencyStats};
@@ -252,48 +267,52 @@ pub use myth_resources::primitives::{
 pub use myth_resources::{
     AgxLook, AlphaMode, AntiAliasingMode, Attribute, FxaaQuality, FxaaSettings, Geometry, Image,
     IndexFormat, Material, MaterialTrait, MaterialType, Mesh, PhongMaterial, PhysicalMaterial,
-    RenderableMaterialTrait, ShaderDefines, ShaderTemplateMode, Side, SsaoSettings, SsgiQuality,
-    SsgiSettings, SsrQuality, SsrSettings, SsssSettings, TaaSettings, Texture, TextureSlot,
-    TextureTransform, ToneMappingMode, ToneMappingSettings, UnlitMaterial, VertexFormat,
+    Ray3, RenderableMaterialTrait, ShaderDefines, ShaderTemplateMode, Side, SsaoSettings,
+    SsgiQuality, SsgiSettings, SsrQuality, SsrSettings, SsssSettings, TaaSettings, Texture,
+    TextureSlot, TextureTransform, ToneMappingMode, ToneMappingSettings, UnlitMaterial,
+    VertexFormat,
 };
-#[cfg(feature = "gaussian-voxel")]
+#[cfg(feature = "3dgs-voxel")]
 pub use myth_resources::{
+    CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
     CollisionQuery, CollisionRayHit, PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE,
-    TransformedCollision, VoxelCollisionAsset, VoxelCollisionDescriptor, VoxelCollisionError,
-    playcanvas_voxel_to_gaussian_render_local_transform,
+    TransformedCollision, VerticalCapsule, VoxelCollisionAsset, VoxelCollisionDescriptor,
+    VoxelCollisionError, playcanvas_voxel_to_gaussian_render_local_transform,
 };
 
 // Assets
-#[cfg(feature = "gaussian-voxel")]
+#[cfg(feature = "3dgs-voxel")]
 pub use myth_assets::VoxelCollisionHandle;
-#[cfg(all(feature = "gaussian-npz", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "3dgs-npz", not(target_arch = "wasm32")))]
 pub use myth_assets::load_gaussian_npz_from_source;
-#[cfg(feature = "gaussian-npz")]
+#[cfg(feature = "3dgs-npz")]
 pub use myth_assets::load_gaussian_npz_from_source_async;
 #[cfg(all(feature = "3dgs", not(target_arch = "wasm32")))]
 pub use myth_assets::load_gaussian_ply_from_source;
 #[cfg(feature = "3dgs")]
 pub use myth_assets::load_gaussian_ply_from_source_async;
-#[cfg(all(feature = "gaussian-sog", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "3dgs-sog", not(target_arch = "wasm32")))]
 pub use myth_assets::load_gaussian_sog_from_source;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub use myth_assets::load_gaussian_sog_from_source_async;
-#[cfg(all(feature = "gaussian-spz", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "3dgs-spz", not(target_arch = "wasm32")))]
 pub use myth_assets::load_gaussian_spz_from_source;
-#[cfg(feature = "gaussian-spz")]
+#[cfg(feature = "3dgs-spz")]
 pub use myth_assets::load_gaussian_spz_from_source_async;
-#[cfg(all(feature = "gaussian-voxel", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
 pub use myth_assets::load_voxel_collision_from_source;
-#[cfg(feature = "gaussian-voxel")]
+#[cfg(feature = "3dgs-voxel")]
 pub use myth_assets::load_voxel_collision_from_source_async;
-#[cfg(feature = "gaussian-npz")]
+#[cfg(feature = "3dgs-npz")]
 pub use myth_assets::loaders::npz::load_gaussian_npz;
 #[cfg(feature = "3dgs")]
 pub use myth_assets::loaders::ply::load_gaussian_ply;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub use myth_assets::loaders::sog::load_gaussian_sog;
-#[cfg(feature = "gaussian-spz")]
+#[cfg(feature = "3dgs-spz")]
 pub use myth_assets::loaders::spz::load_gaussian_spz;
+#[cfg(feature = "3dgs-voxel")]
+pub use myth_assets::loaders::{decode_voxel_collision, decode_voxel_collision_archive};
 pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
 pub use myth_assets::{
     AssetSource, ColorSpace, GaussianAssetHandle, GaussianCloudHandle, GeometryQuery,
@@ -318,4 +337,10 @@ pub use myth_core::{AssetError, Error, PlatformError, RenderError, Result};
 
 // Utilities
 pub use myth_app::OrbitControls;
+#[cfg(feature = "3dgs-voxel")]
+pub use myth_app::{
+    VoxelWalkSpawnPolicy, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
+    WalkEvents, WalkMode, WalkTargetNavigator, WalkTargetNavigatorConfig, WalkTargetNavigatorError,
+    WalkTargetStatus, WalkTargetUpdate, WalkUpdate,
+};
 pub use myth_core::utils::interner;

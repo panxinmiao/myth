@@ -8,27 +8,27 @@ pub mod ply;
 #[cfg(feature = "3dgs")]
 pub use ply::load_gaussian_ply;
 
-#[cfg(feature = "gaussian-npz")]
+#[cfg(feature = "3dgs-npz")]
 pub mod npz;
-#[cfg(feature = "gaussian-npz")]
+#[cfg(feature = "3dgs-npz")]
 pub use npz::load_gaussian_npz;
 
-#[cfg(feature = "gaussian-spz")]
+#[cfg(feature = "3dgs-spz")]
 pub mod spz;
-#[cfg(feature = "gaussian-spz")]
+#[cfg(feature = "3dgs-spz")]
 pub use spz::load_gaussian_spz;
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub mod sog;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub use sog::load_gaussian_sog;
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub mod streamed_sog;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub use streamed_sog::{StreamedSogManifest, parse_streamed_sog_manifest};
 
-#[cfg(feature = "gaussian-voxel")]
+#[cfg(feature = "3dgs-voxel")]
 pub mod voxel;
-#[cfg(feature = "gaussian-voxel")]
-pub use voxel::decode_voxel_collision;
+#[cfg(feature = "3dgs-voxel")]
+pub use voxel::{decode_voxel_collision, decode_voxel_collision_archive};

@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use myth_resources::GaussianCloudHandle;
 use myth_resources::gaussian_splat::GaussianAsset;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use myth_resources::gaussian_splat::GaussianPage;
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use myth_assets::gaussian_stream::GaussianStreamSnapshot;
 
 use crate::graph::gaussian_render_domain::{GaussianGpuPage, GaussianRenderAttemptView};
@@ -42,7 +42,7 @@ pub(crate) struct GaussianFrameCloud {
     pub(crate) asset: Arc<GaussianAsset>,
     /// Exact ready-set snapshot for an out-of-core source. The top-level
     /// `asset` remains the authoritative settings/bounds/version metadata.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     pub(crate) stream: Option<GaussianStreamSnapshot>,
 }
 
@@ -50,14 +50,14 @@ impl GaussianFrameCloud {
     #[inline]
     #[must_use]
     pub(crate) fn residency_identity(&self) -> u64 {
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         if let Some(stream) = &self.stream {
             return stream.source_identity();
         }
         self.asset.source_identity()
     }
 
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     #[inline]
     #[must_use]
     pub(crate) fn stream_payload_asset(&self, payload_index: u32) -> &GaussianAsset {
@@ -69,7 +69,7 @@ impl GaussianFrameCloud {
             .asset()
     }
 
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     #[inline]
     #[must_use]
     pub(crate) fn stream_page(&self, payload_index: u32, page_index: u32) -> &GaussianPage {
@@ -175,7 +175,7 @@ mod tests {
                 batched: false,
                 fully_resident: false,
                 asset,
-                #[cfg(feature = "gaussian-sog")]
+                #[cfg(feature = "3dgs-sog")]
                 stream: None,
             }],
             attempt.view(),
@@ -213,7 +213,7 @@ mod tests {
                         batched: false,
                         fully_resident: false,
                         asset: retained.clone(),
-                        #[cfg(feature = "gaussian-sog")]
+                        #[cfg(feature = "3dgs-sog")]
                         stream: None,
                     }],
                     attempt.view(),

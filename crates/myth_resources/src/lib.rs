@@ -14,6 +14,7 @@
 //! - [`uniforms`] - Shader uniform data structures
 //! - [`shader_defines`] - Dynamic shader macro system
 //! - [`primitives`] - Built-in geometry primitives
+//! - [`ray`] - Validated three-dimensional rays for spatial queries
 //! - [`handles`] - Strongly-typed resource handles
 //! - [`binding`] - GPU binding resource descriptions
 
@@ -32,6 +33,7 @@ pub mod input;
 pub mod material;
 pub mod mesh;
 pub mod primitives;
+pub mod ray;
 pub mod shader_defines;
 pub mod ssao;
 pub mod ssgi;
@@ -42,7 +44,7 @@ pub mod texture;
 pub mod tone_mapping;
 pub mod uniforms;
 pub mod version_tracker;
-#[cfg(feature = "gaussian-voxel")]
+#[cfg(feature = "3dgs-voxel")]
 pub mod voxel_collision;
 
 // Re-export handle types
@@ -84,6 +86,7 @@ pub use geometry::{
 pub use image::Image;
 pub use image::{ColorSpace, DynamicImageError, ImageDataRef, ImageDimension, PixelFormat};
 pub use input::{ButtonState, Input, Key, MouseButton};
+pub use ray::Ray3;
 pub use shader_defines::ShaderDefines;
 pub use ssao::SsaoSettings;
 pub use ssgi::{SsgiQuality, SsgiSettings};
@@ -93,12 +96,14 @@ pub use taa::TaaSettings;
 pub use texture::{Texture, TextureSampler};
 pub use tone_mapping::{AgxLook, ToneMappingMode, ToneMappingSettings};
 pub use uniforms::{Mat3Uniform, WgslType};
-#[cfg(feature = "gaussian-voxel")]
+#[cfg(feature = "3dgs-voxel")]
 pub use voxel_collision::{
+    CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
     CollisionQuery, CollisionRayHit, MAX_VOXEL_TREE_ITEMS,
     PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE, PLAYCANVAS_VOXEL_VERSION,
-    TransformedCollision, VOXEL_LEAF_SIZE, VoxelCollisionAsset, VoxelCollisionDescriptor,
-    VoxelCollisionError, playcanvas_voxel_to_gaussian_render_local_transform,
+    TransformedCollision, VOXEL_LEAF_SIZE, VerticalCapsule, VoxelCollisionAsset,
+    VoxelCollisionDescriptor, VoxelCollisionError,
+    playcanvas_voxel_to_gaussian_render_local_transform,
 };
 
 // Re-export binding/builder types for myth_render

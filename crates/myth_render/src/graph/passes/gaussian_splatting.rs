@@ -18,11 +18,11 @@
 
 use std::sync::Arc;
 
-#[cfg(any(test, feature = "gaussian-sog"))]
+#[cfg(any(test, feature = "3dgs-sog"))]
 use glam::Vec3;
 use glam::{Mat4, Vec3A};
 use rustc_hash::FxHashMap;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use rustc_hash::FxHashSet;
 
 use crate::core::binding::PreparedBindGroupId;
@@ -40,7 +40,7 @@ use crate::graph::gaussian_render_domain::{
     GaussianResidencyTelemetry, GaussianSharedTableIdentity, GaussianSourceKind,
     ResolvedGaussianResidencyPolicy,
 };
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use crate::graph::gaussian_streaming::{
     GaussianStreamingPolicy, GaussianStreamingSceneInput, GaussianStreamingView,
     plan_streamed_sog_scene_lods,
@@ -50,15 +50,15 @@ use crate::pipeline::{
     MultisampleKey, PipelineCache, RenderPipelineId, ShaderCompilationOptions, ShaderManager,
     ShaderSource,
 };
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use crate::settings::GaussianStreamingSettings;
 use crate::settings::{GaussianResidencyPolicy, GaussianResidencyStats};
 use myth_assets::AssetServer;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use myth_assets::gaussian_stream::{
     GaussianStreamLodDemand, GaussianStreamPayloadId, GaussianStreamSnapshot,
 };
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use myth_assets::loaders::streamed_sog::{StreamedSogLeaf, StreamedSogRange, StreamedSogRangeId};
 use myth_resources::GaussianCloudHandle;
 use myth_resources::gaussian_splat::gaussian_source_to_render_local_transform;
@@ -72,7 +72,7 @@ use myth_resources::gaussian_splat::{
     GaussianSourcePageKey, GaussianSplat, Splat2D,
 };
 use myth_resources::image::ColorSpace;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use myth_scene::NodeHandle;
 use myth_scene::RenderCamera;
 
@@ -109,13 +109,13 @@ const BATCHED_STATIC_PAGE_ID: GaussianPageId = GaussianPageId::new(u32::MAX);
 const SORT_DISPATCH_INDIRECT_OFFSET: u64 = std::mem::size_of::<[u32; 3]>() as u64;
 const GS_ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 const STREAMED_EVALUATION_INTERVAL_FRAMES: u64 = 10;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 const STREAMED_CAMERA_MOVE_THRESHOLD: f32 = 1.0;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 const STREAMED_FOV_RELATIVE_THRESHOLD: f32 = 0.02;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 const STREAMED_INSTANCE_STATE_TTL_FRAMES: u64 = 600;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -474,7 +474,7 @@ fn view_workset_active_capacity(device: &wgpu::Device, candidate_count: u64) -> 
     u32::try_from(capacity).expect("Gaussian view-workset capacity exceeds u32")
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn streaming_policy_from_settings(
     settings: GaussianStreamingSettings,
 ) -> Option<GaussianStreamingPolicy> {
@@ -506,9 +506,9 @@ fn dispatch_source_asset<'a>(
     frame_cloud: &'a GaussianFrameCloud,
     plan: &GaussianPageDispatchPlan,
 ) -> &'a GaussianAsset {
-    #[cfg(not(feature = "gaussian-sog"))]
+    #[cfg(not(feature = "3dgs-sog"))]
     let _ = plan;
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     if frame_cloud.stream.is_some() {
         return frame_cloud.stream_payload_asset(plan.stream_payload_index);
     }
@@ -520,14 +520,14 @@ fn dispatch_source_page<'a>(
     frame_cloud: &'a GaussianFrameCloud,
     plan: &GaussianPageDispatchPlan,
 ) -> &'a GaussianPage {
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     if frame_cloud.stream.is_some() {
         return frame_cloud.stream_page(plan.stream_payload_index, plan.frame_page_index);
     }
     &frame_cloud.asset.pages()[plan.frame_page_index as usize]
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn streamed_instance_view(
     model_matrix: Mat4,
     camera: &RenderCamera,
@@ -580,7 +580,7 @@ fn streamed_instance_view(
     Some((source_to_world, view))
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn streamed_leaf_visibility(
     snapshot: &GaussianStreamSnapshot,
     source_to_world: Mat4,
@@ -597,7 +597,7 @@ fn streamed_leaf_visibility(
         .collect()
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn transformed_streamed_bounds(
     bounds: myth_assets::loaders::streamed_sog::StreamedSogBounds,
     transform: Mat4,
@@ -618,12 +618,12 @@ fn transformed_streamed_bounds(
     (world_min, world_max)
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn streamed_model_signature(model: Mat4) -> [u32; 16] {
     model.to_cols_array().map(f32::to_bits)
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn streamed_evaluation_required(
     state: Option<&StreamedGaussianInstanceState>,
     pending: &PendingStreamedInstance,
@@ -662,7 +662,7 @@ fn streamed_evaluation_required(
         || frame_epoch.saturating_sub(cache.frame_epoch) >= STREAMED_EVALUATION_INTERVAL_FRAMES
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn streamed_transition_candidate(
     state: StreamedLeafState,
     leaf: &StreamedSogLeaf,
@@ -686,7 +686,7 @@ fn streamed_transition_candidate(
 /// Updates one leaf exactly once for the frame. A completed target becomes
 /// active now, but a subsequent finer target is deliberately deferred until
 /// the next call/frame.
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn update_streamed_leaf_state(
     state: &mut StreamedLeafState,
     leaf: &StreamedSogLeaf,
@@ -706,7 +706,7 @@ fn update_streamed_leaf_state(
     }
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn streamed_ready_fallback(
     leaf: &StreamedSogLeaf,
     active: StreamedSogRangeId,
@@ -730,7 +730,7 @@ fn streamed_ready_fallback(
         .find(|range| *range != active && is_ready(*range))
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn streamed_payload_is_gpu_resident(
     snapshot: &GaussianStreamSnapshot,
     id: GaussianStreamPayloadId,
@@ -744,7 +744,7 @@ fn streamed_payload_is_gpu_resident(
     })
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn append_streamed_payload_segments(
     snapshot: &GaussianStreamSnapshot,
     id: GaussianStreamPayloadId,
@@ -772,7 +772,7 @@ fn append_streamed_payload_segments(
     }
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn merge_streamed_active_segments(mut pages: Vec<StreamedPagePlan>) -> Vec<StreamedPagePlan> {
     pages.sort_unstable_by(|left, right| {
         (left.source_page_key, left.source_start).cmp(&(right.source_page_key, right.source_start))
@@ -802,14 +802,14 @@ fn merge_streamed_active_segments(mut pages: Vec<StreamedPagePlan>) -> Vec<Strea
     merged
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 #[derive(Clone, Copy, Default)]
 struct StreamDemandAccumulator {
     references: u32,
     priority: f32,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 fn add_stream_demand(
     demands: &mut FxHashMap<
         GaussianCloudHandle,
@@ -1026,7 +1026,7 @@ struct GaussianPageDispatchPlan {
     asset_index: u32,
     /// Frame-owner lookup. This is deliberately distinct from residency key.
     frame_page_index: u32,
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     /// Index into the frame's exact streamed payload snapshot. Static pages do
     /// not consult this field.
     stream_payload_index: u32,
@@ -1047,7 +1047,7 @@ struct GaussianPageDispatchPlan {
     selected_count: u32,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct StreamedGaussianInstanceKey {
     scene_id: u32,
@@ -1057,7 +1057,7 @@ struct StreamedGaussianInstanceKey {
     source_identity: u64,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct StreamedLeafState {
     active: Option<StreamedSogRangeId>,
@@ -1065,7 +1065,7 @@ struct StreamedLeafState {
     active_gpu_valid: bool,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 #[derive(Debug, Default)]
 struct StreamedGaussianInstanceState {
     leaves: Vec<StreamedLeafState>,
@@ -1074,7 +1074,7 @@ struct StreamedGaussianInstanceState {
     evaluation: Option<StreamedEvaluationCache>,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 #[derive(Clone, Copy, Debug)]
 struct CachedStreamedLeafSelection {
     visible: bool,
@@ -1082,7 +1082,7 @@ struct CachedStreamedLeafSelection {
     world_distance: f32,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 #[derive(Debug)]
 struct StreamedEvaluationCache {
     frame_epoch: u64,
@@ -1095,7 +1095,7 @@ struct StreamedEvaluationCache {
     leaves: Vec<CachedStreamedLeafSelection>,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 #[derive(Debug, Default)]
 struct StreamedSceneEvaluationState {
     instance_keys: FxHashSet<StreamedGaussianInstanceKey>,
@@ -1103,7 +1103,7 @@ struct StreamedSceneEvaluationState {
     last_seen_epoch: u64,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 struct PendingStreamedInstance {
     key: StreamedGaussianInstanceKey,
     asset_index: u32,
@@ -1113,7 +1113,7 @@ struct PendingStreamedInstance {
     distance_sq: f32,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 #[derive(Clone, Copy)]
 struct StreamedPagePlan {
     payload_index: u32,
@@ -1128,7 +1128,7 @@ struct StreamedPagePlan {
 struct OrderedGaussianPlan {
     plan: GaussianInstancePlan,
     distance_sq: f32,
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     streamed_pages: Option<Vec<StreamedPagePlan>>,
 }
 
@@ -1257,13 +1257,13 @@ pub struct GaussianSplattingFeature {
     render: GaussianRenderResources,
     composite: GaussianCompositeResources,
     mixed_color_space_warned: bool,
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     streaming_policy: GaussianStreamingPolicy,
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     streaming_policy_warning_emitted: bool,
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     streamed_instances: FxHashMap<StreamedGaussianInstanceKey, StreamedGaussianInstanceState>,
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     streamed_scenes: FxHashMap<(u32, u128), StreamedSceneEvaluationState>,
 }
 
@@ -1314,19 +1314,19 @@ impl GaussianSplattingFeature {
                 composite_layout: None,
             },
             mixed_color_space_warned: false,
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             streaming_policy: streaming_policy_from_settings(GaussianStreamingSettings::default())
                 .expect("default Gaussian streaming settings must be valid"),
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             streaming_policy_warning_emitted: false,
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             streamed_instances: FxHashMap::default(),
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             streamed_scenes: FxHashMap::default(),
         }
     }
 
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     #[must_use]
     pub(crate) fn with_policies(
         residency: GaussianResidencyPolicy,
@@ -1349,9 +1349,9 @@ impl GaussianSplattingFeature {
         residency: &GaussianRenderAttemptView<GaussianGpuPage>,
         frame_epoch: u64,
     ) -> Option<GaussianExtract> {
-        #[cfg(not(feature = "gaussian-sog"))]
+        #[cfg(not(feature = "3dgs-sog"))]
         let _ = (residency, frame_epoch);
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         {
             // This call is authoritative even when the scene contains no
             // visible streamed instance. Repeating it for another view in the
@@ -1371,9 +1371,9 @@ impl GaussianSplattingFeature {
         let mut frame_assets = Vec::new();
         let mut asset_indices = FxHashMap::default();
         let mut ordered_plans: Vec<OrderedGaussianPlan> = Vec::new();
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         let mut pending_streamed = Vec::new();
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         let mut static_candidate_counts = [0_u64; 2];
 
         for instance in scene.gaussian_instances() {
@@ -1391,9 +1391,9 @@ impl GaussianSplattingFeature {
                     continue;
                 };
                 if cloud.is_streaming_metadata() {
-                    #[cfg(not(feature = "gaussian-sog"))]
+                    #[cfg(not(feature = "3dgs-sog"))]
                     continue;
-                    #[cfg(feature = "gaussian-sog")]
+                    #[cfg(feature = "3dgs-sog")]
                     {
                         let Some(stream) = assets.gaussian_stream_snapshot(cloud_handle) else {
                             continue;
@@ -1437,7 +1437,7 @@ impl GaussianSplattingFeature {
                         batched,
                         fully_resident,
                         asset: cloud.clone(),
-                        #[cfg(feature = "gaussian-sog")]
+                        #[cfg(feature = "3dgs-sog")]
                         stream: None,
                     });
                     asset_indices.insert(cloud_handle, index);
@@ -1446,7 +1446,7 @@ impl GaussianSplattingFeature {
             };
             let cloud = frame_assets[asset_index as usize].asset.clone();
 
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             if let Some(snapshot) = frame_assets[asset_index as usize].stream.as_ref() {
                 let Some((source_to_world, view)) =
                     streamed_instance_view(instance.world_matrix, camera)
@@ -1487,7 +1487,7 @@ impl GaussianSplattingFeature {
                 ColorSpace::Linear => 0,
                 ColorSpace::Srgb => 1,
             };
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             {
                 static_candidate_counts[color_space_flag as usize] = static_candidate_counts
                     [color_space_flag as usize]
@@ -1512,12 +1512,12 @@ impl GaussianSplattingFeature {
                     model_matrix: model_matrix.to_cols_array(),
                 },
                 distance_sq,
-                #[cfg(feature = "gaussian-sog")]
+                #[cfg(feature = "3dgs-sog")]
                 streamed_pages: None,
             });
         }
 
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         {
             // Static instances consume the same per-view compatibility workset
             // caps as streamed instances. Count each colour-space domain once;
@@ -1972,7 +1972,7 @@ impl GaussianSplattingFeature {
                 plan.page_plan_start =
                     u32::try_from(page_plans.len()).expect("Gaussian page plan count exceeds u32");
 
-                #[cfg(feature = "gaussian-sog")]
+                #[cfg(feature = "3dgs-sog")]
                 if let Some(streamed_pages) = ordered.streamed_pages {
                     let mut selection_offset = 0_u64;
                     for page in streamed_pages {
@@ -2016,7 +2016,7 @@ impl GaussianSplattingFeature {
                         instance_plan_index,
                         asset_index: plan.asset_index,
                         frame_page_index: 0,
-                        #[cfg(feature = "gaussian-sog")]
+                        #[cfg(feature = "3dgs-sog")]
                         stream_payload_index: 0,
                         source_page_key: BATCHED_STATIC_PAGE_ID.into(),
                         batched: true,
@@ -2039,7 +2039,7 @@ impl GaussianSplattingFeature {
                             asset_index: plan.asset_index,
                             frame_page_index: u32::try_from(page_index)
                                 .expect("Gaussian page index exceeds u32"),
-                            #[cfg(feature = "gaussian-sog")]
+                            #[cfg(feature = "3dgs-sog")]
                             stream_payload_index: 0,
                             source_page_key: page.id().into(),
                             batched: false,
@@ -2209,7 +2209,7 @@ impl GaussianSplattingFeature {
 
     /// Applies a validated Streamed SOG policy. Invalid runtime settings keep
     /// the last valid policy so one bad UI/script value cannot blank a frame.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     pub(crate) fn set_streaming_policy(&mut self, settings: GaussianStreamingSettings) {
         if let Some(policy) = streaming_policy_from_settings(settings) {
             self.streaming_policy = policy;
@@ -3521,7 +3521,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
         // overhead on a partially resident warm frame.
         let mut table_ref_counts = FxHashMap::default();
         for frame_cloud in frame_clouds {
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             if frame_cloud.stream.is_some() {
                 continue;
             }
@@ -3540,7 +3540,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 *count = count.saturating_add(1);
             }
         }
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         for page_state in self.pages.iter() {
             let frame_cloud = &frame_clouds[page_state.plan.asset_index as usize];
             if frame_cloud.stream.is_none() {
@@ -3559,7 +3559,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
 
         let mut reusable_tables = FxHashMap::default();
         for frame_cloud in frame_clouds {
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             if frame_cloud.stream.is_some() {
                 continue;
             }
@@ -3593,7 +3593,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 }
             }
         }
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         for page_state in self.pages.iter() {
             let frame_cloud = &frame_clouds[page_state.plan.asset_index as usize];
             if frame_cloud.stream.is_none() {
@@ -3720,11 +3720,11 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 None
             } else {
                 let source_page = dispatch_source_page(frame_cloud, &page_state.plan);
-                #[cfg(feature = "gaussian-sog")]
+                #[cfg(feature = "3dgs-sog")]
                 if frame_cloud.stream.is_none() {
                     assert_eq!(GaussianSourcePageKey::from(source_page.id()), page_key);
                 }
-                #[cfg(not(feature = "gaussian-sog"))]
+                #[cfg(not(feature = "3dgs-sog"))]
                 assert_eq!(GaussianSourcePageKey::from(source_page.id()), page_key);
                 GaussianComputeResources::shared_table_identity(ctx.device, source_page)
             };
@@ -4580,7 +4580,7 @@ mod tests {
         assert_eq!(selected, u64::from(CAPACITY));
     }
 
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     #[test]
     fn streamed_lod_switch_is_atomic_and_evicted_active_has_coarse_fallback() {
         let manifest = myth_assets::loaders::parse_streamed_sog_manifest(
@@ -4631,7 +4631,7 @@ mod tests {
             instance_plan_index,
             asset_index: 0,
             frame_page_index: 7,
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             stream_payload_index: 0,
             source_page_key,
             batched: false,
@@ -4723,7 +4723,7 @@ mod tests {
                 instance_plan_index: 0,
                 asset_index: 0,
                 frame_page_index: 0,
-                #[cfg(feature = "gaussian-sog")]
+                #[cfg(feature = "3dgs-sog")]
                 stream_payload_index: 0,
                 source_page_key: GaussianPageId::new(0).into(),
                 batched: false,

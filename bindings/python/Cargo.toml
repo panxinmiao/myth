@@ -27,7 +27,7 @@ parking_lot = "0.12"
 # myth-engine = { path = "../../" }
 
 [features]
-default = ["gaussian-npz", "gaussian-spz", "gaussian-sog"]
-gaussian-npz = ["myth_engine/gaussian-npz"]
-gaussian-spz = ["myth_engine/gaussian-spz"]
-gaussian-sog = ["myth_engine/gaussian-sog"]
+default = ["3dgs-npz", "3dgs-spz", "3dgs-sog"]
+3dgs-npz = ["myth_engine/3dgs-npz"]
+3dgs-spz = ["myth_engine/3dgs-spz"]
+3dgs-sog = ["myth_engine/3dgs-sog"]

@@ -6,7 +6,7 @@
 //! various formats (glTF, textures, HDR), and scene prefab/instantiation
 //! helpers.
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub mod gaussian_stream;
 pub mod handle;
 pub mod io;
@@ -45,7 +45,7 @@ pub use io::FileAssetReader;
 #[cfg(feature = "http")]
 pub use io::HttpAssetReader;
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use futures::{StreamExt as _, TryStreamExt as _};
 use myth_core::{AssetError, Error, Result};
 use myth_resources::image::{Image, ImageDimension, PixelFormat};
@@ -55,7 +55,7 @@ use std::path::Path;
 use std::{borrow::Cow, io::Cursor};
 
 pub use myth_resources::ColorSpace;
-#[cfg(feature = "gaussian-voxel")]
+#[cfg(feature = "3dgs-voxel")]
 pub use myth_resources::{
     CollisionQuery, CollisionRayHit, TransformedCollision, VoxelCollisionAsset,
     VoxelCollisionDescriptor, VoxelCollisionError,
@@ -195,7 +195,7 @@ pub fn load_lut_texture_from_file(path: impl AsRef<Path>) -> Result<(Image, Text
     Ok((image, sampler, false))
 }
 
-#[cfg(any(feature = "3dgs", feature = "gaussian-npz"))]
+#[cfg(feature = "3dgs")]
 async fn read_gaussian_source_bytes(
     source: impl io::AssetSource,
     format_name: &str,
@@ -250,7 +250,7 @@ pub fn load_gaussian_ply_from_source(
 }
 
 /// Loads a compressed 3DGS `.npz` from a local path or HTTP URL using [`AssetReader`].
-#[cfg(feature = "gaussian-npz")]
+#[cfg(feature = "3dgs-npz")]
 pub async fn load_gaussian_npz_from_source_async(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
@@ -273,7 +273,7 @@ pub async fn load_gaussian_npz_from_source_async(
 }
 
 /// Native blocking wrapper around [`load_gaussian_npz_from_source_async`].
-#[cfg(all(feature = "gaussian-npz", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "3dgs-npz", not(target_arch = "wasm32")))]
 pub fn load_gaussian_npz_from_source(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
@@ -281,7 +281,7 @@ pub fn load_gaussian_npz_from_source(
 }
 
 /// Loads an SPZ v4 `.spz` from a local path or HTTP URL using [`AssetReader`].
-#[cfg(feature = "gaussian-spz")]
+#[cfg(feature = "3dgs-spz")]
 pub async fn load_gaussian_spz_from_source_async(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
@@ -305,7 +305,7 @@ pub async fn load_gaussian_spz_from_source_async(
 }
 
 /// Native blocking wrapper around [`load_gaussian_spz_from_source_async`].
-#[cfg(all(feature = "gaussian-spz", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "3dgs-spz", not(target_arch = "wasm32")))]
 pub fn load_gaussian_spz_from_source(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
@@ -321,7 +321,7 @@ pub fn load_gaussian_spz_from_source(
 /// Bundles must be self-contained. Unbundled metadata may reference safe
 /// relative stream paths only, and stream images must be lossless WebP or PNG.
 /// This compatibility path does not follow absolute/external fallback URLs.
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub async fn load_gaussian_sog_from_source_async(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
@@ -436,22 +436,27 @@ pub async fn load_gaussian_sog_from_source_async(
 }
 
 /// Native blocking wrapper around [`load_gaussian_sog_from_source_async`].
-#[cfg(all(feature = "gaussian-sog", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "3dgs-sog", not(target_arch = "wasm32")))]
 pub fn load_gaussian_sog_from_source(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     server::get_asset_runtime().block_on(load_gaussian_sog_from_source_async(source))
 }
 
-/// Loads a PlayCanvas/SplatTransform 1.1 `.voxel.json` and its sibling
-/// `.voxel.bin` through [`AssetReader`].
-#[cfg(feature = "gaussian-voxel")]
+/// Loads PlayCanvas/SplatTransform 1.1 voxel collision data.
+///
+/// A `.voxel.json` source resolves its sibling `.voxel.bin`. A distribution
+/// `.voxel.zip` is also accepted when it contains exactly one same-stem pair.
+#[cfg(feature = "3dgs-voxel")]
 pub async fn load_voxel_collision_from_source_async(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::VoxelCollisionAsset> {
     const JSON_SUFFIX: &str = ".voxel.json";
+    const ZIP_SUFFIX: &str = ".voxel.zip";
 
     let uri = source.uri().into_owned();
+    #[cfg(not(target_arch = "wasm32"))]
+    let source_is_http = source.is_http();
     let filename = source
         .filename()
         .ok_or_else(|| {
@@ -460,9 +465,69 @@ pub async fn load_voxel_collision_from_source_async(
             )))
         })?
         .into_owned();
+    let reader = AssetReaderVariant::new(&source)?;
+    if filename
+        .get(filename.len().saturating_sub(ZIP_SUFFIX.len())..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(ZIP_SUFFIX))
+    {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !source_is_http {
+            let archive_path = std::path::PathBuf::from(&uri);
+            let archive_label = uri.clone();
+            let collision = tokio::task::spawn_blocking(move || {
+                let file = std::fs::File::open(&archive_path).map_err(|error| {
+                    Error::Asset(AssetError::Format(format!(
+                        "failed to open voxel ZIP '{archive_label}': {error}"
+                    )))
+                })?;
+                let archive_bytes = file.metadata().map_err(|error| {
+                    Error::Asset(AssetError::Format(format!(
+                        "failed to inspect voxel ZIP '{archive_label}': {error}"
+                    )))
+                })?.len();
+                if archive_bytes > loaders::voxel::MAX_VOXEL_ARCHIVE_BYTES {
+                    return Err(Error::Asset(AssetError::InvalidData(format!(
+                        "voxel ZIP '{archive_label}' has {archive_bytes} bytes, exceeding the {} byte limit",
+                        loaders::voxel::MAX_VOXEL_ARCHIVE_BYTES
+                    ))));
+                }
+                loaders::voxel::decode_voxel_collision_archive(file)
+            })
+            .await
+            .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+            return collision.map_err(|error| {
+                Error::Asset(AssetError::Format(format!(
+                    "failed to decode voxel collision ZIP '{uri}': {error}"
+                )))
+            });
+        }
+
+        let archive_bytes = reader
+            .read_bytes_limited(&filename, loaders::voxel::MAX_VOXEL_ARCHIVE_BYTES)
+            .await
+            .map_err(|error| {
+                Error::Asset(AssetError::Format(format!(
+                    "failed to read voxel ZIP '{uri}': {error}"
+                )))
+            })?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let collision = tokio::task::spawn_blocking(move || {
+            loaders::voxel::decode_voxel_collision_archive(Cursor::new(archive_bytes))
+        })
+        .await
+        .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+        #[cfg(target_arch = "wasm32")]
+        let collision = loaders::voxel::decode_voxel_collision_archive(Cursor::new(archive_bytes));
+        return collision.map_err(|error| {
+            Error::Asset(AssetError::Format(format!(
+                "failed to decode voxel collision ZIP '{uri}': {error}"
+            )))
+        });
+    }
+
     let Some(suffix_start) = filename.len().checked_sub(JSON_SUFFIX.len()) else {
         return Err(Error::Asset(AssetError::Format(format!(
-            "voxel collision source must end in '{JSON_SUFFIX}': '{uri}'"
+            "voxel collision source must end in '{JSON_SUFFIX}' or '{ZIP_SUFFIX}': '{uri}'"
         ))));
     };
     if !filename
@@ -470,11 +535,10 @@ pub async fn load_voxel_collision_from_source_async(
         .is_some_and(|suffix| suffix.eq_ignore_ascii_case(JSON_SUFFIX))
     {
         return Err(Error::Asset(AssetError::Format(format!(
-            "voxel collision source must end in '{JSON_SUFFIX}': '{uri}'"
+            "voxel collision source must end in '{JSON_SUFFIX}' or '{ZIP_SUFFIX}': '{uri}'"
         ))));
     }
     let binary_filename = format!("{}.voxel.bin", &filename[..suffix_start]);
-    let reader = AssetReaderVariant::new(&source)?;
     let metadata_bytes = reader
         .read_bytes_limited(&filename, loaders::voxel::MAX_VOXEL_METADATA_BYTES)
         .await
@@ -490,8 +554,13 @@ pub async fn load_voxel_collision_from_source_async(
             )))
         })?;
     let expected_binary_bytes = metadata.binary_byte_len();
-    let binary_bytes = reader
-        .read_bytes_limited(&binary_filename, expected_binary_bytes)
+    let binary_sink = loaders::voxel::VoxelBinarySink::new(metadata).map_err(|error| {
+        Error::Asset(AssetError::Format(format!(
+            "failed to prepare voxel collision '{uri}': {error}"
+        )))
+    })?;
+    let binary_sink = reader
+        .read_bytes_exact_into(&binary_filename, expected_binary_bytes, binary_sink)
         .await
         .map_err(|error| {
             Error::Asset(AssetError::Format(format!(
@@ -500,14 +569,12 @@ pub async fn load_voxel_collision_from_source_async(
         })?;
 
     #[cfg(not(target_arch = "wasm32"))]
-    let collision = tokio::task::spawn_blocking(move || {
-        loaders::voxel::decode_parsed_voxel_collision(metadata, &binary_bytes)
-    })
-    .await
-    .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+    let collision = tokio::task::spawn_blocking(move || binary_sink.finish())
+        .await
+        .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
 
     #[cfg(target_arch = "wasm32")]
-    let collision = loaders::voxel::decode_parsed_voxel_collision(metadata, &binary_bytes);
+    let collision = binary_sink.finish();
 
     collision.map_err(|error| {
         Error::Asset(AssetError::Format(format!(
@@ -517,7 +584,7 @@ pub async fn load_voxel_collision_from_source_async(
 }
 
 /// Native blocking wrapper around [`load_voxel_collision_from_source_async`].
-#[cfg(all(feature = "gaussian-voxel", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
 pub fn load_voxel_collision_from_source(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::VoxelCollisionAsset> {

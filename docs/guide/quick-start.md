@@ -19,10 +19,12 @@ myth-engine = "0.2.0"
 Myth is modular, and many heavyweight capabilities are hidden behind feature flags by default to keep the engine lean. In practice you may need to enable:
 
 * `gltf`: Load glTF and GLB model assets
-* `3dgs`: Enable 3D Gaussian Splatting rendering support
-* `gaussian-npz`: Load compressed NPZ-format Gaussian point clouds
-* `gaussian-spz`: Load SPZ v4 Gaussian point clouds
-* `gaussian-sog`: Load static SOG v2 assets and streamed `lod-meta.json` scenes from PlayCanvas / SuperSplat
+* `3dgs`: Enable core 3D Gaussian Splatting rendering and PLY loading
+* `3dgs-full`: Enable every 3DGS format and voxel-collision support
+* `3dgs-npz`: Load compressed NPZ-format Gaussian point clouds
+* `3dgs-spz`: Load SPZ v4 Gaussian point clouds
+* `3dgs-sog`: Load static SOG v2 assets and streamed `lod-meta.json` scenes from PlayCanvas / SuperSplat
+* `3dgs-voxel`: Load voxel sidecars used by Walk and collision queries
 * `debug_view`: Enable debug views and the render-graph inspector tooling
 :::
 

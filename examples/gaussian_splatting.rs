@@ -3,7 +3,7 @@
 //! category = "Gaussian Splatting"
 //! description = "Loads and renders a 3D Gaussian Splatting asset without UI overhead."
 //! order = 500
-//! features = ["3dgs", "gaussian-npz"]
+//! features = ["3dgs-npz"]
 //!
 
 #![allow(clippy::doc_link_with_quotes)]
@@ -43,6 +43,15 @@ const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_PROBE_GPU_SYNC_FRAMES: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const PROBE_SETTLE_STABLE_FRAMES: usize = 8;
+#[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
+const WALK_SEED_ENV: &str = "MYTH_GAUSSIAN_WALK_SEED";
+#[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
+const WALK_GATE_SPAWN_POLICY: VoxelWalkSpawnPolicy = VoxelWalkSpawnPolicy {
+    search_radius: 0.25,
+    max_search_samples: 10_000,
+};
+#[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
+const WALK_GATE_PATH_STEPS: usize = 1_800;
 
 struct GaussianSplattingDemo {
     controls: OrbitControls,
@@ -62,6 +71,33 @@ fn requested_gaussian_asset() -> Option<PathBuf> {
     })
 }
 
+#[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
+fn requested_voxel_asset() -> Option<PathBuf> {
+    std::env::var_os("MYTH_GAUSSIAN_VOXEL").map(PathBuf::from)
+}
+
+#[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
+fn requested_walk_seed() -> Option<Vec3> {
+    let raw = std::env::var(WALK_SEED_ENV).ok()?;
+    let values = raw
+        .split(',')
+        .map(str::trim)
+        .map(|value| {
+            value
+                .parse::<f32>()
+                .unwrap_or_else(|_| panic!("{WALK_SEED_ENV} contains invalid float {value:?}"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        values.len(),
+        3,
+        "{WALK_SEED_ENV} must contain exactly x,y,z"
+    );
+    let seed = Vec3::new(values[0], values[1], values[2]);
+    assert!(seed.is_finite(), "{WALK_SEED_ENV} must be finite");
+    Some(seed)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load_requested_gaussian_asset(assets: &AssetServer, path: &Path) -> myth::GaussianCloudHandle {
     let filename = path
@@ -74,12 +110,12 @@ fn load_requested_gaussian_asset(assets: &AssetServer, path: &Path) -> myth::Gau
         .unwrap_or_default();
 
     if filename.eq_ignore_ascii_case("lod-meta.json") || extension.eq_ignore_ascii_case("sog") {
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         {
             return assets.load_gaussian_sog(path.to_path_buf());
         }
-        #[cfg(not(feature = "gaussian-sog"))]
-        panic!("MYTH_GAUSSIAN_ASSET requires the gaussian-sog feature for '{filename}'");
+        #[cfg(not(feature = "3dgs-sog"))]
+        panic!("MYTH_GAUSSIAN_ASSET requires the 3dgs-sog feature for '{filename}'");
     }
 
     if extension.eq_ignore_ascii_case("npz") {
@@ -89,12 +125,12 @@ fn load_requested_gaussian_asset(assets: &AssetServer, path: &Path) -> myth::Gau
         return assets.load_gaussian_ply(path.to_path_buf());
     }
     if extension.eq_ignore_ascii_case("spz") {
-        #[cfg(feature = "gaussian-spz")]
+        #[cfg(feature = "3dgs-spz")]
         {
             return assets.load_gaussian_spz(path.to_path_buf());
         }
-        #[cfg(not(feature = "gaussian-spz"))]
-        panic!("MYTH_GAUSSIAN_ASSET requires the gaussian-spz feature for '{filename}'");
+        #[cfg(not(feature = "3dgs-spz"))]
+        panic!("MYTH_GAUSSIAN_ASSET requires the 3dgs-spz feature for '{filename}'");
     }
 
     panic!(
@@ -160,7 +196,7 @@ struct ProbeStreamTotals {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn probe_stream_totals(engine: &Engine, handle: myth::GaussianCloudHandle) -> ProbeStreamTotals {
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
         let stats = snapshot.stats();
         return ProbeStreamTotals {
@@ -231,7 +267,7 @@ impl ProbeTelemetry {
     }
 
     fn record(&mut self, engine: &Engine, handle: myth::GaussianCloudHandle) {
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
             let stats = snapshot.stats();
             self.stream_requested_peak = self.stream_requested_peak.max(stats.requested);
@@ -406,7 +442,7 @@ fn probe_settle_snapshot(
     let mut stream_requested = 0;
     let mut stream_ready = 0;
     let mut stream_cache_bytes = 0;
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
         let stats = snapshot.stats();
         if !snapshot.coarse_ready() || stats.queued != 0 || stats.loading != 0 || stats.failed != 0
@@ -638,6 +674,331 @@ fn print_probe_trace(name: &str, result: &ProbeTraceResult) {
     }
 }
 
+#[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
+fn run_walk_sidecar_gate(
+    source: &Path,
+    gaussian_source: &Path,
+    gaussian_node_to_world: Affine3A,
+    requested_eye: Vec3,
+) -> myth::Result<()> {
+    let load_started = Instant::now();
+    let collision = myth::load_voxel_collision_from_source(source.to_path_buf())?;
+    let load_elapsed = load_started.elapsed();
+    let descriptor = collision.descriptor();
+    let generator = descriptor.generator.as_deref().unwrap_or("unknown");
+    let node_count = descriptor.node_count;
+    let leaf_data_count = descriptor.leaf_data_count;
+    let voxel_resolution = descriptor.voxel_resolution;
+    let voxel_to_world =
+        gaussian_node_to_world * playcanvas_voxel_to_gaussian_render_local_transform();
+    let query = TransformedCollision::new(&collision, voxel_to_world).map_err(|error| {
+        myth::errors::Error::General(format!("Gaussian Walk gate transform failed: {error}"))
+    })?;
+    let mut walk = WalkControls::new(requested_eye, requested_eye + Vec3::NEG_Z);
+    let spawn = walk
+        .spawn_near_voxel(&query, requested_eye, WALK_GATE_SPAWN_POLICY)
+        .map_err(|error| {
+            myth::errors::Error::General(format!("Gaussian Walk gate spawn failed: {error}"))
+        })?;
+    let config = *walk.config();
+    let capsule = VerticalCapsule {
+        radius: config.capsule.radius + config.skin,
+        half_height: config.capsule.half_height,
+    };
+    if query
+        .vertical_capsule_overlap(walk.capsule_center(), capsule)
+        .map_err(|error| {
+            myth::errors::Error::General(format!("Gaussian Walk gate overlap failed: {error}"))
+        })?
+        .is_some()
+    {
+        return Err(myth::errors::Error::General(
+            "Gaussian Walk gate spawned a penetrating capsule".into(),
+        ));
+    }
+
+    let mut path_contacts = 0u64;
+    let mut recovered_frames = 0u32;
+    let mut stepped_frames = 0u32;
+    let mut slid_frames = 0u32;
+    let mut jumped_frames = 0u32;
+    let mut max_spawn_distance = 0.0_f32;
+    let mut navigation_target = None;
+    let mut phase_start = walk.eye_position();
+    let mut phase_displacements = [0.0_f32; 6];
+    let mut stationary_streak = 0usize;
+    let mut max_stationary_streak = 0usize;
+    let mut escape_checkpoints = Vec::new();
+    for step in 0..WALK_GATE_PATH_STEPS {
+        let phase = (step / 300) % 6;
+        if step % 300 == 0 {
+            phase_start = walk.eye_position();
+        }
+        let movement = match phase {
+            0 => Vec2::Y,
+            1 => Vec2::new(1.0, 1.0),
+            2 => Vec2::X,
+            3 => Vec2::NEG_Y,
+            4 => Vec2::new(-1.0, 1.0),
+            _ => Vec2::NEG_X,
+        };
+        let turn_phase = step % 240;
+        let look_delta_x = if (60..120).contains(&turn_phase) {
+            1.5
+        } else if (180..240).contains(&turn_phase) {
+            -1.5
+        } else {
+            0.0
+        };
+        let update = walk
+            .advance(
+                &query,
+                WalkCommand {
+                    movement,
+                    look_delta: Vec2::new(look_delta_x, 0.0),
+                    speed_multiplier: 1.0,
+                    jump_requested: matches!(step, 240 | 840 | 1_440),
+                },
+                config.fixed_dt,
+            )
+            .map_err(|error| {
+                myth::errors::Error::General(format!(
+                    "Gaussian Walk long-path step {step} failed: {error}"
+                ))
+            })?;
+        if update.mode == WalkMode::Stuck {
+            return Err(myth::errors::Error::General(format!(
+                "Gaussian Walk long-path step {step} entered Stuck mode"
+            )));
+        }
+        if query
+            .vertical_capsule_overlap(walk.capsule_center(), capsule)
+            .map_err(|error| {
+                myth::errors::Error::General(format!(
+                    "Gaussian Walk long-path overlap check {step} failed: {error}"
+                ))
+            })?
+            .is_some()
+        {
+            return Err(myth::errors::Error::General(format!(
+                "Gaussian Walk long-path step {step} committed a penetrating capsule"
+            )));
+        }
+        path_contacts = path_contacts.saturating_add(u64::from(update.contacts));
+        recovered_frames += u32::from(update.events.contains(WalkEvents::RECOVERED));
+        stepped_frames += u32::from(update.events.contains(WalkEvents::STEPPED));
+        slid_frames += u32::from(update.events.contains(WalkEvents::SLID));
+        jumped_frames += u32::from(update.events.contains(WalkEvents::JUMPED));
+        max_spawn_distance = max_spawn_distance.max(walk.eye_position().distance(spawn));
+        if update.displacement.length_squared() <= 1.0e-8 {
+            stationary_streak += 1;
+            max_stationary_streak = max_stationary_streak.max(stationary_streak);
+            if stationary_streak == 120 {
+                escape_checkpoints.push((step, movement, walk.clone()));
+            }
+        } else {
+            stationary_streak = 0;
+        }
+        if step % 300 == 299 {
+            let eye = walk.eye_position();
+            phase_displacements[phase] =
+                Vec2::new(eye.x - phase_start.x, eye.z - phase_start.z).length();
+            escape_checkpoints.push((step, movement, walk.clone()));
+        }
+        if step == 59 {
+            navigation_target = Some(walk.eye_position());
+        }
+    }
+
+    if max_spawn_distance < 1.0 || jumped_frames == 0 {
+        return Err(myth::errors::Error::General(format!(
+            "Gaussian Walk long path lacked meaningful motion: max_distance={max_spawn_distance:.3}, jumped_frames={jumped_frames}"
+        )));
+    }
+    if escape_checkpoints.is_empty() {
+        return Err(myth::errors::Error::General(
+            "Gaussian Walk gate did not capture any escape checkpoints".into(),
+        ));
+    }
+    let mut escape_displacements = Vec::with_capacity(escape_checkpoints.len());
+    let mut worst_reverse_escape = f32::INFINITY;
+    let mut worst_diagonal_escape = f32::INFINITY;
+    let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+    for (checkpoint_step, incoming, probe) in escape_checkpoints {
+        let reverse = (-incoming).try_normalize().ok_or_else(|| {
+            myth::errors::Error::General(format!(
+                "Gaussian Walk checkpoint {checkpoint_step} has no incoming direction"
+            ))
+        })?;
+        let commands = [
+            reverse,
+            Vec2::new(
+                reverse.x * diagonal - reverse.y * diagonal,
+                reverse.x * diagonal + reverse.y * diagonal,
+            ),
+            Vec2::new(
+                reverse.x * diagonal + reverse.y * diagonal,
+                -reverse.x * diagonal + reverse.y * diagonal,
+            ),
+        ];
+        let mut distances = [0.0_f32; 3];
+        for (direction_index, (movement, distance)) in
+            commands.into_iter().zip(distances.iter_mut()).enumerate()
+        {
+            let mut candidate = probe.clone();
+            let start = candidate.eye_position();
+            for escape_step in 0..120 {
+                candidate
+                    .advance(
+                        &query,
+                        WalkCommand {
+                            movement,
+                            ..WalkCommand::default()
+                        },
+                        config.fixed_dt,
+                    )
+                    .map_err(|error| {
+                        myth::errors::Error::General(format!(
+                            "Gaussian Walk checkpoint {checkpoint_step} escape direction {direction_index} step {escape_step} failed: {error}"
+                        ))
+                    })?;
+            }
+            let end = candidate.eye_position();
+            *distance = Vec2::new(end.x - start.x, end.z - start.z).length();
+        }
+        let best_diagonal = distances[1].max(distances[2]);
+        if distances[0] < 0.5 || best_diagonal < 0.5 {
+            return Err(myth::errors::Error::General(format!(
+                "Gaussian Walk checkpoint {checkpoint_step} did not retain reverse and diagonal escape: distances={distances:?}"
+            )));
+        }
+        worst_reverse_escape = worst_reverse_escape.min(distances[0]);
+        worst_diagonal_escape = worst_diagonal_escape.min(best_diagonal);
+        escape_displacements.push((checkpoint_step, distances));
+    }
+    let navigation_target = navigation_target.ok_or_else(|| {
+        myth::errors::Error::General(
+            "Gaussian Walk gate did not capture a navigation target".into(),
+        )
+    })?;
+    let navigation_distance =
+        Vec2::new(navigation_target.x - spawn.x, navigation_target.z - spawn.z).length();
+    if navigation_distance < 0.75 {
+        return Err(myth::errors::Error::General(format!(
+            "Gaussian Walk navigation target was not meaningfully separated from spawn: {navigation_distance:.3}"
+        )));
+    }
+    let path_reset = walk.reset_to_spawn().ok_or_else(|| {
+        myth::errors::Error::General("Gaussian Walk gate did not retain its spawn".into())
+    })?;
+    if path_reset.distance(spawn) > 1.0e-4 || walk.mode() != WalkMode::Grounded {
+        return Err(myth::errors::Error::General(
+            "Gaussian Walk long-path reset did not restore its grounded spawn".into(),
+        ));
+    }
+
+    let mut navigator = WalkTargetNavigator::new();
+    navigator
+        .navigate_to(navigation_target, 1.0)
+        .map_err(|error| {
+            myth::errors::Error::General(format!("Gaussian Walk target setup failed: {error}"))
+        })?;
+    let mut target_terminal = None;
+    let mut target_steps = 0usize;
+    for step in 0..600 {
+        let target_update = navigator
+            .update(
+                walk.eye_position(),
+                walk.view_forward(),
+                walk.config(),
+                config.fixed_dt,
+            )
+            .map_err(|error| {
+                myth::errors::Error::General(format!(
+                    "Gaussian Walk target update {step} failed: {error}"
+                ))
+            })?;
+        walk.advance(&query, target_update.command, config.fixed_dt)
+            .map_err(|error| {
+                myth::errors::Error::General(format!(
+                    "Gaussian Walk target motion {step} failed: {error}"
+                ))
+            })?;
+        if query
+            .vertical_capsule_overlap(walk.capsule_center(), capsule)
+            .map_err(|error| {
+                myth::errors::Error::General(format!(
+                    "Gaussian Walk target overlap check {step} failed: {error}"
+                ))
+            })?
+            .is_some()
+        {
+            return Err(myth::errors::Error::General(format!(
+                "Gaussian Walk target step {step} committed a penetrating capsule"
+            )));
+        }
+        target_steps = step + 1;
+        if matches!(
+            target_update.status,
+            WalkTargetStatus::Arrived | WalkTargetStatus::Blocked
+        ) {
+            target_terminal = Some(target_update.status);
+            break;
+        }
+    }
+    let target_terminal = target_terminal.ok_or_else(|| {
+        myth::errors::Error::General(
+            "Gaussian Walk target navigation did not reach a terminal state in 600 steps".into(),
+        )
+    })?;
+    if target_terminal != WalkTargetStatus::Arrived {
+        return Err(myth::errors::Error::General(format!(
+            "Gaussian Walk target expected Arrived but ended as {target_terminal:?}"
+        )));
+    }
+    walk.reset_to_spawn().ok_or_else(|| {
+        myth::errors::Error::General("Gaussian Walk target gate lost its spawn".into())
+    })?;
+
+    let jump = walk
+        .advance(
+            &query,
+            WalkCommand {
+                jump_requested: true,
+                ..WalkCommand::default()
+            },
+            config.fixed_dt,
+        )
+        .map_err(|error| {
+            myth::errors::Error::General(format!("Gaussian Walk gate jump failed: {error}"))
+        })?;
+    if !jump.events.contains(WalkEvents::JUMPED) {
+        return Err(myth::errors::Error::General(
+            "Gaussian Walk gate did not enter the jump path".into(),
+        ));
+    }
+    let reset = walk.reset_to_spawn().ok_or_else(|| {
+        myth::errors::Error::General("Gaussian Walk gate did not retain its spawn".into())
+    })?;
+    if reset.distance(spawn) > 1.0e-4
+        || walk.mode() != WalkMode::Grounded
+        || walk.velocity() != Vec3::ZERO
+    {
+        return Err(myth::errors::Error::General(
+            "Gaussian Walk gate reset did not restore the grounded spawn transaction".into(),
+        ));
+    }
+
+    println!(
+        "GAUSSIAN_WALK_GATE version=4 gaussian_source={:?} voxel_source={:?} generator={generator:?} load_ms={:.3} voxel_resolution={voxel_resolution:.6} nodes={node_count} leaf_words={leaf_data_count} requested_eye={requested_eye:?} spawn_eye={spawn:?} path_steps={WALK_GATE_PATH_STEPS} path_contacts={path_contacts} recovered_frames={recovered_frames} stepped_frames={stepped_frames} slid_frames={slid_frames} jumped_frames={jumped_frames} max_spawn_distance={max_spawn_distance:.3} phase_displacements={phase_displacements:?} max_stationary_streak={max_stationary_streak} escape_checkpoints={} worst_reverse_escape={worst_reverse_escape:.3} worst_diagonal_escape={worst_diagonal_escape:.3} escape_displacements={escape_displacements:?} target_distance={navigation_distance:.3} target_steps={target_steps} target_terminal={target_terminal:?} clean=true",
+        gaussian_source.display().to_string(),
+        source.display().to_string(),
+        load_elapsed.as_secs_f64() * 1_000.0,
+        escape_displacements.len(),
+    );
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn run_headless_probe() -> myth::Result<()> {
     let config = ProbeConfig::from_env();
@@ -646,6 +1007,29 @@ fn run_headless_probe() -> myth::Result<()> {
         || "gallery-default".to_owned(),
         |path| path.display().to_string(),
     );
+    #[cfg(feature = "3dgs-voxel")]
+    let walk_gate = match requested_voxel_asset() {
+        Some(voxel_source) => {
+            let gaussian_source = source.clone().ok_or_else(|| {
+                myth::errors::Error::General(
+                    "MYTH_GAUSSIAN_VOXEL requires an explicit MYTH_GAUSSIAN_ASSET in probe mode"
+                        .into(),
+                )
+            })?;
+            if config.instances != 1 {
+                return Err(myth::errors::Error::General(
+                    "the Walk sidecar gate requires MYTH_GAUSSIAN_PROBE_INSTANCES=1".into(),
+                ));
+            }
+            let walk_seed = requested_walk_seed().ok_or_else(|| {
+                myth::errors::Error::General(format!(
+                    "{WALK_SEED_ENV} is required when the headless probe loads MYTH_GAUSSIAN_VOXEL"
+                ))
+            })?;
+            Some((voxel_source, gaussian_source, walk_seed))
+        }
+        None => None,
+    };
     let mut engine = Engine::new(
         RendererInitConfig::default(),
         RendererSettings {
@@ -727,9 +1111,9 @@ fn run_headless_probe() -> myth::Result<()> {
             );
         }
     }
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     let streamed = engine.assets.gaussian_stream_snapshot(handle).is_some();
-    #[cfg(not(feature = "gaussian-sog"))]
+    #[cfg(not(feature = "3dgs-sog"))]
     let streamed = false;
 
     let far_position = probe_camera_position(target, radius, 0, config.trace_frames);
@@ -860,6 +1244,23 @@ fn run_headless_probe() -> myth::Result<()> {
         settle_telemetry.stream_retries,
         settle_telemetry.gpu_over_budget_frames,
     );
+
+    // Keep collision I/O and spawn work outside every Gaussian load, settle,
+    // trace, and readback measurement. By this point the transform system has
+    // also resolved the node's final world matrix.
+    #[cfg(feature = "3dgs-voxel")]
+    if let Some((voxel_source, gaussian_source, walk_seed)) = walk_gate {
+        let node_to_world = engine
+            .scene_manager
+            .active_scene()
+            .and_then(|scene| scene.world_transform(clouds[0]))
+            .ok_or_else(|| {
+                myth::errors::Error::General(
+                    "Gaussian Walk gate could not resolve the Gaussian node transform".into(),
+                )
+            })?;
+        run_walk_sidecar_gate(&voxel_source, &gaussian_source, node_to_world, walk_seed)?;
+    }
     Ok(())
 }
 

@@ -1,19 +1,11 @@
 use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
-#[cfg(any(
-    not(target_arch = "wasm32"),
-    feature = "http",
-    feature = "gaussian-sog"
-))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "http", feature = "3dgs-sog"))]
 use std::sync::Arc;
 #[cfg(all(
     feature = "3dgs",
-    any(
-        not(target_arch = "wasm32"),
-        feature = "http",
-        feature = "gaussian-sog"
-    )
+    any(not(target_arch = "wasm32"), feature = "http", feature = "3dgs-sog")
 ))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -32,18 +24,14 @@ use tokio::io::AsyncReadExt;
 #[cfg(feature = "3dgs")]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AssetReadCancellation {
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "http",
-        feature = "gaussian-sog"
-    ))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "http", feature = "3dgs-sog"))]
     cancelled: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "3dgs")]
 impl AssetReadCancellation {
     #[inline]
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -60,6 +48,29 @@ fn size_limit_error(uri: &str, actual: u64, max_bytes: u64) -> Error {
     Error::Asset(myth_core::AssetError::InvalidData(format!(
         "asset '{uri}' has {actual} bytes, exceeding the {max_bytes} byte limit"
     )))
+}
+
+#[cfg(all(
+    feature = "3dgs-voxel",
+    any(not(target_arch = "wasm32"), feature = "http")
+))]
+fn exact_size_error(uri: &str, actual: u64, expected_bytes: u64) -> Error {
+    Error::Asset(myth_core::AssetError::InvalidData(format!(
+        "asset '{uri}' has {actual} bytes; expected exactly {expected_bytes}"
+    )))
+}
+
+/// Owned destination for an exact, bounded streaming asset read.
+///
+/// Implementations receive transport chunks only after the reader has proved
+/// that accepting the chunk cannot exceed the expected encoded byte length.
+/// The sink itself is returned after an exact-length EOF so callers can move
+/// preallocated final-format storage through the I/O path without an encoded
+/// `Vec<u8>` staging allocation.
+#[cfg(feature = "3dgs-voxel")]
+pub(crate) trait AssetReadSink: Send + 'static {
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "http")), allow(dead_code))]
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<()>;
 }
 
 /// Asset reader trait.
@@ -150,6 +161,49 @@ impl FileAssetReader {
             bytes.extend_from_slice(&chunk[..read]);
         }
         Ok(bytes)
+    }
+
+    #[cfg(feature = "3dgs-voxel")]
+    async fn read_bytes_exact_into<S: AssetReadSink>(
+        &self,
+        uri: &str,
+        expected_bytes: u64,
+        cancellation: &AssetReadCancellation,
+        mut sink: S,
+    ) -> Result<S> {
+        let path = self.root_path.join(uri);
+        let mut file = tokio::fs::File::open(&path).await?;
+        let declared_size = file.metadata().await?.len();
+        if declared_size != expected_bytes {
+            return Err(exact_size_error(uri, declared_size, expected_bytes));
+        }
+
+        let mut bytes_read = 0u64;
+        let mut chunk = vec![0_u8; 64 * 1024];
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(Error::Asset(myth_core::AssetError::Network(format!(
+                    "asset read cancelled: '{uri}'"
+                ))));
+            }
+            let read = file.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            let next_len = bytes_read
+                .checked_add(read as u64)
+                .ok_or_else(|| exact_size_error(uri, u64::MAX, expected_bytes))?;
+            if next_len > expected_bytes {
+                return Err(exact_size_error(uri, next_len, expected_bytes));
+            }
+            sink.write_chunk(&chunk[..read])?;
+            bytes_read = next_len;
+        }
+
+        if bytes_read != expected_bytes {
+            return Err(exact_size_error(uri, bytes_read, expected_bytes));
+        }
+        Ok(sink)
     }
 }
 
@@ -284,6 +338,11 @@ impl HttpAssetReader {
                         );
                         return ControlFlow::Break(());
                     }
+                    // Browser Fetch exposes a decoded body stream, while its
+                    // Content-Length may still describe the compressed entity.
+                    // The chunk accumulator remains the authoritative bounded
+                    // check on WASM.
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Some(content_length) = response
                         .headers
                         .get("content-length")
@@ -341,6 +400,140 @@ impl HttpAssetReader {
             .await
             .map_err(|error| Error::Asset(AssetError::Network(error.to_string())))?
             .map_err(|error| Error::Asset(AssetError::Network(error)))
+    }
+
+    #[cfg(feature = "3dgs-voxel")]
+    async fn read_bytes_exact_into<S: AssetReadSink>(
+        &self,
+        uri: &str,
+        expected_bytes: u64,
+        cancellation: AssetReadCancellation,
+        sink: S,
+    ) -> Result<S> {
+        use std::ops::ControlFlow;
+
+        struct ExactSinkState<S> {
+            sink: Option<S>,
+            bytes_read: u64,
+            settled: bool,
+        }
+
+        let url = self.resolve_url(uri)?;
+        let request = ehttp::Request::get(url.as_str());
+        let state = Arc::new(parking_lot::Mutex::new(ExactSinkState {
+            sink: Some(sink),
+            bytes_read: 0,
+            settled: false,
+        }));
+        let callback_state = Arc::clone(&state);
+        let (tx, rx) = flume::bounded(1);
+        let label = uri.to_owned();
+
+        ehttp::streaming::fetch(request, move |part| {
+            let mut state = callback_state.lock();
+            if state.settled {
+                return ControlFlow::Break(());
+            }
+            if tx.is_disconnected() {
+                state.settled = true;
+                state.sink.take();
+                return ControlFlow::Break(());
+            }
+            let finish_error = |state: &mut ExactSinkState<S>, error: Error| {
+                state.settled = true;
+                state.sink.take();
+                let _ = tx.try_send(Err(error));
+            };
+            if cancellation.is_cancelled() {
+                finish_error(
+                    &mut state,
+                    Error::Asset(AssetError::Network(format!(
+                        "asset read cancelled: '{label}'"
+                    ))),
+                );
+                return ControlFlow::Break(());
+            }
+
+            match part {
+                Err(error) => {
+                    finish_error(&mut state, Error::Asset(AssetError::Network(error)));
+                    ControlFlow::Break(())
+                }
+                Ok(ehttp::streaming::Part::Response(response)) => {
+                    if !response.ok {
+                        finish_error(
+                            &mut state,
+                            Error::Asset(AssetError::HttpResponse {
+                                status: response.status,
+                            }),
+                        );
+                        return ControlFlow::Break(());
+                    }
+                    // See the limited-reader path above: exact decoded length
+                    // is enforced by accumulated chunks and EOF on Web.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(content_length) = response
+                        .headers
+                        .get("content-length")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        && content_length > expected_bytes
+                    {
+                        finish_error(
+                            &mut state,
+                            exact_size_error(&label, content_length, expected_bytes),
+                        );
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                }
+                Ok(ehttp::streaming::Part::Chunk(chunk)) if chunk.is_empty() => {
+                    if state.bytes_read != expected_bytes {
+                        let actual = state.bytes_read;
+                        finish_error(&mut state, exact_size_error(&label, actual, expected_bytes));
+                        return ControlFlow::Break(());
+                    }
+
+                    state.settled = true;
+                    let sink = state
+                        .sink
+                        .take()
+                        .expect("unsettled exact asset read must retain its sink");
+                    let _ = tx.try_send(Ok(sink));
+                    ControlFlow::Break(())
+                }
+                Ok(ehttp::streaming::Part::Chunk(chunk)) => {
+                    let Some(next_len) = state.bytes_read.checked_add(chunk.len() as u64) else {
+                        finish_error(
+                            &mut state,
+                            exact_size_error(&label, u64::MAX, expected_bytes),
+                        );
+                        return ControlFlow::Break(());
+                    };
+                    if next_len > expected_bytes {
+                        finish_error(
+                            &mut state,
+                            exact_size_error(&label, next_len, expected_bytes),
+                        );
+                        return ControlFlow::Break(());
+                    }
+                    if let Err(error) = state
+                        .sink
+                        .as_mut()
+                        .expect("unsettled exact asset read must retain its sink")
+                        .write_chunk(&chunk)
+                    {
+                        finish_error(&mut state, error);
+                        return ControlFlow::Break(());
+                    }
+                    state.bytes_read = next_len;
+                    ControlFlow::Continue(())
+                }
+            }
+        });
+
+        rx.recv_async()
+            .await
+            .map_err(|error| Error::Asset(AssetError::Network(error.to_string())))?
     }
 }
 
@@ -458,7 +651,7 @@ impl AssetReaderVariant {
     /// Creates a reader whose base directory is the directory containing a
     /// child metadata resource. This is required for nested manifests such as
     /// Streamed SOG's `0_0/meta.json` chunks.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     #[allow(clippy::unnecessary_wraps)] // HTTP URL scoping is fallible in feature-complete builds.
     pub(crate) fn scoped_to_resource(&self, uri: &str) -> Result<Self> {
         #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
@@ -523,6 +716,42 @@ impl AssetReaderVariant {
             Self::Unsupported => Err(Error::Platform(
                 myth_core::PlatformError::FeatureNotEnabled("http".to_string()),
             )),
+        }
+    }
+
+    /// Reads exactly `expected_bytes` into an owned final-format sink.
+    ///
+    /// Both file and HTTP transports reject an overlong chunk before exposing
+    /// it to the sink and reject a short body at EOF. This path avoids keeping
+    /// a complete encoded asset allocation beside the sink's final storage.
+    #[cfg(feature = "3dgs-voxel")]
+    pub(crate) async fn read_bytes_exact_into<S: AssetReadSink>(
+        &self,
+        uri: &str,
+        expected_bytes: u64,
+        sink: S,
+    ) -> Result<S> {
+        let cancellation = AssetReadCancellation::default();
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(reader) => {
+                reader
+                    .read_bytes_exact_into(uri, expected_bytes, &cancellation, sink)
+                    .await
+            }
+            #[cfg(feature = "http")]
+            Self::Http(reader) => {
+                reader
+                    .read_bytes_exact_into(uri, expected_bytes, cancellation, sink)
+                    .await
+            }
+            #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+            Self::Unsupported => {
+                let _ = (uri, expected_bytes, sink, cancellation);
+                Err(Error::Platform(
+                    myth_core::PlatformError::FeatureNotEnabled("http".to_string()),
+                ))
+            }
         }
     }
 }

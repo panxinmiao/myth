@@ -2,7 +2,7 @@
 //!
 //! Translates Winit input events into the engine's platform-agnostic input types.
 
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use myth_resources::input::{ButtonState, Input, Key, MouseButton, TouchPhase};
@@ -215,5 +215,12 @@ pub fn process_window_event(input: &mut Input, event: &WindowEvent) {
         }
 
         _ => {}
+    }
+}
+
+/// Processes device-level events that remain available while the cursor is locked.
+pub fn process_device_event(input: &mut Input, event: &DeviceEvent) {
+    if let DeviceEvent::MouseMotion { delta } = event {
+        input.inject_relative_mouse_motion(delta.0 as f32, delta.1 as f32);
     }
 }

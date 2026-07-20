@@ -21,7 +21,7 @@ pub mod extracted;
 pub mod frame;
 #[cfg(feature = "3dgs")]
 pub(crate) mod gaussian_render_domain;
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub mod gaussian_streaming;
 pub(crate) mod gpu_driven_policy;
 pub(crate) mod gpu_scene;

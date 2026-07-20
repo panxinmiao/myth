@@ -101,9 +101,11 @@ renderer-owned `GaussianRenderDomain` 以 source identity + page id 管理紧凑
 
 ### Walk voxel 边界
 
-Walk 碰撞不是 `GaussianAsset` 的另一种页面 encoding。`gaussian-voxel` 把 PlayCanvas/SplatTransform 1.1 双文件伴随资产保留为独立的压缩 `VoxelCollisionAsset`，由自己的 handle/storage 管理，并通过固定栈、直接 SVO 遍历的 `CollisionQuery` 暴露 occupancy、near-first raycast、sphere 与竖直 capsule 查询。这样 Gaussian source residency、camera-dependent workset 与导航碰撞的生命周期互不污染。
+Walk 碰撞不是 `GaussianAsset` 的另一种页面 encoding。`3dgs-voxel` 把 PlayCanvas/SplatTransform 1.1 JSON/BIN 伴随资产保留为独立的压缩 `VoxelCollisionAsset`，由自己的 handle/storage 管理，并把官方 `.voxel.zip` 作为严格配对的分发容器直接兼容。Native 本地 source-loader 把 JSON/BIN 或 ZIP entry 的 bounded chunks 直接填入最终 node/leaf word arrays，避免 encoded binary 与 word tree 的完整双驻留；查询布局仍是两个紧凑 `Box<[u32]>`。通用 `CollisionQuery` 继续提供 occupancy、near-first raycast 与 penetration；面向角色运动的 `CharacterCollisionQuery` 额外提供无歧义 capsule overlap 和带 TOI/法线的连续 capsule cast，Point-and-Go 则使用只命中真实体素数据的 occupied-only ray。所有路径都直接遍历压缩 SVO，不展开 dense grid。这样 Gaussian source residency、camera-dependent workset 与导航碰撞的生命周期互不污染。
 
-格式 1.1 的 bounds 位于 PlayCanvas render frame；Myth 用唯一的 `playcanvas_voxel_to_gaussian_render_local_transform()` 再接 Gaussian node-to-world。运行时不隐式猜测 entity transform，也拒绝会破坏 sphere/capsule 语义的 non-uniform scale、shear 或倾斜竖直轴。当前只完成 asset/query foundation；Walk controller 与真实 sidecar 场景验证仍待实现。
+格式 1.1 的 bounds 位于 PlayCanvas render frame；Myth 用唯一的 `playcanvas_voxel_to_gaussian_render_local_transform()` 再接 Gaussian node-to-world。运行时不隐式猜测 entity transform，也拒绝会破坏 sphere/capsule 语义的 non-uniform scale、shear 或倾斜竖直轴。
+
+`myth_app::WalkControls` 在 world-space query 上运行参数化角色 profile：60 Hz 固定物理步、每显示帧最多 10 个追赶步、bounded multi-contact recovery、CCD sweep-and-slide、事务式 up/forward/down step、ground snap、重力和跳跃。每个 fixed tick 只有在最终 capsule clean 时才提交；局部恢复失败回滚为 blocked，入口状态真正不可解才返回错误。状态明确区分 `Grounded / Airborne / Stuck`。voxel 专用 spawn policy 在有限 lattice 邻域中检查完整脚印支撑、净高、bounds 和最终 capsule，以显式 sample budget 防止同步病理遍历；失败不改变 controller 或旧 spawn，成功 pose 可事务式 reset。通用 `Camera::screen_ray` 和 input-only `WalkTargetNavigator` 负责把点击目标转换为相同的 `WalkCommand`，不复制碰撞物理。窗口层把 pointer lock、relative mouse 与失焦清键作为独立能力，controller 本身不依赖文件格式、资产 handle 或窗口后端。
 
 ## 4. 依赖关系与并行化
 
@@ -117,7 +119,7 @@ Walk 碰撞不是 `GaussianAsset` 的另一种页面 encoding。`gaussian-voxel`
 2. **静态驻留闭环（已完成）：** 建立 RenderWorld instance authority、提交事务化 GPU source-page 驻留、上传预算、物理字节去重计费、TTL/LRU eviction 与运行时遥测。
 3. **Streamed SOG 基础运行时（已完成）：** 加入 `lod-meta.json`/tree/range 语义、受限请求生命周期、chunk-shared CPU cache、相机 LOD、同叶粗层回退和预算化 GPU 提交。
 4. **流式性能闭环（进行中）：** 已加入无窗口、有限阶段、自然退出的真实资产 camera trace，按 accepted generation 统计 fetch/decode 字节与时间，并完成跨实例 per-view 全局 workset。仍需完成 HTTP 冷/暖缓存矩阵、WASM 浏览器 trace、Hotel 级超大场景、workset 容量向 LOD 的自适应反馈与移动端门禁，再依据数据决定 Rayon、Web Worker/SIMD 和更深的 GPU decode/sort 优化。
-5. **Walk（底座已完成）：** 已接入官方 voxel 1.1 压缩资产、坐标 adapter 与无分配 SVO 查询；下一步实现 controller 状态机、用真实 sidecar 验证 grounding/step/spawn/recovery，并消除极限大 sidecar 解码时 input bytes 与 word tree 的短时双驻留。
+5. **Walk（Native + 真实资产切片已完成）：** 已接入官方 voxel 1.1 JSON/BIN 与 `.voxel.zip`、无双驻留的 Native bounded source decode、坐标 adapter、无分配 SVO、连续 capsule cast、事务式多接触 controller、近邻 spawn/reset、平台中立 relative-input/capture、通用 screen ray、occupied-only picking，以及 Point-and-Go/Direct 双模式。`gaussian_splatting_viewer` 负责可选 sidecar 的人工加载、出生点选择与完整交互；`gaussian_splatting` 仅保留渲染/性能基准及无窗口真实资产门禁。Castello di Buttrio 的 811 万 splat + 5 cm voxel 伴随资产由该门禁执行 1,800 fixed ticks 并逐步验证 clean capsule；每个路径阶段终点及持续停滞接触点还必须保留反向和至少一个斜向逃逸路径，可达目标则必须以 `Arrived` 完成。同协议 GPU trace 仍与 `88960c82` 比较。Web 仍明确拒绝未经 `pointerlockchange/error` 确认的伪 capture；下一切片是浏览器 sidecar URL、pointer-lock 生命周期、tap/mobile input、Gaussian/scene picker 和接近 24-bit 极限的浏览器内存门禁。
 6. **第二种表示：** 用真实实现检验共享边界，再决定 Myth 的神经渲染基础设施和公共 API。
 
 ## 相关文档

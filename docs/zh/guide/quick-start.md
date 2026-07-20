@@ -19,10 +19,12 @@ myth-engine = "0.2.0"
 Myth 采用模块化设计，许多重型能力默认隐藏在 Feature Flag 之后以保持极致轻量。在实际开发中，你可能需要根据需求启用以下特性：
 
 * `gltf`: 加载 glTF 和 GLB 格式的模型资产
-* `3dgs`: 启用 3D 高斯溅射（Gaussian Splatting）渲染支持
-* `gaussian-npz`: 支持加载压缩的 NPZ 格式高斯点云
-* `gaussian-spz`: 支持加载 SPZ v4 格式高斯点云
-* `gaussian-sog`: 支持 PlayCanvas / SuperSplat 静态 SOG v2 与 `lod-meta.json` 流式场景
+* `3dgs`: 启用核心 3D 高斯溅射渲染与 PLY 加载
+* `3dgs-full`: 启用全部 3DGS 格式和 voxel 碰撞能力
+* `3dgs-npz`: 支持加载压缩的 NPZ 格式高斯点云
+* `3dgs-spz`: 支持加载 SPZ v4 格式高斯点云
+* `3dgs-sog`: 支持 PlayCanvas / SuperSplat 静态 SOG v2 与 `lod-meta.json` 流式场景
+* `3dgs-voxel`: 支持用于 Walk 和碰撞查询的 voxel sidecar
 * `debug_view`: 开启调试视图和渲染图检查器辅助工具
 :::
 

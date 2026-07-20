@@ -21,14 +21,14 @@ use web_time::Instant;
 
 use glam::Vec2;
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 pub use winit::window::Window as WinitWindow;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::app::AppHandler;
 use crate::engine::{Engine, FrameState};
-use crate::window::Window as WindowTrait;
+use crate::window::{CursorCaptureMode, Window as WindowTrait};
 use myth_core::{Error, PlatformError};
 use myth_render::settings::{RendererInitConfig, RendererSettings};
 
@@ -76,6 +76,21 @@ impl WindowTrait for Window {
 
     fn set_cursor_visible(&self, visible: bool) {
         Window::set_cursor_visible(self, visible);
+    }
+
+    fn set_cursor_capture(&self, mode: CursorCaptureMode) -> Result<(), PlatformError> {
+        #[cfg(target_arch = "wasm32")]
+        if mode == CursorCaptureMode::Locked {
+            return Err(PlatformError::FeatureNotEnabled(
+                "winit Web pointer lock requires asynchronous lifecycle tracking".into(),
+            ));
+        }
+
+        let result = match mode {
+            CursorCaptureMode::None => Window::set_cursor_grab(self, CursorGrabMode::None),
+            CursorCaptureMode::Locked => Window::set_cursor_grab(self, CursorGrabMode::Locked),
+        };
+        result.map_err(|error| PlatformError::WindowHandle(error.to_string()))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -317,6 +332,17 @@ impl<H: AppHandler> AppRunner<H> {
 }
 
 impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let Some(engine) = &mut self.engine {
+            input_adapter::process_device_event(&mut engine.input, &event);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -474,6 +500,12 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         else {
             return;
         };
+
+        // Focus loss must release held state even when a UI layer consumes the
+        // raw event before the normal input adapter sees it.
+        if let WindowEvent::Focused(focused) = &event {
+            engine.input.inject_focus(*focused);
+        }
 
         // Pass raw event to user via &dyn Any (platform-independent signature)
         let consumed = user_state.on_event(engine, window.as_ref(), &event);

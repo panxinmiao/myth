@@ -1,4 +1,4 @@
-#![cfg(feature = "gaussian-sog")]
+#![cfg(feature = "3dgs-sog")]
 
 use std::io::{Cursor, Read};
 

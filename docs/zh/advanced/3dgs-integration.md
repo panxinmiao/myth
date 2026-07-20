@@ -4,23 +4,24 @@ Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR �
 
 ## 1. Enabling the 3DGS Feature
 
-`3dgs` 开启基础数据、PLY 加载与渲染能力；其他文件格式由独立特性控制，应用只需启用实际使用的格式：
+`3dgs` 开启基础数据、PLY 加载与渲染能力；`3dgs-full` 是包含所有当前 3DGS 格式和 voxel 碰撞能力的便捷入口。对构建体积敏感的应用仍可只启用实际需要的格式：
 
 ```toml
 myth-engine = {
     git = "...",
     branch = "main",
-    features = ["3dgs", "gaussian-npz", "gaussian-spz", "gaussian-sog", "gaussian-voxel"]
+    features = ["3dgs-full"]
 }
 ```
 
 | 特性 | 用途 |
 | --- | --- |
 | `3dgs` | Gaussian 场景组件、PLY 加载与渲染管线 |
-| `gaussian-npz` | 压缩 NPZ 点云 |
-| `gaussian-spz` | SPZ v4 点云 |
-| `gaussian-sog` | PlayCanvas / SuperSplat 静态 SOG v2 与 Streamed SOG |
-| `gaussian-voxel` | SplatTransform / PlayCanvas 1.1 压缩 voxel 碰撞伴随资产 |
+| `3dgs-full` | 完整 3DGS 支持，包括 NPZ、SPZ、SOG 与 voxel 碰撞 |
+| `3dgs-npz` | 压缩 NPZ 点云 |
+| `3dgs-spz` | SPZ v4 点云 |
+| `3dgs-sog` | PlayCanvas / SuperSplat 静态 SOG v2 与 Streamed SOG |
+| `3dgs-voxel` | SplatTransform / PlayCanvas 1.1 压缩 voxel 碰撞伴随资产 |
 
 ## 2. 加载与渲染
 
@@ -57,7 +58,7 @@ let handle = engine
     .await?;
 ```
 
-`gaussian-sog` 接受两种静态 SOG v2 布局和一种流式入口：
+`3dgs-sog` 接受两种静态 SOG v2 布局和一种流式入口：
 
 - SuperSplat 导出的单文件 `.sog` ZIP；
 - 未打包的 `meta.json`，其引用的 lossless WebP/PNG 数据流会相对于元数据文件解析。本地路径与 HTTP/WASM 资产源使用同一入口。
@@ -136,9 +137,9 @@ Myth 的 3DGS 管线与 PBR 帧合成共享深度和色彩约定：
 1. **深度遮挡：** Gaussian 光栅化读取不透明几何阶段产生的深度缓冲，使传统模型与 Gaussian 场景正确互相遮挡。
 2. **色彩空间：** 线性资产直接在线性空间累积；sRGB 资产先按标准 3DGS 的源空间累积，再在合成时去预乘、转换为线性并重新预乘，之后统一进入 Bloom 和 Tone Mapping。相同 `color_space` 的 Gaussian 实例共享一个全局排序 workset；若混用，运行时会拆分兼容 workset、发出警告，并继续采用最近 workset 的合成设置。跨不同色彩空间 workset 的透明度顺序仍是兼容性降级，因此生产资产应统一设置或拆分合成域。sRGB 路径会应用资产的 `opacity_compensation` 指数。
 
-## 7. Walk 碰撞基础（P0）
+## 7. Walk 碰撞与控制器
 
-`gaussian-voxel` 可通过 `AssetServer::load_voxel_collision` 加载官方 1.1 `scene.voxel.json` 与同 stem 的 `scene.voxel.bin`。运行时严格校验 metadata、精确文件长度、24-bit 索引和 breadth-first sparse voxel octree，并原样保留压缩 node/bitmask；不会把它展开成密集 voxel grid。`CollisionQuery` 提供无分配的 occupancy、raycast、sphere penetration 与竖直 capsule penetration。查询使用固定 64 层栈直接遍历 SVO：ray 按 node entry 近到远并可提前结束，sphere/capsule 只访问相交 node 和 mixed leaf 中置位的体素。面向导航的查询把 `gridBounds` 外视为 solid，与 SuperSplat Walk 数据的裁剪约定一致。
+`3dgs-voxel` 可通过 `AssetServer::load_voxel_collision` 加载官方 1.1 `scene.voxel.json` 与同 stem 的 `scene.voxel.bin`，也可直接加载包含唯一同 stem 配对文件的发行版 `scene.voxel.zip`。运行时拒绝不安全路径、多余文件和不匹配配对，严格校验 metadata、精确 binary 长度、24-bit 索引和 breadth-first sparse voxel octree，并原样保留压缩 node/bitmask；不会把它展开成密集 voxel grid。Native 本地 JSON/BIN 与 ZIP source-loader 都把受限 chunk 直接写入最终 `u32` node/leaf storage，不同时常驻完整 `.voxel.bin` staging buffer；HTTP/WASM archive 则先受总字节上限保护。公开的借用式 `decode_voxel_collision` 和流式 archive `decode_voxel_collision_archive` 分别供已持有配对 bytes 或 ZIP reader 的调用方使用。`CollisionQuery` 提供 occupancy、raycast 与兼容 penetration；`CharacterCollisionQuery` 为 controller 提供 `Ok(None)=clean` 的无歧义 capsule overlap，以及带 fraction、distance 和 normal 的连续 capsule cast。查询使用固定 64 层栈直接遍历 SVO。Myth 面向角色的查询把 `gridBounds` 外视为 solid，这是防止角色逃出有限碰撞域的安全策略，也是与当前 SuperSplat 的有意差异：SuperSplat 普通碰撞把越界视为空，只在 spawn 检查中拒绝越界候选。点击导航使用单独的 `raycast_occupied`，只命中实际 occupied voxel，不会把有限网格边界误当成场景表面。
 
 voxel 1.1 的 bounds 已处于 PlayCanvas render frame，而 Myth 的 Gaussian shader 使用自己的 render-local frame。不要直接把两者当成同一坐标系；用 `playcanvas_voxel_to_gaussian_render_local_transform()` 把 voxel local 接到 Gaussian node transform：
 
@@ -157,11 +158,56 @@ let voxel_asset = engine
 let voxel_to_world = gaussian_node_to_world
     * playcanvas_voxel_to_gaussian_render_local_transform();
 let world_query = TransformedCollision::new(voxel_asset.as_ref(), voxel_to_world)?;
+
+let eye = Vec3::new(0.0, 1.6, 0.0);
+let mut walk = WalkControls::new(eye, eye + Vec3::NEG_Z);
+walk.spawn_near_voxel(&world_query, eye, VoxelWalkSpawnPolicy::default())?;
+
+// 每帧：look_enabled 只应在后端确认 cursor capture 后为 true。
+walk.update(camera_transform, &engine.input, &world_query, look_enabled, dt)?;
 ```
 
 这个 adapter 等价于绕 Y 轴 180°：PlayCanvas voxel 1.1 相对源 PLY 绕 Z 轴 180°，Myth Gaussian render-local 相对源 PLY 绕 X 轴 180°。`TransformedCollision` 当前只接受 uniform scale、无 shear 且保持 local Y 与 world Y 平行的 node transform，以保证 sphere/竖直 capsule 语义不被悄悄扭曲。
 
-本阶段交付的是 Walk 的资产与碰撞查询底座，不代表 Walk controller 已完成。输入映射、重力/grounding、step climbing、spawn/recovery、相机舒适性，以及带真实不对称 voxel sidecar 的端到端场景仍属于下一实现切片。当前 loader 在 decode 期间会同时持有原始 binary bytes 与最终 `u32` tree；在宣称移动端可加载接近 24-bit 极限的病理大 sidecar 前，还需改为 owned-byte backing 或分段解码，消除约 2 倍 binary 大小的短时峰值。
+`WalkControls` 使用参数化 profile，默认 60 Hz 固定物理步并限制每帧最多追赶 10 步。它实现 bounded multi-contact recovery、连续 sweep-and-slide、显式低台阶事务、ground snap、重力、Space 跳跃以及 `Grounded / Airborne / Stuck` 状态。每个 fixed tick 只提交最终通过 overlap 检查的 clean pose；某个 tentative contact 无法局部恢复时，移动会回滚到 last-known-clean 并视为 blocked，而不是污染持久状态。相机继续在 fixed poses 之间插值，因此碰撞修复不会引入显示帧级跳变。`spawn_near_voxel` 在有限半径内按 voxel lattice 由近及远搜索，要求完整脚印有真实 occupied floor、地面高差可接受、最终 inflated capsule 有净空，并由 `max_search_samples` 硬限制同步工作量；失败不会修改当前状态或覆盖旧 spawn。成功的 pose 会成为 `reset_to_spawn` 的事务恢复点。默认桌面映射为 WASD、Shift 2×、Ctrl 0.5×；relative mouse 只在调用方确认 cursor capture 后生效。Myth 的名义 capsule 半径为 0.2 m、总高 1.7 m、eye height 为 1.5 m；0.015 m skin 只扩大查询形状。角色尺寸、eye height、step 与速度都不是文件格式常量，必须保持可配置。
+
+`Camera::screen_ray` 提供平台无关、基于物理像素的未抖动 world ray；`WalkTargetNavigator` 把一个 world-space 目标转换成与键盘相同的 `WalkCommand`，所以 Point-and-Go 不会绕过 capsule collision、重力、台阶或 fixed-step 事务。当前 navigator 是直线 steering 而非 navmesh/pathfinding：目标被障碍挡住时会结束为 `Blocked`，controller 仍停留在 Walk。
+
+当前实现吸收 SuperSplat 的交互约定，但没有把不同物理模型伪装成逐项等价。对照基于 [SuperSplat viewer v1.22.4 Walk controller](https://github.com/playcanvas/supersplat-viewer/blob/main/src/cameras/walk-controller.ts)：
+
+| 行为 | SuperSplat | Myth 当前实现 |
+| --- | --- | --- |
+| 碰撞/贴地 | 离散移动后 overlap、五条射线、0.2 m hover 与弹簧 | 连续 capsule CCD、显式 step 与 ground snap |
+| 默认相机高度 | 1.3 m eye offset + 0.2 m hover，实际约 1.5 m | 1.5 m eye height，无 hover |
+| 默认移动 | 4 m/s，ground/air gain 7/1 | 2 m/s，ground/air gain 7/1，可配置 |
+| Walk FOV | 90° | 示例进入 Walk 时 90°，退出后恢复 Orbit FOV |
+| 点击移动 | voxel collision ray + 直线 steering | 相同；使用通用 `Camera::screen_ray` 与 occupied-only voxel ray |
+| spawn | 5 m voxel-lattice 搜索并检查脚印支撑/净高 | 默认 5 m voxel-lattice 搜索；增加完整 capsule/bounds 检查和显式工作预算，失败保留 Orbit |
+| 越界 | 普通碰撞为空，spawn 拒绝 | 角色查询为 solid |
+
+`gaussian_splatting_viewer` 是人工查看 Gaussian 与 Walk 的统一示例。它把 Gaussian 与可选 voxel collision 作为两个独立资产，不根据文件名隐式猜测 sidecar。Native 启动方式：
+
+```powershell
+cargo run --release --example gaussian_splatting_viewer --features 3dgs-full
+```
+
+在界面中先打开或拖入 Gaussian，再通过独立按钮选择可选的 `.voxel.json` 或 `.voxel.zip`；JSON 形式要求 sibling `.voxel.bin` 可由相同路径解析，ZIP 是适合单文件选择与分发的自包含形式。切换 Gaussian 会退出 Walk 并清除旧 sidecar，避免碰撞数据与画面错配；也可以显式移除 collision。
+
+collision ready 后，点击 `Choose Walk spawn on surface`，再在画面中点击 occupied surface 选择出生点；Viewer 会从命中地面加 eye height 后执行有界近邻搜索。Tab 也会尝试从当前 Orbit 相机附近快速进入，失败仍保留 Orbit。进入 Walk 后默认是 `Point-and-Go`：左键点击 occupied collision surface 设置目标，点击时按 Shift/Ctrl 分别使用 2×/0.5× 速度。WASD/Space 会立即取消自动目标并使用同一套碰撞控制器手动移动，但不会隐式锁定指针；右键只有在 cursor lock 成功后才切换到 `Direct`。Escape 释放并回到 Point-and-Go，R 回到最后一次成功 spawn，Tab 返回 Orbit。当前 winit 接线只在 Native 后端将同步成功视为已捕获；Web 的 `requestPointerLock()` 返回并不代表浏览器已经锁定，而异步 `pointerlockchange/error` 生命周期尚未接通，因此 Web 继续显式报告不支持，不会伪报 capture。
+
+`gaussian_splatting` 保持为无 egui 的渲染/性能基准。它只在 `MYTH_GAUSSIAN_PROBE=1` 的无窗口开发门禁中读取显式 `MYTH_GAUSSIAN_VOXEL` 和可选 `MYTH_GAUSSIAN_WALK_SEED`；seed 是 **world-space eye position**，属于 scene/application policy，voxel 1.1 metadata 不保存 SplatTransform 生成时的 seed：
+
+```powershell
+$env:MYTH_GAUSSIAN_PROBE = '1'
+$env:MYTH_GAUSSIAN_ASSET = 'E:\3dgs\[See the World] Castello di Buttrio.sog'
+$env:MYTH_GAUSSIAN_VOXEL = 'E:\3dgs\[See the World] Castello di Buttrio.voxel.zip'
+$env:MYTH_GAUSSIAN_WALK_SEED = '0.075,1.45,2.475'
+cargo run --release --example gaussian_splatting --features '3dgs-npz,3dgs-sog,3dgs-voxel'
+```
+
+真实门禁使用 [Castello di Buttrio](https://superspl.at/scene/e28eaeaf)（CC BY 4.0）：8,119,332 splats、voxel 1.1、5 cm resolution、1,244,911 node words 和 1,350,220 leaf words。SOG SHA-256 为 `E61270AB3855F55751D13D03F491E83169D649DDDA794C82CF463003409E0E2B`，voxel ZIP SHA-256 为 `E49543C62B7DE065B3527988B83FCE3551FE9FC921F6D6F097AEF34F26B3C31F`。其 10,380,524-byte binary 的最终 tree 为 9.900 MiB；Native 本地 JSON/BIN 或 ZIP reader 都只在最终 tree 之外保留 64 KiB I/O scratch（ZIP 目录等小型解析数据除外），不再额外常驻完整 binary。无窗口 gate 会在所有 Gaussian load/trace/readback 计时结束后单独加载 sidecar，以小半径验证 seed、坐标 adapter，并执行 1,800 fixed ticks 的多方向/转向/跳跃路径；每一步都断言 capsule clean，并要求显著位移与真实 jump。它还从已走通的轨迹采样可达目标，要求 Point-and-Go 以 `Arrived` 完成，之后再验证 reset。它不会污染 Gaussian 性能样本，也不会启动 GUI。
+
+当前剩余工作是独立的 Web 输入切片（真实浏览器 sidecar URL、`pointerlockchange/error`、tap/mobile input）以及接近 24-bit 极限 sidecar 的浏览器内存门禁。Native Point-and-Go 当前只以 voxel collision 为目标；若未来需要在缺少 sidecar 或碰撞与视觉细节不一致时仍精确选中 Gaussian，需要再接入统一 scene-picking/Gaussian picker，而不是改变 controller。Native/HTTP source-loader 的完整 binary 双驻留已经消除；查询热路径和 `VoxelCollisionAsset` 的两个紧凑 `Box<[u32]>` 布局保持不变。
 
 ## 8. 可重复性能与流式 trace
 
@@ -175,7 +221,7 @@ $env:MYTH_GAUSSIAN_PROBE_TRACE_FRAMES = '600'
 $env:MYTH_GAUSSIAN_PROBE_TIMEOUT_SECS = '120'
 $env:MYTH_GAUSSIAN_PROBE_INSTANCES = '1'
 $env:MYTH_GAUSSIAN_PROBE_GPU_SYNC_FRAMES = '4'
-cargo run --release --example gaussian_splatting --features 'gaussian-npz,gaussian-spz,gaussian-sog,rdg_bench_support'
+cargo run --release --example gaussian_splatting --features '3dgs-npz,3dgs-spz,3dgs-sog,rdg_bench_support'
 Remove-Item Env:MYTH_GAUSSIAN_PROBE
 ```
 

@@ -187,7 +187,7 @@ impl PyEngine {
     /// Load a compressed ``.npz`` file containing 3D Gaussian Splatting data.
     ///
     /// Returns a ``GaussianCloud`` object that can be added to a scene.
-    #[cfg(feature = "gaussian-npz")]
+    #[cfg(feature = "3dgs-npz")]
     fn load_gaussian_npz(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianCloud> {
         crate::gaussian::load_gaussian_npz_impl(path)
     }
@@ -195,7 +195,7 @@ impl PyEngine {
     /// Load an SPZ v4 compressed ``.spz`` file containing 3D Gaussian Splatting data.
     ///
     /// Returns a ``GaussianCloud`` object that can be added to a scene.
-    #[cfg(feature = "gaussian-spz")]
+    #[cfg(feature = "3dgs-spz")]
     fn load_gaussian_spz(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianCloud> {
         crate::gaussian::load_gaussian_spz_impl(path)
     }
@@ -203,7 +203,7 @@ impl PyEngine {
     /// Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset.
     ///
     /// Returns a ``GaussianCloud`` object that can be added to a scene.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     fn load_gaussian_sog(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianCloud> {
         crate::gaussian::load_gaussian_sog_impl(path)
     }

@@ -8,6 +8,10 @@ pub mod app;
 pub mod engine;
 pub mod orbit_controls;
 mod platform;
+#[cfg(feature = "3dgs-voxel")]
+pub mod walk_controls;
+#[cfg(feature = "3dgs-voxel")]
+pub mod walk_navigation;
 pub mod window;
 
 #[cfg(feature = "winit")]
@@ -16,7 +20,17 @@ pub mod winit;
 pub use app::{AppHandler, DefaultHandler};
 pub use engine::{Engine, FrameState};
 pub use orbit_controls::OrbitControls;
-pub use window::Window;
+#[cfg(feature = "3dgs-voxel")]
+pub use walk_controls::{
+    VoxelWalkSpawnPolicy, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
+    WalkEvents, WalkMode, WalkUpdate,
+};
+#[cfg(feature = "3dgs-voxel")]
+pub use walk_navigation::{
+    WalkTargetNavigator, WalkTargetNavigatorConfig, WalkTargetNavigatorError, WalkTargetStatus,
+    WalkTargetUpdate,
+};
+pub use window::{CursorCaptureMode, Window};
 
 #[doc(hidden)]
 pub mod __macro_support {

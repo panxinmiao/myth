@@ -26,8 +26,8 @@ jobs:
         run: cargo clippy -- -D warnings
 
       - name: Clippy Gaussian SOG feature path
-        run: cargo clippy --locked -p myth_assets --no-default-features --features gaussian-sog,http --tests -- -D warnings
-        
+        run: cargo clippy --locked -p myth_assets --no-default-features --features 3dgs-sog,http --tests -- -D warnings
+
       - name: Doc Check
         run: cargo doc --no-deps
 
@@ -94,7 +94,7 @@ jobs:
         shell: bash
 
       - name: Run Gaussian SOG v2 conformance
-        run: cargo test --locked -p myth_assets --no-default-features --features gaussian-sog
+        run: cargo test --locked -p myth_assets --no-default-features --features 3dgs-sog
 
   # 3. WASM Environment Check
   check-wasm:
@@ -120,4 +120,4 @@ jobs:
         run: cargo check --target wasm32-unknown-unknown --features gltf-meshopt
 
       - name: Check Gaussian SOG on WASM
-        run: cargo check --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features gaussian-sog,http
+        run: cargo check --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs-sog,http

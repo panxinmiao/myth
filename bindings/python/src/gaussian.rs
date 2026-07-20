@@ -190,7 +190,7 @@ pub fn load_gaussian_ply_impl(path: &str) -> PyResult<PyGaussianCloud> {
 /// Load a ``.npz`` file containing compressed 3D Gaussian Splatting data.
 ///
 /// Returns a ``GaussianCloud`` object.
-#[cfg(feature = "gaussian-npz")]
+#[cfg(feature = "3dgs-npz")]
 pub fn load_gaussian_npz_impl(path: &str) -> PyResult<PyGaussianCloud> {
     let cloud = myth_engine::load_gaussian_npz_from_source(path).map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -204,7 +204,7 @@ pub fn load_gaussian_npz_impl(path: &str) -> PyResult<PyGaussianCloud> {
 /// Load a ``.spz`` file containing SPZ v4 compressed 3D Gaussian Splatting data.
 ///
 /// Returns a ``GaussianCloud`` object.
-#[cfg(feature = "gaussian-spz")]
+#[cfg(feature = "3dgs-spz")]
 pub fn load_gaussian_spz_impl(path: &str) -> PyResult<PyGaussianCloud> {
     let cloud = myth_engine::load_gaussian_spz_from_source(path).map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -218,7 +218,7 @@ pub fn load_gaussian_spz_impl(path: &str) -> PyResult<PyGaussianCloud> {
 /// Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset.
 ///
 /// Returns a ``GaussianCloud`` object.
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 pub fn load_gaussian_sog_impl(path: &str) -> PyResult<PyGaussianCloud> {
     let asset = myth_engine::load_gaussian_sog_from_source(path).map_err(|error| {
         pyo3::exceptions::PyRuntimeError::new_err(format!(

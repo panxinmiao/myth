@@ -168,10 +168,13 @@ pub struct Input {
     // Mouse position and movement
     mouse_position: Vec2,
     mouse_delta: Vec2,
+    relative_mouse_delta: Vec2,
     scroll_delta: Vec2,
 
     // Window state
     screen_size: Vec2,
+    focused: bool,
+    focus_lost_this_frame: bool,
 
     // Touch state
     touches: FxHashMap<u64, Vec2>,
@@ -189,8 +192,11 @@ impl Input {
             just_released_mouse: FxHashSet::default(),
             mouse_position: Vec2::ZERO,
             mouse_delta: Vec2::ZERO,
+            relative_mouse_delta: Vec2::ZERO,
             scroll_delta: Vec2::ZERO,
             screen_size: Vec2::ZERO,
+            focused: true,
+            focus_lost_this_frame: false,
             touches: FxHashMap::default(),
         }
     }
@@ -204,7 +210,9 @@ impl Input {
         self.just_pressed_mouse.clear();
         self.just_released_mouse.clear();
         self.mouse_delta = Vec2::ZERO;
+        self.relative_mouse_delta = Vec2::ZERO;
         self.scroll_delta = Vec2::ZERO;
+        self.focus_lost_this_frame = false;
     }
 
     /// Injects a keyboard event
@@ -248,6 +256,14 @@ impl Input {
         self.mouse_position = new_pos;
     }
 
+    /// Injects unaccelerated relative mouse motion from a platform device event.
+    ///
+    /// This is kept separate from cursor-position deltas so pointer-locked
+    /// first-person controls do not change the established orbit-control path.
+    pub fn inject_relative_mouse_motion(&mut self, delta_x: f32, delta_y: f32) {
+        self.relative_mouse_delta += Vec2::new(delta_x, delta_y);
+    }
+
     /// Injects a scroll wheel event
     pub fn inject_scroll(&mut self, delta_x: f32, delta_y: f32) {
         self.scroll_delta += Vec2::new(delta_x, delta_y);
@@ -256,6 +272,23 @@ impl Input {
     /// Injects a window resize event
     pub fn inject_resize(&mut self, width: u32, height: u32) {
         self.screen_size = Vec2::new(width as f32, height as f32);
+    }
+
+    /// Updates focus state and releases held buttons when focus is lost.
+    ///
+    /// Platforms do not guarantee matching release events after focus leaves
+    /// the window. Synthesizing them here prevents movement keys from sticking.
+    pub fn inject_focus(&mut self, focused: bool) {
+        self.focused = focused;
+        if focused {
+            return;
+        }
+
+        self.focus_lost_this_frame = true;
+        self.just_released_keys.extend(self.pressed_keys.drain());
+        self.just_released_mouse.extend(self.pressed_mouse.drain());
+        self.mouse_delta = Vec2::ZERO;
+        self.relative_mouse_delta = Vec2::ZERO;
     }
 
     /// Injects a touch event (for mobile platforms)
@@ -393,6 +426,15 @@ impl Input {
         self.mouse_delta
     }
 
+    /// Returns relative device mouse motion accumulated for this frame.
+    ///
+    /// Unlike [`mouse_delta`](Self::mouse_delta), this remains useful while the
+    /// platform cursor is locked and has no changing absolute position.
+    #[must_use]
+    pub fn relative_mouse_delta(&self) -> Vec2 {
+        self.relative_mouse_delta
+    }
+
     /// Returns the scroll wheel delta for this frame
     #[must_use]
     pub fn scroll_delta(&self) -> Vec2 {
@@ -403,6 +445,21 @@ impl Input {
     #[must_use]
     pub fn screen_size(&self) -> Vec2 {
         self.screen_size
+    }
+
+    /// Returns whether the application window currently owns input focus.
+    #[must_use]
+    pub const fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Returns whether focus was lost at any point since the last frame update.
+    ///
+    /// Unlike [`is_focused`](Self::is_focused), this edge remains true when a
+    /// loss and regain both occur between two rendered frames.
+    #[must_use]
+    pub const fn focus_lost_this_frame(&self) -> bool {
+        self.focus_lost_this_frame
     }
 }
 

@@ -2032,6 +2032,7 @@ dependencies = [
 name = "myth_app"
 version = "0.3.0"
 dependencies = [
+ "bitflags 2.11.1",
  "console_error_panic_hook",
  "console_log",
  "env_logger",

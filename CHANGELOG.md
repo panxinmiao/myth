@@ -40,7 +40,7 @@ v0.3.0 establishes a stable baseline for the work completed since v0.2.0. The op
 - Introduced Experimental 3D Gaussian Splatting (3DGS) as a first-class rendering primitive behind the `3dgs` feature flag.
   - GPU Sorting: Radix-sort passes order visible splats for alpha compositing without a CPU-side sort.
   - Scene Graph & Post-Processing Integration: Gaussian clouds participate in the render state, scene graph, and High-Fidelity frame composition.
-  - Asset Support: Load `.ply`, compressed `.npz` (via `gaussian-npz`), and SPZ v4 `NGSP` files (via `gaussian-spz`) through the async asset server.
+  - Asset Support: Load `.ply`, compressed `.npz` (via `3dgs-npz`), and SPZ v4 `NGSP` files (via `3dgs-spz`) through the async asset server.
 
 ### Breaking Changes / Upgrade Notes
 - `AppHandler::compose_frame` was replaced by `AppHandler::render(&mut self, &mut Engine, &dyn Window)`. The default implementation calls `Engine::render_active_scene`; custom frame-graph users should call `Engine::compose_frame`, inject their passes, and finish with `FrameComposer::render`.
@@ -60,6 +60,7 @@ v0.3.0 establishes a stable baseline for the work completed since v0.2.0. The op
 - Existing opt-in flags such as `debug_view`, `rdg_inspector`, and `gltf-meshopt` remain opt-in.
 
 ### Refactored / Changed
+- Unified the 3DGS feature namespace: `3dgs` remains the minimal PLY/runtime feature, format and collision features are now named `3dgs-npz`, `3dgs-spz`, `3dgs-sog`, and `3dgs-voxel`, and `3dgs-full` enables the complete set. The former `gaussian-*` feature names were removed.
 - Removed the unused BRDF LUT runtime path, including `BrdfLutFeature`, the ResourceManager BRDF APIs, the `entry/utility/brdf_lut` shader, and the generated `t_brdf_lut` / `s_brdf_lut` global bindings. Built-in physical materials already use the analytic `DFGApprox` path; downstream custom shaders that referenced these undocumented generated bindings must provide their own LUT binding if needed.
 - Split egui support into a dedicated `myth_egui` crate with a Myth-native renderer and optional `myth/egui` facade, removing the examples' dependency on `egui-wgpu`.
   - Added stable Myth texture registration for egui via `UiPass::texture_id` / `UiPass::register_texture`, allowing `TextureHandle` values to be shown directly in egui while the backend keeps the GPU view and sampler synchronized.

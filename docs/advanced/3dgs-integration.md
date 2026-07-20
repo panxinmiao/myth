@@ -4,23 +4,24 @@ Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongsid
 
 ## 1. Enabling 3DGS
 
-`3dgs` enables the core data model, PLY loading, and rendering support. Other file formats are separate features, so applications only need to enable the formats they use:
+`3dgs` enables the core data model, PLY loading, and rendering support. `3dgs-full` is the convenience entry point for every current 3DGS format and voxel-collision capability. Applications sensitive to build size can still enable only the formats they use:
 
 ```toml
 myth-engine = {
     git = "...",
     branch = "main",
-    features = ["3dgs", "gaussian-npz", "gaussian-spz", "gaussian-sog", "gaussian-voxel"]
+    features = ["3dgs-full"]
 }
 ```
 
 | Feature | Purpose |
 | --- | --- |
 | `3dgs` | Gaussian scene components, PLY loading, and rendering pipeline |
-| `gaussian-npz` | Compressed NPZ clouds |
-| `gaussian-spz` | SPZ v4 clouds |
-| `gaussian-sog` | Static and Streamed PlayCanvas / SuperSplat SOG v2 assets |
-| `gaussian-voxel` | Compressed SplatTransform / PlayCanvas 1.1 voxel collision companions |
+| `3dgs-full` | Complete 3DGS support, including NPZ, SPZ, SOG, and voxel collision |
+| `3dgs-npz` | Compressed NPZ clouds |
+| `3dgs-spz` | SPZ v4 clouds |
+| `3dgs-sog` | Static and Streamed PlayCanvas / SuperSplat SOG v2 assets |
+| `3dgs-voxel` | Compressed SplatTransform / PlayCanvas 1.1 voxel collision companions |
 
 ## 2. Loading and Rendering
 
@@ -57,7 +58,7 @@ let handle = engine
     .await?;
 ```
 
-`gaussian-sog` accepts two static SOG v2 layouts and one streaming entry point:
+`3dgs-sog` accepts two static SOG v2 layouts and one streaming entry point:
 
 - a bundled `.sog` ZIP exported by SuperSplat;
 - an unpacked `meta.json`, with its lossless WebP/PNG streams resolved relative to the metadata file. Local paths and HTTP/WASM asset sources use the same entry point.
@@ -136,9 +137,9 @@ Myth's 3DGS pipeline shares depth and color conventions with PBR frame compositi
 1. **Depth occlusion:** Gaussian rasterization reads the depth buffer produced by opaque geometry, allowing meshes and Gaussian scenes to occlude one another correctly.
 2. **Color space:** Linear assets accumulate directly in linear space. sRGB assets accumulate in the conventional 3DGS source space, then the composite pass unpremultiplies, converts to linear, and premultiplies again before shared Bloom and Tone Mapping. Gaussian instances with the same `color_space` share a globally sorted workset. Mixed input is split into compatible worksets and logs a warning while retaining the nearest workset's composite setting. Transparency order across different colour-space worksets remains a compatibility fallback, so production assets should normalize settings or use separate composition domains. The sRGB path applies each asset's `opacity_compensation` exponent.
 
-## 7. Walk Collision Foundation (P0)
+## 7. Walk Collision and Controller
 
-`gaussian-voxel` loads an official 1.1 `scene.voxel.json` and its same-stem `scene.voxel.bin` through `AssetServer::load_voxel_collision`. The runtime strictly validates metadata, exact file length, 24-bit indices, and the breadth-first sparse voxel octree while retaining the compressed nodes and bitmasks instead of expanding a dense grid. `CollisionQuery` provides allocation-free occupancy, raycast, sphere-penetration, and vertical-capsule-penetration queries. Queries traverse the SVO directly with a fixed 64-frame stack: rays visit nodes by near entry and can stop early, while spheres and capsules visit only intersecting nodes and set voxels in mixed leaves. Navigation queries treat space outside `gridBounds` as solid, matching the cropping convention used by SuperSplat Walk assets.
+`3dgs-voxel` loads an official 1.1 `scene.voxel.json` with its same-stem `scene.voxel.bin`, or a distribution `scene.voxel.zip` containing exactly one same-stem pair, through `AssetServer::load_voxel_collision`. The runtime rejects unsafe paths, extra files, and mismatched pairs, then strictly validates metadata, exact binary length, 24-bit indices, and the breadth-first sparse voxel octree while retaining compressed nodes and bitmasks instead of expanding a dense grid. Native local JSON/BIN and ZIP source loaders write bounded chunks directly into the final `u32` node/leaf storage, so a complete `.voxel.bin` staging buffer is not resident beside the tree; HTTP/WASM archives are guarded by a total-byte limit first. The public borrowed `decode_voxel_collision` and streaming `decode_voxel_collision_archive` entry points serve callers that already own paired bytes or a ZIP reader. `CollisionQuery` keeps occupancy, raycast, and compatibility penetration operations. Controller-facing `CharacterCollisionQuery` adds an unambiguous capsule overlap where `Ok(None)` means clean, plus a continuous capsule cast with fraction, distance, and normal. Queries use a fixed 64-frame stack. Myth's character queries treat space outside `gridBounds` as solid to keep a character inside the finite collision domain. This is an intentional difference from current SuperSplat, whose ordinary collision treats out-of-bounds voxels as empty while its spawn check rejects out-of-bounds candidates. Click navigation uses a separate `raycast_occupied` operation that hits only actual occupied voxels and never mistakes the finite grid boundary for scene geometry.
 
 Voxel 1.1 bounds are already in the PlayCanvas render frame, while Myth's Gaussian shader uses its own render-local frame. Do not treat them as identical. Compose `playcanvas_voxel_to_gaussian_render_local_transform()` with the Gaussian node transform:
 
@@ -157,11 +158,56 @@ let voxel_asset = engine
 let voxel_to_world = gaussian_node_to_world
     * playcanvas_voxel_to_gaussian_render_local_transform();
 let world_query = TransformedCollision::new(voxel_asset.as_ref(), voxel_to_world)?;
+
+let eye = Vec3::new(0.0, 1.6, 0.0);
+let mut walk = WalkControls::new(eye, eye + Vec3::NEG_Z);
+walk.spawn_near_voxel(&world_query, eye, VoxelWalkSpawnPolicy::default())?;
+
+// Per frame: look_enabled is true only after the backend confirms cursor capture.
+walk.update(camera_transform, &engine.input, &world_query, look_enabled, dt)?;
 ```
 
 The adapter is a 180-degree Y rotation: PlayCanvas voxel 1.1 rotates the source PLY frame 180 degrees around Z, whereas Myth Gaussian render-local rotates it 180 degrees around X. `TransformedCollision` currently accepts only uniform scale, no shear, and transforms that keep local Y parallel to world Y, so sphere and vertical-capsule semantics cannot be silently distorted.
 
-This slice delivers the asset and collision-query foundation for Walk; it does not claim a finished Walk controller. Input mapping, gravity and grounding, step climbing, spawn/recovery, camera comfort, and end-to-end validation with a real asymmetric voxel sidecar remain in the next implementation slice. During decode the current loader retains both the original binary bytes and the final `u32` tree; before claiming mobile support for pathological sidecars near the 24-bit limit, owned-byte backing or segmented decode must remove that temporary peak of roughly twice the binary size.
+`WalkControls` uses a parameterized profile, fixed 60 Hz physics by default, and at most ten catch-up steps per display frame. It implements bounded multi-contact recovery, continuous sweep-and-slide, an explicit low-step transaction, ground snap, gravity, Space jumping, and `Grounded / Airborne / Stuck` state. A fixed tick commits only a final pose that passes the overlap check. If a tentative contact cannot be recovered locally, motion rolls back to the last-known-clean pose and becomes blocked instead of poisoning persistent state. The camera continues interpolating between fixed poses, so collision recovery does not introduce display-frame jumps. `spawn_near_voxel` searches the voxel lattice nearest-first inside a finite radius, requires real occupied floor under the complete footprint, bounds floor variation, checks final inflated-capsule clearance, and applies `max_search_samples` as a hard synchronous-work budget. Failure leaves current state and any previous reset spawn unchanged; success becomes the transactional `reset_to_spawn` pose. The default desktop map is WASD, Shift 2×, and Control 0.5×. Relative mouse input is consumed only after the application confirms cursor capture. Myth's nominal capsule has a 0.2 m radius and 1.7 m total height, with a 1.5 m eye height; the 0.015 m skin only expands collision queries. Character size, eye height, step, and speed remain configurable rather than becoming file-format constants.
+
+`Camera::screen_ray` provides a platform-neutral unjittered world ray from physical pixels. `WalkTargetNavigator` converts a world-space destination into the same `WalkCommand` used by the keyboard, so Point-and-Go cannot bypass capsule collision, gravity, steps, or fixed-step transactions. The current navigator performs straight-line steering rather than navmesh pathfinding: a destination behind an obstacle completes as `Blocked`, while the controller remains in Walk.
+
+The implementation adopts SuperSplat interaction conventions without presenting different physics models as one-to-one equivalents. This comparison follows the [SuperSplat viewer v1.22.4 Walk controller](https://github.com/playcanvas/supersplat-viewer/blob/main/src/cameras/walk-controller.ts):
+
+| Behaviour | SuperSplat | Current Myth implementation |
+| --- | --- | --- |
+| Collision/grounding | Discrete move then overlap, five rays, 0.2 m hover and a spring | Continuous capsule CCD, explicit step and ground snap |
+| Default camera height | 1.3 m eye offset plus 0.2 m hover, about 1.5 m in practice | 1.5 m eye height, no hover |
+| Default movement | 4 m/s, ground/air gains 7/1 | 2 m/s, ground/air gains 7/1, configurable |
+| Walk FOV | 90° | Example switches to 90° and restores the Orbit FOV on exit |
+| Click movement | Voxel collision ray plus straight-line steering | Same; uses generic `Camera::screen_ray` and an occupied-only voxel ray |
+| Spawn | 5 m voxel-lattice search with footprint support and headroom checks | Default 5 m voxel-lattice search plus complete capsule/bounds validation and an explicit work budget; failure retains Orbit |
+| Out of bounds | Empty for normal collision, rejected for spawn | Solid for character queries |
+
+`gaussian_splatting_viewer` is the unified manual surface for viewing Gaussian assets and exercising Walk. It treats the Gaussian and optional voxel collision as independent assets and never guesses a sidecar from the Gaussian filename. Start it natively with:
+
+```powershell
+cargo run --release --example gaussian_splatting_viewer --features 3dgs-full
+```
+
+Open or drop a Gaussian, then select an optional `.voxel.json` or `.voxel.zip` with the separate collision control. JSON requires the sibling `.voxel.bin` to be resolvable at the same path; ZIP is the self-contained form suited to single-file selection and distribution. Switching Gaussian assets exits Walk and clears the old sidecar so collision cannot silently mismatch the image; collision can also be removed explicitly.
+
+Once collision is ready, choose `Choose Walk spawn on surface`, then click an occupied surface in the viewport. The Viewer adds eye height to the floor hit and performs a bounded nearby spawn search. Tab also attempts a quick entry near the current Orbit camera and leaves Orbit unchanged if it fails. Walk starts in `Point-and-Go`: left-clicking an occupied collision surface sets a destination, and holding Shift/Control while clicking selects 2×/0.5× travel. WASD/Space immediately cancels the automatic target and drives the same collision controller manually without implicitly locking the pointer; right-click enters `Direct` only after strict cursor lock succeeds. Escape releases the cursor and returns to Point-and-Go, R restores the last successful spawn, and Tab returns to Orbit. The current winit wiring treats synchronous success as captured only on native backends. Web `requestPointerLock()` returning does not mean the browser accepted the lock, and the asynchronous `pointerlockchange/error` lifecycle remains unwired, so Web continues to report the capability as unsupported rather than fabricating capture.
+
+`gaussian_splatting` remains the egui-free rendering/performance benchmark. It reads explicit `MYTH_GAUSSIAN_VOXEL` and optional `MYTH_GAUSSIAN_WALK_SEED` only in the `MYTH_GAUSSIAN_PROBE=1` headless developer gate. The seed is a **world-space eye position** and belongs to scene/application policy; voxel 1.1 metadata does not retain SplatTransform's generation seed:
+
+```powershell
+$env:MYTH_GAUSSIAN_PROBE = '1'
+$env:MYTH_GAUSSIAN_ASSET = 'E:\3dgs\[See the World] Castello di Buttrio.sog'
+$env:MYTH_GAUSSIAN_VOXEL = 'E:\3dgs\[See the World] Castello di Buttrio.voxel.zip'
+$env:MYTH_GAUSSIAN_WALK_SEED = '0.075,1.45,2.475'
+cargo run --release --example gaussian_splatting --features '3dgs-npz,3dgs-sog,3dgs-voxel'
+```
+
+The real gate uses [Castello di Buttrio](https://superspl.at/scene/e28eaeaf) (CC BY 4.0): 8,119,332 splats, voxel 1.1, 5 cm resolution, 1,244,911 node words, and 1,350,220 leaf words. The SOG SHA-256 is `E61270AB3855F55751D13D03F491E83169D649DDDA794C82CF463003409E0E2B`; the voxel ZIP SHA-256 is `E49543C62B7DE065B3527988B83FCE3551FE9FC921F6D6F097AEF34F26B3C31F`. Its 10,380,524-byte binary produces a 9.900 MiB final tree. Native local JSON/BIN and ZIP readers retain only a 64 KiB I/O scratch buffer beside the final tree, excluding small ZIP-directory bookkeeping, rather than another complete binary. The headless gate loads the sidecar only after every Gaussian load/trace/readback measurement, then uses a small-radius search to validate the seed and coordinate adapter before executing a 1,800-fixed-tick path with multiple movement directions, turns, and jumps. Every tick asserts a clean capsule, and the gate requires meaningful displacement plus a real jump. It also samples a reachable destination from that proven path and requires Point-and-Go to finish as `Arrived` before reset validation. It cannot contaminate Gaussian performance samples and never starts a GUI.
+
+Remaining work is an independent Web input slice (real browser sidecar URLs, `pointerlockchange/error`, tap/mobile input) plus a browser memory gate for sidecars near the 24-bit limit. Native Point-and-Go currently targets voxel collision only. Selecting visible Gaussian detail when a sidecar is missing or intentionally coarser requires a future unified scene-picking/Gaussian picker layer rather than a controller change. Complete-binary double residency is gone from Native/HTTP source loading; the hot query path and the two compact `Box<[u32]>` arrays in `VoxelCollisionAsset` remain unchanged.
 
 ## 8. Repeatable Performance and Streaming Trace
 
@@ -175,7 +221,7 @@ $env:MYTH_GAUSSIAN_PROBE_TRACE_FRAMES = '600'
 $env:MYTH_GAUSSIAN_PROBE_TIMEOUT_SECS = '120'
 $env:MYTH_GAUSSIAN_PROBE_INSTANCES = '1'
 $env:MYTH_GAUSSIAN_PROBE_GPU_SYNC_FRAMES = '4'
-cargo run --release --example gaussian_splatting --features 'gaussian-npz,gaussian-spz,gaussian-sog,rdg_bench_support'
+cargo run --release --example gaussian_splatting --features '3dgs-npz,3dgs-spz,3dgs-sog,rdg_bench_support'
 Remove-Item Env:MYTH_GAUSSIAN_PROBE
 ```
 

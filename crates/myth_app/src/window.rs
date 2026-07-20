@@ -9,6 +9,16 @@
 //! to access platform-specific functionality.
 
 use glam::Vec2;
+use myth_core::PlatformError;
+
+/// Cursor capture modes requested from a window backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorCaptureMode {
+    /// Release any active pointer lock.
+    None,
+    /// Lock the pointer and report relative motion without confinement fallback.
+    Locked,
+}
 
 /// Platform-independent window interface.
 ///
@@ -41,6 +51,19 @@ pub trait Window: Send + Sync {
 
     /// Shows or hides the mouse cursor.
     fn set_cursor_visible(&self, visible: bool);
+
+    /// Requests or releases relative mouse input for first-person controls.
+    ///
+    /// Backends that cannot confirm a correct pointer-lock lifecycle return a
+    /// platform error instead of silently substituting cursor confinement.
+    /// The default keeps custom/headless window implementations source
+    /// compatible until they opt into this optional capability.
+    fn set_cursor_capture(&self, mode: CursorCaptureMode) -> Result<(), PlatformError> {
+        let _ = mode;
+        Err(PlatformError::FeatureNotEnabled(
+            "relative cursor grabbing is unavailable on this window backend".into(),
+        ))
+    }
 
     /// Returns the underlying platform window as `Any` for downcasting.
     ///

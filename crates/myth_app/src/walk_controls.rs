@@ -1,0 +1,2031 @@
+//! Input-aware first-person Walk controls backed by continuous capsule collision.
+//!
+//! The controller owns camera-relative input, fixed-step integration, recovery,
+//! sweep-and-slide movement, explicit step-up, grounding, gravity, and jumping.
+//! It only consumes [`CharacterCollisionQuery`], so asset formats and Gaussian
+//! coordinate adapters remain outside this module.
+
+use std::error::Error;
+use std::fmt;
+
+use bitflags::bitflags;
+use glam::{Affine3A, Quat, Vec2, Vec3};
+use myth_core::Transform;
+use myth_resources::input::{Input, Key};
+use myth_resources::{
+    CapsuleCastHit, CharacterCollisionQuery, CharacterCollisionQueryError, CollisionQuery,
+    TransformedCollision, VerticalCapsule, VoxelCollisionAsset,
+};
+
+/// Persistent movement state exposed to applications and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkMode {
+    /// Supported by a walkable surface.
+    Grounded,
+    /// Falling or rising without walkable support.
+    Airborne,
+    /// Collision recovery failed; motion is frozen until respawned.
+    Stuck,
+}
+
+/// Tunable character and input profile.
+#[derive(Debug, Clone, Copy)]
+pub struct WalkControlsConfig {
+    /// Physical capsule. Total height is `2 * (radius + half_height)`.
+    pub capsule: VerticalCapsule,
+    /// Extra collision clearance added to the capsule radius.
+    pub skin: f32,
+    /// Camera height above the physical capsule's lowest point.
+    pub eye_height: f32,
+    /// Normal walking speed in world units per second.
+    pub walk_speed: f32,
+    /// Multiplier while either Shift key is held.
+    pub sprint_multiplier: f32,
+    /// Multiplier while either Control key is held.
+    pub slow_multiplier: f32,
+    /// Radians of yaw/pitch per relative mouse pixel.
+    pub look_sensitivity: f32,
+    /// Symmetric vertical look limit in radians.
+    pub max_pitch: f32,
+    /// Downward acceleration in world units per second squared.
+    pub gravity: f32,
+    /// Initial upward velocity for a jump.
+    pub jump_speed: f32,
+    /// Maximum downward velocity magnitude.
+    pub terminal_fall_speed: f32,
+    /// Exponential velocity response while grounded.
+    pub ground_movement_gain: f32,
+    /// Exponential velocity response while airborne.
+    pub air_movement_gain: f32,
+    /// Maximum obstacle height considered by the transactional step path.
+    pub step_height: f32,
+    /// Maximum distance used to retain or reacquire ground support.
+    pub ground_snap: f32,
+    /// Minimum upward component for a surface to count as walkable.
+    pub min_ground_normal_y: f32,
+    /// Physics step duration. The default matches SuperSplat's 60 Hz loop.
+    pub fixed_dt: f32,
+    /// Maximum physics steps consumed by one display frame.
+    pub max_substeps: u8,
+    /// Maximum sweep-and-slide contacts resolved in one motion.
+    pub move_iterations: u8,
+    /// Maximum overlap translations applied before declaring the state stuck.
+    pub recovery_iterations: u8,
+}
+
+impl Default for WalkControlsConfig {
+    fn default() -> Self {
+        Self {
+            capsule: VerticalCapsule {
+                radius: 0.2,
+                half_height: 0.65,
+            },
+            skin: 0.015,
+            eye_height: 1.5,
+            walk_speed: 2.0,
+            sprint_multiplier: 2.0,
+            slow_multiplier: 0.5,
+            look_sensitivity: 0.002,
+            max_pitch: 89.0_f32.to_radians(),
+            gravity: 9.8,
+            jump_speed: 4.0,
+            terminal_fall_speed: 30.0,
+            ground_movement_gain: 7.0,
+            air_movement_gain: 1.0,
+            step_height: 0.25,
+            ground_snap: 0.2,
+            min_ground_normal_y: 45.0_f32.to_radians().cos(),
+            fixed_dt: 1.0 / 60.0,
+            max_substeps: 10,
+            move_iterations: 4,
+            recovery_iterations: 4,
+        }
+    }
+}
+
+impl WalkControlsConfig {
+    fn validate(self) -> Result<Self, WalkControlsError> {
+        let finite = [
+            self.capsule.radius,
+            self.capsule.half_height,
+            self.skin,
+            self.eye_height,
+            self.walk_speed,
+            self.sprint_multiplier,
+            self.slow_multiplier,
+            self.look_sensitivity,
+            self.max_pitch,
+            self.gravity,
+            self.jump_speed,
+            self.terminal_fall_speed,
+            self.ground_movement_gain,
+            self.air_movement_gain,
+            self.step_height,
+            self.ground_snap,
+            self.min_ground_normal_y,
+            self.fixed_dt,
+        ];
+        let valid = finite.into_iter().all(f32::is_finite)
+            && self.capsule.radius > 0.0
+            && self.capsule.half_height >= 0.0
+            && self.skin > 0.0
+            && self.skin < self.capsule.radius
+            && self.eye_height > 0.0
+            && self.walk_speed >= 0.0
+            && self.sprint_multiplier > 0.0
+            && self.slow_multiplier > 0.0
+            && self.look_sensitivity >= 0.0
+            && self.max_pitch > 0.0
+            && self.max_pitch < std::f32::consts::FRAC_PI_2
+            && self.gravity >= 0.0
+            && self.jump_speed >= 0.0
+            && self.terminal_fall_speed > 0.0
+            && self.ground_movement_gain >= 0.0
+            && self.air_movement_gain >= 0.0
+            && self.step_height >= self.skin
+            && self.ground_snap >= self.skin
+            && (0.0..=1.0).contains(&self.min_ground_normal_y)
+            && self.fixed_dt > 0.0
+            && (1..=32).contains(&self.max_substeps)
+            && (1..=4).contains(&self.move_iterations)
+            && (1..=16).contains(&self.recovery_iterations);
+        valid
+            .then_some(self)
+            .ok_or(WalkControlsError::InvalidConfig)
+    }
+}
+
+/// Bounded PlayCanvas-voxel lattice search used when entering Walk mode.
+///
+/// The default keeps SuperSplat's five-metre outer bound but uses a deliberately
+/// conservative synchronous work budget. Callers running discovery off the UI
+/// thread may opt into a larger budget explicitly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoxelWalkSpawnPolicy {
+    /// Maximum world-space distance from the requested eye position.
+    pub search_radius: f32,
+    /// Maximum lattice-loop and footprint-cell iterations evaluated.
+    pub max_search_samples: u32,
+}
+
+impl Default for VoxelWalkSpawnPolicy {
+    fn default() -> Self {
+        Self {
+            search_radius: 5.0,
+            max_search_samples: 50_000,
+        }
+    }
+}
+
+impl VoxelWalkSpawnPolicy {
+    fn validate(self) -> Result<Self, WalkControlsError> {
+        (self.search_radius.is_finite()
+            && self.search_radius >= 0.0
+            && self.max_search_samples != 0)
+            .then_some(self)
+            .ok_or(WalkControlsError::InvalidPose)
+    }
+}
+
+/// One display-frame command. Movement is camera-local: X is right and Y is forward.
+#[derive(Debug, Clone, Copy)]
+pub struct WalkCommand {
+    /// Camera-local movement intent, normalized by the controller when needed.
+    pub movement: Vec2,
+    /// Per-frame relative mouse motion in pixels.
+    pub look_delta: Vec2,
+    /// Additional multiplier applied to `walk_speed`.
+    pub speed_multiplier: f32,
+    /// Edge-triggered jump request. It is latched until a physics step runs.
+    pub jump_requested: bool,
+}
+
+impl Default for WalkCommand {
+    fn default() -> Self {
+        Self {
+            movement: Vec2::ZERO,
+            look_delta: Vec2::ZERO,
+            speed_multiplier: 1.0,
+            jump_requested: false,
+        }
+    }
+}
+
+impl WalkCommand {
+    /// Produces the standard desktop command mapping.
+    #[must_use]
+    pub fn from_input(input: &Input, look_enabled: bool, config: &WalkControlsConfig) -> Self {
+        if !input.is_focused() {
+            return Self::default();
+        }
+
+        let axis = |positive, negative| {
+            f32::from(input.get_key(positive)) - f32::from(input.get_key(negative))
+        };
+        let movement = Vec2::new(axis(Key::D, Key::A), axis(Key::W, Key::S));
+        let sprint = input.get_key(Key::ShiftLeft) || input.get_key(Key::ShiftRight);
+        let slow = input.get_key(Key::ControlLeft) || input.get_key(Key::ControlRight);
+        let speed_multiplier = if sprint {
+            config.sprint_multiplier
+        } else if slow {
+            config.slow_multiplier
+        } else {
+            1.0
+        };
+
+        Self {
+            movement,
+            look_delta: if look_enabled {
+                input.relative_mouse_delta()
+            } else {
+                Vec2::ZERO
+            },
+            speed_multiplier,
+            jump_requested: input.get_key_down(Key::Space),
+        }
+    }
+}
+
+bitflags! {
+    /// Events accumulated across the fixed physics steps of one display frame.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct WalkEvents: u16 {
+        /// At least one initial penetration was recovered.
+        const RECOVERED = 1 << 0;
+        /// An explicit step-up transaction was accepted.
+        const STEPPED = 1 << 1;
+        /// The controller transitioned from airborne to grounded.
+        const LANDED = 1 << 2;
+        /// A jump was started.
+        const JUMPED = 1 << 3;
+        /// Horizontal motion was projected along a blocking surface.
+        const SLID = 1 << 4;
+        /// Upward motion contacted a ceiling.
+        const HIT_CEILING = 1 << 5;
+        /// Excess display-frame time was dropped by the bounded fixed-step loop.
+        const DROPPED_TIME = 1 << 6;
+    }
+}
+
+/// Aggregate result for one display-frame controller update.
+#[derive(Debug, Clone, Copy)]
+pub struct WalkUpdate {
+    /// Net physics displacement during this display frame.
+    pub displacement: Vec3,
+    /// State after the last completed fixed step.
+    pub mode: WalkMode,
+    /// Number of collision contacts processed across all substeps.
+    pub contacts: u16,
+    /// State transitions and contacts observed in this display frame.
+    pub events: WalkEvents,
+}
+
+impl WalkUpdate {
+    fn new(mode: WalkMode) -> Self {
+        Self {
+            displacement: Vec3::ZERO,
+            mode,
+            contacts: 0,
+            events: WalkEvents::empty(),
+        }
+    }
+
+    fn merge(&mut self, step: Self) {
+        self.contacts = self.contacts.saturating_add(step.contacts);
+        self.events |= step.events;
+        self.mode = step.mode;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WalkSpawnState {
+    position: Vec3,
+    yaw: f32,
+    pitch: f32,
+    ground_normal: Vec3,
+}
+
+/// A controller configuration, state, and first-person camera orientation.
+#[derive(Debug, Clone)]
+pub struct WalkControls {
+    config: WalkControlsConfig,
+    position: Vec3,
+    previous_position: Vec3,
+    velocity: Vec3,
+    yaw: f32,
+    pitch: f32,
+    mode: WalkMode,
+    ground_normal: Vec3,
+    accumulator: f32,
+    jump_queued: bool,
+    spawn: Option<WalkSpawnState>,
+}
+
+impl WalkControls {
+    /// Creates controls with the default parameterized character profile.
+    #[must_use]
+    pub fn new(eye: Vec3, target: Vec3) -> Self {
+        Self::try_with_config(eye, target, WalkControlsConfig::default())
+            .expect("default WalkControlsConfig must remain valid")
+    }
+
+    /// Creates controls with an explicitly validated profile.
+    pub fn try_with_config(
+        eye: Vec3,
+        target: Vec3,
+        config: WalkControlsConfig,
+    ) -> Result<Self, WalkControlsError> {
+        let config = config.validate()?;
+        if !eye.is_finite() || !target.is_finite() {
+            return Err(WalkControlsError::InvalidPose);
+        }
+        let (yaw, pitch) = view_angles(eye, target).ok_or(WalkControlsError::InvalidPose)?;
+        let position = eye - Vec3::Y * eye_offset(config);
+        Ok(Self {
+            config,
+            position,
+            previous_position: position,
+            velocity: Vec3::ZERO,
+            yaw,
+            pitch: pitch.clamp(-config.max_pitch, config.max_pitch),
+            mode: WalkMode::Airborne,
+            ground_normal: Vec3::Y,
+            accumulator: 0.0,
+            jump_queued: false,
+            spawn: None,
+        })
+    }
+
+    /// Returns the active profile.
+    #[must_use]
+    pub const fn config(&self) -> &WalkControlsConfig {
+        &self.config
+    }
+
+    /// Returns the current physics state.
+    #[must_use]
+    pub const fn mode(&self) -> WalkMode {
+        self.mode
+    }
+
+    /// Returns the current physical capsule centre.
+    #[must_use]
+    pub const fn capsule_center(&self) -> Vec3 {
+        self.position
+    }
+
+    /// Returns current world-space velocity.
+    #[must_use]
+    pub const fn velocity(&self) -> Vec3 {
+        self.velocity
+    }
+
+    /// Returns the most recent walkable support normal.
+    #[must_use]
+    pub const fn ground_normal(&self) -> Vec3 {
+        self.ground_normal
+    }
+
+    /// Returns the non-interpolated eye position.
+    #[must_use]
+    pub fn eye_position(&self) -> Vec3 {
+        self.position + Vec3::Y * eye_offset(self.config)
+    }
+
+    /// Returns the current world-space unit view direction.
+    ///
+    /// This is intentionally independent of the interpolated camera transform
+    /// so navigation systems can derive steering directly from controller
+    /// state without reaching into its yaw/pitch representation.
+    #[must_use]
+    pub fn view_forward(&self) -> Vec3 {
+        Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch) * Vec3::NEG_Z
+    }
+
+    /// Searches the PlayCanvas voxel lattice nearest to `origin_eye` and
+    /// commits the closest fully supported capsule placement.
+    ///
+    /// Search offsets follow the voxel's local axes and resolution before
+    /// being mapped into world space. Candidates must remain within the
+    /// finite collision grid, have occupied support across the complete foot
+    /// disc, fit the exact runtime capsule, and finish within the requested
+    /// world-space radius. Failure leaves both controller state and any prior
+    /// reset spawn unchanged.
+    pub fn spawn_near_voxel(
+        &mut self,
+        collision: &TransformedCollision<'_, VoxelCollisionAsset>,
+        origin_eye: Vec3,
+        policy: VoxelWalkSpawnPolicy,
+    ) -> Result<Vec3, WalkControlsError> {
+        let policy = policy.validate()?;
+        if !origin_eye.is_finite() {
+            return Err(WalkControlsError::InvalidPose);
+        }
+        let Some((position, ground_normal)) =
+            find_nearby_voxel_spawn(collision, origin_eye, self.config, policy)?
+        else {
+            return Err(WalkControlsError::NoValidSpawn);
+        };
+        Ok(self.commit_grounded_spawn(position, ground_normal))
+    }
+
+    /// Restores the last successfully committed spawn pose.
+    ///
+    /// This is a transactional restore rather than a new collision search.
+    /// Position and view orientation return to the captured pose, while all
+    /// accumulated motion, interpolation time, and queued jump state are
+    /// cleared. Returns the restored eye position, or `None` before the first
+    /// successful spawn.
+    pub fn reset_to_spawn(&mut self) -> Option<Vec3> {
+        let spawn = self.spawn?;
+        self.position = spawn.position;
+        self.previous_position = spawn.position;
+        self.velocity = Vec3::ZERO;
+        self.yaw = spawn.yaw;
+        self.pitch = spawn.pitch;
+        self.mode = WalkMode::Grounded;
+        self.ground_normal = spawn.ground_normal;
+        self.accumulator = 0.0;
+        self.jump_queued = false;
+        Some(self.eye_position())
+    }
+
+    /// Attempts ordered eye-position candidates and commits the first recoverable grounded spawn.
+    ///
+    /// Candidate generation remains an application/asset policy. This method
+    /// never performs a hidden global search and reports failure explicitly.
+    pub fn spawn_from_eye_candidates<Q, I>(
+        &mut self,
+        collision: &Q,
+        candidates: I,
+        max_drop: f32,
+    ) -> Result<Vec3, WalkControlsError>
+    where
+        Q: CharacterCollisionQuery + ?Sized,
+        I: IntoIterator<Item = Vec3>,
+    {
+        if !max_drop.is_finite() || max_drop < 0.0 {
+            return Err(WalkControlsError::InvalidPose);
+        }
+        let capsule = inflated_capsule(self.config);
+        for eye in candidates {
+            if !eye.is_finite() {
+                continue;
+            }
+            let initial = eye - Vec3::Y * eye_offset(self.config);
+            let Ok((recovered, _)) =
+                recover_position(collision, initial, capsule, self.config.recovery_iterations)
+            else {
+                continue;
+            };
+            let down = Vec3::NEG_Y * max_drop;
+            let Ok(Some(hit)) = collision.vertical_capsule_cast(recovered, capsule, down) else {
+                continue;
+            };
+            if !is_walkable(hit.normal, self.config) {
+                continue;
+            }
+            let grounded = hit.center + hit.normal * contact_epsilon(capsule);
+            if collision
+                .vertical_capsule_overlap(grounded, capsule)?
+                .is_some()
+            {
+                continue;
+            }
+
+            return Ok(self.commit_grounded_spawn(grounded, hit.normal));
+        }
+        Err(WalkControlsError::NoValidSpawn)
+    }
+
+    /// Updates input, fixed-step physics, and the camera transform.
+    pub fn update<Q: CharacterCollisionQuery + ?Sized>(
+        &mut self,
+        camera: &mut Transform,
+        input: &Input,
+        collision: &Q,
+        look_enabled: bool,
+        dt: f32,
+    ) -> Result<WalkUpdate, WalkControlsError> {
+        let command = WalkCommand::from_input(input, look_enabled, &self.config);
+        let result = self.advance(collision, command, dt);
+        self.apply_camera(camera);
+        result
+    }
+
+    /// Advances the controller without depending on platform input or a camera component.
+    pub fn advance<Q: CharacterCollisionQuery + ?Sized>(
+        &mut self,
+        collision: &Q,
+        command: WalkCommand,
+        dt: f32,
+    ) -> Result<WalkUpdate, WalkControlsError> {
+        validate_command(command, dt)?;
+        self.yaw = wrap_angle(self.yaw - command.look_delta.x * self.config.look_sensitivity);
+        self.pitch = (self.pitch - command.look_delta.y * self.config.look_sensitivity)
+            .clamp(-self.config.max_pitch, self.config.max_pitch);
+        if self.mode == WalkMode::Stuck {
+            self.previous_position = self.position;
+            self.velocity = Vec3::ZERO;
+            self.accumulator = 0.0;
+            self.jump_queued = false;
+            return Ok(WalkUpdate::new(WalkMode::Stuck));
+        }
+        self.jump_queued |= command.jump_requested;
+
+        let frame_start = self.position;
+        let max_accumulator = self.config.fixed_dt * f32::from(self.config.max_substeps);
+        let requested_accumulator = self.accumulator + dt;
+        self.accumulator = requested_accumulator.min(max_accumulator);
+        let mut result = WalkUpdate::new(self.mode);
+        if requested_accumulator > max_accumulator {
+            result.events.insert(WalkEvents::DROPPED_TIME);
+        }
+
+        let mut substeps = 0u8;
+        while self.accumulator + f32::EPSILON >= self.config.fixed_dt
+            && substeps < self.config.max_substeps
+        {
+            let tick_start = self.position;
+            self.previous_position = tick_start;
+            match self.fixed_step(collision, command) {
+                Ok(step) => result.merge(step),
+                Err(error) => {
+                    self.position = tick_start;
+                    self.previous_position = tick_start;
+                    self.velocity = Vec3::ZERO;
+                    self.mode = WalkMode::Stuck;
+                    self.accumulator = 0.0;
+                    return Err(error);
+                }
+            }
+            self.accumulator = (self.accumulator - self.config.fixed_dt).max(0.0);
+            substeps += 1;
+        }
+
+        result.displacement = self.position - frame_start;
+        result.mode = self.mode;
+        Ok(result)
+    }
+
+    /// Writes the interpolated first-person pose into a root/world-space camera transform.
+    pub fn apply_camera(&self, camera: &mut Transform) {
+        let alpha = (self.accumulator / self.config.fixed_dt).clamp(0.0, 1.0);
+        let center = self.previous_position.lerp(self.position, alpha);
+        camera.position = center + Vec3::Y * eye_offset(self.config);
+        camera.rotation = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch);
+        camera.mark_dirty();
+    }
+
+    fn commit_grounded_spawn(&mut self, position: Vec3, ground_normal: Vec3) -> Vec3 {
+        self.position = position;
+        self.previous_position = position;
+        self.velocity = Vec3::ZERO;
+        self.mode = WalkMode::Grounded;
+        self.ground_normal = ground_normal;
+        self.accumulator = 0.0;
+        self.jump_queued = false;
+        self.spawn = Some(WalkSpawnState {
+            position,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            ground_normal,
+        });
+        self.eye_position()
+    }
+
+    fn fixed_step<Q: CharacterCollisionQuery + ?Sized>(
+        &mut self,
+        collision: &Q,
+        command: WalkCommand,
+    ) -> Result<WalkUpdate, WalkControlsError> {
+        let mut update = WalkUpdate::new(self.mode);
+        let capsule = inflated_capsule(self.config);
+        let (mut position, recovery_count) = recover_position(
+            collision,
+            self.position,
+            capsule,
+            self.config.recovery_iterations,
+        )?;
+        let clean_tick_start = position;
+        if recovery_count != 0 {
+            update.events.insert(WalkEvents::RECOVERED);
+        }
+        update.contacts = u16::from(recovery_count);
+
+        let was_grounded = self.mode == WalkMode::Grounded;
+        let mut velocity = self.velocity;
+        let mut mode = self.mode;
+        let mut ground_normal = self.ground_normal;
+        let movement = command.movement.clamp_length_max(1.0);
+        let rotation = Quat::from_rotation_y(self.yaw);
+        let forward = rotation * Vec3::NEG_Z;
+        let right = rotation * Vec3::X;
+        let desired = (right * movement.x + forward * movement.y)
+            * self.config.walk_speed
+            * command.speed_multiplier;
+        let gain = if was_grounded {
+            self.config.ground_movement_gain
+        } else {
+            self.config.air_movement_gain
+        };
+        let response = 1.0 - (-gain * self.config.fixed_dt).exp();
+        velocity.x += (desired.x - velocity.x) * response;
+        velocity.z += (desired.z - velocity.z) * response;
+
+        let jump_requested = self.jump_queued;
+        self.jump_queued = false;
+        let jumping = jump_requested && was_grounded;
+        if jumping {
+            velocity.y = self.config.jump_speed;
+            mode = WalkMode::Airborne;
+            update.events.insert(WalkEvents::JUMPED);
+        } else if was_grounded {
+            velocity.y = velocity.y.min(0.0);
+        } else {
+            velocity.y = (velocity.y - self.config.gravity * self.config.fixed_dt)
+                .max(-self.config.terminal_fall_speed);
+        }
+
+        let horizontal = Vec3::new(velocity.x, 0.0, velocity.z) * self.config.fixed_dt;
+        let horizontal_start = position;
+        let direct = sweep_and_slide(
+            collision,
+            horizontal_start,
+            capsule,
+            horizontal,
+            self.config.move_iterations,
+            self.config.recovery_iterations,
+        )?;
+        let mut horizontal_result = direct;
+        if direct.recovered {
+            update.events.insert(WalkEvents::RECOVERED);
+        }
+        if was_grounded
+            && !jumping
+            && horizontal.length_squared() > movement_epsilon(self.config).powi(2)
+            && direct.first_hit.is_some_and(|hit| {
+                horizontal_contact_blocks_progress(
+                    horizontal_start,
+                    horizontal,
+                    direct.position,
+                    hit,
+                    self.config,
+                )
+            })
+            && let Some(step) = try_step(
+                collision,
+                horizontal_start,
+                capsule,
+                horizontal,
+                direct.position,
+                self.config,
+            )?
+        {
+            horizontal_result.position = step.position;
+            horizontal_result.contacts = horizontal_result.contacts.saturating_add(step.contacts);
+            horizontal_result.normal_count = 0;
+            horizontal_result.blocked = false;
+            horizontal_result.recovered |= step.recovered;
+            mode = WalkMode::Grounded;
+            ground_normal = step.ground_normal;
+            velocity.y = 0.0;
+            update.events.insert(WalkEvents::STEPPED);
+        }
+        position = horizontal_result.position;
+        update.contacts = update
+            .contacts
+            .saturating_add(u16::from(horizontal_result.contacts));
+        if horizontal_result.recovered {
+            update.events.insert(WalkEvents::RECOVERED);
+        }
+        if horizontal_result.normal_count != 0 {
+            update.events.insert(WalkEvents::SLID);
+        }
+        project_horizontal_velocity(
+            &mut velocity,
+            &horizontal_result.normals[..horizontal_result.normal_count],
+        );
+        if horizontal_result.blocked && horizontal_result.normal_count == 0 {
+            velocity.x = 0.0;
+            velocity.z = 0.0;
+        }
+
+        let vertical = Vec3::Y * velocity.y * self.config.fixed_dt;
+        let mut has_walkable_support = false;
+        let vertical_result = sweep_and_slide(
+            collision,
+            position,
+            capsule,
+            vertical,
+            self.config.move_iterations,
+            self.config.recovery_iterations,
+        )?;
+        position = vertical_result.position;
+        update.contacts = update
+            .contacts
+            .saturating_add(u16::from(vertical_result.contacts));
+        if vertical_result.recovered {
+            update.events.insert(WalkEvents::RECOVERED);
+        }
+        for &normal in &vertical_result.normals[..vertical_result.normal_count] {
+            if velocity.y < 0.0 && is_walkable(normal, self.config) {
+                velocity.y = 0.0;
+                mode = WalkMode::Grounded;
+                ground_normal = normal;
+                has_walkable_support = true;
+            } else if velocity.y > 0.0 && normal.y < -self.config.min_ground_normal_y {
+                velocity.y = 0.0;
+                update.events.insert(WalkEvents::HIT_CEILING);
+            }
+        }
+        if vertical_result.blocked {
+            if velocity.y > 0.0 {
+                update.events.insert(WalkEvents::HIT_CEILING);
+            }
+            velocity.y = 0.0;
+        }
+
+        if !jumping && velocity.y <= 0.0 {
+            let down = Vec3::NEG_Y * self.config.ground_snap;
+            match cast_with_recovery(
+                collision,
+                position,
+                capsule,
+                down,
+                self.config.recovery_iterations,
+            )? {
+                MotionCast::Complete {
+                    origin,
+                    hit,
+                    recoveries,
+                } => {
+                    position = origin;
+                    update.contacts = update.contacts.saturating_add(u16::from(recoveries));
+                    if recoveries != 0 {
+                        update.events.insert(WalkEvents::RECOVERED);
+                    }
+                    if let Some(hit) = hit
+                        && is_walkable(hit.normal, self.config)
+                    {
+                        let candidate = hit.center + hit.normal * contact_epsilon(capsule);
+                        if let Some((grounded, recoveries)) = settle_motion_position(
+                            collision,
+                            candidate,
+                            capsule,
+                            self.config.recovery_iterations,
+                        )? {
+                            position = grounded;
+                            velocity.y = 0.0;
+                            mode = WalkMode::Grounded;
+                            ground_normal = hit.normal;
+                            has_walkable_support = true;
+                            update.contacts = update
+                                .contacts
+                                .saturating_add(u16::from(recoveries).saturating_add(1));
+                            if recoveries != 0 {
+                                update.events.insert(WalkEvents::RECOVERED);
+                            }
+                        }
+                    }
+                }
+                MotionCast::Blocked => {
+                    // The pre-snap position remains the last-known-clean state.
+                    // Preserve established support for this tick rather than
+                    // turning a local numerical ambiguity into mode failure.
+                    has_walkable_support = was_grounded;
+                }
+            }
+        }
+        if jumping || velocity.y > 0.0 || !has_walkable_support {
+            mode = WalkMode::Airborne;
+        }
+
+        // The whole tick is committed only from a clean final pose. A locally
+        // irresolvable tentative state rolls back to the clean entry pose and
+        // becomes blocked motion; invalid input and genuinely unresolvable
+        // entry state still surface as errors before this point.
+        if let Some((settled, recoveries)) = settle_motion_position(
+            collision,
+            position,
+            capsule,
+            self.config.recovery_iterations,
+        )? {
+            position = settled;
+            update.contacts = update.contacts.saturating_add(u16::from(recoveries));
+            if recoveries != 0 {
+                update.events.insert(WalkEvents::RECOVERED);
+            }
+        } else {
+            position = clean_tick_start;
+            velocity = Vec3::ZERO;
+            mode = self.mode;
+            ground_normal = self.ground_normal;
+            update.events.remove(
+                WalkEvents::STEPPED
+                    | WalkEvents::LANDED
+                    | WalkEvents::JUMPED
+                    | WalkEvents::SLID
+                    | WalkEvents::HIT_CEILING,
+            );
+        }
+
+        if !was_grounded && mode == WalkMode::Grounded {
+            update.events.insert(WalkEvents::LANDED);
+        }
+        self.position = position;
+        self.velocity = velocity;
+        self.mode = mode;
+        self.ground_normal = ground_normal;
+        update.mode = mode;
+        Ok(update)
+    }
+}
+
+/// Controller validation or collision failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkControlsError {
+    /// The supplied profile violates controller invariants.
+    InvalidConfig,
+    /// Camera pose, command, time, or spawn distance was invalid.
+    InvalidPose,
+    /// No ordered spawn candidate could be accepted and grounded.
+    NoValidSpawn,
+    /// The bounded voxel-lattice search exhausted its work allowance.
+    SpawnSearchBudgetExceeded,
+    /// Recovery remained penetrating after the configured iteration bound.
+    RecoveryExhausted,
+    /// The collision provider rejected or could not resolve a query.
+    Collision(CharacterCollisionQueryError),
+}
+
+impl fmt::Display for WalkControlsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidConfig => "invalid Walk controls configuration",
+            Self::InvalidPose => "invalid Walk pose, command, or delta time",
+            Self::NoValidSpawn => "no Walk spawn candidate could be accepted and grounded",
+            Self::SpawnSearchBudgetExceeded => "Walk voxel spawn search budget was exhausted",
+            Self::RecoveryExhausted => "Walk collision recovery exhausted its iteration bound",
+            Self::Collision(_) => "Walk collision query failed",
+        })?;
+        if let Self::Collision(error) = self {
+            write!(formatter, ": {error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for WalkControlsError {}
+
+impl From<CharacterCollisionQueryError> for WalkControlsError {
+    fn from(error: CharacterCollisionQueryError) -> Self {
+        Self::Collision(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SweepResult {
+    position: Vec3,
+    first_hit: Option<CapsuleCastHit>,
+    normals: [Vec3; 4],
+    normal_count: usize,
+    contacts: u8,
+    recovered: bool,
+    blocked: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StepResult {
+    position: Vec3,
+    ground_normal: Vec3,
+    contacts: u8,
+    recovered: bool,
+}
+
+fn inflated_capsule(config: WalkControlsConfig) -> VerticalCapsule {
+    VerticalCapsule {
+        radius: config.capsule.radius + config.skin,
+        half_height: config.capsule.half_height,
+    }
+}
+
+fn eye_offset(config: WalkControlsConfig) -> f32 {
+    config.eye_height - (config.capsule.radius + config.capsule.half_height)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpawnSearchBudget {
+    remaining: u32,
+}
+
+impl SpawnSearchBudget {
+    fn consume(&mut self) -> Result<(), WalkControlsError> {
+        if self.remaining == 0 {
+            return Err(WalkControlsError::SpawnSearchBudgetExceeded);
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+}
+
+struct VoxelSpawnSearchContext<'query, 'asset> {
+    collision: &'query TransformedCollision<'asset, VoxelCollisionAsset>,
+    local_to_world: Affine3A,
+    world_to_local: Affine3A,
+    local_down: Vec3,
+    origin_eye: Vec3,
+    config: WalkControlsConfig,
+    search_radius: f32,
+    scale: f32,
+    resolution: f32,
+    support_tolerance: f32,
+    physical_radius_local: f32,
+    footprint_cells: i32,
+}
+
+fn find_nearby_voxel_spawn(
+    collision: &TransformedCollision<'_, VoxelCollisionAsset>,
+    origin_eye: Vec3,
+    config: WalkControlsConfig,
+    policy: VoxelWalkSpawnPolicy,
+) -> Result<Option<(Vec3, Vec3)>, WalkControlsError> {
+    let local_to_world = collision.local_to_world();
+    let world_to_local = local_to_world.inverse();
+    let scale = local_to_world.transform_vector3(Vec3::X).length();
+    if !scale.is_finite() || scale <= f32::EPSILON {
+        return Err(WalkControlsError::InvalidPose);
+    }
+
+    let resolution = collision.local_query().descriptor().voxel_resolution;
+    let world_resolution = resolution * scale;
+    if !world_resolution.is_finite() || world_resolution <= 0.0 {
+        return Err(WalkControlsError::InvalidPose);
+    }
+    let max_cells_f32 = (policy.search_radius / world_resolution).ceil();
+    if !max_cells_f32.is_finite() || max_cells_f32 > i32::MAX as f32 {
+        return Err(WalkControlsError::SpawnSearchBudgetExceeded);
+    }
+    let max_cells = max_cells_f32 as i32;
+
+    let physical_radius_local = config.capsule.radius / scale;
+    let footprint_cells_f32 = (physical_radius_local / resolution).ceil();
+    if !footprint_cells_f32.is_finite() || footprint_cells_f32 > i32::MAX as f32 {
+        return Err(WalkControlsError::SpawnSearchBudgetExceeded);
+    }
+    let footprint_cells = footprint_cells_f32 as i32;
+    let local_down = world_to_local
+        .transform_vector3(Vec3::NEG_Y)
+        .try_normalize()
+        .ok_or(WalkControlsError::InvalidPose)?;
+    let origin_eye_local = world_to_local.transform_point3(origin_eye);
+    let grid = collision.local_query().descriptor().grid_bounds;
+    let search_radius_local = f64::from(policy.search_radius) / f64::from(scale);
+    if point_bounds_distance_squared(origin_eye_local, grid)
+        > search_radius_local * search_radius_local
+    {
+        return Ok(None);
+    }
+    let mut axis_ranges = [(0, 0); 3];
+    for (axis, range) in axis_ranges.iter_mut().enumerate() {
+        let Some(valid_range) = lattice_axis_range(
+            origin_eye_local[axis],
+            grid.min[axis],
+            grid.max[axis],
+            resolution,
+            max_cells,
+        ) else {
+            return Ok(None);
+        };
+        *range = valid_range;
+    }
+    let max_shell = axis_ranges.iter().fold(0_i32, |maximum, &(lower, upper)| {
+        maximum.max(lower.abs()).max(upper.abs())
+    });
+    let inflated = inflated_capsule(config);
+    let local_extent = Vec3::new(
+        inflated.radius / scale,
+        (inflated.half_height + inflated.radius) / scale,
+        inflated.radius / scale,
+    );
+    let grid_size = grid.size();
+    if (0..3).any(|axis| 2.0 * f64::from(local_extent[axis]) > f64::from(grid_size[axis])) {
+        return Ok(None);
+    }
+    let support_tolerance = config.ground_snap.max(world_resolution);
+    let mut budget = SpawnSearchBudget {
+        remaining: policy.max_search_samples,
+    };
+    let radius_squared = f64::from(policy.search_radius).powi(2);
+    let step_squared = f64::from(world_resolution).powi(2);
+    let mut best: Option<(f64, Vec3)> = None;
+    let context = VoxelSpawnSearchContext {
+        collision,
+        local_to_world,
+        world_to_local,
+        local_down,
+        origin_eye,
+        config,
+        search_radius: policy.search_radius,
+        scale,
+        resolution,
+        support_tolerance,
+        physical_radius_local,
+        footprint_cells,
+    };
+
+    'shells: for shell in 0..=max_shell {
+        let shell_distance = f64::from(shell) * f64::from(world_resolution);
+        if best.is_some_and(|(distance_squared, _)| {
+            shell_distance * shell_distance >= distance_squared
+        }) {
+            break;
+        }
+
+        let mut shell_ranges = [(0, 0); 3];
+        for (axis, range) in shell_ranges.iter_mut().enumerate() {
+            range.0 = (-shell).max(axis_ranges[axis].0);
+            range.1 = shell.min(axis_ranges[axis].1);
+            if range.0 > range.1 {
+                continue 'shells;
+            }
+        }
+        for dy in shell_ranges[1].0..=shell_ranges[1].1 {
+            for dz in shell_ranges[2].0..=shell_ranges[2].1 {
+                for dx in shell_ranges[0].0..=shell_ranges[0].1 {
+                    budget.consume()?;
+                    if dx.abs() < shell && dy.abs() < shell && dz.abs() < shell {
+                        continue;
+                    }
+
+                    let delta = [f64::from(dx), f64::from(dy), f64::from(dz)];
+                    let candidate_distance_squared =
+                        delta.into_iter().map(|value| value * value).sum::<f64>() * step_squared;
+                    if candidate_distance_squared > radius_squared
+                        || best.is_some_and(|(best_distance_squared, _)| {
+                            candidate_distance_squared >= best_distance_squared
+                        })
+                    {
+                        continue;
+                    }
+
+                    let candidate_eye_local =
+                        origin_eye_local + Vec3::new(dx as f32, dy as f32, dz as f32) * resolution;
+                    let Some(position) =
+                        context.validate_candidate(candidate_eye_local, &mut budget)?
+                    else {
+                        continue;
+                    };
+                    best = Some((candidate_distance_squared, position));
+                }
+            }
+        }
+    }
+
+    Ok(best.map(|(_, position)| (position, Vec3::Y)))
+}
+
+impl VoxelSpawnSearchContext<'_, '_> {
+    fn validate_candidate(
+        &self,
+        candidate_eye_local: Vec3,
+        budget: &mut SpawnSearchBudget,
+    ) -> Result<Option<Vec3>, WalkControlsError> {
+        let asset = self.collision.local_query();
+        let config = self.config;
+        let scale = self.scale;
+        let resolution = self.resolution;
+        let support_tolerance = self.support_tolerance;
+        let footprint_cells = self.footprint_cells;
+        let grid = asset.descriptor().grid_bounds;
+        if !point_inside_half_open_bounds(candidate_eye_local, grid)
+            || asset.is_solid_at(candidate_eye_local)
+        {
+            return Ok(None);
+        }
+
+        let capsule = inflated_capsule(config);
+        let capsule_vertical_extent = capsule.half_height + capsule.radius;
+        let eye_above_floor = eye_offset(config) + capsule_vertical_extent;
+        let max_support_ray_local = (eye_above_floor + support_tolerance) / scale;
+        let footprint_radius_squared = f64::from(self.physical_radius_local).powi(2);
+        let mut lowest_floor = f32::INFINITY;
+        let mut highest_floor = f32::NEG_INFINITY;
+
+        for z in -footprint_cells..=footprint_cells {
+            for x in -footprint_cells..=footprint_cells {
+                budget.consume()?;
+                let x_offset = x as f32 * resolution;
+                let z_offset = z as f32 * resolution;
+                let offset_squared = f64::from(x_offset).powi(2) + f64::from(z_offset).powi(2);
+                if offset_squared > footprint_radius_squared {
+                    continue;
+                }
+
+                let ray_origin = candidate_eye_local + Vec3::new(x_offset, 0.0, z_offset);
+                if !point_inside_half_open_bounds(ray_origin, grid) {
+                    return Ok(None);
+                }
+                let Some(hit) =
+                    asset.raycast_occupied(ray_origin, self.local_down, max_support_ray_local)
+                else {
+                    return Ok(None);
+                };
+                let floor_y = self.local_to_world.transform_point3(hit.position).y;
+                lowest_floor = lowest_floor.min(floor_y);
+                highest_floor = highest_floor.max(floor_y);
+            }
+        }
+
+        let support_epsilon =
+            contact_epsilon(capsule).max(world_resolution_epsilon(resolution, scale));
+        if !lowest_floor.is_finite()
+            || !highest_floor.is_finite()
+            || highest_floor - lowest_floor > support_tolerance + support_epsilon
+        {
+            return Ok(None);
+        }
+
+        let candidate_eye_world = self.local_to_world.transform_point3(candidate_eye_local);
+        let grounded = Vec3::new(
+            candidate_eye_world.x,
+            highest_floor + capsule_vertical_extent + contact_epsilon(capsule),
+            candidate_eye_world.z,
+        );
+        let grounded_eye = grounded + Vec3::Y * eye_offset(config);
+        if (grounded_eye.y - candidate_eye_world.y).abs() > support_tolerance + support_epsilon
+            || f64::from(grounded_eye.distance_squared(self.origin_eye))
+                > f64::from(self.search_radius).powi(2)
+        {
+            return Ok(None);
+        }
+
+        let grounded_local = self.world_to_local.transform_point3(grounded);
+        let local_extent = Vec3::new(
+            capsule.radius / scale,
+            capsule_vertical_extent / scale,
+            capsule.radius / scale,
+        );
+        if !(grounded_local - local_extent).cmpge(grid.min).all()
+            || !(grounded_local + local_extent).cmple(grid.max).all()
+        {
+            return Ok(None);
+        }
+        if self
+            .collision
+            .vertical_capsule_overlap(grounded, capsule)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(grounded))
+    }
+}
+
+fn point_inside_half_open_bounds(point: Vec3, bounds: myth_resources::BoundingBox) -> bool {
+    point.cmpge(bounds.min).all() && point.cmplt(bounds.max).all()
+}
+
+fn point_bounds_distance_squared(point: Vec3, bounds: myth_resources::BoundingBox) -> f64 {
+    let mut distance_squared = 0.0;
+    for axis in 0..3 {
+        let coordinate = f64::from(point[axis]);
+        let minimum = f64::from(bounds.min[axis]);
+        let maximum = f64::from(bounds.max[axis]);
+        let distance = if coordinate < minimum {
+            minimum - coordinate
+        } else if coordinate > maximum {
+            coordinate - maximum
+        } else {
+            0.0
+        };
+        distance_squared += distance * distance;
+    }
+    distance_squared
+}
+
+fn lattice_axis_range(
+    origin: f32,
+    minimum: f32,
+    maximum: f32,
+    resolution: f32,
+    max_cells: i32,
+) -> Option<(i32, i32)> {
+    let resolution = f64::from(resolution);
+    let lower = ((f64::from(minimum) - f64::from(origin)) / resolution)
+        .ceil()
+        .max(-f64::from(max_cells));
+    let upper = ((f64::from(maximum) - f64::from(origin)) / resolution)
+        .floor()
+        .min(f64::from(max_cells));
+    (lower <= upper).then_some((lower as i32, upper as i32))
+}
+
+fn world_resolution_epsilon(resolution: f32, scale: f32) -> f32 {
+    (resolution * scale * 1.0e-4).max(1.0e-6)
+}
+
+fn view_angles(eye: Vec3, target: Vec3) -> Option<(f32, f32)> {
+    let direction = (target - eye).try_normalize()?;
+    let yaw = (-direction.x).atan2(-direction.z);
+    let pitch = direction.y.asin();
+    Some((yaw, pitch))
+}
+
+fn validate_command(command: WalkCommand, dt: f32) -> Result<(), WalkControlsError> {
+    if !command.movement.is_finite()
+        || !command.look_delta.is_finite()
+        || !command.speed_multiplier.is_finite()
+        || command.speed_multiplier < 0.0
+        || !dt.is_finite()
+        || dt < 0.0
+    {
+        return Err(WalkControlsError::InvalidPose);
+    }
+    Ok(())
+}
+
+fn recover_position<Q: CharacterCollisionQuery + ?Sized>(
+    collision: &Q,
+    initial: Vec3,
+    capsule: VerticalCapsule,
+    iterations: u8,
+) -> Result<(Vec3, u8), WalkControlsError> {
+    let mut position = initial;
+    let mut normals = [Vec3::ZERO; 16];
+    let mut normal_count = 0usize;
+    let mut visited = [Vec3::ZERO; 17];
+    visited[0] = initial;
+    let separation_slop = recovery_slop(capsule);
+    let progress_epsilon_squared = (separation_slop * 0.05).max(1.0e-7).powi(2);
+
+    for applied in 0..iterations {
+        let Some(overlap) = collision.vertical_capsule_overlap(position, capsule)? else {
+            return Ok((position, applied));
+        };
+        if !overlap.translation.is_finite() || !overlap.normal.is_finite() {
+            return Err(WalkControlsError::Collision(
+                CharacterCollisionQueryError::Unresolvable,
+            ));
+        }
+        let Some(normal) = overlap.normal.try_normalize() else {
+            return Err(WalkControlsError::Collision(
+                CharacterCollisionQueryError::Unresolvable,
+            ));
+        };
+        if overlap.translation.dot(normal) < -separation_slop {
+            return Err(WalkControlsError::Collision(
+                CharacterCollisionQueryError::Unresolvable,
+            ));
+        }
+        add_contact_normal(&mut normals, &mut normal_count, normal);
+
+        // Each MTV only describes one deepest contact. Project it into all
+        // previously discovered separating half-spaces so resolving a second
+        // voxel cannot push the capsule back into the first one. Requiring a
+        // small positive margin prevents the next cast from observing a
+        // strict initial overlap solely because of floating-point rounding.
+        let mut correction = overlap.translation;
+        for _ in 0..normal_count.saturating_mul(2).max(1) {
+            let mut changed = false;
+            for &constraint in &normals[..normal_count] {
+                let separation = correction.dot(constraint);
+                if separation < separation_slop {
+                    correction += constraint * (separation_slop - separation);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if !correction.is_finite()
+            || normals[..normal_count]
+                .iter()
+                .any(|normal| correction.dot(*normal) < separation_slop * 0.5)
+            || correction.length_squared() <= progress_epsilon_squared
+        {
+            return Err(WalkControlsError::RecoveryExhausted);
+        }
+
+        let candidate = position + correction;
+        if !candidate.is_finite() {
+            return Err(WalkControlsError::Collision(
+                CharacterCollisionQueryError::Unresolvable,
+            ));
+        }
+        let visited_count = usize::from(applied) + 1;
+        if visited[..visited_count]
+            .iter()
+            .any(|previous| candidate.distance_squared(*previous) <= progress_epsilon_squared)
+        {
+            return Err(WalkControlsError::RecoveryExhausted);
+        }
+        position = candidate;
+        visited[visited_count] = position;
+    }
+    match collision.vertical_capsule_overlap(position, capsule)? {
+        None => Ok((position, iterations)),
+        Some(_) => Err(WalkControlsError::RecoveryExhausted),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MotionCast {
+    Complete {
+        origin: Vec3,
+        hit: Option<CapsuleCastHit>,
+        recoveries: u8,
+    },
+    Blocked,
+}
+
+fn settle_motion_position<Q: CharacterCollisionQuery + ?Sized>(
+    collision: &Q,
+    candidate: Vec3,
+    capsule: VerticalCapsule,
+    recovery_iterations: u8,
+) -> Result<Option<(Vec3, u8)>, WalkControlsError> {
+    match recover_position(collision, candidate, capsule, recovery_iterations) {
+        Ok(settled) => Ok(Some(settled)),
+        Err(
+            WalkControlsError::RecoveryExhausted
+            | WalkControlsError::Collision(
+                CharacterCollisionQueryError::InitialOverlap
+                | CharacterCollisionQueryError::Unresolvable,
+            ),
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn cast_with_recovery<Q: CharacterCollisionQuery + ?Sized>(
+    collision: &Q,
+    origin: Vec3,
+    capsule: VerticalCapsule,
+    displacement: Vec3,
+    recovery_iterations: u8,
+) -> Result<MotionCast, WalkControlsError> {
+    match collision.vertical_capsule_cast(origin, capsule, displacement) {
+        Ok(hit) => Ok(MotionCast::Complete {
+            origin,
+            hit,
+            recoveries: 0,
+        }),
+        Err(CharacterCollisionQueryError::InitialOverlap) => {
+            let Some((recovered, recoveries)) =
+                settle_motion_position(collision, origin, capsule, recovery_iterations)?
+            else {
+                return Ok(MotionCast::Blocked);
+            };
+            match collision.vertical_capsule_cast(recovered, capsule, displacement) {
+                Ok(hit) => Ok(MotionCast::Complete {
+                    origin: recovered,
+                    hit,
+                    recoveries,
+                }),
+                Err(
+                    CharacterCollisionQueryError::InitialOverlap
+                    | CharacterCollisionQueryError::Unresolvable,
+                ) => Ok(MotionCast::Blocked),
+                Err(error) => Err(error.into()),
+            }
+        }
+        // A motion transaction always starts from a controller position that
+        // was previously clean. If a tentative cast cannot resolve its local
+        // contact, rejecting that motion is safer than poisoning persistent
+        // state. Truly unresolvable controller state is still reported by the
+        // fixed-step entry overlap query.
+        Err(CharacterCollisionQueryError::Unresolvable) => Ok(MotionCast::Blocked),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn sweep_and_slide<Q: CharacterCollisionQuery + ?Sized>(
+    collision: &Q,
+    start: Vec3,
+    capsule: VerticalCapsule,
+    displacement: Vec3,
+    iterations: u8,
+    recovery_iterations: u8,
+) -> Result<SweepResult, WalkControlsError> {
+    let mut result = SweepResult {
+        position: start,
+        first_hit: None,
+        normals: [Vec3::ZERO; 4],
+        normal_count: 0,
+        contacts: 0,
+        recovered: false,
+        blocked: false,
+    };
+    let mut remaining = displacement;
+    let horizontal_motion = displacement.y.abs() <= movement_axis_epsilon(displacement);
+    for _ in 0..iterations {
+        if remaining.length_squared() <= f32::EPSILON * f32::EPSILON {
+            break;
+        }
+        let (cast_origin, hit, recoveries) = match cast_with_recovery(
+            collision,
+            result.position,
+            capsule,
+            remaining,
+            recovery_iterations,
+        )? {
+            MotionCast::Complete {
+                origin,
+                hit,
+                recoveries,
+            } => (origin, hit, recoveries),
+            MotionCast::Blocked => {
+                result.blocked = true;
+                break;
+            }
+        };
+        result.position = cast_origin;
+        result.contacts = result.contacts.saturating_add(recoveries);
+        result.recovered |= recoveries != 0;
+        let Some(hit) = hit else {
+            result.position += remaining;
+            break;
+        };
+        let Some(hit_normal) = hit.normal.try_normalize() else {
+            return Err(WalkControlsError::Collision(
+                CharacterCollisionQueryError::Unresolvable,
+            ));
+        };
+        result.first_hit.get_or_insert(hit);
+        result.contacts = result.contacts.saturating_add(1);
+        add_contact_normal(&mut result.normals, &mut result.normal_count, hit_normal);
+
+        let contact_candidate = hit.center + hit_normal * contact_epsilon(capsule);
+        let Some((settled, recoveries)) =
+            settle_motion_position(collision, contact_candidate, capsule, recovery_iterations)?
+        else {
+            // `cast_origin` is the last clean point owned by this transaction.
+            // Rejecting the contact candidate keeps the controller usable and
+            // turns an ambiguous multi-contact into ordinary blocked motion.
+            result.position = cast_origin;
+            result.blocked = true;
+            break;
+        };
+        result.position = settled;
+        result.contacts = result.contacts.saturating_add(recoveries);
+        result.recovered |= recoveries != 0;
+
+        remaining *= 1.0 - hit.fraction.clamp(0.0, 1.0);
+        // Revisit the active contact set so projecting against a later corner
+        // plane cannot push the motion back into an earlier one.
+        for _ in 0..result.normal_count {
+            let mut changed = false;
+            for &normal in &result.normals[..result.normal_count] {
+                let projection_normal = if horizontal_motion {
+                    Vec3::new(normal.x, 0.0, normal.z)
+                        .try_normalize()
+                        .unwrap_or(Vec3::ZERO)
+                } else {
+                    normal
+                };
+                let inward = remaining.dot(projection_normal);
+                if inward < 0.0 {
+                    remaining -= projection_normal * inward;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if horizontal_motion {
+            remaining.y = 0.0;
+        }
+    }
+    Ok(result)
+}
+
+fn try_step<Q: CharacterCollisionQuery + ?Sized>(
+    collision: &Q,
+    start: Vec3,
+    capsule: VerticalCapsule,
+    horizontal: Vec3,
+    direct_position: Vec3,
+    config: WalkControlsConfig,
+) -> Result<Option<StepResult>, WalkControlsError> {
+    let direction = horizontal.try_normalize().unwrap_or(Vec3::ZERO);
+    let direct_progress = (direct_position - start).dot(direction);
+    let up = Vec3::Y * config.step_height;
+    let (step_origin, up_hit, up_recoveries) =
+        match cast_with_recovery(collision, start, capsule, up, config.recovery_iterations)? {
+            MotionCast::Complete {
+                origin,
+                hit,
+                recoveries,
+            } => (origin, hit, recoveries),
+            MotionCast::Blocked => return Ok(None),
+        };
+    if up_hit.is_some() {
+        return Ok(None);
+    }
+    let raised = step_origin + up;
+    let down = Vec3::NEG_Y * (config.step_height + config.ground_snap);
+    let epsilon = movement_epsilon(config);
+    if horizontal.length() <= direct_progress + epsilon {
+        return Ok(None);
+    }
+
+    // Search from the requested tick distance outward. A capsule sometimes
+    // needs its centre just beyond the riser before a downward sweep can see a
+    // walkable tread, but committing a full-radius probe unconditionally makes
+    // narrow corners feel like teleports. The first clean supported landing is
+    // the minimum bounded step which resolves the obstruction.
+    for probe_scale in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        let probe_displacement = horizontal + direction * capsule.radius * probe_scale;
+        let forward = sweep_and_slide(
+            collision,
+            raised,
+            capsule,
+            probe_displacement,
+            config.move_iterations,
+            config.recovery_iterations,
+        )?;
+        let required_progress = probe_displacement.length() - epsilon;
+        if forward.blocked || (forward.position - raised).dot(direction) < required_progress {
+            // Probe distances are ordered. Once the raised path is obstructed,
+            // every farther candidate follows the same blocked prefix.
+            break;
+        }
+
+        let (ground, down_recoveries) = match cast_with_recovery(
+            collision,
+            forward.position,
+            capsule,
+            down,
+            config.recovery_iterations,
+        )? {
+            MotionCast::Complete {
+                hit: Some(hit),
+                recoveries,
+                ..
+            } => (hit, recoveries),
+            MotionCast::Complete { hit: None, .. } | MotionCast::Blocked => continue,
+        };
+        let grounded_candidate = ground.center + ground.normal * contact_epsilon(capsule);
+        let Some((grounded, ground_recoveries)) = settle_motion_position(
+            collision,
+            grounded_candidate,
+            capsule,
+            config.recovery_iterations,
+        )?
+        else {
+            continue;
+        };
+        let rise = grounded.y - start.y;
+        let landing_progress = (grounded - start).dot(direction);
+        if !is_walkable(ground.normal, config)
+            || rise <= epsilon
+            || rise > config.step_height + epsilon
+            || landing_progress <= direct_progress + epsilon
+        {
+            continue;
+        }
+
+        return Ok(Some(StepResult {
+            position: grounded,
+            ground_normal: ground.normal,
+            contacts: forward
+                .contacts
+                .saturating_add(up_recoveries)
+                .saturating_add(down_recoveries)
+                .saturating_add(ground_recoveries)
+                .saturating_add(1),
+            recovered: forward.recovered
+                || up_recoveries != 0
+                || down_recoveries != 0
+                || ground_recoveries != 0,
+        }));
+    }
+    Ok(None)
+}
+
+fn horizontal_contact_blocks_progress(
+    start: Vec3,
+    requested: Vec3,
+    reached: Vec3,
+    hit: CapsuleCastHit,
+    config: WalkControlsConfig,
+) -> bool {
+    let Some(direction) = requested.try_normalize() else {
+        return false;
+    };
+    let planar_normal = Vec3::new(hit.normal.x, 0.0, hit.normal.z);
+    planar_normal.dot(direction) < -movement_epsilon(config)
+        && (reached - start).dot(direction) < requested.length() - movement_epsilon(config)
+}
+
+fn add_contact_normal<const N: usize>(normals: &mut [Vec3; N], count: &mut usize, normal: Vec3) {
+    let Some(normal) = normal.try_normalize() else {
+        return;
+    };
+    if !normal.is_finite()
+        || normals[..*count]
+            .iter()
+            .any(|existing| existing.dot(normal) > 1.0 - 1.0e-4)
+    {
+        return;
+    }
+    if *count < normals.len() {
+        normals[*count] = normal;
+        *count += 1;
+    }
+}
+
+fn project_horizontal_velocity(velocity: &mut Vec3, normals: &[Vec3]) {
+    let vertical = velocity.y;
+    let mut horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
+    for _ in 0..normals.len() {
+        let mut changed = false;
+        for &normal in normals {
+            let Some(planar_normal) = Vec3::new(normal.x, 0.0, normal.z).try_normalize() else {
+                continue;
+            };
+            let inward = horizontal.dot(planar_normal);
+            if inward < 0.0 {
+                horizontal -= planar_normal * inward;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    velocity.x = horizontal.x;
+    velocity.y = vertical;
+    velocity.z = horizontal.z;
+}
+
+fn is_walkable(normal: Vec3, config: WalkControlsConfig) -> bool {
+    normal.is_finite() && normal.y >= config.min_ground_normal_y
+}
+
+fn movement_epsilon(config: WalkControlsConfig) -> f32 {
+    (config.skin * 0.1).max(1.0e-5)
+}
+
+fn movement_axis_epsilon(displacement: Vec3) -> f32 {
+    displacement.length().max(1.0) * f32::EPSILON * 8.0
+}
+
+fn contact_epsilon(capsule: VerticalCapsule) -> f32 {
+    (capsule.radius * 0.005).max(1.0e-5)
+}
+
+fn recovery_slop(capsule: VerticalCapsule) -> f32 {
+    contact_epsilon(capsule) * 2.0
+}
+
+fn wrap_angle(angle: f32) -> f32 {
+    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+#[cfg(test)]
+mod tests {
+    use myth_resources::{
+        BoundingBox, VOXEL_LEAF_SIZE, VoxelCollisionAsset, VoxelCollisionDescriptor,
+    };
+
+    use super::*;
+
+    const TEST_GRID_VOXELS: u32 = 8;
+    const TEST_VOXEL_SIZE: f32 = 0.5;
+    const SOLID_LEAF_WORD: u32 = 0xff00_0000;
+
+    fn walk_fixture() -> VoxelCollisionAsset {
+        let occupied = |x: u32, y: u32, z: u32| {
+            let floor = y == 0;
+            let low_step = (3..=4).contains(&x) && y == 1 && (2..=3).contains(&z);
+            let wall = x == 6 && y >= 1;
+            floor || low_step || wall
+        };
+
+        let mut child_mask = 0u8;
+        let mut children = Vec::new();
+        let mut leaf_data = Vec::new();
+        let mut mixed_leaves = 0u32;
+        for octant in 0..8u8 {
+            let origin = [
+                u32::from(octant & 1) * VOXEL_LEAF_SIZE,
+                u32::from((octant >> 1) & 1) * VOXEL_LEAF_SIZE,
+                u32::from((octant >> 2) & 1) * VOXEL_LEAF_SIZE,
+            ];
+            let mut bits = 0u64;
+            for local_z in 0..VOXEL_LEAF_SIZE {
+                for local_y in 0..VOXEL_LEAF_SIZE {
+                    for local_x in 0..VOXEL_LEAF_SIZE {
+                        if occupied(
+                            origin[0] + local_x,
+                            origin[1] + local_y,
+                            origin[2] + local_z,
+                        ) {
+                            let bit = local_x | (local_y << 2) | (local_z << 4);
+                            bits |= 1u64 << bit;
+                        }
+                    }
+                }
+            }
+            if bits == 0 {
+                continue;
+            }
+            child_mask |= 1 << octant;
+            if bits == u64::MAX {
+                children.push(SOLID_LEAF_WORD);
+            } else {
+                let pair = leaf_data.len() / 2;
+                children.push(u32::try_from(pair).unwrap());
+                leaf_data.push(bits as u32);
+                leaf_data.push((bits >> 32) as u32);
+                mixed_leaves += 1;
+            }
+        }
+
+        let mut nodes = Vec::with_capacity(1 + children.len());
+        nodes.push((u32::from(child_mask) << 24) | 1);
+        nodes.extend(children);
+        let extent = TEST_GRID_VOXELS as f32 * TEST_VOXEL_SIZE;
+        VoxelCollisionAsset::from_raw_parts(
+            VoxelCollisionDescriptor {
+                generator: Some("Myth Walk contract".into()),
+                grid_bounds: BoundingBox {
+                    min: Vec3::ZERO,
+                    max: Vec3::splat(extent),
+                },
+                scene_bounds: BoundingBox {
+                    min: Vec3::ZERO,
+                    max: Vec3::splat(extent),
+                },
+                voxel_resolution: TEST_VOXEL_SIZE,
+                leaf_size: VOXEL_LEAF_SIZE,
+                tree_depth: 1,
+                num_interior_nodes: 1,
+                num_mixed_leaves: mixed_leaves,
+                node_count: u32::try_from(nodes.len()).unwrap(),
+                leaf_data_count: u32::try_from(leaf_data.len()).unwrap(),
+            },
+            nodes.into_boxed_slice(),
+            leaf_data.into_boxed_slice(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn walk_path_spawn_and_reset_preserve_the_contract() {
+        let collision = walk_fixture();
+        let config = WalkControlsConfig {
+            capsule: VerticalCapsule {
+                radius: 0.2,
+                half_height: 0.3,
+            },
+            skin: 0.02,
+            eye_height: 0.8,
+            walk_speed: 3.0,
+            ground_movement_gain: 30.0,
+            air_movement_gain: 4.0,
+            step_height: 0.55,
+            ground_snap: 0.25,
+            ..WalkControlsConfig::default()
+        };
+        let initial_eye = Vec3::new(0.75, 2.5, 1.25);
+        let mut controls =
+            WalkControls::try_with_config(initial_eye, initial_eye + Vec3::X, config).unwrap();
+        controls
+            .spawn_from_eye_candidates(&collision, [initial_eye], 3.0)
+            .unwrap();
+        assert_eq!(controls.mode(), WalkMode::Grounded);
+
+        let forward = WalkCommand {
+            movement: Vec2::Y,
+            speed_multiplier: 1.0,
+            ..WalkCommand::default()
+        };
+        let mut stepped = false;
+        let mut blocked = false;
+        for _ in 0..180 {
+            let update = controls
+                .advance(&collision, forward, config.fixed_dt)
+                .unwrap();
+            stepped |= update.events.contains(WalkEvents::STEPPED);
+            blocked |= update.events.contains(WalkEvents::SLID);
+        }
+        assert!(
+            stepped,
+            "the low voxel step should use the explicit step path"
+        );
+        assert!(blocked, "the high voxel column should block forward motion");
+        assert!(controls.capsule_center().x > 2.4);
+        assert!(controls.capsule_center().x < 3.0);
+        assert_eq!(controls.mode(), WalkMode::Grounded);
+
+        let before_slide = controls.capsule_center();
+        let diagonal = WalkCommand {
+            movement: Vec2::new(1.0, 1.0),
+            speed_multiplier: 1.0,
+            ..WalkCommand::default()
+        };
+        let mut slid = false;
+        for _ in 0..45 {
+            slid |= controls
+                .advance(&collision, diagonal, config.fixed_dt)
+                .unwrap()
+                .events
+                .contains(WalkEvents::SLID);
+        }
+        let after_slide = controls.capsule_center();
+        assert!(slid);
+        assert!(after_slide.z > before_slide.z + 0.2);
+        assert!(after_slide.x < 3.0);
+
+        let jump_start = controls.capsule_center().y;
+        let jump_update = controls
+            .advance(
+                &collision,
+                WalkCommand {
+                    speed_multiplier: 1.0,
+                    jump_requested: true,
+                    ..WalkCommand::default()
+                },
+                config.fixed_dt,
+            )
+            .unwrap();
+        assert!(jump_update.events.contains(WalkEvents::JUMPED));
+        assert_eq!(controls.mode(), WalkMode::Airborne);
+        let idle = WalkCommand {
+            speed_multiplier: 1.0,
+            ..WalkCommand::default()
+        };
+        for _ in 0..12 {
+            controls.advance(&collision, idle, config.fixed_dt).unwrap();
+        }
+        assert!(controls.capsule_center().y > jump_start);
+        let mut landed = false;
+        for _ in 0..180 {
+            landed |= controls
+                .advance(&collision, idle, config.fixed_dt)
+                .unwrap()
+                .events
+                .contains(WalkEvents::LANDED);
+            if landed {
+                break;
+            }
+        }
+        assert!(landed);
+        assert_eq!(controls.mode(), WalkMode::Grounded);
+        assert!(
+            collision
+                .vertical_capsule_overlap(controls.capsule_center(), inflated_capsule(config))
+                .unwrap()
+                .is_none()
+        );
+
+        // Exercise the runtime failure mode that originally made Walk drop
+        // back to Orbit: begin one tick penetrating both the floor and the
+        // wall, then keep driving into that multi-contact for long enough to
+        // expose recovery/cast drift. Every successful tick must publish a
+        // clean capsule and horizontal contact must not inject Y velocity.
+        controls.position = Vec3::new(2.9, 0.99, 0.75);
+        controls.previous_position = controls.position;
+        controls.velocity = Vec3::ZERO;
+        controls.mode = WalkMode::Grounded;
+        assert!(
+            collision
+                .vertical_capsule_overlap(controls.capsule_center(), inflated_capsule(config))
+                .unwrap()
+                .is_some()
+        );
+        let recovered = controls
+            .advance(&collision, forward, config.fixed_dt)
+            .unwrap();
+        assert!(recovered.events.contains(WalkEvents::RECOVERED));
+        assert!(controls.capsule_center().x < 2.9);
+        assert!(controls.capsule_center().y > 0.99);
+        for _ in 0..600 {
+            controls
+                .advance(&collision, forward, config.fixed_dt)
+                .unwrap();
+            assert_ne!(controls.mode(), WalkMode::Stuck);
+            assert!(
+                collision
+                    .vertical_capsule_overlap(controls.capsule_center(), inflated_capsule(config))
+                    .unwrap()
+                    .is_none(),
+                "a successful fixed tick must retain a clean capsule"
+            );
+            if controls.mode() == WalkMode::Grounded {
+                assert!(controls.velocity().y.abs() <= f32::EPSILON);
+            }
+        }
+
+        let local_to_world = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(1.25),
+            Quat::from_rotation_y(0.7),
+            Vec3::new(7.0, 3.0, -4.0),
+        );
+        let transformed = TransformedCollision::new(&collision, local_to_world).unwrap();
+        let world_origin = local_to_world.transform_point3(initial_eye);
+        let world_target = local_to_world.transform_point3(initial_eye + Vec3::X);
+        let mut nearby = WalkControls::try_with_config(world_origin, world_target, config).unwrap();
+        let spawn_eye = nearby
+            .spawn_near_voxel(
+                &transformed,
+                world_origin,
+                VoxelWalkSpawnPolicy {
+                    search_radius: 3.0,
+                    max_search_samples: 100_000,
+                },
+            )
+            .unwrap();
+        let local_floor = Vec3::new(initial_eye.x, TEST_VOXEL_SIZE, initial_eye.z);
+        let expected_floor_y = local_to_world.transform_point3(local_floor).y;
+        let expected_eye = Vec3::new(
+            world_origin.x,
+            expected_floor_y
+                + config.eye_height
+                + config.skin
+                + contact_epsilon(inflated_capsule(config)),
+            world_origin.z,
+        );
+        assert!(spawn_eye.distance(expected_eye) < 1.0e-4);
+        assert!(spawn_eye.distance(world_origin) <= 3.0);
+        assert_eq!(nearby.mode(), WalkMode::Grounded);
+
+        let mut spawn_camera = Transform::new();
+        nearby.apply_camera(&mut spawn_camera);
+        let spawn_rotation = spawn_camera.rotation;
+        nearby
+            .advance(
+                &transformed,
+                WalkCommand {
+                    look_delta: Vec2::new(80.0, -30.0),
+                    jump_requested: true,
+                    ..WalkCommand::default()
+                },
+                config.fixed_dt,
+            )
+            .unwrap();
+        let state_before_failed_search =
+            (nearby.capsule_center(), nearby.velocity(), nearby.mode());
+        assert_eq!(
+            nearby.spawn_near_voxel(
+                &transformed,
+                world_origin + Vec3::Y,
+                VoxelWalkSpawnPolicy {
+                    search_radius: 3.0,
+                    max_search_samples: 1,
+                },
+            ),
+            Err(WalkControlsError::SpawnSearchBudgetExceeded)
+        );
+        assert_eq!(
+            nearby.spawn_near_voxel(
+                &transformed,
+                world_origin + Vec3::splat(100.0),
+                VoxelWalkSpawnPolicy {
+                    search_radius: 3.0,
+                    max_search_samples: 1,
+                },
+            ),
+            Err(WalkControlsError::NoValidSpawn)
+        );
+        assert_eq!(
+            (nearby.capsule_center(), nearby.velocity(), nearby.mode()),
+            state_before_failed_search
+        );
+
+        let restored_eye = nearby.reset_to_spawn().unwrap();
+        assert!(restored_eye.distance(spawn_eye) < 1.0e-5);
+        assert_eq!(nearby.velocity(), Vec3::ZERO);
+        assert_eq!(nearby.mode(), WalkMode::Grounded);
+        let mut reset_camera = Transform::new();
+        nearby.apply_camera(&mut reset_camera);
+        assert!(reset_camera.position.distance(spawn_eye) < 1.0e-5);
+        assert!(reset_camera.rotation.dot(spawn_rotation).abs() > 1.0 - 1.0e-6);
+
+        let oversized = WalkControlsConfig {
+            capsule: VerticalCapsule {
+                radius: 2.1,
+                half_height: 0.0,
+            },
+            skin: 0.05,
+            eye_height: 2.1,
+            step_height: 0.1,
+            ground_snap: 0.1,
+            ..WalkControlsConfig::default()
+        };
+        let mut invalid_spawn =
+            WalkControls::try_with_config(Vec3::splat(2.0), Vec3::new(2.0, 2.0, 1.0), oversized)
+                .unwrap();
+        assert_eq!(
+            invalid_spawn.spawn_from_eye_candidates(&collision, [Vec3::splat(2.0)], 2.0),
+            Err(WalkControlsError::NoValidSpawn)
+        );
+        assert!(invalid_spawn.capsule_center().is_finite());
+        assert_eq!(invalid_spawn.mode(), WalkMode::Airborne);
+    }
+}

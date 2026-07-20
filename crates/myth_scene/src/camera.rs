@@ -2,8 +2,7 @@ use glam::{Affine3A, Mat4, Vec2, Vec3, Vec3A, Vec4};
 use std::borrow::Cow;
 use uuid::Uuid;
 
-use myth_resources::AntiAliasingMode;
-use myth_resources::BoundingBox;
+use myth_resources::{AntiAliasingMode, BoundingBox, Ray3};
 
 // ─── Debug View Types (compile-time gated) ──────────────────────────────
 
@@ -563,6 +562,61 @@ impl Camera {
         self.frustum = Frustum::from_matrix(self.view_projection_matrix);
     }
 
+    /// Builds an unjittered world-space ray through a point in the viewport.
+    ///
+    /// `physical_pixel` is expressed in physical pixels relative to the
+    /// viewport's top-left corner: +X points right and +Y points down.
+    /// `physical_viewport_size` is the viewport extent in the same physical
+    /// pixel units. Callers with an offset viewport must subtract its physical
+    /// origin before calling this method; logical/DPI-independent coordinates
+    /// must be converted to physical pixels first.
+    ///
+    /// The returned direction is normalized. Perspective rays originate at
+    /// the camera position; orthographic rays originate on the near plane.
+    /// The clean projection is used even while TAA jitter is active. Returns
+    /// `None` for non-finite values, a non-positive viewport, a point outside
+    /// the viewport, or a singular/non-finite camera transform.
+    #[must_use]
+    pub fn screen_ray(&self, physical_pixel: Vec2, physical_viewport_size: Vec2) -> Option<Ray3> {
+        if !physical_pixel.is_finite()
+            || !physical_viewport_size.is_finite()
+            || physical_viewport_size.cmple(Vec2::ZERO).any()
+            || physical_pixel.cmplt(Vec2::ZERO).any()
+            || physical_pixel.cmpgt(physical_viewport_size).any()
+        {
+            return None;
+        }
+
+        let ndc = Vec2::new(
+            physical_pixel
+                .x
+                .mul_add(2.0 / physical_viewport_size.x, -1.0),
+            physical_pixel
+                .y
+                .mul_add(-2.0 / physical_viewport_size.y, 1.0),
+        );
+        let unjittered_view_projection = self.unjittered_projection * self.view_matrix;
+        if !unjittered_view_projection.is_finite() {
+            return None;
+        }
+        let inverse = unjittered_view_projection.inverse();
+        if !inverse.is_finite() {
+            return None;
+        }
+
+        let near = unproject_webgpu_point(inverse, ndc.extend(1.0))?;
+        match self.projection_type {
+            ProjectionType::Perspective => {
+                let origin: Vec3 = self.world_matrix.translation.into();
+                Ray3::new(origin, near - origin)
+            }
+            ProjectionType::Orthographic => {
+                let far = unproject_webgpu_point(inverse, ndc.extend(0.0))?;
+                Ray3::new(near, far - near)
+            }
+        }
+    }
+
     #[must_use]
     pub fn extract_render_camera(&mut self) -> RenderCamera {
         let camera_cut = u32::from(self.pending_camera_cut);
@@ -603,6 +657,16 @@ impl Camera {
             center + Vec3::new(0.0, 0.0, distance),
         ));
     }
+}
+
+fn unproject_webgpu_point(inverse_view_projection: Mat4, ndc: Vec3) -> Option<Vec3> {
+    let homogeneous = inverse_view_projection * ndc.extend(1.0);
+    if !homogeneous.is_finite() || homogeneous.w.abs() <= f32::EPSILON {
+        return None;
+    }
+
+    let point = homogeneous.truncate() / homogeneous.w;
+    point.is_finite().then_some(point)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -757,5 +821,70 @@ impl Frustum {
     #[inline]
     pub fn intersects_aabb(&self, aabb: &BoundingBox) -> bool {
         self.intersects_box(aabb.min, aabb.max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Quat;
+
+    #[test]
+    fn screen_ray_respects_projection_viewport_and_unjittered_camera_contract() {
+        let viewport = Vec2::new(800.0, 400.0);
+        let pixel = Vec2::new(600.0, 100.0);
+        let rotation = Quat::from_rotation_y(0.4);
+        let position = Vec3::new(3.0, 2.0, 5.0);
+        let world = Affine3A::from_rotation_translation(rotation, position);
+
+        let mut perspective = Camera::new_perspective(90.0, 2.0, 0.1);
+        perspective.update_view_projection(&world);
+        let expected_direction = rotation * Vec3::new(1.0, 0.5, -1.0).normalize();
+        let clean_ray = perspective.screen_ray(pixel, viewport).unwrap();
+        assert!(clean_ray.origin.abs_diff_eq(position, 1e-5));
+        assert!(clean_ray.direction.abs_diff_eq(expected_direction, 1e-5));
+        assert!((clean_ray.direction.length() - 1.0).abs() < 1e-6);
+
+        perspective.set_viewport_size(viewport.x, viewport.y);
+        perspective.set_aa_mode(AntiAliasingMode::taa());
+        perspective.step_frame();
+        let jittered_frame_ray = perspective.screen_ray(pixel, viewport).unwrap();
+        assert!(
+            jittered_frame_ray
+                .origin
+                .abs_diff_eq(clean_ray.origin, 1e-6)
+        );
+        assert!(
+            jittered_frame_ray
+                .direction
+                .abs_diff_eq(clean_ray.direction, 1e-6)
+        );
+
+        let mut orthographic = Camera::new_orthographic(2.0, 2.0, 0.5, 20.0);
+        orthographic.update_view_projection(&world);
+        let orthographic_ray = orthographic.screen_ray(pixel, viewport).unwrap();
+        let expected_origin = world.transform_point3(Vec3::new(2.0, 1.0, -0.5));
+        assert!(orthographic_ray.origin.abs_diff_eq(expected_origin, 1e-5));
+        assert!(
+            orthographic_ray
+                .direction
+                .abs_diff_eq(rotation * Vec3::NEG_Z, 1e-5)
+        );
+
+        assert!(
+            perspective
+                .screen_ray(Vec2::new(-1.0, 0.0), viewport)
+                .is_none()
+        );
+        assert!(
+            perspective
+                .screen_ray(Vec2::ZERO, Vec2::new(0.0, 400.0))
+                .is_none()
+        );
+        assert!(
+            perspective
+                .screen_ray(Vec2::new(f32::NAN, 0.0), viewport)
+                .is_none()
+        );
     }
 }

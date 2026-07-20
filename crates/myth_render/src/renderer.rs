@@ -414,11 +414,11 @@ impl Renderer {
             clustered_lighting_pass: ClusteredLightingFeature::new(),
             mipmap_pass,
 
-            #[cfg(all(feature = "3dgs", not(feature = "gaussian-sog")))]
+            #[cfg(all(feature = "3dgs", not(feature = "3dgs-sog")))]
             gaussian_splatting_pass: GaussianSplattingFeature::with_residency_policy(
                 self.settings.gaussian_residency,
             ),
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             gaussian_splatting_pass: GaussianSplattingFeature::with_policies(
                 self.settings.gaussian_residency,
                 self.settings.gaussian_streaming,
@@ -862,7 +862,7 @@ impl Renderer {
                 );
             }
 
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             if old.gaussian_streaming != self.settings.gaussian_streaming {
                 state
                     .gaussian_splatting_pass

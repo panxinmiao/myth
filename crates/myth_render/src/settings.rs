@@ -274,7 +274,7 @@ impl Default for GaussianResidencyPolicy {
 /// and behind-camera selection is not penalized. A zero scene budget disables
 /// budget-driven LOD adjustment while preserving the renderer's existing
 /// per-instance active-splat device cap.
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct GaussianStreamingSettings {
@@ -288,7 +288,7 @@ pub struct GaussianStreamingSettings {
     pub scene_splat_budget: u64,
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 impl PartialEq for GaussianStreamingSettings {
     fn eq(&self, other: &Self) -> bool {
         self.lod_base_distance.to_bits() == other.lod_base_distance.to_bits()
@@ -298,10 +298,10 @@ impl PartialEq for GaussianStreamingSettings {
     }
 }
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 impl Eq for GaussianStreamingSettings {}
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 impl Default for GaussianStreamingSettings {
     fn default() -> Self {
         Self {
@@ -565,7 +565,7 @@ pub struct RendererSettings {
     pub gaussian_residency: GaussianResidencyPolicy,
 
     /// Streamed SOG distance and scene-budget policy.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     pub gaussian_streaming: GaussianStreamingSettings,
 }
 
@@ -579,7 +579,7 @@ impl Default for RendererSettings {
             gpu_driven: GpuDrivenMode::default(),
             #[cfg(feature = "3dgs")]
             gaussian_residency: GaussianResidencyPolicy::default(),
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             gaussian_streaming: GaussianStreamingSettings::default(),
         }
     }

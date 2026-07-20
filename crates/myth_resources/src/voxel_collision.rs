@@ -118,6 +118,89 @@ pub struct CollisionRayHit {
     pub distance: f32,
 }
 
+/// A vertical capsule used by character-collision queries.
+///
+/// `half_height` is the half-length of the centre segment and does not include
+/// the hemispherical `radius`. Query methods validate both fields, so callers
+/// may construct this value without a separate fallible builder.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VerticalCapsule {
+    /// Radius of the two hemispheres and cylindrical body.
+    pub radius: f32,
+    /// Half-length of the vertical centre segment.
+    pub half_height: f32,
+}
+
+/// A resolvable vertical-capsule overlap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapsuleOverlap {
+    /// Translation that separates the capsule from one deepest contact.
+    pub translation: Vec3,
+    /// Unit direction of `translation`, in the query coordinate frame.
+    pub normal: Vec3,
+}
+
+/// First contact produced by a vertical-capsule displacement cast.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapsuleCastHit {
+    /// Fraction of the requested displacement in the inclusive range `0..=1`.
+    pub fraction: f32,
+    /// Euclidean distance travelled by the capsule centre.
+    pub distance: f32,
+    /// Capsule centre at contact, in the query coordinate frame.
+    pub center: Vec3,
+    /// Unit contact normal pointing from solid space toward the capsule.
+    pub normal: Vec3,
+}
+
+/// Failure modes which must not be confused with a clean character shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharacterCollisionQueryError {
+    /// A query argument was non-finite or described an invalid shape/motion.
+    InvalidInput,
+    /// A cast began strictly penetrating solid space; recover it before casting.
+    InitialOverlap,
+    /// The capsule overlaps solid space but no finite in-grid separation exists.
+    Unresolvable,
+}
+
+impl fmt::Display for CharacterCollisionQueryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidInput => "invalid character collision query input",
+            Self::InitialOverlap => "character collision cast begins in solid space",
+            Self::Unresolvable => "character collision overlap cannot be resolved inside the grid",
+        })
+    }
+}
+
+impl Error for CharacterCollisionQueryError {}
+
+/// Collision operations required by an input-independent character controller.
+///
+/// Unlike the compatibility [`CollisionQuery`] penetration methods, overlap
+/// queries distinguish a clean shape from invalid or unresolvable input. A cast
+/// begins from a clean or merely touching capsule. Resolvable strict initial
+/// penetration returns [`CharacterCollisionQueryError::InitialOverlap`] while
+/// an overlap with no finite separation remains `Unresolvable`; touching while
+/// moving into solid space produces a deterministic hit at fraction zero.
+pub trait CharacterCollisionQuery {
+    /// Returns one deepest resolvable overlap for a vertical capsule.
+    fn vertical_capsule_overlap(
+        &self,
+        center: Vec3,
+        capsule: VerticalCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError>;
+
+    /// Casts a vertical capsule through an exact displacement.
+    fn vertical_capsule_cast(
+        &self,
+        center: Vec3,
+        capsule: VerticalCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError>;
+}
+
 /// Allocation-free collision queries used by navigation and picking systems.
 ///
 /// Penetration methods return the deepest single separating vector. A motion
@@ -240,6 +323,32 @@ impl VoxelCollisionAsset {
     #[must_use]
     pub fn leaf_data(&self) -> &[u32] {
         &self.leaf_data
+    }
+
+    /// Finds the first occupied voxel region along a ray without treating the
+    /// finite grid boundary as geometry.
+    ///
+    /// Character queries deliberately make space outside `grid_bounds` solid,
+    /// while spawn support needs to distinguish an actual floor from a ray
+    /// merely leaving the collision grid. This query provides that narrower
+    /// occupied-data semantic and accepts origins both inside and outside the
+    /// grid.
+    #[must_use]
+    pub fn raycast_occupied(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+    ) -> Option<CollisionRayHit> {
+        if !origin.is_finite()
+            || !direction.is_finite()
+            || !max_distance.is_finite()
+            || max_distance < 0.0
+        {
+            return None;
+        }
+        let direction = stable_normalize(direction)?;
+        self.raycast_occupied_region(origin, direction, max_distance)
     }
 
     fn voxel_is_solid(&self, voxel: [u64; 3]) -> bool {
@@ -602,43 +711,34 @@ impl VoxelCollisionAsset {
         }
     }
 
-    fn scan_penetration(
+    fn scan_capsule_overlap(
         &self,
         center: Vec3,
-        segment_half_height: f32,
-        radius: f32,
-    ) -> Option<Vec3> {
-        if !center.is_finite()
-            || !segment_half_height.is_finite()
-            || !radius.is_finite()
-            || segment_half_height < 0.0
-            || radius <= 0.0
-        {
-            return None;
-        }
-
-        let vertical_extent = radius + segment_half_height;
-        if !vertical_extent.is_finite() {
-            return None;
-        }
+        capsule: VerticalCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        let extent = validate_capsule_query(center, capsule, None)?;
 
         let bounds = self.descriptor.grid_bounds;
-        let extent = Vec3::new(radius, vertical_extent, radius);
         let grid_extent = bounds.size();
         if (0..3).any(|axis| 2.0 * f64::from(extent[axis]) > f64::from(grid_extent[axis])) {
-            return None;
+            return Err(CharacterCollisionQueryError::Unresolvable);
         }
+        let separation_slop =
+            capsule_separation_slop(center, extent, self.descriptor.voxel_resolution);
 
         let query_min = center - extent;
         let query_max = center + extent;
-        if !query_min.is_finite() || !query_max.is_finite() {
-            return None;
-        }
         if let Some(boundary) = boundary_penetration(center, extent, bounds) {
             // Restore the finite-grid invariant before considering occupied
             // regions. This prevents an obstacle MTV from pushing farther out
             // and oscillating against the out-of-grid solid boundary.
-            return Some(boundary);
+            let boundary = add_separation_slop(center, extent, boundary, bounds, separation_slop);
+            let normal =
+                stable_normalize(boundary).ok_or(CharacterCollisionQueryError::Unresolvable)?;
+            return Ok(Some(CapsuleOverlap {
+                translation: boundary,
+                normal,
+            }));
         }
 
         let query_bounds = BoundingBox {
@@ -646,28 +746,143 @@ impl VoxelCollisionAsset {
             max: query_max,
         };
         let mut deepest = None;
+        let mut intersects_solid = false;
+        let mut has_unresolvable_contact = false;
         self.for_each_occupied_region(
             |region| boxes_overlap(query_bounds, region),
             |region| {
-                if let Some(penetration) = vertical_capsule_aabb_penetration(
+                if !vertical_capsule_aabb_overlaps(center, capsule, region) {
+                    return;
+                }
+                intersects_solid = true;
+                let penetration = vertical_capsule_aabb_penetration(
                     center,
-                    segment_half_height,
-                    radius,
+                    capsule.half_height,
+                    capsule.radius,
                     region,
                     bounds,
-                ) {
+                );
+                if let Some(penetration) = penetration {
                     keep_deepest(&mut deepest, penetration);
+                } else {
+                    has_unresolvable_contact = true;
                 }
             },
         );
-        deepest
+        if has_unresolvable_contact {
+            return Err(CharacterCollisionQueryError::Unresolvable);
+        }
+        match deepest {
+            Some(translation) => {
+                // An exact analytic MTD can round toward the obstacle when it
+                // is added to an f32 centre. Keep a tiny, coordinate-scale
+                // clearance so applying this result satisfies the public
+                // overlap -> cast contract instead of producing a spurious
+                // InitialOverlap on the following query.
+                let translation =
+                    add_separation_slop(center, extent, translation, bounds, separation_slop);
+                let normal = stable_normalize(translation)
+                    .ok_or(CharacterCollisionQueryError::Unresolvable)?;
+                Ok(Some(CapsuleOverlap {
+                    translation,
+                    normal,
+                }))
+            }
+            None if intersects_solid => Err(CharacterCollisionQueryError::Unresolvable),
+            None => Ok(None),
+        }
+    }
+
+    fn cast_capsule(
+        &self,
+        center: Vec3,
+        capsule: VerticalCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        let extent = validate_capsule_query(center, capsule, Some(displacement))?;
+        if self.scan_capsule_overlap(center, capsule)?.is_some() {
+            return Err(CharacterCollisionQueryError::InitialOverlap);
+        }
+
+        let distance = displacement_length(displacement)?;
+        if distance == 0.0 {
+            return Ok(None);
+        }
+
+        let mut best = cast_against_grid_boundary(
+            center,
+            extent,
+            displacement,
+            self.descriptor.grid_bounds,
+            distance,
+        );
+        let end = center + displacement;
+        let swept_bounds = BoundingBox {
+            min: center.min(end) - extent,
+            max: center.max(end) + extent,
+        };
+        self.for_each_occupied_region(
+            |region| boxes_touch_or_overlap(swept_bounds, region),
+            |region| {
+                let Some((fraction, normal)) =
+                    sweep_vertical_capsule_aabb(center, capsule, displacement, region)
+                else {
+                    return;
+                };
+                let candidate = CapsuleCastHit {
+                    fraction,
+                    distance: distance * fraction,
+                    center: center + displacement * fraction,
+                    normal,
+                };
+                keep_first_cast_hit(&mut best, candidate, displacement);
+            },
+        );
+        Ok(best)
+    }
+
+    fn scan_penetration(
+        &self,
+        center: Vec3,
+        segment_half_height: f32,
+        radius: f32,
+    ) -> Option<Vec3> {
+        self.scan_capsule_overlap(
+            center,
+            VerticalCapsule {
+                radius,
+                half_height: segment_half_height,
+            },
+        )
+        .ok()
+        .flatten()
+        .map(|overlap| overlap.translation)
+    }
+}
+
+impl CharacterCollisionQuery for VoxelCollisionAsset {
+    fn vertical_capsule_overlap(
+        &self,
+        center: Vec3,
+        capsule: VerticalCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        self.scan_capsule_overlap(center, capsule)
+    }
+
+    fn vertical_capsule_cast(
+        &self,
+        center: Vec3,
+        capsule: VerticalCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        self.cast_capsule(center, capsule, displacement)
     }
 }
 
 impl CollisionQuery for VoxelCollisionAsset {
     fn is_solid_at(&self, point: Vec3) -> bool {
-        // The published format contract treats space outside the finite grid as
-        // solid so navigation cannot escape through aligned grid padding.
+        // Myth deliberately treats space outside the finite grid as solid so
+        // navigation cannot escape through aligned grid padding.
         self.point_to_voxel(point)
             .is_none_or(|voxel| self.voxel_is_solid(voxel))
     }
@@ -793,6 +1008,102 @@ impl<'a, Q: CollisionQuery + ?Sized> TransformedCollision<'a, Q> {
     #[must_use]
     pub const fn local_to_world(&self) -> Affine3A {
         self.local_to_world
+    }
+}
+
+impl TransformedCollision<'_, VoxelCollisionAsset> {
+    /// Finds occupied voxel data in world space without turning the finite
+    /// collision-grid boundary into a hit.
+    ///
+    /// This is the picking/navigation counterpart to [`CollisionQuery::raycast`]:
+    /// the latter deliberately preserves the character-containment rule that
+    /// space outside the collision grid is solid.
+    #[must_use]
+    pub fn raycast_occupied(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+    ) -> Option<CollisionRayHit> {
+        let local_origin = self.world_to_local.transform_point3(origin);
+        let local_direction = self.world_to_local.transform_vector3(direction);
+        self.query
+            .raycast_occupied(
+                local_origin,
+                local_direction,
+                max_distance / self.uniform_scale,
+            )
+            .map(|hit| CollisionRayHit {
+                position: self.local_to_world.transform_point3(hit.position),
+                distance: hit.distance * self.uniform_scale,
+            })
+    }
+}
+
+impl<Q> CharacterCollisionQuery for TransformedCollision<'_, Q>
+where
+    Q: CharacterCollisionQuery + CollisionQuery + ?Sized,
+{
+    fn vertical_capsule_overlap(
+        &self,
+        center: Vec3,
+        capsule: VerticalCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        validate_capsule_query(center, capsule, None)?;
+        let local_capsule = VerticalCapsule {
+            radius: capsule.radius / self.uniform_scale,
+            half_height: capsule.half_height / self.uniform_scale,
+        };
+        self.query
+            .vertical_capsule_overlap(self.world_to_local.transform_point3(center), local_capsule)
+            .and_then(|overlap| {
+                overlap
+                    .map(|overlap| {
+                        let translation =
+                            self.local_to_world.transform_vector3(overlap.translation);
+                        let normal =
+                            stable_normalize(self.local_to_world.transform_vector3(overlap.normal))
+                                .ok_or(CharacterCollisionQueryError::Unresolvable)?;
+                        Ok(CapsuleOverlap {
+                            translation,
+                            normal,
+                        })
+                    })
+                    .transpose()
+            })
+    }
+
+    fn vertical_capsule_cast(
+        &self,
+        center: Vec3,
+        capsule: VerticalCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        validate_capsule_query(center, capsule, Some(displacement))?;
+        let local_capsule = VerticalCapsule {
+            radius: capsule.radius / self.uniform_scale,
+            half_height: capsule.half_height / self.uniform_scale,
+        };
+        let local_center = self.world_to_local.transform_point3(center);
+        let local_displacement = self.world_to_local.transform_vector3(displacement);
+        self.query
+            .vertical_capsule_cast(local_center, local_capsule, local_displacement)
+            .and_then(|hit| {
+                hit.map(|hit| {
+                    let normal =
+                        stable_normalize(self.local_to_world.transform_vector3(hit.normal))
+                            .ok_or(CharacterCollisionQueryError::Unresolvable)?;
+                    let world_center = center + displacement * hit.fraction;
+                    let world_distance = displacement_length(displacement)? * hit.fraction;
+                    Ok(CapsuleCastHit {
+                        fraction: hit.fraction,
+                        distance: world_distance,
+                        center: world_center,
+                        normal,
+                    })
+                })
+                .transpose()
+            })
     }
 }
 
@@ -1098,8 +1409,315 @@ fn boundary_penetration(center: Vec3, extent: Vec3, bounds: BoundingBox) -> Opti
     deepest
 }
 
+fn capsule_separation_slop(center: Vec3, extent: Vec3, voxel_resolution: f32) -> f32 {
+    // Position addition, region clamping and the radial square root each round
+    // independently. Four ULPs at the queried coordinate scale cover that
+    // accumulated f32 error without introducing a visible, fixed world-space
+    // hover distance. The relative term protects shapes close to the origin.
+    let coordinate_scale = (center - extent)
+        .abs()
+        .max((center + extent).abs())
+        .max_element();
+    let local_scale = extent.max_element().max(voxel_resolution);
+    (4.0 * f32_ulp(coordinate_scale)).max(8.0 * f32::EPSILON * local_scale)
+}
+
+fn add_separation_slop(
+    center: Vec3,
+    extent: Vec3,
+    translation: Vec3,
+    grid: BoundingBox,
+    slop: f32,
+) -> Vec3 {
+    let Some(normal) = stable_normalize(translation) else {
+        return translation;
+    };
+    let padded = translation + normal * slop;
+    if translation_keeps_shape_in_grid(center, extent, padded, grid) {
+        padded
+    } else {
+        // A shape that exactly fills an axis has no room for clearance. Keep
+        // the exact resolvable MTD rather than turning it into Unresolvable or
+        // pushing through the opposite finite-grid boundary.
+        translation
+    }
+}
+
 fn boxes_overlap(left: BoundingBox, right: BoundingBox) -> bool {
     left.min.cmplt(right.max).all() && right.min.cmplt(left.max).all()
+}
+
+fn boxes_touch_or_overlap(left: BoundingBox, right: BoundingBox) -> bool {
+    left.min.cmple(right.max).all() && right.min.cmple(left.max).all()
+}
+
+fn validate_capsule_query(
+    center: Vec3,
+    capsule: VerticalCapsule,
+    displacement: Option<Vec3>,
+) -> Result<Vec3, CharacterCollisionQueryError> {
+    if !center.is_finite()
+        || !capsule.radius.is_finite()
+        || capsule.radius <= 0.0
+        || !capsule.half_height.is_finite()
+        || capsule.half_height < 0.0
+    {
+        return Err(CharacterCollisionQueryError::InvalidInput);
+    }
+    let vertical_extent = capsule.radius + capsule.half_height;
+    if !vertical_extent.is_finite() {
+        return Err(CharacterCollisionQueryError::InvalidInput);
+    }
+    let extent = Vec3::new(capsule.radius, vertical_extent, capsule.radius);
+    if !(center - extent).is_finite() || !(center + extent).is_finite() {
+        return Err(CharacterCollisionQueryError::InvalidInput);
+    }
+    if let Some(displacement) = displacement
+        && (!displacement.is_finite()
+            || !(center + displacement).is_finite()
+            || displacement_length(displacement).is_err())
+    {
+        return Err(CharacterCollisionQueryError::InvalidInput);
+    }
+    Ok(extent)
+}
+
+fn displacement_length(displacement: Vec3) -> Result<f32, CharacterCollisionQueryError> {
+    if !displacement.is_finite() {
+        return Err(CharacterCollisionQueryError::InvalidInput);
+    }
+    let length = vec3_length_squared_f64(displacement).sqrt();
+    if !length.is_finite() || length > f64::from(f32::MAX) {
+        return Err(CharacterCollisionQueryError::InvalidInput);
+    }
+    Ok(length as f32)
+}
+
+fn vertical_capsule_aabb_overlaps(
+    center: Vec3,
+    capsule: VerticalCapsule,
+    obstacle: BoundingBox,
+) -> bool {
+    let expanded = BoundingBox {
+        min: Vec3::new(
+            obstacle.min.x,
+            obstacle.min.y - capsule.half_height,
+            obstacle.min.z,
+        ),
+        max: Vec3::new(
+            obstacle.max.x,
+            obstacle.max.y + capsule.half_height,
+            obstacle.max.z,
+        ),
+    };
+    let closest = center.clamp(expanded.min, expanded.max);
+    vec3_length_squared_f64(center - closest)
+        < f64::from(capsule.radius) * f64::from(capsule.radius)
+}
+
+fn cast_against_grid_boundary(
+    center: Vec3,
+    extent: Vec3,
+    displacement: Vec3,
+    grid: BoundingBox,
+    distance: f32,
+) -> Option<CapsuleCastHit> {
+    let allowed_min = grid.min + extent;
+    let allowed_max = grid.max - extent;
+    let mut best = None;
+    for axis in 0..3 {
+        let component = displacement[axis];
+        let (fraction, normal) = if component > 0.0 && center[axis] + component >= allowed_max[axis]
+        {
+            (
+                (allowed_max[axis] - center[axis]) / component,
+                -Vec3::AXES[axis],
+            )
+        } else if component < 0.0 && center[axis] + component <= allowed_min[axis] {
+            (
+                (allowed_min[axis] - center[axis]) / component,
+                Vec3::AXES[axis],
+            )
+        } else {
+            continue;
+        };
+        let fraction = fraction.clamp(0.0, 1.0);
+        let candidate = CapsuleCastHit {
+            fraction,
+            distance: distance * fraction,
+            center: center + displacement * fraction,
+            normal,
+        };
+        keep_first_cast_hit(&mut best, candidate, displacement);
+    }
+    best
+}
+
+fn keep_first_cast_hit(
+    best: &mut Option<CapsuleCastHit>,
+    candidate: CapsuleCastHit,
+    displacement: Vec3,
+) {
+    if !candidate.fraction.is_finite()
+        || !(0.0..=1.0).contains(&candidate.fraction)
+        || !candidate.distance.is_finite()
+        || !candidate.center.is_finite()
+        || !candidate.normal.is_finite()
+    {
+        return;
+    }
+    let replace = best.is_none_or(|current| {
+        const FRACTION_EPSILON: f32 = 8.0 * f32::EPSILON;
+        if candidate.fraction < current.fraction - FRACTION_EPSILON {
+            return true;
+        }
+        if (candidate.fraction - current.fraction).abs() > FRACTION_EPSILON {
+            return false;
+        }
+
+        let candidate_opposition = -vec3_dot_f64(displacement, candidate.normal);
+        let current_opposition = -vec3_dot_f64(displacement, current.normal);
+        if (candidate_opposition - current_opposition).abs() > f64::from(f32::EPSILON) {
+            return candidate_opposition > current_opposition;
+        }
+        for axis in [1, 0, 2] {
+            match candidate.normal[axis].total_cmp(&current.normal[axis]) {
+                std::cmp::Ordering::Greater => return true,
+                std::cmp::Ordering::Less => return false,
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+        false
+    });
+    if replace {
+        *best = Some(candidate);
+    }
+}
+
+fn sweep_vertical_capsule_aabb(
+    center: Vec3,
+    capsule: VerticalCapsule,
+    displacement: Vec3,
+    obstacle: BoundingBox,
+) -> Option<(f32, Vec3)> {
+    let expanded = BoundingBox {
+        min: Vec3::new(
+            obstacle.min.x,
+            obstacle.min.y - capsule.half_height,
+            obstacle.min.z,
+        ),
+        max: Vec3::new(
+            obstacle.max.x,
+            obstacle.max.y + capsule.half_height,
+            obstacle.max.z,
+        ),
+    };
+    if !expanded.min.is_finite() || !expanded.max.is_finite() {
+        return None;
+    }
+
+    // The squared distance from a moving point to an AABB is piecewise
+    // quadratic. Splitting at the six slab crossings gives at most seven exact
+    // intervals and avoids iterative sampling or conservative corner boxes.
+    let mut times = [0.0f64; 8];
+    times[1] = 1.0;
+    let mut time_count = 2usize;
+    for axis in 0..3 {
+        let velocity = f64::from(displacement[axis]);
+        if velocity == 0.0 {
+            continue;
+        }
+        for plane in [expanded.min[axis], expanded.max[axis]] {
+            let time = (f64::from(plane) - f64::from(center[axis])) / velocity;
+            if time > 0.0 && time < 1.0 {
+                times[time_count] = time;
+                time_count += 1;
+            }
+        }
+    }
+    times[..time_count].sort_by(f64::total_cmp);
+    let mut unique_count = 1usize;
+    for index in 1..time_count {
+        if times[index] - times[unique_count - 1] > f64::EPSILON {
+            times[unique_count] = times[index];
+            unique_count += 1;
+        }
+    }
+
+    let radius_squared = f64::from(capsule.radius) * f64::from(capsule.radius);
+    for interval in 0..unique_count - 1 {
+        let start = times[interval];
+        let end = times[interval + 1];
+        let middle = 0.5 * (start + end);
+        let mut quadratic = 0.0f64;
+        let mut linear = 0.0f64;
+        let mut constant = -radius_squared;
+        for axis in 0..3 {
+            let point = f64::from(center[axis]);
+            let velocity = f64::from(displacement[axis]);
+            let at_middle = point + velocity * middle;
+            let boundary = if at_middle < f64::from(expanded.min[axis]) {
+                Some(f64::from(expanded.min[axis]))
+            } else if at_middle > f64::from(expanded.max[axis]) {
+                Some(f64::from(expanded.max[axis]))
+            } else {
+                None
+            };
+            if let Some(boundary) = boundary {
+                let offset = point - boundary;
+                quadratic += velocity * velocity;
+                linear += 2.0 * offset * velocity;
+                constant += offset * offset;
+            }
+        }
+
+        if quadratic == 0.0 {
+            continue;
+        }
+        let discriminant = linear.mul_add(linear, -4.0 * quadratic * constant);
+        if discriminant < 0.0 {
+            continue;
+        }
+        let root = discriminant.max(0.0).sqrt();
+        for candidate in [
+            (-linear - root) / (2.0 * quadratic),
+            (-linear + root) / (2.0 * quadratic),
+        ] {
+            let interval_epsilon = 32.0 * f64::EPSILON;
+            if candidate < start - interval_epsilon || candidate > end + interval_epsilon {
+                continue;
+            }
+            let exact_fraction = candidate.clamp(start, end);
+            let mut exact_delta = [0.0f64; 3];
+            for axis in 0..3 {
+                let coordinate =
+                    f64::from(center[axis]) + f64::from(displacement[axis]) * exact_fraction;
+                exact_delta[axis] = coordinate
+                    - coordinate
+                        .clamp(f64::from(expanded.min[axis]), f64::from(expanded.max[axis]));
+            }
+            let exact_length = (exact_delta[0] * exact_delta[0]
+                + exact_delta[1] * exact_delta[1]
+                + exact_delta[2] * exact_delta[2])
+                .sqrt();
+            if !exact_length.is_finite() || exact_length <= 0.0 {
+                continue;
+            }
+            let normal = Vec3::new(
+                (exact_delta[0] / exact_length) as f32,
+                (exact_delta[1] / exact_length) as f32,
+                (exact_delta[2] / exact_length) as f32,
+            );
+            // A separating or exactly tangent contact must not pin a controller
+            // which already rests on the surface.
+            if vec3_dot_f64(displacement, normal) >= 0.0 {
+                continue;
+            }
+            let fraction = exact_fraction as f32;
+            return Some((fraction, normal));
+        }
+    }
+    None
 }
 
 fn vertical_capsule_aabb_penetration(
@@ -1192,6 +1810,12 @@ fn translation_keeps_shape_in_grid(
 fn vec3_length_squared_f64(value: Vec3) -> f64 {
     let value = value.as_dvec3();
     value.x * value.x + value.y * value.y + value.z * value.z
+}
+
+fn vec3_dot_f64(left: Vec3, right: Vec3) -> f64 {
+    let left = left.as_dvec3();
+    let right = right.as_dvec3();
+    left.x * right.x + left.y * right.y + left.z * right.z
 }
 
 fn stable_normalize(direction: Vec3) -> Option<Vec3> {
@@ -1299,6 +1923,11 @@ mod tests {
             .raycast(Vec3::new(0.5, 4.5, 4.5), Vec3::NEG_X, 3.0)
             .unwrap();
         assert!((grid_exit.distance - 0.5).abs() < 1.0e-5);
+        assert!(
+            collision
+                .raycast_occupied(Vec3::new(0.5, 4.5, 4.5), Vec3::NEG_X, 3.0)
+                .is_none()
+        );
 
         let hit = collision
             .raycast(Vec3::new(3.5, 0.5, 0.5), Vec3::X, 3.0)
@@ -1326,6 +1955,111 @@ mod tests {
             .vertical_capsule_penetration(Vec3::new(3.9, 1.0, 0.5), 0.5, 0.2)
             .unwrap();
         assert!((capsule.x + 0.1).abs() < 1.0e-5);
+        let character_capsule = VerticalCapsule {
+            radius: 0.25,
+            half_height: 0.25,
+        };
+        assert!(
+            collision
+                .vertical_capsule_overlap(Vec3::new(3.5, 1.0, 0.5), character_capsule,)
+                .unwrap()
+                .is_none()
+        );
+        let wall_cast = collision
+            .vertical_capsule_cast(Vec3::new(3.5, 1.0, 0.5), character_capsule, Vec3::X * 2.0)
+            .unwrap()
+            .unwrap();
+        assert!((wall_cast.fraction - 0.125).abs() < 1.0e-5);
+        assert!((wall_cast.distance - 0.25).abs() < 1.0e-5);
+        assert_eq!(wall_cast.normal, Vec3::NEG_X);
+        assert_eq!(wall_cast.center, Vec3::new(3.75, 1.0, 0.5));
+        assert!(
+            collision
+                .vertical_capsule_cast(wall_cast.center, character_capsule, Vec3::NEG_X,)
+                .unwrap()
+                .is_none()
+        );
+        let touching_inward = collision
+            .vertical_capsule_cast(wall_cast.center, character_capsule, Vec3::X)
+            .unwrap()
+            .unwrap();
+        assert!(touching_inward.fraction.abs() <= f32::EPSILON);
+        assert_eq!(touching_inward.normal, Vec3::NEG_X);
+
+        // Applying a reported corner separation must leave a numerically clean
+        // (or exactly touching) capsule so the following cast is not rejected
+        // as an initial overlap.
+        let corner_overlap_center = Vec3::new(3.91, 1.0, 4.07);
+        let corner_overlap = collision
+            .vertical_capsule_overlap(corner_overlap_center, character_capsule)
+            .unwrap()
+            .unwrap();
+        let recovered_corner = corner_overlap_center + corner_overlap.translation;
+        assert!(
+            collision
+                .vertical_capsule_overlap(recovered_corner, character_capsule)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            collision
+                .vertical_capsule_cast(recovered_corner, character_capsule, Vec3::NEG_X)
+                .unwrap()
+                .is_none()
+        );
+
+        let corner_cast = collision
+            .vertical_capsule_cast(
+                Vec3::new(3.5, 1.0, 4.5),
+                character_capsule,
+                Vec3::new(1.0, 0.0, -1.0),
+            )
+            .unwrap()
+            .unwrap();
+        let expected_corner_fraction = 0.5 - 0.25 / 2.0_f32.sqrt();
+        assert!((corner_cast.fraction - expected_corner_fraction).abs() < 1.0e-5);
+        assert!((corner_cast.normal - Vec3::new(-1.0, 0.0, 1.0).normalize()).length() < 1.0e-5);
+
+        let ground_cast = collision
+            .vertical_capsule_cast(
+                Vec3::new(1.5, 4.0, 3.5),
+                character_capsule,
+                Vec3::NEG_Y * 2.0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!((ground_cast.fraction - 0.25).abs() < 1.0e-5);
+        assert_eq!(ground_cast.normal, Vec3::Y);
+
+        let boundary_cast = collision
+            .vertical_capsule_cast(Vec3::new(0.5, 4.5, 4.5), character_capsule, Vec3::NEG_X)
+            .unwrap()
+            .unwrap();
+        assert!((boundary_cast.fraction - 0.25).abs() < 1.0e-5);
+        assert_eq!(boundary_cast.normal, Vec3::X);
+
+        assert_eq!(
+            collision.vertical_capsule_cast(Vec3::new(4.1, 1.0, 0.5), character_capsule, Vec3::X,),
+            Err(CharacterCollisionQueryError::InitialOverlap)
+        );
+        assert_eq!(
+            collision.vertical_capsule_overlap(
+                Vec3::splat(4.0),
+                VerticalCapsule {
+                    radius: 4.1,
+                    half_height: 0.0,
+                },
+            ),
+            Err(CharacterCollisionQueryError::Unresolvable)
+        );
+        assert_eq!(
+            collision.vertical_capsule_cast(
+                Vec3::new(f32::NAN, 1.0, 1.0),
+                character_capsule,
+                Vec3::ZERO,
+            ),
+            Err(CharacterCollisionQueryError::InvalidInput)
+        );
         assert!(
             collision
                 .sphere_penetration(Vec3::splat(4.0), 4.1)
@@ -1387,6 +2121,43 @@ mod tests {
         let world_origin = local_to_world.transform_point3(Vec3::new(3.5, 0.5, 0.5));
         let world_hit = transformed.raycast(world_origin, Vec3::X, 6.0).unwrap();
         assert!((world_hit.distance - 1.0).abs() < 1.0e-4);
+        let world_occupied_hit = transformed
+            .raycast_occupied(world_origin, Vec3::X, 6.0)
+            .unwrap();
+        assert!((world_occupied_hit.distance - 1.0).abs() < 1.0e-4);
+        assert!((world_occupied_hit.position - world_hit.position).length() < 1.0e-4);
+        let world_overlap_center = local_to_world.transform_point3(corner_overlap_center);
+        let world_capsule = VerticalCapsule {
+            radius: character_capsule.radius * 2.0,
+            half_height: character_capsule.half_height * 2.0,
+        };
+        let world_overlap = transformed
+            .vertical_capsule_overlap(world_overlap_center, world_capsule)
+            .unwrap()
+            .unwrap();
+        assert!(
+            transformed
+                .vertical_capsule_overlap(
+                    world_overlap_center + world_overlap.translation,
+                    world_capsule,
+                )
+                .unwrap()
+                .is_none()
+        );
+        let transformed_cast = transformed
+            .vertical_capsule_cast(
+                local_to_world.transform_point3(Vec3::new(3.5, 1.0, 0.5)),
+                VerticalCapsule {
+                    radius: 0.5,
+                    half_height: 0.5,
+                },
+                Vec3::X * 4.0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!((transformed_cast.fraction - 0.125).abs() < 1.0e-5);
+        assert!((transformed_cast.distance - 0.5).abs() < 1.0e-5);
+        assert_eq!(transformed_cast.normal, Vec3::NEG_X);
 
         // A huge grid has only its upper XYZ root octant marked solid. Queries
         // in the lower empty region must reject that subtree from its node AABB

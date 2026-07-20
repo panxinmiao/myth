@@ -40,7 +40,7 @@ getrandom = { workspace = true }
 default = []
 deadlock_detection = ["parking_lot/deadlock_detection"]
 3dgs = []
-gaussian-voxel = ["3dgs"]
+3dgs-voxel = ["3dgs"]
 
 [lints]
 workspace = true

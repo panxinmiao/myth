@@ -63,10 +63,10 @@ deadlock_detection = [
 gltf = ["dep:gltf"]
 gltf-meshopt = ["gltf", "dep:meshopt"]
 http = ["dep:ehttp", "dep:url"]
-gaussian-npz = ["3dgs", "dep:zip"]
-gaussian-spz = ["3dgs", "dep:zstd"]
-gaussian-sog = ["3dgs", "dep:zip", "dep:web-time"]
-gaussian-voxel = ["3dgs", "myth_resources/gaussian-voxel"]
+3dgs-npz = ["3dgs", "dep:zip"]
+3dgs-spz = ["3dgs", "dep:zstd"]
+3dgs-sog = ["3dgs", "dep:zip", "dep:web-time"]
+3dgs-voxel = ["3dgs", "myth_resources/3dgs-voxel", "dep:zip"]
 
 [lints]
 workspace = true

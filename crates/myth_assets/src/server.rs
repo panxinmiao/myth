@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
 
-#[cfg(feature = "gaussian-sog")]
+#[cfg(feature = "3dgs-sog")]
 use crate::gaussian_stream::{
     GaussianStreamLodDemand, GaussianStreamManager, GaussianStreamSnapshot, run_chunk_job,
     run_manifest_job,
@@ -25,7 +25,7 @@ use myth_resources::texture::Texture;
 #[cfg(feature = "3dgs")]
 use myth_resources::{GaussianAssetHandle, GaussianCloudHandle};
 use myth_resources::{GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle};
-#[cfg(feature = "gaussian-voxel")]
+#[cfg(feature = "3dgs-voxel")]
 use myth_resources::{VoxelCollisionAsset, VoxelCollisionHandle};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -85,7 +85,7 @@ struct GaussianLoadEvent {
 }
 
 /// Completed voxel collision companion load event.
-#[cfg(feature = "gaussian-voxel")]
+#[cfg(feature = "3dgs-voxel")]
 struct VoxelCollisionLoadEvent {
     handle: VoxelCollisionHandle,
     source: String,
@@ -183,7 +183,7 @@ struct LoadingPipeline {
     prefab_channel: LoadingChannel<PrefabLoadEvent>,
     #[cfg(feature = "3dgs")]
     gaussian_channel: LoadingChannel<GaussianLoadEvent>,
-    #[cfg(feature = "gaussian-voxel")]
+    #[cfg(feature = "3dgs-voxel")]
     voxel_collision_channel: LoadingChannel<VoxelCollisionLoadEvent>,
     stats: LoadingStats,
 }
@@ -234,9 +234,9 @@ pub struct AssetServer {
     pub prefabs: Arc<AssetStorage<PrefabHandle, SharedPrefab>>,
     #[cfg(feature = "3dgs")]
     pub gaussian_clouds: Arc<AssetStorage<GaussianCloudHandle, GaussianAsset>>,
-    #[cfg(feature = "gaussian-voxel")]
+    #[cfg(feature = "3dgs-voxel")]
     pub voxel_collisions: Arc<AssetStorage<VoxelCollisionHandle, VoxelCollisionAsset>>,
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     gaussian_streams: Arc<GaussianStreamManager>,
 
     pub sss_registry: Arc<RwLock<SssRegistry>>,
@@ -287,9 +287,9 @@ impl AssetServer {
             prefabs: Arc::new(AssetStorage::new()),
             #[cfg(feature = "3dgs")]
             gaussian_clouds: Arc::new(AssetStorage::new()),
-            #[cfg(feature = "gaussian-voxel")]
+            #[cfg(feature = "3dgs-voxel")]
             voxel_collisions: Arc::new(AssetStorage::new()),
-            #[cfg(feature = "gaussian-sog")]
+            #[cfg(feature = "3dgs-sog")]
             gaussian_streams: Arc::new(GaussianStreamManager::new()),
 
             sss_registry: Arc::new(RwLock::new(SssRegistry::new())),
@@ -299,7 +299,7 @@ impl AssetServer {
                 prefab_channel: LoadingChannel::new(),
                 #[cfg(feature = "3dgs")]
                 gaussian_channel: LoadingChannel::new(),
-                #[cfg(feature = "gaussian-voxel")]
+                #[cfg(feature = "3dgs-voxel")]
                 voxel_collision_channel: LoadingChannel::new(),
                 stats: LoadingStats::new(),
             }),
@@ -671,7 +671,7 @@ impl AssetServer {
     /// The underlying I/O and parse run on a background task and completed
     /// loads are promoted by [`process_loading_events`](Self::process_loading_events).
     /// Duplicate requests for the same URI return the same handle.
-    #[cfg(feature = "gaussian-npz")]
+    #[cfg(feature = "3dgs-npz")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn load_gaussian_npz(&self, source: impl AssetSource) -> GaussianCloudHandle {
         let source = OwnedAssetSource::new(&source);
@@ -705,7 +705,7 @@ impl AssetServer {
     /// The underlying I/O and parse run on a background task and completed
     /// loads are promoted by [`process_loading_events`](Self::process_loading_events).
     /// Duplicate requests for the same URI return the same handle.
-    #[cfg(feature = "gaussian-spz")]
+    #[cfg(feature = "3dgs-spz")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn load_gaussian_spz(&self, source: impl AssetSource) -> GaussianCloudHandle {
         let source = OwnedAssetSource::new(&source);
@@ -746,10 +746,11 @@ impl AssetServer {
     /// Loads a PlayCanvas/SplatTransform 1.1 voxel collision companion,
     /// returning a handle immediately.
     ///
-    /// `source` names the `.voxel.json`; the sibling `.voxel.bin` is resolved
-    /// by the loader. Duplicate requests for the same metadata URI share one
+    /// `source` may name a `.voxel.json`, whose sibling `.voxel.bin` is
+    /// resolved by the loader, or a `.voxel.zip` containing exactly one
+    /// same-stem pair. Duplicate requests for the same source URI share one
     /// background load and storage slot.
-    #[cfg(feature = "gaussian-voxel")]
+    #[cfg(feature = "3dgs-voxel")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn load_voxel_collision(&self, source: impl AssetSource) -> VoxelCollisionHandle {
         let source = OwnedAssetSource::new(&source);
@@ -782,7 +783,7 @@ impl AssetServer {
     /// The underlying I/O and decode run on a background task and completed
     /// loads are promoted by [`process_loading_events`](Self::process_loading_events).
     /// Duplicate requests for the same URI return the same handle.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn load_gaussian_sog(&self, source: impl AssetSource) -> GaussianCloudHandle {
         let source = OwnedAssetSource::new(&source);
@@ -835,7 +836,7 @@ impl AssetServer {
     }
 
     /// Returns the immutable runtime view of a Streamed SOG source.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     #[must_use]
     pub fn gaussian_stream_snapshot(
         &self,
@@ -845,7 +846,7 @@ impl AssetServer {
     }
 
     /// Replaces the renderer demand set for `epoch` with aggregated leaf/LOD requests.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     #[must_use]
     pub fn submit_gaussian_stream_demands(
         &self,
@@ -860,7 +861,7 @@ impl AssetServer {
     ///
     /// Call this once per render frame even when no streamed sources are
     /// visible, then submit every visible source with the same `epoch`.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     #[must_use]
     pub fn begin_gaussian_stream_demand_epoch(&self, epoch: u64) -> bool {
         self.gaussian_streams.begin_demand_epoch(epoch)
@@ -912,7 +913,7 @@ impl AssetServer {
     ///
     /// This is called automatically by the engine's `Engine::update` each frame.
     pub fn process_loading_events(&self) {
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         self.prune_gaussian_streams();
 
         // Drain image completions.
@@ -962,7 +963,7 @@ impl AssetServer {
             self.finish_background_load();
         }
 
-        #[cfg(feature = "gaussian-voxel")]
+        #[cfg(feature = "3dgs-voxel")]
         while let Ok(event) = self.loading.voxel_collision_channel.rx.try_recv() {
             match event.result {
                 Ok(collision) => {
@@ -979,7 +980,7 @@ impl AssetServer {
             self.finish_background_load();
         }
 
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         {
             let update = self.gaussian_streams.update();
             for job in update.jobs {
@@ -1006,7 +1007,7 @@ impl AssetServer {
         }
     }
 
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     fn prune_gaussian_streams(&self) {
         let tracked = self
             .gaussian_streams
@@ -1186,7 +1187,7 @@ impl AssetServer {
 
     /// Asynchronously loads a compressed 3D Gaussian splatting cloud from a `.npz`
     /// and waits for it to finish parsing.
-    #[cfg(feature = "gaussian-npz")]
+    #[cfg(feature = "3dgs-npz")]
     pub async fn load_gaussian_npz_async(
         &self,
         source: impl AssetSource,
@@ -1198,7 +1199,7 @@ impl AssetServer {
 
     /// Asynchronously loads an SPZ v4 3D Gaussian splatting cloud from a `.spz`
     /// and waits for it to finish parsing.
-    #[cfg(feature = "gaussian-spz")]
+    #[cfg(feature = "3dgs-spz")]
     pub async fn load_gaussian_spz_async(
         &self,
         source: impl AssetSource,
@@ -1210,7 +1211,7 @@ impl AssetServer {
 
     /// Asynchronously loads an official PlayCanvas SOG v2 asset and waits
     /// for it to finish decoding.
-    #[cfg(feature = "gaussian-sog")]
+    #[cfg(feature = "3dgs-sog")]
     pub async fn load_gaussian_sog_async(
         &self,
         source: impl AssetSource,
@@ -1222,7 +1223,7 @@ impl AssetServer {
 
     /// Asynchronously loads a voxel collision companion and waits for it to
     /// become available in [`Self::voxel_collisions`].
-    #[cfg(feature = "gaussian-voxel")]
+    #[cfg(feature = "3dgs-voxel")]
     pub async fn load_voxel_collision_async(
         &self,
         source: impl AssetSource,
@@ -1714,7 +1715,7 @@ impl AssetServer {
         }
     }
 
-    #[cfg(feature = "gaussian-voxel")]
+    #[cfg(feature = "3dgs-voxel")]
     async fn wait_for_voxel_collision(&self, handle: VoxelCollisionHandle) -> Result<()> {
         loop {
             self.process_loading_events();

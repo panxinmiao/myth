@@ -1598,7 +1598,7 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.resource_manager.frame_index(),
                 f64::from(self.ctx.frame_time.time),
             ));
-        #[cfg(feature = "gaussian-sog")]
+        #[cfg(feature = "3dgs-sog")]
         let _ = self
             .ctx
             .assets

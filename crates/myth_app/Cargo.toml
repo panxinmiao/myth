@@ -20,6 +20,7 @@ myth_assets    = { workspace = true }
 myth_render    = { workspace = true }
 
 glam = { workspace = true }
+bitflags = { workspace = true }
 log = { workspace = true }
 raw-window-handle = { workspace = true }
 pollster = { workspace = true }
@@ -46,6 +47,7 @@ getrandom = { workspace = true }
 default = []
 winit = ["dep:winit"]
 advanced_noise = ["myth_render/advanced_noise"]
+3dgs-voxel = ["myth_resources/3dgs-voxel"]
 
 [lints]
 workspace = true
