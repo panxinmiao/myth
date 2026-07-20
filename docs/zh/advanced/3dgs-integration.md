@@ -1,6 +1,6 @@
 # 3D Gaussian Splatting (3DGS) Hybrid Rendering
 
-Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR 管线。当前版本提供分页、编码感知的静态 Gaussian 管线，并以 PlayCanvas / SuperSplat 的 SOG v2 生态作为首个兼容目标。
+Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR 管线。当前版本提供分页、编码感知并具有持久 GPU source-page 驻留的静态 Gaussian 管线，以 PlayCanvas / SuperSplat 的 SOG v2 生态作为首个兼容目标。
 
 ## 1. Enabling the 3DGS Feature
 
@@ -85,7 +85,7 @@ let handle = engine.assets.gaussian_assets().add(asset);
 
 SPZ v4 的官方 SH degree 4 文件可以加载，但当前 Myth shader 最高计算 degree 3，因此加载器会发出警告并省略最高的 `l=4` band；其余 degree 0–3 数据保持不变。
 
-默认页面包含最多 65,536 splats。渲染器为每个 encoding 选择对应的 GPU preprocess，在 GPU 上重建 quaternion、scale、covariance 和外观数据。一个场景实例的全部页面 append 到同一个 active workset，再统一排序并绘制一次；页面不会各自排序或独立混合。
+默认页面包含最多 65,536 splats。渲染器为每个 encoding 选择对应的 GPU preprocess，在 GPU 上重建 quaternion、scale、covariance 和外观数据。一个场景实例本帧可用的驻留页面 append 到同一个 active workset，再统一排序并绘制一次；页面不会各自排序或独立混合。满足设备限制的 fully-active indexed `MythPackedV1` 小资产可把多个 CPU 页面合并成一个物理 GPU 上传/驻留单元，以保留快速路径。
 
 原始展开的 `GaussianCloud`/`LegacyExpanded` 只用于显式的程序化兼容、参考展开和 conformance 工具。`GaussianAsset::expand_for_reference()` 会重新生成完整的约 128 B/splat CPU 结构，成本很高，不应放在正常加载或渲染路径中。
 
@@ -95,15 +95,28 @@ SPZ v4 的官方 SH degree 4 文件可以加载，但当前 Myth shader 最高�
 
 渲染器另有**逐实例 active workset budget**：当前默认 native 400 万、WASM 200 万 splats，并会受设备 storage-buffer 能力进一步约束。它限制一帧内 preprocess、排序和绘制的数量，不限制资产能够解析的点数；超过预算的紧凑资产会确定性地选取均匀子集。
 
-::: warning 当前仍是静态完整驻留
-分页已经让 source upload 不再依赖单个巨型展开 buffer，但当前资产首次用于渲染时仍会上传并缓存全部 source pages。按相机请求页面、eviction、跨帧上传预算、LOD 选择和父节点回退尚未实现，因此 active workset budget 只降低每帧 scratch 与排序成本，并不等同于 out-of-core source residency。
+::: info 静态页面驻留不等于 Streamed SOG
+可见实例的 source pages 会按页面中心到相机的距离近优先请求，缺页受跨帧上传预算约束；预算推迟的页面本帧不参与 preprocess，并在后续成功提交的帧中继续补齐。当前只有 instance visibility gate，没有 page-frustum culling、projected-error LOD 或父节点回退。CPU 仍完整持有静态 `GaussianAsset`，可见资产的全部页面最终仍会被请求。
 :::
+
+`RendererSettings::gaussian_residency` 提供两个独立配置：持久 compact GPU source buffer 的 soft budget，以及每提交帧的 source upload byte budget。默认值如下：
+
+| 目标 | GPU source soft budget | 每提交帧 upload budget |
+| --- | ---: | ---: |
+| Native | 512 MiB | 64 MiB |
+| WASM | 192 MiB | 16 MiB |
+
+第一个合法上传单元即使大于逐帧 byte budget 也允许前进，避免大页面永久停滞。经过时间的 TTL 始终会回收过期单元；另外，超过 soft high watermark 后，确定性 LRU 会向 75% low watermark 驱逐本次提交未使用的驻留单元。当前 submitted working set 不会为满足 soft budget 而被丢弃，因此可能暂时处于 over-budget 状态。共享 SH table、SOG codebook/palette 的物理 buffer 只计算一次 source bytes。
+
+驻留变更是提交事务：source replacement、upload、last-used age、eviction 和统计只在 queue submission 成功后发布，放弃的 graph attempt 或失败的 surface acquisition 不会污染持久状态。`Renderer::gaussian_residency_stats()` 可读取最近一次成功提交的 resident/requested/miss/uploaded/deferred/evicted residency units 与 source bytes。一个单元通常对应一个 CPU 页面；fully-active indexed `MythPackedV1` 会把多个 CPU 页面合并为一个单元。resident/evicted bytes 是物理 buffer 去重后的精确值，request/miss/upload/deferred bytes 是预算计费估算；这些统计不包含输入 archive、解码峰值、allocator slack 或 transient active workset。
+
+Gaussian scene instance 的 handle、visibility 和 world matrix 由 `PersistentRenderWorld` 根据 Scene mutation 增量维护，并随 dormant scene domain 保留。因此没有 mutation 的静态暖帧不再扫描 `scene.gaussian_clouds`；Scene 仍是唯一权威，RenderWorld 不持有 Gaussian 资产内容或版本。
 
 ## 5. SOG v2 兼容边界
 
 当前静态 SOG v2 加载器验证元数据版本、流尺寸、调色板与索引范围，解码 means，并让 rotation、scale、opacity、SH 和 antialias 设置进入紧凑的 `SogV2Native` 资产。自包含 `.sog` 必须实际包含所有引用流；未打包 metadata 只接受安全相对路径，不跟随绝对 URL 或 bundle 缺失项的外部回退。
 
-官方 **Streamed SOG** 并不是“把静态 SOG 全部下载后再加载”。它还包含 LOD manifest、层级树、节点范围请求、缓存与驻留状态，将作为独立的流式资产生命周期实现。当前 `gaussian-sog` 不宣称支持这部分能力。
+官方 **Streamed SOG** 并不是“把静态 SOG 全部下载后再加载”。当前 `gaussian-sog` 只复用静态格式解码和已落地的 GPU 页面驻留；它尚未实现 `lod-meta.json`、层级树、range/subresource fetch、请求取消/重试/去重、CPU 节点缓存、空间节点选择或 LOD/父节点回退。这些能力将在独立的流式资产生命周期中实现。
 
 ## 6. 混合渲染管线
 

@@ -10,7 +10,11 @@ use bitflags::bitflags;
 use myth_assets::storage::AssetEntry;
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
 use myth_resources::BoundingBox;
+#[cfg(feature = "3dgs")]
+use myth_resources::GaussianCloudHandle;
 use myth_resources::material::Material;
+#[cfg(feature = "3dgs")]
+use myth_scene::Scene;
 use myth_scene::{
     NodeHandle, SceneFullRebuildReasons, SceneMutation, SceneMutationBatch, SceneMutationCursor,
     SceneMutationFlags,
@@ -18,6 +22,8 @@ use myth_scene::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::Key;
 
+#[cfg(feature = "3dgs")]
+use super::extracted::ExtractedGaussianInstance;
 use super::extracted::{
     ExtractedRenderItem, MaterialClassification, capture_coherent_material_facts,
 };
@@ -236,6 +242,8 @@ struct RenderWorldDomain {
     gpu_facts_complete: bool,
     geometry_asset_epoch: u64,
     material_asset_epoch: u64,
+    #[cfg(feature = "3dgs")]
+    gaussian_instances: Vec<ExtractedGaussianInstance>,
     node_to_source: FxHashMap<NodeHandle, ExtractedSourceId>,
     contributions: Vec<ItemSynopsisContribution>,
     geometry_ref_counts: FxHashMap<GeometryHandle, u32>,
@@ -271,6 +279,8 @@ impl RenderWorldDomain {
             gpu_facts_complete: false,
             geometry_asset_epoch: 0,
             material_asset_epoch: 0,
+            #[cfg(feature = "3dgs")]
+            gaussian_instances: Vec::new(),
             node_to_source: FxHashMap::default(),
             contributions: Vec::new(),
             geometry_ref_counts: FxHashMap::default(),
@@ -478,6 +488,55 @@ impl RenderWorldDomain {
     #[inline]
     pub(crate) fn source_for_node(&self, node: NodeHandle) -> Option<ExtractedSourceId> {
         self.node_to_source.get(&node).copied()
+    }
+
+    #[cfg(feature = "3dgs")]
+    fn rebuild_gaussian_instances(&mut self, scene: &Scene) {
+        self.gaussian_instances.clear();
+        self.gaussian_instances.reserve(scene.gaussian_clouds.len());
+        self.gaussian_instances
+            .extend(
+                scene
+                    .gaussian_clouds
+                    .iter()
+                    .filter_map(|(node_handle, &cloud_handle)| {
+                        gaussian_instance(scene, node_handle, cloud_handle)
+                    }),
+            );
+        self.gaussian_instances
+            .sort_unstable_by_key(|instance| node_order(instance.node_handle));
+    }
+
+    #[cfg(feature = "3dgs")]
+    fn update_gaussian_instances(
+        &mut self,
+        scene: &Scene,
+        changed_nodes: &[(NodeHandle, SceneMutationFlags)],
+    ) {
+        for &(node_handle, flags) in changed_nodes {
+            if !flags.intersects(SceneMutationFlags::TRANSFORM | SceneMutationFlags::RENDERABLE) {
+                continue;
+            }
+
+            let index = self
+                .gaussian_instances
+                .binary_search_by_key(&node_order(node_handle), |instance| {
+                    node_order(instance.node_handle)
+                });
+            let next = scene
+                .gaussian_clouds
+                .get(node_handle)
+                .copied()
+                .and_then(|cloud_handle| gaussian_instance(scene, node_handle, cloud_handle));
+            match (index, next) {
+                (Ok(index), Some(next)) => self.gaussian_instances[index] = next,
+                (Ok(index), None) => {
+                    self.gaussian_instances.remove(index);
+                }
+                (Err(index), Some(next)) => self.gaussian_instances.insert(index, next),
+                (Err(_), None) => {}
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1062,6 +1121,18 @@ impl RenderWorldDomain {
         records
             .capacity()
             .saturating_mul(std::mem::size_of::<ExtractedRenderItem>())
+            .saturating_add({
+                #[cfg(feature = "3dgs")]
+                {
+                    self.gaussian_instances
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<ExtractedGaussianInstance>())
+                }
+                #[cfg(not(feature = "3dgs"))]
+                {
+                    0
+                }
+            })
             .saturating_add(
                 self.changes
                     .capacity()
@@ -1115,6 +1186,8 @@ impl RenderWorldDomain {
         self.material_ref_counts.shrink_to_fit();
         self.geometry_stamps.shrink_to_fit();
         self.material_stamps.shrink_to_fit();
+        #[cfg(feature = "3dgs")]
+        self.gaussian_instances.shrink_to_fit();
         self.mutation_scratch.shrink_to_fit();
         // Journal contents and revisions remain unchanged: shrinking backing
         // storage is safe, clearing it here would silently lose an abandoned
@@ -1127,7 +1200,18 @@ impl RenderWorldDomain {
     }
 
     fn retained_storage_underutilized(&self) -> bool {
-        vec_underutilized(&self.contributions)
+        let gaussian_underutilized = {
+            #[cfg(feature = "3dgs")]
+            {
+                vec_underutilized(&self.gaussian_instances)
+            }
+            #[cfg(not(feature = "3dgs"))]
+            {
+                false
+            }
+        };
+        gaussian_underutilized
+            || vec_underutilized(&self.contributions)
             || vec_underutilized(&self.mutation_scratch)
             || vec_underutilized(&self.changes)
             || vec_underutilized(&self.history_sources)
@@ -1288,6 +1372,28 @@ impl PersistentRenderWorld {
     #[inline]
     pub(crate) fn source_for_node(&self, node: NodeHandle) -> Option<ExtractedSourceId> {
         self.active.source_for_node(node)
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[inline]
+    pub(crate) fn gaussian_instances(&self) -> &[ExtractedGaussianInstance] {
+        &self.active.gaussian_instances
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[inline]
+    pub(crate) fn rebuild_gaussian_instances(&mut self, scene: &Scene) {
+        self.active.rebuild_gaussian_instances(scene);
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[inline]
+    pub(crate) fn update_gaussian_instances(
+        &mut self,
+        scene: &Scene,
+        changed_nodes: &[(NodeHandle, SceneMutationFlags)],
+    ) {
+        self.active.update_gaussian_instances(scene, changed_nodes);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1595,6 +1701,21 @@ fn material_authority_stamp(
 #[inline]
 pub(crate) fn node_order(node: NodeHandle) -> u64 {
     node.data().as_ffi()
+}
+
+#[cfg(feature = "3dgs")]
+fn gaussian_instance(
+    scene: &Scene,
+    node_handle: NodeHandle,
+    cloud_handle: GaussianCloudHandle,
+) -> Option<ExtractedGaussianInstance> {
+    let node = scene.nodes.get(node_handle)?;
+    Some(ExtractedGaussianInstance {
+        node_handle,
+        cloud_handle,
+        visible: node.visible,
+        world_matrix: glam::Mat4::from(*node.world_matrix()),
+    })
 }
 
 fn add_contribution(

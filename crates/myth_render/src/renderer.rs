@@ -51,6 +51,8 @@ use crate::pipeline::{
     MultisampleKey, PipelineCache, RenderPipelineId, ShaderCompilationOptions, ShaderManager,
     ShaderSource,
 };
+#[cfg(feature = "3dgs")]
+use crate::settings::GaussianResidencyStats;
 use crate::settings::{
     ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
 };
@@ -413,7 +415,9 @@ impl Renderer {
             mipmap_pass,
 
             #[cfg(feature = "3dgs")]
-            gaussian_splatting_pass: GaussianSplattingFeature::new(),
+            gaussian_splatting_pass: GaussianSplattingFeature::with_residency_policy(
+                self.settings.gaussian_residency,
+            ),
 
             #[cfg(feature = "debug_view")]
             debug_view_pass: DebugViewFeature::new(),
@@ -720,10 +724,6 @@ impl Renderer {
             // is touched for every active camera, so with the same TTL it can
             // never expire while an associated feature history remains live.
             let current_frame = state.resource_manager.frame_index();
-            #[cfg(feature = "3dgs")]
-            let gaussian_clouds = state
-                .gaussian_splatting_pass
-                .garbage_collect(current_frame, TEMPORAL_DOMAIN_TTL_FRAMES);
             let taa_domains = state.taa_pass.garbage_collect(
                 &mut state.history_registry,
                 current_frame,
@@ -749,10 +749,6 @@ impl Renderer {
                     "Temporal GC: retired {taa_domains} TAA, {ssr_domains} SSR, {ssgi_domains} SSGI, and {view_domains} previous-view domains"
                 );
             }
-            #[cfg(feature = "3dgs")]
-            if gaussian_clouds > 0 {
-                log::debug!("Gaussian GC: retired {gaussian_clouds} persistent cloud uploads");
-            }
         }
     }
 
@@ -768,6 +764,18 @@ impl Renderer {
     #[inline]
     pub fn settings(&self) -> &RendererSettings {
         &self.settings
+    }
+
+    /// Returns the last submitted Gaussian source-residency snapshot.
+    ///
+    /// `None` means the renderer has not been initialized. Before the first
+    /// submitted frame, an initialized renderer returns the all-zero snapshot.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn gaussian_residency_stats(&self) -> Option<GaussianResidencyStats> {
+        self.context
+            .as_ref()
+            .map(|state| state.gaussian_splatting_pass.residency_stats())
     }
 
     /// Returns a reference to the init-time configuration.
@@ -835,6 +843,17 @@ impl Renderer {
                 log::info!(
                     "GPU-driven scene-submission policy changed to {:?}",
                     self.settings.gpu_driven
+                );
+            }
+
+            #[cfg(feature = "3dgs")]
+            if old.gaussian_residency != self.settings.gaussian_residency {
+                state
+                    .gaussian_splatting_pass
+                    .set_residency_policy(self.settings.gaussian_residency);
+                log::info!(
+                    "Gaussian residency policy changed to {:?}",
+                    self.settings.gaussian_residency
                 );
             }
         }
@@ -2505,12 +2524,20 @@ mod tests {
         scene.add_gaussian_cloud("extract-only-b", cloud);
         let camera = make_camera();
 
+        drop(
+            renderer
+                .begin_frame(&mut scene, camera, &assets, FrameTime::default())
+                .expect("Gaussian extraction frame must exist"),
+        );
+
         let state = renderer.context.as_mut().expect("renderer state missing");
         assert!(state.gaussian_splatting_pass.cache_is_empty());
-        let extract =
-            state
-                .gaussian_splatting_pass
-                .extract(&scene, &assets, &camera, &state.wgpu_ctx.device);
+        let extract = state.gaussian_splatting_pass.extract(
+            &state.render_frame.extracted_scene,
+            &assets,
+            &camera,
+            &state.wgpu_ctx.device,
+        );
 
         let extract = extract.expect("the visible loaded cloud must be extracted");
         assert_eq!(
@@ -2547,17 +2574,17 @@ mod tests {
 
     #[cfg(feature = "3dgs")]
     #[test]
-    fn gaussian_live_cache_reuses_replaces_and_retires_exact_resources() {
+    fn gaussian_residency_reuses_metadata_and_replaces_exact_resources() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
         let cloud = assets.gaussian_clouds.add(tiny_gaussian_cloud());
         let mut scene = Scene::new();
-        scene.add_gaussian_cloud("live-cache", cloud);
+        let cloud_node = scene.add_gaussian_cloud("live-cache", cloud);
         let camera = make_camera();
 
         render_frame(&mut renderer, &mut scene, camera, &assets, 0);
 
-        let (first_static, first_cloud, first_last_used) = {
+        let (first_static, first_cloud) = {
             let state = renderer.context.as_ref().expect("renderer state missing");
             assert!(graph_contains_pass(state, "GS_Compute"));
             assert!(graph_contains_pass(state, "GS_Render"));
@@ -2572,22 +2599,25 @@ mod tests {
                     .all(Option::is_none),
                 "exact-version asset owners must be released after live prepare"
             );
+            assert_eq!(
+                renderer
+                    .gaussian_residency_stats()
+                    .unwrap()
+                    .uploaded_units(),
+                1
+            );
             (
                 state.gaussian_splatting_pass.static_cache_identity(),
                 state
                     .gaussian_splatting_pass
                     .cloud_cache_identity(cloud)
                     .expect("live prepare must upload the cloud"),
-                state
-                    .gaussian_splatting_pass
-                    .cloud_last_used_frame(cloud)
-                    .expect("live cloud must record its frame"),
             )
         };
 
         render_frame(&mut renderer, &mut scene, camera, &assets, 1);
 
-        let second_last_used = {
+        {
             let state = renderer.context.as_ref().expect("renderer state missing");
             assert_eq!(
                 state.gaussian_splatting_pass.static_cache_identity(),
@@ -2599,12 +2629,10 @@ mod tests {
                 Some(first_cloud),
                 "a stable asset version must reuse both persistent cloud buffers"
             );
-            state
-                .gaussian_splatting_pass
-                .cloud_last_used_frame(cloud)
-                .expect("second live prepare must touch the cloud")
-        };
-        assert!(second_last_used > first_last_used);
+        }
+        let warm_stats = renderer.gaussian_residency_stats().unwrap();
+        assert_eq!(warm_stats.cache_miss_units(), 0);
+        assert_eq!(warm_stats.uploaded_units(), 0);
 
         let metadata_only = assets
             .gaussian_clouds
@@ -2626,51 +2654,64 @@ mod tests {
             (first_cloud.1, first_cloud.2),
             "metadata-only replacement must reuse encoded source GPU buffers"
         );
+        assert_eq!(
+            renderer
+                .gaussian_residency_stats()
+                .unwrap()
+                .uploaded_units(),
+            0
+        );
 
         assets
             .gaussian_clouds
             .insert_ready(cloud, tiny_gaussian_cloud());
         assert_eq!(assets.gaussian_clouds.get_version(cloud), Some(1));
         render_frame(&mut renderer, &mut scene, camera, &assets, 3);
-        let state = renderer.context.as_mut().expect("renderer state missing");
-        let replacement = state
+        let replacement = renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
             .gaussian_splatting_pass
             .cloud_cache_identity(cloud)
             .expect("replacement cloud must be uploaded");
         assert_eq!(
-            state.gaussian_splatting_pass.static_cache_identity(),
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .gaussian_splatting_pass
+                .static_cache_identity(),
             first_static
         );
         assert_ne!(
             (replacement.1, replacement.2),
             (first_cloud.1, first_cloud.2),
-            "same handle/version with a new exact asset identity must rebuild cloud buffers"
+            "same handle/version with a new encoded source identity must rebuild cloud buffers"
         );
-        let replacement_last_used = state
-            .gaussian_splatting_pass
-            .cloud_last_used_frame(cloud)
-            .expect("replacement cloud must record its frame");
+        assert_eq!(
+            renderer
+                .gaussian_residency_stats()
+                .unwrap()
+                .uploaded_units(),
+            1
+        );
 
-        const TEST_TTL: u64 = 3;
-        assert_eq!(
-            state
-                .gaussian_splatting_pass
-                .garbage_collect(replacement_last_used + TEST_TTL, TEST_TTL),
-            0,
-            "age == TTL remains live"
-        );
-        assert_eq!(state.gaussian_splatting_pass.cloud_cache_len(), 1);
-        assert_eq!(
-            state
-                .gaussian_splatting_pass
-                .garbage_collect(replacement_last_used + TEST_TTL + 1, TEST_TTL),
-            1,
-            "age == TTL + 1 retires the persistent upload"
-        );
-        assert_eq!(state.gaussian_splatting_pass.cloud_cache_len(), 0);
+        let mut constrained = renderer.settings().clone();
+        constrained.gaussian_residency.gpu_source_budget_bytes = 1;
+        renderer.update_settings(constrained);
+        scene.edit_node(cloud_node).set_visible(false);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 4);
+        let retired = renderer.gaussian_residency_stats().unwrap();
+        assert_eq!(retired.resident_units(), 0);
+        assert_eq!(retired.evicted_units(), 1);
         assert!(
-            state.gaussian_splatting_pass.static_cache_is_initialized(),
-            "cloud TTL must not evict cross-cloud static pipelines"
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .gaussian_splatting_pass
+                .static_cache_is_initialized(),
+            "residency eviction must not discard cross-cloud static pipelines"
         );
     }
 

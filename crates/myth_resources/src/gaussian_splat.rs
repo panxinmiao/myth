@@ -7,13 +7,26 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use half::f16;
 
 use crate::image::ColorSpace;
+
+/// Process-wide identity for one immutable encoded Gaussian source payload.
+static NEXT_GAUSSIAN_SOURCE_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn allocate_gaussian_source_identity() -> u64 {
+    NEXT_GAUSSIAN_SOURCE_IDENTITY
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |identity| {
+            identity.checked_add(1)
+        })
+        .expect("Gaussian source identity space exhausted")
+}
 
 // ─── GPU Structures ────────────────────────────────────────────────────────
 
@@ -950,6 +963,7 @@ impl GaussianPage {
 #[derive(Clone, Debug)]
 pub struct GaussianAsset {
     pages: Arc<[GaussianPage]>,
+    source_identity: u64,
     num_points: usize,
     sh_degree: u32,
     aabb_min: Vec3,
@@ -1017,6 +1031,7 @@ impl GaussianAsset {
 
         Ok(Self {
             pages: pages.into(),
+            source_identity: allocate_gaussian_source_identity(),
             num_points,
             sh_degree,
             aabb_min,
@@ -1089,14 +1104,16 @@ impl GaussianAsset {
         &self.pages
     }
 
-    /// Returns a weak identity token for the immutable encoded page storage.
+    /// Returns the process-wide identity of the immutable encoded source.
     ///
-    /// Runtime caches can use [`Weak::ptr_eq`] to distinguish a metadata-only
-    /// asset replacement from a real source-payload replacement without
-    /// retaining the CPU payload after the asset is released.
+    /// Clones and metadata-only replacements preserve this value. Constructing
+    /// an asset from a different page payload allocates a new value, allowing
+    /// renderer caches to distinguish source replacement without retaining the
+    /// CPU pages or depending on their concrete container type.
+    #[inline]
     #[must_use]
-    pub fn page_storage_identity(&self) -> Weak<[GaussianPage]> {
-        Arc::downgrade(&self.pages)
+    pub const fn source_identity(&self) -> u64 {
+        self.source_identity
     }
 
     /// Total number of source splats across all pages.
@@ -1149,6 +1166,7 @@ impl GaussianAsset {
         validate_asset_settings(settings)?;
         Ok(Self {
             pages: Arc::clone(&self.pages),
+            source_identity: self.source_identity,
             num_points: self.num_points,
             sh_degree: self.sh_degree,
             aabb_min: self.aabb_min,
@@ -1751,6 +1769,7 @@ mod runtime_asset_tests {
             unreachable!();
         };
         assert!(Arc::ptr_eq(original.sh_table(), replacement.sh_table()));
+        assert_eq!(updated.source_identity(), asset.source_identity());
         assert_eq!(updated.settings().color_space, ColorSpace::Linear);
         assert_eq!(
             updated.resident_source_bytes(),

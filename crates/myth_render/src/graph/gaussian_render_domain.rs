@@ -1,0 +1,1153 @@
+//! Submission-transactional GPU residency for Gaussian asset pages.
+//!
+//! The domain is owned by the renderer rather than by one render graph. A graph
+//! attempt works against an overlay and publishes it only after queue submission
+//! succeeds. This keeps retries and abandoned surface-acquire attempts from
+//! aging, replacing, or evicting persistent GPU data.
+
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
+
+use crate::core::gpu::Tracked;
+use myth_resources::{GaussianCloudHandle, GaussianPageId};
+use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
+use slotmap::Key;
+use smallvec::SmallVec;
+
+/// Physical source decoder selected by the Gaussian preprocess pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub(crate) enum GaussianSourceKind {
+    LegacyExpanded = 0,
+    MythPackedV1 = 1,
+    SogV2Native = 2,
+}
+
+impl GaussianSourceKind {
+    pub(crate) const ALL: [Self; 3] = [Self::LegacyExpanded, Self::MythPackedV1, Self::SogV2Native];
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Identity of a format-native table that may be shared by several pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GaussianSharedTableIdentity {
+    pub(crate) source_kind: GaussianSourceKind,
+    pub(crate) source_pointer: usize,
+}
+
+/// Persistent compact GPU payload for one independently resident source page.
+#[derive(Clone)]
+pub(crate) struct GaussianGpuPage {
+    pub(crate) source_kind: GaussianSourceKind,
+    pub(crate) point_count: u32,
+    pub(crate) source_points: Arc<Tracked<wgpu::Buffer>>,
+    pub(crate) source_tables: Arc<Tracked<wgpu::Buffer>>,
+    pub(crate) source_points_size: u64,
+    pub(crate) source_tables_size: u64,
+    pub(crate) shared_table_identity: Option<GaussianSharedTableIdentity>,
+}
+
+/// Stable identity of one physical GPU buffer retained by the residency domain.
+///
+/// Callers should use the identity assigned by their GPU resource wrapper. The
+/// same identifier and byte size may be charged by several pages when, for
+/// example, they share one SOG codebook buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct GaussianPhysicalBufferId(u64);
+
+impl GaussianPhysicalBufferId {
+    #[must_use]
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Exact retained-byte charge for a physical GPU buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GaussianPhysicalBufferCharge {
+    pub(crate) id: GaussianPhysicalBufferId,
+    pub(crate) bytes: u64,
+}
+
+impl GaussianPhysicalBufferCharge {
+    #[must_use]
+    pub(crate) const fn new(id: GaussianPhysicalBufferId, bytes: u64) -> Self {
+        Self { id, bytes }
+    }
+}
+
+/// Residency and upload limits for the Gaussian renderer-owned domain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedGaussianResidencyPolicy {
+    pub(crate) high_water_bytes: u64,
+    pub(crate) low_water_bytes: u64,
+    pub(crate) upload_bytes_per_attempt: u64,
+    pub(crate) upload_pages_per_attempt: u32,
+    pub(crate) unused_seconds_ttl: f64,
+}
+
+impl ResolvedGaussianResidencyPolicy {
+    #[must_use]
+    pub(crate) const fn new(
+        high_water_bytes: u64,
+        low_water_bytes: u64,
+        upload_bytes_per_attempt: u64,
+        upload_pages_per_attempt: u32,
+        unused_seconds_ttl: f64,
+    ) -> Self {
+        assert!(
+            low_water_bytes <= high_water_bytes,
+            "Gaussian residency low watermark must not exceed its high watermark"
+        );
+        assert!(
+            unused_seconds_ttl >= 0.0,
+            "Gaussian residency TTL must be non-negative"
+        );
+        Self {
+            high_water_bytes,
+            low_water_bytes,
+            upload_bytes_per_attempt,
+            upload_pages_per_attempt,
+            unused_seconds_ttl,
+        }
+    }
+}
+
+impl Default for ResolvedGaussianResidencyPolicy {
+    fn default() -> Self {
+        Self::from(crate::settings::GaussianResidencyPolicy::default())
+    }
+}
+
+impl From<crate::settings::GaussianResidencyPolicy> for ResolvedGaussianResidencyPolicy {
+    fn from(policy: crate::settings::GaussianResidencyPolicy) -> Self {
+        let high_water_bytes = policy.gpu_source_budget_bytes;
+        let low_water_bytes = high_water_bytes.saturating_mul(3) / 4;
+        #[cfg(target_arch = "wasm32")]
+        let (upload_pages_per_attempt, unused_seconds_ttl) = (64, 3.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (upload_pages_per_attempt, unused_seconds_ttl) = (256, 5.0);
+        Self::new(
+            high_water_bytes,
+            low_water_bytes,
+            policy.upload_budget_bytes_per_frame,
+            upload_pages_per_attempt,
+            unused_seconds_ttl,
+        )
+    }
+}
+
+/// Statistics from the last submitted Gaussian residency transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GaussianResidencyTelemetry {
+    pub(crate) frame: u64,
+    pub(crate) resident_pages: u64,
+    pub(crate) resident_bytes: u64,
+    pub(crate) requested_pages: u64,
+    pub(crate) requested_bytes: u64,
+    pub(crate) missing_pages: u64,
+    pub(crate) missing_bytes: u64,
+    pub(crate) uploaded_pages: u64,
+    pub(crate) uploaded_bytes: u64,
+    pub(crate) evicted_pages: u64,
+    pub(crate) evicted_bytes: u64,
+    pub(crate) over_budget: bool,
+}
+
+/// Whether an observed source can reuse its committed page residency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GaussianSourceObservation {
+    Reused,
+    Replacement,
+}
+
+/// Result of requesting one page for the current graph attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GaussianPageRequest<P> {
+    /// The page is resident; the cloned payload is safe to use this attempt.
+    Resident(P),
+    /// The upload budget reserved this missing page.
+    UploadAllowed { upload_bytes: u64 },
+    /// Another request in this attempt owns the upload reservation.
+    ///
+    /// The caller must not upload a duplicate. A later attempt will observe
+    /// the page after the owner publishes and this transaction is submitted.
+    PendingUpload,
+    /// The page is missing and this attempt's upload budget is exhausted.
+    Deferred,
+}
+
+/// Invalid publication of a page payload into an attempt overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GaussianPagePublishError {
+    UnobservedSource,
+    UploadNotReserved,
+    AlreadyPublished,
+    InvalidChargeCount,
+    ZeroByteCharge,
+    DuplicatePhysicalBuffer,
+}
+
+impl fmt::Display for GaussianPagePublishError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::UnobservedSource => "Gaussian page source was not observed by this attempt",
+            Self::UploadNotReserved => "Gaussian page upload was not reserved by this attempt",
+            Self::AlreadyPublished => "Gaussian page was already published by this attempt",
+            Self::InvalidChargeCount => "Gaussian page must charge one or two physical buffers",
+            Self::ZeroByteCharge => "Gaussian physical buffer charge must be non-zero",
+            Self::DuplicatePhysicalBuffer => {
+                "Gaussian page cannot charge the same physical buffer twice"
+            }
+        })
+    }
+}
+
+/// Failure to publish one graph attempt after queue submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GaussianAttemptCommitError {
+    StaleAttempt,
+    NonMonotonicFrame,
+    PhysicalBufferSizeMismatch {
+        id: GaussianPhysicalBufferId,
+        resident_bytes: u64,
+        attempted_bytes: u64,
+    },
+}
+
+impl fmt::Display for GaussianAttemptCommitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleAttempt => {
+                formatter.write_str("Gaussian residency changed after this graph attempt began")
+            }
+            Self::NonMonotonicFrame => formatter
+                .write_str("Gaussian residency attempts must commit in non-decreasing frame order"),
+            Self::PhysicalBufferSizeMismatch {
+                id,
+                resident_bytes,
+                attempted_bytes,
+            } => write!(
+                formatter,
+                "Gaussian physical buffer {} was charged as both {resident_bytes} and {attempted_bytes} bytes",
+                id.get()
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PageKey {
+    source: GaussianCloudHandle,
+    page: GaussianPageId,
+}
+
+#[derive(Clone)]
+struct ResidentPage<P> {
+    payload: P,
+    charges: SmallVec<[GaussianPhysicalBufferCharge; 2]>,
+    last_submitted_use_frame: u64,
+    last_submitted_use_seconds: f64,
+}
+
+struct ResidentSource<P> {
+    identity: u64,
+    version: u32,
+    last_submitted_observation_seconds: f64,
+    pages: FxHashMap<GaussianPageId, ResidentPage<P>>,
+}
+
+#[derive(Clone, Copy)]
+struct PhysicalBufferState {
+    bytes: u64,
+    page_references: u64,
+}
+
+struct DomainState<P> {
+    policy: ResolvedGaussianResidencyPolicy,
+    generation: u64,
+    last_committed_frame: Option<u64>,
+    residency_clock_seconds: f64,
+    last_residency_sample_seconds: Option<f64>,
+    sources: FxHashMap<GaussianCloudHandle, ResidentSource<P>>,
+    physical_buffers: FxHashMap<GaussianPhysicalBufferId, PhysicalBufferState>,
+    resident_pages: u64,
+    resident_bytes: u64,
+    telemetry: GaussianResidencyTelemetry,
+}
+
+impl<P> DomainState<P> {
+    fn retain_charges(&mut self, charges: &[GaussianPhysicalBufferCharge]) {
+        for charge in charges {
+            let buffer = self.physical_buffers.entry(charge.id).or_insert_with(|| {
+                self.resident_bytes = self.resident_bytes.saturating_add(charge.bytes);
+                PhysicalBufferState {
+                    bytes: charge.bytes,
+                    page_references: 0,
+                }
+            });
+            debug_assert_eq!(buffer.bytes, charge.bytes);
+            buffer.page_references = buffer.page_references.saturating_add(1);
+        }
+    }
+
+    fn release_charges(&mut self, charges: &[GaussianPhysicalBufferCharge]) -> u64 {
+        let mut released_bytes = 0u64;
+        for charge in charges {
+            let remove = {
+                let buffer = self
+                    .physical_buffers
+                    .get_mut(&charge.id)
+                    .expect("resident Gaussian page referenced an unknown physical buffer");
+                debug_assert_eq!(buffer.bytes, charge.bytes);
+                buffer.page_references -= 1;
+                buffer.page_references == 0
+            };
+            if remove {
+                let buffer = self
+                    .physical_buffers
+                    .remove(&charge.id)
+                    .expect("checked Gaussian physical buffer disappeared");
+                self.resident_bytes = self.resident_bytes.saturating_sub(buffer.bytes);
+                released_bytes = released_bytes.saturating_add(buffer.bytes);
+            }
+        }
+        released_bytes
+    }
+
+    fn remove_page(&mut self, key: PageKey) -> Option<ResidentPage<P>> {
+        let page = self.sources.get_mut(&key.source)?.pages.remove(&key.page)?;
+        self.resident_pages = self.resident_pages.saturating_sub(1);
+        Some(page)
+    }
+}
+
+/// Cloneable renderer-owned handle to persistent Gaussian page residency.
+pub(crate) struct GaussianRenderDomain<P: Clone> {
+    state: Arc<Mutex<DomainState<P>>>,
+}
+
+impl<P: Clone> Clone for GaussianRenderDomain<P> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<P: Clone> Default for GaussianRenderDomain<P> {
+    fn default() -> Self {
+        Self::new(ResolvedGaussianResidencyPolicy::default())
+    }
+}
+
+impl<P: Clone> GaussianRenderDomain<P> {
+    #[must_use]
+    pub(crate) fn new(policy: ResolvedGaussianResidencyPolicy) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(DomainState {
+                policy,
+                generation: 0,
+                last_committed_frame: None,
+                residency_clock_seconds: 0.0,
+                last_residency_sample_seconds: None,
+                sources: FxHashMap::default(),
+                physical_buffers: FxHashMap::default(),
+                resident_pages: 0,
+                resident_bytes: 0,
+                telemetry: GaussianResidencyTelemetry::default(),
+            })),
+        }
+    }
+
+    /// Starts an isolated graph attempt. Dropping the returned guard aborts it.
+    #[must_use]
+    pub(crate) fn begin_attempt(
+        &self,
+        frame: u64,
+        elapsed_seconds: f64,
+    ) -> GaussianRenderAttempt<P> {
+        let base_generation = self.state.lock().generation;
+        GaussianRenderAttempt {
+            view: GaussianRenderAttemptView {
+                domain: self.clone(),
+                working: Arc::new(Mutex::new(WorkingAttempt {
+                    base_generation,
+                    frame,
+                    elapsed_seconds,
+                    closed: false,
+                    sources: FxHashMap::default(),
+                    requests: FxHashMap::default(),
+                    missing: FxHashSet::default(),
+                    reservations: FxHashMap::default(),
+                    reserved_upload_pages: 0,
+                    reserved_upload_bytes: 0,
+                })),
+            },
+        }
+    }
+
+    /// Changes the desired policy without mutating current residency. Any
+    /// required eviction is applied at the next submitted transaction.
+    pub(crate) fn set_policy(&self, policy: ResolvedGaussianResidencyPolicy) {
+        self.state.lock().policy = policy;
+    }
+
+    #[must_use]
+    pub(crate) fn telemetry(&self) -> GaussianResidencyTelemetry {
+        self.state.lock().telemetry
+    }
+
+    /// Read-only warm-path probe used to skip camera-priority sorting when an
+    /// exact source already has every physical residency unit available.
+    #[must_use]
+    pub(crate) fn source_is_fully_resident(
+        &self,
+        source: GaussianCloudHandle,
+        identity: u64,
+        residency_units: usize,
+    ) -> bool {
+        self.state
+            .lock()
+            .sources
+            .get(&source)
+            .is_some_and(|entry| entry.identity == identity && entry.pages.len() == residency_units)
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn resident_pages(&self) -> u64 {
+        self.state.lock().resident_pages
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        self.state.lock().resident_bytes
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn source_count(&self) -> usize {
+        self.state.lock().sources.len()
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn source_version(&self, source: GaussianCloudHandle) -> Option<u32> {
+        self.state
+            .lock()
+            .sources
+            .get(&source)
+            .map(|entry| entry.version)
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn resident_payload(
+        &self,
+        source: GaussianCloudHandle,
+        page: GaussianPageId,
+    ) -> Option<P> {
+        self.state
+            .lock()
+            .sources
+            .get(&source)?
+            .pages
+            .get(&page)
+            .map(|entry| entry.payload.clone())
+    }
+}
+
+struct WorkingSource<P> {
+    identity: u64,
+    version: u32,
+    reuse_committed: bool,
+    pending_pages: FxHashMap<GaussianPageId, ResidentPage<P>>,
+    touched_pages: FxHashSet<GaussianPageId>,
+}
+
+struct WorkingAttempt<P> {
+    base_generation: u64,
+    frame: u64,
+    elapsed_seconds: f64,
+    closed: bool,
+    sources: FxHashMap<GaussianCloudHandle, WorkingSource<P>>,
+    requests: FxHashMap<PageKey, u64>,
+    missing: FxHashSet<PageKey>,
+    reservations: FxHashMap<PageKey, u64>,
+    reserved_upload_pages: u32,
+    reserved_upload_bytes: u64,
+}
+
+/// Cloneable access to one attempt overlay for extraction and pass preparation.
+pub(crate) struct GaussianRenderAttemptView<P: Clone> {
+    domain: GaussianRenderDomain<P>,
+    working: Arc<Mutex<WorkingAttempt<P>>>,
+}
+
+impl<P: Clone> Clone for GaussianRenderAttemptView<P> {
+    fn clone(&self) -> Self {
+        Self {
+            domain: self.domain.clone(),
+            working: Arc::clone(&self.working),
+        }
+    }
+}
+
+impl<P: Clone> GaussianRenderAttemptView<P> {
+    /// Observes the exact immutable source storage used by this attempt.
+    ///
+    /// Re-observing one handle with a different identity in the same attempt is
+    /// rejected because it would mix asset snapshots inside one submission.
+    pub(crate) fn observe_source(
+        &self,
+        source: GaussianCloudHandle,
+        version: u32,
+        identity: u64,
+    ) -> GaussianSourceObservation {
+        let mut working = self.working.lock();
+        assert!(!working.closed, "Gaussian attempt is already closed");
+        if let Some(observed) = working.sources.get_mut(&source) {
+            assert!(
+                observed.identity == identity,
+                "one Gaussian attempt observed two payload identities for the same handle"
+            );
+            observed.version = version;
+            return if observed.reuse_committed {
+                GaussianSourceObservation::Reused
+            } else {
+                GaussianSourceObservation::Replacement
+            };
+        }
+
+        let state = self.domain.state.lock();
+        let reuse_committed = state.generation == working.base_generation
+            && state
+                .sources
+                .get(&source)
+                .is_some_and(|resident| resident.identity == identity);
+        drop(state);
+        working.sources.insert(
+            source,
+            WorkingSource {
+                identity,
+                version,
+                reuse_committed,
+                pending_pages: FxHashMap::default(),
+                touched_pages: FxHashSet::default(),
+            },
+        );
+        if reuse_committed {
+            GaussianSourceObservation::Reused
+        } else {
+            GaussianSourceObservation::Replacement
+        }
+    }
+
+    /// Queries a payload without changing its submitted-use age.
+    #[must_use]
+    pub(crate) fn page(&self, source: GaussianCloudHandle, page: GaussianPageId) -> Option<P> {
+        let working = self.working.lock();
+        assert!(!working.closed, "Gaussian attempt is already closed");
+        let observed = working.sources.get(&source)?;
+        if let Some(pending) = observed.pending_pages.get(&page) {
+            return Some(pending.payload.clone());
+        }
+        if !observed.reuse_committed {
+            return None;
+        }
+        let state = self.domain.state.lock();
+        if state.generation != working.base_generation {
+            return None;
+        }
+        let resident = state.sources.get(&source)?;
+        if resident.identity != observed.identity {
+            return None;
+        }
+        resident
+            .pages
+            .get(&page)
+            .map(|resident| resident.payload.clone())
+    }
+
+    /// Requests one page and reserves upload budget on a miss.
+    ///
+    /// A first page larger than the byte budget is admitted so a large legal
+    /// page cannot permanently stall. Every later page obeys both limits.
+    pub(crate) fn request_page(
+        &self,
+        source: GaussianCloudHandle,
+        page: GaussianPageId,
+        upload_bytes: u64,
+    ) -> GaussianPageRequest<P> {
+        let key = PageKey { source, page };
+        let mut working = self.working.lock();
+        assert!(!working.closed, "Gaussian attempt is already closed");
+        let (pending, reuse_committed, identity) = {
+            let observed = working
+                .sources
+                .get(&source)
+                .expect("requested Gaussian source was not observed");
+            (
+                observed
+                    .pending_pages
+                    .get(&page)
+                    .map(|pending| pending.payload.clone()),
+                observed.reuse_committed,
+                observed.identity,
+            )
+        };
+        working.requests.entry(key).or_insert(upload_bytes);
+        if let Some(payload) = pending {
+            working
+                .sources
+                .get_mut(&source)
+                .expect("requested Gaussian source disappeared")
+                .touched_pages
+                .insert(page);
+            return GaussianPageRequest::Resident(payload);
+        }
+
+        if reuse_committed {
+            let resident = {
+                let state = self.domain.state.lock();
+                if state.generation == working.base_generation {
+                    state.sources.get(&source).and_then(|resident| {
+                        (resident.identity == identity)
+                            .then(|| resident.pages.get(&page))
+                            .flatten()
+                            .map(|resident| resident.payload.clone())
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(payload) = resident {
+                working
+                    .sources
+                    .get_mut(&source)
+                    .expect("requested Gaussian source disappeared")
+                    .touched_pages
+                    .insert(page);
+                return GaussianPageRequest::Resident(payload);
+            }
+        }
+
+        working.missing.insert(key);
+        if let Some(reserved) = working.reservations.get(&key) {
+            debug_assert_eq!(*reserved, upload_bytes);
+            return GaussianPageRequest::PendingUpload;
+        }
+
+        let policy = self.domain.state.lock().policy;
+        let first_unit = working.reserved_upload_pages == 0;
+        let within_page_budget = working.reserved_upload_pages < policy.upload_pages_per_attempt;
+        let within_byte_budget = working
+            .reserved_upload_bytes
+            .checked_add(upload_bytes)
+            .is_some_and(|bytes| bytes <= policy.upload_bytes_per_attempt);
+        if first_unit || (within_page_budget && within_byte_budget) {
+            working.reservations.insert(key, upload_bytes);
+            working.reserved_upload_pages = working.reserved_upload_pages.saturating_add(1);
+            working.reserved_upload_bytes =
+                working.reserved_upload_bytes.saturating_add(upload_bytes);
+            GaussianPageRequest::UploadAllowed { upload_bytes }
+        } else {
+            GaussianPageRequest::Deferred
+        }
+    }
+
+    /// Publishes a successfully created GPU payload into this attempt overlay.
+    pub(crate) fn publish_page(
+        &self,
+        source: GaussianCloudHandle,
+        page: GaussianPageId,
+        payload: P,
+        charges: &[GaussianPhysicalBufferCharge],
+    ) -> Result<(), GaussianPagePublishError> {
+        if !(1..=2).contains(&charges.len()) {
+            return Err(GaussianPagePublishError::InvalidChargeCount);
+        }
+        if charges.iter().any(|charge| charge.bytes == 0) {
+            return Err(GaussianPagePublishError::ZeroByteCharge);
+        }
+        if charges.len() == 2 && charges[0].id == charges[1].id {
+            return Err(GaussianPagePublishError::DuplicatePhysicalBuffer);
+        }
+
+        let key = PageKey { source, page };
+        let mut working = self.working.lock();
+        assert!(!working.closed, "Gaussian attempt is already closed");
+        if !working.sources.contains_key(&source) {
+            return Err(GaussianPagePublishError::UnobservedSource);
+        }
+        if !working.reservations.contains_key(&key) {
+            return Err(GaussianPagePublishError::UploadNotReserved);
+        }
+        let frame = working.frame;
+        let observed = working
+            .sources
+            .get_mut(&source)
+            .expect("checked Gaussian source disappeared");
+        if observed.pending_pages.contains_key(&page) {
+            return Err(GaussianPagePublishError::AlreadyPublished);
+        }
+        observed.pending_pages.insert(
+            page,
+            ResidentPage {
+                payload,
+                charges: SmallVec::from_slice(charges),
+                last_submitted_use_frame: frame,
+                // Replaced with the domain's monotonic clock at commit.
+                last_submitted_use_seconds: 0.0,
+            },
+        );
+        observed.touched_pages.insert(page);
+        Ok(())
+    }
+}
+
+/// Owner guard for one graph attempt. Only this value can commit the overlay.
+pub(crate) struct GaussianRenderAttempt<P: Clone> {
+    view: GaussianRenderAttemptView<P>,
+}
+
+impl<P: Clone> GaussianRenderAttempt<P> {
+    #[must_use]
+    pub(crate) fn view(&self) -> GaussianRenderAttemptView<P> {
+        self.view.clone()
+    }
+
+    /// Publishes source observations, page uploads, ages, eviction, and stats.
+    pub(crate) fn commit_submitted(
+        self,
+    ) -> Result<GaussianResidencyTelemetry, GaussianAttemptCommitError> {
+        commit_attempt(&self.view)
+    }
+}
+
+impl<P: Clone> Deref for GaussianRenderAttempt<P> {
+    type Target = GaussianRenderAttemptView<P>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+
+fn commit_attempt<P: Clone>(
+    view: &GaussianRenderAttemptView<P>,
+) -> Result<GaussianResidencyTelemetry, GaussianAttemptCommitError> {
+    let mut working = view.working.lock();
+    assert!(!working.closed, "Gaussian attempt is already closed");
+    working.closed = true;
+
+    let mut state = view.domain.state.lock();
+    if working.base_generation != state.generation {
+        return Err(GaussianAttemptCommitError::StaleAttempt);
+    }
+    if state
+        .last_committed_frame
+        .is_some_and(|last_frame| working.frame < last_frame)
+    {
+        return Err(GaussianAttemptCommitError::NonMonotonicFrame);
+    }
+
+    // Derive the next residency clock without publishing it yet. A reset or
+    // invalid external sample establishes a baseline without aging resources.
+    let mut next_residency_clock_seconds = state.residency_clock_seconds;
+    let mut next_residency_sample_seconds = state.last_residency_sample_seconds;
+    let now_seconds = if working.elapsed_seconds.is_finite() {
+        if let Some(previous) = state.last_residency_sample_seconds {
+            let elapsed = working.elapsed_seconds - previous;
+            if elapsed > 0.0 {
+                next_residency_clock_seconds += elapsed;
+            }
+        }
+        next_residency_sample_seconds = Some(working.elapsed_seconds);
+        next_residency_clock_seconds
+    } else {
+        state.residency_clock_seconds
+    };
+
+    let mut attempted_buffer_sizes = FxHashMap::default();
+    for source in working.sources.values() {
+        for page in source.pending_pages.values() {
+            for charge in &page.charges {
+                if let Some(resident) = state.physical_buffers.get(&charge.id)
+                    && resident.bytes != charge.bytes
+                {
+                    return Err(GaussianAttemptCommitError::PhysicalBufferSizeMismatch {
+                        id: charge.id,
+                        resident_bytes: resident.bytes,
+                        attempted_bytes: charge.bytes,
+                    });
+                }
+                if let Some(previous) = attempted_buffer_sizes.insert(charge.id, charge.bytes)
+                    && previous != charge.bytes
+                {
+                    return Err(GaussianAttemptCommitError::PhysicalBufferSizeMismatch {
+                        id: charge.id,
+                        resident_bytes: previous,
+                        attempted_bytes: charge.bytes,
+                    });
+                }
+            }
+        }
+    }
+    state.residency_clock_seconds = next_residency_clock_seconds;
+    state.last_residency_sample_seconds = next_residency_sample_seconds;
+
+    let frame = working.frame;
+    let touched: FxHashSet<PageKey> = working
+        .sources
+        .iter()
+        .flat_map(|(source, observed)| {
+            observed.touched_pages.iter().map(|page| PageKey {
+                source: *source,
+                page: *page,
+            })
+        })
+        .collect();
+    let requested_pages = working.requests.len() as u64;
+    let requested_bytes = working
+        .requests
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    let missing_pages = working.missing.len() as u64;
+    let missing_bytes = working
+        .missing
+        .iter()
+        .map(|key| working.requests.get(key).copied().unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
+    let uploaded_pages = working
+        .sources
+        .values()
+        .map(|source| source.pending_pages.len() as u64)
+        .fold(0u64, u64::saturating_add);
+    let uploaded_bytes = working
+        .sources
+        .iter()
+        .flat_map(|(source, observed)| {
+            observed.pending_pages.keys().map(|page| PageKey {
+                source: *source,
+                page: *page,
+            })
+        })
+        .map(|key| working.reservations.get(&key).copied().unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
+
+    let mut removed_pages = Vec::new();
+    for (source_handle, observed) in &mut working.sources {
+        if observed.reuse_committed {
+            let resident = state
+                .sources
+                .get_mut(source_handle)
+                .expect("reused Gaussian source disappeared during commit");
+            resident.identity = observed.identity;
+            resident.version = observed.version;
+            resident.last_submitted_observation_seconds = now_seconds;
+        } else {
+            if let Some(replaced) = state.sources.remove(source_handle) {
+                state.resident_pages = state
+                    .resident_pages
+                    .saturating_sub(replaced.pages.len() as u64);
+                removed_pages.extend(replaced.pages.into_values());
+            }
+            state.sources.insert(
+                *source_handle,
+                ResidentSource {
+                    identity: observed.identity,
+                    version: observed.version,
+                    last_submitted_observation_seconds: now_seconds,
+                    pages: FxHashMap::default(),
+                },
+            );
+        }
+
+        let pending = std::mem::take(&mut observed.pending_pages);
+        for (page_id, page) in pending {
+            let mut page = page;
+            page.last_submitted_use_seconds = now_seconds;
+            state.retain_charges(&page.charges);
+            let replaced = state
+                .sources
+                .get_mut(source_handle)
+                .expect("committed Gaussian source disappeared")
+                .pages
+                .insert(page_id, page);
+            if let Some(replaced) = replaced {
+                removed_pages.push(replaced);
+            } else {
+                state.resident_pages = state.resident_pages.saturating_add(1);
+            }
+        }
+
+        let resident = state
+            .sources
+            .get_mut(source_handle)
+            .expect("committed Gaussian source disappeared before touch publication");
+        for page_id in &observed.touched_pages {
+            if let Some(page) = resident.pages.get_mut(page_id) {
+                page.last_submitted_use_frame = frame;
+                page.last_submitted_use_seconds = now_seconds;
+            }
+        }
+    }
+
+    let mut evicted_pages = removed_pages.len() as u64;
+    let mut evicted_bytes = removed_pages
+        .iter()
+        .map(|page| state.release_charges(&page.charges))
+        .fold(0u64, u64::saturating_add);
+
+    let ttl = state.policy.unused_seconds_ttl;
+    let expired: Vec<_> = state
+        .sources
+        .iter()
+        .flat_map(|(source, resident)| {
+            resident.pages.iter().filter_map(|(page_id, page)| {
+                let key = PageKey {
+                    source: *source,
+                    page: *page_id,
+                };
+                (!touched.contains(&key) && now_seconds - page.last_submitted_use_seconds > ttl)
+                    .then_some(key)
+            })
+        })
+        .collect();
+    for key in expired {
+        if let Some(page) = state.remove_page(key) {
+            evicted_pages = evicted_pages.saturating_add(1);
+            evicted_bytes = evicted_bytes.saturating_add(state.release_charges(&page.charges));
+        }
+    }
+
+    if state.resident_bytes > state.policy.high_water_bytes {
+        let mut candidates: Vec<_> = state
+            .sources
+            .iter()
+            .flat_map(|(source, resident)| {
+                resident.pages.iter().filter_map(|(page_id, page)| {
+                    let key = PageKey {
+                        source: *source,
+                        page: *page_id,
+                    };
+                    (!touched.contains(&key)).then_some((
+                        page.last_submitted_use_seconds,
+                        page.last_submitted_use_frame,
+                        source.data().as_ffi(),
+                        page_id.index(),
+                        key,
+                    ))
+                })
+            })
+            .collect();
+        candidates.sort_unstable_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+                .then_with(|| left.3.cmp(&right.3))
+        });
+        for (_, _, _, _, key) in candidates {
+            if state.resident_bytes <= state.policy.low_water_bytes {
+                break;
+            }
+            if let Some(page) = state.remove_page(key) {
+                evicted_pages = evicted_pages.saturating_add(1);
+                evicted_bytes = evicted_bytes.saturating_add(state.release_charges(&page.charges));
+            }
+        }
+    }
+
+    state.sources.retain(|_, source| {
+        !source.pages.is_empty() || now_seconds - source.last_submitted_observation_seconds <= ttl
+    });
+    let telemetry = GaussianResidencyTelemetry {
+        frame,
+        resident_pages: state.resident_pages,
+        resident_bytes: state.resident_bytes,
+        requested_pages,
+        requested_bytes,
+        missing_pages,
+        missing_bytes,
+        uploaded_pages,
+        uploaded_bytes,
+        evicted_pages,
+        evicted_bytes,
+        over_budget: state.resident_bytes > state.policy.high_water_bytes,
+    };
+    state.telemetry = telemetry;
+    state.last_committed_frame = Some(frame);
+    state.generation = state
+        .generation
+        .checked_add(1)
+        .expect("Gaussian residency generation overflowed");
+    Ok(telemetry)
+}
+
+#[cfg(test)]
+mod tests {
+    use slotmap::KeyData;
+
+    use super::*;
+
+    fn handle(index: u64) -> GaussianCloudHandle {
+        GaussianCloudHandle::from(KeyData::from_ffi(index))
+    }
+
+    fn charge(id: u64, bytes: u64) -> GaussianPhysicalBufferCharge {
+        GaussianPhysicalBufferCharge::new(GaussianPhysicalBufferId::new(id), bytes)
+    }
+
+    #[test]
+    fn aborted_attempt_cannot_publish_source_pages_age_or_telemetry() {
+        let domain = GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(
+            1_000, 800, 1_000, 10, 100.0,
+        ));
+        let source = handle(1);
+        let page = GaussianPageId::new(0);
+        let identity_a = 1;
+
+        {
+            let attempt = domain.begin_attempt(4, 4.0);
+            assert_eq!(
+                attempt.observe_source(source, 1, identity_a),
+                GaussianSourceObservation::Replacement
+            );
+            assert_eq!(
+                attempt.request_page(source, page, 40),
+                GaussianPageRequest::UploadAllowed { upload_bytes: 40 }
+            );
+            assert_eq!(
+                attempt.request_page(source, page, 40),
+                GaussianPageRequest::PendingUpload,
+                "one attempt must have exactly one upload owner per page"
+            );
+            attempt
+                .publish_page(source, page, "aborted", &[charge(1, 40)])
+                .unwrap();
+        }
+        assert_eq!(domain.resident_pages(), 0);
+        assert_eq!(domain.telemetry(), GaussianResidencyTelemetry::default());
+
+        let attempt = domain.begin_attempt(5, 5.0);
+        attempt.observe_source(source, 1, identity_a);
+        assert_eq!(
+            attempt.request_page(source, page, 40),
+            GaussianPageRequest::UploadAllowed { upload_bytes: 40 }
+        );
+        attempt
+            .publish_page(source, page, "committed", &[charge(1, 40)])
+            .unwrap();
+        let committed = attempt.commit_submitted().unwrap();
+        assert_eq!(
+            (committed.resident_pages, committed.resident_bytes),
+            (1, 40)
+        );
+
+        let metadata = domain.begin_attempt(6, 6.0);
+        assert_eq!(
+            metadata.observe_source(source, 2, identity_a),
+            GaussianSourceObservation::Reused
+        );
+        assert_eq!(
+            metadata.request_page(source, page, 40),
+            GaussianPageRequest::Resident("committed")
+        );
+        metadata.commit_submitted().unwrap();
+        assert_eq!(domain.source_version(source), Some(2));
+
+        let identity_b = 2;
+        {
+            let replacement = domain.begin_attempt(7, 7.0);
+            assert_eq!(
+                replacement.observe_source(source, 3, identity_b),
+                GaussianSourceObservation::Replacement
+            );
+            assert_eq!(replacement.page(source, page), None);
+        }
+        assert_eq!(domain.source_version(source), Some(2));
+        assert_eq!(domain.resident_payload(source, page), Some("committed"));
+        assert_eq!(domain.telemetry().frame, 6);
+    }
+
+    #[test]
+    fn upload_budget_and_lru_eviction_account_for_shared_physical_buffers() {
+        let domain =
+            GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(100, 50, 10, 1, 100.0));
+        let source = handle(1);
+        let pages = [
+            GaussianPageId::new(0),
+            GaussianPageId::new(1),
+            GaussianPageId::new(2),
+        ];
+        let source_identity = 1;
+
+        let first = domain.begin_attempt(1, 1.0);
+        first.observe_source(source, 1, source_identity);
+        assert_eq!(
+            first.request_page(source, pages[0], 25),
+            GaussianPageRequest::UploadAllowed { upload_bytes: 25 },
+            "the first oversize unit must make forward progress"
+        );
+        assert_eq!(
+            first.request_page(source, pages[1], 5),
+            GaussianPageRequest::Deferred
+        );
+        first
+            .publish_page(source, pages[0], 0, &[charge(10, 30), charge(20, 10)])
+            .unwrap();
+        first.commit_submitted().unwrap();
+
+        let second = domain.begin_attempt(2, 2.0);
+        second.observe_source(source, 1, source_identity);
+        second.request_page(source, pages[1], 10);
+        second
+            .publish_page(source, pages[1], 1, &[charge(10, 30), charge(21, 10)])
+            .unwrap();
+        second.commit_submitted().unwrap();
+        assert_eq!(domain.resident_bytes(), 50);
+
+        let third = domain.begin_attempt(3, 3.0);
+        third.observe_source(source, 1, source_identity);
+        third.request_page(source, pages[2], 10);
+        third
+            .publish_page(source, pages[2], 2, &[charge(10, 30), charge(22, 60)])
+            .unwrap();
+        let pressure = third.commit_submitted().unwrap();
+        assert_eq!(
+            (pressure.evicted_pages, pressure.evicted_bytes),
+            (2, 20),
+            "older pages are deterministic victims and their shared buffer stays charged"
+        );
+        assert_eq!((pressure.resident_pages, pressure.resident_bytes), (1, 90));
+        assert!(!pressure.over_budget);
+        assert_eq!(domain.resident_payload(source, pages[2]), Some(2));
+
+        let fourth = domain.begin_attempt(4, 4.0);
+        fourth.observe_source(source, 1, source_identity);
+        let drained = fourth.commit_submitted().unwrap();
+        assert_eq!((drained.resident_pages, drained.resident_bytes), (1, 90));
+        assert_eq!((drained.evicted_pages, drained.evicted_bytes), (0, 0));
+
+        let fifth = domain.begin_attempt(5, 104.1);
+        fifth.observe_source(source, 1, source_identity);
+        let expired = fifth.commit_submitted().unwrap();
+        assert_eq!((expired.resident_pages, expired.resident_bytes), (0, 0));
+        assert_eq!((expired.evicted_pages, expired.evicted_bytes), (1, 90));
+    }
+}

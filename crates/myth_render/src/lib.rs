@@ -24,6 +24,8 @@ pub use renderer::Renderer;
 pub use settings::{
     ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
 };
+#[cfg(feature = "3dgs")]
+pub use settings::{GaussianResidencyPolicy, GaussianResidencyStats};
 pub use wgpu;
 
 /// HDR texture format used for high dynamic range render targets.

@@ -1,6 +1,6 @@
 # 3D Gaussian Splatting (3DGS) Hybrid Rendering
 
-Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release provides a paged, encoding-aware static Gaussian pipeline, with the PlayCanvas / SuperSplat SOG v2 ecosystem as its first compatibility target.
+Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release provides a paged, encoding-aware static Gaussian pipeline with persistent GPU source-page residency, using the PlayCanvas / SuperSplat SOG v2 ecosystem as its first compatibility target.
 
 ## 1. Enabling 3DGS
 
@@ -85,7 +85,7 @@ Formats share the semantic and page interfaces of `GaussianAsset` without being 
 
 Official SPZ v4 files with SH degree 4 can be loaded, but the current Myth shaders evaluate at most degree 3. The loader therefore warns and omits the highest `l=4` band while preserving degree 0–3 data.
 
-Each page holds at most 65,536 splats by default. The renderer selects a GPU preprocess variant for each encoding and reconstructs quaternion, scale, covariance, and appearance data on the GPU. Every page for one scene instance appends into the same active workset, followed by one global sort and one draw. Pages are not sorted or blended independently.
+Each page holds at most 65,536 splats by default. The renderer selects a GPU preprocess variant for each encoding and reconstructs quaternion, scale, covariance, and appearance data on the GPU. The resident pages available to one scene instance in the current frame append into the same active workset, followed by one global sort and one draw. Pages are not sorted or blended independently. Small, fully active indexed `MythPackedV1` assets that satisfy device limits may coalesce several CPU pages into one physical GPU upload/residency unit to preserve the fast path.
 
 The original expanded `GaussianCloud`/`LegacyExpanded` path exists only for explicit programmatic compatibility, reference expansion, and conformance tools. `GaussianAsset::expand_for_reference()` recreates the complete roughly 128 B/splat CPU structure. It is expensive and must not be used in the normal loading or rendering path.
 
@@ -95,15 +95,28 @@ There is no longer a SOG-specific one-million-native / 500,000-WASM splat limit.
 
 The renderer has a separate **per-instance active workset budget**: the current defaults are four million splats on native targets and two million on WASM, further constrained by the device's storage-buffer capabilities. It limits the number preprocessed, sorted, and drawn in one frame, not the number the asset loader can parse. Compact assets above the budget select a deterministic, evenly distributed subset.
 
-::: warning Static Full Residency for Now
-Paging means source uploads no longer depend on one giant expanded buffer, but the first render still uploads and caches every source page in the asset. Camera-driven page requests, eviction, cross-frame upload budgets, LOD selection, and parent-node fallback are not implemented yet. The active workset budget reduces per-frame scratch and sorting cost; it is not out-of-core source residency.
+::: info Static Page Residency Is Not Streamed SOG
+Source pages for visible instances are requested nearest-first by page-center distance to the camera. Misses obey a cross-frame upload budget; deferred pages do not enter preprocess in that frame and continue filling in across later successful submissions. The current system has an instance-visibility gate, not page-frustum culling, projected-error LOD, or parent fallback. The CPU still owns the complete static `GaussianAsset`, and every page of a visible asset is eventually requested.
 :::
+
+`RendererSettings::gaussian_residency` exposes two independent controls: a soft budget for persistent compact GPU source buffers and a source-upload byte budget per submitted frame. Defaults are:
+
+| Target | GPU-source soft budget | Upload budget per submitted frame |
+| --- | ---: | ---: |
+| Native | 512 MiB | 64 MiB |
+| WASM | 192 MiB | 16 MiB |
+
+The first legal upload unit may exceed the per-frame byte budget so a large page cannot stall forever. Elapsed-time TTL always retires expired units. Separately, after crossing the soft high watermark, deterministic LRU evicts units unused by the submitted attempt toward a 75% low watermark. It never discards the current submitted working set merely to satisfy the soft budget, so residency may temporarily remain over budget. Physical buffers shared by SH tables or SOG codebooks/palettes are charged only once.
+
+Residency changes are submission-transactional: source replacement, upload, last-used age, eviction, and statistics publish only after successful queue submission. An abandoned graph attempt or failed surface acquisition cannot contaminate persistent state. `Renderer::gaussian_residency_stats()` reports resident/requested/missed/uploaded/deferred/evicted residency units and source bytes for the latest successful submission. A unit normally corresponds to one CPU page; fully active indexed `MythPackedV1` coalesces several CPU pages into one unit. Resident/evicted bytes are exact after physical-buffer deduplication, while requested/missed/uploaded/deferred bytes are budget-charge estimates. These statistics exclude the input archive, decode peak memory, allocator slack, and the transient active workset.
+
+`PersistentRenderWorld` incrementally maintains each Gaussian scene instance's handle, visibility, and world matrix from Scene mutations and retains them with dormant scene domains. A static warm frame with no mutations therefore no longer scans `scene.gaussian_clouds`. Scene remains the sole authority; RenderWorld owns no Gaussian asset contents or versions.
 
 ## 5. SOG v2 Compatibility Boundary
 
 The current static SOG v2 loader validates metadata versions, stream dimensions, palettes, and index ranges. It decodes means while preserving rotation, scale, opacity, SH data, and antialias settings in a compact `SogV2Native` asset. Self-contained `.sog` archives must contain every referenced stream. Unpacked metadata accepts safe relative paths only and does not follow absolute URLs or missing-bundle external fallbacks.
 
-Official **Streamed SOG** is not “download a static SOG in full and then load it.” It also requires an LOD manifest, hierarchy tree, node range requests, caching, and residency state. Myth will implement it with a separate streaming asset lifecycle; the current `gaussian-sog` feature does not claim those capabilities.
+Official **Streamed SOG** is not “download a static SOG in full and then load it.” The current `gaussian-sog` path reuses static format decoding and the landed GPU page residency, but does not yet implement `lod-meta.json`, the hierarchy tree, range/subresource fetch, request cancellation/retry/deduplication, CPU node caching, spatial node selection, or LOD/parent fallback. Those capabilities will use a separate streaming asset lifecycle.
 
 ## 6. Hybrid Rendering Pipeline
 

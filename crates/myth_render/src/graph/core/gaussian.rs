@@ -10,6 +10,8 @@ use std::sync::Arc;
 use myth_resources::GaussianCloudHandle;
 use myth_resources::gaussian_splat::GaussianAsset;
 
+use crate::graph::gaussian_render_domain::{GaussianGpuPage, GaussianRenderAttemptView};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct GaussianFrameBatchId(u32);
 
@@ -30,23 +32,41 @@ impl GaussianFrameBatchId {
 pub(crate) struct GaussianFrameCloud {
     pub(crate) handle: GaussianCloudHandle,
     pub(crate) version: u32,
+    pub(crate) batched: bool,
+    pub(crate) fully_resident: bool,
     pub(crate) asset: Arc<GaussianAsset>,
 }
 
 pub(crate) struct GaussianFrameBatch {
     clouds: Vec<GaussianFrameCloud>,
+    residency: GaussianRenderAttemptView<GaussianGpuPage>,
 }
 
 impl GaussianFrameBatch {
     #[must_use]
-    pub(crate) fn new(clouds: Vec<GaussianFrameCloud>) -> Self {
-        Self { clouds }
+    pub(crate) fn new(
+        clouds: Vec<GaussianFrameCloud>,
+        residency: GaussianRenderAttemptView<GaussianGpuPage>,
+    ) -> Self {
+        Self { clouds, residency }
     }
 
     #[inline]
     #[must_use]
     fn cloud(&self, index: u32) -> &GaussianFrameCloud {
         &self.clouds[index as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    fn clouds(&self) -> &[GaussianFrameCloud] {
+        &self.clouds
+    }
+
+    #[inline]
+    #[must_use]
+    fn residency(&self) -> GaussianRenderAttemptView<GaussianGpuPage> {
+        self.residency.clone()
     }
 }
 
@@ -69,12 +89,32 @@ impl<'a> GaussianFrameResolver<'a> {
             .expect("Gaussian frame batch released before live prepare")
             .cloud(index)
     }
+
+    #[must_use]
+    pub(crate) fn clouds(self, batch: GaussianFrameBatchId) -> &'a [GaussianFrameCloud] {
+        self.batches[batch.index()]
+            .as_ref()
+            .expect("Gaussian frame batch released before live prepare")
+            .clouds()
+    }
+
+    #[must_use]
+    pub(crate) fn residency(
+        self,
+        batch: GaussianFrameBatchId,
+    ) -> GaussianRenderAttemptView<GaussianGpuPage> {
+        self.batches[batch.index()]
+            .as_ref()
+            .expect("Gaussian frame batch released before live prepare")
+            .residency()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::graph::core::{FrameArena, GraphStorage, RenderGraph};
+    use crate::graph::gaussian_render_domain::GaussianRenderDomain;
     use myth_resources::gaussian_splat::GaussianAssetSettings;
 
     fn empty_cloud() -> GaussianAsset {
@@ -86,11 +126,18 @@ mod tests {
         let handle = GaussianCloudHandle::from(slotmap::KeyData::from_ffi(0x0000_0001_0000_0001));
         let asset = Arc::new(empty_cloud());
         let retained = asset.clone();
-        let mut batches = vec![Some(GaussianFrameBatch::new(vec![GaussianFrameCloud {
-            handle,
-            version: 7,
-            asset,
-        }]))];
+        let residency = GaussianRenderDomain::<GaussianGpuPage>::default();
+        let attempt = residency.begin_attempt(7, 0.0);
+        let mut batches = vec![Some(GaussianFrameBatch::new(
+            vec![GaussianFrameCloud {
+                handle,
+                version: 7,
+                batched: false,
+                fully_resident: false,
+                asset,
+            }],
+            attempt.view(),
+        ))];
 
         {
             let resolved =
@@ -109,17 +156,24 @@ mod tests {
     fn render_graph_drop_releases_exact_asset_owner() {
         let handle = GaussianCloudHandle::from(slotmap::KeyData::from_ffi(0x0000_0001_0000_0001));
         let retained = Arc::new(empty_cloud());
+        let residency = GaussianRenderDomain::<GaussianGpuPage>::default();
+        let attempt = residency.begin_attempt(7, 0.0);
         let mut storage = GraphStorage::new();
         let arena = FrameArena::new();
 
         {
             let mut graph = RenderGraph::new(&mut storage, &arena);
             let batch = graph
-                .stage_gaussian_frame_batch(vec![GaussianFrameCloud {
-                    handle,
-                    version: 7,
-                    asset: retained.clone(),
-                }])
+                .stage_gaussian_frame_batch(
+                    vec![GaussianFrameCloud {
+                        handle,
+                        version: 7,
+                        batched: false,
+                        fully_resident: false,
+                        asset: retained.clone(),
+                    }],
+                    attempt.view(),
+                )
                 .expect("Gaussian frame batch must be staged");
             assert_eq!(batch.index(), 0);
             assert_eq!(Arc::strong_count(&retained), 2);

@@ -125,6 +125,8 @@ pub mod render {
     pub use myth_render::settings::{
         ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
     };
+    #[cfg(feature = "3dgs")]
+    pub use myth_render::settings::{GaussianResidencyPolicy, GaussianResidencyStats};
 
     /// Low-level GPU context access.
     pub mod core {
@@ -194,6 +196,8 @@ pub mod prelude {
         AntiAliasingMode, ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig,
         RendererSettings,
     };
+    #[cfg(feature = "3dgs")]
+    pub use myth_render::settings::{GaussianResidencyPolicy, GaussianResidencyStats};
     #[cfg(feature = "debug_view")]
     pub use myth_scene::{DebugViewMode, DebugViewSettings};
 }
@@ -209,6 +213,8 @@ pub use myth_app::{AppHandler, Window};
 pub use myth_app::{Engine, FrameState};
 pub use myth_macros::main;
 pub use myth_render::ClusteredShadingMode;
+#[cfg(feature = "3dgs")]
+pub use myth_render::{GaussianResidencyPolicy, GaussianResidencyStats};
 pub use myth_render::{GpuDrivenCapabilities, GpuDrivenMode, GpuDrivenTier};
 
 // Scene

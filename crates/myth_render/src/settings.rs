@@ -214,6 +214,171 @@ pub enum GpuDrivenMode {
 }
 
 // ---------------------------------------------------------------------------
+// GaussianResidencyPolicy
+// ---------------------------------------------------------------------------
+
+/// Renderer-wide source-residency policy for Gaussian assets.
+///
+/// This policy controls the long-lived compact source buffers consumed by the
+/// Gaussian preprocess stage. It does not limit file parsing or the transient
+/// per-view work buffer, and it is intentionally Gaussian-specific rather
+/// than a premature engine-wide neural-rendering abstraction. A residency unit
+/// normally corresponds to one CPU page, but the indexed `MythPackedV1` fast
+/// path may coalesce several CPU pages into one unit.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GaussianResidencyPolicy {
+    /// Soft high watermark for compact Gaussian source buffers on the GPU.
+    ///
+    /// Residency units not used by the submitted frame are evicted toward a
+    /// lower hysteresis watermark when this value is exceeded. The current
+    /// visible working set is never discarded merely to satisfy the soft limit.
+    pub gpu_source_budget_bytes: u64,
+
+    /// Maximum compact source bytes normally uploaded by one submitted frame.
+    ///
+    /// One unit larger than this value may still make forward progress when
+    /// no other unit was uploaded by the attempt.
+    pub upload_budget_bytes_per_frame: u64,
+}
+
+#[cfg(feature = "3dgs")]
+impl Default for GaussianResidencyPolicy {
+    fn default() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                gpu_source_budget_bytes: 192 * 1024 * 1024,
+                upload_budget_bytes_per_frame: 16 * 1024 * 1024,
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                gpu_source_budget_bytes: 512 * 1024 * 1024,
+                upload_budget_bytes_per_frame: 64 * 1024 * 1024,
+            }
+        }
+    }
+}
+
+/// Snapshot of the last submitted Gaussian source-residency transaction.
+///
+/// These counters describe compact, persistent source buffers. They do not
+/// include the transient projected-splat/sort workset, allocator slack, or
+/// other renderer resources. Abandoned render-graph attempts never update the
+/// snapshot.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GaussianResidencyStats {
+    pub(crate) submitted_frame: u64,
+    pub(crate) resident_units: u64,
+    pub(crate) resident_source_bytes: u64,
+    pub(crate) requested_units: u64,
+    pub(crate) requested_upload_bytes: u64,
+    pub(crate) cache_miss_units: u64,
+    pub(crate) cache_miss_bytes: u64,
+    pub(crate) uploaded_units: u64,
+    pub(crate) uploaded_bytes: u64,
+    pub(crate) deferred_units: u64,
+    pub(crate) deferred_bytes: u64,
+    pub(crate) evicted_units: u64,
+    pub(crate) evicted_bytes: u64,
+    pub(crate) over_budget: bool,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianResidencyStats {
+    /// Renderer frame index of the last submitted residency transaction.
+    #[must_use]
+    pub const fn submitted_frame(self) -> u64 {
+        self.submitted_frame
+    }
+
+    /// Number of independently resident source units after the transaction.
+    ///
+    /// A unit is normally one CPU page. A fully active indexed `MythPackedV1`
+    /// asset may merge several CPU pages into one physical residency unit.
+    #[must_use]
+    pub const fn resident_units(self) -> u64 {
+        self.resident_units
+    }
+
+    /// Deduplicated bytes retained by compact Gaussian source buffers.
+    #[must_use]
+    pub const fn resident_source_bytes(self) -> u64 {
+        self.resident_source_bytes
+    }
+
+    /// Number of unique source-residency units requested by the submitted graph.
+    #[must_use]
+    pub const fn requested_units(self) -> u64 {
+        self.requested_units
+    }
+
+    /// Estimated upload bytes for all requested units had they been absent.
+    #[must_use]
+    pub const fn requested_upload_bytes(self) -> u64 {
+        self.requested_upload_bytes
+    }
+
+    /// Number of requested units absent at the start of live preparation.
+    #[must_use]
+    pub const fn cache_miss_units(self) -> u64 {
+        self.cache_miss_units
+    }
+
+    /// Estimated upload bytes represented by cache misses.
+    #[must_use]
+    pub const fn cache_miss_bytes(self) -> u64 {
+        self.cache_miss_bytes
+    }
+
+    /// Number of cache-miss units published by the submitted transaction.
+    #[must_use]
+    pub const fn uploaded_units(self) -> u64 {
+        self.uploaded_units
+    }
+
+    /// Estimated source bytes uploaded by the submitted transaction.
+    #[must_use]
+    pub const fn uploaded_bytes(self) -> u64 {
+        self.uploaded_bytes
+    }
+
+    /// Number of cache-miss units deferred by the upload budget.
+    #[must_use]
+    pub const fn deferred_units(self) -> u64 {
+        self.deferred_units
+    }
+
+    /// Estimated source bytes deferred by the upload budget.
+    #[must_use]
+    pub const fn deferred_bytes(self) -> u64 {
+        self.deferred_bytes
+    }
+
+    /// Number of units retired by replacement, TTL, or budget eviction.
+    #[must_use]
+    pub const fn evicted_units(self) -> u64 {
+        self.evicted_units
+    }
+
+    /// Deduplicated physical source bytes released by eviction.
+    #[must_use]
+    pub const fn evicted_bytes(self) -> u64 {
+        self.evicted_bytes
+    }
+
+    /// Whether the protected submitted working set still exceeds its soft budget.
+    #[must_use]
+    pub const fn over_budget(self) -> bool {
+        self.over_budget
+    }
+}
+
+// ---------------------------------------------------------------------------
 // RendererSettings
 // ---------------------------------------------------------------------------
 
@@ -343,6 +508,10 @@ pub struct RendererSettings {
     /// The default remains [`GpuDrivenMode::Off`], preserving CPU-direct
     /// behavior until an application explicitly opts into the GPU backend.
     pub gpu_driven: GpuDrivenMode,
+
+    /// Compact Gaussian source-page upload and residency policy.
+    #[cfg(feature = "3dgs")]
+    pub gaussian_residency: GaussianResidencyPolicy,
 }
 
 impl Default for RendererSettings {
@@ -353,6 +522,8 @@ impl Default for RendererSettings {
             anisotropy_clamp: 1,
             clustered_shading: ClusteredShadingMode::default(),
             gpu_driven: GpuDrivenMode::default(),
+            #[cfg(feature = "3dgs")]
+            gaussian_residency: GaussianResidencyPolicy::default(),
         }
     }
 }

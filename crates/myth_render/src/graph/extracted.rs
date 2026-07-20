@@ -26,6 +26,8 @@ use crate::graph::render_world::{
 use bitflags::{Flags, bitflags};
 use myth_assets::storage::AssetEntry;
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
+#[cfg(feature = "3dgs")]
+use myth_resources::GaussianCloudHandle;
 use myth_resources::buffer::CpuBuffer;
 use myth_resources::geometry::Geometry;
 use myth_resources::material::Material;
@@ -284,6 +286,19 @@ impl ExtractedRenderItem {
     pub fn item_shader_defines(&self) -> &'static ShaderDefines {
         self.item_shader_features.shader_defines()
     }
+}
+
+/// Scene-owned Gaussian instance facts retained by the persistent render
+/// world. Asset contents and versions are deliberately resolved later by the
+/// Gaussian runtime so a static frame does not reopen either Scene storage or
+/// the asset dictionary.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExtractedGaussianInstance {
+    pub(crate) node_handle: NodeHandle,
+    pub(crate) cloud_handle: GaussianCloudHandle,
+    pub(crate) visible: bool,
+    pub(crate) world_matrix: Mat4,
 }
 
 #[derive(Clone)]
@@ -726,6 +741,8 @@ impl ExtractedScene {
                 );
                 self.render_items
                     .sort_unstable_by_key(|item| node_order(item.node_handle));
+                #[cfg(feature = "3dgs")]
+                self.render_world.rebuild_gaussian_instances(scene);
                 self.render_world.commit_full_rebuild(
                     &self.render_items,
                     scene_id,
@@ -909,6 +926,8 @@ impl ExtractedScene {
                     );
                     self.render_items
                         .sort_unstable_by_key(|item| node_order(item.node_handle));
+                    #[cfg(feature = "3dgs")]
+                    self.render_world.rebuild_gaussian_instances(scene);
                     self.render_world
                         .note_full_rebuild_reason(RenderWorldFullRebuildReason::TopologyChanged);
                     self.render_world.commit_full_rebuild(
@@ -928,6 +947,9 @@ impl ExtractedScene {
                     // branch's transaction.
                     self.gpu_driven_synopsis = self.render_world.synopsis();
                 } else {
+                    #[cfg(feature = "3dgs")]
+                    self.render_world
+                        .update_gaussian_instances(scene, &self.render_world_ordered_changes);
                     self.render_world.commit_transform_updates(
                         &self.render_items,
                         &self.render_world_changed_sources,
@@ -1229,6 +1251,13 @@ impl ExtractedScene {
     #[must_use]
     pub(crate) const fn shadow_caster_bounds_union(&self) -> Option<BoundingBox> {
         self.render_world.shadow_caster_bounds_union()
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn gaussian_instances(&self) -> &[ExtractedGaussianInstance] {
+        self.render_world.gaussian_instances()
     }
 
     #[cfg(test)]
@@ -2269,6 +2298,54 @@ mod tests {
         assert_eq!(restored.items_reused, 1);
         assert_eq!(restored.resident_domain_count, 2);
         assert_eq!(extracted.render_items[0].prev_world_matrix.w_axis.x, 2.0);
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_instances_follow_incremental_mutations_and_scene_residency() {
+        let assets = AssetServer::new();
+        let first_cloud = assets.gaussian_clouds.reserve();
+        let replacement_cloud = assets.gaussian_clouds.reserve();
+        let other_cloud = assets.gaussian_clouds.reserve();
+        let mut first_scene = Scene::new();
+        let first_node = first_scene.add_gaussian_cloud("first", first_cloud);
+        let mut other_scene = Scene::new();
+        other_scene.add_gaussian_cloud("other", other_cloud);
+        let mut extracted = ExtractedScene::new();
+
+        extract(&mut extracted, &mut first_scene, &assets);
+        let first = extracted.gaussian_instances();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].node_handle, first_node);
+        assert_eq!(first[0].cloud_handle, first_cloud);
+        assert!(first[0].visible);
+
+        first_scene
+            .edit_node(first_node)
+            .set_position(4.0, 0.0, 0.0)
+            .set_visible(false);
+        first_scene.set_gaussian_cloud(first_node, replacement_cloud);
+        let updated = extract(&mut extracted, &mut first_scene, &assets);
+        assert_eq!(
+            updated.full_rebuild_reason,
+            RenderWorldFullRebuildReason::None
+        );
+        let first = extracted.gaussian_instances();
+        assert_eq!(first[0].cloud_handle, replacement_cloud);
+        assert!(!first[0].visible);
+        assert_eq!(first[0].world_matrix.w_axis.x, 4.0);
+
+        extract(&mut extracted, &mut other_scene, &assets);
+        assert_eq!(extracted.gaussian_instances()[0].cloud_handle, other_cloud);
+        let restored = extract(&mut extracted, &mut first_scene, &assets);
+        assert_eq!(
+            restored.full_rebuild_reason,
+            RenderWorldFullRebuildReason::None
+        );
+        let first = extracted.gaussian_instances();
+        assert_eq!(first[0].cloud_handle, replacement_cloud);
+        assert!(!first[0].visible);
+        assert_eq!(first[0].world_matrix.w_axis.x, 4.0);
     }
 
     #[test]

@@ -1593,11 +1593,20 @@ impl<'a> FrameComposer<'a> {
         });
 
         #[cfg(feature = "3dgs")]
+        let mut gaussian_residency_attempt =
+            Some(self.ctx.gaussian_splatting_pass.begin_residency_attempt(
+                self.ctx.resource_manager.frame_index(),
+                f64::from(self.ctx.frame_time.time),
+            ));
+        #[cfg(feature = "3dgs")]
         let gaussian_snapshot = if is_high_fidelity {
+            let attempt = gaussian_residency_attempt
+                .as_ref()
+                .expect("Gaussian residency attempt must exist");
             self.ctx
                 .gaussian_splatting_pass
                 .extract(
-                    self.ctx.scene,
+                    self.ctx.extracted_scene,
                     self.ctx.assets,
                     &self.ctx.camera,
                     &self.ctx.wgpu_ctx.device,
@@ -1606,11 +1615,11 @@ impl<'a> FrameComposer<'a> {
                     GaussianSplattingFeature::stage_snapshot(
                         &mut graph_ctx,
                         extract,
+                        attempt.view(),
                         GlobalStateKey::new(
                             self.ctx.render_state.id,
                             self.ctx.extracted_scene.scene_id,
                         ),
-                        self.ctx.resource_manager.frame_index(),
                     )
                 })
         } else {
@@ -3647,6 +3656,15 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.render_lists,
                 &graph.storage.draw_plans,
             );
+            #[cfg(feature = "3dgs")]
+            if let Some(attempt) = gaussian_residency_attempt.take()
+                && let Err(reason) = attempt.commit_submitted()
+            {
+                log::error!(
+                    "submitted Gaussian residency transaction could not be published: {reason}"
+                );
+                debug_assert!(false, "submitted Gaussian residency transaction drifted");
+            }
             rdg_diagnostics.mark_queue_submitted();
             #[cfg(feature = "rdg_bench_support")]
             if let Some(sample) = gpu_timing_sample.take() {

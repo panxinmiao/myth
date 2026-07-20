@@ -1704,6 +1704,9 @@ impl GraphStorage {
     fn stage_gaussian_frame_batch(
         &mut self,
         clouds: Vec<GaussianFrameCloud>,
+        residency: crate::graph::gaussian_render_domain::GaussianRenderAttemptView<
+            crate::graph::gaussian_render_domain::GaussianGpuPage,
+        >,
     ) -> Option<GaussianFrameBatchId> {
         if clouds.is_empty() {
             return None;
@@ -1711,7 +1714,7 @@ impl GraphStorage {
 
         let batch = GaussianFrameBatchId::from_index(self.gaussian_frame_batches.len());
         self.gaussian_frame_batches
-            .push(Some(GaussianFrameBatch::new(clouds)));
+            .push(Some(GaussianFrameBatch::new(clouds, residency)));
         Some(batch)
     }
 
@@ -2650,8 +2653,11 @@ impl<'a> RenderGraph<'a> {
     pub(crate) fn stage_gaussian_frame_batch(
         &mut self,
         clouds: Vec<GaussianFrameCloud>,
+        residency: crate::graph::gaussian_render_domain::GaussianRenderAttemptView<
+            crate::graph::gaussian_render_domain::GaussianGpuPage,
+        >,
     ) -> Option<GaussianFrameBatchId> {
-        self.storage.stage_gaussian_frame_batch(clouds)
+        self.storage.stage_gaussian_frame_batch(clouds, residency)
     }
 
     /// Releases the CPU asset Arc owners as soon as all live preparations have
