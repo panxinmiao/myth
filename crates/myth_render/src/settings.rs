@@ -264,6 +264,56 @@ impl Default for GaussianResidencyPolicy {
 }
 
 // ---------------------------------------------------------------------------
+// GaussianWorksetPolicy
+// ---------------------------------------------------------------------------
+
+/// Per-view transient Gaussian workset policy.
+///
+/// The configured limit is always intersected with the device's storage
+/// buffer limits after accounting for projected splats, exact radix key
+/// buffers, and the sorter's internal histogram buffer.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GaussianWorksetPolicy {
+    /// Preferred maximum number of pre-cull splats in one compatible workset.
+    ///
+    /// Values must be non-zero. Invalid runtime updates retain the last valid
+    /// policy instead of making Gaussian rendering disappear.
+    pub max_active_splats: u32,
+
+    /// Frame interval for asynchronous post-cull visibility samples.
+    ///
+    /// Zero disables the diagnostic path. The field only exists with
+    /// `rdg_bench_support`; shipping builds allocate no readback buffers and
+    /// encode no telemetry copies.
+    #[cfg(feature = "rdg_bench_support")]
+    pub visible_stats_sample_interval: u64,
+}
+
+#[cfg(feature = "3dgs")]
+impl Default for GaussianWorksetPolicy {
+    fn default() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                max_active_splats: 2_000_000,
+                #[cfg(feature = "rdg_bench_support")]
+                visible_stats_sample_interval: 0,
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                max_active_splats: 4_000_000,
+                #[cfg(feature = "rdg_bench_support")]
+                visible_stats_sample_interval: 0,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // GaussianStreamingSettings
 // ---------------------------------------------------------------------------
 
@@ -271,9 +321,9 @@ impl Default for GaussianResidencyPolicy {
 ///
 /// The defaults match PlayCanvas: the first distance transition is at five
 /// source-space units, successive transitions are three times farther apart,
-/// and behind-camera selection is not penalized. A zero scene budget disables
-/// budget-driven LOD adjustment while preserving the renderer's existing
-/// per-instance active-splat device cap.
+/// and behind-camera selection is not penalized. A zero scene budget leaves
+/// quality uncapped by the application, while the renderer still constrains
+/// streamed selection to the real per-view workset capacity of the device.
 #[cfg(feature = "3dgs-sog")]
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -284,7 +334,11 @@ pub struct GaussianStreamingSettings {
     pub lod_multiplier: f32,
     /// Multiplier applied directly behind the camera; must be finite and at least one.
     pub behind_penalty: f32,
-    /// Total visible scene budget including static Gaussian splats; zero disables it.
+    /// Application cap for visible splats, including static Gaussian splats.
+    ///
+    /// Zero selects the renderer's device-derived workset budget. A non-zero
+    /// value is an additional upper bound; it can never raise the safe device
+    /// capacity.
     pub scene_splat_budget: u64,
 }
 
@@ -430,6 +484,146 @@ impl GaussianResidencyStats {
 }
 
 // ---------------------------------------------------------------------------
+// GaussianWorksetStats
+// ---------------------------------------------------------------------------
+
+/// Snapshot of the Gaussian worksets built for the last submitted view.
+///
+/// Counts are CPU-known, pre-cull values and are published only after the GPU
+/// queue accepts the frame. Graph attempts that are abandoned or fail before
+/// submission never replace this snapshot. `visible_splats` is deliberately
+/// optional: Myth does not stall the GPU every frame merely to read the
+/// preprocess counter back to the CPU.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GaussianWorksetStats {
+    pub(crate) submitted_frame: u64,
+    pub(crate) scene_id: u32,
+    pub(crate) camera_id: u128,
+    pub(crate) workset_count: u32,
+    pub(crate) candidate_splats: u64,
+    pub(crate) selected_splats: u64,
+    pub(crate) visible_splats: Option<u64>,
+    pub(crate) capacity_splats: u64,
+    pub(crate) radix_sort_padding_splats: u64,
+    pub(crate) dropped_splats: u64,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianWorksetStats {
+    /// Renderer frame index of the submitted view.
+    #[must_use]
+    pub const fn submitted_frame(self) -> u64 {
+        self.submitted_frame
+    }
+
+    /// Scene identity of the submitted view.
+    #[must_use]
+    pub const fn scene_id(self) -> u32 {
+        self.scene_id
+    }
+
+    /// Camera identity of the submitted view.
+    #[must_use]
+    pub const fn camera_id(self) -> u128 {
+        self.camera_id
+    }
+
+    /// Number of compatibility-homogeneous worksets in the view.
+    #[must_use]
+    pub const fn workset_count(self) -> u32 {
+        self.workset_count
+    }
+
+    /// Source splats offered to the per-view worksets before capacity sampling.
+    #[must_use]
+    pub const fn candidate_splats(self) -> u64 {
+        self.candidate_splats
+    }
+
+    /// Splats admitted to preprocess before frustum and projection culling.
+    #[must_use]
+    pub const fn selected_splats(self) -> u64 {
+        self.selected_splats
+    }
+
+    /// Splats surviving GPU preprocess culling, when an asynchronous sample is available.
+    ///
+    /// The normal real-time path currently returns `None`; obtaining this
+    /// counter must never introduce a synchronous GPU readback.
+    #[must_use]
+    pub const fn visible_splats(self) -> Option<u64> {
+        self.visible_splats
+    }
+
+    /// Aggregate safe device capacity of the worksets present in this view.
+    #[must_use]
+    pub const fn capacity_splats(self) -> u64 {
+        self.capacity_splats
+    }
+
+    /// Inactive radix-sort key slots allocated after the selected range.
+    ///
+    /// The portable sorter uses exact key buffers, so this is currently zero.
+    #[must_use]
+    pub const fn radix_sort_padding_splats(self) -> u64 {
+        self.radix_sort_padding_splats
+    }
+
+    /// Candidates rejected by the pre-cull workset capacity.
+    #[must_use]
+    pub const fn dropped_splats(self) -> u64 {
+        self.dropped_splats
+    }
+
+    /// Fraction of safe workset capacity selected by this view.
+    #[must_use]
+    pub fn utilization(self) -> f32 {
+        if self.capacity_splats == 0 {
+            0.0
+        } else {
+            self.selected_splats as f32 / self.capacity_splats as f32
+        }
+    }
+}
+
+/// Health and latest result of the opt-in asynchronous Gaussian visible-count recorder.
+///
+/// This diagnostic surface exists only in benchmark-support builds. A healthy
+/// validation run has zero map errors. `dropped_samples` counts requested
+/// samples that could not complete the bounded copy/readback path; it lets a
+/// probe distinguish recorder pressure or a culled graph path from a missing
+/// Gaussian workload.
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GaussianVisibleWorksetDiagnostics {
+    pub(crate) latest: Option<GaussianWorksetStats>,
+    pub(crate) dropped_samples: u64,
+    pub(crate) map_errors: u64,
+}
+
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+impl GaussianVisibleWorksetDiagnostics {
+    /// Latest completed sample, which may lag the current renderer frame.
+    #[must_use]
+    pub const fn latest(self) -> Option<GaussianWorksetStats> {
+        self.latest
+    }
+
+    /// Requested samples skipped by a full ring or an unencoded graph path.
+    #[must_use]
+    pub const fn dropped_samples(self) -> u64 {
+        self.dropped_samples
+    }
+
+    /// GPU buffer mapping failures observed by the recorder.
+    #[must_use]
+    pub const fn map_errors(self) -> u64 {
+        self.map_errors
+    }
+}
+
+// ---------------------------------------------------------------------------
 // RendererSettings
 // ---------------------------------------------------------------------------
 
@@ -564,6 +758,10 @@ pub struct RendererSettings {
     #[cfg(feature = "3dgs")]
     pub gaussian_residency: GaussianResidencyPolicy,
 
+    /// Transient per-view Gaussian projection and sort workset policy.
+    #[cfg(feature = "3dgs")]
+    pub gaussian_workset: GaussianWorksetPolicy,
+
     /// Streamed SOG distance and scene-budget policy.
     #[cfg(feature = "3dgs-sog")]
     pub gaussian_streaming: GaussianStreamingSettings,
@@ -579,6 +777,8 @@ impl Default for RendererSettings {
             gpu_driven: GpuDrivenMode::default(),
             #[cfg(feature = "3dgs")]
             gaussian_residency: GaussianResidencyPolicy::default(),
+            #[cfg(feature = "3dgs")]
+            gaussian_workset: GaussianWorksetPolicy::default(),
             #[cfg(feature = "3dgs-sog")]
             gaussian_streaming: GaussianStreamingSettings::default(),
         }

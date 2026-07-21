@@ -23,8 +23,10 @@ use glam::Vec2;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+#[cfg(not(target_arch = "wasm32"))]
+use winit::window::CursorGrabMode;
 pub use winit::window::Window as WinitWindow;
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{Window, WindowId};
 
 use crate::app::AppHandler;
 use crate::engine::{Engine, FrameState};
@@ -80,16 +82,41 @@ impl WindowTrait for Window {
 
     fn set_cursor_capture(&self, mode: CursorCaptureMode) -> Result<(), PlatformError> {
         #[cfg(target_arch = "wasm32")]
-        if mode == CursorCaptureMode::Locked {
-            return Err(PlatformError::FeatureNotEnabled(
-                "winit Web pointer lock requires asynchronous lifecycle tracking".into(),
-            ));
+        {
+            use winit::platform::web::WindowExtWebSys;
+
+            match mode {
+                CursorCaptureMode::None => {
+                    let document = web_sys::window()
+                        .and_then(|window| window.document())
+                        .ok_or_else(|| {
+                            PlatformError::WindowHandle(
+                                "browser document is unavailable for pointer-lock release".into(),
+                            )
+                        })?;
+                    document.exit_pointer_lock();
+                }
+                CursorCaptureMode::Locked => {
+                    let canvas = self.canvas().ok_or_else(|| {
+                        PlatformError::WindowHandle(
+                            "winit Web window has no canvas for pointer lock".into(),
+                        )
+                    })?;
+                    canvas.request_pointer_lock();
+                }
+            }
+            // Browser acquisition is asynchronous. Callers that need to know
+            // when it actually completes must observe pointerlockchange and
+            // pointerlockerror rather than treating this request as an ack.
+            return Ok(());
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         let result = match mode {
             CursorCaptureMode::None => Window::set_cursor_grab(self, CursorGrabMode::None),
             CursorCaptureMode::Locked => Window::set_cursor_grab(self, CursorGrabMode::Locked),
         };
+        #[cfg(not(target_arch = "wasm32"))]
         result.map_err(|error| PlatformError::WindowHandle(error.to_string()))
     }
 

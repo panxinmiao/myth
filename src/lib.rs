@@ -132,11 +132,16 @@ pub mod render {
     pub use myth_render::renderer::Renderer;
     #[cfg(feature = "3dgs-sog")]
     pub use myth_render::settings::GaussianStreamingSettings;
+    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    pub use myth_render::settings::GaussianVisibleWorksetDiagnostics;
     pub use myth_render::settings::{
         ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
     };
     #[cfg(feature = "3dgs")]
-    pub use myth_render::settings::{GaussianResidencyPolicy, GaussianResidencyStats};
+    pub use myth_render::settings::{
+        GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy,
+        GaussianWorksetStats,
+    };
 
     /// Low-level GPU context access.
     pub mod core {
@@ -190,6 +195,8 @@ pub mod prelude {
     pub use myth_assets::{
         AssetServer, GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle,
     };
+    #[cfg(feature = "3dgs-sog")]
+    pub use myth_assets::{GaussianStreamPolicy, GaussianStreamPolicyError};
 
     // Animation
     pub use myth_animation::{
@@ -217,12 +224,17 @@ pub mod prelude {
     pub use myth_render::graph::FrameComposer;
     #[cfg(feature = "3dgs-sog")]
     pub use myth_render::settings::GaussianStreamingSettings;
+    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    pub use myth_render::settings::GaussianVisibleWorksetDiagnostics;
     pub use myth_render::settings::{
         AntiAliasingMode, ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig,
         RendererSettings,
     };
     #[cfg(feature = "3dgs")]
-    pub use myth_render::settings::{GaussianResidencyPolicy, GaussianResidencyStats};
+    pub use myth_render::settings::{
+        GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy,
+        GaussianWorksetStats,
+    };
     #[cfg(feature = "debug_view")]
     pub use myth_scene::{DebugViewMode, DebugViewSettings};
 }
@@ -240,8 +252,12 @@ pub use myth_macros::main;
 pub use myth_render::ClusteredShadingMode;
 #[cfg(feature = "3dgs-sog")]
 pub use myth_render::GaussianStreamingSettings;
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+pub use myth_render::GaussianVisibleWorksetDiagnostics;
 #[cfg(feature = "3dgs")]
-pub use myth_render::{GaussianResidencyPolicy, GaussianResidencyStats};
+pub use myth_render::{
+    GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+};
 pub use myth_render::{GpuDrivenCapabilities, GpuDrivenMode, GpuDrivenTier};
 
 // Scene
@@ -318,6 +334,8 @@ pub use myth_assets::{
     AssetSource, ColorSpace, GaussianAssetHandle, GaussianCloudHandle, GeometryQuery,
     ResolveGeometry, ResolveMaterial, SceneExt,
 };
+#[cfg(feature = "3dgs-sog")]
+pub use myth_assets::{GaussianStreamPolicy, GaussianStreamPolicyError};
 
 // Animation
 pub use myth_animation::{

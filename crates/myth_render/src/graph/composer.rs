@@ -97,6 +97,8 @@ use crate::graph::gpu_scene_submission::{
 };
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::GaussianSplattingFeature;
+#[cfg(feature = "3dgs")]
+use crate::graph::passes::gaussian_splatting::GaussianWorksetSubmission;
 use crate::graph::passes::gpu_scene::{
     GPU_SCENE_CULL_WORKGROUP_SIZE, GPU_SCENE_INDEXED_ARGUMENT_SIZE,
     GPU_SCENE_VISIBLE_INSTANCE_SIZE, GpuSceneCullFeature, GpuSceneCullViewDescriptor,
@@ -1593,11 +1595,21 @@ impl<'a> FrameComposer<'a> {
         });
 
         #[cfg(feature = "3dgs")]
+        let gaussian_workset_commit = self.ctx.gaussian_splatting_pass.workset_commit_handle();
+        #[cfg(feature = "3dgs")]
         let mut gaussian_residency_attempt =
             Some(self.ctx.gaussian_splatting_pass.begin_residency_attempt(
                 self.ctx.resource_manager.frame_index(),
                 f64::from(self.ctx.frame_time.time),
             ));
+        #[cfg(feature = "3dgs")]
+        let mut gaussian_workset_submission = GaussianWorksetSubmission::empty(
+            self.ctx.resource_manager.frame_index(),
+            self.ctx.extracted_scene.scene_id,
+            self.ctx.camera.camera_id,
+        );
+        #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+        let mut gaussian_visible_sample = None;
         #[cfg(feature = "3dgs-sog")]
         let _ = self
             .ctx
@@ -1608,27 +1620,32 @@ impl<'a> FrameComposer<'a> {
             let attempt = gaussian_residency_attempt
                 .as_ref()
                 .expect("Gaussian residency attempt must exist");
-            self.ctx
-                .gaussian_splatting_pass
-                .extract(
-                    self.ctx.extracted_scene,
-                    self.ctx.assets,
-                    &self.ctx.camera,
-                    &self.ctx.wgpu_ctx.device,
-                    &attempt.view(),
-                    self.ctx.resource_manager.frame_index(),
-                )
-                .map(|extract| {
-                    GaussianSplattingFeature::stage_snapshot(
-                        &mut graph_ctx,
-                        extract,
-                        attempt.view(),
-                        GlobalStateKey::new(
-                            self.ctx.render_state.id,
-                            self.ctx.extracted_scene.scene_id,
-                        ),
-                    )
-                })
+            let extract = self.ctx.gaussian_splatting_pass.extract(
+                self.ctx.extracted_scene,
+                self.ctx.assets,
+                &self.ctx.camera,
+                &self.ctx.wgpu_ctx.device,
+                &attempt.view(),
+                self.ctx.resource_manager.frame_index(),
+            );
+            if let Some(extract) = extract {
+                gaussian_workset_submission = extract.workset_submission();
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    gaussian_visible_sample = extract.visible_sample();
+                }
+                Some(GaussianSplattingFeature::stage_snapshot(
+                    &mut graph_ctx,
+                    extract,
+                    attempt.view(),
+                    GlobalStateKey::new(
+                        self.ctx.render_state.id,
+                        self.ctx.extracted_scene.scene_id,
+                    ),
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -3603,6 +3620,8 @@ impl<'a> FrameComposer<'a> {
                     device: &self.ctx.wgpu_ctx.device,
                     pipeline_cache: self.ctx.pipeline_cache,
                     prepared_bind_groups: &graph.storage.prepared_bind_groups,
+                    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+                    frame_owners: graph.storage.frame_owner_resolver(),
                     mipmap_generator: &*mipmap_generator,
                     mipmap_requests: MipmapRequestResolver::new(&graph.storage.mipmap_batches),
                     mipmap_encode_coordinator: &graph.storage.mipmap_encode_coordinator,
@@ -3672,7 +3691,13 @@ impl<'a> FrameComposer<'a> {
                 );
                 debug_assert!(false, "submitted Gaussian residency transaction drifted");
             }
+            #[cfg(feature = "3dgs")]
+            gaussian_workset_commit.commit(gaussian_workset_submission);
             rdg_diagnostics.mark_queue_submitted();
+            #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+            if let Some(sample) = gaussian_visible_sample.as_ref() {
+                sample.map_after_submit();
+            }
             #[cfg(feature = "rdg_bench_support")]
             if let Some(sample) = gpu_timing_sample.take() {
                 sample.map_after_submit();

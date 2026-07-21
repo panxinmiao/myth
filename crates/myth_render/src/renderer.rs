@@ -51,11 +51,13 @@ use crate::pipeline::{
     MultisampleKey, PipelineCache, RenderPipelineId, ShaderCompilationOptions, ShaderManager,
     ShaderSource,
 };
-#[cfg(feature = "3dgs")]
-use crate::settings::GaussianResidencyStats;
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+use crate::settings::GaussianVisibleWorksetDiagnostics;
 use crate::settings::{
     ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
 };
+#[cfg(feature = "3dgs")]
+use crate::settings::{GaussianResidencyStats, GaussianWorksetStats};
 
 #[inline]
 fn rdg_render_world_rebuild_reason(
@@ -361,6 +363,19 @@ impl Renderer {
         let mipmap_pass = MipmapFeature::new(&wgpu_ctx.device);
         #[cfg(feature = "rdg_bench_support")]
         let rdg_gpu_timings = RdgGpuTimingRecorder::new(&wgpu_ctx.device, &wgpu_ctx.queue);
+        #[cfg(all(feature = "3dgs", not(feature = "3dgs-sog")))]
+        let gaussian_splatting_pass = GaussianSplattingFeature::with_runtime_policies(
+            &wgpu_ctx.device,
+            self.settings.gaussian_residency,
+            self.settings.gaussian_workset,
+        );
+        #[cfg(feature = "3dgs-sog")]
+        let gaussian_splatting_pass = GaussianSplattingFeature::with_policies(
+            &wgpu_ctx.device,
+            self.settings.gaussian_residency,
+            self.settings.gaussian_workset,
+            self.settings.gaussian_streaming,
+        );
 
         self.context = Some(RendererState {
             wgpu_ctx,
@@ -415,14 +430,9 @@ impl Renderer {
             mipmap_pass,
 
             #[cfg(all(feature = "3dgs", not(feature = "3dgs-sog")))]
-            gaussian_splatting_pass: GaussianSplattingFeature::with_residency_policy(
-                self.settings.gaussian_residency,
-            ),
+            gaussian_splatting_pass,
             #[cfg(feature = "3dgs-sog")]
-            gaussian_splatting_pass: GaussianSplattingFeature::with_policies(
-                self.settings.gaussian_residency,
-                self.settings.gaussian_streaming,
-            ),
+            gaussian_splatting_pass,
 
             #[cfg(feature = "debug_view")]
             debug_view_pass: DebugViewFeature::new(),
@@ -783,6 +793,48 @@ impl Renderer {
             .map(|state| state.gaussian_splatting_pass.residency_stats())
     }
 
+    /// Returns the Gaussian workset snapshot for the last submitted view.
+    ///
+    /// The counters are pre-cull unless [`GaussianWorksetStats::visible_splats`]
+    /// explicitly contains an asynchronous GPU sample. `None` means the
+    /// renderer has not been initialized.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn gaussian_workset_stats(&self) -> Option<GaussianWorksetStats> {
+        self.context
+            .as_ref()
+            .map(|state| state.gaussian_splatting_pass.workset_stats())
+    }
+
+    /// Returns the latest asynchronously completed post-cull Gaussian sample.
+    ///
+    /// Sampling is opt-in through
+    /// [`crate::settings::GaussianWorksetPolicy::visible_stats_sample_interval`].
+    /// The returned snapshot retains the submitted frame identity of the GPU
+    /// result and may lag the current frame; no call blocks for completion.
+    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    #[must_use]
+    pub fn gaussian_visible_workset_stats(&self) -> Option<GaussianWorksetStats> {
+        self.context
+            .as_ref()
+            .and_then(|state| state.gaussian_splatting_pass.visible_workset_stats())
+    }
+
+    /// Returns asynchronous Gaussian visible-count recorder health and its latest result.
+    ///
+    /// `None` means the renderer has not been initialized. Unlike the latest
+    /// sample shortcut, an initialized recorder can report health before its
+    /// first GPU mapping completes.
+    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    #[must_use]
+    pub fn gaussian_visible_workset_diagnostics(
+        &self,
+    ) -> Option<GaussianVisibleWorksetDiagnostics> {
+        self.context
+            .as_ref()
+            .map(|state| state.gaussian_splatting_pass.visible_workset_diagnostics())
+    }
+
     /// Returns a reference to the init-time configuration.
     #[inline]
     pub fn init_config(&self) -> &RendererInitConfig {
@@ -860,6 +912,13 @@ impl Renderer {
                     "Gaussian residency policy changed to {:?}",
                     self.settings.gaussian_residency
                 );
+            }
+
+            #[cfg(feature = "3dgs")]
+            if old.gaussian_workset != self.settings.gaussian_workset {
+                state
+                    .gaussian_splatting_pass
+                    .set_workset_policy(&state.wgpu_ctx.device, self.settings.gaussian_workset);
             }
 
             #[cfg(feature = "3dgs-sog")]

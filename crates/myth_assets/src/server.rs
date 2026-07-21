@@ -6,12 +6,12 @@ use uuid::Uuid;
 
 #[cfg(feature = "3dgs-sog")]
 use crate::gaussian_stream::{
-    GaussianStreamLodDemand, GaussianStreamManager, GaussianStreamSnapshot, run_chunk_job,
-    run_manifest_job,
+    GaussianStreamLodDemand, GaussianStreamManager, GaussianStreamPolicy,
+    GaussianStreamPolicyError, GaussianStreamSnapshot, run_chunk_job, run_manifest_job,
 };
 #[cfg(feature = "3dgs")]
 use crate::io::OwnedAssetSource;
-use crate::io::{AssetReaderVariant, AssetSource};
+use crate::io::{AssetReaderVariant, AssetSource, asset_diagnostic_for_log, asset_source_for_log};
 use crate::prefab::SharedPrefab;
 use crate::storage::AssetStorage;
 use myth_core::{AssetError, Error, Result};
@@ -845,6 +845,26 @@ impl AssetServer {
         self.gaussian_streams.snapshot(handle)
     }
 
+    /// Returns the resource policy shared by all Streamed SOG sources.
+    #[cfg(feature = "3dgs-sog")]
+    #[must_use]
+    pub fn gaussian_stream_policy(&self) -> GaussianStreamPolicy {
+        self.gaussian_streams.policy()
+    }
+
+    /// Updates the resource policy shared by all Streamed SOG sources.
+    ///
+    /// Invalid policies are rejected without changing the active policy.
+    /// Already-running requests are allowed to finish; the concurrency limit
+    /// applies when subsequent jobs are scheduled.
+    #[cfg(feature = "3dgs-sog")]
+    pub fn set_gaussian_stream_policy(
+        &self,
+        policy: GaussianStreamPolicy,
+    ) -> std::result::Result<(), GaussianStreamPolicyError> {
+        self.gaussian_streams.set_policy(policy)
+    }
+
     /// Replaces the renderer demand set for `epoch` with aggregated leaf/LOD requests.
     #[cfg(feature = "3dgs-sog")]
     #[must_use]
@@ -936,11 +956,13 @@ impl AssetServer {
             match event.result {
                 Ok(prefab) => {
                     self.prefabs.insert_ready(event.handle, prefab);
-                    log::info!("Prefab loaded: {}", event.source);
+                    log::info!("Prefab loaded: {}", asset_source_for_log(&event.source));
                 }
                 Err(ref msg) => {
-                    log::error!("glTF load failed ({}): {msg}", event.source);
-                    self.prefabs.mark_failed(event.handle, msg.clone());
+                    let source = asset_source_for_log(&event.source);
+                    let message = asset_diagnostic_for_log(msg, &event.source);
+                    log::error!("glTF load failed ({source}): {message}");
+                    self.prefabs.mark_failed(event.handle, message);
                 }
             }
 
@@ -952,11 +974,16 @@ impl AssetServer {
             match event.result {
                 Ok(cloud) => {
                     self.gaussian_clouds.insert_ready(event.handle, cloud);
-                    log::info!("Gaussian cloud loaded: {}", event.source);
+                    log::info!(
+                        "Gaussian cloud loaded: {}",
+                        asset_source_for_log(&event.source)
+                    );
                 }
                 Err(ref msg) => {
-                    log::error!("Gaussian cloud load failed ({}): {msg}", event.source);
-                    self.gaussian_clouds.mark_failed(event.handle, msg.clone());
+                    let source = asset_source_for_log(&event.source);
+                    let message = asset_diagnostic_for_log(msg, &event.source);
+                    log::error!("Gaussian cloud load failed ({source}): {message}");
+                    self.gaussian_clouds.mark_failed(event.handle, message);
                 }
             }
 
@@ -968,12 +995,16 @@ impl AssetServer {
             match event.result {
                 Ok(collision) => {
                     self.voxel_collisions.insert_ready(event.handle, collision);
-                    log::info!("Voxel collision loaded: {}", event.source);
+                    log::info!(
+                        "Voxel collision loaded: {}",
+                        asset_source_for_log(&event.source)
+                    );
                 }
                 Err(ref message) => {
-                    log::error!("Voxel collision load failed ({}): {message}", event.source);
-                    self.voxel_collisions
-                        .mark_failed(event.handle, message.clone());
+                    let source = asset_source_for_log(&event.source);
+                    let message = asset_diagnostic_for_log(message, &event.source);
+                    log::error!("Voxel collision load failed ({source}): {message}");
+                    self.voxel_collisions.mark_failed(event.handle, message);
                 }
             }
 
@@ -992,13 +1023,15 @@ impl AssetServer {
                     Ok(metadata) => {
                         self.gaussian_clouds
                             .insert_ready(settlement.handle, metadata);
-                        log::info!("Streamed Gaussian coarse set loaded: {}", settlement.source);
+                        log::info!(
+                            "Streamed Gaussian coarse set loaded: {}",
+                            asset_source_for_log(&settlement.source)
+                        );
                     }
                     Err(message) => {
-                        log::error!(
-                            "Streamed Gaussian load failed ({}): {message}",
-                            settlement.source
-                        );
+                        let source = asset_source_for_log(&settlement.source);
+                        let message = asset_diagnostic_for_log(&message, &settlement.source);
+                        log::error!("Streamed Gaussian load failed ({source}): {message}");
                         self.gaussian_clouds.mark_failed(settlement.handle, message);
                     }
                 }

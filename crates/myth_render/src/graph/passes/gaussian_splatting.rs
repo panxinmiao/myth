@@ -21,6 +21,7 @@ use std::sync::Arc;
 #[cfg(any(test, feature = "3dgs-sog"))]
 use glam::Vec3;
 use glam::{Mat4, Vec3A};
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 #[cfg(feature = "3dgs-sog")]
 use rustc_hash::FxHashSet;
@@ -29,6 +30,8 @@ use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::{CommonSampler, GlobalStateKey, Tracked};
 use crate::graph::composer::GraphBuilderContext;
 use crate::graph::core::gaussian::{GaussianFrameBatchId, GaussianFrameCloud};
+#[cfg(feature = "rdg_bench_support")]
+use crate::graph::core::graph::FrameOwnerId;
 use crate::graph::core::{
     BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RawBufferBinding,
     RdgQueueWrites, RenderTargetOps, TextureDesc, TextureNodeId,
@@ -42,8 +45,8 @@ use crate::graph::gaussian_render_domain::{
 };
 #[cfg(feature = "3dgs-sog")]
 use crate::graph::gaussian_streaming::{
-    GaussianStreamingPolicy, GaussianStreamingSceneInput, GaussianStreamingView,
-    plan_streamed_sog_scene_lods,
+    GaussianStreamingPlan, GaussianStreamingPolicy, GaussianStreamingPolicyError,
+    GaussianStreamingSceneInput, GaussianStreamingView, plan_streamed_sog_scene_lods,
 };
 use crate::pipeline::{
     ColorTargetKey, ComputePipelineId, ComputePipelineKey, DepthStencilKey, FullscreenPipelineKey,
@@ -52,7 +55,11 @@ use crate::pipeline::{
 };
 #[cfg(feature = "3dgs-sog")]
 use crate::settings::GaussianStreamingSettings;
-use crate::settings::{GaussianResidencyPolicy, GaussianResidencyStats};
+#[cfg(feature = "rdg_bench_support")]
+use crate::settings::GaussianVisibleWorksetDiagnostics;
+use crate::settings::{
+    GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+};
 use myth_assets::AssetServer;
 #[cfg(feature = "3dgs-sog")]
 use myth_assets::gaussian_stream::{
@@ -117,11 +124,6 @@ const STREAMED_CAMERA_MOVE_THRESHOLD: f32 = 1.0;
 const STREAMED_FOV_RELATIVE_THRESHOLD: f32 = 0.02;
 #[cfg(feature = "3dgs-sog")]
 const STREAMED_INSTANCE_STATE_TTL_FRAMES: u64 = 600;
-
-#[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_ACTIVE_SPLAT_BUDGET: usize = 4_000_000;
-#[cfg(target_arch = "wasm32")]
-const DEFAULT_ACTIVE_SPLAT_BUDGET: usize = 2_000_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -442,36 +444,53 @@ struct GaussianRadixPassPipelines {
     scatter: ComputePipelineId,
 }
 
-fn active_splat_capacity(device: &wgpu::Device, total_splats: usize) -> usize {
-    if total_splats == 0 {
-        return 0;
-    }
-    let limits = device.limits();
-    let by_binding =
-        limits.max_storage_buffer_binding_size as usize / std::mem::size_of::<Splat2D>();
-    let by_buffer = usize::try_from(limits.max_buffer_size).unwrap_or(usize::MAX)
-        / std::mem::size_of::<Splat2D>();
-    total_splats
-        .min(DEFAULT_ACTIVE_SPLAT_BUDGET)
-        .min(by_binding)
-        .min(by_buffer)
-        .max(1)
+/// Maximum legal active-key count for one view workset.
+///
+/// The projected splat buffer is only one constraint. Radix depths/indices use
+/// the exact active capacity, while the internal histogram grows with the
+/// number of workgroups. Validate all three buffer shapes against both WebGPU
+/// limits so a legal `Splat2D` allocation cannot produce an illegal sort
+/// binding or indirect dispatch later in graph preparation.
+fn view_workset_device_capacity(
+    device: &wgpu::Device,
+    sort_config: GaussianSortConfig,
+    configured_budget: u32,
+) -> u32 {
+    view_workset_device_capacity_for_limits(&device.limits(), sort_config, configured_budget)
 }
 
-fn view_workset_active_capacity(device: &wgpu::Device, candidate_count: u64) -> u32 {
-    if candidate_count == 0 {
-        return 0;
-    }
-    let limits = device.limits();
+fn view_workset_device_capacity_for_limits(
+    limits: &wgpu::Limits,
+    sort_config: GaussianSortConfig,
+    configured_budget: u32,
+) -> u32 {
+    let storage_limit = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size);
     let splat_size = std::mem::size_of::<Splat2D>() as u64;
-    let by_binding = limits.max_storage_buffer_binding_size / splat_size;
-    let by_buffer = limits.max_buffer_size / splat_size;
-    let capacity = candidate_count
-        .min(DEFAULT_ACTIVE_SPLAT_BUDGET as u64)
-        .min(by_binding)
-        .min(by_buffer)
-        .max(1);
-    u32::try_from(capacity).expect("Gaussian view-workset capacity exceeds u32")
+    let splat_limit = storage_limit / splat_size;
+    let dispatch_limit = u64::from(limits.max_compute_workgroups_per_dimension)
+        .saturating_mul(u64::from(sort_config.keys_per_wg_u32()));
+    let mut low = 0_u64;
+    let mut high = u64::from(configured_budget)
+        .min(splat_limit)
+        .min(dispatch_limit);
+
+    while low < high {
+        let candidate = low + (high - low).div_ceil(2);
+        let layout = sort_config.buffer_layout(candidate as usize);
+        let key_bytes =
+            (layout.key_capacity as u64).saturating_mul(std::mem::size_of::<u32>() as u64);
+        let internal_bytes =
+            (layout.internal_buffer_words as u64).saturating_mul(std::mem::size_of::<u32>() as u64);
+        if key_bytes <= storage_limit && internal_bytes <= storage_limit {
+            low = candidate;
+        } else {
+            high = candidate - 1;
+        }
+    }
+
+    low as u32
 }
 
 #[cfg(feature = "3dgs-sog")]
@@ -490,6 +509,253 @@ fn streaming_policy_from_settings(
             behind_penalty: settings.behind_penalty,
             splat_budget: settings.scene_splat_budget,
         })
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn scaled_streaming_policy(
+    policy: GaussianStreamingPolicy,
+    budget_scale: f32,
+) -> GaussianStreamingPolicy {
+    let budget_scale = budget_scale.clamp(0.01, 100.0);
+    GaussianStreamingPolicy {
+        lod_base_distance: policy.lod_base_distance * budget_scale,
+        lod_multiplier: (policy.lod_multiplier * budget_scale.powf(-0.2)).max(1.2),
+        ..policy
+    }
+}
+
+/// PlayCanvas-style dead-zone controller for distance-optimal LOD pressure.
+///
+/// This is deliberately driven by the planner's optimal count, not GPU cull
+/// utilization: camera/frustum visibility is already part of LOD evaluation,
+/// while a post-cull counter would make quality react to transient projection
+/// details and require readback. The wide dead zone and blended inverse-square
+/// correction prevent complete-level LOD quantization from oscillating.
+#[cfg(feature = "3dgs-sog")]
+fn adjusted_streaming_budget_scale(current: f32, optimal: u64, budget: u64) -> f32 {
+    if optimal == 0 || budget == 0 {
+        return current;
+    }
+    let ratio = optimal as f64 / budget as f64;
+    if (0.6..=1.4).contains(&ratio) {
+        return current;
+    }
+    let inverse_correction = 1.0 / ratio.sqrt();
+    let blended = f64::from(current) * (1.0 + (inverse_correction - 1.0) * 0.3);
+    blended.clamp(0.01, 100.0) as f32
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn allocate_streaming_domain_budgets(
+    optimal: [u64; 2],
+    device_caps: [u64; 2],
+    total_budget: u64,
+) -> [u64; 2] {
+    let active = [optimal[0] > 0, optimal[1] > 0];
+    match active {
+        [false, false] => [0, 0],
+        [true, false] => [total_budget.max(1).min(device_caps[0]), 0],
+        [false, true] => [0, total_budget.max(1).min(device_caps[1])],
+        [true, true] => {
+            let total = total_budget
+                .max(2)
+                .min(device_caps[0].saturating_add(device_caps[1]));
+            let weight_total = u128::from(optimal[0]).saturating_add(u128::from(optimal[1]));
+            let proportional = (u128::from(total) * u128::from(optimal[0]) / weight_total) as u64;
+            let mut first = proportional.clamp(1, device_caps[0]);
+            let mut second = total.saturating_sub(first).clamp(1, device_caps[1]);
+            first = total.saturating_sub(second).clamp(1, device_caps[0]);
+            second = total.saturating_sub(first).clamp(1, device_caps[1]);
+            [first, second]
+        }
+    }
+}
+
+/// Distributes a hard application cap across the two compatibility worksets.
+///
+/// Unlike the streaming planner, this final sampling boundary may assign zero
+/// splats to one domain when the requested cap is smaller than the number of
+/// active domains. That is necessary for `scene_splat_budget` to remain a true
+/// upper bound even for static-only or mixed-colour scenes.
+#[cfg(feature = "3dgs-sog")]
+fn allocate_workset_domain_capacities(
+    candidates: [u64; 2],
+    device_caps: [u64; 2],
+    total_budget: u64,
+    preferred_domain: usize,
+) -> [u64; 2] {
+    debug_assert!(preferred_domain < 2);
+    let caps = [
+        candidates[0].min(device_caps[0]),
+        candidates[1].min(device_caps[1]),
+    ];
+    let available = caps[0].saturating_add(caps[1]);
+    let total = total_budget.min(available);
+    if total == available {
+        return caps;
+    }
+    if total == 0 || available == 0 {
+        return [0; 2];
+    }
+
+    let active = [caps[0] != 0, caps[1] != 0];
+    if active[0] && active[1] && total == 1 {
+        let selected = if active[preferred_domain] {
+            preferred_domain
+        } else {
+            1 - preferred_domain
+        };
+        let mut allocation = [0; 2];
+        allocation[selected] = 1;
+        return allocation;
+    }
+    if !active[0] {
+        return [0, total.min(caps[1])];
+    }
+    if !active[1] {
+        return [total.min(caps[0]), 0];
+    }
+
+    // Once the hard cap can represent both active compatibility domains,
+    // reserve one splat for each before distributing the remainder. This
+    // avoids starving a small domain through proportional rounding.
+    let mut first = 1;
+    let mut second = 1;
+    let remaining_budget = total - 2;
+    let remaining_caps = [caps[0] - 1, caps[1] - 1];
+    let weight_total = u128::from(candidates[0]).saturating_add(u128::from(candidates[1]));
+    let weighted_first = u128::from(remaining_budget) * u128::from(candidates[0]);
+    let proportional_first =
+        u64::try_from(weighted_first.saturating_add(weight_total / 2) / weight_total)
+            .expect("Gaussian workset budget share exceeds u64");
+    let first_share = proportional_first.min(remaining_caps[0]);
+    let second_share = remaining_budget
+        .saturating_sub(first_share)
+        .min(remaining_caps[1]);
+    first += first_share;
+    second += second_share;
+    let mut remaining = total.saturating_sub(first).saturating_sub(second);
+    let first_extra = remaining.min(caps[0].saturating_sub(first));
+    first += first_extra;
+    remaining -= first_extra;
+    second += remaining.min(caps[1].saturating_sub(second));
+    debug_assert_eq!(first.saturating_add(second), total);
+    [first, second]
+}
+
+#[cfg(feature = "3dgs-sog")]
+struct StreamedWorksetPlanningResult {
+    plans: Vec<Option<GaussianStreamingPlan>>,
+    next_budget_scales: [f32; 2],
+    budget_scale_update_mask: u8,
+}
+
+/// Plans each color-space workset against its own physical capacity. A global
+/// application cap is first distributed by distance-optimal demand, then each
+/// domain performs the existing whole-level balancing independently. This
+/// prevents the capacity of one compatibility domain from masking overflow in
+/// the other.
+#[cfg(feature = "3dgs-sog")]
+fn plan_streamed_sog_workset_lods(
+    inputs: &[GaussianStreamingSceneInput<'_>],
+    input_domains: &[usize],
+    static_splat_counts: [u64; 2],
+    device_capacities: [u64; 2],
+    policy: GaussianStreamingPolicy,
+    budget_scales: [f32; 2],
+) -> Result<StreamedWorksetPlanningResult, GaussianStreamingPolicyError> {
+    debug_assert_eq!(inputs.len(), input_domains.len());
+    let mut domain_indices: [Vec<usize>; 2] = std::array::from_fn(|_| Vec::new());
+    for (input_index, &domain) in input_domains.iter().enumerate() {
+        domain_indices[domain].push(input_index);
+    }
+
+    let scaled_policies = [
+        scaled_streaming_policy(policy, budget_scales[0]),
+        scaled_streaming_policy(policy, budget_scales[1]),
+    ];
+    let mut optimal_counts = [0_u64; 2];
+    for domain in 0..2 {
+        if domain_indices[domain].is_empty() {
+            continue;
+        }
+        let domain_inputs = domain_indices[domain]
+            .iter()
+            .map(|&index| inputs[index])
+            .collect::<Vec<_>>();
+        let distance_policy = GaussianStreamingPolicy {
+            splat_budget: 0,
+            ..scaled_policies[domain]
+        };
+        optimal_counts[domain] = plan_streamed_sog_scene_lods(&domain_inputs, 0, distance_policy)?
+            .streaming_splat_count();
+    }
+
+    let device_stream_caps = [
+        device_capacities[0]
+            .saturating_sub(static_splat_counts[0])
+            .max(1),
+        device_capacities[1]
+            .saturating_sub(static_splat_counts[1])
+            .max(1),
+    ];
+    let stream_budgets = if policy.splat_budget == 0 {
+        device_stream_caps
+    } else {
+        let total_static = static_splat_counts[0].saturating_add(static_splat_counts[1]);
+        allocate_streaming_domain_budgets(
+            optimal_counts,
+            device_stream_caps,
+            policy.splat_budget.saturating_sub(total_static).max(1),
+        )
+    };
+
+    let mut plans = vec![None; inputs.len()];
+    let mut next_budget_scales = budget_scales;
+    let mut budget_scale_update_mask = 0_u8;
+    for domain in 0..2 {
+        if domain_indices[domain].is_empty() {
+            continue;
+        }
+        let domain_inputs = domain_indices[domain]
+            .iter()
+            .map(|&index| inputs[index])
+            .collect::<Vec<_>>();
+        let domain_policy = GaussianStreamingPolicy {
+            splat_budget: static_splat_counts[domain].saturating_add(stream_budgets[domain]),
+            ..scaled_policies[domain]
+        };
+        let domain_plan = plan_streamed_sog_scene_lods(
+            &domain_inputs,
+            static_splat_counts[domain],
+            domain_policy,
+        )?;
+        let budget_satisfied = domain_plan.budget_satisfied();
+        for (&input_index, plan) in domain_indices[domain]
+            .iter()
+            .zip(domain_plan.into_instances())
+        {
+            plans[input_index] = Some(plan);
+        }
+        // A complete coarsest LOD is the indivisible forward-progress floor.
+        // Once that floor itself exceeds the capacity, changing the distance
+        // scale cannot reduce the selected count; freezing the controller
+        // avoids a pointless ten-frame drift toward its clamp.
+        if budget_satisfied {
+            next_budget_scales[domain] = adjusted_streaming_budget_scale(
+                budget_scales[domain],
+                optimal_counts[domain],
+                stream_budgets[domain],
+            );
+            budget_scale_update_mask |= 1 << domain;
+        }
+    }
+
+    Ok(StreamedWorksetPlanningResult {
+        plans,
+        next_budget_scales,
+        budget_scale_update_mask,
+    })
 }
 
 #[inline]
@@ -829,9 +1095,20 @@ fn add_stream_demand(
 /// This fast path coalesces all CPU pages into one upload/residency unit when
 /// they share one appearance table and the combined compact source fits one
 /// storage-buffer binding. It is valid on the cold frame as well as warm ones.
-fn can_batch_packed_asset(device: &wgpu::Device, asset: &GaussianAsset) -> bool {
+fn can_batch_packed_asset(
+    device: &wgpu::Device,
+    sort_config: GaussianSortConfig,
+    configured_budget: u32,
+    asset: &GaussianAsset,
+) -> bool {
     if asset.pages().len() < 2
-        || active_splat_capacity(device, asset.num_points()) < asset.num_points()
+        || usize::try_from(view_workset_device_capacity(
+            device,
+            sort_config,
+            configured_budget,
+        ))
+        .expect("Gaussian device workset capacity exceeds usize")
+            < asset.num_points()
         || asset.num_points().div_ceil(PREPROCESS_WG_SIZE as usize)
             > device.limits().max_compute_workgroups_per_dimension as usize
     {
@@ -1014,10 +1291,18 @@ struct GaussianInstancePlan {
 struct GaussianViewWorksetPlan {
     color_space_flag: u32,
     candidate_count: u64,
+    device_capacity: u32,
     active_capacity: u32,
     instance_plan_start: u32,
     instance_plan_count: u32,
     sort_layout: SortBufferLayout,
+}
+
+fn composite_color_space_flag(worksets: &[GaussianViewWorksetPlan], fallback: u32) -> u32 {
+    worksets
+        .iter()
+        .find(|workset| workset.active_capacity != 0)
+        .map_or(fallback, |workset| workset.color_space_flag)
 }
 
 #[derive(Clone, Copy)]
@@ -1099,8 +1384,26 @@ struct StreamedEvaluationCache {
 #[derive(Debug, Default)]
 struct StreamedSceneEvaluationState {
     instance_keys: FxHashSet<StreamedGaussianInstanceKey>,
-    static_splat_count: u64,
+    static_splat_counts: [u64; 2],
+    environment_splat_counts: [u64; 2],
     last_seen_epoch: u64,
+}
+
+#[cfg(feature = "3dgs-sog")]
+#[derive(Clone, Copy, Debug)]
+struct StreamedBudgetScaleState {
+    scales: [f32; 2],
+    last_seen_epoch: u64,
+}
+
+#[cfg(feature = "3dgs-sog")]
+impl Default for StreamedBudgetScaleState {
+    fn default() -> Self {
+        Self {
+            scales: [1.0; 2],
+            last_seen_epoch: 0,
+        }
+    }
 }
 
 #[cfg(feature = "3dgs-sog")]
@@ -1132,6 +1435,338 @@ struct OrderedGaussianPlan {
     streamed_pages: Option<Vec<StreamedPagePlan>>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct GaussianWorksetDomainStats {
+    candidates: u64,
+    selected: u64,
+    capacity: u64,
+    radix_padding: u64,
+    dropped: u64,
+}
+
+/// Submission-transactional CPU telemetry for one rendered view.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GaussianWorksetSubmission {
+    stats: GaussianWorksetStats,
+    domains: [GaussianWorksetDomainStats; 2],
+    #[cfg(feature = "3dgs-sog")]
+    next_budget_scales: [f32; 2],
+    #[cfg(feature = "3dgs-sog")]
+    budget_scale_update_mask: u8,
+}
+
+#[derive(Debug, Default)]
+struct GaussianSubmittedWorksetState {
+    stats: GaussianWorksetStats,
+    #[cfg(feature = "3dgs-sog")]
+    streamed_budget_scales: FxHashMap<(u32, u128), StreamedBudgetScaleState>,
+}
+
+#[derive(Clone)]
+pub(crate) struct GaussianWorksetCommitHandle {
+    state: Arc<Mutex<GaussianSubmittedWorksetState>>,
+}
+
+impl GaussianWorksetCommitHandle {
+    /// Publishes CPU-known workset telemetry and the next adaptive LOD scale.
+    /// This handle is cloned before graph nodes borrow the Feature, allowing
+    /// the queue-submission boundary to remain transactional without extending
+    /// a second mutable Feature borrow across RDG execution.
+    pub(crate) fn commit(&self, submission: GaussianWorksetSubmission) {
+        let mut state = self.state.lock();
+        state.stats = submission.stats;
+        #[cfg(feature = "3dgs-sog")]
+        if submission.budget_scale_update_mask != 0 {
+            let key = (submission.stats.scene_id, submission.stats.camera_id);
+            let scale_state = state.streamed_budget_scales.entry(key).or_default();
+            for domain in 0..2 {
+                if submission.budget_scale_update_mask & (1 << domain) != 0 {
+                    scale_state.scales[domain] = submission.next_budget_scales[domain];
+                }
+            }
+            scale_state.last_seen_epoch = submission.stats.submitted_frame;
+        }
+    }
+}
+
+#[cfg(feature = "rdg_bench_support")]
+const GAUSSIAN_VISIBLE_READBACK_SLOTS: usize = 4;
+#[cfg(feature = "rdg_bench_support")]
+const GAUSSIAN_VISIBLE_READBACK_WORKSETS: usize = 2;
+#[cfg(feature = "rdg_bench_support")]
+const GAUSSIAN_VISIBLE_READBACK_SIZE: u64 =
+    (GAUSSIAN_VISIBLE_READBACK_WORKSETS * std::mem::size_of::<u32>()) as u64;
+
+#[cfg(feature = "rdg_bench_support")]
+struct GaussianVisibleReadbackSlot {
+    buffer: wgpu::Buffer,
+    stats: GaussianWorksetStats,
+    sample_sequence: u64,
+    workset_count: u32,
+    encoded: bool,
+}
+
+#[cfg(feature = "rdg_bench_support")]
+struct GaussianVisibleReadbackState {
+    available: Vec<GaussianVisibleReadbackSlot>,
+    latest: Option<GaussianWorksetStats>,
+    latest_sample_sequence: Option<u64>,
+    next_sample_sequence: u64,
+    dropped_samples: u64,
+    map_errors: u64,
+}
+
+#[cfg(feature = "rdg_bench_support")]
+struct GaussianVisibleReadbackRecorder {
+    state: Arc<Mutex<GaussianVisibleReadbackState>>,
+}
+
+#[cfg(feature = "rdg_bench_support")]
+impl GaussianVisibleReadbackRecorder {
+    fn new(device: &wgpu::Device) -> Self {
+        let mut available = Vec::with_capacity(GAUSSIAN_VISIBLE_READBACK_SLOTS);
+        for _ in 0..GAUSSIAN_VISIBLE_READBACK_SLOTS {
+            available.push(GaussianVisibleReadbackSlot {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Gaussian Visible Count Readback"),
+                    size: GAUSSIAN_VISIBLE_READBACK_SIZE,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                stats: GaussianWorksetStats::default(),
+                sample_sequence: 0,
+                workset_count: 0,
+                encoded: false,
+            });
+        }
+        Self {
+            state: Arc::new(Mutex::new(GaussianVisibleReadbackState {
+                available,
+                latest: None,
+                latest_sample_sequence: None,
+                next_sample_sequence: 0,
+                dropped_samples: 0,
+                map_errors: 0,
+            })),
+        }
+    }
+
+    fn begin_sample(
+        &self,
+        interval: u64,
+        stats: GaussianWorksetStats,
+    ) -> Option<GaussianVisibleReadbackSample> {
+        if interval == 0
+            || !stats.submitted_frame.is_multiple_of(interval)
+            || stats.workset_count == 0
+        {
+            return None;
+        }
+        debug_assert!(stats.workset_count as usize <= GAUSSIAN_VISIBLE_READBACK_WORKSETS);
+        let mut shared = self.state.lock();
+        let Some(mut slot) = shared.available.pop() else {
+            shared.dropped_samples = shared.dropped_samples.saturating_add(1);
+            return None;
+        };
+        slot.sample_sequence = shared.next_sample_sequence;
+        shared.next_sample_sequence = shared
+            .next_sample_sequence
+            .checked_add(1)
+            .expect("Gaussian visible sample sequence exhausted u64");
+        slot.stats = stats;
+        slot.workset_count = stats.workset_count;
+        slot.encoded = false;
+        drop(shared);
+        Some(GaussianVisibleReadbackSample {
+            inner: Arc::new(GaussianVisibleReadbackSampleInner {
+                state: Arc::clone(&self.state),
+                slot: Mutex::new(Some(slot)),
+            }),
+        })
+    }
+
+    fn latest(&self) -> Option<GaussianWorksetStats> {
+        self.state.lock().latest
+    }
+
+    fn diagnostics(&self) -> GaussianVisibleWorksetDiagnostics {
+        let state = self.state.lock();
+        GaussianVisibleWorksetDiagnostics {
+            latest: state.latest,
+            dropped_samples: state.dropped_samples,
+            map_errors: state.map_errors,
+        }
+    }
+}
+
+#[cfg(feature = "rdg_bench_support")]
+struct GaussianVisibleReadbackSampleInner {
+    state: Arc<Mutex<GaussianVisibleReadbackState>>,
+    slot: Mutex<Option<GaussianVisibleReadbackSlot>>,
+}
+
+#[cfg(feature = "rdg_bench_support")]
+impl Drop for GaussianVisibleReadbackSampleInner {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.get_mut().take() {
+            self.state.lock().available.push(slot);
+        }
+    }
+}
+
+#[cfg(feature = "rdg_bench_support")]
+#[derive(Clone)]
+pub(crate) struct GaussianVisibleReadbackSample {
+    inner: Arc<GaussianVisibleReadbackSampleInner>,
+}
+
+#[cfg(feature = "rdg_bench_support")]
+impl GaussianVisibleReadbackSample {
+    fn encode(
+        &self,
+        ctx: &ExecuteContext,
+        encoder: &mut wgpu::CommandEncoder,
+        worksets: &[GaussianViewWorksetComputeState],
+    ) {
+        let mut slot_guard = self.inner.slot.lock();
+        let slot = slot_guard
+            .as_mut()
+            .expect("Gaussian visible-count sample was mapped before execute");
+        debug_assert_eq!(slot.workset_count as usize, worksets.len());
+        for (index, workset) in worksets.iter().enumerate() {
+            encoder.copy_buffer_to_buffer(
+                ctx.get_buffer(workset.buffers.sort_infos_buf),
+                0,
+                &slot.buffer,
+                (index * std::mem::size_of::<u32>()) as u64,
+                std::mem::size_of::<u32>() as u64,
+            );
+        }
+        slot.encoded = true;
+    }
+
+    pub(crate) fn map_after_submit(&self) {
+        let Some(mut slot) = self.inner.slot.lock().take() else {
+            return;
+        };
+        let state = Arc::clone(&self.inner.state);
+        if !slot.encoded {
+            let mut shared = state.lock();
+            shared.dropped_samples = shared.dropped_samples.saturating_add(1);
+            slot.workset_count = 0;
+            shared.available.push(slot);
+            return;
+        }
+        slot.encoded = false;
+        let byte_size = u64::from(slot.workset_count) * std::mem::size_of::<u32>() as u64;
+        let readback = slot.buffer.clone();
+        readback
+            .slice(0..byte_size)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let mut shared = state.lock();
+                if result.is_ok() {
+                    let mapped = slot.buffer.slice(0..byte_size).get_mapped_range();
+                    let counts = bytemuck::cast_slice::<u8, u32>(&mapped);
+                    slot.stats.visible_splats =
+                        Some(counts.iter().map(|&count| u64::from(count)).sum::<u64>());
+                    drop(mapped);
+                    slot.buffer.unmap();
+                    if shared
+                        .latest_sample_sequence
+                        .is_none_or(|latest| latest < slot.sample_sequence)
+                    {
+                        shared.latest = Some(slot.stats);
+                        shared.latest_sample_sequence = Some(slot.sample_sequence);
+                    }
+                } else {
+                    shared.map_errors = shared.map_errors.saturating_add(1);
+                    // wgpu-core has already returned the native map state to
+                    // Idle, but wgpu's public API map context retains the
+                    // requested range after a failed callback. Calling unmap
+                    // would therefore report NotMapped, while reusing the
+                    // handle would panic as already mapped. Retire this rare
+                    // failed slot; diagnostics make the shrinking ring and
+                    // map error fail-closed in benchmark gates.
+                    return;
+                }
+                slot.workset_count = 0;
+                shared.available.push(slot);
+            });
+    }
+}
+
+impl GaussianWorksetSubmission {
+    pub(crate) fn empty(submitted_frame: u64, scene_id: u32, camera_id: u128) -> Self {
+        Self {
+            stats: GaussianWorksetStats {
+                submitted_frame,
+                scene_id,
+                camera_id,
+                ..GaussianWorksetStats::default()
+            },
+            domains: [GaussianWorksetDomainStats::default(); 2],
+            #[cfg(feature = "3dgs-sog")]
+            next_budget_scales: [1.0; 2],
+            #[cfg(feature = "3dgs-sog")]
+            budget_scale_update_mask: 0,
+        }
+    }
+
+    fn from_worksets(
+        submitted_frame: u64,
+        scene_id: u32,
+        camera_id: u128,
+        worksets: &[GaussianViewWorksetPlan],
+        #[cfg(feature = "3dgs-sog")] next_budget_scales: [f32; 2],
+        #[cfg(feature = "3dgs-sog")] budget_scale_update_mask: u8,
+    ) -> Self {
+        let mut submission = Self::empty(submitted_frame, scene_id, camera_id);
+        #[cfg(feature = "3dgs-sog")]
+        {
+            submission.next_budget_scales = next_budget_scales;
+            submission.budget_scale_update_mask = budget_scale_update_mask;
+        }
+
+        submission.stats.workset_count =
+            u32::try_from(worksets.len()).expect("Gaussian view-workset count exceeds u32");
+        for workset in worksets {
+            let domain = &mut submission.domains[workset.color_space_flag as usize];
+            let selected = u64::from(workset.active_capacity);
+            let capacity = u64::from(workset.device_capacity);
+            let dropped = workset.candidate_count.saturating_sub(selected);
+            domain.candidates = domain.candidates.saturating_add(workset.candidate_count);
+            domain.selected = domain.selected.saturating_add(selected);
+            domain.capacity = domain.capacity.saturating_add(capacity);
+            // The portable sorter allocates exact key ranges and bounds-checks
+            // inactive lanes in its final workgroup, so it has no padded slots.
+            domain.dropped = domain.dropped.saturating_add(dropped);
+        }
+        for domain in submission.domains {
+            submission.stats.candidate_splats = submission
+                .stats
+                .candidate_splats
+                .saturating_add(domain.candidates);
+            submission.stats.selected_splats = submission
+                .stats
+                .selected_splats
+                .saturating_add(domain.selected);
+            submission.stats.capacity_splats = submission
+                .stats
+                .capacity_splats
+                .saturating_add(domain.capacity);
+            submission.stats.radix_sort_padding_splats = submission
+                .stats
+                .radix_sort_padding_splats
+                .saturating_add(domain.radix_padding);
+            submission.stats.dropped_splats = submission
+                .stats
+                .dropped_splats
+                .saturating_add(domain.dropped);
+        }
+        submission
+    }
+}
+
 #[derive(Clone)]
 struct ReusableGaussianTable {
     identity: GaussianSharedTableIdentity,
@@ -1147,6 +1782,22 @@ pub(crate) struct GaussianExtract {
     composite_settings: GpuCompositeSettings,
     sort_config: GaussianSortConfig,
     page_dispatch_stride: u64,
+    workset_submission: GaussianWorksetSubmission,
+    #[cfg(feature = "rdg_bench_support")]
+    visible_sample: Option<GaussianVisibleReadbackSample>,
+}
+
+impl GaussianExtract {
+    #[must_use]
+    pub(crate) const fn workset_submission(&self) -> GaussianWorksetSubmission {
+        self.workset_submission
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub(crate) fn visible_sample(&self) -> Option<GaussianVisibleReadbackSample> {
+        self.visible_sample.clone()
+    }
 }
 
 #[cfg(test)]
@@ -1174,6 +1825,8 @@ pub(crate) struct GaussianSnapshot<'a> {
     sort_config: GaussianSortConfig,
     page_dispatch_stride: u64,
     global_state_key: GlobalStateKey,
+    #[cfg(feature = "rdg_bench_support")]
+    visible_sample: Option<FrameOwnerId<GaussianVisibleReadbackSample>>,
 }
 
 impl GaussianSnapshot<'_> {
@@ -1257,6 +1910,12 @@ pub struct GaussianSplattingFeature {
     render: GaussianRenderResources,
     composite: GaussianCompositeResources,
     mixed_color_space_warned: bool,
+    // Queue-submission transactional mailbox, not a parallel splat-work lock.
+    submitted_worksets: Arc<Mutex<GaussianSubmittedWorksetState>>,
+    workset_policy: GaussianWorksetPolicy,
+    workset_policy_warning_emitted: bool,
+    #[cfg(feature = "rdg_bench_support")]
+    visible_readback: Option<GaussianVisibleReadbackRecorder>,
     #[cfg(feature = "3dgs-sog")]
     streaming_policy: GaussianStreamingPolicy,
     #[cfg(feature = "3dgs-sog")]
@@ -1314,6 +1973,11 @@ impl GaussianSplattingFeature {
                 composite_layout: None,
             },
             mixed_color_space_warned: false,
+            submitted_worksets: Arc::new(Mutex::new(GaussianSubmittedWorksetState::default())),
+            workset_policy: GaussianWorksetPolicy::default(),
+            workset_policy_warning_emitted: false,
+            #[cfg(feature = "rdg_bench_support")]
+            visible_readback: None,
             #[cfg(feature = "3dgs-sog")]
             streaming_policy: streaming_policy_from_settings(GaussianStreamingSettings::default())
                 .expect("default Gaussian streaming settings must be valid"),
@@ -1326,13 +1990,26 @@ impl GaussianSplattingFeature {
         }
     }
 
+    #[must_use]
+    pub(crate) fn with_runtime_policies(
+        device: &wgpu::Device,
+        residency: GaussianResidencyPolicy,
+        workset: GaussianWorksetPolicy,
+    ) -> Self {
+        let mut feature = Self::with_residency_policy(residency);
+        feature.set_workset_policy(device, workset);
+        feature
+    }
+
     #[cfg(feature = "3dgs-sog")]
     #[must_use]
     pub(crate) fn with_policies(
+        device: &wgpu::Device,
         residency: GaussianResidencyPolicy,
+        workset: GaussianWorksetPolicy,
         streaming: GaussianStreamingSettings,
     ) -> Self {
-        let mut feature = Self::with_residency_policy(residency);
+        let mut feature = Self::with_runtime_policies(device, residency, workset);
         feature.set_streaming_policy(streaming);
         feature
     }
@@ -1340,6 +2017,10 @@ impl GaussianSplattingFeature {
     /// Captures only graph-shaping metadata plus exact-version Arc owners.
     /// No WGPU resource is created or uploaded here.
     #[must_use]
+    #[allow(
+        clippy::redundant_else,
+        reason = "the 3dgs-sog lane materializes streaming metadata in the matching branch"
+    )]
     pub(crate) fn extract(
         &mut self,
         scene: &ExtractedScene,
@@ -1366,6 +2047,27 @@ impl GaussianSplattingFeature {
                     <= STREAMED_INSTANCE_STATE_TTL_FRAMES
             });
         }
+
+        #[cfg(feature = "3dgs-sog")]
+        let scene_evaluation_key = (scene.scene_id, camera.camera_id);
+        #[cfg(feature = "3dgs-sog")]
+        let mut next_budget_scales = {
+            let mut submitted_worksets = self.submitted_worksets.lock();
+            submitted_worksets
+                .streamed_budget_scales
+                .retain(|_, state| {
+                    frame_epoch.saturating_sub(state.last_seen_epoch)
+                        <= STREAMED_INSTANCE_STATE_TTL_FRAMES
+                });
+            submitted_worksets
+                .streamed_budget_scales
+                .get(&scene_evaluation_key)
+                .copied()
+                .unwrap_or_default()
+                .scales
+        };
+        #[cfg(feature = "3dgs-sog")]
+        let mut budget_scale_update_mask = 0_u8;
 
         let sort_config = GaussianSortConfig::for_device(device);
         let mut frame_assets = Vec::new();
@@ -1417,7 +2119,12 @@ impl GaussianSplattingFeature {
                 } else {
                     let index = u32::try_from(frame_assets.len())
                         .expect("Gaussian frame asset count exceeds u32");
-                    let batched = can_batch_packed_asset(device, &cloud);
+                    let batched = can_batch_packed_asset(
+                        device,
+                        sort_config,
+                        self.workset_policy.max_active_splats,
+                        &cloud,
+                    );
                     let fully_resident = if batched {
                         self.compute.residency.source_has_resident_pages(
                             cloud_handle,
@@ -1474,8 +2181,6 @@ impl GaussianSplattingFeature {
 
             let num_points = u32::try_from(cloud.num_points())
                 .expect("Gaussian asset exceeds u32 point capacity");
-            let active_capacity = u32::try_from(active_splat_capacity(device, cloud.num_points()))
-                .expect("Gaussian active capacity exceeds u32");
             let settings = cloud.settings();
             let model_matrix = instance.world_matrix;
             let source_to_world =
@@ -1500,7 +2205,8 @@ impl GaussianSplattingFeature {
                     asset_index,
                     handle: cloud_handle,
                     num_points,
-                    active_capacity,
+                    // Assigned from the complete compatibility workset.
+                    active_capacity: 0,
                     page_plan_start: 0,
                     page_plan_count: 0,
                     sh_degree: cloud.sh_degree(),
@@ -1519,22 +2225,49 @@ impl GaussianSplattingFeature {
 
         #[cfg(feature = "3dgs-sog")]
         {
-            // Static instances consume the same per-view compatibility workset
-            // caps as streamed instances. Count each colour-space domain once;
-            // summing a full cap per instance would make the logical LOD budget
-            // disagree with the buffers and selections built later in this frame.
-            let static_splat_count = static_candidate_counts
-                .into_iter()
-                .map(|count| u64::from(view_workset_active_capacity(device, count)))
-                .sum();
-            let scene_evaluation_key = (scene.scene_id, camera.camera_id);
+            // Static candidates occupy their compatibility workset before
+            // streamed LODs. Keep the two domains separate: summing device
+            // capacities would let one color space overflow while the other
+            // remains empty.
+            let device_capacity = u64::from(view_workset_device_capacity(
+                device,
+                sort_config,
+                self.workset_policy.max_active_splats,
+            ));
+            // The environment payload is rendered once per streamed instance
+            // but intentionally sits outside the logical LOD budget. Reserve
+            // its decoded size from the physical workset before choosing leaf
+            // LODs, otherwise the leaf planner can fill the device and force a
+            // second, permanent sampling pass as soon as the environment is
+            // published.
+            let mut environment_candidate_counts = [0_u64; 2];
+            for pending in &pending_streamed {
+                let frame_cloud = &frame_assets[pending.asset_index as usize];
+                let snapshot = frame_cloud
+                    .stream
+                    .as_ref()
+                    .expect("pending streamed instance lost its frame snapshot");
+                let domain = match frame_cloud.asset.settings().color_space {
+                    ColorSpace::Linear => 0,
+                    ColorSpace::Srgb => 1,
+                };
+                if let Some(environment) = snapshot.payload(GaussianStreamPayloadId::Environment) {
+                    environment_candidate_counts[domain] = environment_candidate_counts[domain]
+                        .saturating_add(environment.range_count());
+                }
+            }
+            let device_capacities = [
+                device_capacity.saturating_sub(environment_candidate_counts[0]),
+                device_capacity.saturating_sub(environment_candidate_counts[1]),
+            ];
             let current_instance_keys: FxHashSet<_> =
                 pending_streamed.iter().map(|pending| pending.key).collect();
             let scene_changed =
                 self.streamed_scenes
                     .get(&scene_evaluation_key)
                     .is_none_or(|cached| {
-                        cached.static_splat_count != static_splat_count
+                        cached.static_splat_counts != static_candidate_counts
+                            || cached.environment_splat_counts != environment_candidate_counts
                             || cached.instance_keys != current_instance_keys
                     });
             let camera_position = Vec3::from(camera.position);
@@ -1586,15 +2319,29 @@ impl GaussianSplattingFeature {
                         }
                     })
                     .collect::<Vec<_>>();
-                match plan_streamed_sog_scene_lods(
+                let input_domains = pending_streamed
+                    .iter()
+                    .map(|pending| {
+                        let metadata = &frame_assets[pending.asset_index as usize].asset;
+                        match metadata.settings().color_space {
+                            ColorSpace::Linear => 0,
+                            ColorSpace::Srgb => 1,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                match plan_streamed_sog_workset_lods(
                     &inputs,
-                    static_splat_count,
+                    &input_domains,
+                    static_candidate_counts,
+                    device_capacities,
                     self.streaming_policy,
+                    next_budget_scales,
                 ) {
                     Ok(scene_plan) => {
-                        for (pending, plan) in
-                            pending_streamed.iter().zip(scene_plan.into_instances())
-                        {
+                        next_budget_scales = scene_plan.next_budget_scales;
+                        budget_scale_update_mask = scene_plan.budget_scale_update_mask;
+                        for (pending, plan) in pending_streamed.iter().zip(scene_plan.plans) {
+                            let plan = plan.expect("streamed workset planner omitted an input");
                             let frame_cloud = &frame_assets[pending.asset_index as usize];
                             let snapshot = frame_cloud
                                 .stream
@@ -1627,6 +2374,10 @@ impl GaussianSplattingFeature {
                                 camera_position,
                                 tan_half_vertical_fov: pending.view.tan_half_vertical_fov,
                                 tan_half_horizontal_fov: pending.view.tan_half_horizontal_fov,
+                                // Store the application policy, not the
+                                // adaptive scale. Scale advances at the next
+                                // normal 10-frame evaluation instead of
+                                // forcing a new LOD transaction every frame.
                                 policy: self.streaming_policy,
                                 leaves,
                             });
@@ -1635,7 +2386,8 @@ impl GaussianSplattingFeature {
                             scene_evaluation_key,
                             StreamedSceneEvaluationState {
                                 instance_keys: current_instance_keys,
-                                static_splat_count,
+                                static_splat_counts: static_candidate_counts,
+                                environment_splat_counts: environment_candidate_counts,
                                 last_seen_epoch: frame_epoch,
                             },
                         );
@@ -1649,7 +2401,8 @@ impl GaussianSplattingFeature {
                     scene_evaluation_key,
                     StreamedSceneEvaluationState {
                         instance_keys: current_instance_keys,
-                        static_splat_count,
+                        static_splat_counts: static_candidate_counts,
+                        environment_splat_counts: environment_candidate_counts,
                         last_seen_epoch: frame_epoch,
                     },
                 );
@@ -1890,15 +2643,15 @@ impl GaussianSplattingFeature {
             .any(|ordered| ordered.plan.color_space_flag != first_color_space);
         if mixed_color_space && !self.mixed_color_space_warned {
             log::warn!(
-                "Gaussian splatting accumulation expects a consistent cloud color space; mixed clouds are globally sorted only within compatible color-space worksets and composite using the nearest workset's color space"
+                "Gaussian splatting accumulation expects a consistent cloud color space; mixed clouds are globally sorted only within compatible color-space worksets and composite using the nearest active workset's color space"
             );
             self.mixed_color_space_warned = true;
         }
 
-        // Keep the nearest workset first so composite behaviour for mixed
-        // colour spaces remains compatible with the previous implementation.
-        // `sort_by_key` is stable, retaining near-to-far instance order inside
-        // each compatibility group.
+        // Keep the nearest workset first. Composite uses the first workset
+        // that survives the hard application cap; `sort_by_key` is stable,
+        // retaining near-to-far instance order inside each compatibility
+        // group.
         ordered_plans.sort_by_key(|ordered| {
             (
                 u8::from(ordered.plan.color_space_flag != first_color_space),
@@ -1914,10 +2667,35 @@ impl GaussianSplattingFeature {
                 .checked_add(u64::from(ordered.plan.num_points))
                 .expect("Gaussian compatibility-workset candidate count overflowed u64");
         }
+        let device_capacity = u64::from(view_workset_device_capacity(
+            device,
+            sort_config,
+            self.workset_policy.max_active_splats,
+        ));
+        let compatibility_device_capacities = [device_capacity; 2];
+        #[cfg(feature = "3dgs-sog")]
+        let compatibility_active_capacities = if self.streaming_policy.splat_budget == 0 {
+            [
+                compatibility_candidate_counts[0].min(device_capacity),
+                compatibility_candidate_counts[1].min(device_capacity),
+            ]
+        } else {
+            allocate_workset_domain_capacities(
+                compatibility_candidate_counts,
+                compatibility_device_capacities,
+                self.streaming_policy.splat_budget,
+                first_color_space as usize,
+            )
+        };
+        #[cfg(not(feature = "3dgs-sog"))]
+        let compatibility_active_capacities = [
+            compatibility_candidate_counts[0].min(device_capacity),
+            compatibility_candidate_counts[1].min(device_capacity),
+        ];
         for ordered in &ordered_plans {
             let color_index = ordered.plan.color_space_flag as usize;
-            let active_capacity =
-                view_workset_active_capacity(device, compatibility_candidate_counts[color_index]);
+            let active_capacity = u32::try_from(compatibility_active_capacities[color_index])
+                .expect("Gaussian compatibility-workset capacity exceeds u32");
             let frame_cloud = &mut frame_assets[ordered.plan.asset_index as usize];
             if frame_cloud.batched
                 && compatibility_candidate_counts[color_index] > u64::from(active_capacity)
@@ -1950,7 +2728,8 @@ impl GaussianSplattingFeature {
             let compatibility_candidate_count =
                 compatibility_candidate_counts[color_space_flag as usize];
             let compatibility_active_capacity =
-                view_workset_active_capacity(device, compatibility_candidate_count);
+                u32::try_from(compatibility_active_capacities[color_space_flag as usize])
+                    .expect("Gaussian compatibility-workset capacity exceeds u32");
             let workset_index =
                 u32::try_from(worksets.len()).expect("Gaussian view-workset count exceeds u32");
             let instance_plan_start =
@@ -2137,6 +2916,10 @@ impl GaussianSplattingFeature {
             worksets.push(GaussianViewWorksetPlan {
                 color_space_flag,
                 candidate_count,
+                device_capacity: u32::try_from(
+                    compatibility_device_capacities[color_space_flag as usize],
+                )
+                .expect("Gaussian device workset capacity exceeds u32"),
                 active_capacity,
                 instance_plan_start,
                 instance_plan_count: u32::try_from(instance_plan_end)
@@ -2146,13 +2929,31 @@ impl GaussianSplattingFeature {
             });
         }
 
+        let workset_submission = GaussianWorksetSubmission::from_worksets(
+            frame_epoch,
+            scene.scene_id,
+            camera.camera_id,
+            &worksets,
+            #[cfg(feature = "3dgs-sog")]
+            next_budget_scales,
+            #[cfg(feature = "3dgs-sog")]
+            budget_scale_update_mask,
+        );
+        #[cfg(feature = "rdg_bench_support")]
+        let visible_sample = self.visible_readback.as_ref().and_then(|recorder| {
+            recorder.begin_sample(
+                self.workset_policy.visible_stats_sample_interval,
+                workset_submission.stats,
+            )
+        });
+        let composite_color_space = composite_color_space_flag(&worksets, first_color_space);
         Some(GaussianExtract {
             assets: frame_assets,
             worksets,
             plans,
             page_plans,
             composite_settings: GpuCompositeSettings {
-                flags: [first_color_space, 0, 0, 0],
+                flags: [composite_color_space, 0, 0, 0],
             },
             sort_config,
             page_dispatch_stride: align_up(
@@ -2160,6 +2961,9 @@ impl GaussianSplattingFeature {
                 u64::from(device.limits().min_uniform_buffer_offset_alignment)
                     .max(GPU_PAGE_DISPATCH_SIZE),
             ),
+            workset_submission,
+            #[cfg(feature = "rdg_bench_support")]
+            visible_sample,
         })
     }
 
@@ -2176,6 +2980,10 @@ impl GaussianSplattingFeature {
         let worksets = ctx.graph.alloc_slice(&extract.worksets);
         let plans = ctx.graph.alloc_slice(&extract.plans);
         let page_plans = ctx.graph.alloc_slice(&extract.page_plans);
+        #[cfg(feature = "rdg_bench_support")]
+        let visible_sample = extract
+            .visible_sample
+            .map(|sample| ctx.graph.stage_owned_shared_state(sample));
         GaussianSnapshot {
             batch,
             worksets,
@@ -2185,6 +2993,8 @@ impl GaussianSplattingFeature {
             sort_config: extract.sort_config,
             page_dispatch_stride: extract.page_dispatch_stride,
             global_state_key,
+            #[cfg(feature = "rdg_bench_support")]
+            visible_sample,
         }
     }
 
@@ -2207,12 +3017,63 @@ impl GaussianSplattingFeature {
             .set_policy(ResolvedGaussianResidencyPolicy::from(policy));
     }
 
+    /// Applies a validated per-view workset limit. A zero runtime value keeps
+    /// the last legal policy so an accidental UI/script edit cannot blank all
+    /// Gaussian worksets.
+    pub(crate) fn set_workset_policy(
+        &mut self,
+        device: &wgpu::Device,
+        policy: GaussianWorksetPolicy,
+    ) {
+        #[cfg(not(feature = "rdg_bench_support"))]
+        let _ = device;
+        if policy.max_active_splats > 0 {
+            if self.workset_policy != policy {
+                #[cfg(feature = "3dgs-sog")]
+                let capacity_changed =
+                    self.workset_policy.max_active_splats != policy.max_active_splats;
+                self.workset_policy = policy;
+                #[cfg(feature = "3dgs-sog")]
+                if capacity_changed {
+                    self.streamed_scenes.clear();
+                    for state in self.streamed_instances.values_mut() {
+                        state.evaluation = None;
+                    }
+                    self.submitted_worksets
+                        .lock()
+                        .streamed_budget_scales
+                        .clear();
+                }
+            }
+            #[cfg(feature = "rdg_bench_support")]
+            if policy.visible_stats_sample_interval > 0 && self.visible_readback.is_none() {
+                self.visible_readback = Some(GaussianVisibleReadbackRecorder::new(device));
+            }
+            self.workset_policy_warning_emitted = false;
+        } else if !self.workset_policy_warning_emitted {
+            log::warn!(
+                "Ignoring invalid Gaussian workset policy: max_active_splats must be non-zero"
+            );
+            self.workset_policy_warning_emitted = true;
+        }
+    }
+
     /// Applies a validated Streamed SOG policy. Invalid runtime settings keep
     /// the last valid policy so one bad UI/script value cannot blank a frame.
     #[cfg(feature = "3dgs-sog")]
     pub(crate) fn set_streaming_policy(&mut self, settings: GaussianStreamingSettings) {
         if let Some(policy) = streaming_policy_from_settings(settings) {
-            self.streaming_policy = policy;
+            if self.streaming_policy != policy {
+                self.streaming_policy = policy;
+                self.streamed_scenes.clear();
+                for state in self.streamed_instances.values_mut() {
+                    state.evaluation = None;
+                }
+                self.submitted_worksets
+                    .lock()
+                    .streamed_budget_scales
+                    .clear();
+            }
             self.streaming_policy_warning_emitted = false;
         } else if !self.streaming_policy_warning_emitted {
             log::warn!(
@@ -2244,6 +3105,34 @@ impl GaussianSplattingFeature {
             evicted_units: telemetry.evicted_pages,
             evicted_bytes: telemetry.evicted_bytes,
             over_budget: telemetry.over_budget,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn workset_stats(&self) -> GaussianWorksetStats {
+        self.submitted_worksets.lock().stats
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub(crate) fn visible_workset_stats(&self) -> Option<GaussianWorksetStats> {
+        self.visible_readback
+            .as_ref()
+            .and_then(GaussianVisibleReadbackRecorder::latest)
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn visible_workset_diagnostics(&self) -> GaussianVisibleWorksetDiagnostics {
+        self.visible_readback.as_ref().map_or_else(
+            GaussianVisibleWorksetDiagnostics::default,
+            GaussianVisibleReadbackRecorder::diagnostics,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn workset_commit_handle(&self) -> GaussianWorksetCommitHandle {
+        GaussianWorksetCommitHandle {
+            state: Arc::clone(&self.submitted_worksets),
         }
     }
 
@@ -2693,7 +3582,6 @@ impl GaussianComputeResources {
         queue_writes: &RdgQueueWrites<'_>,
         asset: &GaussianAsset,
     ) -> GaussianGpuPage {
-        debug_assert!(can_batch_packed_asset(device, asset));
         let total_points =
             u32::try_from(asset.num_points()).expect("Gaussian asset exceeds the u32 source ABI");
         let GaussianPageEncoding::MythPackedV1(first) = asset.pages()[0].encoding() else {
@@ -3390,6 +4278,8 @@ impl GaussianSplattingFeature {
                     pages: page_states,
                     page_dispatch_buf,
                     page_dispatch_stride: snapshot.page_dispatch_stride,
+                    #[cfg(feature = "rdg_bench_support")]
+                    visible_sample: snapshot.visible_sample,
                 },
                 graph_buffers,
             )
@@ -3495,6 +4385,8 @@ struct GaussianComputePassNode<'a> {
     pages: &'a mut [PageComputeState],
     page_dispatch_buf: BufferNodeId,
     page_dispatch_stride: u64,
+    #[cfg(feature = "rdg_bench_support")]
+    visible_sample: Option<FrameOwnerId<GaussianVisibleReadbackSample>>,
 }
 
 impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
@@ -3707,118 +4599,137 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             );
         }
 
-        for page_state in self.pages.iter_mut() {
-            let instance = &self.instances[page_state.plan.instance_plan_index as usize];
-            assert_eq!(page_state.plan.asset_index, instance.plan.asset_index);
-            let workset = &self.worksets[instance.plan.workset_index as usize];
-            let frame_cloud = ctx
-                .gaussian_frames
-                .cloud(self.batch, page_state.plan.asset_index);
-            let asset = dispatch_source_asset(frame_cloud, &page_state.plan);
-            let page_key = page_state.plan.source_page_key;
-            let shared_table_identity = if page_state.plan.batched {
-                None
-            } else {
-                let source_page = dispatch_source_page(frame_cloud, &page_state.plan);
-                #[cfg(feature = "3dgs-sog")]
-                if frame_cloud.stream.is_none() {
-                    assert_eq!(GaussianSourcePageKey::from(source_page.id()), page_key);
+        // Give every rendered page first claim on the per-attempt upload
+        // budget. The second pass admits only explicit zero-dispatch streamed
+        // targets; capacity-dropped pages are not speculative uploads.
+        for residency_prefetch_pass in [false, true] {
+            for page_state in self.pages.iter_mut() {
+                let residency_prefetch = page_state.plan.source_count == 0;
+                if residency_prefetch != residency_prefetch_pass
+                    || (!residency_prefetch && page_state.plan.selected_count == 0)
+                {
+                    continue;
                 }
-                #[cfg(not(feature = "3dgs-sog"))]
-                assert_eq!(GaussianSourcePageKey::from(source_page.id()), page_key);
-                GaussianComputeResources::shared_table_identity(ctx.device, source_page)
-            };
-            let reusable_table = shared_table_identity.and_then(|identity| {
-                reusable_tables
-                    .get(&(instance.plan.handle, identity))
-                    .cloned()
-            });
-            let upload_bytes = if page_state.plan.batched {
-                GaussianComputeResources::batched_upload_bytes(asset)
-            } else {
-                GaussianComputeResources::page_upload_upper_bound(
-                    ctx.device,
-                    dispatch_source_page(frame_cloud, &page_state.plan),
-                    reusable_table.is_some(),
-                )
-            };
-            let gpu_page =
-                match residency.request_page(instance.plan.handle, page_key, upload_bytes) {
-                    GaussianPageRequest::Resident(page) => page,
-                    GaussianPageRequest::UploadAllowed { .. } => {
-                        let page = if page_state.plan.batched {
-                            GaussianComputeResources::create_batched_gpu_page(
-                                ctx.device,
-                                &ctx.queue_writes,
-                                asset,
-                            )
-                        } else {
-                            GaussianComputeResources::create_gpu_page(
-                                ctx.device,
-                                &ctx.queue_writes,
-                                dispatch_source_page(frame_cloud, &page_state.plan),
-                                reusable_table.as_ref(),
-                            )
-                        };
-                        let charges = GaussianComputeResources::physical_charges(&page);
-                        residency
-                            .publish_page(instance.plan.handle, page_key, page.clone(), &charges)
-                            .expect("reserved Gaussian page upload failed publication");
-                        page
+                let instance = &self.instances[page_state.plan.instance_plan_index as usize];
+                assert_eq!(page_state.plan.asset_index, instance.plan.asset_index);
+                let frame_cloud = ctx
+                    .gaussian_frames
+                    .cloud(self.batch, page_state.plan.asset_index);
+                let asset = dispatch_source_asset(frame_cloud, &page_state.plan);
+                let page_key = page_state.plan.source_page_key;
+                let shared_table_identity = if page_state.plan.batched {
+                    None
+                } else {
+                    let source_page = dispatch_source_page(frame_cloud, &page_state.plan);
+                    #[cfg(feature = "3dgs-sog")]
+                    if frame_cloud.stream.is_none() {
+                        assert_eq!(GaussianSourcePageKey::from(source_page.id()), page_key);
                     }
-                    GaussianPageRequest::PendingUpload | GaussianPageRequest::Deferred => continue,
+                    #[cfg(not(feature = "3dgs-sog"))]
+                    assert_eq!(GaussianSourcePageKey::from(source_page.id()), page_key);
+                    GaussianComputeResources::shared_table_identity(ctx.device, source_page)
                 };
-            assert_eq!(gpu_page.source_kind, page_state.plan.source_kind);
-            assert_eq!(gpu_page.point_count, page_state.plan.point_count);
-            if let Some(identity) = gpu_page.shared_table_identity {
-                reusable_tables
-                    .entry((instance.plan.handle, identity))
-                    .or_insert_with(|| ReusableGaussianTable {
-                        identity,
-                        buffer: gpu_page.source_tables.clone(),
-                        size: gpu_page.source_tables_size,
-                    });
+                let reusable_table = shared_table_identity.and_then(|identity| {
+                    reusable_tables
+                        .get(&(instance.plan.handle, identity))
+                        .cloned()
+                });
+                let upload_bytes = if page_state.plan.batched {
+                    GaussianComputeResources::batched_upload_bytes(asset)
+                } else {
+                    GaussianComputeResources::page_upload_upper_bound(
+                        ctx.device,
+                        dispatch_source_page(frame_cloud, &page_state.plan),
+                        reusable_table.is_some(),
+                    )
+                };
+                let gpu_page =
+                    match residency.request_page(instance.plan.handle, page_key, upload_bytes) {
+                        GaussianPageRequest::Resident(page) => page,
+                        GaussianPageRequest::UploadAllowed { .. } => {
+                            let page = if page_state.plan.batched {
+                                GaussianComputeResources::create_batched_gpu_page(
+                                    ctx.device,
+                                    &ctx.queue_writes,
+                                    asset,
+                                )
+                            } else {
+                                GaussianComputeResources::create_gpu_page(
+                                    ctx.device,
+                                    &ctx.queue_writes,
+                                    dispatch_source_page(frame_cloud, &page_state.plan),
+                                    reusable_table.as_ref(),
+                                )
+                            };
+                            let charges = GaussianComputeResources::physical_charges(&page);
+                            residency
+                                .publish_page(
+                                    instance.plan.handle,
+                                    page_key,
+                                    page.clone(),
+                                    &charges,
+                                )
+                                .expect("reserved Gaussian page upload failed publication");
+                            page
+                        }
+                        GaussianPageRequest::PendingUpload | GaussianPageRequest::Deferred => {
+                            continue;
+                        }
+                    };
+                assert_eq!(gpu_page.source_kind, page_state.plan.source_kind);
+                assert_eq!(gpu_page.point_count, page_state.plan.point_count);
+                if let Some(identity) = gpu_page.shared_table_identity {
+                    reusable_tables
+                        .entry((instance.plan.handle, identity))
+                        .or_insert_with(|| ReusableGaussianTable {
+                            identity,
+                            buffer: gpu_page.source_tables.clone(),
+                            size: gpu_page.source_tables_size,
+                        });
+                }
+                if residency_prefetch {
+                    debug_assert_eq!(page_state.plan.selected_count, 0);
+                    continue;
+                }
+                let workset = &self.worksets[instance.plan.workset_index as usize];
+                debug_assert!(
+                    page_state
+                        .plan
+                        .source_start
+                        .checked_add(page_state.plan.source_count)
+                        .is_some_and(|end| end <= page_state.plan.point_count)
+                );
+                let source_points_size = wgpu::BufferSize::new(gpu_page.source_points_size);
+                let source_tables_size = wgpu::BufferSize::new(gpu_page.source_tables_size);
+                page_state.preprocess_bg1 = Some(
+                    ctx.build_bind_group(&preprocess_layout_g1, Some("GS Page Preprocess BG1"))
+                        .bind_raw_buffer(
+                            0,
+                            RawBufferBinding::new(
+                                &gpu_page.source_points,
+                                gpu_page.source_points.id(),
+                                source_points_size,
+                            ),
+                        )
+                        .bind_raw_buffer(
+                            1,
+                            RawBufferBinding::new(
+                                &gpu_page.source_tables,
+                                gpu_page.source_tables.id(),
+                                source_tables_size,
+                            ),
+                        )
+                        .bind_buffer(2, workset.buffers.splat_buf)
+                        .bind_buffer_range(
+                            3,
+                            self.page_dispatch_buf,
+                            0,
+                            wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE)
+                                .expect("Gaussian page dispatch binding must be non-zero"),
+                        )
+                        .build(),
+                );
             }
-            if page_state.plan.selected_count == 0 || page_state.plan.source_count == 0 {
-                continue;
-            }
-            debug_assert!(
-                page_state
-                    .plan
-                    .source_start
-                    .checked_add(page_state.plan.source_count)
-                    .is_some_and(|end| end <= page_state.plan.point_count)
-            );
-            let source_points_size = wgpu::BufferSize::new(gpu_page.source_points_size);
-            let source_tables_size = wgpu::BufferSize::new(gpu_page.source_tables_size);
-            page_state.preprocess_bg1 = Some(
-                ctx.build_bind_group(&preprocess_layout_g1, Some("GS Page Preprocess BG1"))
-                    .bind_raw_buffer(
-                        0,
-                        RawBufferBinding::new(
-                            &gpu_page.source_points,
-                            gpu_page.source_points.id(),
-                            source_points_size,
-                        ),
-                    )
-                    .bind_raw_buffer(
-                        1,
-                        RawBufferBinding::new(
-                            &gpu_page.source_tables,
-                            gpu_page.source_tables.id(),
-                            source_tables_size,
-                        ),
-                    )
-                    .bind_buffer(2, workset.buffers.splat_buf)
-                    .bind_buffer_range(
-                        3,
-                        self.page_dispatch_buf,
-                        0,
-                        wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE)
-                            .expect("Gaussian page dispatch binding must be non-zero"),
-                    )
-                    .build(),
-            );
         }
     }
 
@@ -3992,6 +4903,11 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 4,
                 4,
             );
+        }
+        #[cfg(feature = "rdg_bench_support")]
+        if let Some(sample_id) = self.visible_sample {
+            ctx.resolve_owned_shared_state(sample_id)
+                .encode(ctx, encoder, self.worksets);
         }
     }
 }
@@ -4190,6 +5106,51 @@ mod tests {
             .ok()
     }
 
+    #[cfg(feature = "rdg_bench_support")]
+    #[test]
+    fn abandoned_visible_readback_samples_do_not_exhaust_the_bounded_ring() {
+        pollster::block_on(async {
+            let Some((device, _queue)) = request_test_device().await else {
+                return;
+            };
+            let recorder = GaussianVisibleReadbackRecorder::new(&device);
+            let stats = GaussianWorksetStats {
+                submitted_frame: 0,
+                workset_count: 1,
+                ..GaussianWorksetStats::default()
+            };
+
+            for _ in 0..(GAUSSIAN_VISIBLE_READBACK_SLOTS * 2) {
+                let sample = recorder
+                    .begin_sample(1, stats)
+                    .expect("an abandoned graph must return its visible-readback slot");
+                let composer_owner = sample.clone();
+                let mut storage = GraphStorage::new();
+                let arena = FrameArena::new();
+                {
+                    let mut graph = RenderGraph::new(&mut storage, &arena);
+                    let _graph_owner = graph.stage_owned_shared_state(sample);
+                    assert_eq!(
+                        recorder.state.lock().available.len(),
+                        GAUSSIAN_VISIBLE_READBACK_SLOTS - 1
+                    );
+                }
+                assert_eq!(
+                    recorder.state.lock().available.len(),
+                    GAUSSIAN_VISIBLE_READBACK_SLOTS - 1,
+                    "the composer's post-submit owner still holds the slot"
+                );
+                drop(composer_owner);
+                assert_eq!(
+                    recorder.state.lock().available.len(),
+                    GAUSSIAN_VISIBLE_READBACK_SLOTS
+                );
+            }
+
+            assert_eq!(recorder.diagnostics().dropped_samples, 0);
+        });
+    }
+
     #[test]
     fn sort_layout_handles_empty_and_workgroup_boundaries() {
         let empty = SortBufferLayout::for_key_count(0);
@@ -4208,6 +5169,31 @@ mod tests {
         assert_eq!(overflow.max_workgroups, 2);
         assert_eq!(overflow.histogram_words, SORT_RADIX_SIZE * 2);
         assert_eq!(overflow.scan_workgroups[0], 1);
+    }
+
+    #[test]
+    fn composite_uses_the_nearest_workset_that_survives_the_hard_cap() {
+        let workset = |color_space_flag, active_capacity| GaussianViewWorksetPlan {
+            color_space_flag,
+            candidate_count: 100,
+            device_capacity: 100,
+            active_capacity,
+            instance_plan_start: 0,
+            instance_plan_count: 1,
+            sort_layout: SortBufferLayout::for_key_count(active_capacity as usize),
+        };
+
+        let nearest_srgb_is_capped_out = [workset(1, 0), workset(0, 1)];
+        assert_eq!(
+            composite_color_space_flag(&nearest_srgb_is_capped_out, 1),
+            0
+        );
+
+        let nearest_srgb_is_active = [workset(1, 1), workset(0, 0)];
+        assert_eq!(composite_color_space_flag(&nearest_srgb_is_active, 0), 1);
+
+        let no_active_workset = [workset(1, 0), workset(0, 0)];
+        assert_eq!(composite_color_space_flag(&no_active_workset, 1), 1);
     }
 
     #[test]
@@ -4580,6 +5566,119 @@ mod tests {
         assert_eq!(selected, u64::from(CAPACITY));
     }
 
+    #[test]
+    fn workset_capacity_rejects_a_radix_layout_that_exceeds_device_limits() {
+        let sort_config = GaussianSortConfig;
+        let minimum_layout = sort_config.buffer_layout(1);
+        let minimum_internal_bytes =
+            (minimum_layout.internal_buffer_words * std::mem::size_of::<u32>()) as u64;
+        assert!(
+            minimum_internal_bytes > std::mem::size_of::<Splat2D>() as u64,
+            "the minimum portable histogram must exercise a tighter limit than one projected splat"
+        );
+
+        let mut limits = wgpu::Limits {
+            max_buffer_size: minimum_internal_bytes - 1,
+            max_storage_buffer_binding_size: minimum_internal_bytes - 1,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(
+            view_workset_device_capacity_for_limits(&limits, sort_config, 1),
+            0,
+            "one projected splat fits, but its portable sort scratch does not"
+        );
+
+        limits.max_buffer_size = minimum_internal_bytes;
+        limits.max_storage_buffer_binding_size = minimum_internal_bytes;
+        assert_eq!(
+            view_workset_device_capacity_for_limits(&limits, sort_config, 1),
+            1
+        );
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn streamed_budget_controller_has_a_dead_zone_and_respects_domain_caps() {
+        assert!((adjusted_streaming_budget_scale(1.0, 60, 100) - 1.0).abs() < f32::EPSILON);
+        assert!((adjusted_streaming_budget_scale(1.0, 140, 100) - 1.0).abs() < f32::EPSILON);
+        assert!(adjusted_streaming_budget_scale(1.0, 59, 100) > 1.0);
+        assert!(adjusted_streaming_budget_scale(1.0, 141, 100) < 1.0);
+
+        assert_eq!(
+            allocate_streaming_domain_budgets([900, 100], [300, 800], 500),
+            [300, 200],
+            "one compatibility domain must not borrow the other's device capacity"
+        );
+        assert_eq!(
+            allocate_workset_domain_capacities([900, 400], [300, 800], 500, 0),
+            [300, 200],
+            "the final static-plus-streamed workset must enforce the app cap"
+        );
+        assert_eq!(
+            allocate_workset_domain_capacities([900, 100], [300, 800], 1, 0),
+            [1, 0],
+            "a one-splat hard cap must prefer the nearest compatibility domain"
+        );
+        assert_eq!(
+            allocate_workset_domain_capacities([900, 100], [300, 800], 1, 1),
+            [0, 1],
+            "the nearest domain may be sRGB rather than the fixed first index"
+        );
+        assert_eq!(
+            allocate_workset_domain_capacities([999, 1], [999, 1], 2, 0),
+            [1, 1],
+            "a budget large enough for both active domains must not starve the smaller one"
+        );
+
+        let manifest = myth_assets::loaders::parse_streamed_sog_manifest(
+            br#"{
+                "version": 1,
+                "count": 120,
+                "counts": [100, 20],
+                "lodLevels": 2,
+                "filenames": ["0/meta.json", "1/meta.json"],
+                "tree": {
+                    "bound": { "min": [0, 0, 0], "max": [1, 1, 1] },
+                    "lods": {
+                        "0": { "file": 0, "offset": 0, "count": 100 },
+                        "1": { "file": 1, "offset": 0, "count": 20 }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let visible = [true];
+        let inputs = [GaussianStreamingSceneInput {
+            manifest: &manifest,
+            view: GaussianStreamingView {
+                position: Vec3::ZERO,
+                forward: Vec3::Z,
+                tan_half_vertical_fov: 0.414_213_57,
+                tan_half_horizontal_fov: 0.414_213_57,
+                uniform_scale: 1.0,
+            },
+            visible_leaves: &visible,
+        }];
+        let floor_plan = plan_streamed_sog_workset_lods(
+            &inputs,
+            &[0],
+            [0; 2],
+            [1; 2],
+            GaussianStreamingPolicy::default(),
+            [1.0; 2],
+        )
+        .unwrap();
+        assert_eq!(
+            floor_plan.plans[0]
+                .as_ref()
+                .unwrap()
+                .streaming_splat_count(),
+            20
+        );
+        assert_eq!(floor_plan.budget_scale_update_mask, 0);
+        assert_eq!(floor_plan.next_budget_scales, [1.0; 2]);
+    }
+
     #[cfg(feature = "3dgs-sog")]
     #[test]
     fn streamed_lod_switch_is_atomic_and_evicted_active_has_coarse_fallback() {
@@ -4714,6 +5813,7 @@ mod tests {
             let worksets = arena.alloc_slice_copy(&[GaussianViewWorksetPlan {
                 color_space_flag: 0,
                 candidate_count: 1,
+                device_capacity: 1,
                 active_capacity: 1,
                 instance_plan_start: 0,
                 instance_plan_count: 1,
@@ -4743,6 +5843,8 @@ mod tests {
                 sort_config,
                 page_dispatch_stride: 256,
                 global_state_key: GlobalStateKey::new(1, 1),
+                #[cfg(feature = "rdg_bench_support")]
+                visible_sample: None,
             };
             let output = {
                 let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);

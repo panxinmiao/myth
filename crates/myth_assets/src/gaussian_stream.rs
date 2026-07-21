@@ -6,6 +6,7 @@
 //! are deliberately not treated as HTTP byte ranges.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +18,7 @@ use std::time::Instant;
 use web_time::Instant;
 
 use flume::{Receiver, Sender};
-use futures::{StreamExt as _, TryStreamExt as _};
+use futures::StreamExt as _;
 use myth_core::{AssetError, Error, Result};
 use myth_resources::GaussianCloudHandle;
 use myth_resources::gaussian_splat::{
@@ -41,12 +42,7 @@ pub(crate) const MAX_STREAMED_SOG_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const MAX_STREAMED_SOG_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 
-#[cfg(not(target_arch = "wasm32"))]
-const STREAMED_SOG_CACHE_BUDGET: u64 = 512 * 1024 * 1024;
-#[cfg(target_arch = "wasm32")]
-const STREAMED_SOG_CACHE_BUDGET: u64 = 128 * 1024 * 1024;
-
-const MAX_CHUNK_REQUESTS: usize = 2;
+const MAX_CONFIGURED_CHUNK_REQUESTS: u32 = 32;
 const MAX_CHUNK_RETRIES: u8 = 2;
 const UNUSED_COOLDOWN_UPDATES: u64 = 100;
 const RETRY_BACKOFF_UPDATES: [u64; MAX_CHUNK_RETRIES as usize] = [15, 60];
@@ -54,6 +50,81 @@ const RETRY_RECOVERY_UPDATES: u64 = 300;
 const ENVIRONMENT_PAGE_NAMESPACE: u64 = 1 << 62;
 
 static NEXT_STREAM_SOURCE_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+/// Runtime resource policy for out-of-core Streamed SOG sources.
+///
+/// This policy is shared by every streamed source owned by one [`AssetServer`]
+/// and can be changed while requests are active. Lowering the request limit
+/// does not cancel already-running jobs; it throttles subsequent scheduling.
+/// Lowering the cache budget is applied by the next asset update, while
+/// bootstrap and currently demanded chunks remain protected so the runtime can
+/// continue making forward progress.
+///
+/// [`AssetServer`]: crate::AssetServer
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GaussianStreamPolicy {
+    /// Soft global CPU budget for decoded Streamed SOG chunks.
+    ///
+    /// A zero budget retains only chunks that are currently protected by
+    /// bootstrap or renderer demand. Protected chunks may temporarily exceed
+    /// this value.
+    pub cpu_cache_budget_bytes: u64,
+    /// Maximum number of current logical chunk requests across all sources.
+    ///
+    /// Cancelled jobs may remain in transport teardown briefly. The runtime
+    /// permits at most one additional retiring wave, so physical work remains
+    /// bounded at twice this value while replacement requests can progress.
+    ///
+    /// Valid values are in `1..=32`.
+    pub max_concurrent_chunk_requests: u32,
+}
+
+impl Default for GaussianStreamPolicy {
+    fn default() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                cpu_cache_budget_bytes: 128 * 1024 * 1024,
+                max_concurrent_chunk_requests: 2,
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                cpu_cache_budget_bytes: 512 * 1024 * 1024,
+                max_concurrent_chunk_requests: 2,
+            }
+        }
+    }
+}
+
+/// Invalid [`GaussianStreamPolicy`] supplied at runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GaussianStreamPolicyError {
+    message: String,
+}
+
+impl GaussianStreamPolicyError {
+    fn validate(policy: GaussianStreamPolicy) -> std::result::Result<(), Self> {
+        if !(1..=MAX_CONFIGURED_CHUNK_REQUESTS).contains(&policy.max_concurrent_chunk_requests) {
+            return Err(Self {
+                message: format!(
+                    "max_concurrent_chunk_requests must be in 1..={MAX_CONFIGURED_CHUNK_REQUESTS}"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for GaussianStreamPolicyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GaussianStreamPolicyError {}
 
 /// Process-local identity of one immutable streamed manifest generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -562,9 +633,14 @@ impl SourceState {
 struct ManagerState {
     update: u64,
     next_request_id: u64,
+    policy: GaussianStreamPolicy,
     demand_epoch: Option<u64>,
     storage_epoch: Option<u64>,
     sources: HashMap<GaussianCloudHandle, SourceState>,
+    // Physical jobs remain here until their completion is drained, even when
+    // their logical request generation has already been cancelled. Keeping a
+    // bounded amount of that cancellation grace lets the current view make
+    // progress without allowing stalled transports to grow without limit.
     active_requests: HashSet<(GaussianStreamSourceIdentity, u64)>,
 }
 
@@ -643,6 +719,7 @@ impl GaussianStreamManager {
             state: Mutex::new(ManagerState {
                 update: 0,
                 next_request_id: 1,
+                policy: GaussianStreamPolicy::default(),
                 demand_epoch: None,
                 storage_epoch: None,
                 sources: HashMap::new(),
@@ -704,6 +781,19 @@ impl GaussianStreamManager {
 
     pub(crate) fn sender(&self) -> Sender<Completion> {
         self.tx.clone()
+    }
+
+    pub(crate) fn policy(&self) -> GaussianStreamPolicy {
+        self.state.lock().policy
+    }
+
+    pub(crate) fn set_policy(
+        &self,
+        policy: GaussianStreamPolicy,
+    ) -> std::result::Result<(), GaussianStreamPolicyError> {
+        GaussianStreamPolicyError::validate(policy)?;
+        self.state.lock().policy = policy;
+        Ok(())
     }
 
     pub(crate) fn snapshot(&self, handle: GaussianCloudHandle) -> Option<GaussianStreamSnapshot> {
@@ -1265,7 +1355,7 @@ fn evict_cache(state: &mut ManagerState, now: u64) {
         .values()
         .map(|source| source.cache_bytes)
         .fold(0_u64, u64::saturating_add);
-    while resident_bytes > STREAMED_SOG_CACHE_BUDGET {
+    while resident_bytes > state.policy.cpu_cache_budget_bytes {
         let candidate = state
             .sources
             .iter()
@@ -1322,7 +1412,17 @@ struct Candidate {
 
 fn schedule_jobs(state: &mut ManagerState) -> Vec<ChunkJob> {
     let mut jobs = Vec::new();
-    while state.active_requests.len() < MAX_CHUNK_REQUESTS {
+    let logical_request_limit = state.policy.max_concurrent_chunk_requests as usize;
+    let physical_request_limit = logical_request_limit.saturating_mul(2);
+    let mut logical_request_count = state
+        .sources
+        .values()
+        .flat_map(|source| source.chunks.values())
+        .filter(|record| matches!(record.status, ChunkStatus::Loading { .. }))
+        .count();
+    while logical_request_count < logical_request_limit
+        && state.active_requests.len() < physical_request_limit
+    {
         let mut best: Option<Candidate> = None;
         for (handle, source) in &state.sources {
             if source.phase == SourcePhase::Failed {
@@ -1380,6 +1480,7 @@ fn schedule_jobs(state: &mut ManagerState) -> Vec<ChunkJob> {
             cancellation: cancellation.clone(),
         };
         state.active_requests.insert((source.identity, request_id));
+        logical_request_count += 1;
         jobs.push(ChunkJob {
             handle: candidate.handle,
             identity: source.identity,
@@ -1462,6 +1563,15 @@ async fn load_chunk(
             );
         }
     };
+    if job.cancellation.is_cancelled() {
+        return (
+            Err(ChunkFailure {
+                retryable: false,
+                message: AssetError::Cancelled.to_string(),
+            }),
+            telemetry,
+        );
+    }
     let key = job.key;
     let descriptor = job.descriptor;
     let decode_start = Instant::now();
@@ -1548,10 +1658,13 @@ async fn fetch_unbundled_sog(
     let meta = parse_gaussian_sog_meta(&meta_bytes)?;
     let files: Vec<_> = meta.stream_files().into_iter().map(str::to_owned).collect();
     let stream_count = files.len();
-    let stream_result = futures::stream::iter(files.into_iter().map(|file| {
+    let mut pending_streams = futures::stream::iter(files.into_iter().map(|file| {
         let reader = reader.clone();
         let cancellation = cancellation.clone();
         async move {
+            if cancellation.is_cancelled() {
+                return Err(Error::Asset(AssetError::Cancelled));
+            }
             let bytes = reader
                 .read_bytes_limited_cancellable(
                     &file,
@@ -1562,33 +1675,44 @@ async fn fetch_unbundled_sog(
             Ok::<_, Error>((file, bytes))
         }
     }))
-    .buffer_unordered(3)
-    .try_fold(
-        (Vec::with_capacity(stream_count), 0_u64),
-        |(mut streams, total), (file, bytes)| async move {
-            let total = total.checked_add(bytes.len() as u64).ok_or_else(|| {
-                Error::Asset(AssetError::InvalidData(
-                    "Streamed SOG encoded chunk byte total overflowed".to_string(),
-                ))
-            })?;
-            if total > sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES {
-                return Err(Error::Asset(AssetError::InvalidData(format!(
-                    "Streamed SOG chunk streams have {total} bytes, exceeding the {} byte limit",
-                    sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES
-                ))));
+    .buffer_unordered(3);
+    let mut streams = Vec::with_capacity(stream_count);
+    let mut stream_bytes = 0_u64;
+    let mut first_error = None;
+    while let Some(result) = pending_streams.next().await {
+        match result {
+            Ok((file, bytes)) if first_error.is_none() => {
+                let Some(total) = stream_bytes.checked_add(bytes.len() as u64) else {
+                    cancellation.cancel();
+                    first_error = Some(Error::Asset(AssetError::InvalidData(
+                        "Streamed SOG encoded chunk byte total overflowed".to_string(),
+                    )));
+                    continue;
+                };
+                if total > sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES {
+                    cancellation.cancel();
+                    first_error = Some(Error::Asset(AssetError::InvalidData(format!(
+                        "Streamed SOG chunk streams have {total} bytes, exceeding the {} byte limit",
+                        sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES
+                    ))));
+                    continue;
+                }
+                stream_bytes = total;
+                streams.push((file, bytes));
             }
-            streams.push((file, bytes));
-            Ok((streams, total))
-        },
-    )
-    .await;
-    let (streams, stream_bytes) = match stream_result {
-        Ok(streams) => streams,
-        Err(error) => {
-            cancellation.cancel();
-            return Err(error);
+            Err(error) if first_error.is_none() => {
+                // A Chunk completion is also the physical-transport completion
+                // used by the scheduler. Cancel siblings, but keep draining
+                // the bounded in-flight set before reporting this job done.
+                cancellation.cancel();
+                first_error = Some(error);
+            }
+            Ok(_) | Err(_) => {}
         }
-    };
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
     let encoded_bytes = metadata_bytes.checked_add(stream_bytes).ok_or_else(|| {
         Error::Asset(AssetError::InvalidData(
             "Streamed SOG encoded chunk byte total overflowed".to_string(),
@@ -1759,6 +1883,25 @@ mod tests {
     use crate::storage::AssetStorage;
 
     use super::*;
+
+    #[test]
+    fn runtime_policy_rejects_request_starvation_transactionally() {
+        let manager = GaussianStreamManager::new();
+        let initial = manager.policy();
+        let invalid = GaussianStreamPolicy {
+            max_concurrent_chunk_requests: 0,
+            ..initial
+        };
+        assert!(manager.set_policy(invalid).is_err());
+        assert_eq!(manager.policy(), initial);
+
+        let configured = GaussianStreamPolicy {
+            cpu_cache_budget_bytes: 64 * 1024 * 1024,
+            max_concurrent_chunk_requests: 4,
+        };
+        manager.set_policy(configured).unwrap();
+        assert_eq!(manager.policy(), configured);
+    }
 
     const SOG_FIXTURE: &[u8] =
         include_bytes!("../tests/fixtures/sog_v2/playcanvas_3_1_4_minimal.sog");
@@ -2022,6 +2165,83 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_requests_yield_logical_capacity_without_exceeding_physical_cap() {
+        let storage = AssetStorage::<GaussianCloudHandle, GaussianAsset>::new();
+        let handle = storage.reserve();
+        let manager = GaussianStreamManager::new();
+        manager
+            .set_policy(GaussianStreamPolicy {
+                max_concurrent_chunk_requests: 1,
+                ..manager.policy()
+            })
+            .unwrap();
+        let source = String::from(r"C:\virtual\lod-meta.json");
+        let reader = AssetReaderVariant::new(&source).unwrap();
+        let manifest_job =
+            manager.begin_source(handle, source, reader, "lod-meta.json".to_string());
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: manifest_job.identity,
+                generation: manifest_job.generation,
+                result: Ok(lifecycle_manifest()),
+            })
+            .unwrap();
+
+        let mut bootstrapped = false;
+        for _ in 0..4 {
+            let update = manager.update();
+            if !update.settlements.is_empty() {
+                bootstrapped = true;
+                break;
+            }
+            assert_eq!(update.jobs.len(), 1);
+            finish_fake_chunk(&manager, &update.jobs[0]);
+        }
+        assert!(bootstrapped);
+
+        let fine_range = manager.snapshot(handle).unwrap().manifest().leaves()[0]
+            .lod(0)
+            .unwrap()
+            .id();
+        let demand = [GaussianStreamLodDemand {
+            range: fine_range,
+            references: 1,
+            priority: 1.0,
+        }];
+
+        assert!(manager.begin_demand_epoch(1));
+        assert!(manager.submit_demands(handle, 1, &demand));
+        let first = manager.update().jobs.into_iter().next().unwrap();
+
+        assert!(manager.begin_demand_epoch(2));
+        for _ in 0..UNUSED_COOLDOWN_UPDATES {
+            assert!(manager.update().jobs.is_empty());
+        }
+        assert!(first.cancellation.is_cancelled());
+
+        assert!(manager.begin_demand_epoch(3));
+        assert!(manager.submit_demands(handle, 3, &demand));
+        let replacement = manager.update().jobs.into_iter().next().unwrap();
+        assert_ne!(first.request_id, replacement.request_id);
+
+        assert!(manager.begin_demand_epoch(4));
+        for _ in 0..UNUSED_COOLDOWN_UPDATES {
+            assert!(manager.update().jobs.is_empty());
+        }
+        assert!(replacement.cancellation.is_cancelled());
+
+        assert!(manager.begin_demand_epoch(5));
+        assert!(manager.submit_demands(handle, 5, &demand));
+        assert!(manager.update().jobs.is_empty());
+
+        finish_fake_chunk(&manager, &first);
+        let resumed = manager.update().jobs.into_iter().next().unwrap();
+        assert_ne!(resumed.request_id, replacement.request_id);
+    }
+
+    #[test]
     fn demand_epochs_publish_only_current_generation_work_and_telemetry() {
         let storage = AssetStorage::<GaussianCloudHandle, GaussianAsset>::new();
         let handle = storage.reserve();
@@ -2041,7 +2261,10 @@ mod tests {
             .unwrap();
 
         let first_wave = manager.update();
-        assert_eq!(first_wave.jobs.len(), MAX_CHUNK_REQUESTS);
+        assert_eq!(
+            first_wave.jobs.len(),
+            GaussianStreamPolicy::default().max_concurrent_chunk_requests as usize
+        );
         assert!(first_wave.settlements.is_empty());
         for job in first_wave.jobs {
             finish_fake_chunk(&manager, &job);

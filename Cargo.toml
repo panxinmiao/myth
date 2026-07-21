@@ -81,7 +81,7 @@ base64 = "0.22"
 meshopt = { version = "0.6" }
 
 # Networking (HTTP)
-ehttp = { version = "0.7.1", default-features = false, features = ["native-async", "streaming"] }
+ureq = "3.3.0"
 url = "2.5"
 
 # Utilities
@@ -212,7 +212,6 @@ bytemuck = { workspace = true }
 parking_lot = { workspace = true }
 half = { workspace = true }
 winit = { workspace = true }
-ehttp = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
@@ -228,7 +227,7 @@ console_error_panic_hook = { workspace = true }
 console_log = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "rt", "time"] }
 wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
-web-sys = { workspace = true, features = ["Window", "Document", "Element", "DomTokenList", "Location", "UrlSearchParams"] }
+web-sys = { workspace = true, features = ["Window", "Document", "Element", "EventTarget", "DomTokenList", "HtmlCanvasElement", "Location", "UrlSearchParams"] }
 
 [[bench]]
 name = "render_graph_bench"
@@ -299,6 +298,9 @@ debug_view = ["myth_render/debug_view", "myth_scene/debug_view"]
 gltf-meshopt = ["gltf", "myth_assets/gltf-meshopt"]
 http = ["myth_assets/http"]
 advanced_noise = ["myth_render/advanced_noise", "myth_app/advanced_noise"]
+
+[profile.release.package.myth_assets]
+codegen-units = 1
 
 [lints]
 workspace = true

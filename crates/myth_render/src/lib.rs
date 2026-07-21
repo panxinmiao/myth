@@ -23,11 +23,15 @@ pub use core::{GpuDrivenCapabilities, GpuDrivenTier};
 pub use renderer::Renderer;
 #[cfg(feature = "3dgs-sog")]
 pub use settings::GaussianStreamingSettings;
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+pub use settings::GaussianVisibleWorksetDiagnostics;
 pub use settings::{
     ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
 };
 #[cfg(feature = "3dgs")]
-pub use settings::{GaussianResidencyPolicy, GaussianResidencyStats};
+pub use settings::{
+    GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+};
 pub use wgpu;
 
 /// HDR texture format used for high dynamic range render targets.

@@ -19,6 +19,8 @@ pub mod server;
 pub mod skeleton_asset;
 pub mod storage;
 
+#[cfg(feature = "3dgs-sog")]
+pub use gaussian_stream::{GaussianStreamPolicy, GaussianStreamPolicyError};
 pub use myth_resources::{
     GaussianAssetHandle, GaussianCloudHandle, GeometryHandle, ImageHandle, MaterialHandle,
     PrefabHandle, TextureHandle, VoxelCollisionHandle,
@@ -26,7 +28,10 @@ pub use myth_resources::{
 pub use server::{AssetLoadingProgress, AssetServer};
 
 pub use handle::{AssetTracker, StrongHandle, TrackedAsset, WeakHandle};
-pub use io::{AssetReader, AssetReaderVariant, AssetSource};
+pub use io::{
+    AssetReadCancellation, AssetReader, AssetReaderVariant, AssetSource, asset_diagnostic_for_log,
+    asset_reference_for_log, asset_source_for_log, validate_http_asset_source,
+};
 #[cfg(feature = "gltf")]
 pub use loaders::GltfLoader;
 pub use manager::{SceneHandle, SceneManager};
@@ -53,6 +58,11 @@ use myth_resources::texture::TextureSampler;
 use std::path::Path;
 #[cfg(feature = "3dgs")]
 use std::{borrow::Cow, io::Cursor};
+
+#[cfg(feature = "3dgs")]
+fn asset_error_for_log(error: &dyn std::fmt::Display, source: &str) -> String {
+    asset_diagnostic_for_log(&error.to_string(), source)
+}
 
 pub use myth_resources::ColorSpace;
 #[cfg(feature = "3dgs-voxel")]
@@ -200,8 +210,9 @@ async fn read_gaussian_source_bytes(
     source: impl io::AssetSource,
     format_name: &str,
     max_bytes: u64,
-) -> Result<(Vec<u8>, String)> {
+) -> Result<(Vec<u8>, String, String)> {
     let uri = source.uri().into_owned();
+    let uri_label = asset_source_for_log(&uri);
     let filename = source
         .filename()
         .unwrap_or(Cow::Borrowed("unknown"))
@@ -211,11 +222,12 @@ async fn read_gaussian_source_bytes(
         .read_bytes_limited(&filename, max_bytes)
         .await
         .map_err(|e| {
+            let e = asset_error_for_log(&e, &uri);
             Error::Asset(AssetError::Format(format!(
-                "Failed to read Gaussian {format_name} '{uri}': {e}"
+                "Failed to read Gaussian {format_name} '{uri_label}': {e}"
             )))
         })?;
-    Ok((bytes, uri))
+    Ok((bytes, uri, uri_label))
 }
 
 /// Loads a 3DGS `.ply` from a local path or HTTP URL using [`AssetReader`].
@@ -223,20 +235,21 @@ async fn read_gaussian_source_bytes(
 pub async fn load_gaussian_ply_from_source_async(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
-    let (bytes, uri) =
+    let (bytes, uri, uri_label) =
         read_gaussian_source_bytes(source, "PLY", loaders::ply::MAX_PLY_SOURCE_BYTES).await?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let cloud = tokio::task::spawn_blocking(move || loaders::load_gaussian_ply(Cursor::new(bytes)))
         .await
-        .map_err(|e| Error::Asset(AssetError::TaskJoin(e.to_string())))?;
+        .map_err(|e| Error::Asset(AssetError::TaskJoin(asset_error_for_log(&e, &uri))))?;
 
     #[cfg(target_arch = "wasm32")]
     let cloud = loaders::load_gaussian_ply(Cursor::new(bytes));
 
     cloud.map_err(|e| {
+        let e = asset_error_for_log(&e, &uri);
         Error::Asset(AssetError::Format(format!(
-            "Failed to parse Gaussian PLY '{uri}': {e}"
+            "Failed to parse Gaussian PLY '{uri_label}': {e}"
         )))
     })
 }
@@ -254,20 +267,21 @@ pub fn load_gaussian_ply_from_source(
 pub async fn load_gaussian_npz_from_source_async(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
-    let (bytes, uri) =
+    let (bytes, uri, uri_label) =
         read_gaussian_source_bytes(source, "NPZ", loaders::npz::MAX_NPZ_ARCHIVE_BYTES).await?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let cloud = tokio::task::spawn_blocking(move || loaders::load_gaussian_npz(Cursor::new(bytes)))
         .await
-        .map_err(|e| Error::Asset(AssetError::TaskJoin(e.to_string())))?;
+        .map_err(|e| Error::Asset(AssetError::TaskJoin(asset_error_for_log(&e, &uri))))?;
 
     #[cfg(target_arch = "wasm32")]
     let cloud = loaders::load_gaussian_npz(Cursor::new(bytes));
 
     cloud.map_err(|e| {
+        let e = asset_error_for_log(&e, &uri);
         Error::Asset(AssetError::Format(format!(
-            "Failed to parse Gaussian NPZ '{uri}': {e}"
+            "Failed to parse Gaussian NPZ '{uri_label}': {e}"
         )))
     })
 }
@@ -285,21 +299,22 @@ pub fn load_gaussian_npz_from_source(
 pub async fn load_gaussian_spz_from_source_async(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
-    let (bytes, uri) =
+    let (bytes, uri, uri_label) =
         read_gaussian_source_bytes(source, "SPZ", loaders::spz::MAX_SPZ_ENCODED_SOURCE_BYTES)
             .await?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let cloud = tokio::task::spawn_blocking(move || loaders::load_gaussian_spz(Cursor::new(bytes)))
         .await
-        .map_err(|e| Error::Asset(AssetError::TaskJoin(e.to_string())))?;
+        .map_err(|e| Error::Asset(AssetError::TaskJoin(asset_error_for_log(&e, &uri))))?;
 
     #[cfg(target_arch = "wasm32")]
     let cloud = loaders::load_gaussian_spz(Cursor::new(bytes));
 
     cloud.map_err(|e| {
+        let e = asset_error_for_log(&e, &uri);
         Error::Asset(AssetError::Format(format!(
-            "Failed to parse Gaussian SPZ '{uri}': {e}"
+            "Failed to parse Gaussian SPZ '{uri_label}': {e}"
         )))
     })
 }
@@ -326,6 +341,7 @@ pub async fn load_gaussian_sog_from_source_async(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     let uri = source.uri().into_owned();
+    let uri_label = asset_source_for_log(&uri);
     let filename = source
         .filename()
         .unwrap_or(Cow::Borrowed("unknown"))
@@ -344,8 +360,9 @@ pub async fn load_gaussian_sog_from_source_async(
         .read_bytes_limited(&filename, source_limit)
         .await
         .map_err(|error| {
+            let error = asset_error_for_log(&error, &uri);
             Error::Asset(AssetError::Format(format!(
-                "Failed to read Gaussian SOG '{uri}': {error}"
+                "Failed to read Gaussian SOG '{uri_label}': {error}"
             )))
         })?;
 
@@ -359,21 +376,25 @@ pub async fn load_gaussian_sog_from_source_async(
         let cloud =
             tokio::task::spawn_blocking(move || loaders::load_gaussian_sog(Cursor::new(bytes)))
                 .await
-                .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+                .map_err(|error| {
+                    Error::Asset(AssetError::TaskJoin(asset_error_for_log(&error, &uri)))
+                })?;
 
         #[cfg(target_arch = "wasm32")]
         let cloud = loaders::load_gaussian_sog(Cursor::new(bytes));
 
         return cloud.map_err(|error| {
+            let error = asset_error_for_log(&error, &uri);
             Error::Asset(AssetError::Format(format!(
-                "Failed to parse bundled Gaussian SOG '{uri}': {error}"
+                "Failed to parse bundled Gaussian SOG '{uri_label}': {error}"
             )))
         });
     }
 
     let meta = loaders::sog::parse_gaussian_sog_meta(&bytes).map_err(|error| {
+        let error = asset_error_for_log(&error, &uri);
         Error::Asset(AssetError::Format(format!(
-            "Failed to parse Gaussian SOG metadata '{uri}': {error}"
+            "Failed to parse Gaussian SOG metadata '{uri_label}': {error}"
         )))
     })?;
     let stream_files = meta
@@ -385,13 +406,16 @@ pub async fn load_gaussian_sog_from_source_async(
     let (streams, _) = futures::stream::iter(stream_files.into_iter().map(|stream_file| {
         let reader = reader.clone();
         let uri = uri.clone();
+        let uri_label = uri_label.clone();
         async move {
             let bytes = reader
                 .read_bytes_limited(&stream_file, loaders::sog::MAX_SOG_ENCODED_STREAM_BYTES)
                 .await
                 .map_err(|error| {
+                    let error = asset_error_for_log(&error, &uri);
+                    let stream_file = asset_reference_for_log(&stream_file, &uri);
                     Error::Asset(AssetError::Format(format!(
-                        "Failed to read Gaussian SOG stream '{stream_file}' for '{uri}': {error}"
+                        "Failed to read Gaussian SOG stream '{stream_file}' for '{uri_label}': {error}"
                     )))
                 })?;
             Ok::<_, Error>((stream_file, bytes))
@@ -423,14 +447,15 @@ pub async fn load_gaussian_sog_from_source_async(
         loaders::sog::decode_gaussian_sog_streams(meta, streams)
     })
     .await
-    .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+    .map_err(|error| Error::Asset(AssetError::TaskJoin(asset_error_for_log(&error, &uri))))?;
 
     #[cfg(target_arch = "wasm32")]
     let cloud = loaders::sog::decode_gaussian_sog_streams(meta, streams);
 
     cloud.map_err(|error| {
+        let error = asset_error_for_log(&error, &uri);
         Error::Asset(AssetError::Format(format!(
-            "Failed to decode Gaussian SOG '{uri}': {error}"
+            "Failed to decode Gaussian SOG '{uri_label}': {error}"
         )))
     })
 }
@@ -455,13 +480,14 @@ pub async fn load_voxel_collision_from_source_async(
     const ZIP_SUFFIX: &str = ".voxel.zip";
 
     let uri = source.uri().into_owned();
+    let uri_label = asset_source_for_log(&uri);
     #[cfg(not(target_arch = "wasm32"))]
     let source_is_http = source.is_http();
     let filename = source
         .filename()
         .ok_or_else(|| {
             Error::Asset(AssetError::Format(format!(
-                "voxel collision source '{uri}' has no filename"
+                "voxel collision source '{uri_label}' has no filename"
             )))
         })?
         .into_owned();
@@ -473,7 +499,7 @@ pub async fn load_voxel_collision_from_source_async(
         #[cfg(not(target_arch = "wasm32"))]
         if !source_is_http {
             let archive_path = std::path::PathBuf::from(&uri);
-            let archive_label = uri.clone();
+            let archive_label = uri_label.clone();
             let collision = tokio::task::spawn_blocking(move || {
                 let file = std::fs::File::open(&archive_path).map_err(|error| {
                     Error::Asset(AssetError::Format(format!(
@@ -494,10 +520,13 @@ pub async fn load_voxel_collision_from_source_async(
                 loaders::voxel::decode_voxel_collision_archive(file)
             })
             .await
-            .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+            .map_err(|error| {
+                Error::Asset(AssetError::TaskJoin(asset_error_for_log(&error, &uri)))
+            })?;
             return collision.map_err(|error| {
+                let error = asset_error_for_log(&error, &uri);
                 Error::Asset(AssetError::Format(format!(
-                    "failed to decode voxel collision ZIP '{uri}': {error}"
+                    "failed to decode voxel collision ZIP '{uri_label}': {error}"
                 )))
             });
         }
@@ -506,8 +535,9 @@ pub async fn load_voxel_collision_from_source_async(
             .read_bytes_limited(&filename, loaders::voxel::MAX_VOXEL_ARCHIVE_BYTES)
             .await
             .map_err(|error| {
+                let error = asset_error_for_log(&error, &uri);
                 Error::Asset(AssetError::Format(format!(
-                    "failed to read voxel ZIP '{uri}': {error}"
+                    "failed to read voxel ZIP '{uri_label}': {error}"
                 )))
             })?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -515,19 +545,20 @@ pub async fn load_voxel_collision_from_source_async(
             loaders::voxel::decode_voxel_collision_archive(Cursor::new(archive_bytes))
         })
         .await
-        .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+        .map_err(|error| Error::Asset(AssetError::TaskJoin(asset_error_for_log(&error, &uri))))?;
         #[cfg(target_arch = "wasm32")]
         let collision = loaders::voxel::decode_voxel_collision_archive(Cursor::new(archive_bytes));
         return collision.map_err(|error| {
+            let error = asset_error_for_log(&error, &uri);
             Error::Asset(AssetError::Format(format!(
-                "failed to decode voxel collision ZIP '{uri}': {error}"
+                "failed to decode voxel collision ZIP '{uri_label}': {error}"
             )))
         });
     }
 
     let Some(suffix_start) = filename.len().checked_sub(JSON_SUFFIX.len()) else {
         return Err(Error::Asset(AssetError::Format(format!(
-            "voxel collision source must end in '{JSON_SUFFIX}' or '{ZIP_SUFFIX}': '{uri}'"
+            "voxel collision source must end in '{JSON_SUFFIX}' or '{ZIP_SUFFIX}': '{uri_label}'"
         ))));
     };
     if !filename
@@ -535,7 +566,7 @@ pub async fn load_voxel_collision_from_source_async(
         .is_some_and(|suffix| suffix.eq_ignore_ascii_case(JSON_SUFFIX))
     {
         return Err(Error::Asset(AssetError::Format(format!(
-            "voxel collision source must end in '{JSON_SUFFIX}' or '{ZIP_SUFFIX}': '{uri}'"
+            "voxel collision source must end in '{JSON_SUFFIX}' or '{ZIP_SUFFIX}': '{uri_label}'"
         ))));
     }
     let binary_filename = format!("{}.voxel.bin", &filename[..suffix_start]);
@@ -543,42 +574,47 @@ pub async fn load_voxel_collision_from_source_async(
         .read_bytes_limited(&filename, loaders::voxel::MAX_VOXEL_METADATA_BYTES)
         .await
         .map_err(|error| {
+            let error = asset_error_for_log(&error, &uri);
             Error::Asset(AssetError::Format(format!(
-                "failed to read voxel metadata '{uri}': {error}"
+                "failed to read voxel metadata '{uri_label}': {error}"
             )))
         })?;
     let metadata =
         loaders::voxel::parse_voxel_collision_metadata(&metadata_bytes).map_err(|error| {
+            let error = asset_error_for_log(&error, &uri);
             Error::Asset(AssetError::Format(format!(
-                "failed to parse voxel metadata '{uri}': {error}"
+                "failed to parse voxel metadata '{uri_label}': {error}"
             )))
         })?;
     let expected_binary_bytes = metadata.binary_byte_len();
     let binary_sink = loaders::voxel::VoxelBinarySink::new(metadata).map_err(|error| {
+        let error = asset_error_for_log(&error, &uri);
         Error::Asset(AssetError::Format(format!(
-            "failed to prepare voxel collision '{uri}': {error}"
+            "failed to prepare voxel collision '{uri_label}': {error}"
         )))
     })?;
     let binary_sink = reader
         .read_bytes_exact_into(&binary_filename, expected_binary_bytes, binary_sink)
         .await
         .map_err(|error| {
+            let error = asset_error_for_log(&error, &uri);
             Error::Asset(AssetError::Format(format!(
-                "failed to read voxel companion '{binary_filename}' for '{uri}': {error}"
+                "failed to read voxel companion '{binary_filename}' for '{uri_label}': {error}"
             )))
         })?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let collision = tokio::task::spawn_blocking(move || binary_sink.finish())
         .await
-        .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+        .map_err(|error| Error::Asset(AssetError::TaskJoin(asset_error_for_log(&error, &uri))))?;
 
     #[cfg(target_arch = "wasm32")]
     let collision = binary_sink.finish();
 
     collision.map_err(|error| {
+        let error = asset_error_for_log(&error, &uri);
         Error::Asset(AssetError::Format(format!(
-            "failed to decode voxel collision '{uri}': {error}"
+            "failed to decode voxel collision '{uri_label}': {error}"
         )))
     })
 }

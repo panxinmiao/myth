@@ -15,11 +15,17 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+#[cfg(target_arch = "wasm32")]
+use myth::assets::{asset_diagnostic_for_log, asset_source_for_log, validate_http_asset_source};
 use myth::prelude::*;
 use myth::{GaussianAsset, GaussianCloudHandle, VoxelCollisionHandle};
 use myth_dev_utils::FpsCounter;
 use myth_egui::{UiPass, UiPassNode, egui};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::{JsCast, closure::Closure};
 use winit::event::WindowEvent;
+#[cfg(target_arch = "wasm32")]
+use winit::platform::web::WindowExtWebSys;
 
 const ASSET_PATH: &str = match option_env!("MYTH_ASSET_PATH") {
     Some(path) => path,
@@ -28,7 +34,7 @@ const ASSET_PATH: &str = match option_env!("MYTH_ASSET_PATH") {
 
 const DEFAULT_CLOUD_NAME: &str = "point_cloud.npz";
 const WALK_PICK_MAX_DISTANCE: f32 = 10_000.0;
-const WALK_CLICK_DRAG_THRESHOLD: f32 = 6.0;
+const WALK_CLICK_DRAG_THRESHOLD: f32 = 10.0;
 const WALK_FOV: f32 = 90.0_f32.to_radians();
 const WALK_SPAWN_POLICY: VoxelWalkSpawnPolicy = VoxelWalkSpawnPolicy {
     search_radius: 1.0,
@@ -66,7 +72,11 @@ enum CloudFormat {
 
 impl CloudFormat {
     fn from_name(name: &str) -> Option<Self> {
-        match name
+        let filename = source_filename(name);
+        if filename.eq_ignore_ascii_case("lod-meta.json") {
+            return Some(Self::Sog);
+        }
+        match filename
             .rsplit('.')
             .next()
             .map(str::to_ascii_lowercase)
@@ -82,25 +92,17 @@ impl CloudFormat {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn from_path(path: &Path) -> Option<Self> {
-        if path
-            .file_name()
+        path.file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("lod-meta.json"))
-        {
-            return Some(Self::Sog);
-        }
-        path.extension()
-            .and_then(|ext| ext.to_str())
             .and_then(Self::from_name)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn load_from_path(self, assets: &AssetServer, path: String) -> GaussianCloudHandle {
+    fn load_from_source(self, assets: &AssetServer, source: String) -> GaussianCloudHandle {
         match self {
-            Self::Npz => assets.load_gaussian_npz(path),
-            Self::Ply => assets.load_gaussian_ply(path),
-            Self::Spz => assets.load_gaussian_spz(path),
-            Self::Sog => assets.load_gaussian_sog(path),
+            Self::Npz => assets.load_gaussian_npz(source),
+            Self::Ply => assets.load_gaussian_ply(source),
+            Self::Spz => assets.load_gaussian_spz(source),
+            Self::Sog => assets.load_gaussian_sog(source),
         }
     }
 
@@ -141,12 +143,18 @@ enum NavigationAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CursorCaptureState {
     Released,
+    #[cfg(target_arch = "wasm32")]
+    LockPending,
     Captured,
-    ReleaseFailed,
+    ReleasePending,
 }
 
 impl CursorCaptureState {
     const fn is_captured(self) -> bool {
+        matches!(self, Self::Captured)
+    }
+
+    const fn is_active(self) -> bool {
         !matches!(self, Self::Released)
     }
 }
@@ -155,6 +163,118 @@ impl CursorCaptureState {
 struct VoxelRequest {
     id: u64,
     cloud_dependency: Option<u64>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Copy)]
+enum WebPointerLockEvent {
+    Changed { locked: bool },
+    Error,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WebPointerLock {
+    document: web_sys::Document,
+    canvas: web_sys::Element,
+    event_rx: Receiver<WebPointerLockEvent>,
+    change_listener: Closure<dyn FnMut()>,
+    error_listener: Closure<dyn FnMut()>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WebStreamObservation {
+    cache_revision: u64,
+    coarse_ready: bool,
+    requested: u32,
+    queued: u32,
+    loading: u32,
+    ready: u32,
+    failed: u32,
+    retries: u64,
+    cache_bytes: u64,
+    evictions: u64,
+    settled: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Copy)]
+struct WebGpuReadyGate {
+    handle: GaussianCloudHandle,
+    baseline_submitted_frame: Option<u64>,
+    emitted: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebPointerLock {
+    fn install(window: &winit::window::Window) -> Result<Self, String> {
+        let document = web_sys::window()
+            .and_then(|window| window.document())
+            .ok_or_else(|| "browser document is unavailable".to_string())?;
+        let canvas = window
+            .canvas()
+            .ok_or_else(|| "winit Web window has no canvas".to_string())?
+            .unchecked_into::<web_sys::Element>();
+        let (event_tx, event_rx) = channel();
+
+        let change_document = document.clone();
+        let change_canvas = canvas.clone();
+        let change_tx = event_tx.clone();
+        let change_listener = Closure::<dyn FnMut()>::new(move || {
+            let locked = change_document
+                .pointer_lock_element()
+                .is_some_and(|element| element == change_canvas);
+            let _ = change_tx.send(WebPointerLockEvent::Changed { locked });
+        });
+        document
+            .add_event_listener_with_callback(
+                "pointerlockchange",
+                change_listener.as_ref().unchecked_ref(),
+            )
+            .map_err(|error| format!("failed to observe pointerlockchange: {error:?}"))?;
+
+        let error_listener = Closure::<dyn FnMut()>::new(move || {
+            let _ = event_tx.send(WebPointerLockEvent::Error);
+        });
+        if let Err(error) = document.add_event_listener_with_callback(
+            "pointerlockerror",
+            error_listener.as_ref().unchecked_ref(),
+        ) {
+            let _ = document.remove_event_listener_with_callback(
+                "pointerlockchange",
+                change_listener.as_ref().unchecked_ref(),
+            );
+            return Err(format!("failed to observe pointerlockerror: {error:?}"));
+        }
+
+        Ok(Self {
+            document,
+            canvas,
+            event_rx,
+            change_listener,
+            error_listener,
+        })
+    }
+
+    fn is_locked(&self) -> bool {
+        self.document
+            .pointer_lock_element()
+            .is_some_and(|element| element == self.canvas)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebPointerLock {
+    fn drop(&mut self) {
+        let _ = self.document.remove_event_listener_with_callback(
+            "pointerlockchange",
+            self.change_listener.as_ref().unchecked_ref(),
+        );
+        let _ = self.document.remove_event_listener_with_callback(
+            "pointerlockerror",
+            self.error_listener.as_ref().unchecked_ref(),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -225,6 +345,20 @@ struct GaussianSplattingDemo {
     pending_navigation_action: Option<NavigationAction>,
     navigation_invalidated: bool,
     cursor_capture: CursorCaptureState,
+    #[cfg(target_arch = "wasm32")]
+    web_pointer_lock: WebPointerLock,
+    #[cfg(target_arch = "wasm32")]
+    web_content_source: String,
+    #[cfg(target_arch = "wasm32")]
+    web_voxel_source: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    web_stream_handle: Option<GaussianCloudHandle>,
+    #[cfg(target_arch = "wasm32")]
+    web_stream_observation: Option<WebStreamObservation>,
+    #[cfg(target_arch = "wasm32")]
+    web_gpu_ready_gate: Option<WebGpuReadyGate>,
+    #[cfg(target_arch = "wasm32")]
+    web_walk_ready_observation: Option<VoxelCollisionHandle>,
     orbit_fov: f32,
     walk_ready: bool,
     collision_transform_error: Option<String>,
@@ -245,7 +379,26 @@ impl AppHandler for GaussianSplattingDemo {
 
         let scene = engine.scene_manager.create_active();
         let default_path = format!("{ASSET_PATH}3dgs/{DEFAULT_CLOUD_NAME}");
-        let cloud_handle = engine.assets.load_gaussian_npz(default_path);
+        #[cfg(target_arch = "wasm32")]
+        let initial_web_cloud = web_launch_sources()
+            .ok()
+            .and_then(|launch| launch.content)
+            .and_then(|content| CloudFormat::from_name(&content).map(|format| (content, format)));
+        #[cfg(target_arch = "wasm32")]
+        let (initial_cloud_source, initial_cloud_name, cloud_handle) =
+            if let Some((content, format)) = initial_web_cloud {
+                let name = source_filename(&content).to_string();
+                let handle = format.load_from_source(&engine.assets, content.clone());
+                (content, name, handle)
+            } else {
+                let handle = engine.assets.load_gaussian_npz(default_path.clone());
+                (default_path.clone(), DEFAULT_CLOUD_NAME.to_string(), handle)
+            };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (initial_cloud_name, cloud_handle) = (
+            DEFAULT_CLOUD_NAME.to_string(),
+            engine.assets.load_gaussian_npz(default_path.clone()),
+        );
         let cloud_node = scene.add_gaussian_cloud("gaussian_cloud", cloud_handle);
 
         let camera_pos = Vec3::new(0.0, 2.0, 2.5);
@@ -258,7 +411,10 @@ impl AppHandler for GaussianSplattingDemo {
         scene.active_camera = Some(cam_node);
 
         let (event_tx, event_rx) = channel();
-        Self {
+        #[cfg(target_arch = "wasm32")]
+        let web_pointer_lock = WebPointerLock::install(winit_window)
+            .expect("failed to install the browser pointer-lock lifecycle");
+        let demo = Self {
             ui_pass,
             controls: OrbitControls::new(camera_pos, target),
             fps_counter: FpsCounter::new(),
@@ -270,11 +426,11 @@ impl AppHandler for GaussianSplattingDemo {
             voxel_request: None,
             pending_cloud: Some(PendingCloud {
                 request_id: 0,
-                name: DEFAULT_CLOUD_NAME.to_string(),
+                name: initial_cloud_name.clone(),
                 handle: cloud_handle,
             }),
             current_cloud_name: None,
-            cloud_loading_state: LoadingState::Loading(DEFAULT_CLOUD_NAME.to_string()),
+            cloud_loading_state: LoadingState::Loading(initial_cloud_name),
             pending_voxel: None,
             voxel_collision: None,
             current_voxel_name: None,
@@ -289,11 +445,32 @@ impl AppHandler for GaussianSplattingDemo {
             pending_navigation_action: None,
             navigation_invalidated: false,
             cursor_capture: CursorCaptureState::Released,
+            #[cfg(target_arch = "wasm32")]
+            web_pointer_lock,
+            #[cfg(target_arch = "wasm32")]
+            web_content_source: initial_cloud_source,
+            #[cfg(target_arch = "wasm32")]
+            web_voxel_source: None,
+            #[cfg(target_arch = "wasm32")]
+            web_stream_handle: None,
+            #[cfg(target_arch = "wasm32")]
+            web_stream_observation: None,
+            #[cfg(target_arch = "wasm32")]
+            web_gpu_ready_gate: None,
+            #[cfg(target_arch = "wasm32")]
+            web_walk_ready_observation: None,
             orbit_fov: 45.0_f32.to_radians(),
             walk_ready: false,
             collision_transform_error: None,
             walk_feedback: None,
-        }
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        let mut demo = demo;
+        #[cfg(target_arch = "wasm32")]
+        demo.load_web_launch_sources(&engine.assets);
+
+        demo
     }
 
     fn on_event(&mut self, _engine: &mut Engine, window: &dyn Window, event: &dyn Any) -> bool {
@@ -312,15 +489,49 @@ impl AppHandler for GaussianSplattingDemo {
 
         // Consumed egui events never enter Myth's input adapter, so buttons do
         // not become scene picks, Orbit drags, or Direct-mode capture requests.
-        self.ui_pass.handle_input(winit_window, event)
+        let consumed = self.ui_pass.handle_input(winit_window, event);
+
+        // Browsers require pointer lock to be requested in the originating
+        // user-activation event. Waiting for update()/requestAnimationFrame is
+        // late enough for the browser to reject an otherwise valid request.
+        #[cfg(target_arch = "wasm32")]
+        if !consumed
+            && self.navigation_mode == NavigationMode::Walk
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: winit::event::ElementState::Pressed,
+                    button: winit::event::MouseButton::Right,
+                    ..
+                }
+            )
+        {
+            self.request_direct_mode(window);
+        }
+
+        consumed
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
+        #[cfg(target_arch = "wasm32")]
+        self.process_web_pointer_lock_events(&mut engine.input, window);
+        #[cfg(target_arch = "wasm32")]
+        let web_gpu_stats = (
+            engine.renderer.gaussian_residency_stats(),
+            engine.renderer.gaussian_workset_stats(),
+        );
+
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
         };
 
         self.process_load_results(scene, &engine.assets);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let cloud = scene.gaussian_cloud(self.cloud_node);
+            self.log_web_stream_state(cloud, &engine.assets);
+            self.log_web_gpu_state(cloud, web_gpu_stats.0, web_gpu_stats.1);
+        }
         if self.navigation_invalidated {
             self.exit_walk(scene, window);
             self.navigation_invalidated = false;
@@ -348,8 +559,11 @@ impl AppHandler for GaussianSplattingDemo {
                         }
                     },
                 );
-        self.walk_ready =
-            walk_query.is_some() && self.cloud_request.is_none() && self.voxel_request.is_none();
+        self.walk_ready = walk_query.as_ref().is_some_and(walk_query_is_usable)
+            && self.cloud_request.is_none()
+            && self.voxel_request.is_none();
+        #[cfg(target_arch = "wasm32")]
+        self.log_web_walk_readiness(walk_query.as_ref());
 
         let pending_navigation_action = self.pending_navigation_action.take();
         let toggle_navigation = engine.input.get_key_down(myth::resources::Key::Tab)
@@ -408,6 +622,7 @@ impl AppHandler for GaussianSplattingDemo {
             }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         if self.navigation_mode == NavigationMode::Walk
             && !reset_walk
             && !escape_walk
@@ -416,25 +631,20 @@ impl AppHandler for GaussianSplattingDemo {
                 .input
                 .get_mouse_button_down(myth::resources::MouseButton::Right)
         {
-            let entering_direct = self.walk_interaction != WalkInteractionMode::Direct;
-            if (entering_direct || !self.cursor_capture.is_captured())
-                && self.capture_walk_cursor(window)
-            {
-                self.walk_target.cancel();
-                self.clear_scene_click();
-                self.walk_interaction = WalkInteractionMode::Direct;
-                self.walk_feedback = Some(
-                    "Direct mode: WASD/Space and mouse look; Escape releases the pointer."
-                        .to_string(),
-                );
-            }
+            self.request_direct_mode(window);
         }
 
-        let accepts_scene_click = !self.cursor_capture.is_captured()
+        let accepts_scene_click = engine.input.is_focused()
+            && !engine.input.focus_lost_this_frame()
+            && !self.cursor_capture.is_active()
             && ((self.navigation_mode == NavigationMode::Orbit && self.pick_spawn_active)
                 || (self.navigation_mode == NavigationMode::Walk
                     && self.walk_interaction == WalkInteractionMode::PointAndGo));
-        let click_pixel = self.collect_scene_click(&engine.input, accepts_scene_click);
+        let click_pixel = self.collect_scene_click(
+            &engine.input,
+            accepts_scene_click,
+            WALK_CLICK_DRAG_THRESHOLD * window.scale_factor().max(1.0),
+        );
 
         if let Some(pixel) = click_pixel {
             let mut ray = None;
@@ -631,7 +841,7 @@ impl AppHandler for GaussianSplattingDemo {
             && self.walk_interaction == WalkInteractionMode::Direct
             && engine.input.is_focused()
             && !engine.input.focus_lost_this_frame();
-        if self.cursor_capture.is_captured() && !cursor_capture_desired {
+        if self.cursor_capture.is_active() && !cursor_capture_desired {
             self.release_walk_cursor(window);
         }
 
@@ -712,6 +922,289 @@ impl GaussianSplattingDemo {
             .checked_add(1)
             .expect("viewer asset request id overflowed");
         self.request_serial
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn load_web_launch_sources(&mut self, assets: &AssetServer) {
+        let launch = match web_launch_sources() {
+            Ok(launch) => launch,
+            Err(error) => {
+                log::error!(
+                    "GAUSSIAN_WEB_VIEWER {}",
+                    serde_json::json!({ "version": 1, "event": "launch_error", "error": error })
+                );
+                self.cloud_loading_state = LoadingState::Error(error);
+                return;
+            }
+        };
+
+        if let Some(content) = launch.content {
+            let already_queued = content == self.web_content_source && self.pending_cloud.is_some();
+            if !already_queued {
+                self.web_content_source.clone_from(&content);
+                let name = source_filename(&content).to_string();
+                let request_id = self.start_cloud_request(name.clone());
+                if let Some(format) = CloudFormat::from_name(&content) {
+                    let handle = format.load_from_source(assets, content);
+                    self.begin_loading_cloud(request_id, name, handle);
+                } else {
+                    let error = "content must end in .npz, .ply, .spz, .sog, or lod-meta.json";
+                    self.log_web_asset_error("cloud", error);
+                    self.finish_cloud_failure(request_id, error);
+                }
+            }
+        }
+
+        if let Some(voxel) = launch.voxel {
+            match normalize_voxel_source(voxel) {
+                Ok(source) => {
+                    self.web_voxel_source = Some(source.clone());
+                    let name = source_filename(&source).to_string();
+                    let request = self.start_voxel_request(name.clone());
+                    let handle = assets.load_voxel_collision(source);
+                    self.begin_loading_voxel(request, name, handle);
+                }
+                Err(error) => {
+                    self.log_web_asset_error("voxel", &error);
+                    self.voxel_loading_state = LoadingState::Error(error.clone());
+                    self.walk_feedback = Some(error);
+                }
+            }
+        }
+
+        let content = web_source_display(&self.web_content_source);
+        let voxel = self.web_voxel_source.as_deref().map(web_source_display);
+        log::info!(
+            "GAUSSIAN_WEB_VIEWER {}",
+            serde_json::json!({
+                "version": 1,
+                "event": "launch",
+                "content": content,
+                "voxel": voxel,
+            })
+        );
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn log_web_stream_state(&mut self, handle: Option<GaussianCloudHandle>, assets: &AssetServer) {
+        if self.web_stream_handle != handle {
+            self.web_stream_handle = handle;
+            self.web_stream_observation = None;
+        }
+        let Some(handle) = handle else {
+            return;
+        };
+        let Some(snapshot) = assets.gaussian_stream_snapshot(handle) else {
+            return;
+        };
+        let stats = snapshot.stats();
+        let settled =
+            snapshot.coarse_ready() && stats.queued == 0 && stats.loading == 0 && stats.failed == 0;
+        let observation = WebStreamObservation {
+            cache_revision: snapshot.cache_revision(),
+            coarse_ready: snapshot.coarse_ready(),
+            requested: stats.requested,
+            queued: stats.queued,
+            loading: stats.loading,
+            ready: stats.ready,
+            failed: stats.failed,
+            retries: stats.retries,
+            cache_bytes: stats.cache_bytes,
+            evictions: stats.evictions,
+            settled,
+        };
+        if self.web_stream_observation == Some(observation) {
+            return;
+        }
+
+        let previous = self.web_stream_observation.replace(observation);
+        let content = web_source_display(&self.web_content_source);
+        log::info!(
+            "GAUSSIAN_WEB_VIEWER {}",
+            serde_json::json!({
+                "version": 1,
+                "event": "stream_stats",
+                "content": content,
+                "cache_revision": observation.cache_revision,
+                "coarse_ready": observation.coarse_ready,
+                "settled": observation.settled,
+                "requested": observation.requested,
+                "queued": observation.queued,
+                "loading": observation.loading,
+                "ready": observation.ready,
+                "failed": observation.failed,
+                "retries": observation.retries,
+                "cache_bytes": observation.cache_bytes,
+                "evictions": observation.evictions,
+            })
+        );
+        if observation.coarse_ready && !previous.is_some_and(|value| value.coarse_ready) {
+            let content = web_source_display(&self.web_content_source);
+            log::info!(
+                "GAUSSIAN_WEB_VIEWER {}",
+                serde_json::json!({
+                    "version": 1,
+                    "event": "coarse_ready",
+                    "content": content,
+                    "cache_revision": observation.cache_revision,
+                })
+            );
+        }
+        if observation.settled && !previous.is_some_and(|value| value.settled) {
+            let content = web_source_display(&self.web_content_source);
+            log::info!(
+                "GAUSSIAN_WEB_VIEWER {}",
+                serde_json::json!({
+                    "version": 1,
+                    "event": "settled",
+                    "content": content,
+                    "cache_revision": observation.cache_revision,
+                    "ready": observation.ready,
+                    "failed": observation.failed,
+                    "cache_bytes": observation.cache_bytes,
+                })
+            );
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn log_web_gpu_state(
+        &mut self,
+        handle: Option<GaussianCloudHandle>,
+        residency: Option<myth::GaussianResidencyStats>,
+        workset: Option<myth::GaussianWorksetStats>,
+    ) {
+        let Some(handle) = handle else {
+            self.web_gpu_ready_gate = None;
+            return;
+        };
+
+        if self.web_gpu_ready_gate.map(|gate| gate.handle) != Some(handle) {
+            self.web_gpu_ready_gate = Some(WebGpuReadyGate {
+                handle,
+                baseline_submitted_frame: workset.map(|stats| stats.submitted_frame()),
+                emitted: false,
+            });
+            // Renderer telemetry belongs to the previously submitted scene.
+            // A newly installed cloud must produce a later submission before
+            // this gate can attribute residency/workset state to its handle.
+            return;
+        }
+        let gate = self
+            .web_gpu_ready_gate
+            .as_ref()
+            .expect("Web GPU gate was initialized for the current handle");
+        if gate.emitted {
+            return;
+        }
+        let (Some(residency), Some(workset)) = (residency, workset) else {
+            return;
+        };
+        if residency.submitted_frame() != workset.submitted_frame()
+            || gate
+                .baseline_submitted_frame
+                .is_some_and(|baseline| workset.submitted_frame() <= baseline)
+            || residency.resident_units() == 0
+            || residency.resident_source_bytes() == 0
+            || workset.workset_count() == 0
+            || workset.candidate_splats() == 0
+            || workset.selected_splats() == 0
+            || self
+                .web_stream_observation
+                .is_some_and(|observation| !observation.coarse_ready)
+        {
+            return;
+        }
+
+        self.web_gpu_ready_gate
+            .as_mut()
+            .expect("Web GPU gate was initialized for the current handle")
+            .emitted = true;
+        let content = web_source_display(&self.web_content_source);
+        log::info!(
+            "GAUSSIAN_WEB_VIEWER {}",
+            serde_json::json!({
+                "version": 1,
+                "event": "gpu_ready",
+                "content": content,
+                "submitted_frame": workset.submitted_frame(),
+                "resident_units": residency.resident_units(),
+                "resident_source_bytes": residency.resident_source_bytes(),
+                "worksets": workset.workset_count(),
+                "candidate_splats": workset.candidate_splats(),
+                "selected_splats": workset.selected_splats(),
+            })
+        );
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn log_web_walk_readiness(
+        &mut self,
+        query: Option<&TransformedCollision<'_, VoxelCollisionAsset>>,
+    ) {
+        if !self.walk_ready {
+            self.web_walk_ready_observation = None;
+            return;
+        }
+        if self.web_walk_ready_observation == self.voxel_collision {
+            return;
+        }
+        let Some(query) = query else {
+            return;
+        };
+        let descriptor = query.local_query().descriptor();
+        let voxel = self.web_voxel_source.as_deref().map(web_source_display);
+        log::info!(
+            "GAUSSIAN_WEB_VIEWER {}",
+            serde_json::json!({
+                "version": 1,
+                "event": "walk_ready",
+                "voxel": voxel,
+                "node_count": descriptor.node_count,
+                "leaf_data_count": descriptor.leaf_data_count,
+            })
+        );
+        self.web_walk_ready_observation = self.voxel_collision;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn log_web_asset_error(&self, asset: &'static str, error: &str) {
+        let content = web_source_display(&self.web_content_source);
+        let voxel = self.web_voxel_source.as_deref().map(web_source_display);
+        let error = self.redact_web_log_text(error);
+        log::error!(
+            "GAUSSIAN_WEB_VIEWER {}",
+            serde_json::json!({
+                "version": 1,
+                "event": "asset_error",
+                "asset": asset,
+                "content": content,
+                "voxel": voxel,
+                "error": error,
+            })
+        );
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn redact_web_log_text(&self, text: &str) -> String {
+        let mut redacted = asset_diagnostic_for_log(text, &self.web_content_source);
+        if let Some(source) = self.web_voxel_source.as_deref() {
+            redacted = asset_diagnostic_for_log(&redacted, source);
+        }
+        redacted
+    }
+
+    // `self` supplies the URL redaction context on Web; native intentionally
+    // keeps the same call path while preserving its complete local diagnostic.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(clippy::unused_self))]
+    fn log_asset_diagnostic(&self, error: &str) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let error = self.redact_web_log_text(error);
+            log::error!("{error}");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        log::error!("{error}");
     }
 
     fn start_cloud_request(&mut self, label: String) -> u64 {
@@ -821,7 +1314,9 @@ impl GaussianSplattingDemo {
                 }
                 ViewerEvent::CloudLoadError { request_id, error } => {
                     if self.cloud_request == Some(request_id) {
-                        log::error!("{error}");
+                        self.log_asset_diagnostic(&error);
+                        #[cfg(target_arch = "wasm32")]
+                        self.log_web_asset_error("cloud", &error);
                         self.finish_cloud_failure(request_id, &error);
                     }
                 }
@@ -843,7 +1338,9 @@ impl GaussianSplattingDemo {
                 }
                 ViewerEvent::VoxelLoadError { request, error } => {
                     if self.voxel_request == Some(request) {
-                        log::error!("{error}");
+                        self.log_asset_diagnostic(&error);
+                        #[cfg(target_arch = "wasm32")]
+                        self.log_web_asset_error("voxel", &error);
                         self.finish_voxel_failure(request, error);
                     }
                 }
@@ -865,9 +1362,25 @@ impl GaussianSplattingDemo {
                 self.cloud_request = None;
                 self.cloud_loading_state = LoadingState::Idle;
                 self.apply_loaded_cloud(scene, pending.name, pending.handle, &asset);
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let content = web_source_display(&self.web_content_source);
+                    log::info!(
+                        "GAUSSIAN_WEB_VIEWER {}",
+                        serde_json::json!({
+                            "version": 1,
+                            "event": "cloud_ready",
+                            "content": content,
+                            "streamed": assets.gaussian_stream_snapshot(pending.handle).is_some(),
+                            "points": asset.num_points(),
+                        })
+                    );
+                }
             } else if let Some(error) = assets.gaussian_clouds.get_error(pending.handle) {
                 let error = format!("Failed to load '{}': {error}", pending.name);
-                log::error!("{error}");
+                self.log_asset_diagnostic(&error);
+                #[cfg(target_arch = "wasm32")]
+                self.log_web_asset_error("cloud", &error);
                 self.finish_cloud_failure(pending.request_id, &error);
             }
         }
@@ -885,9 +1398,23 @@ impl GaussianSplattingDemo {
                     "Collision '{}' is ready. Press Tab near the floor or choose a Walk spawn surface.",
                     pending.name
                 ));
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let voxel = self.web_voxel_source.as_deref().map(web_source_display);
+                    log::info!(
+                        "GAUSSIAN_WEB_VIEWER {}",
+                        serde_json::json!({
+                            "version": 1,
+                            "event": "voxel_ready",
+                            "voxel": voxel,
+                        })
+                    );
+                }
             } else if let Some(error) = assets.voxel_collisions.get_error(pending.handle) {
                 let error = format!("Failed to load '{}': {error}", pending.name);
-                log::error!("{error}");
+                self.log_asset_diagnostic(&error);
+                #[cfg(target_arch = "wasm32")]
+                self.log_web_asset_error("voxel", &error);
                 self.finish_voxel_failure(pending.request, error);
             }
         }
@@ -988,14 +1515,108 @@ impl GaussianSplattingDemo {
         let _ = scene.edit_main_camera_bundle(|_, camera| camera.set_fov(orbit_fov));
     }
 
+    fn request_direct_mode(&mut self, window: &dyn Window) {
+        let entering_direct = self.walk_interaction != WalkInteractionMode::Direct;
+        if (entering_direct || !self.cursor_capture.is_active()) && self.capture_walk_cursor(window)
+        {
+            self.walk_target.cancel();
+            self.clear_scene_click();
+            self.walk_interaction = WalkInteractionMode::Direct;
+            self.walk_feedback = Some(if self.cursor_capture.is_captured() {
+                "Direct mode: WASD/Space and mouse look; Escape releases the pointer.".to_string()
+            } else {
+                "Waiting for browser pointer lock...".to_string()
+            });
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn process_web_pointer_lock_events(
+        &mut self,
+        input: &mut myth::resources::Input,
+        window: &dyn Window,
+    ) {
+        while let Ok(event) = self.web_pointer_lock.event_rx.try_recv() {
+            match event {
+                WebPointerLockEvent::Changed { locked: true } => {
+                    let capture_desired = self.navigation_mode == NavigationMode::Walk
+                        && self.walk_interaction == WalkInteractionMode::Direct
+                        && input.is_focused();
+                    if capture_desired {
+                        self.cursor_capture = CursorCaptureState::Captured;
+                        window.set_cursor_visible(false);
+                        self.walk_feedback = Some(
+                            "Direct mode: WASD/Space and mouse look; Escape releases the pointer."
+                                .to_string(),
+                        );
+                    } else {
+                        // A pending browser request can complete after Escape,
+                        // focus loss, or a mode transition. Never accept that
+                        // stale acquisition as a new Direct-mode session.
+                        let _ = window.set_cursor_capture(CursorCaptureMode::None);
+                        self.cursor_capture = if self.web_pointer_lock.is_locked() {
+                            CursorCaptureState::ReleasePending
+                        } else {
+                            CursorCaptureState::Released
+                        };
+                    }
+                }
+                WebPointerLockEvent::Changed { locked: false } => {
+                    if self.cursor_capture.is_active()
+                        || self.walk_interaction == WalkInteractionMode::Direct
+                    {
+                        self.cursor_capture = CursorCaptureState::Released;
+                        window.set_cursor_visible(true);
+                        input.release_all_inputs();
+                        self.walk_target.cancel();
+                        self.enter_point_and_go();
+                        if self.navigation_mode == NavigationMode::Walk {
+                            self.walk_feedback = Some(
+                                "Pointer released; Point-and-Go and keyboard movement remain active."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                WebPointerLockEvent::Error => {
+                    if self.cursor_capture.is_active() {
+                        self.cursor_capture = CursorCaptureState::Released;
+                        window.set_cursor_visible(true);
+                        input.release_all_inputs();
+                        self.walk_target.cancel();
+                        self.enter_point_and_go();
+                        self.walk_feedback = Some(
+                            "Browser pointer lock was denied; Point-and-Go and keyboard movement remain active."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn capture_walk_cursor(&mut self, window: &dyn Window) -> bool {
         if self.cursor_capture.is_captured() {
             return true;
         }
+        #[cfg(target_arch = "wasm32")]
+        if self.cursor_capture == CursorCaptureState::LockPending {
+            return true;
+        }
+        if self.cursor_capture == CursorCaptureState::ReleasePending {
+            return false;
+        }
         match window.set_cursor_capture(CursorCaptureMode::Locked) {
             Ok(()) => {
-                window.set_cursor_visible(false);
-                self.cursor_capture = CursorCaptureState::Captured;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    window.set_cursor_visible(false);
+                    self.cursor_capture = CursorCaptureState::Captured;
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.cursor_capture = CursorCaptureState::LockPending;
+                }
                 true
             }
             Err(error) => {
@@ -1008,19 +1629,36 @@ impl GaussianSplattingDemo {
     }
 
     fn release_walk_cursor(&mut self, window: &dyn Window) {
-        if !self.cursor_capture.is_captured() {
+        if self.cursor_capture == CursorCaptureState::Released {
             return;
         }
         match window.set_cursor_capture(CursorCaptureMode::None) {
             Ok(()) => {
-                window.set_cursor_visible(true);
-                self.cursor_capture = CursorCaptureState::Released;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    window.set_cursor_visible(true);
+                    self.cursor_capture = CursorCaptureState::Released;
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if self.cursor_capture == CursorCaptureState::Captured
+                        || self.web_pointer_lock.is_locked()
+                    {
+                        self.cursor_capture = CursorCaptureState::ReleasePending;
+                    } else {
+                        // This also covers cancelling a request that had not
+                        // acquired the lock yet. A late acquisition is rejected
+                        // by process_web_pointer_lock_events().
+                        self.cursor_capture = CursorCaptureState::Released;
+                        window.set_cursor_visible(true);
+                    }
+                }
             }
             Err(error) => {
-                if self.cursor_capture != CursorCaptureState::ReleaseFailed {
+                if self.cursor_capture != CursorCaptureState::ReleasePending {
                     log::warn!("Walk pointer release failed and will be retried: {error}");
                 }
-                self.cursor_capture = CursorCaptureState::ReleaseFailed;
+                self.cursor_capture = CursorCaptureState::ReleasePending;
             }
         }
     }
@@ -1034,10 +1672,22 @@ impl GaussianSplattingDemo {
         &mut self,
         input: &myth::resources::Input,
         enabled: bool,
+        drag_threshold: f32,
     ) -> Option<Vec2> {
         use myth::resources::MouseButton;
 
         if !enabled {
+            self.clear_scene_click();
+            return None;
+        }
+        if let Some(tap) = input.touch_tap() {
+            self.clear_scene_click();
+            return (tap.max_travel() <= drag_threshold).then_some(tap.position());
+        }
+        if input.touch_mouse_changed_this_frame() {
+            // Input still synthesizes mouse edges for legacy Orbit controls,
+            // but Walk consumes the explicit touch lifecycle so a two-finger
+            // gesture cannot turn its compatibility mouse-up into a scene tap.
             self.clear_scene_click();
             return None;
         }
@@ -1054,7 +1704,7 @@ impl GaussianSplattingDemo {
         if input.get_mouse_button_up(MouseButton::Left) {
             let origin = self.walk_click_origin.take();
             self.walk_click_motion = self.walk_click_motion.max(input.mouse_delta().length());
-            let is_click = origin.is_some() && self.walk_click_motion <= WALK_CLICK_DRAG_THRESHOLD;
+            let is_click = origin.is_some() && self.walk_click_motion <= drag_threshold;
             self.walk_click_motion = 0.0;
             return is_click.then_some(mouse_position);
         }
@@ -1183,7 +1833,12 @@ impl GaussianSplattingDemo {
                 #[cfg(not(target_arch = "wasm32"))]
                 ui.label("Drop a Gaussian asset, lod-meta.json, .voxel.json, or .voxel.zip into the window.");
                 #[cfg(target_arch = "wasm32")]
-                ui.label("Web Walk collision loading uses a self-contained .voxel.zip archive.");
+                {
+                    ui.label("URL launch: ?content=<asset URL>&voxel=<sidecar URL>.");
+                    ui.label(
+                        "URL sidecars accept .voxel.json/.voxel.bin pairs or .voxel.zip; the browser file picker remains ZIP-only.",
+                    );
+                }
             });
     }
 
@@ -1337,7 +1992,7 @@ impl GaussianSplattingDemo {
             );
         } else if let Some(format) = CloudFormat::from_path(path) {
             let request_id = self.start_cloud_request(name.clone());
-            let handle = format.load_from_path(assets, path.to_string_lossy().to_string());
+            let handle = format.load_from_source(assets, path.to_string_lossy().to_string());
             self.begin_loading_cloud(request_id, name, handle);
         } else {
             self.cloud_loading_state =
@@ -1346,13 +2001,131 @@ impl GaussianSplattingDemo {
     }
 }
 
+fn walk_query_is_usable(query: &TransformedCollision<'_, VoxelCollisionAsset>) -> bool {
+    let descriptor = query.local_query().descriptor();
+    if descriptor.node_count == 0 {
+        return false;
+    }
+
+    // Exercise one real tree lookup after the asset and transform validators
+    // have succeeded. This keeps `walk_ready` stronger than decode completion:
+    // an empty collision tree is a valid container, but cannot support Walk.
+    let local_probe = descriptor.grid_bounds.center();
+    let world_probe = query.local_to_world().transform_point3(local_probe);
+    let _ = query.is_solid_at(world_probe);
+    true
+}
+
+fn source_filename(source: &str) -> &str {
+    let path = if cfg!(target_arch = "wasm32")
+        || source.starts_with("http://")
+        || source.starts_with("https://")
+    {
+        source.split(['?', '#']).next().unwrap_or(source)
+    } else {
+        source
+    };
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_source_display(source: &str) -> String {
+    asset_source_for_log(source)
+}
+
 fn is_voxel_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+    let lower = source_filename(name).to_ascii_lowercase();
     lower.ends_with(".voxel.json") || lower.ends_with(".voxel.zip")
 }
 
 fn is_voxel_binary_name(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with(".voxel.bin")
+    source_filename(name)
+        .to_ascii_lowercase()
+        .ends_with(".voxel.bin")
+}
+
+#[cfg(target_arch = "wasm32")]
+fn normalize_voxel_source(mut source: String) -> Result<String, String> {
+    if is_voxel_name(&source) {
+        return Ok(source);
+    }
+    if !is_voxel_binary_name(&source) {
+        return Err(format!(
+            "voxel must end in .voxel.json, .voxel.bin, or .voxel.zip: {}",
+            web_source_display(&source)
+        ));
+    }
+
+    // A voxel binary has no descriptor of its own. Treating a BIN URL as the
+    // pair's identity lets the bounded loader fetch the same-stem JSON first,
+    // validate its declared sizes, then stream the BIN into final form.
+    let path_end = source.find(['?', '#']).unwrap_or(source.len());
+    let suffix_start = path_end
+        .checked_sub(".voxel.bin".len())
+        .expect("is_voxel_binary_name proved the suffix exists");
+    source.replace_range(suffix_start..path_end, ".voxel.json");
+    Ok(source)
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WebLaunchSources {
+    content: Option<String>,
+    voxel: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_launch_sources() -> Result<WebLaunchSources, String> {
+    let location = web_sys::window()
+        .ok_or_else(|| "browser window is unavailable".to_string())?
+        .location();
+    let search = location
+        .search()
+        .map_err(|error| format!("failed to read viewer URL query: {error:?}"))?;
+    let hash = location
+        .hash()
+        .map_err(|error| format!("failed to read viewer URL fragment: {error:?}"))?;
+    let href = location
+        .href()
+        .map_err(|error| format!("failed to read viewer URL: {error:?}"))?;
+    let fragment_params =
+        web_sys::UrlSearchParams::new_with_str(hash.strip_prefix('#').unwrap_or(&hash))
+            .map_err(|error| format!("failed to parse viewer URL fragment: {error:?}"))?;
+    let query_params = web_sys::UrlSearchParams::new_with_str(&search)
+        .map_err(|error| format!("failed to parse viewer URL query: {error:?}"))?;
+    let non_empty = |params: &web_sys::UrlSearchParams, name: &str| {
+        params.get(name).filter(|value| !value.trim().is_empty())
+    };
+    let fragment_content = non_empty(&fragment_params, "content");
+    let fragment_voxel = non_empty(&fragment_params, "voxel");
+    let from_query = fragment_content.is_none() && fragment_voxel.is_none();
+    let (content, voxel) = if from_query {
+        (
+            non_empty(&query_params, "content"),
+            non_empty(&query_params, "voxel"),
+        )
+    } else {
+        (fragment_content, fragment_voxel)
+    };
+    let validate = |name: &str,
+                    source: Option<String>|
+     -> std::result::Result<Option<String>, String> {
+        source
+                .map(|source| {
+                    if from_query && source.contains(['?', '#']) {
+                        return Err(format!(
+                            "page-query {name} cannot contain an asset query or fragment; use the URL-fragment launch form for signed sources"
+                        ));
+                    }
+                    validate_http_asset_source(&source, &href)
+                        .map_err(|error| format!("invalid {name} asset URL: {error}"))?;
+                    Ok(source)
+                })
+                .transpose()
+    };
+    Ok(WebLaunchSources {
+        content: validate("content", content)?,
+        voxel: validate("voxel", voxel)?,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1372,7 +2145,7 @@ fn send_cloud_from_path(
 ) {
     let name = display_name_from_path(path);
     if let Some(format) = CloudFormat::from_path(path) {
-        let handle = format.load_from_path(assets, path.to_string_lossy().to_string());
+        let handle = format.load_from_source(assets, path.to_string_lossy().to_string());
         let _ = tx.send(ViewerEvent::CloudQueued {
             request_id,
             name,
@@ -1427,7 +2200,7 @@ fn send_cloud_from_bytes(
         });
         return;
     };
-    match format.load_from_bytes(&assets, data) {
+    match format.load_from_bytes(assets, data) {
         Ok(handle) => {
             let _ = tx.send(ViewerEvent::CloudQueued {
                 request_id,

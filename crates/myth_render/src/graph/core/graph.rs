@@ -1,5 +1,9 @@
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 
 use myth_assets::AssetServer;
@@ -756,6 +760,48 @@ impl GraphCompilePhase {
     }
 }
 
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+pub(crate) struct FrameOwnerId<T> {
+    attempt: GraphAttemptId,
+    index: u32,
+    marker: PhantomData<fn() -> T>,
+}
+
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+impl<T> Clone for FrameOwnerId<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+impl<T> Copy for FrameOwnerId<T> {}
+
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[derive(Clone, Copy)]
+pub(crate) struct FrameOwnerResolver<'a> {
+    attempt: GraphAttemptId,
+    owners: &'a [Box<dyn Any + Send + Sync>],
+}
+
+#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+impl<'a> FrameOwnerResolver<'a> {
+    #[track_caller]
+    pub(crate) fn resolve<T>(&self, id: FrameOwnerId<T>) -> &'a T
+    where
+        T: Any + Send + Sync,
+    {
+        assert_eq!(
+            id.attempt, self.attempt,
+            "frame-owner ID does not belong to this graph attempt"
+        );
+        self.owners
+            .get(id.index as usize)
+            .and_then(|owner| owner.downcast_ref::<T>())
+            .expect("frame-owner ID has an invalid index or payload type")
+    }
+}
+
 /// Declarative Render Graph — persistent capacity storage.
 ///
 /// Holds the backing `Vec`s whose heap capacity is reused across frames.
@@ -786,6 +832,12 @@ pub struct GraphStorage {
     /// and repeated global attempt-token RMWs while keeping panic paths under
     /// the same terminal Drop guard.
     frame_owner_release_phase: FrameOwnerReleasePhase,
+    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    /// Type-erased, destructor-aware values shared by arena-backed nodes.
+    ///
+    /// The boxes keep their payload addresses stable if this retained outer
+    /// vector grows. Every payload is released at the graph attempt boundary.
+    frame_drop_owners: Vec<Box<dyn Any + Send + Sync>>,
     /// All pass records for the current frame.
     pub passes: Vec<PassRecord>,
     /// All resource records for the current frame.
@@ -930,6 +982,8 @@ impl GraphStorage {
             capacity_sample: [CapacityUsage::default(); GRAPH_CAPACITY_FAMILY_COUNT],
             capacity_sampled: false,
             frame_owner_release_phase: FrameOwnerReleasePhase::Active,
+            #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+            frame_drop_owners: Vec::with_capacity(4),
             passes: Vec::new(),
             resources: Vec::new(),
             execution_queue: Vec::new(),
@@ -1003,6 +1057,8 @@ impl GraphStorage {
             + vec_footprint(&self.cache_commit_requests, 16)
             + vec_footprint(&self.scene_submission_demands, 64)
             + vec_footprint(&self.scene_submission_raw_demands, 64);
+        #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+        let topology = topology + vec_footprint(&self.frame_drop_owners, 4);
         #[cfg(feature = "rdg_inspector")]
         let topology = topology + vec_footprint(&self.current_group_stack, 16);
         #[cfg(debug_assertions)]
@@ -1133,6 +1189,8 @@ impl GraphStorage {
         shrink_vec_by_family_ratio(&mut self.passes, 64, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(&mut self.resources, 128, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(&mut self.execution_queue, 64, target_bytes, retained_bytes);
+        #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+        shrink_vec_by_family_ratio(&mut self.frame_drop_owners, 4, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(&mut self.logical_reads, 256, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(
             &mut self.physical_dependencies,
@@ -1405,6 +1463,15 @@ impl GraphStorage {
         self.resource_attempt
     }
 
+    #[inline]
+    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    pub(crate) fn frame_owner_resolver(&self) -> FrameOwnerResolver<'_> {
+        FrameOwnerResolver {
+            attempt: self.resource_attempt,
+            owners: &self.frame_drop_owners,
+        }
+    }
+
     /// Validate attempt ownership, bounds, and the marker's sealed resource
     /// class before an API entry point reads or mutates graph state.
     #[track_caller]
@@ -1657,6 +1724,8 @@ impl GraphStorage {
         self.mipmap_batches.clear();
         self.mipmap_encode_coordinator.clear();
         self.prepared_bind_groups.clear();
+        #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+        self.frame_drop_owners.clear();
         // Transaction staging is consumed by execute, so it deliberately
         // survives `release_prepare_owners`. This terminal boundary drops it
         // for submitted, abandoned, and unwinding attempts alike.
@@ -2366,6 +2435,35 @@ impl<'a> RenderGraph<'a> {
     #[inline]
     pub(crate) fn alloc_shared_state<T>(&self, value: T) -> &'a T {
         self.arena.alloc(value)
+    }
+
+    /// Moves a destructor-bearing shared value into graph-attempt ownership.
+    ///
+    /// Pass nodes carry only the returned Copy ID and resolve it through the
+    /// execute context for this exact graph attempt. The value is destroyed by
+    /// `release_frame_owners` on every submitted, abandoned, and unwinding
+    /// path.
+    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    pub(crate) fn stage_owned_shared_state<T>(&mut self, value: T) -> FrameOwnerId<T>
+    where
+        T: Any + Send + Sync,
+    {
+        let index = u32::try_from(self.storage.frame_drop_owners.len())
+            .expect("frame-owner count exceeds u32");
+        self.storage.frame_drop_owners.push(Box::new(value));
+        FrameOwnerId {
+            attempt: self.storage.resource_attempt,
+            index,
+            marker: PhantomData,
+        }
+    }
+
+    #[cfg(all(test, feature = "3dgs", feature = "rdg_bench_support"))]
+    fn resolve_owned_shared_state<T>(&self, id: FrameOwnerId<T>) -> &T
+    where
+        T: Any + Send + Sync,
+    {
+        self.storage.frame_owner_resolver().resolve(id)
     }
 
     /// Reserve the backend-neutral scene-submission plan for one canonical
@@ -4758,6 +4856,78 @@ mod tests {
             message.contains(expected),
             "panic `{message}` did not contain expected reason `{expected}`"
         );
+    }
+
+    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    #[test]
+    fn graph_owned_shared_state_drops_on_completed_abandoned_and_unwinding_attempts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropProbe {
+            drops: Arc<AtomicUsize>,
+            value: usize,
+        }
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+
+        {
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let probe_id = graph.stage_owned_shared_state(DropProbe {
+                drops: Arc::clone(&drops),
+                value: 7,
+            });
+            let probe = graph.resolve_owned_shared_state(probe_id);
+            assert_eq!(probe.value, 7);
+            graph.finish();
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(storage.frame_drop_owners.is_empty());
+
+        {
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let probe_id = graph.stage_owned_shared_state(DropProbe {
+                drops: Arc::clone(&drops),
+                value: 11,
+            });
+            let probe = graph.resolve_owned_shared_state(probe_id);
+            assert_eq!(probe.value, 11);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(storage.frame_drop_owners.is_empty());
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let _ = graph.stage_owned_shared_state(DropProbe {
+                drops: Arc::clone(&drops),
+                value: 13,
+            });
+            panic!("owned state unwind probe");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        assert!(storage.frame_drop_owners.is_empty());
+
+        let stale = {
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            graph.stage_owned_shared_state(17_u32)
+        };
+        {
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let current = graph.stage_owned_shared_state(23_u32);
+            assert_eq!(*graph.resolve_owned_shared_state(current), 23);
+            assert_panics_with("does not belong to this graph attempt", || {
+                let _ = graph.resolve_owned_shared_state(stale);
+            });
+        }
     }
 
     #[test]

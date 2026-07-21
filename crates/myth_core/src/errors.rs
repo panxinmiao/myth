@@ -59,6 +59,10 @@ pub enum AssetError {
         status: u16,
     },
 
+    /// Asset reading was explicitly cancelled by the caller.
+    #[error("Asset read was cancelled")]
+    Cancelled,
+
     /// Data format parsing failure.
     #[error("Failed to parse data format: {0}")]
     Format(String),

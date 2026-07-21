@@ -937,27 +937,27 @@ fn validate_sog_meta_path(path: &str, field: &str) -> Result<()> {
         || path.contains('#')
     {
         return format_error(format!(
-            "Streamed SOG {field} path '{path}' must be a safe relative URI path"
+            "Streamed SOG {field} path must be a safe relative URI path"
         ));
     }
 
     for component in path.split('/') {
         if component.is_empty() || component == "." || component == ".." {
             return format_error(format!(
-                "Streamed SOG {field} path '{path}' contains an unsafe component"
+                "Streamed SOG {field} path contains an unsafe component"
             ));
         }
         let lowercase = component.to_ascii_lowercase();
         if lowercase.contains("%2e") || lowercase.contains("%2f") || lowercase.contains("%5c") {
             return format_error(format!(
-                "Streamed SOG {field} path '{path}' contains an encoded path separator or dot"
+                "Streamed SOG {field} path contains an encoded path separator or dot"
             ));
         }
     }
 
     if path.rsplit('/').next() != Some("meta.json") {
         return format_error(format!(
-            "Streamed SOG {field} path '{path}' must name an unbundled SOG meta.json"
+            "Streamed SOG {field} path must name an unbundled SOG meta.json"
         ));
     }
     Ok(())

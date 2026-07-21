@@ -32,15 +32,9 @@ pub(crate) const MAX_SOG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const MAX_SOG_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_SOG_TOTAL_ENCODED_STREAM_BYTES: u64 = 128 * 1024 * 1024;
-#[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_SOG_TOTAL_ENCODED_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_TOTAL_DECODED_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
-#[cfg(target_arch = "wasm32")]
-const MAX_TOTAL_DECODED_IMAGE_BYTES: u64 = 96 * 1024 * 1024;
 
 /// Conservative archive and image limits for a static SOG asset.
 ///
@@ -683,22 +677,16 @@ fn validate_relative_stream_path(path: &str) -> Result<()> {
         || path.contains('?')
         || path.contains('#')
     {
-        return format_error(format!(
-            "SOG stream path '{path}' must be a safe relative URI path"
-        ));
+        return format_error("SOG stream path must be a safe relative URI path");
     }
 
     for component in path.split('/') {
         if component.is_empty() || component == "." || component == ".." {
-            return format_error(format!(
-                "SOG stream path '{path}' contains an unsafe path component"
-            ));
+            return format_error("SOG stream path contains an unsafe path component");
         }
         let lowercase = component.to_ascii_lowercase();
         if lowercase.contains("%2e") || lowercase.contains("%2f") || lowercase.contains("%5c") {
-            return format_error(format!(
-                "SOG stream path '{path}' contains an encoded path separator or dot"
-            ));
+            return format_error("SOG stream path contains an encoded path separator or dot");
         }
     }
     Ok(())

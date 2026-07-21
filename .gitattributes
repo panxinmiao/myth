@@ -4,6 +4,8 @@ examples/**/assets/** linguist-vendored=true
 demo_apps/gallery/** linguist-vendored=true
 demo_apps/**/web/** linguist-vendored=true
 
+# Unified-diff fixtures contain required single-space context markers.
+
 # === 3D Models ===
 *.gltf binary linguist-vendored=true
 *.glb binary linguist-vendored=true

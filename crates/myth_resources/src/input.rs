@@ -152,6 +152,32 @@ pub enum TouchPhase {
     Cancelled,
 }
 
+/// Completed single-contact tap reported independently of synthetic mouse input.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct TouchTap {
+    position: Vec2,
+    max_travel: f32,
+}
+
+impl TouchTap {
+    #[must_use]
+    pub const fn position(self) -> Vec2 {
+        self.position
+    }
+
+    #[must_use]
+    pub const fn max_travel(self) -> f32 {
+        self.max_travel
+    }
+}
+
+#[derive(Debug, Copy, Clone)]
+struct PrimaryTouchGesture {
+    id: u64,
+    origin: Vec2,
+    max_travel: f32,
+}
+
 /// Platform-agnostic input state container
 #[derive(Debug, Clone)]
 pub struct Input {
@@ -178,6 +204,9 @@ pub struct Input {
 
     // Touch state
     touches: FxHashMap<u64, Vec2>,
+    primary_touch_gesture: Option<PrimaryTouchGesture>,
+    touch_tap: Option<TouchTap>,
+    touch_mouse_changed_this_frame: bool,
 }
 
 impl Input {
@@ -198,6 +227,9 @@ impl Input {
             focused: true,
             focus_lost_this_frame: false,
             touches: FxHashMap::default(),
+            primary_touch_gesture: None,
+            touch_tap: None,
+            touch_mouse_changed_this_frame: false,
         }
     }
 
@@ -213,6 +245,8 @@ impl Input {
         self.relative_mouse_delta = Vec2::ZERO;
         self.scroll_delta = Vec2::ZERO;
         self.focus_lost_this_frame = false;
+        self.touch_tap = None;
+        self.touch_mouse_changed_this_frame = false;
     }
 
     /// Injects a keyboard event
@@ -285,25 +319,52 @@ impl Input {
         }
 
         self.focus_lost_this_frame = true;
+        self.release_all_inputs();
+    }
+
+    /// Releases every held key, mouse button, and touch without changing focus.
+    ///
+    /// Platform capture APIs can end independently of window focus (for
+    /// example when Escape exits browser pointer lock). Release events are not
+    /// guaranteed in that transition, so platform glue can use this to avoid
+    /// leaving movement or gesture state stuck.
+    pub fn release_all_inputs(&mut self) {
+        self.just_pressed_keys.clear();
+        self.just_pressed_mouse.clear();
         self.just_released_keys.extend(self.pressed_keys.drain());
         self.just_released_mouse.extend(self.pressed_mouse.drain());
+        self.touches.clear();
+        self.primary_touch_gesture = None;
+        self.touch_tap = None;
+        self.touch_mouse_changed_this_frame = false;
         self.mouse_delta = Vec2::ZERO;
         self.relative_mouse_delta = Vec2::ZERO;
+        self.scroll_delta = Vec2::ZERO;
     }
 
     /// Injects a touch event (for mobile platforms)
     pub fn inject_touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32) {
         let current_pos = Vec2::new(x, y);
+        self.touch_mouse_changed_this_frame = true;
 
         match phase {
             TouchPhase::Started => {
+                let first_contact = self.touches.is_empty();
                 self.touches.insert(id, current_pos);
 
                 if self.touches.len() == 1 {
+                    if first_contact {
+                        self.primary_touch_gesture = Some(PrimaryTouchGesture {
+                            id,
+                            origin: current_pos,
+                            max_travel: 0.0,
+                        });
+                    }
                     // single touch: simulate left mouse button down (rotate)
                     self.mouse_position = current_pos; // 防止镜头跳跃
                     self.inject_mouse_button(MouseButton::Left, ButtonState::Pressed);
                 } else if self.touches.len() == 2 {
+                    self.primary_touch_gesture = None;
                     // two-finger touch: release left button, simulate right button down (Pan), and prepare for pinch zoom
                     self.inject_mouse_button(MouseButton::Left, ButtonState::Released);
                     self.inject_mouse_button(MouseButton::Right, ButtonState::Pressed);
@@ -311,6 +372,12 @@ impl Input {
                 }
             }
             TouchPhase::Moved => {
+                if let Some(gesture) = self.primary_touch_gesture.as_mut()
+                    && gesture.id == id
+                {
+                    gesture.max_travel =
+                        gesture.max_travel.max(current_pos.distance(gesture.origin));
+                }
                 if self.touches.len() == 2 {
                     // two-finger move: pan + pinch zoom
                     let old_center = self.calculate_touch_center();
@@ -340,6 +407,18 @@ impl Input {
                 }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
+                if let Some(mut gesture) = self.primary_touch_gesture.take()
+                    && gesture.id == id
+                    && self.touches.len() == 1
+                    && phase == TouchPhase::Ended
+                {
+                    gesture.max_travel =
+                        gesture.max_travel.max(current_pos.distance(gesture.origin));
+                    self.touch_tap = Some(TouchTap {
+                        position: current_pos,
+                        max_travel: gesture.max_travel,
+                    });
+                }
                 self.touches.remove(&id);
 
                 if self.touches.is_empty() {
@@ -460,6 +539,23 @@ impl Input {
     #[must_use]
     pub const fn focus_lost_this_frame(&self) -> bool {
         self.focus_lost_this_frame
+    }
+
+    /// Returns a single-contact touch that ended this frame without ever
+    /// becoming a multi-touch gesture. Consumers choose their own travel
+    /// threshold using [`TouchTap::max_travel`].
+    #[must_use]
+    pub const fn touch_tap(&self) -> Option<TouchTap> {
+        self.touch_tap
+    }
+
+    /// Returns whether touch translation synthesized mouse state this frame.
+    ///
+    /// Gesture-aware consumers can use this to avoid handling both the touch
+    /// edge and its compatibility mouse edge as two independent actions.
+    #[must_use]
+    pub const fn touch_mouse_changed_this_frame(&self) -> bool {
+        self.touch_mouse_changed_this_frame
     }
 }
 

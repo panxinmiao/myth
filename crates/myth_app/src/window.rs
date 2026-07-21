@@ -54,6 +54,10 @@ pub trait Window: Send + Sync {
 
     /// Requests or releases relative mouse input for first-person controls.
     ///
+    /// A successful request does not necessarily mean the cursor is already
+    /// captured. In particular, browsers acknowledge acquisition later via
+    /// their pointer-lock lifecycle events.
+    ///
     /// Backends that cannot confirm a correct pointer-lock lifecycle return a
     /// platform error instead of silently substituting cursor confinement.
     /// The default keeps custom/headless window implementations source
