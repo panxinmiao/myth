@@ -212,9 +212,9 @@ After collision is ready:
 - `Tab` attempts to enter Walk from the current Orbit position, or returns to Orbit;
 - Left-click or single-finger tap sets a Point-and-Go destination;
 - `WASD`/`Space` switches to manual movement and cancels the automatic destination;
-- Right-click requests Direct pointer capture;
+- Hold right-click for Direct pointer capture; release it to return to Point-and-Go;
 - `R` returns to the last successful spawn;
-- `Escape` releases pointer capture.
+- `Escape` remains a safety release for pointer capture.
 
 ### Scene ray queries
 

@@ -212,9 +212,9 @@ collision ready 后：
 - `Tab` 从当前 Orbit 位置尝试进入 Walk，或返回 Orbit；
 - 左键/单指点击设置 Point-and-Go 目标；
 - `WASD`/`Space` 切换为手动移动并取消自动目标；
-- 右键请求 Direct pointer capture；
+- 按住右键进入 Direct pointer capture，松开后返回 Point-and-Go；
 - `R` 返回最后一次成功 spawn；
-- `Escape` 释放 pointer capture。
+- `Escape` 可作为兜底释放 pointer capture。
 
 ### 场景射线查询
 

@@ -36,6 +36,8 @@ const DEFAULT_CLOUD_NAME: &str = "point_cloud.npz";
 const WALK_PICK_MAX_DISTANCE: f32 = 10_000.0;
 const WALK_CLICK_DRAG_THRESHOLD: f32 = 10.0;
 const WALK_FOV: f32 = 90.0_f32.to_radians();
+#[cfg(target_arch = "wasm32")]
+const WEB_POINTER_LOCK_FAILURE_GRACE_SECONDS: f32 = 1.0;
 const WALK_SPAWN_POLICY: VoxelWalkSpawnPolicy = VoxelWalkSpawnPolicy {
     search_radius: 1.0,
     max_search_samples: 10_000,
@@ -171,13 +173,14 @@ enum CursorCaptureState {
     Released,
     #[cfg(target_arch = "wasm32")]
     LockPending,
+    CapturedFresh,
     Captured,
     ReleasePending,
 }
 
 impl CursorCaptureState {
     const fn is_captured(self) -> bool {
-        matches!(self, Self::Captured)
+        matches!(self, Self::CapturedFresh | Self::Captured)
     }
 
     const fn is_active(self) -> bool {
@@ -405,6 +408,8 @@ struct GaussianSplattingDemo {
     #[cfg(target_arch = "wasm32")]
     web_pointer_lock: WebPointerLock,
     #[cfg(target_arch = "wasm32")]
+    web_pointer_lock_failure_since: Option<f32>,
+    #[cfg(target_arch = "wasm32")]
     web_content_source: String,
     #[cfg(target_arch = "wasm32")]
     web_voxel_source: Option<String>,
@@ -516,6 +521,8 @@ impl AppHandler for GaussianSplattingDemo {
             #[cfg(target_arch = "wasm32")]
             web_pointer_lock,
             #[cfg(target_arch = "wasm32")]
+            web_pointer_lock_failure_since: None,
+            #[cfg(target_arch = "wasm32")]
             web_content_source: initial_cloud_source,
             #[cfg(target_arch = "wasm32")]
             web_voxel_source: None,
@@ -555,7 +562,7 @@ impl AppHandler for GaussianSplattingDemo {
         self.clear_scene_click();
         self.pending_navigation_action = None;
         self.pick_spawn_active = false;
-        self.walk_interaction = WalkInteractionMode::PointAndGo;
+        self.enter_point_and_go();
         self.release_walk_cursor(window);
     }
 
@@ -573,27 +580,47 @@ impl AppHandler for GaussianSplattingDemo {
             self.ui_pass
                 .resize(width, height, render_pixels_per_point(engine, window));
         }
+        if matches!(event, WindowEvent::Focused(false)) {
+            // A platform may stop scheduling frames immediately after focus
+            // leaves, so do not defer Direct release to update().
+            self.walk_target.cancel();
+            self.enter_point_and_go();
+            self.release_walk_cursor(window);
+        }
 
         // Consumed egui events never enter Myth's input adapter, so buttons do
         // not become scene picks, Orbit drags, or Direct-mode capture requests.
         let consumed = self.ui_pass.handle_input(winit_window, event);
 
-        // Browsers require pointer lock to be requested in the originating
-        // user-activation event. Waiting for update()/requestAnimationFrame is
-        // late enough for the browser to reject an otherwise valid request.
-        #[cfg(target_arch = "wasm32")]
-        if !consumed
-            && self.navigation_mode == NavigationMode::Walk
-            && matches!(
-                event,
-                WindowEvent::MouseInput {
-                    state: winit::event::ElementState::Pressed,
-                    button: winit::event::MouseButton::Right,
-                    ..
-                }
-            )
+        if let WindowEvent::MouseInput {
+            state,
+            button: winit::event::MouseButton::Right,
+            ..
+        } = event
         {
-            self.request_direct_mode(window);
+            match state {
+                winit::event::ElementState::Pressed
+                    if !consumed
+                        && self.navigation_mode == NavigationMode::Walk
+                        && engine.lifecycle_state() == AppLifecycleState::Active
+                        && engine.input.is_focused() =>
+                {
+                    // Browsers require pointer lock to be requested in the
+                    // originating user-activation event. Native uses the same
+                    // path so Direct consistently means "hold right button".
+                    self.begin_direct_hold(window);
+                }
+                winit::event::ElementState::Released
+                    if self.walk_interaction == WalkInteractionMode::Direct
+                        || self.cursor_capture.is_active() =>
+                {
+                    // Handle release even when UI state changed while the
+                    // button was held. It belongs to the Direct gesture that
+                    // began outside UI and must never turn into a scene click.
+                    self.end_direct_hold(window);
+                }
+                _ => {}
+            }
         }
 
         consumed
@@ -601,7 +628,7 @@ impl AppHandler for GaussianSplattingDemo {
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         #[cfg(target_arch = "wasm32")]
-        self.process_web_pointer_lock_events(&mut engine.input, window);
+        self.process_web_pointer_lock_events(&mut engine.input, window, frame.time);
         self.poll_visual_selection(engine);
         let gaussian_gpu_stats = (
             engine.renderer.gaussian_residency_stats(),
@@ -627,7 +654,7 @@ impl AppHandler for GaussianSplattingDemo {
             self.log_web_gpu_state(cloud, web_gpu_stats.0, web_gpu_stats.1);
         }
         if self.navigation_invalidated {
-            self.exit_walk(scene, window);
+            self.exit_walk(scene, &mut engine.input, window);
             self.navigation_invalidated = false;
         }
 
@@ -664,11 +691,20 @@ impl AppHandler for GaussianSplattingDemo {
             || matches!(pending_navigation_action, Some(NavigationAction::Toggle));
         let reset_walk = engine.input.get_key_down(myth::resources::Key::R);
         let escape_walk = engine.input.get_key_down(myth::resources::Key::Escape);
-        let walk_lost_focus = engine.input.focus_lost_this_frame() || !engine.input.is_focused();
-        let cursor_captured_at_frame_start = self.cursor_capture.is_captured();
+        let interaction_focus_ready =
+            engine.input.is_focused() && !engine.input.focus_lost_this_frame();
+        let walk_lost_focus = !interaction_focus_ready;
+        let cursor_capture_continuous = match self.cursor_capture {
+            CursorCaptureState::CapturedFresh => {
+                self.cursor_capture = CursorCaptureState::Captured;
+                false
+            }
+            CursorCaptureState::Captured => true,
+            _ => false,
+        };
 
         if matches!(pending_navigation_action, Some(NavigationAction::PickSpawn)) {
-            self.exit_walk(scene, window);
+            self.exit_walk(scene, &mut engine.input, window);
             self.pick_spawn_active = true;
             self.walk_feedback = Some(
                 "Spawn selection: click a walkable collision surface; Escape cancels.".to_string(),
@@ -677,6 +713,14 @@ impl AppHandler for GaussianSplattingDemo {
 
         if escape_walk {
             if self.navigation_mode == NavigationMode::Walk {
+                if self.walk_interaction == WalkInteractionMode::Direct
+                    || self.cursor_capture.is_active()
+                {
+                    // Escape is a continuity break rather than the normal
+                    // right-button release. Platforms may omit matching input
+                    // releases when pointer lock ends.
+                    engine.input.release_all_inputs();
+                }
                 self.walk_target.cancel();
                 self.enter_point_and_go();
             } else if self.pick_spawn_active {
@@ -712,25 +756,12 @@ impl AppHandler for GaussianSplattingDemo {
                         self.walk_feedback = Some(self.walk_unavailable_message());
                     }
                 }
-                NavigationMode::Walk => self.exit_walk(scene, window),
+                NavigationMode::Walk => self.exit_walk(scene, &mut engine.input, window),
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.navigation_mode == NavigationMode::Walk
-            && !reset_walk
-            && !escape_walk
-            && !walk_lost_focus
-            && engine
-                .input
-                .get_mouse_button_down(myth::resources::MouseButton::Right)
-        {
-            self.request_direct_mode(window);
-        }
-
         let scene_click_mode = self.scene_click_mode();
-        let accepts_scene_click = engine.input.is_focused()
-            && !engine.input.focus_lost_this_frame()
+        let accepts_scene_click = interaction_focus_ready
             && !self.cursor_capture.is_active()
             && scene_click_mode != SceneClickMode::Disabled;
         let click_pixel =
@@ -841,7 +872,7 @@ impl AppHandler for GaussianSplattingDemo {
                     let manual_command = WalkCommand::from_input(
                         &engine.input,
                         self.walk_interaction == WalkInteractionMode::Direct
-                            && cursor_captured_at_frame_start
+                            && cursor_capture_continuous
                             && self.cursor_capture.is_captured(),
                         walk.config(),
                     );
@@ -934,13 +965,12 @@ impl AppHandler for GaussianSplattingDemo {
         if walk_query_missing {
             self.walk_feedback =
                 Some("Walk stopped because its collision query became unavailable.".to_string());
-            self.exit_walk(scene, window);
+            self.exit_walk(scene, &mut engine.input, window);
         }
 
         let cursor_capture_desired = self.navigation_mode == NavigationMode::Walk
             && self.walk_interaction == WalkInteractionMode::Direct
-            && engine.input.is_focused()
-            && !engine.input.focus_lost_this_frame();
+            && interaction_focus_ready;
         if self.cursor_capture.is_active() && !cursor_capture_desired {
             self.release_walk_cursor(window);
         }
@@ -1827,12 +1857,20 @@ impl GaussianSplattingDemo {
         self.enter_point_and_go();
         self.pick_spawn_active = false;
         self.walk_feedback = Some(format!(
-            "Walk enabled at {spawn:?}. Left click or WASD to move; right click enters Direct mode."
+            "Walk enabled at {spawn:?}. Left click or WASD to move; hold right mouse for Direct look."
         ));
         Ok(spawn)
     }
 
-    fn exit_walk(&mut self, scene: &mut Scene, window: &dyn Window) {
+    fn exit_walk(
+        &mut self,
+        scene: &mut Scene,
+        input: &mut myth::resources::Input,
+        window: &dyn Window,
+    ) {
+        if self.walk_interaction == WalkInteractionMode::Direct || self.cursor_capture.is_active() {
+            input.release_all_inputs();
+        }
         if self.navigation_mode == NavigationMode::Walk {
             self.reset_orbit_from_camera(scene);
         }
@@ -1845,6 +1883,10 @@ impl GaussianSplattingDemo {
 
     fn enter_point_and_go(&mut self) {
         self.walk_interaction = WalkInteractionMode::PointAndGo;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.web_pointer_lock_failure_since = None;
+        }
         self.clear_scene_click();
     }
 
@@ -1859,7 +1901,7 @@ impl GaussianSplattingDemo {
         let _ = scene.edit_main_camera_bundle(|_, camera| camera.set_fov(orbit_fov));
     }
 
-    fn request_direct_mode(&mut self, window: &dyn Window) {
+    fn begin_direct_hold(&mut self, window: &dyn Window) {
         let entering_direct = self.walk_interaction != WalkInteractionMode::Direct;
         if (entering_direct || !self.cursor_capture.is_active()) && self.capture_walk_cursor(window)
         {
@@ -1867,10 +1909,20 @@ impl GaussianSplattingDemo {
             self.clear_scene_click();
             self.walk_interaction = WalkInteractionMode::Direct;
             self.walk_feedback = Some(if self.cursor_capture.is_captured() {
-                "Direct mode: WASD/Space and mouse look; Escape releases the pointer.".to_string()
+                "Direct hold: WASD/Space and mouse look; release right mouse to return.".to_string()
             } else {
                 "Waiting for browser pointer lock...".to_string()
             });
+        }
+    }
+
+    fn end_direct_hold(&mut self, window: &dyn Window) {
+        let was_direct =
+            self.walk_interaction == WalkInteractionMode::Direct || self.cursor_capture.is_active();
+        self.enter_point_and_go();
+        self.release_walk_cursor(window);
+        if was_direct && self.navigation_mode == NavigationMode::Walk {
+            self.walk_feedback = Some("Direct hold released; Point-and-Go is active.".to_string());
         }
     }
 
@@ -1879,18 +1931,36 @@ impl GaussianSplattingDemo {
         &mut self,
         input: &mut myth::resources::Input,
         window: &dyn Window,
+        frame_time: f32,
     ) {
+        if self.cursor_capture == CursorCaptureState::ReleasePending
+            && !self.web_pointer_lock.is_locked()
+        {
+            // Browsers can omit pointerlockchange while a page is hidden.
+            // Reconcile against the authoritative DOM state so a stale
+            // ReleasePending cannot permanently suppress scene input.
+            self.cursor_capture = CursorCaptureState::Released;
+            window.set_cursor_visible(true);
+        }
         while let Ok(event) = self.web_pointer_lock.event_rx.try_recv() {
             match event {
                 WebPointerLockEvent::Changed { locked: true } => {
+                    if !self.web_pointer_lock.is_locked() {
+                        // The corresponding unlock can already have happened
+                        // before this queued browser event reaches the frame.
+                        continue;
+                    }
                     let capture_desired = self.navigation_mode == NavigationMode::Walk
                         && self.walk_interaction == WalkInteractionMode::Direct
                         && input.is_focused();
                     if capture_desired {
-                        self.cursor_capture = CursorCaptureState::Captured;
+                        if !self.cursor_capture.is_captured() {
+                            self.cursor_capture = CursorCaptureState::CapturedFresh;
+                        }
+                        self.web_pointer_lock_failure_since = None;
                         window.set_cursor_visible(false);
                         self.walk_feedback = Some(
-                            "Direct mode: WASD/Space and mouse look; Escape releases the pointer."
+                            "Direct hold: WASD/Space and mouse look; release right mouse to return."
                                 .to_string(),
                         );
                     } else {
@@ -1906,23 +1976,64 @@ impl GaussianSplattingDemo {
                     }
                 }
                 WebPointerLockEvent::Changed { locked: false } => {
+                    if self.web_pointer_lock.is_locked() {
+                        // A newer hold acquired the lock before this queued
+                        // release event was observed. Preserve the new owner.
+                        continue;
+                    }
+                    let pending_direct_hold = self.cursor_capture
+                        == CursorCaptureState::LockPending
+                        && self.walk_interaction == WalkInteractionMode::Direct
+                        && input.get_mouse_button(myth::resources::MouseButton::Right);
+                    if pending_direct_hold {
+                        // The unlock edge can belong to the preceding hold.
+                        // Give the current acquisition time to produce its own
+                        // change/error, but never leave LockPending immortal if
+                        // the browser coalesced both edges without an error.
+                        self.web_pointer_lock_failure_since
+                            .get_or_insert(frame_time);
+                        continue;
+                    }
                     if self.cursor_capture.is_active()
                         || self.walk_interaction == WalkInteractionMode::Direct
                     {
+                        let direct_button_held =
+                            input.get_mouse_button(myth::resources::MouseButton::Right);
                         self.cursor_capture = CursorCaptureState::Released;
                         window.set_cursor_visible(true);
-                        input.release_all_inputs();
+                        if direct_button_held {
+                            // Escape and browser/platform lock cancellation may
+                            // omit matching button/key releases. An expected
+                            // right-button release has already reached Input and
+                            // must not discard other buttons still being held.
+                            input.release_all_inputs();
+                        }
                         self.walk_target.cancel();
                         self.enter_point_and_go();
-                        if self.navigation_mode == NavigationMode::Walk {
-                            self.walk_feedback = Some(
-                                "Pointer released; Point-and-Go and keyboard movement remain active."
-                                    .to_string(),
-                            );
+                        if direct_button_held && self.navigation_mode == NavigationMode::Walk {
+                            self.walk_feedback =
+                                Some("Pointer lock ended; Point-and-Go is active.".to_string());
                         }
                     }
                 }
                 WebPointerLockEvent::Error => {
+                    if self.web_pointer_lock.is_locked() {
+                        // Do not let an error from an older request tear down a
+                        // newer pointer-lock acquisition.
+                        continue;
+                    }
+                    let pending_direct_hold = self.cursor_capture
+                        == CursorCaptureState::LockPending
+                        && self.walk_interaction == WalkInteractionMode::Direct
+                        && input.get_mouse_button(myth::resources::MouseButton::Right);
+                    if pending_direct_hold {
+                        // pointerlockerror has no request identity. Give a
+                        // newer request time to acquire before treating this
+                        // potentially stale error as its rejection.
+                        self.web_pointer_lock_failure_since
+                            .get_or_insert(frame_time);
+                        continue;
+                    }
                     if self.cursor_capture.is_active() {
                         self.cursor_capture = CursorCaptureState::Released;
                         window.set_cursor_visible(true);
@@ -1930,12 +2041,36 @@ impl GaussianSplattingDemo {
                         self.walk_target.cancel();
                         self.enter_point_and_go();
                         self.walk_feedback = Some(
-                            "Browser pointer lock was denied; Point-and-Go and keyboard movement remain active."
-                                .to_string(),
+                            "Browser pointer lock was denied; Point-and-Go is active.".to_string(),
                         );
                     }
                 }
             }
+        }
+
+        let pending_direct_hold = self.cursor_capture == CursorCaptureState::LockPending
+            && self.walk_interaction == WalkInteractionMode::Direct
+            && input.get_mouse_button(myth::resources::MouseButton::Right);
+        if pending_direct_hold && self.web_pointer_lock.is_locked() {
+            // Reconcile from the authoritative DOM state even if a browser
+            // coalesces or delays pointerlockchange delivery.
+            self.cursor_capture = CursorCaptureState::CapturedFresh;
+            self.web_pointer_lock_failure_since = None;
+            window.set_cursor_visible(false);
+        } else if pending_direct_hold
+            && self
+                .web_pointer_lock_failure_since
+                .is_some_and(|failure_time| {
+                    frame_time - failure_time >= WEB_POINTER_LOCK_FAILURE_GRACE_SECONDS
+                })
+        {
+            self.cursor_capture = CursorCaptureState::Released;
+            window.set_cursor_visible(true);
+            input.release_all_inputs();
+            self.walk_target.cancel();
+            self.enter_point_and_go();
+            self.walk_feedback =
+                Some("Browser pointer lock was denied; Point-and-Go is active.".to_string());
         }
     }
 
@@ -1944,8 +2079,20 @@ impl GaussianSplattingDemo {
             return true;
         }
         #[cfg(target_arch = "wasm32")]
-        if self.cursor_capture == CursorCaptureState::LockPending {
-            return true;
+        {
+            if self.cursor_capture == CursorCaptureState::LockPending {
+                return true;
+            }
+            if !self.web_pointer_lock.is_locked() {
+                // Events already queued before this activation cannot belong
+                // to the request about to be issued. Drain them now so an old
+                // unlock/error cannot consume this user gesture.
+                while self.web_pointer_lock.event_rx.try_recv().is_ok() {}
+                if self.cursor_capture == CursorCaptureState::ReleasePending {
+                    self.cursor_capture = CursorCaptureState::Released;
+                    window.set_cursor_visible(true);
+                }
+            }
         }
         if self.cursor_capture == CursorCaptureState::ReleasePending {
             return false;
@@ -1955,11 +2102,12 @@ impl GaussianSplattingDemo {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     window.set_cursor_visible(false);
-                    self.cursor_capture = CursorCaptureState::Captured;
+                    self.cursor_capture = CursorCaptureState::CapturedFresh;
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.cursor_capture = CursorCaptureState::LockPending;
+                    self.web_pointer_lock_failure_since = None;
                 }
                 true
             }
@@ -1985,9 +2133,7 @@ impl GaussianSplattingDemo {
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    if self.cursor_capture == CursorCaptureState::Captured
-                        || self.web_pointer_lock.is_locked()
-                    {
+                    if self.cursor_capture.is_captured() || self.web_pointer_lock.is_locked() {
                         self.cursor_capture = CursorCaptureState::ReleasePending;
                     } else {
                         // This also covers cancelling a request that had not
@@ -2045,7 +2191,9 @@ impl GaussianSplattingDemo {
         {
             self.walk_click_motion = self.walk_click_motion.max(mouse_position.distance(origin));
         }
-        if input.get_mouse_button_up(MouseButton::Left) {
+        if input.get_mouse_button_up(MouseButton::Left)
+            && !input.get_mouse_button(MouseButton::Left)
+        {
             let origin = self.walk_click_origin.take();
             self.walk_click_motion = self.walk_click_motion.max(input.mouse_delta().length());
             let is_click = origin.is_some() && self.walk_click_motion <= drag_threshold;
@@ -2303,7 +2451,9 @@ impl GaussianSplattingDemo {
                     NavigationMode::Walk => {
                         ui.label("Point-and-Go: left click a collision surface.");
                         ui.label("WASD moves continuously; Space jumps; Shift/Ctrl changes speed.");
-                        ui.label("Right click: Direct mouse-look. Escape: release to Point-and-Go.");
+                        ui.label(
+                            "Hold right mouse: Direct look; release: Point-and-Go. Escape is a safety release.",
+                        );
                         ui.label("R: reset to spawn. Tab: return to Orbit.");
                     }
                 }

@@ -424,7 +424,7 @@ async function initViewer() {
         return;
     }
 
-    updateProgress(`Loading wasm/${entry.id}.js`, 30);
+    updateProgress(`Loading wasm/${entry.id}/${entry.id}.js`, 30);
     sendToGallery({
         state: "booting",
         label: "Loading Module",
@@ -433,7 +433,7 @@ async function initViewer() {
     });
 
     try {
-        const module = await import(`./wasm/${entry.id}.js`);
+        const module = await import(`./wasm/${entry.id}/${entry.id}.js`);
 
         updateProgress("Booting runtime...", 70);
         sendToGallery({

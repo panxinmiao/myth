@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -389,6 +389,7 @@ fn build_gallery(
             optimize_wasm,
         )?;
     }
+    validate_gallery_example_bundles(&wasm_root, &examples)?;
 
     if only.is_none() {
         for app in apps.iter().filter(|spec| spec.web_supported) {
@@ -845,8 +846,114 @@ fn build_example_target(
         .join("examples")
         .join(format!("{}.wasm", spec.target_name));
 
-    wasm_bindgen(&wasm_path, wasm_root)?;
-    optimize_wasm(profile, wasm_root, &spec.target_name, optimize_wasm_flag)
+    // wasm-bindgen snippet names are local ordinals (inline0.js, inline1.js, ...),
+    // not content-addressed names. Different examples may assign different
+    // contents to the same snippet path, so their complete outputs must never
+    // share a directory.
+    let output_dir = prepare_clean_dir(&wasm_root.join(&spec.id))?;
+    wasm_bindgen(&wasm_path, &output_dir)?;
+    optimize_wasm(profile, &output_dir, &spec.target_name, optimize_wasm_flag)
+}
+
+fn validate_gallery_example_bundles(wasm_root: &Path, examples: &[ExampleSpec]) -> Result<()> {
+    let expected_directories = examples
+        .iter()
+        .filter(|spec| spec.web_supported)
+        .map(|spec| spec.id.as_str())
+        .collect::<BTreeSet<_>>();
+
+    for entry in fs::read_dir(wasm_root)
+        .with_context(|| format!("failed to inspect {}", wasm_root.display()))?
+    {
+        let entry = entry?;
+        let is_example_directory = entry.file_type()?.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| expected_directories.contains(name));
+        if !is_example_directory {
+            bail!(
+                "gallery wasm artifact is not scoped to an example: {}",
+                entry.path().display()
+            );
+        }
+    }
+
+    for spec in examples.iter().filter(|spec| spec.web_supported) {
+        let output_dir = wasm_root.join(&spec.id);
+        let module_path = output_dir.join(format!("{}.js", spec.target_name));
+        let wasm_path = output_dir.join(format!("{}_bg.wasm", spec.target_name));
+
+        if !module_path.is_file() {
+            bail!(
+                "gallery example '{}' is missing generated module {}",
+                spec.id,
+                module_path.display()
+            );
+        }
+        if !wasm_path.is_file() {
+            bail!(
+                "gallery example '{}' is missing generated WebAssembly module {}",
+                spec.id,
+                wasm_path.display()
+            );
+        }
+
+        validate_generated_snippet_references(&output_dir, &module_path)
+            .with_context(|| format!("invalid wasm-bindgen output for example '{}'", spec.id))?;
+    }
+
+    Ok(())
+}
+
+fn validate_generated_snippet_references(output_dir: &Path, module_path: &Path) -> Result<()> {
+    let source = fs::read_to_string(module_path)
+        .with_context(|| format!("failed to read {}", module_path.display()))?;
+    let mut remaining = source.as_str();
+
+    while let Some(offset) = remaining.find("./snippets/") {
+        let quote = remaining.as_bytes().get(offset.wrapping_sub(1)).copied();
+        let after_start = &remaining[offset..];
+        let Some(quote) = quote.filter(|quote| matches!(quote, b'\'' | b'\"')) else {
+            remaining = &after_start["./snippets/".len()..];
+            continue;
+        };
+        let Some(end) = after_start
+            .as_bytes()
+            .iter()
+            .position(|byte| *byte == quote)
+        else {
+            bail!(
+                "unterminated snippet reference in generated module {}",
+                module_path.display()
+            );
+        };
+
+        let reference = &after_start[..end];
+        let relative = Path::new(reference.trim_start_matches("./"));
+        if relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            bail!(
+                "generated module {} contains invalid snippet reference '{reference}'",
+                module_path.display()
+            );
+        }
+
+        let snippet_path = output_dir.join(relative);
+        if !snippet_path.is_file() {
+            bail!(
+                "generated module {} references missing snippet {}",
+                module_path.display(),
+                snippet_path.display()
+            );
+        }
+
+        remaining = &after_start[end + 1..];
+    }
+
+    Ok(())
 }
 
 fn build_app_spec(

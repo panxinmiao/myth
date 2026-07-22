@@ -23,6 +23,8 @@ use web_time::Instant;
 use glam::Vec2;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, WindowEvent};
+#[cfg(target_arch = "wasm32")]
+use winit::event_loop::EventLoopProxy;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 #[cfg(not(target_arch = "wasm32"))]
 use winit::window::CursorGrabMode;
@@ -83,6 +85,140 @@ fn configure_web_canvas(
         canvas.set_height(height);
     }
     (width, height)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn window_has_focus(window: &Window) -> bool {
+    window.has_focus()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn window_has_focus(window: &Window) -> bool {
+    use wasm_bindgen::JsCast;
+    use winit::platform::web::WindowExtWebSys;
+
+    // Winit caches canvas focus from DOM focus/blur callbacks. Browser page
+    // visibility and BFCache transitions do not always deliver a matching
+    // element-focus callback, so query the live DOM when application
+    // lifecycle continuity is restored.
+    let Some(canvas) = window.canvas() else {
+        return false;
+    };
+    let Some(document) = canvas.owner_document() else {
+        return false;
+    };
+    let canvas = canvas.unchecked_into::<web_sys::Element>();
+    document.has_focus().unwrap_or(false)
+        && document
+            .active_element()
+            .is_some_and(|active| active == canvas)
+}
+
+#[cfg(target_arch = "wasm32")]
+const fn web_event_proves_canvas_activity(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::CursorMoved { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::MouseInput {
+                state: winit::event::ElementState::Pressed,
+                ..
+            }
+            | WindowEvent::Touch(winit::event::Touch {
+                phase: winit::event::TouchPhase::Started,
+                ..
+            })
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_document_is_hidden() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .is_some_and(|document| document.visibility_state() == web_sys::VisibilityState::Hidden)
+}
+
+/// Wakes winit from DOM lifecycle signals that do not depend on an active RAF
+/// chain. In particular, winit's combined visibility/intersection occlusion
+/// event can miss the matching `Occluded(false)` after a fully hidden page is
+/// shown again.
+#[cfg(target_arch = "wasm32")]
+struct WebLifecycleWake {
+    document: web_sys::Document,
+    window: web_sys::Window,
+    callback: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebLifecycleWake {
+    fn install(proxy: EventLoopProxy<()>) -> Result<Self, JsValue> {
+        use wasm_bindgen::JsCast;
+
+        let window =
+            web_sys::window().ok_or_else(|| JsValue::from_str("browser window is unavailable"))?;
+        let document = window
+            .document()
+            .ok_or_else(|| JsValue::from_str("browser document is unavailable"))?;
+        let callback = Closure::new(move |_: web_sys::Event| {
+            // The event loop may already have exited. A late DOM notification
+            // is harmless and must not turn shutdown into a browser exception.
+            let _ = proxy.send_event(());
+        });
+        let wake = Self {
+            document,
+            window,
+            callback,
+        };
+        let callback = wake.callback.as_ref().unchecked_ref();
+        wake.document
+            .add_event_listener_with_callback("visibilitychange", callback)?;
+        wake.window
+            .add_event_listener_with_callback("focus", callback)?;
+        wake.window
+            .add_event_listener_with_callback("pageshow", callback)?;
+        Ok(wake)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebLifecycleWake {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+
+        let callback = self.callback.as_ref().unchecked_ref();
+        let _ = self
+            .document
+            .remove_event_listener_with_callback("visibilitychange", callback);
+        let _ = self
+            .window
+            .remove_event_listener_with_callback("focus", callback);
+        let _ = self
+            .window
+            .remove_event_listener_with_callback("pageshow", callback);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct WebOcclusionState {
+    canvas: bool,
+    document: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebOcclusionState {
+    const fn is_occluded(&self) -> bool {
+        self.canvas || self.document
+    }
+
+    fn reconcile_document_visibility(&mut self) {
+        self.document = web_document_is_hidden();
+    }
+
+    fn clear_from_canvas_activity(&mut self) {
+        self.canvas = false;
+        self.document = false;
+    }
 }
 
 // ============================================================================
@@ -265,12 +401,18 @@ impl App {
         let event_loop = EventLoop::new()
             .map_err(|e| Error::Platform(PlatformError::EventLoop(e.to_string())))?;
         event_loop.set_control_flow(ControlFlow::Wait);
+        let lifecycle_wake = WebLifecycleWake::install(event_loop.create_proxy()).map_err(|e| {
+            Error::Platform(PlatformError::Wasm(format!(
+                "failed to install browser lifecycle wake listeners: {e:?}"
+            )))
+        })?;
 
         let runner = AppRunner::<H>::new(
             self.title,
             self.init_config,
             self.render_settings,
             self.canvas_id,
+            lifecycle_wake,
         );
         event_loop.spawn_app(runner);
 
@@ -308,7 +450,12 @@ struct AppRunner<H: AppHandler> {
     last_loop_time: Instant,
     lifecycle_state: AppLifecycleState,
     platform_suspended: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     occluded: bool,
+    /// Keeps document visibility separate from canvas intersection so a DOM
+    /// wake never makes an offscreen canvas render continuously.
+    #[cfg(target_arch = "wasm32")]
+    web_occlusion: WebOcclusionState,
     zero_dt_next_frame: bool,
     inactive_since: Option<Instant>,
     surface_recovery_retry_at: Option<Instant>,
@@ -317,6 +464,9 @@ struct AppRunner<H: AppHandler> {
     /// WASM async initialization state
     #[cfg(target_arch = "wasm32")]
     init_state: std::rc::Rc<std::cell::RefCell<WasmInitState<H>>>,
+
+    #[cfg(target_arch = "wasm32")]
+    _web_lifecycle_wake: WebLifecycleWake,
 }
 
 /// State for WASM async initialization
@@ -350,6 +500,7 @@ impl<H: AppHandler> AppRunner<H> {
         render_settings: RendererSettings,
         #[cfg(not(target_arch = "wasm32"))] window_size: Option<(u32, u32)>,
         #[cfg(target_arch = "wasm32")] canvas_id: Option<String>,
+        #[cfg(target_arch = "wasm32")] web_lifecycle_wake: WebLifecycleWake,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -368,13 +519,21 @@ impl<H: AppHandler> AppRunner<H> {
             last_loop_time: now,
             lifecycle_state: AppLifecycleState::Suspended,
             platform_suspended: true,
+            #[cfg(not(target_arch = "wasm32"))]
             occluded: false,
+            #[cfg(target_arch = "wasm32")]
+            web_occlusion: WebOcclusionState {
+                document: web_document_is_hidden(),
+                ..WebOcclusionState::default()
+            },
             zero_dt_next_frame: true,
             inactive_since: None,
             surface_recovery_retry_at: None,
             surface_recovery_failures: 0,
             #[cfg(target_arch = "wasm32")]
             init_state: std::rc::Rc::new(std::cell::RefCell::new(WasmInitState::default())),
+            #[cfg(target_arch = "wasm32")]
+            _web_lifecycle_wake: web_lifecycle_wake,
         }
     }
 
@@ -413,12 +572,37 @@ impl<H: AppHandler> AppRunner<H> {
     }
 
     fn desired_lifecycle_state(&self) -> AppLifecycleState {
+        #[cfg(not(target_arch = "wasm32"))]
+        let occluded = self.occluded;
+        #[cfg(target_arch = "wasm32")]
+        let occluded = self.web_occlusion.is_occluded();
+
         if self.platform_suspended {
             AppLifecycleState::Suspended
-        } else if self.occluded {
+        } else if occluded {
             AppLifecycleState::Occluded
         } else {
             AppLifecycleState::Active
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn reconcile_web_lifecycle(&mut self) {
+        self.web_occlusion.reconcile_document_visibility();
+        let lifecycle = self.desired_lifecycle_state();
+        let changed = lifecycle != self.lifecycle_state;
+        self.transition_lifecycle(lifecycle);
+
+        // A focus/pageshow wake may arrive while lifecycle is already Active
+        // after the browser discarded the old RAF callback. Refresh live DOM
+        // focus and always seed a new redraw chain.
+        if lifecycle == AppLifecycleState::Active {
+            if !changed && let (Some(window), Some(engine)) = (&self.window, &mut self.engine) {
+                engine.notify_focus(window_has_focus(window));
+            }
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
         }
     }
 
@@ -462,7 +646,7 @@ impl<H: AppHandler> AppRunner<H> {
         };
         let event = engine.notify_lifecycle(self.lifecycle_state);
         if self.lifecycle_state == AppLifecycleState::Active {
-            engine.notify_focus(window.has_focus());
+            engine.notify_focus(window_has_focus(window));
         }
         if let Some(event) = event {
             user_state.on_lifecycle_changed(engine, window.as_ref(), event);
@@ -491,6 +675,11 @@ impl<H: AppHandler> AppRunner<H> {
 }
 
 impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
+    #[cfg(target_arch = "wasm32")]
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        self.reconcile_web_lifecycle();
+    }
+
     fn device_event(
         &mut self,
         _event_loop: &ActiveEventLoop,
@@ -558,16 +747,17 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         use winit::platform::web::WindowAttributesExtWebSys;
 
         self.platform_suspended = false;
-        let lifecycle = self.desired_lifecycle_state();
+        self.web_occlusion.reconcile_document_visibility();
         if self.window.is_some() {
             if let Err(error) = self.resume_render_surface() {
                 self.platform_suspended = true;
                 log::error!("Failed to restore renderer surface after resume: {error}");
                 return;
             }
-            self.transition_lifecycle(lifecycle);
+            self.reconcile_web_lifecycle();
             return;
         }
+        let lifecycle = self.desired_lifecycle_state();
         self.transition_lifecycle(lifecycle);
 
         let web_window = web_sys::window().expect("No window found");
@@ -662,8 +852,41 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let WindowEvent::Occluded(occluded) = &event {
             self.occluded = *occluded;
+            let lifecycle = self.desired_lifecycle_state();
+            self.transition_lifecycle(lifecycle);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let WindowEvent::Occluded(occluded) = &event {
+            if *occluded {
+                if web_document_is_hidden() {
+                    self.web_occlusion.document = true;
+                } else {
+                    self.web_occlusion.document = false;
+                    self.web_occlusion.canvas = true;
+                }
+            } else {
+                self.web_occlusion.canvas = false;
+                self.web_occlusion.reconcile_document_visibility();
+            }
+            let lifecycle = self.desired_lifecycle_state();
+            self.transition_lifecycle(lifecycle);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if web_event_proves_canvas_activity(&event)
+            && self.web_occlusion.is_occluded()
+            && !self.platform_suspended
+            && !web_document_is_hidden()
+        {
+            // Real canvas pointer activity proves that the page is processing
+            // foreground input. CursorMoved must recover lifecycle before it
+            // reaches Input so the following press uses its current position;
+            // focus itself remains driven by DOM/winit focus notifications.
+            self.web_occlusion.clear_from_canvas_activity();
             let lifecycle = self.desired_lifecycle_state();
             self.transition_lifecycle(lifecycle);
         }

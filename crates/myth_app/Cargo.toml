@@ -36,7 +36,7 @@ web-sys = { workspace = true , features = [
     "Document", "Window", "Element", "DomTokenList", "HtmlCanvasElement", "HtmlInputElement",
     "Location", "Request", "RequestInit", "RequestMode", "Response", "Headers",
     "File", "FileList", "FileReader", "Blob", "ProgressEvent", "console",
-    "UrlSearchParams",
+    "UrlSearchParams", "Event", "EventTarget", "VisibilityState",
 ]}
 web-time = { workspace = true }
 console_error_panic_hook = { workspace = true }
