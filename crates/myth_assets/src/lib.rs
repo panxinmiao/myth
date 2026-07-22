@@ -21,6 +21,8 @@ pub mod storage;
 
 #[cfg(feature = "3dgs-sog")]
 pub use gaussian_stream::{GaussianStreamPolicy, GaussianStreamPolicyError};
+#[cfg(feature = "3dgs-spz")]
+pub use loaders::spz::{SpzLoadOptions, SpzUntaggedSourceFrame};
 pub use myth_resources::{
     GaussianAssetHandle, GaussianCloudHandle, GeometryHandle, ImageHandle, MaterialHandle,
     PrefabHandle, TextureHandle, VoxelCollisionHandle,
@@ -299,17 +301,36 @@ pub fn load_gaussian_npz_from_source(
 pub async fn load_gaussian_spz_from_source_async(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
+    load_gaussian_spz_from_source_with_options_async(
+        source,
+        loaders::spz::SpzLoadOptions::default(),
+    )
+    .await
+}
+
+/// Loads an SPZ v4 `.spz` from a local path or HTTP URL with an explicit
+/// untagged-coordinate policy.
+///
+/// A concrete Adobe coordinate-system extension in the file always overrides
+/// [`loaders::spz::SpzLoadOptions::untagged_source_frame`].
+#[cfg(feature = "3dgs-spz")]
+pub async fn load_gaussian_spz_from_source_with_options_async(
+    source: impl io::AssetSource,
+    options: loaders::spz::SpzLoadOptions,
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     let (bytes, uri, uri_label) =
         read_gaussian_source_bytes(source, "SPZ", loaders::spz::MAX_SPZ_ENCODED_SOURCE_BYTES)
             .await?;
 
     #[cfg(not(target_arch = "wasm32"))]
-    let cloud = tokio::task::spawn_blocking(move || loaders::load_gaussian_spz(Cursor::new(bytes)))
-        .await
-        .map_err(|e| Error::Asset(AssetError::TaskJoin(asset_error_for_log(&e, &uri))))?;
+    let cloud = tokio::task::spawn_blocking(move || {
+        loaders::load_gaussian_spz_with_options(Cursor::new(bytes), options)
+    })
+    .await
+    .map_err(|e| Error::Asset(AssetError::TaskJoin(asset_error_for_log(&e, &uri))))?;
 
     #[cfg(target_arch = "wasm32")]
-    let cloud = loaders::load_gaussian_spz(Cursor::new(bytes));
+    let cloud = loaders::load_gaussian_spz_with_options(Cursor::new(bytes), options);
 
     cloud.map_err(|e| {
         let e = asset_error_for_log(&e, &uri);
@@ -325,6 +346,18 @@ pub fn load_gaussian_spz_from_source(
     source: impl io::AssetSource,
 ) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
     server::get_asset_runtime().block_on(load_gaussian_spz_from_source_async(source))
+}
+
+/// Native blocking wrapper around
+/// [`load_gaussian_spz_from_source_with_options_async`].
+#[cfg(all(feature = "3dgs-spz", not(target_arch = "wasm32")))]
+pub fn load_gaussian_spz_from_source_with_options(
+    source: impl io::AssetSource,
+    options: loaders::spz::SpzLoadOptions,
+) -> Result<myth_resources::gaussian_splat::GaussianAsset> {
+    server::get_asset_runtime().block_on(load_gaussian_spz_from_source_with_options_async(
+        source, options,
+    ))
 }
 
 /// Loads an official PlayCanvas SOG v2 asset using [`AssetReader`].

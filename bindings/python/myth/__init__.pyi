@@ -193,7 +193,7 @@ class Renderer:
         """Convenience: ``update()`` + ``render()`` in one call."""
         ...
 
-    # ---- Scene / Asset management (same API as Engine) ----
+    # ---- Scene and core asset management ----
 
     def create_scene(self) -> Scene:
         """Create a new scene and set it as the active scene."""
@@ -620,8 +620,18 @@ class Engine:
         """Load a compressed ``.npz`` file containing 3D Gaussian Splatting data."""
         ...
 
-    def load_gaussian_spz(self, path: str) -> GaussianCloud:
-        """Load an SPZ v4 compressed ``.spz`` file containing 3D Gaussian Splatting data."""
+    def load_gaussian_spz(
+        self,
+        path: str,
+        *,
+        untagged_source_frame: str = "official_rub",
+    ) -> GaussianCloud:
+        """Load SPZ v4 data, optionally selecting a known untagged source convention.
+
+        ``untagged_source_frame`` accepts ``"official_rub"`` or
+        ``"splat_transform_raw_rdf"``. A concrete coordinate tag in the file
+        always takes precedence.
+        """
         ...
 
     def load_gaussian_sog(self, path: str) -> GaussianCloud:
@@ -1810,12 +1820,12 @@ class GaussianCloud:
         ...
 
     @property
-    def color_space(self) -> str:
-        """Source color space for Gaussian SH color coefficients: ``'srgb'`` or ``'linear'``."""
+    def appearance_encoding(self) -> str:
+        """Gaussian appearance encoding: ``'gamma22'`` or ``'linear'``."""
         ...
 
-    @color_space.setter
-    def color_space(self, value: str) -> None: ...
+    @appearance_encoding.setter
+    def appearance_encoding(self, value: str) -> None: ...
 
     def __repr__(self) -> str: ...
 

@@ -100,9 +100,27 @@ let handle = engine.assets.gaussian_assets().add(asset);
 
 renderer 在 GPU 上完成 covariance 和外观准备。同一视图中语义兼容的实例共享逐视图工作集、一次全局深度排序和一次 indirect draw。Gaussian pass 使用不透明几何的深度缓冲，并在 Bloom 和 Tone Mapping 之前合成。
 
-相同色彩空间的 Gaussian 实例可以共享完整排序。linear 与 sRGB 资产混用时会拆分工作集，跨工作集透明度顺序只能作为兼容性降级；生产资产应尽量统一色彩设置。
+资产用 `GaussianAppearanceEncoding::{Gamma22, Linear}` 描述其拟合颜色的编码方式；这与视图选择的混合域是两个独立概念。`RendererSettings::gaussian_compositing_domain` 提供两种模式：
+
+- 默认的 `ReferenceEncoded` 在 gamma-2.2 域完成 Gaussian 层内混合，再把整个层解析为 linear premultiplied HDR。这与经典 3DGS 直接使用 JPEG/PNG 数值训练的外观更一致。
+- `LinearLight` 在 preprocess 中逐 splat 转为 scene-linear 后混合，适合 HDR、雾、Relighting 和强调物理一致性的场景。
+
+无论选择哪种模式，所有可见资产都会先转换到同一个视图混合域，因此仍共享一个工作集、一次点级全局排序和一次 indirect draw。
 
 SPZ v4 可以声明 SH degree 4，但当前 Myth shader 最高计算 degree 3。加载器会发出警告并省略 `l=4` band，degree 0–3 数据保持不变。
+
+未声明具体坐标系的 SPZ 默认按官方约定解释为 RUB。如果明确知道文件来自输出无坐标 tag、但保留原始 RDF 数值的 SplatTransform 工作流，可以显式选择兼容策略：
+
+```rust
+let options = myth::SpzLoadOptions {
+    untagged_source_frame: myth::SpzUntaggedSourceFrame::SplatTransformRawRdf,
+};
+let cloud = engine
+    .assets
+    .load_gaussian_spz_with_options("assets/3dgs/raw-rdf.spz", options);
+```
+
+这个选项不会自动检测坐标系。文件中的有效 Adobe 坐标系扩展始终优先；矛盾或损坏的扩展元数据会导致加载失败。
 
 ## 4. 点数与资源预算
 
@@ -261,10 +279,12 @@ match engine.try_resolve_visual_pick(request)? {
 Web Viewer 可以通过 URL fragment 指定画面与碰撞资产：
 
 ```text
-#content=<Gaussian 或 lod-meta.json URL>&voxel=<voxel URL>
+#content=<Gaussian 或 lod-meta.json URL>&voxel=<voxel URL>&spz-frame=splat-transform-raw-rdf
 ```
 
 参数值需要正常 URL 编码。fragment 不会进入托管服务器的 request target 或 Referer，因此应优先用于携带 signed asset URL。旧的 query 入口只适合不带自身 query/fragment 的公开资产。
+
+`spz-frame` 只影响没有具体坐标 tag 的 SPZ，可选值为 `official-rub`（默认）或 `splat-transform-raw-rdf`；Viewer 不会根据数据内容猜测。
 
 部署限制：
 
@@ -279,7 +299,7 @@ Web Viewer 可以通过 URL fragment 指定画面与碰撞资产：
 ## 9. 当前限制
 
 - 静态 Gaussian 资产不是 out-of-core；大型静态资产仍会完整占用 CPU source memory。
-- 跨 linear/sRGB 工作集没有完整的全局透明排序。
+- `ReferenceEncoded` 保证 Gaussian 层内的训练编码域混合；它在 Bloom/Tone Mapping 前解析为 linear premultiplied 层，不等同于在任意 HDR 背景上执行最终 display-referred gamma 混合。
 - SPZ degree 4 的最高 SH band 暂不渲染。
 - Point-and-Go 不执行寻路。
 - relighting 尚未包含在当前公共运行时中；画面拾取目前只覆盖 Gaussian，不返回 opaque mesh hit。

@@ -371,12 +371,14 @@ impl Renderer {
         let gaussian_splatting_pass = GaussianSplattingFeature::with_runtime_policies(
             &wgpu_ctx.device,
             self.settings.gaussian_residency,
+            self.settings.gaussian_compositing_domain,
             self.settings.gaussian_workset,
         );
         #[cfg(feature = "3dgs-sog")]
         let gaussian_splatting_pass = GaussianSplattingFeature::with_policies(
             &wgpu_ctx.device,
             self.settings.gaussian_residency,
+            self.settings.gaussian_compositing_domain,
             self.settings.gaussian_workset,
             self.settings.gaussian_streaming,
         );
@@ -1037,6 +1039,17 @@ impl Renderer {
             }
 
             #[cfg(feature = "3dgs")]
+            if old.gaussian_compositing_domain != self.settings.gaussian_compositing_domain {
+                state
+                    .gaussian_splatting_pass
+                    .set_compositing_domain(self.settings.gaussian_compositing_domain);
+                log::info!(
+                    "Gaussian compositing domain changed to {:?}",
+                    self.settings.gaussian_compositing_domain
+                );
+            }
+
+            #[cfg(feature = "3dgs")]
             if old.gaussian_workset != self.settings.gaussian_workset {
                 state
                     .gaussian_splatting_pass
@@ -1623,9 +1636,10 @@ mod tests {
     use myth_core::NodeHandle;
     #[cfg(feature = "3dgs")]
     use myth_resources::gaussian_splat::{
-        GaussianAsset, GaussianCloud, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
-        GaussianPageEncoding, GaussianPageId, GaussianSHCoefficients, GaussianShTable,
-        GaussianSogV2Page, GaussianSogV2Tables, GaussianSplat,
+        GaussianAppearanceEncoding, GaussianAsset, GaussianCloud, GaussianPackedV1Page,
+        GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId,
+        GaussianSHCoefficients, GaussianShTable, GaussianSogV2Page, GaussianSogV2Tables,
+        GaussianSourceBasis, GaussianSplat,
     };
     use myth_resources::geometry::{Attribute, Geometry, VertexFormat};
     use myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
@@ -2004,10 +2018,10 @@ mod tests {
             aabb_min: Vec3::splat(-0.5),
             aabb_max: Vec3::splat(0.5),
             center: Vec3::ZERO,
+            source_basis: GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
             mip_splatting: false,
             kernel_size: 0.3,
-            color_space: ColorSpace::Linear,
-            opacity_compensation: 1.0,
+            appearance_encoding: GaussianAppearanceEncoding::Linear,
         })
         .unwrap()
     }
@@ -2034,7 +2048,12 @@ mod tests {
             encoding,
         )
         .unwrap();
-        GaussianAsset::new(vec![page], Default::default()).unwrap()
+        GaussianAsset::new(
+            vec![page],
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+            Default::default(),
+        )
+        .unwrap()
     }
 
     #[cfg(feature = "3dgs")]
@@ -2060,7 +2079,12 @@ mod tests {
             encoding,
         )
         .unwrap();
-        GaussianAsset::new(vec![page], Default::default()).unwrap()
+        GaussianAsset::new(
+            vec![page],
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+            Default::default(),
+        )
+        .unwrap()
     }
 
     fn render_frame(
@@ -2837,7 +2861,7 @@ mod tests {
             .gaussian_clouds
             .get(cloud)
             .expect("Gaussian test asset missing")
-            .with_color_space(ColorSpace::Srgb);
+            .with_appearance_encoding(GaussianAppearanceEncoding::Gamma22);
         assert_eq!(assets.gaussian_clouds.update(cloud, metadata_only), Some(2));
         render_frame(&mut renderer, &mut scene, camera, &assets, 2);
         let metadata_replacement = renderer
@@ -2916,7 +2940,7 @@ mod tests {
 
     #[cfg(feature = "3dgs")]
     #[test]
-    fn gaussian_renderer_executes_all_source_encodings() {
+    fn gaussian_renderer_executes_all_source_encodings_in_one_mixed_appearance_workset() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
         let legacy = assets.gaussian_clouds.add(tiny_gaussian_cloud());
@@ -2927,11 +2951,32 @@ mod tests {
         scene.add_gaussian_cloud("packed", packed);
         scene.add_gaussian_cloud("sog", sog);
 
-        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+        for (frame, domain) in [
+            crate::settings::GaussianCompositingDomain::ReferenceEncoded,
+            crate::settings::GaussianCompositingDomain::LinearLight,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut settings = renderer.settings().clone();
+            settings.gaussian_compositing_domain = domain;
+            renderer.update_settings(settings);
+            render_frame(
+                &mut renderer,
+                &mut scene,
+                make_camera(),
+                &assets,
+                frame as u64,
+            );
 
-        let state = renderer.context.as_ref().expect("renderer state missing");
-        assert_eq!(state.gaussian_splatting_pass.cloud_cache_len(), 3);
-        assert!(state.gaussian_splatting_pass.static_cache_is_initialized());
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert_eq!(state.gaussian_splatting_pass.cloud_cache_len(), 3);
+            assert!(state.gaussian_splatting_pass.static_cache_is_initialized());
+            let stats = renderer.gaussian_workset_stats().unwrap();
+            assert_eq!(stats.workset_count(), 1);
+            assert_eq!(stats.candidate_splats(), 3);
+            assert_eq!(stats.selected_splats(), 3);
+        }
     }
 
     #[cfg(feature = "3dgs")]

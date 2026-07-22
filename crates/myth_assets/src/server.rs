@@ -708,9 +708,28 @@ impl AssetServer {
     #[cfg(feature = "3dgs-spz")]
     #[allow(clippy::needless_pass_by_value)]
     pub fn load_gaussian_spz(&self, source: impl AssetSource) -> GaussianCloudHandle {
+        self.load_gaussian_spz_with_options(source, crate::loaders::spz::SpzLoadOptions::default())
+    }
+
+    /// Loads an SPZ v4 cloud with an explicit policy for files that omit a
+    /// concrete Adobe coordinate-system extension.
+    ///
+    /// Requests for the same URI but different options use distinct asset
+    /// handles. A concrete coordinate tag in the file overrides the option.
+    #[cfg(feature = "3dgs-spz")]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn load_gaussian_spz_with_options(
+        &self,
+        source: impl AssetSource,
+        options: crate::loaders::spz::SpzLoadOptions,
+    ) -> GaussianCloudHandle {
         let source = OwnedAssetSource::new(&source);
         let uri = source.uri().into_owned();
-        let uuid = Self::generate_asset_uuid("GaussianSpz", &uri, "");
+        let uuid = Self::generate_asset_uuid(
+            "GaussianSpz",
+            &uri,
+            options.untagged_source_frame.cache_key(),
+        );
         let (handle, is_new) = self.gaussian_clouds.reserve_with_uuid(uuid);
         if !is_new {
             return handle;
@@ -721,7 +740,8 @@ impl AssetServer {
         let source_str = uri.clone();
 
         spawn_asset_task(async move {
-            let result = crate::load_gaussian_spz_from_source_async(source).await;
+            let result =
+                crate::load_gaussian_spz_from_source_with_options_async(source, options).await;
             let event = GaussianLoadEvent {
                 handle,
                 source: source_str,
@@ -1253,6 +1273,19 @@ impl AssetServer {
         source: impl AssetSource,
     ) -> Result<GaussianCloudHandle> {
         let handle = self.load_gaussian_spz(source);
+        self.wait_for_gaussian_cloud(handle).await?;
+        Ok(handle)
+    }
+
+    /// Asynchronously loads an SPZ v4 cloud with an explicit untagged-source
+    /// frame policy and waits for it to finish parsing.
+    #[cfg(feature = "3dgs-spz")]
+    pub async fn load_gaussian_spz_with_options_async(
+        &self,
+        source: impl AssetSource,
+        options: crate::loaders::spz::SpzLoadOptions,
+    ) -> Result<GaussianCloudHandle> {
+        let handle = self.load_gaussian_spz_with_options(source, options);
         self.wait_for_gaussian_cloud(handle).await?;
         Ok(handle)
     }

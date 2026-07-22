@@ -23,7 +23,7 @@ use myth_core::{AssetError, Error, Result};
 use myth_resources::GaussianCloudHandle;
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianPage,
-    GaussianSourcePageKey,
+    GaussianSourceBasis, GaussianSourcePageKey,
 };
 use parking_lot::Mutex;
 
@@ -550,6 +550,7 @@ struct SourceState {
 #[derive(Clone, Copy)]
 struct GaussianStreamProfile {
     sh_degree: u32,
+    source_basis: GaussianSourceBasis,
     settings: GaussianAssetSettings,
 }
 
@@ -1251,19 +1252,32 @@ fn accept_chunk_profile(
     };
     let profile = GaussianStreamProfile {
         sh_degree: first.asset().sh_degree(),
+        source_basis: first.asset().source_basis(),
         settings: first.asset().settings(),
     };
     if payload.entries.iter().any(|entry| {
         entry.asset().sh_degree() != profile.sh_degree
+            || entry.asset().source_basis() != profile.source_basis
             || entry.asset().settings() != profile.settings
     }) {
-        return Err("ranges inside one chunk disagree on SH degree or render settings".to_string());
+        return Err(
+            "ranges inside one chunk disagree on SH degree, source basis, or render settings"
+                .to_string(),
+        );
     }
     if let Some(expected) = source.profile {
-        if profile.sh_degree != expected.sh_degree || profile.settings != expected.settings {
+        if profile.sh_degree != expected.sh_degree
+            || profile.source_basis != expected.source_basis
+            || profile.settings != expected.settings
+        {
             return Err(format!(
-                "chunk profile (SH degree {}, settings {:?}) differs from source profile (SH degree {}, settings {:?})",
-                profile.sh_degree, profile.settings, expected.sh_degree, expected.settings
+                "chunk profile (SH degree {}, source basis {:?}, settings {:?}) differs from source profile (SH degree {}, source basis {:?}, settings {:?})",
+                profile.sh_degree,
+                profile.source_basis,
+                profile.settings,
+                expected.sh_degree,
+                expected.source_basis,
+                expected.settings
             ));
         }
     } else {
@@ -1335,6 +1349,7 @@ fn build_streaming_metadata(source: &SourceState) -> std::result::Result<Gaussia
         profile.sh_degree,
         bounds.min().into(),
         bounds.max().into(),
+        profile.source_basis,
         profile.settings,
     )
     .map_err(|error| format!("Invalid Streamed SOG metadata asset: {error}"))
@@ -2148,6 +2163,7 @@ mod tests {
                 0,
                 Vec3::ZERO,
                 Vec3::ONE,
+                GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
                 GaussianAssetSettings::default(),
             )
             .unwrap(),

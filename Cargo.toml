@@ -95,6 +95,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 slotmap = { version = "1.1.1", features = ["serde"] }
 smallvec = "1.15"
 half = "2.7"
+sha2 = "0.10.9"
 rustc-hash = "2.1.2"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 zstd = "0.13"
@@ -211,6 +212,7 @@ uuid = { workspace = true }
 bytemuck = { workspace = true }
 parking_lot = { workspace = true }
 half = { workspace = true }
+sha2 = { workspace = true }
 winit = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

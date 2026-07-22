@@ -197,6 +197,7 @@ impl GpuDrivenCapabilities {
 pub struct WgpuContext {
     instance: Option<wgpu::Instance>,
     adapter: Option<wgpu::Adapter>,
+    adapter_info: Option<wgpu::AdapterInfo>,
     surface_recreation_requested: AtomicBool,
     /// The wgpu device for GPU operations.
     pub device: wgpu::Device,
@@ -357,6 +358,7 @@ impl WgpuContext {
         Ok(Self {
             instance: Some(instance),
             adapter: Some(adapter),
+            adapter_info: Some(info),
             surface_recreation_requested: AtomicBool::new(false),
             device,
             queue,
@@ -441,6 +443,7 @@ impl WgpuContext {
         Ok(Self {
             instance: None,
             adapter: None,
+            adapter_info: Some(info),
             surface_recreation_requested: AtomicBool::new(false),
             device,
             queue,
@@ -484,6 +487,7 @@ impl WgpuContext {
         Self {
             instance: None,
             adapter: None,
+            adapter_info: None,
             surface_recreation_requested: AtomicBool::new(false),
             device,
             queue,
@@ -690,6 +694,15 @@ impl WgpuContext {
     #[must_use]
     pub const fn gpu_driven_capabilities(&self) -> &GpuDrivenCapabilities {
         &self.gpu_driven_capabilities
+    }
+
+    /// Returns the adapter metadata captured when this GPU context was created.
+    ///
+    /// Shared test contexts do not own an adapter and therefore return `None`.
+    #[inline]
+    #[must_use]
+    pub const fn adapter_info(&self) -> Option<&wgpu::AdapterInfo> {
+        self.adapter_info.as_ref()
     }
 }
 

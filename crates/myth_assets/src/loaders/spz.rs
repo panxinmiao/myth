@@ -11,11 +11,10 @@ use glam::Vec3;
 use half::f16;
 use myth_core::{AssetError, Error, Result};
 use myth_resources::gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianPackedV1Page,
-    GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable,
-    MAX_SH_DEGREE, sh_words_per_record,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
+    GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
+    GaussianPageId, GaussianShTable, GaussianSourceBasis, MAX_SH_DEGREE, sh_words_per_record,
 };
-use myth_resources::image::ColorSpace;
 
 const NGSP_MAGIC: u32 = 0x5053_474e;
 const SPZ_VERSION_V4: u32 = 4;
@@ -23,12 +22,58 @@ const HEADER_SIZE: usize = 32;
 const TOC_ENTRY_SIZE: usize = 16;
 const FLAG_ANTIALIASED: u8 = 0x1;
 const FLAG_HAS_EXTENSIONS: u8 = 0x2;
+const KNOWN_HEADER_FLAGS: u8 = FLAG_ANTIALIASED | FLAG_HAS_EXTENSIONS;
 const EXT_ADOBE_COORDINATE_SYSTEM: u32 = 0xADBE_0003;
+const MAX_SPZ_EXTENSION_RECORDS: u32 = 4_096;
+const MAX_LOGGED_UNKNOWN_SPZ_EXTENSIONS: u32 = 4;
 const COORD_RUB: u32 = 4;
 const COORD_RDF: u32 = 6;
 const SPZ_MAX_SH_DEGREE: u32 = 4;
 const COLOR_SCALE: f32 = 0.15;
 const SQRT_1_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// Coordinate frame assumed for an SPZ v4 file without a usable Adobe
+/// coordinate-system extension.
+///
+/// This is an explicit compatibility policy, not format auto-detection. An
+/// Adobe coordinate-system extension with a concrete value always takes
+/// precedence over this choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SpzUntaggedSourceFrame {
+    /// Follow the official SPZ convention and treat untagged coordinates as
+    /// right-up-back (RUB).
+    #[default]
+    OfficialRub,
+    /// Treat untagged coordinates as the raw right-down-forward (RDF) values
+    /// emitted by the SplatTransform compatibility workflow.
+    ///
+    /// Select this only when the asset's producer is known to use that
+    /// convention. Myth does not infer it from the payload.
+    SplatTransformRawRdf,
+}
+
+impl SpzUntaggedSourceFrame {
+    const fn storage_coordinate_system(self) -> u32 {
+        match self {
+            Self::OfficialRub => COORD_RUB,
+            Self::SplatTransformRawRdf => COORD_RDF,
+        }
+    }
+
+    pub(crate) const fn cache_key(self) -> &'static str {
+        match self {
+            Self::OfficialRub => "official-rub",
+            Self::SplatTransformRawRdf => "splat-transform-raw-rdf",
+        }
+    }
+}
+
+/// Options for decoding SPZ v4 assets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SpzLoadOptions {
+    /// Frame assumed only when the file has no concrete Adobe coordinate tag.
+    pub untagged_source_frame: SpzUntaggedSourceFrame,
+}
 
 // SPZ stores all attributes in a small number of potentially high-ratio ZSTD
 // streams. Keep the safety policy byte-oriented so it scales with the actual
@@ -390,11 +435,24 @@ fn rotate_sh_minus_pi_half_about_x(band: usize, p: &mut [f32]) {
 /// degree-4 files are accepted, with their highest SH band omitted because
 /// the current Myth renderer supports degrees 0 through 3.
 pub fn load_gaussian_spz<R: Read + Seek>(mut reader: R) -> Result<GaussianAsset> {
-    load_gaussian_spz_with_limits(&mut reader, SpzDecodeLimits::default())
+    load_gaussian_spz_with_options(&mut reader, SpzLoadOptions::default())
+}
+
+/// Loads an SPZ v4 Gaussian splat file with an explicit policy for untagged
+/// source coordinates.
+///
+/// A concrete Adobe coordinate-system extension in the file always overrides
+/// [`SpzLoadOptions::untagged_source_frame`].
+pub fn load_gaussian_spz_with_options<R: Read + Seek>(
+    mut reader: R,
+    options: SpzLoadOptions,
+) -> Result<GaussianAsset> {
+    load_gaussian_spz_with_limits(&mut reader, options, SpzDecodeLimits::default())
 }
 
 fn load_gaussian_spz_with_limits<R: Read + Seek>(
     reader: &mut R,
+    options: SpzLoadOptions,
     limits: SpzDecodeLimits,
 ) -> Result<GaussianAsset> {
     let source_len = reader
@@ -427,11 +485,13 @@ fn load_gaussian_spz_with_limits<R: Read + Seek>(
     }
 
     let header = parse_header(&header_bytes)?;
-    let storage_coord = if (header.flags & FLAG_HAS_EXTENSIONS) != 0 {
+    let tagged_storage_coord = if (header.flags & FLAG_HAS_EXTENSIONS) != 0 {
         parse_storage_coordinate_system(reader, source_len, header.toc_byte_offset)?
     } else {
-        COORD_RUB
+        None
     };
+    let storage_coord = tagged_storage_coord
+        .unwrap_or_else(|| options.untagged_source_frame.storage_coordinate_system());
     let converter = CoordinateConverter::from_to(storage_coord, COORD_RDF)?;
 
     let streams = decompress_streams(reader, source_len, &header, limits)?;
@@ -468,6 +528,14 @@ fn parse_header(bytes: &[u8]) -> Result<SpzHeader> {
         ))));
     }
 
+    let flags = bytes[14];
+    let unknown_flags = flags & !KNOWN_HEADER_FLAGS;
+    if unknown_flags != 0 {
+        return Err(Error::Asset(AssetError::Format(format!(
+            "unsupported SPZ header flag bits 0x{unknown_flags:02x}"
+        ))));
+    }
+
     let num_streams = bytes[15];
     let toc_byte_offset = u64::from(u32::from_le_bytes(bytes[16..20].try_into().unwrap()));
     if toc_byte_offset < HEADER_SIZE as u64 {
@@ -480,12 +548,17 @@ fn parse_header(bytes: &[u8]) -> Result<SpzHeader> {
             "SPZ reserved header bytes must be zero".into(),
         )));
     }
+    if (flags & FLAG_HAS_EXTENSIONS) == 0 && toc_byte_offset != HEADER_SIZE as u64 {
+        return Err(Error::Asset(AssetError::Format(format!(
+            "SPZ v4 without extensions must place the TOC at byte {HEADER_SIZE}, found {toc_byte_offset}"
+        ))));
+    }
 
     Ok(SpzHeader {
         num_points,
         sh_degree,
         fractional_bits: bytes[13],
-        flags: bytes[14],
+        flags,
         num_streams,
         toc_byte_offset,
     })
@@ -495,7 +568,7 @@ fn parse_storage_coordinate_system<R: Read + Seek>(
     reader: &mut R,
     source_len: u64,
     toc_byte_offset: u64,
-) -> Result<u32> {
+) -> Result<Option<u32>> {
     if toc_byte_offset > source_len {
         return Err(Error::Asset(AssetError::Format(
             "SPZ TOC offset is past the end of the file".into(),
@@ -506,8 +579,17 @@ fn parse_storage_coordinate_system<R: Read + Seek>(
         .seek(SeekFrom::Start(HEADER_SIZE as u64))
         .map_err(|error| Error::Asset(AssetError::Io(error)))?;
     let mut offset = HEADER_SIZE as u64;
-    let mut coord = COORD_RUB;
+    let mut coordinate_system = None;
+    let mut saw_coordinate_system = false;
+    let mut extension_records = 0u32;
+    let mut unknown_extension_records = 0u32;
     while offset < toc_byte_offset {
+        if extension_records == MAX_SPZ_EXTENSION_RECORDS {
+            return Err(Error::Asset(AssetError::Format(format!(
+                "SPZ contains more than {MAX_SPZ_EXTENSION_RECORDS} extension records"
+            ))));
+        }
+        extension_records += 1;
         if toc_byte_offset - offset < 8 {
             return Err(Error::Asset(AssetError::Format(
                 "truncated SPZ extension record header".into(),
@@ -534,6 +616,12 @@ fn parse_storage_coordinate_system<R: Read + Seek>(
             )));
         }
         if ext_type == EXT_ADOBE_COORDINATE_SYSTEM {
+            if saw_coordinate_system {
+                return Err(Error::Asset(AssetError::Format(
+                    "SPZ contains duplicate Adobe coordinate-system extensions".into(),
+                )));
+            }
+            saw_coordinate_system = true;
             if payload_len != 4 {
                 return Err(Error::Asset(AssetError::Format(
                     "SPZ Adobe coordinate-system extension must be 4 bytes".into(),
@@ -544,18 +632,38 @@ fn parse_storage_coordinate_system<R: Read + Seek>(
                 .read_exact(&mut payload)
                 .map_err(|error| Error::Asset(AssetError::Io(error)))?;
             let value = u32::from_le_bytes(payload);
-            if (1..=16).contains(&value) {
-                coord = value;
+            match value {
+                0 => log::warn!(
+                    "SPZ Adobe coordinate-system extension is UNSPECIFIED (0); treating it as untagged"
+                ),
+                1..=16 => coordinate_system = Some(value),
+                _ => {
+                    return Err(Error::Asset(AssetError::Format(format!(
+                        "SPZ Adobe coordinate-system extension value {value} is invalid; expected 0..=16"
+                    ))));
+                }
             }
         } else {
+            unknown_extension_records += 1;
+            if unknown_extension_records <= MAX_LOGGED_UNKNOWN_SPZ_EXTENSIONS {
+                log::warn!(
+                    "unknown SPZ extension type 0x{ext_type:08x} ({payload_len} bytes) was skipped"
+                );
+            }
             reader
                 .seek(SeekFrom::Start(payload_end))
                 .map_err(|error| Error::Asset(AssetError::Io(error)))?;
         }
         offset = payload_end;
     }
+    if unknown_extension_records > MAX_LOGGED_UNKNOWN_SPZ_EXTENSIONS {
+        log::warn!(
+            "skipped {} additional unknown SPZ extension records",
+            unknown_extension_records - MAX_LOGGED_UNKNOWN_SPZ_EXTENSIONS
+        );
+    }
 
-    Ok(coord)
+    Ok(coordinate_system)
 }
 
 fn decompress_streams<R: Read + Seek>(
@@ -787,12 +895,15 @@ fn build_asset(
     let settings = GaussianAssetSettings {
         mip_splatting: (header.flags & FLAG_ANTIALIASED) != 0,
         kernel_size: 0.3,
-        color_space: ColorSpace::Srgb,
-        opacity_compensation: 1.0,
+        appearance_encoding: GaussianAppearanceEncoding::Gamma22,
     };
     if header.num_points == 0 {
-        return GaussianAsset::new(Vec::new(), settings)
-            .map_err(|error| invalid_data(format!("SPZ asset is invalid: {error}")));
+        return GaussianAsset::new(
+            Vec::new(),
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+            settings,
+        )
+        .map_err(|error| invalid_data(format!("SPZ asset is invalid: {error}")));
     }
 
     let positions = &streams[0];
@@ -913,8 +1024,12 @@ fn build_asset(
         );
     }
 
-    GaussianAsset::new(pages, settings)
-        .map_err(|error| invalid_data(format!("SPZ asset is invalid: {error}")))
+    GaussianAsset::new(
+        pages,
+        GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+        settings,
+    )
+    .map_err(|error| invalid_data(format!("SPZ asset is invalid: {error}")))
 }
 
 fn decode_fixed24(bytes: &[u8]) -> Result<f32> {
@@ -1020,6 +1135,29 @@ mod tests {
         ]
     }
 
+    fn extension_record(extension_type: u32, payload: &[u8]) -> Vec<u8> {
+        let mut record = Vec::with_capacity(8 + payload.len());
+        record.extend_from_slice(&extension_type.to_le_bytes());
+        record.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        record.extend_from_slice(payload);
+        record
+    }
+
+    fn with_header_zone(mut bytes: Vec<u8>, flags: u8, header_zone: &[u8]) -> Vec<u8> {
+        assert_eq!(
+            u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            HEADER_SIZE as u32
+        );
+        bytes[14] = flags;
+        bytes[16..20].copy_from_slice(
+            &u32::try_from(HEADER_SIZE + header_zone.len())
+                .unwrap()
+                .to_le_bytes(),
+        );
+        bytes.splice(HEADER_SIZE..HEADER_SIZE, header_zone.iter().copied());
+        bytes
+    }
+
     fn make_spz_v4(
         num_points: u32,
         sh_degree: u8,
@@ -1032,9 +1170,10 @@ mod tests {
             .collect::<Vec<_>>();
         let mut extensions = Vec::new();
         if let Some(coordinate_system) = coordinate_system {
-            extensions.extend_from_slice(&EXT_ADOBE_COORDINATE_SYSTEM.to_le_bytes());
-            extensions.extend_from_slice(&4u32.to_le_bytes());
-            extensions.extend_from_slice(&coordinate_system.to_le_bytes());
+            extensions = extension_record(
+                EXT_ADOBE_COORDINATE_SYSTEM,
+                &coordinate_system.to_le_bytes(),
+            );
         }
         let toc_offset = HEADER_SIZE + extensions.len();
 
@@ -1187,18 +1326,148 @@ mod tests {
     }
 
     #[test]
-    fn loads_rotated_family_coordinate_extension() {
-        let asset = load_gaussian_spz(Cursor::new(make_spz_v4(
-            1,
-            0,
-            Some(14),
-            base_streams([1, 2, 3]),
-        )))
-        .unwrap();
-        let GaussianPageEncoding::MythPackedV1(page) = asset.pages()[0].encoding() else {
-            panic!("SPZ should decode into MythPackedV1");
-        };
-        assert_eq!(page.splats()[0].position(), [1.0, 3.0, -2.0]);
+    fn v4_extension_metadata_contract_is_fail_closed() {
+        fn loaded_position_contract(
+            bytes: Vec<u8>,
+            options: SpzLoadOptions,
+        ) -> ([f32; 3], GaussianSourceBasis, [f32; 3]) {
+            let asset = load_gaussian_spz_with_options(Cursor::new(bytes), options).unwrap();
+            let GaussianPageEncoding::MythPackedV1(page) = asset.pages()[0].encoding() else {
+                panic!("SPZ should decode into MythPackedV1");
+            };
+            let source_position = page.splats()[0].position();
+            let basis = asset.source_basis();
+            let render_local_position = basis
+                .transform_point3(Vec3::from_array(source_position))
+                .to_array();
+            (source_position, basis, render_local_position)
+        }
+
+        let source = || make_spz_v4(1, 0, None, base_streams([1, 2, 3]));
+        let official = loaded_position_contract(source(), SpzLoadOptions::default());
+        assert_eq!(official.0, [1.0, -2.0, -3.0]);
+        assert_eq!(official.1, GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL);
+        assert_eq!(official.2, [1.0, 2.0, 3.0]);
+
+        let raw_rdf = loaded_position_contract(
+            source(),
+            SpzLoadOptions {
+                untagged_source_frame: SpzUntaggedSourceFrame::SplatTransformRawRdf,
+            },
+        );
+        assert_ne!((raw_rdf.0, raw_rdf.1), (official.0, official.1));
+        assert_eq!(raw_rdf.0, [1.0, 2.0, 3.0]);
+        assert_eq!(raw_rdf.1, GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL);
+        assert_eq!(raw_rdf.2, [1.0, -2.0, -3.0]);
+
+        assert_eq!(
+            loaded_position_contract(
+                make_spz_v4(1, 0, Some(0), base_streams([1, 2, 3])),
+                SpzLoadOptions::default(),
+            )
+            .0,
+            [1.0, -2.0, -3.0]
+        );
+
+        let mut known_after_unknown = extension_record(0x1234_0001, &[1, 2, 3]);
+        known_after_unknown.extend(extension_record(
+            EXT_ADOBE_COORDINATE_SYSTEM,
+            &14u32.to_le_bytes(),
+        ));
+        let tagged_bytes = || with_header_zone(source(), FLAG_HAS_EXTENSIONS, &known_after_unknown);
+        let tagged_official = loaded_position_contract(tagged_bytes(), SpzLoadOptions::default());
+        let tagged_raw = loaded_position_contract(
+            tagged_bytes(),
+            SpzLoadOptions {
+                untagged_source_frame: SpzUntaggedSourceFrame::SplatTransformRawRdf,
+            },
+        );
+        assert_eq!(tagged_official, tagged_raw);
+        assert_eq!(tagged_official.0, [1.0, 3.0, -2.0]);
+        assert_eq!(tagged_official.2, [1.0, -3.0, 2.0]);
+
+        let mut unknown_flags = source();
+        unknown_flags[14] = 0x4;
+
+        let unflagged_header_zone =
+            with_header_zone(source(), 0, &extension_record(0x1234_0001, &[]));
+        let invalid_coordinate = with_header_zone(
+            source(),
+            FLAG_HAS_EXTENSIONS,
+            &extension_record(EXT_ADOBE_COORDINATE_SYSTEM, &17u32.to_le_bytes()),
+        );
+        let mut duplicate_coordinate =
+            extension_record(EXT_ADOBE_COORDINATE_SYSTEM, &COORD_RUB.to_le_bytes());
+        duplicate_coordinate.extend(extension_record(
+            EXT_ADOBE_COORDINATE_SYSTEM,
+            &COORD_RDF.to_le_bytes(),
+        ));
+        let duplicate_coordinate =
+            with_header_zone(source(), FLAG_HAS_EXTENSIONS, &duplicate_coordinate);
+        let wrong_coordinate_size = with_header_zone(
+            source(),
+            FLAG_HAS_EXTENSIONS,
+            &extension_record(EXT_ADOBE_COORDINATE_SYSTEM, &[1, 0, 0]),
+        );
+        let truncated_record_header = with_header_zone(source(), FLAG_HAS_EXTENSIONS, &[0; 7]);
+        let mut overlong_payload = Vec::new();
+        overlong_payload.extend_from_slice(&0x1234_0001u32.to_le_bytes());
+        overlong_payload.extend_from_slice(&1u32.to_le_bytes());
+        let overlong_payload = with_header_zone(source(), FLAG_HAS_EXTENSIONS, &overlong_payload);
+        let excessive_extension_records = with_header_zone(
+            source(),
+            FLAG_HAS_EXTENSIONS,
+            &vec![0; (MAX_SPZ_EXTENSION_RECORDS as usize + 1) * 8],
+        );
+
+        let corrupt_cases = [
+            ("unknown header flags", unknown_flags, "header flag bits"),
+            (
+                "unflagged header zone",
+                unflagged_header_zone,
+                "without extensions must place the TOC at byte 32",
+            ),
+            (
+                "out-of-range coordinate system",
+                invalid_coordinate,
+                "value 17 is invalid",
+            ),
+            (
+                "duplicate coordinate system",
+                duplicate_coordinate,
+                "duplicate Adobe coordinate-system extensions",
+            ),
+            (
+                "wrong coordinate payload size",
+                wrong_coordinate_size,
+                "must be 4 bytes",
+            ),
+            (
+                "truncated extension record header",
+                truncated_record_header,
+                "truncated SPZ extension record header",
+            ),
+            (
+                "extension payload crosses the TOC",
+                overlong_payload,
+                "extension payload extends into the TOC",
+            ),
+            (
+                "excessive extension record count",
+                excessive_extension_records,
+                "more than 4096 extension records",
+            ),
+        ];
+
+        for (case, bytes, expected) in corrupt_cases {
+            let error = load_gaussian_spz(Cursor::new(bytes))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "{case}: expected error containing {expected:?}, got {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -1217,7 +1486,12 @@ mod tests {
             max_encoded_source_bytes: bytes.len() as u64 - 1,
             ..test_limits()
         };
-        let error = load_gaussian_spz_with_limits(&mut Cursor::new(bytes), limits).unwrap_err();
+        let error = load_gaussian_spz_with_limits(
+            &mut Cursor::new(bytes),
+            SpzLoadOptions::default(),
+            limits,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("encoded bytes"));
     }
 
@@ -1229,7 +1503,12 @@ mod tests {
             max_decoded_stream_bytes: 17,
             ..test_limits()
         };
-        let error = load_gaussian_spz_with_limits(&mut Cursor::new(bytes), limits).unwrap_err();
+        let error = load_gaussian_spz_with_limits(
+            &mut Cursor::new(bytes),
+            SpzLoadOptions::default(),
+            limits,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("header stream 0"));
         assert!(error.to_string().contains("per-stream limit"));
     }

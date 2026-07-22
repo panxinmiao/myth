@@ -145,8 +145,8 @@ pub mod render {
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::{
-        GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy,
-        GaussianWorksetStats,
+        GaussianCompositingDomain, GaussianResidencyPolicy, GaussianResidencyStats,
+        GaussianWorksetPolicy, GaussianWorksetStats,
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::{
@@ -253,8 +253,8 @@ pub mod prelude {
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::{
-        GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy,
-        GaussianWorksetStats,
+        GaussianCompositingDomain, GaussianResidencyPolicy, GaussianResidencyStats,
+        GaussianWorksetPolicy, GaussianWorksetStats,
     };
     #[cfg(feature = "debug_view")]
     pub use myth_scene::{DebugViewMode, DebugViewSettings};
@@ -282,7 +282,8 @@ pub use myth_render::GaussianStreamingSettings;
 pub use myth_render::GaussianVisibleWorksetDiagnostics;
 #[cfg(feature = "3dgs")]
 pub use myth_render::{
-    GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+    GaussianCompositingDomain, GaussianResidencyPolicy, GaussianResidencyStats,
+    GaussianWorksetPolicy, GaussianWorksetStats,
 };
 pub use myth_render::{GpuDrivenCapabilities, GpuDrivenMode, GpuDrivenTier};
 
@@ -298,11 +299,10 @@ pub use myth_scene::{
 // Resources
 #[cfg(feature = "3dgs")]
 pub use myth_resources::gaussian_splat::{
-    GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE, GaussianAsset, GaussianAssetSettings, GaussianCloud,
+    GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings, GaussianCloud,
     GaussianDataError, GaussianLegacyPage, GaussianPackedV1Page, GaussianPackedV1Splat,
     GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable, GaussianSogV2Page,
-    GaussianSogV2Tables, gaussian_source_to_render_local_point,
-    gaussian_source_to_render_local_transform,
+    GaussianSogV2Tables, GaussianSourceBasis,
 };
 pub use myth_resources::primitives::{
     ConeOptions, CylinderOptions, PlaneOptions, SphereOptions, TorusOptions, create_box,
@@ -339,10 +339,6 @@ pub use myth_assets::load_gaussian_ply_from_source_async;
 pub use myth_assets::load_gaussian_sog_from_source;
 #[cfg(feature = "3dgs-sog")]
 pub use myth_assets::load_gaussian_sog_from_source_async;
-#[cfg(all(feature = "3dgs-spz", not(target_arch = "wasm32")))]
-pub use myth_assets::load_gaussian_spz_from_source;
-#[cfg(feature = "3dgs-spz")]
-pub use myth_assets::load_gaussian_spz_from_source_async;
 #[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
 pub use myth_assets::load_voxel_collision_from_source;
 #[cfg(feature = "3dgs-voxel")]
@@ -354,7 +350,9 @@ pub use myth_assets::loaders::ply::load_gaussian_ply;
 #[cfg(feature = "3dgs-sog")]
 pub use myth_assets::loaders::sog::load_gaussian_sog;
 #[cfg(feature = "3dgs-spz")]
-pub use myth_assets::loaders::spz::load_gaussian_spz;
+pub use myth_assets::loaders::spz::{
+    SpzLoadOptions, SpzUntaggedSourceFrame, load_gaussian_spz, load_gaussian_spz_with_options,
+};
 #[cfg(feature = "3dgs-voxel")]
 pub use myth_assets::loaders::{decode_voxel_collision, decode_voxel_collision_archive};
 pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
@@ -364,6 +362,12 @@ pub use myth_assets::{
 };
 #[cfg(feature = "3dgs-sog")]
 pub use myth_assets::{GaussianStreamPolicy, GaussianStreamPolicyError};
+#[cfg(all(feature = "3dgs-spz", not(target_arch = "wasm32")))]
+pub use myth_assets::{load_gaussian_spz_from_source, load_gaussian_spz_from_source_with_options};
+#[cfg(feature = "3dgs-spz")]
+pub use myth_assets::{
+    load_gaussian_spz_from_source_async, load_gaussian_spz_from_source_with_options_async,
+};
 
 // Animation
 pub use myth_animation::{

@@ -184,11 +184,17 @@ Engine 是传入 App 回调的代理对象。
 | load_gltf(path) | 加载并实例化 glTF/GLB 到当前场景 |
 | load_gaussian_ply(path) | 从 PLY 加载 Gaussian splat 云 |
 | load_gaussian_npz(path) | 从 NPZ 加载 Gaussian splat 云 |
-| load_gaussian_spz(path) | 从 SPZ v4 加载 Gaussian splat 云 |
+| load_gaussian_spz(path, *, untagged_source_frame="official_rub") | 从 SPZ v4 加载 Gaussian splat 云 |
 | load_gaussian_sog(path) | 加载打包的 PlayCanvas / SuperSplat SOG v2 资产 |
 | set_title(title) | 在 App 模式下更新窗口标题 |
 
-一旦 Renderer 完成初始化，它也会暴露同样的场景创建与资产加载接口。
+Renderer 完成初始化后会提供上表中的场景、纹理与 glTF 接口。Gaussian 文件加载器目前
+仅属于回调中的 Engine 代理；外部窗口应用应在应用层加载或解码 Gaussian 资产，再将其
+挂接到场景。
+
+对于已知未写入坐标 tag、但保留原始 RDF 坐标的 SplatTransform 输出，可传入
+`untagged_source_frame="splat_transform_raw_rdf"`。这是显式兼容选择，不是自动检测；
+文件中的具体 Adobe 坐标 tag 始终优先。
 
 ---
 
@@ -472,7 +478,7 @@ GaussianCloud 表示一个已加载但尚未挂到场景里的 splat 数据集�
 ```python
 cloud = ctx.load_gaussian_npz("point_cloud.npz")
 print(cloud.count)
-cloud.color_space = "linear"
+cloud.appearance_encoding = "linear"
 ```
 
 属性：
@@ -486,7 +492,7 @@ cloud.color_space = "linear"
 | aabb_max | 包围盒最大角 |
 | center | 包围盒中心 |
 | scene_extent | 由包围盒估算出的场景尺度 |
-| color_space | "srgb" 或 "linear" |
+| appearance_encoding | `"gamma22"`（默认）或 `"linear"`；描述 Gaussian 拟合外观数值采用的编码方式 |
 
 将它挂入场景时使用 scene.add_gaussian_cloud(name, cloud)。
 

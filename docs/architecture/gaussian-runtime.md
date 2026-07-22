@@ -76,13 +76,15 @@ CPU-cache capacity and request concurrency are controlled through `AssetServer::
 
 The Gaussian pass reads the depth buffer produced by opaque geometry and composites before post-processing such as Bloom and Tone Mapping. Traditional meshes and Gaussian content therefore share the same depth and final colour pipeline.
 
-Instances with the same accumulation colour space can share one globally sorted workset. Mixing linear and sRGB assets causes the renderer to split worksets; transparency ordering across those worksets is only a compatibility fallback. Production scenes should therefore normalize Gaussian colour semantics where possible, or explicitly separate composition domains.
+`GaussianAppearanceEncoding::{Gamma22, Linear}` describes only the source encoding of fitted asset colours. A view independently selects its blend semantics through `GaussianCompositingDomain`. The default `ReferenceEncoded` converts every instance to gamma-2.2, blends one globally sorted Gaussian layer, and resolves that complete layer to linear premultiplied HDR. `LinearLight` instead converts each splat to scene-linear light during preprocess for HDR, fog, and relighting.
+
+The compositing domain is a view contract, not a per-asset workset category. Both modes therefore retain one workset, one point-global sort, and one indirect draw; the old split that lost ordering across colour spaces is not restored. `ReferenceEncoded` guarantees the training-style blend within the Gaussian layer. Exact display-referred composition against an arbitrary HDR background would require a later background-aware resolve.
 
 ## 6. Independent Voxel and Walk Boundary
 
 Walk collision is not another Gaussian page encoding. A PlayCanvas/SplatTransform voxel 1.1 companion is loaded as an independent `VoxelCollisionAsset`, retains its compressed sparse voxel octree, and is consumed through `CollisionQuery`, `CharacterCollisionQuery`, and `WalkControls`.
 
-Voxel data is expressed in the PlayCanvas render frame. Applications must use `playcanvas_voxel_to_gaussian_render_local_transform()` to connect it to the corresponding Gaussian node transform. Character collision currently accepts only uniform scale, no shear, and transforms that preserve the vertical axis, maintaining sphere/capsule query semantics.
+Voxel data is expressed in the PlayCanvas render frame. Applications compose `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()`; this companion adapter maps directly into the canonical render-local frame shared with rendering and does not depend on the asset's decoded source basis. Character collision currently accepts only uniform scale, no shear, and transforms that preserve the vertical axis, maintaining sphere/capsule query semantics.
 
 This separation gives visual assets, camera-dependent Gaussian worksets, and navigation collision independent lifecycles. It also lets applications replace the controller or collision source without changing the Gaussian resource model.
 

@@ -11,6 +11,10 @@
 use myth::prelude::*;
 use myth_dev_utils::FpsCounter;
 
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[path = "support/gaussian_quality.rs"]
+mod gaussian_quality;
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1532,7 +1536,7 @@ fn run_headless_probe() -> myth::Result<()> {
         .expect("Gaussian asset was ready one statement earlier");
     let target = if external {
         let center = asset.center();
-        myth::gaussian_source_to_render_local_point(center)
+        asset.source_to_render_local_point(center)
     } else {
         Vec3::ZERO
     };
@@ -1781,7 +1785,7 @@ impl AppHandler for GaussianSplattingDemo {
                 .flatten()
                 .map(|asset| {
                     let source_center = asset.center();
-                    let target = myth::gaussian_source_to_render_local_point(source_center);
+                    let target = asset.source_to_render_local_point(source_center);
                     let radius = asset.scene_extent().max(0.1);
                     let camera_position = target + Vec3::new(0.0, radius * 0.15, radius * 2.8);
                     (camera_position, target)
@@ -1828,6 +1832,11 @@ impl AppHandler for GaussianSplattingDemo {
 
 #[myth::main]
 fn main() -> myth::Result<()> {
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    if gaussian_quality::is_enabled() {
+        return gaussian_quality::run();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     if load_probe_is_enabled() {
         return run_load_probe();

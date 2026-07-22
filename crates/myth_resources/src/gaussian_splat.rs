@@ -11,32 +11,85 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Affine3A, Vec3};
+use glam::{Affine3A, Mat3, Vec3};
 use half::f16;
 
-use crate::image::ColorSpace;
-
-/// Converts decoded Gaussian source coordinates into Myth's render-local frame.
+/// Exact axis mapping from decoded Gaussian source coordinates to render-local
+/// coordinates.
 ///
-/// Gaussian loaders retain positions in their source frame. Both the CPU
-/// streaming path and the GPU preprocessing path must apply this one 180°
-/// rotation about the X axis before the scene-node transform. Keeping this
-/// convention explicit prevents asset-side helpers (collision, picking, and
-/// authoring tools) from silently choosing a different local frame.
-pub const GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE: Vec3 = Vec3::new(1.0, -1.0, -1.0);
-
-/// Maps one decoded Gaussian source-space point into render-local space.
-#[inline]
-#[must_use]
-pub fn gaussian_source_to_render_local_point(point: Vec3) -> Vec3 {
-    point * GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE
+/// Each entry selects one signed source axis for the corresponding render-local
+/// axis. Values are encoded as `±1 = X`, `±2 = Y`, and `±3 = Z`. Restricting
+/// this contract to signed permutations keeps covariance and SH transforms
+/// lossless while allowing each asset format to retain its native layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GaussianSourceBasis {
+    signed_axes: [i8; 3],
 }
 
-/// Returns the affine source-to-render-local transform used for Gaussians.
-#[inline]
-#[must_use]
-pub fn gaussian_source_to_render_local_transform() -> Affine3A {
-    Affine3A::from_scale(GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE)
+impl GaussianSourceBasis {
+    /// Source coordinates already match Myth render-local coordinates.
+    pub const IDENTITY: Self = Self {
+        signed_axes: [1, 2, 3],
+    };
+
+    /// PLY/RDF coordinates mapped to Myth's existing Gaussian render frame.
+    ///
+    /// This is the historical 180° rotation around X used by Myth's PLY, NPZ,
+    /// SOG, and normalized SPZ loaders.
+    pub const PLY_RDF_TO_RENDER_LOCAL: Self = Self {
+        signed_axes: [1, -2, -3],
+    };
+
+    /// Creates a validated signed-axis permutation.
+    pub fn try_from_signed_axes(signed_axes: [i8; 3]) -> Result<Self, GaussianDataError> {
+        let mut seen = [false; 3];
+        for axis in signed_axes {
+            let index = axis
+                .unsigned_abs()
+                .checked_sub(1)
+                .filter(|index| *index < 3)
+                .ok_or_else(|| {
+                    GaussianDataError::new(
+                        "Gaussian source basis axes must be encoded as ±1, ±2, or ±3",
+                    )
+                })? as usize;
+            if std::mem::replace(&mut seen[index], true) {
+                return Err(GaussianDataError::new(
+                    "Gaussian source basis must use each source axis exactly once",
+                ));
+            }
+        }
+        Ok(Self { signed_axes })
+    }
+
+    /// Returns the compact signed-axis encoding.
+    #[inline]
+    #[must_use]
+    pub const fn signed_axes(self) -> [i8; 3] {
+        self.signed_axes
+    }
+
+    /// Maps one source-space point into render-local space.
+    #[inline]
+    #[must_use]
+    pub fn transform_point3(self, point: Vec3) -> Vec3 {
+        let source = point.to_array();
+        Vec3::from_array(self.signed_axes.map(|axis| {
+            let value = source[(axis.unsigned_abs() - 1) as usize];
+            if axis < 0 { -value } else { value }
+        }))
+    }
+
+    /// Returns this source-to-render-local mapping as an affine transform.
+    #[inline]
+    #[must_use]
+    pub fn to_affine(self) -> Affine3A {
+        Affine3A::from_mat3(Mat3::from_cols(
+            self.transform_point3(Vec3::X),
+            self.transform_point3(Vec3::Y),
+            self.transform_point3(Vec3::Z),
+        ))
+    }
 }
 
 /// Process-wide identity for one immutable encoded Gaussian source payload.
@@ -76,11 +129,11 @@ fn allocate_gaussian_table_identity() -> u64 {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GaussianSplat {
-    /// World-space x coordinate.
+    /// Decoded source-space x coordinate.
     pub x: f32,
-    /// World-space y coordinate.
+    /// Decoded source-space y coordinate.
     pub y: f32,
-    /// World-space z coordinate.
+    /// Decoded source-space z coordinate.
     pub z: f32,
     /// Activated opacity stored as a packed `f16` pair
     /// (only the lower half-float is used; the upper half is padding).
@@ -146,20 +199,21 @@ pub struct GaussianCloud {
     pub sh_degree: u32,
     /// Number of Gaussian primitives.
     pub num_points: usize,
-    /// Axis-aligned bounding box minimum.
+    /// Source-space axis-aligned bounding box minimum.
     pub aabb_min: Vec3,
-    /// Axis-aligned bounding box maximum.
+    /// Source-space axis-aligned bounding box maximum.
     pub aabb_max: Vec3,
     /// Center of the axis-aligned bounds.
     pub center: Vec3,
+    /// Exact mapping from decoded source coordinates to render-local space.
+    pub source_basis: GaussianSourceBasis,
     /// Whether mip-splatting filtering is enabled.
     pub mip_splatting: bool,
-    /// Kernel size for mip-splatting anti-aliasing.
+    /// Reference screen-space low-pass variance. The footprint always applies
+    /// it; [`Self::mip_splatting`] additionally enables opacity compensation.
     pub kernel_size: f32,
-    /// Source color space used by the SH-fitted color coefficients.
-    pub color_space: ColorSpace,
-    /// Alpha compensation exponent applied during optional sRGB linearization.
-    pub opacity_compensation: f32,
+    /// Numeric encoding of the fitted Gaussian appearance values.
+    pub appearance_encoding: GaussianAppearanceEncoding,
 }
 
 impl GaussianCloud {
@@ -280,17 +334,30 @@ impl fmt::Display for GaussianDataError {
 
 impl std::error::Error for GaussianDataError {}
 
-/// Per-asset rendering policy which is independent of the source encoding.
+/// Numeric encoding of fitted Gaussian appearance values.
+///
+/// This describes asset data, not the domain in which a render pass blends
+/// Gaussian fragments. The compositing domain is a view-level render policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GaussianAppearanceEncoding {
+    /// The fitted RGB values use the gamma-2.2 convention common to classic
+    /// 3DGS training pipelines and interchange formats.
+    #[default]
+    Gamma22,
+    /// The fitted RGB values are already scene-linear HDR values.
+    Linear,
+}
+
+/// Per-asset appearance metadata and rendering settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GaussianAssetSettings {
     /// Whether mip-splatting filtering is enabled.
     pub mip_splatting: bool,
-    /// Kernel size for mip-splatting anti-aliasing.
+    /// Reference screen-space low-pass variance. The footprint always applies
+    /// it; [`Self::mip_splatting`] additionally enables opacity compensation.
     pub kernel_size: f32,
-    /// Source color space used by the fitted appearance coefficients.
-    pub color_space: ColorSpace,
-    /// Alpha compensation applied during optional sRGB linearization.
-    pub opacity_compensation: f32,
+    /// Numeric encoding of the fitted Gaussian appearance values.
+    pub appearance_encoding: GaussianAppearanceEncoding,
 }
 
 impl Default for GaussianAssetSettings {
@@ -298,8 +365,7 @@ impl Default for GaussianAssetSettings {
         Self {
             mip_splatting: false,
             kernel_size: 0.3,
-            color_space: ColorSpace::Srgb,
-            opacity_compensation: 1.0,
+            appearance_encoding: GaussianAppearanceEncoding::Gamma22,
         }
     }
 }
@@ -1098,6 +1164,7 @@ pub struct GaussianAsset {
     aabb_min: Vec3,
     aabb_max: Vec3,
     center: Vec3,
+    source_basis: GaussianSourceBasis,
     settings: GaussianAssetSettings,
 }
 
@@ -1105,6 +1172,7 @@ impl GaussianAsset {
     /// Constructs an asset and validates page ordering and addressing.
     pub fn new(
         pages: Vec<GaussianPage>,
+        source_basis: GaussianSourceBasis,
         settings: GaussianAssetSettings,
     ) -> Result<Self, GaussianDataError> {
         validate_asset_settings(settings)?;
@@ -1167,6 +1235,7 @@ impl GaussianAsset {
             aabb_min,
             aabb_max,
             center,
+            source_basis,
             settings,
         })
     }
@@ -1181,6 +1250,7 @@ impl GaussianAsset {
         sh_degree: u32,
         aabb_min: Vec3,
         aabb_max: Vec3,
+        source_basis: GaussianSourceBasis,
         settings: GaussianAssetSettings,
     ) -> Result<Self, GaussianDataError> {
         validate_asset_settings(settings)?;
@@ -1213,6 +1283,7 @@ impl GaussianAsset {
             aabb_min,
             aabb_max,
             center: aabb_min * 0.5 + aabb_max * 0.5,
+            source_basis,
             settings,
         })
     }
@@ -1240,9 +1311,9 @@ impl GaussianAsset {
         let settings = GaussianAssetSettings {
             mip_splatting: cloud.mip_splatting,
             kernel_size: cloud.kernel_size,
-            color_space: cloud.color_space,
-            opacity_compensation: cloud.opacity_compensation,
+            appearance_encoding: cloud.appearance_encoding,
         };
+        let source_basis = cloud.source_basis;
         let cloud = Arc::new(cloud);
         let table_identity = allocate_gaussian_table_identity();
         let mut pages =
@@ -1273,7 +1344,7 @@ impl GaussianAsset {
                 encoding,
             )?);
         }
-        Self::new(pages, settings)
+        Self::new(pages, source_basis, settings)
     }
 
     /// Validated source pages.
@@ -1316,28 +1387,49 @@ impl GaussianAsset {
         self.sh_degree
     }
 
-    /// Asset bounds minimum.
+    /// Source-space asset bounds minimum.
     #[inline]
     #[must_use]
     pub const fn aabb_min(&self) -> Vec3 {
         self.aabb_min
     }
 
-    /// Asset bounds maximum.
+    /// Source-space asset bounds maximum.
     #[inline]
     #[must_use]
     pub const fn aabb_max(&self) -> Vec3 {
         self.aabb_max
     }
 
-    /// Asset-local bounds center.
+    /// Source-space bounds center.
     #[inline]
     #[must_use]
     pub const fn center(&self) -> Vec3 {
         self.center
     }
 
-    /// Encoding-independent rendering settings.
+    /// Exact mapping from this asset's decoded source frame to render-local.
+    #[inline]
+    #[must_use]
+    pub const fn source_basis(&self) -> GaussianSourceBasis {
+        self.source_basis
+    }
+
+    /// Returns this asset's source-to-render-local affine transform.
+    #[inline]
+    #[must_use]
+    pub fn source_to_render_local_transform(&self) -> Affine3A {
+        self.source_basis.to_affine()
+    }
+
+    /// Maps one point from this asset's source frame into render-local space.
+    #[inline]
+    #[must_use]
+    pub fn source_to_render_local_point(&self, point: Vec3) -> Vec3 {
+        self.source_basis.transform_point3(point)
+    }
+
+    /// Per-asset appearance metadata and rendering settings.
     #[inline]
     #[must_use]
     pub const fn settings(&self) -> GaussianAssetSettings {
@@ -1359,20 +1451,24 @@ impl GaussianAsset {
             aabb_min: self.aabb_min,
             aabb_max: self.aabb_max,
             center: self.center,
+            source_basis: self.source_basis,
             settings,
         })
     }
 
     /// Returns a metadata-only replacement sharing all immutable page payloads.
     ///
-    /// This is intentionally cheap: changing color interpretation must not
-    /// clone or expand a multi-million-splat asset.
+    /// This is intentionally cheap: changing appearance interpretation must
+    /// not clone or expand a multi-million-splat asset.
     #[must_use]
-    pub fn with_color_space(&self, color_space: ColorSpace) -> Self {
+    pub fn with_appearance_encoding(
+        &self,
+        appearance_encoding: GaussianAppearanceEncoding,
+    ) -> Self {
         let mut settings = self.settings;
-        settings.color_space = color_space;
+        settings.appearance_encoding = appearance_encoding;
         self.with_settings(settings)
-            .expect("changing color space preserves validated Gaussian settings")
+            .expect("changing appearance encoding preserves validated Gaussian settings")
     }
 
     /// Scene extent (half of the bounding-box diagonal).
@@ -1567,10 +1663,10 @@ impl GaussianAsset {
             aabb_min: self.aabb_min,
             aabb_max: self.aabb_max,
             center: self.center,
+            source_basis: self.source_basis,
             mip_splatting: self.settings.mip_splatting,
             kernel_size: self.settings.kernel_size,
-            color_space: self.settings.color_space,
-            opacity_compensation: self.settings.opacity_compensation,
+            appearance_encoding: self.settings.appearance_encoding,
         })
     }
 }
@@ -1579,11 +1675,6 @@ fn validate_asset_settings(settings: GaussianAssetSettings) -> Result<(), Gaussi
     if !settings.kernel_size.is_finite() || settings.kernel_size < 0.0 {
         return Err(GaussianDataError::new(
             "Gaussian kernel size must be finite and non-negative",
-        ));
-    }
-    if !settings.opacity_compensation.is_finite() || settings.opacity_compensation < 0.0 {
-        return Err(GaussianDataError::new(
-            "Gaussian opacity compensation must be finite and non-negative",
         ));
     }
     Ok(())
@@ -1898,7 +1989,14 @@ mod runtime_asset_tests {
             encoding,
         )
         .unwrap();
-        assert!(GaussianAsset::new(vec![page], GaussianAssetSettings::default()).is_err());
+        assert!(
+            GaussianAsset::new(
+                vec![page],
+                GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+                GaussianAssetSettings::default(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1919,6 +2017,7 @@ mod runtime_asset_tests {
 
         let asset = GaussianAsset::new(
             vec![packed_test_page(0, 0, f32::MAX, Arc::clone(&table), 0)],
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
             GaussianAssetSettings::default(),
         )
         .unwrap();
@@ -1933,7 +2032,12 @@ mod runtime_asset_tests {
             packed_test_page(0, 0, 0.0, Arc::clone(&table), 0),
             packed_test_page(1, 1, 1.0, Arc::clone(&table), 1),
         ];
-        let asset = GaussianAsset::new(pages, GaussianAssetSettings::default()).unwrap();
+        let asset = GaussianAsset::new(
+            pages,
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+            GaussianAssetSettings::default(),
+        )
+        .unwrap();
 
         // 2 × (24-byte geometry + 4-byte index) + one 16-byte SH table.
         assert_eq!(asset.resident_source_bytes(), 72);
@@ -1942,30 +2046,28 @@ mod runtime_asset_tests {
         assert_eq!(expanded.sh_coefficients.len(), 2);
         assert_eq!(expanded.gaussians[0].sh_idx, 0);
         assert_eq!(expanded.gaussians[1].sh_idx, 1);
+        assert_eq!(
+            expanded.source_basis,
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL
+        );
     }
 
     #[test]
-    fn color_space_replacement_shares_page_payloads() {
+    fn appearance_encoding_replacement_shares_page_payloads() {
         let table = Arc::new(GaussianShTable::new(0, vec![0; 2]).unwrap());
         let asset = GaussianAsset::new(
             vec![packed_test_page(0, 0, 0.0, Arc::clone(&table), 0)],
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
             GaussianAssetSettings::default(),
         )
         .unwrap();
-        let updated = asset.with_color_space(ColorSpace::Linear);
+        let updated = asset.with_appearance_encoding(GaussianAppearanceEncoding::Linear);
 
-        let GaussianPageEncoding::MythPackedV1(original) = asset.pages()[0].encoding() else {
-            unreachable!();
-        };
-        let GaussianPageEncoding::MythPackedV1(replacement) = updated.pages()[0].encoding() else {
-            unreachable!();
-        };
-        assert!(Arc::ptr_eq(original.sh_table(), replacement.sh_table()));
+        assert!(Arc::ptr_eq(&asset.pages, &updated.pages));
         assert_eq!(updated.source_identity(), asset.source_identity());
-        assert_eq!(updated.settings().color_space, ColorSpace::Linear);
         assert_eq!(
-            updated.resident_source_bytes(),
-            asset.resident_source_bytes()
+            updated.settings().appearance_encoding,
+            GaussianAppearanceEncoding::Linear
         );
     }
 
@@ -1988,10 +2090,10 @@ mod runtime_asset_tests {
             aabb_min: Vec3::ZERO,
             aabb_max: Vec3::ZERO,
             center: Vec3::ZERO,
+            source_basis: GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
             mip_splatting: false,
             kernel_size: 0.3,
-            color_space: ColorSpace::Linear,
-            opacity_compensation: 1.0,
+            appearance_encoding: GaussianAppearanceEncoding::Linear,
         })
         .unwrap();
 
@@ -2075,7 +2177,12 @@ mod runtime_asset_tests {
             ),
         )
         .unwrap();
-        let asset = GaussianAsset::new(vec![page], GaussianAssetSettings::default()).unwrap();
+        let asset = GaussianAsset::new(
+            vec![page],
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+            GaussianAssetSettings::default(),
+        )
+        .unwrap();
         assert!(asset.expand_for_reference().is_err());
 
         let scale_codebook = vec![0.0; 256];
@@ -2097,8 +2204,12 @@ mod runtime_asset_tests {
             ),
         )
         .unwrap();
-        let sog_asset =
-            GaussianAsset::new(vec![sog_page], GaussianAssetSettings::default()).unwrap();
+        let sog_asset = GaussianAsset::new(
+            vec![sog_page],
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+            GaussianAssetSettings::default(),
+        )
+        .unwrap();
         assert!(sog_asset.expand_for_reference().is_err());
     }
 
@@ -2110,6 +2221,31 @@ mod runtime_asset_tests {
             packed_test_page(0, 0, 0.0, degree_zero, 0),
             packed_test_page(1, 1, 1.0, degree_one, 0),
         ];
-        assert!(GaussianAsset::new(pages, GaussianAssetSettings::default()).is_err());
+        assert!(
+            GaussianAsset::new(
+                pages,
+                GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+                GaussianAssetSettings::default(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn source_basis_is_an_exact_signed_axis_permutation() {
+        let basis = GaussianSourceBasis::try_from_signed_axes([-3, 1, -2]).unwrap();
+        assert_eq!(
+            basis.transform_point3(Vec3::new(2.0, 3.0, 5.0)),
+            Vec3::new(-5.0, 2.0, -3.0)
+        );
+        let legacy = GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL;
+        let point = Vec3::new(2.0, 3.0, 5.0);
+        assert_eq!(legacy.transform_point3(point), Vec3::new(2.0, -3.0, -5.0));
+        assert_eq!(
+            legacy.to_affine().transform_point3(point),
+            legacy.transform_point3(point)
+        );
+        assert!(GaussianSourceBasis::try_from_signed_axes([1, 1, 3]).is_err());
+        assert!(GaussianSourceBasis::try_from_signed_axes([1, 2, 0]).is_err());
     }
 }

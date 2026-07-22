@@ -4,7 +4,7 @@
 // premultiplied-alpha accumulation, while preserving Myth's reverse-Z
 // depth testing against opaque geometry.
 
-const CUTOFF: f32 = 2.3539888583335364; // Match web-splat's effective Gaussian support radius.
+{$ include 'modules/gaussian_kernel' $}
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -40,7 +40,7 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32, @builtin(instance_index) inst
 
     let x = f32(vertex_idx % 2u == 0u) * 2.0 - 1.0;
     let y = f32(vertex_idx < 2u) * 2.0 - 1.0;
-    let local_pos = vec2<f32>(x, y) * CUTOFF;
+    let local_pos = vec2<f32>(x, y) * GAUSSIAN_SUPPORT_RADIUS;
     let delta_ndc = 2.0 * mat2x2<f32>(axis_0, axis_1) * local_pos;
 
     var out: VertexOutput;
@@ -53,11 +53,11 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32, @builtin(instance_index) inst
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let radius_sq = dot(in.local_pos, in.local_pos);
-    if radius_sq > 2 * CUTOFF {
+    if radius_sq > GAUSSIAN_SUPPORT_RADIUS_SQ {
         discard;
     }
 
-    let alpha = min(0.99, exp(-radius_sq) * in.color.a);
+    let alpha = gaussian_footprint_alpha(radius_sq, in.color.a);
     if alpha < 1.0 / 255.0 {
         discard;
     }

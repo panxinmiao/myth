@@ -1964,6 +1964,7 @@ dependencies = [
  "rustc-hash 2.1.2",
  "serde",
  "serde_json",
+ "sha2",
  "slotmap",
  "tokio",
  "uuid",

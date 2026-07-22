@@ -3,18 +3,18 @@
 //! Implements Myth's 3DGS path in three explicit stages:
 //!
 //! 1. Preprocess — project 3D Gaussians to 2D screen-space splats, evaluate
-//!    SH colour, cull invisible points, and emit reverse-Z depth keys.
+//!    SH colour, cull invisible points, and emit linear view-depth keys.
 //! 2. Portable GPU radix sort — build per-workgroup histograms, scan them with
 //!    a hierarchical Blelloch prefix sum, then stably scatter front-to-back.
 //! 3. Render — draw storage-buffer-pulled triangle strips into an isolated
-//!    non-linear accumulation target, then composite that result back into
-//!    Myth's linear HDR scene colour.
+//!    accumulation target in the selected view compositing domain, then
+//!    resolve that layer into Myth's linear-HDR scene colour.
 //!
-//! Multiple compatible Gaussian instances append into one per-view transient
-//! workset. The workset is globally sorted and rendered with one indirect draw,
-//! so overlapping instances have point-level depth order instead of relying on
+//! All Gaussian instances append into one per-view transient workset. The
+//! workset is globally sorted and rendered with one indirect draw, so
+//! overlapping instances have point-level depth order instead of relying on
 //! instance bounds. Source pages remain independently resident and instances
-//! retain their own transforms and appearance settings during preprocess.
+//! retain their own transforms and appearance encodings during preprocess.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -59,7 +59,8 @@ use crate::settings::GaussianStreamingSettings;
 #[cfg(feature = "rdg_bench_support")]
 use crate::settings::GaussianVisibleWorksetDiagnostics;
 use crate::settings::{
-    GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+    GaussianCompositingDomain, GaussianResidencyPolicy, GaussianResidencyStats,
+    GaussianWorksetPolicy, GaussianWorksetStats,
 };
 use crate::visual_picker::{
     VisualPickCoverage, VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickResult,
@@ -73,17 +74,15 @@ use myth_assets::gaussian_stream::{
 #[cfg(feature = "3dgs-sog")]
 use myth_assets::loaders::streamed_sog::{StreamedSogLeaf, StreamedSogRange, StreamedSogRangeId};
 use myth_resources::GaussianCloudHandle;
-use myth_resources::gaussian_splat::gaussian_source_to_render_local_transform;
 #[cfg(test)]
 use myth_resources::gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianCloud, GaussianShTable,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianCloud, GaussianShTable, GaussianSourceBasis,
 };
 use myth_resources::gaussian_splat::{
-    GaussianAsset, GaussianLegacyPage, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
-    GaussianPageEncoding, GaussianPageId, GaussianSHCoefficients, GaussianSogV2Page,
-    GaussianSourcePageKey, GaussianSplat, Splat2D,
+    GaussianAppearanceEncoding, GaussianAsset, GaussianLegacyPage, GaussianPackedV1Page,
+    GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId,
+    GaussianSHCoefficients, GaussianSogV2Page, GaussianSourcePageKey, GaussianSplat, Splat2D,
 };
-use myth_resources::image::ColorSpace;
 use myth_scene::{
     NodeHandle, RenderCamera, Scene, SceneHit, SceneHitDomain, SceneHitQuality, SceneHitSource,
 };
@@ -149,12 +148,12 @@ struct GpuRenderSettings {
     mip_splatting: u32,
     kernel_size: f32,
     scene_extent: f32,
-    color_space_flag: u32,
-    opacity_compensation: f32,
+    appearance_encoding_flag: u32,
+    compositing_domain_flag: u32,
     pick_token: u32,
     active_splat_capacity: u32,
     total_splats: u32,
-    _pad1: [u32; 2],
+    _pad2: [u32; 2],
     model_matrix: [f32; 16],
     model_inv_matrix: [f32; 16],
 }
@@ -504,7 +503,7 @@ fn view_workset_device_capacity_for_limits(
 
     while low < high {
         let candidate = low + (high - low).div_ceil(2);
-        let layout = sort_config.buffer_layout(candidate as usize);
+        let layout = GaussianSortConfig::buffer_layout(candidate as usize);
         let key_bytes =
             (layout.key_capacity as u64).saturating_mul(std::mem::size_of::<u32>() as u64);
         let internal_bytes =
@@ -572,215 +571,57 @@ fn adjusted_streaming_budget_scale(current: f32, optimal: u64, budget: u64) -> f
 }
 
 #[cfg(feature = "3dgs-sog")]
-fn allocate_streaming_domain_budgets(
-    optimal: [u64; 2],
-    device_caps: [u64; 2],
-    total_budget: u64,
-) -> [u64; 2] {
-    let active = [optimal[0] > 0, optimal[1] > 0];
-    match active {
-        [false, false] => [0, 0],
-        [true, false] => [total_budget.max(1).min(device_caps[0]), 0],
-        [false, true] => [0, total_budget.max(1).min(device_caps[1])],
-        [true, true] => {
-            let total = total_budget
-                .max(2)
-                .min(device_caps[0].saturating_add(device_caps[1]));
-            let weight_total = u128::from(optimal[0]).saturating_add(u128::from(optimal[1]));
-            let proportional = (u128::from(total) * u128::from(optimal[0]) / weight_total) as u64;
-            let mut first = proportional.clamp(1, device_caps[0]);
-            let mut second = total.saturating_sub(first).clamp(1, device_caps[1]);
-            first = total.saturating_sub(second).clamp(1, device_caps[0]);
-            second = total.saturating_sub(first).clamp(1, device_caps[1]);
-            [first, second]
-        }
-    }
-}
-
-/// Distributes a hard application cap across the two compatibility worksets.
-///
-/// Unlike the streaming planner, this final sampling boundary may assign zero
-/// splats to one domain when the requested cap is smaller than the number of
-/// active domains. That is necessary for `scene_splat_budget` to remain a true
-/// upper bound even for static-only or mixed-colour scenes.
-#[cfg(feature = "3dgs-sog")]
-fn allocate_workset_domain_capacities(
-    candidates: [u64; 2],
-    device_caps: [u64; 2],
-    total_budget: u64,
-    preferred_domain: usize,
-) -> [u64; 2] {
-    debug_assert!(preferred_domain < 2);
-    let caps = [
-        candidates[0].min(device_caps[0]),
-        candidates[1].min(device_caps[1]),
-    ];
-    let available = caps[0].saturating_add(caps[1]);
-    let total = total_budget.min(available);
-    if total == available {
-        return caps;
-    }
-    if total == 0 || available == 0 {
-        return [0; 2];
-    }
-
-    let active = [caps[0] != 0, caps[1] != 0];
-    if active[0] && active[1] && total == 1 {
-        let selected = if active[preferred_domain] {
-            preferred_domain
-        } else {
-            1 - preferred_domain
-        };
-        let mut allocation = [0; 2];
-        allocation[selected] = 1;
-        return allocation;
-    }
-    if !active[0] {
-        return [0, total.min(caps[1])];
-    }
-    if !active[1] {
-        return [total.min(caps[0]), 0];
-    }
-
-    // Once the hard cap can represent both active compatibility domains,
-    // reserve one splat for each before distributing the remainder. This
-    // avoids starving a small domain through proportional rounding.
-    let mut first = 1;
-    let mut second = 1;
-    let remaining_budget = total - 2;
-    let remaining_caps = [caps[0] - 1, caps[1] - 1];
-    let weight_total = u128::from(candidates[0]).saturating_add(u128::from(candidates[1]));
-    let weighted_first = u128::from(remaining_budget) * u128::from(candidates[0]);
-    let proportional_first =
-        u64::try_from(weighted_first.saturating_add(weight_total / 2) / weight_total)
-            .expect("Gaussian workset budget share exceeds u64");
-    let first_share = proportional_first.min(remaining_caps[0]);
-    let second_share = remaining_budget
-        .saturating_sub(first_share)
-        .min(remaining_caps[1]);
-    first += first_share;
-    second += second_share;
-    let mut remaining = total.saturating_sub(first).saturating_sub(second);
-    let first_extra = remaining.min(caps[0].saturating_sub(first));
-    first += first_extra;
-    remaining -= first_extra;
-    second += remaining.min(caps[1].saturating_sub(second));
-    debug_assert_eq!(first.saturating_add(second), total);
-    [first, second]
-}
-
-#[cfg(feature = "3dgs-sog")]
 struct StreamedWorksetPlanningResult {
-    plans: Vec<Option<GaussianStreamingPlan>>,
-    next_budget_scales: [f32; 2],
-    budget_scale_update_mask: u8,
+    plans: Vec<GaussianStreamingPlan>,
+    next_budget_scale: f32,
+    budget_scale_update: bool,
 }
 
-/// Plans each color-space workset against its own physical capacity. A global
-/// application cap is first distributed by distance-optimal demand, then each
-/// domain performs the existing whole-level balancing independently. This
-/// prevents the capacity of one compatibility domain from masking overflow in
-/// the other.
+/// Plans one view-domain workset against its physical and application caps.
 #[cfg(feature = "3dgs-sog")]
 fn plan_streamed_sog_workset_lods(
     inputs: &[GaussianStreamingSceneInput<'_>],
-    input_domains: &[usize],
-    static_splat_counts: [u64; 2],
-    device_capacities: [u64; 2],
+    fixed_splat_count: u64,
+    device_capacity: u64,
     policy: GaussianStreamingPolicy,
-    budget_scales: [f32; 2],
+    budget_scale: f32,
 ) -> Result<StreamedWorksetPlanningResult, GaussianStreamingPolicyError> {
-    debug_assert_eq!(inputs.len(), input_domains.len());
-    let mut domain_indices: [Vec<usize>; 2] = std::array::from_fn(|_| Vec::new());
-    for (input_index, &domain) in input_domains.iter().enumerate() {
-        domain_indices[domain].push(input_index);
-    }
-
-    let scaled_policies = [
-        scaled_streaming_policy(policy, budget_scales[0]),
-        scaled_streaming_policy(policy, budget_scales[1]),
-    ];
-    let mut optimal_counts = [0_u64; 2];
-    for domain in 0..2 {
-        if domain_indices[domain].is_empty() {
-            continue;
-        }
-        let domain_inputs = domain_indices[domain]
-            .iter()
-            .map(|&index| inputs[index])
-            .collect::<Vec<_>>();
-        let distance_policy = GaussianStreamingPolicy {
-            splat_budget: 0,
-            ..scaled_policies[domain]
-        };
-        optimal_counts[domain] = plan_streamed_sog_scene_lods(&domain_inputs, 0, distance_policy)?
-            .streaming_splat_count();
-    }
-
-    let device_stream_caps = [
-        device_capacities[0]
-            .saturating_sub(static_splat_counts[0])
-            .max(1),
-        device_capacities[1]
-            .saturating_sub(static_splat_counts[1])
-            .max(1),
-    ];
-    let stream_budgets = if policy.splat_budget == 0 {
-        device_stream_caps
-    } else {
-        let total_static = static_splat_counts[0].saturating_add(static_splat_counts[1]);
-        allocate_streaming_domain_budgets(
-            optimal_counts,
-            device_stream_caps,
-            policy.splat_budget.saturating_sub(total_static).max(1),
-        )
+    let scaled_policy = scaled_streaming_policy(policy, budget_scale);
+    let distance_policy = GaussianStreamingPolicy {
+        splat_budget: 0,
+        ..scaled_policy
     };
-
-    let mut plans = vec![None; inputs.len()];
-    let mut next_budget_scales = budget_scales;
-    let mut budget_scale_update_mask = 0_u8;
-    for domain in 0..2 {
-        if domain_indices[domain].is_empty() {
-            continue;
-        }
-        let domain_inputs = domain_indices[domain]
-            .iter()
-            .map(|&index| inputs[index])
-            .collect::<Vec<_>>();
-        let domain_policy = GaussianStreamingPolicy {
-            splat_budget: static_splat_counts[domain].saturating_add(stream_budgets[domain]),
-            ..scaled_policies[domain]
-        };
-        let domain_plan = plan_streamed_sog_scene_lods(
-            &domain_inputs,
-            static_splat_counts[domain],
-            domain_policy,
-        )?;
-        let budget_satisfied = domain_plan.budget_satisfied();
-        for (&input_index, plan) in domain_indices[domain]
-            .iter()
-            .zip(domain_plan.into_instances())
-        {
-            plans[input_index] = Some(plan);
-        }
-        // A complete coarsest LOD is the indivisible forward-progress floor.
-        // Once that floor itself exceeds the capacity, changing the distance
-        // scale cannot reduce the selected count; freezing the controller
-        // avoids a pointless ten-frame drift toward its clamp.
-        if budget_satisfied {
-            next_budget_scales[domain] = adjusted_streaming_budget_scale(
-                budget_scales[domain],
-                optimal_counts[domain],
-                stream_budgets[domain],
-            );
-            budget_scale_update_mask |= 1 << domain;
-        }
-    }
+    let optimal_count =
+        plan_streamed_sog_scene_lods(inputs, 0, distance_policy)?.streaming_splat_count();
+    let device_stream_cap = device_capacity.saturating_sub(fixed_splat_count).max(1);
+    let stream_budget = if policy.splat_budget == 0 {
+        device_stream_cap
+    } else {
+        policy
+            .splat_budget
+            .saturating_sub(fixed_splat_count)
+            .max(1)
+            .min(device_stream_cap)
+    };
+    let workset_policy = GaussianStreamingPolicy {
+        splat_budget: fixed_splat_count.saturating_add(stream_budget),
+        ..scaled_policy
+    };
+    let scene_plan = plan_streamed_sog_scene_lods(inputs, fixed_splat_count, workset_policy)?;
+    let budget_satisfied = scene_plan.budget_satisfied();
+    let plans = scene_plan.into_instances();
+    // A complete coarsest LOD is the indivisible forward-progress floor. Once
+    // it exceeds capacity, freeze the controller instead of drifting to clamp.
+    let next_budget_scale = if budget_satisfied {
+        adjusted_streaming_budget_scale(budget_scale, optimal_count, stream_budget)
+    } else {
+        budget_scale
+    };
 
     Ok(StreamedWorksetPlanningResult {
         plans,
-        next_budget_scales,
-        budget_scale_update_mask,
+        next_budget_scale,
+        budget_scale_update: budget_satisfied,
     })
 }
 
@@ -822,12 +663,12 @@ fn dispatch_source_page<'a>(
 #[cfg(feature = "3dgs-sog")]
 fn streamed_instance_view(
     model_matrix: Mat4,
+    source_to_render_local: Mat4,
     camera: &RenderCamera,
 ) -> Option<(Mat4, GaussianStreamingView)> {
-    // The preprocess shader maps original COLMAP/SOG coordinates with
-    // `(x, -y, -z)` before applying the scene-node transform. LOD distance and
-    // leaf culling must use exactly the same source-to-world transform.
-    let source_to_world = model_matrix * Mat4::from(gaussian_source_to_render_local_transform());
+    // LOD distance and leaf culling must use the same asset-owned source basis
+    // that is baked into the effective preprocess model matrix.
+    let source_to_world = model_matrix * source_to_render_local;
     let determinant = source_to_world.determinant();
     if !source_to_world.is_finite() || !determinant.is_finite() || determinant.abs() <= 1e-12 {
         return None;
@@ -1304,12 +1145,13 @@ struct GaussianInstancePlan {
     mip_splatting: bool,
     kernel_size: f32,
     scene_extent: f32,
-    color_space_flag: u32,
-    opacity_compensation: f32,
-    model_matrix: [f32; 16],
+    appearance_encoding_flag: u32,
+    compositing_domain_flag: u32,
+    source_to_world: [f32; 16],
+    node_model_signature: [u32; 16],
 }
 
-/// One camera-dependent, compatibility-homogeneous projected-splat domain.
+/// One camera-dependent projected-splat domain.
 ///
 /// Source pages from every referenced instance append into the same buffers;
 /// consequently `active_capacity` is a view-workset cap, not a per-instance
@@ -1317,20 +1159,12 @@ struct GaussianInstancePlan {
 /// screen-space projection and camera-dependent SH colour.
 #[derive(Clone, Copy)]
 struct GaussianViewWorksetPlan {
-    color_space_flag: u32,
     candidate_count: u64,
     device_capacity: u32,
     active_capacity: u32,
     instance_plan_start: u32,
     instance_plan_count: u32,
     sort_layout: SortBufferLayout,
-}
-
-fn composite_color_space_flag(worksets: &[GaussianViewWorksetPlan], fallback: u32) -> u32 {
-    worksets
-        .iter()
-        .find(|workset| workset.active_capacity != 0)
-        .map_or(fallback, |workset| workset.color_space_flag)
 }
 
 #[derive(Clone, Copy)]
@@ -1412,15 +1246,15 @@ struct StreamedEvaluationCache {
 #[derive(Debug, Default)]
 struct StreamedSceneEvaluationState {
     instance_keys: FxHashSet<StreamedGaussianInstanceKey>,
-    static_splat_counts: [u64; 2],
-    environment_splat_counts: [u64; 2],
+    static_splat_count: u64,
+    environment_splat_count: u64,
     last_seen_epoch: u64,
 }
 
 #[cfg(feature = "3dgs-sog")]
 #[derive(Clone, Copy, Debug)]
 struct StreamedBudgetScaleState {
-    scales: [f32; 2],
+    scale: f32,
     last_seen_epoch: u64,
 }
 
@@ -1428,7 +1262,7 @@ struct StreamedBudgetScaleState {
 impl Default for StreamedBudgetScaleState {
     fn default() -> Self {
         Self {
-            scales: [1.0; 2],
+            scale: 1.0,
             last_seen_epoch: 0,
         }
     }
@@ -1463,24 +1297,14 @@ struct OrderedGaussianPlan {
     streamed_pages: Option<Vec<StreamedPagePlan>>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct GaussianWorksetDomainStats {
-    candidates: u64,
-    selected: u64,
-    capacity: u64,
-    radix_padding: u64,
-    dropped: u64,
-}
-
 /// Submission-transactional CPU telemetry for one rendered view.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GaussianWorksetSubmission {
     stats: GaussianWorksetStats,
-    domains: [GaussianWorksetDomainStats; 2],
     #[cfg(feature = "3dgs-sog")]
-    next_budget_scales: [f32; 2],
+    next_budget_scale: f32,
     #[cfg(feature = "3dgs-sog")]
-    budget_scale_update_mask: u8,
+    budget_scale_update: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1794,14 +1618,10 @@ impl GaussianWorksetCommitHandle {
         let mut state = self.state.lock();
         state.stats = submission.stats;
         #[cfg(feature = "3dgs-sog")]
-        if submission.budget_scale_update_mask != 0 {
+        if submission.budget_scale_update {
             let key = (submission.stats.scene_id, submission.stats.camera_id);
             let scale_state = state.streamed_budget_scales.entry(key).or_default();
-            for domain in 0..2 {
-                if submission.budget_scale_update_mask & (1 << domain) != 0 {
-                    scale_state.scales[domain] = submission.next_budget_scales[domain];
-                }
-            }
+            scale_state.scale = submission.next_budget_scale;
             scale_state.last_seen_epoch = submission.stats.submitted_frame;
         }
     }
@@ -1810,7 +1630,7 @@ impl GaussianWorksetCommitHandle {
 #[cfg(feature = "rdg_bench_support")]
 const GAUSSIAN_VISIBLE_READBACK_SLOTS: usize = 4;
 #[cfg(feature = "rdg_bench_support")]
-const GAUSSIAN_VISIBLE_READBACK_WORKSETS: usize = 2;
+const GAUSSIAN_VISIBLE_READBACK_WORKSETS: usize = 1;
 #[cfg(feature = "rdg_bench_support")]
 const GAUSSIAN_VISIBLE_READBACK_SIZE: u64 =
     (GAUSSIAN_VISIBLE_READBACK_WORKSETS * std::mem::size_of::<u32>()) as u64;
@@ -2022,11 +1842,10 @@ impl GaussianWorksetSubmission {
                 camera_id,
                 ..GaussianWorksetStats::default()
             },
-            domains: [GaussianWorksetDomainStats::default(); 2],
             #[cfg(feature = "3dgs-sog")]
-            next_budget_scales: [1.0; 2],
+            next_budget_scale: 1.0,
             #[cfg(feature = "3dgs-sog")]
-            budget_scale_update_mask: 0,
+            budget_scale_update: false,
         }
     }
 
@@ -2035,51 +1854,31 @@ impl GaussianWorksetSubmission {
         scene_id: u32,
         camera_id: u128,
         worksets: &[GaussianViewWorksetPlan],
-        #[cfg(feature = "3dgs-sog")] next_budget_scales: [f32; 2],
-        #[cfg(feature = "3dgs-sog")] budget_scale_update_mask: u8,
+        #[cfg(feature = "3dgs-sog")] next_budget_scale: f32,
+        #[cfg(feature = "3dgs-sog")] budget_scale_update: bool,
     ) -> Self {
+        debug_assert!(
+            worksets.len() <= 1,
+            "the Gaussian path submits at most one view-domain workset"
+        );
         let mut submission = Self::empty(submitted_frame, scene_id, camera_id);
         #[cfg(feature = "3dgs-sog")]
         {
-            submission.next_budget_scales = next_budget_scales;
-            submission.budget_scale_update_mask = budget_scale_update_mask;
+            submission.next_budget_scale = next_budget_scale;
+            submission.budget_scale_update = budget_scale_update;
         }
 
         submission.stats.workset_count =
             u32::try_from(worksets.len()).expect("Gaussian view-workset count exceeds u32");
-        for workset in worksets {
-            let domain = &mut submission.domains[workset.color_space_flag as usize];
+        if let Some(workset) = worksets.first() {
             let selected = u64::from(workset.active_capacity);
-            let capacity = u64::from(workset.device_capacity);
-            let dropped = workset.candidate_count.saturating_sub(selected);
-            domain.candidates = domain.candidates.saturating_add(workset.candidate_count);
-            domain.selected = domain.selected.saturating_add(selected);
-            domain.capacity = domain.capacity.saturating_add(capacity);
+            submission.stats.candidate_splats = workset.candidate_count;
+            submission.stats.selected_splats = selected;
+            submission.stats.capacity_splats = u64::from(workset.device_capacity);
             // The portable sorter allocates exact key ranges and bounds-checks
             // inactive lanes in its final workgroup, so it has no padded slots.
-            domain.dropped = domain.dropped.saturating_add(dropped);
-        }
-        for domain in submission.domains {
-            submission.stats.candidate_splats = submission
-                .stats
-                .candidate_splats
-                .saturating_add(domain.candidates);
-            submission.stats.selected_splats = submission
-                .stats
-                .selected_splats
-                .saturating_add(domain.selected);
-            submission.stats.capacity_splats = submission
-                .stats
-                .capacity_splats
-                .saturating_add(domain.capacity);
-            submission.stats.radix_sort_padding_splats = submission
-                .stats
-                .radix_sort_padding_splats
-                .saturating_add(domain.radix_padding);
-            submission.stats.dropped_splats = submission
-                .stats
-                .dropped_splats
-                .saturating_add(domain.dropped);
+            submission.stats.radix_sort_padding_splats = 0;
+            submission.stats.dropped_splats = workset.candidate_count.saturating_sub(selected);
         }
         submission
     }
@@ -2097,7 +1896,7 @@ pub(crate) struct GaussianExtract {
     worksets: Vec<GaussianViewWorksetPlan>,
     plans: Vec<GaussianInstancePlan>,
     page_plans: Vec<GaussianPageDispatchPlan>,
-    composite_settings: GpuCompositeSettings,
+    compositing_domain: GaussianCompositingDomain,
     sort_config: GaussianSortConfig,
     page_dispatch_stride: u64,
     workset_submission: GaussianWorksetSubmission,
@@ -2146,7 +1945,7 @@ pub(crate) struct GaussianSnapshot<'a> {
     worksets: &'a [GaussianViewWorksetPlan],
     plans: &'a [GaussianInstancePlan],
     page_plans: &'a [GaussianPageDispatchPlan],
-    composite_settings: GpuCompositeSettings,
+    compositing_domain: GaussianCompositingDomain,
     sort_config: GaussianSortConfig,
     page_dispatch_stride: u64,
     global_state_key: GlobalStateKey,
@@ -2540,6 +2339,20 @@ fn matrix_signature(matrix: Mat4) -> [u32; 16] {
     matrix.to_cols_array().map(f32::to_bits)
 }
 
+const fn appearance_encoding_flag(encoding: GaussianAppearanceEncoding) -> u32 {
+    match encoding {
+        GaussianAppearanceEncoding::Gamma22 => 0,
+        GaussianAppearanceEncoding::Linear => 1,
+    }
+}
+
+const fn compositing_domain_flag(domain: GaussianCompositingDomain) -> u32 {
+    match domain {
+        GaussianCompositingDomain::ReferenceEncoded => 0,
+        GaussianCompositingDomain::LinearLight => 1,
+    }
+}
+
 struct GaussianCompositeResources {
     pipeline: Option<RenderPipelineId>,
     pipeline_key: Option<GaussianCompositePipelineKey>,
@@ -2551,9 +2364,9 @@ pub struct GaussianSplattingFeature {
     render: GaussianRenderResources,
     picker: GaussianVisualPicker,
     composite: GaussianCompositeResources,
-    mixed_color_space_warned: bool,
     // Queue-submission transactional mailbox, not a parallel splat-work lock.
     submitted_worksets: Arc<Mutex<GaussianSubmittedWorksetState>>,
+    compositing_domain: GaussianCompositingDomain,
     workset_policy: GaussianWorksetPolicy,
     workset_policy_warning_emitted: bool,
     #[cfg(feature = "rdg_bench_support")]
@@ -2615,8 +2428,8 @@ impl GaussianSplattingFeature {
                 pipeline_key: None,
                 composite_layout: None,
             },
-            mixed_color_space_warned: false,
             submitted_worksets: Arc::new(Mutex::new(GaussianSubmittedWorksetState::default())),
+            compositing_domain: GaussianCompositingDomain::default(),
             workset_policy: GaussianWorksetPolicy::default(),
             workset_policy_warning_emitted: false,
             #[cfg(feature = "rdg_bench_support")]
@@ -2637,9 +2450,11 @@ impl GaussianSplattingFeature {
     pub(crate) fn with_runtime_policies(
         device: &wgpu::Device,
         residency: GaussianResidencyPolicy,
+        compositing_domain: GaussianCompositingDomain,
         workset: GaussianWorksetPolicy,
     ) -> Self {
         let mut feature = Self::with_residency_policy(residency);
+        feature.set_compositing_domain(compositing_domain);
         feature.set_workset_policy(device, workset);
         feature
     }
@@ -2649,10 +2464,12 @@ impl GaussianSplattingFeature {
     pub(crate) fn with_policies(
         device: &wgpu::Device,
         residency: GaussianResidencyPolicy,
+        compositing_domain: GaussianCompositingDomain,
         workset: GaussianWorksetPolicy,
         streaming: GaussianStreamingSettings,
     ) -> Self {
-        let mut feature = Self::with_runtime_policies(device, residency, workset);
+        let mut feature =
+            Self::with_runtime_policies(device, residency, compositing_domain, workset);
         feature.set_streaming_policy(streaming);
         feature
     }
@@ -2695,7 +2512,7 @@ impl GaussianSplattingFeature {
         #[cfg(feature = "3dgs-sog")]
         let scene_evaluation_key = (scene.scene_id, camera.camera_id);
         #[cfg(feature = "3dgs-sog")]
-        let mut next_budget_scales = {
+        let mut next_budget_scale = {
             let mut submitted_worksets = self.submitted_worksets.lock();
             submitted_worksets
                 .streamed_budget_scales
@@ -2708,10 +2525,10 @@ impl GaussianSplattingFeature {
                 .get(&scene_evaluation_key)
                 .copied()
                 .unwrap_or_default()
-                .scales
+                .scale
         };
         #[cfg(feature = "3dgs-sog")]
-        let mut budget_scale_update_mask = 0_u8;
+        let mut budget_scale_update = false;
 
         let sort_config = GaussianSortConfig::for_device(device);
         let mut frame_assets = Vec::new();
@@ -2720,7 +2537,7 @@ impl GaussianSplattingFeature {
         #[cfg(feature = "3dgs-sog")]
         let mut pending_streamed = Vec::new();
         #[cfg(feature = "3dgs-sog")]
-        let mut static_candidate_counts = [0_u64; 2];
+        let mut static_candidate_count = 0_u64;
 
         for instance in scene.gaussian_instances() {
             if !instance.visible {
@@ -2803,9 +2620,11 @@ impl GaussianSplattingFeature {
 
             #[cfg(feature = "3dgs-sog")]
             if let Some(snapshot) = frame_assets[asset_index as usize].stream.as_ref() {
-                let Some((source_to_world, view)) =
-                    streamed_instance_view(instance.world_matrix, camera)
-                else {
+                let Some((source_to_world, view)) = streamed_instance_view(
+                    instance.world_matrix,
+                    Mat4::from(cloud.source_to_render_local_transform()),
+                    camera,
+                ) else {
                     continue;
                 };
                 let local_center = cloud.center();
@@ -2832,19 +2651,15 @@ impl GaussianSplattingFeature {
             let settings = cloud.settings();
             let model_matrix = instance.world_matrix;
             let source_to_world =
-                model_matrix * Mat4::from(gaussian_source_to_render_local_transform());
+                model_matrix * Mat4::from(cloud.source_to_render_local_transform());
             let local_center = cloud.center();
             let world_center = Vec3A::from(source_to_world.transform_point3(local_center));
             let distance_sq = camera.position.distance_squared(world_center);
-            let color_space_flag = match settings.color_space {
-                ColorSpace::Linear => 0,
-                ColorSpace::Srgb => 1,
-            };
+            let appearance_encoding_flag = appearance_encoding_flag(settings.appearance_encoding);
             #[cfg(feature = "3dgs-sog")]
             {
-                static_candidate_counts[color_space_flag as usize] = static_candidate_counts
-                    [color_space_flag as usize]
-                    .saturating_add(u64::from(num_points));
+                static_candidate_count =
+                    static_candidate_count.saturating_add(u64::from(num_points));
             }
 
             ordered_plans.push(OrderedGaussianPlan {
@@ -2855,7 +2670,7 @@ impl GaussianSplattingFeature {
                     handle: cloud_handle,
                     pick_token: 0,
                     num_points,
-                    // Assigned from the complete compatibility workset.
+                    // Assigned from the complete view workset.
                     active_capacity: 0,
                     page_plan_start: 0,
                     page_plan_count: 0,
@@ -2863,9 +2678,10 @@ impl GaussianSplattingFeature {
                     mip_splatting: settings.mip_splatting,
                     kernel_size: settings.kernel_size,
                     scene_extent: cloud.scene_extent().max(1e-5),
-                    color_space_flag,
-                    opacity_compensation: settings.opacity_compensation,
-                    model_matrix: model_matrix.to_cols_array(),
+                    appearance_encoding_flag,
+                    compositing_domain_flag: compositing_domain_flag(self.compositing_domain),
+                    source_to_world: source_to_world.to_cols_array(),
+                    node_model_signature: matrix_signature(model_matrix),
                 },
                 distance_sq,
                 #[cfg(feature = "3dgs-sog")]
@@ -2875,49 +2691,39 @@ impl GaussianSplattingFeature {
 
         #[cfg(feature = "3dgs-sog")]
         {
-            // Static candidates occupy their compatibility workset before
-            // streamed LODs. Keep the two domains separate: summing device
-            // capacities would let one color space overflow while the other
-            // remains empty.
+            // Static candidates occupy the single view-domain workset before
+            // streamed LODs.
             let device_capacity = u64::from(view_workset_device_capacity(
                 device,
                 sort_config,
                 self.workset_policy.max_active_splats,
             ));
             // The environment payload is rendered once per streamed instance
-            // but intentionally sits outside the logical LOD budget. Reserve
-            // its decoded size from the physical workset before choosing leaf
-            // LODs, otherwise the leaf planner can fill the device and force a
-            // second, permanent sampling pass as soon as the environment is
-            // published.
-            let mut environment_candidate_counts = [0_u64; 2];
+            // and cannot change LOD. Count it together with static splats as
+            // fixed occupancy so leaf selection respects both the physical
+            // workset capacity and the application scene budget.
+            let mut environment_candidate_count = 0_u64;
             for pending in &pending_streamed {
                 let frame_cloud = &frame_assets[pending.asset_index as usize];
                 let snapshot = frame_cloud
                     .stream
                     .as_ref()
                     .expect("pending streamed instance lost its frame snapshot");
-                let domain = match frame_cloud.asset.settings().color_space {
-                    ColorSpace::Linear => 0,
-                    ColorSpace::Srgb => 1,
-                };
                 if let Some(environment) = snapshot.payload(GaussianStreamPayloadId::Environment) {
-                    environment_candidate_counts[domain] = environment_candidate_counts[domain]
-                        .saturating_add(environment.range_count());
+                    environment_candidate_count =
+                        environment_candidate_count.saturating_add(environment.range_count());
                 }
             }
-            let device_capacities = [
-                device_capacity.saturating_sub(environment_candidate_counts[0]),
-                device_capacity.saturating_sub(environment_candidate_counts[1]),
-            ];
+            let fixed_candidate_count =
+                static_candidate_count.saturating_add(environment_candidate_count);
             let current_instance_keys: FxHashSet<_> =
                 pending_streamed.iter().map(|pending| pending.key).collect();
             let scene_changed =
                 self.streamed_scenes
                     .get(&scene_evaluation_key)
                     .is_none_or(|cached| {
-                        cached.static_splat_counts != static_candidate_counts
-                            || cached.environment_splat_counts != environment_candidate_counts
+                        cached.static_splat_count != static_candidate_count
+                            || cached.environment_splat_count != environment_candidate_count
                             || cached.instance_keys != current_instance_keys
                     });
             let camera_position = Vec3::from(camera.position);
@@ -2969,29 +2775,17 @@ impl GaussianSplattingFeature {
                         }
                     })
                     .collect::<Vec<_>>();
-                let input_domains = pending_streamed
-                    .iter()
-                    .map(|pending| {
-                        let metadata = &frame_assets[pending.asset_index as usize].asset;
-                        match metadata.settings().color_space {
-                            ColorSpace::Linear => 0,
-                            ColorSpace::Srgb => 1,
-                        }
-                    })
-                    .collect::<Vec<_>>();
                 match plan_streamed_sog_workset_lods(
                     &inputs,
-                    &input_domains,
-                    static_candidate_counts,
-                    device_capacities,
+                    fixed_candidate_count,
+                    device_capacity,
                     self.streaming_policy,
-                    next_budget_scales,
+                    next_budget_scale,
                 ) {
                     Ok(scene_plan) => {
-                        next_budget_scales = scene_plan.next_budget_scales;
-                        budget_scale_update_mask = scene_plan.budget_scale_update_mask;
+                        next_budget_scale = scene_plan.next_budget_scale;
+                        budget_scale_update = scene_plan.budget_scale_update;
                         for (pending, plan) in pending_streamed.iter().zip(scene_plan.plans) {
-                            let plan = plan.expect("streamed workset planner omitted an input");
                             let frame_cloud = &frame_assets[pending.asset_index as usize];
                             let snapshot = frame_cloud
                                 .stream
@@ -3036,8 +2830,8 @@ impl GaussianSplattingFeature {
                             scene_evaluation_key,
                             StreamedSceneEvaluationState {
                                 instance_keys: current_instance_keys,
-                                static_splat_counts: static_candidate_counts,
-                                environment_splat_counts: environment_candidate_counts,
+                                static_splat_count: static_candidate_count,
+                                environment_splat_count: environment_candidate_count,
                                 last_seen_epoch: frame_epoch,
                             },
                         );
@@ -3051,8 +2845,8 @@ impl GaussianSplattingFeature {
                     scene_evaluation_key,
                     StreamedSceneEvaluationState {
                         instance_keys: current_instance_keys,
-                        static_splat_counts: static_candidate_counts,
-                        environment_splat_counts: environment_candidate_counts,
+                        static_splat_count: static_candidate_count,
+                        environment_splat_count: environment_candidate_count,
                         last_seen_epoch: frame_epoch,
                     },
                 );
@@ -3244,7 +3038,7 @@ impl GaussianSplattingFeature {
                         handle: frame_cloud.handle,
                         pick_token: 0,
                         num_points,
-                        // Assigned from the complete compatibility workset.
+                        // Assigned from the complete view workset.
                         active_capacity: 0,
                         page_plan_start: 0,
                         page_plan_count: 0,
@@ -3252,13 +3046,12 @@ impl GaussianSplattingFeature {
                         mip_splatting: settings.mip_splatting,
                         kernel_size: settings.kernel_size,
                         scene_extent: metadata.scene_extent().max(1e-5),
-                        color_space_flag: match settings.color_space {
-                            ColorSpace::Linear => 0,
-                            ColorSpace::Srgb => 1,
-                        },
-                        opacity_compensation: settings.opacity_compensation,
-                        // Shader performs the source `(x,-y,-z)` transform.
-                        model_matrix: pending.model_matrix.to_cols_array(),
+                        appearance_encoding_flag: appearance_encoding_flag(
+                            settings.appearance_encoding,
+                        ),
+                        compositing_domain_flag: compositing_domain_flag(self.compositing_domain),
+                        source_to_world: pending.source_to_world.to_cols_array(),
+                        node_model_signature: matrix_signature(pending.model_matrix),
                     },
                     distance_sq: pending.distance_sq,
                     streamed_pages: Some(streamed_pages),
@@ -3289,28 +3082,6 @@ impl GaussianSplattingFeature {
             return None;
         }
 
-        let first_color_space = ordered_plans[0].plan.color_space_flag;
-        let mixed_color_space = ordered_plans
-            .iter()
-            .any(|ordered| ordered.plan.color_space_flag != first_color_space);
-        if mixed_color_space && !self.mixed_color_space_warned {
-            log::warn!(
-                "Gaussian splatting accumulation expects a consistent cloud color space; mixed clouds are globally sorted only within compatible color-space worksets and composite using the nearest active workset's color space"
-            );
-            self.mixed_color_space_warned = true;
-        }
-
-        // Keep the nearest workset first. Composite uses the first workset
-        // that survives the hard application cap; `sort_by_key` is stable,
-        // retaining near-to-far instance order inside each compatibility
-        // group.
-        ordered_plans.sort_by_key(|ordered| {
-            (
-                u8::from(ordered.plan.color_space_flag != first_color_space),
-                ordered.plan.color_space_flag,
-            )
-        });
-
         if let Some(sample) = pick_sample {
             for ordered in &mut ordered_plans {
                 let frame_cloud = &frame_assets[ordered.plan.asset_index as usize];
@@ -3320,54 +3091,37 @@ impl GaussianSplattingFeature {
                     version: frame_cloud.version,
                     identity: frame_cloud.identity,
                     source_identity: frame_cloud.asset.source_identity(),
-                    model_signature: matrix_signature(Mat4::from_cols_array(
-                        &ordered.plan.model_matrix,
-                    )),
+                    model_signature: ordered.plan.node_model_signature,
                 });
             }
         }
 
-        let mut compatibility_candidate_counts = [0_u64; 2];
-        for ordered in &ordered_plans {
-            let color_index = ordered.plan.color_space_flag as usize;
-            compatibility_candidate_counts[color_index] = compatibility_candidate_counts
-                [color_index]
-                .checked_add(u64::from(ordered.plan.num_points))
-                .expect("Gaussian compatibility-workset candidate count overflowed u64");
-        }
+        let candidate_count = ordered_plans
+            .iter()
+            .try_fold(0_u64, |total, ordered| {
+                total.checked_add(u64::from(ordered.plan.num_points))
+            })
+            .expect("Gaussian view-workset candidate count overflowed u64");
         let device_capacity = u64::from(view_workset_device_capacity(
             device,
             sort_config,
             self.workset_policy.max_active_splats,
         ));
-        let compatibility_device_capacities = [device_capacity; 2];
         #[cfg(feature = "3dgs-sog")]
-        let compatibility_active_capacities = if self.streaming_policy.splat_budget == 0 {
-            [
-                compatibility_candidate_counts[0].min(device_capacity),
-                compatibility_candidate_counts[1].min(device_capacity),
-            ]
+        let active_capacity = if self.streaming_policy.splat_budget == 0 {
+            candidate_count.min(device_capacity)
         } else {
-            allocate_workset_domain_capacities(
-                compatibility_candidate_counts,
-                compatibility_device_capacities,
-                self.streaming_policy.splat_budget,
-                first_color_space as usize,
-            )
+            candidate_count
+                .min(device_capacity)
+                .min(self.streaming_policy.splat_budget)
         };
         #[cfg(not(feature = "3dgs-sog"))]
-        let compatibility_active_capacities = [
-            compatibility_candidate_counts[0].min(device_capacity),
-            compatibility_candidate_counts[1].min(device_capacity),
-        ];
+        let active_capacity = candidate_count.min(device_capacity);
+        let active_capacity =
+            u32::try_from(active_capacity).expect("Gaussian view-workset capacity exceeds u32");
         for ordered in &ordered_plans {
-            let color_index = ordered.plan.color_space_flag as usize;
-            let active_capacity = u32::try_from(compatibility_active_capacities[color_index])
-                .expect("Gaussian compatibility-workset capacity exceeds u32");
             let frame_cloud = &mut frame_assets[ordered.plan.asset_index as usize];
-            if frame_cloud.batched
-                && compatibility_candidate_counts[color_index] > u64::from(active_capacity)
-            {
+            if frame_cloud.batched && candidate_count > u64::from(active_capacity) {
                 // The whole-asset path may only dispatch a fully selected
                 // source. Fall back to the original bounded pages for this
                 // view, and recompute both upload priority and table reuse from
@@ -3388,214 +3142,180 @@ impl GaussianSplattingFeature {
         let mut worksets = Vec::new();
         let mut plans = Vec::with_capacity(ordered_plans.len());
         let mut page_plans = Vec::new();
-        let mut ordered_plans = ordered_plans.into_iter().peekable();
-        while let Some(color_space_flag) = ordered_plans
-            .peek()
-            .map(|ordered| ordered.plan.color_space_flag)
-        {
-            let compatibility_candidate_count =
-                compatibility_candidate_counts[color_space_flag as usize];
-            let compatibility_active_capacity =
-                u32::try_from(compatibility_active_capacities[color_space_flag as usize])
-                    .expect("Gaussian compatibility-workset capacity exceeds u32");
-            let workset_index =
-                u32::try_from(worksets.len()).expect("Gaussian view-workset count exceeds u32");
-            let instance_plan_start =
+        let workset_index = 0;
+        let instance_plan_start = 0;
+        let workset_page_start = 0;
+        for ordered in ordered_plans {
+            let mut plan = ordered.plan;
+            plan.workset_index = workset_index;
+            let instance_plan_index =
                 u32::try_from(plans.len()).expect("Gaussian instance plan count exceeds u32");
-            let workset_page_start = page_plans.len();
-            let mut candidate_count = 0_u64;
+            plan.page_plan_start =
+                u32::try_from(page_plans.len()).expect("Gaussian page plan count exceeds u32");
 
-            while ordered_plans
-                .peek()
-                .is_some_and(|ordered| ordered.plan.color_space_flag == color_space_flag)
-            {
-                let ordered = ordered_plans
-                    .next()
-                    .expect("peeked Gaussian instance plan vanished");
-                let mut plan = ordered.plan;
-                plan.workset_index = workset_index;
-                let instance_plan_index =
-                    u32::try_from(plans.len()).expect("Gaussian instance plan count exceeds u32");
-                plan.page_plan_start =
-                    u32::try_from(page_plans.len()).expect("Gaussian page plan count exceeds u32");
-
-                #[cfg(feature = "3dgs-sog")]
-                if let Some(streamed_pages) = ordered.streamed_pages {
-                    let mut selection_offset = 0_u64;
-                    for page in streamed_pages {
-                        page_plans.push(GaussianPageDispatchPlan {
-                            instance_plan_index,
-                            asset_index: plan.asset_index,
-                            frame_page_index: page.page_index,
-                            stream_payload_index: page.payload_index,
-                            source_page_key: page.source_page_key,
-                            batched: false,
-                            source_kind: page.source_kind,
-                            point_count: page.point_count,
-                            source_start: page.source_start,
-                            source_count: page.source_count,
-                            selection_offset,
-                            // Reassigned across the complete view workset below.
-                            selected_count: page.source_count,
-                        });
-                        selection_offset = selection_offset
-                            .checked_add(u64::from(page.source_count))
-                            .expect("Gaussian streamed selection offset overflowed u64");
-                    }
-                    debug_assert_eq!(selection_offset, u64::from(plan.num_points));
-                    plan.page_plan_count = u32::try_from(page_plans.len())
-                        .expect("Gaussian page plan count exceeds u32")
-                        - plan.page_plan_start;
-                    candidate_count = candidate_count
-                        .checked_add(u64::from(plan.num_points))
-                        .expect("Gaussian view-workset candidate count overflowed u64");
-                    plans.push(plan);
-                    continue;
-                }
-
-                let asset = &frame_assets[plan.asset_index as usize].asset;
-                // A whole-asset dispatch is safe only when no global workset
-                // sampling is required. Sampled pages rely on the shader's
-                // <=65,536-point overflow bound, while a batched asset may be
-                // millions of points.
-                if frame_assets[plan.asset_index as usize].batched {
+            #[cfg(feature = "3dgs-sog")]
+            if let Some(streamed_pages) = ordered.streamed_pages {
+                let mut selection_offset = 0_u64;
+                for page in streamed_pages {
                     page_plans.push(GaussianPageDispatchPlan {
                         instance_plan_index,
                         asset_index: plan.asset_index,
-                        frame_page_index: 0,
-                        #[cfg(feature = "3dgs-sog")]
-                        stream_payload_index: 0,
-                        source_page_key: BATCHED_STATIC_PAGE_ID.into(),
-                        batched: true,
-                        source_kind: GaussianSourceKind::MythPackedV1,
-                        point_count: plan.num_points,
-                        source_start: 0,
-                        source_count: plan.num_points,
-                        selection_offset: 0,
-                        selected_count: plan.num_points,
+                        frame_page_index: page.page_index,
+                        stream_payload_index: page.payload_index,
+                        source_page_key: page.source_page_key,
+                        batched: false,
+                        source_kind: page.source_kind,
+                        point_count: page.point_count,
+                        source_start: page.source_start,
+                        source_count: page.source_count,
+                        selection_offset,
+                        // Reassigned across the complete view workset below.
+                        selected_count: page.source_count,
                     });
-                } else {
-                    let model_matrix = Mat4::from_cols_array(&plan.model_matrix);
-                    let source_to_world =
-                        model_matrix * Mat4::from(gaussian_source_to_render_local_transform());
-                    let mut append_page = |page_index: usize, page: &GaussianPage| {
-                        let point_count = u32::try_from(page.point_count())
-                            .expect("Gaussian page point count exceeds u32");
-                        page_plans.push(GaussianPageDispatchPlan {
-                            instance_plan_index,
-                            asset_index: plan.asset_index,
-                            frame_page_index: u32::try_from(page_index)
-                                .expect("Gaussian page index exceeds u32"),
-                            #[cfg(feature = "3dgs-sog")]
-                            stream_payload_index: 0,
-                            source_page_key: page.id().into(),
-                            batched: false,
-                            source_kind: gaussian_source_kind(page),
-                            point_count,
-                            source_start: 0,
-                            source_count: point_count,
-                            selection_offset: page.point_offset(),
-                            selected_count: point_count,
-                        });
-                    };
-                    if frame_assets[plan.asset_index as usize].fully_resident {
-                        for (page_index, page) in asset.pages().iter().enumerate() {
-                            append_page(page_index, page);
-                        }
-                    } else {
-                        let mut page_order: Vec<_> = asset
-                            .pages()
-                            .iter()
-                            .enumerate()
-                            .map(|(page_index, page)| {
-                                let local = page.aabb_min() * 0.5 + page.aabb_max() * 0.5;
-                                let distance = camera.position.distance_squared(Vec3A::from(
-                                    source_to_world.transform_point3(local),
-                                ));
-                                (page_index, distance)
-                            })
-                            .collect();
-                        page_order.sort_unstable_by(|left, right| {
-                            left.1
-                                .total_cmp(&right.1)
-                                .then_with(|| left.0.cmp(&right.0))
-                        });
-                        for (page_index, _) in page_order {
-                            append_page(page_index, &asset.pages()[page_index]);
-                        }
-                    }
+                    selection_offset = selection_offset
+                        .checked_add(u64::from(page.source_count))
+                        .expect("Gaussian streamed selection offset overflowed u64");
                 }
+                debug_assert_eq!(selection_offset, u64::from(plan.num_points));
                 plan.page_plan_count = u32::try_from(page_plans.len())
                     .expect("Gaussian page plan count exceeds u32")
                     - plan.page_plan_start;
-                candidate_count = candidate_count
-                    .checked_add(u64::from(plan.num_points))
-                    .expect("Gaussian view-workset candidate count overflowed u64");
                 plans.push(plan);
+                continue;
             }
 
-            let instance_plan_end = plans.len();
-            debug_assert_eq!(candidate_count, compatibility_candidate_count);
-            let active_capacity = compatibility_active_capacity;
-            let mut instance_offset = 0_u64;
-            let mut selected_total = 0_u64;
-            for instance in &mut plans[instance_plan_start as usize..instance_plan_end] {
-                let page_start = instance.page_plan_start as usize;
-                let page_end = page_start + instance.page_plan_count as usize;
-                let mut instance_selected = 0_u64;
-                for page in &mut page_plans[page_start..page_end] {
-                    page.selected_count = page_active_splat_count(
-                        instance_offset
-                            .checked_add(page.selection_offset)
-                            .expect("Gaussian global selection offset overflowed u64"),
-                        page.source_count,
-                        candidate_count,
-                        active_capacity,
-                    );
-                    assert!(
-                        !page.batched || page.selected_count == page.source_count,
-                        "a batched Gaussian dispatch must never enter the sampled-page shader path"
-                    );
-                    instance_selected = instance_selected
-                        .checked_add(u64::from(page.selected_count))
-                        .expect("Gaussian instance selected count overflowed u64");
+            let asset = &frame_assets[plan.asset_index as usize].asset;
+            // A whole-asset dispatch is safe only when no global workset
+            // sampling is required. Sampled pages rely on the shader's
+            // <=65,536-point overflow bound, while a batched asset may be
+            // millions of points.
+            if frame_assets[plan.asset_index as usize].batched {
+                page_plans.push(GaussianPageDispatchPlan {
+                    instance_plan_index,
+                    asset_index: plan.asset_index,
+                    frame_page_index: 0,
+                    #[cfg(feature = "3dgs-sog")]
+                    stream_payload_index: 0,
+                    source_page_key: BATCHED_STATIC_PAGE_ID.into(),
+                    batched: true,
+                    source_kind: GaussianSourceKind::MythPackedV1,
+                    point_count: plan.num_points,
+                    source_start: 0,
+                    source_count: plan.num_points,
+                    selection_offset: 0,
+                    selected_count: plan.num_points,
+                });
+            } else {
+                let source_to_world = Mat4::from_cols_array(&plan.source_to_world);
+                let mut append_page = |page_index: usize, page: &GaussianPage| {
+                    let point_count = u32::try_from(page.point_count())
+                        .expect("Gaussian page point count exceeds u32");
+                    page_plans.push(GaussianPageDispatchPlan {
+                        instance_plan_index,
+                        asset_index: plan.asset_index,
+                        frame_page_index: u32::try_from(page_index)
+                            .expect("Gaussian page index exceeds u32"),
+                        #[cfg(feature = "3dgs-sog")]
+                        stream_payload_index: 0,
+                        source_page_key: page.id().into(),
+                        batched: false,
+                        source_kind: gaussian_source_kind(page),
+                        point_count,
+                        source_start: 0,
+                        source_count: point_count,
+                        selection_offset: page.point_offset(),
+                        selected_count: point_count,
+                    });
+                };
+                if frame_assets[plan.asset_index as usize].fully_resident {
+                    for (page_index, page) in asset.pages().iter().enumerate() {
+                        append_page(page_index, page);
+                    }
+                } else {
+                    let mut page_order: Vec<_> = asset
+                        .pages()
+                        .iter()
+                        .enumerate()
+                        .map(|(page_index, page)| {
+                            let local = page.aabb_min() * 0.5 + page.aabb_max() * 0.5;
+                            let distance = camera.position.distance_squared(Vec3A::from(
+                                source_to_world.transform_point3(local),
+                            ));
+                            (page_index, distance)
+                        })
+                        .collect();
+                    page_order.sort_unstable_by(|left, right| {
+                        left.1
+                            .total_cmp(&right.1)
+                            .then_with(|| left.0.cmp(&right.0))
+                    });
+                    for (page_index, _) in page_order {
+                        append_page(page_index, &asset.pages()[page_index]);
+                    }
                 }
-                instance.active_capacity = u32::try_from(instance_selected)
-                    .expect("Gaussian instance selected count exceeds u32");
-                selected_total = selected_total
-                    .checked_add(instance_selected)
-                    .expect("Gaussian view-workset selected count overflowed u64");
-                instance_offset = instance_offset
-                    .checked_add(u64::from(instance.num_points))
-                    .expect("Gaussian instance prefix overflowed u64");
             }
-            debug_assert_eq!(instance_offset, candidate_count);
-            debug_assert_eq!(selected_total, u64::from(active_capacity));
-            debug_assert_eq!(
-                page_plans[workset_page_start..]
-                    .iter()
-                    .map(|page| u64::from(page.source_count))
-                    .sum::<u64>(),
-                candidate_count
-            );
-
-            let sort_layout = GaussianSortConfig::buffer_layout(active_capacity as usize);
-            validate_sort_layout(device, sort_layout);
-            worksets.push(GaussianViewWorksetPlan {
-                color_space_flag,
-                candidate_count,
-                device_capacity: u32::try_from(
-                    compatibility_device_capacities[color_space_flag as usize],
-                )
-                .expect("Gaussian device workset capacity exceeds u32"),
-                active_capacity,
-                instance_plan_start,
-                instance_plan_count: u32::try_from(instance_plan_end)
-                    .expect("Gaussian instance plan count exceeds u32")
-                    - instance_plan_start,
-                sort_layout,
-            });
+            plan.page_plan_count = u32::try_from(page_plans.len())
+                .expect("Gaussian page plan count exceeds u32")
+                - plan.page_plan_start;
+            plans.push(plan);
         }
+
+        let instance_plan_end = plans.len();
+        let mut instance_offset = 0_u64;
+        let mut selected_total = 0_u64;
+        for instance in &mut plans[instance_plan_start as usize..instance_plan_end] {
+            let page_start = instance.page_plan_start as usize;
+            let page_end = page_start + instance.page_plan_count as usize;
+            let mut instance_selected = 0_u64;
+            for page in &mut page_plans[page_start..page_end] {
+                page.selected_count = page_active_splat_count(
+                    instance_offset
+                        .checked_add(page.selection_offset)
+                        .expect("Gaussian global selection offset overflowed u64"),
+                    page.source_count,
+                    candidate_count,
+                    active_capacity,
+                );
+                assert!(
+                    !page.batched || page.selected_count == page.source_count,
+                    "a batched Gaussian dispatch must never enter the sampled-page shader path"
+                );
+                instance_selected = instance_selected
+                    .checked_add(u64::from(page.selected_count))
+                    .expect("Gaussian instance selected count overflowed u64");
+            }
+            instance.active_capacity = u32::try_from(instance_selected)
+                .expect("Gaussian instance selected count exceeds u32");
+            selected_total = selected_total
+                .checked_add(instance_selected)
+                .expect("Gaussian view-workset selected count overflowed u64");
+            instance_offset = instance_offset
+                .checked_add(u64::from(instance.num_points))
+                .expect("Gaussian instance prefix overflowed u64");
+        }
+        debug_assert_eq!(instance_offset, candidate_count);
+        debug_assert_eq!(selected_total, u64::from(active_capacity));
+        debug_assert_eq!(
+            page_plans[workset_page_start..]
+                .iter()
+                .map(|page| u64::from(page.source_count))
+                .sum::<u64>(),
+            candidate_count
+        );
+
+        let sort_layout = GaussianSortConfig::buffer_layout(active_capacity as usize);
+        validate_sort_layout(device, sort_layout);
+        worksets.push(GaussianViewWorksetPlan {
+            candidate_count,
+            device_capacity: u32::try_from(device_capacity)
+                .expect("Gaussian device workset capacity exceeds u32"),
+            active_capacity,
+            instance_plan_start,
+            instance_plan_count: u32::try_from(instance_plan_end)
+                .expect("Gaussian instance plan count exceeds u32")
+                - instance_plan_start,
+            sort_layout,
+        });
 
         let workset_submission = GaussianWorksetSubmission::from_worksets(
             frame_epoch,
@@ -3603,9 +3323,9 @@ impl GaussianSplattingFeature {
             camera.camera_id,
             &worksets,
             #[cfg(feature = "3dgs-sog")]
-            next_budget_scales,
+            next_budget_scale,
             #[cfg(feature = "3dgs-sog")]
-            budget_scale_update_mask,
+            budget_scale_update,
         );
         #[cfg(feature = "rdg_bench_support")]
         let visible_sample = self.visible_readback.as_ref().and_then(|recorder| {
@@ -3614,15 +3334,12 @@ impl GaussianSplattingFeature {
                 workset_submission.stats,
             )
         });
-        let composite_color_space = composite_color_space_flag(&worksets, first_color_space);
         Some(GaussianExtract {
             assets: frame_assets,
             worksets,
             plans,
             page_plans,
-            composite_settings: GpuCompositeSettings {
-                flags: [composite_color_space, 0, 0, 0],
-            },
+            compositing_domain: self.compositing_domain,
             sort_config,
             page_dispatch_stride: align_up(
                 GPU_PAGE_DISPATCH_SIZE,
@@ -3667,7 +3384,7 @@ impl GaussianSplattingFeature {
             worksets,
             plans,
             page_plans,
-            composite_settings: extract.composite_settings,
+            compositing_domain: extract.compositing_domain,
             sort_config: extract.sort_config,
             page_dispatch_stride: extract.page_dispatch_stride,
             global_state_key,
@@ -3694,6 +3411,13 @@ impl GaussianSplattingFeature {
         self.compute
             .residency
             .set_policy(ResolvedGaussianResidencyPolicy::from(policy));
+    }
+
+    /// Changes the view-wide Gaussian accumulation domain. Source residency
+    /// and workset capacity are unaffected; the next frame converts every
+    /// visible asset into the selected domain before the shared global sort.
+    pub(crate) fn set_compositing_domain(&mut self, domain: GaussianCompositingDomain) {
+        self.compositing_domain = domain;
     }
 
     /// Applies a validated per-view workset limit. A zero runtime value keeps
@@ -4601,21 +4325,21 @@ impl GaussianComputeResources {
 
     #[must_use]
     fn render_settings(plan: GaussianInstancePlan) -> GpuRenderSettings {
-        let model_matrix = Mat4::from_cols_array(&plan.model_matrix);
+        let source_to_world = Mat4::from_cols_array(&plan.source_to_world);
         GpuRenderSettings {
             gaussian_scaling: 1.0,
             max_sh_deg: plan.sh_degree,
             mip_splatting: u32::from(plan.mip_splatting),
             kernel_size: plan.kernel_size,
             scene_extent: plan.scene_extent,
-            color_space_flag: plan.color_space_flag,
-            opacity_compensation: plan.opacity_compensation,
+            appearance_encoding_flag: plan.appearance_encoding_flag,
+            compositing_domain_flag: plan.compositing_domain_flag,
             pick_token: plan.pick_token,
             active_splat_capacity: plan.active_capacity,
             total_splats: plan.num_points,
-            _pad1: [0; 2],
-            model_matrix: plan.model_matrix,
-            model_inv_matrix: model_matrix.inverse().to_cols_array(),
+            _pad2: [0; 2],
+            model_matrix: plan.source_to_world,
+            model_inv_matrix: source_to_world.inverse().to_cols_array(),
         }
     }
 }
@@ -4951,11 +4675,7 @@ impl GaussianSplattingFeature {
                 debug_assert!(u64::from(plan.active_capacity) <= plan.candidate_count);
                 let instance_start = plan.instance_plan_start as usize;
                 let instance_end = instance_start + plan.instance_plan_count as usize;
-                debug_assert!(
-                    snapshot.plans[instance_start..instance_end]
-                        .iter()
-                        .all(|instance| instance.color_space_flag == plan.color_space_flag)
-                );
+                debug_assert!(instance_start < instance_end);
                 let upload_count = usize::try_from(plan.active_capacity.max(1))
                     .expect("Gaussian point count exceeds usize capacity");
                 let sort_key_buffer_size =
@@ -5258,7 +4978,14 @@ impl GaussianSplattingFeature {
                     pipeline: None,
                     msaa_samples: ctx.frame_config.msaa_samples,
                     color_format: ctx.frame_config.hdr_format,
-                    settings: snapshot.composite_settings,
+                    settings: GpuCompositeSettings {
+                        flags: [
+                            compositing_domain_flag(snapshot.compositing_domain),
+                            0,
+                            0,
+                            0,
+                        ],
+                    },
                     accumulation_tex: gs_accumulation,
                     composite_settings_buf: composite_settings,
                     color_target: color_out,
@@ -6204,31 +5931,6 @@ mod tests {
     }
 
     #[test]
-    fn composite_uses_the_nearest_workset_that_survives_the_hard_cap() {
-        let workset = |color_space_flag, active_capacity| GaussianViewWorksetPlan {
-            color_space_flag,
-            candidate_count: 100,
-            device_capacity: 100,
-            active_capacity,
-            instance_plan_start: 0,
-            instance_plan_count: 1,
-            sort_layout: SortBufferLayout::for_key_count(active_capacity as usize),
-        };
-
-        let nearest_srgb_is_capped_out = [workset(1, 0), workset(0, 1)];
-        assert_eq!(
-            composite_color_space_flag(&nearest_srgb_is_capped_out, 1),
-            0
-        );
-
-        let nearest_srgb_is_active = [workset(1, 1), workset(0, 0)];
-        assert_eq!(composite_color_space_flag(&nearest_srgb_is_active, 0), 1);
-
-        let no_active_workset = [workset(1, 0), workset(0, 0)];
-        assert_eq!(composite_color_space_flag(&no_active_workset, 1), 1);
-    }
-
-    #[test]
     fn sort_layout_builds_hierarchical_scan_scratch() {
         let layout = SortBufferLayout::for_key_count(310_920);
         assert_eq!(layout.key_capacity, 310_920);
@@ -6536,10 +6238,10 @@ mod tests {
             aabb_min: Vec3::splat(-0.5),
             aabb_max: Vec3::splat(0.5),
             center: Vec3::ZERO,
+            source_basis: GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
             mip_splatting: false,
             kernel_size: 0.3,
-            color_space: ColorSpace::Linear,
-            opacity_compensation: 1.0,
+            appearance_encoding: GaussianAppearanceEncoding::Linear,
         })
         .unwrap()
     }
@@ -6601,7 +6303,7 @@ mod tests {
     #[test]
     fn workset_capacity_rejects_a_radix_layout_that_exceeds_device_limits() {
         let sort_config = GaussianSortConfig;
-        let minimum_layout = sort_config.buffer_layout(1);
+        let minimum_layout = GaussianSortConfig::buffer_layout(1);
         let minimum_internal_bytes =
             (minimum_layout.internal_buffer_words * std::mem::size_of::<u32>()) as u64;
         assert!(
@@ -6630,37 +6332,11 @@ mod tests {
 
     #[cfg(feature = "3dgs-sog")]
     #[test]
-    fn streamed_budget_controller_has_a_dead_zone_and_respects_domain_caps() {
+    fn streamed_budget_controller_has_a_dead_zone_and_respects_workset_cap() {
         assert!((adjusted_streaming_budget_scale(1.0, 60, 100) - 1.0).abs() < f32::EPSILON);
         assert!((adjusted_streaming_budget_scale(1.0, 140, 100) - 1.0).abs() < f32::EPSILON);
         assert!(adjusted_streaming_budget_scale(1.0, 59, 100) > 1.0);
         assert!(adjusted_streaming_budget_scale(1.0, 141, 100) < 1.0);
-
-        assert_eq!(
-            allocate_streaming_domain_budgets([900, 100], [300, 800], 500),
-            [300, 200],
-            "one compatibility domain must not borrow the other's device capacity"
-        );
-        assert_eq!(
-            allocate_workset_domain_capacities([900, 400], [300, 800], 500, 0),
-            [300, 200],
-            "the final static-plus-streamed workset must enforce the app cap"
-        );
-        assert_eq!(
-            allocate_workset_domain_capacities([900, 100], [300, 800], 1, 0),
-            [1, 0],
-            "a one-splat hard cap must prefer the nearest compatibility domain"
-        );
-        assert_eq!(
-            allocate_workset_domain_capacities([900, 100], [300, 800], 1, 1),
-            [0, 1],
-            "the nearest domain may be sRGB rather than the fixed first index"
-        );
-        assert_eq!(
-            allocate_workset_domain_capacities([999, 1], [999, 1], 2, 0),
-            [1, 1],
-            "a budget large enough for both active domains must not starve the smaller one"
-        );
 
         let manifest = myth_assets::loaders::parse_streamed_sog_manifest(
             br#"{
@@ -6691,24 +6367,26 @@ mod tests {
             },
             visible_leaves: &visible,
         }];
-        let floor_plan = plan_streamed_sog_workset_lods(
+        let floor_plan =
+            plan_streamed_sog_workset_lods(&inputs, 0, 1, GaussianStreamingPolicy::default(), 1.0)
+                .unwrap();
+        assert_eq!(floor_plan.plans[0].streaming_splat_count(), 20);
+        assert!(!floor_plan.budget_scale_update);
+        assert_eq!(floor_plan.next_budget_scale, 1.0);
+
+        let fixed_occupancy_plan = plan_streamed_sog_workset_lods(
             &inputs,
-            &[0],
-            [0; 2],
-            [1; 2],
-            GaussianStreamingPolicy::default(),
-            [1.0; 2],
+            60,
+            200,
+            GaussianStreamingPolicy {
+                splat_budget: 100,
+                ..GaussianStreamingPolicy::default()
+            },
+            1.0,
         )
         .unwrap();
-        assert_eq!(
-            floor_plan.plans[0]
-                .as_ref()
-                .unwrap()
-                .streaming_splat_count(),
-            20
-        );
-        assert_eq!(floor_plan.budget_scale_update_mask, 0);
-        assert_eq!(floor_plan.next_budget_scales, [1.0; 2]);
+        assert_eq!(fixed_occupancy_plan.plans[0].streaming_splat_count(), 20);
+        assert!(fixed_occupancy_plan.budget_scale_update);
     }
 
     #[cfg(feature = "3dgs-sog")]
@@ -6812,9 +6490,10 @@ mod tests {
             mip_splatting: false,
             kernel_size: 0.3,
             scene_extent: 1.0,
-            color_space_flag: 0,
-            opacity_compensation: 1.0,
-            model_matrix: Mat4::IDENTITY.to_cols_array(),
+            appearance_encoding_flag: 1,
+            compositing_domain_flag: 1,
+            source_to_world: Mat4::IDENTITY.to_cols_array(),
+            node_model_signature: matrix_signature(Mat4::IDENTITY),
         };
         let mut feature = GaussianSplattingFeature::new();
 
@@ -6845,7 +6524,6 @@ mod tests {
             );
             let plans = arena.alloc_slice_copy(&[plan]);
             let worksets = arena.alloc_slice_copy(&[GaussianViewWorksetPlan {
-                color_space_flag: 0,
                 candidate_count: 1,
                 device_capacity: 1,
                 active_capacity: 1,
@@ -6873,7 +6551,7 @@ mod tests {
                 worksets,
                 plans,
                 page_plans,
-                composite_settings: GpuCompositeSettings { flags: [0; 4] },
+                compositing_domain: GaussianCompositingDomain::LinearLight,
                 sort_config,
                 page_dispatch_stride: 256,
                 global_state_key: GlobalStateKey::new(1, 1),

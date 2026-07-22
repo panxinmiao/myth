@@ -18,7 +18,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 #[cfg(target_arch = "wasm32")]
 use myth::assets::{asset_diagnostic_for_log, asset_source_for_log, validate_http_asset_source};
 use myth::prelude::*;
-use myth::{GaussianAsset, GaussianCloudHandle, VoxelCollisionHandle};
+use myth::{
+    GaussianAsset, GaussianCloudHandle, SpzLoadOptions, SpzUntaggedSourceFrame,
+    VoxelCollisionHandle,
+};
 use myth_dev_utils::FpsCounter;
 use myth_egui::{UiPass, UiPassNode, egui};
 #[cfg(target_arch = "wasm32")]
@@ -117,11 +120,24 @@ impl CloudFormat {
             .and_then(Self::from_name)
     }
 
-    fn load_from_source(self, assets: &AssetServer, source: String) -> GaussianCloudHandle {
+    fn load_from_source(
+        self,
+        assets: &AssetServer,
+        source: String,
+        spz_untagged_source_frame: SpzUntaggedSourceFrame,
+    ) -> GaussianCloudHandle {
         match self {
             Self::Npz => assets.load_gaussian_npz(source),
             Self::Ply => assets.load_gaussian_ply(source),
-            Self::Spz => assets.load_gaussian_spz(source),
+            Self::Spz => {
+                log_spz_source_frame(&source, spz_untagged_source_frame);
+                assets.load_gaussian_spz_with_options(
+                    source,
+                    SpzLoadOptions {
+                        untagged_source_frame: spz_untagged_source_frame,
+                    },
+                )
+            }
             Self::Sog => assets.load_gaussian_sog(source),
         }
     }
@@ -131,15 +147,36 @@ impl CloudFormat {
         self,
         assets: &AssetServer,
         data: Vec<u8>,
+        spz_untagged_source_frame: SpzUntaggedSourceFrame,
     ) -> myth::Result<GaussianCloudHandle> {
         let cloud = match self {
             Self::Npz => myth::load_gaussian_npz(Cursor::new(data))?,
             Self::Ply => myth::load_gaussian_ply(Cursor::new(data))?,
-            Self::Spz => myth::load_gaussian_spz(Cursor::new(data))?,
+            Self::Spz => myth::load_gaussian_spz_with_options(
+                Cursor::new(data),
+                SpzLoadOptions {
+                    untagged_source_frame: spz_untagged_source_frame,
+                },
+            )?,
             Self::Sog => myth::load_gaussian_sog(Cursor::new(data))?,
         };
         Ok(assets.gaussian_clouds.add(cloud))
     }
+}
+
+const fn spz_source_frame_key(frame: SpzUntaggedSourceFrame) -> &'static str {
+    match frame {
+        SpzUntaggedSourceFrame::OfficialRub => "official-rub",
+        SpzUntaggedSourceFrame::SplatTransformRawRdf => "splat-transform-raw-rdf",
+    }
+}
+
+fn log_spz_source_frame(source: &str, frame: SpzUntaggedSourceFrame) {
+    log::info!(
+        "Loading SPZ '{}' with explicit untagged source frame '{}'",
+        source_filename(source),
+        spz_source_frame_key(frame)
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,12 +362,14 @@ enum ViewerEvent {
     CloudPathSelected {
         request_id: u64,
         path: PathBuf,
+        spz_untagged_source_frame: SpzUntaggedSourceFrame,
     },
     #[cfg(target_arch = "wasm32")]
     CloudBytesSelected {
         request_id: u64,
         name: String,
         data: Vec<u8>,
+        spz_untagged_source_frame: SpzUntaggedSourceFrame,
     },
     #[cfg(target_arch = "wasm32")]
     CloudQueued {
@@ -378,6 +417,7 @@ struct GaussianSplattingDemo {
     controls: OrbitControls,
     fps_counter: FpsCounter,
     runtime_preset: GaussianRuntimePreset,
+    spz_untagged_source_frame: SpzUntaggedSourceFrame,
     cloud_node: NodeHandle,
     active_cloud: GaussianCloudHandle,
     event_tx: Sender<ViewerEvent>,
@@ -448,15 +488,27 @@ impl AppHandler for GaussianSplattingDemo {
         let scene = engine.scene_manager.create_active();
         let default_path = format!("{ASSET_PATH}3dgs/{DEFAULT_CLOUD_NAME}");
         #[cfg(target_arch = "wasm32")]
-        let initial_web_cloud = web_launch_sources()
+        let initial_web_launch = web_launch_sources();
+        #[cfg(target_arch = "wasm32")]
+        let initial_spz_untagged_source_frame = initial_web_launch.as_ref().map_or_else(
+            |_| SpzUntaggedSourceFrame::default(),
+            |launch| launch.spz_frame,
+        );
+        #[cfg(target_arch = "wasm32")]
+        let initial_web_cloud = initial_web_launch
+            .as_ref()
             .ok()
-            .and_then(|launch| launch.content)
+            .and_then(|launch| launch.content.clone())
             .and_then(|content| CloudFormat::from_name(&content).map(|format| (content, format)));
         #[cfg(target_arch = "wasm32")]
         let (initial_cloud_source, initial_cloud_name, cloud_handle) =
             if let Some((content, format)) = initial_web_cloud {
                 let name = source_filename(&content).to_string();
-                let handle = format.load_from_source(&engine.assets, content.clone());
+                let handle = format.load_from_source(
+                    &engine.assets,
+                    content.clone(),
+                    initial_spz_untagged_source_frame,
+                );
                 (content, name, handle)
             } else {
                 let handle = engine.assets.load_gaussian_npz(default_path.clone());
@@ -487,6 +539,10 @@ impl AppHandler for GaussianSplattingDemo {
             controls: OrbitControls::new(camera_pos, target),
             fps_counter: FpsCounter::new(),
             runtime_preset: GaussianRuntimePreset::Balanced,
+            #[cfg(target_arch = "wasm32")]
+            spz_untagged_source_frame: initial_spz_untagged_source_frame,
+            #[cfg(not(target_arch = "wasm32"))]
+            spz_untagged_source_frame: SpzUntaggedSourceFrame::default(),
             cloud_node,
             active_cloud: cloud_handle,
             event_tx,
@@ -1185,6 +1241,7 @@ impl GaussianSplattingDemo {
                 return;
             }
         };
+        self.spz_untagged_source_frame = launch.spz_frame;
 
         if let Some(content) = launch.content {
             let already_queued = content == self.web_content_source && self.pending_cloud.is_some();
@@ -1193,7 +1250,8 @@ impl GaussianSplattingDemo {
                 let name = source_filename(&content).to_string();
                 let request_id = self.start_cloud_request(assets, name.clone());
                 if let Some(format) = CloudFormat::from_name(&content) {
-                    let handle = format.load_from_source(assets, content);
+                    let handle =
+                        format.load_from_source(assets, content, self.spz_untagged_source_frame);
                     self.begin_loading_cloud(assets, request_id, name, handle);
                 } else {
                     let error = "content must end in .npz, .ply, .spz, .sog, or lod-meta.json";
@@ -1229,6 +1287,7 @@ impl GaussianSplattingDemo {
                 "event": "launch",
                 "content": content,
                 "voxel": voxel,
+                "spz_frame": spz_source_frame_key(self.spz_untagged_source_frame),
             })
         );
     }
@@ -1591,12 +1650,19 @@ impl GaussianSplattingDemo {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
                 #[cfg(not(target_arch = "wasm32"))]
-                ViewerEvent::CloudPathSelected { request_id, path } => {
+                ViewerEvent::CloudPathSelected {
+                    request_id,
+                    path,
+                    spz_untagged_source_frame,
+                } => {
                     if self.cloud_request == Some(request_id) {
                         let name = display_name_from_path(&path);
                         if let Some(format) = CloudFormat::from_path(&path) {
-                            let handle = format
-                                .load_from_source(assets, path.to_string_lossy().into_owned());
+                            let handle = format.load_from_source(
+                                assets,
+                                path.to_string_lossy().into_owned(),
+                                spz_untagged_source_frame,
+                            );
                             self.begin_loading_cloud(assets, request_id, name, handle);
                         } else {
                             let error =
@@ -1610,12 +1676,20 @@ impl GaussianSplattingDemo {
                     request_id,
                     name,
                     data,
+                    spz_untagged_source_frame,
                 } => {
                     if self.cloud_request == Some(request_id) {
                         let assets = assets.clone();
                         let tx = self.event_tx.clone();
                         execute_future(async move {
-                            send_cloud_from_bytes(name, data, &assets, &tx, request_id);
+                            send_cloud_from_bytes(
+                                name,
+                                data,
+                                &assets,
+                                &tx,
+                                request_id,
+                                spz_untagged_source_frame,
+                            );
                         });
                     }
                 }
@@ -1788,7 +1862,7 @@ impl GaussianSplattingDemo {
         if cloud_changed {
             assets.gaussian_clouds.remove(previous_cloud);
         }
-        let target = myth::gaussian_source_to_render_local_point(asset.center());
+        let target = asset.source_to_render_local_point(asset.center());
         let radius = asset.scene_extent().max(0.1);
         let camera_position = target + Vec3::new(0.0, radius * 0.15, radius * 2.8);
         if let Some(camera_node) = scene.active_camera {
@@ -2256,6 +2330,33 @@ impl GaussianSplattingDemo {
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.label("Bundled startup cloud: examples/assets/3dgs/point_cloud.npz");
+                let previous_spz_frame = self.spz_untagged_source_frame;
+                egui::ComboBox::from_label("Untagged SPZ source frame")
+                    .selected_text(match self.spz_untagged_source_frame {
+                        SpzUntaggedSourceFrame::OfficialRub => "Official RUB",
+                        SpzUntaggedSourceFrame::SplatTransformRawRdf => {
+                            "SplatTransform raw RDF"
+                        }
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.spz_untagged_source_frame,
+                            SpzUntaggedSourceFrame::OfficialRub,
+                            "Official RUB",
+                        );
+                        ui.selectable_value(
+                            &mut self.spz_untagged_source_frame,
+                            SpzUntaggedSourceFrame::SplatTransformRawRdf,
+                            "SplatTransform raw RDF",
+                        );
+                    });
+                if self.spz_untagged_source_frame != previous_spz_frame {
+                    log::info!(
+                        "Untagged SPZ source frame set to '{}' for subsequent loads",
+                        spz_source_frame_key(self.spz_untagged_source_frame)
+                    );
+                }
+                ui.weak("Used only when an SPZ file has no concrete coordinate-system tag.");
                 if ui.button(CLOUD_PICKER_LABEL).clicked() {
                     self.open_cloud_file(assets);
                 }
@@ -2464,6 +2565,9 @@ impl GaussianSplattingDemo {
                 {
                     ui.label("URL launch: ?content=<asset URL>&voxel=<sidecar URL>.");
                     ui.label(
+                        "Untagged SPZ: &spz-frame=official-rub (default) or splat-transform-raw-rdf.",
+                    );
+                    ui.label(
                         "URL sidecars accept .voxel.json/.voxel.bin pairs or .voxel.zip; the browser file picker remains ZIP-only.",
                     );
                 }
@@ -2489,6 +2593,7 @@ impl GaussianSplattingDemo {
 
     fn open_cloud_file(&mut self, assets: &AssetServer) {
         let request_id = self.start_cloud_request(assets, "file selection".to_string());
+        let spz_untagged_source_frame = self.spz_untagged_source_frame;
         let tx = self.event_tx.clone();
         execute_future(async move {
             let file = rfd::AsyncFileDialog::new()
@@ -2504,6 +2609,7 @@ impl GaussianSplattingDemo {
                 let _ = tx.send(ViewerEvent::CloudPathSelected {
                     request_id,
                     path: file_handle.path().to_path_buf(),
+                    spz_untagged_source_frame,
                 });
             }
             #[cfg(target_arch = "wasm32")]
@@ -2514,6 +2620,7 @@ impl GaussianSplattingDemo {
                     request_id,
                     name,
                     data,
+                    spz_untagged_source_frame,
                 });
             }
         });
@@ -2615,8 +2722,16 @@ impl GaussianSplattingDemo {
                 });
             } else {
                 let request_id = self.start_cloud_request(&assets, name.clone());
+                let spz_untagged_source_frame = self.spz_untagged_source_frame;
                 execute_future(async move {
-                    send_cloud_from_bytes(name, data, &assets, &tx, request_id);
+                    send_cloud_from_bytes(
+                        name,
+                        data,
+                        &assets,
+                        &tx,
+                        request_id,
+                        spz_untagged_source_frame,
+                    );
                 });
             }
         } else {
@@ -2640,7 +2755,11 @@ impl GaussianSplattingDemo {
             );
         } else if let Some(format) = CloudFormat::from_path(path) {
             let request_id = self.start_cloud_request(assets, name.clone());
-            let handle = format.load_from_source(assets, path.to_string_lossy().to_string());
+            let handle = format.load_from_source(
+                assets,
+                path.to_string_lossy().to_string(),
+                self.spz_untagged_source_frame,
+            );
             self.begin_loading_cloud(assets, request_id, name, handle);
         } else {
             self.cloud_loading_state =
@@ -2719,6 +2838,7 @@ fn normalize_voxel_source(mut source: String) -> Result<String, String> {
 struct WebLaunchSources {
     content: Option<String>,
     voxel: Option<String>,
+    spz_frame: SpzUntaggedSourceFrame,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2745,14 +2865,29 @@ fn web_launch_sources() -> Result<WebLaunchSources, String> {
     };
     let fragment_content = non_empty(&fragment_params, "content");
     let fragment_voxel = non_empty(&fragment_params, "voxel");
-    let from_query = fragment_content.is_none() && fragment_voxel.is_none();
-    let (content, voxel) = if from_query {
+    // Unlike optional asset URLs, a present policy value must be explicit:
+    // an empty/whitespace value is invalid instead of silently selecting the
+    // default frame.
+    let fragment_spz_frame = fragment_params.get("spz-frame");
+    let from_query =
+        fragment_content.is_none() && fragment_voxel.is_none() && fragment_spz_frame.is_none();
+    let (content, voxel, spz_frame) = if from_query {
         (
             non_empty(&query_params, "content"),
             non_empty(&query_params, "voxel"),
+            query_params.get("spz-frame"),
         )
     } else {
-        (fragment_content, fragment_voxel)
+        (fragment_content, fragment_voxel, fragment_spz_frame)
+    };
+    let spz_frame = match spz_frame.as_deref() {
+        None | Some("official-rub") => SpzUntaggedSourceFrame::OfficialRub,
+        Some("splat-transform-raw-rdf") => SpzUntaggedSourceFrame::SplatTransformRawRdf,
+        Some(value) => {
+            return Err(format!(
+                "invalid spz-frame '{value}'; expected official-rub or splat-transform-raw-rdf"
+            ));
+        }
     };
     let validate = |name: &str,
                     source: Option<String>|
@@ -2773,6 +2908,7 @@ fn web_launch_sources() -> Result<WebLaunchSources, String> {
     Ok(WebLaunchSources {
         content: validate("content", content)?,
         voxel: validate("voxel", voxel)?,
+        spz_frame,
     })
 }
 
@@ -2791,6 +2927,7 @@ fn send_cloud_from_bytes(
     assets: &AssetServer,
     tx: &Sender<ViewerEvent>,
     request_id: u64,
+    spz_untagged_source_frame: SpzUntaggedSourceFrame,
 ) {
     let Some(format) = CloudFormat::from_name(&name) else {
         let _ = tx.send(ViewerEvent::CloudLoadError {
@@ -2799,7 +2936,10 @@ fn send_cloud_from_bytes(
         });
         return;
     };
-    match format.load_from_bytes(assets, data) {
+    if matches!(format, CloudFormat::Spz) {
+        log_spz_source_frame(&name, spz_untagged_source_frame);
+    }
+    match format.load_from_bytes(assets, data, spz_untagged_source_frame) {
         Ok(handle) => {
             let _ = tx.send(ViewerEvent::CloudQueued {
                 request_id,

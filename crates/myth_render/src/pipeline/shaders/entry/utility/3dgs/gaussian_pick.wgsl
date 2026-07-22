@@ -5,7 +5,7 @@
 // target evaluates the same Gaussian footprint without allocating a
 // full-resolution ID texture.
 
-const CUTOFF: f32 = 2.3539888583335364;
+{$ include 'modules/gaussian_kernel' $}
 
 struct Splat2D {
     pos: vec2<f32>,
@@ -57,7 +57,7 @@ fn vs_main(
 
     let x = f32(vertex_idx % 2u == 0u) * 2.0 - 1.0;
     let y = f32(vertex_idx < 2u) * 2.0 - 1.0;
-    let local_pos = vec2<f32>(x, y) * CUTOFF;
+    let local_pos = vec2<f32>(x, y) * GAUSSIAN_SUPPORT_RADIUS;
     let delta_ndc = 2.0 * mat2x2<f32>(axis_0, axis_1) * local_pos;
     let full_ndc = splat.pos + delta_ndc;
     let pick_ndc = (full_ndc - pick_settings.pixel_ndc) * pick_settings.viewport_size;
@@ -74,11 +74,11 @@ fn vs_main(
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec2<u32> {
     let radius_sq = dot(in.local_pos, in.local_pos);
-    if radius_sq > 2.0 * CUTOFF {
+    if radius_sq > GAUSSIAN_SUPPORT_RADIUS_SQ {
         discard;
     }
 
-    let alpha = min(0.99, exp(-radius_sq) * in.opacity);
+    let alpha = gaussian_footprint_alpha(radius_sq, in.opacity);
     if alpha < pick_settings.alpha_threshold {
         discard;
     }

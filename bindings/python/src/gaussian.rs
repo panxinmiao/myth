@@ -105,30 +105,30 @@ impl PyGaussianCloud {
         })
     }
 
-    /// Source color space for the SH-fitted color coefficients.
+    /// Numeric encoding of the fitted Gaussian appearance values.
     #[getter]
-    fn color_space(&self) -> PyResult<&'static str> {
+    fn appearance_encoding(&self) -> PyResult<&'static str> {
         with_engine(|engine| {
             engine
                 .assets
                 .gaussian_clouds
                 .get(self.handle)
-                .map(|c| match c.settings().color_space {
-                    myth_engine::ColorSpace::Linear => "linear",
-                    myth_engine::ColorSpace::Srgb => "srgb",
+                .map(|c| match c.settings().appearance_encoding {
+                    myth_engine::GaussianAppearanceEncoding::Gamma22 => "gamma22",
+                    myth_engine::GaussianAppearanceEncoding::Linear => "linear",
                 })
-                .unwrap_or("srgb")
+                .unwrap_or("gamma22")
         })
     }
 
     #[setter]
-    fn set_color_space(&self, value: &str) -> PyResult<()> {
-        let color_space = match value.to_lowercase().as_str() {
-            "linear" => myth_engine::ColorSpace::Linear,
-            "srgb" => myth_engine::ColorSpace::Srgb,
+    fn set_appearance_encoding(&self, value: &str) -> PyResult<()> {
+        let appearance_encoding = match value.to_lowercase().as_str() {
+            "gamma22" => myth_engine::GaussianAppearanceEncoding::Gamma22,
+            "linear" => myth_engine::GaussianAppearanceEncoding::Linear,
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
-                    "color_space must be 'srgb' or 'linear'",
+                    "appearance_encoding must be 'gamma22' or 'linear'",
                 ));
             }
         };
@@ -142,7 +142,7 @@ impl PyGaussianCloud {
                     pyo3::exceptions::PyRuntimeError::new_err("GaussianCloud asset not found")
                 })?;
 
-            let updated_cloud = cloud.with_color_space(color_space);
+            let updated_cloud = cloud.with_appearance_encoding(appearance_encoding);
 
             engine
                 .assets
@@ -205,8 +205,25 @@ pub fn load_gaussian_npz_impl(path: &str) -> PyResult<PyGaussianCloud> {
 ///
 /// Returns a ``GaussianCloud`` object.
 #[cfg(feature = "3dgs-spz")]
-pub fn load_gaussian_spz_impl(path: &str) -> PyResult<PyGaussianCloud> {
-    let cloud = myth_engine::load_gaussian_spz_from_source(path).map_err(|e| {
+pub fn load_gaussian_spz_impl(
+    path: &str,
+    untagged_source_frame: &str,
+) -> PyResult<PyGaussianCloud> {
+    let untagged_source_frame = match untagged_source_frame {
+        "official_rub" => myth_engine::SpzUntaggedSourceFrame::OfficialRub,
+        "splat_transform_raw_rdf" => {
+            myth_engine::SpzUntaggedSourceFrame::SplatTransformRawRdf
+        }
+        value => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "untagged_source_frame must be 'official_rub' or 'splat_transform_raw_rdf', got '{value}'"
+            )));
+        }
+    };
+    let options = myth_engine::SpzLoadOptions {
+        untagged_source_frame,
+    };
+    let cloud = myth_engine::load_gaussian_spz_from_source_with_options(path, options).map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!(
             "Failed to load Gaussian SPZ '{path}': {e}"
         ))

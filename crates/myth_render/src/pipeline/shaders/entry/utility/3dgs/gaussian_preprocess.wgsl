@@ -1,8 +1,8 @@
 // Encoding-aware Gaussian splatting preprocess shader.
 //
 // Projects 3D Gaussians into 2D screen-space splats, evaluates view-dependent
-// SH colour, and emits reverse-Z sort keys for front-to-back compositing.
-// Every selected source page appends into one instance workset. The source
+// SH colour, and emits linear view-depth keys for front-to-back compositing.
+// Every selected source page appends into one view workset. The source
 // decoder is specialized by GS_SOURCE_ENCODING while projection, SH
 // evaluation, sorting keys and the render ABI stay common.
 // Both source encoding and sort dispatch granularity are generated into the
@@ -18,7 +18,14 @@ const GS_SOURCE_ENCODING: u32 = {{ GS_SOURCE_ENCODING }}u;
 const GS_LEGACY_EXPANDED: u32 = 0u;
 const GS_MYTH_PACKED_V1: u32 = 1u;
 const GS_SOG_V2_NATIVE: u32 = 2u;
+const GS_APPEARANCE_GAMMA22: u32 = 0u;
+const GS_COMPOSITING_REFERENCE_ENCODED: u32 = 0u;
 const INV_SQRT_2: f32 = 0.7071067811865476;
+const F16_MAX: f32 = 65504.0;
+const GAMMA22_F16_INPUT_MAX: f32 = 154.601123589358;
+const SQRT_2: f32 = 1.4142135623730951;
+const GS_MIN_PROJECTIVE_DEPTH: f32 = 0.001;
+const GS_MAX_FOOTPRINT_PIXELS: f32 = 1024.0;
 
 const SH_C0: f32 = 0.28209479177387814;
 const SH_C1: f32 = 0.4886025119029199;
@@ -74,12 +81,12 @@ struct RenderSettings {
     mip_splatting: u32,
     kernel_size: f32,
     scene_extent: f32,
-    color_space_flag: u32,
-    opacity_compensation: f32,
+    appearance_encoding_flag: u32,
+    compositing_domain_flag: u32,
     pick_token: u32,
     active_splat_capacity: u32,
     total_splats: u32,
-    _pad1: vec2<u32>,
+    _pad2: vec2<u32>,
     model_matrix: mat4x4<f32>,
     model_inv_matrix: mat4x4<f32>,
 };
@@ -386,6 +393,25 @@ fn safe_normalize3(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0, 0.0, 1.0);
 }
 
+fn finite_f32(value: f32) -> bool {
+    // Naga does not expose isNan/isInf. NaN is unequal to itself, while both
+    // infinities exceed the largest finite IEEE-754 f32 after abs().
+    let max_finite = bitcast<f32>(0x7f7fffffu);
+    return value == value && abs(value) <= max_finite;
+}
+
+fn finite_vec2(value: vec2<f32>) -> bool {
+    return finite_f32(value.x) && finite_f32(value.y);
+}
+
+fn finite_vec3(value: vec3<f32>) -> bool {
+    return finite_f32(value.x) && finite_f32(value.y) && finite_f32(value.z);
+}
+
+fn finite_vec4(value: vec4<f32>) -> bool {
+    return finite_vec3(value.xyz) && finite_f32(value.w);
+}
+
 fn reserve_output_splat() -> u32 {
     // CPU page selection assigns at most `capacity` candidates to this
     // instance, and frustum culling can only reduce that count. A single
@@ -412,27 +438,39 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let focal = u_render_state.focal;
     let viewport = u_render_state.viewport;
     let source_position = decode_position(index);
-    let local_xyz = vec3<f32>(source_position.x, -source_position.y, -source_position.z);
 
-    let world_pos = render_settings.model_matrix * vec4<f32>(local_xyz, 1.0);
+    let world_pos = render_settings.model_matrix * vec4<f32>(source_position, 1.0);
     let camspace = u_render_state.view_matrix * world_pos;
     let pos2d = u_render_state.projection_matrix * camspace;
-    let bounds = 1.2 * pos2d.w;
-    let center_depth = pos2d.z / pos2d.w;
 
-    if center_depth <= 0.0 || center_depth > 1.0
-        || pos2d.x < -bounds || pos2d.x > bounds
-        || pos2d.y < -bounds || pos2d.y > bounds {
+    // A Gaussian whose center is between the camera and the near plane can
+    // still cover visible pixels. Reject only centers behind the camera (and
+    // the singular camera plane), then clamp the raster depth independently.
+    // Viewport culling must wait until the projected footprint is known.
+    if !finite_vec4(world_pos) || !finite_vec4(camspace) || !finite_vec4(pos2d)
+        || camspace.z >= 0.0 || pos2d.w <= 0.0 {
+        return;
+    }
+    let center_ndc = pos2d.xy / pos2d.w;
+    let raw_center_depth = pos2d.z / pos2d.w;
+    let raster_depth = clamp(raw_center_depth, 0.0, 1.0);
+    let linear_view_depth = -camspace.z;
+    if !finite_vec2(center_ndc) || !finite_f32(raw_center_depth)
+        || !finite_f32(linear_view_depth) {
+        return;
+    }
+    // Perspective uses an infinite reverse-Z projection, so every finite
+    // center in front of the camera has positive depth. Orthographic cameras
+    // retain a finite far plane; reject centers beyond it instead of clamping
+    // them onto depth zero. Values above one are intentionally retained so a
+    // near-plane-crossing footprint can still contribute visible pixels.
+    if raw_center_depth < 0.0 {
         return;
     }
 
     let source = decode_gaussian(index);
     var opacity = source.opacity;
-    let raw_c = source.covariance;
-    let cov_sparse = array<f32, 6>(
-        raw_c[0], -raw_c[1], -raw_c[2],
-        raw_c[3], raw_c[4], raw_c[5]
-    );
+    let cov_sparse = source.covariance;
     let scaling = render_settings.gaussian_scaling;
     let Vrk = mat3x3<f32>(
         cov_sparse[0], cov_sparse[1], cov_sparse[2],
@@ -440,11 +478,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         cov_sparse[2], cov_sparse[4], cov_sparse[5]
     ) * scaling * scaling;
 
-    let J = mat3x3<f32>(
-        focal.x / camspace.z, 0.0, -(focal.x * camspace.x) / (camspace.z * camspace.z),
-        0.0, focal.y / camspace.z, -(focal.y * camspace.y) / (camspace.z * camspace.z),
-        0.0, 0.0, 0.0
-    );
+    let is_orthographic = abs(u_render_state.projection_matrix[3][3]) > 0.5;
+    var J: mat3x3<f32>;
+    if is_orthographic {
+        // Orthographic rays are parallel, so screen-space scale is independent
+        // of depth and the perspective x/z and y/z terms disappear.
+        J = mat3x3<f32>(
+            focal.x, 0.0, 0.0,
+            0.0, focal.y, 0.0,
+            0.0, 0.0, 0.0
+        );
+    } else {
+        // Match PlayCanvas's finite projection policy near the camera. The
+        // center still uses its true clip position; only the Jacobian avoids
+        // the z=0 singularity before the footprint cap below.
+        let projection_z = min(camspace.z, -GS_MIN_PROJECTIVE_DEPTH);
+        J = mat3x3<f32>(
+            focal.x / projection_z, 0.0, -(focal.x * camspace.x) / (projection_z * projection_z),
+            0.0, focal.y / projection_z, -(focal.y * camspace.y) / (projection_z * projection_z),
+            0.0, 0.0, 0.0
+        );
+    }
     let view_linear = mat3x3<f32>(
         u_render_state.view_matrix[0].xyz,
         u_render_state.view_matrix[1].xyz,
@@ -459,62 +513,144 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let T = W * J;
     let cov = transpose(T) * Vrk * T;
 
-    var kernel_size = 0.0;
+    // PlayCanvas evaluates covariance with a focal length twice ours and then
+    // adds its 0.3 low-pass variance. Covariance therefore differs by four;
+    // convert the asset setting into Myth's pixel-covariance units here.
+    let kernel_size = render_settings.kernel_size * 0.25;
     if render_settings.mip_splatting != 0u {
-        kernel_size = render_settings.kernel_size;
-        let det_0 = max(1e-6, cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1]);
-        let det_1 = max(1e-6, (cov[0][0] + kernel_size) * (cov[1][1] + kernel_size) - cov[0][1] * cov[0][1]);
-        var coefficient = sqrt(det_0 / (det_1 + 1e-6) + 1e-6);
-        if det_0 <= 1e-6 || det_1 <= 1e-6 {
-            coefficient = 0.0;
-        }
+        let det_0 = cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1];
+        let det_1 = (cov[0][0] + kernel_size) * (cov[1][1] + kernel_size)
+            - cov[0][1] * cov[0][1];
+        let coefficient = select(0.0, sqrt(max(det_0 / det_1, 0.0)), det_1 > 0.0);
         opacity *= coefficient;
     }
 
-    let diagonal1 = cov[0][0] + kernel_size;
-    let off_diagonal = cov[0][1];
-    let diagonal2 = cov[1][1] + kernel_size;
+    // Limit the finite support in pixel space before converting its axes to
+    // f16. PlayCanvas caps the actual half-footprint to the smaller viewport
+    // dimension (and at most 1024 px). Myth's vertex kernel spans local radius
+    // 2, so its unscaled half-extent is 2 * sqrt(2 * covariance_diagonal).
+    // Uniform covariance scaling preserves anisotropy under the cap.
+    var projected_covariance = vec3<f32>(
+        cov[0][0] + kernel_size,
+        cov[0][1],
+        cov[1][1] + kernel_size,
+    );
+    if !finite_vec3(projected_covariance) || !finite_f32(opacity)
+        || projected_covariance.x < 0.0 || projected_covariance.z < 0.0 {
+        return;
+    }
+    let max_footprint_pixels = min(
+        GS_MAX_FOOTPRINT_PIXELS,
+        min(viewport.x, viewport.y),
+    );
+    if !finite_f32(max_footprint_pixels) || max_footprint_pixels <= 0.0 {
+        return;
+    }
+    // sqrt first so multiplying by 2 * sqrt(2) cannot overflow merely because
+    // the otherwise finite covariance diagonal is greater than f32::MAX / 2.
+    let uncapped_extent_pixels = (2.0 * SQRT_2) * sqrt(max(
+        projected_covariance.xz,
+        vec2<f32>(0.0),
+    ));
+    if !finite_vec2(uncapped_extent_pixels) {
+        return;
+    }
+    let footprint_scale = max(
+        1.0,
+        max(uncapped_extent_pixels.x, uncapped_extent_pixels.y)
+            / max_footprint_pixels,
+    );
+    let inverse_footprint_scale = 1.0 / footprint_scale;
+    projected_covariance *= inverse_footprint_scale * inverse_footprint_scale;
+
+    let diagonal1 = projected_covariance.x;
+    let off_diagonal = projected_covariance.y;
+    let diagonal2 = projected_covariance.z;
     let mid = 0.5 * (diagonal1 + diagonal2);
     let radius = length(vec2<f32>((diagonal1 - diagonal2) / 2.0, off_diagonal));
     let lambda1 = mid + radius;
-    let lambda2 = max(mid - radius, 0.1);
+    let lambda2 = max(mid - radius, 0.025);
+    if !finite_f32(lambda1) || !finite_f32(lambda2) || lambda1 < 0.0 {
+        return;
+    }
     let diagonal_vector = safe_normalize(vec2<f32>(off_diagonal, lambda1 - diagonal1));
-    let v1 = sqrt(2.0 * lambda1) * diagonal_vector;
-    let v2 = sqrt(2.0 * lambda2) * vec2<f32>(diagonal_vector.y, -diagonal_vector.x);
-    let center_ndc = pos2d.xy / pos2d.w;
+    // The stored Myth axes are multiplied by a local support radius of 2 in
+    // the vertex shader, so their limit is half the pixel half-footprint cap.
+    let max_axis_pixels = max_footprint_pixels * 0.5;
+    let axis1_pixels = min(SQRT_2 * sqrt(lambda1), max_axis_pixels);
+    let axis2_pixels = min(SQRT_2 * sqrt(lambda2), max_axis_pixels);
+    let v1 = axis1_pixels * diagonal_vector;
+    let v2 = axis2_pixels * vec2<f32>(diagonal_vector.y, -diagonal_vector.x);
+    if !finite_vec2(v1) || !finite_vec2(v2) {
+        return;
+    }
+
+    // Exact axis-aligned bounds of A*q for the circular finite kernel
+    // |q| <= 2. Convert the pixel half-extent to NDC before rejecting a center
+    // outside the viewport; a fixed center-only margin drops visible splats.
+    let footprint_extent_pixels = 2.0 * vec2<f32>(
+        length(vec2<f32>(v1.x, v2.x)),
+        length(vec2<f32>(v1.y, v2.y)),
+    );
+    let footprint_extent_ndc = 2.0 * footprint_extent_pixels / viewport;
+    if !finite_vec2(footprint_extent_ndc)
+        || any(abs(center_ndc) > vec2<f32>(1.0) + footprint_extent_ndc) {
+        return;
+    }
 
     let dir_world = safe_normalize3(world_pos.xyz - u_render_state.camera_position);
-    let dir_local = safe_normalize3(
+    let dir_source = safe_normalize3(
         (render_settings.model_inv_matrix * vec4<f32>(dir_world, 0.0)).xyz
     );
-    let dir_colmap = vec3<f32>(dir_local.x, -dir_local.y, -dir_local.z);
-    let raw_sh_color = max(
-        vec3<f32>(0.0),
-        evaluate_sh(dir_colmap, index, render_settings.max_sh_deg)
-    );
-    // Match the original Myth sRGB path: alpha can be compensated when the
-    // fitted appearance is accumulated in its source (non-linear) space and
-    // converted during the later composite pass.
-    if render_settings.color_space_flag != 0u {
-        opacity = clamp(opacity, 0.0, 1.0);
-        if render_settings.opacity_compensation != 1.0 {
-            opacity = pow(opacity, render_settings.opacity_compensation);
+    let evaluated_color = evaluate_sh(dir_source, index, render_settings.max_sh_deg);
+    // Splat2D stores RGB in f16. Fail closed on NaN and saturate before packing
+    // so an extreme SH fit cannot introduce Inf into the accumulation target.
+    let finite_color = select(vec3<f32>(0.0), evaluated_color, evaluated_color == evaluated_color);
+    var workset_color: vec3<f32>;
+    if render_settings.compositing_domain_flag == GS_COMPOSITING_REFERENCE_ENCODED {
+        if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
+            // ReferenceEncoded resolves the completed layer through pow(2.2).
+            // Bound the encoded input so that later conversion stays finite in
+            // the RGBA16F scene target without imposing an LDR clamp at one.
+            workset_color = clamp(
+                finite_color,
+                vec3<f32>(0.0),
+                vec3<f32>(GAMMA22_F16_INPUT_MAX),
+            );
+        } else {
+            let linear_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
+            workset_color = pow(linear_color, vec3<f32>(1.0 / 2.2));
         }
+    } else if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
+        let gamma_color = clamp(
+            finite_color,
+            vec3<f32>(0.0),
+            vec3<f32>(GAMMA22_F16_INPUT_MAX),
+        );
+        workset_color = pow(gamma_color, vec3<f32>(2.2));
+    } else {
+        workset_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
     }
-    let color = vec4<f32>(raw_sh_color, opacity);
+    workset_color = min(workset_color, vec3<f32>(F16_MAX));
+    let color = vec4<f32>(workset_color, opacity);
 
-    let store_index = reserve_output_splat();
     let v = vec4<f32>(v1 / viewport, v2 / viewport);
+    if !finite_vec4(v) {
+        return;
+    }
+    let store_index = reserve_output_splat();
     points[store_index] = Splat2D(
         center_ndc,
         pack2x16float(v.xy),
         pack2x16float(v.zw),
-        center_depth,
+        raster_depth,
         pack2x16float(color.rg),
         pack2x16float(color.ba),
         render_settings.pick_token,
     );
-    // Radix sort is ascending, so invert reverse-Z depth to place near splats first.
-    sort_depths[store_index] = 0xffffffffu - bitcast<u32>(center_depth);
+    // Positive f32 bit patterns preserve numeric order, so ascending radix
+    // order over linear view depth remains front-to-back even when multiple
+    // centers clamp to the near-plane raster depth.
+    sort_depths[store_index] = bitcast<u32>(linear_view_depth);
     sort_indices[store_index] = store_index;
 }

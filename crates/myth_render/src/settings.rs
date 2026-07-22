@@ -214,6 +214,37 @@ pub enum GpuDrivenMode {
 }
 
 // ---------------------------------------------------------------------------
+// GaussianCompositingDomain
+// ---------------------------------------------------------------------------
+
+/// Selects the numeric domain used for Gaussian alpha accumulation.
+///
+/// This is a view-wide policy rather than an asset property: every visible
+/// Gaussian is converted into the selected domain before entering the single
+/// point-global sort and draw. Asset metadata separately records how its
+/// fitted appearance values are encoded.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GaussianCompositingDomain {
+    /// Blend fitted gamma-2.2 values before resolving the Gaussian layer to
+    /// linear premultiplied HDR for composition with the rest of the scene.
+    ///
+    /// This preserves the encoded-domain alpha blending used by classic 3DGS
+    /// training and reference viewers. It describes the Gaussian layer; exact
+    /// display-referred blending against an arbitrary HDR background would
+    /// require a later background-aware resolve.
+    #[default]
+    ReferenceEncoded,
+    /// Convert each splat to scene-linear light before alpha accumulation.
+    ///
+    /// This is the physically coherent mode for HDR integration, fog and
+    /// relighting, but can differ from the appearance learned by classic 3DGS
+    /// assets trained directly against display-encoded images.
+    LinearLight,
+}
+
+// ---------------------------------------------------------------------------
 // GaussianResidencyPolicy
 // ---------------------------------------------------------------------------
 
@@ -276,7 +307,7 @@ impl Default for GaussianResidencyPolicy {
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GaussianWorksetPolicy {
-    /// Preferred maximum number of pre-cull splats in one compatible workset.
+    /// Preferred maximum number of pre-cull splats in the view-domain workset.
     ///
     /// Values must be non-zero. Invalid runtime updates retain the last valid
     /// policy instead of making Gaussian rendering disappear.
@@ -529,7 +560,7 @@ impl GaussianWorksetStats {
         self.camera_id
     }
 
-    /// Number of compatibility-homogeneous worksets in the view.
+    /// Number of view-domain Gaussian worksets in the view (zero or one).
     #[must_use]
     pub const fn workset_count(self) -> u32 {
         self.workset_count
@@ -758,6 +789,10 @@ pub struct RendererSettings {
     #[cfg(feature = "3dgs")]
     pub gaussian_residency: GaussianResidencyPolicy,
 
+    /// View-wide numeric domain used for Gaussian alpha accumulation.
+    #[cfg(feature = "3dgs")]
+    pub gaussian_compositing_domain: GaussianCompositingDomain,
+
     /// Transient per-view Gaussian projection and sort workset policy.
     #[cfg(feature = "3dgs")]
     pub gaussian_workset: GaussianWorksetPolicy,
@@ -777,6 +812,8 @@ impl Default for RendererSettings {
             gpu_driven: GpuDrivenMode::default(),
             #[cfg(feature = "3dgs")]
             gaussian_residency: GaussianResidencyPolicy::default(),
+            #[cfg(feature = "3dgs")]
+            gaussian_compositing_domain: GaussianCompositingDomain::default(),
             #[cfg(feature = "3dgs")]
             gaussian_workset: GaussianWorksetPolicy::default(),
             #[cfg(feature = "3dgs-sog")]

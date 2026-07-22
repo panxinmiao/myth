@@ -76,13 +76,15 @@ CPU cache 与请求并发由 `AssetServer::set_gaussian_stream_policy()` 控制�
 
 Gaussian pass 读取不透明几何阶段的深度缓冲，并在 Bloom、Tone Mapping 等后处理之前完成合成。传统网格和 Gaussian 因而共享相同的深度与最终色彩管线。
 
-具有相同累积色彩空间的实例可以共享一个全局排序工作集。linear 与 sRGB 资产混用时，renderer 会拆分工作集；跨工作集透明度顺序只能作为兼容性降级。因此生产场景应尽量统一 Gaussian 资产的色彩语义，或显式拆分合成域。
+资产的 `GaussianAppearanceEncoding::{Gamma22, Linear}` 只描述拟合颜色的来源编码；视图通过 `GaussianCompositingDomain` 独立选择混合语义。默认 `ReferenceEncoded` 把所有实例转换到 gamma-2.2 域，在一次全局排序中混合，再将完整 Gaussian 层解析为 linear premultiplied HDR。`LinearLight` 则在 preprocess 中逐 splat 转为 scene-linear，供 HDR、雾和 Relighting 使用。
+
+混合域是逐视图契约，而不是逐资产 workset 分类。因此两种模式都保持一个工作集、一次点级全局排序和一次间接绘制；不会恢复按颜色空间拆分、丢失跨资产顺序的旧路径。`ReferenceEncoded` 的保证限定在 Gaussian 层内，任意 HDR 背景下的严格 display-referred 合成需要更晚的背景感知 resolve。
 
 ## 6. Voxel 与 Walk 的独立边界
 
 Walk 碰撞不是另一种 Gaussian 页面编码。PlayCanvas/SplatTransform voxel 1.1 companion 被加载为独立的 `VoxelCollisionAsset`，保留压缩 sparse voxel octree，并通过 `CollisionQuery`、`CharacterCollisionQuery` 和 `WalkControls` 使用。
 
-voxel 数据位于 PlayCanvas render frame。应用必须使用 `playcanvas_voxel_to_gaussian_render_local_transform()` 将其连接到对应 Gaussian node transform。当前角色碰撞只接受 uniform scale、无 shear 且保持竖直轴的变换，以维持 sphere/capsule 查询语义。
+voxel 数据位于 PlayCanvas render frame。应用应按 `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()` 的顺序组合变换；该 companion adapter 直接进入与渲染共享的 canonical render-local，不依赖资产解码时使用的 source basis。当前角色碰撞只接受 uniform scale、无 shear 且保持竖直轴的变换，以维持 sphere/capsule 查询语义。
 
 这种分离使视觉资产、相机相关 Gaussian 工作集和导航碰撞拥有各自的生命周期，也允许应用替换控制器或碰撞来源，而不改变 Gaussian 资源模型。
 

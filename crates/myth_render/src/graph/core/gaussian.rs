@@ -157,10 +157,15 @@ mod tests {
     use super::*;
     use crate::graph::core::{FrameArena, GraphStorage, RenderGraph};
     use crate::graph::gaussian_render_domain::GaussianRenderDomain;
-    use myth_resources::gaussian_splat::GaussianAssetSettings;
+    use myth_resources::gaussian_splat::{GaussianAssetSettings, GaussianSourceBasis};
 
     fn empty_cloud() -> GaussianAsset {
-        GaussianAsset::new(Vec::new(), GaussianAssetSettings::default()).unwrap()
+        GaussianAsset::new(
+            Vec::new(),
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+            GaussianAssetSettings::default(),
+        )
+        .unwrap()
     }
 
     #[test]

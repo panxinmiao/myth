@@ -16,7 +16,9 @@ pub use npz::load_gaussian_npz;
 #[cfg(feature = "3dgs-spz")]
 pub mod spz;
 #[cfg(feature = "3dgs-spz")]
-pub use spz::load_gaussian_spz;
+pub use spz::{
+    SpzLoadOptions, SpzUntaggedSourceFrame, load_gaussian_spz, load_gaussian_spz_with_options,
+};
 
 #[cfg(feature = "3dgs-sog")]
 pub mod sog;

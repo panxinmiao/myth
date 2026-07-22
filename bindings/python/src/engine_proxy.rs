@@ -194,10 +194,19 @@ impl PyEngine {
 
     /// Load an SPZ v4 compressed ``.spz`` file containing 3D Gaussian Splatting data.
     ///
+    /// ``untagged_source_frame`` is ``"official_rub"`` by default. Use
+    /// ``"splat_transform_raw_rdf"`` only for known untagged SplatTransform
+    /// output; a concrete coordinate tag in the file takes precedence.
+    ///
     /// Returns a ``GaussianCloud`` object that can be added to a scene.
     #[cfg(feature = "3dgs-spz")]
-    fn load_gaussian_spz(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianCloud> {
-        crate::gaussian::load_gaussian_spz_impl(path)
+    #[pyo3(signature = (path, *, untagged_source_frame="official_rub"))]
+    fn load_gaussian_spz(
+        &self,
+        path: &str,
+        untagged_source_frame: &str,
+    ) -> PyResult<crate::gaussian::PyGaussianCloud> {
+        crate::gaussian::load_gaussian_spz_impl(path, untagged_source_frame)
     }
 
     /// Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset.

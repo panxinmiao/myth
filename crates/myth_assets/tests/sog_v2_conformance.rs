@@ -7,8 +7,8 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use myth_assets::ColorSpace;
 use myth_assets::loaders::sog::load_gaussian_sog;
+use myth_resources::GaussianAppearanceEncoding;
 use myth_resources::gaussian_splat::{GaussianAsset, GaussianPageEncoding};
 use serde::Deserialize;
 
@@ -174,7 +174,10 @@ fn decodes_playcanvas_splat_transform_3_1_4_oracle() {
     assert_eq!(asset.num_points(), expected.count);
     assert_eq!(asset.sh_degree(), expected.sh_degree);
     assert_eq!(asset.settings().mip_splatting, expected.antialias);
-    assert_eq!(asset.settings().color_space, ColorSpace::Srgb);
+    assert_eq!(
+        asset.settings().appearance_encoding,
+        GaussianAppearanceEncoding::Gamma22
+    );
     assert_compact_sog_payload(&asset, 3);
     let cloud = asset.expand_for_reference().unwrap();
     assert_eq!(cloud.num_points, expected.count);
@@ -182,7 +185,10 @@ fn decodes_playcanvas_splat_transform_3_1_4_oracle() {
     assert_eq!(cloud.sh_coefficients.len(), expected.count);
     assert_eq!(cloud.sh_degree, expected.sh_degree);
     assert_eq!(cloud.mip_splatting, expected.antialias);
-    assert_eq!(cloud.color_space, ColorSpace::Srgb);
+    assert_eq!(
+        cloud.appearance_encoding,
+        GaussianAppearanceEncoding::Gamma22
+    );
     assert!(
         cloud
             .gaussians

@@ -22,9 +22,11 @@ pub const MAX_VOXEL_TREE_ITEMS: u32 = 1 << 24;
 /// Converts PlayCanvas voxel 1.1 coordinates into Myth Gaussian render-local space.
 ///
 /// Voxel 1.1 stores bounds in PlayCanvas render space, which is the source PLY
-/// frame rotated 180 degrees around Z. Myth renders the same Gaussian source
-/// after a 180-degree X rotation, so the exact adapter between the two local
-/// frames is a 180-degree Y rotation.
+/// frame rotated 180 degrees around Z. Myth's canonical Gaussian render-local
+/// frame is the same source rotated 180 degrees around X, so the companion
+/// adapter is a 180-degree Y rotation. It intentionally targets render-local
+/// space rather than an asset's decoded source frame: source bases can differ,
+/// while a scene node and its collision companion must share one local frame.
 pub const PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE: Vec3 = Vec3::new(-1.0, 1.0, -1.0);
 
 const SOLID_LEAF: u32 = 0xff00_0000;
@@ -1902,7 +1904,7 @@ mod tests {
         assert_eq!(
             playcanvas_voxel_to_gaussian_render_local_transform()
                 .transform_point3(playcanvas_render_point),
-            crate::gaussian_source_to_render_local_point(source_point)
+            crate::GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL.transform_point3(source_point)
         );
 
         let collision = compact_fixture();

@@ -73,12 +73,11 @@ pub use buffer::BufferRef;
 pub use fxaa::{FxaaQuality, FxaaSettings};
 #[cfg(feature = "3dgs")]
 pub use gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GAUSSIAN_SOURCE_TO_RENDER_LOCAL_SCALE, GaussianAsset,
-    GaussianAssetSettings, GaussianCloud, GaussianDataError, GaussianLegacyPage,
-    GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
-    GaussianPageId, GaussianSHCoefficients, GaussianShTable, GaussianSogV2Page,
-    GaussianSogV2Tables, GaussianSplat, Splat2D, gaussian_source_to_render_local_point,
-    gaussian_source_to_render_local_transform,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
+    GaussianCloud, GaussianDataError, GaussianLegacyPage, GaussianPackedV1Page,
+    GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId,
+    GaussianSHCoefficients, GaussianShTable, GaussianSogV2Page, GaussianSogV2Tables,
+    GaussianSourceBasis, GaussianSplat, Splat2D,
 };
 pub use geometry::{
     Attribute, BoundingBox, BoundingSphere, Geometry, IndexAttribute, IndexFormat, VertexFormat,

@@ -286,7 +286,7 @@ texture.update_data(next_rgba_bytes)
 
 ```python
 cloud = ctx.load_gaussian_npz("assets/point_cloud.npz")
-cloud.color_space = "linear"
+cloud.appearance_encoding = "linear"
 
 node = scene.add_gaussian_cloud("gaussian_cloud", cloud)
 node.rotation_euler = [90.0, 0.0, 0.0]

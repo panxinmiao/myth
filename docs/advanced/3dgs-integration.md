@@ -100,9 +100,27 @@ The normal loading path does not first expand data into a complete `GaussianClou
 
 The renderer prepares covariance and appearance on the GPU. Semantically compatible instances in one view share a per-view workset, one point-global depth sort, and one indirect draw. The Gaussian pass uses the opaque-geometry depth buffer and composites before Bloom and Tone Mapping.
 
-Gaussian instances with the same colour space can share a complete sort. Mixing linear and sRGB assets splits the worksets, and transparency ordering across worksets is only a compatibility fallback; production assets should use consistent colour settings where possible.
+`GaussianAppearanceEncoding::{Gamma22, Linear}` records how an asset's fitted colours are encoded. This is independent from the view-wide blend domain selected by `RendererSettings::gaussian_compositing_domain`:
+
+- The default `ReferenceEncoded` mode blends the Gaussian layer in gamma-2.2 space, then resolves the complete layer to linear premultiplied HDR. This better preserves the appearance learned by classic 3DGS pipelines that train directly against JPEG/PNG values.
+- `LinearLight` converts each splat to scene-linear light during preprocess. Use it for HDR, fog, relighting, or scenes that prioritize physically coherent composition.
+
+Both modes first convert every visible asset into one view domain, so mixed source encodings still share one workset, one point-global sort, and one indirect draw.
 
 SPZ v4 can declare SH degree 4, but current Myth shaders evaluate at most degree 3. The loader warns and omits the `l=4` band while preserving degree 0–3 data.
+
+An SPZ file without a concrete coordinate tag defaults to the official RUB convention. If the file is known to come from a SplatTransform workflow that omitted the tag while retaining raw RDF values, select that compatibility policy explicitly:
+
+```rust
+let options = myth::SpzLoadOptions {
+    untagged_source_frame: myth::SpzUntaggedSourceFrame::SplatTransformRawRdf,
+};
+let cloud = engine
+    .assets
+    .load_gaussian_spz_with_options("assets/3dgs/raw-rdf.spz", options);
+```
+
+This option does not auto-detect a coordinate frame. A valid Adobe coordinate-system extension in the file always takes precedence; contradictory or malformed extension metadata fails loading.
 
 ## 4. Point Count and Resource Budgets
 
@@ -261,10 +279,12 @@ Coordinates are physical render-target pixels with a top-left origin. Web UIs mu
 The Web Viewer can identify both visual and collision assets in the URL fragment:
 
 ```text
-#content=<Gaussian or lod-meta.json URL>&voxel=<voxel URL>
+#content=<Gaussian or lod-meta.json URL>&voxel=<voxel URL>&spz-frame=splat-transform-raw-rdf
 ```
 
 Encode parameter values normally as URLs. A fragment is not included in the hosting server's request target or Referer, so it is the preferred way to carry signed asset URLs. The legacy query entry point is suitable only for public assets that contain no query or fragment of their own.
+
+`spz-frame` applies only to SPZ files without a concrete coordinate tag. Its values are `official-rub` (the default) and `splat-transform-raw-rdf`; the Viewer never guesses from payload values.
 
 Deployment constraints:
 
@@ -279,7 +299,7 @@ Deployment constraints:
 ## 9. Current Limitations
 
 - Static Gaussian assets are not out-of-core; large static assets still occupy their complete CPU source memory.
-- There is no complete global transparency sort across linear and sRGB worksets.
+- `ReferenceEncoded` preserves encoded-domain blending within the Gaussian layer. The layer is resolved to linear premultiplied HDR before Bloom and Tone Mapping; it is not an exact final display-referred gamma blend against every possible HDR background.
 - The highest SH band of SPZ degree-4 assets is not rendered yet.
 - Point-and-Go does not perform pathfinding.
 - Relighting is not part of the current public runtime; visual picking currently covers Gaussian fragments but does not return opaque mesh hits.

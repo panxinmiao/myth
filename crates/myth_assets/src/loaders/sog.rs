@@ -16,10 +16,10 @@ use glam::Vec3;
 use image::{ImageFormat, ImageReader, Limits};
 use myth_core::{AssetError, Error, Result};
 use myth_resources::gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianPage,
-    GaussianPageEncoding, GaussianPageId, GaussianSogV2Page, GaussianSogV2Tables,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
+    GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianSogV2Page, GaussianSogV2Tables,
+    GaussianSourceBasis,
 };
-use myth_resources::image::ColorSpace;
 use serde::{Deserialize, Deserializer};
 
 const SOG_VERSION: u32 = 2;
@@ -456,11 +456,14 @@ fn decode_gaussian_sog_range_with_tables(
     let settings = GaussianAssetSettings {
         mip_splatting: meta.antialias,
         kernel_size: 0.3,
-        color_space: ColorSpace::Srgb,
-        opacity_compensation: 1.0,
+        appearance_encoding: GaussianAppearanceEncoding::Gamma22,
     };
-    GaussianAsset::new(pages, settings)
-        .map_err(|error| format_asset_error(format!("Invalid SOG runtime asset: {error}")))
+    GaussianAsset::new(
+        pages,
+        GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+        settings,
+    )
+    .map_err(|error| format_asset_error(format!("Invalid SOG runtime asset: {error}")))
 }
 
 fn build_sog_tables(

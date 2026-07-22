@@ -184,11 +184,19 @@ Primary methods:
 | `load_gltf(path)` | Load and instantiate a glTF/GLB asset into the active scene |
 | `load_gaussian_ply(path)` | Load a Gaussian splat cloud from PLY |
 | `load_gaussian_npz(path)` | Load a Gaussian splat cloud from NPZ |
-| `load_gaussian_spz(path)` | Load a Gaussian splat cloud from SPZ v4 |
+| `load_gaussian_spz(path, *, untagged_source_frame="official_rub")` | Load a Gaussian splat cloud from SPZ v4 |
 | `load_gaussian_sog(path)` | Load a bundled PlayCanvas / SuperSplat SOG v2 asset |
 | `set_title(title)` | Update the built-in window title when App mode is active |
 
-`Renderer` exposes the same scene-creation and asset-loading surface once it is initialized.
+Once initialized, `Renderer` exposes the scene, texture, and glTF methods listed
+above. The Gaussian file loaders currently belong to the callback `Engine`
+proxy; external-window applications should load or decode Gaussian assets in
+their application layer before attaching them to the scene.
+
+For known untagged SplatTransform output that retains raw RDF coordinates, pass
+`untagged_source_frame="splat_transform_raw_rdf"`. This is an explicit
+compatibility choice, not auto-detection; a concrete Adobe coordinate tag in
+the file always takes precedence.
 
 ---
 
@@ -472,7 +480,7 @@ Simple mode on `Renderer` wraps the same machinery with:
 ```python
 cloud = ctx.load_gaussian_npz("point_cloud.npz")
 print(cloud.count)
-cloud.color_space = "linear"
+cloud.appearance_encoding = "linear"
 ```
 
 Properties:
@@ -486,7 +494,7 @@ Properties:
 | `aabb_max` | Bounding box maximum corner |
 | `center` | Bounding-box center |
 | `scene_extent` | Scene extent derived from the bounds |
-| `color_space` | `"srgb"` or `"linear"` |
+| `appearance_encoding` | `"gamma22"` (default) or `"linear"`; describes the numeric encoding of the fitted Gaussian appearance values |
 
 Attach the asset with `scene.add_gaussian_cloud(name, cloud)`.
 

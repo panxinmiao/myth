@@ -27,11 +27,10 @@ use glam::Vec3;
 use half::f16;
 use myth_core::{AssetError, Error, Result};
 use myth_resources::gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianPackedV1Page,
-    GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable,
-    MAX_SH_DEGREE, sh_words_per_record,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
+    GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
+    GaussianPageId, GaussianShTable, GaussianSourceBasis, MAX_SH_DEGREE, sh_words_per_record,
 };
-use myth_resources::image::ColorSpace;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_NPZ_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -983,11 +982,11 @@ fn load_gaussian_npz_with_limits<R: Read + Seek>(
 
     GaussianAsset::new(
         pages,
+        GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
         GaussianAssetSettings {
             mip_splatting: mip_splatting_flag,
             kernel_size: kernel_size_val,
-            color_space: ColorSpace::Srgb,
-            opacity_compensation: 1.0,
+            appearance_encoding: GaussianAppearanceEncoding::Gamma22,
         },
     )
     .map_err(|error| invalid_data(format!("NPZ asset is invalid: {error}")))

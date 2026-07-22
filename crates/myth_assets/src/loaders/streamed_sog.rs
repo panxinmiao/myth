@@ -18,6 +18,20 @@ pub const STREAMED_SOG_VERSION: u32 = 1;
 // ecosystem. Refuse values that cannot retain an exact integer identity there.
 const MAX_SAFE_JSON_INTEGER: u64 = (1_u64 << 53) - 1;
 
+// Real Streamed SOG assets use only a handful of levels. Sixty-four leaves
+// ample room for future generators while preventing one tiny numeric field
+// from requesting an effectively unbounded per-level allocation.
+const MAX_STREAMED_SOG_LOD_LEVELS: u64 = 64;
+
+// Each leaf owns a dense optional slot for every declared LOD. Limit that
+// *derived* product rather than imposing a leaf-count limit on otherwise valid
+// manifests whose memory use remains linear in their encoded tree. WASM uses
+// a lower cap to retain headroom below its tighter address-space ceiling.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_STREAMED_SOG_DERIVED_LOD_SLOTS: usize = 8 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+const MAX_STREAMED_SOG_DERIVED_LOD_SLOTS: usize = 2 * 1024 * 1024;
+
 /// Manifest generation recognized by the parser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StreamedSogCompatibility {
@@ -555,6 +569,12 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
     if raw.lod_levels == 0 {
         return format_error("Streamed SOG lodLevels must be greater than zero");
     }
+    if raw.lod_levels > MAX_STREAMED_SOG_LOD_LEVELS {
+        return format_error(format!(
+            "Streamed SOG lodLevels {} exceeds the supported maximum {MAX_STREAMED_SOG_LOD_LEVELS}",
+            raw.lod_levels
+        ));
+    }
     let lod_levels = usize::try_from(raw.lod_levels)
         .map_err(|_| format_asset_error("Streamed SOG lodLevels does not fit usize"))?;
     let lod_levels_u32 = u32::try_from(raw.lod_levels)
@@ -585,7 +605,14 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
 
     let file_count_u32 = u32::try_from(raw.filenames.len())
         .map_err(|_| format_asset_error("Streamed SOG filename count exceeds u32"))?;
-    let mut unique_paths = HashSet::with_capacity(raw.filenames.len());
+    let mut unique_paths = HashSet::new();
+    unique_paths
+        .try_reserve(raw.filenames.len())
+        .map_err(|error| {
+            format_asset_error(format!(
+                "Could not allocate Streamed SOG filename validation table: {error}"
+            ))
+        })?;
     for (file_index, path) in raw.filenames.iter().enumerate() {
         validate_sog_meta_path(path, &format!("filenames[{file_index}]"))?;
         if !unique_paths.insert(path.as_str()) {
@@ -599,12 +626,33 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
     }
 
     let root_bounds = validate_bounds(raw.tree.bound)?;
+    let mut level_counts = Vec::new();
+    level_counts
+        .try_reserve_exact(lod_levels)
+        .map_err(|error| {
+            format_asset_error(format!(
+                "Could not allocate Streamed SOG per-LOD count table: {error}"
+            ))
+        })?;
+    level_counts.resize(lod_levels, 0);
+
+    let file_count = file_count_u32 as usize;
+    let mut chunk_coverages = Vec::new();
+    chunk_coverages
+        .try_reserve_exact(file_count)
+        .map_err(|error| {
+            format_asset_error(format!(
+                "Could not allocate Streamed SOG chunk coverage table: {error}"
+            ))
+        })?;
+    chunk_coverages.resize_with(file_count, Vec::new);
+
     let mut context = ValidationContext {
         lod_levels,
-        file_count: file_count_u32 as usize,
+        file_count,
         leaves: Vec::new(),
-        level_counts: vec![0; lod_levels],
-        chunk_coverages: vec![Vec::new(); file_count_u32 as usize],
+        level_counts,
+        chunk_coverages,
     };
     flatten_node(raw.tree.children, raw.tree.lods, root_bounds, &mut context)?;
 
@@ -623,7 +671,7 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
         }
     }
 
-    let counts = declared_counts.unwrap_or_else(|| context.level_counts.clone());
+    let counts = declared_counts.unwrap_or_else(|| std::mem::take(&mut context.level_counts));
     let count = if let Some(count) = declared_count {
         count
     } else {
@@ -636,7 +684,7 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
     validate_safe_integer("derived count", count)?;
 
     let chunks = validate_chunk_partitions(raw.filenames, context.chunk_coverages)?;
-    let bootstrap_chunks = collect_bootstrap_chunks(&context.leaves);
+    let bootstrap_chunks = collect_bootstrap_chunks(&context.leaves)?;
     Ok(StreamedSogManifest {
         compatibility,
         generator: raw.asset.and_then(|asset| asset.generator),
@@ -691,7 +739,31 @@ fn flatten_leaf(
     let leaf_index = u32::try_from(context.leaves.len())
         .map_err(|_| format_asset_error("Streamed SOG leaf count exceeds u32"))?;
     let leaf_id = StreamedSogLeafId(leaf_index);
-    let mut flattened_lods = vec![None; context.lod_levels];
+
+    let leaf_count = context
+        .leaves
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| format_asset_error("Streamed SOG leaf count overflowed usize"))?;
+    let derived_lod_slots = leaf_count
+        .checked_mul(context.lod_levels)
+        .ok_or_else(|| format_asset_error("Streamed SOG derived leaf/LOD slot count overflowed"))?;
+    if derived_lod_slots > MAX_STREAMED_SOG_DERIVED_LOD_SLOTS {
+        return format_error(format!(
+            "Streamed SOG leaf/LOD table requires {derived_lod_slots} derived slots; this platform supports at most {MAX_STREAMED_SOG_DERIVED_LOD_SLOTS}"
+        ));
+    }
+
+    let mut flattened_lods = Vec::new();
+    flattened_lods
+        .try_reserve_exact(context.lod_levels)
+        .map_err(|error| {
+            format_asset_error(format!(
+                "Could not allocate Streamed SOG leaf {} LOD table: {error}",
+                leaf_id.index()
+            ))
+        })?;
+    flattened_lods.resize(context.lod_levels, None);
 
     if lods.is_empty() {
         return format_error(format!(
@@ -770,6 +842,13 @@ fn flatten_leaf(
             offset: raw_range.offset,
             count: raw_range.count,
         });
+        context.chunk_coverages[file_index]
+            .try_reserve(1)
+            .map_err(|error| {
+                format_asset_error(format!(
+                    "Could not grow Streamed SOG chunk {file_index} coverage table: {error}"
+                ))
+            })?;
         context.chunk_coverages[file_index].push(ChunkCoverage {
             range: id,
             lod_level: lod_level_u32,
@@ -778,6 +857,9 @@ fn flatten_leaf(
         });
     }
 
+    context.leaves.try_reserve(1).map_err(|error| {
+        format_asset_error(format!("Could not grow Streamed SOG leaf table: {error}"))
+    })?;
     context.leaves.push(StreamedSogLeaf {
         id: leaf_id,
         bounds,
@@ -810,7 +892,12 @@ fn validate_chunk_partitions(
     filenames: Vec<String>,
     chunk_coverages: Vec<Vec<ChunkCoverage>>,
 ) -> Result<Vec<StreamedSogChunk>> {
-    let mut chunks = Vec::with_capacity(filenames.len());
+    let mut chunks = Vec::new();
+    chunks.try_reserve_exact(filenames.len()).map_err(|error| {
+        format_asset_error(format!(
+            "Could not allocate Streamed SOG chunk table: {error}"
+        ))
+    })?;
     for (file_index, (path, mut ranges)) in filenames.into_iter().zip(chunk_coverages).enumerate() {
         let Some(first) = ranges.first().copied() else {
             return format_error(format!(
@@ -860,7 +947,7 @@ fn validate_chunk_partitions(
     Ok(chunks)
 }
 
-fn collect_bootstrap_chunks(leaves: &[StreamedSogLeaf]) -> Vec<StreamedSogChunkId> {
+fn collect_bootstrap_chunks(leaves: &[StreamedSogLeaf]) -> Result<Vec<StreamedSogChunkId>> {
     let mut seen = HashSet::new();
     let mut chunks = Vec::new();
     for leaf in leaves {
@@ -869,11 +956,22 @@ fn collect_bootstrap_chunks(leaves: &[StreamedSogLeaf]) -> Vec<StreamedSogChunkI
             .coarsest_lod()
             .expect("validated Streamed SOG leaf must have a LOD range")
             .chunk();
-        if seen.insert(chunk) {
+        if !seen.contains(&chunk) {
+            seen.try_reserve(1).map_err(|error| {
+                format_asset_error(format!(
+                    "Could not grow Streamed SOG bootstrap chunk set: {error}"
+                ))
+            })?;
+            chunks.try_reserve(1).map_err(|error| {
+                format_asset_error(format!(
+                    "Could not grow Streamed SOG bootstrap chunk table: {error}"
+                ))
+            })?;
+            seen.insert(chunk);
             chunks.push(chunk);
         }
     }
-    chunks
+    Ok(chunks)
 }
 
 fn validate_bounds(raw: RawBounds) -> Result<StreamedSogBounds> {
@@ -1073,6 +1171,11 @@ mod tests {
                 "interior/leaf xor",
                 OFFICIAL_EXAMPLE.replacen("\"children\": [", "\"lods\": {}, \"children\": [", 1),
                 "both children and lods",
+            ),
+            (
+                "excessive lodLevels",
+                OFFICIAL_EXAMPLE.replacen("\"lodLevels\": 2", "\"lodLevels\": 65", 1),
+                "exceeds the supported maximum 64",
             ),
         ];
 
