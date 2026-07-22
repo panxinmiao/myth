@@ -80,7 +80,13 @@ The Gaussian pass reads the depth buffer produced by opaque geometry and composi
 
 The compositing domain is a view contract, not a per-asset workset category. Both modes therefore retain one workset, one point-global sort, and one indirect draw; the old split that lost ordering across colour spaces is not restored. `ReferenceEncoded` guarantees the training-style blend within the Gaussian layer. Exact display-referred composition against an arbitrary HDR background would require a later background-aware resolve.
 
-## 6. Independent Voxel and Walk Boundary
+## 6. Independent Relighting Proxy Boundary
+
+A relighting companion is an ordinary glTF/GLB mesh, not a Gaussian page encoding. The Scene records which mesh nodes form the proxy. A dedicated RDG pass renders those nodes with standard Physical materials, lights, IBL, and shadows into screen-aligned linear HDR plus coverage, then modulates the Gaussian layer after it resolves to linear premultiplied HDR. This does not change Gaussian asset, residency, or global-sort identity.
+
+When relighting is disabled, has zero strength, or has no drawable proxy, RDG creates no proxy pass, render target, or relighting composite variant. Pairing proxy and Gaussian URIs, transforms, and semantic roles belongs to a higher-level scene or asset package.
+
+## 7. Independent Voxel and Walk Boundary
 
 Walk collision is not another Gaussian page encoding. A PlayCanvas/SplatTransform voxel 1.1 companion is loaded as an independent `VoxelCollisionAsset`, retains its compressed sparse voxel octree, and is consumed through `CollisionQuery`, `CharacterCollisionQuery`, and `WalkControls`.
 
@@ -88,12 +94,12 @@ Voxel data is expressed in the PlayCanvas render frame. Applications compose `Ga
 
 This separation gives visual assets, camera-dependent Gaussian worksets, and navigation collision independent lifecycles. It also lets applications replace the controller or collision source without changing the Gaussian resource model.
 
-## 7. Extension Principles
+## 8. Extension Principles
 
 Future capabilities should build on the current stable boundaries:
 
 - A new file format can introduce a new page encoding without changing the scene API.
-- Relighting can extend asset semantics and shader inputs without changing streaming identity.
+- A relighting proxy can evolve independently without changing streaming identity.
 - An offline cook pipeline can generate pages, LODs, voxel data, or relighting companions.
 - A second neural representation should first be integrated as a real implementation; only then should shared residency, camera preparation, temporal-state, and composition interfaces be promoted into general abstractions.
 

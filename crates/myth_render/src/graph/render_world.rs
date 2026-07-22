@@ -22,9 +22,7 @@ use slotmap::Key;
 
 #[cfg(feature = "3dgs")]
 use super::extracted::ExtractedGaussianInstance;
-use super::extracted::{
-    ExtractedRenderItem, MaterialClassification, capture_coherent_material_facts,
-};
+use super::extracted::{ExtractedRenderItem, capture_coherent_material_facts};
 use super::frame::ExtractedSourceId;
 use super::gpu_driven_policy::{GpuDrivenWorkloadSynopsis, mix64};
 
@@ -132,9 +130,9 @@ struct ShadowCasterFact {
 
 impl ItemSynopsisContribution {
     fn from_item(item: &ExtractedRenderItem) -> Self {
-        let opaque = !item.material_classification.intersects(
-            MaterialClassification::TRANSPARENT | MaterialClassification::USES_TRANSMISSION,
-        );
+        let opaque = item
+            .material_classification
+            .is_gpu_scene_prefrustum_opaque();
         let determinant = item.world_matrix.determinant();
         let supported = opaque
             && item.skeleton.is_none()
@@ -170,11 +168,15 @@ impl ItemSynopsisContribution {
         ] {
             fingerprint = mix64(fingerprint, value);
         }
+        let shadow_caster = item.cast_shadows
+            && item
+                .material_classification
+                .participates_in_scene_shadow_domain();
         Self {
             opaque: u32::from(opaque),
             supported: u32::from(supported),
-            shadow_caster: u32::from(item.cast_shadows),
-            supported_shadow_caster: u32::from(supported && item.cast_shadows),
+            shadow_caster: u32::from(shadow_caster),
+            supported_shadow_caster: u32::from(supported && shadow_caster),
             transform_changed: u32::from(item.world_matrix != item.prev_world_matrix),
             indexed_primitives: if supported {
                 u64::from(item.geometry_index_count / 3)
@@ -596,7 +598,12 @@ impl RenderWorldDomain {
                 .unwrap_or(u32::MAX);
         self.last_stats.shadow_casters_examined = records
             .iter()
-            .filter(|record| record.cast_shadows)
+            .filter(|record| {
+                record.cast_shadows
+                    && record
+                        .material_classification
+                        .participates_in_scene_shadow_domain()
+            })
             .count()
             .try_into()
             .unwrap_or(u32::MAX);
@@ -1039,7 +1046,15 @@ impl RenderWorldDomain {
             self.rebuild_shadow_union(records);
             (
                 true,
-                records.iter().filter(|item| item.cast_shadows).count(),
+                records
+                    .iter()
+                    .filter(|item| {
+                        item.cast_shadows
+                            && item
+                                .material_classification
+                                .participates_in_scene_shadow_domain()
+                    })
+                    .count(),
             )
         } else {
             (false, examined)
@@ -1792,7 +1807,12 @@ fn scene_rebuild_reason(reasons: SceneFullRebuildReasons) -> RenderWorldFullRebu
 }
 
 fn conservative_shadow_bounds(item: &ExtractedRenderItem) -> Option<BoundingBox> {
-    if !item.cast_shadows || !item.world_aabb.is_finite() {
+    if !item.cast_shadows
+        || !item
+            .material_classification
+            .participates_in_scene_shadow_domain()
+        || !item.world_aabb.is_finite()
+    {
         return None;
     }
     let center = item.world_aabb.center();

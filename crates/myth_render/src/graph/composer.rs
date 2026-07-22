@@ -98,7 +98,11 @@ use crate::graph::gpu_scene_submission::{
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::GaussianSplattingFeature;
 #[cfg(feature = "3dgs")]
-use crate::graph::passes::gaussian_splatting::GaussianWorksetSubmission;
+use crate::graph::passes::gaussian_relighting::add_gaussian_relighting_to_graph;
+#[cfg(feature = "3dgs")]
+use crate::graph::passes::gaussian_splatting::{
+    GaussianRelightingCompositeInput, GaussianWorksetSubmission,
+};
 use crate::graph::passes::gpu_scene::{
     GPU_SCENE_CULL_WORKGROUP_SIZE, GPU_SCENE_INDEXED_ARGUMENT_SIZE,
     GPU_SCENE_VISIBLE_INSTANCE_SIZE, GpuSceneCullFeature, GpuSceneCullViewDescriptor,
@@ -1660,6 +1664,18 @@ impl<'a> FrameComposer<'a> {
         } else {
             None
         };
+        #[cfg(feature = "3dgs")]
+        if gaussian_snapshot.is_none() {
+            self.ctx
+                .render_lists
+                .prune_hidden_relighting_shadows_without_gaussian(self.ctx.extracted_scene);
+        }
+        #[cfg(feature = "3dgs")]
+        let gaussian_relighting_settings = self.ctx.scene.gaussian_relighting_settings();
+        #[cfg(feature = "3dgs")]
+        let gaussian_relighting_enabled = gaussian_snapshot.is_some()
+            && gaussian_relighting_settings.is_active()
+            && !self.ctx.render_lists.relighting_proxies.is_empty();
 
         let taa_snapshot = if taa_enabled {
             let settings = self
@@ -2727,12 +2743,30 @@ impl<'a> FrameComposer<'a> {
                         if let Some(snapshot) = gaussian_snapshot {
                             // 7a. Gaussian Splatting
                             c.with_group("3D_Gaussian_Splatting", |c| {
+                                let relighting = gaussian_relighting_enabled.then(|| {
+                                    let texture = add_gaussian_relighting_to_graph(
+                                        c,
+                                        global_state_key,
+                                        gaussian_relighting_settings.texture_scale(),
+                                        shadow_output.shadow_2d,
+                                        shadow_output.shadow_cube,
+                                        env_dependency_pmrem,
+                                        scene_lighting,
+                                    );
+                                    GaussianRelightingCompositeInput::new(
+                                        texture,
+                                        gaussian_relighting_settings.blend(),
+                                        gaussian_relighting_settings.brightness(),
+                                        gaussian_relighting_settings.background(),
+                                    )
+                                });
                                 active_color = self.ctx.gaussian_splatting_pass.add_to_graph(
                                     c,
                                     snapshot,
                                     active_color,
                                     opaque_out.active_depth,
                                     scene_depth,
+                                    relighting,
                                 );
                             });
                         }

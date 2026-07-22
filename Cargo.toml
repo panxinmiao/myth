@@ -281,6 +281,10 @@ required-features = ["3dgs-npz", "3dgs-spz", "3dgs-sog", "3dgs-voxel"]
 name = "gaussian_lod_streaming"
 required-features = ["3dgs-sog"]
 
+[[example]]
+name = "gaussian_relighting"
+required-features = ["3dgs-sog", "gltf"]
+
 [features]
 default = ["winit", "gltf", "http", "advanced_noise"]
 deadlock_detection = [

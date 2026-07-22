@@ -1645,6 +1645,8 @@ mod tests {
     use myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
     use myth_resources::material::{PhysicalFeatures, PhysicalMaterial, UnlitMaterial};
     use myth_resources::texture::{Texture, TextureSource};
+    #[cfg(feature = "3dgs")]
+    use myth_scene::GaussianRelightingProxy;
     use myth_scene::background::BackgroundMode;
     use myth_scene::camera::Camera;
     use myth_scene::skeleton::Skeleton;
@@ -2793,6 +2795,41 @@ mod tests {
         assert!(!graph_contains_pass(state, "GS_Compute"));
         assert!(!graph_contains_pass(state, "GS_Render"));
         assert!(!graph_contains_pass(state, "GS_Composite"));
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_relighting_is_a_live_graph_branch_only_while_enabled() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let cloud = assets.gaussian_clouds.add(tiny_gaussian_cloud());
+        let mut scene = Scene::new();
+        scene.add_gaussian_cloud("relighting-contract", cloud);
+        let proxy = scene.spawn_box(
+            1.0,
+            1.0,
+            1.0,
+            PhysicalMaterial::new(Vec4::new(0.5, 0.5, 0.5, 1.0)),
+            &assets,
+        );
+        assert!(scene.set_gaussian_relighting_proxy(proxy, Some(GaussianRelightingProxy::new()),));
+        let camera = make_camera();
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(execution_contains_pass(state, "GS_Composite"));
+        assert!(!graph_contains_pass(state, "GS_Relighting_Proxy"));
+
+        scene.edit_gaussian_relighting_settings(|settings| settings.set_enabled(true));
+        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(execution_contains_pass(state, "GS_Relighting_Proxy"));
+
+        scene.edit_gaussian_relighting_settings(|settings| settings.set_blend(0.0).unwrap());
+        render_frame(&mut renderer, &mut scene, camera, &assets, 2);
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(!graph_contains_pass(state, "GS_Relighting_Proxy"));
+        assert!(execution_contains_pass(state, "GS_Composite"));
     }
 
     #[cfg(feature = "3dgs")]

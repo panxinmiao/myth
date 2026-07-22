@@ -4,6 +4,184 @@ use std::fmt;
 use glam::Vec3;
 use myth_resources::GaussianCloudHandle;
 
+/// Scene-wide controls for transferring standard mesh lighting onto the
+/// Gaussian layer.
+///
+/// A scene marks one or more mesh nodes as [`GaussianRelightingProxy`]. When
+/// enabled, the renderer lights those opaque meshes into a screen-aligned HDR
+/// texture and modulates the resolved Gaussian layer with it. The proxy mesh
+/// is expected to use a neutral 0.5-gray diffuse material; the default
+/// brightness of two compensates that albedo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaussianRelightingSettings {
+    enabled: bool,
+    blend: f32,
+    brightness: f32,
+    background: f32,
+    texture_scale: f32,
+}
+
+impl GaussianRelightingSettings {
+    pub const MIN_TEXTURE_SCALE: f32 = 0.1;
+    pub const MAX_TEXTURE_SCALE: f32 = 1.0;
+    pub const MAX_MULTIPLIER: f32 = 5.0;
+
+    #[inline]
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Whether relighting can contribute to the current frame.
+    ///
+    /// A zero blend is treated exactly like a disabled effect so the renderer
+    /// can omit proxy shadows, the offscreen pass, and its composite variant.
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.blend > 0.0
+    }
+
+    #[inline]
+    pub const fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn blend(&self) -> f32 {
+        self.blend
+    }
+
+    pub fn set_blend(&mut self, blend: f32) -> Result<(), GaussianRelightingError> {
+        validate_relighting_range("blend", blend, 0.0, 1.0)?;
+        self.blend = blend;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn brightness(&self) -> f32 {
+        self.brightness
+    }
+
+    pub fn set_brightness(&mut self, brightness: f32) -> Result<(), GaussianRelightingError> {
+        validate_relighting_range("brightness", brightness, 0.0, Self::MAX_MULTIPLIER)?;
+        self.brightness = brightness;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn background(&self) -> f32 {
+        self.background
+    }
+
+    pub fn set_background(&mut self, background: f32) -> Result<(), GaussianRelightingError> {
+        validate_relighting_range("background", background, 0.0, Self::MAX_MULTIPLIER)?;
+        self.background = background;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn texture_scale(&self) -> f32 {
+        self.texture_scale
+    }
+
+    pub fn set_texture_scale(&mut self, texture_scale: f32) -> Result<(), GaussianRelightingError> {
+        validate_relighting_range(
+            "texture_scale",
+            texture_scale,
+            Self::MIN_TEXTURE_SCALE,
+            Self::MAX_TEXTURE_SCALE,
+        )?;
+        self.texture_scale = texture_scale;
+        Ok(())
+    }
+}
+
+impl Default for GaussianRelightingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            blend: 1.0,
+            brightness: 2.0,
+            background: 1.0,
+            texture_scale: 1.0,
+        }
+    }
+}
+
+/// Marks an opaque mesh node as input to the Gaussian relighting proxy pass.
+///
+/// Proxy nodes are hidden from the normal scene pass by default. Set
+/// `visible_in_main` only when the same mesh is intentionally part of the
+/// visible polygonal scene as well as the relighting approximation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GaussianRelightingProxy {
+    visible_in_main: bool,
+}
+
+impl GaussianRelightingProxy {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            visible_in_main: false,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn visible_in_main(&self) -> bool {
+        self.visible_in_main
+    }
+
+    #[inline]
+    pub const fn set_visible_in_main(&mut self, visible_in_main: bool) {
+        self.visible_in_main = visible_in_main;
+    }
+}
+
+/// Why a Gaussian relighting parameter was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaussianRelightingError {
+    NonFinite(&'static str),
+    OutOfRange(&'static str),
+}
+
+impl fmt::Display for GaussianRelightingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFinite(parameter) => {
+                write!(formatter, "Gaussian relighting {parameter} must be finite")
+            }
+            Self::OutOfRange(parameter) => write!(
+                formatter,
+                "Gaussian relighting {parameter} is outside its supported range"
+            ),
+        }
+    }
+}
+
+impl Error for GaussianRelightingError {}
+
+fn validate_relighting_range(
+    parameter: &'static str,
+    value: f32,
+    minimum: f32,
+    maximum: f32,
+) -> Result<(), GaussianRelightingError> {
+    if !value.is_finite() {
+        Err(GaussianRelightingError::NonFinite(parameter))
+    } else if !(minimum..=maximum).contains(&value) {
+        Err(GaussianRelightingError::OutOfRange(parameter))
+    } else {
+        Ok(())
+    }
+}
+
 /// A Gaussian cloud together with its per-scene-instance presentation state.
 ///
 /// Presentation belongs to the scene instance rather than the asset: the same
@@ -349,6 +527,24 @@ fn validate_unit(parameter: &'static str, value: f32) -> Result<(), GaussianRadi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relighting_settings_preserve_valid_state_when_an_edit_is_rejected() {
+        let mut settings = GaussianRelightingSettings::default();
+        settings.set_texture_scale(0.5).unwrap();
+        settings.set_brightness(3.0).unwrap();
+
+        assert_eq!(
+            settings.set_texture_scale(0.0),
+            Err(GaussianRelightingError::OutOfRange("texture_scale"))
+        );
+        assert_eq!(
+            settings.set_brightness(f32::NAN),
+            Err(GaussianRelightingError::NonFinite("brightness"))
+        );
+        assert_eq!(settings.texture_scale().to_bits(), 0.5_f32.to_bits());
+        assert_eq!(settings.brightness().to_bits(), 3.0_f32.to_bits());
+    }
 
     #[test]
     fn radial_reveal_rejects_invalid_state_without_mutating_valid_state() {

@@ -136,9 +136,26 @@ struct MaterialShaderIdentityKey {
     material_version: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MainPipelineKind {
+    Opaque,
+    Transparent,
+    #[cfg(feature = "3dgs")]
+    GaussianRelightingProxy,
+}
+
+impl MainPipelineKind {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_transparent(self) -> bool {
+        matches!(self, Self::Transparent)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct MainPipelineRequest {
     key: FastPipelineKey,
+    kind: MainPipelineKind,
     owner: PreparedSourceId,
     owner_ordinal: SceneRecipeOrdinal,
     result: Option<RenderPipelineId>,
@@ -172,7 +189,7 @@ pub(crate) struct MainDrawRecipe {
     pub(crate) pipeline: MainPipelineRequestId,
     pub(crate) material_index: u32,
     pub(crate) distance_sq: f32,
-    pub(crate) transparent: bool,
+    pub(crate) kind: MainPipelineKind,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -230,7 +247,7 @@ impl AcceptedPreparedSource {
 pub(crate) struct ScenePipelinePrepareStore {
     shader_identities: FxHashMap<MaterialShaderIdentityKey, u64>,
     main_requests: Vec<MainPipelineRequest>,
-    main_lookup: FxHashMap<FastPipelineKey, MainPipelineRequestId>,
+    main_lookup: FxHashMap<(FastPipelineKey, MainPipelineKind), MainPipelineRequestId>,
     main_order: Vec<MainPipelineRequestId>,
     prepass_requests: Vec<PrepassPipelineRequest>,
     prepass_lookup: FxHashMap<PrepassPipelineL1Key, PrepassPipelineRequestId>,
@@ -702,11 +719,11 @@ impl ScenePipelinePrepareStore {
         key: FastPipelineKey,
         material_index: u32,
         distance_sq: f32,
-        transparent: bool,
+        kind: MainPipelineKind,
     ) {
         assert!(!self.planned, "cannot gather after scene pipeline planning");
         self.mark_participating_source(prepared_source);
-        let request = match self.main_lookup.entry(key) {
+        let request = match self.main_lookup.entry((key, kind)) {
             std::collections::hash_map::Entry::Occupied(entry) => {
                 let id = *entry.get();
                 let record = &mut self.main_requests[id.index()];
@@ -720,6 +737,7 @@ impl ScenePipelinePrepareStore {
                 let id = MainPipelineRequestId::from_index(self.main_requests.len());
                 self.main_requests.push(MainPipelineRequest {
                     key,
+                    kind,
                     owner: prepared_source,
                     owner_ordinal: ordinal,
                     result: None,
@@ -736,7 +754,7 @@ impl ScenePipelinePrepareStore {
             pipeline: request,
             material_index,
             distance_sq,
-            transparent,
+            kind,
         });
     }
 
@@ -933,9 +951,14 @@ impl ScenePipelinePrepareStore {
     pub(crate) fn main_request(
         &self,
         id: MainPipelineRequestId,
-    ) -> (FastPipelineKey, PreparedSourceId, Option<RenderPipelineId>) {
+    ) -> (
+        FastPipelineKey,
+        MainPipelineKind,
+        PreparedSourceId,
+        Option<RenderPipelineId>,
+    ) {
         let request = self.main_requests[id.index()];
-        (request.key, request.owner, request.result)
+        (request.key, request.kind, request.owner, request.result)
     }
 
     pub(crate) fn resolve_main_request(

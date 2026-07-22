@@ -141,6 +141,37 @@ struct GpuCompositeSettings {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuRelightingCompositeSettings {
+    flags: [u32; 4],
+    relighting: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GaussianRelightingCompositeInput {
+    texture: TextureNodeId,
+    blend: f32,
+    brightness: f32,
+    background: f32,
+}
+
+impl GaussianRelightingCompositeInput {
+    pub(crate) fn new(
+        texture: TextureNodeId,
+        blend: f32,
+        brightness: f32,
+        background: f32,
+    ) -> Self {
+        Self {
+            texture,
+            blend,
+            brightness,
+            background,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuRenderSettings {
     gaussian_scaling: f32,
     max_sh_deg: u32,
@@ -235,6 +266,7 @@ struct GaussianCompositePipelineKey {
     shader_identity: u64,
     color_format: wgpu::TextureFormat,
     msaa_samples: u32,
+    relighting: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2529,6 +2561,9 @@ struct GaussianCompositeResources {
     pipeline: Option<RenderPipelineId>,
     pipeline_key: Option<GaussianCompositePipelineKey>,
     composite_layout: Option<Tracked<wgpu::BindGroupLayout>>,
+    relighting_pipeline: Option<RenderPipelineId>,
+    relighting_pipeline_key: Option<GaussianCompositePipelineKey>,
+    relighting_layout: Option<Tracked<wgpu::BindGroupLayout>>,
 }
 
 pub struct GaussianSplattingFeature {
@@ -2601,6 +2636,9 @@ impl GaussianSplattingFeature {
                 pipeline: None,
                 pipeline_key: None,
                 composite_layout: None,
+                relighting_pipeline: None,
+                relighting_pipeline_key: None,
+                relighting_layout: None,
             },
             submitted_worksets: Arc::new(Mutex::new(GaussianSubmittedWorksetState::default())),
             compositing_domain: GaussianCompositingDomain::default(),
@@ -3817,6 +3855,9 @@ impl GaussianSplattingFeature {
             && self.composite.pipeline.is_none()
             && self.composite.pipeline_key.is_none()
             && self.composite.composite_layout.is_none()
+            && self.composite.relighting_pipeline.is_none()
+            && self.composite.relighting_pipeline_key.is_none()
+            && self.composite.relighting_layout.is_none()
     }
 
     #[cfg(test)]
@@ -4877,10 +4918,14 @@ impl GaussianCompositeResources {
         ctx: &mut PrepareContext<'_>,
         color_format: wgpu::TextureFormat,
         msaa_samples: u32,
+        relighting: bool,
     ) -> RenderPipelineId {
         use crate::core::gpu::binding_layout::{sampler, texture_2d, uniform_buffer};
 
-        let shader_options = ShaderCompilationOptions::default();
+        let mut shader_options = ShaderCompilationOptions::default();
+        if relighting {
+            shader_options.defines.set("GS_RELIGHTING", "1");
+        }
         let source = ShaderSource::File("entry/utility/3dgs/gs_composite");
         let shader_identity = ctx
             .shader_manager
@@ -4889,34 +4934,66 @@ impl GaussianCompositeResources {
             shader_identity,
             color_format,
             msaa_samples,
+            relighting,
         };
-        if self.pipeline_key == Some(key)
-            && let Some(pipeline) = self.pipeline
-        {
+        let cached_pipeline = if relighting {
+            (self.relighting_pipeline_key == Some(key)).then_some(self.relighting_pipeline)
+        } else {
+            (self.pipeline_key == Some(key)).then_some(self.pipeline)
+        }
+        .flatten();
+        if let Some(pipeline) = cached_pipeline {
             return pipeline;
         }
 
-        let layout = self.composite_layout.get_or_insert_with(|| {
-            Tracked::new(
-                ctx.device
-                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("GS Composite"),
-                        entries: &[
+        let layout = {
+            let layout_slot = if relighting {
+                &mut self.relighting_layout
+            } else {
+                &mut self.composite_layout
+            };
+            layout_slot
+                .get_or_insert_with(|| {
+                    let mut entries = vec![
+                        texture_2d(
+                            0,
+                            wgpu::ShaderStages::FRAGMENT,
+                            wgpu::TextureSampleType::Float { filterable: true },
+                        ),
+                        sampler(
+                            1,
+                            wgpu::ShaderStages::FRAGMENT,
+                            wgpu::SamplerBindingType::Filtering,
+                        ),
+                        uniform_buffer(2, wgpu::ShaderStages::FRAGMENT),
+                    ];
+                    if relighting {
+                        entries.extend([
                             texture_2d(
-                                0,
+                                3,
                                 wgpu::ShaderStages::FRAGMENT,
                                 wgpu::TextureSampleType::Float { filterable: true },
                             ),
                             sampler(
-                                1,
+                                4,
                                 wgpu::ShaderStages::FRAGMENT,
                                 wgpu::SamplerBindingType::Filtering,
                             ),
-                            uniform_buffer(2, wgpu::ShaderStages::FRAGMENT),
-                        ],
-                    }),
-            )
-        });
+                        ]);
+                    }
+                    Tracked::new(ctx.device.create_bind_group_layout(
+                        &wgpu::BindGroupLayoutDescriptor {
+                            label: Some(if relighting {
+                                "GS Composite Relighting"
+                            } else {
+                                "GS Composite"
+                            }),
+                            entries: &entries,
+                        },
+                    ))
+                })
+                .clone()
+        };
         let (module, shader_hash) =
             ctx.shader_manager
                 .get_or_compile(ctx.device, source, &shader_options);
@@ -4924,7 +5001,7 @@ impl GaussianCompositeResources {
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("GS Composite Pipeline Layout"),
-                bind_group_layouts: &[Some(layout)],
+                bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
         let target = ColorTargetKey::from(wgpu::ColorTargetState {
@@ -4955,19 +5032,34 @@ impl GaussianCompositeResources {
             module,
             &pipeline_layout,
             &canonical,
-            "GS Composite Pipeline",
+            if relighting {
+                "GS Composite Relighting Pipeline"
+            } else {
+                "GS Composite Pipeline"
+            },
         );
         ctx.pipeline_cache
             .register_render_layouts(pipeline, smallvec::smallvec![layout.clone()]);
-        self.pipeline = Some(pipeline);
-        self.pipeline_key = Some(key);
+        if relighting {
+            self.relighting_pipeline = Some(pipeline);
+            self.relighting_pipeline_key = Some(key);
+        } else {
+            self.pipeline = Some(pipeline);
+            self.pipeline_key = Some(key);
+        }
         pipeline
     }
 
-    fn layout(&self) -> &Tracked<wgpu::BindGroupLayout> {
-        self.composite_layout
-            .as_ref()
-            .expect("GS composite layout missing after prepare")
+    fn layout(&self, relighting: bool) -> &Tracked<wgpu::BindGroupLayout> {
+        if relighting {
+            self.relighting_layout
+                .as_ref()
+                .expect("GS relighting composite layout missing after prepare")
+        } else {
+            self.composite_layout
+                .as_ref()
+                .expect("GS composite layout missing after prepare")
+        }
     }
 }
 
@@ -4980,6 +5072,7 @@ impl GaussianSplattingFeature {
         active_color: TextureNodeId,
         active_depth: TextureNodeId,
         scene_depth: TextureNodeId,
+        relighting: Option<GaussianRelightingCompositeInput>,
     ) -> TextureNodeId {
         let GaussianSplattingFeature {
             compute,
@@ -5298,10 +5391,18 @@ impl GaussianSplattingFeature {
 
         ctx.graph.add_pass("GS_Composite", |builder| {
             builder.read_texture(gs_accumulation);
+            if let Some(relighting) = relighting {
+                builder.read_texture(relighting.texture);
+            }
+            let composite_settings_size = if relighting.is_some() {
+                std::mem::size_of::<GpuRelightingCompositeSettings>()
+            } else {
+                std::mem::size_of::<GpuCompositeSettings>()
+            };
             let composite_settings = builder.create_buffer(
                 "GS_Composite_Settings",
                 BufferDesc::new(
-                    std::mem::size_of::<GpuCompositeSettings>() as u64,
+                    composite_settings_size as u64,
                     wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 ),
             );
@@ -5320,7 +5421,24 @@ impl GaussianSplattingFeature {
                             0,
                         ],
                     },
+                    relighting_settings: relighting.map(|relighting| {
+                        GpuRelightingCompositeSettings {
+                            flags: [
+                                compositing_domain_flag(snapshot.compositing_domain),
+                                0,
+                                0,
+                                0,
+                            ],
+                            relighting: [
+                                relighting.blend,
+                                relighting.brightness,
+                                relighting.background,
+                                0.0,
+                            ],
+                        }
+                    }),
                     accumulation_tex: gs_accumulation,
+                    relighting_tex: relighting.map(|relighting| relighting.texture),
                     composite_settings_buf: composite_settings,
                     color_target: color_out,
                     composite_bg: None,
@@ -6039,7 +6157,9 @@ struct GaussianCompositePassNode<'a> {
     color_format: wgpu::TextureFormat,
     msaa_samples: u32,
     settings: GpuCompositeSettings,
+    relighting_settings: Option<GpuRelightingCompositeSettings>,
     accumulation_tex: TextureNodeId,
+    relighting_tex: Option<TextureNodeId>,
     composite_settings_buf: BufferNodeId,
     color_target: TextureNodeId,
     composite_bg: Option<PreparedBindGroupId>,
@@ -6047,24 +6167,37 @@ struct GaussianCompositePassNode<'a> {
 
 impl<'a> PassNode<'a> for GaussianCompositePassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
+        let relighting = self.relighting_tex.is_some();
+        debug_assert_eq!(relighting, self.relighting_settings.is_some());
         self.pipeline = Some(self.resources.ensure_pipeline(
             ctx,
             self.color_format,
             self.msaa_samples,
+            relighting,
         ));
+        let settings_bytes = self
+            .relighting_settings
+            .as_ref()
+            .map_or_else(|| bytemuck::bytes_of(&self.settings), bytemuck::bytes_of);
         ctx.queue_writes.write_buffer(
             ctx.views.get_buffer(self.composite_settings_buf),
             0,
-            bytemuck::bytes_of(&self.settings),
+            settings_bytes,
         );
-        let layout = self.resources.layout().clone();
-        self.composite_bg = Some(
-            ctx.build_bind_group(&layout, Some("GS Composite BG"))
-                .bind_texture(0, self.accumulation_tex)
-                .bind_common_sampler(1, CommonSampler::NearestClamp)
-                .bind_buffer(2, self.composite_settings_buf)
-                .build(),
-        );
+        let layout = self.resources.layout(relighting).clone();
+        let bind_group = ctx
+            .build_bind_group(&layout, Some("GS Composite BG"))
+            .bind_texture(0, self.accumulation_tex)
+            .bind_common_sampler(1, CommonSampler::NearestClamp)
+            .bind_buffer(2, self.composite_settings_buf);
+        let bind_group = if let Some(relighting_tex) = self.relighting_tex {
+            bind_group
+                .bind_texture(3, relighting_tex)
+                .bind_common_sampler(4, CommonSampler::LinearClamp)
+        } else {
+            bind_group
+        };
+        self.composite_bg = Some(bind_group.build());
     }
 
     fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
@@ -6101,6 +6234,8 @@ mod tests {
     use crate::HDR_TEXTURE_FORMAT;
     use crate::graph::core::graph::FrameConfig;
     use crate::graph::core::{FrameArena, GraphStorage, RenderGraph};
+    use crate::settings::{RendererInitConfig, RendererSettings};
+    use crate::test_support::SharedTestContext;
 
     fn test_storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {
@@ -6571,6 +6706,27 @@ mod tests {
         fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
     }
 
+    #[test]
+    fn gaussian_composite_shader_variants_compile() {
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut shaders = crate::pipeline::ShaderManager::new();
+        let source = ShaderSource::File("entry/utility/3dgs/gs_composite");
+
+        shaders.get_or_compile(&gpu.device, source, &ShaderCompilationOptions::default());
+        let mut relighting = ShaderCompilationOptions::default();
+        relighting.defines.set("GS_RELIGHTING", "1");
+        shaders.get_or_compile(&gpu.device, source, &relighting);
+
+        assert_eq!(shaders.module_count(), 2);
+    }
+
     fn tiny_cloud() -> GaussianAsset {
         GaussianAsset::from_legacy(GaussianCloud {
             gaussians: vec![GaussianSplat {
@@ -6969,7 +7125,14 @@ mod tests {
             };
             let output = {
                 let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
-                feature.add_to_graph(&mut ctx, snapshot, active_color, active_depth, active_depth)
+                feature.add_to_graph(
+                    &mut ctx,
+                    snapshot,
+                    active_color,
+                    active_depth,
+                    active_depth,
+                    None,
+                )
             };
             graph.add_pass("GS_Test_Root", |builder| {
                 builder.read_texture(output);

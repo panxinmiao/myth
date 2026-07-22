@@ -51,6 +51,62 @@ bitflags! {
     pub(crate) struct MaterialClassification: u8 {
         const TRANSPARENT = 1 << 0;
         const USES_TRANSMISSION = 1 << 1;
+        #[cfg(feature = "3dgs")]
+        const PHYSICAL = 1 << 2;
+        #[cfg(feature = "3dgs")]
+        const GAUSSIAN_RELIGHTING_PROXY = 1 << 3;
+        #[cfg(feature = "3dgs")]
+        const GAUSSIAN_RELIGHTING_VISIBLE_IN_MAIN = 1 << 4;
+        #[cfg(feature = "3dgs")]
+        const GAUSSIAN_RELIGHTING_ACTIVE = 1 << 5;
+    }
+}
+
+impl MaterialClassification {
+    /// Whether this source is part of the ordinary main-view presentation.
+    #[inline]
+    pub(crate) fn visible_in_main(self) -> bool {
+        #[cfg(feature = "3dgs")]
+        {
+            !self.contains(Self::GAUSSIAN_RELIGHTING_PROXY)
+                || self.contains(Self::GAUSSIAN_RELIGHTING_VISIBLE_IN_MAIN)
+        }
+        #[cfg(not(feature = "3dgs"))]
+        {
+            true
+        }
+    }
+
+    /// Whether the proxy satisfies the exact relighting-pass contract.
+    #[inline]
+    pub(crate) fn enters_gaussian_relighting(self) -> bool {
+        #[cfg(feature = "3dgs")]
+        {
+            self.contains(
+                Self::GAUSSIAN_RELIGHTING_PROXY | Self::GAUSSIAN_RELIGHTING_ACTIVE | Self::PHYSICAL,
+            ) && !self.intersects(Self::TRANSPARENT | Self::USES_TRANSMISSION)
+        }
+        #[cfg(not(feature = "3dgs"))]
+        {
+            false
+        }
+    }
+
+    /// Hidden proxy geometry contributes shadows only while it is a live,
+    /// eligible relighting source. A proxy exposed in the main view retains
+    /// ordinary mesh shadow semantics.
+    #[inline]
+    pub(crate) fn participates_in_scene_shadow_domain(self) -> bool {
+        self.visible_in_main() || self.enters_gaussian_relighting()
+    }
+
+    /// The GPU Scene owns only ordinary opaque presentation. Live relighting
+    /// proxies remain CPU-direct even when they are also visible in main.
+    #[inline]
+    pub(crate) fn is_gpu_scene_prefrustum_opaque(self) -> bool {
+        self.visible_in_main()
+            && !self.enters_gaussian_relighting()
+            && !self.intersects(Self::TRANSPARENT | Self::USES_TRANSMISSION)
     }
 }
 
@@ -1492,6 +1548,11 @@ pub(crate) fn capture_coherent_material_facts(
         MaterialClassification::USES_TRANSMISSION,
         material.use_transmission(),
     );
+    #[cfg(feature = "3dgs")]
+    classification.set(
+        MaterialClassification::PHYSICAL,
+        matches!(&material.data, MaterialType::Physical(_)),
+    );
     Some(CoherentMaterialFacts {
         material_version: material.data.version(),
         classification,
@@ -1529,6 +1590,25 @@ fn extract_render_item(
         .get(node_handle)
         .map(|binding| binding.skeleton)
         .filter(|key| scene.skeleton_pool.get(*key).is_some());
+
+    #[cfg(feature = "3dgs")]
+    let relighting_proxy = scene.gaussian_relighting_proxy(node_handle);
+    #[cfg(feature = "3dgs")]
+    let mut material_classification = material_facts.classification;
+    #[cfg(not(feature = "3dgs"))]
+    let material_classification = material_facts.classification;
+    #[cfg(feature = "3dgs")]
+    if let Some(proxy) = relighting_proxy {
+        material_classification.insert(MaterialClassification::GAUSSIAN_RELIGHTING_PROXY);
+        material_classification.set(
+            MaterialClassification::GAUSSIAN_RELIGHTING_VISIBLE_IN_MAIN,
+            proxy.visible_in_main(),
+        );
+        material_classification.set(
+            MaterialClassification::GAUSSIAN_RELIGHTING_ACTIVE,
+            scene.gaussian_relighting_settings().is_active(),
+        );
+    }
 
     let world_determinant = world_matrix.determinant();
     let item_variant_flags =
@@ -1587,7 +1667,8 @@ fn extract_render_item(
                 .attributes()
                 .values()
                 .any(|attribute| attribute.step_mode == wgpu::VertexStepMode::Instance),
-            material_facts.gpu_scene_compatible,
+            material_facts.gpu_scene_compatible
+                && !material_classification.enters_gaussian_relighting(),
         )
     } else {
         (
@@ -1623,7 +1704,7 @@ fn extract_render_item(
         material_version: material_facts.material_version,
         material_gpu_scene_compatible,
         material_index,
-        material_classification: material_facts.classification,
+        material_classification,
         skeleton: skeleton_key,
         item_variant_flags,
         item_shader_features,
@@ -1655,7 +1736,11 @@ fn preserve_gpu_facts(previous: &ExtractedRenderItem, next: &mut ExtractedRender
     let material_stable = previous.material == next.material
         && previous.material_asset_version == next.material_asset_version
         && previous.material_asset_identity == next.material_asset_identity
-        && previous.material_version == next.material_version;
+        && previous.material_version == next.material_version
+        && previous
+            .material_classification
+            .enters_gaussian_relighting()
+            == next.material_classification.enters_gaussian_relighting();
     if material_stable {
         next.material_gpu_scene_compatible = previous.material_gpu_scene_compatible;
     }

@@ -316,7 +316,31 @@ match engine.try_resolve_visual_pick(request)? {
 
 坐标使用渲染目标的物理像素，原点在左上角；Web UI 需要先按 canvas 的实际 backing-size 将 CSS 坐标换算为物理像素。结果描述已提交画面中的可见位置，不代表该位置可行走；collision 与 Point-and-Go 仍使用 voxel，Free Flight 不执行表面导航。当前 coverage 包含 `VisualPickCoverage::GAUSSIAN`，但不包含 opaque mesh；默认 alpha threshold 为 `0.3`，因此 `hit: None` 既不排除同一像素上的 opaque mesh，也不排除低于阈值但仍可见的 Gaussian。调用方应持续轮询结果，或在放弃请求时调用 `cancel_visual_pick`。
 
-## 8. Web 资产与部署
+## 8. Relighting
+
+Relighting 使用一个与 Gaussian 场景对齐的普通 glTF/GLB 代理网格，把 Myth 的标准灯光、IBL 和阴影传递到 Gaussian 画面。代理网格不是 SOG/SSOG 的一部分，也不会出现在主画面中；应用应将它与 Gaussian 节点放在同一世界变换下，并为其提供有效法线和不透明 `PhysicalMaterial`。使用线性 0.5 灰、metalness 0、roughness 1 的材质可获得与默认 `brightness = 2` 匹配的中性结果。
+
+```rust
+let proxy = scene.instantiate(proxy_prefab.as_ref());
+scene.set_gaussian_relighting_proxy_subtree(
+    proxy,
+    Some(GaussianRelightingProxy::new()),
+);
+
+scene.edit_gaussian_relighting_settings(|settings| {
+    settings.set_enabled(true);
+    settings.set_blend(1.0).unwrap();
+    settings.set_brightness(2.0).unwrap();
+    settings.set_background(1.0).unwrap();
+    settings.set_texture_scale(0.5).unwrap();
+});
+```
+
+`blend` 控制效果强度，`brightness` 缩放代理照明，`background` 决定代理未覆盖像素的乘数，`texture_scale` 在 `0.1..=1.0` 内控制离屏纹理预算。缺少代理、代理尚未加载或没有合格的不透明 Physical mesh 时，Gaussian 保持原貌；`enabled = false` 或 `blend = 0` 不创建 Relighting pass 和纹理。该功能同时适用于静态 PLY/NPZ/SPZ/SOG 与 Streamed SOG，因为它位于统一 Gaussian 合成阶段。
+
+可运行 `cargo run --release --example gaussian_relighting --features 3dgs-sog,gltf` 查看内置的配对 Gaussian/代理演示；Native 版本也接受一个 SOG（或 `lod-meta.json`）和一个已解压 Draco 的 glTF/GLB 代理路径。
+
+## 9. Web 资产与部署
 
 Web Viewer 可以通过 URL fragment 指定画面与碰撞资产：
 
@@ -338,13 +362,14 @@ Web Viewer 可以通过 URL fragment 指定画面与碰撞资产：
 - `AssetReadCancellation` 是单次读取范围的取消 token，不等同于取消可能被多位调用者共享的 `AssetServer` handle。
 - 当前 WASM HTTP backend 面向浏览器主线程；Node.js 和 WebWorker 不是当前支持目标。
 
-## 9. 当前限制
+## 10. 当前限制
 
 - 静态 Gaussian 资产不是 out-of-core；大型静态资产仍会完整占用 CPU source memory。
 - `ReferenceEncoded` 保证 Gaussian 层内的训练编码域混合；它在 Bloom/Tone Mapping 前解析为 linear premultiplied 层，不等同于在任意 HDR 背景上执行最终 display-referred gamma 混合。
 - SPZ degree 4 的最高 SH band 暂不渲染。
 - Point-and-Go 不执行寻路。
-- relighting 尚未包含在当前公共运行时中；画面拾取目前只覆盖 Gaussian，不返回 opaque mesh hit。
+- Relighting 当前是逐 Scene/主视图能力；多相机、XR 和代理自动配对尚未包含。画面拾取目前只覆盖 Gaussian，不返回 opaque mesh hit。
+- Relighting proxy 是独立的 CPU-direct 补充绘制域；生产配置应使用 `GpuDrivenMode::Auto` 或 `Off`。`Required` 与启用阴影的隐藏 proxy 同时使用时会明确报告 unsupported shadow domain。
 
 ## 相关文档
 

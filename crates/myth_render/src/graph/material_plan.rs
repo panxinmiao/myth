@@ -653,6 +653,17 @@ impl MaterialPlanStore {
             render_lists.transparent.iter().map(|intent| intent.source),
             asset_textures,
         );
+        #[cfg(feature = "3dgs")]
+        if !render_lists.relighting_proxies.is_empty() {
+            self.push_recipe(
+                DrawPlanKey::RelightingProxy,
+                render_lists
+                    .relighting_proxies
+                    .iter()
+                    .map(|intent| intent.source),
+                asset_textures,
+            );
+        }
         self.shadow_keys
             .extend(render_lists.shadow_queues.keys().copied());
         self.shadow_keys.sort_unstable();
@@ -1603,6 +1614,12 @@ impl<'a> PreparedMaterialFrame<'a> {
     #[inline]
     pub(crate) fn pipeline_state_is_current(self) -> bool {
         self.material.data.version() == self.record.key.material_version
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[inline]
+    pub(crate) fn is_physical(self) -> bool {
+        matches!(self.material.data, MaterialType::Physical(_))
     }
 }
 

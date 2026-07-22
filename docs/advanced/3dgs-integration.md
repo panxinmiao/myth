@@ -316,7 +316,31 @@ match engine.try_resolve_visual_pick(request)? {
 
 Coordinates are physical render-target pixels with a top-left origin. Web UIs must convert CSS coordinates using the canvas's actual backing size. A result describes a visible point in the submitted frame; it does not make that point navigable. Collision and Point-and-Go continue to use voxel data, while Free Flight performs no surface navigation. Current coverage contains `VisualPickCoverage::GAUSSIAN` but not opaque meshes. The default alpha threshold is `0.3`, so `hit: None` excludes neither an opaque mesh nor a visible Gaussian below that threshold at the same pixel. Poll every request to completion or call `cancel_visual_pick` when abandoning it.
 
-## 8. Web Assets and Deployment
+## 8. Relighting
+
+Relighting uses an ordinary glTF/GLB proxy aligned with the Gaussian scene to transfer Myth's standard lights, IBL, and shadows onto the Gaussian image. The proxy is not part of SOG/SSOG and is hidden from the main colour pass. Place it under the same world transform as the Gaussian node and give it valid normals and an opaque `PhysicalMaterial`. A linear 0.5-gray material with metalness 0 and roughness 1 is neutral with the default `brightness = 2`.
+
+```rust
+let proxy = scene.instantiate(proxy_prefab.as_ref());
+scene.set_gaussian_relighting_proxy_subtree(
+    proxy,
+    Some(GaussianRelightingProxy::new()),
+);
+
+scene.edit_gaussian_relighting_settings(|settings| {
+    settings.set_enabled(true);
+    settings.set_blend(1.0).unwrap();
+    settings.set_brightness(2.0).unwrap();
+    settings.set_background(1.0).unwrap();
+    settings.set_texture_scale(0.5).unwrap();
+});
+```
+
+`blend` controls effect strength, `brightness` scales proxy lighting, `background` is the multiplier outside proxy coverage, and `texture_scale` controls the offscreen target budget from `0.1..=1.0`. If the proxy is missing, still loading, or contains no eligible opaque Physical mesh, the Gaussian image remains unchanged. `enabled = false` or `blend = 0` creates neither a relighting pass nor its textures. The same path works for static PLY/NPZ/SPZ/SOG and Streamed SOG because modulation happens in the unified Gaussian composite.
+
+Run `cargo run --release --example gaussian_relighting --features 3dgs-sog,gltf` for the built-in matched Gaussian/proxy showcase. The Native build can also accept a SOG (or `lod-meta.json`) plus a glTF/GLB proxy with Draco already decoded.
+
+## 9. Web Assets and Deployment
 
 The Web Viewer can identify both visual and collision assets in the URL fragment:
 
@@ -338,13 +362,14 @@ Deployment constraints:
 - `AssetReadCancellation` is a cancellation token scoped to one read, not cancellation of an `AssetServer` handle that may be shared by several callers.
 - The current WASM HTTP backend targets the browser main thread; Node.js and WebWorker are not currently supported targets.
 
-## 9. Current Limitations
+## 10. Current Limitations
 
 - Static Gaussian assets are not out-of-core; large static assets still occupy their complete CPU source memory.
 - `ReferenceEncoded` preserves encoded-domain blending within the Gaussian layer. The layer is resolved to linear premultiplied HDR before Bloom and Tone Mapping; it is not an exact final display-referred gamma blend against every possible HDR background.
 - The highest SH band of SPZ degree-4 assets is not rendered yet.
 - Point-and-Go does not perform pathfinding.
-- Relighting is not part of the current public runtime; visual picking currently covers Gaussian fragments but does not return opaque mesh hits.
+- Relighting is currently scoped to one Scene/main view; multi-camera, XR, and automatic proxy pairing are not included yet. Visual picking currently covers Gaussian fragments but does not return opaque mesh hits.
+- The relighting proxy is a separate CPU-direct supplemental draw domain. Production configurations should use `GpuDrivenMode::Auto` or `Off`; combining `Required` with a hidden shadow-casting proxy reports an unsupported shadow domain explicitly.
 
 ## Related Documentation
 
