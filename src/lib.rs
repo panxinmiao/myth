@@ -114,10 +114,11 @@ pub mod engine {
 pub mod utils {
     pub use myth_app::OrbitControls;
     #[cfg(feature = "3dgs-voxel")]
+    pub use myth_app::VoxelWalkSpawnPolicy;
     pub use myth_app::{
-        VoxelWalkSpawnPolicy, WalkCommand, WalkControls, WalkControlsConfig, WalkEvents, WalkMode,
-        WalkTargetNavigator, WalkTargetNavigatorConfig, WalkTargetNavigatorError, WalkTargetStatus,
-        WalkTargetUpdate, WalkUpdate,
+        FirstPersonConstraint, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
+        WalkEvents, WalkMode, WalkTargetNavigator, WalkTargetNavigatorConfig,
+        WalkTargetNavigatorError, WalkTargetStatus, WalkTargetUpdate, WalkUpdate,
     };
 }
 
@@ -192,6 +193,11 @@ pub mod prelude {
         SceneHitQuality, SceneHitSource, SceneLogic, SceneRaycastLimitations, SceneRaycastOptions,
         SceneRaycastOutcome,
     };
+    #[cfg(feature = "3dgs")]
+    pub use myth_scene::{
+        GaussianInstance, GaussianLodConstraint, GaussianPresentation, GaussianRadialReveal,
+        GaussianRadialRevealError, GaussianReveal,
+    };
 
     // Resources
     pub use myth_resources::{
@@ -200,11 +206,14 @@ pub mod prelude {
         SsaoSettings, SsgiQuality, SsgiSettings, SsrQuality, SsrSettings, SsssSettings,
         TaaSettings, Texture, TextureSlot, UnlitMaterial,
     };
-    #[cfg(feature = "3dgs-voxel")]
     pub use myth_resources::{
         CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
-        CollisionQuery, CollisionRayHit, TransformedCollision, VerticalCapsule,
-        VoxelCollisionAsset, VoxelCollisionDescriptor, VoxelCollisionHandle,
+        VerticalCapsule,
+    };
+    #[cfg(feature = "3dgs-voxel")]
+    pub use myth_resources::{
+        CollisionQuery, CollisionRayHit, TransformedCollision, VoxelCollisionAsset,
+        VoxelCollisionDescriptor, VoxelCollisionHandle,
         playcanvas_voxel_to_gaussian_render_local_transform,
     };
 
@@ -231,8 +240,9 @@ pub mod prelude {
     // Utilities
     pub use myth_app::OrbitControls;
     #[cfg(feature = "3dgs-voxel")]
+    pub use myth_app::VoxelWalkSpawnPolicy;
     pub use myth_app::{
-        VoxelWalkSpawnPolicy, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
+        FirstPersonConstraint, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
         WalkEvents, WalkMode, WalkTargetNavigator, WalkTargetNavigatorConfig,
         WalkTargetNavigatorError, WalkTargetStatus, WalkTargetUpdate, WalkUpdate,
     };
@@ -295,6 +305,11 @@ pub use myth_scene::{
     SceneHitQuality, SceneHitSource, SceneRaycastLimitations, SceneRaycastOptions,
     SceneRaycastOutcome,
 };
+#[cfg(feature = "3dgs")]
+pub use myth_scene::{
+    GaussianInstance, GaussianLodConstraint, GaussianPresentation, GaussianRadialReveal,
+    GaussianRadialRevealError, GaussianReveal,
+};
 
 // Resources
 #[cfg(feature = "3dgs")]
@@ -316,12 +331,15 @@ pub use myth_resources::{
     TextureSlot, TextureTransform, ToneMappingMode, ToneMappingSettings, UnlitMaterial,
     VertexFormat,
 };
-#[cfg(feature = "3dgs-voxel")]
 pub use myth_resources::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
+    VerticalCapsule,
+};
+#[cfg(feature = "3dgs-voxel")]
+pub use myth_resources::{
     CollisionQuery, CollisionRayHit, PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE,
-    TransformedCollision, VerticalCapsule, VoxelCollisionAsset, VoxelCollisionDescriptor,
-    VoxelCollisionError, playcanvas_voxel_to_gaussian_render_local_transform,
+    TransformedCollision, VoxelCollisionAsset, VoxelCollisionDescriptor, VoxelCollisionError,
+    playcanvas_voxel_to_gaussian_render_local_transform,
 };
 
 // Assets
@@ -388,8 +406,9 @@ pub use myth_core::{AssetError, Error, PlatformError, RenderError, Result};
 // Utilities
 pub use myth_app::OrbitControls;
 #[cfg(feature = "3dgs-voxel")]
+pub use myth_app::VoxelWalkSpawnPolicy;
 pub use myth_app::{
-    VoxelWalkSpawnPolicy, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
+    FirstPersonConstraint, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
     WalkEvents, WalkMode, WalkTargetNavigator, WalkTargetNavigatorConfig, WalkTargetNavigatorError,
     WalkTargetStatus, WalkTargetUpdate, WalkUpdate,
 };

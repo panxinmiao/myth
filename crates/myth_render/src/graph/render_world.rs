@@ -10,11 +10,9 @@ use bitflags::bitflags;
 use myth_assets::storage::AssetEntry;
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
 use myth_resources::BoundingBox;
-#[cfg(feature = "3dgs")]
-use myth_resources::GaussianCloudHandle;
 use myth_resources::material::Material;
 #[cfg(feature = "3dgs")]
-use myth_scene::Scene;
+use myth_scene::{GaussianInstance, Scene};
 use myth_scene::{
     NodeHandle, SceneFullRebuildReasons, SceneMutation, SceneMutationBatch, SceneMutationCursor,
     SceneMutationFlags,
@@ -493,14 +491,15 @@ impl RenderWorldDomain {
     #[cfg(feature = "3dgs")]
     fn rebuild_gaussian_instances(&mut self, scene: &Scene) {
         self.gaussian_instances.clear();
-        self.gaussian_instances.reserve(scene.gaussian_clouds.len());
+        self.gaussian_instances
+            .reserve(scene.gaussian_instances.len());
         self.gaussian_instances
             .extend(
                 scene
-                    .gaussian_clouds
+                    .gaussian_instances
                     .iter()
-                    .filter_map(|(node_handle, &cloud_handle)| {
-                        gaussian_instance(scene, node_handle, cloud_handle)
+                    .filter_map(|(node_handle, &instance)| {
+                        gaussian_instance(scene, node_handle, instance)
                     }),
             );
         self.gaussian_instances
@@ -524,10 +523,10 @@ impl RenderWorldDomain {
                     node_order(instance.node_handle)
                 });
             let next = scene
-                .gaussian_clouds
+                .gaussian_instances
                 .get(node_handle)
                 .copied()
-                .and_then(|cloud_handle| gaussian_instance(scene, node_handle, cloud_handle));
+                .and_then(|instance| gaussian_instance(scene, node_handle, instance));
             match (index, next) {
                 (Ok(index), Some(next)) => self.gaussian_instances[index] = next,
                 (Ok(index), None) => {
@@ -1707,12 +1706,14 @@ pub(crate) fn node_order(node: NodeHandle) -> u64 {
 fn gaussian_instance(
     scene: &Scene,
     node_handle: NodeHandle,
-    cloud_handle: GaussianCloudHandle,
+    instance: GaussianInstance,
 ) -> Option<ExtractedGaussianInstance> {
     let node = scene.nodes.get(node_handle)?;
     Some(ExtractedGaussianInstance {
         node_handle,
-        cloud_handle,
+        cloud_handle: instance.cloud,
+        presentation: instance.presentation,
+        lod_constraint: instance.lod_constraint,
         visible: node.visible,
         world_matrix: glam::Mat4::from(*node.world_matrix()),
     })

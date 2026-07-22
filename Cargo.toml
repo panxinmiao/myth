@@ -277,6 +277,10 @@ required-features = ["3dgs-npz"]
 name = "gaussian_splatting_viewer"
 required-features = ["3dgs-npz", "3dgs-spz", "3dgs-sog", "3dgs-voxel"]
 
+[[example]]
+name = "gaussian_lod_streaming"
+required-features = ["3dgs-sog"]
+
 [features]
 default = ["winit", "gltf", "http", "advanced_noise"]
 deadlock_detection = [

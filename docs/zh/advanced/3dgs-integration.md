@@ -1,6 +1,6 @@
 # 3D Gaussian Splatting (3DGS) 融合渲染
 
-Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR 管线。当前版本支持分页静态资产、PlayCanvas / SuperSplat Streamed SOG、GPU source residency，以及可选的 voxel Walk companion。
+Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR 管线。当前版本支持分页静态资产、PlayCanvas / SuperSplat Streamed SOG、GPU source residency，以及可选的 voxel First Person 碰撞 companion。
 
 ## 1. 开启 3DGS
 
@@ -181,9 +181,42 @@ manifest 中的 `offset/count` 是 chunk 解码后的 splat-index 区间，不�
 
 静态 PLY/NPZ/SPZ/SOG 的 CPU 数据会完整驻留；只有 Streamed SOG 具有上述 out-of-core 生命周期。
 
-## 6. Voxel 与 Walk
+所有 Gaussian 场景实例都支持逐实例展示状态；同一资产的不同节点可以分别设置 `GaussianPresentation`。内置的 `GaussianRadialReveal` 由应用提供 `progress`，renderer 不持有播放时钟；默认的 `GaussianReveal::None` 不产生展示效果。对于 Streamed SOG，`GaussianLodConstraint::CoarsestOnly` 可将实例暂时锁在最粗层级，切回默认的 `Adaptive` 后恢复相机驱动的 LOD：
 
-`3dgs-voxel` 支持官方 voxel 1.1 JSON/BIN 配对文件和只包含唯一同 stem 配对的 `.voxel.zip`。voxel 是独立的碰撞资产，不会根据 Gaussian 文件名隐式加载。
+```rust
+let mut reveal = GaussianRadialReveal::new(center, end_radius)?;
+reveal.set_progress(progress)?;
+let instance = GaussianInstance::with_lod_constraint(
+    streamed_cloud,
+    GaussianPresentation::new(GaussianReveal::Radial(reveal)),
+    GaussianLodConstraint::CoarsestOnly,
+);
+let node = scene.add_gaussian_instance("streamed_gaussian", instance);
+
+scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Adaptive);
+```
+
+`gaussian_lod_streaming` 是面向 Streamed SOG 的高质量 coarse-to-fine / radial reveal 示例。Native 可以不传资产直接启动，再通过 UI 选择 Streamed SOG 目录或 `lod-meta.json`：
+
+```powershell
+cargo run --release --example gaussian_lod_streaming --features 3dgs-sog
+```
+
+命令行目录/`lod-meta.json` 和 `MYTH_GAUSSIAN_ASSET` 仍可用于自动启动。示例会保留当前画面，等新来源完成 coarse bootstrap 后才原子切换；取消选择或加载失败不会清空已显示的资产。
+
+初始相机不会使用完整 AABB 做传统的 mesh-style fit。示例按 Streamed SOG leaf 的 finest-available splat count 计算加权中位中心，以中央 25%–75% 范围决定较近的初始镜头，并保留中央 10%–90% 范围作为 Reveal 的主要尺度，让少量远端 floaters 不再主导构图。Reveal 最后以很短的收尾覆盖完整 bounds，避免恢复默认展示状态时让远端内容突然出现；完整 bounds 同时用于 far plane 和 Orbit 上限。该策略只是缺少作者视角时的 showcase fallback，不会改变通用 `Camera` 行为。
+
+WASM 先构建单个 Gallery 示例，再以 HTTP 托管 `dist/gallery`：
+
+```powershell
+cargo xtask build-gallery --release --only gaussian_lod_streaming
+```
+
+可以直接打开 `viewer.html?example=gaussian_lod_streaming`，再在 UI 中输入托管后的 `lod-meta.json` URL；`#content=<URL 编码后的 lod-meta.json URL>` 仍可自动加载。浏览器的单文件 picker 无法提供 manifest 引用的 sibling chunks，因此本地 Streamed SOG 目录需要先通过 HTTP 托管。播放时按 `R` 重播，按 `Space` 暂停或继续；鼠标可 Orbit/缩放视图，未交互时可保持自动 Orbit。
+
+## 6. Voxel 与 First Person
+
+`WalkControls`、`FirstPersonConstraint` 和通用 `CharacterCollisionQuery` 是不依赖 3DGS feature 的引擎能力；Free Flight 无需 Gaussian 或 voxel 支持。`3dgs-voxel` 在其上增加官方 voxel 1.1 JSON/BIN 配对文件和只包含唯一同 stem 配对的 `.voxel.zip`。voxel 是独立的碰撞资产，不会根据 Gaussian 文件名隐式加载。
 
 voxel 1.1 位于 PlayCanvas render frame。将它连接到 Gaussian node 时必须应用坐标 adapter：
 
@@ -212,7 +245,16 @@ walk.update(camera_transform, &engine.input, &world_query, look_enabled, dt)?;
 
 `TransformedCollision` 当前要求 uniform scale、无 shear，并保持 local Y 与 world Y 平行。角色尺寸、eye height、step、skin 和速度均是应用配置，不属于 voxel 文件格式。
 
-`Camera::screen_ray` 可生成平台无关的 world ray；`WalkTargetNavigator` 将点击目标转换为与键盘相同的 `WalkCommand`。Point-and-Go 使用直线 steering，不包含 navmesh/pathfinding；目标被障碍阻挡时会以 `Blocked` 结束，但仍保持 Walk 模式。
+`Camera::screen_ray` 可生成平台无关的 world ray；`WalkTargetNavigator` 将点击目标转换为与键盘相同的 `WalkCommand`。Point-and-Go 使用直线 steering，不包含 navmesh/pathfinding；目标被障碍阻挡时会以 `Blocked` 结束，但仍保持 First Person collision 模式。
+
+First Person 是统一导航模式：没有 voxel 时仍可使用 Free Flight；连接 voxel 后可启用 collision 和 Point-and-Go。`N` 可在 collision 与 No-clip 间切换；从 No-clip 恢复时会在当前位置尝试安全启用 collision，角色 capsule 仍与实体重叠时保持 Free Flight。
+
+应用可以直接创建无需碰撞查询的 Free Flight 控制器：
+
+```rust
+let mut first_person = WalkControls::new_free_flight(eye, eye + Vec3::NEG_Z);
+first_person.update_free_flight(camera_transform, &engine.input, look_enabled, dt)?;
+```
 
 ## 7. Viewer 与交互
 
@@ -222,17 +264,17 @@ walk.update(camera_transform, &engine.input, &world_query, look_enabled, dt)?;
 cargo run --release --example gaussian_splatting_viewer --features 3dgs-full
 ```
 
-先打开或拖入 Gaussian，再通过独立按钮选择 `.voxel.json` 或 `.voxel.zip`。JSON 入口要求同路径下存在 sibling `.voxel.bin`。切换 Gaussian 会退出 Walk 并清除旧碰撞资产，避免画面和 collision 错配。
+先打开或拖入 Gaussian，再按需通过独立按钮选择 `.voxel.json` 或 `.voxel.zip`。JSON 入口要求同路径下存在 sibling `.voxel.bin`。切换 Gaussian 会清除属于旧画面的碰撞资产；如果已经处于 First Person，则降级为 Free Flight，而不是退出导航。
 
-collision ready 后：
+Viewer 的 First Person 交互如下：
 
-- `Choose Walk spawn on surface` 后点击 occupied surface 选择出生点；
-- `Tab` 从当前 Orbit 位置尝试进入 Walk，或返回 Orbit；
-- 左键/单指点击设置 Point-and-Go 目标；
-- `WASD`/`Space` 切换为手动移动并取消自动目标；
-- 按住右键进入 Direct pointer capture，松开后返回 Point-and-Go；
-- `R` 返回最后一次成功 spawn；
-- `Escape` 可作为兜底释放 pointer capture。
+- `Tab` 从当前 Orbit 位置进入 First Person，或返回 Orbit；没有可用 voxel 或无法建立安全 collision spawn 时使用 Free Flight。
+- collision 可用时，`Choose Walk spawn on surface` 可在 occupied surface 上选择安全 spawn；左键或单指点击设置 Point-and-Go 目标，`WASD` 手动移动并取消自动目标，`Space` 跳跃。
+- `N` 从 collision 切到 No-clip；再次按下会尝试在当前位置安全恢复 collision。如果 capsule 与实体重叠，则保持 Free Flight。
+- Free Flight 中仅在按住右键进入 Direct 时使用 `WASD` 移动，`Space`/`Q` 上升/下降。
+- 按住右键进入 Direct 并捕获 pointer；松开后，collision 模式恢复 Point-and-Go，Free Flight 停止手动导航并恢复画面选择。
+- `R` 返回本次 First Person session 的 spawn 及其保存的约束模式；如果该 session 从 collision 进入 No-clip，则返回安全 collision spawn 并恢复 collision。纯 Free Flight session 则返回其 Free Flight spawn。
+- `Escape` 可作为兜底释放 Direct pointer capture。
 
 ### 场景射线查询
 
@@ -272,7 +314,7 @@ match engine.try_resolve_visual_pick(request)? {
 }
 ```
 
-坐标使用渲染目标的物理像素，原点在左上角；Web UI 需要先按 canvas 的实际 backing-size 将 CSS 坐标换算为物理像素。结果描述已提交画面中的可见位置，不代表该位置可行走；Walk 仍使用 voxel collision。当前 coverage 包含 `VisualPickCoverage::GAUSSIAN`，但不包含 opaque mesh；默认 alpha threshold 为 `0.3`，因此 `hit: None` 既不排除同一像素上的 opaque mesh，也不排除低于阈值但仍可见的 Gaussian。调用方应持续轮询结果，或在放弃请求时调用 `cancel_visual_pick`。
+坐标使用渲染目标的物理像素，原点在左上角；Web UI 需要先按 canvas 的实际 backing-size 将 CSS 坐标换算为物理像素。结果描述已提交画面中的可见位置，不代表该位置可行走；collision 与 Point-and-Go 仍使用 voxel，Free Flight 不执行表面导航。当前 coverage 包含 `VisualPickCoverage::GAUSSIAN`，但不包含 opaque mesh；默认 alpha threshold 为 `0.3`，因此 `hit: None` 既不排除同一像素上的 opaque mesh，也不排除低于阈值但仍可见的 Gaussian。调用方应持续轮询结果，或在放弃请求时调用 `cancel_visual_pick`。
 
 ## 8. Web 资产与部署
 

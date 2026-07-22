@@ -163,7 +163,7 @@ pub(crate) struct SceneStorageGenerations {
     pub morph_weights: SceneStorageStamp,
     pub split_primitive_tags: SceneStorageStamp,
     #[cfg(feature = "3dgs")]
-    pub gaussian_clouds: SceneStorageStamp,
+    pub gaussian_instances: SceneStorageStamp,
 }
 
 /// An acknowledgement token for a stable mutation snapshot.
@@ -253,7 +253,7 @@ fn storage_generations_cover(
         && {
             #[cfg(feature = "3dgs")]
             {
-                covered!(gaussian_clouds)
+                covered!(gaussian_instances)
             }
             #[cfg(not(feature = "3dgs"))]
             {
@@ -283,7 +283,7 @@ fn storage_generations_at_or_before(
         && {
             #[cfg(feature = "3dgs")]
             {
-                at_or_before!(gaussian_clouds)
+                at_or_before!(gaussian_instances)
             }
             #[cfg(not(feature = "3dgs"))]
             {
@@ -606,8 +606,8 @@ impl SceneMutationJournal {
         #[cfg(feature = "3dgs")]
         {
             acknowledge_storage_stamp(
-                &mut self.acknowledged_storage_generations.gaussian_clouds,
-                cursor.storage_generations.gaussian_clouds,
+                &mut self.acknowledged_storage_generations.gaussian_instances,
+                cursor.storage_generations.gaussian_instances,
             );
         }
 

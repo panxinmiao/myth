@@ -1,6 +1,6 @@
 # 3D Gaussian Splatting (3DGS) Hybrid Rendering
 
-Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release supports paged static assets, PlayCanvas / SuperSplat Streamed SOG, GPU source residency, and optional voxel companions for Walk mode.
+Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release supports paged static assets, PlayCanvas / SuperSplat Streamed SOG, GPU source residency, and optional voxel collision companions for First Person navigation.
 
 ## 1. Enabling 3DGS
 
@@ -181,9 +181,42 @@ Manifest `offset/count` values are splat-index ranges in the decoded chunk, not 
 
 Static PLY, NPZ, SPZ, and SOG data remains fully resident on the CPU; only Streamed SOG has the out-of-core lifecycle described above.
 
-## 6. Voxel and Walk
+Every Gaussian scene instance supports independent presentation state, so separate nodes that share one asset can each set a `GaussianPresentation`. The built-in `GaussianRadialReveal` takes an application-provided `progress`; the renderer does not own a playback clock, and the default `GaussianReveal::None` has no presentation effect. For Streamed SOG, `GaussianLodConstraint::CoarsestOnly` temporarily pins an instance to its coarsest level, while the default `Adaptive` restores camera-driven LOD selection:
 
-`3dgs-voxel` supports the official voxel 1.1 JSON/BIN pair and a `.voxel.zip` containing exactly one same-stem pair. A voxel companion is an independent collision asset and is never loaded implicitly from the Gaussian filename.
+```rust
+let mut reveal = GaussianRadialReveal::new(center, end_radius)?;
+reveal.set_progress(progress)?;
+let instance = GaussianInstance::with_lod_constraint(
+    streamed_cloud,
+    GaussianPresentation::new(GaussianReveal::Radial(reveal)),
+    GaussianLodConstraint::CoarsestOnly,
+);
+let node = scene.add_gaussian_instance("streamed_gaussian", instance);
+
+scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Adaptive);
+```
+
+`gaussian_lod_streaming` is the high-quality coarse-to-fine / radial-reveal showcase for Streamed SOG. On Native, it can start without an asset and then open either a Streamed SOG directory or `lod-meta.json` from the UI:
+
+```powershell
+cargo run --release --example gaussian_lod_streaming --features 3dgs-sog
+```
+
+A command-line directory/`lod-meta.json` and `MYTH_GAUSSIAN_ASSET` remain available for automatic launch. The showcase keeps the current view until a replacement source completes its coarse bootstrap; cancelling the picker or failing a load does not clear the displayed asset.
+
+The initial camera does not perform a traditional mesh-style fit against the complete AABB. The showcase weights Streamed SOG leaves by their finest-available splat counts, uses the weighted median as its target, frames the central 25%–75% range for a closer opening view, and retains the central 10%–90% range as the main Reveal scale. Reveal then uses a short tail to cover the complete bounds so distant content cannot pop in when the default presentation returns; those bounds also set the far plane and Orbit limit. This is only a showcase fallback when no authored view is available and does not change the general `Camera` behavior.
+
+For WASM, build the single Gallery example and serve `dist/gallery` over HTTP:
+
+```powershell
+cargo xtask build-gallery --release --only gaussian_lod_streaming
+```
+
+You can open `viewer.html?example=gaussian_lod_streaming` and enter the hosted `lod-meta.json` URL in the UI; `#content=<URL-encoded lod-meta.json URL>` remains available for automatic loading. A browser single-file picker cannot provide the sibling chunks referenced by the manifest, so a local Streamed SOG directory must first be hosted over HTTP. Press `R` to replay and `Space` to pause or resume. Use the mouse to Orbit/zoom the view; automatic Orbit can continue while the view is idle.
+
+## 6. Voxel and First Person
+
+`WalkControls`, `FirstPersonConstraint`, and the generic `CharacterCollisionQuery` are engine capabilities with no 3DGS feature dependency; Free Flight needs neither Gaussian nor voxel support. `3dgs-voxel` adds the official voxel 1.1 JSON/BIN pair and a `.voxel.zip` containing exactly one same-stem pair. A voxel companion is an independent collision asset and is never loaded implicitly from the Gaussian filename.
 
 Voxel 1.1 data is expressed in the PlayCanvas render frame. Apply the coordinate adapter when connecting it to a Gaussian node:
 
@@ -212,7 +245,16 @@ walk.update(camera_transform, &engine.input, &world_query, look_enabled, dt)?;
 
 `TransformedCollision` currently requires uniform scale, no shear, and local Y parallel to world Y. Character size, eye height, step, skin, and speed are application settings rather than properties of the voxel file format.
 
-`Camera::screen_ray` produces a platform-independent world ray; `WalkTargetNavigator` converts a click destination into the same `WalkCommand` used by the keyboard. Point-and-Go uses straight-line steering without a navmesh or pathfinding; when an obstacle blocks the destination it finishes as `Blocked`, but remains in Walk mode.
+`Camera::screen_ray` produces a platform-independent world ray; `WalkTargetNavigator` converts a click destination into the same `WalkCommand` used by the keyboard. Point-and-Go uses straight-line steering without a navmesh or pathfinding; when an obstacle blocks the destination it finishes as `Blocked`, but remains in First Person collision mode.
+
+First Person is one unified navigation mode. Without a voxel companion it remains available as Free Flight; attaching a voxel adds collision and Point-and-Go. `N` toggles between collision and No-clip. When returning from No-clip, the controller tries to enable collision safely at the current position and stays in Free Flight if the character capsule still overlaps solid space.
+
+Applications can construct a query-free Free Flight controller directly:
+
+```rust
+let mut first_person = WalkControls::new_free_flight(eye, eye + Vec3::NEG_Z);
+first_person.update_free_flight(camera_transform, &engine.input, look_enabled, dt)?;
+```
 
 ## 7. Viewer and Interaction
 
@@ -222,17 +264,17 @@ The unified example can load a Gaussian asset and an optional voxel companion:
 cargo run --release --example gaussian_splatting_viewer --features 3dgs-full
 ```
 
-Open or drop a Gaussian first, then choose a `.voxel.json` or `.voxel.zip` through the separate control. A JSON entry requires the sibling `.voxel.bin` at the same path. Switching the Gaussian exits Walk and clears the old collision asset, preventing visual and collision data from becoming mismatched.
+Open or drop a Gaussian first, then optionally choose a `.voxel.json` or `.voxel.zip` through the separate control. A JSON entry requires the sibling `.voxel.bin` at the same path. Switching the Gaussian clears collision data that belonged to the old view. If First Person is active, it degrades to Free Flight instead of exiting navigation.
 
-After collision is ready:
+The Viewer exposes these First Person interactions:
 
-- Choose `Choose Walk spawn on surface`, then click an occupied surface to select the spawn point;
-- `Tab` attempts to enter Walk from the current Orbit position, or returns to Orbit;
-- Left-click or single-finger tap sets a Point-and-Go destination;
-- `WASD`/`Space` switches to manual movement and cancels the automatic destination;
-- Hold right-click for Direct pointer capture; release it to return to Point-and-Go;
-- `R` returns to the last successful spawn;
-- `Escape` remains a safety release for pointer capture.
+- `Tab` enters First Person from the current Orbit position, or returns to Orbit. It uses Free Flight when no voxel is available or a safe collision spawn cannot be established.
+- With collision available, `Choose Walk spawn on surface` selects a safe spawn on an occupied surface. Left-click or single-finger tap sets a Point-and-Go destination; `WASD` moves manually and cancels the automatic target, and `Space` jumps.
+- `N` switches from collision to No-clip; press it again to try restoring collision safely at the current position. If the capsule overlaps solid space, First Person remains in Free Flight.
+- In Free Flight, hold right-click for Direct movement with `WASD`; `Space`/`Q` moves up/down.
+- Holding right-click enters Direct and captures the pointer. On release, collision mode returns to Point-and-Go; Free Flight stops manual navigation and restores visual selection.
+- `R` returns to the spawn for the current First Person session and restores its saved constraint. If that session entered No-clip from collision, it returns to the safe collision spawn and restores collision. A pure Free Flight session returns to its Free Flight spawn.
+- `Escape` remains a safety release for Direct pointer capture.
 
 ### Scene ray queries
 
@@ -272,7 +314,7 @@ match engine.try_resolve_visual_pick(request)? {
 }
 ```
 
-Coordinates are physical render-target pixels with a top-left origin. Web UIs must convert CSS coordinates using the canvas's actual backing size. A result describes a visible point in the submitted frame; it does not make that point navigable, and Walk continues to use voxel collision. Current coverage contains `VisualPickCoverage::GAUSSIAN` but not opaque meshes. The default alpha threshold is `0.3`, so `hit: None` excludes neither an opaque mesh nor a visible Gaussian below that threshold at the same pixel. Poll every request to completion or call `cancel_visual_pick` when abandoning it.
+Coordinates are physical render-target pixels with a top-left origin. Web UIs must convert CSS coordinates using the canvas's actual backing size. A result describes a visible point in the submitted frame; it does not make that point navigable. Collision and Point-and-Go continue to use voxel data, while Free Flight performs no surface navigation. Current coverage contains `VisualPickCoverage::GAUSSIAN` but not opaque meshes. The default alpha threshold is `0.3`, so `hit: None` excludes neither an opaque mesh nor a visible Gaussian below that threshold at the same pixel. Poll every request to completion or call `cancel_visual_pick` when abandoning it.
 
 ## 8. Web Assets and Deployment
 

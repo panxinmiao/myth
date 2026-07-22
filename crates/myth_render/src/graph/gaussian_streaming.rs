@@ -109,6 +109,10 @@ pub struct GaussianStreamingSceneInput<'a> {
     pub manifest: &'a StreamedSogManifest,
     pub view: GaussianStreamingView,
     pub visible_leaves: &'a [bool],
+    /// Pins visible leaves to their coarsest available LOD. The scene budget
+    /// still accounts for those exact levels, but spare budget cannot upgrade
+    /// them until the owning instance returns to adaptive selection.
+    pub coarsest_only: bool,
 }
 
 /// LOD plans for all streamed instances under one scene-wide budget.
@@ -337,13 +341,16 @@ pub fn plan_streamed_sog_scene_lods(
     let mut instances = Vec::with_capacity(inputs.len());
     let mut streaming_splat_count = 0_u64;
     for input in inputs {
-        let plan = plan_streamed_sog_lods(
+        let mut plan = plan_streamed_sog_lods(
             input.manifest,
             input.view,
             input.visible_leaves,
             0,
             distance_policy,
         )?;
+        if input.coarsest_only {
+            force_coarsest_lods(input.manifest, &mut plan)?;
+        }
         streaming_splat_count = streaming_splat_count
             .checked_add(plan.streaming_splat_count)
             .ok_or_else(|| {
@@ -386,6 +393,40 @@ pub fn plan_streamed_sog_scene_lods(
         scene_splat_count,
         budget_satisfied: policy.splat_budget == 0 || scene_splat_count <= policy.splat_budget,
     })
+}
+
+fn force_coarsest_lods(
+    manifest: &StreamedSogManifest,
+    plan: &mut GaussianStreamingPlan,
+) -> Result<(), GaussianStreamingPolicyError> {
+    let mut streaming_splat_count = 0_u64;
+    for (leaf, selection) in manifest.leaves().iter().zip(&mut plan.selections) {
+        if !selection.visible {
+            continue;
+        }
+        let coarsest = leaf
+            .lods()
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .copied()
+            .expect("validated Streamed SOG leaf has at least one LOD");
+        selection.optimal_lod = Some(coarsest.id().lod_level());
+        selection.budgeted_lod = selection.optimal_lod;
+        selection.optimal_count = coarsest.count();
+        selection.budgeted_count = coarsest.count();
+        streaming_splat_count = streaming_splat_count
+            .checked_add(coarsest.count())
+            .ok_or_else(|| {
+                GaussianStreamingPolicyError::new(
+                    "coarsest-only streamed splat total overflowed u64",
+                )
+            })?;
+    }
+    plan.streaming_splat_count = streaming_splat_count;
+    plan.scene_splat_count = streaming_splat_count;
+    Ok(())
 }
 
 fn validate_inputs(
@@ -661,6 +702,9 @@ fn balance_scene_budget(
         'upgrade: while current_splats < budget {
             let mut modified = false;
             for &(instance_index, leaf_index, _) in &distance_order {
+                if inputs[instance_index].coarsest_only {
+                    continue;
+                }
                 let selection = &mut plans[instance_index].selections[leaf_index];
                 let current_lod = selection
                     .budgeted_lod
@@ -876,5 +920,48 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn coarsest_only_is_accounted_but_never_upgraded_by_spare_scene_budget() {
+        let manifest = parse_streamed_sog_manifest(COMPLETE_SINGLE_LEAF.as_bytes()).unwrap();
+        let visible = [true];
+        let view = GaussianStreamingView {
+            position: Vec3::ZERO,
+            forward: Vec3::Z,
+            tan_half_vertical_fov: STREAMED_SOG_REFERENCE_TAN_HALF_FOV,
+            tan_half_horizontal_fov: STREAMED_SOG_REFERENCE_TAN_HALF_FOV,
+            uniform_scale: 1.0,
+        };
+        let inputs = [
+            GaussianStreamingSceneInput {
+                manifest: &manifest,
+                view,
+                visible_leaves: &visible,
+                coarsest_only: true,
+            },
+            GaussianStreamingSceneInput {
+                manifest: &manifest,
+                view,
+                visible_leaves: &visible,
+                coarsest_only: false,
+            },
+        ];
+
+        let scene = plan_streamed_sog_scene_lods(
+            &inputs,
+            7,
+            GaussianStreamingPolicy {
+                splat_budget: 1_000,
+                ..GaussianStreamingPolicy::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(scene.instances()[0].selections()[0].budgeted_lod, Some(2));
+        assert_eq!(scene.instances()[0].streaming_splat_count(), 20);
+        assert_eq!(scene.instances()[1].selections()[0].budgeted_lod, Some(0));
+        assert_eq!(scene.instances()[1].streaming_splat_count(), 100);
+        assert_eq!(scene.streaming_splat_count(), 120);
+        assert_eq!(scene.scene_splat_count(), 127);
     }
 }

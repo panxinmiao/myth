@@ -293,6 +293,7 @@ impl WalkTargetNavigator {
                 movement: Vec2::new(0.0, alignment),
                 look_delta: Vec2::new(look_delta_x, 0.0),
                 speed_multiplier: self.speed_multiplier,
+                vertical_movement: 0.0,
                 jump_requested: false,
             },
             status: WalkTargetStatus::Navigating,

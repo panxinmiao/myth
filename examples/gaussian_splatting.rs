@@ -1192,6 +1192,7 @@ fn run_walk_sidecar_gate(
                     movement,
                     look_delta: Vec2::new(look_delta_x, 0.0),
                     speed_multiplier: 1.0,
+                    vertical_movement: 0.0,
                     jump_requested: matches!(step, 240 | 840 | 1_440),
                 },
                 config.fixed_dt,

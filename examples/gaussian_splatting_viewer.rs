@@ -1,7 +1,7 @@
 //! [gallery]
 //! name = "3D Gaussian Splatting Viewer"
 //! category = "Gaussian Splatting"
-//! description = "Interactive 3DGS viewer with optional voxel collision and Walk navigation."
+//! description = "Interactive 3DGS viewer with Free Flight and optional voxel collision navigation."
 //! order = 520
 //! features = ["3dgs-full"]
 //!
@@ -203,6 +203,8 @@ enum SceneClickMode {
 enum NavigationAction {
     Toggle,
     PickSpawn,
+    ToggleCollision,
+    ReturnToCollisionSpawn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -710,7 +712,12 @@ impl AppHandler for GaussianSplattingDemo {
             self.log_web_gpu_state(cloud, web_gpu_stats.0, web_gpu_stats.1);
         }
         if self.navigation_invalidated {
-            self.exit_walk(scene, &mut engine.input, window);
+            if self.navigation_mode == NavigationMode::Walk {
+                self.degrade_to_free_flight(
+                    scene,
+                    "Collision data changed; continuing in Free Flight without the previous collision spawn.",
+                );
+            }
             self.navigation_invalidated = false;
         }
 
@@ -745,6 +752,15 @@ impl AppHandler for GaussianSplattingDemo {
         let pending_navigation_action = self.pending_navigation_action.take();
         let toggle_navigation = engine.input.get_key_down(myth::resources::Key::Tab)
             || matches!(pending_navigation_action, Some(NavigationAction::Toggle));
+        let toggle_collision = engine.input.get_key_down(myth::resources::Key::N)
+            || matches!(
+                pending_navigation_action,
+                Some(NavigationAction::ToggleCollision)
+            );
+        let return_to_collision_spawn = matches!(
+            pending_navigation_action,
+            Some(NavigationAction::ReturnToCollisionSpawn)
+        );
         let reset_walk = engine.input.get_key_down(myth::resources::Key::R);
         let escape_walk = engine.input.get_key_down(myth::resources::Key::Escape);
         let interaction_focus_ready =
@@ -803,16 +819,106 @@ impl AppHandler for GaussianSplattingDemo {
                         if let Some(origin) = origin
                             && let Err(error) = self.enter_walk(scene, query, origin)
                         {
-                            self.pick_spawn_active = true;
-                            self.walk_feedback = Some(format!(
-                                "No valid Walk spawn near the camera ({error}). Click a collision surface to choose one."
-                            ));
+                            match self.enter_free_flight(scene) {
+                                Ok(eye) => {
+                                    self.walk_feedback = Some(format!(
+                                        "No valid collision spawn near the camera ({error}); entered Free Flight at {eye:?}."
+                                    ));
+                                }
+                                Err(free_error) => {
+                                    self.walk_feedback = Some(format!(
+                                        "First Person could not start: collision spawn failed ({error}) and Free Flight failed ({free_error})."
+                                    ));
+                                }
+                            }
                         }
                     } else {
-                        self.walk_feedback = Some(self.walk_unavailable_message());
+                        match self.enter_free_flight(scene) {
+                            Ok(eye) => {
+                                self.walk_feedback = Some(format!(
+                                    "Free Flight enabled at {eye:?}; collision is unavailable. Hold right mouse for Direct movement."
+                                ));
+                            }
+                            Err(error) => {
+                                self.walk_feedback =
+                                    Some(format!("First Person could not start: {error}."));
+                            }
+                        }
                     }
                 }
                 NavigationMode::Walk => self.exit_walk(scene, &mut engine.input, window),
+            }
+        }
+
+        if toggle_collision && self.navigation_mode == NavigationMode::Walk {
+            let constraint = self.walk_controls.as_ref().map(WalkControls::constraint);
+            match constraint {
+                Some(FirstPersonConstraint::Collision) => {
+                    if let Some(walk) = self.walk_controls.as_mut() {
+                        walk.enter_free_flight();
+                    }
+                    self.walk_target.cancel();
+                    self.walk_feedback = Some(
+                        "No-clip enabled. Hold right mouse and use WASD; Space/Q move up/down. Press N to retry collision."
+                            .to_string(),
+                    );
+                }
+                Some(FirstPersonConstraint::FreeFlight) => {
+                    if !self.walk_ready {
+                        self.walk_feedback = Some(format!(
+                            "Collision remains disabled: {}",
+                            self.walk_unavailable_message()
+                        ));
+                    } else if let (Some(walk), Some(query)) =
+                        (self.walk_controls.as_mut(), walk_query.as_ref())
+                    {
+                        match walk.try_enable_collision(query) {
+                            Ok(true) => {
+                                self.walk_feedback =
+                                    Some("Collision enabled at the current position.".to_string());
+                            }
+                            Ok(false) => {
+                                self.walk_feedback = Some(
+                                    "Collision was not enabled because the character capsule overlaps solid space. Continue in No-clip or return to the safe spawn."
+                                        .to_string(),
+                                );
+                            }
+                            Err(error) => {
+                                self.walk_feedback = Some(format!(
+                                    "Collision could not be enabled ({error}); Free Flight remains active."
+                                ));
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if return_to_collision_spawn && self.navigation_mode == NavigationMode::Walk {
+            if self.walk_ready {
+                let restored = self
+                    .walk_controls
+                    .as_mut()
+                    .and_then(WalkControls::reset_to_collision_spawn);
+                if let Some(eye) = restored {
+                    self.walk_target.cancel();
+                    self.enter_point_and_go();
+                    if let Some(walk) = self.walk_controls.as_ref() {
+                        let _ = scene.edit_main_camera_bundle(|transform, _| {
+                            walk.apply_camera(transform);
+                        });
+                    }
+                    self.walk_feedback = Some(format!(
+                        "Returned to the safe spawn at {eye:?}; collision is enabled."
+                    ));
+                } else {
+                    self.walk_feedback =
+                        Some("This First Person session has no safe collision spawn.".to_string());
+                }
+            } else {
+                self.walk_feedback =
+                    Some("The original safe collision spawn is no longer available.".to_string());
             }
         }
 
@@ -916,74 +1022,102 @@ impl AppHandler for GaussianSplattingDemo {
                         let _ = scene.edit_main_camera_bundle(|transform, _| {
                             if let Some(eye) = walk.reset_to_spawn() {
                                 walk.apply_camera(transform);
-                                self.walk_feedback = Some(format!("Walk reset to {eye:?}."));
+                                self.walk_feedback = Some(format!(
+                                    "First Person reset to {eye:?}; the spawn's saved collision mode was restored."
+                                ));
                             }
                         });
                     } else {
                         walk_query_missing = true;
                     }
-                } else if let (Some(walk), Some(query)) =
-                    (self.walk_controls.as_mut(), walk_query.as_ref())
-                {
-                    let manual_command = WalkCommand::from_input(
-                        &engine.input,
-                        self.walk_interaction == WalkInteractionMode::Direct
-                            && cursor_capture_continuous
-                            && self.cursor_capture.is_captured(),
-                        walk.config(),
-                    );
-                    let manual_locomotion_requested = [
-                        myth::resources::Key::W,
-                        myth::resources::Key::A,
-                        myth::resources::Key::S,
-                        myth::resources::Key::D,
-                        myth::resources::Key::Space,
-                    ]
-                    .into_iter()
-                    .any(|key| engine.input.get_key(key));
-                    let command = if manual_locomotion_requested {
-                        self.walk_target.cancel();
-                        manual_command
+                } else if let Some(walk) = self.walk_controls.as_mut() {
+                    let constraint = walk.constraint();
+                    if constraint == FirstPersonConstraint::Collision && walk_query.is_none() {
+                        walk_query_missing = true;
                     } else {
-                        match self.walk_interaction {
-                            WalkInteractionMode::Direct => manual_command,
-                            WalkInteractionMode::PointAndGo => match self.walk_target.update(
-                                walk.eye_position(),
-                                walk.view_forward(),
-                                walk.config(),
-                                frame.dt,
-                            ) {
-                                Ok(update) => {
-                                    match update.status {
-                                        WalkTargetStatus::Arrived => {
-                                            self.walk_feedback =
-                                                Some("Walk target reached.".to_string());
-                                        }
-                                        WalkTargetStatus::Blocked => {
-                                            self.walk_feedback = Some(
+                        let manual_command = WalkCommand::from_input(
+                            &engine.input,
+                            self.walk_interaction == WalkInteractionMode::Direct
+                                && cursor_capture_continuous
+                                && self.cursor_capture.is_captured(),
+                            walk.config(),
+                        );
+                        let manual_locomotion_requested = [
+                            myth::resources::Key::W,
+                            myth::resources::Key::A,
+                            myth::resources::Key::S,
+                            myth::resources::Key::D,
+                            myth::resources::Key::Space,
+                            myth::resources::Key::Q,
+                        ]
+                        .into_iter()
+                        .any(|key| engine.input.get_key(key));
+                        let command = match constraint {
+                            FirstPersonConstraint::FreeFlight => {
+                                self.walk_target.cancel();
+                                if self.walk_interaction == WalkInteractionMode::Direct {
+                                    manual_command
+                                } else {
+                                    WalkCommand::default()
+                                }
+                            }
+                            FirstPersonConstraint::Collision if manual_locomotion_requested => {
+                                self.walk_target.cancel();
+                                manual_command
+                            }
+                            FirstPersonConstraint::Collision => match self.walk_interaction {
+                                WalkInteractionMode::Direct => manual_command,
+                                WalkInteractionMode::PointAndGo => match self.walk_target.update(
+                                    walk.eye_position(),
+                                    walk.view_forward(),
+                                    walk.config(),
+                                    frame.dt,
+                                ) {
+                                    Ok(update) => {
+                                        match update.status {
+                                            WalkTargetStatus::Arrived => {
+                                                self.walk_feedback =
+                                                    Some("Walk target reached.".to_string());
+                                            }
+                                            WalkTargetStatus::Blocked => {
+                                                self.walk_feedback = Some(
                                                 "Walk target is blocked; WASD remains available."
                                                     .to_string(),
                                             );
+                                            }
+                                            WalkTargetStatus::Idle
+                                            | WalkTargetStatus::Navigating => {}
                                         }
-                                        WalkTargetStatus::Idle | WalkTargetStatus::Navigating => {}
+                                        update.command
                                     }
-                                    update.command
-                                }
-                                Err(error) => {
-                                    self.walk_target.cancel();
-                                    self.walk_feedback =
-                                        Some(format!("Walk target cancelled: {error}"));
-                                    WalkCommand::default()
-                                }
+                                    Err(error) => {
+                                        self.walk_target.cancel();
+                                        self.walk_feedback =
+                                            Some(format!("Walk target cancelled: {error}"));
+                                        WalkCommand::default()
+                                    }
+                                },
                             },
-                        }
-                    };
-                    let _ = scene.edit_main_camera_bundle(|transform, _| {
-                        if let Err(error) = walk.advance(query, command, frame.dt) {
-                            walk_error = Some(error);
-                        }
-                        walk.apply_camera(transform);
-                    });
+                        };
+                        let _ = scene.edit_main_camera_bundle(|transform, _| {
+                            let result = match constraint {
+                                FirstPersonConstraint::Collision => walk.advance_colliding(
+                                    walk_query
+                                        .as_ref()
+                                        .expect("collision constraint checked the query above"),
+                                    command,
+                                    frame.dt,
+                                ),
+                                FirstPersonConstraint::FreeFlight => {
+                                    walk.advance_free_flight(command, frame.dt)
+                                }
+                            };
+                            if let Err(error) = result {
+                                walk_error = Some(error);
+                            }
+                            walk.apply_camera(transform);
+                        });
+                    }
                 } else {
                     walk_query_missing = true;
                 }
@@ -1012,16 +1146,17 @@ impl AppHandler for GaussianSplattingDemo {
                     });
                 }
                 self.walk_feedback = Some(format!(
-                    "Collision recovery restored the Walk spawn at {eye:?}: {error}"
+                    "First Person reset to its spawn at {eye:?} after a controller error: {error}"
                 ));
             } else {
                 walk_query_missing = true;
             }
         }
         if walk_query_missing {
-            self.walk_feedback =
-                Some("Walk stopped because its collision query became unavailable.".to_string());
-            self.exit_walk(scene, &mut engine.input, window);
+            self.degrade_to_free_flight(
+                scene,
+                "Collision became unavailable; continuing in Free Flight.",
+            );
         }
 
         let cursor_capture_desired = self.navigation_mode == NavigationMode::Walk
@@ -1036,7 +1171,7 @@ impl AppHandler for GaussianSplattingDemo {
         } else if self.scene_click_mode() != SceneClickMode::VisualSelection {
             if self.cancel_visual_selection(engine, false) {
                 self.visual_selection_feedback = Some(
-                    "Pending visual selection cancelled; Walk uses voxel collision targets."
+                    "Pending visual selection cancelled by the active navigation interaction."
                         .to_string(),
                 );
             }
@@ -1117,10 +1252,38 @@ impl GaussianSplattingDemo {
         match self.navigation_mode {
             NavigationMode::Orbit if self.pick_spawn_active => "Orbit / Pick Walk spawn",
             NavigationMode::Orbit => "Orbit",
-            NavigationMode::Walk => match self.walk_interaction {
-                WalkInteractionMode::PointAndGo => "Walk Point-and-Go",
-                WalkInteractionMode::Direct => "Walk Direct",
+            NavigationMode::Walk => match (
+                self.walk_controls.as_ref().map(WalkControls::constraint),
+                self.walk_interaction,
+            ) {
+                (Some(FirstPersonConstraint::Collision), WalkInteractionMode::PointAndGo) => {
+                    "First Person / Collision / Point-and-Go"
+                }
+                (Some(FirstPersonConstraint::Collision), WalkInteractionMode::Direct) => {
+                    "First Person / Collision / Direct"
+                }
+                (Some(FirstPersonConstraint::FreeFlight), WalkInteractionMode::PointAndGo) => {
+                    "First Person / Free Flight / Selection"
+                }
+                (Some(FirstPersonConstraint::FreeFlight), WalkInteractionMode::Direct) => {
+                    "First Person / Free Flight / Direct"
+                }
+                (None, _) => "First Person",
             },
+        }
+    }
+
+    fn free_flight_active(&self) -> bool {
+        self.walk_controls
+            .as_ref()
+            .is_some_and(|walk| walk.constraint() == FirstPersonConstraint::FreeFlight)
+    }
+
+    fn passive_interaction_label(&self) -> &'static str {
+        if self.free_flight_active() {
+            "Gaussian visual selection is active."
+        } else {
+            "Point-and-Go is active."
         }
     }
 
@@ -1128,8 +1291,16 @@ impl GaussianSplattingDemo {
         match self.navigation_mode {
             NavigationMode::Orbit if self.pick_spawn_active => SceneClickMode::WalkSpawn,
             NavigationMode::Orbit => SceneClickMode::VisualSelection,
-            NavigationMode::Walk if self.walk_interaction == WalkInteractionMode::PointAndGo => {
+            NavigationMode::Walk
+                if self.walk_interaction == WalkInteractionMode::PointAndGo
+                    && self.walk_controls.as_ref().is_some_and(|walk| {
+                        walk.constraint() == FirstPersonConstraint::Collision
+                    }) =>
+            {
                 SceneClickMode::WalkTarget
+            }
+            NavigationMode::Walk if self.walk_interaction == WalkInteractionMode::PointAndGo => {
+                SceneClickMode::VisualSelection
             }
             NavigationMode::Walk => SceneClickMode::Disabled,
         }
@@ -1531,7 +1702,6 @@ impl GaussianSplattingDemo {
     }
 
     fn start_cloud_request(&mut self, assets: &AssetServer, label: String) -> u64 {
-        self.invalidate_navigation();
         let request_id = self.next_request_id();
         self.cloud_request = Some(request_id);
         self.discard_pending_cloud(assets, true);
@@ -1548,7 +1718,6 @@ impl GaussianSplattingDemo {
     }
 
     fn start_voxel_request(&mut self, assets: &AssetServer, label: String) -> VoxelRequest {
-        self.invalidate_navigation();
         let request = VoxelRequest {
             id: self.next_request_id(),
             cloud_dependency: self.cloud_request,
@@ -1615,7 +1784,8 @@ impl GaussianSplattingDemo {
             return;
         }
         self.cloud_request = None;
-        self.discard_pending_cloud(assets, false);
+        let retain_loaded_active = assets.gaussian_clouds.get(self.active_cloud).is_some();
+        self.discard_pending_cloud(assets, retain_loaded_active);
         self.cloud_loading_state = LoadingState::Error(error.to_string());
 
         if self
@@ -1623,7 +1793,7 @@ impl GaussianSplattingDemo {
             .is_some_and(|request| request.cloud_dependency == Some(request_id))
         {
             self.voxel_request = None;
-            self.discard_pending_voxel(assets, false);
+            self.discard_pending_voxel(assets, true);
             self.voxel_loading_state = LoadingState::Error(format!(
                 "Collision was not activated because its Gaussian cloud failed: {error}"
             ));
@@ -1635,15 +1805,19 @@ impl GaussianSplattingDemo {
             return;
         }
         self.voxel_request = None;
-        self.discard_pending_voxel(assets, false);
+        self.discard_pending_voxel(assets, true);
         self.voxel_loading_state = LoadingState::Error(error);
+    }
+
+    fn cancel_navigation_interaction(&mut self) {
+        self.pick_spawn_active = false;
+        self.walk_target.cancel();
+        self.clear_scene_click();
     }
 
     fn invalidate_navigation(&mut self) {
         self.navigation_invalidated = true;
-        self.pick_spawn_active = false;
-        self.walk_target.cancel();
-        self.clear_scene_click();
+        self.cancel_navigation_interaction();
     }
 
     fn process_load_results(&mut self, scene: &mut Scene, assets: &AssetServer) {
@@ -1815,17 +1989,37 @@ impl GaussianSplattingDemo {
             if assets.voxel_collisions.get(pending.handle).is_some() {
                 self.pending_voxel = None;
                 self.voxel_request = None;
-                if let Some(previous) = self.voxel_collision.replace(pending.handle)
-                    && previous != pending.handle
+                let previous = self.voxel_collision.replace(pending.handle);
+                let collision_changed = previous != Some(pending.handle);
+                if let Some(previous) = previous
+                    && collision_changed
                 {
                     assets.voxel_collisions.remove(previous);
                 }
+                if collision_changed {
+                    self.cancel_navigation_interaction();
+                    if self.navigation_mode == NavigationMode::Walk
+                        && self.walk_controls.as_ref().is_some_and(|walk| {
+                            walk.constraint() == FirstPersonConstraint::Collision
+                                || walk.has_collision_spawn()
+                        })
+                    {
+                        self.navigation_invalidated = true;
+                    }
+                }
                 self.current_voxel_name = Some(pending.name.clone());
                 self.voxel_loading_state = LoadingState::Idle;
-                self.walk_feedback = Some(format!(
-                    "Collision '{}' is ready. Press Tab near the floor or choose a Walk spawn surface.",
-                    pending.name
-                ));
+                self.walk_feedback = Some(if self.navigation_mode == NavigationMode::Walk {
+                    format!(
+                        "Collision '{}' is ready. Move to clear space and press N to enable it, or return to Orbit and choose a safe spawn.",
+                        pending.name
+                    )
+                } else {
+                    format!(
+                        "Collision '{}' is ready. Press Tab near the floor or choose a Walk spawn surface.",
+                        pending.name
+                    )
+                });
                 #[cfg(target_arch = "wasm32")]
                 {
                     let voxel = self.web_voxel_source.as_deref().map(web_source_display);
@@ -1875,6 +2069,22 @@ impl GaussianSplattingDemo {
         self.current_cloud_name = Some(name);
 
         if cloud_changed {
+            // A completed cloud replacement is the transaction boundary for
+            // navigation. Picker cancellation and load failure leave the
+            // previous controller untouched; a successful replacement starts
+            // Free Flight from the new asset's framed camera instead of
+            // reapplying a pose expressed in the old asset's coordinates.
+            self.navigation_invalidated = false;
+            self.cancel_navigation_interaction();
+            if self.navigation_mode == NavigationMode::Walk {
+                let walk = WalkControls::new_free_flight(camera_position, target);
+                let _ = scene.edit_main_camera_bundle(|transform, camera| {
+                    camera.set_fov(WALK_FOV);
+                    walk.apply_camera(transform);
+                });
+                self.walk_controls = Some(walk);
+                self.enter_point_and_go();
+            }
             self.selected_visual_hit = None;
             self.visual_selection_feedback =
                 Some("Cloud changed; the previous visual selection was cleared.".to_string());
@@ -1896,8 +2106,10 @@ impl GaussianSplattingDemo {
                 self.voxel_loading_state = LoadingState::Idle;
             }
             self.walk_ready = false;
-            self.walk_feedback =
-                Some("Cloud changed; load its matching .voxel sidecar for Walk.".into());
+            self.walk_feedback = Some(
+                "Cloud changed; Free Flight remains available. Load its matching .voxel sidecar only for collision and Point-and-Go."
+                    .into(),
+            );
         }
     }
 
@@ -1931,9 +2143,56 @@ impl GaussianSplattingDemo {
         self.enter_point_and_go();
         self.pick_spawn_active = false;
         self.walk_feedback = Some(format!(
-            "Walk enabled at {spawn:?}. Left click or WASD to move; hold right mouse for Direct look."
+            "First Person collision enabled at {spawn:?}. Left click or WASD to move; hold right mouse for Direct look."
         ));
         Ok(spawn)
+    }
+
+    fn enter_free_flight(&mut self, scene: &mut Scene) -> Result<Vec3, WalkControlsError> {
+        let Some(camera) = scene.active_camera.and_then(|handle| scene.node(handle)) else {
+            return Err(WalkControlsError::InvalidPose);
+        };
+        let eye = camera.transform.position;
+        let target = eye + camera.transform.rotation * Vec3::NEG_Z;
+        let walk = WalkControls::new_free_flight(eye, target);
+        let spawn = walk.eye_position();
+
+        let mut orbit_fov = None;
+        let _ = scene.edit_main_camera_bundle(|_, camera| {
+            orbit_fov = Some(camera.fov());
+            camera.set_fov(WALK_FOV);
+        });
+        if let Some(fov) = orbit_fov {
+            self.orbit_fov = fov;
+        }
+        let _ = scene.edit_main_camera_bundle(|transform, _| walk.apply_camera(transform));
+
+        self.walk_controls = Some(walk);
+        self.navigation_mode = NavigationMode::Walk;
+        self.walk_target.cancel();
+        self.enter_point_and_go();
+        self.pick_spawn_active = false;
+        Ok(spawn)
+    }
+
+    fn degrade_to_free_flight(&mut self, scene: &mut Scene, message: &str) {
+        let Some(walk) = self.walk_controls.as_mut() else {
+            return;
+        };
+        let collision_spawn_became_invalid =
+            walk.constraint() == FirstPersonConstraint::Collision || walk.has_collision_spawn();
+        walk.enter_free_flight();
+        if collision_spawn_became_invalid {
+            // The previous collision spawn belongs to the unavailable query.
+            // Make the current pose the new reset destination instead of
+            // retaining a misleading collision recovery path. An existing
+            // Free Flight session keeps its original reset pose.
+            walk.commit_free_flight_spawn();
+        }
+        let _ = scene.edit_main_camera_bundle(|transform, _| walk.apply_camera(transform));
+        self.walk_target.cancel();
+        self.enter_point_and_go();
+        self.walk_feedback = Some(message.to_string());
     }
 
     fn exit_walk(
@@ -1983,7 +2242,13 @@ impl GaussianSplattingDemo {
             self.clear_scene_click();
             self.walk_interaction = WalkInteractionMode::Direct;
             self.walk_feedback = Some(if self.cursor_capture.is_captured() {
-                "Direct hold: WASD/Space and mouse look; release right mouse to return.".to_string()
+                if self.free_flight_active() {
+                    "Free Flight Direct: WASD moves, Space/Q rises/falls; release right mouse for visual selection."
+                        .to_string()
+                } else {
+                    "Walk Direct: WASD moves, Space jumps; release right mouse for Point-and-Go."
+                        .to_string()
+                }
             } else {
                 "Waiting for browser pointer lock...".to_string()
             });
@@ -1996,7 +2261,10 @@ impl GaussianSplattingDemo {
         self.enter_point_and_go();
         self.release_walk_cursor(window);
         if was_direct && self.navigation_mode == NavigationMode::Walk {
-            self.walk_feedback = Some("Direct hold released; Point-and-Go is active.".to_string());
+            self.walk_feedback = Some(format!(
+                "Direct hold released; {}",
+                self.passive_interaction_label()
+            ));
         }
     }
 
@@ -2033,10 +2301,13 @@ impl GaussianSplattingDemo {
                         }
                         self.web_pointer_lock_failure_since = None;
                         window.set_cursor_visible(false);
-                        self.walk_feedback = Some(
-                            "Direct hold: WASD/Space and mouse look; release right mouse to return."
-                                .to_string(),
-                        );
+                        self.walk_feedback = Some(if self.free_flight_active() {
+                            "Free Flight Direct: WASD moves, Space/Q rises/falls; release right mouse for visual selection."
+                                .to_string()
+                        } else {
+                            "Walk Direct: WASD moves, Space jumps; release right mouse for Point-and-Go."
+                                .to_string()
+                        });
                     } else {
                         // A pending browser request can complete after Escape,
                         // focus loss, or a mode transition. Never accept that
@@ -2085,8 +2356,10 @@ impl GaussianSplattingDemo {
                         self.walk_target.cancel();
                         self.enter_point_and_go();
                         if direct_button_held && self.navigation_mode == NavigationMode::Walk {
-                            self.walk_feedback =
-                                Some("Pointer lock ended; Point-and-Go is active.".to_string());
+                            self.walk_feedback = Some(format!(
+                                "Pointer lock ended; {}",
+                                self.passive_interaction_label()
+                            ));
                         }
                     }
                 }
@@ -2114,9 +2387,10 @@ impl GaussianSplattingDemo {
                         input.release_all_inputs();
                         self.walk_target.cancel();
                         self.enter_point_and_go();
-                        self.walk_feedback = Some(
-                            "Browser pointer lock was denied; Point-and-Go is active.".to_string(),
-                        );
+                        self.walk_feedback = Some(format!(
+                            "Browser pointer lock was denied; {}",
+                            self.passive_interaction_label()
+                        ));
                     }
                 }
             }
@@ -2143,8 +2417,10 @@ impl GaussianSplattingDemo {
             input.release_all_inputs();
             self.walk_target.cancel();
             self.enter_point_and_go();
-            self.walk_feedback =
-                Some("Browser pointer lock was denied; Point-and-Go is active.".to_string());
+            self.walk_feedback = Some(format!(
+                "Browser pointer lock was denied; {}",
+                self.passive_interaction_label()
+            ));
         }
     }
 
@@ -2279,15 +2555,18 @@ impl GaussianSplattingDemo {
 
     fn walk_unavailable_message(&self) -> String {
         if self.cloud_request.is_some() {
-            "The Gaussian cloud is still loading.".to_string()
+            "Collision entry is paused while the Gaussian cloud is loading; Free Flight remains available."
+                .to_string()
         } else if self.voxel_request.is_some() {
-            "Walk collision is still loading.".to_string()
+            "Walk collision is still loading; Free Flight remains available.".to_string()
         } else if let Some(error) = &self.collision_transform_error {
-            format!("Walk collision transform is incompatible: {error}")
+            format!(
+                "Walk collision transform is incompatible ({error}); Free Flight remains available"
+            )
         } else if self.voxel_collision.is_none() {
-            "Walk requires a matching .voxel.json or .voxel.zip collision sidecar.".to_string()
+            "No collision sidecar is active; First Person uses Free Flight.".to_string()
         } else {
-            "Walk collision is not ready yet.".to_string()
+            "Walk collision is not ready yet; Free Flight remains available.".to_string()
         }
     }
 
@@ -2302,7 +2581,7 @@ impl GaussianSplattingDemo {
         self.voxel_loading_state = LoadingState::Idle;
         self.walk_ready = false;
         self.collision_transform_error = None;
-        self.walk_feedback = Some("Walk collision removed.".to_string());
+        self.walk_feedback = Some("Collision removed; Free Flight remains available.".to_string());
     }
 
     fn render_ui(
@@ -2465,7 +2744,7 @@ impl GaussianSplattingDemo {
                 match self.scene_click_mode() {
                     SceneClickMode::VisualSelection => {
                         ui.label(
-                            "Click selects the rendered Gaussian surface; it never starts Walk.",
+                            "Click selects the rendered Gaussian surface; it does not move First Person.",
                         );
                         ui.label(
                             "Coverage is Gaussian-only: opaque meshes can occlude a hit but are not returned yet.",
@@ -2477,7 +2756,7 @@ impl GaussianSplattingDemo {
                         );
                     }
                     SceneClickMode::Disabled => {
-                        ui.label("Release Direct mode to restore collision target clicks.");
+                        ui.label("Release Direct mode to restore selection or collision target clicks.");
                     }
                 }
                 if self.visual_pick_request.is_some() {
@@ -2505,13 +2784,7 @@ impl GaussianSplattingDemo {
                 ui.label(format!("Navigation: {}", self.navigation_label()));
                 match self.navigation_mode {
                     NavigationMode::Orbit => {
-                        if ui
-                            .add_enabled(
-                                self.walk_ready,
-                                egui::Button::new("Enter Walk near camera (Tab)"),
-                            )
-                            .clicked()
-                        {
+                        if ui.button("Enter First Person (Tab)").clicked() {
                             self.pending_navigation_action = Some(NavigationAction::Toggle);
                         }
                         if ui
@@ -2532,6 +2805,27 @@ impl GaussianSplattingDemo {
                         if ui.button("Return to Orbit (Tab)").clicked() {
                             self.pending_navigation_action = Some(NavigationAction::Toggle);
                         }
+                        let constraint = self
+                            .walk_controls
+                            .as_ref()
+                            .map(WalkControls::constraint);
+                        let toggle_label = match constraint {
+                            Some(FirstPersonConstraint::Collision) => Some("Enable No-clip (N)"),
+                            Some(FirstPersonConstraint::FreeFlight) => {
+                                Some("Try enabling collision (N)")
+                            }
+                            None => None,
+                        };
+                        if toggle_label.is_some_and(|label| ui.button(label).clicked()) {
+                            self.pending_navigation_action =
+                                Some(NavigationAction::ToggleCollision);
+                        }
+                        if constraint == Some(FirstPersonConstraint::FreeFlight)
+                            && ui.button("Return to safe spawn + collision").clicked()
+                        {
+                            self.pending_navigation_action =
+                                Some(NavigationAction::ReturnToCollisionSpawn);
+                        }
                     }
                 }
 
@@ -2550,12 +2844,31 @@ impl GaussianSplattingDemo {
                         }
                     }
                     NavigationMode::Walk => {
-                        ui.label("Point-and-Go: left click a collision surface.");
-                        ui.label("WASD moves continuously; Space jumps; Shift/Ctrl changes speed.");
+                        match self.walk_controls.as_ref().map(WalkControls::constraint) {
+                            Some(FirstPersonConstraint::Collision) => {
+                                ui.label("Point-and-Go: left click a collision surface.");
+                                ui.label(
+                                    "WASD moves continuously; Space jumps; Shift/Ctrl changes speed.",
+                                );
+                                ui.label(
+                                    "Hold right mouse: Direct look; release: Point-and-Go.",
+                                );
+                            }
+                            Some(FirstPersonConstraint::FreeFlight) => {
+                                ui.label("No-clip: collision, gravity, and Point-and-Go are disabled.");
+                                ui.label(
+                                    "Hold right mouse: WASD moves; Space/Q rises/falls; Shift/Ctrl changes speed.",
+                                );
+                                ui.label(
+                                    "Release right mouse to stop movement and restore Gaussian selection.",
+                                );
+                            }
+                            None => {}
+                        }
+                        ui.label("N: toggle collision. Escape: release Direct mode.");
                         ui.label(
-                            "Hold right mouse: Direct look; release: Point-and-Go. Escape is a safety release.",
+                            "R: reset to the session spawn and its saved collision mode. Tab: return to Orbit.",
                         );
-                        ui.label("R: reset to spawn. Tab: return to Orbit.");
                     }
                 }
 

@@ -1,21 +1,24 @@
-//! Input-aware first-person Walk controls backed by continuous capsule collision.
+//! Input-aware first-person controls with optional continuous capsule collision.
 //!
-//! The controller owns camera-relative input, fixed-step integration, recovery,
-//! sweep-and-slide movement, explicit step-up, grounding, gravity, and jumping.
-//! It only consumes [`CharacterCollisionQuery`], so asset formats and Gaussian
-//! coordinate adapters remain outside this module.
+//! The controller owns camera-relative input, fixed-step integration and camera
+//! orientation. Collision-constrained motion adds recovery, sweep-and-slide,
+//! explicit step-up, grounding, gravity and jumping; free-flight motion reuses
+//! the same pose and input state without querying scene geometry.
 
 use std::error::Error;
 use std::fmt;
 
 use bitflags::bitflags;
-use glam::{Affine3A, Quat, Vec2, Vec3};
+#[cfg(feature = "3dgs-voxel")]
+use glam::Affine3A;
+use glam::{Quat, Vec2, Vec3};
 use myth_core::Transform;
 use myth_resources::input::{Input, Key};
 use myth_resources::{
-    CapsuleCastHit, CharacterCollisionQuery, CharacterCollisionQueryError, CollisionQuery,
-    TransformedCollision, VerticalCapsule, VoxelCollisionAsset,
+    CapsuleCastHit, CharacterCollisionQuery, CharacterCollisionQueryError, VerticalCapsule,
 };
+#[cfg(feature = "3dgs-voxel")]
+use myth_resources::{CollisionQuery, TransformedCollision, VoxelCollisionAsset};
 
 /// Persistent movement state exposed to applications and diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,8 +27,19 @@ pub enum WalkMode {
     Grounded,
     /// Falling or rising without walkable support.
     Airborne,
-    /// Collision recovery failed; motion is frozen until respawned.
+    /// Unconstrained first-person flight without gravity or collision queries.
+    FreeFlight,
+    /// Collision recovery failed; motion is frozen until reset or switched to Free Flight.
     Stuck,
+}
+
+/// Active locomotion constraint for the shared first-person controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstPersonConstraint {
+    /// Grounded character motion backed by a [`CharacterCollisionQuery`].
+    Collision,
+    /// Full three-dimensional movement without gravity or collision.
+    FreeFlight,
 }
 
 /// Tunable character and input profile.
@@ -161,6 +175,7 @@ impl WalkControlsConfig {
 /// conservative synchronous work budget. Callers running discovery off the UI
 /// thread may opt into a larger budget explicitly.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg(feature = "3dgs-voxel")]
 pub struct VoxelWalkSpawnPolicy {
     /// Maximum world-space distance from the requested eye position.
     pub search_radius: f32,
@@ -168,6 +183,7 @@ pub struct VoxelWalkSpawnPolicy {
     pub max_search_samples: u32,
 }
 
+#[cfg(feature = "3dgs-voxel")]
 impl Default for VoxelWalkSpawnPolicy {
     fn default() -> Self {
         Self {
@@ -177,6 +193,7 @@ impl Default for VoxelWalkSpawnPolicy {
     }
 }
 
+#[cfg(feature = "3dgs-voxel")]
 impl VoxelWalkSpawnPolicy {
     fn validate(self) -> Result<Self, WalkControlsError> {
         (self.search_radius.is_finite()
@@ -196,6 +213,11 @@ pub struct WalkCommand {
     pub look_delta: Vec2,
     /// Additional multiplier applied to `walk_speed`.
     pub speed_multiplier: f32,
+    /// Continuous world-up movement intent used by free flight.
+    ///
+    /// Collision-constrained motion ignores this axis and continues to use the
+    /// edge-triggered jump request below.
+    pub vertical_movement: f32,
     /// Edge-triggered jump request. It is latched until a physics step runs.
     pub jump_requested: bool,
 }
@@ -206,6 +228,7 @@ impl Default for WalkCommand {
             movement: Vec2::ZERO,
             look_delta: Vec2::ZERO,
             speed_multiplier: 1.0,
+            vertical_movement: 0.0,
             jump_requested: false,
         }
     }
@@ -241,6 +264,7 @@ impl WalkCommand {
                 Vec2::ZERO
             },
             speed_multiplier,
+            vertical_movement: axis(Key::Space, Key::Q),
             jump_requested: input.get_key_down(Key::Space),
         }
     }
@@ -303,6 +327,7 @@ struct WalkSpawnState {
     yaw: f32,
     pitch: f32,
     ground_normal: Vec3,
+    constraint: FirstPersonConstraint,
 }
 
 /// A controller configuration, state, and first-person camera orientation.
@@ -315,6 +340,7 @@ pub struct WalkControls {
     yaw: f32,
     pitch: f32,
     mode: WalkMode,
+    constraint: FirstPersonConstraint,
     ground_normal: Vec3,
     accumulator: f32,
     jump_queued: bool,
@@ -327,6 +353,17 @@ impl WalkControls {
     pub fn new(eye: Vec3, target: Vec3) -> Self {
         Self::try_with_config(eye, target, WalkControlsConfig::default())
             .expect("default WalkControlsConfig must remain valid")
+    }
+
+    /// Creates unconstrained first-person controls with the initial pose as
+    /// the reset destination.
+    ///
+    /// No collision provider or Gaussian voxel sidecar is required.
+    #[must_use]
+    pub fn new_free_flight(eye: Vec3, target: Vec3) -> Self {
+        let mut controls = Self::new(eye, target);
+        controls.commit_free_flight_spawn();
+        controls
     }
 
     /// Creates controls with an explicitly validated profile.
@@ -349,6 +386,7 @@ impl WalkControls {
             yaw,
             pitch: pitch.clamp(-config.max_pitch, config.max_pitch),
             mode: WalkMode::Airborne,
+            constraint: FirstPersonConstraint::Collision,
             ground_normal: Vec3::Y,
             accumulator: 0.0,
             jump_queued: false,
@@ -366,6 +404,12 @@ impl WalkControls {
     #[must_use]
     pub const fn mode(&self) -> WalkMode {
         self.mode
+    }
+
+    /// Returns whether motion is collision-constrained or free flying.
+    #[must_use]
+    pub const fn constraint(&self) -> FirstPersonConstraint {
+        self.constraint
     }
 
     /// Returns the current physical capsule centre.
@@ -411,6 +455,7 @@ impl WalkControls {
     /// disc, fit the exact runtime capsule, and finish within the requested
     /// world-space radius. Failure leaves both controller state and any prior
     /// reset spawn unchanged.
+    #[cfg(feature = "3dgs-voxel")]
     pub fn spawn_near_voxel(
         &mut self,
         collision: &TransformedCollision<'_, VoxelCollisionAsset>,
@@ -443,11 +488,113 @@ impl WalkControls {
         self.velocity = Vec3::ZERO;
         self.yaw = spawn.yaw;
         self.pitch = spawn.pitch;
-        self.mode = WalkMode::Grounded;
+        self.constraint = spawn.constraint;
+        self.mode = match spawn.constraint {
+            FirstPersonConstraint::Collision => WalkMode::Grounded,
+            FirstPersonConstraint::FreeFlight => WalkMode::FreeFlight,
+        };
         self.ground_normal = spawn.ground_normal;
         self.accumulator = 0.0;
         self.jump_queued = false;
         Some(self.eye_position())
+    }
+
+    /// Returns whether the saved reset pose was validated by collision data.
+    ///
+    /// Applications use this provenance when replacing or removing the
+    /// collision authority. A temporary no-clip controller remains in Free
+    /// Flight while deliberately retaining its collision-validated reset pose.
+    #[must_use]
+    pub const fn has_collision_spawn(&self) -> bool {
+        matches!(
+            self.spawn,
+            Some(WalkSpawnState {
+                constraint: FirstPersonConstraint::Collision,
+                ..
+            })
+        )
+    }
+
+    /// Restores the last spawn only when it was collision-validated.
+    ///
+    /// This is the deterministic recovery path exposed beside temporary
+    /// no-clip: a free-flight-only controller has no safe collision spawn and
+    /// therefore returns `None` without changing state.
+    pub fn reset_to_collision_spawn(&mut self) -> Option<Vec3> {
+        if self.spawn?.constraint != FirstPersonConstraint::Collision {
+            return None;
+        }
+        self.reset_to_spawn()
+    }
+
+    /// Enters unconstrained flight at the current pose without replacing the
+    /// last reset spawn.
+    ///
+    /// This transition is always safe and may be used to escape a collision
+    /// state that cannot make progress. Momentum and fixed-step debt are
+    /// cleared so the previous grounded or falling state cannot leak into
+    /// flight.
+    pub fn enter_free_flight(&mut self) {
+        if self.constraint == FirstPersonConstraint::FreeFlight && self.mode == WalkMode::FreeFlight
+        {
+            return;
+        }
+        self.constraint = FirstPersonConstraint::FreeFlight;
+        self.mode = WalkMode::FreeFlight;
+        self.previous_position = self.position;
+        self.velocity = Vec3::ZERO;
+        self.ground_normal = Vec3::Y;
+        self.accumulator = 0.0;
+        self.jump_queued = false;
+    }
+
+    /// Captures the current pose as a free-flight reset spawn.
+    ///
+    /// Applications use this when entering first person without a collision
+    /// sidecar. Temporary no-clip from a collision spawn should call
+    /// [`Self::enter_free_flight`] instead so Reset keeps its safe grounded
+    /// destination.
+    pub fn commit_free_flight_spawn(&mut self) -> Vec3 {
+        self.enter_free_flight();
+        self.spawn = Some(WalkSpawnState {
+            position: self.position,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            ground_normal: Vec3::Y,
+            constraint: FirstPersonConstraint::FreeFlight,
+        });
+        self.eye_position()
+    }
+
+    /// Enables collision only when the current capsule is already clean.
+    ///
+    /// A failed overlap check leaves the complete free-flight state unchanged;
+    /// the controller never teleports, performs hidden recovery, or enters
+    /// [`WalkMode::Stuck`] while changing constraints. On success the capsule
+    /// starts airborne with zero velocity and normal grounding takes over on
+    /// the next collision-constrained step.
+    pub fn try_enable_collision<Q: CharacterCollisionQuery + ?Sized>(
+        &mut self,
+        collision: &Q,
+    ) -> Result<bool, WalkControlsError> {
+        if self.constraint == FirstPersonConstraint::Collision {
+            return Ok(true);
+        }
+        let capsule = inflated_capsule(self.config);
+        if collision
+            .vertical_capsule_overlap(self.position, capsule)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        self.constraint = FirstPersonConstraint::Collision;
+        self.mode = WalkMode::Airborne;
+        self.previous_position = self.position;
+        self.velocity = Vec3::ZERO;
+        self.ground_normal = Vec3::Y;
+        self.accumulator = 0.0;
+        self.jump_queued = false;
+        Ok(true)
     }
 
     /// Attempts ordered eye-position candidates and commits the first recoverable grounded spawn.
@@ -498,7 +645,7 @@ impl WalkControls {
         Err(WalkControlsError::NoValidSpawn)
     }
 
-    /// Updates input, fixed-step physics, and the camera transform.
+    /// Updates collision-constrained input, physics, and the camera transform.
     pub fn update<Q: CharacterCollisionQuery + ?Sized>(
         &mut self,
         camera: &mut Transform,
@@ -508,17 +655,73 @@ impl WalkControls {
         dt: f32,
     ) -> Result<WalkUpdate, WalkControlsError> {
         let command = WalkCommand::from_input(input, look_enabled, &self.config);
-        let result = self.advance(collision, command, dt);
+        let result = self.advance_colliding(collision, command, dt);
         self.apply_camera(camera);
         result
     }
 
-    /// Advances the controller without depending on platform input or a camera component.
+    /// Updates free-flight input and the camera transform without a collision query.
+    pub fn update_free_flight(
+        &mut self,
+        camera: &mut Transform,
+        input: &Input,
+        look_enabled: bool,
+        dt: f32,
+    ) -> Result<WalkUpdate, WalkControlsError> {
+        let command = WalkCommand::from_input(input, look_enabled, &self.config);
+        let result = self.advance_free_flight(command, dt);
+        self.apply_camera(camera);
+        result
+    }
+
+    /// Advances collision-constrained motion without depending on platform
+    /// input or a camera component.
+    ///
+    /// This retains the original Walk API while the same controller can now be
+    /// switched explicitly to free flight.
     pub fn advance<Q: CharacterCollisionQuery + ?Sized>(
         &mut self,
         collision: &Q,
         command: WalkCommand,
         dt: f32,
+    ) -> Result<WalkUpdate, WalkControlsError> {
+        self.advance_colliding(collision, command, dt)
+    }
+
+    /// Advances collision-constrained motion.
+    pub fn advance_colliding<Q: CharacterCollisionQuery + ?Sized>(
+        &mut self,
+        collision: &Q,
+        command: WalkCommand,
+        dt: f32,
+    ) -> Result<WalkUpdate, WalkControlsError> {
+        if self.constraint != FirstPersonConstraint::Collision {
+            return Err(WalkControlsError::ConstraintMismatch);
+        }
+        self.advance_with(command, dt, |controls, step_command| {
+            controls.fixed_step(collision, step_command)
+        })
+    }
+
+    /// Advances unconstrained three-dimensional first-person motion.
+    pub fn advance_free_flight(
+        &mut self,
+        command: WalkCommand,
+        dt: f32,
+    ) -> Result<WalkUpdate, WalkControlsError> {
+        if self.constraint != FirstPersonConstraint::FreeFlight {
+            return Err(WalkControlsError::ConstraintMismatch);
+        }
+        self.advance_with(command, dt, |controls, step_command| {
+            Ok(controls.fixed_step_free_flight(step_command))
+        })
+    }
+
+    fn advance_with(
+        &mut self,
+        command: WalkCommand,
+        dt: f32,
+        mut fixed_step: impl FnMut(&mut Self, WalkCommand) -> Result<WalkUpdate, WalkControlsError>,
     ) -> Result<WalkUpdate, WalkControlsError> {
         validate_command(command, dt)?;
         self.yaw = wrap_angle(self.yaw - command.look_delta.x * self.config.look_sensitivity);
@@ -548,7 +751,7 @@ impl WalkControls {
         {
             let tick_start = self.position;
             self.previous_position = tick_start;
-            match self.fixed_step(collision, command) {
+            match fixed_step(self, command) {
                 Ok(step) => result.merge(step),
                 Err(error) => {
                     self.position = tick_start;
@@ -582,6 +785,7 @@ impl WalkControls {
         self.previous_position = position;
         self.velocity = Vec3::ZERO;
         self.mode = WalkMode::Grounded;
+        self.constraint = FirstPersonConstraint::Collision;
         self.ground_normal = ground_normal;
         self.accumulator = 0.0;
         self.jump_queued = false;
@@ -590,8 +794,30 @@ impl WalkControls {
             yaw: self.yaw,
             pitch: self.pitch,
             ground_normal,
+            constraint: FirstPersonConstraint::Collision,
         });
         self.eye_position()
+    }
+
+    fn fixed_step_free_flight(&mut self, command: WalkCommand) -> WalkUpdate {
+        let mut update = WalkUpdate::new(WalkMode::FreeFlight);
+        let movement = command.movement.clamp_length_max(1.0);
+        let forward = self.view_forward();
+        let right = Quat::from_rotation_y(self.yaw) * Vec3::X;
+        let mut direction = right * movement.x
+            + forward * movement.y
+            + Vec3::Y * command.vertical_movement.clamp(-1.0, 1.0);
+        direction = direction.clamp_length_max(1.0);
+        let desired = direction * self.config.walk_speed * command.speed_multiplier;
+        let response = 1.0 - (-self.config.ground_movement_gain * self.config.fixed_dt).exp();
+        self.velocity += (desired - self.velocity) * response;
+        let displacement = self.velocity * self.config.fixed_dt;
+        self.position += displacement;
+        self.mode = WalkMode::FreeFlight;
+        self.ground_normal = Vec3::Y;
+        self.jump_queued = false;
+        update.displacement = displacement;
+        update
     }
 
     fn fixed_step<Q: CharacterCollisionQuery + ?Sized>(
@@ -849,6 +1075,8 @@ pub enum WalkControlsError {
     InvalidConfig,
     /// Camera pose, command, time, or spawn distance was invalid.
     InvalidPose,
+    /// The selected advance path does not match the active locomotion constraint.
+    ConstraintMismatch,
     /// No ordered spawn candidate could be accepted and grounded.
     NoValidSpawn,
     /// The bounded voxel-lattice search exhausted its work allowance.
@@ -864,6 +1092,9 @@ impl fmt::Display for WalkControlsError {
         formatter.write_str(match self {
             Self::InvalidConfig => "invalid Walk controls configuration",
             Self::InvalidPose => "invalid Walk pose, command, or delta time",
+            Self::ConstraintMismatch => {
+                "first-person locomotion constraint does not match the requested advance path"
+            }
             Self::NoValidSpawn => "no Walk spawn candidate could be accepted and grounded",
             Self::SpawnSearchBudgetExceeded => "Walk voxel spawn search budget was exhausted",
             Self::RecoveryExhausted => "Walk collision recovery exhausted its iteration bound",
@@ -915,10 +1146,12 @@ fn eye_offset(config: WalkControlsConfig) -> f32 {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg(feature = "3dgs-voxel")]
 struct SpawnSearchBudget {
     remaining: u32,
 }
 
+#[cfg(feature = "3dgs-voxel")]
 impl SpawnSearchBudget {
     fn consume(&mut self) -> Result<(), WalkControlsError> {
         if self.remaining == 0 {
@@ -929,6 +1162,7 @@ impl SpawnSearchBudget {
     }
 }
 
+#[cfg(feature = "3dgs-voxel")]
 struct VoxelSpawnSearchContext<'query, 'asset> {
     collision: &'query TransformedCollision<'asset, VoxelCollisionAsset>,
     local_to_world: Affine3A,
@@ -944,6 +1178,7 @@ struct VoxelSpawnSearchContext<'query, 'asset> {
     footprint_cells: i32,
 }
 
+#[cfg(feature = "3dgs-voxel")]
 fn find_nearby_voxel_spawn(
     collision: &TransformedCollision<'_, VoxelCollisionAsset>,
     origin_eye: Vec3,
@@ -1085,6 +1320,7 @@ fn find_nearby_voxel_spawn(
     Ok(best.map(|(_, position)| (position, Vec3::Y)))
 }
 
+#[cfg(feature = "3dgs-voxel")]
 impl VoxelSpawnSearchContext<'_, '_> {
     fn validate_candidate(
         &self,
@@ -1182,10 +1418,12 @@ impl VoxelSpawnSearchContext<'_, '_> {
     }
 }
 
+#[cfg(feature = "3dgs-voxel")]
 fn point_inside_half_open_bounds(point: Vec3, bounds: myth_resources::BoundingBox) -> bool {
     point.cmpge(bounds.min).all() && point.cmplt(bounds.max).all()
 }
 
+#[cfg(feature = "3dgs-voxel")]
 fn point_bounds_distance_squared(point: Vec3, bounds: myth_resources::BoundingBox) -> f64 {
     let mut distance_squared = 0.0;
     for axis in 0..3 {
@@ -1204,6 +1442,7 @@ fn point_bounds_distance_squared(point: Vec3, bounds: myth_resources::BoundingBo
     distance_squared
 }
 
+#[cfg(feature = "3dgs-voxel")]
 fn lattice_axis_range(
     origin: f32,
     minimum: f32,
@@ -1221,6 +1460,7 @@ fn lattice_axis_range(
     (lower <= upper).then_some((lower as i32, upper as i32))
 }
 
+#[cfg(feature = "3dgs-voxel")]
 fn world_resolution_epsilon(resolution: f32, scale: f32) -> f32 {
     (resolution * scale * 1.0e-4).max(1.0e-6)
 }
@@ -1236,6 +1476,7 @@ fn validate_command(command: WalkCommand, dt: f32) -> Result<(), WalkControlsErr
     if !command.movement.is_finite()
         || !command.look_delta.is_finite()
         || !command.speed_multiplier.is_finite()
+        || !command.vertical_movement.is_finite()
         || command.speed_multiplier < 0.0
         || !dt.is_finite()
         || dt < 0.0
@@ -1686,7 +1927,7 @@ fn wrap_angle(angle: f32) -> f32 {
     (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "3dgs-voxel"))]
 mod tests {
     use myth_resources::{
         BoundingBox, VOXEL_LEAF_SIZE, VoxelCollisionAsset, VoxelCollisionDescriptor,
@@ -2027,5 +2268,114 @@ mod tests {
         );
         assert!(invalid_spawn.capsule_center().is_finite());
         assert_eq!(invalid_spawn.mode(), WalkMode::Airborne);
+    }
+
+    #[test]
+    fn free_flight_escape_and_collision_reentry_are_transactional() {
+        let collision = walk_fixture();
+        let config = WalkControlsConfig {
+            capsule: VerticalCapsule {
+                radius: 0.2,
+                half_height: 0.3,
+            },
+            skin: 0.02,
+            eye_height: 0.8,
+            walk_speed: 3.0,
+            ground_movement_gain: 30.0,
+            ..WalkControlsConfig::default()
+        };
+        let initial_eye = Vec3::new(0.75, 2.5, 1.25);
+        let mut controls =
+            WalkControls::try_with_config(initial_eye, initial_eye + Vec3::X, config).unwrap();
+        let collision_spawn = controls
+            .spawn_from_eye_candidates(&collision, [initial_eye], 3.0)
+            .unwrap();
+        assert!(controls.has_collision_spawn());
+
+        controls.enter_free_flight();
+        assert_eq!(controls.constraint(), FirstPersonConstraint::FreeFlight);
+        assert!(controls.has_collision_spawn());
+        let before_flight = controls.eye_position();
+        for _ in 0..30 {
+            controls
+                .advance_free_flight(
+                    WalkCommand {
+                        movement: Vec2::Y,
+                        vertical_movement: 1.0,
+                        ..WalkCommand::default()
+                    },
+                    config.fixed_dt,
+                )
+                .unwrap();
+        }
+        let after_flight = controls.eye_position();
+        assert!(after_flight.x > before_flight.x);
+        assert!(after_flight.y > before_flight.y);
+
+        // Re-entry from solid space must leave every byte of locomotion state
+        // under controller ownership unchanged.
+        controls.position = Vec3::new(0.75, 0.4, 1.25);
+        controls.previous_position = controls.position;
+        controls.velocity = Vec3::new(1.0, 2.0, 3.0);
+        let rejected = (
+            controls.position,
+            controls.previous_position,
+            controls.velocity,
+            controls.mode,
+            controls.constraint,
+            controls.accumulator,
+        );
+        assert!(!controls.try_enable_collision(&collision).unwrap());
+        assert_eq!(
+            (
+                controls.position,
+                controls.previous_position,
+                controls.velocity,
+                controls.mode,
+                controls.constraint,
+                controls.accumulator,
+            ),
+            rejected
+        );
+
+        controls.position = Vec3::new(0.75, 2.0, 1.25);
+        controls.previous_position = controls.position;
+        assert!(controls.try_enable_collision(&collision).unwrap());
+        assert_eq!(controls.constraint(), FirstPersonConstraint::Collision);
+        assert_eq!(controls.mode(), WalkMode::Airborne);
+
+        controls.enter_free_flight();
+        let restored = controls.reset_to_collision_spawn().unwrap();
+        assert!(restored.distance(collision_spawn) < 1.0e-5);
+        assert_eq!(controls.constraint(), FirstPersonConstraint::Collision);
+        assert_eq!(controls.mode(), WalkMode::Grounded);
+    }
+}
+
+#[cfg(test)]
+mod core_tests {
+    use super::*;
+
+    #[test]
+    fn free_flight_requires_no_collision_provider() {
+        let eye = Vec3::new(0.0, 1.0, 5.0);
+        let mut controls = WalkControls::new_free_flight(eye, Vec3::new(0.0, 1.0, 0.0));
+        assert!(!controls.has_collision_spawn());
+
+        controls
+            .advance_free_flight(
+                WalkCommand {
+                    movement: Vec2::Y,
+                    vertical_movement: 1.0,
+                    ..WalkCommand::default()
+                },
+                controls.config().fixed_dt,
+            )
+            .unwrap();
+
+        assert_eq!(controls.constraint(), FirstPersonConstraint::FreeFlight);
+        assert_eq!(controls.mode(), WalkMode::FreeFlight);
+        assert!(controls.eye_position().z < eye.z);
+        assert!(controls.eye_position().y > eye.y);
     }
 }

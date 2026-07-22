@@ -15,6 +15,7 @@
 //! - [`shader_defines`] - Dynamic shader macro system
 //! - [`primitives`] - Built-in geometry primitives
 //! - [`ray`] - Validated three-dimensional rays for spatial queries
+//! - [`character_collision`] - Backend-independent capsule collision query contracts
 //! - [`handles`] - Strongly-typed resource handles
 //! - [`binding`] - GPU binding resource descriptions
 
@@ -23,6 +24,7 @@ pub mod binding;
 pub mod bloom;
 pub mod buffer;
 pub mod builder;
+pub mod character_collision;
 pub mod fxaa;
 #[cfg(feature = "3dgs")]
 pub mod gaussian_splat;
@@ -70,6 +72,10 @@ pub use myth_macros::gpu_struct;
 pub use anti_aliasing::AntiAliasingMode;
 pub use bloom::BloomSettings;
 pub use buffer::BufferRef;
+pub use character_collision::{
+    CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
+    VerticalCapsule,
+};
 pub use fxaa::{FxaaQuality, FxaaSettings};
 #[cfg(feature = "3dgs")]
 pub use gaussian_splat::{
@@ -97,12 +103,10 @@ pub use tone_mapping::{AgxLook, ToneMappingMode, ToneMappingSettings};
 pub use uniforms::{Mat3Uniform, WgslType};
 #[cfg(feature = "3dgs-voxel")]
 pub use voxel_collision::{
-    CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
     CollisionQuery, CollisionRayHit, MAX_VOXEL_TREE_ITEMS,
     PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE, PLAYCANVAS_VOXEL_VERSION,
-    TransformedCollision, VOXEL_LEAF_SIZE, VerticalCapsule, VoxelCollisionAsset,
-    VoxelCollisionDescriptor, VoxelCollisionError,
-    playcanvas_voxel_to_gaussian_render_local_transform,
+    TransformedCollision, VOXEL_LEAF_SIZE, VoxelCollisionAsset, VoxelCollisionDescriptor,
+    VoxelCollisionError, playcanvas_voxel_to_gaussian_render_local_transform,
 };
 
 // Re-export binding/builder types for myth_render

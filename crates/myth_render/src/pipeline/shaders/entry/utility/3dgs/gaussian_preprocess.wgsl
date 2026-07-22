@@ -5,19 +5,22 @@
 // Every selected source page appends into one view workset. The source
 // decoder is specialized by GS_SOURCE_ENCODING while projection, SH
 // evaluation, sorting keys and the render ABI stay common.
-// Both source encoding and sort dispatch granularity are generated into the
-// WGSL source. Avoid pipeline overrides here because Safari/WebKit can
-// miscompile specialization variants.
+// Source encoding, presentation mode, and sort dispatch granularity are
+// generated into the WGSL source. Avoid pipeline overrides here because
+// Safari/WebKit can miscompile specialization variants.
 
 {{ binding_code }}
 {{ scene_lighting_structs }}
 
 const GS_SORT_KEYS_PER_WG: u32 = {{ GS_SORT_KEYS_PER_WG }}u;
 const GS_SOURCE_ENCODING: u32 = {{ GS_SOURCE_ENCODING }}u;
+const GS_PRESENTATION_MODE: u32 = {{ GS_PRESENTATION_MODE }}u;
 
 const GS_LEGACY_EXPANDED: u32 = 0u;
 const GS_MYTH_PACKED_V1: u32 = 1u;
 const GS_SOG_V2_NATIVE: u32 = 2u;
+const GS_PRESENTATION_NONE: u32 = 0u;
+const GS_PRESENTATION_RADIAL_REVEAL: u32 = 1u;
 const GS_APPEARANCE_GAMMA22: u32 = 0u;
 const GS_COMPOSITING_REFERENCE_ENCODED: u32 = 0u;
 const INV_SQRT_2: f32 = 0.7071067811865476;
@@ -26,6 +29,8 @@ const GAMMA22_F16_INPUT_MAX: f32 = 154.601123589358;
 const SQRT_2: f32 = 1.4142135623730951;
 const GS_MIN_PROJECTIVE_DEPTH: f32 = 0.001;
 const GS_MAX_FOOTPRINT_PIXELS: f32 = 1024.0;
+const PI: f32 = 3.14159265358979323846;
+const TAU: f32 = 6.28318530717958647692;
 
 const SH_C0: f32 = 0.28209479177387814;
 const SH_C1: f32 = 0.4886025119029199;
@@ -87,6 +92,11 @@ struct RenderSettings {
     active_splat_capacity: u32,
     total_splats: u32,
     _pad2: vec2<u32>,
+    reveal_center_radius: vec4<f32>,
+    reveal_up_band_width: vec4<f32>,
+    reveal_tint_strength: vec4<f32>,
+    // lift height, dot scale, oscillation amplitude, deterministic progress.
+    reveal_shape: vec4<f32>,
     model_matrix: mat4x4<f32>,
     model_inv_matrix: mat4x4<f32>,
 };
@@ -412,6 +422,14 @@ fn finite_vec4(value: vec4<f32>) -> bool {
     return finite_vec3(value.xyz) && finite_f32(value.w);
 }
 
+fn reveal_hash(position: vec3<f32>) -> f32 {
+    // Position identity survives page and LOD replacement, whereas a dispatch
+    // index is page-local and would make resident transitions visibly flash.
+    var p = fract(position * 0.1031);
+    p += dot(p, p.yzx + vec3<f32>(33.33));
+    return fract((p.x + p.y) * p.z);
+}
+
 fn reserve_output_splat() -> u32 {
     // CPU page selection assigns at most `capacity` candidates to this
     // instance, and frustum culling can only reduce that count. A single
@@ -437,7 +455,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let focal = u_render_state.focal;
     let viewport = u_render_state.viewport;
-    let source_position = decode_position(index);
+    var source_position = decode_position(index);
+    var reveal_scale = 1.0;
+    var reveal_opacity = 1.0;
+    var reveal_tint_weight = 0.0;
+    if GS_PRESENTATION_MODE == GS_PRESENTATION_RADIAL_REVEAL {
+        let center = render_settings.reveal_center_radius.xyz;
+        let radius = render_settings.reveal_center_radius.w;
+        let up = render_settings.reveal_up_band_width.xyz;
+        let band_width = render_settings.reveal_up_band_width.w;
+        let radial_distance = length(source_position - center);
+        // Invisible candidates never contend on the global append counter.
+        if !finite_f32(radial_distance) || radial_distance >= radius {
+            return;
+        }
+        let phase = clamp((radius - radial_distance) / band_width, 0.0, 1.0);
+        // The leading portion appears as a compact dot wave. A delayed second
+        // wave lifts those dots and restores their source covariance, leaving
+        // a stable, unmodified interior behind it.
+        let restore_phase = smoothstep(0.28, 1.0, phase);
+        let lift_wave = sin(PI * restore_phase);
+        let random_phase = reveal_hash(source_position) * TAU;
+        let progress_phase = render_settings.reveal_shape.w * TAU * 3.0;
+        let lift = render_settings.reveal_shape.x * lift_wave;
+        let oscillation = render_settings.reveal_shape.z
+            * sin(random_phase + progress_phase) * lift_wave;
+        source_position += up * (lift + oscillation);
+        reveal_scale = mix(render_settings.reveal_shape.y, 1.0, restore_phase);
+        // Fade in only the leading edge. The stable interior retains the
+        // source opacity exactly, while tiny dots do not pop at full alpha.
+        reveal_opacity = smoothstep(0.0, 0.12, phase);
+        let dot_highlight = 1.0 - restore_phase;
+        reveal_tint_weight = render_settings.reveal_tint_strength.w
+            * max(dot_highlight, lift_wave);
+    }
 
     let world_pos = render_settings.model_matrix * vec4<f32>(source_position, 1.0);
     let camspace = u_render_state.view_matrix * world_pos;
@@ -469,9 +520,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let source = decode_gaussian(index);
-    var opacity = source.opacity;
+    var opacity = source.opacity * reveal_opacity;
     let cov_sparse = source.covariance;
-    let scaling = render_settings.gaussian_scaling;
+    let scaling = render_settings.gaussian_scaling * reveal_scale;
     let Vrk = mat3x3<f32>(
         cov_sparse[0], cov_sparse[1], cov_sparse[2],
         cov_sparse[1], cov_sparse[3], cov_sparse[4],
@@ -607,29 +658,60 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // so an extreme SH fit cannot introduce Inf into the accumulation target.
     let finite_color = select(vec3<f32>(0.0), evaluated_color, evaluated_color == evaluated_color);
     var workset_color: vec3<f32>;
-    if render_settings.compositing_domain_flag == GS_COMPOSITING_REFERENCE_ENCODED {
-        if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
-            // ReferenceEncoded resolves the completed layer through pow(2.2).
-            // Bound the encoded input so that later conversion stays finite in
-            // the RGBA16F scene target without imposing an LDR clamp at one.
-            workset_color = clamp(
+    if GS_PRESENTATION_MODE == GS_PRESENTATION_NONE {
+        if render_settings.compositing_domain_flag == GS_COMPOSITING_REFERENCE_ENCODED {
+            if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
+                // ReferenceEncoded resolves the completed layer through pow(2.2).
+                // Bound the encoded input so that later conversion stays finite in
+                // the RGBA16F scene target without imposing an LDR clamp at one.
+                workset_color = clamp(
+                    finite_color,
+                    vec3<f32>(0.0),
+                    vec3<f32>(GAMMA22_F16_INPUT_MAX),
+                );
+            } else {
+                let linear_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
+                workset_color = pow(linear_color, vec3<f32>(1.0 / 2.2));
+            }
+        } else if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
+            let gamma_color = clamp(
                 finite_color,
                 vec3<f32>(0.0),
                 vec3<f32>(GAMMA22_F16_INPUT_MAX),
             );
+            workset_color = pow(gamma_color, vec3<f32>(2.2));
         } else {
-            let linear_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
-            workset_color = pow(linear_color, vec3<f32>(1.0 / 2.2));
+            workset_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
         }
-    } else if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
-        let gamma_color = clamp(
-            finite_color,
-            vec3<f32>(0.0),
-            vec3<f32>(GAMMA22_F16_INPUT_MAX),
-        );
-        workset_color = pow(gamma_color, vec3<f32>(2.2));
     } else {
-        workset_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
+        // Presentation tint is defined in scene-linear space. Convert source
+        // appearance before blending, then encode only the completed result
+        // for the active workset domain. In particular, ReferenceEncoded does
+        // not accidentally blend a linear tint into gamma-encoded RGB.
+        var linear_color: vec3<f32>;
+        if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
+            linear_color = pow(
+                clamp(finite_color, vec3<f32>(0.0), vec3<f32>(GAMMA22_F16_INPUT_MAX)),
+                vec3<f32>(2.2),
+            );
+        } else {
+            linear_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
+        }
+        let tint_linear = clamp(
+            render_settings.reveal_tint_strength.xyz,
+            vec3<f32>(0.0),
+            vec3<f32>(F16_MAX),
+        );
+        linear_color = clamp(
+            mix(linear_color, tint_linear, reveal_tint_weight),
+            vec3<f32>(0.0),
+            vec3<f32>(F16_MAX),
+        );
+        if render_settings.compositing_domain_flag == GS_COMPOSITING_REFERENCE_ENCODED {
+            workset_color = pow(linear_color, vec3<f32>(1.0 / 2.2));
+        } else {
+            workset_color = linear_color;
+        }
     }
     workset_color = min(workset_color, vec3<f32>(F16_MAX));
     let color = vec4<f32>(workset_color, opacity);

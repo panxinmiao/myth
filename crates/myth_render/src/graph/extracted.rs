@@ -297,6 +297,8 @@ impl ExtractedRenderItem {
 pub(crate) struct ExtractedGaussianInstance {
     pub(crate) node_handle: NodeHandle,
     pub(crate) cloud_handle: GaussianCloudHandle,
+    pub(crate) presentation: myth_scene::GaussianPresentation,
+    pub(crate) lod_constraint: myth_scene::GaussianLodConstraint,
     pub(crate) visible: bool,
     pub(crate) world_matrix: Mat4,
 }

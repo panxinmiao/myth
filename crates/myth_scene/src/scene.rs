@@ -18,6 +18,8 @@ use myth_resources::tone_mapping::ToneMappingSettings;
 use crate::background::{BackgroundMode, BackgroundSettings};
 use crate::camera::Camera;
 use crate::environment::Environment;
+#[cfg(feature = "3dgs")]
+use crate::gaussian::{GaussianInstance, GaussianLodConstraint, GaussianPresentation};
 use crate::light::Light;
 use crate::mutation::{
     SceneFullRebuildReasons, SceneMutationBatch, SceneMutationCursor, SceneMutationFlags,
@@ -438,9 +440,10 @@ pub struct Scene {
     /// conservative RenderWorld rebuild.
     pub split_primitive_tags: SceneStorage<SparseSecondaryMap<NodeHandle, SplitPrimitiveTag>>,
     #[cfg(feature = "3dgs")]
-    /// Low-level Gaussian splatting point-cloud handles. Direct mutable access
-    /// forces a conservative RenderWorld rebuild.
-    pub gaussian_clouds: SceneStorage<SparseSecondaryMap<NodeHandle, GaussianCloudHandle>>,
+    /// Low-level Gaussian splatting instances. Prefer
+    /// [`Scene::gaussian_instance`] and [`Scene::edit_gaussian_presentation`].
+    /// Direct mutable access forces a conservative RenderWorld rebuild.
+    pub gaussian_instances: SceneStorage<SparseSecondaryMap<NodeHandle, GaussianInstance>>,
 
     // === Resource Pools (only truly shared resources) ===
     /// Low-level shared skeleton pool. Direct mutable access forces a
@@ -513,7 +516,7 @@ impl Scene {
 
             split_primitive_tags: SceneStorage::new(SparseSecondaryMap::new(), id),
             #[cfg(feature = "3dgs")]
-            gaussian_clouds: SceneStorage::new(SparseSecondaryMap::new(), id),
+            gaussian_instances: SceneStorage::new(SparseSecondaryMap::new(), id),
 
             // Resource pools (only truly shared resources)
             skeleton_pool: SceneStorage::new(SlotMap::with_key(), id),
@@ -634,7 +637,7 @@ impl Scene {
             morph_weights: self.morph_weights.external_mutation_generation(),
             split_primitive_tags: self.split_primitive_tags.external_mutation_generation(),
             #[cfg(feature = "3dgs")]
-            gaussian_clouds: self.gaussian_clouds.external_mutation_generation(),
+            gaussian_instances: self.gaussian_instances.external_mutation_generation(),
         }
     }
 
@@ -766,7 +769,7 @@ impl Scene {
             self.animation_mixers.remove(node_handle);
             self.rest_transforms.remove(node_handle);
             #[cfg(feature = "3dgs")]
-            self.gaussian_clouds
+            self.gaussian_instances
                 .inner_mut_for(self.id)
                 .remove(node_handle);
 
@@ -1069,18 +1072,165 @@ impl Scene {
     }
 
     #[cfg(feature = "3dgs")]
-    /// Attaches a Gaussian splatting point cloud handle to a node.
+    /// Attaches a Gaussian splatting point cloud to a node.
+    ///
+    /// Replacing the cloud preserves presentation state already configured for
+    /// the node. A newly attached cloud starts with no presentation effect.
     pub fn set_gaussian_cloud(&mut self, handle: NodeHandle, cloud: GaussianCloudHandle) {
-        self.gaussian_clouds
+        match self
+            .gaussian_instances
             .inner_mut_for(self.id)
-            .insert(handle, cloud);
+            .get_mut(handle)
+        {
+            Some(instance) => instance.cloud = cloud,
+            None => {
+                self.gaussian_instances
+                    .inner_mut_for(self.id)
+                    .insert(handle, GaussianInstance::new(cloud));
+            }
+        }
         self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
     }
 
     #[cfg(feature = "3dgs")]
     /// Gets the Gaussian cloud handle attached to a node.
     pub fn gaussian_cloud(&self, handle: NodeHandle) -> Option<GaussianCloudHandle> {
-        self.gaussian_clouds.get(handle).copied()
+        self.gaussian_instances
+            .get(handle)
+            .map(|instance| instance.cloud)
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Replaces the complete Gaussian instance attached to a node.
+    pub fn set_gaussian_instance(&mut self, handle: NodeHandle, instance: GaussianInstance) {
+        self.gaussian_instances
+            .inner_mut_for(self.id)
+            .insert(handle, instance);
+        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Gets the Gaussian instance attached to a node.
+    #[inline]
+    pub fn gaussian_instance(&self, handle: NodeHandle) -> Option<&GaussianInstance> {
+        self.gaussian_instances.get(handle)
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Gets a conservatively tracked mutable Gaussian instance.
+    ///
+    /// Prefer [`Scene::edit_gaussian_instance`] or
+    /// [`Scene::edit_gaussian_presentation`] in per-frame paths so equal edits
+    /// do not create render-world work.
+    pub fn gaussian_instance_mut(&mut self, handle: NodeHandle) -> Option<&mut GaussianInstance> {
+        if !self.gaussian_instances.contains_key(handle) {
+            return None;
+        }
+        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+        self.gaussian_instances
+            .inner_mut_for(self.id)
+            .get_mut(handle)
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Edits a Gaussian instance and records a renderable mutation only when
+    /// its value changes.
+    pub fn edit_gaussian_instance<R>(
+        &mut self,
+        handle: NodeHandle,
+        edit: impl FnOnce(&mut GaussianInstance) -> R,
+    ) -> Option<R> {
+        let before = *self.gaussian_instances.get(handle)?;
+        let mut after = before;
+        let result = edit(&mut after);
+        if after != before {
+            *self
+                .gaussian_instances
+                .inner_mut_for(self.id)
+                .get_mut(handle)
+                .expect("validated Gaussian instance disappeared") = after;
+            self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+        }
+        Some(result)
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Replaces the presentation state of an attached Gaussian instance.
+    ///
+    /// Returns whether a value changed. A node without a Gaussian instance is
+    /// left untouched.
+    pub fn set_gaussian_presentation(
+        &mut self,
+        handle: NodeHandle,
+        presentation: GaussianPresentation,
+    ) -> bool {
+        let Some(instance) = self
+            .gaussian_instances
+            .inner_mut_for(self.id)
+            .get_mut(handle)
+        else {
+            return false;
+        };
+        if instance.presentation == presentation {
+            return false;
+        }
+        instance.presentation = presentation;
+        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+        true
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Gets the presentation state of an attached Gaussian instance.
+    #[inline]
+    pub fn gaussian_presentation(&self, handle: NodeHandle) -> Option<&GaussianPresentation> {
+        self.gaussian_instances
+            .get(handle)
+            .map(|instance| &instance.presentation)
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Edits Gaussian presentation state and records a renderable mutation only
+    /// when its value changes.
+    pub fn edit_gaussian_presentation<R>(
+        &mut self,
+        handle: NodeHandle,
+        edit: impl FnOnce(&mut GaussianPresentation) -> R,
+    ) -> Option<R> {
+        self.edit_gaussian_instance(handle, |instance| edit(&mut instance.presentation))
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Sets the streamed LOD constraint for an attached Gaussian instance.
+    ///
+    /// Returns whether a value changed. Non-streamed assets retain the setting
+    /// but otherwise ignore it.
+    pub fn set_gaussian_lod_constraint(
+        &mut self,
+        handle: NodeHandle,
+        lod_constraint: GaussianLodConstraint,
+    ) -> bool {
+        let Some(instance) = self
+            .gaussian_instances
+            .inner_mut_for(self.id)
+            .get_mut(handle)
+        else {
+            return false;
+        };
+        if instance.lod_constraint == lod_constraint {
+            return false;
+        }
+        instance.lod_constraint = lod_constraint;
+        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+        true
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Gets the streamed LOD constraint for an attached Gaussian instance.
+    #[inline]
+    pub fn gaussian_lod_constraint(&self, handle: NodeHandle) -> Option<GaussianLodConstraint> {
+        self.gaussian_instances
+            .get(handle)
+            .map(|instance| instance.lod_constraint)
     }
 
     #[cfg(feature = "3dgs")]
@@ -1091,9 +1241,21 @@ impl Scene {
         cloud_handle: GaussianCloudHandle,
     ) -> NodeHandle {
         let handle = self.create_node_with_name(name);
-        self.gaussian_clouds
+        self.gaussian_instances
             .inner_mut_for(self.id)
-            .insert(handle, cloud_handle);
+            .insert(handle, GaussianInstance::new(cloud_handle));
+        self.root_nodes.push(handle);
+        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+        handle
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Creates a named root node with a complete Gaussian instance.
+    pub fn add_gaussian_instance(&mut self, name: &str, instance: GaussianInstance) -> NodeHandle {
+        let handle = self.create_node_with_name(name);
+        self.gaussian_instances
+            .inner_mut_for(self.id)
+            .insert(handle, instance);
         self.root_nodes.push(handle);
         self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
         handle
@@ -1103,7 +1265,7 @@ impl Scene {
     /// Returns `true` if the scene contains any Gaussian splatting clouds.
     #[inline]
     pub fn has_gaussian_clouds(&self) -> bool {
-        !self.gaussian_clouds.is_empty()
+        !self.gaussian_instances.is_empty()
     }
 
     /// Sets the Camera component for a node
@@ -1975,16 +2137,46 @@ mod tests {
 
     #[cfg(feature = "3dgs")]
     #[test]
-    fn remove_node_clears_gaussian_cloud_component() {
+    fn gaussian_instance_edits_are_tracked_and_removed_with_the_node() {
         let mut scene = Scene::new();
         let cloud = GaussianCloudHandle::from(slotmap::KeyData::from_ffi(0x0000_0001_0000_0001));
         let node = scene.add_gaussian_cloud("cloud", cloud);
 
         assert_eq!(scene.gaussian_cloud(node), Some(cloud));
+        assert_eq!(
+            scene.gaussian_instance(node),
+            Some(&GaussianInstance::new(cloud))
+        );
+
+        let initial = scene.render_mutations().cursor;
+        assert!(scene.acknowledge_render_mutations(initial));
+
+        let radial = crate::GaussianRadialReveal::new(Vec3::ZERO, 10.0).unwrap();
+        scene
+            .edit_gaussian_presentation(node, |presentation| {
+                presentation.reveal = crate::GaussianReveal::Radial(radial);
+            })
+            .unwrap();
+        let changed = scene.render_mutations();
+        assert_eq!(changed.entries.len(), 1);
+        assert!(
+            changed.entries[0]
+                .flags
+                .contains(SceneMutationFlags::RENDERABLE)
+        );
+
+        let changed_cursor = changed.cursor;
+        assert!(scene.acknowledge_render_mutations(changed_cursor));
+        scene
+            .edit_gaussian_presentation(node, |presentation| {
+                presentation.reveal = crate::GaussianReveal::Radial(radial);
+            })
+            .unwrap();
+        assert!(scene.render_mutations().entries.is_empty());
 
         scene.remove_node(node);
 
         assert!(scene.gaussian_cloud(node).is_none());
-        assert!(!scene.gaussian_clouds.contains_key(node));
+        assert!(!scene.gaussian_instances.contains_key(node));
     }
 }

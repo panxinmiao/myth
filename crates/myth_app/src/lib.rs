@@ -11,9 +11,7 @@ mod gaussian_runtime;
 mod lifecycle;
 pub mod orbit_controls;
 mod platform;
-#[cfg(feature = "3dgs-voxel")]
 pub mod walk_controls;
-#[cfg(feature = "3dgs-voxel")]
 pub mod walk_navigation;
 pub mod window;
 
@@ -32,11 +30,11 @@ pub use myth_render::{
 };
 pub use orbit_controls::OrbitControls;
 #[cfg(feature = "3dgs-voxel")]
+pub use walk_controls::VoxelWalkSpawnPolicy;
 pub use walk_controls::{
-    VoxelWalkSpawnPolicy, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
+    FirstPersonConstraint, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
     WalkEvents, WalkMode, WalkUpdate,
 };
-#[cfg(feature = "3dgs-voxel")]
 pub use walk_navigation::{
     WalkTargetNavigator, WalkTargetNavigatorConfig, WalkTargetNavigatorError, WalkTargetStatus,
     WalkTargetUpdate,

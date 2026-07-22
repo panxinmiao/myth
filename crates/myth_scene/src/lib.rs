@@ -10,6 +10,8 @@ pub mod background;
 pub mod camera;
 pub mod day_night;
 pub mod environment;
+#[cfg(feature = "3dgs")]
+pub mod gaussian;
 pub mod light;
 pub mod mutation;
 pub mod node;
@@ -66,6 +68,11 @@ pub use camera::{Camera, Frustum, ProjectionType, RenderCamera};
 pub use camera::{DebugViewMode, DebugViewSettings};
 pub use day_night::DayNightCycle;
 pub use environment::Environment;
+#[cfg(feature = "3dgs")]
+pub use gaussian::{
+    GaussianInstance, GaussianLodConstraint, GaussianPresentation, GaussianRadialReveal,
+    GaussianRadialRevealError, GaussianReveal,
+};
 pub use light::{DirectionalLight, Light, LightKind, PointLight, ShadowConfig, SpotLight};
 pub use mutation::{
     SceneFullRebuildReasons, SceneMutation, SceneMutationBatch, SceneMutationCursor,
