@@ -139,6 +139,14 @@ Public statistics entry points:
 
 Source bytes reported by these statistics exclude the input archive, image-decoding peak, allocator slack, and the per-view transient workset.
 
+Applications can switch these Gaussian budgets coherently through one entry point:
+
+```rust
+engine.apply_gaussian_runtime_preset(GaussianRuntimePreset::Performance);
+```
+
+`Performance`, `Balanced`, and `Quality` are platform-aware starting points. They reset only Gaussian policies and leave unrelated renderer settings unchanged. Applications can still override the low-level settings above after applying a preset.
+
 ## 5. Streamed SOG
 
 `lod-meta.json` is a true out-of-core entry point, not a request to recursively download every static SOG resource. Myth supports the formal v1 manifest and the current SuperSplat prerelease manifest.
@@ -208,6 +216,46 @@ After collision is ready:
 - `R` returns to the last successful spawn;
 - `Escape` releases pointer capture.
 
+### Scene ray queries
+
+`Scene::raycast` provides a scene-authoritative query for CPU-readable static triangle meshes:
+
+```rust
+let outcome = scene.raycast(
+    world_ray,
+    &engine.assets,
+    SceneRaycastOptions::default(),
+);
+if let Some(hit) = outcome.hit {
+    println!("hit {:?} at {:?}", hit.node, hit.world_position);
+}
+```
+
+The query uses Scene's cached world transforms; call `scene.update_matrix_world()` after transform edits. The result also reports `limitations`. Skinned, morphed, non-triangle, or CPU-unavailable geometry is not silently treated as an exact miss; set `allow_bounds` explicitly when a bounds fallback is acceptable. This CPU query does not cover Gaussians—use asynchronous visual picking below for rendered Gaussian surfaces.
+
+### Asynchronous visual picking
+
+With `3dgs` enabled, applications can queue a non-blocking pick against a subsequent submitted view. Requests are FIFO, and each eligible view advances at most one request:
+
+```rust,ignore
+let request = engine.request_visual_pick(
+    myth::math::UVec2::new(pixel_x, pixel_y),
+    VisualPickOptions::default(),
+)?;
+
+match engine.try_resolve_visual_pick(request)? {
+    VisualPickStatus::Pending => {}
+    VisualPickStatus::Ready(result) => {
+        if let Some(hit) = result.hit {
+            println!("hit {:?} at {:?}", hit.node, hit.world_position);
+        }
+    }
+    _ => {}
+}
+```
+
+Coordinates are physical render-target pixels with a top-left origin. Web UIs must convert CSS coordinates using the canvas's actual backing size. A result describes a visible point in the submitted frame; it does not make that point navigable, and Walk continues to use voxel collision. Current coverage contains `VisualPickCoverage::GAUSSIAN` but not opaque meshes. The default alpha threshold is `0.3`, so `hit: None` excludes neither an opaque mesh nor a visible Gaussian below that threshold at the same pixel. Poll every request to completion or call `cancel_visual_pick` when abandoning it.
+
 ## 8. Web Assets and Deployment
 
 The Web Viewer can identify both visual and collision assets in the URL fragment:
@@ -234,7 +282,7 @@ Deployment constraints:
 - There is no complete global transparency sort across linear and sRGB worksets.
 - The highest SH band of SPZ degree-4 assets is not rendered yet.
 - Point-and-Go does not perform pathfinding.
-- Relighting and general Gaussian picking are not part of the current public runtime.
+- Relighting is not part of the current public runtime; visual picking currently covers Gaussian fragments but does not return opaque mesh hits.
 
 ## Related Documentation
 

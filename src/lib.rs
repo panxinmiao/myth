@@ -99,6 +99,12 @@ pub use myth_egui as egui;
 /// Engine core without windowing (always available even without `winit`).
 pub mod engine {
     pub use myth_app::engine::*;
+    pub use myth_app::{AppLifecycleEvent, AppLifecycleGeneration, AppLifecycleState};
+    #[cfg(feature = "3dgs")]
+    pub use myth_app::{
+        GaussianRuntimePreset, VisualPickCoverage, VisualPickError, VisualPickOptions,
+        VisualPickRequestId, VisualPickResult, VisualPickStatus,
+    };
 }
 
 // ============================================================================
@@ -142,6 +148,11 @@ pub mod render {
         GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy,
         GaussianWorksetStats,
     };
+    #[cfg(feature = "3dgs")]
+    pub use myth_render::{
+        VisualPickCoverage, VisualPickError, VisualPickOptions, VisualPickRequestId,
+        VisualPickResult, VisualPickStatus,
+    };
 
     /// Low-level GPU context access.
     pub mod core {
@@ -161,15 +172,25 @@ pub mod prelude {
     // Application
     #[cfg(feature = "winit")]
     pub use myth_app::winit::App;
-    pub use myth_app::{AppHandler, CursorCaptureMode, Window};
+    pub use myth_app::{
+        AppHandler, AppLifecycleEvent, AppLifecycleGeneration, AppLifecycleState,
+        CursorCaptureMode, Window,
+    };
     pub use myth_app::{Engine, FrameState};
+    #[cfg(feature = "3dgs")]
+    pub use myth_app::{
+        GaussianRuntimePreset, VisualPickCoverage, VisualPickError, VisualPickOptions,
+        VisualPickRequestId, VisualPickResult, VisualPickStatus,
+    };
 
     // Scene graph
     pub use myth_core::{NodeHandle, SkeletonKey, Transform};
     pub use myth_scene::camera::ProjectionType;
     pub use myth_scene::{
         BackgroundMapping, BackgroundMode, BackgroundSettings, Camera, DayNightCycle, Light,
-        LightKind, Node, NodeEditor, ProceduralSkyParams, Scene, SceneLogic,
+        LightKind, Node, NodeEditor, ProceduralSkyParams, Scene, SceneHit, SceneHitDomain,
+        SceneHitQuality, SceneHitSource, SceneLogic, SceneRaycastLimitations, SceneRaycastOptions,
+        SceneRaycastOutcome,
     };
 
     // Resources
@@ -244,9 +265,14 @@ pub mod prelude {
 // ============================================================================
 
 // Application
+#[cfg(feature = "3dgs")]
+pub use myth_app::GaussianRuntimePreset;
 #[cfg(feature = "winit")]
 pub use myth_app::winit::App;
-pub use myth_app::{AppHandler, CursorCaptureMode, Window};
+pub use myth_app::{
+    AppHandler, AppLifecycleEvent, AppLifecycleGeneration, AppLifecycleState, CursorCaptureMode,
+    Window,
+};
 pub use myth_app::{Engine, FrameState};
 pub use myth_macros::main;
 pub use myth_render::ClusteredShadingMode;
@@ -263,8 +289,10 @@ pub use myth_render::{GpuDrivenCapabilities, GpuDrivenMode, GpuDrivenTier};
 // Scene
 pub use myth_core::{NodeHandle, Transform};
 pub use myth_scene::{
-    BackgroundMapping, BackgroundMode, BackgroundSettings, Camera, DayNightCycle, Light, Node,
-    ProceduralSkyParams, Scene,
+    BackgroundMapping, BackgroundMode, BackgroundSettings, Camera, DayNightCycle, GeometryQuery,
+    GeometrySnapshot, Light, Node, ProceduralSkyParams, Scene, SceneHit, SceneHitDomain,
+    SceneHitQuality, SceneHitSource, SceneRaycastLimitations, SceneRaycastOptions,
+    SceneRaycastOutcome,
 };
 
 // Resources
@@ -331,8 +359,8 @@ pub use myth_assets::loaders::spz::load_gaussian_spz;
 pub use myth_assets::loaders::{decode_voxel_collision, decode_voxel_collision_archive};
 pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
 pub use myth_assets::{
-    AssetSource, ColorSpace, GaussianAssetHandle, GaussianCloudHandle, GeometryQuery,
-    ResolveGeometry, ResolveMaterial, SceneExt,
+    AssetSource, ColorSpace, GaussianAssetHandle, GaussianCloudHandle, ResolveGeometry,
+    ResolveMaterial, SceneExt,
 };
 #[cfg(feature = "3dgs-sog")]
 pub use myth_assets::{GaussianStreamPolicy, GaussianStreamPolicyError};

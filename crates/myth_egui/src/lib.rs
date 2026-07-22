@@ -11,6 +11,8 @@ use myth_render::graph::core::{
     types::{RenderTargetOps, TextureNodeId},
 };
 use texture_registry::TextureRegistry;
+#[cfg(target_arch = "wasm32")]
+use winit::platform::web::WindowExtWebSys;
 use winit::{event::WindowEvent, window::Window};
 
 pub use egui;
@@ -132,7 +134,35 @@ impl UiPass {
 
     pub fn begin_frame(&mut self, window: &Window) {
         let raw_input = self.state.take_egui_input(window);
+        #[cfg(target_arch = "wasm32")]
+        let mut raw_input = raw_input;
+        #[cfg(target_arch = "wasm32")]
+        self.synchronize_web_canvas_metrics(window, &mut raw_input);
         self.egui_ctx.begin_pass(raw_input);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn synchronize_web_canvas_metrics(&mut self, window: &Window, raw_input: &mut egui::RawInput) {
+        let Some(canvas) = window.canvas() else {
+            return;
+        };
+        let width = canvas.width().max(1);
+        let height = canvas.height().max(1);
+        let logical_width = canvas.client_width().max(1) as f32;
+        let logical_height = canvas.client_height().max(1) as f32;
+        let pixels_per_point = (width as f32 / logical_width).max(f32::EPSILON);
+        let zoom_factor = self.egui_ctx.zoom_factor().max(f32::EPSILON);
+
+        self.screen_descriptor.size_in_pixels = [width, height];
+        self.screen_descriptor.pixels_per_point = pixels_per_point;
+        raw_input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(logical_width / zoom_factor, logical_height / zoom_factor),
+        ));
+        let viewport_id = raw_input.viewport_id;
+        if let Some(viewport) = raw_input.viewports.get_mut(&viewport_id) {
+            viewport.native_pixels_per_point = Some(pixels_per_point);
+        }
     }
 
     pub fn end_frame(&mut self, window: &Window) {
@@ -145,9 +175,10 @@ impl UiPass {
 
         self.state.handle_platform_output(window, platform_output);
         self.textures_delta.append(textures_delta);
+        self.screen_descriptor.pixels_per_point = self.egui_ctx.pixels_per_point();
         self.clipped_primitives = self
             .egui_ctx
-            .tessellate(shapes, self.egui_ctx.pixels_per_point());
+            .tessellate(shapes, self.screen_descriptor.pixels_per_point);
     }
 
     #[must_use]

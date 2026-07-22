@@ -29,7 +29,7 @@ use wgpu::{Device, TextureView};
 use super::allocator::{SubViewKey, TransientPool};
 #[cfg(feature = "3dgs")]
 use super::gaussian::GaussianFrameResolver;
-#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[cfg(feature = "3dgs")]
 use super::graph::{FrameOwnerId, FrameOwnerResolver};
 use super::graph::{
     MipmapEncodeCoordinator, PersistentBufferCommitGroupId, PersistentBufferCommitTracker,
@@ -1682,7 +1682,7 @@ pub struct ExecuteContext<'a> {
     pub device: &'a Device,
     pub pipeline_cache: &'a PipelineCache,
     pub(crate) prepared_bind_groups: &'a PreparedBindGroupStore,
-    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    #[cfg(feature = "3dgs")]
     pub(crate) frame_owners: FrameOwnerResolver<'a>,
 
     // ─── Scene Data (Phase 3: full RDG integration) ──────────────────
@@ -1714,7 +1714,7 @@ pub struct ExecuteContext<'a> {
 }
 
 impl ExecuteContext<'_> {
-    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    #[cfg(feature = "3dgs")]
     #[must_use]
     pub(crate) fn resolve_owned_shared_state<T>(&self, id: FrameOwnerId<T>) -> &T
     where

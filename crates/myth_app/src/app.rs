@@ -14,6 +14,7 @@
 //! and frame timing. Users only need to implement [`AppHandler`].
 
 use crate::engine::{Engine, FrameState};
+use crate::lifecycle::AppLifecycleEvent;
 use crate::window::Window;
 
 /// Trait for defining application behavior.
@@ -61,6 +62,24 @@ pub trait AppHandler: Sized + 'static {
     ) -> bool {
         false
     }
+
+    /// Observes a platform-independent application lifecycle transition.
+    ///
+    /// The engine has already invalidated held input and stale asynchronous
+    /// interaction work before this callback is invoked.
+    #[allow(unused_variables)]
+    fn on_lifecycle_changed(
+        &mut self,
+        engine: &mut Engine,
+        window: &dyn Window,
+        event: AppLifecycleEvent,
+    ) {
+    }
+
+    /// Observes an operating-system memory warning after the engine has
+    /// released unprotected caches and queued renderer capacity trimming.
+    #[allow(unused_variables)]
+    fn on_memory_warning(&mut self, engine: &mut Engine, window: &dyn Window) {}
 
     /// Updates application state.
     ///

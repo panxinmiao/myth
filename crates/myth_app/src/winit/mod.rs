@@ -12,6 +12,7 @@
 //! - [`AppRunner`]: Internal event loop handler (not exposed publicly)
 
 use std::sync::Arc;
+use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -30,6 +31,7 @@ use winit::window::{Window, WindowId};
 
 use crate::app::AppHandler;
 use crate::engine::{Engine, FrameState};
+use crate::lifecycle::AppLifecycleState;
 use crate::window::{CursorCaptureMode, Window as WindowTrait};
 use myth_core::{Error, PlatformError};
 use myth_render::settings::{RendererInitConfig, RendererSettings};
@@ -49,6 +51,38 @@ use wasm_bindgen::prelude::*;
 )]
 extern "C" {
     pub fn is_mobile_device() -> bool;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn effective_web_dpr(web_window: &web_sys::Window) -> f64 {
+    let dpr = web_window.device_pixel_ratio();
+    if is_mobile_device() {
+        dpr.min(1.5)
+    } else {
+        dpr
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn configure_web_canvas(
+    window: &Window,
+    physical_size: winit::dpi::PhysicalSize<u32>,
+) -> (u32, u32) {
+    use winit::platform::web::WindowExtWebSys;
+
+    let scale_factor = window.scale_factor().max(f64::EPSILON);
+    let target_dpr = web_sys::window()
+        .as_ref()
+        .map_or(scale_factor, effective_web_dpr);
+    let logical_width = f64::from(physical_size.width) / scale_factor;
+    let logical_height = f64::from(physical_size.height) / scale_factor;
+    let width = (logical_width * target_dpr).round().max(1.0) as u32;
+    let height = (logical_height * target_dpr).round().max(1.0) as u32;
+    if let Some(canvas) = window.canvas() {
+        canvas.set_width(width);
+        canvas.set_height(height);
+    }
+    (width, height)
 }
 
 // ============================================================================
@@ -272,6 +306,13 @@ struct AppRunner<H: AppHandler> {
 
     start_time: Instant,
     last_loop_time: Instant,
+    lifecycle_state: AppLifecycleState,
+    platform_suspended: bool,
+    occluded: bool,
+    zero_dt_next_frame: bool,
+    inactive_since: Option<Instant>,
+    surface_recovery_retry_at: Option<Instant>,
+    surface_recovery_failures: u8,
 
     /// WASM async initialization state
     #[cfg(target_arch = "wasm32")]
@@ -325,18 +366,32 @@ impl<H: AppHandler> AppRunner<H> {
             user_state: None,
             start_time: now,
             last_loop_time: now,
+            lifecycle_state: AppLifecycleState::Suspended,
+            platform_suspended: true,
+            occluded: false,
+            zero_dt_next_frame: true,
+            inactive_since: None,
+            surface_recovery_retry_at: None,
+            surface_recovery_failures: 0,
             #[cfg(target_arch = "wasm32")]
             init_state: std::rc::Rc::new(std::cell::RefCell::new(WasmInitState::default())),
         }
     }
 
     fn update_logic(&mut self) {
+        if self.lifecycle_state != AppLifecycleState::Active {
+            return;
+        }
         let now = Instant::now();
         let total_time = now.duration_since(self.start_time).as_secs_f32();
 
         // Limiting max dt to 100ms to prevent death spiral from window dragging or tab switching
         let raw_dt = now.duration_since(self.last_loop_time).as_secs_f32();
-        let dt = raw_dt.min(0.1);
+        let dt = if std::mem::take(&mut self.zero_dt_next_frame) {
+            0.0
+        } else {
+            raw_dt.min(0.1)
+        };
 
         self.last_loop_time = now;
 
@@ -356,6 +411,83 @@ impl<H: AppHandler> AppRunner<H> {
         user_state.update(engine, window.as_ref(), &frame_state);
         engine.update(dt);
     }
+
+    fn desired_lifecycle_state(&self) -> AppLifecycleState {
+        if self.platform_suspended {
+            AppLifecycleState::Suspended
+        } else if self.occluded {
+            AppLifecycleState::Occluded
+        } else {
+            AppLifecycleState::Active
+        }
+    }
+
+    fn transition_lifecycle(&mut self, state: AppLifecycleState) {
+        if self.lifecycle_state == state {
+            return;
+        }
+
+        let previous = self.lifecycle_state;
+        let now = Instant::now();
+        if previous == AppLifecycleState::Active && state != AppLifecycleState::Active {
+            self.inactive_since = Some(now);
+        } else if previous != AppLifecycleState::Active && state == AppLifecycleState::Active {
+            if let Some(inactive_since) = self.inactive_since.take() {
+                self.start_time += now.duration_since(inactive_since);
+            }
+            self.zero_dt_next_frame = true;
+        }
+        self.last_loop_time = now;
+        self.lifecycle_state = state;
+
+        if state != AppLifecycleState::Active
+            && let Some(window) = &self.window
+        {
+            self.surface_recovery_retry_at = None;
+            self.surface_recovery_failures = 0;
+            if let Err(error) = window.set_cursor_capture(CursorCaptureMode::None) {
+                log::warn!("Failed to release cursor capture while pausing: {error}");
+            }
+            window.set_cursor_visible(true);
+        }
+
+        self.synchronize_engine_lifecycle();
+    }
+
+    fn synchronize_engine_lifecycle(&mut self) {
+        let (Some(window), Some(engine), Some(user_state)) =
+            (&self.window, &mut self.engine, &mut self.user_state)
+        else {
+            return;
+        };
+        let event = engine.notify_lifecycle(self.lifecycle_state);
+        if self.lifecycle_state == AppLifecycleState::Active {
+            engine.notify_focus(window.has_focus());
+        }
+        if let Some(event) = event {
+            user_state.on_lifecycle_changed(engine, window.as_ref(), event);
+        }
+    }
+
+    fn resume_render_surface(&mut self) -> myth_core::Result<()> {
+        let (Some(window), Some(engine)) = (&self.window, &mut self.engine) else {
+            return Ok(());
+        };
+        engine.resume_surface(Arc::clone(window))
+    }
+
+    fn recover_render_surface_if_needed(&mut self) -> myth_core::Result<()> {
+        let (Some(window), Some(engine)) = (&self.window, &mut self.engine) else {
+            return Ok(());
+        };
+        if engine
+            .renderer
+            .recover_surface_if_needed(Arc::clone(window))?
+        {
+            log::info!("Recovered a lost renderer surface");
+        }
+        Ok(())
+    }
 }
 
 impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
@@ -365,16 +497,27 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
-        if let Some(engine) = &mut self.engine {
+        if self.lifecycle_state == AppLifecycleState::Active
+            && let Some(engine) = &mut self.engine
+        {
             input_adapter::process_device_event(&mut engine.input, &event);
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.platform_suspended = false;
+        let lifecycle = self.desired_lifecycle_state();
         if self.window.is_some() {
+            if let Err(error) = self.resume_render_surface() {
+                self.platform_suspended = true;
+                log::error!("Failed to restore renderer surface after resume: {error}");
+                return;
+            }
+            self.transition_lifecycle(lifecycle);
             return;
         }
+        self.transition_lifecycle(lifecycle);
 
         let (width, height) = self.window_size.unwrap_or((1280, 720));
         let window_attributes = Window::default_attributes()
@@ -400,10 +543,13 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
 
         self.user_state = Some(H::init(&mut engine, window.as_ref()));
         self.engine = Some(engine);
+        self.synchronize_engine_lifecycle();
 
         let now = Instant::now();
         self.start_time = now;
         self.last_loop_time = now;
+        self.inactive_since = None;
+        self.zero_dt_next_frame = true;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -411,9 +557,18 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         use wasm_bindgen::JsCast;
         use winit::platform::web::WindowAttributesExtWebSys;
 
+        self.platform_suspended = false;
+        let lifecycle = self.desired_lifecycle_state();
         if self.window.is_some() {
+            if let Err(error) = self.resume_render_surface() {
+                self.platform_suspended = true;
+                log::error!("Failed to restore renderer surface after resume: {error}");
+                return;
+            }
+            self.transition_lifecycle(lifecycle);
             return;
         }
+        self.transition_lifecycle(lifecycle);
 
         let web_window = web_sys::window().expect("No window found");
         let document = web_window.document().expect("No document found");
@@ -422,24 +577,20 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
 
         let canvas = document
             .get_element_by_id(canvas_id)
-            .expect(&format!("Canvas element '{}' not found", canvas_id))
+            .unwrap_or_else(|| panic!("Canvas element '{canvas_id}' not found"))
             .dyn_into::<web_sys::HtmlCanvasElement>()
             .expect("Element is not a canvas");
 
         canvas.set_attribute("tabindex", "0").ok();
         canvas.focus().ok();
 
-        let mut dpr = web_window.device_pixel_ratio();
-        if is_mobile_device() {
-            dpr = dpr.min(1.5); // Limit the maximum device pixel ratio on mobile devices
-            log::info!(
-                "📱 Mobile device detected. Clamping initial DPR to {:.2}",
-                dpr
-            );
+        let dpr = effective_web_dpr(&web_window);
+        if dpr < web_window.device_pixel_ratio() {
+            log::info!("📱 Mobile device detected. Clamping initial DPR to {dpr:.2}");
         }
 
-        let width = (canvas.client_width() as f64 * dpr) as u32;
-        let height = (canvas.client_height() as f64 * dpr) as u32;
+        let width = (f64::from(canvas.client_width()) * dpr) as u32;
+        let height = (f64::from(canvas.client_height()) * dpr) as u32;
         canvas.set_width(width.max(1));
         canvas.set_height(height.max(1));
 
@@ -459,15 +610,14 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         let init_config = self.init_config.clone();
         let init_state = self.init_state.clone();
         let window_clone = window.clone();
+        let initial_extent = (width.max(1), height.max(1));
 
         wasm_bindgen_futures::spawn_local(async move {
             let mut engine = Engine::new(init_config, render_settings);
-            let size = window_clone.inner_size();
-            let w = size.width.max(1);
-            let h = size.height.max(1);
+            let (w, h) = initial_extent;
 
             match engine.init(window_clone.clone(), w, h).await {
-                Ok(_) => {
+                Ok(()) => {
                     log::info!("WebGPU initialization successful");
                     let user_state = H::init(&mut engine, window_clone.as_ref());
                     init_state.borrow_mut().result = Some((engine, user_state));
@@ -475,8 +625,8 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
                     window_clone.request_redraw();
                 }
                 Err(e) => {
-                    log::error!("Fatal Renderer Error: {}", e);
-                    panic!("Failed to initialize engine: {}", e);
+                    log::error!("Fatal Renderer Error: {e}");
+                    panic!("Failed to initialize engine: {e}");
                 }
             }
         });
@@ -486,6 +636,24 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         let now = Instant::now();
         self.start_time = now;
         self.last_loop_time = now;
+        self.inactive_since = None;
+        self.zero_dt_next_frame = true;
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.platform_suspended = true;
+        let lifecycle = self.desired_lifecycle_state();
+        self.transition_lifecycle(lifecycle);
+    }
+
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        let (Some(window), Some(engine), Some(user_state)) =
+            (&self.window, &mut self.engine, &mut self.user_state)
+        else {
+            return;
+        };
+        engine.handle_memory_pressure();
+        user_state.on_memory_warning(engine, window.as_ref());
     }
 
     fn window_event(
@@ -494,6 +662,12 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let WindowEvent::Occluded(occluded) = &event {
+            self.occluded = *occluded;
+            let lifecycle = self.desired_lifecycle_state();
+            self.transition_lifecycle(lifecycle);
+        }
+
         #[cfg(target_arch = "wasm32")]
         {
             if self.engine.is_none() {
@@ -507,14 +681,14 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
                 if let Some((mut engine, user_state)) = result {
                     if let Some(window) = &self.window {
                         let size = window.inner_size();
-                        let w = size.width.max(1);
-                        let h = size.height.max(1);
+                        let (w, h) = configure_web_canvas(window, size);
                         engine.resize(w, h);
-                        log::trace!("Resized to {}x{} after init", w, h);
+                        log::trace!("Resized to {w}x{h} after init");
                     }
 
                     self.engine = Some(engine);
                     self.user_state = Some(user_state);
+                    self.synchronize_engine_lifecycle();
                     log::trace!("Engine initialization completed, starting render loop");
                 } else {
                     return;
@@ -531,61 +705,59 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         // Focus loss must release held state even when a UI layer consumes the
         // raw event before the normal input adapter sees it.
         if let WindowEvent::Focused(focused) = &event {
-            engine.input.inject_focus(*focused);
+            engine.notify_focus(*focused);
+        }
+
+        if let WindowEvent::Resized(physical_size) = &event {
+            #[cfg(target_arch = "wasm32")]
+            let (width, height) = configure_web_canvas(window, *physical_size);
+            #[cfg(not(target_arch = "wasm32"))]
+            let (width, height) = (physical_size.width, physical_size.height);
+            engine.resize(width, height);
         }
 
         // Pass raw event to user via &dyn Any (platform-independent signature)
         let consumed = user_state.on_event(engine, window.as_ref(), &event);
 
-        if !consumed {
-            input_adapter::process_window_event(&mut engine.input, &event);
+        if !consumed && engine.lifecycle_state() == AppLifecycleState::Active {
+            #[cfg(target_arch = "wasm32")]
+            let coordinate_scale = {
+                let window_size = window.inner_size();
+                let (render_width, render_height) = engine.size();
+                Vec2::new(
+                    render_width as f32 / window_size.width.max(1) as f32,
+                    render_height as f32 / window_size.height.max(1) as f32,
+                )
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let coordinate_scale = Vec2::ONE;
+            input_adapter::process_window_event(&mut engine.input, &event, coordinate_scale);
         }
 
-        // If the event was a resize, we need to update the renderer immediately to avoid rendering issues.
-        // We also want to update the input system's screen size so that input coordinates remain correct.
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
 
-            WindowEvent::Resized(physical_size) => {
-                // Handle DPR changes on browser resize to prevent rendering issues.
-                // On native platforms, the window size is already in physical pixels, so we can use it directly.
-                // On WASM, we need to recalculate the DPR and adjust the canvas size accordingly.
-                #[cfg(target_arch = "wasm32")]
-                let (w, h) = {
-                    let scale_factor = window.scale_factor();
-
-                    let logical_w = physical_size.width as f64 / scale_factor;
-                    let logical_h = physical_size.height as f64 / scale_factor;
-
-                    let mut target_dpr = scale_factor;
-                    if is_mobile_device() {
-                        target_dpr = target_dpr.min(1.5);
-                    }
-
-                    let new_w = (logical_w * target_dpr).round() as u32;
-                    let new_h = (logical_h * target_dpr).round() as u32;
-
-                    // Update the HTML canvas element's width and height attributes to match the new physical size. This is crucial for WebGPU to recognize the correct surface dimensions and avoid rendering issues.
-                    use wasm_bindgen::JsCast;
-                    if let Some(canvas) = web_sys::window()
-                        .and_then(|win| win.document())
-                        .and_then(|doc| doc.query_selector("canvas").ok().flatten())
-                        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
-                    {
-                        canvas.set_width(new_w.max(1));
-                        canvas.set_height(new_h.max(1));
-                    }
-
-                    (new_w, new_h)
-                };
-
-                #[cfg(not(target_arch = "wasm32"))]
-                let (w, h) = (physical_size.width, physical_size.height);
-
-                engine.resize(w, h);
-            }
-
             WindowEvent::RedrawRequested => {
+                if self.lifecycle_state != AppLifecycleState::Active {
+                    return;
+                }
+                match self.recover_render_surface_if_needed() {
+                    Ok(()) => {
+                        self.surface_recovery_retry_at = None;
+                        self.surface_recovery_failures = 0;
+                    }
+                    Err(error) => {
+                        self.surface_recovery_failures =
+                            self.surface_recovery_failures.saturating_add(1);
+                        let exponent = self.surface_recovery_failures.saturating_sub(1).min(5);
+                        let retry_delay = Duration::from_secs(1_u64 << exponent);
+                        self.surface_recovery_retry_at = Some(Instant::now() + retry_delay);
+                        log::error!(
+                            "Failed to recover renderer surface: {error}; retrying in {retry_delay:?}"
+                        );
+                        return;
+                    }
+                }
                 self.update_logic();
 
                 if let (Some(window), Some(engine), Some(user_state)) =
@@ -600,11 +772,22 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if self.engine.is_some()
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.lifecycle_state == AppLifecycleState::Active
+            && self.engine.is_some()
             && let Some(window) = &self.window
         {
+            if let Some(retry_at) = self.surface_recovery_retry_at {
+                if Instant::now() < retry_at {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(retry_at));
+                    return;
+                }
+                self.surface_recovery_retry_at = None;
+            }
+            event_loop.set_control_flow(ControlFlow::Wait);
             window.request_redraw();
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }

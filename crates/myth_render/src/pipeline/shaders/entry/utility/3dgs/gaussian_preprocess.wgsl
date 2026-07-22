@@ -76,7 +76,7 @@ struct RenderSettings {
     scene_extent: f32,
     color_space_flag: u32,
     opacity_compensation: f32,
-    _pad0: u32,
+    pick_token: u32,
     active_splat_capacity: u32,
     total_splats: u32,
     _pad1: vec2<u32>,
@@ -512,7 +512,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         center_depth,
         pack2x16float(color.rg),
         pack2x16float(color.ba),
-        0u,
+        render_settings.pick_token,
     );
     // Radix sort is ascending, so invert reverse-Z depth to place near splats first.
     sort_depths[store_index] = 0xffffffffu - bitcast<u32>(center_depth);

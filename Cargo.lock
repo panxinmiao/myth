@@ -2202,6 +2202,7 @@ dependencies = [
 name = "myth_scene"
 version = "0.3.0"
 dependencies = [
+ "bitflags 2.11.1",
  "bytemuck",
  "glam",
  "log",

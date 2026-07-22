@@ -47,7 +47,14 @@ getrandom = { workspace = true }
 default = []
 winit = ["dep:winit"]
 advanced_noise = ["myth_render/advanced_noise"]
-3dgs-voxel = ["myth_resources/3dgs-voxel"]
+3dgs = [
+    "myth_resources/3dgs",
+    "myth_scene/3dgs",
+    "myth_assets/3dgs",
+    "myth_render/3dgs",
+]
+3dgs-sog = ["3dgs", "myth_assets/3dgs-sog", "myth_render/3dgs-sog"]
+3dgs-voxel = ["3dgs", "myth_resources/3dgs-voxel"]
 
 [lints]
 workspace = true

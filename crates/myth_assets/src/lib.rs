@@ -35,7 +35,7 @@ pub use io::{
 #[cfg(feature = "gltf")]
 pub use loaders::GltfLoader;
 pub use manager::{SceneHandle, SceneManager};
-pub use myth_scene::GeometryQuery;
+pub use myth_scene::{GeometryQuery, GeometrySnapshot};
 pub use prefab::{Prefab, PrefabNode, PrefabSkeleton, SharedPrefab};
 pub use resolve::{ResolveGeometry, ResolveMaterial};
 pub use scene_ext::SceneExt;

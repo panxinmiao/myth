@@ -41,6 +41,24 @@ const WALK_SPAWN_POLICY: VoxelWalkSpawnPolicy = VoxelWalkSpawnPolicy {
     max_search_samples: 10_000,
 };
 
+fn render_pixels_per_point(engine: &Engine, window: &dyn Window) -> f32 {
+    let logical_width = window.inner_size().x / window.scale_factor().max(f32::EPSILON);
+    engine.size().0 as f32 / logical_width.max(1.0)
+}
+
+fn bytes_to_mib(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
+fn format_splat_count(splats: impl Into<u64>) -> String {
+    let splats = splats.into();
+    if splats >= 1_000_000 {
+        format!("{:.1}M", splats as f64 / 1_000_000.0)
+    } else {
+        splats.to_string()
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 const CLOUD_PICKER_LABEL: &str = "Open .npz / .ply / .spz / .sog / lod-meta.json...";
 #[cfg(target_arch = "wasm32")]
@@ -132,6 +150,14 @@ enum NavigationMode {
 enum WalkInteractionMode {
     PointAndGo,
     Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SceneClickMode {
+    VisualSelection,
+    WalkSpawn,
+    WalkTarget,
+    Disabled,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -292,11 +318,24 @@ struct PendingVoxel {
 }
 
 enum ViewerEvent {
+    #[cfg(not(target_arch = "wasm32"))]
+    CloudPathSelected {
+        request_id: u64,
+        path: PathBuf,
+    },
+    #[cfg(target_arch = "wasm32")]
+    CloudBytesSelected {
+        request_id: u64,
+        name: String,
+        data: Vec<u8>,
+    },
+    #[cfg(target_arch = "wasm32")]
     CloudQueued {
         request_id: u64,
         name: String,
         handle: GaussianCloudHandle,
     },
+    #[cfg(target_arch = "wasm32")]
     CloudLoadError {
         request_id: u64,
         error: String,
@@ -304,11 +343,24 @@ enum ViewerEvent {
     CloudCancelled {
         request_id: u64,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    VoxelPathSelected {
+        request: VoxelRequest,
+        path: PathBuf,
+    },
+    #[cfg(target_arch = "wasm32")]
+    VoxelBytesSelected {
+        request: VoxelRequest,
+        name: String,
+        data: Vec<u8>,
+    },
+    #[cfg(target_arch = "wasm32")]
     VoxelQueued {
         request: VoxelRequest,
         name: String,
         handle: VoxelCollisionHandle,
     },
+    #[cfg(target_arch = "wasm32")]
     VoxelLoadError {
         request: VoxelRequest,
         error: String,
@@ -322,7 +374,9 @@ struct GaussianSplattingDemo {
     ui_pass: UiPass,
     controls: OrbitControls,
     fps_counter: FpsCounter,
+    runtime_preset: GaussianRuntimePreset,
     cloud_node: NodeHandle,
+    active_cloud: GaussianCloudHandle,
     event_tx: Sender<ViewerEvent>,
     event_rx: Receiver<ViewerEvent>,
     request_serial: u64,
@@ -342,6 +396,9 @@ struct GaussianSplattingDemo {
     walk_click_origin: Option<Vec2>,
     walk_click_motion: f32,
     pick_spawn_active: bool,
+    visual_pick_request: Option<VisualPickRequestId>,
+    selected_visual_hit: Option<SceneHit>,
+    visual_selection_feedback: Option<String>,
     pending_navigation_action: Option<NavigationAction>,
     navigation_invalidated: bool,
     cursor_capture: CursorCaptureState,
@@ -375,7 +432,13 @@ impl AppHandler for GaussianSplattingDemo {
             .as_any()
             .downcast_ref::<winit::window::Window>()
             .expect("Expected winit window backend");
-        let ui_pass = UiPass::new(&wgpu_ctx.device, wgpu_ctx.surface_view_format, winit_window);
+        let mut ui_pass = UiPass::new(&wgpu_ctx.device, wgpu_ctx.surface_view_format, winit_window);
+        let (render_width, render_height) = engine.size();
+        ui_pass.resize(
+            render_width,
+            render_height,
+            render_pixels_per_point(engine, window),
+        );
 
         let scene = engine.scene_manager.create_active();
         let default_path = format!("{ASSET_PATH}3dgs/{DEFAULT_CLOUD_NAME}");
@@ -418,7 +481,9 @@ impl AppHandler for GaussianSplattingDemo {
             ui_pass,
             controls: OrbitControls::new(camera_pos, target),
             fps_counter: FpsCounter::new(),
+            runtime_preset: GaussianRuntimePreset::Balanced,
             cloud_node,
+            active_cloud: cloud_handle,
             event_tx,
             event_rx,
             request_serial: 0,
@@ -442,6 +507,9 @@ impl AppHandler for GaussianSplattingDemo {
             walk_click_origin: None,
             walk_click_motion: 0.0,
             pick_spawn_active: false,
+            visual_pick_request: None,
+            selected_visual_hit: None,
+            visual_selection_feedback: None,
             pending_navigation_action: None,
             navigation_invalidated: false,
             cursor_capture: CursorCaptureState::Released,
@@ -473,7 +541,25 @@ impl AppHandler for GaussianSplattingDemo {
         demo
     }
 
-    fn on_event(&mut self, _engine: &mut Engine, window: &dyn Window, event: &dyn Any) -> bool {
+    fn on_lifecycle_changed(
+        &mut self,
+        engine: &mut Engine,
+        window: &dyn Window,
+        event: AppLifecycleEvent,
+    ) {
+        if event.current == AppLifecycleState::Active {
+            return;
+        }
+        self.cancel_visual_selection(engine, true);
+        self.walk_target.cancel();
+        self.clear_scene_click();
+        self.pending_navigation_action = None;
+        self.pick_spawn_active = false;
+        self.walk_interaction = WalkInteractionMode::PointAndGo;
+        self.release_walk_cursor(window);
+    }
+
+    fn on_event(&mut self, engine: &mut Engine, window: &dyn Window, event: &dyn Any) -> bool {
         let Some(event) = event.downcast_ref::<WindowEvent>() else {
             return false;
         };
@@ -482,9 +568,10 @@ impl AppHandler for GaussianSplattingDemo {
             .downcast_ref::<winit::window::Window>()
             .expect("Expected winit window backend");
 
-        if let WindowEvent::Resized(size) = event {
+        if let WindowEvent::Resized(_) = event {
+            let (width, height) = engine.size();
             self.ui_pass
-                .resize(size.width, size.height, window.scale_factor());
+                .resize(width, height, render_pixels_per_point(engine, window));
         }
 
         // Consumed egui events never enter Myth's input adapter, so buttons do
@@ -515,17 +602,24 @@ impl AppHandler for GaussianSplattingDemo {
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         #[cfg(target_arch = "wasm32")]
         self.process_web_pointer_lock_events(&mut engine.input, window);
-        #[cfg(target_arch = "wasm32")]
-        let web_gpu_stats = (
+        self.poll_visual_selection(engine);
+        let gaussian_gpu_stats = (
             engine.renderer.gaussian_residency_stats(),
             engine.renderer.gaussian_workset_stats(),
         );
+        #[cfg(target_arch = "wasm32")]
+        let web_gpu_stats = gaussian_gpu_stats;
+        let render_extent = engine.size();
+        let click_drag_threshold =
+            WALK_CLICK_DRAG_THRESHOLD * render_pixels_per_point(engine, window);
 
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
         };
 
+        let selection_cloud_before_load = self.active_cloud;
         self.process_load_results(scene, &engine.assets);
+        let selection_cloud_changed = self.active_cloud != selection_cloud_before_load;
         #[cfg(target_arch = "wasm32")]
         {
             let cloud = scene.gaussian_cloud(self.cloud_node);
@@ -634,84 +728,90 @@ impl AppHandler for GaussianSplattingDemo {
             self.request_direct_mode(window);
         }
 
+        let scene_click_mode = self.scene_click_mode();
         let accepts_scene_click = engine.input.is_focused()
             && !engine.input.focus_lost_this_frame()
             && !self.cursor_capture.is_active()
-            && ((self.navigation_mode == NavigationMode::Orbit && self.pick_spawn_active)
-                || (self.navigation_mode == NavigationMode::Walk
-                    && self.walk_interaction == WalkInteractionMode::PointAndGo));
-        let click_pixel = self.collect_scene_click(
-            &engine.input,
-            accepts_scene_click,
-            WALK_CLICK_DRAG_THRESHOLD * window.scale_factor().max(1.0),
-        );
+            && scene_click_mode != SceneClickMode::Disabled;
+        let click_pixel =
+            self.collect_scene_click(&engine.input, accepts_scene_click, click_drag_threshold);
+        let mut visual_selection_pixel = None;
 
         if let Some(pixel) = click_pixel {
-            let mut ray = None;
-            let viewport = window.inner_size();
-            let _ = scene.edit_main_camera_bundle(|_, camera| {
-                ray = camera.screen_ray(pixel, viewport);
-            });
-            let hit = walk_query.as_ref().and_then(|query| {
-                ray.and_then(|ray| {
-                    query.raycast_occupied(ray.origin, ray.direction, WALK_PICK_MAX_DISTANCE)
-                })
-            });
+            match scene_click_mode {
+                SceneClickMode::VisualSelection => {
+                    visual_selection_pixel = Some(pixel);
+                }
+                SceneClickMode::WalkSpawn | SceneClickMode::WalkTarget => {
+                    let mut ray = None;
+                    let (width, height) = render_extent;
+                    let viewport = Vec2::new(width as f32, height as f32);
+                    let _ = scene.edit_main_camera_bundle(|_, camera| {
+                        ray = camera.screen_ray(pixel, viewport);
+                    });
+                    let hit = walk_query.as_ref().and_then(|query| {
+                        ray.and_then(|ray| {
+                            query.raycast_occupied(
+                                ray.origin,
+                                ray.direction,
+                                WALK_PICK_MAX_DISTANCE,
+                            )
+                        })
+                    });
 
-            match self.navigation_mode {
-                NavigationMode::Orbit if self.pick_spawn_active => {
-                    if let (Some(query), Some(hit)) = (walk_query.as_ref(), hit) {
-                        let eye_height = WalkControlsConfig::default().eye_height;
-                        let origin = hit.position + Vec3::Y * eye_height;
-                        match self.enter_walk(scene, query, origin) {
-                            Ok(_) => self.pick_spawn_active = false,
-                            Err(error) => {
-                                self.walk_feedback = Some(format!(
-                                    "The selected surface has no valid capsule placement nearby: {error}"
-                                ));
+                    if scene_click_mode == SceneClickMode::WalkSpawn {
+                        if let (Some(query), Some(hit)) = (walk_query.as_ref(), hit) {
+                            let eye_height = WalkControlsConfig::default().eye_height;
+                            let origin = hit.position + Vec3::Y * eye_height;
+                            match self.enter_walk(scene, query, origin) {
+                                Ok(_) => self.pick_spawn_active = false,
+                                Err(error) => {
+                                    self.walk_feedback = Some(format!(
+                                        "The selected surface has no valid capsule placement nearby: {error}"
+                                    ));
+                                }
                             }
-                        }
-                    } else {
-                        self.walk_feedback = Some(
-                            "The click missed occupied collision data; choose a visible surface."
-                                .to_string(),
-                        );
-                    }
-                }
-                NavigationMode::Walk
-                    if self.walk_interaction == WalkInteractionMode::PointAndGo =>
-                {
-                    // A new gesture always replaces the old target, including a miss.
-                    self.walk_target.cancel();
-                    if let (Some(hit), Some(walk)) = (hit, self.walk_controls.as_ref()) {
-                        let config = walk.config();
-                        let sprint = engine.input.get_key(myth::resources::Key::ShiftLeft)
-                            || engine.input.get_key(myth::resources::Key::ShiftRight);
-                        let slow = engine.input.get_key(myth::resources::Key::ControlLeft)
-                            || engine.input.get_key(myth::resources::Key::ControlRight);
-                        let speed_multiplier = if sprint {
-                            config.sprint_multiplier
-                        } else if slow {
-                            config.slow_multiplier
                         } else {
-                            1.0
-                        };
-                        match self.walk_target.navigate_to(hit.position, speed_multiplier) {
-                            Ok(()) => {
-                                self.walk_feedback = Some(format!(
-                                    "Walking to selected surface ({speed_multiplier:.2}x)."
-                                ));
-                            }
-                            Err(error) => {
-                                self.walk_feedback = Some(format!("Walk target rejected: {error}"));
-                            }
+                            self.walk_feedback = Some(
+                                "The click missed occupied collision data; choose a visible surface."
+                                    .to_string(),
+                            );
                         }
                     } else {
-                        self.walk_feedback =
-                            Some("Point-and-Go click missed occupied collision data.".to_string());
+                        // A new gesture always replaces the old target, including a miss.
+                        self.walk_target.cancel();
+                        if let (Some(hit), Some(walk)) = (hit, self.walk_controls.as_ref()) {
+                            let config = walk.config();
+                            let sprint = engine.input.get_key(myth::resources::Key::ShiftLeft)
+                                || engine.input.get_key(myth::resources::Key::ShiftRight);
+                            let slow = engine.input.get_key(myth::resources::Key::ControlLeft)
+                                || engine.input.get_key(myth::resources::Key::ControlRight);
+                            let speed_multiplier = if sprint {
+                                config.sprint_multiplier
+                            } else if slow {
+                                config.slow_multiplier
+                            } else {
+                                1.0
+                            };
+                            match self.walk_target.navigate_to(hit.position, speed_multiplier) {
+                                Ok(()) => {
+                                    self.walk_feedback = Some(format!(
+                                        "Walking to selected surface ({speed_multiplier:.2}x)."
+                                    ));
+                                }
+                                Err(error) => {
+                                    self.walk_feedback =
+                                        Some(format!("Walk target rejected: {error}"));
+                                }
+                            }
+                        } else {
+                            self.walk_feedback = Some(
+                                "Point-and-Go click missed occupied collision data.".to_string(),
+                            );
+                        }
                     }
                 }
-                NavigationMode::Orbit | NavigationMode::Walk => {}
+                SceneClickMode::Disabled => {}
             }
         }
 
@@ -845,6 +945,19 @@ impl AppHandler for GaussianSplattingDemo {
             self.release_walk_cursor(window);
         }
 
+        if selection_cloud_changed {
+            self.cancel_visual_selection(engine, false);
+        } else if self.scene_click_mode() != SceneClickMode::VisualSelection {
+            if self.cancel_visual_selection(engine, false) {
+                self.visual_selection_feedback = Some(
+                    "Pending visual selection cancelled; Walk uses voxel collision targets."
+                        .to_string(),
+                );
+            }
+        } else if let Some(pixel) = visual_selection_pixel {
+            self.request_visual_selection(engine, pixel, render_extent);
+        }
+
         if let Some(fps) = self.fps_counter.update() {
             window.set_title(&format!(
                 "3D Gaussian Splatting - {} | {} | FPS: {:.2}",
@@ -861,8 +974,17 @@ impl AppHandler for GaussianSplattingDemo {
         self.ui_pass.begin_frame(winit_window);
         let egui_ctx = self.ui_pass.context().clone();
         self.handle_drag_and_drop(&egui_ctx, &engine.assets);
-        self.render_ui(&egui_ctx, &engine.assets);
+        let preset_changed = self.render_ui(
+            &egui_ctx,
+            &engine.assets,
+            engine.renderer.settings(),
+            gaussian_gpu_stats.0,
+            gaussian_gpu_stats.1,
+        );
         self.ui_pass.end_frame(winit_window);
+        if preset_changed {
+            engine.apply_gaussian_runtime_preset(self.runtime_preset);
+        }
     }
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
@@ -916,6 +1038,102 @@ impl GaussianSplattingDemo {
         }
     }
 
+    fn scene_click_mode(&self) -> SceneClickMode {
+        match self.navigation_mode {
+            NavigationMode::Orbit if self.pick_spawn_active => SceneClickMode::WalkSpawn,
+            NavigationMode::Orbit => SceneClickMode::VisualSelection,
+            NavigationMode::Walk if self.walk_interaction == WalkInteractionMode::PointAndGo => {
+                SceneClickMode::WalkTarget
+            }
+            NavigationMode::Walk => SceneClickMode::Disabled,
+        }
+    }
+
+    fn scene_click_mode_label(&self) -> &'static str {
+        match self.scene_click_mode() {
+            SceneClickMode::VisualSelection => "Selection (rendered Gaussian)",
+            SceneClickMode::WalkSpawn => "Walk spawn (voxel collision)",
+            SceneClickMode::WalkTarget => "Walk target (voxel collision)",
+            SceneClickMode::Disabled => "Direct navigation (scene clicks disabled)",
+        }
+    }
+
+    fn poll_visual_selection(&mut self, engine: &Engine) {
+        let Some(request) = self.visual_pick_request else {
+            return;
+        };
+        match engine.try_resolve_visual_pick(request) {
+            Ok(VisualPickStatus::Ready(result)) => {
+                self.visual_pick_request = None;
+                self.selected_visual_hit = result.hit;
+                self.visual_selection_feedback = Some(match result.hit {
+                    Some(_) => format!(
+                        "Visual selection ready ({:?}); it is not used as a Walk target.",
+                        result.coverage
+                    ),
+                    None => format!(
+                        "Selection missed {:?}; voxel collision was not queried.",
+                        result.coverage
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.visual_pick_request = None;
+                self.selected_visual_hit = None;
+                self.visual_selection_feedback =
+                    Some(format!("Visual selection did not complete: {error}."));
+            }
+        }
+    }
+
+    fn cancel_visual_selection(&mut self, engine: &Engine, clear_result: bool) -> bool {
+        let cancelled = if let Some(request) = self.visual_pick_request.take() {
+            let _ = engine.cancel_visual_pick(request);
+            true
+        } else {
+            false
+        };
+        if clear_result {
+            self.selected_visual_hit = None;
+            self.visual_selection_feedback = None;
+        }
+        cancelled
+    }
+
+    fn request_visual_selection(
+        &mut self,
+        engine: &Engine,
+        pixel: Vec2,
+        render_extent: (u32, u32),
+    ) {
+        let _ = self.cancel_visual_selection(engine, false);
+        self.selected_visual_hit = None;
+        let extent = Vec2::new(render_extent.0 as f32, render_extent.1 as f32);
+        if !pixel.is_finite()
+            || pixel.x < 0.0
+            || pixel.y < 0.0
+            || pixel.x >= extent.x
+            || pixel.y >= extent.y
+        {
+            self.visual_selection_feedback =
+                Some("Selection click fell outside the render target.".to_string());
+            return;
+        }
+
+        let physical_pixel = pixel.floor().as_uvec2();
+        match engine.request_visual_pick(physical_pixel, VisualPickOptions::default()) {
+            Ok(request) => {
+                self.visual_pick_request = Some(request);
+                self.visual_selection_feedback = None;
+            }
+            Err(error) => {
+                self.visual_selection_feedback =
+                    Some(format!("Unable to start visual selection: {error}."));
+            }
+        }
+    }
+
     fn next_request_id(&mut self) -> u64 {
         self.request_serial = self
             .request_serial
@@ -943,14 +1161,14 @@ impl GaussianSplattingDemo {
             if !already_queued {
                 self.web_content_source.clone_from(&content);
                 let name = source_filename(&content).to_string();
-                let request_id = self.start_cloud_request(name.clone());
+                let request_id = self.start_cloud_request(assets, name.clone());
                 if let Some(format) = CloudFormat::from_name(&content) {
                     let handle = format.load_from_source(assets, content);
-                    self.begin_loading_cloud(request_id, name, handle);
+                    self.begin_loading_cloud(assets, request_id, name, handle);
                 } else {
                     let error = "content must end in .npz, .ply, .spz, .sog, or lod-meta.json";
                     self.log_web_asset_error("cloud", error);
-                    self.finish_cloud_failure(request_id, error);
+                    self.finish_cloud_failure(assets, request_id, error);
                 }
             }
         }
@@ -960,9 +1178,9 @@ impl GaussianSplattingDemo {
                 Ok(source) => {
                     self.web_voxel_source = Some(source.clone());
                     let name = source_filename(&source).to_string();
-                    let request = self.start_voxel_request(name.clone());
+                    let request = self.start_voxel_request(assets, name.clone());
                     let handle = assets.load_voxel_collision(source);
-                    self.begin_loading_voxel(request, name, handle);
+                    self.begin_loading_voxel(assets, request, name, handle);
                 }
                 Err(error) => {
                     self.log_web_asset_error("voxel", &error);
@@ -1082,7 +1300,7 @@ impl GaussianSplattingDemo {
         if self.web_gpu_ready_gate.map(|gate| gate.handle) != Some(handle) {
             self.web_gpu_ready_gate = Some(WebGpuReadyGate {
                 handle,
-                baseline_submitted_frame: workset.map(|stats| stats.submitted_frame()),
+                baseline_submitted_frame: workset.map(GaussianWorksetStats::submitted_frame),
                 emitted: false,
             });
             // Renderer telemetry belongs to the previously submitted scene.
@@ -1207,38 +1425,67 @@ impl GaussianSplattingDemo {
         log::error!("{error}");
     }
 
-    fn start_cloud_request(&mut self, label: String) -> u64 {
+    fn discard_pending_cloud(&mut self, assets: &AssetServer, retain_active: bool) {
+        if let Some(pending) = self.pending_cloud.take()
+            && (!retain_active || pending.handle != self.active_cloud)
+        {
+            assets.gaussian_clouds.remove(pending.handle);
+        }
+    }
+
+    fn discard_pending_voxel(&mut self, assets: &AssetServer, retain_active: bool) {
+        if let Some(pending) = self.pending_voxel.take()
+            && (!retain_active || Some(pending.handle) != self.voxel_collision)
+        {
+            assets.voxel_collisions.remove(pending.handle);
+        }
+    }
+
+    fn start_cloud_request(&mut self, assets: &AssetServer, label: String) -> u64 {
         self.invalidate_navigation();
         let request_id = self.next_request_id();
         self.cloud_request = Some(request_id);
-        self.pending_cloud = None;
+        self.discard_pending_cloud(assets, true);
 
         // Any older sidecar request belongs to the currently displayed cloud.
         // A sidecar selected after this point records this cloud request as its
         // dependency and cannot be activated unless the cloud succeeds.
         if self.voxel_request.take().is_some() {
-            self.pending_voxel = None;
+            self.discard_pending_voxel(assets, true);
             self.voxel_loading_state = LoadingState::Idle;
         }
         self.cloud_loading_state = LoadingState::Loading(label);
         request_id
     }
 
-    fn start_voxel_request(&mut self, label: String) -> VoxelRequest {
+    fn start_voxel_request(&mut self, assets: &AssetServer, label: String) -> VoxelRequest {
         self.invalidate_navigation();
         let request = VoxelRequest {
             id: self.next_request_id(),
             cloud_dependency: self.cloud_request,
         };
         self.voxel_request = Some(request);
-        self.pending_voxel = None;
+        self.discard_pending_voxel(assets, true);
         self.voxel_loading_state = LoadingState::Loading(label);
         self.walk_feedback = Some("Loading Walk collision sidecar...".to_string());
         request
     }
 
-    fn begin_loading_cloud(&mut self, request_id: u64, name: String, handle: GaussianCloudHandle) {
+    fn begin_loading_cloud(
+        &mut self,
+        assets: &AssetServer,
+        request_id: u64,
+        name: String,
+        handle: GaussianCloudHandle,
+    ) {
         if self.cloud_request != Some(request_id) {
+            let retained_by_current_request = self
+                .pending_cloud
+                .as_ref()
+                .is_some_and(|pending| pending.handle == handle);
+            if handle != self.active_cloud && !retained_by_current_request {
+                assets.gaussian_clouds.remove(handle);
+            }
             return;
         }
         self.pending_cloud = Some(PendingCloud {
@@ -1251,11 +1498,19 @@ impl GaussianSplattingDemo {
 
     fn begin_loading_voxel(
         &mut self,
+        assets: &AssetServer,
         request: VoxelRequest,
         name: String,
         handle: VoxelCollisionHandle,
     ) {
         if self.voxel_request != Some(request) {
+            let retained_by_current_request = self
+                .pending_voxel
+                .as_ref()
+                .is_some_and(|pending| pending.handle == handle);
+            if Some(handle) != self.voxel_collision && !retained_by_current_request {
+                assets.voxel_collisions.remove(handle);
+            }
             return;
         }
         self.pending_voxel = Some(PendingVoxel {
@@ -1266,12 +1521,12 @@ impl GaussianSplattingDemo {
         self.voxel_loading_state = LoadingState::Loading(name);
     }
 
-    fn finish_cloud_failure(&mut self, request_id: u64, error: &str) {
+    fn finish_cloud_failure(&mut self, assets: &AssetServer, request_id: u64, error: &str) {
         if self.cloud_request != Some(request_id) {
             return;
         }
         self.cloud_request = None;
-        self.pending_cloud = None;
+        self.discard_pending_cloud(assets, false);
         self.cloud_loading_state = LoadingState::Error(error.to_string());
 
         if self
@@ -1279,19 +1534,19 @@ impl GaussianSplattingDemo {
             .is_some_and(|request| request.cloud_dependency == Some(request_id))
         {
             self.voxel_request = None;
-            self.pending_voxel = None;
+            self.discard_pending_voxel(assets, false);
             self.voxel_loading_state = LoadingState::Error(format!(
                 "Collision was not activated because its Gaussian cloud failed: {error}"
             ));
         }
     }
 
-    fn finish_voxel_failure(&mut self, request: VoxelRequest, error: String) {
+    fn finish_voxel_failure(&mut self, assets: &AssetServer, request: VoxelRequest, error: String) {
         if self.voxel_request != Some(request) {
             return;
         }
         self.voxel_request = None;
-        self.pending_voxel = None;
+        self.discard_pending_voxel(assets, false);
         self.voxel_loading_state = LoadingState::Error(error);
     }
 
@@ -1305,48 +1560,113 @@ impl GaussianSplattingDemo {
     fn process_load_results(&mut self, scene: &mut Scene, assets: &AssetServer) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
+                #[cfg(not(target_arch = "wasm32"))]
+                ViewerEvent::CloudPathSelected { request_id, path } => {
+                    if self.cloud_request == Some(request_id) {
+                        let name = display_name_from_path(&path);
+                        if let Some(format) = CloudFormat::from_path(&path) {
+                            let handle = format
+                                .load_from_source(assets, path.to_string_lossy().into_owned());
+                            self.begin_loading_cloud(assets, request_id, name, handle);
+                        } else {
+                            let error =
+                                format!("Unsupported Gaussian file type: {}", path.display());
+                            self.finish_cloud_failure(assets, request_id, &error);
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                ViewerEvent::CloudBytesSelected {
+                    request_id,
+                    name,
+                    data,
+                } => {
+                    if self.cloud_request == Some(request_id) {
+                        let assets = assets.clone();
+                        let tx = self.event_tx.clone();
+                        execute_future(async move {
+                            send_cloud_from_bytes(name, data, &assets, &tx, request_id);
+                        });
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
                 ViewerEvent::CloudQueued {
                     request_id,
                     name,
                     handle,
                 } => {
-                    self.begin_loading_cloud(request_id, name, handle);
+                    self.begin_loading_cloud(assets, request_id, name, handle);
                 }
+                #[cfg(target_arch = "wasm32")]
                 ViewerEvent::CloudLoadError { request_id, error } => {
                     if self.cloud_request == Some(request_id) {
                         self.log_asset_diagnostic(&error);
                         #[cfg(target_arch = "wasm32")]
                         self.log_web_asset_error("cloud", &error);
-                        self.finish_cloud_failure(request_id, &error);
+                        self.finish_cloud_failure(assets, request_id, &error);
                     }
                 }
                 ViewerEvent::CloudCancelled { request_id } => {
                     if self.cloud_request == Some(request_id) {
                         self.finish_cloud_failure(
+                            assets,
                             request_id,
                             "Gaussian file selection was cancelled.",
                         );
                         self.cloud_loading_state = LoadingState::Idle;
                     }
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                ViewerEvent::VoxelPathSelected { request, path } => {
+                    if self.voxel_request == Some(request) {
+                        let name = display_name_from_path(&path);
+                        if is_voxel_name(&name) {
+                            let handle = assets.load_voxel_collision(path);
+                            self.begin_loading_voxel(assets, request, name, handle);
+                        } else {
+                            let error = format!(
+                                "Unsupported voxel collision file '{}'; choose .voxel.json or .voxel.zip",
+                                path.display()
+                            );
+                            self.finish_voxel_failure(assets, request, error);
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                ViewerEvent::VoxelBytesSelected {
+                    request,
+                    name,
+                    data,
+                } => {
+                    if self.voxel_request == Some(request) {
+                        let assets = assets.clone();
+                        let tx = self.event_tx.clone();
+                        execute_future(async move {
+                            send_voxel_from_bytes(name, data, &assets, &tx, request);
+                        });
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
                 ViewerEvent::VoxelQueued {
                     request,
                     name,
                     handle,
                 } => {
-                    self.begin_loading_voxel(request, name, handle);
+                    self.begin_loading_voxel(assets, request, name, handle);
                 }
+                #[cfg(target_arch = "wasm32")]
                 ViewerEvent::VoxelLoadError { request, error } => {
                     if self.voxel_request == Some(request) {
                         self.log_asset_diagnostic(&error);
                         #[cfg(target_arch = "wasm32")]
                         self.log_web_asset_error("voxel", &error);
-                        self.finish_voxel_failure(request, error);
+                        self.finish_voxel_failure(assets, request, error);
                     }
                 }
                 ViewerEvent::VoxelCancelled { request } => {
                     if self.voxel_request == Some(request) {
                         self.finish_voxel_failure(
+                            assets,
                             request,
                             "Voxel collision file selection was cancelled.".to_string(),
                         );
@@ -1361,7 +1681,7 @@ impl GaussianSplattingDemo {
                 self.pending_cloud = None;
                 self.cloud_request = None;
                 self.cloud_loading_state = LoadingState::Idle;
-                self.apply_loaded_cloud(scene, pending.name, pending.handle, &asset);
+                self.apply_loaded_cloud(scene, assets, pending.name, pending.handle, &asset);
                 #[cfg(target_arch = "wasm32")]
                 {
                     let content = web_source_display(&self.web_content_source);
@@ -1381,7 +1701,7 @@ impl GaussianSplattingDemo {
                 self.log_asset_diagnostic(&error);
                 #[cfg(target_arch = "wasm32")]
                 self.log_web_asset_error("cloud", &error);
-                self.finish_cloud_failure(pending.request_id, &error);
+                self.finish_cloud_failure(assets, pending.request_id, &error);
             }
         }
 
@@ -1391,7 +1711,11 @@ impl GaussianSplattingDemo {
             if assets.voxel_collisions.get(pending.handle).is_some() {
                 self.pending_voxel = None;
                 self.voxel_request = None;
-                self.voxel_collision = Some(pending.handle);
+                if let Some(previous) = self.voxel_collision.replace(pending.handle)
+                    && previous != pending.handle
+                {
+                    assets.voxel_collisions.remove(previous);
+                }
                 self.current_voxel_name = Some(pending.name.clone());
                 self.voxel_loading_state = LoadingState::Idle;
                 self.walk_feedback = Some(format!(
@@ -1415,7 +1739,7 @@ impl GaussianSplattingDemo {
                 self.log_asset_diagnostic(&error);
                 #[cfg(target_arch = "wasm32")]
                 self.log_web_asset_error("voxel", &error);
-                self.finish_voxel_failure(pending.request, error);
+                self.finish_voxel_failure(assets, pending.request, error);
             }
         }
     }
@@ -1423,11 +1747,17 @@ impl GaussianSplattingDemo {
     fn apply_loaded_cloud(
         &mut self,
         scene: &mut Scene,
+        assets: &AssetServer,
         name: String,
         handle: GaussianCloudHandle,
         asset: &GaussianAsset,
     ) {
         scene.set_gaussian_cloud(self.cloud_node, handle);
+        let previous_cloud = std::mem::replace(&mut self.active_cloud, handle);
+        let cloud_changed = previous_cloud != handle;
+        if cloud_changed {
+            assets.gaussian_clouds.remove(previous_cloud);
+        }
         let target = myth::gaussian_source_to_render_local_point(asset.center());
         let radius = asset.scene_extent().max(0.1);
         let camera_position = target + Vec3::new(0.0, radius * 0.15, radius * 2.8);
@@ -1440,17 +1770,31 @@ impl GaussianSplattingDemo {
         }
         self.current_cloud_name = Some(name);
 
-        // Collision sidecars are tied to one Gaussian asset and must never be
-        // silently reused after a successful cloud replacement.
-        self.voxel_collision = None;
-        self.current_voxel_name = None;
-        self.collision_transform_error = None;
-        if self.voxel_request.is_none() {
-            self.voxel_loading_state = LoadingState::Idle;
+        if cloud_changed {
+            self.selected_visual_hit = None;
+            self.visual_selection_feedback =
+                Some("Cloud changed; the previous visual selection was cleared.".to_string());
+            // Collision sidecars are tied to one Gaussian asset and must never
+            // be silently reused after a successful cloud replacement. A new
+            // request may intentionally deduplicate to the old handle, so keep
+            // that storage allocation alive until the pending request settles.
+            if let Some(previous) = self.voxel_collision.take()
+                && self
+                    .pending_voxel
+                    .as_ref()
+                    .is_none_or(|pending| pending.handle != previous)
+            {
+                assets.voxel_collisions.remove(previous);
+            }
+            self.current_voxel_name = None;
+            self.collision_transform_error = None;
+            if self.voxel_request.is_none() {
+                self.voxel_loading_state = LoadingState::Idle;
+            }
+            self.walk_ready = false;
+            self.walk_feedback =
+                Some("Cloud changed; load its matching .voxel sidecar for Walk.".into());
         }
-        self.walk_ready = false;
-        self.walk_feedback =
-            Some("Cloud changed; load its matching .voxel sidecar for Walk.".into());
     }
 
     fn enter_walk(
@@ -1725,11 +2069,13 @@ impl GaussianSplattingDemo {
         }
     }
 
-    fn remove_collision(&mut self) {
+    fn remove_collision(&mut self, assets: &AssetServer) {
         self.invalidate_navigation();
         self.voxel_request = None;
-        self.pending_voxel = None;
-        self.voxel_collision = None;
+        self.discard_pending_voxel(assets, false);
+        if let Some(handle) = self.voxel_collision.take() {
+            assets.voxel_collisions.remove(handle);
+        }
         self.current_voxel_name = None;
         self.voxel_loading_state = LoadingState::Idle;
         self.walk_ready = false;
@@ -1737,31 +2083,119 @@ impl GaussianSplattingDemo {
         self.walk_feedback = Some("Walk collision removed.".to_string());
     }
 
-    fn render_ui(&mut self, ctx: &egui::Context, assets: &AssetServer) {
+    fn render_ui(
+        &mut self,
+        ctx: &egui::Context,
+        assets: &AssetServer,
+        renderer_settings: &RendererSettings,
+        residency_stats: Option<GaussianResidencyStats>,
+        workset_stats: Option<GaussianWorksetStats>,
+    ) -> bool {
+        let previous_preset = self.runtime_preset;
+        let residency = renderer_settings.gaussian_residency;
+        let workset = renderer_settings.gaussian_workset;
+        let streaming = renderer_settings.gaussian_streaming;
+        let asset_stream = assets.gaussian_stream_policy();
+        let available = ctx.content_rect().size();
+        let panel_width = (available.x - 20.0).clamp(160.0, 390.0);
+        let panel_height = (available.y - 20.0).max(120.0);
+
         egui::Window::new("3DGS Viewer")
             .default_pos([10.0, 10.0])
-            .default_width(390.0)
+            .default_width(panel_width)
+            .max_width(panel_width)
+            .max_height(panel_height)
+            .vscroll(true)
             .show(ctx, |ui| {
                 ui.label("Bundled startup cloud: examples/assets/3dgs/point_cloud.npz");
                 if ui.button(CLOUD_PICKER_LABEL).clicked() {
-                    self.open_cloud_file(assets.clone());
+                    self.open_cloud_file(assets);
                 }
                 Self::render_loading_state(ui, "Cloud", &self.cloud_loading_state);
                 ui.label(format!("Current cloud: {}", self.display_name()));
+
+                ui.separator();
+                egui::ComboBox::from_label("Runtime preset")
+                    .selected_text(self.runtime_preset.to_string())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.runtime_preset,
+                            GaussianRuntimePreset::Performance,
+                            "Performance",
+                        );
+                        ui.selectable_value(
+                            &mut self.runtime_preset,
+                            GaussianRuntimePreset::Balanced,
+                            "Balanced",
+                        );
+                        ui.selectable_value(
+                            &mut self.runtime_preset,
+                            GaussianRuntimePreset::Quality,
+                            "Quality",
+                        );
+                    });
+                ui.label(format!(
+                    "GPU source / upload: {} MiB / {} MiB per frame",
+                    bytes_to_mib(residency.gpu_source_budget_bytes),
+                    bytes_to_mib(residency.upload_budget_bytes_per_frame),
+                ));
+                ui.label(format!(
+                    "Workset / CPU cache: {} splats / {} MiB",
+                    format_splat_count(workset.max_active_splats),
+                    bytes_to_mib(asset_stream.cpu_cache_budget_bytes),
+                ));
+                let scene_budget = if streaming.scene_splat_budget == 0 {
+                    "device-derived".to_string()
+                } else {
+                    format_splat_count(streaming.scene_splat_budget)
+                };
+                ui.label(format!(
+                    "Stream cap / requests: {scene_budget} / {}",
+                    asset_stream.max_concurrent_chunk_requests,
+                ));
+                if let Some(stats) = workset_stats
+                    && stats.capacity_splats() > 0
+                {
+                    ui.label(format!(
+                        "Device workset: {} capacity / {} selected",
+                        format_splat_count(stats.capacity_splats()),
+                        format_splat_count(stats.selected_splats()),
+                    ));
+                    if stats.dropped_splats() > 0 {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            format!(
+                                "Workset limited: {} splats dropped",
+                                format_splat_count(stats.dropped_splats()),
+                            ),
+                        );
+                    }
+                }
+                if let Some(stats) = residency_stats {
+                    let suffix = if stats.over_budget() {
+                        " (protected workset exceeds soft budget)"
+                    } else {
+                        ""
+                    };
+                    ui.label(format!(
+                        "Resident Gaussian source: {} MiB{suffix}",
+                        bytes_to_mib(stats.resident_source_bytes()),
+                    ));
+                }
 
                 ui.separator();
                 if ui
                     .button("Open matching .voxel.json / .voxel.zip...")
                     .clicked()
                 {
-                    self.open_voxel_file(assets.clone());
+                    self.open_voxel_file(assets);
                 }
                 Self::render_loading_state(ui, "Collision", &self.voxel_loading_state);
                 if let Some(name) = self.current_voxel_name.clone() {
                     ui.horizontal(|ui| {
                         ui.label(format!("Active collision: {name}"));
                         if ui.small_button("Remove").clicked() {
-                            self.remove_collision();
+                            self.remove_collision(assets);
                         }
                     });
                 } else {
@@ -1772,6 +2206,50 @@ impl GaussianSplattingDemo {
                         egui::Color32::RED,
                         format!("Collision transform rejected: {error}"),
                     );
+                }
+
+                ui.separator();
+                ui.label(format!(
+                    "Scene click mode: {}",
+                    self.scene_click_mode_label()
+                ));
+                match self.scene_click_mode() {
+                    SceneClickMode::VisualSelection => {
+                        ui.label(
+                            "Click selects the rendered Gaussian surface; it never starts Walk.",
+                        );
+                        ui.label(
+                            "Coverage is Gaussian-only: opaque meshes can occlude a hit but are not returned yet.",
+                        );
+                    }
+                    SceneClickMode::WalkSpawn | SceneClickMode::WalkTarget => {
+                        ui.label(
+                            "Clicks query only the matching voxel sidecar; visual hits are not navigation fallbacks.",
+                        );
+                    }
+                    SceneClickMode::Disabled => {
+                        ui.label("Release Direct mode to restore collision target clicks.");
+                    }
+                }
+                if self.visual_pick_request.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Resolving visual selection...");
+                    });
+                }
+                if let Some(hit) = self.selected_visual_hit {
+                    ui.label(format!(
+                        "Selected {:?} node {:?} at ({:.3}, {:.3}, {:.3}), {:?}",
+                        hit.domain,
+                        hit.node,
+                        hit.world_position.x,
+                        hit.world_position.y,
+                        hit.world_position.z,
+                        hit.quality,
+                    ));
+                }
+                if let Some(message) = &self.visual_selection_feedback {
+                    ui.label(message);
                 }
 
                 ui.separator();
@@ -1840,6 +2318,8 @@ impl GaussianSplattingDemo {
                     );
                 }
             });
+
+        self.runtime_preset != previous_preset
     }
 
     fn render_loading_state(ui: &mut egui::Ui, label: &str, state: &LoadingState) {
@@ -1857,8 +2337,8 @@ impl GaussianSplattingDemo {
         }
     }
 
-    fn open_cloud_file(&mut self, assets: AssetServer) {
-        let request_id = self.start_cloud_request("file selection".to_string());
+    fn open_cloud_file(&mut self, assets: &AssetServer) {
+        let request_id = self.start_cloud_request(assets, "file selection".to_string());
         let tx = self.event_tx.clone();
         execute_future(async move {
             let file = rfd::AsyncFileDialog::new()
@@ -1870,18 +2350,27 @@ impl GaussianSplattingDemo {
                 return;
             };
             #[cfg(not(target_arch = "wasm32"))]
-            send_cloud_from_path(file_handle.path(), &assets, &tx, request_id);
+            {
+                let _ = tx.send(ViewerEvent::CloudPathSelected {
+                    request_id,
+                    path: file_handle.path().to_path_buf(),
+                });
+            }
             #[cfg(target_arch = "wasm32")]
             {
                 let name = file_handle.file_name();
                 let data = file_handle.read().await;
-                send_cloud_from_bytes(name, data, &assets, &tx, request_id);
+                let _ = tx.send(ViewerEvent::CloudBytesSelected {
+                    request_id,
+                    name,
+                    data,
+                });
             }
         });
     }
 
-    fn open_voxel_file(&mut self, assets: AssetServer) {
-        let request = self.start_voxel_request("file selection".to_string());
+    fn open_voxel_file(&mut self, assets: &AssetServer) {
+        let request = self.start_voxel_request(assets, "file selection".to_string());
         let tx = self.event_tx.clone();
         execute_future(async move {
             let file = rfd::AsyncFileDialog::new()
@@ -1893,12 +2382,21 @@ impl GaussianSplattingDemo {
                 return;
             };
             #[cfg(not(target_arch = "wasm32"))]
-            send_voxel_from_path(file_handle.path().to_path_buf(), &assets, &tx, request);
+            {
+                let _ = tx.send(ViewerEvent::VoxelPathSelected {
+                    request,
+                    path: file_handle.path().to_path_buf(),
+                });
+            }
             #[cfg(target_arch = "wasm32")]
             {
                 let name = file_handle.file_name();
                 let data = file_handle.read().await;
-                send_voxel_from_bytes(name, data, &assets, &tx, request);
+                let _ = tx.send(ViewerEvent::VoxelBytesSelected {
+                    request,
+                    name,
+                    data,
+                });
             }
         });
     }
@@ -1961,12 +2459,12 @@ impl GaussianSplattingDemo {
             let assets = assets.clone();
             let data = bytes.to_vec();
             if is_voxel_name(&name) || is_voxel_binary_name(&name) {
-                let request = self.start_voxel_request(name.clone());
+                let request = self.start_voxel_request(&assets, name.clone());
                 execute_future(async move {
                     send_voxel_from_bytes(name, data, &assets, &tx, request);
                 });
             } else {
-                let request_id = self.start_cloud_request(name.clone());
+                let request_id = self.start_cloud_request(&assets, name.clone());
                 execute_future(async move {
                     send_cloud_from_bytes(name, data, &assets, &tx, request_id);
                 });
@@ -1982,18 +2480,18 @@ impl GaussianSplattingDemo {
     fn queue_asset_from_path(&mut self, path: &Path, assets: &AssetServer) {
         let name = display_name_from_path(path);
         if is_voxel_name(&name) {
-            let request = self.start_voxel_request(name.clone());
+            let request = self.start_voxel_request(assets, name.clone());
             let handle = assets.load_voxel_collision(path.to_path_buf());
-            self.begin_loading_voxel(request, name, handle);
+            self.begin_loading_voxel(assets, request, name, handle);
         } else if is_voxel_binary_name(&name) {
             self.walk_feedback = Some(
                 "The .voxel.bin companion is resolved through its .voxel.json; drop the JSON file instead."
                     .to_string(),
             );
         } else if let Some(format) = CloudFormat::from_path(path) {
-            let request_id = self.start_cloud_request(name.clone());
+            let request_id = self.start_cloud_request(assets, name.clone());
             let handle = format.load_from_source(assets, path.to_string_lossy().to_string());
-            self.begin_loading_cloud(request_id, name, handle);
+            self.begin_loading_cloud(assets, request_id, name, handle);
         } else {
             self.cloud_loading_state =
                 LoadingState::Error(format!("Unsupported file type: {}", path.display()));
@@ -2134,55 +2632,6 @@ fn display_name_from_path(path: &Path) -> String {
         || "asset".to_string(),
         |name| name.to_string_lossy().to_string(),
     )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn send_cloud_from_path(
-    path: &Path,
-    assets: &AssetServer,
-    tx: &Sender<ViewerEvent>,
-    request_id: u64,
-) {
-    let name = display_name_from_path(path);
-    if let Some(format) = CloudFormat::from_path(path) {
-        let handle = format.load_from_source(assets, path.to_string_lossy().to_string());
-        let _ = tx.send(ViewerEvent::CloudQueued {
-            request_id,
-            name,
-            handle,
-        });
-    } else {
-        let _ = tx.send(ViewerEvent::CloudLoadError {
-            request_id,
-            error: format!("Unsupported Gaussian file type: {}", path.display()),
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn send_voxel_from_path(
-    path: PathBuf,
-    assets: &AssetServer,
-    tx: &Sender<ViewerEvent>,
-    request: VoxelRequest,
-) {
-    let name = display_name_from_path(&path);
-    if is_voxel_name(&name) {
-        let handle = assets.load_voxel_collision(path);
-        let _ = tx.send(ViewerEvent::VoxelQueued {
-            request,
-            name,
-            handle,
-        });
-    } else {
-        let _ = tx.send(ViewerEvent::VoxelLoadError {
-            request,
-            error: format!(
-                "Unsupported voxel collision file '{}'; choose .voxel.json or .voxel.zip",
-                path.display()
-            ),
-        });
-    }
 }
 
 #[cfg(target_arch = "wasm32")]

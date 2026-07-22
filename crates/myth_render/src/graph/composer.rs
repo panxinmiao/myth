@@ -1597,6 +1597,16 @@ impl<'a> FrameComposer<'a> {
         #[cfg(feature = "3dgs")]
         let gaussian_workset_commit = self.ctx.gaussian_splatting_pass.workset_commit_handle();
         #[cfg(feature = "3dgs")]
+        let gaussian_pick_sample = is_high_fidelity
+            .then(|| {
+                self.ctx.gaussian_splatting_pass.begin_visual_pick_sample(
+                    self.ctx.extracted_scene.scene_id,
+                    &self.ctx.camera,
+                    glam::UVec2::new(self.frame_config.width, self.frame_config.height),
+                )
+            })
+            .flatten();
+        #[cfg(feature = "3dgs")]
         let mut gaussian_residency_attempt =
             Some(self.ctx.gaussian_splatting_pass.begin_residency_attempt(
                 self.ctx.resource_manager.frame_index(),
@@ -1627,6 +1637,7 @@ impl<'a> FrameComposer<'a> {
                 &self.ctx.wgpu_ctx.device,
                 &attempt.view(),
                 self.ctx.resource_manager.frame_index(),
+                gaussian_pick_sample.as_ref(),
             );
             if let Some(extract) = extract {
                 gaussian_workset_submission = extract.workset_submission();
@@ -2721,6 +2732,7 @@ impl<'a> FrameComposer<'a> {
                                     snapshot,
                                     active_color,
                                     opaque_out.active_depth,
+                                    scene_depth,
                                 );
                             });
                         }
@@ -3086,10 +3098,21 @@ impl<'a> FrameComposer<'a> {
                     failure => {
                         let reason = classify_surface_acquisition_failure(&failure)
                             .expect("successful surface acquisition entered the failure branch");
-                        if matches!(reason, RdgSurfaceAcquireFailure::Outdated)
-                            && let Some(config) = &self.ctx.wgpu_ctx.config
-                        {
-                            surface.configure(&self.ctx.wgpu_ctx.device, config);
+                        match reason {
+                            RdgSurfaceAcquireFailure::Outdated => {
+                                if let Some(config) = &self.ctx.wgpu_ctx.config {
+                                    surface.configure(&self.ctx.wgpu_ctx.device, config);
+                                }
+                            }
+                            RdgSurfaceAcquireFailure::Lost => {
+                                // Surface recreation needs the frontend-owned window handle.
+                                // Publish a lock-free request for AppRunner to service before
+                                // the next frame rather than retrying this dead surface forever.
+                                self.ctx.wgpu_ctx.request_surface_recreation();
+                            }
+                            RdgSurfaceAcquireFailure::Timeout
+                            | RdgSurfaceAcquireFailure::Occluded
+                            | RdgSurfaceAcquireFailure::Validation => {}
                         }
                         if rdg_diagnostics.mark_surface_acquisition_failed(reason) {
                             match reason {
@@ -3620,7 +3643,7 @@ impl<'a> FrameComposer<'a> {
                     device: &self.ctx.wgpu_ctx.device,
                     pipeline_cache: self.ctx.pipeline_cache,
                     prepared_bind_groups: &graph.storage.prepared_bind_groups,
-                    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+                    #[cfg(feature = "3dgs")]
                     frame_owners: graph.storage.frame_owner_resolver(),
                     mipmap_generator: &*mipmap_generator,
                     mipmap_requests: MipmapRequestResolver::new(&graph.storage.mipmap_batches),
@@ -3694,6 +3717,10 @@ impl<'a> FrameComposer<'a> {
             #[cfg(feature = "3dgs")]
             gaussian_workset_commit.commit(gaussian_workset_submission);
             rdg_diagnostics.mark_queue_submitted();
+            #[cfg(feature = "3dgs")]
+            if let Some(sample) = gaussian_pick_sample {
+                sample.map_after_submit();
+            }
             #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
             if let Some(sample) = gaussian_visible_sample.as_ref() {
                 sample.map_after_submit();

@@ -37,6 +37,8 @@ impl GaussianFrameBatchId {
 pub(crate) struct GaussianFrameCloud {
     pub(crate) handle: GaussianCloudHandle,
     pub(crate) version: u32,
+    /// Identity of the exact `AssetStorage` allocation retained by `asset`.
+    pub(crate) identity: u64,
     pub(crate) batched: bool,
     pub(crate) fully_resident: bool,
     pub(crate) asset: Arc<GaussianAsset>,
@@ -172,6 +174,7 @@ mod tests {
             vec![GaussianFrameCloud {
                 handle,
                 version: 7,
+                identity: 11,
                 batched: false,
                 fully_resident: false,
                 asset,
@@ -210,6 +213,7 @@ mod tests {
                     vec![GaussianFrameCloud {
                         handle,
                         version: 7,
+                        identity: 11,
                         batched: false,
                         fully_resident: false,
                         asset: retained.clone(),

@@ -139,6 +139,14 @@ Myth 没有 SOG 特有的 100 万或 50 万 splat 上限。加载点数与单帧
 
 统计中的 source bytes 不包括输入 archive、图像解码峰值、allocator slack 或逐视图 transient workset。
 
+应用可以用一个入口同时切换这些 Gaussian 预算：
+
+```rust
+engine.apply_gaussian_runtime_preset(GaussianRuntimePreset::Performance);
+```
+
+`Performance`、`Balanced` 和 `Quality` 是平台感知的起点；它们只重置 Gaussian 相关策略，不修改其他 renderer 设置。需要精细控制时，仍可在应用 preset 后覆盖上述低层配置。
+
 ## 5. Streamed SOG
 
 `lod-meta.json` 是真正的 out-of-core 入口，而不是“递归下载全部静态 SOG”。Myth 支持正式 v1 manifest，并兼容当前 SuperSplat 预发布 manifest。
@@ -208,6 +216,46 @@ collision ready 后：
 - `R` 返回最后一次成功 spawn；
 - `Escape` 释放 pointer capture。
 
+### 场景射线查询
+
+`Scene::raycast` 对 CPU 可访问的静态 triangle mesh 提供场景权威查询：
+
+```rust
+let outcome = scene.raycast(
+    world_ray,
+    &engine.assets,
+    SceneRaycastOptions::default(),
+);
+if let Some(hit) = outcome.hit {
+    println!("hit {:?} at {:?}", hit.node, hit.world_position);
+}
+```
+
+查询使用 Scene 缓存的 world transform；编辑 transform 后应先调用 `scene.update_matrix_world()`。结果会同时返回 `limitations`。skinned、morphed、非 triangle topology 或缺少 CPU 数据的 geometry 不会被静默当作精确 miss；可通过 `allow_bounds` 明确允许 bounds fallback。这个 CPU 查询不覆盖 Gaussian，画面中的 Gaussian 应使用下面的异步拾取。
+
+### 异步画面拾取
+
+启用 `3dgs` 后，可以对后续某个提交画面发起非阻塞拾取。请求按 FIFO 处理，每个合格 view 最多推进一个请求：
+
+```rust,ignore
+let request = engine.request_visual_pick(
+    myth::math::UVec2::new(pixel_x, pixel_y),
+    VisualPickOptions::default(),
+)?;
+
+match engine.try_resolve_visual_pick(request)? {
+    VisualPickStatus::Pending => {}
+    VisualPickStatus::Ready(result) => {
+        if let Some(hit) = result.hit {
+            println!("hit {:?} at {:?}", hit.node, hit.world_position);
+        }
+    }
+    _ => {}
+}
+```
+
+坐标使用渲染目标的物理像素，原点在左上角；Web UI 需要先按 canvas 的实际 backing-size 将 CSS 坐标换算为物理像素。结果描述已提交画面中的可见位置，不代表该位置可行走；Walk 仍使用 voxel collision。当前 coverage 包含 `VisualPickCoverage::GAUSSIAN`，但不包含 opaque mesh；默认 alpha threshold 为 `0.3`，因此 `hit: None` 既不排除同一像素上的 opaque mesh，也不排除低于阈值但仍可见的 Gaussian。调用方应持续轮询结果，或在放弃请求时调用 `cancel_visual_pick`。
+
 ## 8. Web 资产与部署
 
 Web Viewer 可以通过 URL fragment 指定画面与碰撞资产：
@@ -234,7 +282,7 @@ Web Viewer 可以通过 URL fragment 指定画面与碰撞资产：
 - 跨 linear/sRGB 工作集没有完整的全局透明排序。
 - SPZ degree 4 的最高 SH band 暂不渲染。
 - Point-and-Go 不执行寻路。
-- relighting 和通用 Gaussian picking 尚未包含在当前公共运行时中。
+- relighting 尚未包含在当前公共运行时中；画面拾取目前只覆盖 Gaussian，不返回 opaque mesh hit。
 
 ## 相关文档
 

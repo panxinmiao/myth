@@ -846,6 +846,51 @@ impl GaussianStreamManager {
         unsettled
     }
 
+    /// Cancels and evicts every unprotected request/cache entry immediately.
+    /// Bootstrap chunks and currently referenced worksets remain resident.
+    pub(crate) fn handle_memory_pressure(&self) -> (u64, u64) {
+        let mut state = self.state.lock();
+        let mut cancelled = 0_u64;
+        let mut evicted_bytes = 0_u64;
+        for source in state.sources.values_mut() {
+            let mut cache_changed = false;
+            for record in source.chunks.values_mut() {
+                if record.bootstrap || record.references > 0 {
+                    continue;
+                }
+                match &record.status {
+                    ChunkStatus::Loading { cancellation, .. } => {
+                        cancellation.cancel();
+                        cancelled = cancelled.saturating_add(1);
+                        source.cancelled_requests = source.cancelled_requests.saturating_add(1);
+                        record.request_generation = record.request_generation.saturating_add(1);
+                        record.status = ChunkStatus::Absent;
+                        record.attempts = 0;
+                    }
+                    ChunkStatus::Ready { payload, .. } => {
+                        let bytes = payload.resident_bytes;
+                        evicted_bytes = evicted_bytes.saturating_add(bytes);
+                        source.cache_bytes = source.cache_bytes.saturating_sub(bytes);
+                        source.evictions = source.evictions.saturating_add(1);
+                        record.status = ChunkStatus::Absent;
+                        record.attempts = 0;
+                        cache_changed = true;
+                    }
+                    ChunkStatus::Queued | ChunkStatus::RetryAt(_) | ChunkStatus::Failed => {
+                        record.status = ChunkStatus::Absent;
+                        record.attempts = 0;
+                    }
+                    ChunkStatus::Absent => {}
+                }
+            }
+            if cache_changed {
+                source.cache_revision = source.cache_revision.saturating_add(1);
+                source.invalidate_snapshot();
+            }
+        }
+        (cancelled, evicted_bytes)
+    }
+
     pub(crate) fn submit_demands(
         &self,
         handle: GaussianCloudHandle,

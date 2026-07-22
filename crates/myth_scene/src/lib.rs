@@ -15,22 +15,48 @@ pub mod mutation;
 pub mod node;
 pub mod node_editor;
 pub mod scene;
+pub mod scene_hit;
 pub mod skeleton;
 pub mod transform_system;
 
 // Re-exports from dependencies
 pub use myth_core::{NodeHandle, SkeletonKey, Transform};
 
-/// Trait for resolving a geometry handle to its local-space bounding box.
+/// A retained geometry allocation observed through [`GeometryQuery`].
+///
+/// Keeping the `Arc` alongside its version and allocation identity lets scene
+/// queries finish without holding an asset-store lock and lets consumers
+/// reject results produced from an allocation that has since been replaced.
+#[derive(Debug, Clone)]
+pub struct GeometrySnapshot {
+    pub geometry: std::sync::Arc<myth_resources::Geometry>,
+    pub version: u32,
+    pub identity: u64,
+}
+
+/// Trait for resolving geometry data without coupling `myth_scene` to an asset
+/// storage implementation.
 ///
 /// Implement this on your asset storage type (e.g. `AssetServer`) so that
-/// [`Scene::subtree_world_bounds`] can compute world-space bounds without
-/// depending on the asset crate directly.
+/// [`Scene::subtree_world_bounds`] and [`Scene::raycast`] can query geometry
+/// without depending on the asset crate directly.
 pub trait GeometryQuery {
     fn get_geometry_bbox(
         &self,
         handle: myth_resources::GeometryHandle,
     ) -> Option<myth_resources::BoundingBox>;
+
+    /// Retains the exact CPU geometry allocation currently associated with a
+    /// handle, if the provider exposes CPU-readable geometry.
+    ///
+    /// The default preserves compatibility with bounds-only providers.
+    #[inline]
+    fn get_geometry_snapshot(
+        &self,
+        _handle: myth_resources::GeometryHandle,
+    ) -> Option<GeometrySnapshot> {
+        None
+    }
 }
 
 // Re-exports from this crate
@@ -48,5 +74,9 @@ pub use mutation::{
 pub use node::Node;
 pub use node_editor::NodeEditor;
 pub use scene::{CallbackLogic, NodeBuilder, Scene, SceneLogic, SplitPrimitiveTag};
+pub use scene_hit::{
+    SceneHit, SceneHitDomain, SceneHitQuality, SceneHitSource, SceneRaycastLimitations,
+    SceneRaycastOptions, SceneRaycastOutcome,
+};
 pub use skeleton::{BindMode, Skeleton, SkinBinding};
 pub use transform_system::TransformUpdateStats;

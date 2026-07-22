@@ -16,11 +16,13 @@
 //! instance bounds. Source pages remain independently resident and instances
 //! retain their own transforms and appearance settings during preprocess.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(any(test, feature = "3dgs-sog"))]
 use glam::Vec3;
-use glam::{Mat4, Vec3A};
+use glam::{Mat4, UVec2, Vec2, Vec3A, Vec4};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 #[cfg(feature = "3dgs-sog")]
@@ -30,7 +32,6 @@ use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::{CommonSampler, GlobalStateKey, Tracked};
 use crate::graph::composer::GraphBuilderContext;
 use crate::graph::core::gaussian::{GaussianFrameBatchId, GaussianFrameCloud};
-#[cfg(feature = "rdg_bench_support")]
 use crate::graph::core::graph::FrameOwnerId;
 use crate::graph::core::{
     BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RawBufferBinding,
@@ -60,6 +61,10 @@ use crate::settings::GaussianVisibleWorksetDiagnostics;
 use crate::settings::{
     GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
 };
+use crate::visual_picker::{
+    VisualPickCoverage, VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickResult,
+    VisualPickStatus,
+};
 use myth_assets::AssetServer;
 #[cfg(feature = "3dgs-sog")]
 use myth_assets::gaussian_stream::{
@@ -79,9 +84,9 @@ use myth_resources::gaussian_splat::{
     GaussianSourcePageKey, GaussianSplat, Splat2D,
 };
 use myth_resources::image::ColorSpace;
-#[cfg(feature = "3dgs-sog")]
-use myth_scene::NodeHandle;
-use myth_scene::RenderCamera;
+use myth_scene::{
+    NodeHandle, RenderCamera, Scene, SceneHit, SceneHitDomain, SceneHitQuality, SceneHitSource,
+};
 
 const PREPROCESS_WG_SIZE: u32 = 256;
 
@@ -115,6 +120,11 @@ const SPLAT_VERTEX_COUNT: u32 = 4;
 const BATCHED_STATIC_PAGE_ID: GaussianPageId = GaussianPageId::new(u32::MAX);
 const SORT_DISPATCH_INDIRECT_OFFSET: u64 = std::mem::size_of::<[u32; 3]>() as u64;
 const GS_ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const GS_PICK_ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
+const GS_PICK_READBACK_SLOTS: usize = 4;
+static NEXT_GAUSSIAN_PICKER_ID: AtomicU64 = AtomicU64::new(1);
+const GS_PICK_READBACK_BYTES_PER_ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+const GS_PICK_READBACK_SIZE: u64 = GS_PICK_READBACK_BYTES_PER_ROW as u64;
 
 #[cfg(feature = "3dgs-sog")]
 const STREAMED_EVALUATION_INTERVAL_FRAMES: u64 = 10;
@@ -141,12 +151,22 @@ struct GpuRenderSettings {
     scene_extent: f32,
     color_space_flag: u32,
     opacity_compensation: f32,
-    _pad0: u32,
+    pick_token: u32,
     active_splat_capacity: u32,
     total_splats: u32,
     _pad1: [u32; 2],
     model_matrix: [f32; 16],
     model_inv_matrix: [f32; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuPickSettings {
+    pixel_ndc: [f32; 2],
+    viewport_size: [f32; 2],
+    alpha_threshold: f32,
+    _pad0: u32,
+    physical_pixel: [u32; 2],
 }
 
 /// Per-instance, per-frame selection for one immutable source page.
@@ -199,6 +219,12 @@ struct GaussianRenderPipelineKey {
     shader_identity: u64,
     depth_format: wgpu::TextureFormat,
     msaa_samples: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianPickPipelineKey {
+    shader_identity: u64,
+    depth_format: wgpu::TextureFormat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1267,7 +1293,9 @@ struct GaussianSortPipelines {
 struct GaussianInstancePlan {
     workset_index: u32,
     asset_index: u32,
+    node_handle: NodeHandle,
     handle: GaussianCloudHandle,
+    pick_token: u32,
     num_points: u32,
     active_capacity: u32,
     page_plan_start: u32,
@@ -1453,6 +1481,296 @@ pub(crate) struct GaussianWorksetSubmission {
     next_budget_scales: [f32; 2],
     #[cfg(feature = "3dgs-sog")]
     budget_scale_update_mask: u8,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianPickRequest {
+    id: VisualPickRequestId,
+    pixel: UVec2,
+    options: VisualPickOptions,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianPickProvenance {
+    node: NodeHandle,
+    cloud: GaussianCloudHandle,
+    version: u32,
+    identity: u64,
+    source_identity: u64,
+    model_signature: [u32; 16],
+}
+
+#[derive(Clone, Copy)]
+struct GaussianRawVisualHit {
+    hit: SceneHit,
+    scene_id: u32,
+    model_signature: [u32; 16],
+}
+
+enum GaussianPickLifecycle {
+    Queued,
+    InFlight,
+    Ready(Result<Option<GaussianRawVisualHit>, VisualPickError>),
+}
+
+struct GaussianPickReadbackSlot {
+    buffer: wgpu::Buffer,
+    encoded: bool,
+}
+
+struct GaussianPickerState {
+    epoch: u64,
+    next_serial: u64,
+    requests: FxHashMap<VisualPickRequestId, GaussianPickLifecycle>,
+    queued: VecDeque<GaussianPickRequest>,
+    available: Vec<GaussianPickReadbackSlot>,
+    slot_count: usize,
+}
+
+impl Default for GaussianPickerState {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            next_serial: 1,
+            requests: FxHashMap::default(),
+            queued: VecDeque::new(),
+            available: Vec::new(),
+            slot_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GaussianPickFrame {
+    scene_id: u32,
+    viewport: UVec2,
+    pixel_ndc: Vec2,
+    inverse_view_projection: Mat4,
+    ray_origin: Vec3A,
+    preflight_error: Option<VisualPickError>,
+}
+
+struct GaussianPickSampleInner {
+    state: Arc<Mutex<GaussianPickerState>>,
+    pending_count: Arc<AtomicUsize>,
+    request: GaussianPickRequest,
+    frame: GaussianPickFrame,
+    slot: Mutex<Option<GaussianPickReadbackSlot>>,
+    provenance: Mutex<Vec<GaussianPickProvenance>>,
+}
+
+impl Drop for GaussianPickSampleInner {
+    fn drop(&mut self) {
+        let Some(mut slot) = self.slot.get_mut().take() else {
+            return;
+        };
+        slot.encoded = false;
+        let mut state = self.state.lock();
+        if matches!(
+            state.requests.get(&self.request.id),
+            Some(GaussianPickLifecycle::InFlight)
+        ) {
+            state
+                .requests
+                .insert(self.request.id, GaussianPickLifecycle::Queued);
+            state.queued.push_front(self.request);
+            self.pending_count.fetch_add(1, Ordering::Release);
+        }
+        state.available.push(slot);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct GaussianPickSample {
+    inner: Arc<GaussianPickSampleInner>,
+}
+
+impl GaussianPickSample {
+    fn register_instance(&self, provenance: GaussianPickProvenance) -> u32 {
+        if self.inner.frame.preflight_error.is_some() {
+            return 0;
+        }
+        let mut entries = self.inner.provenance.lock();
+        let token = u32::try_from(entries.len() + 1)
+            .expect("Gaussian visual-pick instance count exceeds u32");
+        entries.push(provenance);
+        token
+    }
+
+    fn has_provenance(&self) -> bool {
+        self.inner.frame.preflight_error.is_none() && !self.inner.provenance.lock().is_empty()
+    }
+
+    fn settings(&self) -> GpuPickSettings {
+        GpuPickSettings {
+            pixel_ndc: self.inner.frame.pixel_ndc.to_array(),
+            viewport_size: self.inner.frame.viewport.as_vec2().to_array(),
+            alpha_threshold: self.inner.request.options.alpha_threshold.max(1.0 / 255.0),
+            _pad0: 0,
+            physical_pixel: self.inner.request.pixel.to_array(),
+        }
+    }
+
+    fn encode(
+        &self,
+        ctx: &ExecuteContext,
+        encoder: &mut wgpu::CommandEncoder,
+        pick_texture: TextureNodeId,
+    ) {
+        let mut slot = self.inner.slot.lock();
+        let slot = slot
+            .as_mut()
+            .expect("Gaussian visual-pick sample was mapped before execute");
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: ctx.get_texture(pick_texture),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &slot.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(GS_PICK_READBACK_BYTES_PER_ROW),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        slot.encoded = true;
+    }
+
+    pub(crate) fn map_after_submit(&self) {
+        let Some(mut slot) = self.inner.slot.lock().take() else {
+            return;
+        };
+        if let Some(error) = self.inner.frame.preflight_error {
+            slot.encoded = false;
+            self.publish(Err(error), Some(slot));
+            return;
+        }
+        if !slot.encoded {
+            self.publish(Ok(None), Some(slot));
+            return;
+        }
+
+        slot.encoded = false;
+        let inner = Arc::clone(&self.inner);
+        let readback = slot.buffer.clone();
+        readback
+            .slice(0..std::mem::size_of::<[u32; 2]>() as u64)
+            .map_async(wgpu::MapMode::Read, move |map_result| {
+                if map_result.is_err() {
+                    let mut state = inner.state.lock();
+                    if matches!(
+                        state.requests.get(&inner.request.id),
+                        Some(GaussianPickLifecycle::InFlight)
+                    ) {
+                        state.requests.insert(
+                            inner.request.id,
+                            GaussianPickLifecycle::Ready(Err(VisualPickError::ReadbackFailed)),
+                        );
+                    }
+                    state.slot_count = state.slot_count.saturating_sub(1);
+                    return;
+                }
+
+                let mapped = slot
+                    .buffer
+                    .slice(0..std::mem::size_of::<[u32; 2]>() as u64)
+                    .get_mapped_range();
+                let words = bytemuck::cast_slice::<u8, u32>(&mapped);
+                let resolved = resolve_gaussian_pick(&inner, words[0], f32::from_bits(words[1]));
+                drop(mapped);
+                slot.buffer.unmap();
+
+                let mut state = inner.state.lock();
+                if matches!(
+                    state.requests.get(&inner.request.id),
+                    Some(GaussianPickLifecycle::InFlight)
+                ) {
+                    state
+                        .requests
+                        .insert(inner.request.id, GaussianPickLifecycle::Ready(resolved));
+                }
+                state.available.push(slot);
+            });
+    }
+
+    fn publish(
+        &self,
+        result: Result<Option<GaussianRawVisualHit>, VisualPickError>,
+        slot: Option<GaussianPickReadbackSlot>,
+    ) {
+        let mut state = self.inner.state.lock();
+        if matches!(
+            state.requests.get(&self.inner.request.id),
+            Some(GaussianPickLifecycle::InFlight)
+        ) {
+            state
+                .requests
+                .insert(self.inner.request.id, GaussianPickLifecycle::Ready(result));
+        }
+        if let Some(slot) = slot {
+            state.available.push(slot);
+        }
+    }
+}
+
+fn resolve_gaussian_pick(
+    inner: &GaussianPickSampleInner,
+    token: u32,
+    depth: f32,
+) -> Result<Option<GaussianRawVisualHit>, VisualPickError> {
+    if token == 0 {
+        return Ok(None);
+    }
+    if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
+        return Err(VisualPickError::ReadbackFailed);
+    }
+    let provenance = inner
+        .provenance
+        .lock()
+        .get(token.saturating_sub(1) as usize)
+        .copied()
+        .ok_or(VisualPickError::ReadbackFailed)?;
+    let homogeneous = inner.frame.inverse_view_projection
+        * Vec4::new(inner.frame.pixel_ndc.x, inner.frame.pixel_ndc.y, depth, 1.0);
+    if !homogeneous.is_finite() || homogeneous.w.abs() <= f32::EPSILON {
+        return Err(VisualPickError::ReadbackFailed);
+    }
+    let world_position = homogeneous.truncate() / homogeneous.w;
+    if !world_position.is_finite() {
+        return Err(VisualPickError::ReadbackFailed);
+    }
+    let distance = (Vec3A::from(world_position) - inner.frame.ray_origin).length();
+    if !distance.is_finite() {
+        return Err(VisualPickError::ReadbackFailed);
+    }
+
+    Ok(Some(GaussianRawVisualHit {
+        hit: SceneHit {
+            node: provenance.node,
+            world_position,
+            world_normal: None,
+            distance,
+            domain: SceneHitDomain::Gaussian,
+            source: SceneHitSource::Gaussian {
+                cloud: provenance.cloud,
+                version: provenance.version,
+                identity: provenance.identity,
+                source_identity: provenance.source_identity,
+            },
+            quality: SceneHitQuality::RenderedDepthApproximation,
+        },
+        scene_id: inner.frame.scene_id,
+        model_signature: provenance.model_signature,
+    }))
 }
 
 #[derive(Debug, Default)]
@@ -1783,6 +2101,7 @@ pub(crate) struct GaussianExtract {
     sort_config: GaussianSortConfig,
     page_dispatch_stride: u64,
     workset_submission: GaussianWorksetSubmission,
+    pick_sample: Option<GaussianPickSample>,
     #[cfg(feature = "rdg_bench_support")]
     visible_sample: Option<GaussianVisibleReadbackSample>,
 }
@@ -1816,6 +2135,12 @@ impl GaussianExtract {
 }
 
 #[derive(Clone, Copy)]
+struct GaussianPickSnapshot {
+    sample: FrameOwnerId<GaussianPickSample>,
+    settings: GpuPickSettings,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct GaussianSnapshot<'a> {
     batch: GaussianFrameBatchId,
     worksets: &'a [GaussianViewWorksetPlan],
@@ -1825,6 +2150,7 @@ pub(crate) struct GaussianSnapshot<'a> {
     sort_config: GaussianSortConfig,
     page_dispatch_stride: u64,
     global_state_key: GlobalStateKey,
+    pick_sample: Option<GaussianPickSnapshot>,
     #[cfg(feature = "rdg_bench_support")]
     visible_sample: Option<FrameOwnerId<GaussianVisibleReadbackSample>>,
 }
@@ -1881,6 +2207,12 @@ struct GaussianViewWorksetRenderState {
     render_bg: Option<PreparedBindGroupId>,
 }
 
+#[derive(Clone, Copy)]
+struct GaussianViewWorksetPickState {
+    buffers: GaussianViewWorksetBuffers,
+    pick_bg: Option<PreparedBindGroupId>,
+}
+
 struct GaussianComputeResources {
     preprocess_pipelines: [Option<ComputePipelineId>; 3],
     preprocess_pipeline_keys: [Option<GaussianPreprocessPipelineKey>; 3],
@@ -1899,6 +2231,315 @@ struct GaussianRenderResources {
     render_layout: Option<Tracked<wgpu::BindGroupLayout>>,
 }
 
+struct GaussianPickResources {
+    pipeline: Option<RenderPipelineId>,
+    pipeline_key: Option<GaussianPickPipelineKey>,
+    layout: Option<Tracked<wgpu::BindGroupLayout>>,
+}
+
+struct GaussianVisualPicker {
+    identity: u64,
+    resources: GaussianPickResources,
+    state: Arc<Mutex<GaussianPickerState>>,
+    pending_count: Arc<AtomicUsize>,
+}
+
+impl Default for GaussianVisualPicker {
+    fn default() -> Self {
+        let identity = NEXT_GAUSSIAN_PICKER_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("Gaussian visual-picker identity space exhausted");
+        Self {
+            identity,
+            resources: GaussianPickResources {
+                pipeline: None,
+                pipeline_key: None,
+                layout: None,
+            },
+            state: Arc::new(Mutex::new(GaussianPickerState::default())),
+            pending_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl GaussianVisualPicker {
+    fn request(
+        &self,
+        device: &wgpu::Device,
+        pixel: UVec2,
+        viewport: UVec2,
+        options: VisualPickOptions,
+    ) -> Result<VisualPickRequestId, VisualPickError> {
+        options.validate()?;
+        if viewport.x == 0 || viewport.y == 0 || pixel.x >= viewport.x || pixel.y >= viewport.y {
+            return Err(VisualPickError::InvalidPixel);
+        }
+
+        let mut state = self.state.lock();
+        if state.requests.len() >= GS_PICK_READBACK_SLOTS {
+            return Err(VisualPickError::QueueFull);
+        }
+        while state.slot_count < GS_PICK_READBACK_SLOTS {
+            state.available.push(GaussianPickReadbackSlot {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Gaussian Visual Pick Readback"),
+                    size: GS_PICK_READBACK_SIZE,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                encoded: false,
+            });
+            state.slot_count += 1;
+        }
+
+        let id = VisualPickRequestId {
+            picker: self.identity,
+            epoch: state.epoch,
+            serial: state.next_serial,
+        };
+        state.next_serial = state
+            .next_serial
+            .checked_add(1)
+            .expect("visual-pick request identity space exhausted");
+        let request = GaussianPickRequest { id, pixel, options };
+        state.requests.insert(id, GaussianPickLifecycle::Queued);
+        state.queued.push_back(request);
+        self.pending_count.fetch_add(1, Ordering::Release);
+        Ok(id)
+    }
+
+    fn begin_sample(
+        &self,
+        scene_id: u32,
+        camera: &RenderCamera,
+        viewport: UVec2,
+    ) -> Option<GaussianPickSample> {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let (request, slot) = {
+            let mut state = self.state.lock();
+            if state.available.is_empty() || state.queued.is_empty() {
+                return None;
+            }
+            let request = state
+                .queued
+                .pop_front()
+                .expect("non-empty Gaussian visual-pick queue lost its front");
+            let slot = state
+                .available
+                .pop()
+                .expect("available Gaussian visual-pick slot vanished");
+            state
+                .requests
+                .insert(request.id, GaussianPickLifecycle::InFlight);
+            let previous = self.pending_count.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(
+                previous > 0,
+                "Gaussian visual-pick pending count underflowed"
+            );
+            (request, slot)
+        };
+
+        let invalid_pixel = viewport.x == 0
+            || viewport.y == 0
+            || request.pixel.x >= viewport.x
+            || request.pixel.y >= viewport.y;
+        let pixel_ndc = if invalid_pixel {
+            Vec2::ZERO
+        } else {
+            Vec2::new(
+                (request.pixel.x as f32 + 0.5) * 2.0 / viewport.x as f32 - 1.0,
+                1.0 - (request.pixel.y as f32 + 0.5) * 2.0 / viewport.y as f32,
+            )
+        };
+        let inverse_view_projection = camera.view_projection_matrix.inverse();
+        let near_point = unproject_pick_point(inverse_view_projection, pixel_ndc, 1.0);
+        let perspective = camera.projection_matrix.w_axis.w.abs() <= f32::EPSILON;
+        let ray_origin = if perspective {
+            Some(camera.position)
+        } else {
+            near_point
+        };
+        let preflight_error = if invalid_pixel {
+            Some(VisualPickError::InvalidPixel)
+        } else if !inverse_view_projection.is_finite() || ray_origin.is_none() {
+            Some(VisualPickError::RendererUnavailable)
+        } else {
+            None
+        };
+
+        Some(GaussianPickSample {
+            inner: Arc::new(GaussianPickSampleInner {
+                state: Arc::clone(&self.state),
+                pending_count: Arc::clone(&self.pending_count),
+                request,
+                frame: GaussianPickFrame {
+                    scene_id,
+                    viewport,
+                    pixel_ndc,
+                    inverse_view_projection,
+                    ray_origin: ray_origin.unwrap_or(Vec3A::ZERO),
+                    preflight_error,
+                },
+                slot: Mutex::new(Some(slot)),
+                provenance: Mutex::new(Vec::new()),
+            }),
+        })
+    }
+
+    fn invalidate(&self) {
+        let mut state = self.state.lock();
+        let queued = state.queued.len();
+        state.queued.clear();
+        if queued > 0 {
+            let previous = self.pending_count.fetch_sub(queued, Ordering::AcqRel);
+            debug_assert!(
+                previous >= queued,
+                "Gaussian visual-pick pending count underflowed during invalidation"
+            );
+        }
+        state.requests.clear();
+        state.epoch = state
+            .epoch
+            .checked_add(1)
+            .expect("visual-pick generation space exhausted");
+        state.next_serial = 1;
+    }
+
+    fn cancel(&self, request: VisualPickRequestId) -> Result<(), VisualPickError> {
+        if request.picker != self.identity {
+            return Err(VisualPickError::UnknownRequest);
+        }
+        let mut state = self.state.lock();
+        if request.epoch != state.epoch {
+            return Err(VisualPickError::Stale);
+        }
+        let lifecycle = state
+            .requests
+            .remove(&request)
+            .ok_or(VisualPickError::UnknownRequest)?;
+        if matches!(lifecycle, GaussianPickLifecycle::Queued) {
+            let position = state
+                .queued
+                .iter()
+                .position(|queued| queued.id == request)
+                .expect("queued Gaussian visual-pick request lost its queue entry");
+            state.queued.remove(position);
+            let previous = self.pending_count.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(
+                previous > 0,
+                "Gaussian visual-pick pending count underflowed"
+            );
+        }
+        Ok(())
+    }
+
+    fn try_resolve(
+        &self,
+        request: VisualPickRequestId,
+        scene: &Scene,
+        assets: &AssetServer,
+    ) -> Result<VisualPickStatus, VisualPickError> {
+        if request.picker != self.identity {
+            return Err(VisualPickError::UnknownRequest);
+        }
+        let ready = {
+            let mut state = self.state.lock();
+            match state.requests.get(&request) {
+                None if request.epoch != state.epoch => {
+                    return Err(VisualPickError::Stale);
+                }
+                None => return Err(VisualPickError::UnknownRequest),
+                Some(GaussianPickLifecycle::Queued | GaussianPickLifecycle::InFlight) => {
+                    return Ok(VisualPickStatus::Pending);
+                }
+                Some(GaussianPickLifecycle::Ready(_)) => {}
+            }
+            match state
+                .requests
+                .remove(&request)
+                .expect("ready Gaussian visual-pick request vanished")
+            {
+                GaussianPickLifecycle::Ready(result) => result?,
+                GaussianPickLifecycle::Queued | GaussianPickLifecycle::InFlight => unreachable!(),
+            }
+        };
+
+        let Some(raw) = ready else {
+            return Ok(VisualPickStatus::Ready(VisualPickResult {
+                hit: None,
+                coverage: VisualPickCoverage::GAUSSIAN,
+            }));
+        };
+        validate_gaussian_pick(raw, scene, assets)?;
+        Ok(VisualPickStatus::Ready(VisualPickResult {
+            hit: Some(raw.hit),
+            coverage: VisualPickCoverage::GAUSSIAN,
+        }))
+    }
+}
+
+fn unproject_pick_point(inverse_view_projection: Mat4, ndc: Vec2, depth: f32) -> Option<Vec3A> {
+    let homogeneous = inverse_view_projection * Vec4::new(ndc.x, ndc.y, depth, 1.0);
+    if !homogeneous.is_finite() || homogeneous.w.abs() <= f32::EPSILON {
+        return None;
+    }
+    let point = homogeneous.truncate() / homogeneous.w;
+    point.is_finite().then(|| Vec3A::from(point))
+}
+
+fn validate_gaussian_pick(
+    raw: GaussianRawVisualHit,
+    scene: &Scene,
+    assets: &AssetServer,
+) -> Result<(), VisualPickError> {
+    if scene.id() != raw.scene_id {
+        return Err(VisualPickError::Stale);
+    }
+    let node = scene
+        .nodes
+        .get(raw.hit.node)
+        .ok_or(VisualPickError::Stale)?;
+    if !node.visible || scene.gaussian_cloud(raw.hit.node) != gaussian_hit_cloud(raw.hit) {
+        return Err(VisualPickError::Stale);
+    }
+    if matrix_signature(Mat4::from(*node.world_matrix())) != raw.model_signature {
+        return Err(VisualPickError::Stale);
+    }
+    let SceneHitSource::Gaussian {
+        cloud,
+        version,
+        identity,
+        source_identity,
+    } = raw.hit.source
+    else {
+        return Err(VisualPickError::Stale);
+    };
+    let (asset, current_version, current_identity) = assets
+        .gaussian_clouds
+        .get_entry_with_identity(cloud)
+        .ok_or(VisualPickError::Stale)?;
+    if current_version != version
+        || current_identity != identity
+        || asset.source_identity() != source_identity
+    {
+        return Err(VisualPickError::Stale);
+    }
+    Ok(())
+}
+
+fn gaussian_hit_cloud(hit: SceneHit) -> Option<GaussianCloudHandle> {
+    match hit.source {
+        SceneHitSource::Gaussian { cloud, .. } => Some(cloud),
+        _ => None,
+    }
+}
+
+fn matrix_signature(matrix: Mat4) -> [u32; 16] {
+    matrix.to_cols_array().map(f32::to_bits)
+}
+
 struct GaussianCompositeResources {
     pipeline: Option<RenderPipelineId>,
     pipeline_key: Option<GaussianCompositePipelineKey>,
@@ -1908,6 +2549,7 @@ struct GaussianCompositeResources {
 pub struct GaussianSplattingFeature {
     compute: GaussianComputeResources,
     render: GaussianRenderResources,
+    picker: GaussianVisualPicker,
     composite: GaussianCompositeResources,
     mixed_color_space_warned: bool,
     // Queue-submission transactional mailbox, not a parallel splat-work lock.
@@ -1967,6 +2609,7 @@ impl GaussianSplattingFeature {
                 pipeline_key: None,
                 render_layout: None,
             },
+            picker: GaussianVisualPicker::default(),
             composite: GaussianCompositeResources {
                 pipeline: None,
                 pipeline_key: None,
@@ -2029,6 +2672,7 @@ impl GaussianSplattingFeature {
         device: &wgpu::Device,
         residency: &GaussianRenderAttemptView<GaussianGpuPage>,
         frame_epoch: u64,
+        pick_sample: Option<&GaussianPickSample>,
     ) -> Option<GaussianExtract> {
         #[cfg(not(feature = "3dgs-sog"))]
         let _ = (residency, frame_epoch);
@@ -2089,7 +2733,9 @@ impl GaussianSplattingFeature {
             let asset_index = if let Some(&index) = asset_indices.get(&cloud_handle) {
                 index
             } else {
-                let Some((cloud, version)) = assets.gaussian_clouds.get_entry(cloud_handle) else {
+                let Some((cloud, version, identity)) =
+                    assets.gaussian_clouds.get_entry_with_identity(cloud_handle)
+                else {
                     continue;
                 };
                 if cloud.is_streaming_metadata() {
@@ -2108,6 +2754,7 @@ impl GaussianSplattingFeature {
                             // GPU replacement authority is the top-level
                             // AssetStorage generation, never cache_revision().
                             version,
+                            identity,
                             batched: false,
                             fully_resident: false,
                             asset: cloud.clone(),
@@ -2141,6 +2788,7 @@ impl GaussianSplattingFeature {
                     frame_assets.push(GaussianFrameCloud {
                         handle: cloud_handle,
                         version,
+                        identity,
                         batched,
                         fully_resident,
                         asset: cloud.clone(),
@@ -2203,7 +2851,9 @@ impl GaussianSplattingFeature {
                 plan: GaussianInstancePlan {
                     workset_index: 0,
                     asset_index,
+                    node_handle: instance.node_handle,
                     handle: cloud_handle,
+                    pick_token: 0,
                     num_points,
                     // Assigned from the complete compatibility workset.
                     active_capacity: 0,
@@ -2590,7 +3240,9 @@ impl GaussianSplattingFeature {
                     plan: GaussianInstancePlan {
                         workset_index: 0,
                         asset_index: pending.asset_index,
+                        node_handle: pending.key.node_handle,
                         handle: frame_cloud.handle,
+                        pick_token: 0,
                         num_points,
                         // Assigned from the complete compatibility workset.
                         active_capacity: 0,
@@ -2658,6 +3310,22 @@ impl GaussianSplattingFeature {
                 ordered.plan.color_space_flag,
             )
         });
+
+        if let Some(sample) = pick_sample {
+            for ordered in &mut ordered_plans {
+                let frame_cloud = &frame_assets[ordered.plan.asset_index as usize];
+                ordered.plan.pick_token = sample.register_instance(GaussianPickProvenance {
+                    node: ordered.plan.node_handle,
+                    cloud: frame_cloud.handle,
+                    version: frame_cloud.version,
+                    identity: frame_cloud.identity,
+                    source_identity: frame_cloud.asset.source_identity(),
+                    model_signature: matrix_signature(Mat4::from_cols_array(
+                        &ordered.plan.model_matrix,
+                    )),
+                });
+            }
+        }
 
         let mut compatibility_candidate_counts = [0_u64; 2];
         for ordered in &ordered_plans {
@@ -2962,6 +3630,9 @@ impl GaussianSplattingFeature {
                     .max(GPU_PAGE_DISPATCH_SIZE),
             ),
             workset_submission,
+            pick_sample: pick_sample
+                .filter(|sample| sample.has_provenance())
+                .cloned(),
             #[cfg(feature = "rdg_bench_support")]
             visible_sample,
         })
@@ -2980,6 +3651,13 @@ impl GaussianSplattingFeature {
         let worksets = ctx.graph.alloc_slice(&extract.worksets);
         let plans = ctx.graph.alloc_slice(&extract.plans);
         let page_plans = ctx.graph.alloc_slice(&extract.page_plans);
+        let pick_sample = extract.pick_sample.map(|sample| {
+            let settings = sample.settings();
+            GaussianPickSnapshot {
+                sample: ctx.graph.stage_owned_shared_state(sample),
+                settings,
+            }
+        });
         #[cfg(feature = "rdg_bench_support")]
         let visible_sample = extract
             .visible_sample
@@ -2993,6 +3671,7 @@ impl GaussianSplattingFeature {
             sort_config: extract.sort_config,
             page_dispatch_stride: extract.page_dispatch_stride,
             global_state_key,
+            pick_sample,
             #[cfg(feature = "rdg_bench_support")]
             visible_sample,
         }
@@ -3136,6 +3815,45 @@ impl GaussianSplattingFeature {
         }
     }
 
+    pub(crate) fn request_visual_pick(
+        &self,
+        device: &wgpu::Device,
+        pixel: UVec2,
+        viewport: UVec2,
+        options: VisualPickOptions,
+    ) -> Result<VisualPickRequestId, VisualPickError> {
+        self.picker.request(device, pixel, viewport, options)
+    }
+
+    pub(crate) fn begin_visual_pick_sample(
+        &self,
+        scene_id: u32,
+        camera: &RenderCamera,
+        viewport: UVec2,
+    ) -> Option<GaussianPickSample> {
+        self.picker.begin_sample(scene_id, camera, viewport)
+    }
+
+    pub(crate) fn try_resolve_visual_pick(
+        &self,
+        request: VisualPickRequestId,
+        scene: &Scene,
+        assets: &AssetServer,
+    ) -> Result<VisualPickStatus, VisualPickError> {
+        self.picker.try_resolve(request, scene, assets)
+    }
+
+    pub(crate) fn invalidate_visual_picks(&self) {
+        self.picker.invalidate();
+    }
+
+    pub(crate) fn cancel_visual_pick(
+        &self,
+        request: VisualPickRequestId,
+    ) -> Result<(), VisualPickError> {
+        self.picker.cancel(request)
+    }
+
     #[cfg(test)]
     pub(crate) fn cache_is_empty(&self) -> bool {
         self.compute
@@ -3157,9 +3875,24 @@ impl GaussianSplattingFeature {
             && self.render.pipeline.is_none()
             && self.render.pipeline_key.is_none()
             && self.render.render_layout.is_none()
+            && self.picker.resources.pipeline.is_none()
+            && self.picker.resources.pipeline_key.is_none()
+            && self.picker.resources.layout.is_none()
             && self.composite.pipeline.is_none()
             && self.composite.pipeline_key.is_none()
             && self.composite.composite_layout.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visual_picker_is_cold(&self) -> bool {
+        let state = self.picker.state.lock();
+        self.picker.resources.pipeline.is_none()
+            && self.picker.resources.pipeline_key.is_none()
+            && self.picker.resources.layout.is_none()
+            && self.picker.pending_count.load(Ordering::Acquire) == 0
+            && state.slot_count == 0
+            && state.requests.is_empty()
+            && state.queued.is_empty()
     }
 
     #[cfg(test)]
@@ -3877,7 +4610,7 @@ impl GaussianComputeResources {
             scene_extent: plan.scene_extent,
             color_space_flag: plan.color_space_flag,
             opacity_compensation: plan.opacity_compensation,
-            _pad0: 0,
+            pick_token: plan.pick_token,
             active_splat_capacity: plan.active_capacity,
             total_splats: plan.num_points,
             _pad1: [0; 2],
@@ -3985,6 +4718,98 @@ impl GaussianRenderResources {
         self.render_layout
             .as_ref()
             .expect("GS render layout missing after prepare")
+    }
+}
+
+impl GaussianPickResources {
+    fn ensure_pipeline(
+        &mut self,
+        ctx: &mut PrepareContext<'_>,
+        depth_format: wgpu::TextureFormat,
+    ) -> RenderPipelineId {
+        use crate::core::gpu::binding_layout::{storage_buffer, texture_2d, uniform_buffer};
+
+        let shader_options = ShaderCompilationOptions::default();
+        let source = ShaderSource::File("entry/utility/3dgs/gaussian_pick");
+        let shader_identity = ctx
+            .shader_manager
+            .pipeline_shader_hash(source, &shader_options);
+        let key = GaussianPickPipelineKey {
+            shader_identity,
+            depth_format,
+        };
+        if self.pipeline_key == Some(key)
+            && let Some(pipeline) = self.pipeline
+        {
+            return pipeline;
+        }
+
+        let layout = self.layout.get_or_insert_with(|| {
+            Tracked::new(
+                ctx.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("GS Visual Pick"),
+                        entries: &[
+                            storage_buffer(0, wgpu::ShaderStages::VERTEX, true),
+                            storage_buffer(1, wgpu::ShaderStages::VERTEX, true),
+                            uniform_buffer(
+                                2,
+                                wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                            ),
+                            texture_2d(
+                                3,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::TextureSampleType::Depth,
+                            ),
+                        ],
+                    }),
+            )
+        });
+        let (module, shader_hash) =
+            ctx.shader_manager
+                .get_or_compile(ctx.device, source, &shader_options);
+        let pipeline_layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("GS Visual Pick Pipeline Layout"),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+        let target = ColorTargetKey::from(wgpu::ColorTargetState {
+            format: GS_PICK_ID_FORMAT,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+        let canonical = FullscreenPipelineKey::fullscreen(
+            shader_hash,
+            smallvec::smallvec![target],
+            Some(DepthStencilKey::from(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            })),
+        )
+        .with_topology(wgpu::PrimitiveTopology::TriangleStrip);
+        let pipeline = ctx.pipeline_cache.get_or_create_fullscreen(
+            ctx.device,
+            module,
+            &pipeline_layout,
+            &canonical,
+            "GS Visual Pick Pipeline",
+        );
+        ctx.pipeline_cache
+            .register_render_layouts(pipeline, smallvec::smallvec![layout.clone()]);
+        self.pipeline = Some(pipeline);
+        self.pipeline_key = Some(key);
+        pipeline
+    }
+
+    fn layout(&self) -> &Tracked<wgpu::BindGroupLayout> {
+        self.layout
+            .as_ref()
+            .expect("GS visual-pick layout missing after prepare")
     }
 }
 
@@ -4096,10 +4921,12 @@ impl GaussianSplattingFeature {
         snapshot: GaussianSnapshot<'a>,
         active_color: TextureNodeId,
         active_depth: TextureNodeId,
+        scene_depth: TextureNodeId,
     ) -> TextureNodeId {
         let GaussianSplattingFeature {
             compute,
             render,
+            picker,
             composite,
             ..
         } = self;
@@ -4284,6 +5111,76 @@ impl GaussianSplattingFeature {
                 graph_buffers,
             )
         });
+
+        if let Some(pick) = snapshot.pick_sample {
+            let pick_color = ctx.graph.add_pass("GS_Visual_Pick", |builder| {
+                for &workset in workset_buffers {
+                    builder.read_buffer(workset.splat_buf);
+                    builder.read_buffer(workset.sort_indices_a_buf);
+                    builder.read_buffer(workset.draw_indirect_buf);
+                }
+                builder.read_texture(scene_depth);
+                let settings_buffer = builder.create_buffer(
+                    "GS_Pick_Settings",
+                    BufferDesc::new(
+                        std::mem::size_of::<GpuPickSettings>() as u64,
+                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    ),
+                );
+                let pick_color = builder.create_texture(
+                    "GS_Pick_ID",
+                    TextureDesc::new_2d(
+                        1,
+                        1,
+                        GS_PICK_ID_FORMAT,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    ),
+                );
+                let pick_depth = builder.create_texture(
+                    "GS_Pick_Depth",
+                    TextureDesc::new_2d(
+                        1,
+                        1,
+                        ctx.frame_config.depth_format,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    ),
+                );
+                let worksets = workset_buffers
+                    .iter()
+                    .copied()
+                    .map(|buffers| GaussianViewWorksetPickState {
+                        buffers,
+                        pick_bg: None,
+                    })
+                    .collect::<Vec<_>>();
+                let worksets = builder.graph.alloc_slice_mut(&worksets);
+                (
+                    GaussianPickPassNode {
+                        resources: &mut picker.resources,
+                        pipeline: None,
+                        depth_format: ctx.frame_config.depth_format,
+                        settings: pick.settings,
+                        settings_buffer,
+                        worksets,
+                        scene_depth,
+                        pick_color,
+                        pick_depth,
+                    },
+                    pick_color,
+                )
+            });
+            ctx.graph.add_pass("GS_Visual_Pick_Readback", |builder| {
+                builder.read_texture(pick_color);
+                builder.mark_side_effect();
+                (
+                    GaussianPickReadbackPassNode {
+                        sample: pick.sample,
+                        pick_color,
+                    },
+                    (),
+                )
+            });
+        }
 
         let gs_accumulation = ctx.graph.add_pass("GS_Render", |builder| {
             for &workset in workset_buffers {
@@ -4912,6 +5809,88 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
     }
 }
 
+struct GaussianPickPassNode<'a> {
+    resources: &'a mut GaussianPickResources,
+    pipeline: Option<RenderPipelineId>,
+    depth_format: wgpu::TextureFormat,
+    settings: GpuPickSettings,
+    settings_buffer: BufferNodeId,
+    worksets: &'a mut [GaussianViewWorksetPickState],
+    scene_depth: TextureNodeId,
+    pick_color: TextureNodeId,
+    pick_depth: TextureNodeId,
+}
+
+impl<'a> PassNode<'a> for GaussianPickPassNode<'a> {
+    fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
+        self.pipeline = Some(self.resources.ensure_pipeline(ctx, self.depth_format));
+        ctx.queue_writes.write_buffer(
+            ctx.views.get_buffer(self.settings_buffer),
+            0,
+            bytemuck::bytes_of(&self.settings),
+        );
+        let layout = self.resources.layout().clone();
+        for workset in self.worksets.iter_mut() {
+            workset.pick_bg = Some(
+                ctx.build_bind_group(&layout, Some("GS Visual Pick BG"))
+                    .bind_buffer(0, workset.buffers.splat_buf)
+                    .bind_buffer(1, workset.buffers.sort_indices_a_buf)
+                    .bind_buffer(2, self.settings_buffer)
+                    .bind_texture(3, self.scene_depth)
+                    .build(),
+            );
+        }
+    }
+
+    fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        let color_attachment = ctx
+            .get_color_attachment(
+                self.pick_color,
+                RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
+                None,
+            )
+            .expect("GS visual-pick color target missing");
+        let depth_attachment = ctx
+            .get_depth_stencil_attachment(self.pick_depth, 0.0)
+            .expect("GS visual-pick depth target missing");
+        let pipeline = ctx.pipeline_cache.get_render_pipeline(
+            self.pipeline
+                .expect("GS visual-pick pipeline missing after prepare"),
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("GS Visual Pick"),
+            color_attachments: &[Some(color_attachment)],
+            depth_stencil_attachment: Some(depth_attachment),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        for workset in self.worksets.iter() {
+            pass.set_bind_group(
+                0,
+                ctx.resolve_prepared_bind_group(
+                    workset.pick_bg.expect("GS visual-pick BG missing"),
+                ),
+                &[],
+            );
+            pass.draw_indirect(ctx.get_buffer(workset.buffers.draw_indirect_buf), 0);
+        }
+    }
+}
+
+struct GaussianPickReadbackPassNode {
+    sample: FrameOwnerId<GaussianPickSample>,
+    pick_color: TextureNodeId,
+}
+
+impl PassNode<'_> for GaussianPickReadbackPassNode {
+    fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        ctx.resolve_owned_shared_state(self.sample)
+            .encode(ctx, encoder, self.pick_color);
+    }
+}
+
 struct GaussianRenderPassNode<'a> {
     resources: &'a mut GaussianRenderResources,
     pipeline: Option<RenderPipelineId>,
@@ -5104,6 +6083,59 @@ mod tests {
                 eprintln!("skipping Gaussian sort GPU test: device request failed ({error})");
             })
             .ok()
+    }
+
+    #[test]
+    fn abandoned_pick_samples_do_not_exhaust_the_bounded_ring() {
+        pollster::block_on(async {
+            let Some((device, _queue)) = request_test_device().await else {
+                return;
+            };
+            let picker = GaussianVisualPicker::default();
+            let viewport = UVec2::new(8, 8);
+            let request = picker
+                .request(
+                    &device,
+                    UVec2::new(3, 4),
+                    viewport,
+                    VisualPickOptions::default(),
+                )
+                .expect("valid visual-pick request");
+            let mut camera = myth_scene::camera::Camera::new_perspective(45.0, 1.0, 0.1);
+            camera.update_view_projection(&glam::Affine3A::IDENTITY);
+            let camera = camera.extract_render_camera();
+            let mut storage = GraphStorage::new();
+            let arena = FrameArena::new();
+
+            for _ in 0..(GS_PICK_READBACK_SLOTS * 2) {
+                let sample = picker
+                    .begin_sample(1, &camera, viewport)
+                    .expect("an abandoned graph must requeue its visual-pick sample");
+                let composer_owner = sample.clone();
+                {
+                    let mut graph = RenderGraph::new(&mut storage, &arena);
+                    let _sample_id = graph.stage_owned_shared_state(sample);
+                }
+
+                {
+                    let state = picker.state.lock();
+                    assert_eq!(state.available.len(), GS_PICK_READBACK_SLOTS - 1);
+                    assert!(matches!(
+                        state.requests.get(&request),
+                        Some(GaussianPickLifecycle::InFlight)
+                    ));
+                }
+
+                drop(composer_owner);
+                let state = picker.state.lock();
+                assert_eq!(state.available.len(), GS_PICK_READBACK_SLOTS);
+                assert!(matches!(
+                    state.requests.get(&request),
+                    Some(GaussianPickLifecycle::Queued)
+                ));
+                assert_eq!(picker.pending_count.load(Ordering::Acquire), 1);
+            }
+        });
     }
 
     #[cfg(feature = "rdg_bench_support")]
@@ -5769,7 +6801,9 @@ mod tests {
         let plan = GaussianInstancePlan {
             workset_index: 0,
             asset_index: 0,
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
             handle: cloud_handle,
+            pick_token: 0,
             num_points: 1,
             active_capacity: 1,
             page_plan_start: 0,
@@ -5843,12 +6877,13 @@ mod tests {
                 sort_config,
                 page_dispatch_stride: 256,
                 global_state_key: GlobalStateKey::new(1, 1),
+                pick_sample: None,
                 #[cfg(feature = "rdg_bench_support")]
                 visible_sample: None,
             };
             let output = {
                 let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
-                feature.add_to_graph(&mut ctx, snapshot, active_color, active_depth)
+                feature.add_to_graph(&mut ctx, snapshot, active_color, active_depth, active_depth)
             };
             graph.add_pass("GS_Test_Root", |builder| {
                 builder.read_texture(output);

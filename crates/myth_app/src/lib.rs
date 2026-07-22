@@ -6,6 +6,9 @@
 
 pub mod app;
 pub mod engine;
+#[cfg(feature = "3dgs")]
+mod gaussian_runtime;
+mod lifecycle;
 pub mod orbit_controls;
 mod platform;
 #[cfg(feature = "3dgs-voxel")]
@@ -19,6 +22,14 @@ pub mod winit;
 
 pub use app::{AppHandler, DefaultHandler};
 pub use engine::{Engine, FrameState};
+#[cfg(feature = "3dgs")]
+pub use gaussian_runtime::GaussianRuntimePreset;
+pub use lifecycle::{AppLifecycleEvent, AppLifecycleGeneration, AppLifecycleState};
+#[cfg(feature = "3dgs")]
+pub use myth_render::{
+    VisualPickCoverage, VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickResult,
+    VisualPickStatus,
+};
 pub use orbit_controls::OrbitControls;
 #[cfg(feature = "3dgs-voxel")]
 pub use walk_controls::{

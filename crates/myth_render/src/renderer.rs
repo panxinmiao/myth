@@ -58,6 +58,10 @@ use crate::settings::{
 };
 #[cfg(feature = "3dgs")]
 use crate::settings::{GaussianResidencyStats, GaussianWorksetStats};
+#[cfg(feature = "3dgs")]
+use crate::visual_picker::{
+    VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickStatus,
+};
 
 #[inline]
 fn rdg_render_world_rebuild_reason(
@@ -451,6 +455,46 @@ impl Renderer {
         }
     }
 
+    /// Detaches the platform surface while preserving the GPU device and all
+    /// renderer-owned caches. Headless renderers are unaffected.
+    pub fn suspend_surface(&mut self) {
+        if let Some(state) = &mut self.context {
+            state.wgpu_ctx.suspend_surface();
+        }
+    }
+
+    /// Reattaches a platform surface after suspension without rebuilding the
+    /// renderer or GPU device.
+    pub fn resume_surface<W>(&mut self, window: W) -> Result<()>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
+        let state = self
+            .context
+            .as_mut()
+            .ok_or(myth_core::RenderError::NotInitialized)?;
+        state.wgpu_ctx.resume_surface(window)
+    }
+
+    /// Recreates a surface that the backend reported as lost.
+    ///
+    /// Returns `true` when recovery work was required. Frontends should call
+    /// this at a safe point before beginning the next frame.
+    pub fn recover_surface_if_needed<W>(&mut self, window: W) -> Result<bool>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
+        let state = self
+            .context
+            .as_mut()
+            .ok_or(myth_core::RenderError::NotInitialized)?;
+        if !state.wgpu_ctx.surface_recreation_required() {
+            return Ok(false);
+        }
+        state.wgpu_ctx.resume_surface(window)?;
+        Ok(true)
+    }
+
     /// Begins building a new frame for rendering.
     ///
     /// Returns a [`FrameComposer`] that provides a chainable API for
@@ -806,6 +850,78 @@ impl Renderer {
             .map(|state| state.gaussian_splatting_pass.workset_stats())
     }
 
+    /// Queues an asynchronous visual pick against a subsequent submitted view.
+    ///
+    /// `physical_pixel` uses the renderer target's top-left origin. The first
+    /// provider is the Gaussian runtime; the API remains scene-generic so mesh
+    /// and application providers can join the same contract later.
+    #[cfg(feature = "3dgs")]
+    pub fn request_visual_pick(
+        &self,
+        physical_pixel: glam::UVec2,
+        options: VisualPickOptions,
+    ) -> std::result::Result<VisualPickRequestId, VisualPickError> {
+        if !self.settings.path.supports_post_processing() {
+            return Err(VisualPickError::RendererUnavailable);
+        }
+        let state = self
+            .context
+            .as_ref()
+            .ok_or(VisualPickError::RendererUnavailable)?;
+        state.gaussian_splatting_pass.request_visual_pick(
+            &state.wgpu_ctx.device,
+            physical_pixel,
+            glam::UVec2::new(self.size.0, self.size.1),
+            options,
+        )
+    }
+
+    /// Polls a visual-pick request without blocking GPU progress.
+    ///
+    /// A ready result is consumed. Late results are validated against the
+    /// current scene node and exact Gaussian asset allocation before release.
+    #[cfg(feature = "3dgs")]
+    pub fn try_resolve_visual_pick(
+        &self,
+        request: VisualPickRequestId,
+        scene: &Scene,
+        assets: &AssetServer,
+    ) -> std::result::Result<VisualPickStatus, VisualPickError> {
+        let state = self
+            .context
+            .as_ref()
+            .ok_or(VisualPickError::RendererUnavailable)?;
+        state
+            .gaussian_splatting_pass
+            .try_resolve_visual_pick(request, scene, assets)
+    }
+
+    /// Cancels one queued, in-flight, or completed visual-pick request.
+    ///
+    /// Callers that abandon a request should cancel it so the bounded request
+    /// queue cannot be occupied by an unconsumed result.
+    #[cfg(feature = "3dgs")]
+    pub fn cancel_visual_pick(
+        &self,
+        request: VisualPickRequestId,
+    ) -> std::result::Result<(), VisualPickError> {
+        let state = self
+            .context
+            .as_ref()
+            .ok_or(VisualPickError::RendererUnavailable)?;
+        state.gaussian_splatting_pass.cancel_visual_pick(request)
+    }
+
+    /// Invalidates every visual-pick request without allocating picker GPU state.
+    ///
+    /// Frontends use this at scene-continuity boundaries such as suspension.
+    #[cfg(feature = "3dgs")]
+    pub fn invalidate_visual_picks(&self) {
+        if let Some(state) = &self.context {
+            state.gaussian_splatting_pass.invalidate_visual_picks();
+        }
+    }
+
     /// Returns the latest asynchronously completed post-cull Gaussian sample.
     ///
     /// Sampling is opt-in through
@@ -865,6 +981,12 @@ impl Renderer {
                 state.wgpu_ctx.render_path = self.settings.path;
                 state.wgpu_ctx.pipeline_settings_version += 1;
                 state.gpu_driven_policy.bump_epoch();
+                #[cfg(feature = "3dgs")]
+                if old.path.supports_post_processing()
+                    && !self.settings.path.supports_post_processing()
+                {
+                    state.gaussian_splatting_pass.invalidate_visual_picks();
+                }
                 log::info!("RenderPath changed to {:?}", self.settings.path);
             }
 
@@ -2613,6 +2735,7 @@ mod tests {
             &state.wgpu_ctx.device,
             &attempt.view(),
             0,
+            None,
         );
 
         let extract = extract.expect("the visible loaded cloud must be extracted");
@@ -2809,6 +2932,109 @@ mod tests {
         let state = renderer.context.as_ref().expect("renderer state missing");
         assert_eq!(state.gaussian_splatting_pass.cloud_cache_len(), 3);
         assert!(state.gaussian_splatting_pass.static_cache_is_initialized());
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_visual_pick_is_on_demand_and_revalidates_asset_authority() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let cloud = assets.gaussian_clouds.add(tiny_gaussian_cloud());
+        let mut scene = Scene::new();
+        let node = scene.add_gaussian_cloud("pickable", cloud);
+        scene.update_matrix_world();
+        let camera = make_camera();
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        assert!(
+            renderer
+                .context
+                .as_ref()
+                .expect("renderer state missing")
+                .gaussian_splatting_pass
+                .visual_picker_is_cold(),
+            "ordinary Gaussian frames must not initialize picker GPU resources"
+        );
+        renderer.invalidate_visual_picks();
+        assert!(
+            renderer
+                .context
+                .as_ref()
+                .expect("renderer state missing")
+                .gaussian_splatting_pass
+                .visual_picker_is_cold(),
+            "invalidating a cold picker must not allocate GPU resources"
+        );
+
+        let request = renderer
+            .request_visual_pick(glam::UVec2::new(64, 64), VisualPickOptions::default())
+            .expect("center visual pick must queue");
+        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+        renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("visual-pick GPU wait failed");
+        let VisualPickStatus::Ready(result) = renderer
+            .try_resolve_visual_pick(request, &scene, &assets)
+            .expect("visual pick must resolve")
+        else {
+            panic!("center visual pick must hit the Gaussian");
+        };
+        assert_eq!(
+            result.coverage,
+            crate::visual_picker::VisualPickCoverage::GAUSSIAN
+        );
+        let hit = result.hit.expect("center visual pick must contain a hit");
+        assert_eq!(hit.node, node);
+        assert_eq!(hit.domain, myth_scene::SceneHitDomain::Gaussian);
+        assert_eq!(
+            hit.quality,
+            myth_scene::SceneHitQuality::RenderedDepthApproximation
+        );
+
+        let stale_request = renderer
+            .request_visual_pick(glam::UVec2::new(64, 64), VisualPickOptions::default())
+            .expect("second visual pick must queue");
+        render_frame(&mut renderer, &mut scene, camera, &assets, 2);
+        renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("visual-pick GPU wait failed");
+        assets
+            .gaussian_clouds
+            .update(cloud, tiny_gaussian_cloud())
+            .expect("test Gaussian replacement failed");
+        assert_eq!(
+            renderer.try_resolve_visual_pick(stale_request, &scene, &assets),
+            Err(VisualPickError::Stale)
+        );
+
+        let invalidated_request = renderer
+            .request_visual_pick(glam::UVec2::new(64, 64), VisualPickOptions::default())
+            .expect("request before invalidation must queue");
+        renderer.invalidate_visual_picks();
+        assert_eq!(
+            renderer.try_resolve_visual_pick(invalidated_request, &scene, &assets),
+            Err(VisualPickError::Stale)
+        );
+        let cancelled_request = renderer
+            .request_visual_pick(glam::UVec2::new(64, 64), VisualPickOptions::default())
+            .expect("new picker epoch must accept requests");
+        renderer
+            .cancel_visual_pick(cancelled_request)
+            .expect("queued request must cancel");
+        assert_eq!(
+            renderer.try_resolve_visual_pick(cancelled_request, &scene, &assets),
+            Err(VisualPickError::UnknownRequest)
+        );
     }
 
     #[test]

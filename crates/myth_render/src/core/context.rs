@@ -9,6 +9,8 @@
 //!   `wgpu::Texture` as the render target, suitable for server-side rendering,
 //!   GPU readback, or CI/CD pipelines.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::settings::{RenderPath, RendererInitConfig, RendererSettings};
@@ -193,6 +195,9 @@ impl GpuDrivenCapabilities {
 /// [`target_width`], [`target_height`], and [`surface_view_format`],
 /// regardless of the active mode.
 pub struct WgpuContext {
+    instance: Option<wgpu::Instance>,
+    adapter: Option<wgpu::Adapter>,
+    surface_recreation_requested: AtomicBool,
     /// The wgpu device for GPU operations.
     pub device: wgpu::Device,
     /// The command queue for submitting work.
@@ -350,6 +355,9 @@ impl WgpuContext {
         surface.configure(&device, &config);
 
         Ok(Self {
+            instance: Some(instance),
+            adapter: Some(adapter),
+            surface_recreation_requested: AtomicBool::new(false),
             device,
             queue,
             surface: Some(surface),
@@ -431,6 +439,9 @@ impl WgpuContext {
         let headless_texture = Self::create_headless_texture(&device, width, height, view_format);
 
         Ok(Self {
+            instance: None,
+            adapter: None,
+            surface_recreation_requested: AtomicBool::new(false),
             device,
             queue,
             surface: None,
@@ -471,6 +482,9 @@ impl WgpuContext {
         let headless_texture = Self::create_headless_texture(&device, width, height, view_format);
 
         Self {
+            instance: None,
+            adapter: None,
+            surface_recreation_requested: AtomicBool::new(false),
             device,
             queue,
             surface: None,
@@ -537,6 +551,77 @@ impl WgpuContext {
         }
     }
 
+    /// Drops a window surface while retaining the adapter, device, queues, and
+    /// renderer-owned GPU resources. Headless contexts are unaffected.
+    pub fn suspend_surface(&mut self) {
+        if self.headless_texture.is_none() {
+            self.surface = None;
+        }
+    }
+
+    pub(crate) fn request_surface_recreation(&self) {
+        if self.headless_texture.is_none() {
+            self.surface_recreation_requested
+                .store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn surface_recreation_required(&self) -> bool {
+        self.surface_recreation_requested.load(Ordering::Acquire)
+    }
+
+    /// Recreates and configures a previously suspended window surface.
+    ///
+    /// This retains the original adapter and device, which is required by
+    /// mobile lifecycle APIs that destroy only the platform surface.
+    pub fn resume_surface<W>(&mut self, window: W) -> Result<()>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
+        if self.headless_texture.is_some() {
+            return Ok(());
+        }
+        let recreate = self.surface_recreation_required();
+        if self.surface.is_some() && !recreate {
+            return Ok(());
+        }
+        if recreate {
+            self.surface = None;
+        }
+        let instance = self.instance.as_ref().ok_or_else(|| {
+            Error::Platform(PlatformError::SurfaceConfigFailed(
+                "windowed GPU context no longer owns its wgpu instance".into(),
+            ))
+        })?;
+        let adapter = self.adapter.as_ref().ok_or_else(|| {
+            Error::Platform(PlatformError::SurfaceConfigFailed(
+                "windowed GPU context no longer owns its adapter".into(),
+            ))
+        })?;
+        let config = self.config.as_ref().ok_or_else(|| {
+            Error::Platform(PlatformError::SurfaceConfigFailed(
+                "windowed GPU context has no retained surface configuration".into(),
+            ))
+        })?;
+        let surface = instance.create_surface(window).map_err(|error| {
+            Error::Platform(PlatformError::SurfaceConfigFailed(error.to_string()))
+        })?;
+        let capabilities = surface.get_capabilities(adapter);
+        if !capabilities.formats.contains(&config.format) {
+            return Err(Error::Platform(PlatformError::SurfaceConfigFailed(
+                format!(
+                    "resumed surface no longer supports retained format {:?}",
+                    config.format
+                ),
+            )));
+        }
+        surface.configure(&self.device, config);
+        self.surface = Some(surface);
+        self.surface_recreation_requested
+            .store(false, Ordering::Release);
+        Ok(())
+    }
+
     /// Dynamically reconfigure the surface present mode for VSync toggling.
     ///
     /// This is a no-op in headless mode where no surface exists.
@@ -596,7 +681,7 @@ impl WgpuContext {
     #[inline]
     #[must_use]
     pub fn is_headless(&self) -> bool {
-        self.surface.is_none()
+        self.headless_texture.is_some()
     }
 
     /// Returns the immutable GPU-driven capability snapshot captured during

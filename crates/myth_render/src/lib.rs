@@ -15,6 +15,8 @@ pub mod graph;
 pub mod pipeline;
 pub mod renderer;
 pub mod settings;
+#[cfg(feature = "3dgs")]
+pub mod visual_picker;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -31,6 +33,11 @@ pub use settings::{
 #[cfg(feature = "3dgs")]
 pub use settings::{
     GaussianResidencyPolicy, GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+};
+#[cfg(feature = "3dgs")]
+pub use visual_picker::{
+    VisualPickCoverage, VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickResult,
+    VisualPickStatus,
 };
 pub use wgpu;
 

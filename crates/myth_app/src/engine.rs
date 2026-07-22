@@ -41,7 +41,13 @@ use myth_assets::AssetServer;
 use myth_assets::manager::SceneManager;
 use myth_render::Renderer;
 use myth_render::settings::{RendererInitConfig, RendererSettings};
+#[cfg(feature = "3dgs")]
+use myth_render::{VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickStatus};
 use myth_resources::input::Input;
+
+#[cfg(feature = "3dgs")]
+use crate::gaussian_runtime::GaussianRuntimePreset;
+use crate::lifecycle::{AppLifecycleEvent, AppLifecycleGeneration, AppLifecycleState};
 
 #[cfg(target_arch = "wasm32")]
 use crate::platform::web;
@@ -79,6 +85,8 @@ pub struct Engine {
     pub input: Input,
 
     frame_time: FrameTime,
+    lifecycle_state: AppLifecycleState,
+    lifecycle_generation: AppLifecycleGeneration,
 
     #[cfg(target_arch = "wasm32")]
     web_loading: WebLoadingState,
@@ -103,9 +111,161 @@ impl Engine {
             assets,
             input: Input::new(),
             frame_time: FrameTime::default(),
+            lifecycle_state: AppLifecycleState::Active,
+            lifecycle_generation: AppLifecycleGeneration(1),
             #[cfg(target_arch = "wasm32")]
             web_loading: WebLoadingState::default(),
         }
+    }
+
+    /// Returns whether the frontend may currently update and render frames.
+    #[must_use]
+    pub const fn lifecycle_state(&self) -> AppLifecycleState {
+        self.lifecycle_state
+    }
+
+    /// Returns the current application-continuity generation.
+    #[must_use]
+    pub const fn lifecycle_generation(&self) -> AppLifecycleGeneration {
+        self.lifecycle_generation
+    }
+
+    /// Applies a platform lifecycle transition as one engine transaction.
+    ///
+    /// Entering an inactive state releases held input and invalidates
+    /// asynchronous visual picks before the returned event can be delivered to
+    /// application code. `Suspended` also detaches a window surface; custom
+    /// frontends must call [`resume_surface`](Self::resume_surface) before
+    /// notifying `Active`. Repeated notifications are idempotent.
+    pub fn notify_lifecycle(&mut self, state: AppLifecycleState) -> Option<AppLifecycleEvent> {
+        let previous = self.lifecycle_state;
+        if previous == state {
+            return None;
+        }
+
+        if state == AppLifecycleState::Suspended {
+            self.renderer.suspend_surface();
+        }
+
+        if previous == AppLifecycleState::Active && state != AppLifecycleState::Active {
+            if self.input.is_focused() {
+                self.break_interaction_continuity();
+            } else {
+                // Low-level renderer callers can bypass Engine's focus gate;
+                // invalidate any work they may have queued after focus loss.
+                #[cfg(feature = "3dgs")]
+                self.renderer.invalidate_visual_picks();
+            }
+        }
+        self.lifecycle_state = state;
+        if state != AppLifecycleState::Active {
+            self.input.inject_focus(false);
+        }
+
+        Some(AppLifecycleEvent {
+            previous,
+            current: state,
+            generation: self.lifecycle_generation,
+        })
+    }
+
+    /// Updates frontend focus through the same continuity boundary used by
+    /// suspension and occlusion.
+    pub fn notify_focus(&mut self, focused: bool) {
+        let focused = focused && self.lifecycle_state == AppLifecycleState::Active;
+        if self.input.is_focused() == focused {
+            return;
+        }
+        if !focused && self.input.is_focused() {
+            self.break_interaction_continuity();
+        }
+        self.input.inject_focus(focused);
+    }
+
+    fn break_interaction_continuity(&mut self) {
+        self.lifecycle_generation.0 = self
+            .lifecycle_generation
+            .0
+            .checked_add(1)
+            .expect("application lifecycle generation space exhausted");
+        #[cfg(feature = "3dgs")]
+        self.renderer.invalidate_visual_picks();
+    }
+
+    /// Releases unprotected asset caches and requests renderer-owned retained
+    /// capacity trimming at the next safe graph boundary.
+    pub fn handle_memory_pressure(&mut self) {
+        self.assets.handle_memory_pressure();
+        self.renderer.request_rdg_retained_capacity_trim();
+    }
+
+    /// Queues a visual selection at one physical render-target pixel.
+    #[cfg(feature = "3dgs")]
+    pub fn request_visual_pick(
+        &self,
+        physical_pixel: glam::UVec2,
+        options: VisualPickOptions,
+    ) -> Result<VisualPickRequestId, VisualPickError> {
+        if self.lifecycle_state != AppLifecycleState::Active || !self.input.is_focused() {
+            return Err(VisualPickError::RendererUnavailable);
+        }
+        if self.scene_manager.active_scene().is_none() {
+            return Err(VisualPickError::SceneUnavailable);
+        }
+        self.renderer.request_visual_pick(physical_pixel, options)
+    }
+
+    /// Polls and consumes a ready visual-selection result without blocking.
+    ///
+    /// Visual hits are intentionally separate from Walk collision targets.
+    #[cfg(feature = "3dgs")]
+    pub fn try_resolve_visual_pick(
+        &self,
+        request: VisualPickRequestId,
+    ) -> Result<VisualPickStatus, VisualPickError> {
+        let Some(scene) = self.scene_manager.active_scene() else {
+            // Consume renderer-side authority as well as reporting the scene
+            // discontinuity, otherwise abandoned requests can exhaust the
+            // bounded picker queue.
+            let _ = self.renderer.cancel_visual_pick(request);
+            return Err(VisualPickError::Stale);
+        };
+        self.renderer
+            .try_resolve_visual_pick(request, scene, &self.assets)
+    }
+
+    /// Cancels an asynchronous visual-pick request that is no longer needed.
+    #[cfg(feature = "3dgs")]
+    pub fn cancel_visual_pick(&self, request: VisualPickRequestId) -> Result<(), VisualPickError> {
+        self.renderer.cancel_visual_pick(request)
+    }
+
+    /// Applies one coherent Gaussian runtime preset across rendering and,
+    /// when Streamed SOG is enabled, streamed-asset resource policies.
+    ///
+    /// The preset updates only Gaussian settings. All other renderer settings
+    /// are retained, and callers may still tune the individual low-level
+    /// policies after applying a preset.
+    #[cfg(feature = "3dgs")]
+    pub fn apply_gaussian_runtime_preset(&mut self, preset: GaussianRuntimePreset) {
+        let policies = preset.resolve();
+
+        // Built-in presets are validated as one mapping. Apply the fallible
+        // AssetServer half first so the renderer cannot be left on a new
+        // preset if that invariant is ever broken during development.
+        #[cfg(feature = "3dgs-sog")]
+        self.assets
+            .set_gaussian_stream_policy(policies.asset_stream)
+            .expect("built-in Gaussian runtime preset must contain a valid stream policy");
+
+        let mut settings = self.renderer.settings().clone();
+        settings.gaussian_residency = policies.residency;
+        settings.gaussian_workset = policies.workset;
+        #[cfg(feature = "3dgs-sog")]
+        {
+            settings.gaussian_streaming = policies.streaming;
+        }
+        self.renderer.update_settings(settings);
     }
 
     /// Initializes GPU resources with the given window.
@@ -133,6 +293,15 @@ impl Engine {
         self.renderer.init(window, width, height).await?;
 
         Ok(())
+    }
+
+    /// Reattaches the window surface after a platform suspension while
+    /// retaining the existing GPU device and renderer caches.
+    pub fn resume_surface<W>(&mut self, window: W) -> myth_core::Result<()>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
+        self.renderer.resume_surface(window)
     }
 
     /// Initializes the GPU context in headless (offscreen) mode.

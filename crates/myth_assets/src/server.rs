@@ -1040,6 +1040,21 @@ impl AssetServer {
         }
     }
 
+    /// Responds to operating-system memory pressure without evicting currently
+    /// protected streamed-Gaussian worksets.
+    pub fn handle_memory_pressure(&self) {
+        #[cfg(feature = "3dgs-sog")]
+        {
+            self.prune_gaussian_streams();
+            let (cancelled, evicted_bytes) = self.gaussian_streams.handle_memory_pressure();
+            if cancelled > 0 || evicted_bytes > 0 {
+                log::info!(
+                    "Gaussian memory pressure: cancelled {cancelled} unprotected reads and evicted {evicted_bytes} CPU bytes"
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "3dgs-sog")]
     fn prune_gaussian_streams(&self) {
         let tracked = self
@@ -2023,5 +2038,20 @@ impl AssetServer {
 impl myth_scene::GeometryQuery for AssetServer {
     fn get_geometry_bbox(&self, handle: GeometryHandle) -> Option<myth_resources::BoundingBox> {
         self.geometries.get(handle).map(|g| g.bounding_box)
+    }
+
+    fn get_geometry_snapshot(
+        &self,
+        handle: GeometryHandle,
+    ) -> Option<myth_scene::GeometrySnapshot> {
+        self.geometries
+            .get_entry_with_identity(handle)
+            .map(
+                |(geometry, version, identity)| myth_scene::GeometrySnapshot {
+                    geometry,
+                    version,
+                    identity,
+                },
+            )
     }
 }

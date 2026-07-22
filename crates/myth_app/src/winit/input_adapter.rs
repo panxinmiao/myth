@@ -2,6 +2,7 @@
 //!
 //! Translates Winit input events into the engine's platform-agnostic input types.
 
+use glam::Vec2;
 use winit::event::{DeviceEvent, ElementState, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
@@ -170,7 +171,7 @@ pub fn translate_touch_phase(phase: winit::event::TouchPhase) -> TouchPhase {
 }
 
 /// Processes a Winit window event and injects it into `Input`.
-pub fn process_window_event(input: &mut Input, event: &WindowEvent) {
+pub fn process_window_event(input: &mut Input, event: &WindowEvent, coordinate_scale: Vec2) {
     match event {
         WindowEvent::KeyboardInput { event, .. } => {
             if let Some(key) = translate_key(event.physical_key) {
@@ -180,7 +181,10 @@ pub fn process_window_event(input: &mut Input, event: &WindowEvent) {
         }
 
         WindowEvent::CursorMoved { position, .. } => {
-            input.inject_mouse_position(position.x as f32, position.y as f32);
+            input.inject_mouse_position(
+                position.x as f32 * coordinate_scale.x,
+                position.y as f32 * coordinate_scale.y,
+            );
         }
 
         WindowEvent::MouseInput { state, button, .. } => {
@@ -205,13 +209,9 @@ pub fn process_window_event(input: &mut Input, event: &WindowEvent) {
             input.inject_touch(
                 touch.id,
                 phase,
-                touch.location.x as f32,
-                touch.location.y as f32,
+                touch.location.x as f32 * coordinate_scale.x,
+                touch.location.y as f32 * coordinate_scale.y,
             );
-        }
-
-        WindowEvent::Resized(size) => {
-            input.inject_resize(size.width, size.height);
         }
 
         _ => {}

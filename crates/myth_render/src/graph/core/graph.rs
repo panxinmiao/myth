@@ -1,8 +1,8 @@
-#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[cfg(feature = "3dgs")]
 use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[cfg(feature = "3dgs")]
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 
@@ -760,31 +760,31 @@ impl GraphCompilePhase {
     }
 }
 
-#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[cfg(feature = "3dgs")]
 pub(crate) struct FrameOwnerId<T> {
     attempt: GraphAttemptId,
     index: u32,
     marker: PhantomData<fn() -> T>,
 }
 
-#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[cfg(feature = "3dgs")]
 impl<T> Clone for FrameOwnerId<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[cfg(feature = "3dgs")]
 impl<T> Copy for FrameOwnerId<T> {}
 
-#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[cfg(feature = "3dgs")]
 #[derive(Clone, Copy)]
 pub(crate) struct FrameOwnerResolver<'a> {
     attempt: GraphAttemptId,
     owners: &'a [Box<dyn Any + Send + Sync>],
 }
 
-#[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+#[cfg(feature = "3dgs")]
 impl<'a> FrameOwnerResolver<'a> {
     #[track_caller]
     pub(crate) fn resolve<T>(&self, id: FrameOwnerId<T>) -> &'a T
@@ -832,7 +832,7 @@ pub struct GraphStorage {
     /// and repeated global attempt-token RMWs while keeping panic paths under
     /// the same terminal Drop guard.
     frame_owner_release_phase: FrameOwnerReleasePhase,
-    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    #[cfg(feature = "3dgs")]
     /// Type-erased, destructor-aware values shared by arena-backed nodes.
     ///
     /// The boxes keep their payload addresses stable if this retained outer
@@ -982,7 +982,7 @@ impl GraphStorage {
             capacity_sample: [CapacityUsage::default(); GRAPH_CAPACITY_FAMILY_COUNT],
             capacity_sampled: false,
             frame_owner_release_phase: FrameOwnerReleasePhase::Active,
-            #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+            #[cfg(feature = "3dgs")]
             frame_drop_owners: Vec::with_capacity(4),
             passes: Vec::new(),
             resources: Vec::new(),
@@ -1057,7 +1057,7 @@ impl GraphStorage {
             + vec_footprint(&self.cache_commit_requests, 16)
             + vec_footprint(&self.scene_submission_demands, 64)
             + vec_footprint(&self.scene_submission_raw_demands, 64);
-        #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+        #[cfg(feature = "3dgs")]
         let topology = topology + vec_footprint(&self.frame_drop_owners, 4);
         #[cfg(feature = "rdg_inspector")]
         let topology = topology + vec_footprint(&self.current_group_stack, 16);
@@ -1189,7 +1189,7 @@ impl GraphStorage {
         shrink_vec_by_family_ratio(&mut self.passes, 64, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(&mut self.resources, 128, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(&mut self.execution_queue, 64, target_bytes, retained_bytes);
-        #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+        #[cfg(feature = "3dgs")]
         shrink_vec_by_family_ratio(&mut self.frame_drop_owners, 4, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(&mut self.logical_reads, 256, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(
@@ -1464,7 +1464,7 @@ impl GraphStorage {
     }
 
     #[inline]
-    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    #[cfg(feature = "3dgs")]
     pub(crate) fn frame_owner_resolver(&self) -> FrameOwnerResolver<'_> {
         FrameOwnerResolver {
             attempt: self.resource_attempt,
@@ -1724,7 +1724,7 @@ impl GraphStorage {
         self.mipmap_batches.clear();
         self.mipmap_encode_coordinator.clear();
         self.prepared_bind_groups.clear();
-        #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+        #[cfg(feature = "3dgs")]
         self.frame_drop_owners.clear();
         // Transaction staging is consumed by execute, so it deliberately
         // survives `release_prepare_owners`. This terminal boundary drops it
@@ -2443,7 +2443,7 @@ impl<'a> RenderGraph<'a> {
     /// execute context for this exact graph attempt. The value is destroyed by
     /// `release_frame_owners` on every submitted, abandoned, and unwinding
     /// path.
-    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    #[cfg(feature = "3dgs")]
     pub(crate) fn stage_owned_shared_state<T>(&mut self, value: T) -> FrameOwnerId<T>
     where
         T: Any + Send + Sync,
@@ -2458,7 +2458,7 @@ impl<'a> RenderGraph<'a> {
         }
     }
 
-    #[cfg(all(test, feature = "3dgs", feature = "rdg_bench_support"))]
+    #[cfg(all(test, feature = "3dgs"))]
     fn resolve_owned_shared_state<T>(&self, id: FrameOwnerId<T>) -> &T
     where
         T: Any + Send + Sync,
@@ -4858,7 +4858,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
+    #[cfg(feature = "3dgs")]
     #[test]
     fn graph_owned_shared_state_drops_on_completed_abandoned_and_unwinding_attempts() {
         use std::sync::Arc;
