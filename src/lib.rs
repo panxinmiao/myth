@@ -196,9 +196,10 @@ pub mod prelude {
     #[cfg(feature = "3dgs")]
     pub use myth_scene::{
         GaussianGridReveal, GaussianGridRevealError, GaussianInstance, GaussianLodConstraint,
-        GaussianPresentation, GaussianRadialReveal, GaussianRadialRevealError,
-        GaussianRelightingError, GaussianRelightingProxy, GaussianRelightingSettings,
-        GaussianReveal,
+        GaussianPresentation, GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
+        GaussianRadialRevealError, GaussianRadialRevealFinish, GaussianRadialRevealMode,
+        GaussianRadialTintBlend, GaussianRelightingError, GaussianRelightingProxy,
+        GaussianRelightingSettings, GaussianReveal,
     };
 
     // Resources
@@ -310,8 +311,10 @@ pub use myth_scene::{
 #[cfg(feature = "3dgs")]
 pub use myth_scene::{
     GaussianGridReveal, GaussianGridRevealError, GaussianInstance, GaussianLodConstraint,
-    GaussianPresentation, GaussianRadialReveal, GaussianRadialRevealError, GaussianRelightingError,
-    GaussianRelightingProxy, GaussianRelightingSettings, GaussianReveal,
+    GaussianPresentation, GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
+    GaussianRadialRevealError, GaussianRadialRevealFinish, GaussianRadialRevealMode,
+    GaussianRadialTintBlend, GaussianRelightingError, GaussianRelightingProxy,
+    GaussianRelightingSettings, GaussianReveal,
 };
 
 // Resources

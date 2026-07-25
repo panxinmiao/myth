@@ -22,6 +22,11 @@ const GS_SOG_V2_NATIVE: u32 = 2u;
 const GS_PRESENTATION_NONE: u32 = 0u;
 const GS_PRESENTATION_RADIAL_REVEAL: u32 = 1u;
 const GS_PRESENTATION_GRID_REVEAL: u32 = 2u;
+const GS_RADIAL_DELAYED_DUAL_WAVE: u32 = 1u << 0u;
+const GS_RADIAL_SPHERICAL_DOTS: u32 = 1u << 1u;
+const GS_RADIAL_CLAMP_DOTS_TO_SOURCE: u32 = 1u << 2u;
+const GS_RADIAL_ADDITIVE_TINT: u32 = 1u << 3u;
+const GS_RADIAL_RESTORE_ACTIVE: u32 = 1u << 4u;
 const GS_APPEARANCE_GAMMA22: u32 = 0u;
 const GS_COMPOSITING_REFERENCE_ENCODED: u32 = 0u;
 const INV_SQRT_2: f32 = 0.7071067811865476;
@@ -92,11 +97,13 @@ struct RenderSettings {
     pick_token: u32,
     active_splat_capacity: u32,
     total_splats: u32,
-    _pad2: vec2<u32>,
+    presentation_flags: u32,
+    reveal_phase: f32,
     reveal_center_radius: vec4<f32>,
     reveal_up_band_width: vec4<f32>,
     reveal_tint_strength: vec4<f32>,
-    // lift height, dot scale, oscillation amplitude, deterministic progress.
+    // Radial: lift height, dot parameter, oscillation, band width.
+    // Grid: dot size, land duration, end radius, deterministic progress.
     reveal_shape: vec4<f32>,
     reveal_extra: vec4<f32>,
     model_matrix: mat4x4<f32>,
@@ -447,7 +454,18 @@ fn reserve_output_splat() -> u32 {
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let segment_index = gid.x;
-    if segment_index >= page_dispatch.source_count || !source_point_selected(segment_index) {
+    if segment_index >= page_dispatch.source_count {
+        return;
+    }
+    if GS_PRESENTATION_MODE == GS_PRESENTATION_RADIAL_REVEAL
+        && render_settings.reveal_center_radius.w <= 0.0 {
+        return;
+    }
+    if GS_PRESENTATION_MODE == GS_PRESENTATION_GRID_REVEAL
+        && render_settings.reveal_shape.w <= 0.0 {
+        return;
+    }
+    if !source_point_selected(segment_index) {
         return;
     }
     let index = page_dispatch.source_start + segment_index;
@@ -462,38 +480,192 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var reveal_opacity = 1.0;
     var reveal_tint_weight = 0.0;
     var reveal_additive_weight = 0.0;
-    var reveal_baseline = false;
+    var reveal_tint_linear = render_settings.reveal_tint_strength.xyz;
+    var reveal_additive_tint_linear = render_settings.reveal_extra.xyz;
+    var reveal_source_color = false;
+    var radial_shape_phase = 1.0;
+    var radial_dot_parameter_scale = 1.0;
+    var radial_spherical_dots = false;
     var grid_shape_phase = 1.0;
     var grid_is_moving = false;
     if GS_PRESENTATION_MODE == GS_PRESENTATION_RADIAL_REVEAL {
         let center = render_settings.reveal_center_radius.xyz;
-        let radius = render_settings.reveal_center_radius.w;
+        let dot_radius = render_settings.reveal_center_radius.w;
         let up = render_settings.reveal_up_band_width.xyz;
-        let band_width = render_settings.reveal_up_band_width.w;
-        let radial_distance = length(source_position - center);
-        // Invisible candidates never contend on the global append counter.
-        if !finite_f32(radial_distance) || radial_distance >= radius {
+        let band_width = render_settings.reveal_shape.w;
+        let radial_delta = source_position - center;
+        let radial_distance_squared = dot(radial_delta, radial_delta);
+        let flags = render_settings.presentation_flags;
+        let delayed_dual_wave = (flags & GS_RADIAL_DELAYED_DUAL_WAVE) != 0u;
+        radial_spherical_dots = (flags & GS_RADIAL_SPHERICAL_DOTS) != 0u;
+
+        // Both radial profiles use an inward-only leading edge. Besides
+        // preserving CompactBand exactly, this keeps every active DualWave
+        // splat inside the authored end radius without spending another
+        // uniform lane on a duplicate bound.
+        if !finite_f32(radial_distance_squared) {
             return;
         }
-        let phase = clamp((radius - radial_distance) / band_width, 0.0, 1.0);
-        // The leading portion appears as a compact dot wave. A delayed second
-        // wave lifts those dots and restores their source covariance, leaving
-        // a stable, unmodified interior behind it.
-        let restore_phase = smoothstep(0.28, 1.0, phase);
-        let lift_wave = sin(PI * restore_phase);
-        let random_phase = reveal_hash(source_position) * TAU;
-        let progress_phase = render_settings.reveal_shape.w * TAU * 3.0;
-        let lift = render_settings.reveal_shape.x * lift_wave;
-        let oscillation = render_settings.reveal_shape.z
-            * sin(random_phase + progress_phase) * lift_wave;
-        source_position += up * (lift + oscillation);
-        reveal_scale = mix(render_settings.reveal_shape.y, 1.0, restore_phase);
-        // Fade in only the leading edge. The stable interior retains the
-        // source opacity exactly, while tiny dots do not pop at full alpha.
-        reveal_opacity = smoothstep(0.0, 0.12, phase);
-        let dot_highlight = 1.0 - restore_phase;
-        reveal_tint_weight = render_settings.reveal_tint_strength.w
-            * max(dot_highlight, lift_wave);
+        let dot_radius_squared = dot_radius * dot_radius;
+        let squared_radius_is_usable =
+            finite_f32(dot_radius_squared) && dot_radius_squared > 0.0;
+        if squared_radius_is_usable
+            && radial_distance_squared >= dot_radius_squared {
+            return;
+        }
+        let radial_distance = sqrt(max(radial_distance_squared, 0.0));
+        if !squared_radius_is_usable && radial_distance >= dot_radius {
+            // Preserve the exact linear comparison when squaring a valid
+            // radius would underflow to zero or overflow to infinity.
+            return;
+        }
+        let dot_phase = clamp(
+            (dot_radius - radial_distance) / band_width,
+            0.0,
+            1.0,
+        );
+        var dot_tint_weight = 0.0;
+        var lift_tint_weight = 0.0;
+
+        if delayed_dual_wave {
+            let restore_active = (flags & GS_RADIAL_RESTORE_ACTIVE) != 0u;
+            let restore_radius = render_settings.reveal_up_band_width.w;
+            let fully_restored = restore_active
+                && radial_distance <= restore_radius - 2.0 * band_width
+                && radial_distance <= dot_radius - band_width;
+            if fully_restored {
+                // This region is mathematically identical to the source:
+                // opacity/scale/shape are restored and both highlights are
+                // zero. Avoid the dual-wave math and the spherical covariance
+                // path while retaining the splat itself.
+                reveal_source_color = true;
+                radial_spherical_dots = false;
+            } else {
+                // Dots persist between the two fronts. Colour remains a
+                // narrow highlight at the leading edge rather than tinting
+                // that entire coarse interval.
+                var restore_phase = 0.0;
+                var lift_wave = 0.0;
+                if restore_active {
+                    let distance_to_restore = abs(radial_distance - restore_radius);
+                    // Match the reference's two-unit shape restoration when the
+                    // authored band is one unit, while keeping that transition
+                    // proportional for differently scaled scenes.
+                    let restore_width = 2.0 * band_width;
+                    restore_phase = smoothstep(
+                        0.0,
+                        1.0,
+                        clamp((restore_radius - radial_distance) / restore_width, 0.0, 1.0),
+                    );
+                    let normalized_lift_distance =
+                        clamp(distance_to_restore / band_width, 0.0, 1.0);
+                    if normalized_lift_distance < 1.0 {
+                        lift_wave = (1.0 - normalized_lift_distance)
+                            * sin(PI * normalized_lift_distance);
+                    }
+                    // The lift highlight is deliberately asymmetric: it extends
+                    // farther into the restored interior than ahead of the wave.
+                    if radial_distance >= restore_radius - 1.5 * band_width
+                        && radial_distance <= restore_radius + 0.5 * band_width {
+                        let normalized_tint_distance = clamp(
+                            distance_to_restore / (1.5 * band_width),
+                            0.0,
+                            1.0,
+                        );
+                        lift_tint_weight =
+                            1.0 - smoothstep(0.0, 1.0, normalized_tint_distance);
+                    }
+                }
+
+                var oscillation = 0.0;
+                let oscillation_amplitude = render_settings.reveal_shape.z;
+                if oscillation_amplitude > 0.0
+                    && (!restore_active
+                        || radial_distance > restore_radius - 1.5 * band_width) {
+                    let random_phase = reveal_hash(source_position) * TAU;
+                    oscillation = oscillation_amplitude
+                        * sin(random_phase + render_settings.reveal_phase * 3.0);
+                }
+                source_position += up * (
+                    render_settings.reveal_shape.x * lift_wave + oscillation
+                );
+                // Match the characteristic leading-wave pulse without another
+                // uniform. The parameter approaches 2x immediately inside the
+                // authored front, then settles smoothly to its 1x dot plateau.
+                if dot_phase < 1.0 {
+                    radial_dot_parameter_scale =
+                        2.0 - smoothstep(0.0, 1.0, dot_phase);
+                    reveal_opacity = smoothstep(0.0, 0.12, dot_phase);
+                    dot_tint_weight = 1.0 - smoothstep(0.0, 1.0, dot_phase);
+                }
+                if radial_spherical_dots {
+                    radial_shape_phase = restore_phase;
+                } else {
+                    reveal_scale = mix(
+                        render_settings.reveal_shape.y * radial_dot_parameter_scale,
+                        1.0,
+                        restore_phase,
+                    );
+                }
+                if lift_tint_weight > 0.0 {
+                    // The restore highlight owns overlap with the leading tint,
+                    // matching the reference's red-over-cyan priority.
+                    dot_tint_weight = 0.0;
+                }
+            }
+        } else {
+            // CompactBand is the original Myth radial reveal: its dot and
+            // restore stages occupy one narrow moving band.
+            let restore_phase = smoothstep(0.28, 1.0, dot_phase);
+            let lift_wave = sin(PI * restore_phase);
+            let random_phase = reveal_hash(source_position) * TAU;
+            let progress_phase = render_settings.reveal_phase * TAU * 3.0;
+            let lift = render_settings.reveal_shape.x * lift_wave;
+            let oscillation = render_settings.reveal_shape.z
+                * sin(random_phase + progress_phase) * lift_wave;
+            source_position += up * (lift + oscillation);
+            if radial_spherical_dots {
+                radial_shape_phase = restore_phase;
+            } else {
+                reveal_scale = mix(
+                    render_settings.reveal_shape.y,
+                    1.0,
+                    restore_phase,
+                );
+            }
+            reveal_opacity = smoothstep(0.0, 0.12, dot_phase);
+            dot_tint_weight = 1.0 - restore_phase;
+            lift_tint_weight = lift_wave;
+        }
+
+        if !reveal_source_color {
+            let additive_tint = (flags & GS_RADIAL_ADDITIVE_TINT) != 0u;
+            let dot_strength = render_settings.reveal_tint_strength.w;
+            let lift_strength = render_settings.reveal_extra.w;
+            let dot_tint_amount = dot_strength * dot_tint_weight;
+            let lift_tint_amount = lift_strength * lift_tint_weight;
+            if additive_tint {
+                if dot_tint_amount > 0.0 || lift_tint_amount > 0.0 {
+                    reveal_additive_tint_linear =
+                        render_settings.reveal_tint_strength.xyz * dot_tint_amount
+                        + render_settings.reveal_extra.xyz * lift_tint_amount;
+                    reveal_additive_weight = 1.0;
+                } else {
+                    // Shape changes do not require a gamma/linear round trip
+                    // when neither highlight contributes any colour.
+                    reveal_source_color = true;
+                }
+            } else if lift_tint_amount > dot_tint_amount {
+                reveal_tint_linear = render_settings.reveal_extra.xyz;
+                reveal_tint_weight = lift_tint_amount;
+            } else {
+                reveal_tint_linear = render_settings.reveal_tint_strength.xyz;
+                reveal_tint_weight = dot_tint_amount;
+            }
+            if !additive_tint && reveal_tint_weight <= 0.0 {
+                reveal_source_color = true;
+            }
+        }
     } else if GS_PRESENTATION_MODE == GS_PRESENTATION_GRID_REVEAL {
         let progress = render_settings.reveal_shape.w;
         if progress <= 0.0 {
@@ -504,7 +676,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // The script reference disables its shader at completion. Keep
             // this specialization deterministic by explicitly reproducing
             // the baseline path at progress one.
-            reveal_baseline = true;
+            reveal_source_color = true;
         } else {
             let center = render_settings.reveal_center_radius.xyz;
             let effect_time = render_settings.reveal_center_radius.w;
@@ -602,11 +774,62 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var opacity = source.opacity * reveal_opacity;
     let cov_sparse = source.covariance;
     let scaling = render_settings.gaussian_scaling * reveal_scale;
-    var Vrk = mat3x3<f32>(
-        cov_sparse[0], cov_sparse[1], cov_sparse[2],
-        cov_sparse[1], cov_sparse[3], cov_sparse[4],
-        cov_sparse[2], cov_sparse[4], cov_sparse[5]
-    ) * scaling * scaling;
+    let radial_spherical_active =
+        GS_PRESENTATION_MODE == GS_PRESENTATION_RADIAL_REVEAL
+        && radial_spherical_dots
+        && radial_shape_phase < 1.0;
+    var spherical_covariance = mat3x3<f32>(
+        0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0,
+    );
+    if radial_spherical_active {
+        // The spherical mode uses an absolute source-space dot size. The
+        // optional clamp prevents small source splats from growing during the
+        // coarse phase. CompactBand and DelayedDualWave share this covariance
+        // path; only their independently computed shape phase differs.
+        let authored_spherical_size =
+            render_settings.reveal_shape.y * radial_dot_parameter_scale;
+        var spherical_variance = authored_spherical_size * authored_spherical_size;
+        if (render_settings.presentation_flags
+                & GS_RADIAL_CLAMP_DOTS_TO_SOURCE) != 0u {
+            let original_variance = max(
+                0.0,
+                (cov_sparse[0] + cov_sparse[3] + cov_sparse[5]) / 3.0,
+            );
+            spherical_variance = min(spherical_variance, original_variance);
+        }
+        if spherical_variance <= 0.0 && radial_shape_phase <= 0.0 {
+            return;
+        }
+        let scaled_spherical_variance = spherical_variance
+            * render_settings.gaussian_scaling
+            * render_settings.gaussian_scaling;
+        spherical_covariance = mat3x3<f32>(
+            scaled_spherical_variance, 0.0, 0.0,
+            0.0, scaled_spherical_variance, 0.0,
+            0.0, 0.0, scaled_spherical_variance,
+        );
+    }
+    var Vrk: mat3x3<f32>;
+    if radial_spherical_active && radial_shape_phase <= 0.0 {
+        // The broad dot plateau needs no source covariance at all. Deferring
+        // that matrix construction is material for multi-million-splat scenes.
+        Vrk = spherical_covariance;
+    } else {
+        Vrk = mat3x3<f32>(
+            cov_sparse[0], cov_sparse[1], cov_sparse[2],
+            cov_sparse[1], cov_sparse[3], cov_sparse[4],
+            cov_sparse[2], cov_sparse[4], cov_sparse[5]
+        ) * scaling * scaling;
+        if radial_spherical_active {
+            Vrk = mat3x3<f32>(
+                mix(spherical_covariance[0], Vrk[0], radial_shape_phase),
+                mix(spherical_covariance[1], Vrk[1], radial_shape_phase),
+                mix(spherical_covariance[2], Vrk[2], radial_shape_phase),
+            );
+        }
+    }
     if GS_PRESENTATION_MODE == GS_PRESENTATION_GRID_REVEAL
         && grid_shape_phase < 1.0 {
         // Trace(covariance) is the sum of squared source scales, so this
@@ -768,7 +991,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // so an extreme SH fit cannot introduce Inf into the accumulation target.
     let finite_color = select(vec3<f32>(0.0), evaluated_color, evaluated_color == evaluated_color);
     var workset_color: vec3<f32>;
-    if GS_PRESENTATION_MODE == GS_PRESENTATION_NONE || reveal_baseline {
+    if GS_PRESENTATION_MODE == GS_PRESENTATION_NONE || reveal_source_color {
         if render_settings.compositing_domain_flag == GS_COMPOSITING_REFERENCE_ENCODED {
             if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
                 // ReferenceEncoded resolves the completed layer through pow(2.2).
@@ -808,7 +1031,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             linear_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
         }
         let tint_linear = clamp(
-            render_settings.reveal_tint_strength.xyz,
+            reveal_tint_linear,
             vec3<f32>(0.0),
             vec3<f32>(F16_MAX),
         );
@@ -817,9 +1040,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             vec3<f32>(0.0),
             vec3<f32>(F16_MAX),
         );
-        if GS_PRESENTATION_MODE == GS_PRESENTATION_GRID_REVEAL {
+        if reveal_additive_weight > 0.0 {
             let additive_tint = clamp(
-                render_settings.reveal_extra.xyz,
+                reveal_additive_tint_linear,
                 vec3<f32>(0.0),
                 vec3<f32>(F16_MAX),
             );

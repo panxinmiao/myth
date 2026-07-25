@@ -302,6 +302,188 @@ impl fmt::Display for GaussianRadialRevealError {
 
 impl Error for GaussianRadialRevealError {}
 
+/// How the radial reveal's leading and restoring waves are scheduled.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum GaussianRadialRevealMode {
+    /// The original Myth effect: compact dots, lift, and covariance
+    /// restoration all occupy one moving band.
+    #[default]
+    CompactBand,
+    /// A leading dot wave followed by an independently delayed lift and
+    /// restoration wave.
+    DelayedDualWave(GaussianRadialDualWave),
+}
+
+/// Kinematic timing for a delayed dual-wave radial reveal.
+///
+/// The leading and restoring radii both follow
+/// `radius = speed * time + 0.5 * acceleration * time²`. The restoring wave
+/// starts after [`Self::delay`]. Applications still animate the containing
+/// [`GaussianRadialReveal`] through normalized progress.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaussianRadialDualWave {
+    speed: f32,
+    acceleration: f32,
+    delay: f32,
+}
+
+impl GaussianRadialDualWave {
+    pub const DEFAULT_SPEED: f32 = 5.0;
+    pub const DEFAULT_ACCELERATION: f32 = 0.0;
+    pub const DEFAULT_DELAY: f32 = 3.0;
+
+    /// Creates dual-wave timing. Speed and acceleration must be finite and
+    /// non-negative, and at least one of them must be strictly positive.
+    pub fn new(
+        speed: f32,
+        acceleration: f32,
+        delay: f32,
+    ) -> Result<Self, GaussianRadialRevealError> {
+        validate_radial_motion(speed, acceleration)?;
+        validate_non_negative("delay", delay)?;
+        Ok(Self {
+            speed,
+            acceleration,
+            delay,
+        })
+    }
+
+    /// Creates constant-speed timing that reaches `end_radius` after
+    /// approximately `travel_duration` effect seconds.
+    ///
+    /// This scale-normalized constructor is useful for authored timelines:
+    /// applications can preserve the same dot/restore separation across
+    /// differently sized assets while [`Self::new`] remains available for
+    /// physical speed and acceleration. The returned speed is specific to the
+    /// supplied distance; use [`GaussianRadialReveal::set_linear_dual_wave`]
+    /// when configuring an existing reveal.
+    pub fn linear_for_travel_duration(
+        end_radius: f32,
+        travel_duration: f32,
+        delay: f32,
+    ) -> Result<Self, GaussianRadialRevealError> {
+        validate_positive("end_radius", end_radius)?;
+        validate_positive("travel_duration", travel_duration)?;
+        validate_non_negative("delay", delay)?;
+        let speed = f64::from(end_radius) / f64::from(travel_duration);
+        if !speed.is_finite() || speed > f64::from(f32::MAX) {
+            return Err(GaussianRadialRevealError::NonFinite("speed"));
+        }
+        let speed = speed as f32;
+        if speed <= 0.0 {
+            return Err(GaussianRadialRevealError::OutOfRange("speed"));
+        }
+        let timing = Self::new(speed, 0.0, delay)?;
+        validate_radial_mode(
+            GaussianRadialRevealMode::DelayedDualWave(timing),
+            end_radius,
+        )?;
+        Ok(timing)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    #[inline]
+    pub fn set_speed(&mut self, speed: f32) -> Result<(), GaussianRadialRevealError> {
+        validate_radial_motion(speed, self.acceleration)?;
+        self.speed = speed;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn acceleration(&self) -> f32 {
+        self.acceleration
+    }
+
+    #[inline]
+    pub fn set_acceleration(&mut self, acceleration: f32) -> Result<(), GaussianRadialRevealError> {
+        validate_radial_motion(self.speed, acceleration)?;
+        self.acceleration = acceleration;
+        Ok(())
+    }
+
+    /// Atomically changes speed and acceleration. This is the convenient way
+    /// to move between a speed-only and an acceleration-only motion without
+    /// passing through the rejected all-zero state.
+    #[inline]
+    pub fn set_motion(
+        &mut self,
+        speed: f32,
+        acceleration: f32,
+    ) -> Result<(), GaussianRadialRevealError> {
+        validate_radial_motion(speed, acceleration)?;
+        self.speed = speed;
+        self.acceleration = acceleration;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn delay(&self) -> f32 {
+        self.delay
+    }
+
+    #[inline]
+    pub fn set_delay(&mut self, delay: f32) -> Result<(), GaussianRadialRevealError> {
+        validate_non_negative("delay", delay)?;
+        self.delay = delay;
+        Ok(())
+    }
+}
+
+impl Default for GaussianRadialDualWave {
+    fn default() -> Self {
+        Self {
+            speed: Self::DEFAULT_SPEED,
+            acceleration: Self::DEFAULT_ACCELERATION,
+            delay: Self::DEFAULT_DELAY,
+        }
+    }
+}
+
+/// Covariance used while a splat is in the radial reveal's dot phase.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GaussianRadialDotShape {
+    /// Preserve source anisotropy and multiply every source scale by
+    /// [`GaussianRadialReveal::dot_scale`].
+    #[default]
+    ScaledSource,
+    /// Replace the source covariance with a sphere whose radius is
+    /// [`GaussianRadialReveal::dot_size`].
+    Spherical {
+        /// Prevent the spherical dot from making a source splat larger.
+        clamp_to_source: bool,
+    },
+}
+
+/// How radial reveal tint is combined with the source colour.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GaussianRadialTintBlend {
+    /// Interpolate from source colour to the configured tint.
+    #[default]
+    Mix,
+    /// Add the configured scene-linear tint to the source colour.
+    Additive,
+}
+
+/// Presentation selected when radial reveal progress reaches one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GaussianRadialRevealFinish {
+    /// Keep evaluating and displaying the final effect frame.
+    ///
+    /// This preserves the original radial reveal behavior, including its
+    /// `end_radius` clipping.
+    #[default]
+    HoldLastFrame,
+    /// Select the exact unmodified Gaussian presentation at completion.
+    RestoreBaseline,
+}
+
 /// Parameters for a radial Gaussian reveal in canonical Myth Gaussian
 /// render-local space.
 ///
@@ -316,19 +498,33 @@ pub struct GaussianRadialReveal {
     band_width: f32,
     lift_height: f32,
     dot_scale: f32,
+    dot_size: f32,
     oscillation: f32,
-    tint: Vec3,
-    tint_strength: f32,
+    dot_tint: Vec3,
+    dot_tint_strength: f32,
+    lift_tint: Vec3,
+    lift_tint_strength: f32,
+    mode: GaussianRadialRevealMode,
+    dot_shape: GaussianRadialDotShape,
+    tint_blend: GaussianRadialTintBlend,
+    finish: GaussianRadialRevealFinish,
 }
 
 impl GaussianRadialReveal {
     pub const DEFAULT_BAND_WIDTH: f32 = 1.0;
     pub const DEFAULT_LIFT_HEIGHT: f32 = 0.25;
     pub const DEFAULT_DOT_SCALE: f32 = 0.03;
+    pub const DEFAULT_DOT_SIZE: f32 = 0.005;
     pub const DEFAULT_OSCILLATION: f32 = 0.1;
+    pub const DEFAULT_DUAL_WAVE_DOT_TINT: Vec3 = Vec3::new(0.0, 1.0, 1.0);
+    pub const DEFAULT_DUAL_WAVE_LIFT_TINT: Vec3 = Vec3::new(5.0, 0.0, 0.0);
+    pub const DEFAULT_DUAL_WAVE_LIFT_HEIGHT: f32 = 0.18;
+    pub const DEFAULT_DUAL_WAVE_OSCILLATION: f32 = 0.05;
 
     /// Creates a reveal at its hidden starting state with conservative visual
-    /// defaults. `end_radius` must be strictly positive.
+    /// defaults. `end_radius` must be strictly positive. The default mode,
+    /// dot shape, tint blend, and finish policy preserve the original Myth
+    /// radial reveal exactly.
     pub fn new(center: Vec3, end_radius: f32) -> Result<Self, GaussianRadialRevealError> {
         validate_vec3_finite("center", center)?;
         validate_positive("end_radius", end_radius)?;
@@ -339,10 +535,58 @@ impl GaussianRadialReveal {
             band_width: Self::DEFAULT_BAND_WIDTH,
             lift_height: Self::DEFAULT_LIFT_HEIGHT,
             dot_scale: Self::DEFAULT_DOT_SCALE,
+            dot_size: Self::DEFAULT_DOT_SIZE,
             oscillation: Self::DEFAULT_OSCILLATION,
-            tint: Vec3::ONE,
-            tint_strength: 0.0,
+            dot_tint: Vec3::ONE,
+            dot_tint_strength: 0.0,
+            lift_tint: Vec3::ONE,
+            lift_tint_strength: 0.0,
+            mode: GaussianRadialRevealMode::CompactBand,
+            dot_shape: GaussianRadialDotShape::ScaledSource,
+            tint_blend: GaussianRadialTintBlend::Mix,
+            finish: GaussianRadialRevealFinish::HoldLastFrame,
         })
+    }
+
+    /// Creates a reveal with a delayed dot/lift wave preset.
+    ///
+    /// The preset uses spherical dots, separate cyan/red additive tints, and
+    /// restores the exact baseline at completion. Its default motion travels
+    /// at five render-local units per effect second and delays the restoring
+    /// wave by three effect seconds.
+    pub fn delayed_dual_wave(
+        center: Vec3,
+        end_radius: f32,
+    ) -> Result<Self, GaussianRadialRevealError> {
+        let mut reveal = Self::new(center, end_radius)?;
+        reveal.set_mode(GaussianRadialRevealMode::DelayedDualWave(
+            GaussianRadialDualWave::default(),
+        ))?;
+        reveal.set_dot_shape(GaussianRadialDotShape::Spherical {
+            clamp_to_source: true,
+        });
+        reveal.set_tint_blend(GaussianRadialTintBlend::Additive);
+        reveal.set_finish(GaussianRadialRevealFinish::RestoreBaseline);
+        reveal.set_dot_size(Self::DEFAULT_DOT_SIZE)?;
+        reveal.set_lift_height(Self::DEFAULT_DUAL_WAVE_LIFT_HEIGHT)?;
+        reveal.set_oscillation(Self::DEFAULT_DUAL_WAVE_OSCILLATION)?;
+        reveal.set_dot_tint(Self::DEFAULT_DUAL_WAVE_DOT_TINT)?;
+        reveal.set_dot_tint_strength(1.0)?;
+        reveal.set_lift_tint(Self::DEFAULT_DUAL_WAVE_LIFT_TINT)?;
+        reveal.set_lift_tint_strength(1.0)?;
+        Ok(reveal)
+    }
+
+    /// Creates a reveal with explicit scheduling while retaining all other
+    /// conservative defaults from [`Self::new`].
+    pub fn with_mode(
+        center: Vec3,
+        end_radius: f32,
+        mode: GaussianRadialRevealMode,
+    ) -> Result<Self, GaussianRadialRevealError> {
+        let mut reveal = Self::new(center, end_radius)?;
+        reveal.set_mode(mode)?;
+        Ok(reveal)
     }
 
     #[inline]
@@ -371,11 +615,129 @@ impl GaussianRadialReveal {
         Ok(())
     }
 
-    /// Current radial wave radius derived from progress.
+    #[inline]
+    #[must_use]
+    pub const fn mode(&self) -> GaussianRadialRevealMode {
+        self.mode
+    }
+
+    #[inline]
+    pub fn set_mode(
+        &mut self,
+        mode: GaussianRadialRevealMode,
+    ) -> Result<(), GaussianRadialRevealError> {
+        validate_radial_mode(mode, self.end_radius)?;
+        self.mode = mode;
+        Ok(())
+    }
+
+    /// Selects a constant-speed dual wave whose leading front traverses this
+    /// reveal's `end_radius` in approximately `travel_duration` effect
+    /// seconds. The restoring front starts after `delay` effect seconds.
+    /// Call this again after changing `end_radius` to preserve the authored
+    /// travel duration.
+    #[inline]
+    pub fn set_linear_dual_wave(
+        &mut self,
+        travel_duration: f32,
+        delay: f32,
+    ) -> Result<(), GaussianRadialRevealError> {
+        let timing = GaussianRadialDualWave::linear_for_travel_duration(
+            self.end_radius,
+            travel_duration,
+            delay,
+        )?;
+        self.set_mode(GaussianRadialRevealMode::DelayedDualWave(timing))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn dot_shape(&self) -> GaussianRadialDotShape {
+        self.dot_shape
+    }
+
+    #[inline]
+    pub const fn set_dot_shape(&mut self, dot_shape: GaussianRadialDotShape) {
+        self.dot_shape = dot_shape;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn tint_blend(&self) -> GaussianRadialTintBlend {
+        self.tint_blend
+    }
+
+    #[inline]
+    pub const fn set_tint_blend(&mut self, tint_blend: GaussianRadialTintBlend) {
+        self.tint_blend = tint_blend;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn finish(&self) -> GaussianRadialRevealFinish {
+        self.finish
+    }
+
+    #[inline]
+    pub const fn set_finish(&mut self, finish: GaussianRadialRevealFinish) {
+        self.finish = finish;
+    }
+
+    /// Total deterministic effect time represented by progress one.
+    ///
+    /// Compact-band timing is normalized to one. Delayed dual-wave timing is
+    /// the restoring-wave delay plus the time needed to reach `end_radius`.
+    #[inline]
+    #[must_use]
+    pub fn completion_time(&self) -> f32 {
+        radial_completion_time(self.mode, self.end_radius)
+    }
+
+    /// Deterministic effect clock derived from [`Self::progress`].
+    #[inline]
+    #[must_use]
+    pub fn effect_time(&self) -> f32 {
+        self.progress * self.completion_time()
+    }
+
+    /// Current leading (dot) wave radius derived from progress.
     #[inline]
     #[must_use]
     pub fn radius(&self) -> f32 {
-        self.progress * self.end_radius
+        if self.progress <= 0.0 {
+            return 0.0;
+        }
+        if self.progress >= 1.0 {
+            return self.end_radius;
+        }
+        match self.mode {
+            GaussianRadialRevealMode::CompactBand => self.progress * self.end_radius,
+            GaussianRadialRevealMode::DelayedDualWave(dual_wave) => {
+                radial_wave_radius(dual_wave, self.effect_time(), self.end_radius)
+            }
+        }
+    }
+
+    /// Current restoring-wave radius, or `None` when no independent restoring
+    /// wave exists or its configured delay has not elapsed.
+    #[inline]
+    #[must_use]
+    pub fn restore_radius(&self) -> Option<f32> {
+        let GaussianRadialRevealMode::DelayedDualWave(dual_wave) = self.mode else {
+            return None;
+        };
+        let effect_time = self.effect_time();
+        if effect_time <= dual_wave.delay {
+            return None;
+        }
+        if self.progress >= 1.0 {
+            return Some(self.end_radius);
+        }
+        Some(radial_wave_radius(
+            dual_wave,
+            effect_time - dual_wave.delay,
+            self.end_radius,
+        ))
     }
 
     #[inline]
@@ -387,6 +749,7 @@ impl GaussianRadialReveal {
     #[inline]
     pub fn set_end_radius(&mut self, end_radius: f32) -> Result<(), GaussianRadialRevealError> {
         validate_positive("end_radius", end_radius)?;
+        validate_radial_mode(self.mode, end_radius)?;
         self.end_radius = end_radius;
         Ok(())
     }
@@ -430,6 +793,21 @@ impl GaussianRadialReveal {
         Ok(())
     }
 
+    /// Absolute render-local radius used by
+    /// [`GaussianRadialDotShape::Spherical`].
+    #[inline]
+    #[must_use]
+    pub const fn dot_size(&self) -> f32 {
+        self.dot_size
+    }
+
+    #[inline]
+    pub fn set_dot_size(&mut self, dot_size: f32) -> Result<(), GaussianRadialRevealError> {
+        validate_non_negative("dot_size", dot_size)?;
+        self.dot_size = dot_size;
+        Ok(())
+    }
+
     #[inline]
     #[must_use]
     pub const fn oscillation(&self) -> f32 {
@@ -443,36 +821,101 @@ impl GaussianRadialReveal {
         Ok(())
     }
 
-    /// Scene-linear tint. HDR values above one are supported.
+    /// Scene-linear dot-wave tint. HDR values above one are supported.
+    ///
+    /// This compatibility getter returns [`Self::dot_tint`].
     #[inline]
     #[must_use]
     pub const fn tint(&self) -> Vec3 {
-        self.tint
+        self.dot_tint
     }
 
+    /// Atomically assigns the same tint to the dot and lift stages.
+    ///
+    /// This preserves the original single-tint setter semantics while
+    /// allowing the two stages to be adjusted independently afterward.
     #[inline]
     pub fn set_tint(&mut self, tint: Vec3) -> Result<(), GaussianRadialRevealError> {
-        validate_vec3_finite("tint", tint)?;
-        if tint.min_element() < 0.0 {
-            return Err(GaussianRadialRevealError::OutOfRange("tint"));
-        }
-        self.tint = tint;
+        validate_non_negative_vec3("tint", tint)?;
+        self.dot_tint = tint;
+        self.lift_tint = tint;
         Ok(())
     }
 
+    /// Compatibility getter for [`Self::dot_tint_strength`].
     #[inline]
     #[must_use]
     pub const fn tint_strength(&self) -> f32 {
-        self.tint_strength
+        self.dot_tint_strength
     }
 
+    /// Atomically assigns the same strength to the dot and lift stages.
     #[inline]
     pub fn set_tint_strength(
         &mut self,
         tint_strength: f32,
     ) -> Result<(), GaussianRadialRevealError> {
         validate_unit("tint_strength", tint_strength)?;
-        self.tint_strength = tint_strength;
+        self.dot_tint_strength = tint_strength;
+        self.lift_tint_strength = tint_strength;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn dot_tint(&self) -> Vec3 {
+        self.dot_tint
+    }
+
+    #[inline]
+    pub fn set_dot_tint(&mut self, dot_tint: Vec3) -> Result<(), GaussianRadialRevealError> {
+        validate_non_negative_vec3("dot_tint", dot_tint)?;
+        self.dot_tint = dot_tint;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn dot_tint_strength(&self) -> f32 {
+        self.dot_tint_strength
+    }
+
+    #[inline]
+    pub fn set_dot_tint_strength(
+        &mut self,
+        dot_tint_strength: f32,
+    ) -> Result<(), GaussianRadialRevealError> {
+        validate_unit("dot_tint_strength", dot_tint_strength)?;
+        self.dot_tint_strength = dot_tint_strength;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn lift_tint(&self) -> Vec3 {
+        self.lift_tint
+    }
+
+    #[inline]
+    pub fn set_lift_tint(&mut self, lift_tint: Vec3) -> Result<(), GaussianRadialRevealError> {
+        validate_non_negative_vec3("lift_tint", lift_tint)?;
+        self.lift_tint = lift_tint;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn lift_tint_strength(&self) -> f32 {
+        self.lift_tint_strength
+    }
+
+    #[inline]
+    pub fn set_lift_tint_strength(
+        &mut self,
+        lift_tint_strength: f32,
+    ) -> Result<(), GaussianRadialRevealError> {
+        validate_unit("lift_tint_strength", lift_tint_strength)?;
+        self.lift_tint_strength = lift_tint_strength;
         Ok(())
     }
 }
@@ -886,6 +1329,94 @@ fn validate_vec3_finite(
 }
 
 #[inline]
+fn validate_non_negative_vec3(
+    parameter: &'static str,
+    value: Vec3,
+) -> Result<(), GaussianRadialRevealError> {
+    validate_vec3_finite(parameter, value)?;
+    if value.min_element() < 0.0 {
+        Err(GaussianRadialRevealError::OutOfRange(parameter))
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn validate_radial_motion(speed: f32, acceleration: f32) -> Result<(), GaussianRadialRevealError> {
+    validate_non_negative("speed", speed)?;
+    validate_non_negative("acceleration", acceleration)?;
+    if speed == 0.0 && acceleration == 0.0 {
+        Err(GaussianRadialRevealError::OutOfRange(
+            "speed_and_acceleration",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn radial_dual_wave_travel_time(dual_wave: GaussianRadialDualWave, end_radius: f32) -> f32 {
+    let distance = f64::from(end_radius);
+    let speed = f64::from(dual_wave.speed);
+    let acceleration = f64::from(dual_wave.acceleration);
+    let travel_time = if acceleration == 0.0 {
+        distance / speed
+    } else {
+        // This form of the positive quadratic root avoids subtractive
+        // cancellation when acceleration is small relative to speed.
+        let root = speed.mul_add(speed, 2.0 * acceleration * distance).sqrt();
+        (2.0 * distance) / (root + speed)
+    };
+    travel_time as f32
+}
+
+#[inline]
+fn radial_completion_time(mode: GaussianRadialRevealMode, end_radius: f32) -> f32 {
+    match mode {
+        GaussianRadialRevealMode::CompactBand => 1.0,
+        GaussianRadialRevealMode::DelayedDualWave(dual_wave) => {
+            dual_wave.delay + radial_dual_wave_travel_time(dual_wave, end_radius)
+        }
+    }
+}
+
+#[inline]
+fn validate_radial_mode(
+    mode: GaussianRadialRevealMode,
+    end_radius: f32,
+) -> Result<(), GaussianRadialRevealError> {
+    let GaussianRadialRevealMode::DelayedDualWave(dual_wave) = mode else {
+        return Ok(());
+    };
+    validate_radial_motion(dual_wave.speed, dual_wave.acceleration)?;
+    validate_non_negative("delay", dual_wave.delay)?;
+    let travel_time = radial_dual_wave_travel_time(dual_wave, end_radius);
+    let completion_time = dual_wave.delay + travel_time;
+    if !travel_time.is_finite() || !completion_time.is_finite() {
+        Err(GaussianRadialRevealError::NonFinite("completion_time"))
+    } else if travel_time <= 0.0 || completion_time <= 0.0 {
+        Err(GaussianRadialRevealError::OutOfRange("completion_time"))
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn radial_wave_radius(dual_wave: GaussianRadialDualWave, elapsed: f32, end_radius: f32) -> f32 {
+    if elapsed <= 0.0 {
+        return 0.0;
+    }
+    let travel_time = radial_dual_wave_travel_time(dual_wave, end_radius);
+    if elapsed >= travel_time {
+        return end_radius;
+    }
+    let time = f64::from(elapsed);
+    let radius = f64::from(dual_wave.speed)
+        .mul_add(time, 0.5 * f64::from(dual_wave.acceleration) * time * time);
+    (radius.clamp(0.0, f64::from(end_radius))) as f32
+}
+
+#[inline]
 fn validate_positive(parameter: &'static str, value: f32) -> Result<(), GaussianRadialRevealError> {
     if !value.is_finite() {
         Err(GaussianRadialRevealError::NonFinite(parameter))
@@ -967,6 +1498,231 @@ mod tests {
             GaussianRadialReveal::DEFAULT_BAND_WIDTH.to_bits()
         );
         assert_eq!(reveal.tint(), Vec3::ONE);
+    }
+
+    #[test]
+    fn radial_reveal_defaults_preserve_the_original_compact_effect() {
+        let reveal = GaussianRadialReveal::new(Vec3::ZERO, 25.0).unwrap();
+
+        assert_eq!(reveal.mode(), GaussianRadialRevealMode::CompactBand);
+        assert_eq!(reveal.dot_shape(), GaussianRadialDotShape::ScaledSource);
+        assert_eq!(reveal.tint_blend(), GaussianRadialTintBlend::Mix);
+        assert_eq!(reveal.finish(), GaussianRadialRevealFinish::HoldLastFrame);
+        assert_eq!(
+            reveal.dot_scale().to_bits(),
+            GaussianRadialReveal::DEFAULT_DOT_SCALE.to_bits()
+        );
+        assert_eq!(reveal.tint(), Vec3::ONE);
+        assert_eq!(reveal.dot_tint(), Vec3::ONE);
+        assert_eq!(reveal.lift_tint(), Vec3::ONE);
+        assert_eq!(reveal.tint_strength().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(reveal.lift_tint_strength().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(reveal.completion_time().to_bits(), 1.0_f32.to_bits());
+        assert_eq!(reveal.effect_time().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(reveal.restore_radius(), None);
+    }
+
+    #[test]
+    fn radial_compatibility_tint_setters_update_both_stages_atomically() {
+        let mut reveal = GaussianRadialReveal::new(Vec3::ZERO, 25.0).unwrap();
+        let tint = Vec3::new(0.2, 0.8, 3.0);
+        reveal.set_tint(tint).unwrap();
+        reveal.set_tint_strength(0.65).unwrap();
+
+        assert_eq!(reveal.tint(), tint);
+        assert_eq!(reveal.dot_tint(), tint);
+        assert_eq!(reveal.lift_tint(), tint);
+        assert_eq!(reveal.tint_strength().to_bits(), 0.65_f32.to_bits());
+        assert_eq!(reveal.dot_tint_strength().to_bits(), 0.65_f32.to_bits());
+        assert_eq!(reveal.lift_tint_strength().to_bits(), 0.65_f32.to_bits());
+
+        assert_eq!(
+            reveal.set_tint(Vec3::new(1.0, f32::NAN, 1.0)),
+            Err(GaussianRadialRevealError::NonFinite("tint"))
+        );
+        assert_eq!(
+            reveal.set_tint_strength(1.1),
+            Err(GaussianRadialRevealError::OutOfRange("tint_strength"))
+        );
+        assert_eq!(reveal.dot_tint(), tint);
+        assert_eq!(reveal.lift_tint(), tint);
+        assert_eq!(reveal.dot_tint_strength().to_bits(), 0.65_f32.to_bits());
+        assert_eq!(reveal.lift_tint_strength().to_bits(), 0.65_f32.to_bits());
+    }
+
+    #[test]
+    fn radial_dual_wave_timing_rejects_invalid_edits_without_mutation() {
+        assert_eq!(
+            GaussianRadialDualWave::new(0.0, 0.0, 1.0),
+            Err(GaussianRadialRevealError::OutOfRange(
+                "speed_and_acceleration"
+            ))
+        );
+        assert_eq!(
+            GaussianRadialDualWave::new(f32::NAN, 1.0, 1.0),
+            Err(GaussianRadialRevealError::NonFinite("speed"))
+        );
+        assert_eq!(
+            GaussianRadialDualWave::new(1.0, -1.0, 1.0),
+            Err(GaussianRadialRevealError::OutOfRange("acceleration"))
+        );
+
+        let mut timing = GaussianRadialDualWave::new(5.0, 0.0, 3.0).unwrap();
+        assert_eq!(
+            timing.set_speed(0.0),
+            Err(GaussianRadialRevealError::OutOfRange(
+                "speed_and_acceleration"
+            ))
+        );
+        assert_eq!(
+            timing.set_delay(f32::INFINITY),
+            Err(GaussianRadialRevealError::NonFinite("delay"))
+        );
+        assert_eq!(timing.speed().to_bits(), 5.0_f32.to_bits());
+        assert_eq!(timing.acceleration().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(timing.delay().to_bits(), 3.0_f32.to_bits());
+
+        timing.set_motion(0.0, 2.0).unwrap();
+        assert_eq!(timing.speed().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(timing.acceleration().to_bits(), 2.0_f32.to_bits());
+    }
+
+    #[test]
+    fn radial_linear_travel_duration_timing_is_scale_normalized() {
+        let timing = GaussianRadialDualWave::linear_for_travel_duration(100.0, 5.0, 3.0).unwrap();
+        assert_eq!(timing.speed().to_bits(), 20.0_f32.to_bits());
+        assert_eq!(timing.acceleration().to_bits(), 0.0_f32.to_bits());
+
+        let mut reveal = GaussianRadialReveal::with_mode(
+            Vec3::ZERO,
+            100.0,
+            GaussianRadialRevealMode::DelayedDualWave(timing),
+        )
+        .unwrap();
+        assert_eq!(reveal.completion_time().to_bits(), 8.0_f32.to_bits());
+
+        reveal.set_progress(5.0 / 8.0).unwrap();
+        assert_eq!(reveal.radius().to_bits(), 100.0_f32.to_bits());
+        assert_eq!(
+            reveal.restore_radius().map(f32::to_bits),
+            Some(40.0_f32.to_bits())
+        );
+
+        assert_eq!(
+            GaussianRadialDualWave::linear_for_travel_duration(0.0, 5.0, 3.0),
+            Err(GaussianRadialRevealError::OutOfRange("end_radius"))
+        );
+        assert_eq!(
+            GaussianRadialDualWave::linear_for_travel_duration(25.0, 0.0, 3.0),
+            Err(GaussianRadialRevealError::OutOfRange("travel_duration"))
+        );
+        assert_eq!(
+            GaussianRadialDualWave::linear_for_travel_duration(f32::MAX, f32::MAX, f32::MAX),
+            Err(GaussianRadialRevealError::NonFinite("completion_time"))
+        );
+
+        let mut reveal = GaussianRadialReveal::new(Vec3::ZERO, 50.0).unwrap();
+        reveal.set_linear_dual_wave(5.0, 3.0).unwrap();
+        assert_eq!(reveal.completion_time().to_bits(), 8.0_f32.to_bits());
+    }
+
+    #[test]
+    fn radial_delayed_dual_wave_derives_both_wave_radii_from_progress() {
+        let timing = GaussianRadialDualWave::new(5.0, 0.0, 3.0).unwrap();
+        let mut reveal = GaussianRadialReveal::with_mode(
+            Vec3::ZERO,
+            25.0,
+            GaussianRadialRevealMode::DelayedDualWave(timing),
+        )
+        .unwrap();
+
+        assert_eq!(reveal.completion_time().to_bits(), 8.0_f32.to_bits());
+        assert_eq!(reveal.radius().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(reveal.restore_radius(), None);
+
+        reveal.set_progress(3.0 / 8.0).unwrap();
+        assert_eq!(reveal.effect_time().to_bits(), 3.0_f32.to_bits());
+        assert_eq!(reveal.radius().to_bits(), 15.0_f32.to_bits());
+        assert_eq!(reveal.restore_radius(), None);
+
+        reveal.set_progress(5.0 / 8.0).unwrap();
+        assert_eq!(reveal.effect_time().to_bits(), 5.0_f32.to_bits());
+        assert_eq!(reveal.radius().to_bits(), 25.0_f32.to_bits());
+        assert_eq!(
+            reveal.restore_radius().map(f32::to_bits),
+            Some(10.0_f32.to_bits())
+        );
+
+        reveal.set_progress(1.0).unwrap();
+        assert_eq!(reveal.radius().to_bits(), 25.0_f32.to_bits());
+        assert_eq!(
+            reveal.restore_radius().map(f32::to_bits),
+            Some(25.0_f32.to_bits())
+        );
+    }
+
+    #[test]
+    fn radial_accelerated_dual_wave_uses_the_stable_positive_root() {
+        let timing = GaussianRadialDualWave::new(1.0, 2.0, 1.0).unwrap();
+        let reveal = GaussianRadialReveal::with_mode(
+            Vec3::ZERO,
+            6.0,
+            GaussianRadialRevealMode::DelayedDualWave(timing),
+        )
+        .unwrap();
+
+        // Six units are reached after two effect seconds, followed by the
+        // configured one-second restoring-wave delay.
+        assert_eq!(reveal.completion_time().to_bits(), 3.0_f32.to_bits());
+    }
+
+    #[test]
+    fn radial_reveal_rejects_derived_time_overflow_atomically() {
+        let mut reveal = GaussianRadialReveal::new(Vec3::ZERO, f32::MIN_POSITIVE).unwrap();
+        let timing = GaussianRadialDualWave::new(f32::MIN_POSITIVE, 0.0, 0.0).unwrap();
+        reveal
+            .set_mode(GaussianRadialRevealMode::DelayedDualWave(timing))
+            .unwrap();
+        let previous_end_radius = reveal.end_radius();
+
+        assert_eq!(
+            reveal.set_end_radius(25.0),
+            Err(GaussianRadialRevealError::NonFinite("completion_time"))
+        );
+        assert_eq!(reveal.end_radius().to_bits(), previous_end_radius.to_bits());
+        assert_eq!(
+            reveal.mode(),
+            GaussianRadialRevealMode::DelayedDualWave(timing)
+        );
+    }
+
+    #[test]
+    fn radial_delayed_dual_wave_preset_selects_expressive_independent_stages() {
+        let reveal = GaussianRadialReveal::delayed_dual_wave(Vec3::ZERO, 25.0).unwrap();
+
+        assert_eq!(
+            reveal.mode(),
+            GaussianRadialRevealMode::DelayedDualWave(GaussianRadialDualWave::default())
+        );
+        assert_eq!(
+            reveal.dot_shape(),
+            GaussianRadialDotShape::Spherical {
+                clamp_to_source: true
+            }
+        );
+        assert_eq!(reveal.tint_blend(), GaussianRadialTintBlend::Additive);
+        assert_eq!(reveal.finish(), GaussianRadialRevealFinish::RestoreBaseline);
+        assert_eq!(
+            reveal.dot_tint(),
+            GaussianRadialReveal::DEFAULT_DUAL_WAVE_DOT_TINT
+        );
+        assert_eq!(
+            reveal.lift_tint(),
+            GaussianRadialReveal::DEFAULT_DUAL_WAVE_LIFT_TINT
+        );
+        assert_eq!(reveal.dot_tint_strength().to_bits(), 1.0_f32.to_bits());
+        assert_eq!(reveal.lift_tint_strength().to_bits(), 1.0_f32.to_bits());
+        assert_eq!(reveal.completion_time().to_bits(), 8.0_f32.to_bits());
     }
 
     #[test]

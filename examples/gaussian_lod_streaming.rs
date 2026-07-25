@@ -1,8 +1,8 @@
 //! [gallery]
 //! name = "3DGS LOD Streaming Reveal"
 //! category = "Gaussian Splatting"
-//! description = "Cinematic coarse-to-fine Streamed SOG playback with a radial Gaussian reveal."
-//! instructions = "Choose a Streamed SOG source in the UI (or use #content=<lod-meta URL>), then press R to replay."
+//! description = "Cinematic coarse-to-fine Streamed SOG playback with switchable compact, dual-wave, and grid reveals."
+//! instructions = "Choose a Streamed SOG source, select a Reveal profile (1/2/3), press R to replay, and H to hide the UI."
 //! order = 530
 //! features = ["3dgs-sog"]
 //!
@@ -16,29 +16,35 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use myth::assets::loaders::streamed_sog::StreamedSogManifest;
 #[cfg(target_arch = "wasm32")]
 use myth::assets::validate_http_asset_source;
 use myth::assets::{asset_diagnostic_for_log, asset_source_for_log};
 use myth::prelude::*;
 use myth::resources::{GaussianCloudHandle, Input, Key, MouseButton};
-use myth::{
-    GaussianAsset, GaussianInstance, GaussianLodConstraint, GaussianPresentation,
-    GaussianRadialReveal, GaussianReveal,
-};
+use myth::{GaussianGridReveal, GaussianInstance, GaussianLodConstraint, GaussianPresentation};
 use myth_dev_utils::FpsCounter;
 use myth_egui::{UiPass, UiPassNode, egui};
 use winit::event::WindowEvent;
 
-const REVEAL_DURATION_SECONDS: f32 = 5.5;
+#[path = "support/gaussian_reveal_showcase.rs"]
+mod gaussian_reveal_showcase;
+#[path = "support/gaussian_streamed_framing.rs"]
+mod gaussian_streamed_framing;
+
+use gaussian_reveal_showcase::{
+    AuthoredCamera, CameraFraming, CameraFramingMode, CameraPlacement, DEFAULT_SHOWCASE_ZOOM_SPEED,
+    RevealGeometry, RevealProfile, RevealTuning, SHOWCASE_FOV_DEGREES, ShowcaseFrame,
+    ShowcaseUiVisibility, build_reveal_presentation, camera_placement, showcase_zoom_speed,
+};
+#[cfg(test)]
+use gaussian_reveal_showcase::{
+    CINEMATIC_CAMERA_PULL_IN, CINEMATIC_FOCUS_PHASE, GRID_FLIGHT_DURATION_SECONDS,
+    GRID_LAND_DURATION_SECONDS, HERO_CAMERA_DISTANCE_METERS, SHOWCASE_CAMERA_DIRECTION,
+    compact_radius_progress, grid_delay_for_duration, grid_reveal_dimensions,
+};
+use gaussian_streamed_framing::derive_streamed_showcase_frame;
+
 const AUTO_ORBIT_RADIANS_PER_SECOND: f32 = 0.055;
-const CINEMATIC_FOCUS_LOW_QUANTILE: f64 = 0.10;
-const CINEMATIC_VIEW_LOW_QUANTILE: f64 = 0.25;
-const CINEMATIC_VIEW_HIGH_QUANTILE: f64 = 0.75;
-const CINEMATIC_FOCUS_HIGH_QUANTILE: f64 = 0.90;
-const CINEMATIC_FRAME_PADDING: f32 = 1.15;
-const CINEMATIC_CAMERA_PULL_IN: f32 = 0.90;
-const CINEMATIC_FOCUS_PHASE: f32 = 0.82;
 
 fn render_pixels_per_point(engine: &Engine, window: &dyn Window) -> f32 {
     let logical_width = window.inner_size().x / window.scale_factor().max(f32::EPSILON);
@@ -170,7 +176,7 @@ impl ShowcasePhase {
             Self::AwaitingSource => "CHOOSE A STREAMED SOG",
             Self::Loading => "STREAMING COARSE LOD",
             Self::WaitingGpu { .. } => "PREPARING GPU",
-            Self::Reveal { .. } => "RADIAL REVEAL",
+            Self::Reveal { .. } => "REVEAL PLAYBACK",
             Self::Complete => "ADAPTIVE LOD",
             Self::Replay { .. } => "RESETTING COARSE LOD",
         }
@@ -211,230 +217,6 @@ enum SourcePickerEvent {
     Cancelled { request_id: u64 },
 }
 
-#[derive(Debug, Clone, Copy)]
-struct FramingSample {
-    center: Vec3,
-    weight: f64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ShowcaseFrame {
-    target: Vec3,
-    home: Vec3,
-    presentation_radius: f32,
-    focus_radius: f32,
-    root_cover_radius: f32,
-    reveal_end_radius: f32,
-    near_plane: f32,
-    far_plane: f32,
-    min_distance: f32,
-    max_distance: f32,
-}
-
-fn weighted_axis_quantiles(samples: &[FramingSample], axis: usize) -> Option<[f32; 5]> {
-    let mut values = samples
-        .iter()
-        .filter(|sample| sample.weight.is_finite() && sample.weight > 0.0)
-        .map(|sample| (sample.center[axis], sample.weight))
-        .collect::<Vec<_>>();
-    values.sort_by(|left, right| left.0.total_cmp(&right.0));
-    let total = values.iter().map(|(_, weight)| *weight).sum::<f64>();
-    if values.is_empty() || !total.is_finite() || total <= 0.0 {
-        return None;
-    }
-
-    let targets = [
-        total * CINEMATIC_FOCUS_LOW_QUANTILE,
-        total * CINEMATIC_VIEW_LOW_QUANTILE,
-        total * 0.5,
-        total * CINEMATIC_VIEW_HIGH_QUANTILE,
-        total * CINEMATIC_FOCUS_HIGH_QUANTILE,
-    ];
-    let fallback = values.last()?.0;
-    let mut quantiles = [fallback; 5];
-    let mut target_index = 0usize;
-    let mut cumulative = 0.0;
-    for (value, weight) in values {
-        cumulative += weight;
-        while target_index < targets.len() && cumulative >= targets[target_index] {
-            quantiles[target_index] = value;
-            target_index += 1;
-        }
-        if target_index == targets.len() {
-            break;
-        }
-    }
-    Some(quantiles)
-}
-
-fn vec3_distance_f64(left: Vec3, right: Vec3) -> f64 {
-    (f64::from(left.x) - f64::from(right.x))
-        .hypot(f64::from(left.y) - f64::from(right.y))
-        .hypot(f64::from(left.z) - f64::from(right.z))
-}
-
-fn radius_f32(value: f64, label: &str) -> Result<f32, String> {
-    if !value.is_finite() || value <= 0.0 || value > f64::from(f32::MAX) {
-        return Err(format!(
-            "Streamed SOG {label} is not representable by the camera"
-        ));
-    }
-    Ok(value as f32)
-}
-
-fn derive_showcase_frame(
-    asset: &GaussianAsset,
-    manifest: &StreamedSogManifest,
-) -> Result<ShowcaseFrame, String> {
-    let root_target = asset.source_to_render_local_point(asset.center());
-    if !root_target.is_finite() {
-        return Err("Streamed SOG root center is not finite".to_string());
-    }
-    let root_min = asset.aabb_min();
-    let root_max = asset.aabb_max();
-    let root_extent_f64 = (f64::from(root_max.x) - f64::from(root_min.x))
-        .hypot(f64::from(root_max.y) - f64::from(root_min.y))
-        .hypot(f64::from(root_max.z) - f64::from(root_min.z))
-        * 0.5;
-    let root_extent = if root_extent_f64 == 0.0 {
-        0.1
-    } else {
-        radius_f32(root_extent_f64, "root extent")?
-    };
-    let mut target = root_target;
-    let mut presentation_radius = root_extent.max(0.1);
-    let mut focus_radius = root_extent.max(0.1);
-
-    let samples = manifest
-        .leaves()
-        .iter()
-        .filter_map(|leaf| {
-            let bounds = leaf.bounds();
-            let min = Vec3::from(bounds.min());
-            let max = Vec3::from(bounds.max());
-            let range = leaf.lods().iter().flatten().next()?;
-            let center = min * 0.5 + max * 0.5;
-            (center.is_finite() && range.count() > 0).then_some(FramingSample {
-                center,
-                weight: range.count() as f64,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    if samples.len() >= 2
-        && let (Some(x), Some(y), Some(z)) = (
-            weighted_axis_quantiles(&samples, 0),
-            weighted_axis_quantiles(&samples, 1),
-            weighted_axis_quantiles(&samples, 2),
-        )
-    {
-        let focus_low_source = Vec3::new(x[0], y[0], z[0]);
-        let view_low_source = Vec3::new(x[1], y[1], z[1]);
-        let median_source = Vec3::new(x[2], y[2], z[2]);
-        let view_high_source = Vec3::new(x[3], y[3], z[3]);
-        let focus_high_source = Vec3::new(x[4], y[4], z[4]);
-        let focus_low_render = asset.source_to_render_local_point(focus_low_source);
-        let view_low_render = asset.source_to_render_local_point(view_low_source);
-        let view_high_render = asset.source_to_render_local_point(view_high_source);
-        let focus_high_render = asset.source_to_render_local_point(focus_high_source);
-        let robust_target = asset.source_to_render_local_point(median_source);
-        let focus_min = focus_high_render.min(focus_low_render);
-        let focus_max = focus_high_render.max(focus_low_render);
-        let focus_delta = (robust_target - focus_min)
-            .abs()
-            .max((focus_max - robust_target).abs());
-        let view_min = view_high_render.min(view_low_render);
-        let view_max = view_high_render.max(view_low_render);
-        let view_delta = (robust_target - view_min)
-            .abs()
-            .max((view_max - robust_target).abs());
-        let robust_focus_extent = radius_f32(
-            f64::from(focus_delta.x)
-                .hypot(f64::from(focus_delta.y))
-                .hypot(f64::from(focus_delta.z))
-                * f64::from(CINEMATIC_FRAME_PADDING),
-            "cinematic focus extent",
-        );
-        let robust_view_extent = radius_f32(
-            f64::from(view_delta.x)
-                .hypot(f64::from(view_delta.y))
-                .hypot(f64::from(view_delta.z))
-                * f64::from(CINEMATIC_FRAME_PADDING),
-            "cinematic view extent",
-        );
-        if robust_target.is_finite()
-            && let Ok(robust_focus_extent) = robust_focus_extent
-            && robust_focus_extent > 0.01
-        {
-            target = robust_target;
-            focus_radius = robust_focus_extent.max(0.1);
-            presentation_radius = robust_view_extent
-                .unwrap_or(focus_radius * 0.6)
-                .max(focus_radius * 0.45)
-                .min(focus_radius);
-        }
-    }
-
-    let root_cover_radius = radius_f32(
-        (vec3_distance_f64(target, root_target) + f64::from(root_extent))
-            .max(f64::from(focus_radius)),
-        "root coverage radius",
-    )?;
-    let home =
-        target + Vec3::new(0.12, 0.08, 2.35) * (presentation_radius * CINEMATIC_CAMERA_PULL_IN);
-    let reveal_end_radius = root_cover_radius * 1.08;
-    let near_plane = (presentation_radius * 0.002).clamp(0.01, 0.5);
-    let far_plane = (home.distance(target) + root_cover_radius * 2.5).max(100.0);
-    let min_distance = presentation_radius * 0.08;
-    let max_distance = (root_cover_radius * 8.0).max(focus_radius * 8.0);
-    if !home.is_finite()
-        || home.distance_squared(target) <= f32::EPSILON
-        || !reveal_end_radius.is_finite()
-        || !near_plane.is_finite()
-        || !far_plane.is_finite()
-        || !min_distance.is_finite()
-        || !max_distance.is_finite()
-    {
-        return Err("Streamed SOG cinematic camera parameters are not finite".to_string());
-    }
-
-    Ok(ShowcaseFrame {
-        target,
-        home,
-        presentation_radius,
-        focus_radius,
-        root_cover_radius,
-        reveal_end_radius,
-        near_plane,
-        far_plane,
-        min_distance,
-        max_distance,
-    })
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RevealTuning {
-    duration: f32,
-    band_width_fraction: f32,
-    lift_fraction: f32,
-    dot_scale: f32,
-    oscillation_fraction: f32,
-    tint_strength: f32,
-}
-
-impl Default for RevealTuning {
-    fn default() -> Self {
-        Self {
-            duration: REVEAL_DURATION_SECONDS,
-            band_width_fraction: 0.045,
-            lift_fraction: 0.022,
-            dot_scale: 0.035,
-            oscillation_fraction: 0.008,
-            tint_strength: 0.2,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 struct StreamUiStats {
     coarse_ready: bool,
@@ -463,15 +245,26 @@ enum SourceUiAction {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+enum CameraUiAction {
+    #[default]
+    None,
+    Reset,
+    ApplyFraming,
+    CaptureAuthored,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 struct UiActions {
     replay: bool,
     toggle_pause: bool,
-    reset_camera: bool,
+    camera: CameraUiAction,
+    reveal_profile: Option<RevealProfile>,
     source: SourceUiAction,
 }
 
 struct GaussianLodStreamingDemo {
     ui_pass: UiPass,
+    ui_visibility: ShowcaseUiVisibility,
     controls: OrbitControls,
     fps_counter: FpsCounter,
     cloud_node: Option<NodeHandle>,
@@ -491,10 +284,17 @@ struct GaussianLodStreamingDemo {
     phase: ShowcasePhase,
     asset_framed: bool,
     reveal_center: Vec3,
+    reveal_coverage_radius: f32,
     reveal_end_radius: f32,
-    reveal_effect_radius: f32,
+    reveal_style_radius: f32,
+    reveal_profile: RevealProfile,
+    active_lod_constraint: GaussianLodConstraint,
+    showcase_frame: Option<ShowcaseFrame>,
+    camera_framing: CameraFraming,
+    authored_camera: Option<AuthoredCamera>,
     camera_target: Vec3,
     camera_home: Vec3,
+    camera_home_target: Vec3,
     tuning: RevealTuning,
     paused: bool,
     auto_orbit: bool,
@@ -523,7 +323,11 @@ impl AppHandler for GaussianLodStreamingDemo {
 
         let camera_target = Vec3::ZERO;
         let camera_home = Vec3::new(0.0, 1.0, 4.0);
-        let camera = scene.add_camera(Camera::new_perspective(48.0, 16.0 / 9.0, 0.05));
+        let camera = scene.add_camera(Camera::new_perspective(
+            SHOWCASE_FOV_DEGREES,
+            16.0 / 9.0,
+            0.05,
+        ));
         scene
             .edit_node(camera)
             .set_position_vec(camera_home)
@@ -611,10 +415,12 @@ impl AppHandler for GaussianLodStreamingDemo {
         };
 
         let mut controls = OrbitControls::new(camera_home, camera_target);
-        controls.enable_pan = false;
+        controls.enable_pan = true;
+        controls.zoom_speed = DEFAULT_SHOWCASE_ZOOM_SPEED;
 
         Self {
             ui_pass,
+            ui_visibility: ShowcaseUiVisibility::default(),
             controls,
             fps_counter: FpsCounter::new(),
             cloud_node: None,
@@ -634,10 +440,17 @@ impl AppHandler for GaussianLodStreamingDemo {
             phase,
             asset_framed: false,
             reveal_center: Vec3::ZERO,
+            reveal_coverage_radius: 1.0,
             reveal_end_radius: 1.0,
-            reveal_effect_radius: 1.0,
+            reveal_style_radius: 1.0,
+            reveal_profile: RevealProfile::default(),
+            active_lod_constraint: GaussianLodConstraint::CoarsestOnly,
+            showcase_frame: None,
+            camera_framing: CameraFraming::default(),
+            authored_camera: None,
             camera_target,
             camera_home,
+            camera_home_target: camera_target,
             tuning: RevealTuning::default(),
             paused: false,
             auto_orbit: true,
@@ -668,6 +481,11 @@ impl AppHandler for GaussianLodStreamingDemo {
         let residency = engine.renderer.gaussian_residency_stats();
         let workset = engine.renderer.gaussian_workset_stats();
         let stream_stats = self.stream_stats(&engine.assets);
+        let shortcuts_enabled =
+            !self.ui_visibility.is_visible() || !self.ui_pass.wants_keyboard_input();
+        if shortcuts_enabled && engine.input.get_key_down(Key::H) {
+            self.ui_visibility.toggle();
+        }
 
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
@@ -675,10 +493,31 @@ impl AppHandler for GaussianLodStreamingDemo {
 
         self.poll_pending_source(scene, &engine.assets, workset);
 
-        if engine.input.get_key_down(Key::R) && self.asset_framed {
+        let keyboard_profile = if !shortcuts_enabled {
+            None
+        } else if engine.input.get_key_down(Key::Key1) {
+            Some(RevealProfile::CompactBand)
+        } else if engine.input.get_key_down(Key::Key2) {
+            Some(RevealProfile::DelayedDualWave)
+        } else if engine.input.get_key_down(Key::Key3) {
+            Some(RevealProfile::GridEruption)
+        } else {
+            None
+        };
+        let keyboard_profile_changed = keyboard_profile.is_some_and(|profile| {
+            if profile == self.reveal_profile {
+                return false;
+            }
+            self.reveal_profile = profile;
+            true
+        });
+        if ((shortcuts_enabled && engine.input.get_key_down(Key::R)) || keyboard_profile_changed)
+            && self.asset_framed
+        {
             self.begin_replay(scene, workset);
         }
-        if engine.input.get_key_down(Key::Space)
+        if shortcuts_enabled
+            && engine.input.get_key_down(Key::Space)
             && matches!(self.phase, ShowcasePhase::Reveal { .. })
         {
             self.paused = !self.paused;
@@ -693,22 +532,45 @@ impl AppHandler for GaussianLodStreamingDemo {
             .expect("the LOD showcase requires the winit backend");
         self.ui_pass.begin_frame(winit_window);
         let context = self.ui_pass.context().clone();
-        let actions = self.render_ui(&context, stream_stats, residency, workset);
+        let actions = if self.ui_visibility.is_visible() {
+            self.render_ui(&context, stream_stats, residency, workset)
+        } else {
+            UiActions::default()
+        };
         self.ui_pass.end_frame(winit_window);
 
-        if actions.replay && self.asset_framed {
+        let ui_profile_changed = actions.reveal_profile.is_some_and(|profile| {
+            if profile == self.reveal_profile {
+                return false;
+            }
+            self.reveal_profile = profile;
+            true
+        });
+        if (actions.replay || ui_profile_changed) && self.asset_framed {
             self.begin_replay(scene, workset);
         }
         if actions.toggle_pause && matches!(self.phase, ShowcasePhase::Reveal { .. }) {
             self.paused = !self.paused;
         }
-        if actions.reset_camera {
-            self.reset_camera(scene);
+        match actions.camera {
+            CameraUiAction::None => {}
+            CameraUiAction::Reset => self.reset_camera(scene),
+            CameraUiAction::ApplyFraming => {
+                if let Err(error) = self.apply_camera_framing(scene) {
+                    log::warn!("Could not apply Gaussian camera framing: {error}");
+                }
+            }
+            CameraUiAction::CaptureAuthored => {
+                if let Err(error) = self.capture_authored_camera(scene) {
+                    log::warn!("Could not capture authored Gaussian camera: {error}");
+                }
+            }
         }
 
         if let Some(fps) = self.fps_counter.update() {
             window.set_title(&format!(
-                "3DGS LOD Streaming — {} | {:.1} FPS",
+                "3DGS LOD Streaming — {} · {} | {:.1} FPS",
+                self.reveal_profile.label(),
                 self.phase.label(),
                 fps
             ));
@@ -949,7 +811,7 @@ impl GaussianLodStreamingDemo {
             let Some(snapshot) = assets.gaussian_stream_snapshot(pending.handle) else {
                 return;
             };
-            let frame = match derive_showcase_frame(&asset, snapshot.manifest()) {
+            let frame = match derive_streamed_showcase_frame(&asset, snapshot.manifest()) {
                 Ok(frame) => frame,
                 Err(error) => {
                     self.fail_pending_source(
@@ -961,15 +823,21 @@ impl GaussianLodStreamingDemo {
                 }
             };
             let focus_radius = frame.focus_radius;
-            self.reveal_center = frame.target;
-            self.reveal_end_radius = frame.reveal_end_radius;
-            self.reveal_effect_radius = focus_radius;
-            self.camera_target = frame.target;
-            self.camera_home = frame.home;
-            self.controls = OrbitControls::new(self.camera_home, self.camera_target);
-            self.controls.enable_pan = false;
-            self.controls.min_distance = frame.min_distance;
-            self.controls.max_distance = frame.max_distance;
+            let mut next_camera_framing = self.camera_framing;
+            if next_camera_framing.mode == CameraFramingMode::Authored {
+                next_camera_framing.mode = CameraFramingMode::MetricHero;
+            }
+            let placement = match camera_placement(frame, next_camera_framing, None) {
+                Ok(placement) => placement,
+                Err(error) => {
+                    self.fail_pending_source(
+                        assets,
+                        &pending,
+                        format!("Streamed SOG camera framing failed: {error}"),
+                    );
+                    return;
+                }
+            };
 
             let instance = GaussianInstance::with_lod_constraint(
                 pending.handle,
@@ -985,13 +853,16 @@ impl GaussianLodStreamingDemo {
                 node
             };
             scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::CoarsestOnly);
+            self.active_lod_constraint = GaussianLodConstraint::CoarsestOnly;
 
-            let _ = scene.edit_main_camera_bundle(|transform, camera| {
-                transform.position = self.camera_home;
-                transform.look_at(self.camera_target, Vec3::Y);
-                camera.set_near(frame.near_plane);
-                camera.set_far(frame.far_plane);
-            });
+            self.reveal_center = frame.target;
+            self.reveal_coverage_radius = frame.root_cover_radius;
+            self.reveal_end_radius = frame.reveal_end_radius;
+            self.reveal_style_radius = focus_radius;
+            self.showcase_frame = Some(frame);
+            self.authored_camera = None;
+            self.camera_framing = next_camera_framing;
+            self.apply_camera_placement(scene, placement);
             let previous = self.cloud_handle.replace(pending.handle);
             self.pending_source = None;
             self.source_label = pending.label;
@@ -1064,15 +935,20 @@ impl GaussianLodStreamingDemo {
                 } else {
                     elapsed + dt.max(0.0)
                 };
-                let progress = (elapsed / self.tuning.duration).clamp(0.0, 1.0);
+                let duration = self.tuning.duration(self.reveal_profile);
+                let progress = (elapsed / duration).clamp(0.0, 1.0);
                 self.apply_reveal(scene, progress);
                 if progress >= 1.0 {
+                    self.set_adaptive_lod(scene, true);
                     if let Some(node) = self.cloud_node {
                         scene.set_gaussian_presentation(node, GaussianPresentation::default());
                     }
                     self.phase = ShowcasePhase::Complete;
                     self.paused = false;
-                    log::info!("Gaussian radial reveal complete; baseline presentation restored");
+                    log::info!(
+                        "Gaussian {} reveal complete; baseline presentation restored",
+                        self.reveal_profile.label()
+                    );
                 } else {
                     self.phase = ShowcasePhase::Reveal { elapsed };
                 }
@@ -1091,6 +967,11 @@ impl GaussianLodStreamingDemo {
                             stable_frames,
                         };
                     }
+                } else if stable_frames > 0 {
+                    self.phase = ShowcasePhase::Replay {
+                        baseline_frame,
+                        stable_frames: 0,
+                    };
                 }
             }
             ShowcasePhase::AwaitingSource | ShowcasePhase::Loading | ShowcasePhase::Complete => {}
@@ -1098,13 +979,14 @@ impl GaussianLodStreamingDemo {
     }
 
     fn start_reveal(&mut self, scene: &mut Scene) {
-        if let Some(node) = self.cloud_node {
-            scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Adaptive);
-        }
+        self.set_adaptive_lod(scene, true);
         self.apply_reveal(scene, 0.0);
         self.phase = ShowcasePhase::Reveal { elapsed: 0.0 };
         self.paused = false;
-        log::info!("Coarse GPU frame is ready; adaptive LOD and radial reveal started");
+        log::info!(
+            "Coarse GPU frame is ready; adaptive LOD and {} reveal started",
+            self.reveal_profile.label()
+        );
     }
 
     fn begin_replay(&mut self, scene: &mut Scene, workset: Option<GaussianWorksetStats>) {
@@ -1112,6 +994,7 @@ impl GaussianLodStreamingDemo {
             return;
         };
         scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::CoarsestOnly);
+        self.active_lod_constraint = GaussianLodConstraint::CoarsestOnly;
         self.apply_reveal(scene, 0.0);
         self.phase = ShowcasePhase::Replay {
             baseline_frame: workset.map(GaussianWorksetStats::submitted_frame),
@@ -1120,50 +1003,82 @@ impl GaussianLodStreamingDemo {
         self.paused = false;
     }
 
+    fn set_adaptive_lod(&mut self, scene: &mut Scene, active: bool) {
+        let constraint = if active {
+            GaussianLodConstraint::Adaptive
+        } else {
+            GaussianLodConstraint::CoarsestOnly
+        };
+        if self.active_lod_constraint == constraint {
+            return;
+        }
+        if let Some(node) = self.cloud_node {
+            scene.set_gaussian_lod_constraint(node, constraint);
+            self.active_lod_constraint = constraint;
+        }
+    }
+
     fn apply_reveal(&mut self, scene: &mut Scene, progress: f32) {
         let Some(node) = self.cloud_node else {
             return;
         };
-        let end_radius = self.reveal_end_radius.max(0.1);
-        let effect_radius = self.reveal_effect_radius.max(0.1).min(end_radius);
-        let animation_progress = progress.clamp(0.0, 1.0);
-        let focus_fraction = effect_radius / end_radius;
-        let radius_progress = if animation_progress <= CINEMATIC_FOCUS_PHASE {
-            focus_fraction * (animation_progress / CINEMATIC_FOCUS_PHASE)
-        } else {
-            let tail = ((animation_progress - CINEMATIC_FOCUS_PHASE)
-                / (1.0 - CINEMATIC_FOCUS_PHASE))
-                .clamp(0.0, 1.0);
-            let smooth_tail = tail * tail * (3.0 - 2.0 * tail);
-            focus_fraction + (1.0 - focus_fraction) * smooth_tail
-        };
-        let mut reveal = GaussianRadialReveal::new(self.reveal_center, end_radius)
-            .expect("runtime-derived reveal bounds are finite and positive");
-        reveal
-            .set_progress(radius_progress.clamp(0.0, 1.0))
-            .expect("animation progress is clamped");
-        reveal
-            .set_band_width((effect_radius * self.tuning.band_width_fraction).max(0.001))
-            .expect("UI-constrained reveal band is positive");
-        reveal
-            .set_lift_height(effect_radius * self.tuning.lift_fraction)
-            .expect("UI-constrained lift is non-negative");
-        reveal
-            .set_dot_scale(self.tuning.dot_scale)
-            .expect("UI-constrained dot scale is normalized");
-        reveal
-            .set_oscillation(effect_radius * self.tuning.oscillation_fraction)
-            .expect("UI-constrained oscillation is non-negative");
-        reveal
-            .set_tint(Vec3::new(0.22, 0.72, 1.35))
-            .expect("the showcase tint is valid scene-linear RGB");
-        reveal
-            .set_tint_strength(self.tuning.tint_strength)
-            .expect("UI-constrained tint strength is normalized");
-        scene.set_gaussian_presentation(
-            node,
-            GaussianPresentation::new(GaussianReveal::Radial(reveal)),
+        let presentation = build_reveal_presentation(
+            self.reveal_profile,
+            self.tuning,
+            RevealGeometry {
+                center: self.reveal_center,
+                coverage_radius: self.reveal_coverage_radius,
+                end_radius: self.reveal_end_radius,
+                style_radius: self.reveal_style_radius,
+            },
+            progress,
         );
+        scene.set_gaussian_presentation(node, presentation);
+    }
+
+    fn apply_camera_placement(&mut self, scene: &mut Scene, placement: CameraPlacement) {
+        self.camera_home = placement.home;
+        self.camera_home_target = placement.target;
+        self.camera_target = placement.target;
+        self.controls = OrbitControls::new(placement.home, placement.target);
+        self.controls.enable_pan = true;
+        self.controls.zoom_speed =
+            showcase_zoom_speed(placement.min_distance, placement.max_distance);
+        self.controls.min_distance = placement.min_distance;
+        self.controls.max_distance = placement.max_distance;
+        let _ = scene.edit_main_camera_bundle(|transform, camera| {
+            transform.position = placement.home;
+            transform.look_at(placement.target, Vec3::Y);
+            camera.set_fov(placement.fov_radians);
+            camera.set_near(placement.near_plane);
+            camera.set_far(placement.far_plane);
+        });
+    }
+
+    fn apply_camera_framing(&mut self, scene: &mut Scene) -> Result<(), String> {
+        let frame = self
+            .showcase_frame
+            .ok_or_else(|| "no Gaussian asset has been framed".to_string())?;
+        let placement = camera_placement(frame, self.camera_framing, self.authored_camera)?;
+        self.apply_camera_placement(scene, placement);
+        Ok(())
+    }
+
+    fn capture_authored_camera(&mut self, scene: &mut Scene) -> Result<(), String> {
+        let captured = {
+            let (transform, camera) = scene
+                .main_camera_bundle()
+                .ok_or_else(|| "the showcase has no active camera".to_string())?;
+            AuthoredCamera {
+                home: transform.position,
+                target: self.camera_target,
+                fov_radians: camera.fov(),
+            }
+        };
+        self.authored_camera = Some(captured);
+        self.camera_framing.mode = CameraFramingMode::Authored;
+        self.auto_orbit = false;
+        self.apply_camera_framing(scene)
     }
 
     fn update_camera(&mut self, scene: &mut Scene, input: &Input, dt: f32) {
@@ -1171,23 +1086,22 @@ impl GaussianLodStreamingDemo {
             || input.get_mouse_button(MouseButton::Right)
             || input.scroll_delta().length_squared() > 0.0;
         let _ = scene.edit_main_camera_bundle(|transform, camera| {
-            self.controls.update(transform, input, camera.fov(), dt);
             if self.auto_orbit && !interacting && self.asset_framed {
-                let offset = transform.position - self.camera_target;
-                transform.position = self.camera_target
-                    + Quat::from_rotation_y(AUTO_ORBIT_RADIANS_PER_SECOND * dt) * offset;
-                transform.look_at(self.camera_target, Vec3::Y);
-                self.controls.set_position(transform.position);
+                self.controls
+                    .rotate_azimuth(AUTO_ORBIT_RADIANS_PER_SECOND * dt);
             }
+            self.controls.update(transform, input, camera.fov(), dt);
+            self.camera_target = self.controls.target();
         });
     }
 
     fn reset_camera(&mut self, scene: &mut Scene) {
-        self.controls.set_target(self.camera_target);
+        self.camera_target = self.camera_home_target;
+        self.controls.set_target(self.camera_home_target);
         self.controls.set_position(self.camera_home);
         let _ = scene.edit_main_camera_bundle(|transform, _| {
             transform.position = self.camera_home;
-            transform.look_at(self.camera_target, Vec3::Y);
+            transform.look_at(self.camera_home_target, Vec3::Y);
         });
     }
 
@@ -1199,6 +1113,8 @@ impl GaussianLodStreamingDemo {
         workset: Option<GaussianWorksetStats>,
     ) -> UiActions {
         let mut actions = UiActions::default();
+        let initial_tuning = self.tuning;
+        let initial_camera_framing = self.camera_framing;
 
         egui::Window::new("Gaussian LOD title")
             .title_bar(false)
@@ -1211,8 +1127,11 @@ impl GaussianLodStreamingDemo {
             .show(context, |ui| {
                 ui.heading("STREAMED GAUSSIAN");
                 ui.label(
-                    egui::RichText::new("Coarse-to-fine LOD · Radial Reveal")
-                        .color(egui::Color32::from_rgb(112, 206, 255)),
+                    egui::RichText::new(format!(
+                        "Coarse-to-fine LOD · {}",
+                        self.reveal_profile.label()
+                    ))
+                    .color(egui::Color32::from_rgb(112, 206, 255)),
                 );
                 ui.add_space(4.0);
                 ui.label(
@@ -1352,8 +1271,33 @@ impl GaussianLodStreamingDemo {
                         format_splats(workset.candidate_splats())
                     ));
                 }
+                ui.small(format!(
+                    "LOD constraint  {}",
+                    match self.active_lod_constraint {
+                        GaussianLodConstraint::Adaptive => "Adaptive",
+                        GaussianLodConstraint::CoarsestOnly => "Coarsest only",
+                        _ => "Custom",
+                    }
+                ));
 
                 ui.separator();
+                let mut selected_profile = self.reveal_profile;
+                egui::ComboBox::from_label("Reveal profile")
+                    .selected_text(selected_profile.label())
+                    .show_ui(ui, |ui| {
+                        for profile in RevealProfile::ALL {
+                            ui.selectable_value(
+                                &mut selected_profile,
+                                profile,
+                                profile.label(),
+                            );
+                        }
+                    });
+                if selected_profile != self.reveal_profile {
+                    actions.reveal_profile = Some(selected_profile);
+                }
+                ui.small("Shortcuts: 1 Compact · 2 Dual Wave · 3 Grid · H Hide UI");
+
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(self.asset_framed, egui::Button::new("↻ Replay  R"))
@@ -1379,39 +1323,222 @@ impl GaussianLodStreamingDemo {
                         .add_enabled(self.asset_framed, egui::Button::new("⌂ Camera"))
                         .clicked()
                     {
-                        actions.reset_camera = true;
+                        actions.camera = CameraUiAction::Reset;
                     }
                 });
                 ui.checkbox(&mut self.auto_orbit, "Cinematic auto orbit");
+                ui.small("Mouse: left-drag orbit · right-drag move target · wheel zoom");
+                ui.collapsing("Camera framing", |ui| {
+                    egui::ComboBox::from_label("Mode")
+                        .selected_text(self.camera_framing.mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in CameraFramingMode::ALL {
+                                if mode == CameraFramingMode::Authored
+                                    && self.authored_camera.is_none()
+                                {
+                                    ui.add_enabled_ui(false, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.camera_framing.mode,
+                                            mode,
+                                            mode.label(),
+                                        );
+                                    });
+                                } else {
+                                    ui.selectable_value(
+                                        &mut self.camera_framing.mode,
+                                        mode,
+                                        mode.label(),
+                                    );
+                                }
+                            }
+                        });
+                    match self.camera_framing.mode {
+                        CameraFramingMode::MetricHero => {
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.camera_framing.distance_meters,
+                                    5.0..=250.0,
+                                )
+                                .text("Distance")
+                                .suffix(" m"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.camera_framing.world_units_per_meter,
+                                    0.01..=100.0,
+                                )
+                                .logarithmic(true)
+                                .text("World units / m"),
+                            );
+                            ui.small(format!(
+                                "Resolved distance: {:.2} world units",
+                                self.camera_framing.distance_meters
+                                    * self.camera_framing.world_units_per_meter
+                            ));
+                        }
+                        CameraFramingMode::FitContent => {
+                            ui.small("Distance follows the robust content extent.");
+                        }
+                        CameraFramingMode::Authored => {
+                            ui.small("Reset returns to the captured Hero view.");
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.asset_framed,
+                            egui::Button::new("Use current view as Hero"),
+                        )
+                        .clicked()
+                    {
+                        actions.camera = CameraUiAction::CaptureAuthored;
+                    }
+                    ui.small("Metric Hero assumes the asset uses a real-world scale.");
+                });
 
                 ui.collapsing("Advanced reveal", |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut self.tuning.duration, 2.0..=12.0)
-                            .text("Duration")
-                            .suffix(" s"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.tuning.band_width_fraction, 0.01..=0.12)
+                    match self.reveal_profile {
+                        RevealProfile::CompactBand => {
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.compact_duration,
+                                    2.0..=12.0,
+                                )
+                                .text("Duration")
+                                .suffix(" s"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.compact_dot_scale,
+                                    0.005..=0.12,
+                                )
+                                .text("Dot scale"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.compact_tint_strength,
+                                    0.0..=1.0,
+                                )
+                                .text("Mix tint"),
+                            );
+                        }
+                        RevealProfile::DelayedDualWave => {
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.dual_wave_duration,
+                                    2.0..=12.0,
+                                )
+                                .text("Duration")
+                                .suffix(" s"),
+                            );
+                            let maximum_delay =
+                                (self.tuning.dual_wave_duration - 0.25).max(0.0);
+                            self.tuning.wave_delay =
+                                self.tuning.wave_delay.min(maximum_delay);
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.wave_delay,
+                                    0.0..=maximum_delay,
+                                )
+                                .text("Restore delay")
+                                .suffix(" s"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.dual_wave_dot_size,
+                                    0.0005..=0.05,
+                                )
+                                .logarithmic(true)
+                                .text("Dot size")
+                                .suffix(" u"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.dual_wave_tint_strength,
+                                    0.0..=1.0,
+                                )
+                                .text("Additive tint"),
+                            );
+                        }
+                        RevealProfile::GridEruption => {
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.grid_duration,
+                                    2.0..=12.0,
+                                )
+                                .text("Duration")
+                                .suffix(" s"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.grid_block_count,
+                                    GaussianGridReveal::MIN_BLOCK_COUNT
+                                        ..=GaussianGridReveal::MAX_BLOCK_COUNT,
+                                )
+                                .text("Block count"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.grid_block_size_fraction,
+                                    0.03..=0.20,
+                                )
+                                .text("Block / radius"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.tuning.grid_dot_size_fraction,
+                                    0.00005..=0.001,
+                                )
+                                .logarithmic(true)
+                                .text("Dot / radius"),
+                            );
+                        }
+                    }
+                    if !matches!(self.reveal_profile, RevealProfile::GridEruption) {
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.tuning.band_width_fraction,
+                                0.01..=0.12,
+                            )
                             .text("Wave width"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.tuning.lift_fraction, 0.0..=0.08).text("Lift"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.tuning.dot_scale, 0.005..=0.12)
-                            .text("Dot scale"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.tuning.oscillation_fraction, 0.0..=0.04)
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.tuning.lift_fraction, 0.0..=0.08)
+                                .text("Lift"),
+                        );
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.tuning.oscillation_fraction,
+                                0.0..=0.04,
+                            )
                             .text("Oscillation"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.tuning.tint_strength, 0.0..=1.0)
-                            .text("Wave tint"),
-                    );
+                        );
+                    }
+                    match self.reveal_profile {
+                        RevealProfile::CompactBand => {}
+                        RevealProfile::DelayedDualWave => {
+                            ui.small(
+                                "Adaptive LOD streams throughout playback; the restore wave starts after the authored delay.",
+                            );
+                        }
+                        RevealProfile::GridEruption => {
+                            ui.small(
+                                "Block size, dot size, and eruption delay are normalized to the active asset radius.",
+                            );
+                        }
+                    }
                 });
             });
 
+        if self.tuning != initial_tuning {
+            actions.replay = true;
+        }
+        if self.camera_framing != initial_camera_framing
+            && self.asset_framed
+            && matches!(actions.camera, CameraUiAction::None)
+        {
+            actions.camera = CameraUiAction::ApplyFraming;
+        }
+        let display_profile = actions.reveal_profile.unwrap_or(self.reveal_profile);
         egui::Window::new("Gaussian LOD timeline")
             .title_bar(false)
             .frame(overlay_frame(context))
@@ -1421,7 +1548,12 @@ impl GaussianLodStreamingDemo {
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -22.0))
             .fixed_size(egui::vec2(520.0, 68.0))
             .show(context, |ui| {
-                let progress = self.phase.timeline_progress(self.tuning.duration);
+                let duration = self.tuning.duration(display_profile);
+                let progress = if actions.replay || actions.reveal_profile.is_some() {
+                    0.12
+                } else {
+                    self.phase.timeline_progress(duration)
+                };
                 ui.add(
                     egui::ProgressBar::new(progress)
                         .desired_width(490.0)
@@ -1432,7 +1564,7 @@ impl GaussianLodStreamingDemo {
                     ui.add_space(83.0);
                     ui.small("GPU READY");
                     ui.add_space(75.0);
-                    ui.small("RADIAL WAVE");
+                    ui.small(display_profile.timeline_label());
                     ui.add_space(72.0);
                     ui.small("ADAPTIVE LOD");
                 });
@@ -1445,6 +1577,163 @@ impl GaussianLodStreamingDemo {
 #[cfg(not(target_arch = "wasm32"))]
 fn execute_future<F: std::future::Future<Output = ()> + Send + 'static>(future: F) {
     tokio::spawn(future);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn camera_test_frame() -> ShowcaseFrame {
+        ShowcaseFrame {
+            target: Vec3::new(3.0, 4.0, 5.0),
+            presentation_radius: 24.0,
+            focus_radius: 40.0,
+            root_cover_radius: 120.0,
+            reveal_end_radius: 130.0,
+        }
+    }
+
+    #[test]
+    fn metric_hero_uses_a_normalized_fixed_world_distance() {
+        let frame = camera_test_frame();
+        let placement = camera_placement(frame, CameraFraming::default(), None).unwrap();
+        let offset = placement.home - frame.target;
+
+        assert!((offset.length() - HERO_CAMERA_DISTANCE_METERS).abs() <= 1.0e-5);
+        assert!(
+            offset
+                .normalize()
+                .dot(SHOWCASE_CAMERA_DIRECTION.normalize())
+                >= 1.0 - 1.0e-6
+        );
+
+        let scaled = CameraFraming {
+            world_units_per_meter: 2.0,
+            ..CameraFraming::default()
+        };
+        let placement = camera_placement(frame, scaled, None).unwrap();
+        assert!((placement.home.distance(frame.target) - 110.0).abs() <= 1.0e-5);
+    }
+
+    #[test]
+    fn fit_content_preserves_the_previous_camera_expression() {
+        let frame = camera_test_frame();
+        let framing = CameraFraming {
+            mode: CameraFramingMode::FitContent,
+            ..CameraFraming::default()
+        };
+        let placement = camera_placement(frame, framing, None).unwrap();
+        let expected = frame.target
+            + SHOWCASE_CAMERA_DIRECTION * (frame.presentation_radius * CINEMATIC_CAMERA_PULL_IN);
+
+        assert!((placement.home - expected).length() <= f32::EPSILON);
+        assert_eq!(placement.target, frame.target);
+    }
+
+    #[test]
+    fn metric_hero_orbit_limits_do_not_push_large_scenes_away() {
+        let frame = ShowcaseFrame {
+            presentation_radius: 1_000.0,
+            focus_radius: 1_500.0,
+            root_cover_radius: 2_000.0,
+            ..camera_test_frame()
+        };
+        let placement = camera_placement(frame, CameraFraming::default(), None).unwrap();
+        let distance = placement.home.distance(placement.target);
+
+        assert!(placement.min_distance <= distance);
+        assert!(placement.max_distance >= distance);
+        assert!(placement.far_plane >= distance + frame.root_cover_radius);
+        assert!(placement.near_plane > 0.0);
+        assert!(placement.near_plane < placement.far_plane);
+    }
+
+    #[test]
+    fn authored_camera_is_exact_and_invalid_metric_settings_are_rejected() {
+        let frame = camera_test_frame();
+        let authored = AuthoredCamera {
+            home: Vec3::new(-7.0, 8.0, 19.0),
+            target: Vec3::new(1.0, 2.0, 3.0),
+            fov_radians: 60.0_f32.to_radians(),
+        };
+        let framing = CameraFraming {
+            mode: CameraFramingMode::Authored,
+            ..CameraFraming::default()
+        };
+        let placement = camera_placement(frame, framing, Some(authored)).unwrap();
+        assert_eq!(placement.home, authored.home);
+        assert_eq!(placement.target, authored.target);
+        assert_eq!(
+            placement.fov_radians.to_bits(),
+            authored.fov_radians.to_bits()
+        );
+
+        let invalid = CameraFraming {
+            distance_meters: f32::NAN,
+            ..CameraFraming::default()
+        };
+        assert!(camera_placement(frame, invalid, None).is_err());
+        assert!(camera_placement(frame, framing, None).is_err());
+    }
+
+    #[test]
+    fn compact_profile_preserves_the_cinematic_focus_checkpoint() {
+        let style_radius = 190.0;
+        let end_radius = 468.0;
+        let focus_fraction = style_radius / end_radius;
+
+        assert_eq!(
+            compact_radius_progress(0.0, style_radius, end_radius).to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert!(
+            (compact_radius_progress(CINEMATIC_FOCUS_PHASE, style_radius, end_radius)
+                - focus_fraction)
+                .abs()
+                <= f32::EPSILON
+        );
+        assert_eq!(
+            compact_radius_progress(1.0, style_radius, end_radius).to_bits(),
+            1.0_f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn delayed_dual_wave_clamps_its_visual_restore_delay() {
+        let tuning = RevealTuning::default();
+        let delay = tuning.clamped_wave_delay();
+
+        assert_eq!(delay.to_bits(), tuning.wave_delay.to_bits());
+        assert!(delay < tuning.dual_wave_duration);
+
+        let shortened = RevealTuning {
+            dual_wave_duration: 2.0,
+            wave_delay: 4.0,
+            ..tuning
+        };
+        assert_eq!(shortened.clamped_wave_delay().to_bits(), 1.9_f32.to_bits());
+    }
+
+    #[test]
+    fn grid_profile_preserves_wall_time_and_outer_coverage_across_asset_scales() {
+        let tuning = RevealTuning::default();
+        let end_radius = 468.0;
+        let delay = grid_delay_for_duration(end_radius, tuning.grid_duration);
+        let completion = end_radius * delay
+            + GRID_FLIGHT_DURATION_SECONDS
+            + GRID_LAND_DURATION_SECONDS.max(GaussianGridReveal::LANDING_MORPH_DURATION);
+        let coverage_radius = 434.0;
+        let (grid_end_radius, block_size, _) =
+            grid_reveal_dimensions(coverage_radius, 0.20, tuning.grid_dot_size_fraction);
+
+        assert!(
+            (completion - tuning.grid_duration).abs() <= 4.0 * f32::EPSILON * tuning.grid_duration
+        );
+        assert!(
+            grid_end_radius - GaussianGridReveal::BLOCK_HALF_DIAGONAL * block_size
+                >= coverage_radius
+        );
+    }
 }
 
 #[myth::main]

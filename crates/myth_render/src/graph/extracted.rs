@@ -65,6 +65,7 @@ bitflags! {
 impl MaterialClassification {
     /// Whether this source is part of the ordinary main-view presentation.
     #[inline]
+    #[allow(clippy::unused_self)]
     pub(crate) fn visible_in_main(self) -> bool {
         #[cfg(feature = "3dgs")]
         {
@@ -79,6 +80,7 @@ impl MaterialClassification {
 
     /// Whether the proxy satisfies the exact relighting-pass contract.
     #[inline]
+    #[allow(clippy::unused_self)]
     pub(crate) fn enters_gaussian_relighting(self) -> bool {
         #[cfg(feature = "3dgs")]
         {

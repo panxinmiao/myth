@@ -121,14 +121,17 @@ fn load_requested_gaussian_asset(assets: &AssetServer, path: &Path) -> myth::Gau
         .and_then(|extension| extension.to_str())
         .unwrap_or_default();
 
-    if filename.eq_ignore_ascii_case("lod-meta.json") || extension.eq_ignore_ascii_case("sog") {
-        #[cfg(feature = "3dgs-sog")]
-        {
-            return assets.load_gaussian_sog(path.to_path_buf());
-        }
-        #[cfg(not(feature = "3dgs-sog"))]
-        panic!("MYTH_GAUSSIAN_ASSET requires the 3dgs-sog feature for '{filename}'");
+    let is_sog =
+        filename.eq_ignore_ascii_case("lod-meta.json") || extension.eq_ignore_ascii_case("sog");
+    #[cfg(feature = "3dgs-sog")]
+    if is_sog {
+        return assets.load_gaussian_sog(path.to_path_buf());
     }
+    #[cfg(not(feature = "3dgs-sog"))]
+    assert!(
+        !is_sog,
+        "MYTH_GAUSSIAN_ASSET requires the 3dgs-sog feature for '{filename}'"
+    );
 
     if extension.eq_ignore_ascii_case("npz") {
         return assets.load_gaussian_npz(path.to_path_buf());
@@ -136,14 +139,16 @@ fn load_requested_gaussian_asset(assets: &AssetServer, path: &Path) -> myth::Gau
     if extension.eq_ignore_ascii_case("ply") {
         return assets.load_gaussian_ply(path.to_path_buf());
     }
-    if extension.eq_ignore_ascii_case("spz") {
-        #[cfg(feature = "3dgs-spz")]
-        {
-            return assets.load_gaussian_spz(path.to_path_buf());
-        }
-        #[cfg(not(feature = "3dgs-spz"))]
-        panic!("MYTH_GAUSSIAN_ASSET requires the 3dgs-spz feature for '{filename}'");
+    let is_spz = extension.eq_ignore_ascii_case("spz");
+    #[cfg(feature = "3dgs-spz")]
+    if is_spz {
+        return assets.load_gaussian_spz(path.to_path_buf());
     }
+    #[cfg(not(feature = "3dgs-spz"))]
+    assert!(
+        !is_spz,
+        "MYTH_GAUSSIAN_ASSET requires the 3dgs-spz feature for '{filename}'"
+    );
 
     panic!(
         "unsupported MYTH_GAUSSIAN_ASSET '{}'; expected .npz, .ply, .spz, .sog, lod-meta.json, or a Streamed SOG directory",
@@ -165,14 +170,17 @@ async fn load_requested_gaussian_asset_async(
         .and_then(|extension| extension.to_str())
         .unwrap_or_default();
 
-    if filename.eq_ignore_ascii_case("lod-meta.json") || extension.eq_ignore_ascii_case("sog") {
-        #[cfg(feature = "3dgs-sog")]
-        {
-            return assets.load_gaussian_sog_async(path.to_path_buf()).await;
-        }
-        #[cfg(not(feature = "3dgs-sog"))]
-        panic!("MYTH_GAUSSIAN_ASSET requires the 3dgs-sog feature for '{filename}'");
+    let is_sog =
+        filename.eq_ignore_ascii_case("lod-meta.json") || extension.eq_ignore_ascii_case("sog");
+    #[cfg(feature = "3dgs-sog")]
+    if is_sog {
+        return assets.load_gaussian_sog_async(path.to_path_buf()).await;
     }
+    #[cfg(not(feature = "3dgs-sog"))]
+    assert!(
+        !is_sog,
+        "MYTH_GAUSSIAN_ASSET requires the 3dgs-sog feature for '{filename}'"
+    );
 
     if extension.eq_ignore_ascii_case("npz") {
         return assets.load_gaussian_npz_async(path.to_path_buf()).await;
@@ -180,14 +188,16 @@ async fn load_requested_gaussian_asset_async(
     if extension.eq_ignore_ascii_case("ply") {
         return assets.load_gaussian_ply_async(path.to_path_buf()).await;
     }
-    if extension.eq_ignore_ascii_case("spz") {
-        #[cfg(feature = "3dgs-spz")]
-        {
-            return assets.load_gaussian_spz_async(path.to_path_buf()).await;
-        }
-        #[cfg(not(feature = "3dgs-spz"))]
-        panic!("MYTH_GAUSSIAN_ASSET requires the 3dgs-spz feature for '{filename}'");
+    let is_spz = extension.eq_ignore_ascii_case("spz");
+    #[cfg(feature = "3dgs-spz")]
+    if is_spz {
+        return assets.load_gaussian_spz_async(path.to_path_buf()).await;
     }
+    #[cfg(not(feature = "3dgs-spz"))]
+    assert!(
+        !is_spz,
+        "MYTH_GAUSSIAN_ASSET requires the 3dgs-spz feature for '{filename}'"
+    );
 
     panic!(
         "unsupported MYTH_GAUSSIAN_ASSET '{}'; expected .npz, .ply, .spz, .sog, lod-meta.json, or a Streamed SOG directory",
@@ -238,7 +248,7 @@ impl ProbeConfig {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "3dgs-sog"))]
 #[derive(Clone, Copy, Default)]
 struct ProbeStreamTotals {
     retries: u64,
@@ -254,9 +264,8 @@ struct ProbeStreamTotals {
     cancelled_requests: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "3dgs-sog"))]
 fn probe_stream_totals(engine: &Engine, handle: myth::GaussianCloudHandle) -> ProbeStreamTotals {
-    #[cfg(feature = "3dgs-sog")]
     if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
         let stats = snapshot.stats();
         return ProbeStreamTotals {
@@ -280,6 +289,7 @@ fn probe_stream_totals(engine: &Engine, handle: myth::GaussianCloudHandle) -> Pr
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct ProbeTelemetry {
+    #[cfg(feature = "3dgs-sog")]
     stream_baseline: ProbeStreamTotals,
     stream_requested_peak: u32,
     stream_ready_peak: u32,
@@ -324,7 +334,12 @@ struct ProbeTelemetry {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ProbeTelemetry {
-    fn begin_phase(engine: &Engine, handle: myth::GaussianCloudHandle) -> Self {
+    fn begin_phase(
+        #[cfg(any(feature = "3dgs-sog", feature = "rdg_bench_support"))] engine: &Engine,
+        #[cfg(not(any(feature = "3dgs-sog", feature = "rdg_bench_support")))] _: &Engine,
+        #[cfg(feature = "3dgs-sog")] handle: myth::GaussianCloudHandle,
+        #[cfg(not(feature = "3dgs-sog"))] _: myth::GaussianCloudHandle,
+    ) -> Self {
         #[cfg(feature = "rdg_bench_support")]
         let last_workset_visible_frame = engine
             .renderer
@@ -336,6 +351,7 @@ impl ProbeTelemetry {
             .gaussian_visible_workset_diagnostics()
             .unwrap_or_default();
         Self {
+            #[cfg(feature = "3dgs-sog")]
             stream_baseline: probe_stream_totals(engine, handle),
             #[cfg(feature = "rdg_bench_support")]
             last_workset_visible_frame,
@@ -347,7 +363,12 @@ impl ProbeTelemetry {
         }
     }
 
-    fn record(&mut self, engine: &Engine, handle: myth::GaussianCloudHandle) {
+    fn record(
+        &mut self,
+        engine: &Engine,
+        #[cfg(feature = "3dgs-sog")] handle: myth::GaussianCloudHandle,
+        #[cfg(not(feature = "3dgs-sog"))] _: myth::GaussianCloudHandle,
+    ) {
         #[cfg(feature = "3dgs-sog")]
         if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
             let stats = snapshot.stats();
@@ -626,18 +647,23 @@ impl ProbeSettleSnapshot {
 #[cfg(not(target_arch = "wasm32"))]
 fn probe_settle_snapshot(
     engine: &Engine,
-    handle: myth::GaussianCloudHandle,
+    #[cfg(feature = "3dgs-sog")] handle: myth::GaussianCloudHandle,
+    #[cfg(not(feature = "3dgs-sog"))] _: myth::GaussianCloudHandle,
 ) -> Option<ProbeSettleSnapshot> {
-    let mut stream_cache_revision = None;
-    let mut stream_busy = false;
-    let mut stream_failed = 0;
     #[cfg(feature = "3dgs-sog")]
-    if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
-        let stats = snapshot.stats();
-        stream_cache_revision = Some(snapshot.cache_revision());
-        stream_busy = !snapshot.coarse_ready() || stats.queued != 0 || stats.loading != 0;
-        stream_failed = stats.failed;
-    }
+    let (stream_cache_revision, stream_busy, stream_failed) =
+        if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
+            let stats = snapshot.stats();
+            (
+                Some(snapshot.cache_revision()),
+                !snapshot.coarse_ready() || stats.queued != 0 || stats.loading != 0,
+                stats.failed,
+            )
+        } else {
+            (None, false, 0)
+        };
+    #[cfg(not(feature = "3dgs-sog"))]
+    let (stream_cache_revision, stream_busy, stream_failed) = (None, false, 0);
 
     let residency = engine.renderer.gaussian_residency_stats()?;
     Some(ProbeSettleSnapshot {

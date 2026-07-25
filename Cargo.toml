@@ -282,6 +282,10 @@ name = "gaussian_lod_streaming"
 required-features = ["3dgs-sog"]
 
 [[example]]
+name = "gaussian_reveal_gallery"
+required-features = ["3dgs-npz", "3dgs-spz", "3dgs-sog"]
+
+[[example]]
 name = "gaussian_cinematic_reveal"
 required-features = ["3dgs-sog"]
 

@@ -11,14 +11,18 @@
 //! `lod-streaming-sh` example:
 //! https://playcanvas.com/examples/#/gaussian-splatting/lod-streaming-sh
 //! Capture author: https://superspl.at/user?id=schindelar3d
+//!
+//! Native builds accept an optional local Skatepark directory or
+//! `lod-meta.json` as their first argument. Without one, the example streams
+//! the capture from the default PlayCanvas URL.
 
 #![allow(clippy::doc_link_with_quotes)]
 
 use std::any::Any;
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[cfg(target_arch = "wasm32")]
 use myth::assets::validate_http_asset_source;
@@ -30,14 +34,10 @@ use myth::{
     GaussianReveal, ToneMappingMode,
 };
 use myth_egui::{UiPass, UiPassNode, egui};
-#[cfg(not(target_arch = "wasm32"))]
-use serde::Deserialize;
 use winit::event::WindowEvent;
 
 const DEFAULT_SKATEPARK_URL: &str =
     "https://code.playcanvas.com/examples_data/example_skatepark_02/lod-meta.json";
-#[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_LOCAL_SKATEPARK_MANIFEST: &str = r"E:\3dgs\Skatepark\lod-meta.json";
 
 // These are the authored PlayCanvas world-space values from `lod-streaming-sh`.
 const PLAYCANVAS_CAMERA_HOME: Vec3 = Vec3::new(32.0, 2.0, 2.0);
@@ -56,6 +56,7 @@ const PLAYCANVAS_FOV_DEGREES: f32 = 75.0;
 const REVEAL_END_RADIUS: f32 = 35.0;
 
 const BLACK_FADE_SECONDS: f32 = 0.55;
+const LOADING_SPINNER_DOTS: usize = 12;
 const COARSE_ONLY_SECONDS: f32 = 1.25;
 // 35 * 0.2 + 0.7 + max(0.3, 0.6), exactly matching the authored effect.
 const REVEAL_SECONDS: f32 = 8.3;
@@ -73,11 +74,7 @@ const MAX_SHOWCASE_SECONDS: f32 =
 #[derive(Debug, Clone, Copy)]
 enum SourceOrigin {
     #[cfg(not(target_arch = "wasm32"))]
-    CliOverride,
-    #[cfg(not(target_arch = "wasm32"))]
-    EnvironmentOverride,
-    #[cfg(not(target_arch = "wasm32"))]
-    LocalMirror,
+    NativeArgument,
     PlayCanvasCdn,
     #[cfg(target_arch = "wasm32")]
     WebOverride,
@@ -88,11 +85,7 @@ impl SourceOrigin {
     const fn label(self) -> &'static str {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::CliOverride => "CLI override",
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::EnvironmentOverride => "MYTH_GAUSSIAN_ASSET override",
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::LocalMirror => "Local Skatepark mirror",
+            Self::NativeArgument => "Native local asset",
             Self::PlayCanvasCdn => "PlayCanvas CDN",
             #[cfg(target_arch = "wasm32")]
             Self::WebOverride => "Web #content override",
@@ -101,6 +94,7 @@ impl SourceOrigin {
     }
 }
 
+#[derive(Debug)]
 struct LaunchSource {
     source: String,
     origin: SourceOrigin,
@@ -126,11 +120,11 @@ fn source_filename(source: &str) -> &str {
 fn is_http_source(source: &str) -> bool {
     let source = source.trim_start();
     source
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http:"))
         || source
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https:"))
 }
 
 fn require_streamed_sog_manifest(source: &str) -> Result<(), String> {
@@ -149,8 +143,11 @@ fn normalize_native_source(requested: impl AsRef<std::ffi::OsStr>) -> Result<Str
         return Err("the requested Streamed SOG source is empty".to_string());
     }
     if is_http_source(&requested) {
-        require_streamed_sog_manifest(&requested)?;
-        return Ok(requested);
+        return Err(
+            "the optional Native argument must be a local Skatepark directory or lod-meta.json; \
+             omit it to use the default PlayCanvas URL"
+                .to_string(),
+        );
     }
 
     let mut path = PathBuf::from(requested);
@@ -163,180 +160,27 @@ fn normalize_native_source(requested: impl AsRef<std::ffi::OsStr>) -> Result<Str
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Deserialize)]
-struct MirrorSogMeta {
-    means: MirrorSogFiles,
-    scales: MirrorSogFiles,
-    quats: MirrorSogFiles,
-    sh0: MirrorSogFiles,
-    #[serde(default, rename = "shN")]
-    sh_n: Option<MirrorSogFiles>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Deserialize)]
-struct MirrorSogFiles {
-    files: Vec<String>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn is_safe_relative_resource(path: &str) -> bool {
-    if path.is_empty()
-        || path.starts_with(['/', '\\'])
-        || path.contains(['\\', '\0', ':', '?', '#'])
-    {
-        return false;
-    }
-    path.split('/').all(|component| {
-        if component.is_empty() || component == "." || component == ".." {
-            return false;
-        }
-        let lowercase = component.to_ascii_lowercase();
-        !lowercase.contains("%2e") && !lowercase.contains("%2f") && !lowercase.contains("%5c")
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn require_nonempty_mirror_file(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
-    let canonical = candidate
-        .canonicalize()
-        .map_err(|error| format!("{} is unavailable: {error}", candidate.display()))?;
-    if !canonical.starts_with(root) {
-        return Err(format!(
-            "{} resolves outside the Skatepark mirror",
-            candidate.display()
-        ));
-    }
-    let metadata = canonical
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", candidate.display()))?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return Err(format!("{} is not a non-empty file", candidate.display()));
-    }
-    Ok(canonical)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn verify_unbundled_mirror_resource(
-    root: &Path,
-    metadata_relative_path: &str,
-) -> Result<(), String> {
-    if !is_safe_relative_resource(metadata_relative_path)
-        || source_filename(metadata_relative_path) != "meta.json"
-    {
-        return Err(format!(
-            "unsafe unbundled SOG metadata path '{metadata_relative_path}'"
-        ));
-    }
-    let metadata_path = require_nonempty_mirror_file(root, &root.join(metadata_relative_path))?;
-    let bytes = std::fs::read(&metadata_path)
-        .map_err(|error| format!("cannot read {}: {error}", metadata_path.display()))?;
-    let metadata: MirrorSogMeta = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid {}: {error}", metadata_path.display()))?;
-    let metadata_root = metadata_path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", metadata_path.display()))?;
-    let mut streams = vec![
-        metadata.means,
-        metadata.scales,
-        metadata.quats,
-        metadata.sh0,
-    ];
-    if let Some(sh_n) = metadata.sh_n {
-        streams.push(sh_n);
-    }
-    for stream in streams {
-        if stream.files.is_empty() {
-            return Err(format!(
-                "{} declares an empty SOG stream",
-                metadata_path.display()
-            ));
-        }
-        for file in stream.files {
-            if !is_safe_relative_resource(&file) {
-                return Err(format!(
-                    "{} contains unsafe stream path '{file}'",
-                    metadata_path.display()
-                ));
-            }
-            require_nonempty_mirror_file(root, &metadata_root.join(file))?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn verify_local_skatepark_mirror(manifest_path: &Path) -> Result<(), String> {
-    use myth::assets::loaders::streamed_sog::parse_streamed_sog_manifest;
-
-    let canonical_manifest = manifest_path
-        .canonicalize()
-        .map_err(|error| format!("{} is unavailable: {error}", manifest_path.display()))?;
-    let root = canonical_manifest
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", manifest_path.display()))?
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve the Skatepark mirror root: {error}"))?;
-    require_nonempty_mirror_file(&root, &canonical_manifest)?;
-    let bytes = std::fs::read(&canonical_manifest)
-        .map_err(|error| format!("cannot read {}: {error}", manifest_path.display()))?;
-    let manifest = parse_streamed_sog_manifest(&bytes)
-        .map_err(|error| format!("invalid manifest: {error}"))?;
-
-    for chunk in manifest.chunks() {
-        verify_unbundled_mirror_resource(&root, chunk.path())?;
-    }
-    if let Some(environment) = manifest.environment() {
-        if source_filename(environment) == "meta.json" {
-            verify_unbundled_mirror_resource(&root, environment)?;
-        } else {
-            if !is_safe_relative_resource(environment) {
-                return Err(format!("unsafe environment path '{environment}'"));
-            }
-            require_nonempty_mirror_file(&root, &root.join(environment))?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn native_launch_source() -> Result<LaunchSource, String> {
-    if let Some(requested) = std::env::args_os().nth(1)
+fn native_launch_source_from(
+    requested: Option<std::ffi::OsString>,
+) -> Result<LaunchSource, String> {
+    if let Some(requested) = requested
         && !requested.to_string_lossy().trim().is_empty()
     {
         return Ok(LaunchSource {
             source: normalize_native_source(requested)?,
-            origin: SourceOrigin::CliOverride,
+            origin: SourceOrigin::NativeArgument,
         });
-    }
-    if let Some(requested) = std::env::var_os("MYTH_GAUSSIAN_ASSET")
-        && !requested.to_string_lossy().trim().is_empty()
-    {
-        return Ok(LaunchSource {
-            source: normalize_native_source(requested)?,
-            origin: SourceOrigin::EnvironmentOverride,
-        });
-    }
-
-    let local_manifest = PathBuf::from(DEFAULT_LOCAL_SKATEPARK_MANIFEST);
-    match verify_local_skatepark_mirror(&local_manifest) {
-        Ok(()) => {
-            return Ok(LaunchSource {
-                source: local_manifest.to_string_lossy().into_owned(),
-                origin: SourceOrigin::LocalMirror,
-            });
-        }
-        Err(error) => {
-            log::info!(
-                "Local Skatepark mirror was not selected ({error}); falling back to the PlayCanvas CDN"
-            );
-        }
     }
 
     Ok(LaunchSource {
         source: DEFAULT_SKATEPARK_URL.to_string(),
         origin: SourceOrigin::PlayCanvasCdn,
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn native_launch_source() -> Result<LaunchSource, String> {
+    native_launch_source_from(std::env::args_os().nth(1))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -447,6 +291,76 @@ fn overlay_frame(context: &egui::Context) -> egui::Frame {
         ))
 }
 
+fn paint_indeterminate_loading(
+    context: &egui::Context,
+    painter: &egui::Painter,
+    content_rect: egui::Rect,
+    phase_label: &str,
+    source_label: &str,
+) {
+    context.request_repaint();
+    let time = context.input(|input| input.time) as f32;
+    let center = content_rect.center();
+
+    painter.text(
+        center - egui::vec2(0.0, 36.0),
+        egui::Align2::CENTER_CENTER,
+        "MYTH ENGINE",
+        egui::FontId::proportional(28.0),
+        egui::Color32::from_rgb(220, 244, 255),
+    );
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        format!("{phase_label} · {source_label}"),
+        egui::FontId::proportional(13.0),
+        egui::Color32::from_rgb(119, 225, 255),
+    );
+
+    let spinner_center = center + egui::vec2(0.0, 34.0);
+    let head_angle = (time * 0.9).rem_euclid(1.0) * TAU;
+    for index in 0..LOADING_SPINNER_DOTS {
+        let angle = index as f32 * TAU / LOADING_SPINNER_DOTS as f32 - FRAC_PI_2;
+        let trail = (head_angle - angle).rem_euclid(TAU) / TAU;
+        let intensity = (1.0 - trail).powf(2.2);
+        let offset = egui::vec2(angle.cos(), angle.sin()) * 11.0;
+        let alpha = (70.0 + intensity * 185.0).round() as u8;
+        painter.circle_filled(
+            spinner_center + offset,
+            1.8 + intensity * 1.1,
+            egui::Color32::from_rgba_unmultiplied(119, 225, 255, alpha),
+        );
+    }
+
+    // This is deliberately indeterminate: the HTTP asset API cannot expose a
+    // trustworthy total byte count, and streamed LOD demand changes with the
+    // camera. The moving segment communicates continued progress without
+    // inventing a percentage.
+    let track =
+        egui::Rect::from_center_size(center + egui::vec2(0.0, 62.0), egui::vec2(220.0, 3.0));
+    painter.rect_filled(
+        track,
+        2.0,
+        egui::Color32::from_rgba_unmultiplied(119, 225, 255, 34),
+    );
+    let segment_width = 58.0;
+    let travel = (time * 0.32).rem_euclid(1.0);
+    let segment_center =
+        track.left() - segment_width * 0.5 + travel * (track.width() + segment_width);
+    let segment_left = (segment_center - segment_width * 0.5).max(track.left());
+    let segment_right = (segment_center + segment_width * 0.5).min(track.right());
+    if segment_right > segment_left {
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(segment_left, track.top()),
+                egui::pos2(segment_right, track.bottom()),
+            ),
+            2.0,
+            egui::Color32::from_rgb(119, 225, 255),
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct StreamObservation {
     coarse_ready: bool,
@@ -500,6 +414,13 @@ enum CinematicPhase {
 }
 
 impl CinematicPhase {
+    fn is_preparing(&self) -> bool {
+        matches!(
+            self,
+            Self::Loading | Self::PrimingBaseline { .. } | Self::PrimingGrid { .. }
+        )
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Loading => "STREAMING SKATEPARK",
@@ -1108,12 +1029,10 @@ impl GaussianCinematicReveal {
     }
 
     fn render_ui(&self, context: &egui::Context) {
-        let black_alpha = match self.phase {
-            CinematicPhase::Loading
-            | CinematicPhase::PrimingBaseline { .. }
-            | CinematicPhase::PrimingGrid { .. } => 255,
-            CinematicPhase::Playing { elapsed, .. } if elapsed < BLACK_FADE_SECONDS => {
-                ((1.0 - smoothstep(elapsed / BLACK_FADE_SECONDS)) * 255.0) as u8
+        let black_alpha = match &self.phase {
+            phase if phase.is_preparing() => 255,
+            CinematicPhase::Playing { elapsed, .. } if *elapsed < BLACK_FADE_SECONDS => {
+                ((1.0 - smoothstep(*elapsed / BLACK_FADE_SECONDS)) * 255.0) as u8
             }
             _ => 0,
         };
@@ -1128,25 +1047,13 @@ impl GaussianCinematicReveal {
                 0.0,
                 egui::Color32::from_black_alpha(black_alpha),
             );
-            if matches!(
-                self.phase,
-                CinematicPhase::Loading
-                    | CinematicPhase::PrimingBaseline { .. }
-                    | CinematicPhase::PrimingGrid { .. }
-            ) {
-                painter.text(
-                    content_rect.center() - egui::vec2(0.0, 14.0),
-                    egui::Align2::CENTER_CENTER,
-                    "MYTH ENGINE",
-                    egui::FontId::proportional(28.0),
-                    egui::Color32::from_rgb(220, 244, 255),
-                );
-                painter.text(
-                    content_rect.center() + egui::vec2(0.0, 22.0),
-                    egui::Align2::CENTER_CENTER,
-                    format!("{} · {}", self.phase.label(), self.source_origin.label()),
-                    egui::FontId::proportional(13.0),
-                    egui::Color32::from_rgb(119, 225, 255),
+            if self.phase.is_preparing() {
+                paint_indeterminate_loading(
+                    context,
+                    &painter,
+                    content_rect,
+                    self.phase.label(),
+                    self.source_origin.label(),
                 );
             }
         }
@@ -1171,12 +1078,7 @@ impl GaussianCinematicReveal {
                 );
                 ui.add(
                     egui::ProgressBar::new(self.phase.progress())
-                        .animate(matches!(
-                            self.phase,
-                            CinematicPhase::Loading
-                                | CinematicPhase::PrimingBaseline { .. }
-                                | CinematicPhase::PrimingGrid { .. }
-                        ))
+                        .animate(self.phase.is_preparing())
                         .desired_width(300.0),
                 );
                 if let Some(error) = &self.load_error {
@@ -1203,6 +1105,57 @@ impl GaussianCinematicReveal {
                         .color(egui::Color32::from_gray(196)),
                 );
             });
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_launch_without_an_argument_uses_the_default_url() {
+        let launch = native_launch_source_from(None).expect("the default URL should be valid");
+
+        assert_eq!(launch.source, DEFAULT_SKATEPARK_URL);
+        assert!(matches!(launch.origin, SourceOrigin::PlayCanvasCdn));
+    }
+
+    #[test]
+    fn native_launch_accepts_a_local_manifest_argument() {
+        let manifest = PathBuf::from("captures")
+            .join("skatepark")
+            .join("lod-meta.json");
+        let launch = native_launch_source_from(Some(manifest.clone().into_os_string()))
+            .expect("a lod-meta.json path should be accepted");
+
+        assert_eq!(PathBuf::from(launch.source), manifest);
+        assert!(matches!(launch.origin, SourceOrigin::NativeArgument));
+    }
+
+    #[test]
+    fn native_launch_expands_a_local_directory_argument() {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
+        assert!(directory.is_dir());
+
+        let launch = native_launch_source_from(Some(directory.clone().into_os_string()))
+            .expect("a local directory should be accepted");
+
+        assert_eq!(
+            PathBuf::from(launch.source),
+            directory.join("lod-meta.json")
+        );
+        assert!(matches!(launch.origin, SourceOrigin::NativeArgument));
+    }
+
+    #[test]
+    fn native_launch_rejects_non_manifest_and_remote_arguments() {
+        let non_manifest =
+            native_launch_source_from(Some("skatepark.sog".into())).expect_err("wrong format");
+        assert!(non_manifest.contains("expected a directory or lod-meta.json"));
+
+        let remote = native_launch_source_from(Some(DEFAULT_SKATEPARK_URL.into()))
+            .expect_err("the optional argument is local-only");
+        assert!(remote.contains("must be a local Skatepark directory"));
     }
 }
 

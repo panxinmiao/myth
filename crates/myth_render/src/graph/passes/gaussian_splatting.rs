@@ -84,8 +84,9 @@ use myth_resources::gaussian_splat::{
     GaussianSHCoefficients, GaussianSogV2Page, GaussianSourcePageKey, GaussianSplat, Splat2D,
 };
 use myth_scene::{
-    GaussianLodConstraint, GaussianPresentation, GaussianReveal, NodeHandle, RenderCamera, Scene,
-    SceneHit, SceneHitDomain, SceneHitQuality, SceneHitSource,
+    GaussianLodConstraint, GaussianPresentation, GaussianRadialDotShape,
+    GaussianRadialRevealFinish, GaussianRadialRevealMode, GaussianRadialTintBlend, GaussianReveal,
+    NodeHandle, RenderCamera, Scene, SceneHit, SceneHitDomain, SceneHitQuality, SceneHitSource,
 };
 
 const PREPROCESS_WG_SIZE: u32 = 256;
@@ -185,7 +186,8 @@ struct GpuRenderSettings {
     pick_token: u32,
     active_splat_capacity: u32,
     total_splats: u32,
-    _pad2: [u32; 2],
+    presentation_flags: u32,
+    reveal_phase: f32,
     reveal_center_radius: [f32; 4],
     reveal_up_band_width: [f32; 4],
     reveal_tint_strength: [f32; 4],
@@ -1313,6 +1315,12 @@ enum GaussianPresentationKind {
     GridReveal = 2,
 }
 
+const GAUSSIAN_RADIAL_FLAG_DELAYED_DUAL_WAVE: u32 = 1 << 0;
+const GAUSSIAN_RADIAL_FLAG_SPHERICAL_DOTS: u32 = 1 << 1;
+const GAUSSIAN_RADIAL_FLAG_CLAMP_DOTS_TO_SOURCE: u32 = 1 << 2;
+const GAUSSIAN_RADIAL_FLAG_ADDITIVE_TINT: u32 = 1 << 3;
+const GAUSSIAN_RADIAL_FLAG_RESTORE_ACTIVE: u32 = 1 << 4;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GaussianRadialRevealPlan {
     /// The public API is expressed in canonical Gaussian render-local space.
@@ -1320,14 +1328,18 @@ struct GaussianRadialRevealPlan {
     /// preprocess shader can apply the effect directly to decoded positions.
     center_source: Vec3,
     up_source: Vec3,
-    radius: f32,
+    dot_radius: f32,
+    restore_radius: f32,
     band_width: f32,
     lift_height: f32,
-    dot_scale: f32,
+    dot_parameter: f32,
     oscillation: f32,
-    progress: f32,
-    tint_linear: Vec3,
-    tint_strength: f32,
+    effect_phase: f32,
+    dot_tint_linear: Vec3,
+    dot_tint_strength: f32,
+    lift_tint_linear: Vec3,
+    lift_tint_strength: f32,
+    flags: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2696,6 +2708,16 @@ fn gaussian_presentation_plan(
 ) -> GaussianPresentationPlan {
     match presentation.reveal {
         GaussianReveal::None => GaussianPresentationPlan::None,
+        GaussianReveal::Radial(reveal)
+            if reveal.progress() >= 1.0
+                && matches!(reveal.finish(), GaussianRadialRevealFinish::RestoreBaseline) =>
+        {
+            // Some radial profiles, notably the delayed dual wave, model a
+            // temporary presentation and return to the exact source once its
+            // restore front reaches the authored end radius. Selecting None
+            // here also returns to the hot baseline pipeline.
+            GaussianPresentationPlan::None
+        }
         GaussianReveal::Radial(reveal) => {
             // GaussianSourceBasis is a signed permutation today. Performing
             // the inverse here nevertheless preserves the public contract if
@@ -2707,17 +2729,46 @@ fn gaussian_presentation_plan(
                 .normalize_or_zero();
             debug_assert!(center_source.is_finite());
             debug_assert!(up_source.is_finite() && up_source.length_squared() > 0.0);
+            let mut flags = 0;
+            let (restore_radius, effect_phase) = match reveal.mode() {
+                GaussianRadialRevealMode::CompactBand => (0.0, reveal.progress()),
+                GaussianRadialRevealMode::DelayedDualWave(_) => {
+                    flags |= GAUSSIAN_RADIAL_FLAG_DELAYED_DUAL_WAVE;
+                    let restore_radius = reveal.restore_radius();
+                    if restore_radius.is_some() {
+                        flags |= GAUSSIAN_RADIAL_FLAG_RESTORE_ACTIVE;
+                    }
+                    (restore_radius.unwrap_or(0.0), reveal.effect_time())
+                }
+            };
+            let dot_parameter = match reveal.dot_shape() {
+                GaussianRadialDotShape::ScaledSource => reveal.dot_scale(),
+                GaussianRadialDotShape::Spherical { clamp_to_source } => {
+                    flags |= GAUSSIAN_RADIAL_FLAG_SPHERICAL_DOTS;
+                    if clamp_to_source {
+                        flags |= GAUSSIAN_RADIAL_FLAG_CLAMP_DOTS_TO_SOURCE;
+                    }
+                    reveal.dot_size()
+                }
+            };
+            if matches!(reveal.tint_blend(), GaussianRadialTintBlend::Additive) {
+                flags |= GAUSSIAN_RADIAL_FLAG_ADDITIVE_TINT;
+            }
             GaussianPresentationPlan::RadialReveal(GaussianRadialRevealPlan {
                 center_source,
                 up_source,
-                radius: reveal.radius(),
+                dot_radius: reveal.radius(),
+                restore_radius,
                 band_width: reveal.band_width(),
                 lift_height: reveal.lift_height(),
-                dot_scale: reveal.dot_scale(),
+                dot_parameter,
                 oscillation: reveal.oscillation(),
-                progress: reveal.progress(),
-                tint_linear: reveal.tint(),
-                tint_strength: reveal.tint_strength(),
+                effect_phase,
+                dot_tint_linear: reveal.dot_tint(),
+                dot_tint_strength: reveal.dot_tint_strength(),
+                lift_tint_linear: reveal.lift_tint(),
+                lift_tint_strength: reveal.lift_tint_strength(),
+                flags,
             })
         }
         GaussianReveal::Grid(reveal) if reveal.progress() >= 1.0 => {
@@ -4974,41 +5025,54 @@ impl GaussianComputeResources {
     fn render_settings(plan: &GaussianInstancePlan) -> GpuRenderSettings {
         let source_to_world = Mat4::from_cols_array(&plan.source_to_world);
         let (
+            presentation_flags,
+            reveal_phase,
             reveal_center_radius,
             reveal_up_band_width,
             reveal_tint_strength,
             reveal_shape,
             reveal_extra,
         ) = match plan.presentation {
-            GaussianPresentationPlan::None => ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]),
+            GaussianPresentationPlan::None => {
+                (0, 0.0, [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4])
+            }
             GaussianPresentationPlan::RadialReveal(reveal) => (
+                reveal.flags,
+                reveal.effect_phase,
                 [
                     reveal.center_source.x,
                     reveal.center_source.y,
                     reveal.center_source.z,
-                    reveal.radius,
+                    reveal.dot_radius,
                 ],
                 [
                     reveal.up_source.x,
                     reveal.up_source.y,
                     reveal.up_source.z,
-                    reveal.band_width,
+                    reveal.restore_radius,
                 ],
                 [
-                    reveal.tint_linear.x,
-                    reveal.tint_linear.y,
-                    reveal.tint_linear.z,
-                    reveal.tint_strength,
+                    reveal.dot_tint_linear.x,
+                    reveal.dot_tint_linear.y,
+                    reveal.dot_tint_linear.z,
+                    reveal.dot_tint_strength,
                 ],
                 [
                     reveal.lift_height,
-                    reveal.dot_scale,
+                    reveal.dot_parameter,
                     reveal.oscillation,
-                    reveal.progress,
+                    reveal.band_width,
                 ],
-                [0.0; 4],
+                [
+                    reveal.lift_tint_linear.x,
+                    reveal.lift_tint_linear.y,
+                    reveal.lift_tint_linear.z,
+                    reveal.lift_tint_strength,
+                ],
             ),
             GaussianPresentationPlan::GridReveal(reveal) => (
+                0,
+                0.0,
                 [
                     reveal.center_source.x,
                     reveal.center_source.y,
@@ -5052,7 +5116,8 @@ impl GaussianComputeResources {
             pick_token: plan.pick_token,
             active_splat_capacity: plan.active_capacity,
             total_splats: plan.num_points,
-            _pad2: [0; 2],
+            presentation_flags,
+            reveal_phase,
             reveal_center_radius,
             reveal_up_band_width,
             reveal_tint_strength,
@@ -7081,7 +7146,7 @@ mod tests {
     }
 
     #[test]
-    fn gaussian_grid_reveal_preprocess_variants_compile() {
+    fn gaussian_reveal_preprocess_variants_compile_without_profile_variants() {
         let gpu = pollster::block_on(SharedTestContext::new_headless(
             &RendererInitConfig::default(),
             &RendererSettings::default(),
@@ -7105,20 +7170,29 @@ mod tests {
             var<uniform> u_render_state: TestRenderState;
         ";
 
-        for source_kind in GaussianSourceKind::ALL {
-            let mut options = ShaderCompilationOptions::default();
-            options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
-            options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
-            options.add_define(
-                "GS_PRESENTATION_MODE",
-                &(GaussianPresentationKind::GridReveal as u32).to_string(),
-            );
-            options.inject_code("binding_code", binding_code);
-            options.inject_code("scene_lighting_structs", "");
-            shaders.get_or_compile(&gpu.device, source, &options);
+        for presentation_kind in [
+            GaussianPresentationKind::RadialReveal,
+            GaussianPresentationKind::GridReveal,
+        ] {
+            for source_kind in GaussianSourceKind::ALL {
+                let mut options = ShaderCompilationOptions::default();
+                options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
+                options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
+                options.add_define(
+                    "GS_PRESENTATION_MODE",
+                    &(presentation_kind as u32).to_string(),
+                );
+                options.inject_code("binding_code", binding_code);
+                options.inject_code("scene_lighting_structs", "");
+                shaders.get_or_compile(&gpu.device, source, &options);
+            }
         }
 
-        assert_eq!(shaders.module_count(), GaussianSourceKind::ALL.len());
+        assert_eq!(
+            shaders.module_count(),
+            GaussianSourceKind::ALL.len() * 2,
+            "radial profiles must be selected by uniform flags, not shader variants"
+        );
     }
 
     fn tiny_cloud() -> GaussianAsset {
@@ -7175,11 +7249,102 @@ mod tests {
 
         assert_eq!(plan.center_source, Vec3::new(1.0, -2.0, -3.0));
         assert_eq!(plan.up_source, -Vec3::Y);
-        assert_eq!(plan.radius.to_bits(), 5.0_f32.to_bits());
+        assert_eq!(plan.dot_radius.to_bits(), 5.0_f32.to_bits());
+        assert_eq!(plan.restore_radius.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(plan.dot_parameter.to_bits(), reveal.dot_scale().to_bits());
+        assert_eq!(plan.effect_phase.to_bits(), reveal.progress().to_bits());
+        assert_eq!(plan.flags, 0);
         #[cfg(feature = "3dgs-sog")]
         assert_eq!(
             gaussian_streaming_presentation_bounds(presentation, source_to_render_local),
             GaussianStreamingPresentationBounds::WorldExpansion(Vec3::new(0.0, 0.5, 0.0))
+        );
+    }
+
+    #[test]
+    fn delayed_dual_wave_is_packed_as_uniform_flags_and_two_independent_fronts() {
+        let mut reveal =
+            myth_scene::GaussianRadialReveal::delayed_dual_wave(Vec3::ZERO, 25.0).unwrap();
+        reveal.set_progress(0.5).unwrap();
+        let presentation = gaussian_presentation_plan(
+            GaussianPresentation::new(GaussianReveal::Radial(reveal)),
+            Mat4::IDENTITY,
+        );
+        let GaussianPresentationPlan::RadialReveal(plan) = presentation else {
+            panic!("active delayed dual wave must retain the radial plan");
+        };
+
+        assert_eq!(plan.dot_radius.to_bits(), 20.0_f32.to_bits());
+        assert_eq!(plan.restore_radius.to_bits(), 5.0_f32.to_bits());
+        assert_eq!(plan.effect_phase.to_bits(), 4.0_f32.to_bits());
+        assert_eq!(plan.dot_parameter.to_bits(), reveal.dot_size().to_bits());
+        assert_eq!(plan.dot_tint_linear, reveal.dot_tint());
+        assert_eq!(plan.lift_tint_linear, reveal.lift_tint());
+        assert_eq!(
+            plan.flags,
+            GAUSSIAN_RADIAL_FLAG_DELAYED_DUAL_WAVE
+                | GAUSSIAN_RADIAL_FLAG_SPHERICAL_DOTS
+                | GAUSSIAN_RADIAL_FLAG_CLAMP_DOTS_TO_SOURCE
+                | GAUSSIAN_RADIAL_FLAG_ADDITIVE_TINT
+                | GAUSSIAN_RADIAL_FLAG_RESTORE_ACTIVE
+        );
+    }
+
+    #[test]
+    fn radial_wave_timing_and_dot_shape_are_orthogonal() {
+        let mut dual =
+            myth_scene::GaussianRadialReveal::delayed_dual_wave(Vec3::ZERO, 25.0).unwrap();
+        dual.set_progress(0.5).unwrap();
+        dual.set_dot_shape(GaussianRadialDotShape::ScaledSource);
+        dual.set_tint_blend(GaussianRadialTintBlend::Mix);
+        dual.set_dot_scale(0.07).unwrap();
+        let GaussianPresentationPlan::RadialReveal(dual_plan) = gaussian_presentation_plan(
+            GaussianPresentation::new(GaussianReveal::Radial(dual)),
+            Mat4::IDENTITY,
+        ) else {
+            panic!("expected delayed dual-wave plan");
+        };
+        assert_eq!(dual_plan.dot_parameter.to_bits(), 0.07_f32.to_bits());
+        assert_eq!(
+            dual_plan.flags,
+            GAUSSIAN_RADIAL_FLAG_DELAYED_DUAL_WAVE | GAUSSIAN_RADIAL_FLAG_RESTORE_ACTIVE
+        );
+
+        let mut compact = myth_scene::GaussianRadialReveal::new(Vec3::ZERO, 10.0).unwrap();
+        compact.set_progress(0.5).unwrap();
+        compact.set_dot_size(0.02).unwrap();
+        compact.set_dot_shape(GaussianRadialDotShape::Spherical {
+            clamp_to_source: false,
+        });
+        let GaussianPresentationPlan::RadialReveal(compact_plan) = gaussian_presentation_plan(
+            GaussianPresentation::new(GaussianReveal::Radial(compact)),
+            Mat4::IDENTITY,
+        ) else {
+            panic!("expected compact radial plan");
+        };
+        assert_eq!(compact_plan.dot_parameter.to_bits(), 0.02_f32.to_bits());
+        assert_eq!(compact_plan.flags, GAUSSIAN_RADIAL_FLAG_SPHERICAL_DOTS);
+    }
+
+    #[test]
+    fn completed_radial_reveal_only_selects_baseline_when_requested() {
+        let mut compact = myth_scene::GaussianRadialReveal::new(Vec3::ZERO, 10.0).unwrap();
+        compact.set_progress(1.0).unwrap();
+        assert!(matches!(
+            gaussian_presentation_plan(
+                GaussianPresentation::new(GaussianReveal::Radial(compact)),
+                Mat4::IDENTITY,
+            ),
+            GaussianPresentationPlan::RadialReveal(_)
+        ));
+
+        compact.set_finish(GaussianRadialRevealFinish::RestoreBaseline);
+        assert_eq!(
+            gaussian_presentation_plan(
+                GaussianPresentation::new(GaussianReveal::Radial(compact)),
+                Mat4::IDENTITY,
+            ),
+            GaussianPresentationPlan::None
         );
     }
 
@@ -7344,14 +7509,140 @@ mod tests {
     #[test]
     fn gaussian_render_settings_match_wgsl_uniform_alignment() {
         assert_eq!(std::mem::size_of::<GpuRenderSettings>(), 256);
-        assert_eq!(std::mem::size_of::<GpuRenderSettings>() % 16, 0);
         assert_eq!(
-            std::mem::offset_of!(GpuRenderSettings, reveal_extra) % 16,
-            0
+            std::mem::offset_of!(GpuRenderSettings, presentation_flags),
+            40
+        );
+        assert_eq!(std::mem::offset_of!(GpuRenderSettings, reveal_phase), 44);
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, reveal_center_radius),
+            48
         );
         assert_eq!(
-            std::mem::offset_of!(GpuRenderSettings, model_matrix) % 16,
-            0
+            std::mem::offset_of!(GpuRenderSettings, reveal_up_band_width),
+            64
+        );
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, reveal_tint_strength),
+            80
+        );
+        assert_eq!(std::mem::offset_of!(GpuRenderSettings, reveal_shape), 96);
+        assert_eq!(std::mem::offset_of!(GpuRenderSettings, reveal_extra), 112);
+        assert_eq!(std::mem::offset_of!(GpuRenderSettings, model_matrix), 128);
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, model_inv_matrix),
+            192
+        );
+    }
+
+    #[test]
+    fn radial_header_reuse_does_not_change_grid_uniform_packing() {
+        let assets = AssetServer::new();
+        let cloud_handle = assets.gaussian_clouds.add(tiny_cloud());
+        let presentation = GaussianPresentationPlan::GridReveal(GaussianGridRevealPlan {
+            center_source: Vec3::new(1.0, 2.0, 3.0),
+            effect_time: 4.0,
+            progress: 0.4,
+            block_count: 5,
+            block_size: 6.0,
+            delay: 7.0,
+            duration: 8.0,
+            dot_size: 0.01,
+            move_tint_linear: Vec3::new(9.0, 10.0, 11.0),
+            move_tint_intensity: 0.5,
+            land_tint_linear: Vec3::new(12.0, 13.0, 14.0),
+            land_duration: 0.6,
+            end_radius: 15.0,
+            swept_radius: 16.0,
+        });
+        let mut plan = GaussianInstancePlan {
+            workset_index: 0,
+            asset_index: 0,
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
+            handle: cloud_handle,
+            pick_token: 0,
+            num_points: 1,
+            active_capacity: 1,
+            page_plan_start: 0,
+            page_plan_count: 1,
+            sh_degree: 0,
+            mip_splatting: false,
+            kernel_size: 0.3,
+            scene_extent: 1.0,
+            appearance_encoding_flag: 1,
+            compositing_domain_flag: 1,
+            presentation,
+            lod_constraint: GaussianLodConstraint::Adaptive,
+            source_to_world: Mat4::IDENTITY.to_cols_array(),
+            node_model_signature: matrix_signature(Mat4::IDENTITY),
+        };
+
+        let settings = GaussianComputeResources::render_settings(&plan);
+        assert_eq!(settings.presentation_flags, 0);
+        assert_eq!(settings.reveal_phase.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(
+            settings.reveal_center_radius.map(f32::to_bits),
+            [1.0, 2.0, 3.0, 4.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            settings.reveal_up_band_width.map(f32::to_bits),
+            [5.0, 6.0, 7.0, 8.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            settings.reveal_tint_strength.map(f32::to_bits),
+            [9.0, 10.0, 11.0, 0.5].map(f32::to_bits)
+        );
+        assert_eq!(
+            settings.reveal_shape.map(f32::to_bits),
+            [0.01, 0.6, 15.0, 0.4].map(f32::to_bits)
+        );
+        assert_eq!(
+            settings.reveal_extra.map(f32::to_bits),
+            [12.0, 13.0, 14.0, 0.0].map(f32::to_bits)
+        );
+
+        let mut reveal =
+            myth_scene::GaussianRadialReveal::delayed_dual_wave(Vec3::ZERO, 25.0).unwrap();
+        reveal.set_progress(0.5).unwrap();
+        plan.presentation = gaussian_presentation_plan(
+            GaussianPresentation::new(GaussianReveal::Radial(reveal)),
+            Mat4::IDENTITY,
+        );
+        let settings = GaussianComputeResources::render_settings(&plan);
+        assert_eq!(
+            settings.presentation_flags,
+            GAUSSIAN_RADIAL_FLAG_DELAYED_DUAL_WAVE
+                | GAUSSIAN_RADIAL_FLAG_SPHERICAL_DOTS
+                | GAUSSIAN_RADIAL_FLAG_CLAMP_DOTS_TO_SOURCE
+                | GAUSSIAN_RADIAL_FLAG_ADDITIVE_TINT
+                | GAUSSIAN_RADIAL_FLAG_RESTORE_ACTIVE
+        );
+        assert_eq!(settings.reveal_phase.to_bits(), 4.0_f32.to_bits());
+        assert_eq!(
+            settings.reveal_center_radius.map(f32::to_bits),
+            [0.0, 0.0, 0.0, 20.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            settings.reveal_up_band_width.map(f32::to_bits),
+            [0.0, 1.0, 0.0, 5.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            settings.reveal_tint_strength.map(f32::to_bits),
+            [0.0, 1.0, 1.0, 1.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            settings.reveal_shape.map(f32::to_bits),
+            [
+                reveal.lift_height(),
+                reveal.dot_size(),
+                reveal.oscillation(),
+                reveal.band_width(),
+            ]
+            .map(f32::to_bits)
+        );
+        assert_eq!(
+            settings.reveal_extra.map(f32::to_bits),
+            [5.0, 0.0, 0.0, 1.0].map(f32::to_bits)
         );
     }
 

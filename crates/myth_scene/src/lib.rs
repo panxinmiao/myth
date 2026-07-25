@@ -71,8 +71,10 @@ pub use environment::Environment;
 #[cfg(feature = "3dgs")]
 pub use gaussian::{
     GaussianGridReveal, GaussianGridRevealError, GaussianInstance, GaussianLodConstraint,
-    GaussianPresentation, GaussianRadialReveal, GaussianRadialRevealError, GaussianRelightingError,
-    GaussianRelightingProxy, GaussianRelightingSettings, GaussianReveal,
+    GaussianPresentation, GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
+    GaussianRadialRevealError, GaussianRadialRevealFinish, GaussianRadialRevealMode,
+    GaussianRadialTintBlend, GaussianRelightingError, GaussianRelightingProxy,
+    GaussianRelightingSettings, GaussianReveal,
 };
 pub use light::{DirectionalLight, Light, LightKind, PointLight, ShadowConfig, SpotLight};
 pub use mutation::{

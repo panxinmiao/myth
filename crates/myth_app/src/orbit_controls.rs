@@ -112,7 +112,7 @@ pub struct OrbitControls {
 
     /// Enable mouse wheel zoom.
     pub enable_zoom: bool,
-    /// Zoom speed multiplier.
+    /// Zoom speed multiplier per normalized scroll unit.
     pub zoom_speed: f32,
 
     /// Enable left-click rotation.
@@ -208,8 +208,9 @@ impl OrbitControls {
 
         // Zoom
         let scroll = input.scroll_delta();
-        if self.enable_zoom && scroll.y != 0.0 {
-            let zoom_scale = 0.95f32.powf(self.zoom_speed);
+        if self.enable_zoom && scroll.y.is_finite() && scroll.y != 0.0 {
+            let zoom_exponent = (self.zoom_speed * scroll.y.abs()).min(16.0);
+            let zoom_scale = 0.95f32.powf(zoom_exponent);
 
             if scroll.y > 0.0 {
                 self.target_radius *= zoom_scale;
@@ -294,6 +295,25 @@ impl OrbitControls {
         self.target = target;
     }
 
+    /// Returns the current orbit target, including any user panning.
+    #[inline]
+    #[must_use]
+    pub const fn target(&self) -> Vec3 {
+        self.target
+    }
+
+    /// Rotates the camera around the current target without changing the
+    /// pending zoom target.
+    ///
+    /// This is useful for application-driven auto orbit because
+    /// [`set_position`](Self::set_position) intentionally resets zoom damping.
+    pub fn rotate_azimuth(&mut self, radians: f32) {
+        if radians.is_finite() {
+            self.spherical.theta =
+                (self.spherical.theta + radians).rem_euclid(std::f32::consts::TAU);
+        }
+    }
+
     /// Sets the camera position directly.
     ///
     /// Updates internal spherical coordinates to match the new position
@@ -314,5 +334,84 @@ impl OrbitControls {
 
         self.set_target(center);
         self.set_position(center + Vec3::new(0.0, 0.0, radius * 2.5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use myth_resources::input::ButtonState;
+
+    fn zoomed_radius(scroll_y: f32) -> f32 {
+        let mut controls = OrbitControls::new(Vec3::Z * 100.0, Vec3::ZERO);
+        controls.enable_damping = false;
+        let mut input = Input::new();
+        input.inject_scroll(0.0, scroll_y);
+        let mut transform = Transform::new();
+        transform.position = Vec3::Z * 100.0;
+
+        controls.update(&mut transform, &input, 60.0_f32.to_radians(), 1.0 / 60.0);
+        transform.position.length()
+    }
+
+    #[test]
+    fn wheel_zoom_respects_accumulated_scroll_magnitude() {
+        assert!((zoomed_radius(1.0) - 95.0).abs() <= 1.0e-5);
+        assert!((zoomed_radius(2.0) - 90.25).abs() <= 1.0e-5);
+    }
+
+    #[test]
+    fn target_reports_programmatic_target_changes() {
+        let mut controls = OrbitControls::new(Vec3::Z, Vec3::ZERO);
+        let target = Vec3::new(1.0, 2.0, 3.0);
+
+        controls.set_target(target);
+
+        assert_eq!(controls.target(), target);
+    }
+
+    #[test]
+    fn target_reports_user_panning() {
+        let mut controls = OrbitControls::new(Vec3::Z * 10.0, Vec3::ZERO);
+        controls.enable_damping = false;
+        let mut input = Input::new();
+        input.inject_resize(1_000, 1_000);
+        input.inject_mouse_position(500.0, 500.0);
+        input.start_frame();
+        input.inject_mouse_position(510.0, 500.0);
+        input.inject_mouse_button(MouseButton::Right, ButtonState::Pressed);
+        let mut transform = Transform::new();
+        transform.position = Vec3::Z * 10.0;
+
+        controls.update(&mut transform, &input, 60.0_f32.to_radians(), 1.0 / 60.0);
+
+        assert!(controls.target().x < 0.0);
+        assert_eq!(controls.target().y.to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn programmatic_azimuth_rotation_preserves_pending_zoom_damping() {
+        let mut controls = OrbitControls::new(Vec3::Z * 100.0, Vec3::ZERO);
+        let mut transform = Transform::new();
+        transform.position = Vec3::Z * 100.0;
+        let mut wheel_input = Input::new();
+        wheel_input.inject_scroll(0.0, 1.0);
+        controls.update(
+            &mut transform,
+            &wheel_input,
+            60.0_f32.to_radians(),
+            1.0 / 60.0,
+        );
+        let first_radius = transform.position.length();
+
+        controls.rotate_azimuth(0.1);
+        controls.update(
+            &mut transform,
+            &Input::new(),
+            60.0_f32.to_radians(),
+            1.0 / 60.0,
+        );
+
+        assert!(transform.position.length() < first_radius);
     }
 }
