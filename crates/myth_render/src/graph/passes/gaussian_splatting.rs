@@ -70,7 +70,9 @@ use myth_assets::gaussian_stream::{
     GaussianStreamLodDemand, GaussianStreamPayloadId, GaussianStreamSnapshot,
 };
 #[cfg(feature = "3dgs-sog")]
-use myth_assets::loaders::streamed_sog::{StreamedSogLeaf, StreamedSogRange, StreamedSogRangeId};
+use myth_assets::loaders::streamed_sog::{
+    StreamedSogLeaf, StreamedSogManifest, StreamedSogRange, StreamedSogRangeId,
+};
 use myth_resources::GaussianCloudHandle;
 #[cfg(test)]
 use myth_resources::gaussian_splat::{
@@ -188,6 +190,7 @@ struct GpuRenderSettings {
     reveal_up_band_width: [f32; 4],
     reveal_tint_strength: [f32; 4],
     reveal_shape: [f32; 4],
+    reveal_extra: [f32; 4],
     model_matrix: [f32; 16],
     model_inv_matrix: [f32; 16],
 }
@@ -768,23 +771,128 @@ fn streamed_instance_view(
 fn streamed_leaf_visibility(
     snapshot: &GaussianStreamSnapshot,
     source_to_world: Mat4,
-    presentation_bound_expansion_world: Vec3,
+    presentation_bounds: GaussianStreamingPresentationBounds,
     camera: &RenderCamera,
 ) -> Vec<bool> {
-    snapshot
-        .manifest()
+    streamed_manifest_leaf_visibility(
+        snapshot.manifest(),
+        source_to_world,
+        presentation_bounds,
+        camera,
+    )
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn streamed_manifest_leaf_visibility(
+    manifest: &StreamedSogManifest,
+    source_to_world: Mat4,
+    presentation_bounds: GaussianStreamingPresentationBounds,
+    camera: &RenderCamera,
+) -> Vec<bool> {
+    manifest
         .leaves()
         .iter()
         .map(|leaf| {
-            let (mut min, mut max) = transformed_streamed_bounds(leaf.bounds(), source_to_world);
-            // Radial reveal never enlarges a splat, but its lift/oscillation
-            // translates centers. Expand leaf bounds so the presentation
-            // effect cannot be clipped by the streaming visibility policy.
-            min -= presentation_bound_expansion_world;
-            max += presentation_bound_expansion_world;
+            let (min, max) = match presentation_bounds {
+                GaussianStreamingPresentationBounds::Baseline => {
+                    transformed_streamed_bounds(leaf.bounds(), source_to_world)
+                }
+                GaussianStreamingPresentationBounds::WorldExpansion(expansion) => {
+                    let (mut min, mut max) =
+                        transformed_streamed_bounds(leaf.bounds(), source_to_world);
+                    // Radial reveal never enlarges a splat, but its
+                    // lift/oscillation translates centers.
+                    min -= expansion;
+                    max += expansion;
+                    (min, max)
+                }
+                GaussianStreamingPresentationBounds::GridSweep {
+                    center_source,
+                    swept_radius_source,
+                } => {
+                    let baseline_bounds =
+                        transformed_streamed_bounds(leaf.bounds(), source_to_world);
+                    if camera
+                        .frustum
+                        .intersects_box(baseline_bounds.0, baseline_bounds.1)
+                    {
+                        // Keep final-view leaves warm during the reveal so the
+                        // exact baseline endpoint does not introduce an LOD
+                        // request/pop. This is the unexpanded baseline set,
+                        // not the previous blanket endRadius expansion.
+                        return true;
+                    }
+                    let Some(bounds) = grid_streamed_leaf_swept_world_bounds(
+                        Vec3::from(leaf.bounds().min()),
+                        Vec3::from(leaf.bounds().max()),
+                        source_to_world,
+                        center_source,
+                        swept_radius_source,
+                    ) else {
+                        return false;
+                    };
+                    bounds
+                }
+            };
+            debug_assert!(min.is_finite() && max.is_finite());
             camera.frustum.intersects_box(min, max)
         })
         .collect()
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn grid_streamed_leaf_swept_world_bounds(
+    source_min: Vec3,
+    source_max: Vec3,
+    source_to_world: Mat4,
+    center_source: Vec3,
+    swept_radius_source: f32,
+) -> Option<(Vec3, Vec3)> {
+    let closest = center_source.clamp(source_min, source_max);
+    let delta = closest - center_source;
+    let distance_sq = f64::from(delta.x) * f64::from(delta.x)
+        + f64::from(delta.y) * f64::from(delta.y)
+        + f64::from(delta.z) * f64::from(delta.z);
+    let radius = f64::from(swept_radius_source);
+    if distance_sq > radius * radius {
+        return None;
+    }
+
+    // Any affected grid block lies inside this conservative source-space
+    // cube. Clipping the leaf before transforming avoids the previous
+    // endRadius-sized expansion on every leaf, while retaining every possible
+    // source endpoint.
+    let saturating_bound = |center: f32, offset: f32| {
+        (f64::from(center) + f64::from(offset)).clamp(-f64::from(f32::MAX), f64::from(f32::MAX))
+            as f32
+    };
+    let swept_min = Vec3::new(
+        saturating_bound(center_source.x, -swept_radius_source),
+        saturating_bound(center_source.y, -swept_radius_source),
+        saturating_bound(center_source.z, -swept_radius_source),
+    );
+    let swept_max = Vec3::new(
+        saturating_bound(center_source.x, swept_radius_source),
+        saturating_bound(center_source.y, swept_radius_source),
+        saturating_bound(center_source.z, swept_radius_source),
+    );
+    let clipped_min = source_min.max(swept_min);
+    let clipped_max = source_max.min(swept_max);
+    let (mut world_min, mut world_max) =
+        transformed_streamed_aabb(clipped_min, clipped_max, source_to_world);
+    let center_world = source_to_world.transform_point3(center_source);
+    if center_world.is_finite() {
+        // An affine transform maps every center-to-source flight path to the
+        // line segment between these endpoints. Their AABB union therefore
+        // conservatively contains the complete animated sweep.
+        world_min = world_min.min(center_world);
+        world_max = world_max.max(center_world);
+    } else {
+        // A non-finite animated center is clipped by preprocess. Retain the
+        // original leaf endpoint bounds needed after its landing transition.
+        (world_min, world_max) = transformed_streamed_aabb(source_min, source_max, source_to_world);
+    }
+    Some((world_min, world_max))
 }
 
 #[cfg(feature = "3dgs-sog")]
@@ -792,8 +900,15 @@ fn transformed_streamed_bounds(
     bounds: myth_assets::loaders::streamed_sog::StreamedSogBounds,
     transform: Mat4,
 ) -> (Vec3, Vec3) {
-    let source_min = Vec3::from(bounds.min());
-    let source_max = Vec3::from(bounds.max());
+    transformed_streamed_aabb(
+        Vec3::from(bounds.min()),
+        Vec3::from(bounds.max()),
+        transform,
+    )
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn transformed_streamed_aabb(source_min: Vec3, source_max: Vec3, transform: Mat4) -> (Vec3, Vec3) {
     let mut world_min = Vec3::splat(f32::INFINITY);
     let mut world_max = Vec3::splat(f32::NEG_INFINITY);
     for x in [source_min.x, source_max.x] {
@@ -814,11 +929,6 @@ fn streamed_model_signature(model: Mat4) -> [u32; 16] {
 }
 
 #[cfg(feature = "3dgs-sog")]
-fn streamed_vec3_signature(value: Vec3) -> [u32; 3] {
-    value.to_array().map(f32::to_bits)
-}
-
-#[cfg(feature = "3dgs-sog")]
 fn streamed_evaluation_required(
     state: Option<&StreamedGaussianInstanceState>,
     pending: &PendingStreamedInstance,
@@ -834,8 +944,7 @@ fn streamed_evaluation_required(
     if cache.asset_version != asset_version
         || cache.model_signature != streamed_model_signature(pending.model_matrix)
         || cache.lod_constraint != pending.lod_constraint
-        || cache.presentation_bound_expansion_signature
-            != streamed_vec3_signature(pending.presentation_bound_expansion_world)
+        || cache.presentation_bounds_signature != pending.presentation_bounds.signature()
         || cache.policy != policy
         || cache.leaves.len() != leaf_count
     {
@@ -1201,6 +1310,7 @@ enum GaussianPresentationKind {
     #[default]
     None = 0,
     RadialReveal = 1,
+    GridReveal = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1220,11 +1330,73 @@ struct GaussianRadialRevealPlan {
     tint_strength: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GaussianGridRevealPlan {
+    /// The public API is expressed in canonical Gaussian render-local space.
+    /// The signed source-basis transform is inverted once on the CPU so the
+    /// preprocess shader can animate decoded source positions directly.
+    center_source: Vec3,
+    effect_time: f32,
+    progress: f32,
+    block_count: u32,
+    block_size: f32,
+    delay: f32,
+    duration: f32,
+    dot_size: f32,
+    move_tint_linear: Vec3,
+    move_tint_intensity: f32,
+    land_tint_linear: Vec3,
+    land_duration: f32,
+    end_radius: f32,
+    swept_radius: f32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum GaussianPresentationPlan {
     #[default]
     None,
     RadialReveal(GaussianRadialRevealPlan),
+    GridReveal(GaussianGridRevealPlan),
+}
+
+#[cfg(feature = "3dgs-sog")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum GaussianStreamingPresentationBounds {
+    #[default]
+    Baseline,
+    WorldExpansion(Vec3),
+    GridSweep {
+        center_source: Vec3,
+        swept_radius_source: f32,
+    },
+}
+
+#[cfg(feature = "3dgs-sog")]
+impl GaussianStreamingPresentationBounds {
+    fn signature(self) -> [u32; 6] {
+        match self {
+            Self::Baseline => [0; 6],
+            Self::WorldExpansion(expansion) => [
+                1,
+                expansion.x.to_bits(),
+                expansion.y.to_bits(),
+                expansion.z.to_bits(),
+                0,
+                0,
+            ],
+            Self::GridSweep {
+                center_source,
+                swept_radius_source,
+            } => [
+                2,
+                center_source.x.to_bits(),
+                center_source.y.to_bits(),
+                center_source.z.to_bits(),
+                swept_radius_source.to_bits(),
+                0,
+            ],
+        }
+    }
 }
 
 impl GaussianPresentationPlan {
@@ -1232,6 +1404,7 @@ impl GaussianPresentationPlan {
         match self {
             Self::None => GaussianPresentationKind::None,
             Self::RadialReveal(_) => GaussianPresentationKind::RadialReveal,
+            Self::GridReveal(_) => GaussianPresentationKind::GridReveal,
         }
     }
 }
@@ -1240,6 +1413,7 @@ impl GaussianPresentationPlan {
 struct GaussianPreprocessPipelines {
     baseline: [ComputePipelineId; 3],
     radial_reveal: [Option<ComputePipelineId>; 3],
+    grid_reveal: [Option<ComputePipelineId>; 3],
 }
 
 impl GaussianPreprocessPipelines {
@@ -1253,6 +1427,8 @@ impl GaussianPreprocessPipelines {
             GaussianPresentationKind::None => self.baseline[index],
             GaussianPresentationKind::RadialReveal => self.radial_reveal[index]
                 .expect("GS radial-reveal preprocess pipeline was not prepared"),
+            GaussianPresentationKind::GridReveal => self.grid_reveal[index]
+                .expect("GS grid-reveal preprocess pipeline was not prepared"),
         }
     }
 }
@@ -1365,7 +1541,7 @@ struct StreamedEvaluationCache {
     asset_version: u32,
     model_signature: [u32; 16],
     lod_constraint: GaussianLodConstraint,
-    presentation_bound_expansion_signature: [u32; 3],
+    presentation_bounds_signature: [u32; 6],
     camera_position: Vec3,
     tan_half_vertical_fov: f32,
     tan_half_horizontal_fov: f32,
@@ -1406,7 +1582,7 @@ struct PendingStreamedInstance {
     model_matrix: Mat4,
     source_to_world: Mat4,
     presentation: GaussianPresentationPlan,
-    presentation_bound_expansion_world: Vec3,
+    presentation_bounds: GaussianStreamingPresentationBounds,
     lod_constraint: GaussianLodConstraint,
     view: GaussianStreamingView,
     distance_sq: f32,
@@ -2161,6 +2337,8 @@ struct GaussianComputeResources {
     preprocess_pipeline_keys: [Option<GaussianPreprocessPipelineKey>; 3],
     radial_reveal_pipelines: [Option<ComputePipelineId>; 3],
     radial_reveal_pipeline_keys: [Option<GaussianPreprocessPipelineKey>; 3],
+    grid_reveal_pipelines: [Option<ComputePipelineId>; 3],
+    grid_reveal_pipeline_keys: [Option<GaussianPreprocessPipelineKey>; 3],
     sort_pipelines: Option<GaussianSortPipelines>,
     sort_pipeline_key: Option<GaussianSortPipelineKey>,
     preprocess_layout_g1: Option<Tracked<wgpu::BindGroupLayout>>,
@@ -2542,19 +2720,59 @@ fn gaussian_presentation_plan(
                 tint_strength: reveal.tint_strength(),
             })
         }
+        GaussianReveal::Grid(reveal) if reveal.progress() >= 1.0 => {
+            // Match the script reference disabling its specialization at
+            // completion. This selects the exact hot baseline pipeline and
+            // restores source position, covariance, opacity, and colour.
+            GaussianPresentationPlan::None
+        }
+        GaussianReveal::Grid(reveal) => {
+            // A cubic grid is invariant under the signed axis permutations
+            // used by GaussianSourceBasis, so converting its center is
+            // sufficient to preserve canonical render-local behavior.
+            let render_local_to_source = source_to_render_local.inverse();
+            let center_source = render_local_to_source.transform_point3(reveal.center());
+            debug_assert!(center_source.is_finite());
+            GaussianPresentationPlan::GridReveal(GaussianGridRevealPlan {
+                center_source,
+                effect_time: reveal.effect_time(),
+                progress: reveal.progress(),
+                block_count: reveal.block_count(),
+                block_size: reveal.block_size(),
+                delay: reveal.delay(),
+                duration: reveal.duration(),
+                dot_size: reveal.dot_size(),
+                move_tint_linear: reveal.move_tint(),
+                move_tint_intensity: reveal.move_tint_intensity(),
+                land_tint_linear: reveal.land_tint(),
+                land_duration: reveal.land_duration(),
+                end_radius: reveal.end_radius(),
+                swept_radius: reveal.swept_radius(),
+            })
+        }
     }
 }
 
 #[cfg(feature = "3dgs-sog")]
-fn gaussian_presentation_bound_expansion_world(
+fn gaussian_streaming_presentation_bounds(
     presentation: GaussianPresentationPlan,
     source_to_world: Mat4,
-) -> Vec3 {
-    let GaussianPresentationPlan::RadialReveal(reveal) = presentation else {
-        return Vec3::ZERO;
-    };
-    let max_displacement = reveal.lift_height + reveal.oscillation;
-    (source_to_world.transform_vector3(reveal.up_source) * max_displacement).abs()
+) -> GaussianStreamingPresentationBounds {
+    match presentation {
+        GaussianPresentationPlan::None => GaussianStreamingPresentationBounds::Baseline,
+        GaussianPresentationPlan::RadialReveal(reveal) => {
+            let max_displacement = reveal.lift_height + reveal.oscillation;
+            GaussianStreamingPresentationBounds::WorldExpansion(
+                (source_to_world.transform_vector3(reveal.up_source) * max_displacement).abs(),
+            )
+        }
+        GaussianPresentationPlan::GridReveal(reveal) => {
+            GaussianStreamingPresentationBounds::GridSweep {
+                center_source: reveal.center_source,
+                swept_radius_source: reveal.swept_radius,
+            }
+        }
+    }
 }
 
 struct GaussianCompositeResources {
@@ -2618,6 +2836,8 @@ impl GaussianSplattingFeature {
                 preprocess_pipeline_keys: [None; 3],
                 radial_reveal_pipelines: [None; 3],
                 radial_reveal_pipeline_keys: [None; 3],
+                grid_reveal_pipelines: [None; 3],
+                grid_reveal_pipeline_keys: [None; 3],
                 sort_pipelines: None,
                 sort_pipeline_key: None,
                 preprocess_layout_g1: None,
@@ -2854,7 +3074,7 @@ impl GaussianSplattingFeature {
                     model_matrix: instance.world_matrix,
                     source_to_world,
                     presentation,
-                    presentation_bound_expansion_world: gaussian_presentation_bound_expansion_world(
+                    presentation_bounds: gaussian_streaming_presentation_bounds(
                         presentation,
                         source_to_world,
                     ),
@@ -2983,7 +3203,7 @@ impl GaussianSplattingFeature {
                         streamed_leaf_visibility(
                             snapshot,
                             pending.source_to_world,
-                            pending.presentation_bound_expansion_world,
+                            pending.presentation_bounds,
                             camera,
                         )
                     })
@@ -3048,9 +3268,9 @@ impl GaussianSplattingFeature {
                                 asset_version: frame_cloud.version,
                                 model_signature: streamed_model_signature(pending.model_matrix),
                                 lod_constraint: pending.lod_constraint,
-                                presentation_bound_expansion_signature: streamed_vec3_signature(
-                                    pending.presentation_bound_expansion_world,
-                                ),
+                                presentation_bounds_signature: pending
+                                    .presentation_bounds
+                                    .signature(),
                                 camera_position,
                                 tan_half_vertical_fov: pending.view.tan_half_vertical_fov,
                                 tan_half_horizontal_fov: pending.view.tan_half_horizontal_fov,
@@ -3839,6 +4059,16 @@ impl GaussianSplattingFeature {
                 .radial_reveal_pipeline_keys
                 .iter()
                 .all(Option::is_none)
+            && self
+                .compute
+                .grid_reveal_pipelines
+                .iter()
+                .all(Option::is_none)
+            && self
+                .compute
+                .grid_reveal_pipeline_keys
+                .iter()
+                .all(Option::is_none)
             && self.compute.sort_pipelines.is_none()
             && self.compute.sort_pipeline_key.is_none()
             && self.compute.preprocess_layout_g1.is_none()
@@ -4010,6 +4240,7 @@ impl GaussianComputeResources {
         global_state_key: GlobalStateKey,
         sort_config: GaussianSortConfig,
         radial_reveal_demand: [bool; 3],
+        grid_reveal_demand: [bool; 3],
     ) -> (GaussianPreprocessPipelines, GaussianSortPipelines) {
         self.ensure_layouts(ctx.device);
         let (global_layout, global_layout_id, global_binding_wgsl) = {
@@ -4185,6 +4416,80 @@ impl GaussianComputeResources {
             }
         }
 
+        let grid_reveal_options = GaussianSourceKind::ALL.map(|source_kind| {
+            let mut options = preprocess_base_options.clone();
+            options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
+            options.add_define(
+                "GS_PRESENTATION_MODE",
+                &(GaussianPresentationKind::GridReveal as u32).to_string(),
+            );
+            options
+        });
+        let grid_reveal_keys: [GaussianPreprocessPipelineKey; 3] = std::array::from_fn(|index| {
+            let source_kind = GaussianSourceKind::ALL[index];
+            GaussianPreprocessPipelineKey {
+                global_layout_id,
+                shader_identity: ctx.shader_manager.pipeline_shader_hash(
+                    ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                    &grid_reveal_options[index],
+                ),
+                sort_config,
+                source_kind,
+                presentation_kind: GaussianPresentationKind::GridReveal,
+            }
+        });
+        let grid_reveal_needs_rebuild = grid_reveal_keys.iter().enumerate().any(|(index, key)| {
+            grid_reveal_demand[index]
+                && (self.grid_reveal_pipelines[index].is_none()
+                    || self.grid_reveal_pipeline_keys[index] != Some(*key))
+        });
+        if grid_reveal_needs_rebuild {
+            let preprocess_layout =
+                ctx.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("GS Grid Reveal Preprocess Pipeline Layout"),
+                        bind_group_layouts: &[
+                            Some(&global_layout),
+                            self.preprocess_layout_g1.as_deref(),
+                            self.preprocess_layout_g2.as_deref(),
+                            self.preprocess_layout_g3.as_deref(),
+                        ],
+                        immediate_size: 0,
+                    });
+            let labels = [
+                "GS Legacy Grid Reveal Preprocess Pipeline",
+                "GS MythPackedV1 Grid Reveal Preprocess Pipeline",
+                "GS SOG v2 Grid Reveal Preprocess Pipeline",
+            ];
+            for (source_kind, key) in GaussianSourceKind::ALL.into_iter().zip(grid_reveal_keys) {
+                let index = source_kind.index();
+                if !grid_reveal_demand[index]
+                    || (self.grid_reveal_pipelines[index].is_some()
+                        && self.grid_reveal_pipeline_keys[index] == Some(key))
+                {
+                    continue;
+                }
+                let (preprocess_module, preprocess_shader_hash) =
+                    ctx.shader_manager.get_or_compile(
+                        ctx.device,
+                        ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                        &grid_reveal_options[index],
+                    );
+                let compilation_options = wgpu::PipelineCompilationOptions::default();
+                let canonical_key = ComputePipelineKey::new(preprocess_shader_hash);
+                let pipeline = ctx.pipeline_cache.get_or_create_compute(
+                    ctx.device,
+                    preprocess_module,
+                    &preprocess_layout,
+                    &canonical_key,
+                    &compilation_options,
+                    labels[index],
+                );
+                self.grid_reveal_pipelines[index] = Some(pipeline);
+                self.grid_reveal_pipeline_keys[index] = Some(key);
+            }
+        }
+
         let sort_options = build_sort_shader_options();
         let sort_key = GaussianSortPipelineKey {
             shader_identity: ctx.shader_manager.pipeline_shader_hash(
@@ -4213,6 +4518,7 @@ impl GaussianComputeResources {
                     pipeline.expect("GS preprocess pipeline missing after prepare")
                 }),
                 radial_reveal: self.radial_reveal_pipelines,
+                grid_reveal: self.grid_reveal_pipelines,
             },
             self.sort_pipelines
                 .expect("GS sort pipelines missing after prepare"),
@@ -4667,36 +4973,74 @@ impl GaussianComputeResources {
     #[must_use]
     fn render_settings(plan: &GaussianInstancePlan) -> GpuRenderSettings {
         let source_to_world = Mat4::from_cols_array(&plan.source_to_world);
-        let (reveal_center_radius, reveal_up_band_width, reveal_tint_strength, reveal_shape) =
-            match plan.presentation {
-                GaussianPresentationPlan::None => ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]),
-                GaussianPresentationPlan::RadialReveal(reveal) => (
-                    [
-                        reveal.center_source.x,
-                        reveal.center_source.y,
-                        reveal.center_source.z,
-                        reveal.radius,
-                    ],
-                    [
-                        reveal.up_source.x,
-                        reveal.up_source.y,
-                        reveal.up_source.z,
-                        reveal.band_width,
-                    ],
-                    [
-                        reveal.tint_linear.x,
-                        reveal.tint_linear.y,
-                        reveal.tint_linear.z,
-                        reveal.tint_strength,
-                    ],
-                    [
-                        reveal.lift_height,
-                        reveal.dot_scale,
-                        reveal.oscillation,
-                        reveal.progress,
-                    ],
-                ),
-            };
+        let (
+            reveal_center_radius,
+            reveal_up_band_width,
+            reveal_tint_strength,
+            reveal_shape,
+            reveal_extra,
+        ) = match plan.presentation {
+            GaussianPresentationPlan::None => ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]),
+            GaussianPresentationPlan::RadialReveal(reveal) => (
+                [
+                    reveal.center_source.x,
+                    reveal.center_source.y,
+                    reveal.center_source.z,
+                    reveal.radius,
+                ],
+                [
+                    reveal.up_source.x,
+                    reveal.up_source.y,
+                    reveal.up_source.z,
+                    reveal.band_width,
+                ],
+                [
+                    reveal.tint_linear.x,
+                    reveal.tint_linear.y,
+                    reveal.tint_linear.z,
+                    reveal.tint_strength,
+                ],
+                [
+                    reveal.lift_height,
+                    reveal.dot_scale,
+                    reveal.oscillation,
+                    reveal.progress,
+                ],
+                [0.0; 4],
+            ),
+            GaussianPresentationPlan::GridReveal(reveal) => (
+                [
+                    reveal.center_source.x,
+                    reveal.center_source.y,
+                    reveal.center_source.z,
+                    reveal.effect_time,
+                ],
+                [
+                    reveal.block_count as f32,
+                    reveal.block_size,
+                    reveal.delay,
+                    reveal.duration,
+                ],
+                [
+                    reveal.move_tint_linear.x,
+                    reveal.move_tint_linear.y,
+                    reveal.move_tint_linear.z,
+                    reveal.move_tint_intensity,
+                ],
+                [
+                    reveal.dot_size,
+                    reveal.land_duration,
+                    reveal.end_radius,
+                    reveal.progress,
+                ],
+                [
+                    reveal.land_tint_linear.x,
+                    reveal.land_tint_linear.y,
+                    reveal.land_tint_linear.z,
+                    0.0,
+                ],
+            ),
+        };
         GpuRenderSettings {
             gaussian_scaling: 1.0,
             max_sh_deg: plan.sh_degree,
@@ -4713,6 +5057,7 @@ impl GaussianComputeResources {
             reveal_up_band_width,
             reveal_tint_strength,
             reveal_shape,
+            reveal_extra,
             model_matrix: plan.source_to_world,
             model_inv_matrix: source_to_world.inverse().to_cols_array(),
         }
@@ -5468,13 +5813,20 @@ struct GaussianComputePassNode<'a> {
 impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         let mut radial_reveal_demand = [false; 3];
+        let mut grid_reveal_demand = [false; 3];
         for page in self.pages.iter() {
             if page.plan.source_count == 0 || page.plan.selected_count == 0 {
                 continue;
             }
             let instance = &self.instances[page.plan.instance_plan_index as usize];
-            if instance.plan.presentation.kind() == GaussianPresentationKind::RadialReveal {
-                radial_reveal_demand[page.plan.source_kind.index()] = true;
+            match instance.plan.presentation.kind() {
+                GaussianPresentationKind::None => {}
+                GaussianPresentationKind::RadialReveal => {
+                    radial_reveal_demand[page.plan.source_kind.index()] = true;
+                }
+                GaussianPresentationKind::GridReveal => {
+                    grid_reveal_demand[page.plan.source_kind.index()] = true;
+                }
             }
         }
         let (preprocess_pipelines, sort_pipelines) = self.resources.ensure_pipelines(
@@ -5482,6 +5834,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             self.global_state_key,
             self.sort_config,
             radial_reveal_demand,
+            grid_reveal_demand,
         );
         self.preprocess_pipelines = Some(preprocess_pipelines);
         self.sort_pipelines = Some(sort_pipelines);
@@ -6727,6 +7080,47 @@ mod tests {
         assert_eq!(shaders.module_count(), 2);
     }
 
+    #[test]
+    fn gaussian_grid_reveal_preprocess_variants_compile() {
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut shaders = crate::pipeline::ShaderManager::new();
+        let source = ShaderSource::File("entry/utility/3dgs/gaussian_preprocess");
+        let binding_code = r"
+            struct TestRenderState {
+                view_matrix: mat4x4<f32>,
+                projection_matrix: mat4x4<f32>,
+                camera_position: vec3<f32>,
+                _pad0: f32,
+                focal: vec2<f32>,
+                viewport: vec2<f32>,
+            };
+            @group(0) @binding(0)
+            var<uniform> u_render_state: TestRenderState;
+        ";
+
+        for source_kind in GaussianSourceKind::ALL {
+            let mut options = ShaderCompilationOptions::default();
+            options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
+            options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
+            options.add_define(
+                "GS_PRESENTATION_MODE",
+                &(GaussianPresentationKind::GridReveal as u32).to_string(),
+            );
+            options.inject_code("binding_code", binding_code);
+            options.inject_code("scene_lighting_structs", "");
+            shaders.get_or_compile(&gpu.device, source, &options);
+        }
+
+        assert_eq!(shaders.module_count(), GaussianSourceKind::ALL.len());
+    }
+
     fn tiny_cloud() -> GaussianAsset {
         GaussianAsset::from_legacy(GaussianCloud {
             gaussians: vec![GaussianSplat {
@@ -6784,8 +7178,180 @@ mod tests {
         assert_eq!(plan.radius.to_bits(), 5.0_f32.to_bits());
         #[cfg(feature = "3dgs-sog")]
         assert_eq!(
-            gaussian_presentation_bound_expansion_world(presentation, source_to_render_local),
-            Vec3::new(0.0, 0.5, 0.0)
+            gaussian_streaming_presentation_bounds(presentation, source_to_render_local),
+            GaussianStreamingPresentationBounds::WorldExpansion(Vec3::new(0.0, 0.5, 0.0))
+        );
+    }
+
+    #[test]
+    fn grid_reveal_is_converted_from_canonical_render_local_to_source_basis() {
+        let mut reveal =
+            myth_scene::GaussianGridReveal::new(Vec3::new(1.0, 2.0, 3.0), 10.0).unwrap();
+        reveal.set_progress(0.5).unwrap();
+        reveal.set_delay(0.25).unwrap();
+        reveal.set_duration(0.75).unwrap();
+        reveal.set_land_duration(0.5).unwrap();
+        let source_to_render_local =
+            Mat4::from(GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL.to_affine());
+        let presentation = gaussian_presentation_plan(
+            GaussianPresentation::new(GaussianReveal::Grid(reveal)),
+            source_to_render_local,
+        );
+        let GaussianPresentationPlan::GridReveal(plan) = presentation else {
+            panic!("expected grid reveal plan");
+        };
+
+        assert_eq!(plan.center_source, Vec3::new(1.0, -2.0, -3.0));
+        assert_eq!(plan.effect_time.to_bits(), 1.875_f32.to_bits());
+        assert_eq!(plan.block_count, 10);
+        assert_eq!(plan.block_size.to_bits(), 2.0_f32.to_bits());
+        #[cfg(feature = "3dgs-sog")]
+        assert_eq!(
+            gaussian_streaming_presentation_bounds(presentation, source_to_render_local),
+            GaussianStreamingPresentationBounds::GridSweep {
+                center_source: Vec3::new(1.0, -2.0, -3.0),
+                swept_radius_source: reveal.swept_radius(),
+            }
+        );
+    }
+
+    #[test]
+    fn completed_grid_reveal_selects_the_exact_baseline_plan() {
+        let mut reveal =
+            myth_scene::GaussianGridReveal::new(Vec3::new(1.0, 2.0, 3.0), 10.0).unwrap();
+        reveal.set_progress(1.0).unwrap();
+
+        assert_eq!(
+            gaussian_presentation_plan(
+                GaussianPresentation::new(GaussianReveal::Grid(reveal)),
+                Mat4::IDENTITY,
+            ),
+            GaussianPresentationPlan::None
+        );
+    }
+
+    #[test]
+    fn zero_progress_grid_reveal_stays_planned_for_streaming_prefetch() {
+        let reveal = myth_scene::GaussianGridReveal::new(Vec3::new(1.0, 2.0, 3.0), 10.0)
+            .expect("valid grid reveal");
+        let presentation = gaussian_presentation_plan(
+            GaussianPresentation::new(GaussianReveal::Grid(reveal)),
+            Mat4::IDENTITY,
+        );
+        assert!(matches!(
+            presentation,
+            GaussianPresentationPlan::GridReveal(_)
+        ));
+        #[cfg(feature = "3dgs-sog")]
+        assert_eq!(
+            gaussian_streaming_presentation_bounds(presentation, Mat4::IDENTITY),
+            GaussianStreamingPresentationBounds::GridSweep {
+                center_source: reveal.center(),
+                swept_radius_source: reveal.swept_radius(),
+            },
+            "progress zero must still select swept candidates for hidden-frame prefetch"
+        );
+    }
+
+    #[test]
+    fn active_grid_reveal_hides_outside_radius_before_shape_completion_checks() {
+        let shader =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
+        let grid_branch = shader
+            .find("GS_PRESENTATION_MODE == GS_PRESENTATION_GRID_REVEAL")
+            .expect("grid reveal shader branch missing");
+        let grid_shader = &shader[grid_branch..];
+        let radius_guard = grid_shader
+            .find("if block_distance > render_settings.reveal_shape.z")
+            .expect("grid reveal end-radius guard missing");
+        let landing_shape_check = grid_shader
+            .find("if time_since_landing < 0.3")
+            .expect("grid reveal landing-shape check missing");
+
+        assert!(
+            radius_guard < landing_shape_check,
+            "outside-radius blocks must be culled before their local landing clock can restore them"
+        );
+
+        let zero_guard = grid_shader
+            .find("if progress <= 0.0")
+            .expect("grid reveal zero-progress guard missing");
+        let baseline_guard = grid_shader
+            .find("else if progress >= 1.0")
+            .expect("grid reveal baseline guard missing");
+        let zero_branch = &grid_shader[zero_guard..baseline_guard];
+        assert!(
+            zero_branch.contains("return;"),
+            "progress zero must unconditionally return before block timing"
+        );
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn grid_streamed_swept_bounds_reject_distant_leaves_and_clip_candidates() {
+        assert_eq!(
+            grid_streamed_leaf_swept_world_bounds(
+                Vec3::splat(10.0),
+                Vec3::splat(11.0),
+                Mat4::IDENTITY,
+                Vec3::ZERO,
+                2.0,
+            ),
+            None
+        );
+
+        let (min, max) = grid_streamed_leaf_swept_world_bounds(
+            Vec3::new(-100.0, -1.0, -1.0),
+            Vec3::ONE,
+            Mat4::IDENTITY,
+            Vec3::ZERO,
+            2.0,
+        )
+        .expect("leaf intersects swept region");
+        assert_eq!(min, Vec3::new(-2.0, -1.0, -1.0));
+        assert_eq!(max, Vec3::ONE);
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn grid_streaming_cache_signature_tracks_center_radius_and_baseline() {
+        let grid = GaussianStreamingPresentationBounds::GridSweep {
+            center_source: Vec3::new(1.0, 2.0, 3.0),
+            swept_radius_source: 12.0,
+        };
+        assert_ne!(
+            grid.signature(),
+            GaussianStreamingPresentationBounds::GridSweep {
+                center_source: Vec3::new(2.0, 2.0, 3.0),
+                swept_radius_source: 12.0,
+            }
+            .signature()
+        );
+        assert_ne!(
+            grid.signature(),
+            GaussianStreamingPresentationBounds::GridSweep {
+                center_source: Vec3::new(1.0, 2.0, 3.0),
+                swept_radius_source: 13.0,
+            }
+            .signature()
+        );
+        assert_ne!(
+            grid.signature(),
+            GaussianStreamingPresentationBounds::Baseline.signature()
+        );
+    }
+
+    #[test]
+    fn gaussian_render_settings_match_wgsl_uniform_alignment() {
+        assert_eq!(std::mem::size_of::<GpuRenderSettings>(), 256);
+        assert_eq!(std::mem::size_of::<GpuRenderSettings>() % 16, 0);
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, reveal_extra) % 16,
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, model_matrix) % 16,
+            0
         );
     }
 

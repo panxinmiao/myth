@@ -3,10 +3,12 @@
 //! The immutable v1 manifest, asynchronous chunk requests and CPU chunk cache
 //! live here instead of being folded into the static [`GaussianAsset`] model.
 //! Chunk offsets are splat indices inside standard unbundled SOG images; they
-//! are deliberately not treated as HTTP byte ranges.
+//! are deliberately not treated as HTTP byte ranges. The optional environment
+//! may additionally use the official bounded `.sog` archive layout.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Cursor;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,8 +35,8 @@ use crate::loaders::sog::{
     parse_gaussian_sog_meta,
 };
 use crate::loaders::streamed_sog::{
-    StreamedSogChunkId, StreamedSogManifest, StreamedSogRange, StreamedSogRangeId,
-    parse_streamed_sog_manifest,
+    StreamedSogChunkId, StreamedSogEnvironmentKind, StreamedSogManifest, StreamedSogRange,
+    StreamedSogRangeId, parse_streamed_sog_manifest,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -478,6 +480,7 @@ pub(crate) enum ChunkKey {
 #[derive(Clone)]
 struct ChunkDescriptor {
     path: String,
+    source_kind: StreamedSogEnvironmentKind,
     expected_count: Option<u64>,
     lod_level: u32,
     stable_page_base: u64,
@@ -1022,6 +1025,9 @@ fn install_manifest(
             ChunkRecord {
                 descriptor: ChunkDescriptor {
                     path: environment.to_owned(),
+                    source_kind: manifest
+                        .environment_kind()
+                        .expect("validated Streamed SOG environment is missing its source kind"),
                     expected_count: None,
                     lod_level: 0,
                     stable_page_base: ENVIRONMENT_PAGE_NAMESPACE,
@@ -1044,6 +1050,7 @@ fn install_manifest(
             ChunkRecord {
                 descriptor: ChunkDescriptor {
                     path: chunk.path().to_owned(),
+                    source_kind: StreamedSogEnvironmentKind::Unbundled,
                     expected_count: Some(chunk.count()),
                     lod_level: chunk.lod_level(),
                     stable_page_base: stable_page_bases[chunk.id().index() as usize],
@@ -1603,13 +1610,12 @@ async fn load_chunk(
 ) {
     let mut telemetry = ChunkLoadTelemetry::default();
     let fetch_start = Instant::now();
-    let fetched =
-        fetch_unbundled_sog(&job.reader, &job.descriptor.path, job.cancellation.clone()).await;
+    let fetched = fetch_sog_chunk(&job.reader, &job.descriptor, job.cancellation.clone()).await;
     telemetry.fetch_wall_time_ns = duration_ns(fetch_start.elapsed());
     let fetched = match fetched {
         Ok(fetched) => {
             telemetry.successful_fetches = 1;
-            telemetry.fetched_encoded_bytes = fetched.encoded_bytes;
+            telemetry.fetched_encoded_bytes = fetched.encoded_bytes();
             fetched
         }
         Err(error) => {
@@ -1694,10 +1700,52 @@ fn is_retryable(error: &Error) -> bool {
     )
 }
 
-struct FetchedSogChunk {
-    meta: SogMeta,
-    streams: Vec<(String, Vec<u8>)>,
-    encoded_bytes: u64,
+enum FetchedSogChunk {
+    Unbundled {
+        meta: Box<SogMeta>,
+        streams: Vec<(String, Vec<u8>)>,
+        encoded_bytes: u64,
+    },
+    Bundled {
+        archive: Vec<u8>,
+        encoded_bytes: u64,
+    },
+}
+
+impl FetchedSogChunk {
+    const fn encoded_bytes(&self) -> u64 {
+        match self {
+            Self::Unbundled { encoded_bytes, .. } | Self::Bundled { encoded_bytes, .. } => {
+                *encoded_bytes
+            }
+        }
+    }
+}
+
+async fn fetch_sog_chunk(
+    root_reader: &AssetReaderVariant,
+    descriptor: &ChunkDescriptor,
+    cancellation: AssetReadCancellation,
+) -> Result<FetchedSogChunk> {
+    match descriptor.source_kind {
+        StreamedSogEnvironmentKind::Unbundled => {
+            fetch_unbundled_sog(root_reader, &descriptor.path, cancellation).await
+        }
+        StreamedSogEnvironmentKind::Bundled => {
+            let archive = root_reader
+                .read_bytes_limited_cancellable(
+                    &descriptor.path,
+                    sog::MAX_SOG_ARCHIVE_BYTES,
+                    cancellation,
+                )
+                .await?;
+            let encoded_bytes = archive.len() as u64;
+            Ok(FetchedSogChunk::Bundled {
+                archive,
+                encoded_bytes,
+            })
+        }
+    }
 }
 
 async fn fetch_unbundled_sog(
@@ -1778,8 +1826,8 @@ async fn fetch_unbundled_sog(
             "Streamed SOG encoded chunk byte total overflowed".to_string(),
         ))
     })?;
-    Ok(FetchedSogChunk {
-        meta,
+    Ok(FetchedSogChunk::Unbundled {
+        meta: Box::new(meta),
         streams,
         encoded_bytes,
     })
@@ -1790,18 +1838,6 @@ fn materialize_chunk(
     descriptor: &ChunkDescriptor,
     fetched: FetchedSogChunk,
 ) -> Result<ChunkPayload> {
-    let FetchedSogChunk { meta, streams, .. } = fetched;
-    if let Some(expected) = descriptor.expected_count
-        && u64::from(meta.count()) != expected
-    {
-        return Err(Error::Asset(AssetError::InvalidData(format!(
-            "Streamed SOG chunk '{}' declares {} splats; lod-meta expects {expected}",
-            descriptor.path,
-            meta.count()
-        ))));
-    }
-    let count = meta.count() as usize;
-    let decoded = decode_gaussian_sog_chunk(meta, streams)?;
     let lod = match key {
         ChunkKey::Environment => 0,
         ChunkKey::Data(_) => u16::try_from(descriptor.lod_level).map_err(|_| {
@@ -1811,7 +1847,31 @@ fn materialize_chunk(
             )))
         })?,
     };
-    let asset = Arc::new(decode_gaussian_sog_chunk_range(&decoded, 0..count, lod)?);
+    let asset = match fetched {
+        FetchedSogChunk::Unbundled { meta, streams, .. } => {
+            let count = meta.count() as usize;
+            let decoded = decode_gaussian_sog_chunk(*meta, streams)?;
+            Arc::new(decode_gaussian_sog_chunk_range(&decoded, 0..count, lod)?)
+        }
+        FetchedSogChunk::Bundled { archive, .. } => {
+            if !matches!(key, ChunkKey::Environment) {
+                return Err(Error::Asset(AssetError::InvalidData(
+                    "Only a Streamed SOG environment may use a bundled .sog archive".to_string(),
+                )));
+            }
+            Arc::new(sog::load_gaussian_sog(Cursor::new(archive))?)
+        }
+    };
+    if let Some(expected) = descriptor.expected_count
+        && asset.num_points() as u64 != expected
+    {
+        return Err(Error::Asset(AssetError::InvalidData(format!(
+            "Streamed SOG chunk '{}' declares {} splats; lod-meta expects {expected}",
+            descriptor.path,
+            asset.num_points()
+        ))));
+    }
+    let count = asset.num_points();
     let page_keys = stable_page_keys(descriptor.stable_page_base, asset.pages().len(), "chunk")?;
     let resident_bytes = asset.resident_source_bytes() as u64;
     let mut entries = Vec::new();
@@ -2020,6 +2080,16 @@ mod tests {
         FixtureDirectory(root)
     }
 
+    fn set_fixture_environment(fixture: &FixtureDirectory, environment: &str) {
+        let manifest_path = fixture.0.join("lod-meta.json");
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap().replacen(
+            "\"environment\": null",
+            &format!("\"environment\": \"{environment}\""),
+            1,
+        );
+        std::fs::write(manifest_path, manifest).unwrap();
+    }
+
     fn wait_for_stream(assets: &AssetServer, handle: GaussianCloudHandle) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !assets.gaussian_clouds.is_loaded(handle) {
@@ -2102,6 +2172,73 @@ mod tests {
         assert_eq!(pending_assets.loading_progress().pending, 0);
         assert_eq!(pending_assets.loading_progress().completed, 1);
         assert!(pending_assets.gaussian_stream_snapshot(pending).is_none());
+    }
+
+    #[test]
+    fn streamed_source_bootstraps_official_bundled_environment() {
+        let fixture = streamed_fixture();
+        let environment_path = fixture.0.join("environment").join("environment.sog");
+        std::fs::create_dir_all(environment_path.parent().unwrap()).unwrap();
+        std::fs::write(&environment_path, SOG_FIXTURE).unwrap();
+        set_fixture_environment(&fixture, "environment/environment.sog");
+
+        let assets = AssetServer::new();
+        let handle = assets.load_gaussian_sog(
+            fixture
+                .0
+                .join("lod-meta.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        wait_for_stream(&assets, handle);
+
+        let metadata = assets.gaussian_clouds.get(handle).unwrap();
+        assert!(metadata.is_streaming_metadata());
+        assert_eq!(metadata.num_points(), 16);
+        let snapshot = assets.gaussian_stream_snapshot(handle).unwrap();
+        assert!(snapshot.coarse_ready());
+        assert_eq!(
+            snapshot.manifest().environment(),
+            Some("environment/environment.sog")
+        );
+        let environment = snapshot
+            .payload(GaussianStreamPayloadId::Environment)
+            .unwrap();
+        assert!(environment.is_complete());
+        assert_eq!(environment.asset().num_points(), 16);
+        assert_eq!(
+            (environment.range_offset(), environment.range_count()),
+            (0, 16)
+        );
+    }
+
+    #[test]
+    fn streamed_source_preserves_unbundled_environment_behavior() {
+        let fixture = streamed_fixture();
+        set_fixture_environment(&fixture, "chunks/coarse/meta.json");
+
+        let assets = AssetServer::new();
+        let handle = assets.load_gaussian_sog(
+            fixture
+                .0
+                .join("lod-meta.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        wait_for_stream(&assets, handle);
+
+        let metadata = assets.gaussian_clouds.get(handle).unwrap();
+        assert_eq!(metadata.num_points(), 16);
+        let snapshot = assets.gaussian_stream_snapshot(handle).unwrap();
+        assert_eq!(
+            snapshot.manifest().environment(),
+            Some("chunks/coarse/meta.json")
+        );
+        let environment = snapshot
+            .payload(GaussianStreamPayloadId::Environment)
+            .unwrap();
+        assert!(environment.is_complete());
+        assert_eq!(environment.asset().num_points(), 16);
     }
 
     fn lifecycle_manifest() -> StreamedSogManifest {

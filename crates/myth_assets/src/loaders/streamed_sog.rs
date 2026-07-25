@@ -41,6 +41,17 @@ pub enum StreamedSogCompatibility {
     PreRelease,
 }
 
+/// Storage layout of the optional, unconditionally loaded environment SOG.
+///
+/// Streamed data chunks remain unbundled `meta.json` resources. Official
+/// PlayCanvas manifests may additionally package the environment as one
+/// bounded `.sog` archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StreamedSogEnvironmentKind {
+    Unbundled,
+    Bundled,
+}
+
 /// Stable index of a chunk inside one [`StreamedSogManifest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StreamedSogChunkId(u32);
@@ -354,6 +365,7 @@ pub struct StreamedSogManifest {
     counts: Box<[u64]>,
     lod_levels: u32,
     environment: Option<String>,
+    environment_kind: Option<StreamedSogEnvironmentKind>,
     bounds: StreamedSogBounds,
     chunks: Box<[StreamedSogChunk]>,
     leaves: Box<[StreamedSogLeaf]>,
@@ -397,10 +409,19 @@ impl StreamedSogManifest {
     }
 
     /// Returns the optional unconditionally loaded environment SOG path.
+    ///
+    /// The resource may be an unbundled `meta.json` or an official bundled
+    /// `.sog` archive. Its validated layout is retained internally so the
+    /// runtime never needs to infer a decoder from untrusted bytes.
     #[inline]
     #[must_use]
     pub fn environment(&self) -> Option<&str> {
         self.environment.as_deref()
+    }
+
+    #[inline]
+    pub(crate) const fn environment_kind(&self) -> Option<StreamedSogEnvironmentKind> {
+        self.environment_kind
     }
 
     /// Returns the root spatial bounds.
@@ -621,9 +642,11 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
             ));
         }
     }
-    if let Some(environment) = &raw.environment {
-        validate_sog_meta_path(environment, "environment")?;
-    }
+    let environment_kind = raw
+        .environment
+        .as_deref()
+        .map(validate_environment_path)
+        .transpose()?;
 
     let root_bounds = validate_bounds(raw.tree.bound)?;
     let mut level_counts = Vec::new();
@@ -692,6 +715,7 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
         counts: counts.into_boxed_slice(),
         lod_levels: lod_levels_u32,
         environment: raw.environment,
+        environment_kind,
         bounds: root_bounds,
         chunks: chunks.into_boxed_slice(),
         leaves: context.leaves.into_boxed_slice(),
@@ -1024,7 +1048,7 @@ fn validate_safe_integer(name: &str, value: u64) -> Result<()> {
     Ok(())
 }
 
-fn validate_sog_meta_path(path: &str, field: &str) -> Result<()> {
+fn validate_safe_sog_relative_path<'a>(path: &'a str, field: &str) -> Result<&'a str> {
     if path.is_empty()
         || path.starts_with('/')
         || path.starts_with('\\')
@@ -1053,12 +1077,32 @@ fn validate_sog_meta_path(path: &str, field: &str) -> Result<()> {
         }
     }
 
-    if path.rsplit('/').next() != Some("meta.json") {
+    Ok(path.rsplit('/').next().unwrap_or(path))
+}
+
+fn validate_sog_meta_path(path: &str, field: &str) -> Result<()> {
+    if validate_safe_sog_relative_path(path, field)? != "meta.json" {
         return format_error(format!(
             "Streamed SOG {field} path must name an unbundled SOG meta.json"
         ));
     }
     Ok(())
+}
+
+fn validate_environment_path(path: &str) -> Result<StreamedSogEnvironmentKind> {
+    let filename = validate_safe_sog_relative_path(path, "environment")?;
+    if filename == "meta.json" {
+        return Ok(StreamedSogEnvironmentKind::Unbundled);
+    }
+    if filename
+        .strip_suffix(".sog")
+        .is_some_and(|stem| !stem.is_empty())
+    {
+        return Ok(StreamedSogEnvironmentKind::Bundled);
+    }
+    format_error(
+        "Streamed SOG environment path must name an unbundled SOG meta.json or bundled .sog archive",
+    )
 }
 
 fn format_asset_error(message: impl Into<String>) -> Error {
@@ -1116,6 +1160,10 @@ mod tests {
         assert_eq!(manifest.count(), 1_500_000);
         assert_eq!(manifest.counts(), [1_000_000, 500_000]);
         assert_eq!(manifest.environment(), Some("env/meta.json"));
+        assert_eq!(
+            manifest.environment_kind(),
+            Some(StreamedSogEnvironmentKind::Unbundled)
+        );
         assert_eq!(manifest.leaves().len(), 2);
         assert_eq!(manifest.chunks().len(), 2);
         assert_eq!(manifest.chunks()[0].count(), 1_000_000);
@@ -1138,6 +1186,39 @@ mod tests {
         assert_eq!(last.count(), 75_712);
         assert_eq!(last.id().page_index(), 2);
         assert_eq!(last.id().capacity(), capacity);
+    }
+
+    #[test]
+    fn accepts_only_safe_typed_environment_resources() {
+        let bundled = OFFICIAL_EXAMPLE.replacen("env/meta.json", "environment/environment.sog", 1);
+        let manifest = parse_streamed_sog_manifest(bundled.as_bytes()).unwrap();
+        assert_eq!(manifest.environment(), Some("environment/environment.sog"));
+        assert_eq!(
+            manifest.environment_kind(),
+            Some(StreamedSogEnvironmentKind::Bundled)
+        );
+
+        for (path, expected) in [
+            (
+                "environment/environment.zip",
+                "must name an unbundled SOG meta.json or bundled .sog archive",
+            ),
+            (
+                "environment/.sog",
+                "must name an unbundled SOG meta.json or bundled .sog archive",
+            ),
+            (
+                "environment/%2e%2e/environment.sog",
+                "encoded path separator or dot",
+            ),
+        ] {
+            let invalid = OFFICIAL_EXAMPLE.replacen("env/meta.json", path, 1);
+            let error = parse_streamed_sog_manifest(invalid.as_bytes()).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "{path}: expected '{expected}', got '{error}'"
+            );
+        }
     }
 
     #[test]

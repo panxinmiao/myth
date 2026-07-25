@@ -21,6 +21,7 @@ const GS_MYTH_PACKED_V1: u32 = 1u;
 const GS_SOG_V2_NATIVE: u32 = 2u;
 const GS_PRESENTATION_NONE: u32 = 0u;
 const GS_PRESENTATION_RADIAL_REVEAL: u32 = 1u;
+const GS_PRESENTATION_GRID_REVEAL: u32 = 2u;
 const GS_APPEARANCE_GAMMA22: u32 = 0u;
 const GS_COMPOSITING_REFERENCE_ENCODED: u32 = 0u;
 const INV_SQRT_2: f32 = 0.7071067811865476;
@@ -97,6 +98,7 @@ struct RenderSettings {
     reveal_tint_strength: vec4<f32>,
     // lift height, dot scale, oscillation amplitude, deterministic progress.
     reveal_shape: vec4<f32>,
+    reveal_extra: vec4<f32>,
     model_matrix: mat4x4<f32>,
     model_inv_matrix: mat4x4<f32>,
 };
@@ -459,6 +461,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var reveal_scale = 1.0;
     var reveal_opacity = 1.0;
     var reveal_tint_weight = 0.0;
+    var reveal_additive_weight = 0.0;
+    var reveal_baseline = false;
+    var grid_shape_phase = 1.0;
+    var grid_is_moving = false;
     if GS_PRESENTATION_MODE == GS_PRESENTATION_RADIAL_REVEAL {
         let center = render_settings.reveal_center_radius.xyz;
         let radius = render_settings.reveal_center_radius.w;
@@ -488,6 +494,79 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dot_highlight = 1.0 - restore_phase;
         reveal_tint_weight = render_settings.reveal_tint_strength.w
             * max(dot_highlight, lift_wave);
+    } else if GS_PRESENTATION_MODE == GS_PRESENTATION_GRID_REVEAL {
+        let progress = render_settings.reveal_shape.w;
+        if progress <= 0.0 {
+            // The deterministic zero endpoint is fully hidden regardless of
+            // block count, delay, or whether a block center equals the origin.
+            return;
+        } else if progress >= 1.0 {
+            // The script reference disables its shader at completion. Keep
+            // this specialization deterministic by explicitly reproducing
+            // the baseline path at progress one.
+            reveal_baseline = true;
+        } else {
+            let center = render_settings.reveal_center_radius.xyz;
+            let effect_time = render_settings.reveal_center_radius.w;
+            let block_count = render_settings.reveal_up_band_width.x;
+            let block_size = render_settings.reveal_up_band_width.y;
+            let delay = render_settings.reveal_up_band_width.z;
+            let duration = render_settings.reveal_up_band_width.w;
+            let offset = source_position - center;
+            let block_index = floor(
+                offset / block_size + vec3<f32>(block_count * 0.5)
+            );
+            let block_center = (
+                block_index
+                    - vec3<f32>(block_count * 0.5)
+                    + vec3<f32>(0.5)
+            ) * block_size + center;
+            let block_distance = length(block_center - center);
+            if !finite_f32(block_distance) {
+                return;
+            }
+            let start_time = block_distance * delay;
+            let end_time = start_time + duration;
+            let time_since_landing = effect_time - end_time;
+
+            // end_radius is the affected-region boundary. Outside blocks stay
+            // hidden for the entire active effect and return only when
+            // progress one selects the exact baseline presentation.
+            if block_distance > render_settings.reveal_shape.z {
+                return;
+            }
+
+            // Rotation/scale modification in the reference returns to the
+            // source covariance after a fixed 0.3-second landing morph.
+            if time_since_landing < 0.3 {
+                // Blocks whose turn has not started are hidden while the
+                // specialized effect is live.
+                if effect_time < start_time {
+                    return;
+                }
+                if effect_time < end_time {
+                    let flight_progress =
+                        clamp((effect_time - start_time) / duration, 0.0, 1.0);
+                    source_position = mix(center, source_position, flight_progress);
+                    grid_shape_phase = 0.0;
+                    grid_is_moving = true;
+                } else {
+                    grid_shape_phase = clamp(time_since_landing / 0.3, 0.0, 1.0);
+                }
+            }
+
+            if effect_time >= start_time {
+                if time_since_landing < 0.0 {
+                    reveal_tint_weight = render_settings.reveal_tint_strength.w;
+                } else {
+                    let land_duration = render_settings.reveal_shape.y;
+                    if land_duration > 0.0 && time_since_landing < land_duration {
+                        reveal_additive_weight =
+                            1.0 - time_since_landing / land_duration;
+                    }
+                }
+            }
+        }
     }
 
     let world_pos = render_settings.model_matrix * vec4<f32>(source_position, 1.0);
@@ -523,11 +602,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var opacity = source.opacity * reveal_opacity;
     let cov_sparse = source.covariance;
     let scaling = render_settings.gaussian_scaling * reveal_scale;
-    let Vrk = mat3x3<f32>(
+    var Vrk = mat3x3<f32>(
         cov_sparse[0], cov_sparse[1], cov_sparse[2],
         cov_sparse[1], cov_sparse[3], cov_sparse[4],
         cov_sparse[2], cov_sparse[4], cov_sparse[5]
     ) * scaling * scaling;
+    if GS_PRESENTATION_MODE == GS_PRESENTATION_GRID_REVEAL
+        && grid_shape_phase < 1.0 {
+        // Trace(covariance) is the sum of squared source scales, so this
+        // exactly matches PlayCanvas's RMS size without decoding eigenvectors.
+        let original_size = sqrt(max(
+            0.0,
+            (cov_sparse[0] + cov_sparse[3] + cov_sparse[5]) / 3.0,
+        ));
+        var spherical_size = mix(
+            render_settings.reveal_shape.x,
+            original_size,
+            grid_shape_phase,
+        );
+        if grid_is_moving {
+            spherical_size = min(render_settings.reveal_shape.x, original_size);
+        }
+        if spherical_size <= 0.0 && grid_shape_phase <= 0.0 {
+            return;
+        }
+        let spherical_variance = spherical_size * spherical_size;
+        let spherical_covariance = mat3x3<f32>(
+            spherical_variance, 0.0, 0.0,
+            0.0, spherical_variance, 0.0,
+            0.0, 0.0, spherical_variance,
+        ) * render_settings.gaussian_scaling * render_settings.gaussian_scaling;
+        Vrk = mat3x3<f32>(
+            mix(spherical_covariance[0], Vrk[0], grid_shape_phase),
+            mix(spherical_covariance[1], Vrk[1], grid_shape_phase),
+            mix(spherical_covariance[2], Vrk[2], grid_shape_phase),
+        );
+    }
 
     let is_orthographic = abs(u_render_state.projection_matrix[3][3]) > 0.5;
     var J: mat3x3<f32>;
@@ -658,7 +768,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // so an extreme SH fit cannot introduce Inf into the accumulation target.
     let finite_color = select(vec3<f32>(0.0), evaluated_color, evaluated_color == evaluated_color);
     var workset_color: vec3<f32>;
-    if GS_PRESENTATION_MODE == GS_PRESENTATION_NONE {
+    if GS_PRESENTATION_MODE == GS_PRESENTATION_NONE || reveal_baseline {
         if render_settings.compositing_domain_flag == GS_COMPOSITING_REFERENCE_ENCODED {
             if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
                 // ReferenceEncoded resolves the completed layer through pow(2.2).
@@ -707,6 +817,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             vec3<f32>(0.0),
             vec3<f32>(F16_MAX),
         );
+        if GS_PRESENTATION_MODE == GS_PRESENTATION_GRID_REVEAL {
+            let additive_tint = clamp(
+                render_settings.reveal_extra.xyz,
+                vec3<f32>(0.0),
+                vec3<f32>(F16_MAX),
+            );
+            linear_color = clamp(
+                linear_color + additive_tint * reveal_additive_weight,
+                vec3<f32>(0.0),
+                vec3<f32>(F16_MAX),
+            );
+        }
         if render_settings.compositing_domain_flag == GS_COMPOSITING_REFERENCE_ENCODED {
             workset_color = pow(linear_color, vec3<f32>(1.0 / 2.2));
         } else {
