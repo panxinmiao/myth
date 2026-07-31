@@ -17,7 +17,7 @@
 | myth.Object3D | 带变换助手的场景节点句柄 |
 | myth.TextureHandle | 纹理句柄，也用于动态纹理更新 |
 | myth.ReadbackStream | 高吞吐 headless 回读流 |
-| myth.GaussianCloud | 已加载但尚未挂入场景的 3DGS 资产 |
+| myth.GaussianAsset | 已加载但尚未挂入场景的 3DGS 资产 |
 | myth.OrbitControls | 相机轨道控制器 |
 
 当前绑定的几个关键约定：
@@ -182,9 +182,9 @@ Engine 是传入 App 回调的代理对象。
 | create_dynamic_texture(name, width, height, data, color_space="srgb", generate_mipmaps=False) | 创建可更新的 RGBA 动态纹理 |
 | load_hdr_texture(path) | 加载 HDR 环境纹理 |
 | load_gltf(path) | 加载并实例化 glTF/GLB 到当前场景 |
-| load_gaussian_ply(path) | 从 PLY 加载 Gaussian splat 云 |
-| load_gaussian_npz(path) | 从 NPZ 加载 Gaussian splat 云 |
-| load_gaussian_spz(path, *, untagged_source_frame="official_rub") | 从 SPZ v4 加载 Gaussian splat 云 |
+| load_gaussian_ply(path) | 从 PLY 加载 Gaussian splat 资产 |
+| load_gaussian_npz(path) | 从 NPZ 加载 Gaussian splat 资产 |
+| load_gaussian_spz(path, *, untagged_source_frame="official_rub") | 从 SPZ v4 加载 Gaussian splat 资产 |
 | load_gaussian_sog(path) | 加载打包的 PlayCanvas / SuperSplat SOG v2 资产 |
 | set_title(title) | 在 App 模式下更新窗口标题 |
 
@@ -221,7 +221,7 @@ Scene 是当前活动场景的代理。
 | add_mesh(geometry, material) | Object3D |
 | add_camera(camera) | Object3D |
 | add_light(light) | Object3D |
-| add_gaussian_cloud(name, cloud) | Object3D |
+| add_gaussian_asset(name, asset) | Object3D |
 | attach(child, parent) | None |
 | find_node_by_name(name) | Object3D | None |
 
@@ -471,14 +471,14 @@ Renderer 还提供基于内部流的简单录制方法：
 
 ---
 
-## GaussianCloud
+## GaussianAsset
 
-GaussianCloud 表示一个已加载但尚未挂到场景里的 splat 数据集。
+GaussianAsset 表示一个已加载但尚未挂到场景里的 splat 数据集。
 
 ```python
-cloud = ctx.load_gaussian_npz("point_cloud.npz")
-print(cloud.count)
-cloud.appearance_encoding = "linear"
+asset = ctx.load_gaussian_npz("point_cloud.npz")
+print(asset.count)
+asset.appearance_encoding = "linear"
 ```
 
 属性：
@@ -494,7 +494,7 @@ cloud.appearance_encoding = "linear"
 | scene_extent | 由包围盒估算出的场景尺度 |
 | appearance_encoding | `"gamma22"`（默认）或 `"linear"`；描述 Gaussian 拟合外观数值采用的编码方式 |
 
-将它挂入场景时使用 scene.add_gaussian_cloud(name, cloud)。
+将它挂入场景时使用 scene.add_gaussian_asset(name, asset)。
 
 ---
 
@@ -506,7 +506,7 @@ cloud.appearance_encoding = "linear"
 | --- | --- |
 | ../examples/demo.py | 基础场景与轨道控制 |
 | ../examples/video_texture.py | 动态纹理更新 |
-| ../examples/gaussian_splatting.py | GaussianCloud 与高保真渲染路径 |
+| ../examples/gaussian_splatting.py | GaussianAsset 与高保真渲染路径 |
 | ../examples/headless_stream_test.py | ReadbackStream 工作流 |
 | ../examples/glfw_demo.py | 原生窗口嵌入 |
 | ../examples/pyside_demo.py | Qt 嵌入 |

@@ -177,10 +177,10 @@ Use the headless smoke test in `examples/headless_screen_space_test.py` for a co
 ### 3D Gaussian splatting
 
 ```python
-cloud = ctx.load_gaussian_npz("path/to/point_cloud.npz")
-cloud.appearance_encoding = "linear"
+asset = ctx.load_gaussian_npz("path/to/point_cloud.npz")
+asset.appearance_encoding = "linear"
 
-node = scene.add_gaussian_cloud("gaussian_cloud", cloud)
+node = scene.add_gaussian_asset("gaussian_asset", asset)
 node.rotation_euler = [90, 0, 0]
 ```
 
@@ -216,7 +216,7 @@ The examples directory reflects the current binding surface:
 | `examples/video_texture.py` | Dynamic texture updates |
 | `examples/custom_shader_material.py` | Custom mesh materials via `ShaderMaterial` |
 | `examples/custom_post_fx.py` | Named shader templates and reusable fullscreen post passes |
-| `examples/gaussian_splatting.py` | 3DGS pipeline and cloud metadata |
+| `examples/gaussian_splatting.py` | 3DGS pipeline and asset metadata |
 | `examples/shadows.py` | Light setup and shadow toggles |
 | `examples/sponza.py` | Large glTF scene loading |
 | `examples/gltf_viewer.py` | Generic GLB viewer |

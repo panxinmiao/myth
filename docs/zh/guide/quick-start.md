@@ -19,8 +19,8 @@ myth-engine = "0.2.0"
 Myth 采用模块化设计，许多重型能力默认隐藏在 Feature Flag 之后以保持极致轻量。在实际开发中，你可能需要根据需求启用以下特性：
 
 * `gltf`: 加载 glTF 和 GLB 格式的模型资产
-* `3dgs`: 启用核心 3D 高斯溅射渲染与 PLY 加载
-* `3dgs-full`: 启用全部 3DGS 格式和 voxel 碰撞能力
+* `3dgs`: 启用核心 3D 高斯溅射渲染、PLY、Myth Gaussian Stream 与 Gaussian Package
+* `3dgs-full`: 启用全部 3DGS 格式、voxel 碰撞及 glTF/meshopt 代理几何能力
 * `3dgs-npz`: 支持加载压缩的 NPZ 格式高斯点云
 * `3dgs-spz`: 支持加载 SPZ v4 格式高斯点云
 * `3dgs-sog`: 支持 PlayCanvas / SuperSplat 静态 SOG v2 与 `lod-meta.json` 流式场景
@@ -95,6 +95,10 @@ cargo run --release
 
 ::: tip 渲染路径 (Render Path) 选择
 我们在 `main` 函数中指定了 `RenderPath::HighFidelity`。如果你的场景只需要非常基础的前向渲染，且运行在低端设备上，可以切换为 `RenderPath::BasicForward`。但如果你需要 PBR、泛光(Bloom)、SSAO 或 3DGS 特性，请始终保持在 `HighFidelity` 高保真管线下。
+
+生产级 Gaussian 运行时见 [3DGS 集成](/zh/advanced/3dgs-integration)；MGS
+制作、Package 发布与规范文档见独立的
+[Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)。
 :::
 
 ## 4. 运行官方示例

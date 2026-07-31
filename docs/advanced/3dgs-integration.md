@@ -1,10 +1,10 @@
 # 3D Gaussian Splatting (3DGS) Hybrid Rendering
 
-Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release supports paged static assets, PlayCanvas / SuperSplat Streamed SOG, GPU source residency, and optional voxel collision companions for First Person navigation.
+Myth integrates 3D Gaussian Splatting as a first-class rendering domain alongside the traditional polygonal PBR pipeline. The current release supports paged static assets, PlayCanvas / SuperSplat Streamed SOG, native Myth Gaussian Stream (MGS), experience Packages, GPU source residency, and optional voxel collision companions for First Person navigation.
 
 ## 1. Enabling 3DGS
 
-`3dgs` enables the core data model, PLY loading, and rendering support. Most applications can use `3dgs-full`, which includes every format and voxel collision capability:
+`3dgs` enables the core data model, PLY loading, and rendering support. Most applications can use `3dgs-full`, which includes every format, voxel collision, and glTF/meshopt proxy capability:
 
 ```toml
 myth-engine = {
@@ -19,7 +19,7 @@ Applications sensitive to build size can enable only the formats they need:
 | Feature | Purpose |
 | --- | --- |
 | `3dgs` | Gaussian scene components, PLY loading, and rendering pipeline |
-| `3dgs-full` | Complete NPZ, SPZ, SOG, and voxel-collision support |
+| `3dgs-full` | Complete NPZ, SPZ, SOG, voxel-collision, and glTF/meshopt proxy support |
 | `3dgs-npz` | NPZ Gaussian assets |
 | `3dgs-spz` | SPZ v4 Gaussian assets |
 | `3dgs-sog` | Static SOG v2 and Streamed SOG |
@@ -35,6 +35,9 @@ Applications sensitive to build size can enable only the formats they need:
 | `.sog` | `3dgs-sog` | Self-contained static SOG v2 |
 | `meta.json` | `3dgs-sog` | Unpacked static SOG v2; associated WebP/PNG streams resolve relatively |
 | `lod-meta.json` | `3dgs-sog` | Camera-driven Streamed SOG |
+| `.myth-gaussian-stream.json` | `3dgs` | Loose, pageable Myth Gaussian Stream |
+| `.mgs` | `3dgs` | Packed, HTTP Range-addressable Myth Gaussian Stream |
+| `.myth-gaussian.json` | `3dgs` | Gaussian Package with visual, views, companions, legal metadata, and provenance |
 | `.voxel.json` + `.voxel.bin` | `3dgs-voxel` | Voxel 1.1 collision companion |
 | `.voxel.zip` | `3dgs-voxel` | Self-contained voxel 1.1 companion |
 
@@ -54,7 +57,7 @@ let streamed_cloud = engine
     .assets
     .load_gaussian_sog("assets/3dgs/city/lod-meta.json");
 
-let node = scene.add_gaussian_cloud("gaussian_cloud", sog_cloud);
+let node = scene.add_gaussian_asset("gaussian_cloud", sog_cloud);
 scene.edit_node(node).set_rotation_euler(
     std::f32::consts::FRAC_PI_2,
     0.0,
@@ -73,16 +76,42 @@ let handle = engine
 
 For Streamed SOG, loaded means that the environment and coarsest renderable bootstrap are ready, not that the entire scene has downloaded. The renderer continues requesting finer LODs.
 
+MGS and Package entry points are asynchronous because bootstrap integrity and
+companion bindings must settle before use:
+
+```rust
+let cloud = engine
+    .assets
+    .load_myth_gaussian_stream_async("assets/3dgs/city.mgs")
+    .await?;
+let package = engine
+    .assets
+    .load_gaussian_package_async("assets/3dgs/city.myth-gaussian.json")
+    .await?;
+let node = scene.add_gaussian_asset("packaged_city", package.visual());
+```
+
+`load_gaussian_package_async` performs a bounded manifest read, resolves only
+catalog-declared resources, and returns the visual plus typed companion
+bindings. Static and Loose resources are length- and SHA-256-checked before
+decode. Packed MGS authenticates the container index first, then verifies each
+logical payload as its byte range is fetched; first render does not require a
+whole-container download.
+
+See the independent [Myth Gaussian documentation](https://panxinmiao.github.io/myth-gaussian-toolchain/)
+for the Region/Representation/Page wire contract, Gaussian Package schema,
+source preparation, cooking, and deployment.
+
 If the bytes are already in memory, call the low-level decoder directly:
 
 ```rust
 use std::io::Cursor;
 
 let asset = myth::load_gaussian_sog(Cursor::new(sog_bytes))?;
-let handle = engine.assets.gaussian_assets().add(asset);
+let handle = engine.assets.gaussian_assets.add(asset);
 ```
 
-The low-level `load_gaussian_sog` function decodes only a self-contained `.sog`; unpacked SOG requires `AssetServer` to resolve associated resources. Existing raw `GaussianCloud` data must be converted explicitly through `GaussianAsset::from_legacy`.
+The low-level `load_gaussian_sog` function decodes only a self-contained `.sog`; unpacked SOG requires `AssetServer` to resolve associated resources. An expanded CPU-reference `GaussianCloud` is not renderable directly: consume it with `GaussianCloud::try_pack_myth_packed_v1()`. This adapter decomposes covariance and quantizes rotation, scale, and opacity, so new programmatic producers should prefer `GaussianPackedV1Builder`.
 
 ::: warning Use the HighFidelity Render Path
 3DGS depends on high-precision depth and correct post-processing composition. Initialize the `App` with `RenderPath::HighFidelity`.
@@ -93,8 +122,9 @@ The low-level `load_gaussian_sog` function decodes only a self-contained `.sog`;
 All formats share the semantic and paging interfaces of `GaussianAsset` without being forced into one physical memory layout:
 
 - PLY, NPZ, and SPZ use the compact `MythPackedV1` encoding.
-- SOG retains `SogV2Native`, which is designed around its quantized data, codebooks, and SH palettes.
-- `LegacyExpanded` is reserved for explicit compatibility and reference tools.
+- SOG loads directly into `CodebookQ16`, preserving its quantized data,
+  codebooks, and SH palettes. MGS can carry this Myth-owned encoding directly.
+- Expanded `GaussianCloud` data remains a CPU reference/export representation and must pass through the explicit PackedV1 adapter before entering the runtime.
 
 The normal loading path does not first expand data into a complete `GaussianCloud`. `GaussianAsset::expand_for_reference()` creates costly expanded CPU data and should not be used during normal loading or on a per-frame path.
 
@@ -120,7 +150,7 @@ let cloud = engine
     .load_gaussian_spz_with_options("assets/3dgs/raw-rdf.spz", options);
 ```
 
-This option does not auto-detect a coordinate frame. A valid Adobe coordinate-system extension in the file always takes precedence; contradictory or malformed extension metadata fails loading.
+This option does not auto-detect a coordinate frame. A valid Adobe coordinate-system extension in the file always takes precedence; contradictory or malformed extension metadata fails loading. Production source-policy requirements belong to the [Myth Gaussian authoring guide](https://panxinmiao.github.io/myth-gaussian-toolchain/advanced/gaussian-streaming-format).
 
 ## 4. Point Count and Resource Budgets
 
@@ -135,10 +165,10 @@ Static SOG still enforces byte-safety limits to prevent malicious or malformed i
 
 Default runtime budgets are:
 
-| Target | Active splats per view | GPU source soft budget | Upload budget per submitted frame | Streamed SOG CPU cache |
-| --- | ---: | ---: | ---: | ---: |
-| Native | 4,000,000 | 512 MiB | 64 MiB | 512 MiB |
-| WASM | 2,000,000 | 192 MiB | 16 MiB | 128 MiB |
+| Target | Active splats per view | GPU source soft budget | Upload budget per submitted frame | Streamed SOG CPU cache | MGS CPU cache |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 4,000,000 | 512 MiB | 64 MiB | 512 MiB | 512 MiB |
+| WASM | 2,000,000 | 192 MiB | 16 MiB | 128 MiB | 256 MiB |
 
 The GPU and CPU cache values are soft runtime budgets; the current visible workset or bootstrap data may temporarily exceed them to guarantee forward progress. Final per-view capacity is always intersected with device storage-buffer and compute limits.
 
@@ -146,16 +176,22 @@ Public configuration entry points:
 
 - `RendererSettings::gaussian_workset`: per-view splat limit.
 - `RendererSettings::gaussian_residency`: persistent GPU source budget and per-frame upload budget.
-- `RendererSettings::gaussian_streaming`: Streamed SOG distance threshold, LOD multiplier, and scene splat budget.
-- `AssetServer::set_gaussian_stream_policy()`: Streamed SOG CPU cache and global request concurrency; valid concurrency is 1–32 and defaults to 2.
+- `RendererSettings::gaussian_lod`: MGS target screen-space error, fallback distance bands, behind-camera penalty, and scene splat budget.
+- `AssetServer::set_gaussian_streaming_resource_policy()`: one resource-policy entry point with explicit `mgs` and, when enabled, `streamed_sog` sub-policies. The complete value is validated before either sub-policy is applied.
+
+MGS and Streamed SOG retain independent cache accounting and eviction
+semantics. Their sub-policy budgets are separate soft limits, not shares of
+one physical cache. Streamed SOG logical chunk concurrency is valid in
+`1..=32` and defaults to 2.
 
 Public statistics entry points:
 
 - `Renderer::gaussian_workset_stats()`;
 - `Renderer::gaussian_residency_stats()`;
-- `AssetServer::gaussian_stream_snapshot(handle)?.stats()`.
+- `AssetServer::streamed_sog_snapshot(handle)?.stats()`.
+- `AssetServer::myth_gaussian_stream_snapshot(handle)?.stats()`.
 
-Source bytes reported by these statistics exclude the input archive, image-decoding peak, allocator slack, and the per-view transient workset.
+Streamed SOG source-byte statistics exclude the input archive, image-decoding peak, allocator slack, and the per-view transient workset. MGS reports its current decoded-page, packed-metadata, and packed full-response charges separately as described below.
 
 Applications can switch these Gaussian budgets coherently through one entry point:
 
@@ -163,9 +199,84 @@ Applications can switch these Gaussian budgets coherently through one entry poin
 engine.apply_gaussian_runtime_preset(GaussianRuntimePreset::Performance);
 ```
 
-`Performance`, `Balanced`, and `Quality` are platform-aware starting points. They reset only Gaussian policies and leave unrelated renderer settings unchanged. Applications can still override the low-level settings above after applying a preset.
+`Performance`, `Balanced`, and `Quality` are platform-aware starting points.
+They reset only Gaussian quality and resource budgets, cover both MGS and
+Streamed SOG when enabled, and leave unrelated renderer settings unchanged.
+The packed-MGS complete-response safety choice is preserved. Applications can
+still override the low-level settings above after applying a preset.
 
-## 5. Streamed SOG
+## 5. Streamed SOG and Myth Gaussian Stream
+
+For new publish pipelines, MGS is Myth's format-independent native streaming
+contract. Its camera planner consumes Regions and Representations without
+depending on SOG file organization; Loose and Packed MGS share identical
+logical manifests and Page decoding. The standard renderer automatically
+submits non-blocking, coalesced demands, retains the previous ready selection
+during transition, and applies the same per-view workset budget used by static
+and Streamed SOG assets.
+
+### Packed MGS over HTTP
+
+Packed `.mgs` is designed for servers that honor HTTP Range requests. The
+default `MgsResourcePolicy` uses
+`AssetFullResponsePolicy::Reject`: if a server ignores an exact Range request
+and returns `200 OK` with the complete object, loading fails instead of silently
+downloading the whole asset. This is the production contract and preserves
+bounded, out-of-core transport.
+
+For a development server that cannot provide Range responses, an application
+may explicitly allow one complete response with a physical byte limit. Set the
+policy before opening the `.mgs` source:
+
+```rust
+use std::num::NonZeroU64;
+use myth::AssetFullResponsePolicy;
+
+let mut resources = engine.assets.gaussian_streaming_resource_policy();
+resources.mgs = resources
+    .mgs
+    .with_packed_full_response_policy(AssetFullResponsePolicy::AcceptBounded {
+        max_bytes: NonZeroU64::new(128 * 1024 * 1024).unwrap(),
+    });
+engine
+    .assets
+    .set_gaussian_streaming_resource_policy(resources)
+    .expect("valid Gaussian streaming resource policy");
+```
+
+`AcceptBounded` is an explicit development fallback, not a substitute for
+correct production hosting: it downloads and retains the complete object and
+therefore gives up the network-memory benefit of Range streaming. Responses
+larger than `max_bytes` are rejected.
+
+The MGS sub-policy `cpu_cache_budget_bytes` is one budget across MGS sources,
+shared by decoded page/table data, required packed metadata, and any accepted
+complete-response cache. It is independent of the Streamed SOG cache.
+`MythGaussianStreamStats` exposes these charges as
+`decoded_cache_bytes`, `packed_metadata_bytes`, and
+`full_response_cache_bytes`; `cache_bytes` is their sum. The same snapshot also
+reports `full_response_fallbacks` and `full_response_evictions`:
+
+```rust
+let stats = engine
+    .assets
+    .myth_gaussian_stream_snapshot(handle)
+    .map(|snapshot| snapshot.stats());
+```
+
+MGS source policies, spatial/LOD authoring, cache behavior, validation, and
+deployment are maintained with the standalone
+[Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/advanced/gaussian-streaming-format).
+At runtime, every MGS uses the same Region/Representation/Page selection model
+whether it stores one level or several.
+
+SOG v2 semantics come from PlayCanvas's
+[SOG v2 specification](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/).
+MGS is an independent Myth container, not a PlayCanvas SOG wire format and not
+endorsed by PlayCanvas. SplatTransform uses the
+[MIT license](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE);
+the license and attribution requirements of each converted asset remain
+separate and must travel with the deployment.
 
 `lod-meta.json` is a true out-of-core entry point, not a request to recursively download every static SOG resource. Myth supports the formal v1 manifest and the current SuperSplat prerelease manifest.
 
@@ -179,7 +290,9 @@ Runtime behaviour:
 
 Manifest `offset/count` values are splat-index ranges in the decoded chunk, not HTTP byte ranges. Multiple leaf/LOD ranges can share the same physical chunk, pages, and appearance tables.
 
-Static PLY, NPZ, SPZ, and SOG data remains fully resident on the CPU; only Streamed SOG has the out-of-core lifecycle described above.
+Static PLY, NPZ, SPZ, and SOG data remains fully resident on the CPU. Streamed
+SOG and MGS have out-of-core lifecycles; MGS additionally supports one packed
+range-addressable object and per-resource integrity.
 
 Every Gaussian scene instance supports independent presentation state, so separate nodes that share one asset can each set a `GaussianPresentation`. The built-in `GaussianRadialReveal` takes an application-provided `progress`; the renderer does not own a playback clock, and the default `GaussianReveal::None` has no presentation effect. For Streamed SOG, `GaussianLodConstraint::CoarsestOnly` temporarily pins an instance to its coarsest level, while the default `Adaptive` restores camera-driven LOD selection:
 
@@ -266,6 +379,16 @@ cargo run --release --example gaussian_splatting_viewer --features 3dgs-full
 
 Open or drop a Gaussian first, then optionally choose a `.voxel.json` or `.voxel.zip` through the separate control. A JSON entry requires the sibling `.voxel.bin` at the same path. Switching the Gaussian clears collision data that belonged to the old view. If First Person is active, it degrades to Free Flight instead of exiting navigation.
 
+For Gaussian Packages, the Native Viewer supports selection and drag-and-drop
+of `.myth-gaussian.json`. The Web Viewer accepts
+`#content=<percent-encoded Package URL>`, including signed URLs and Loose
+Package siblings served from the same logical directory. It applies
+`content.resourceToPackage`, `defaultView`, and collision companion transforms.
+When a loaded Package carries build provenance, **Export Current Camera for
+Authoring...** writes a strict `.myth-gaussian-view.json` handoff. The Viewer
+never opens or rewrites a Build Recipe; apply the handoff with the
+[Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/advanced/gaussian-packages).
+
 The Viewer exposes these First Person interactions:
 
 - `Tab` enters First Person from the current Orbit position, or returns to Orbit. It uses Free Flight when no voxel is available or a safe collision spawn cannot be established.
@@ -297,7 +420,7 @@ The query uses Scene's cached world transforms; call `scene.update_matrix_world(
 
 With `3dgs` enabled, applications can queue a non-blocking pick against a subsequent submitted view. Requests are FIFO, and each eligible view advances at most one request:
 
-```rust,ignore
+```rust
 let request = engine.request_visual_pick(
     myth::math::UVec2::new(pixel_x, pixel_y),
     VisualPickOptions::default(),
@@ -352,6 +475,11 @@ Encode parameter values normally as URLs. A fragment is not included in the host
 
 `spz-frame` applies only to SPZ files without a concrete coordinate tag. Its values are `official-rub` (the default) and `splat-transform-raw-rdf`; the Viewer never guesses from payload values.
 
+A browser-picked Loose Package JSON cannot grant access to sibling files.
+Serve the directory over HTTP and launch the Package by URL instead. The
+page-query form is accepted only when the asset URL has no query or fragment;
+use fragment launch for signed URLs.
+
 Deployment constraints:
 
 - Asset URLs must use HTTP(S) and cannot carry a username or password in URL userinfo.
@@ -373,6 +501,7 @@ Deployment constraints:
 
 ## Related Documentation
 
+- Author and validate MGS and Gaussian Packages → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/)
 - Understand asset, residency, and streaming boundaries → [Gaussian Runtime Architecture](/architecture/gaussian-runtime)
 - Understand where 3DGS enters the frame → [Render Paths & Frame Composer](/architecture/rendering-pipeline)
 - Try the 3DGS demo online → [Gallery](https://panxinmiao.github.io/myth)

@@ -1,10 +1,10 @@
 # 3D Gaussian Splatting (3DGS) 融合渲染
 
-Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR 管线。当前版本支持分页静态资产、PlayCanvas / SuperSplat Streamed SOG、GPU source residency，以及可选的 voxel First Person 碰撞 companion。
+Myth 将 3D Gaussian Splatting 作为一等渲染域接入传统多边形 PBR 管线。当前版本支持分页静态资产、PlayCanvas / SuperSplat Streamed SOG、原生 Myth Gaussian Stream（MGS）、体验 Package、GPU source residency，以及可选的 voxel First Person 碰撞 companion。
 
 ## 1. 开启 3DGS
 
-`3dgs` 开启基础数据、PLY 加载和渲染能力。大多数应用可以直接使用包含全部格式与 voxel 碰撞的 `3dgs-full`：
+`3dgs` 开启基础数据、PLY 加载和渲染能力。大多数应用可以直接使用包含全部格式、voxel 碰撞及 glTF/meshopt 代理几何能力的 `3dgs-full`：
 
 ```toml
 myth-engine = {
@@ -19,7 +19,7 @@ myth-engine = {
 | Feature | 用途 |
 | --- | --- |
 | `3dgs` | Gaussian 场景组件、PLY 加载与渲染管线 |
-| `3dgs-full` | NPZ、SPZ、SOG 和 voxel 碰撞的完整支持 |
+| `3dgs-full` | NPZ、SPZ、SOG、voxel 碰撞及 glTF/meshopt 代理几何的完整支持 |
 | `3dgs-npz` | NPZ Gaussian 资产 |
 | `3dgs-spz` | SPZ v4 Gaussian 资产 |
 | `3dgs-sog` | 静态 SOG v2 与 Streamed SOG |
@@ -35,6 +35,9 @@ myth-engine = {
 | `.sog` | `3dgs-sog` | 自包含静态 SOG v2 |
 | `meta.json` | `3dgs-sog` | 未打包静态 SOG v2；关联 WebP/PNG 相对解析 |
 | `lod-meta.json` | `3dgs-sog` | 按相机需求加载的 Streamed SOG |
+| `.myth-gaussian-stream.json` | `3dgs` | Loose、可分页的 Myth Gaussian Stream |
+| `.mgs` | `3dgs` | Packed、可通过 HTTP Range 寻址的 Myth Gaussian Stream |
+| `.myth-gaussian.json` | `3dgs` | 包含 visual、view、companion、法律元数据与 provenance 的 Gaussian Package |
 | `.voxel.json` + `.voxel.bin` | `3dgs-voxel` | voxel 1.1 碰撞 companion |
 | `.voxel.zip` | `3dgs-voxel` | 自包含 voxel 1.1 companion |
 
@@ -54,7 +57,7 @@ let streamed_cloud = engine
     .assets
     .load_gaussian_sog("assets/3dgs/city/lod-meta.json");
 
-let node = scene.add_gaussian_cloud("gaussian_cloud", sog_cloud);
+let node = scene.add_gaussian_asset("gaussian_cloud", sog_cloud);
 scene.edit_node(node).set_rotation_euler(
     std::f32::consts::FRAC_PI_2,
     0.0,
@@ -73,16 +76,39 @@ let handle = engine
 
 对于 Streamed SOG，loaded 表示 environment 与最粗可绘制 bootstrap 已就绪，而不是全场景已经下载。更细 LOD 会由 renderer 继续请求。
 
+MGS 与 Package 入口使用异步接口，因为使用前必须完成 bootstrap 完整性校验与 companion binding：
+
+```rust
+let cloud = engine
+    .assets
+    .load_myth_gaussian_stream_async("assets/3dgs/city.mgs")
+    .await?;
+let package = engine
+    .assets
+    .load_gaussian_package_async("assets/3dgs/city.myth-gaussian.json")
+    .await?;
+let node = scene.add_gaussian_asset("packaged_city", package.visual());
+```
+
+`load_gaussian_package_async` 通过有界读取解析 manifest，只解析 catalog 中声明
+的资源，并返回视觉资源与 typed companion binding。Static 与 Loose resource 会在
+decode 前验证长度和 SHA-256；Packed MGS 则先认证 container index，再在每项逻辑
+payload range 被获取时完成验证，首帧无需预先下载完整 container。
+
+Region/Representation/Page wire contract、Gaussian Package Schema、源数据准备、
+cooking 与部署见独立的
+[Myth Gaussian 文档](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)。
+
 如果字节已经在内存中，可以直接调用低层 decoder：
 
 ```rust
 use std::io::Cursor;
 
 let asset = myth::load_gaussian_sog(Cursor::new(sog_bytes))?;
-let handle = engine.assets.gaussian_assets().add(asset);
+let handle = engine.assets.gaussian_assets.add(asset);
 ```
 
-低层 `load_gaussian_sog` 只解析自包含 `.sog`；未打包 SOG 需要 `AssetServer` 解析关联资源。已有的原始 `GaussianCloud` 数据必须显式通过 `GaussianAsset::from_legacy` 转换。
+低层 `load_gaussian_sog` 只解析自包含 `.sog`；未打包 SOG 需要 `AssetServer` 解析关联资源。展开的 CPU reference `GaussianCloud` 不能直接渲染，必须消耗它并调用 `GaussianCloud::try_pack_myth_packed_v1()`。该适配器会分解 covariance 并量化 rotation、scale 与 opacity，因此新的程序化数据生产者应优先使用 `GaussianPackedV1Builder`。
 
 ::: warning 使用 HighFidelity 渲染路径
 3DGS 依赖高精度深度和正确的后处理合成。初始化 `App` 时应使用 `RenderPath::HighFidelity`。
@@ -93,8 +119,9 @@ let handle = engine.assets.gaussian_assets().add(asset);
 所有格式共享 `GaussianAsset` 的语义和分页接口，但不强求相同的物理内存布局：
 
 - PLY、NPZ 和 SPZ 使用紧凑的 `MythPackedV1`。
-- SOG 保留适合其量化数据、codebook 和 SH palette 的 `SogV2Native`。
-- `LegacyExpanded` 仅用于显式兼容与参考工具。
+- SOG 直接加载为 `CodebookQ16`，保留其量化数据、codebook 与 SH palette；
+  MGS 可以直接携带这一 Myth 自有编码。
+- 展开的 `GaussianCloud` 仍是 CPU reference/export 表示，必须经过显式 PackedV1 适配后才能进入运行时。
 
 正常加载路径不会先展开成完整 `GaussianCloud`。`GaussianAsset::expand_for_reference()` 会创建高成本的 CPU 展开数据，不应在正常加载或每帧路径中使用。
 
@@ -120,7 +147,8 @@ let cloud = engine
     .load_gaussian_spz_with_options("assets/3dgs/raw-rdf.spz", options);
 ```
 
-这个选项不会自动检测坐标系。文件中的有效 Adobe 坐标系扩展始终优先；矛盾或损坏的扩展元数据会导致加载失败。
+这个选项不会自动检测坐标系。文件中的有效 Adobe 坐标系扩展始终优先；矛盾或损坏的扩展元数据会导致加载失败。生产 source policy 的要求见
+[Myth Gaussian 制作指南](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/advanced/gaussian-streaming-format)。
 
 ## 4. 点数与资源预算
 
@@ -135,10 +163,10 @@ Myth 没有 SOG 特有的 100 万或 50 万 splat 上限。加载点数与单帧
 
 默认运行时预算如下：
 
-| 目标 | 逐视图 active splats | GPU source soft budget | 每提交帧 upload budget | Streamed SOG CPU cache |
-| --- | ---: | ---: | ---: | ---: |
-| Native | 4,000,000 | 512 MiB | 64 MiB | 512 MiB |
-| WASM | 2,000,000 | 192 MiB | 16 MiB | 128 MiB |
+| 目标 | 逐视图 active splats | GPU source soft budget | 每提交帧 upload budget | Streamed SOG CPU cache | MGS CPU cache |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 4,000,000 | 512 MiB | 64 MiB | 512 MiB | 512 MiB |
+| WASM | 2,000,000 | 192 MiB | 16 MiB | 128 MiB | 256 MiB |
 
 这些 GPU/CPU cache 值是运行时 soft budget；当前可见工作集或 bootstrap 数据在保证前进时可能暂时超过它们。最终逐视图容量始终与设备 storage-buffer 和 compute limits 相交。
 
@@ -146,16 +174,21 @@ Myth 没有 SOG 特有的 100 万或 50 万 splat 上限。加载点数与单帧
 
 - `RendererSettings::gaussian_workset`：逐视图 splat 上限。
 - `RendererSettings::gaussian_residency`：持久 GPU source budget 与逐帧上传预算。
-- `RendererSettings::gaussian_streaming`：Streamed SOG 距离阈值、LOD 倍率和场景 splat budget。
-- `AssetServer::set_gaussian_stream_policy()`：Streamed SOG CPU cache 与全局请求并发；并发有效范围为 1–32，默认 2。
+- `RendererSettings::gaussian_lod`：MGS 目标屏幕误差、fallback distance bands、镜头后方 penalty 与场景 splat budget。
+- `AssetServer::set_gaussian_streaming_resource_policy()`：统一且整体校验后再应用的资源策略入口，包含明确的 `mgs` 子策略，以及启用时的 `streamed_sog` 子策略。
+
+MGS 与 Streamed SOG 保留各自独立的 cache 计费和淘汰语义；两个子策略
+的 budget 是相互独立的 soft limit，并不是同一物理 cache 的份额。
+Streamed SOG logical chunk 并发范围为 `1..=32`，默认 2。
 
 公开统计入口：
 
 - `Renderer::gaussian_workset_stats()`；
 - `Renderer::gaussian_residency_stats()`；
-- `AssetServer::gaussian_stream_snapshot(handle)?.stats()`。
+- `AssetServer::streamed_sog_snapshot(handle)?.stats()`。
+- `AssetServer::myth_gaussian_stream_snapshot(handle)?.stats()`。
 
-统计中的 source bytes 不包括输入 archive、图像解码峰值、allocator slack 或逐视图 transient workset。
+Streamed SOG 统计中的 source bytes 不包括输入 archive、图像解码峰值、allocator slack 或逐视图 transient workset。MGS 会按下文所述分别报告 decoded-page、packed-metadata 与 packed full-response 的当前 charge。
 
 应用可以用一个入口同时切换这些 Gaussian 预算：
 
@@ -163,9 +196,72 @@ Myth 没有 SOG 特有的 100 万或 50 万 splat 上限。加载点数与单帧
 engine.apply_gaussian_runtime_preset(GaussianRuntimePreset::Performance);
 ```
 
-`Performance`、`Balanced` 和 `Quality` 是平台感知的起点；它们只重置 Gaussian 相关策略，不修改其他 renderer 设置。需要精细控制时，仍可在应用 preset 后覆盖上述低层配置。
+`Performance`、`Balanced` 和 `Quality` 是平台感知的起点；它们会同时覆盖
+MGS 与已启用的 Streamed SOG 质量和资源预算，但不会修改其他 renderer 设置，
+也不会重置 packed-MGS 的完整响应安全选择。需要精细控制时，仍可在应用 preset
+后覆盖上述低层配置。
 
-## 5. Streamed SOG
+## 5. Streamed SOG 与 Myth Gaussian Stream
+
+对于新的发布管线，MGS 是 Myth 格式无关的原生 streaming contract。Camera planner 只消费 Region 与 Representation，不依赖 SOG 文件组织；Loose/Packed MGS 共用同一逻辑 manifest 与 Page decoder。标准 renderer 会自动提交 non-blocking/coalesced demand，在切换期间保留旧的 ready selection，并与静态及 Streamed SOG 资产共用同一 per-view workset budget。
+
+### 通过 HTTP 加载 Packed MGS
+
+Packed `.mgs` 面向正确支持 HTTP Range request 的服务器。默认
+`MgsResourcePolicy` 使用
+`AssetFullResponsePolicy::Reject`：如果服务器忽略精确 Range request，
+以 `200 OK` 返回完整对象，加载会直接失败，而不会静默下载整个资产。
+这是生产部署契约，可保持有界的 out-of-core 传输行为。
+
+如果开发服务器暂时无法提供 Range response，应用可以显式允许一次有
+物理 byte 上限的完整响应。该策略必须在打开 `.mgs` source 之前设置：
+
+```rust
+use std::num::NonZeroU64;
+use myth::AssetFullResponsePolicy;
+
+let mut resources = engine.assets.gaussian_streaming_resource_policy();
+resources.mgs = resources
+    .mgs
+    .with_packed_full_response_policy(AssetFullResponsePolicy::AcceptBounded {
+        max_bytes: NonZeroU64::new(128 * 1024 * 1024).unwrap(),
+    });
+engine
+    .assets
+    .set_gaussian_streaming_resource_policy(resources)
+    .expect("Gaussian streaming 资源策略有效");
+```
+
+`AcceptBounded` 是显式的开发期 fallback，不能替代正确的生产托管：它会
+下载并保留完整对象，因此失去 Range streaming 在网络和内存方面的优势；
+大于 `max_bytes` 的响应仍会被拒绝。
+
+MGS 子策略的 `cpu_cache_budget_bytes` 是所有 MGS source 之间的共享预算，
+同时计入 decoded page/table 数据、必需的 packed metadata，以及任何已接受的
+完整响应 cache；它与 Streamed SOG cache 相互独立。
+`MythGaussianStreamStats` 通过 `decoded_cache_bytes`、
+`packed_metadata_bytes` 和 `full_response_cache_bytes` 分别暴露三项
+charge，`cache_bytes` 是三者之和；同一 snapshot 还提供
+`full_response_fallbacks` 与 `full_response_evictions`：
+
+```rust
+let stats = engine
+    .assets
+    .myth_gaussian_stream_snapshot(handle)
+    .map(|snapshot| snapshot.stats());
+```
+
+MGS source policy、空间/LOD 制作、cache 行为、验证与部署由独立的
+[Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/advanced/gaussian-streaming-format)
+维护。运行时中，无论资产只存储一个层级还是多个层级，都会使用同一套
+Region/Representation/Page 选择模型。
+
+SOG v2 语义来自 PlayCanvas
+[SOG v2 规范](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/)。
+MGS 是 Myth 的独立容器，不是 PlayCanvas SOG wire 格式，也不代表 PlayCanvas
+的认可或背书。SplatTransform 采用
+[MIT 许可证](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE)；
+转换后资产自身的 license 与 attribution 仍须随部署独立保留。
 
 `lod-meta.json` 是真正的 out-of-core 入口，而不是“递归下载全部静态 SOG”。Myth 支持正式 v1 manifest，并兼容当前 SuperSplat 预发布 manifest。
 
@@ -179,7 +275,7 @@ engine.apply_gaussian_runtime_preset(GaussianRuntimePreset::Performance);
 
 manifest 中的 `offset/count` 是 chunk 解码后的 splat-index 区间，不是 HTTP byte range。多个叶/LOD 区间可以共享同一个物理 chunk、页面和外观表。
 
-静态 PLY/NPZ/SPZ/SOG 的 CPU 数据会完整驻留；只有 Streamed SOG 具有上述 out-of-core 生命周期。
+静态 PLY/NPZ/SPZ/SOG 的 CPU 数据会完整驻留。Streamed SOG 与 MGS 都具有 out-of-core 生命周期；MGS 还支持单个 packed range-addressable object 与 per-resource integrity。
 
 所有 Gaussian 场景实例都支持逐实例展示状态；同一资产的不同节点可以分别设置 `GaussianPresentation`。内置的 `GaussianRadialReveal` 由应用提供 `progress`，renderer 不持有播放时钟；默认的 `GaussianReveal::None` 不产生展示效果。对于 Streamed SOG，`GaussianLodConstraint::CoarsestOnly` 可将实例暂时锁在最粗层级，切回默认的 `Adaptive` 后恢复相机驱动的 LOD：
 
@@ -266,6 +362,17 @@ cargo run --release --example gaussian_splatting_viewer --features 3dgs-full
 
 先打开或拖入 Gaussian，再按需通过独立按钮选择 `.voxel.json` 或 `.voxel.zip`。JSON 入口要求同路径下存在 sibling `.voxel.bin`。切换 Gaussian 会清除属于旧画面的碰撞资产；如果已经处于 First Person，则降级为 Free Flight，而不是退出导航。
 
+对于 Gaussian Package，Native Viewer 支持选择和拖入
+`.myth-gaussian.json`；Web Viewer 支持
+`#content=<percent-encoded Package URL>`，包括 signed URL 和从同一逻辑目录
+加载的 Loose Package sibling。Viewer 会应用 `content.resourceToPackage`、
+`defaultView` 和碰撞 companion transform。
+当已加载的 Package 携带 build provenance 时，**Export Current Camera for
+Authoring...** 会写出严格的 `.myth-gaussian-view.json` handoff。Viewer
+不会打开或回写 Build Recipe；请使用
+[Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/advanced/gaussian-packages)
+应用该 handoff。
+
 Viewer 的 First Person 交互如下：
 
 - `Tab` 从当前 Orbit 位置进入 First Person，或返回 Orbit；没有可用 voxel 或无法建立安全 collision spawn 时使用 Free Flight。
@@ -297,7 +404,7 @@ if let Some(hit) = outcome.hit {
 
 启用 `3dgs` 后，可以对后续某个提交画面发起非阻塞拾取。请求按 FIFO 处理，每个合格 view 最多推进一个请求：
 
-```rust,ignore
+```rust
 let request = engine.request_visual_pick(
     myth::math::UVec2::new(pixel_x, pixel_y),
     VisualPickOptions::default(),
@@ -352,6 +459,10 @@ Web Viewer 可以通过 URL fragment 指定画面与碰撞资产：
 
 `spz-frame` 只影响没有具体坐标 tag 的 SPZ，可选值为 `official-rub`（默认）或 `splat-transform-raw-rdf`；Viewer 不会根据数据内容猜测。
 
+浏览器本地选择的 Loose Package JSON 无权读取 sibling 文件；请通过 HTTP 提供
+完整目录，并使用 Package URL 启动。只有 asset URL 自身不含 query/fragment 时
+才适合 page-query 形式；signed URL 应使用 fragment launch。
+
 部署限制：
 
 - 资产 URL 必须是 HTTP(S)，且不能在 userinfo 中包含 username/password。
@@ -373,6 +484,7 @@ Web Viewer 可以通过 URL fragment 指定画面与碰撞资产：
 
 ## 相关文档
 
+- 制作并验证 MGS 与 Gaussian Package → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)
 - 理解资产、驻留与流式边界 → [Gaussian Runtime 架构](/zh/architecture/gaussian-runtime)
 - 理解 3DGS 在帧中的插入位置 → [渲染路径与帧合成](/zh/architecture/rendering-pipeline)
 - 在线体验 3DGS Demo → [Gallery](https://panxinmiao.github.io/myth)

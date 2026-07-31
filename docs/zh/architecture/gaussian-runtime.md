@@ -1,6 +1,6 @@
 # Gaussian Runtime 架构
 
-Myth 将 3D Gaussian Splatting 作为独立渲染域接入传统 PBR 管线。运行时同时支持完整驻留的静态资产和按相机需求加载的 Streamed SOG，并让两者复用相同的 GPU preprocess、排序、合成与资源预算机制。
+Myth 将 3D Gaussian Splatting 作为独立渲染域接入传统 PBR 管线。运行时同时支持完整驻留的静态资产、PlayCanvas Streamed SOG 和 Myth Gaussian Stream（MGS），并让它们复用相同的 GPU preprocess、排序、合成与资源预算机制。
 
 当前公共边界专注于 Gaussian runtime。Myth 会在第二种神经表示真正接入后，再从多个实现中提炼通用神经渲染 API，避免过早固定并不存在的共同模型。
 
@@ -16,13 +16,16 @@ Myth 将 3D Gaussian Splatting 作为独立渲染域接入传统 PBR 管线。�
 ```mermaid
 flowchart TB
     A["PLY · NPZ · SPZ"] --> B["MythPackedV1 pages"]
-    C["Static SOG v2"] --> D["SogV2Native pages"]
+    C["Static SOG v2"] --> D["CodebookQ16 pages"]
     B --> E["GaussianAsset<br/>metadata + encoding-aware pages"]
     D --> E
     F["Streamed SOG manifest"] --> G["camera LOD + CPU chunk cache"]
-    G --> H["streamed SogV2Native pages"]
+    G --> H["streamed CodebookQ16 pages"]
+    O["MGS manifest<br/>Loose 或 Packed Range transport"] --> P["camera demand + decoded-page cache"]
+    P --> Q["MythPackedV1 或 CodebookQ16 pages"]
     E --> I["GaussianRenderDomain<br/>persistent GPU source residency"]
     H --> I
+    Q --> I
     J["PersistentRenderWorld<br/>handle · visibility · transform"] --> I
     I --> K["GPU preprocess"]
     K --> L["per-view workset<br/>global sort + indirect draw"]
@@ -33,11 +36,25 @@ flowchart TB
 
 `GaussianAsset` 保存点数、包围盒、SH degree、渲染设置和有序页面。它不是要求所有文件格式展开成同一种结构的“最大公分母”。
 
-- PLY、NPZ 和 SPZ 使用 `MythPackedV1`，按实际 SH degree 保存紧凑几何与外观数据。
-- 静态和流式 SOG 使用 `SogV2Native`，保留量化属性、codebook 和 SH palette 的共享关系。
-- 原始展开的 `GaussianCloud` 仅通过 `LegacyExpanded` 显式接入，供程序化数据、参考展开和兼容工具使用。
+- 作为源资产直接加载时，PLY、NPZ 和 SPZ 使用 `MythPackedV1`，按实际 SH degree
+  保存紧凑几何与外观数据。
+- 静态和流式 SOG 使用 `CodebookQ16`，保留量化属性、codebook 和 SH palette 的共享关系。
+- MGS `0.6` 使用严格、带 codec tag 的 Page payload。`myth-packed-v1`
+  直接映射到 `MythPackedV1`；`myth-block-position-q16-v1` 由 Myth-native
+  LOD 逐 Page 选择，以 `myth-packed-v1` fallback，并解码到同一运行时布局；
+  `myth-codebook-q16-v1` Page 与 table payload 解码为 `CodebookQ16`。
+  Page codec、可选无损
+  Resource zstd 与 Loose/Packed transport 是彼此独立的契约。
+- 展开的 `GaussianCloud` 是纯 CPU reference DTO，不会直接进入运行时页面模型。已有 covariance 数据必须显式调用 `GaussianCloud::try_pack_myth_packed_v1()`；该适配器会分解 covariance 并量化结果。新的程序化数据生产者应使用 `GaussianPackedV1Builder` 直接构造 `MythPackedV1`。
 
 正常加载路径不会先构造完整展开数据再重新压缩。`GaussianAsset::expand_for_reference()` 会显著增加 CPU 内存，只适合导出、调试或一致性验证。
+
+SOG v2 source semantics 由 PlayCanvas
+[格式规范](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/)
+定义。MGS Page/table 是 Myth 独立设计的 repack，不是 SOG wire 格式，也不
+代表 PlayCanvas 的认可或背书。SplatTransform 的
+[MIT 许可证](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE)
+不会授予转换后场景内容的使用权；资产许可始终是独立的 Package 与部署职责。
 
 页面是 CPU 资产和 GPU source residency 之间的传输单位，不是独立透明度层。满足设备限制的小型静态资产可以合并物理驻留单元，以保留低开销快速路径。
 
@@ -60,7 +77,7 @@ flowchart TB
 
 静态 PLY、NPZ、SPZ 和 SOG 在加载完成后由 CPU 完整持有。GPU pages 可以按预算逐帧上传和回收，但这不会把静态资产变成网络或空间 LOD 流式资产。
 
-Streamed SOG 使用独立的 out-of-core 生命周期：
+PlayCanvas Streamed SOG 使用独立的 out-of-core 生命周期：
 
 1. `lod-meta.json` 建立顶层语义资产，并加载 environment 与各叶节点的最粗可绘制数据。
 2. 顶层 handle 在 bootstrap 完成后进入 loaded；更细 LOD 继续由相机需求驱动。
@@ -70,7 +87,22 @@ Streamed SOG 使用独立的 out-of-core 生命周期：
 
 Streamed SOG 的 manifest `offset/count` 表示解码后的 splat 区间，不是 HTTP byte range。一个 chunk 的多个叶/LOD 区间共享同一组物理页面和外观表。
 
-CPU cache 与请求并发由 `AssetServer::set_gaussian_stream_policy()` 控制；几何 LOD 与场景 splat budget 由 `RendererSettings::gaussian_streaming` 控制。`GaussianStreamSnapshot::stats()` 提供 fetch、decode、cache、失败和取消等累计信息。
+`AssetServer::set_gaussian_streaming_resource_policy()` 的 Streamed SOG
+子策略控制 decoded chunk cache 与 logical chunk 并发；几何 LOD 与场景
+splat budget 由 `RendererSettings::gaussian_lod` 控制。
+`StreamedSogSnapshot::stats()` 提供 fetch、decode、cache、失败和取消等累计信息。
+
+MGS 是 Myth 格式无关的 out-of-core 契约。经过验证的
+`Region → Representation → Span → Page` 图保留空间与 LOD 结构，但不会把源
+chunk 名称暴露给 renderer。Loose MGS 使用独立 immutable resource；Packed
+`.mgs` 则把同一组 resource 绑定到经过认证的 HTTP byte range。运行时只在目标
+页面全部 ready 后发布新的 Region 选择，会合并更新的相机需求，并在替换期间继续
+显示上一组 ready selection。共享 table 与解码页面在独立的全局 soft cache budget
+下去重。
+
+标准 renderer 会结合相机和有效的 scene/device splat budget，为 Streamed SOG
+与 MGS 自动规划需求。两者的源 transport 和 CPU cache 相互独立，但选中页面会
+进入同一套 GPU residency 与全局 workset。
 
 ## 5. 混合渲染
 
@@ -100,11 +132,14 @@ voxel 数据位于 PlayCanvas render frame。应用应按 `Gaussian node transfo
 
 - 新文件格式可以提供新的页面编码，而不必改变场景 API。
 - Relighting proxy 可以独立演进，而不改变流式身份模型。
-- 离线 cook pipeline 可以生成分页、LOD、voxel 或 relighting companion。
+- 离线工具可以打包 voxel 与 Relighting companion，并在不改变运行时选择语义
+  的前提下增加新的 page codec；authoring provider 与质量策略属于独立的
+  [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)。
 - 第二种神经表示应先作为真实实现接入，再判断哪些 residency、相机准备、时域状态和合成接口值得上升为通用抽象。
 
 ## 相关文档
 
 - 加载和配置 Gaussian 资产 → [3DGS 融合渲染](/zh/advanced/3dgs-integration)
+- 构建和部署 MGS 与 Gaussian Package → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)
 - 了解持久场景与帧合成 → [渲染路径与帧合成](/zh/architecture/rendering-pipeline)
 - 了解逐帧资源依赖 → [Render Graph 渲染图](/zh/architecture/render-graph)

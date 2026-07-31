@@ -19,8 +19,8 @@ myth-engine = "0.2.0"
 Myth is modular, and many heavyweight capabilities are hidden behind feature flags by default to keep the engine lean. In practice you may need to enable:
 
 * `gltf`: Load glTF and GLB model assets
-* `3dgs`: Enable core 3D Gaussian Splatting rendering and PLY loading
-* `3dgs-full`: Enable every 3DGS format and voxel-collision support
+* `3dgs`: Enable core 3D Gaussian Splatting, PLY, Myth Gaussian Stream, and Gaussian Package support
+* `3dgs-full`: Enable every 3DGS format, voxel collision, and glTF/meshopt proxy support
 * `3dgs-npz`: Load compressed NPZ-format Gaussian point clouds
 * `3dgs-spz`: Load SPZ v4 Gaussian point clouds
 * `3dgs-sog`: Load static SOG v2 assets and streamed `lod-meta.json` scenes from PlayCanvas / SuperSplat
@@ -93,6 +93,12 @@ cargo run --release
 
 ::: tip Choosing a Render Path
 We specified `RenderPath::HighFidelity` in `main`. If your scene only needs very basic forward rendering and runs on low-end hardware, you can switch to `RenderPath::BasicForward`. But if you need PBR, Bloom, SSAO, or 3DGS features, always stay on the `HighFidelity` path.
+
+For production Gaussian assets, see
+[3DGS integration](/advanced/3dgs-integration),
+then use the independent
+[Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/)
+for MGS authoring, Package publication, and the normative format specification.
 :::
 
 ## 4. Run the Official Examples

@@ -115,6 +115,7 @@ function sidebarArticlesEn() {
       collapsed: false,
       items: [
         { text: 'All Articles', link: '/articles/' },
+        { text: 'MGS and the Myth 3DGS Toolchain', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/articles/myth-gaussian-toolchain' },
         { text: 'Building an SSA-based Declarative Render Graph', link: '/articles/render-graph-design' },
       ]
     }
@@ -128,6 +129,7 @@ function sidebarArticlesZh() {
       collapsed: false,
       items: [
         { text: '文章列表', link: '/zh/articles/' },
+        { text: 'MGS 与 Myth 3DGS 工具链', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/zh/articles/myth-gaussian-toolchain' },
         { text: '构建基于 SSA 的声明式渲染图', link: '/zh/articles/render-graph-design' },
       ]
     }
@@ -197,6 +199,7 @@ function getEnThemeConfig() {
       { text: 'Architecture', link: '/architecture/rendering-pipeline', activeMatch: '/architecture/' },
       { text: 'Advanced', link: '/advanced/pbr-materials', activeMatch: '/advanced/' },
       { text: 'Articles', link: '/articles/', activeMatch: '/articles/' },
+      { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/' },
       { text: 'Gallery', link: '/gallery/', target: '_self' },
       {
         text: 'More',
@@ -252,6 +255,7 @@ function getZhThemeConfig() {
       { text: '架构', link: '/zh/architecture/rendering-pipeline', activeMatch: '/zh/architecture/' },
       { text: '进阶', link: '/zh/advanced/pbr-materials', activeMatch: '/zh/advanced/' },
       { text: '文章', link: '/zh/articles/', activeMatch: '/zh/articles/' },
+      { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/zh/' },
       { text: 'Gallery', link: '/gallery/', target: '_self' },
       {
         text: '更多',

@@ -1,6 +1,6 @@
 # Gaussian Runtime Architecture
 
-Myth integrates 3D Gaussian Splatting as a distinct rendering domain alongside the traditional PBR pipeline. The runtime supports both fully resident static assets and camera-driven Streamed SOG, while sharing the same GPU preprocess, sorting, composition, and resource-budget mechanisms between them.
+Myth integrates 3D Gaussian Splatting as a distinct rendering domain alongside the traditional PBR pipeline. The runtime supports fully resident static assets, PlayCanvas Streamed SOG, and Myth Gaussian Stream (MGS), while sharing the same GPU preprocess, sorting, composition, and resource-budget mechanisms between them.
 
 The current public boundary focuses on the Gaussian runtime. Myth will derive a general neural-rendering API from multiple working implementations only after a second neural representation has been integrated, avoiding an abstraction based on commonalities that have not yet been demonstrated.
 
@@ -16,13 +16,16 @@ Format semantics, CPU memory encodings, and GPU execution policy evolve independ
 ```mermaid
 flowchart TB
     A["PLY · NPZ · SPZ"] --> B["MythPackedV1 pages"]
-    C["Static SOG v2"] --> D["SogV2Native pages"]
+    C["Static SOG v2"] --> D["CodebookQ16 pages"]
     B --> E["GaussianAsset<br/>metadata + encoding-aware pages"]
     D --> E
     F["Streamed SOG manifest"] --> G["camera LOD + CPU chunk cache"]
-    G --> H["streamed SogV2Native pages"]
+    G --> H["streamed CodebookQ16 pages"]
+    O["MGS manifest<br/>Loose or Packed Range transport"] --> P["camera demand + decoded-page cache"]
+    P --> Q["MythPackedV1 or CodebookQ16 pages"]
     E --> I["GaussianRenderDomain<br/>persistent GPU source residency"]
     H --> I
+    Q --> I
     J["PersistentRenderWorld<br/>handle · visibility · transform"] --> I
     I --> K["GPU preprocess"]
     K --> L["per-view workset<br/>global sort + indirect draw"]
@@ -33,11 +36,28 @@ flowchart TB
 
 `GaussianAsset` stores point count, bounds, SH degree, rendering settings, and ordered pages. It is not a lowest-common-denominator structure that forces every file format into the same expanded layout.
 
-- PLY, NPZ, and SPZ use `MythPackedV1`, storing compact geometry and appearance data for the asset's actual SH degree.
-- Static and streamed SOG use `SogV2Native`, preserving the sharing relationships between quantized attributes, codebooks, and SH palettes.
-- The original expanded `GaussianCloud` enters explicitly through `LegacyExpanded` only, for programmatic data, reference expansion, and compatibility tools.
+- When loaded directly as source assets, PLY, NPZ, and SPZ use
+  `MythPackedV1`, storing compact geometry and appearance data for the asset's
+  actual SH degree.
+- Static and streamed SOG use `CodebookQ16`, preserving the sharing relationships between quantized attributes, codebooks, and SH palettes.
+- MGS `0.6` uses strict codec-tagged Page payloads. `myth-packed-v1` maps
+  directly to `MythPackedV1`; `myth-block-position-q16-v1` is selected per
+  Myth-native LOD Page with `myth-packed-v1` fallback and decodes to that same
+  runtime layout; `myth-codebook-q16-v1` Page and table payloads decode to
+  `CodebookQ16`.
+  Page codec, optional lossless Resource zstd, and Loose/Packed transport are
+  independent contracts.
+- Expanded `GaussianCloud` is a CPU-only reference DTO and never enters the runtime page model directly. `GaussianCloud::try_pack_myth_packed_v1()` is the explicit adapter for existing covariance data; it decomposes covariance and quantizes the result. New programmatic producers should build `MythPackedV1` directly with `GaussianPackedV1Builder`.
 
 The normal loading path does not construct fully expanded data and then recompress it. `GaussianAsset::expand_for_reference()` substantially increases CPU memory use and is intended only for export, debugging, or conformance validation.
+
+SOG v2 source semantics are defined by PlayCanvas's
+[format specification](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/).
+The MGS Page/table pair is Myth's independent repack, not a SOG wire format and
+not endorsed by PlayCanvas. SplatTransform's
+[MIT license](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE)
+does not license converted scene content; asset licensing remains an
+independent Package and deployment concern.
 
 A page is a transfer unit between the CPU asset and GPU source residency, not an independent transparency layer. Small static assets that fit device limits may merge physical residency units to preserve a low-overhead fast path.
 
@@ -60,7 +80,7 @@ Applications can inspect the latest successfully submitted state through these r
 
 Static PLY, NPZ, SPZ, and SOG assets are fully retained by the CPU after loading. GPU pages may be uploaded and evicted incrementally under the configured budgets, but that does not turn a static asset into a network- or spatially streamed LOD asset.
 
-Streamed SOG has a separate out-of-core lifecycle:
+PlayCanvas Streamed SOG has a separate out-of-core lifecycle:
 
 1. `lod-meta.json` establishes the top-level semantic asset and loads the environment plus the coarsest renderable data for each leaf.
 2. The top-level handle becomes loaded after bootstrap; finer LODs remain camera-driven.
@@ -70,7 +90,26 @@ Streamed SOG has a separate out-of-core lifecycle:
 
 Streamed SOG manifest `offset/count` values describe decoded splat ranges, not HTTP byte ranges. Multiple leaf/LOD ranges from one chunk share the same physical pages and appearance tables.
 
-CPU-cache capacity and request concurrency are controlled through `AssetServer::set_gaussian_stream_policy()`; geometric LOD and the scene splat budget are controlled through `RendererSettings::gaussian_streaming`. `GaussianStreamSnapshot::stats()` exposes cumulative fetch, decode, cache, failure, and cancellation information.
+The Streamed SOG sub-policy of
+`AssetServer::set_gaussian_streaming_resource_policy()` controls its decoded
+chunk cache and logical chunk concurrency. Geometric LOD and the scene splat
+budget are controlled through `RendererSettings::gaussian_lod`;
+`StreamedSogSnapshot::stats()` exposes cumulative fetch, decode, cache, failure,
+and cancellation information.
+
+MGS provides Myth's format-independent out-of-core contract. A validated
+`Region → Representation → Span → Page` graph preserves spatial and LOD
+structure without exposing source chunk names to the renderer. Loose MGS uses
+independent immutable resources; Packed `.mgs` binds the same resources to
+authenticated HTTP byte ranges. The runtime publishes a new region selection
+only after all required pages are ready, coalesces newer camera demand, and
+keeps the previous ready selection visible during replacement. Shared tables
+and decoded pages are deduplicated under a separate global soft cache budget.
+
+The standard renderer plans both Streamed SOG and MGS from the camera and the
+effective scene/device splat budget. Their source transports and CPU caches are
+independent, but selected pages enter the same GPU residency and global
+workset.
 
 ## 5. Hybrid Rendering
 
@@ -100,11 +139,15 @@ Future capabilities should build on the current stable boundaries:
 
 - A new file format can introduce a new page encoding without changing the scene API.
 - A relighting proxy can evolve independently without changing streaming identity.
-- An offline cook pipeline can generate pages, LODs, voxel data, or relighting companions.
+- Offline tooling can package voxel and relighting companions and add new page
+  codecs without changing runtime selection semantics. Authoring providers and
+  quality policy belong to the independent
+  [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/).
 - A second neural representation should first be integrated as a real implementation; only then should shared residency, camera preparation, temporal-state, and composition interfaces be promoted into general abstractions.
 
 ## Related Documentation
 
 - Load and configure Gaussian assets → [3DGS Hybrid Rendering](/advanced/3dgs-integration)
+- Build and deploy MGS and Gaussian Packages → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/)
 - Understand persistent scenes and frame composition → [Render Paths & Frame Composer](/architecture/rendering-pipeline)
 - Understand per-frame resource dependencies → [Render Graph](/architecture/render-graph)

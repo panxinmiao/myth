@@ -282,13 +282,13 @@ Reference example:
 
 ### 3D Gaussian splatting
 
-The bindings now expose Gaussian cloud loading and scene attachment directly:
+The bindings now expose Gaussian asset loading and scene attachment directly:
 
 ```python
-cloud = ctx.load_gaussian_npz("assets/point_cloud.npz")
-cloud.appearance_encoding = "linear"
+asset = ctx.load_gaussian_npz("assets/point_cloud.npz")
+asset.appearance_encoding = "linear"
 
-node = scene.add_gaussian_cloud("gaussian_cloud", cloud)
+node = scene.add_gaussian_asset("gaussian_asset", asset)
 node.rotation_euler = [90.0, 0.0, 0.0]
 ```
 

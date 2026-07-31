@@ -282,13 +282,13 @@ texture.update_data(next_rgba_bytes)
 
 ### 3D Gaussian Splatting
 
-绑定层现在已经直接暴露 Gaussian cloud 加载与挂场景能力：
+绑定层现在已经直接暴露 Gaussian 资产加载与挂场景能力：
 
 ```python
-cloud = ctx.load_gaussian_npz("assets/point_cloud.npz")
-cloud.appearance_encoding = "linear"
+asset = ctx.load_gaussian_npz("assets/point_cloud.npz")
+asset.appearance_encoding = "linear"
 
-node = scene.add_gaussian_cloud("gaussian_cloud", cloud)
+node = scene.add_gaussian_asset("gaussian_asset", asset)
 node.rotation_euler = [90.0, 0.0, 0.0]
 ```
 

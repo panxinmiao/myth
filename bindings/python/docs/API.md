@@ -17,7 +17,7 @@ Use this document together with [UserGuide.md](UserGuide.md) when you want pract
 | `myth.Object3D` | Scene node handle with transform helpers |
 | `myth.TextureHandle` | Opaque texture handle, including dynamic updates |
 | `myth.ReadbackStream` | High-throughput headless readback |
-| `myth.GaussianCloud` | Loaded 3D Gaussian splat asset |
+| `myth.GaussianAsset` | Loaded 3D Gaussian splat asset |
 | `myth.OrbitControls` | Camera orbit helper |
 
 Important conventions in the current bindings:
@@ -182,9 +182,9 @@ Primary methods:
 | `create_dynamic_texture(name, width, height, data, color_space="srgb", generate_mipmaps=False)` | Create a mutable RGBA texture |
 | `load_hdr_texture(path)` | Load an HDR environment texture |
 | `load_gltf(path)` | Load and instantiate a glTF/GLB asset into the active scene |
-| `load_gaussian_ply(path)` | Load a Gaussian splat cloud from PLY |
-| `load_gaussian_npz(path)` | Load a Gaussian splat cloud from NPZ |
-| `load_gaussian_spz(path, *, untagged_source_frame="official_rub")` | Load a Gaussian splat cloud from SPZ v4 |
+| `load_gaussian_ply(path)` | Load a Gaussian splat asset from PLY |
+| `load_gaussian_npz(path)` | Load a Gaussian splat asset from NPZ |
+| `load_gaussian_spz(path, *, untagged_source_frame="official_rub")` | Load a Gaussian splat asset from SPZ v4 |
 | `load_gaussian_sog(path)` | Load a bundled PlayCanvas / SuperSplat SOG v2 asset |
 | `set_title(title)` | Update the built-in window title when App mode is active |
 
@@ -223,7 +223,7 @@ the file always takes precedence.
 | `add_mesh(geometry, material)` | `Object3D` |
 | `add_camera(camera)` | `Object3D` |
 | `add_light(light)` | `Object3D` |
-| `add_gaussian_cloud(name, cloud)` | `Object3D` |
+| `add_gaussian_asset(name, asset)` | `Object3D` |
 | `attach(child, parent)` | `None` |
 | `find_node_by_name(name)` | `Object3D | None` |
 
@@ -473,14 +473,14 @@ Simple mode on `Renderer` wraps the same machinery with:
 
 ---
 
-## GaussianCloud
+## GaussianAsset
 
-`GaussianCloud` represents a loaded splat dataset before it is attached to a scene.
+`GaussianAsset` represents a loaded splat dataset before it is attached to a scene.
 
 ```python
-cloud = ctx.load_gaussian_npz("point_cloud.npz")
-print(cloud.count)
-cloud.appearance_encoding = "linear"
+asset = ctx.load_gaussian_npz("point_cloud.npz")
+print(asset.count)
+asset.appearance_encoding = "linear"
 ```
 
 Properties:
@@ -496,7 +496,7 @@ Properties:
 | `scene_extent` | Scene extent derived from the bounds |
 | `appearance_encoding` | `"gamma22"` (default) or `"linear"`; describes the numeric encoding of the fitted Gaussian appearance values |
 
-Attach the asset with `scene.add_gaussian_cloud(name, cloud)`.
+Attach it with `scene.add_gaussian_asset(name, asset)`.
 
 ---
 
@@ -508,7 +508,7 @@ Use these Python examples as the canonical API reference when in doubt:
 | --- | --- |
 | `../examples/demo.py` | Core scene and orbit workflow |
 | `../examples/video_texture.py` | Dynamic texture updates |
-| `../examples/gaussian_splatting.py` | Gaussian clouds and high-fidelity path |
+| `../examples/gaussian_splatting.py` | Gaussian assets and high-fidelity path |
 | `../examples/headless_stream_test.py` | `ReadbackStream` workflow |
 | `../examples/glfw_demo.py` | Native window embedding |
 | `../examples/pyside_demo.py` | Qt embedding |
