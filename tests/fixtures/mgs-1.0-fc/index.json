@@ -1,0 +1,135 @@
+{
+  "kind": "myth.mgs.conformance-index",
+  "schemaVersion": "0.1",
+  "vectorId": "mgs-1.0-fc-codecs-v1",
+  "scope": "structure-codec-container",
+  "files": [
+    {
+      "path": "loose/resources/000-always-packed.bin",
+      "byteLength": 24,
+      "sha256": "9dc009f8d33c5d41d3d0f6ee596800632cbe64f92041a5b2cd4ccf3126c75057"
+    },
+    {
+      "path": "loose/resources/010-adaptive-fine-block.bin",
+      "byteLength": 132,
+      "sha256": "a238cac270612792aabc5debc0ac331b054198479856d14a7843fee1315e8eac"
+    },
+    {
+      "path": "loose/resources/020-adaptive-coarse-codebook.bin",
+      "byteLength": 67,
+      "sha256": "7fafeb1a18f21ea90b54c32c0d6e47f8922db48ef58014071295177cc52a17b8"
+    },
+    {
+      "path": "loose/resources/030-always-packed-sh-indices.bin",
+      "byteLength": 4,
+      "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+    },
+    {
+      "path": "loose/resources/100-runtime-sh-f16.zst",
+      "byteLength": 37,
+      "sha256": "eea6785297712ba01400bfe333172aa98234ca9d5eafda78971fd3f2d356b633"
+    },
+    {
+      "path": "loose/resources/110-codebook-q16-table.zst",
+      "byteLength": 28,
+      "sha256": "899cc05037abdc02ae4dbd2166ef787cd8c88510105479ea1fa70e13cbf9dfd1"
+    },
+    {
+      "path": "loose/scene.myth-gaussian-stream.json",
+      "byteLength": 2404,
+      "sha256": "87fdf9005b01a4a1e4c9ad90b6967e9001128ff3f50d3175512236d9cbab5dca"
+    },
+    {
+      "path": "scene.mgs",
+      "byteLength": 3204,
+      "sha256": "c09ae66cc99416a516ec4b18ce7158fb2556760430a3590405496a9e7ea352c1"
+    }
+  ],
+  "coverage": {
+    "pageCodecs": [
+      "myth-packed-v1",
+      "myth-block-position-q16-v1",
+      "myth-codebook-q16-v1"
+    ],
+    "sharedTableCodecs": [
+      "myth-sh-f16-v1",
+      "myth-codebook-q16-v1"
+    ],
+    "shAddressing": [
+      "direct",
+      "indexed"
+    ],
+    "resourceEncodings": [
+      "identity",
+      "zstd-frame-v1"
+    ],
+    "transports": [
+      "loose",
+      "packed"
+    ],
+    "residency": [
+      "always-resident",
+      "adaptive"
+    ]
+  },
+  "manifest": {
+    "resources": 6,
+    "sharedTables": 2,
+    "pages": 3,
+    "spans": 3,
+    "representations": 3,
+    "regions": 2,
+    "spatialNodes": 1,
+    "physicalSplats": 4,
+    "fineSelectionSplats": 3
+  },
+  "decode": {
+    "pageCount": 3,
+    "physicalSplatCount": 4,
+    "pages": [
+      {
+        "codec": "myth-packed-v1",
+        "splatCount": 1,
+        "positionF32Bits": [
+          [
+            "c0400000",
+            "00000000",
+            "00000000"
+          ]
+        ]
+      },
+      {
+        "codec": "myth-block-position-q16-v1",
+        "splatCount": 2,
+        "positionF32Bits": [
+          [
+            "3f800000",
+            "00000000",
+            "00000000"
+          ],
+          [
+            "40400000",
+            "3f000000",
+            "00000000"
+          ]
+        ]
+      },
+      {
+        "codec": "myth-codebook-q16-v1",
+        "splatCount": 1,
+        "positionF32Bits": [
+          [
+            "40000000",
+            "3e800000",
+            "00000000"
+          ]
+        ]
+      }
+    ]
+  },
+  "packed": {
+    "byteLength": 3204,
+    "indexSha256": "4dfff31ee83186af0b9a04238cf5d3b94b9f59542c9fad0581f9db7e2300d66e",
+    "containerSha256": "c09ae66cc99416a516ec4b18ce7158fb2556760430a3590405496a9e7ea352c1"
+  }
+}

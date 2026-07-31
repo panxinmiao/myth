@@ -1,0 +1,288 @@
+{
+  "kind": "myth.mgs.support-reference-vector",
+  "schemaVersion": "1.0",
+  "vectorId": "mgs-support-reference-v1",
+  "profiles": {
+    "referenceMath": "myth-gaussian-reference-math-v1",
+    "supportBounds": "myth-mgs-oriented-sqrt8-finite-support-outward-f32-v2",
+    "quaternionNormSquaredToleranceF64Bits": "3ee4f8b588e368f1",
+    "canonicalJsonF32": "myth-mgs-canonical-json-f32-v1",
+    "psdRepair": "myth-known-psd-diagonal-regularization-v1"
+  },
+  "packed": {
+    "wordsU32Bits": [
+      "3fa00000",
+      "c0200000",
+      "3f400000",
+      "200c5200",
+      "34003800",
+      "3a000000"
+    ]
+  },
+  "blockQ16": {
+    "records": [
+      {
+        "positionF32Bits": ["3f800000", "40000000", "40400000"],
+        "packedTailU32Bits": ["20080200", "34003800", "3c000000"]
+      },
+      {
+        "positionF32Bits": ["4007e69b", "40500000", "40400000"],
+        "packedTailU32Bits": ["200c5200", "38003400", "3a003000"]
+      },
+      {
+        "positionF32Bits": ["40a00000", "40800000", "40400000"],
+        "packedTailU32Bits": ["20080200", "00000000", "38000000"]
+      }
+    ]
+  },
+  "codebookQ16": {
+    "positionLogMinF64Bits": ["0000000000000000", "3fcc8ff7c79a9a22", "bfe62e42fefa39ef"],
+    "positionLogMaxF64Bits": ["3ff9c041f7ed8d33", "3fcc8ff7c79a9a22", "3fe62e42fefa39ef"],
+    "scaleLogDefaultF32Bits": "c77fe000",
+    "scaleLogOverrides": [
+      {
+        "index": 1,
+        "valueF32Bits": "bf317218"
+      }
+    ],
+    "records": [
+      {
+        "positionCodes": [0, 0, 0],
+        "scaleCodes": [0, 0, 0],
+        "quaternionCodes": [128, 128, 128],
+        "quaternionSelector": 0,
+        "opacityCode": 255
+      },
+      {
+        "positionCodes": [65535, 0, 65535],
+        "scaleCodes": [1, 1, 1],
+        "quaternionCodes": [128, 128, 128],
+        "quaternionSelector": 0,
+        "opacityCode": 128
+      }
+    ]
+  },
+  "codebookPositionZero": [
+    {
+      "id": "negative-f64-underflow-to-positive-f32-zero",
+      "logMinF64Bits": "ab2bff2ee48e0530",
+      "logMaxF64Bits": "ab2bff2ee48e0530",
+      "code": 0,
+      "expectedF32Bits": "00000000"
+    }
+  ],
+  "quaternionBoundary": [
+    {
+      "id": "inside-tolerance",
+      "componentF32Bits": ["3f800000", "3b449ba6", "00000000", "00000000"]
+    },
+    {
+      "id": "outside-tolerance",
+      "componentF32Bits": ["3f800000", "3b51b717", "00000000", "00000000"]
+    }
+  ],
+  "canonicalJsonF32": [
+    {
+      "id": "positive-zero",
+      "bits": "00000000",
+      "json": "0.0"
+    },
+    {
+      "id": "negative-sign",
+      "bits": "bf800000",
+      "json": "-1.0"
+    },
+    {
+      "id": "adjacent-below-one",
+      "bits": "3f7fffff",
+      "json": "0.99999994"
+    },
+    {
+      "id": "adjacent-above-one",
+      "bits": "3f800001",
+      "json": "1.0000001"
+    },
+    {
+      "id": "minimum-subnormal",
+      "bits": "00000001",
+      "json": "1e-45"
+    },
+    {
+      "id": "maximum-subnormal",
+      "bits": "007fffff",
+      "json": "1.1754942e-38"
+    },
+    {
+      "id": "minimum-normal",
+      "bits": "00800000",
+      "json": "1.1754944e-38"
+    },
+    {
+      "id": "fixed-transition",
+      "bits": "3727c5ac",
+      "json": "0.00001"
+    },
+    {
+      "id": "scientific-transition",
+      "bits": "33d6bf95",
+      "json": "1e-7"
+    },
+    {
+      "id": "maximum-finite",
+      "bits": "7f7fffff",
+      "json": "3.4028235e+38"
+    }
+  ],
+  "psdRepair": {
+    "positionF32Bits": ["00000000", "00000000", "00000000"],
+    "rotationWxyzF32Bits": ["3ec4bccf", "bf4a50d2", "beca7009", "be88dc46"],
+    "scaleF32Bits": ["44834601", "48092272", "3a32d36d"],
+    "opacityF32Bits": "3f800000"
+  },
+  "outwardF32": {
+    "positionF64Bits": ["3ff0000000000000", "c000000000000000", "3fc0000000000000"],
+    "covarianceF64Bits": [
+      "3fd0000000000000",
+      "0000000000000000",
+      "0000000000000000",
+      "3fd0000000000000",
+      "0000000000000000",
+      "3fd0000000000000"
+    ]
+  },
+  "expected": {
+    "outwardF32": {
+      "lowerRoundingIsTight": [true, true, true],
+      "supportMaximumF32Bits": ["401a827a", "bf15f619", "3fc504f4"],
+      "supportMaximumF64Bits": [
+        "4003504f333f9de9",
+        "bfe2bec33301885f",
+        "3ff8a09e667f3bd1"
+      ],
+      "supportMinimumF32Bits": ["bed413cd", "c05a827a", "bfa504f4"],
+      "supportMinimumF64Bits": [
+        "bfda827999fcef41",
+        "c00b504f333f9de9",
+        "bff4a09e667f3bd1"
+      ],
+      "upperRoundingIsTight": [true, true, true]
+    },
+    "pageReconstruction": {
+      "blockQ16": {
+        "encodedSha256": "04b7b31a9b2ff7a9ef68e4ba9b079a7a8f0bc9dbe26bc189f3b6eef9c86a0de1",
+        "maximumPositionErrorF32Bits": "37bfc2a1",
+        "records": [
+          {
+            "positionF32Bits": ["3f800000", "40000000", "40400000"],
+            "rotationWxyzF32Bits": [
+              "3f7ffff4",
+              "3a353234",
+              "3a353234",
+              "3a353234"
+            ],
+            "scaleF32Bits": ["3f000000", "3e800000", "00000000"],
+            "supportMaximumF32Bits": ["401a8270", "402d4143", "404023cd"],
+            "supportMinimumF32Bits": ["bed4137e", "3fa57d7b", "403fdc33"]
+          },
+          {
+            "positionF32Bits": ["4007e648", "404fffd0", "40400000"],
+            "rotationWxyzF32Bits": [
+              "3f6c8f67",
+              "3a353234",
+              "3ec3b4c5",
+              "3a353234"
+            ],
+            "scaleF32Bits": ["3e800000", "3f000000", "3e000000"],
+            "supportMaximumF32Bits": ["402bb284", "40954121", "4063c1b9"],
+            "supportMinimumF32Bits": ["3fc83418", "3feafabe", "401c3e47"]
+          },
+          {
+            "positionF32Bits": ["40a00000", "40800000", "40400000"],
+            "rotationWxyzF32Bits": [
+              "3f7ffff4",
+              "3a353234",
+              "3a353234",
+              "3a353234"
+            ],
+            "scaleF32Bits": ["00000000", "00000000", "00000000"],
+            "supportMaximumF32Bits": ["40a00000", "40800000", "40400000"],
+            "supportMinimumF32Bits": ["40a00000", "40800000", "40400000"]
+          }
+        ]
+      },
+      "codebookQ16": {
+        "encodedSha256": "16480b3cac80163f1724faf187b874fc45cd0a0b04bd2bef783cd58385ffc17e",
+        "records": [
+          {
+            "positionF32Bits": ["00000000", "3e800000", "bf800000"],
+            "rotationWxyzF32Bits": [
+              "3f7fff3e",
+              "3b35bb62",
+              "3b35bb62",
+              "3b35bb62"
+            ],
+            "scaleF32Bits": ["00000000", "00000000", "00000000"],
+            "supportMaximumF32Bits": ["00000000", "3e800000", "bf800000"],
+            "supportMinimumF32Bits": ["00000000", "3e800000", "bf800000"]
+          },
+          {
+            "positionF32Bits": ["40800000", "3e800000", "3f800000"],
+            "rotationWxyzF32Bits": [
+              "3f7fff3e",
+              "3b35bb62",
+              "3b35bb62",
+              "3b35bb62"
+            ],
+            "scaleF32Bits": ["3f000000", "3f000000", "3f000000"],
+            "supportMaximumF32Bits": ["40ad413d", "3fd504f4", "401a827a"],
+            "supportMinimumF32Bits": ["40257d86", "bf9504f4", "bed413cd"]
+          }
+        ]
+      },
+      "packed": {
+        "encodedSha256": "3e7641e883a15d35345d137536bf6fb6777003a5bba361da89700b17d897aaf3",
+        "records": [
+          {
+            "positionF32Bits": ["3fa00000", "c0200000", "3f400000"],
+            "rotationWxyzF32Bits": [
+              "3f6c8f67",
+              "3a353234",
+              "3ec3b4c5",
+              "3a353234"
+            ],
+            "scaleF32Bits": ["3f000000", "3e800000", "00000000"],
+            "supportMaximumF32Bits": ["40100fc1", "bfe57d6b", "3fdfe065"],
+            "supportMinimumF32Bits": ["3e7f03fe", "c04d414b", "be7f0324"]
+          }
+        ]
+      }
+    },
+    "psdRepair": {
+      "covarianceF64Bits": [
+        "4209539d48f09989",
+        "c1f7e9c7856ccd0f",
+        "c1f826f99f15daa1",
+        "41e69519b262f9a7",
+        "41e6cf523d875bfa",
+        "41e70a5234674575"
+      ],
+      "geometricErrorF64Bits": "3fbc77eb5d8363cd",
+      "supportMaximumF32Bits": ["48a10ab3", "4818112e", "481999df"],
+      "supportMinimumF32Bits": ["c8a10ab3", "c818112e", "c81999df"]
+    },
+    "quaternionBoundary": [
+      {
+        "accepted": true,
+        "errorCode": null,
+        "id": "inside-tolerance",
+        "normSquaredF64Bits": null
+      },
+      {
+        "accepted": false,
+        "errorCode": "norm-squared-out-of-tolerance",
+        "id": "outside-tolerance",
+        "normSquaredF64Bits": "3ff0000abcc767fe"
+      }
+    ]
+  }
+}

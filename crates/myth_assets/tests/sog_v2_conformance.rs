@@ -22,8 +22,8 @@ fn assert_compact_sog_payload(asset: &GaussianAsset, expected_stride_words: usiz
     let mut table_identity = None;
     let mut table_bytes = 0usize;
     for page in asset.pages() {
-        let GaussianPageEncoding::SogV2Native(page) = page.encoding() else {
-            panic!("SOG fixture did not produce SogV2Native pages");
+        let GaussianPageEncoding::CodebookQ16(page) = page.encoding() else {
+            panic!("SOG fixture did not produce CodebookQ16 pages");
         };
         assert_eq!(page.point_stride_words() as usize, expected_stride_words);
         page_payload_bytes += std::mem::size_of_val(page.positions());
@@ -328,7 +328,7 @@ async fn asset_server_settles_success_failure_and_deduplicated_requests() {
     assert_eq!(awaited, first);
     assert_eq!(assets.loading_progress().pending, 0);
     assert_eq!(assets.loading_progress().completed, 1);
-    assert_eq!(assets.gaussian_clouds.get(first).unwrap().num_points(), 16);
+    assert_eq!(assets.gaussian_assets.get(first).unwrap().num_points(), 16);
 
     let failed_assets = myth_assets::AssetServer::new();
     let error = failed_assets
