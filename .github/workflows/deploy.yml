@@ -13,6 +13,8 @@ permissions:
 # The site is served from https://panxinmiao.github.io/myth/
 env:
   DOCS_BASE: /myth/
+  DOCS_CANONICAL_BASE: /myth/
+  DOCS_EXTERNAL_BASES: /myth-gaussian-toolchain/
 
 jobs:
   build-and-deploy:

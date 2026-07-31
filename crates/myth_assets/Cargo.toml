@@ -16,6 +16,7 @@ myth_core      = { workspace = true }
 myth_resources = { workspace = true }
 myth_scene     = { workspace = true }
 myth_animation = { workspace = true }
+myth_gaussian = { workspace = true, optional = true }
 
 glam = { workspace = true }
 slotmap = { workspace = true }
@@ -33,6 +34,7 @@ smallvec = { workspace = true }
 bytemuck = { workspace = true }
 rustc-hash = { workspace = true }
 flume = { workspace = true }
+sha2 = { workspace = true, optional = true }
 
 # Optional
 gltf = { workspace = true, optional = true }
@@ -66,6 +68,9 @@ web-sys = { workspace = true, features = [
 js-sys = { workspace = true }
 web-time = { workspace = true, optional = true }
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = { workspace = true }
+
 [features]
 default = []
 deadlock_detection = [
@@ -73,13 +78,19 @@ deadlock_detection = [
     "myth_resources/deadlock_detection",
     "myth_scene/deadlock_detection",
 ]
-3dgs = ["myth_resources/3dgs"]
+3dgs = [
+    "myth_resources/3dgs",
+    "dep:myth_gaussian",
+    "dep:sha2",
+    "dep:zstd",
+    "dep:web-time",
+]
 gltf = ["dep:gltf"]
 gltf-meshopt = ["gltf", "dep:meshopt"]
 http = ["dep:ureq", "dep:url"]
 3dgs-npz = ["3dgs", "dep:zip"]
-3dgs-spz = ["3dgs", "dep:zstd"]
-3dgs-sog = ["3dgs", "dep:zip", "dep:web-time"]
+3dgs-spz = ["3dgs"]
+3dgs-sog = ["3dgs", "dep:zip"]
 3dgs-voxel = ["3dgs", "myth_resources/3dgs-voxel", "dep:zip"]
 
 [lints]

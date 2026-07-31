@@ -345,24 +345,27 @@ impl Default for GaussianWorksetPolicy {
 }
 
 // ---------------------------------------------------------------------------
-// GaussianStreamingSettings
+// GaussianLodPolicy
 // ---------------------------------------------------------------------------
 
-/// Runtime LOD policy for out-of-core Streamed SOG scenes.
+/// Transport-neutral runtime LOD policy for out-of-core Gaussian scenes.
 ///
-/// The defaults match PlayCanvas: the first distance transition is at five
-/// source-space units, successive transitions are three times farther apart,
-/// and behind-camera selection is not penalized. A zero scene budget leaves
-/// quality uncapped by the application, while the renderer still constrains
-/// streamed selection to the real per-view workset capacity of the device.
-#[cfg(feature = "3dgs-sog")]
+/// MGS consumes authored geometric error when it is available and selects the
+/// coarsest representation that still satisfies [`Self::target_error_pixels`].
+/// Sources without authored error, including Streamed SOG compatibility
+/// assets, use the fallback distance bands. A zero scene budget leaves quality
+/// uncapped by the application, while the renderer still constrains streamed
+/// selection to the real per-view workset capacity of the device.
+#[cfg(feature = "3dgs")]
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
-pub struct GaussianStreamingSettings {
-    /// Positive source-space distance of the LOD0-to-LOD1 transition.
-    pub lod_base_distance: f32,
-    /// Geometric ratio between transitions; must be finite and at least 1.2.
-    pub lod_multiplier: f32,
+pub struct GaussianLodPolicy {
+    /// Maximum projected authored geometric error, in pixels.
+    pub target_error_pixels: f32,
+    /// Positive source-space distance of the fallback LOD0-to-LOD1 transition.
+    pub fallback_lod_base_distance: f32,
+    /// Geometric ratio between fallback transitions; must be finite and at least 1.2.
+    pub fallback_lod_multiplier: f32,
     /// Multiplier applied directly behind the camera; must be finite and at least one.
     pub behind_penalty: f32,
     /// Application cap for visible splats, including static Gaussian splats.
@@ -373,27 +376,29 @@ pub struct GaussianStreamingSettings {
     pub scene_splat_budget: u64,
 }
 
-#[cfg(feature = "3dgs-sog")]
-impl PartialEq for GaussianStreamingSettings {
+#[cfg(feature = "3dgs")]
+impl PartialEq for GaussianLodPolicy {
     fn eq(&self, other: &Self) -> bool {
-        self.lod_base_distance.to_bits() == other.lod_base_distance.to_bits()
-            && self.lod_multiplier.to_bits() == other.lod_multiplier.to_bits()
+        self.target_error_pixels.to_bits() == other.target_error_pixels.to_bits()
+            && self.fallback_lod_base_distance.to_bits()
+                == other.fallback_lod_base_distance.to_bits()
+            && self.fallback_lod_multiplier.to_bits() == other.fallback_lod_multiplier.to_bits()
             && self.behind_penalty.to_bits() == other.behind_penalty.to_bits()
             && self.scene_splat_budget == other.scene_splat_budget
     }
 }
 
-#[cfg(feature = "3dgs-sog")]
-impl Eq for GaussianStreamingSettings {}
+#[cfg(feature = "3dgs")]
+impl Eq for GaussianLodPolicy {}
 
-#[cfg(feature = "3dgs-sog")]
-impl Default for GaussianStreamingSettings {
+#[cfg(feature = "3dgs")]
+impl Default for GaussianLodPolicy {
     fn default() -> Self {
         Self {
-            lod_base_distance:
-                crate::graph::gaussian_streaming::DEFAULT_STREAMED_SOG_LOD_BASE_DISTANCE,
-            lod_multiplier: crate::graph::gaussian_streaming::DEFAULT_STREAMED_SOG_LOD_MULTIPLIER,
-            behind_penalty: crate::graph::gaussian_streaming::DEFAULT_STREAMED_SOG_BEHIND_PENALTY,
+            target_error_pixels: 1.5,
+            fallback_lod_base_distance: 5.0,
+            fallback_lod_multiplier: 3.0,
+            behind_penalty: 1.0,
             scene_splat_budget: 0,
         }
     }
@@ -797,9 +802,9 @@ pub struct RendererSettings {
     #[cfg(feature = "3dgs")]
     pub gaussian_workset: GaussianWorksetPolicy,
 
-    /// Streamed SOG distance and scene-budget policy.
-    #[cfg(feature = "3dgs-sog")]
-    pub gaussian_streaming: GaussianStreamingSettings,
+    /// Out-of-core Gaussian screen-error, fallback-distance and scene-budget policy.
+    #[cfg(feature = "3dgs")]
+    pub gaussian_lod: GaussianLodPolicy,
 }
 
 impl Default for RendererSettings {
@@ -816,8 +821,8 @@ impl Default for RendererSettings {
             gaussian_compositing_domain: GaussianCompositingDomain::default(),
             #[cfg(feature = "3dgs")]
             gaussian_workset: GaussianWorksetPolicy::default(),
-            #[cfg(feature = "3dgs-sog")]
-            gaussian_streaming: GaussianStreamingSettings::default(),
+            #[cfg(feature = "3dgs")]
+            gaussian_lod: GaussianLodPolicy::default(),
         }
     }
 }

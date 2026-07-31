@@ -513,7 +513,7 @@ fn external_companion_request() -> Result<Option<ExternalCompanionRequest>, Stri
 
 #[derive(Debug)]
 struct ExternalCompanion {
-    gaussian: myth::GaussianCloudHandle,
+    gaussian: myth::GaussianAssetHandle,
     proxy: PrefabHandle,
     gaussian_label: String,
     proxy_label: String,
@@ -655,7 +655,7 @@ impl AppHandler for GaussianRelightingDemo {
         let procedural = external.is_none().then(|| {
             let gaussian = build_gaussian_sculpture();
             let splat_count = gaussian.num_points();
-            let cloud = engine.assets.gaussian_clouds.add(gaussian);
+            let cloud = engine.assets.gaussian_assets.add(gaussian);
             let proxy = build_procedural_proxy_geometries(&engine.assets);
             (cloud, splat_count, proxy)
         });
@@ -675,12 +675,12 @@ impl AppHandler for GaussianRelightingDemo {
         let (cloud, proxy_root, content, splat_count, showcase_radius) = if let Some(external) =
             external
         {
-            let cloud = scene.add_gaussian_cloud("external_gaussian", external.gaussian);
+            let cloud = scene.add_gaussian_asset("external_gaussian", external.gaussian);
             (cloud, None, ShowcaseContent::External(external), 0, 1.7)
         } else {
-            let (cloud_handle, splat_count, proxy_geometries) =
+            let (asset_handle, splat_count, proxy_geometries) =
                 procedural.expect("procedural resources accompany the built-in showcase");
-            let cloud = scene.add_gaussian_cloud("relit_gaussian_sculpture", cloud_handle);
+            let cloud = scene.add_gaussian_asset("relit_gaussian_sculpture", asset_handle);
             let proxy_root = install_procedural_proxy(scene, proxy_geometries, proxy_material);
             log::info!(
                 "Gaussian relighting showcase ready: {splat_count} compact splats, 7 proxy meshes"
@@ -961,7 +961,7 @@ impl GaussianRelightingDemo {
             ShowcaseContent::Procedural | ShowcaseContent::External(_) => return,
         };
 
-        if let Some(error) = assets.gaussian_clouds.get_error(gaussian_handle) {
+        if let Some(error) = assets.gaussian_assets.get_error(gaussian_handle) {
             self.fail_external_companion(format!("SOG load failed: {error}"));
             return;
         }
@@ -971,7 +971,7 @@ impl GaussianRelightingDemo {
             ));
             return;
         }
-        let Some(gaussian) = assets.gaussian_clouds.get(gaussian_handle) else {
+        let Some(gaussian) = assets.gaussian_assets.get(gaussian_handle) else {
             return;
         };
         let Some(prefab) = assets.prefabs.get(proxy_handle) else {

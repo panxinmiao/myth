@@ -19,11 +19,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use myth::assets::{asset_diagnostic_for_log, asset_source_for_log, validate_http_asset_source};
 use myth::prelude::*;
 use myth::{
-    GaussianAsset, GaussianCloudHandle, SpzLoadOptions, SpzUntaggedSourceFrame,
-    VoxelCollisionHandle,
+    GAUSSIAN_PACKAGE_VIEW_HANDOFF_FILE_SUFFIX, GaussianAsset, GaussianAssetHandle,
+    GaussianPackageAsset, GaussianPackageProjection, GaussianPackageTransform, GaussianPackageView,
+    GaussianPackageViewHandoff, SpzLoadOptions, SpzUntaggedSourceFrame, VoxelCollisionHandle,
 };
 use myth_dev_utils::FpsCounter;
 use myth_egui::{UiPass, UiPassNode, egui};
+#[cfg(target_arch = "wasm32")]
+use myth_gaussian::stream::GaussianStreamPageCodec;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::{JsCast, closure::Closure};
 use winit::event::WindowEvent;
@@ -36,6 +39,8 @@ const ASSET_PATH: &str = match option_env!("MYTH_ASSET_PATH") {
 };
 
 const DEFAULT_CLOUD_NAME: &str = "point_cloud.npz";
+const MGS_LOOSE_FILE_SUFFIX: &str = ".myth-gaussian-stream.json";
+const MGS_PACKED_FILE_SUFFIX: &str = ".mgs";
 const WALK_PICK_MAX_DISTANCE: f32 = 10_000.0;
 const WALK_CLICK_DRAG_THRESHOLD: f32 = 10.0;
 const WALK_FOV: f32 = 90.0_f32.to_radians();
@@ -55,6 +60,18 @@ fn bytes_to_mib(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
 }
 
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn format_splat_count(splats: impl Into<u64>) -> String {
     let splats = splats.into();
     if splats >= 1_000_000 {
@@ -65,14 +82,14 @@ fn format_splat_count(splats: impl Into<u64>) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const CLOUD_PICKER_LABEL: &str = "Open .npz / .ply / .spz / .sog / lod-meta.json...";
+const CLOUD_PICKER_LABEL: &str = "Open Gaussian / Package / .mgs / .myth-gaussian-stream.json...";
 #[cfg(target_arch = "wasm32")]
-const CLOUD_PICKER_LABEL: &str = "Open .npz / .ply / .spz / .sog...";
+const CLOUD_PICKER_LABEL: &str = "Open a local Gaussian asset / Package manifest...";
 
 #[cfg(not(target_arch = "wasm32"))]
-const CLOUD_FILTER_EXTENSIONS: &[&str] = &["npz", "ply", "spz", "sog", "json"];
+const CLOUD_FILTER_EXTENSIONS: &[&str] = &["npz", "ply", "spz", "sog", "mgs", "json"];
 #[cfg(target_arch = "wasm32")]
-const CLOUD_FILTER_EXTENSIONS: &[&str] = &["npz", "ply", "spz", "sog"];
+const CLOUD_FILTER_EXTENSIONS: &[&str] = &["npz", "ply", "spz", "sog", "json"];
 #[cfg(not(target_arch = "wasm32"))]
 const VOXEL_FILTER_EXTENSIONS: &[&str] = &["json", "zip"];
 #[cfg(target_arch = "wasm32")]
@@ -125,7 +142,7 @@ impl CloudFormat {
         assets: &AssetServer,
         source: String,
         spz_untagged_source_frame: SpzUntaggedSourceFrame,
-    ) -> GaussianCloudHandle {
+    ) -> GaussianAssetHandle {
         match self {
             Self::Npz => assets.load_gaussian_npz(source),
             Self::Ply => assets.load_gaussian_ply(source),
@@ -148,7 +165,7 @@ impl CloudFormat {
         assets: &AssetServer,
         data: Vec<u8>,
         spz_untagged_source_frame: SpzUntaggedSourceFrame,
-    ) -> myth::Result<GaussianCloudHandle> {
+    ) -> myth::Result<GaussianAssetHandle> {
         let cloud = match self {
             Self::Npz => myth::load_gaussian_npz(Cursor::new(data))?,
             Self::Ply => myth::load_gaussian_ply(Cursor::new(data))?,
@@ -160,7 +177,7 @@ impl CloudFormat {
             )?,
             Self::Sog => myth::load_gaussian_sog(Cursor::new(data))?,
         };
-        Ok(assets.gaussian_clouds.add(cloud))
+        Ok(assets.gaussian_assets.add(cloud))
     }
 }
 
@@ -251,24 +268,112 @@ struct WebPointerLock {
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebStreamKind {
+    PlayCanvas,
+    Mgs,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebStreamKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlayCanvas => "playcanvas",
+            Self::Mgs => "mgs",
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 struct WebStreamObservation {
+    #[serde(skip)]
+    kind: WebStreamKind,
+    transport: Option<&'static str>,
     cache_revision: u64,
     coarse_ready: bool,
-    requested: u32,
-    queued: u32,
-    loading: u32,
-    ready: u32,
-    failed: u32,
+    requested: u64,
+    queued: u64,
+    loading: u64,
+    ready: u64,
+    failed: u64,
     retries: u64,
     cache_bytes: u64,
     evictions: u64,
+    decoded_cache_bytes: Option<u64>,
+    packed_metadata_bytes: Option<u64>,
+    full_response_cache_bytes: Option<u64>,
+    full_response_evictions: Option<u64>,
+    pending: bool,
     settled: bool,
+    demand_epoch: Option<u64>,
+    latest_requested_epoch: Option<u64>,
+    target_epoch: Option<u64>,
+    target_pages: Option<u64>,
+    range_requests: Option<u64>,
+    range_fetch_wall_time_ns: Option<u64>,
+    range_failures: Option<u64>,
+    full_response_fallbacks: Option<u64>,
+    resource_fetches: Option<u64>,
+    resource_fetch_wall_time_ns: Option<u64>,
+    resource_bytes: Option<u64>,
+    decoded_resource_bytes: Option<u64>,
+    resource_failures: Option<u64>,
+    hash_failures: Option<u64>,
+    decompression_failures: Option<u64>,
+    decode_failures: Option<u64>,
+    decoded_pages: Option<u64>,
+    page_decode_wall_time_ns: Option<u64>,
+    ready_myth_packed_pages: Option<u64>,
+    ready_block_position_q16_pages: Option<u64>,
+    ready_codebook_q16_pages: Option<u64>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebStreamObservation {
+    fn materially_matches(self, other: Self) -> bool {
+        self.kind == other.kind
+            && self.transport == other.transport
+            && self.cache_revision == other.cache_revision
+            && self.coarse_ready == other.coarse_ready
+            && self.requested == other.requested
+            && self.queued == other.queued
+            && self.loading == other.loading
+            && self.ready == other.ready
+            && self.failed == other.failed
+            && self.retries == other.retries
+            && self.cache_bytes == other.cache_bytes
+            && self.evictions == other.evictions
+            && self.decoded_cache_bytes == other.decoded_cache_bytes
+            && self.packed_metadata_bytes == other.packed_metadata_bytes
+            && self.full_response_cache_bytes == other.full_response_cache_bytes
+            && self.full_response_evictions == other.full_response_evictions
+            && self.pending == other.pending
+            && self.settled == other.settled
+            && self.target_pages == other.target_pages
+            && self.range_requests == other.range_requests
+            && self.range_fetch_wall_time_ns == other.range_fetch_wall_time_ns
+            && self.range_failures == other.range_failures
+            && self.full_response_fallbacks == other.full_response_fallbacks
+            && self.resource_fetches == other.resource_fetches
+            && self.resource_fetch_wall_time_ns == other.resource_fetch_wall_time_ns
+            && self.resource_bytes == other.resource_bytes
+            && self.decoded_resource_bytes == other.decoded_resource_bytes
+            && self.resource_failures == other.resource_failures
+            && self.hash_failures == other.hash_failures
+            && self.decompression_failures == other.decompression_failures
+            && self.decode_failures == other.decode_failures
+            && self.decoded_pages == other.decoded_pages
+            && self.page_decode_wall_time_ns == other.page_decode_wall_time_ns
+            && self.ready_myth_packed_pages == other.ready_myth_packed_pages
+            && self.ready_block_position_q16_pages == other.ready_block_position_q16_pages
+            && self.ready_codebook_q16_pages == other.ready_codebook_q16_pages
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Copy)]
 struct WebGpuReadyGate {
-    handle: GaussianCloudHandle,
+    handle: GaussianAssetHandle,
     baseline_submitted_frame: Option<u64>,
     emitted: bool,
 }
@@ -349,7 +454,7 @@ impl Drop for WebPointerLock {
 struct PendingCloud {
     request_id: u64,
     name: String,
-    handle: GaussianCloudHandle,
+    handle: GaussianAssetHandle,
 }
 
 #[derive(Clone)]
@@ -357,6 +462,20 @@ struct PendingVoxel {
     request: VoxelRequest,
     name: String,
     handle: VoxelCollisionHandle,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CameraProjectionSnapshot {
+    Perspective { vertical_fov_degrees: f32 },
+    Orthographic { vertical_half_size: f32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CameraSnapshot {
+    position: Vec3,
+    rotation: Quat,
+    projection: CameraProjectionSnapshot,
+    focus: Vec3,
 }
 
 enum ViewerEvent {
@@ -373,19 +492,30 @@ enum ViewerEvent {
         data: Vec<u8>,
         spz_untagged_source_frame: SpzUntaggedSourceFrame,
     },
-    #[cfg(target_arch = "wasm32")]
     CloudQueued {
         request_id: u64,
         name: String,
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
     },
-    #[cfg(target_arch = "wasm32")]
     CloudLoadError {
         request_id: u64,
         error: String,
     },
     CloudCancelled {
         request_id: u64,
+    },
+    PackageLoaded {
+        request_id: u64,
+        name: String,
+        package: GaussianPackageAsset,
+    },
+    PackageLoadError {
+        request_id: u64,
+        error: String,
+    },
+    ViewHandoffSaveFinished {
+        message: String,
+        error: bool,
     },
     #[cfg(not(target_arch = "wasm32"))]
     VoxelPathSelected {
@@ -421,7 +551,7 @@ struct GaussianSplattingDemo {
     runtime_preset: GaussianRuntimePreset,
     spz_untagged_source_frame: SpzUntaggedSourceFrame,
     cloud_node: NodeHandle,
-    active_cloud: GaussianCloudHandle,
+    active_cloud: GaussianAssetHandle,
     event_tx: Sender<ViewerEvent>,
     event_rx: Receiver<ViewerEvent>,
     request_serial: u64,
@@ -432,8 +562,13 @@ struct GaussianSplattingDemo {
     cloud_loading_state: LoadingState,
     pending_voxel: Option<PendingVoxel>,
     voxel_collision: Option<VoxelCollisionHandle>,
+    package_collision_to_world: Option<Affine3A>,
     current_voxel_name: Option<String>,
     voxel_loading_state: LoadingState,
+    active_package: Option<GaussianPackageAsset>,
+    deferred_cloud_releases: Vec<GaussianAssetHandle>,
+    deferred_package_releases: Vec<GaussianPackageAsset>,
+    package_feedback: Option<String>,
     navigation_mode: NavigationMode,
     walk_interaction: WalkInteractionMode,
     walk_controls: Option<WalkControls>,
@@ -456,7 +591,7 @@ struct GaussianSplattingDemo {
     #[cfg(target_arch = "wasm32")]
     web_voxel_source: Option<String>,
     #[cfg(target_arch = "wasm32")]
-    web_stream_handle: Option<GaussianCloudHandle>,
+    web_stream_handle: Option<GaussianAssetHandle>,
     #[cfg(target_arch = "wasm32")]
     web_stream_observation: Option<WebStreamObservation>,
     #[cfg(target_arch = "wasm32")]
@@ -497,31 +632,51 @@ impl AppHandler for GaussianSplattingDemo {
             |launch| launch.spz_frame,
         );
         #[cfg(target_arch = "wasm32")]
-        let initial_web_cloud = initial_web_launch
+        let initial_web_content = initial_web_launch
             .as_ref()
             .ok()
-            .and_then(|launch| launch.content.clone())
-            .and_then(|content| CloudFormat::from_name(&content).map(|format| (content, format)));
+            .and_then(|launch| launch.content.clone());
         #[cfg(target_arch = "wasm32")]
-        let (initial_cloud_source, initial_cloud_name, cloud_handle) =
-            if let Some((content, format)) = initial_web_cloud {
+        let (initial_cloud_source, initial_cloud_name, asset_handle, initial_cloud_pending) =
+            if let Some(content) = initial_web_content {
                 let name = source_filename(&content).to_string();
-                let handle = format.load_from_source(
-                    &engine.assets,
-                    content.clone(),
-                    initial_spz_untagged_source_frame,
-                );
-                (content, name, handle)
+                if let Some(format) = CloudFormat::from_name(&content) {
+                    let handle = format.load_from_source(
+                        &engine.assets,
+                        content.clone(),
+                        initial_spz_untagged_source_frame,
+                    );
+                    (content, name, handle, true)
+                } else {
+                    // Package and MGS bootstrap first resolve an experience or
+                    // stream manifest asynchronously. Keep the scene empty
+                    // until that explicit source is queued instead of
+                    // starting the bundled NPZ as an unrelated fallback.
+                    (content, name, GaussianAssetHandle::default(), false)
+                }
+            } else if initial_web_launch.is_err() {
+                (
+                    default_path.clone(),
+                    DEFAULT_CLOUD_NAME.to_string(),
+                    GaussianAssetHandle::default(),
+                    false,
+                )
             } else {
                 let handle = engine.assets.load_gaussian_npz(default_path.clone());
-                (default_path.clone(), DEFAULT_CLOUD_NAME.to_string(), handle)
+                (
+                    default_path.clone(),
+                    DEFAULT_CLOUD_NAME.to_string(),
+                    handle,
+                    true,
+                )
             };
         #[cfg(not(target_arch = "wasm32"))]
-        let (initial_cloud_name, cloud_handle) = (
+        let (initial_cloud_name, asset_handle, initial_cloud_pending) = (
             DEFAULT_CLOUD_NAME.to_string(),
             engine.assets.load_gaussian_npz(default_path.clone()),
+            true,
         );
-        let cloud_node = scene.add_gaussian_cloud("gaussian_cloud", cloud_handle);
+        let cloud_node = scene.add_gaussian_asset("gaussian_cloud", asset_handle);
 
         let camera_pos = Vec3::new(0.0, 2.0, 2.5);
         let target = Vec3::ZERO;
@@ -546,23 +701,32 @@ impl AppHandler for GaussianSplattingDemo {
             #[cfg(not(target_arch = "wasm32"))]
             spz_untagged_source_frame: SpzUntaggedSourceFrame::default(),
             cloud_node,
-            active_cloud: cloud_handle,
+            active_cloud: asset_handle,
             event_tx,
             event_rx,
             request_serial: 0,
-            cloud_request: Some(0),
+            cloud_request: initial_cloud_pending.then_some(0),
             voxel_request: None,
-            pending_cloud: Some(PendingCloud {
+            pending_cloud: initial_cloud_pending.then(|| PendingCloud {
                 request_id: 0,
                 name: initial_cloud_name.clone(),
-                handle: cloud_handle,
+                handle: asset_handle,
             }),
             current_cloud_name: None,
-            cloud_loading_state: LoadingState::Loading(initial_cloud_name),
+            cloud_loading_state: if initial_cloud_pending {
+                LoadingState::Loading(initial_cloud_name)
+            } else {
+                LoadingState::Idle
+            },
             pending_voxel: None,
             voxel_collision: None,
+            package_collision_to_world: None,
             current_voxel_name: None,
             voxel_loading_state: LoadingState::Idle,
+            active_package: None,
+            deferred_cloud_releases: Vec::new(),
+            deferred_package_releases: Vec::new(),
+            package_feedback: None,
             navigation_mode: NavigationMode::Orbit,
             walk_interaction: WalkInteractionMode::PointAndGo,
             walk_controls: None,
@@ -694,6 +858,11 @@ impl AppHandler for GaussianSplattingDemo {
         );
         #[cfg(target_arch = "wasm32")]
         let web_gpu_stats = gaussian_gpu_stats;
+        #[cfg(target_arch = "wasm32")]
+        let web_adapter_info = engine
+            .renderer
+            .wgpu_ctx()
+            .and_then(|context| context.adapter_info());
         let render_extent = engine.size();
         let click_drag_threshold =
             WALK_CLICK_DRAG_THRESHOLD * render_pixels_per_point(engine, window);
@@ -707,9 +876,9 @@ impl AppHandler for GaussianSplattingDemo {
         let selection_cloud_changed = self.active_cloud != selection_cloud_before_load;
         #[cfg(target_arch = "wasm32")]
         {
-            let cloud = scene.gaussian_cloud(self.cloud_node);
+            let cloud = scene.gaussian_asset(self.cloud_node);
             self.log_web_stream_state(cloud, &engine.assets);
-            self.log_web_gpu_state(cloud, web_gpu_stats.0, web_gpu_stats.1);
+            self.log_web_gpu_state(cloud, web_gpu_stats.0, web_gpu_stats.1, web_adapter_info);
         }
         if self.navigation_invalidated {
             if self.navigation_mode == NavigationMode::Walk {
@@ -724,8 +893,10 @@ impl AppHandler for GaussianSplattingDemo {
         let voxel_asset = self
             .voxel_collision
             .and_then(|handle| engine.assets.voxel_collisions.get(handle));
-        let voxel_to_world = scene.world_transform(self.cloud_node).map(|node_to_world| {
-            node_to_world * playcanvas_voxel_to_gaussian_render_local_transform()
+        let voxel_to_world = self.package_collision_to_world.or_else(|| {
+            scene.world_transform(self.cloud_node).map(|node_to_world| {
+                node_to_world * playcanvas_voxel_to_gaussian_render_local_transform()
+            })
         });
         let walk_query =
             voxel_asset
@@ -1166,6 +1337,7 @@ impl AppHandler for GaussianSplattingDemo {
             self.release_walk_cursor(window);
         }
 
+        let camera_snapshot = self.camera_snapshot(scene);
         if selection_cloud_changed {
             self.cancel_visual_selection(engine, false);
         } else if self.scene_click_mode() != SceneClickMode::VisualSelection {
@@ -1201,6 +1373,7 @@ impl AppHandler for GaussianSplattingDemo {
             engine.renderer.settings(),
             gaussian_gpu_stats.0,
             gaussian_gpu_stats.1,
+            camera_snapshot,
         );
         self.ui_pass.end_frame(winit_window);
         if preset_changed {
@@ -1420,12 +1593,28 @@ impl GaussianSplattingDemo {
                 self.web_content_source.clone_from(&content);
                 let name = source_filename(&content).to_string();
                 let request_id = self.start_cloud_request(assets, name.clone());
-                if let Some(format) = CloudFormat::from_name(&content) {
+                if is_package_name(&content) {
+                    queue_package_source(
+                        content,
+                        name,
+                        assets.clone(),
+                        self.event_tx.clone(),
+                        request_id,
+                    );
+                } else if is_mgs_name(&content) {
+                    queue_mgs_source(
+                        content,
+                        name,
+                        assets.clone(),
+                        self.event_tx.clone(),
+                        request_id,
+                    );
+                } else if let Some(format) = CloudFormat::from_name(&content) {
                     let handle =
                         format.load_from_source(assets, content, self.spz_untagged_source_frame);
                     self.begin_loading_cloud(assets, request_id, name, handle);
                 } else {
-                    let error = "content must end in .npz, .ply, .spz, .sog, or lod-meta.json";
+                    let error = "content must end in .npz, .ply, .spz, .sog, lod-meta.json, .myth-gaussian.json, .mgs, or .myth-gaussian-stream.json";
                     self.log_web_asset_error("cloud", error);
                     self.finish_cloud_failure(assets, request_id, error);
                 }
@@ -1464,7 +1653,7 @@ impl GaussianSplattingDemo {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn log_web_stream_state(&mut self, handle: Option<GaussianCloudHandle>, assets: &AssetServer) {
+    fn log_web_stream_state(&mut self, handle: Option<GaussianAssetHandle>, assets: &AssetServer) {
         if self.web_stream_handle != handle {
             self.web_stream_handle = handle;
             self.web_stream_observation = None;
@@ -1472,50 +1661,163 @@ impl GaussianSplattingDemo {
         let Some(handle) = handle else {
             return;
         };
-        let Some(snapshot) = assets.gaussian_stream_snapshot(handle) else {
+        let observation = if let Some(snapshot) = assets.streamed_sog_snapshot(handle) {
+            let stats = snapshot.stats();
+            let pending = stats.queued != 0 || stats.loading != 0;
+            let settled = snapshot.coarse_ready() && !pending && stats.failed == 0;
+            WebStreamObservation {
+                kind: WebStreamKind::PlayCanvas,
+                transport: None,
+                cache_revision: snapshot.cache_revision(),
+                coarse_ready: snapshot.coarse_ready(),
+                requested: u64::from(stats.requested),
+                queued: u64::from(stats.queued),
+                loading: u64::from(stats.loading),
+                ready: u64::from(stats.ready),
+                failed: u64::from(stats.failed),
+                retries: stats.retries,
+                cache_bytes: stats.cache_bytes,
+                evictions: stats.evictions,
+                decoded_cache_bytes: None,
+                packed_metadata_bytes: None,
+                full_response_cache_bytes: None,
+                full_response_evictions: None,
+                pending,
+                settled,
+                demand_epoch: None,
+                latest_requested_epoch: None,
+                target_epoch: None,
+                target_pages: None,
+                range_requests: None,
+                range_fetch_wall_time_ns: None,
+                range_failures: None,
+                full_response_fallbacks: None,
+                resource_fetches: None,
+                resource_fetch_wall_time_ns: None,
+                resource_bytes: None,
+                decoded_resource_bytes: None,
+                resource_failures: None,
+                hash_failures: None,
+                decompression_failures: None,
+                decode_failures: None,
+                decoded_pages: None,
+                page_decode_wall_time_ns: None,
+                ready_myth_packed_pages: None,
+                ready_block_position_q16_pages: None,
+                ready_codebook_q16_pages: None,
+            }
+        } else if let Some(snapshot) = assets.myth_gaussian_stream_snapshot(handle) {
+            let stats = snapshot.stats();
+            let mut ready_myth_packed_pages = 0_u64;
+            let mut ready_block_position_q16_pages = 0_u64;
+            let mut ready_codebook_q16_pages = 0_u64;
+            for page_id in snapshot.ready_pages() {
+                let page = snapshot
+                    .manifest()
+                    .page(*page_id)
+                    .expect("ready MGS Page ID must resolve in its retained manifest");
+                match page.codec() {
+                    GaussianStreamPageCodec::MythPackedV1 => {
+                        ready_myth_packed_pages += 1;
+                    }
+                    GaussianStreamPageCodec::MythBlockPositionQ16V1 => {
+                        ready_block_position_q16_pages += 1;
+                    }
+                    GaussianStreamPageCodec::MythCodebookQ16V1 => {
+                        ready_codebook_q16_pages += 1;
+                    }
+                }
+            }
+            let has_adaptive_regions =
+                snapshot.manifest().regions().len() > snapshot.always_resident().len();
+            // The bootstrap snapshot may contain only an always-resident environment.
+            // An adaptive stream becomes useful only after its first camera demand
+            // publishes a complete region selection.
+            let coarse_ready = !snapshot.ready_pages().is_empty()
+                && (!has_adaptive_regions || !snapshot.active_adaptive().is_empty());
+            let failed = stats
+                .range_failures
+                .saturating_add(stats.resource_failures)
+                .saturating_add(stats.hash_failures)
+                .saturating_add(stats.decompression_failures)
+                .saturating_add(stats.decode_failures);
+            let pending = snapshot.has_pending_work();
+            // Failure counters are lifetime telemetry: a later demand can retry
+            // successfully, while a currently failed latest epoch remains
+            // observably unsettled in the runtime work state.
+            let settled = coarse_ready && snapshot.is_settled();
+            WebStreamObservation {
+                kind: WebStreamKind::Mgs,
+                transport: Some(match snapshot.transport() {
+                    myth::MythGaussianStreamTransportKind::Loose => "loose",
+                    myth::MythGaussianStreamTransportKind::Packed => "packed",
+                }),
+                cache_revision: snapshot.cache_revision(),
+                coarse_ready,
+                requested: stats.resource_fetches,
+                queued: u64::from(snapshot.queued_demands()),
+                loading: u64::from(pending),
+                ready: u64::try_from(snapshot.ready_pages().len()).unwrap_or(u64::MAX),
+                failed,
+                retries: 0,
+                cache_bytes: stats.cache_bytes,
+                evictions: stats.evictions,
+                decoded_cache_bytes: Some(stats.decoded_cache_bytes),
+                packed_metadata_bytes: Some(stats.packed_metadata_bytes),
+                full_response_cache_bytes: Some(stats.full_response_cache_bytes),
+                full_response_evictions: Some(stats.full_response_evictions),
+                pending,
+                settled,
+                demand_epoch: Some(snapshot.demand_epoch()),
+                latest_requested_epoch: Some(snapshot.latest_requested_epoch()),
+                target_epoch: snapshot.target_epoch(),
+                target_pages: Some(u64::from(snapshot.target_page_count())),
+                range_requests: Some(stats.range_requests),
+                range_fetch_wall_time_ns: Some(stats.range_fetch_wall_time_ns),
+                range_failures: Some(stats.range_failures),
+                full_response_fallbacks: Some(stats.full_response_fallbacks),
+                resource_fetches: Some(stats.resource_fetches),
+                resource_fetch_wall_time_ns: Some(stats.resource_fetch_wall_time_ns),
+                resource_bytes: Some(stats.resource_bytes),
+                decoded_resource_bytes: Some(stats.decoded_resource_bytes),
+                resource_failures: Some(stats.resource_failures),
+                hash_failures: Some(stats.hash_failures),
+                decompression_failures: Some(stats.decompression_failures),
+                decode_failures: Some(stats.decode_failures),
+                decoded_pages: Some(stats.decoded_pages),
+                page_decode_wall_time_ns: Some(stats.page_decode_wall_time_ns),
+                ready_myth_packed_pages: Some(ready_myth_packed_pages),
+                ready_block_position_q16_pages: Some(ready_block_position_q16_pages),
+                ready_codebook_q16_pages: Some(ready_codebook_q16_pages),
+            }
+        } else {
             return;
         };
-        let stats = snapshot.stats();
-        let settled =
-            snapshot.coarse_ready() && stats.queued == 0 && stats.loading == 0 && stats.failed == 0;
-        let observation = WebStreamObservation {
-            cache_revision: snapshot.cache_revision(),
-            coarse_ready: snapshot.coarse_ready(),
-            requested: stats.requested,
-            queued: stats.queued,
-            loading: stats.loading,
-            ready: stats.ready,
-            failed: stats.failed,
-            retries: stats.retries,
-            cache_bytes: stats.cache_bytes,
-            evictions: stats.evictions,
-            settled,
-        };
-        if self.web_stream_observation == Some(observation) {
+        let previous = self.web_stream_observation.replace(observation);
+        // The renderer intentionally advances the MGS demand epoch every frame,
+        // even when the selected regions are unchanged. Keep the newest epoch
+        // available for the next material transition without spamming console
+        // telemetry for epoch-only updates.
+        if previous.is_some_and(|value| observation.materially_matches(value)) {
             return;
         }
 
-        let previous = self.web_stream_observation.replace(observation);
         let content = web_source_display(&self.web_content_source);
-        log::info!(
-            "GAUSSIAN_WEB_VIEWER {}",
-            serde_json::json!({
-                "version": 1,
-                "event": "stream_stats",
-                "content": content,
-                "cache_revision": observation.cache_revision,
-                "coarse_ready": observation.coarse_ready,
-                "settled": observation.settled,
-                "requested": observation.requested,
-                "queued": observation.queued,
-                "loading": observation.loading,
-                "ready": observation.ready,
-                "failed": observation.failed,
-                "retries": observation.retries,
-                "cache_bytes": observation.cache_bytes,
-                "evictions": observation.evictions,
-            })
-        );
+        let mut stream_stats =
+            serde_json::to_value(observation).expect("web stream observation must serialize");
+        {
+            let stream_stats = stream_stats
+                .as_object_mut()
+                .expect("web stream observation must serialize as an object");
+            stream_stats.insert("version".to_string(), serde_json::json!(1));
+            stream_stats.insert("event".to_string(), serde_json::json!("stream_stats"));
+            stream_stats.insert("content".to_string(), serde_json::json!(content));
+            stream_stats.insert(
+                "stream_kind".to_string(),
+                serde_json::json!(observation.kind.as_str()),
+            );
+        }
+        log::info!("GAUSSIAN_WEB_VIEWER {stream_stats}");
         if observation.coarse_ready && !previous.is_some_and(|value| value.coarse_ready) {
             let content = web_source_display(&self.web_content_source);
             log::info!(
@@ -1524,7 +1826,15 @@ impl GaussianSplattingDemo {
                     "version": 1,
                     "event": "coarse_ready",
                     "content": content,
+                    "stream_kind": observation.kind.as_str(),
+                    "transport": observation.transport,
                     "cache_revision": observation.cache_revision,
+                    "ready": observation.ready,
+                    "cache_bytes": observation.cache_bytes,
+                    "decoded_cache_bytes": observation.decoded_cache_bytes,
+                    "packed_metadata_bytes": observation.packed_metadata_bytes,
+                    "full_response_cache_bytes": observation.full_response_cache_bytes,
+                    "full_response_evictions": observation.full_response_evictions,
                 })
             );
         }
@@ -1536,10 +1846,19 @@ impl GaussianSplattingDemo {
                     "version": 1,
                     "event": "settled",
                     "content": content,
+                    "stream_kind": observation.kind.as_str(),
+                    "transport": observation.transport,
                     "cache_revision": observation.cache_revision,
                     "ready": observation.ready,
                     "failed": observation.failed,
                     "cache_bytes": observation.cache_bytes,
+                    "decoded_cache_bytes": observation.decoded_cache_bytes,
+                    "packed_metadata_bytes": observation.packed_metadata_bytes,
+                    "full_response_cache_bytes": observation.full_response_cache_bytes,
+                    "full_response_evictions": observation.full_response_evictions,
+                    "pending": observation.pending,
+                    "demand_epoch": observation.demand_epoch,
+                    "latest_requested_epoch": observation.latest_requested_epoch,
                 })
             );
         }
@@ -1548,9 +1867,10 @@ impl GaussianSplattingDemo {
     #[cfg(target_arch = "wasm32")]
     fn log_web_gpu_state(
         &mut self,
-        handle: Option<GaussianCloudHandle>,
+        handle: Option<GaussianAssetHandle>,
         residency: Option<myth::GaussianResidencyStats>,
         workset: Option<myth::GaussianWorksetStats>,
+        adapter: Option<&wgpu::AdapterInfo>,
     ) {
         let Some(handle) = handle else {
             self.web_gpu_ready_gate = None;
@@ -1576,6 +1896,9 @@ impl GaussianSplattingDemo {
             return;
         }
         let (Some(residency), Some(workset)) = (residency, workset) else {
+            return;
+        };
+        let Some(adapter) = adapter else {
             return;
         };
         if residency.submitted_frame() != workset.submitted_frame()
@@ -1611,6 +1934,15 @@ impl GaussianSplattingDemo {
                 "worksets": workset.workset_count(),
                 "candidate_splats": workset.candidate_splats(),
                 "selected_splats": workset.selected_splats(),
+                "adapter": {
+                    "name": adapter.name,
+                    "vendor": adapter.vendor,
+                    "device": adapter.device,
+                    "device_type": format!("{:?}", adapter.device_type),
+                    "driver": adapter.driver,
+                    "driver_info": adapter.driver_info,
+                    "backend": format!("{:?}", adapter.backend),
+                },
             })
         );
     }
@@ -1689,7 +2021,7 @@ impl GaussianSplattingDemo {
         if let Some(pending) = self.pending_cloud.take()
             && (!retain_active || pending.handle != self.active_cloud)
         {
-            assets.gaussian_clouds.remove(pending.handle);
+            assets.gaussian_assets.remove(pending.handle);
         }
     }
 
@@ -1734,15 +2066,25 @@ impl GaussianSplattingDemo {
         assets: &AssetServer,
         request_id: u64,
         name: String,
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
     ) {
         if self.cloud_request != Some(request_id) {
             let retained_by_current_request = self
                 .pending_cloud
                 .as_ref()
                 .is_some_and(|pending| pending.handle == handle);
-            if handle != self.active_cloud && !retained_by_current_request {
-                assets.gaussian_clouds.remove(handle);
+            if handle == self.active_cloud || retained_by_current_request {
+                return;
+            }
+            if self.cloud_request.is_some() {
+                // The winning request may not have published its deterministic
+                // MGS/SSOG handle yet. Deleting a stale completion now could
+                // invalidate the slot that request is concurrently awaiting.
+                if !self.deferred_cloud_releases.contains(&handle) {
+                    self.deferred_cloud_releases.push(handle);
+                }
+            } else {
+                assets.gaussian_assets.remove(handle);
             }
             return;
         }
@@ -1784,7 +2126,7 @@ impl GaussianSplattingDemo {
             return;
         }
         self.cloud_request = None;
-        let retain_loaded_active = assets.gaussian_clouds.get(self.active_cloud).is_some();
+        let retain_loaded_active = assets.gaussian_assets.get(self.active_cloud).is_some();
         self.discard_pending_cloud(assets, retain_loaded_active);
         self.cloud_loading_state = LoadingState::Error(error.to_string());
 
@@ -1795,7 +2137,7 @@ impl GaussianSplattingDemo {
             self.voxel_request = None;
             self.discard_pending_voxel(assets, true);
             self.voxel_loading_state = LoadingState::Error(format!(
-                "Collision was not activated because its Gaussian cloud failed: {error}"
+                "Collision was not activated because its Gaussian asset failed: {error}"
             ));
         }
     }
@@ -1831,7 +2173,23 @@ impl GaussianSplattingDemo {
                 } => {
                     if self.cloud_request == Some(request_id) {
                         let name = display_name_from_path(&path);
-                        if let Some(format) = CloudFormat::from_path(&path) {
+                        if is_package_name(&name) {
+                            queue_package_source(
+                                path.to_string_lossy().into_owned(),
+                                name,
+                                assets.clone(),
+                                self.event_tx.clone(),
+                                request_id,
+                            );
+                        } else if is_mgs_name(&name) {
+                            queue_mgs_source(
+                                path.to_string_lossy().into_owned(),
+                                name,
+                                assets.clone(),
+                                self.event_tx.clone(),
+                                request_id,
+                            );
+                        } else if let Some(format) = CloudFormat::from_path(&path) {
                             let handle = format.load_from_source(
                                 assets,
                                 path.to_string_lossy().into_owned(),
@@ -1867,7 +2225,6 @@ impl GaussianSplattingDemo {
                         });
                     }
                 }
-                #[cfg(target_arch = "wasm32")]
                 ViewerEvent::CloudQueued {
                     request_id,
                     name,
@@ -1875,7 +2232,6 @@ impl GaussianSplattingDemo {
                 } => {
                     self.begin_loading_cloud(assets, request_id, name, handle);
                 }
-                #[cfg(target_arch = "wasm32")]
                 ViewerEvent::CloudLoadError { request_id, error } => {
                     if self.cloud_request == Some(request_id) {
                         self.log_asset_diagnostic(&error);
@@ -1893,6 +2249,77 @@ impl GaussianSplattingDemo {
                         );
                         self.cloud_loading_state = LoadingState::Idle;
                     }
+                }
+                ViewerEvent::PackageLoaded {
+                    request_id,
+                    name,
+                    package,
+                } => {
+                    if self.cloud_request == Some(request_id) {
+                        #[cfg(target_arch = "wasm32")]
+                        let package_handle = package.visual();
+                        self.cloud_request = None;
+                        self.cloud_loading_state = LoadingState::Idle;
+                        self.apply_loaded_package(scene, assets, name, package);
+                        #[cfg(target_arch = "wasm32")]
+                        if let Some(asset) = assets.gaussian_assets.get(package_handle) {
+                            let provenance = self
+                                .active_package
+                                .as_ref()
+                                .and_then(|package| package.document().provenance());
+                            let content = web_source_display(&self.web_content_source);
+                            let playcanvas_streamed =
+                                assets.streamed_sog_snapshot(package_handle).is_some();
+                            let myth_streamed = assets
+                                .myth_gaussian_stream_snapshot(package_handle)
+                                .is_some();
+                            log::info!(
+                                "GAUSSIAN_WEB_VIEWER {}",
+                                serde_json::json!({
+                                    "version": 1,
+                                    "event": "cloud_ready",
+                                    "content": content,
+                                    "package": true,
+                                    "streamed": playcanvas_streamed || myth_streamed,
+                                    "mgs": myth_streamed,
+                                    "points": asset.num_points(),
+                                    "package_recipe_sha256": provenance.map(|value| {
+                                        value.package_build_key().package_recipe_sha256()
+                                    }),
+                                    "visual_build_key_sha256": provenance.map(|value| {
+                                        value.visual_build_key().sha256()
+                                    }),
+                                    "package_build_key_sha256": provenance.map(|value| {
+                                        value.package_build_key().sha256()
+                                    }),
+                                })
+                            );
+                        }
+                    } else if self.cloud_request.is_some() {
+                        // A newer request may be resolving the same deduplicated
+                        // streamed visual. Keep this stale package alive until
+                        // that request settles, then release only resources not
+                        // claimed by the resulting active package/cloud.
+                        self.deferred_package_releases.push(package);
+                    } else {
+                        self.release_unclaimed_package(assets, &package);
+                    }
+                }
+                ViewerEvent::PackageLoadError { request_id, error } => {
+                    if self.cloud_request == Some(request_id) {
+                        self.log_asset_diagnostic(&error);
+                        #[cfg(target_arch = "wasm32")]
+                        self.log_web_asset_error("cloud", &error);
+                        self.finish_cloud_failure(assets, request_id, &error);
+                    }
+                }
+                ViewerEvent::ViewHandoffSaveFinished { message, error } => {
+                    if error {
+                        log::error!("{message}");
+                    } else {
+                        log::info!("{message}");
+                    }
+                    self.package_feedback = Some(message);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 ViewerEvent::VoxelPathSelected { request, path } => {
@@ -1955,7 +2382,7 @@ impl GaussianSplattingDemo {
         }
 
         if let Some(pending) = self.pending_cloud.clone() {
-            if let Some(asset) = assets.gaussian_clouds.get(pending.handle) {
+            if let Some(asset) = assets.gaussian_assets.get(pending.handle) {
                 self.pending_cloud = None;
                 self.cloud_request = None;
                 self.cloud_loading_state = LoadingState::Idle;
@@ -1963,18 +2390,24 @@ impl GaussianSplattingDemo {
                 #[cfg(target_arch = "wasm32")]
                 {
                     let content = web_source_display(&self.web_content_source);
+                    let playcanvas_streamed =
+                        assets.streamed_sog_snapshot(pending.handle).is_some();
+                    let myth_streamed = assets
+                        .myth_gaussian_stream_snapshot(pending.handle)
+                        .is_some();
                     log::info!(
                         "GAUSSIAN_WEB_VIEWER {}",
                         serde_json::json!({
                             "version": 1,
                             "event": "cloud_ready",
                             "content": content,
-                            "streamed": assets.gaussian_stream_snapshot(pending.handle).is_some(),
+                            "streamed": playcanvas_streamed || myth_streamed,
+                            "mgs": myth_streamed,
                             "points": asset.num_points(),
                         })
                     );
                 }
-            } else if let Some(error) = assets.gaussian_clouds.get_error(pending.handle) {
+            } else if let Some(error) = assets.gaussian_assets.get_error(pending.handle) {
                 let error = format!("Failed to load '{}': {error}", pending.name);
                 self.log_asset_diagnostic(&error);
                 #[cfg(target_arch = "wasm32")]
@@ -1990,6 +2423,7 @@ impl GaussianSplattingDemo {
                 self.pending_voxel = None;
                 self.voxel_request = None;
                 let previous = self.voxel_collision.replace(pending.handle);
+                self.package_collision_to_world = None;
                 let collision_changed = previous != Some(pending.handle);
                 if let Some(previous) = previous
                     && collision_changed
@@ -2040,6 +2474,9 @@ impl GaussianSplattingDemo {
                 self.finish_voxel_failure(assets, pending.request, error);
             }
         }
+
+        self.release_deferred_clouds_if_idle(assets);
+        self.release_deferred_packages_if_idle(assets);
     }
 
     fn apply_loaded_cloud(
@@ -2047,14 +2484,32 @@ impl GaussianSplattingDemo {
         scene: &mut Scene,
         assets: &AssetServer,
         name: String,
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
         asset: &GaussianAsset,
     ) {
-        scene.set_gaussian_cloud(self.cloud_node, handle);
+        self.apply_loaded_cloud_internal(scene, assets, name, handle, asset, None);
+    }
+
+    fn apply_loaded_cloud_internal(
+        &mut self,
+        scene: &mut Scene,
+        assets: &AssetServer,
+        name: String,
+        handle: GaussianAssetHandle,
+        asset: &GaussianAsset,
+        replacement_package: Option<&GaussianPackageAsset>,
+    ) {
+        self.clear_active_package(assets, replacement_package);
+        scene
+            .edit_node(self.cloud_node)
+            .set_position_vec(Vec3::ZERO)
+            .set_rotation(Quat::IDENTITY)
+            .set_scale_xyz(1.0, 1.0, 1.0);
+        scene.set_gaussian_asset(self.cloud_node, handle);
         let previous_cloud = std::mem::replace(&mut self.active_cloud, handle);
         let cloud_changed = previous_cloud != handle;
         if cloud_changed {
-            assets.gaussian_clouds.remove(previous_cloud);
+            assets.gaussian_assets.remove(previous_cloud);
         }
         let target = asset.source_to_render_local_point(asset.center());
         let radius = asset.scene_extent().max(0.1);
@@ -2065,6 +2520,10 @@ impl GaussianSplattingDemo {
                 .set_position(camera_position.x, camera_position.y, camera_position.z)
                 .look_at(target);
             self.controls = OrbitControls::new(camera_position, target);
+            let _ = scene.edit_main_camera_bundle(|_, camera| {
+                camera.set_projection_type(ProjectionType::Perspective);
+                camera.set_fov(self.orbit_fov);
+            });
         }
         self.current_cloud_name = Some(name);
 
@@ -2110,6 +2569,237 @@ impl GaussianSplattingDemo {
                 "Cloud changed; Free Flight remains available. Load its matching .voxel sidecar only for collision and Point-and-Go."
                     .into(),
             );
+        }
+    }
+
+    fn apply_loaded_package(
+        &mut self,
+        scene: &mut Scene,
+        assets: &AssetServer,
+        name: String,
+        package: GaussianPackageAsset,
+    ) {
+        let handle = package.visual();
+        let Some(asset) = assets.gaussian_assets.get(handle) else {
+            let error =
+                format!("Gaussian package '{name}' completed without a resident visual asset");
+            self.release_unclaimed_package(assets, &package);
+            self.cloud_loading_state = LoadingState::Error(error.clone());
+            self.package_feedback = Some(error);
+            return;
+        };
+
+        self.apply_loaded_cloud_internal(scene, assets, name, handle, &asset, Some(&package));
+
+        let visual_to_package =
+            package_transform_affine(package.document().content().resource_to_package());
+        apply_node_package_transform(
+            scene,
+            self.cloud_node,
+            package.document().content().resource_to_package(),
+        );
+
+        let target =
+            visual_to_package.transform_point3(asset.source_to_render_local_point(asset.center()));
+        let scale = Vec3::from_array(package.document().content().resource_to_package().scale())
+            .max_element();
+        let radius = (asset.scene_extent() * scale).max(0.1);
+        let fallback_position = target + Vec3::new(0.0, radius * 0.15, radius * 2.8);
+        let default_view = package.document().default_view_id().and_then(|id| {
+            package
+                .document()
+                .views()
+                .iter()
+                .find(|view| view.id() == id)
+        });
+        if let Some(view) = default_view {
+            self.apply_package_view(scene, view);
+        } else {
+            self.frame_package_fallback(scene, fallback_position, target);
+        }
+        if self.navigation_mode == NavigationMode::Walk
+            && let Some((transform, _)) = scene.main_camera_bundle()
+        {
+            let position = transform.position;
+            let target = position + transform.rotation * Vec3::NEG_Z;
+            self.walk_controls = Some(WalkControls::new_free_flight(position, target));
+            self.enter_point_and_go();
+        }
+
+        let package_collision_handle = package
+            .collision()
+            .map(myth::GaussianPackageCollisionBinding::handle);
+        if let Some(previous) = self.voxel_collision.take()
+            && package_collision_handle != Some(previous)
+        {
+            assets.voxel_collisions.remove(previous);
+            self.invalidate_navigation();
+        }
+        if let Some(binding) = package.collision() {
+            self.voxel_collision = Some(binding.handle());
+            self.package_collision_to_world =
+                Some(package_transform_affine(binding.resource_to_package()));
+            let label = package
+                .document()
+                .companions()
+                .iter()
+                .find(|companion| companion.kind() == myth::GaussianPackageCompanionKind::Collision)
+                .and_then(|companion| package.document().resource(companion.resource()))
+                .map_or_else(
+                    || "package collision".to_string(),
+                    |resource| resource.uri().to_string(),
+                );
+            self.current_voxel_name = Some(label);
+            self.voxel_loading_state = LoadingState::Idle;
+            self.walk_feedback = Some(
+                "Package collision is ready; format canonicalization and its authored resourceToPackage transform are both active."
+                    .to_string(),
+            );
+        } else {
+            self.package_collision_to_world = None;
+            self.current_voxel_name = None;
+            self.voxel_loading_state = LoadingState::Idle;
+            self.walk_feedback =
+                Some("Package has no collision companion; Free Flight remains available.".into());
+        }
+
+        let relighting_note = if package.relighting_proxy().is_some() {
+            " Relighting proxy binding is validated and retained; this viewer does not instantiate it."
+        } else {
+            ""
+        };
+        self.package_feedback = Some(format!(
+            "Loaded Myth Gaussian Package schema {}.{}",
+            package.document().schema_version(),
+            relighting_note
+        ));
+        self.active_package = Some(package);
+    }
+
+    fn apply_package_view(&mut self, scene: &mut Scene, view: &GaussianPackageView) {
+        let position = Vec3::from_array(view.position());
+        let rotation = Quat::from_array(view.rotation());
+        let focus = view
+            .focus()
+            .map_or(position + rotation * Vec3::NEG_Z, Vec3::from_array);
+        if let Some(camera_node) = scene.active_camera {
+            scene
+                .edit_node(camera_node)
+                .set_position_vec(position)
+                .set_rotation(rotation);
+            let _ = scene.edit_main_camera_bundle(|_, camera| match view.projection() {
+                GaussianPackageProjection::Perspective {
+                    vertical_fov_degrees,
+                } => {
+                    camera.set_projection_type(ProjectionType::Perspective);
+                    camera.set_fov_degrees(vertical_fov_degrees);
+                    self.orbit_fov = vertical_fov_degrees.to_radians();
+                }
+                GaussianPackageProjection::Orthographic { vertical_half_size } => {
+                    camera.set_projection_type(ProjectionType::Orthographic);
+                    camera.set_ortho_size(vertical_half_size);
+                }
+            });
+            self.controls = OrbitControls::new(position, focus);
+        }
+    }
+
+    fn frame_package_fallback(&mut self, scene: &mut Scene, position: Vec3, target: Vec3) {
+        if let Some(camera_node) = scene.active_camera {
+            scene
+                .edit_node(camera_node)
+                .set_position_vec(position)
+                .look_at(target);
+            let _ = scene.edit_main_camera_bundle(|_, camera| {
+                camera.set_projection_type(ProjectionType::Perspective);
+                camera.set_fov(self.orbit_fov);
+            });
+            self.controls = OrbitControls::new(position, target);
+        }
+    }
+
+    fn clear_active_package(
+        &mut self,
+        assets: &AssetServer,
+        replacement: Option<&GaussianPackageAsset>,
+    ) {
+        let Some(previous) = self.active_package.take() else {
+            self.package_collision_to_world = None;
+            return;
+        };
+        let keep_collision = replacement.and_then(GaussianPackageAsset::collision);
+        let keep_collision_handle =
+            keep_collision.map(myth::GaussianPackageCollisionBinding::handle);
+        let active_collision = self.voxel_collision.take();
+        if let Some(handle) = active_collision
+            && keep_collision_handle != Some(handle)
+        {
+            assets.voxel_collisions.remove(handle);
+        }
+        if let Some(binding) = previous.collision()
+            && active_collision != Some(binding.handle())
+            && keep_collision_handle != Some(binding.handle())
+        {
+            assets.voxel_collisions.remove(binding.handle());
+        }
+        let keep_proxy = replacement.and_then(GaussianPackageAsset::relighting_proxy);
+        if let Some(binding) = previous.relighting_proxy()
+            && keep_proxy.map(myth::GaussianPackageRelightingBinding::handle)
+                != Some(binding.handle())
+        {
+            assets.prefabs.remove(binding.handle());
+        }
+        self.current_voxel_name = None;
+        self.package_collision_to_world = None;
+    }
+
+    fn release_unclaimed_package(&self, assets: &AssetServer, package: &GaussianPackageAsset) {
+        if package.visual() != self.active_cloud {
+            assets.gaussian_assets.remove(package.visual());
+        }
+        if let Some(binding) = package.collision()
+            && Some(binding.handle()) != self.voxel_collision
+        {
+            assets.voxel_collisions.remove(binding.handle());
+        }
+        if let Some(binding) = package.relighting_proxy()
+            && self
+                .active_package
+                .as_ref()
+                .and_then(GaussianPackageAsset::relighting_proxy)
+                .map(myth::GaussianPackageRelightingBinding::handle)
+                != Some(binding.handle())
+        {
+            assets.prefabs.remove(binding.handle());
+        }
+    }
+
+    fn release_deferred_clouds_if_idle(&mut self, assets: &AssetServer) {
+        if self.cloud_request.is_some() || self.deferred_cloud_releases.is_empty() {
+            return;
+        }
+
+        let pending = self.pending_cloud.as_ref().map(|pending| pending.handle);
+        let handles = std::mem::take(&mut self.deferred_cloud_releases);
+        for handle in handles {
+            if handle != self.active_cloud && Some(handle) != pending {
+                assets.gaussian_assets.remove(handle);
+            }
+        }
+    }
+
+    fn release_deferred_packages_if_idle(&mut self, assets: &AssetServer) {
+        if self.cloud_request.is_some() || self.deferred_package_releases.is_empty() {
+            return;
+        }
+
+        // `cloud_request == None` is the transaction boundary: the winning
+        // request has either installed its resources as active or failed. The
+        // existing unclaimed-resource policy can now distinguish shared active
+        // handles from resources owned only by stale completions.
+        let packages = std::mem::take(&mut self.deferred_package_releases);
+        for package in packages {
+            self.release_unclaimed_package(assets, &package);
         }
     }
 
@@ -2555,7 +3245,7 @@ impl GaussianSplattingDemo {
 
     fn walk_unavailable_message(&self) -> String {
         if self.cloud_request.is_some() {
-            "Collision entry is paused while the Gaussian cloud is loading; Free Flight remains available."
+            "Collision entry is paused while the Gaussian asset is loading; Free Flight remains available."
                 .to_string()
         } else if self.voxel_request.is_some() {
             "Walk collision is still loading; Free Flight remains available.".to_string()
@@ -2577,11 +3267,110 @@ impl GaussianSplattingDemo {
         if let Some(handle) = self.voxel_collision.take() {
             assets.voxel_collisions.remove(handle);
         }
+        self.package_collision_to_world = None;
         self.current_voxel_name = None;
         self.voxel_loading_state = LoadingState::Idle;
         self.walk_ready = false;
         self.collision_transform_error = None;
         self.walk_feedback = Some("Collision removed; Free Flight remains available.".to_string());
+    }
+
+    fn camera_snapshot(&self, scene: &Scene) -> Option<CameraSnapshot> {
+        let (transform, camera) = scene.main_camera_bundle()?;
+        let position = transform.position;
+        let rotation = transform.rotation;
+        let focus_distance = (self.controls.target() - position).length().max(1.0);
+        let focus = position + rotation * Vec3::NEG_Z * focus_distance;
+        let projection = match camera.projection_type() {
+            ProjectionType::Perspective => CameraProjectionSnapshot::Perspective {
+                vertical_fov_degrees: camera.fov().to_degrees(),
+            },
+            ProjectionType::Orthographic => CameraProjectionSnapshot::Orthographic {
+                vertical_half_size: camera.ortho_size(),
+            },
+        };
+        Some(CameraSnapshot {
+            position,
+            rotation,
+            projection,
+            focus,
+        })
+    }
+
+    fn export_current_camera_handoff(&mut self, snapshot: CameraSnapshot) {
+        let Some(package) = self.active_package.as_ref() else {
+            self.package_feedback =
+                Some("Load a Myth Gaussian Package before exporting a camera view.".to_string());
+            return;
+        };
+        let projection = match snapshot.projection {
+            CameraProjectionSnapshot::Perspective {
+                vertical_fov_degrees,
+            } => GaussianPackageProjection::perspective(vertical_fov_degrees),
+            CameraProjectionSnapshot::Orthographic { vertical_half_size } => {
+                GaussianPackageProjection::orthographic(vertical_half_size)
+            }
+        };
+        let handoff = projection
+            .and_then(|projection| {
+                let mut view = GaussianPackageView::new(
+                    "viewer-current",
+                    snapshot.position.to_array(),
+                    snapshot.rotation.to_array(),
+                    projection,
+                )?;
+                view.set_label(Some("Viewer Current Camera".to_string()))?;
+                view.set_focus(Some(snapshot.focus.to_array()))?;
+                GaussianPackageViewHandoff::from_package(package.document(), view)
+            })
+            .and_then(|handoff| handoff.to_json_pretty());
+        let json = match handoff {
+            Ok(json) => json,
+            Err(error) => {
+                self.package_feedback = Some(format!(
+                    "Could not capture the current camera for authoring: {error}"
+                ));
+                return;
+            }
+        };
+
+        let tx = self.event_tx.clone();
+        self.package_feedback =
+            Some("Choose where to save the camera-view authoring handoff.".to_string());
+        execute_future(async move {
+            let target = rfd::AsyncFileDialog::new()
+                .add_filter("Myth Gaussian Camera View", &["json"])
+                .set_file_name(format!(
+                    "viewer-current{GAUSSIAN_PACKAGE_VIEW_HANDOFF_FILE_SUFFIX}"
+                ))
+                .save_file()
+                .await;
+            let Some(target) = target else {
+                let _ = tx.send(ViewerEvent::ViewHandoffSaveFinished {
+                    message: "Camera-view handoff export was cancelled.".to_string(),
+                    error: false,
+                });
+                return;
+            };
+            let (message, error) = match target.write(json.as_bytes()).await {
+                Ok(()) => (
+                    format!(
+                        "Saved camera-view handoff '{}'. Apply it with `myth-3dgs build view \
+                         upsert <recipe> <handoff> --output <new-recipe> --set-default`.",
+                        target.file_name()
+                    ),
+                    false,
+                ),
+                Err(error) => (
+                    format!(
+                        "Failed to save camera-view handoff '{}': {error}",
+                        target.file_name()
+                    ),
+                    true,
+                ),
+            };
+            let _ = tx.send(ViewerEvent::ViewHandoffSaveFinished { message, error });
+        });
     }
 
     fn render_ui(
@@ -2591,12 +3380,17 @@ impl GaussianSplattingDemo {
         renderer_settings: &RendererSettings,
         residency_stats: Option<GaussianResidencyStats>,
         workset_stats: Option<GaussianWorksetStats>,
+        camera_snapshot: Option<CameraSnapshot>,
     ) -> bool {
         let previous_preset = self.runtime_preset;
         let residency = renderer_settings.gaussian_residency;
         let workset = renderer_settings.gaussian_workset;
-        let streaming = renderer_settings.gaussian_streaming;
-        let asset_stream = assets.gaussian_stream_policy();
+        let lod = renderer_settings.gaussian_lod;
+        let streaming_resources = assets.gaussian_streaming_resource_policy();
+        let view_handoff_available = self
+            .active_package
+            .as_ref()
+            .is_some_and(|package| package.document().provenance().is_some());
         let available = ctx.content_rect().size();
         let panel_width = (available.x - 20.0).clamp(160.0, 390.0);
         let panel_height = (available.y - 20.0).max(120.0);
@@ -2608,7 +3402,7 @@ impl GaussianSplattingDemo {
             .max_height(panel_height)
             .vscroll(true)
             .show(ctx, |ui| {
-                ui.label("Bundled startup cloud: examples/assets/3dgs/point_cloud.npz");
+                ui.label("Bundled startup asset: examples/assets/3dgs/point_cloud.npz");
                 let previous_spz_frame = self.spz_untagged_source_frame;
                 egui::ComboBox::from_label("Untagged SPZ source frame")
                     .selected_text(match self.spz_untagged_source_frame {
@@ -2640,7 +3434,57 @@ impl GaussianSplattingDemo {
                     self.open_cloud_file(assets);
                 }
                 Self::render_loading_state(ui, "Cloud", &self.cloud_loading_state);
-                ui.label(format!("Current cloud: {}", self.display_name()));
+                ui.label(format!("Current asset: {}", self.display_name()));
+                if let Some(snapshot) =
+                    assets.myth_gaussian_stream_snapshot(self.active_cloud)
+                {
+                    let stats = snapshot.stats();
+                    ui.label(format!(
+                        "MGS: {} ready pages / {} MiB CPU cache / epoch {}",
+                        snapshot.ready_pages().len(),
+                        bytes_to_mib(stats.cache_bytes),
+                        snapshot.demand_epoch(),
+                    ));
+                    ui.label(format!(
+                        "Decoded cache: {}",
+                        format_byte_size(stats.decoded_cache_bytes),
+                    ));
+                    ui.label(format!(
+                        "Packed metadata / full-response cache: {} / {}",
+                        format_byte_size(stats.packed_metadata_bytes),
+                        format_byte_size(stats.full_response_cache_bytes),
+                    ));
+                    ui.label(format!(
+                        "Decoded / full-response evictions: {} / {}",
+                        stats.evictions, stats.full_response_evictions,
+                    ));
+                    if snapshot.active_adaptive().is_empty()
+                        && snapshot.manifest().regions().len()
+                            > snapshot.always_resident().len()
+                    {
+                        ui.weak(
+                            "No adaptive MGS region is active yet; the renderer schedules visible LODs automatically.",
+                        );
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        camera_snapshot.is_some() && view_handoff_available,
+                        egui::Button::new("Export Current Camera for Authoring..."),
+                    )
+                    .clicked()
+                    && let Some(snapshot) = camera_snapshot
+                {
+                    self.export_current_camera_handoff(snapshot);
+                }
+                ui.weak(
+                    "Available for a loaded Package with build provenance. The Viewer exports a \
+                     strict camera-view handoff; myth-3dgs checks its provenance/recipe binding \
+                     and writes a new Build Recipe.",
+                );
+                if let Some(message) = &self.package_feedback {
+                    ui.label(message);
+                }
 
                 ui.separator();
                 egui::ComboBox::from_label("Runtime preset")
@@ -2668,18 +3512,27 @@ impl GaussianSplattingDemo {
                     bytes_to_mib(residency.upload_budget_bytes_per_frame),
                 ));
                 ui.label(format!(
-                    "Workset / CPU cache: {} splats / {} MiB",
+                    "Workset / MGS cache / SSOG cache: {} splats / {} MiB / {} MiB",
                     format_splat_count(workset.max_active_splats),
-                    bytes_to_mib(asset_stream.cpu_cache_budget_bytes),
+                    bytes_to_mib(streaming_resources.mgs.cpu_cache_budget_bytes),
+                    bytes_to_mib(streaming_resources.streamed_sog.cpu_cache_budget_bytes),
                 ));
-                let scene_budget = if streaming.scene_splat_budget == 0 {
+                let scene_budget = if lod.scene_splat_budget == 0 {
                     "device-derived".to_string()
                 } else {
-                    format_splat_count(streaming.scene_splat_budget)
+                    format_splat_count(lod.scene_splat_budget)
                 };
                 ui.label(format!(
-                    "Stream cap / requests: {scene_budget} / {}",
-                    asset_stream.max_concurrent_chunk_requests,
+                    "Stream cap / SSOG chunk jobs: {scene_budget} / {}",
+                    streaming_resources
+                        .streamed_sog
+                        .max_concurrent_chunk_requests,
+                ));
+                ui.label(format!(
+                    "LOD target / fallback bands: {:.2} px / {:.2} × {:.2}",
+                    lod.target_error_pixels,
+                    lod.fallback_lod_base_distance,
+                    lod.fallback_lod_multiplier,
                 ));
                 if let Some(stats) = workset_stats
                     && stats.capacity_splats() > 0
@@ -2873,15 +3726,26 @@ impl GaussianSplattingDemo {
                 }
 
                 #[cfg(not(target_arch = "wasm32"))]
-                ui.label("Drop a Gaussian asset, lod-meta.json, .voxel.json, or .voxel.zip into the window.");
+                ui.label("Drop a Gaussian asset, Package, .mgs, .myth-gaussian-stream.json, or voxel sidecar into the window.");
                 #[cfg(target_arch = "wasm32")]
                 {
-                    ui.label("URL launch: ?content=<asset URL>&voxel=<sidecar URL>.");
+                    ui.label(
+                        "URL launch: prefer #content=<percent-encoded asset URL>&voxel=<percent-encoded sidecar URL>. The page-query form is only suitable for asset URLs without their own query or fragment.",
+                    );
                     ui.label(
                         "Untagged SPZ: &spz-frame=official-rub (default) or splat-transform-raw-rdf.",
                     );
                     ui.label(
                         "URL sidecars accept .voxel.json/.voxel.bin pairs or .voxel.zip; the browser file picker remains ZIP-only.",
+                    );
+                    ui.label(
+                        "Loose .myth-gaussian.json packages must be served by URL so sibling resources remain resolvable; browser-picked package JSON is rejected explicitly.",
+                    );
+                    ui.label(
+                        "Loose .myth-gaussian-stream.json must also be served by URL; browser-picked manifests are rejected explicitly.",
+                    );
+                    ui.label(
+                        "For browser-picked .mgs, serve the packed stream by URL so the runtime can use its bounded Range transport.",
                     );
                 }
             });
@@ -2982,7 +3846,7 @@ impl GaussianSplattingDemo {
             painter.text(
                 screen_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop a Gaussian asset or voxel collision sidecar",
+                "Drop a Gaussian asset, Myth Package/MGS, or voxel collision sidecar",
                 egui::FontId::proportional(28.0),
                 egui::Color32::WHITE,
             );
@@ -3066,6 +3930,24 @@ impl GaussianSplattingDemo {
                 "The .voxel.bin companion is resolved through its .voxel.json; drop the JSON file instead."
                     .to_string(),
             );
+        } else if is_package_name(&name) {
+            let request_id = self.start_cloud_request(assets, name.clone());
+            queue_package_source(
+                path.to_string_lossy().into_owned(),
+                name,
+                assets.clone(),
+                self.event_tx.clone(),
+                request_id,
+            );
+        } else if is_mgs_name(&name) {
+            let request_id = self.start_cloud_request(assets, name.clone());
+            queue_mgs_source(
+                path.to_string_lossy().into_owned(),
+                name,
+                assets.clone(),
+                self.event_tx.clone(),
+                request_id,
+            );
         } else if let Some(format) = CloudFormat::from_path(path) {
             let request_id = self.start_cloud_request(assets, name.clone());
             let handle = format.load_from_source(
@@ -3122,6 +4004,103 @@ fn is_voxel_binary_name(name: &str) -> bool {
     source_filename(name)
         .to_ascii_lowercase()
         .ends_with(".voxel.bin")
+}
+
+fn is_package_name(name: impl AsRef<str>) -> bool {
+    source_filename(name.as_ref())
+        .to_ascii_lowercase()
+        .ends_with(myth::GAUSSIAN_PACKAGE_FILE_SUFFIX)
+}
+
+fn is_loose_mgs_name(name: impl AsRef<str>) -> bool {
+    source_filename(name.as_ref())
+        .to_ascii_lowercase()
+        .ends_with(MGS_LOOSE_FILE_SUFFIX)
+}
+
+fn is_packed_mgs_name(name: impl AsRef<str>) -> bool {
+    source_filename(name.as_ref())
+        .to_ascii_lowercase()
+        .ends_with(MGS_PACKED_FILE_SUFFIX)
+}
+
+fn is_mgs_name(name: impl AsRef<str>) -> bool {
+    is_loose_mgs_name(name.as_ref()) || is_packed_mgs_name(name)
+}
+
+fn package_transform_affine(transform: GaussianPackageTransform) -> Affine3A {
+    Affine3A::from_scale_rotation_translation(
+        Vec3::from_array(transform.scale()),
+        Quat::from_array(transform.rotation()),
+        Vec3::from_array(transform.translation()),
+    )
+}
+
+fn apply_node_package_transform(
+    scene: &mut Scene,
+    node: NodeHandle,
+    transform: GaussianPackageTransform,
+) {
+    let translation = transform.translation();
+    let rotation = transform.rotation();
+    let scale = transform.scale();
+    scene
+        .edit_node(node)
+        .set_position(translation[0], translation[1], translation[2])
+        .set_rotation(Quat::from_array(rotation))
+        .set_scale_xyz(scale[0], scale[1], scale[2]);
+}
+
+fn queue_package_source(
+    source: String,
+    name: String,
+    assets: AssetServer,
+    tx: Sender<ViewerEvent>,
+    request_id: u64,
+) {
+    execute_future(async move {
+        match assets.load_gaussian_package_async(source).await {
+            Ok(package) => {
+                let _ = tx.send(ViewerEvent::PackageLoaded {
+                    request_id,
+                    name,
+                    package,
+                });
+            }
+            Err(error) => {
+                let _ = tx.send(ViewerEvent::PackageLoadError {
+                    request_id,
+                    error: format!("Failed to load Gaussian package '{name}': {error}"),
+                });
+            }
+        }
+    });
+}
+
+fn queue_mgs_source(
+    source: String,
+    name: String,
+    assets: AssetServer,
+    tx: Sender<ViewerEvent>,
+    request_id: u64,
+) {
+    execute_future(async move {
+        match assets.load_myth_gaussian_stream_async(source).await {
+            Ok(handle) => {
+                let _ = tx.send(ViewerEvent::CloudQueued {
+                    request_id,
+                    name,
+                    handle,
+                });
+            }
+            Err(error) => {
+                let _ = tx.send(ViewerEvent::CloudLoadError {
+                    request_id,
+                    error: format!("Failed to load Myth Gaussian Stream '{name}': {error}"),
+                });
+            }
+        }
+    });
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3242,6 +4221,33 @@ fn send_cloud_from_bytes(
     request_id: u64,
     spz_untagged_source_frame: SpzUntaggedSourceFrame,
 ) {
+    if is_package_name(&name) {
+        let _ = tx.send(ViewerEvent::CloudLoadError {
+            request_id,
+            error: format!(
+                "Browser-picked loose package '{name}' cannot resolve its declared sibling resources. Serve the package directory over HTTP and launch it with #content=<percent-encoded package URL>. The page-query form is only suitable when that URL has no query or fragment."
+            ),
+        });
+        return;
+    }
+    if is_loose_mgs_name(&name) {
+        let _ = tx.send(ViewerEvent::CloudLoadError {
+            request_id,
+            error: format!(
+                "Browser-picked loose Myth Gaussian Stream '{name}' cannot resolve its declared sibling resources. Serve the stream directory over HTTP and launch it with #content=<percent-encoded manifest URL>. The page-query form is only suitable when that URL has no query or fragment."
+            ),
+        });
+        return;
+    }
+    if is_packed_mgs_name(&name) {
+        let _ = tx.send(ViewerEvent::CloudLoadError {
+            request_id,
+            error: format!(
+                "Browser-picked packed Myth Gaussian Stream '{name}' is not supported by this Viewer. Serve the .mgs file over HTTP and launch it with #content=<percent-encoded MGS URL>. The page-query form is only suitable when that URL has no query or fragment."
+            ),
+        });
+        return;
+    }
     let Some(format) = CloudFormat::from_name(&name) else {
         let _ = tx.send(ViewerEvent::CloudLoadError {
             request_id,

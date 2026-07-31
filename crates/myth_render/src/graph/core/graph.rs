@@ -27,7 +27,7 @@ use crate::graph::capacity::{
 use crate::graph::core::allocator::TransientPool;
 use crate::graph::core::arena::FrameArena;
 #[cfg(feature = "3dgs")]
-use crate::graph::core::gaussian::{GaussianFrameBatch, GaussianFrameBatchId, GaussianFrameCloud};
+use crate::graph::core::gaussian::{GaussianFrameAsset, GaussianFrameBatch, GaussianFrameBatchId};
 use crate::graph::frame::{DrawPlanKey, DrawPlanStore, FrameSourceId, PreparedDrawStore};
 use crate::graph::material_plan::MaterialPlanStore;
 use crate::graph::scene_pipeline_prepare::ScenePipelinePrepareStore;
@@ -1772,18 +1772,18 @@ impl GraphStorage {
     #[cfg(feature = "3dgs")]
     fn stage_gaussian_frame_batch(
         &mut self,
-        clouds: Vec<GaussianFrameCloud>,
+        assets: Vec<GaussianFrameAsset>,
         residency: crate::graph::gaussian_render_domain::GaussianRenderAttemptView<
             crate::graph::gaussian_render_domain::GaussianGpuPage,
         >,
     ) -> Option<GaussianFrameBatchId> {
-        if clouds.is_empty() {
+        if assets.is_empty() {
             return None;
         }
 
         let batch = GaussianFrameBatchId::from_index(self.gaussian_frame_batches.len());
         self.gaussian_frame_batches
-            .push(Some(GaussianFrameBatch::new(clouds, residency)));
+            .push(Some(GaussianFrameBatch::new(assets, residency)));
         Some(batch)
     }
 
@@ -2750,12 +2750,12 @@ impl<'a> RenderGraph<'a> {
     #[cfg(feature = "3dgs")]
     pub(crate) fn stage_gaussian_frame_batch(
         &mut self,
-        clouds: Vec<GaussianFrameCloud>,
+        assets: Vec<GaussianFrameAsset>,
         residency: crate::graph::gaussian_render_domain::GaussianRenderAttemptView<
             crate::graph::gaussian_render_domain::GaussianGpuPage,
         >,
     ) -> Option<GaussianFrameBatchId> {
-        self.storage.stage_gaussian_frame_batch(clouds, residency)
+        self.storage.stage_gaussian_frame_batch(assets, residency)
     }
 
     /// Releases the CPU asset Arc owners as soon as all live preparations have

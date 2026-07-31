@@ -92,10 +92,10 @@ impl AppHandler for GaussianSplattingMixedDemo {
 
         // Queue the compressed NPZ point cloud for background loading and place it
         // directly into the same HighFidelity scene as the regular mesh occluders.
-        let cloud_handle = engine
+        let asset_handle = engine
             .assets
             .load_gaussian_npz(format!("{}3dgs/point_cloud.npz", ASSET_PATH));
-        let cloud_node = scene.add_gaussian_cloud("gaussian_cloud", cloud_handle);
+        let cloud_node = scene.add_gaussian_asset("gaussian_cloud", asset_handle);
         scene.edit_node(cloud_node).set_rotation_euler(
             std::f32::consts::FRAC_PI_2,
             0.0,

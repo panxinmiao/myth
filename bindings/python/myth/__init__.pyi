@@ -612,11 +612,11 @@ class Engine:
         """Remove all fullscreen post-process passes registered for the current ``App``."""
         ...
 
-    def load_gaussian_ply(self, path: str) -> GaussianCloud:
+    def load_gaussian_ply(self, path: str) -> GaussianAsset:
         """Load a ``.ply`` file containing 3D Gaussian Splatting data."""
         ...
 
-    def load_gaussian_npz(self, path: str) -> GaussianCloud:
+    def load_gaussian_npz(self, path: str) -> GaussianAsset:
         """Load a compressed ``.npz`` file containing 3D Gaussian Splatting data."""
         ...
 
@@ -625,7 +625,7 @@ class Engine:
         path: str,
         *,
         untagged_source_frame: str = "official_rub",
-    ) -> GaussianCloud:
+    ) -> GaussianAsset:
         """Load SPZ v4 data, optionally selecting a known untagged source convention.
 
         ``untagged_source_frame`` accepts ``"official_rub"`` or
@@ -634,7 +634,7 @@ class Engine:
         """
         ...
 
-    def load_gaussian_sog(self, path: str) -> GaussianCloud:
+    def load_gaussian_sog(self, path: str) -> GaussianAsset:
         """Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset."""
         ...
 
@@ -692,10 +692,10 @@ class Scene:
         """
         ...
 
-    def add_gaussian_cloud(self, name: str, cloud: GaussianCloud) -> Object3D:
-        """Add a Gaussian splatting point cloud to the scene.
+    def add_gaussian_asset(self, name: str, asset: GaussianAsset) -> Object3D:
+        """Add a Gaussian splatting asset to the scene.
 
-        Returns an Object3D handle for positioning the cloud.
+        Returns an Object3D handle for positioning the asset.
         """
         ...
 
@@ -1776,17 +1776,17 @@ class TextureHandle:
         """
         ...
 
-class GaussianCloud:
-    """A loaded 3D Gaussian Splatting point cloud.
+class GaussianAsset:
+    """A loaded 3D Gaussian Splatting asset.
 
     Obtain via ``engine.load_gaussian_ply()``, ``engine.load_gaussian_npz()``,
     ``engine.load_gaussian_spz()``, or ``engine.load_gaussian_sog()``.
-    Add it to a scene with ``scene.add_gaussian_cloud(name, cloud)``.
+    Add it to a scene with ``scene.add_gaussian_asset(name, asset)``.
     """
 
     @property
     def count(self) -> int:
-        """Number of Gaussian primitives in the cloud."""
+        """Number of Gaussian primitives in the asset."""
         ...
 
     @property
@@ -1811,12 +1811,12 @@ class GaussianCloud:
 
     @property
     def center(self) -> list[float]:
-        """Center of the point cloud's axis-aligned bounds as ``[x, y, z]``."""
+        """Center of the asset's axis-aligned bounds as ``[x, y, z]``."""
         ...
 
     @property
     def scene_extent(self) -> float:
-        """Half-diagonal of the point cloud bounding box."""
+        """Half-diagonal of the asset bounding box."""
         ...
 
     @property

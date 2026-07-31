@@ -13,6 +13,7 @@ members = [
     "crates/myth_animation",
     "crates/myth_scene",
     "crates/myth_assets",
+    "crates/myth_gaussian",
     "crates/myth_render",
     "crates/myth_app",
     "demo_apps/showcase",
@@ -51,6 +52,7 @@ myth_resources = { path = "crates/myth_resources", version = "0.3.0" }
 myth_animation = { path = "crates/myth_animation", version = "0.3.0" }
 myth_scene     = { path = "crates/myth_scene", version = "0.3.0" }
 myth_assets    = { path = "crates/myth_assets", version = "0.3.0" }
+myth_gaussian = { path = "crates/myth_gaussian", version = "0.3.0" }
 myth_render    = { path = "crates/myth_render", version = "0.3.0", default-features = false }
 myth_app       = { path = "crates/myth_app", version = "0.3.0" }
 
@@ -68,6 +70,7 @@ raw-window-handle = "0.6"
 # Resources and Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+zmij = "=1.0.21"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr", "exr", "webp"] }
 gltf = { version = "1.4.2", package = "myth-gltf", features = [
     "extensions", "KHR_materials_pbrSpecularGlossiness",
@@ -96,14 +99,21 @@ slotmap = { version = "1.1.1", features = ["serde"] }
 smallvec = "1.15"
 half = "2.7"
 sha2 = "0.10.9"
+# Exact because Gaussian offline content identity freezes this scalar math implementation.
+# `unstable-public-internals` lets the versioned reference-math facade select
+# libm's generic software sqrt explicitly without disabling architecture paths
+# for unrelated workspace users through Cargo feature unification.
+libm = { version = "=0.2.16", default-features = false, features = ["unstable-public-internals"] }
 rustc-hash = "2.1.2"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
-zstd = "0.13"
+# Exact because deterministic MGS cook recipes record the encoder crate version.
+zstd = { version = "=0.13.3", default-features = false }
 lasso = "0.7"
 parking_lot = "0.12"
 futures = "0.3.32"
 bitflags = "2.11.1"
 flume = "0.12.0"
+rayon = "1.11.0"
 
 # Templating
 minijinja = { version = "2.19.0", features = ["loader", "custom_syntax"] }
@@ -189,6 +199,7 @@ myth_resources = { workspace = true }
 myth_animation = { workspace = true }
 myth_scene     = { workspace = true }
 myth_assets    = { workspace = true }
+myth_gaussian = { workspace = true, optional = true }
 myth_render    = { workspace = true }
 myth_app       = { workspace = true }
 myth_egui      = { workspace = true, optional = true }
@@ -308,6 +319,7 @@ deadlock_detection = [
 winit = ["myth_app/winit"]
 gltf = ["myth_assets/gltf"]
 3dgs = [
+    "dep:myth_gaussian",
     "myth_resources/3dgs",
     "myth_scene/3dgs",
     "myth_assets/3dgs",
@@ -323,7 +335,14 @@ gltf = ["myth_assets/gltf"]
     "myth_app/3dgs-sog",
 ]
 3dgs-voxel = ["3dgs", "myth_resources/3dgs-voxel", "myth_assets/3dgs-voxel", "myth_app/3dgs-voxel"]
-3dgs-full = ["3dgs", "3dgs-npz", "3dgs-spz", "3dgs-sog", "3dgs-voxel"]
+3dgs-full = [
+    "3dgs",
+    "3dgs-npz",
+    "3dgs-spz",
+    "3dgs-sog",
+    "3dgs-voxel",
+    "gltf-meshopt",
+]
 rdg_inspector = ["myth_render/rdg_inspector"]
 rdg_bench_support = ["myth_render/rdg_bench_support"]
 egui = ["dep:myth_egui"]

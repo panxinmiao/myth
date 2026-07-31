@@ -7,13 +7,13 @@
 
 use std::sync::Arc;
 
-use myth_resources::GaussianCloudHandle;
-use myth_resources::gaussian_splat::GaussianAsset;
-#[cfg(feature = "3dgs-sog")]
-use myth_resources::gaussian_splat::GaussianPage;
+use myth_assets::mgs::MythGaussianStreamSnapshot;
+use myth_gaussian::stream::GaussianStreamPageId;
+use myth_resources::GaussianAssetHandle;
+use myth_resources::gaussian_splat::{GaussianAsset, GaussianPage};
 
 #[cfg(feature = "3dgs-sog")]
-use myth_assets::gaussian_stream::GaussianStreamSnapshot;
+use myth_assets::StreamedSogSnapshot;
 
 use crate::graph::gaussian_render_domain::{GaussianGpuPage, GaussianRenderAttemptView};
 
@@ -34,21 +34,39 @@ impl GaussianFrameBatchId {
     }
 }
 
-pub(crate) struct GaussianFrameCloud {
-    pub(crate) handle: GaussianCloudHandle,
+pub(crate) struct GaussianFrameAsset {
+    pub(crate) handle: GaussianAssetHandle,
     pub(crate) version: u32,
     /// Identity of the exact `AssetStorage` allocation retained by `asset`.
     pub(crate) identity: u64,
     pub(crate) batched: bool,
     pub(crate) fully_resident: bool,
     pub(crate) asset: Arc<GaussianAsset>,
+    /// Exact decoded-page/cache snapshot for a Myth Gaussian Stream source.
+    pub(crate) mgs: Option<MythGaussianStreamSnapshot>,
     /// Exact ready-set snapshot for an out-of-core source. The top-level
     /// `asset` remains the authoritative settings/bounds/version metadata.
     #[cfg(feature = "3dgs-sog")]
-    pub(crate) stream: Option<GaussianStreamSnapshot>,
+    pub(crate) stream: Option<StreamedSogSnapshot>,
 }
 
-impl GaussianFrameCloud {
+impl GaussianFrameAsset {
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_streamed_pages(&self) -> bool {
+        if self.mgs.is_some() {
+            return true;
+        }
+        #[cfg(feature = "3dgs-sog")]
+        {
+            self.stream.is_some()
+        }
+        #[cfg(not(feature = "3dgs-sog"))]
+        {
+            false
+        }
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn residency_identity(&self) -> u64 {
@@ -65,7 +83,7 @@ impl GaussianFrameCloud {
     pub(crate) fn stream_payload_asset(&self, payload_index: u32) -> &GaussianAsset {
         self.stream
             .as_ref()
-            .expect("streamed Gaussian page references a static frame cloud")
+            .expect("streamed Gaussian page references a static frame asset")
             .payload_at(payload_index as usize)
             .expect("streamed Gaussian payload vanished from its frame snapshot")
             .asset()
@@ -77,32 +95,52 @@ impl GaussianFrameCloud {
     pub(crate) fn stream_page(&self, payload_index: u32, page_index: u32) -> &GaussianPage {
         &self.stream_payload_asset(payload_index).pages()[page_index as usize]
     }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn mgs_page_asset(&self, page_index: u32) -> &GaussianAsset {
+        self.mgs
+            .as_ref()
+            .expect("MGS page references a non-MGS frame asset")
+            .page(GaussianStreamPageId::new(page_index))
+            .expect("MGS page vanished from its frame snapshot")
+            .asset()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn mgs_page(&self, page_index: u32) -> &GaussianPage {
+        self.mgs_page_asset(page_index)
+            .pages()
+            .first()
+            .expect("MGS physical page asset is empty")
+    }
 }
 
 pub(crate) struct GaussianFrameBatch {
-    clouds: Vec<GaussianFrameCloud>,
+    assets: Vec<GaussianFrameAsset>,
     residency: GaussianRenderAttemptView<GaussianGpuPage>,
 }
 
 impl GaussianFrameBatch {
     #[must_use]
     pub(crate) fn new(
-        clouds: Vec<GaussianFrameCloud>,
+        assets: Vec<GaussianFrameAsset>,
         residency: GaussianRenderAttemptView<GaussianGpuPage>,
     ) -> Self {
-        Self { clouds, residency }
+        Self { assets, residency }
     }
 
     #[inline]
     #[must_use]
-    fn cloud(&self, index: u32) -> &GaussianFrameCloud {
-        &self.clouds[index as usize]
+    fn asset(&self, index: u32) -> &GaussianFrameAsset {
+        &self.assets[index as usize]
     }
 
     #[inline]
     #[must_use]
-    fn clouds(&self) -> &[GaussianFrameCloud] {
-        &self.clouds
+    fn assets(&self) -> &[GaussianFrameAsset] {
+        &self.assets
     }
 
     #[inline]
@@ -125,19 +163,19 @@ impl<'a> GaussianFrameResolver<'a> {
     }
 
     #[must_use]
-    pub(crate) fn cloud(self, batch: GaussianFrameBatchId, index: u32) -> &'a GaussianFrameCloud {
+    pub(crate) fn asset(self, batch: GaussianFrameBatchId, index: u32) -> &'a GaussianFrameAsset {
         self.batches[batch.index()]
             .as_ref()
             .expect("Gaussian frame batch released before live prepare")
-            .cloud(index)
+            .asset(index)
     }
 
     #[must_use]
-    pub(crate) fn clouds(self, batch: GaussianFrameBatchId) -> &'a [GaussianFrameCloud] {
+    pub(crate) fn assets(self, batch: GaussianFrameBatchId) -> &'a [GaussianFrameAsset] {
         self.batches[batch.index()]
             .as_ref()
             .expect("Gaussian frame batch released before live prepare")
-            .clouds()
+            .assets()
     }
 
     #[must_use]
@@ -159,7 +197,7 @@ mod tests {
     use crate::graph::gaussian_render_domain::GaussianRenderDomain;
     use myth_resources::gaussian_splat::{GaussianAssetSettings, GaussianSourceBasis};
 
-    fn empty_cloud() -> GaussianAsset {
+    fn empty_asset() -> GaussianAsset {
         GaussianAsset::new(
             Vec::new(),
             GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
@@ -170,19 +208,20 @@ mod tests {
 
     #[test]
     fn graph_batch_owns_exact_asset_until_explicit_release() {
-        let handle = GaussianCloudHandle::from(slotmap::KeyData::from_ffi(0x0000_0001_0000_0001));
-        let asset = Arc::new(empty_cloud());
+        let handle = GaussianAssetHandle::from(slotmap::KeyData::from_ffi(0x0000_0001_0000_0001));
+        let asset = Arc::new(empty_asset());
         let retained = asset.clone();
         let residency = GaussianRenderDomain::<GaussianGpuPage>::default();
         let attempt = residency.begin_attempt(7, 0.0);
         let mut batches = vec![Some(GaussianFrameBatch::new(
-            vec![GaussianFrameCloud {
+            vec![GaussianFrameAsset {
                 handle,
                 version: 7,
                 identity: 11,
                 batched: false,
                 fully_resident: false,
                 asset,
+                mgs: None,
                 #[cfg(feature = "3dgs-sog")]
                 stream: None,
             }],
@@ -191,7 +230,7 @@ mod tests {
 
         {
             let resolved =
-                GaussianFrameResolver::new(&batches).cloud(GaussianFrameBatchId::from_index(0), 0);
+                GaussianFrameResolver::new(&batches).asset(GaussianFrameBatchId::from_index(0), 0);
             assert_eq!(resolved.handle, handle);
             assert_eq!(resolved.version, 7);
             assert!(Arc::ptr_eq(&resolved.asset, &retained));
@@ -204,8 +243,8 @@ mod tests {
 
     #[test]
     fn render_graph_drop_releases_exact_asset_owner() {
-        let handle = GaussianCloudHandle::from(slotmap::KeyData::from_ffi(0x0000_0001_0000_0001));
-        let retained = Arc::new(empty_cloud());
+        let handle = GaussianAssetHandle::from(slotmap::KeyData::from_ffi(0x0000_0001_0000_0001));
+        let retained = Arc::new(empty_asset());
         let residency = GaussianRenderDomain::<GaussianGpuPage>::default();
         let attempt = residency.begin_attempt(7, 0.0);
         let mut storage = GraphStorage::new();
@@ -215,13 +254,14 @@ mod tests {
             let mut graph = RenderGraph::new(&mut storage, &arena);
             let batch = graph
                 .stage_gaussian_frame_batch(
-                    vec![GaussianFrameCloud {
+                    vec![GaussianFrameAsset {
                         handle,
                         version: 7,
                         identity: 11,
                         batched: false,
                         fully_resident: false,
                         asset: retained.clone(),
+                        mgs: None,
                         #[cfg(feature = "3dgs-sog")]
                         stream: None,
                     }],

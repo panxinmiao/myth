@@ -14,6 +14,13 @@ use serde::{Deserialize, Deserializer};
 /// The only currently specified Streamed SOG manifest version.
 pub const STREAMED_SOG_VERSION: u32 = 1;
 
+/// Maximum encoded `lod-meta.json` size accepted on this target.
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_STREAMED_SOG_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum encoded `lod-meta.json` size accepted on this target.
+#[cfg(target_arch = "wasm32")]
+pub const MAX_STREAMED_SOG_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+
 // Streamed SOG integer fields are JavaScript `number` values in the reference
 // ecosystem. Refuse values that cannot retain an exact integer identity there.
 const MAX_SAFE_JSON_INTEGER: u64 = (1_u64 << 53) - 1;
@@ -43,11 +50,11 @@ pub enum StreamedSogCompatibility {
 
 /// Storage layout of the optional, unconditionally loaded environment SOG.
 ///
-/// Streamed data chunks remain unbundled `meta.json` resources. Official
-/// PlayCanvas manifests may additionally package the environment as one
-/// bounded `.sog` archive.
+/// Formal Streamed SOG v1 uses an unbundled `meta.json`. Bundled `.sog`
+/// environments are retained only as an explicit ecosystem compatibility
+/// extension for older published assets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum StreamedSogEnvironmentKind {
+pub enum StreamedSogEnvironmentKind {
     Unbundled,
     Bundled,
 }
@@ -410,9 +417,9 @@ impl StreamedSogManifest {
 
     /// Returns the optional unconditionally loaded environment SOG path.
     ///
-    /// The resource may be an unbundled `meta.json` or an official bundled
-    /// `.sog` archive. Its validated layout is retained internally so the
-    /// runtime never needs to infer a decoder from untrusted bytes.
+    /// The resource may be a formal unbundled `meta.json` or a compatibility
+    /// `.sog` archive. Its validated layout is retained so callers never need
+    /// to infer a decoder from untrusted bytes.
     #[inline]
     #[must_use]
     pub fn environment(&self) -> Option<&str> {
@@ -420,7 +427,8 @@ impl StreamedSogManifest {
     }
 
     #[inline]
-    pub(crate) const fn environment_kind(&self) -> Option<StreamedSogEnvironmentKind> {
+    #[must_use]
+    pub const fn environment_kind(&self) -> Option<StreamedSogEnvironmentKind> {
         self.environment_kind
     }
 
@@ -485,10 +493,28 @@ struct RawManifest {
     #[serde(default, deserialize_with = "deserialize_present")]
     counts: Option<Vec<u64>>,
     lod_levels: u64,
-    #[serde(default)]
-    environment: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_environment")]
+    environment: RawEnvironment,
     filenames: Vec<String>,
     tree: RawNode,
+}
+
+#[derive(Debug, Default)]
+enum RawEnvironment {
+    #[default]
+    Missing,
+    Null,
+    Path(String),
+}
+
+fn deserialize_environment<'de, D>(deserializer: D) -> std::result::Result<RawEnvironment, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Option::<String>::deserialize(deserializer)? {
+        Some(path) => RawEnvironment::Path(path),
+        None => RawEnvironment::Null,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -551,6 +577,12 @@ struct ValidationContext {
 /// only when all three fields are absent; their totals are derived from the
 /// same validated ranges. This function performs no file or network I/O.
 pub fn parse_streamed_sog_manifest(bytes: &[u8]) -> Result<StreamedSogManifest> {
+    if bytes.len() as u64 > MAX_STREAMED_SOG_MANIFEST_BYTES {
+        return format_error(format!(
+            "Streamed SOG lod-meta.json has {} bytes, exceeding the {MAX_STREAMED_SOG_MANIFEST_BYTES} byte limit",
+            bytes.len()
+        ));
+    }
     let raw: RawManifest = serde_json::from_slice(bytes).map_err(|error| {
         format_asset_error(format!("Invalid Streamed SOG lod-meta.json: {error}"))
     })?;
@@ -584,6 +616,15 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
                 counts.is_some()
             ));
         }
+    };
+    let environment = match (compatibility, raw.environment) {
+        (StreamedSogCompatibility::FormalV1, RawEnvironment::Null) => {
+            return format_error(
+                "Formal Streamed SOG v1 environment must be a path string when present, not null",
+            );
+        }
+        (_, RawEnvironment::Path(path)) => Some(path),
+        (_, RawEnvironment::Missing | RawEnvironment::Null) => None,
     };
 
     validate_safe_integer("lodLevels", raw.lod_levels)?;
@@ -642,8 +683,7 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
             ));
         }
     }
-    let environment_kind = raw
-        .environment
+    let environment_kind = environment
         .as_deref()
         .map(validate_environment_path)
         .transpose()?;
@@ -714,7 +754,7 @@ fn validate_manifest(raw: RawManifest) -> Result<StreamedSogManifest> {
         count,
         counts: counts.into_boxed_slice(),
         lod_levels: lod_levels_u32,
-        environment: raw.environment,
+        environment,
         environment_kind,
         bounds: root_bounds,
         chunks: chunks.into_boxed_slice(),

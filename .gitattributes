@@ -6,6 +6,14 @@ demo_apps/**/web/** linguist-vendored=true
 
 # Unified-diff fixtures contain required single-space context markers.
 
+# Conformance fixtures are consumed as exact byte sequences and carry
+# SHA-256 identities. Never apply checkout line-ending conversion.
+tests/fixtures/mgs-1.0-fc/** -text
+tests/fixtures/mgs-support-reference-v1.json -text
+tests/fixtures/sog-v2/** -text
+crates/myth_assets/tests/fixtures/sog_v2/** -text
+crates/myth_assets/tests/fixtures/spz_v4_producer_pair/** -text
+
 # === 3D Models ===
 *.gltf binary linguist-vendored=true
 *.glb binary linguist-vendored=true

@@ -5,6 +5,7 @@
 //! tone mapping, or FXAA and therefore has no cost in the normal viewer or
 //! shipping renderer.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use half::f16;
 use image::ImageFormat;
+use myth::gaussian::stream::GaussianRegionSelection;
 use myth::prelude::*;
 use myth::renderer::core::gpu::Tracked;
 use myth::renderer::graph::core::{
@@ -20,6 +22,8 @@ use myth::renderer::graph::core::{
 };
 use myth::{
     GaussianAppearanceEncoding, GaussianAsset, GaussianCompositingDomain, GaussianPageEncoding,
+    GaussianRegionId, GaussianRepresentationId, GaussianStreamPageId, MgsRegionDemand,
+    MythGaussianStreamSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -59,6 +63,8 @@ struct QualityAsset {
     sha256: String,
     #[serde(default)]
     spz_untagged_source_frame: Option<QualitySpzUntaggedSourceFrame>,
+    #[serde(default)]
+    mgs_representation_level: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -233,6 +239,8 @@ struct QualitySourceBasisObservation {
 #[derive(Debug, Serialize)]
 struct QualityRuntimeObservations {
     workset: QualityWorksetObservations,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mgs: Option<QualityMgsObservations>,
 }
 
 #[derive(Debug, Serialize)]
@@ -242,6 +250,34 @@ struct QualityWorksetObservations {
     selected_splats: u64,
     capacity_splats: u64,
     dropped_splats: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct QualityMgsObservations {
+    requested_representation_level: u32,
+    adaptive_selections: Vec<QualityMgsAdaptiveSelection>,
+    always_resident_representation_ids: Vec<u32>,
+    selected_representation_ids: Vec<u32>,
+    selected_page_ids: Vec<u32>,
+    logical_splats: u64,
+    demand_epoch: u64,
+    cache_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct QualityMgsAdaptiveSelection {
+    region_id: u32,
+    representation_id: u32,
+}
+
+struct QualityMgsSelection {
+    requested_representation_level: u32,
+    demands: Vec<MgsRegionDemand>,
+    adaptive_selections: Vec<QualityMgsAdaptiveSelection>,
+    always_resident_representations: Vec<GaussianRepresentationId>,
+    selected_representation_ids: Vec<u32>,
+    selected_page_ids: Vec<u32>,
+    logical_splats: u64,
 }
 
 struct HdrReadbackTarget {
@@ -420,7 +456,21 @@ pub(super) fn run() -> myth::Result<()> {
     pollster::block_on(engine.init_headless(fixture.frame.width, fixture.frame.height, None))?;
     let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
 
-    let handle = load_quality_asset(&engine.assets, &asset_path, &fixture.asset, asset_format)?;
+    let mgs_runtime = (asset_format == "mgs")
+        .then(tokio::runtime::Runtime::new)
+        .transpose()
+        .map_err(|error| {
+            quality_error(format!(
+                "failed to create the MGS quality I/O runtime: {error}"
+            ))
+        })?;
+    let handle = load_quality_asset(
+        &engine.assets,
+        &asset_path,
+        &fixture.asset,
+        asset_format,
+        mgs_runtime.as_ref(),
+    )?;
     let (camera, camera_position, camera_target, cloud_node) = {
         let scene = engine.scene_manager.create_active();
         scene.background.set_mode(BackgroundMode::color_with_alpha(
@@ -429,7 +479,7 @@ pub(super) fn run() -> myth::Result<()> {
             fixture.contract.background[2],
             fixture.contract.background[3],
         ));
-        let cloud_node = scene.add_gaussian_cloud("quality_fixture", handle);
+        let cloud_node = scene.add_gaussian_asset("quality_fixture", handle);
         scene
             .edit_node(cloud_node)
             .set_position(
@@ -477,9 +527,9 @@ pub(super) fn run() -> myth::Result<()> {
         false,
     ));
     let load_started = Instant::now();
-    while engine.assets.gaussian_clouds.get(handle).is_none() {
+    while engine.assets.gaussian_assets.get(handle).is_none() {
         engine.update(1.0 / 60.0);
-        if let Some(error) = engine.assets.gaussian_clouds.get_error(handle) {
+        if let Some(error) = engine.assets.gaussian_assets.get_error(handle) {
             return Err(quality_error(format!(
                 "quality asset load failed for '{}': {error}",
                 asset_path.display()
@@ -495,7 +545,7 @@ pub(super) fn run() -> myth::Result<()> {
     }
     let loaded_asset = engine
         .assets
-        .gaussian_clouds
+        .gaussian_assets
         .get(handle)
         .ok_or_else(|| quality_error("quality asset disappeared after loading"))?;
     let splats = loaded_asset.num_points();
@@ -508,19 +558,57 @@ pub(super) fn run() -> myth::Result<()> {
         &fixture.contract.source_to_node,
     )?;
     let asset_observations = inspect_asset(&loaded_asset, asset_format, &fixture.asset);
+    let mgs_selection = fixture
+        .asset
+        .mgs_representation_level
+        .map(|level| {
+            let snapshot = engine
+                .assets
+                .myth_gaussian_stream_snapshot(handle)
+                .ok_or_else(|| {
+                    quality_error(
+                        "MGS quality fixture loaded without a Myth Gaussian Stream snapshot",
+                    )
+                })?;
+            prepare_mgs_selection(&snapshot, level)
+        })
+        .transpose()?;
 
     let mut telemetry = ProbeTelemetry::default();
-    wait_for_probe_settle(
-        &mut engine,
-        handle,
-        camera,
-        camera_position,
-        camera_target,
-        timeout,
-        1,
-        &mut telemetry,
-    )?;
+    if let Some(selection) = &mgs_selection {
+        pin_mgs_selection(
+            &engine.assets,
+            handle,
+            selection,
+            mgs_runtime
+                .as_ref()
+                .expect("MGS selection requires its I/O runtime"),
+            timeout,
+        )?;
+    } else {
+        wait_for_probe_settle(
+            &mut engine,
+            handle,
+            camera,
+            camera_position,
+            camera_target,
+            timeout,
+            1,
+            &mut telemetry,
+        )?;
+    }
     for _ in 0..fixture.frame.warmup_frames {
+        if let Some(selection) = &mgs_selection {
+            pin_mgs_selection(
+                &engine.assets,
+                handle,
+                selection,
+                mgs_runtime
+                    .as_ref()
+                    .expect("MGS selection requires its I/O runtime"),
+                timeout,
+            )?;
+        }
         super::drive_probe_frame(&mut engine, camera, camera_position, camera_target)?;
     }
 
@@ -545,6 +633,19 @@ pub(super) fn run() -> myth::Result<()> {
             );
     }
     engine.update(1.0 / 60.0);
+    let capture_mgs_snapshot = if let Some(selection) = &mgs_selection {
+        Some(pin_mgs_selection(
+            &engine.assets,
+            handle,
+            selection,
+            mgs_runtime
+                .as_ref()
+                .expect("MGS selection requires its I/O runtime"),
+            timeout,
+        )?)
+    } else {
+        None
+    };
 
     let device = engine
         .renderer
@@ -601,10 +702,40 @@ pub(super) fn run() -> myth::Result<()> {
         .device()
         .ok_or_else(|| quality_error("quality renderer disappeared after submission"))?;
     let pixels = target.read_tightly_packed(device, timeout)?;
+    let mgs_observations = mgs_selection
+        .as_ref()
+        .map(|selection| {
+            // The normal renderer is still allowed to issue its camera-driven
+            // next demand while composing the benchmark frame. The composer
+            // captured the explicitly pinned snapshot above; repin afterward
+            // so the recorded terminal state is exact and settled as well.
+            pin_mgs_selection(
+                &engine.assets,
+                handle,
+                selection,
+                mgs_runtime
+                    .as_ref()
+                    .expect("MGS selection requires its I/O runtime"),
+                timeout,
+            )?;
+            let captured = capture_mgs_snapshot.as_ref().ok_or_else(|| {
+                quality_error("MGS capture lost its explicitly pinned stream snapshot")
+            })?;
+            Ok::<_, myth::errors::Error>(mgs_observations(selection, captured))
+        })
+        .transpose()?;
     let workset = engine
         .renderer
         .gaussian_workset_stats()
         .ok_or_else(|| quality_error("quality frame produced no Gaussian workset diagnostics"))?;
+    if let Some(selection) = &mgs_selection {
+        validate_mgs_workset(
+            selection,
+            workset.candidate_splats(),
+            workset.selected_splats(),
+            workset.dropped_splats(),
+        )?;
+    }
     let runtime_observations = QualityRuntimeObservations {
         workset: QualityWorksetObservations {
             count: workset.workset_count(),
@@ -613,6 +744,7 @@ pub(super) fn run() -> myth::Result<()> {
             capacity_splats: workset.capacity_splats(),
             dropped_splats: workset.dropped_splats(),
         },
+        mgs: mgs_observations,
     };
     let observations = inspect_pixels(
         &pixels,
@@ -855,7 +987,7 @@ fn validate_quality_asset_path(path: &Path) -> myth::Result<&'static str> {
         .and_then(|extension| extension.to_str())
         .ok_or_else(|| {
             quality_error(format!(
-                "quality asset '{}' must have a .sog, .ply, or .spz extension",
+                "quality asset '{}' must have a .sog, .ply, .spz, or .mgs extension",
                 path.display()
             ))
         })?;
@@ -865,19 +997,34 @@ fn validate_quality_asset_path(path: &Path) -> myth::Result<&'static str> {
         Ok("ply")
     } else if extension.eq_ignore_ascii_case("spz") {
         Ok("spz")
+    } else if extension.eq_ignore_ascii_case("mgs") {
+        Ok("mgs")
     } else {
         Err(quality_error(format!(
-            "unsupported quality asset extension '.{extension}' for '{}'; expected .sog, .ply, or .spz",
+            "unsupported quality asset extension '.{extension}' for '{}'; expected .sog, .ply, .spz, or .mgs",
             path.display()
         )))
     }
 }
 
 fn validate_quality_asset_contract(fixture: &QualityFixture, format: &str) -> myth::Result<()> {
+    match (format, fixture.asset.mgs_representation_level) {
+        ("mgs", None) => {
+            return Err(quality_error(
+                ".mgs quality fixtures require asset.mgs_representation_level",
+            ));
+        }
+        ("mgs", Some(_)) | (_, None) => {}
+        (_, Some(_)) => {
+            return Err(quality_error(
+                "asset.mgs_representation_level is only valid for .mgs fixtures",
+            ));
+        }
+    }
     let spz_policy = fixture.asset.spz_untagged_source_frame;
     let source_contract = fixture.contract.source_to_node.as_str();
     match (format, spz_policy, source_contract) {
-        ("sog" | "ply", None, QUALITY_SOURCE_TO_NODE_PLY_RDF)
+        ("sog" | "ply" | "mgs", None, QUALITY_SOURCE_TO_NODE_PLY_RDF)
         | (
             "spz",
             None | Some(QualitySpzUntaggedSourceFrame::OfficialRub),
@@ -888,7 +1035,7 @@ fn validate_quality_asset_contract(fixture: &QualityFixture, format: &str) -> my
             Some(QualitySpzUntaggedSourceFrame::SplatTransformRawRdf),
             QUALITY_SOURCE_TO_NODE_PLY_RDF,
         ) => Ok(()),
-        ("sog" | "ply", Some(_), _) => Err(quality_error(
+        ("sog" | "ply" | "mgs", Some(_), _) => Err(quality_error(
             "asset.spz_untagged_source_frame is only valid for .spz fixtures",
         )),
         ("spz", Some(QualitySpzUntaggedSourceFrame::SplatTransformRawRdf), _) => {
@@ -910,7 +1057,20 @@ fn load_quality_asset(
     path: &Path,
     asset: &QualityAsset,
     format: &str,
-) -> myth::Result<myth::GaussianCloudHandle> {
+    mgs_runtime: Option<&tokio::runtime::Runtime>,
+) -> myth::Result<myth::GaussianAssetHandle> {
+    if format == "mgs" {
+        let runtime = mgs_runtime
+            .ok_or_else(|| quality_error("MGS quality fixture has no async I/O runtime"))?;
+        return runtime
+            .block_on(assets.load_myth_gaussian_stream_async(path.to_path_buf()))
+            .map_err(|error| {
+                quality_error(format!(
+                    "failed to load MGS quality asset '{}': {error}",
+                    path.display()
+                ))
+            });
+    }
     if format != "spz" {
         return Ok(load_requested_gaussian_asset(assets, path));
     }
@@ -926,12 +1086,12 @@ fn load_quality_asset(
                 myth::SpzUntaggedSourceFrame::SplatTransformRawRdf
             }
         };
-        return Ok(assets.load_gaussian_spz_with_options(
+        Ok(assets.load_gaussian_spz_with_options(
             path.to_path_buf(),
             myth::SpzLoadOptions {
                 untagged_source_frame,
             },
-        ));
+        ))
     }
 
     #[cfg(not(feature = "3dgs-spz"))]
@@ -943,6 +1103,290 @@ fn load_quality_asset(
     }
 }
 
+fn prepare_mgs_selection(
+    snapshot: &MythGaussianStreamSnapshot,
+    requested_level: u32,
+) -> myth::Result<QualityMgsSelection> {
+    let manifest = snapshot.manifest();
+    let mut demands = Vec::new();
+    let mut adaptive_selections = Vec::new();
+    let mut always_resident_representations = Vec::new();
+    let mut selected_representations = BTreeSet::new();
+    let mut selected_pages = BTreeSet::new();
+    let mut logical_splats = 0_u64;
+
+    for (region_index, region) in manifest.regions().iter().enumerate() {
+        let region_index = u32::try_from(region_index)
+            .map_err(|_| quality_error("MGS quality fixture Region index exceeds u32"))?;
+        let region_id = GaussianRegionId::new(region_index);
+        let representation = match region.selection() {
+            GaussianRegionSelection::AlwaysResident { representation } => {
+                always_resident_representations.push(*representation);
+                *representation
+            }
+            GaussianRegionSelection::Adaptive { representations } => {
+                let mut matches = representations.iter().copied().filter(|representation| {
+                    manifest
+                        .representation(*representation)
+                        .is_some_and(|descriptor| descriptor.level() == requested_level)
+                });
+                let representation = matches.next().ok_or_else(|| {
+                    quality_error(format!(
+                        "MGS adaptive Region {region_index} has no Representation at requested level {requested_level}"
+                    ))
+                })?;
+                if matches.next().is_some() {
+                    return Err(quality_error(format!(
+                        "MGS adaptive Region {region_index} has more than one Representation at requested level {requested_level}"
+                    )));
+                }
+                demands.push(MgsRegionDemand::new(region_id, representation));
+                adaptive_selections.push(QualityMgsAdaptiveSelection {
+                    region_id: region_index,
+                    representation_id: representation.index(),
+                });
+                representation
+            }
+        };
+
+        let descriptor = manifest.representation(representation).ok_or_else(|| {
+            quality_error(format!(
+                "MGS quality selection references absent Representation {}",
+                representation.index()
+            ))
+        })?;
+        logical_splats = logical_splats
+            .checked_add(descriptor.splat_count())
+            .ok_or_else(|| {
+                quality_error("MGS quality selection logical splat count overflowed u64")
+            })?;
+        selected_representations.insert(representation.index());
+        for span_id in descriptor.spans() {
+            let span = manifest.span(*span_id).ok_or_else(|| {
+                quality_error(format!(
+                    "MGS quality selection references absent Span {}",
+                    span_id.index()
+                ))
+            })?;
+            selected_pages.insert(span.page().index());
+        }
+    }
+
+    if demands.is_empty() {
+        for representation in &always_resident_representations {
+            let descriptor = manifest.representation(*representation).ok_or_else(|| {
+                quality_error("static MGS quality selection references an absent Representation")
+            })?;
+            if descriptor.level() != requested_level {
+                return Err(quality_error(format!(
+                    "static MGS quality Representation {} declares level {}, requested level \
+                     {requested_level}",
+                    representation.index(),
+                    descriptor.level()
+                )));
+            }
+        }
+    }
+    let snapshot_always = snapshot.always_resident();
+    if snapshot_always != always_resident_representations {
+        return Err(quality_error(format!(
+            "MGS bootstrap always-resident selection differs from its manifest: expected {:?}, got {:?}",
+            always_resident_representations
+                .iter()
+                .map(|id| id.index())
+                .collect::<Vec<_>>(),
+            snapshot_always
+                .iter()
+                .map(|id| id.index())
+                .collect::<Vec<_>>()
+        )));
+    }
+
+    Ok(QualityMgsSelection {
+        requested_representation_level: requested_level,
+        demands,
+        adaptive_selections,
+        always_resident_representations,
+        selected_representation_ids: selected_representations.into_iter().collect(),
+        selected_page_ids: selected_pages.into_iter().collect(),
+        logical_splats,
+    })
+}
+
+fn pin_mgs_selection(
+    assets: &AssetServer,
+    handle: myth::GaussianAssetHandle,
+    selection: &QualityMgsSelection,
+    runtime: &tokio::runtime::Runtime,
+    timeout: Duration,
+) -> myth::Result<MythGaussianStreamSnapshot> {
+    let started = Instant::now();
+    if selection.demands.is_empty() {
+        loop {
+            let snapshot = assets
+                .myth_gaussian_stream_snapshot(handle)
+                .ok_or_else(|| {
+                    quality_error("static MGS quality stream snapshot disappeared before capture")
+                })?;
+            let pages_ready = selection.selected_page_ids.iter().all(|page_id| {
+                snapshot
+                    .ready_pages()
+                    .binary_search(&GaussianStreamPageId::new(*page_id))
+                    .is_ok()
+            });
+            if snapshot.is_settled()
+                && snapshot.active_adaptive().is_empty()
+                && snapshot.always_resident() == selection.always_resident_representations
+                && pages_ready
+            {
+                return Ok(snapshot);
+            }
+            if snapshot.is_settled() {
+                return Err(quality_error(format!(
+                    "static MGS quality stream settled to the wrong bootstrap selection: \
+                     expected Representations {:?} and Pages {:?}, got Representations {:?} and \
+                     Pages {:?}",
+                    selection
+                        .always_resident_representations
+                        .iter()
+                        .map(|id| id.index())
+                        .collect::<Vec<_>>(),
+                    selection.selected_page_ids,
+                    snapshot
+                        .always_resident()
+                        .iter()
+                        .map(|id| id.index())
+                        .collect::<Vec<_>>(),
+                    snapshot
+                        .ready_pages()
+                        .iter()
+                        .map(|id| id.index())
+                        .collect::<Vec<_>>()
+                )));
+            }
+            if started.elapsed() >= timeout {
+                return Err(quality_error(format!(
+                    "static MGS quality bootstrap did not settle within {:.1}s",
+                    timeout.as_secs_f64()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    loop {
+        let before = assets
+            .myth_gaussian_stream_snapshot(handle)
+            .ok_or_else(|| quality_error("MGS quality stream snapshot disappeared before pin"))?;
+        let epoch = before
+            .latest_requested_epoch()
+            .max(before.demand_epoch())
+            .checked_add(1)
+            .ok_or_else(|| quality_error("MGS quality demand epoch overflowed u64"))?;
+        let accepted = runtime
+            .block_on(assets.submit_myth_gaussian_stream_demands(handle, epoch, &selection.demands))
+            .map_err(|error| quality_error(format!("MGS quality demand failed: {error}")))?;
+        let snapshot = assets
+            .myth_gaussian_stream_snapshot(handle)
+            .ok_or_else(|| quality_error("MGS quality stream snapshot disappeared after pin"))?;
+
+        if accepted
+            && snapshot.demand_epoch() == epoch
+            && snapshot.latest_requested_epoch() == epoch
+            && snapshot.is_settled()
+            && snapshot.active_adaptive()
+                == selection
+                    .demands
+                    .iter()
+                    .map(|demand| (demand.region(), demand.representation()))
+                    .collect::<Vec<_>>()
+            && selection.selected_page_ids.iter().all(|page_id| {
+                snapshot
+                    .ready_pages()
+                    .binary_search(&GaussianStreamPageId::new(*page_id))
+                    .is_ok()
+            })
+        {
+            return Ok(snapshot);
+        }
+
+        if accepted && snapshot.latest_requested_epoch() == epoch && snapshot.is_settled() {
+            return Err(quality_error(format!(
+                "MGS quality pin settled to the wrong selection at epoch {epoch}: expected {:?}, got {:?}, ready Pages {:?}",
+                selection
+                    .adaptive_selections
+                    .iter()
+                    .map(|value| (value.region_id, value.representation_id))
+                    .collect::<Vec<_>>(),
+                snapshot
+                    .active_adaptive()
+                    .iter()
+                    .map(|(region, representation)| (region.index(), representation.index()))
+                    .collect::<Vec<_>>(),
+                snapshot
+                    .ready_pages()
+                    .iter()
+                    .map(|page| page.index())
+                    .collect::<Vec<_>>()
+            )));
+        }
+        if started.elapsed() >= timeout {
+            return Err(quality_error(format!(
+                "MGS quality selection did not pin and settle within {:.1}s; latest epoch {}, published epoch {}, pending={}, active={:?}",
+                timeout.as_secs_f64(),
+                snapshot.latest_requested_epoch(),
+                snapshot.demand_epoch(),
+                snapshot.has_pending_work(),
+                snapshot
+                    .active_adaptive()
+                    .iter()
+                    .map(|(region, representation)| (region.index(), representation.index()))
+                    .collect::<Vec<_>>()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn mgs_observations(
+    selection: &QualityMgsSelection,
+    snapshot: &MythGaussianStreamSnapshot,
+) -> QualityMgsObservations {
+    QualityMgsObservations {
+        requested_representation_level: selection.requested_representation_level,
+        adaptive_selections: selection.adaptive_selections.clone(),
+        always_resident_representation_ids: selection
+            .always_resident_representations
+            .iter()
+            .map(|id| id.index())
+            .collect(),
+        selected_representation_ids: selection.selected_representation_ids.clone(),
+        selected_page_ids: selection.selected_page_ids.clone(),
+        logical_splats: selection.logical_splats,
+        demand_epoch: snapshot.demand_epoch(),
+        cache_revision: snapshot.cache_revision(),
+    }
+}
+
+fn validate_mgs_workset(
+    selection: &QualityMgsSelection,
+    candidate_splats: u64,
+    selected_splats: u64,
+    dropped_splats: u64,
+) -> myth::Result<()> {
+    if dropped_splats != 0 {
+        return Err(quality_error(format!(
+            "MGS quality workset dropped {dropped_splats} splats; exact level capture requires zero drops"
+        )));
+    }
+    if candidate_splats != selection.logical_splats || selected_splats != selection.logical_splats {
+        return Err(quality_error(format!(
+            "MGS quality workset does not contain the exact requested selection: expected {} logical splats, candidate={candidate_splats}, selected={selected_splats}; the fixture camera/frustum may exclude one or more selected Regions",
+            selection.logical_splats
+        )));
+    }
+    Ok(())
+}
+
 fn inspect_asset(
     asset: &GaussianAsset,
     format: &'static str,
@@ -951,9 +1395,8 @@ fn inspect_asset(
     let mut page_encodings = Vec::new();
     for page in asset.pages() {
         let encoding = match page.encoding() {
-            GaussianPageEncoding::LegacyExpanded(_) => "legacy-expanded",
             GaussianPageEncoding::MythPackedV1(_) => "myth-packed-v1",
-            GaussianPageEncoding::SogV2Native(_) => "sog-v2-native",
+            GaussianPageEncoding::CodebookQ16(_) => "codebook-q16",
         };
         if !page_encodings.contains(&encoding) {
             page_encodings.push(encoding);
@@ -986,9 +1429,8 @@ fn validate_asset_source_contract(
     contract: &str,
 ) -> myth::Result<()> {
     match contract {
-        QUALITY_SOURCE_TO_NODE_PLY_RDF if matches!(format, "sog" | "ply") => {}
-        QUALITY_SOURCE_TO_NODE_PLY_RDF if format == "spz" => {}
-        QUALITY_SOURCE_TO_NODE_SPZ_RUB if format == "spz" => {}
+        QUALITY_SOURCE_TO_NODE_PLY_RDF if matches!(format, "sog" | "ply" | "mgs") => {}
+        QUALITY_SOURCE_TO_NODE_PLY_RDF | QUALITY_SOURCE_TO_NODE_SPZ_RUB if format == "spz" => {}
         QUALITY_SOURCE_TO_NODE_PLY_RDF | QUALITY_SOURCE_TO_NODE_SPZ_RUB => {
             return Err(quality_error(format!(
                 "quality fixture source-to-node contract {contract:?} is incompatible with .{format} storage"

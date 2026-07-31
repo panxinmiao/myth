@@ -367,20 +367,13 @@ impl Renderer {
         let mipmap_pass = MipmapFeature::new(&wgpu_ctx.device);
         #[cfg(feature = "rdg_bench_support")]
         let rdg_gpu_timings = RdgGpuTimingRecorder::new(&wgpu_ctx.device, &wgpu_ctx.queue);
-        #[cfg(all(feature = "3dgs", not(feature = "3dgs-sog")))]
-        let gaussian_splatting_pass = GaussianSplattingFeature::with_runtime_policies(
-            &wgpu_ctx.device,
-            self.settings.gaussian_residency,
-            self.settings.gaussian_compositing_domain,
-            self.settings.gaussian_workset,
-        );
-        #[cfg(feature = "3dgs-sog")]
+        #[cfg(feature = "3dgs")]
         let gaussian_splatting_pass = GaussianSplattingFeature::with_policies(
             &wgpu_ctx.device,
             self.settings.gaussian_residency,
             self.settings.gaussian_compositing_domain,
             self.settings.gaussian_workset,
-            self.settings.gaussian_streaming,
+            self.settings.gaussian_lod,
         );
 
         self.context = Some(RendererState {
@@ -435,9 +428,7 @@ impl Renderer {
             clustered_lighting_pass: ClusteredLightingFeature::new(),
             mipmap_pass,
 
-            #[cfg(all(feature = "3dgs", not(feature = "3dgs-sog")))]
-            gaussian_splatting_pass,
-            #[cfg(feature = "3dgs-sog")]
+            #[cfg(feature = "3dgs")]
             gaussian_splatting_pass,
 
             #[cfg(feature = "debug_view")]
@@ -1056,11 +1047,11 @@ impl Renderer {
                     .set_workset_policy(&state.wgpu_ctx.device, self.settings.gaussian_workset);
             }
 
-            #[cfg(feature = "3dgs-sog")]
-            if old.gaussian_streaming != self.settings.gaussian_streaming {
+            #[cfg(feature = "3dgs")]
+            if old.gaussian_lod != self.settings.gaussian_lod {
                 state
                     .gaussian_splatting_pass
-                    .set_streaming_policy(self.settings.gaussian_streaming);
+                    .set_lod_policy(self.settings.gaussian_lod);
             }
         }
     }
@@ -1636,10 +1627,9 @@ mod tests {
     use myth_core::NodeHandle;
     #[cfg(feature = "3dgs")]
     use myth_resources::gaussian_splat::{
-        GaussianAppearanceEncoding, GaussianAsset, GaussianCloud, GaussianPackedV1Page,
-        GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId,
-        GaussianSHCoefficients, GaussianShTable, GaussianSogV2Page, GaussianSogV2Tables,
-        GaussianSourceBasis, GaussianSplat,
+        GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings, GaussianCodebookQ16Page,
+        GaussianCodebookQ16Tables, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
+        GaussianPageEncoding, GaussianPageId, GaussianShTable, GaussianSourceBasis,
     };
     use myth_resources::geometry::{Attribute, Geometry, VertexFormat};
     use myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
@@ -1994,38 +1984,8 @@ mod tests {
     }
 
     #[cfg(feature = "3dgs")]
-    fn pack_half2(left: f32, right: f32) -> u32 {
-        u32::from(half::f16::from_f32(left).to_bits())
-            | (u32::from(half::f16::from_f32(right).to_bits()) << 16)
-    }
-
-    #[cfg(feature = "3dgs")]
-    fn tiny_gaussian_cloud() -> GaussianAsset {
-        GaussianAsset::from_legacy(GaussianCloud {
-            gaussians: vec![GaussianSplat {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-                opacity: pack_half2(0.8, 0.0),
-                sh_idx: 0,
-                cov: [
-                    pack_half2(0.01, 0.0),
-                    pack_half2(0.0, 0.01),
-                    pack_half2(0.0, 0.01),
-                ],
-            }],
-            sh_coefficients: vec![GaussianSHCoefficients { data: [0; 24] }],
-            sh_degree: 0,
-            num_points: 1,
-            aabb_min: Vec3::splat(-0.5),
-            aabb_max: Vec3::splat(0.5),
-            center: Vec3::ZERO,
-            source_basis: GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
-            mip_splatting: false,
-            kernel_size: 0.3,
-            appearance_encoding: GaussianAppearanceEncoding::Linear,
-        })
-        .unwrap()
+    fn tiny_gaussian_asset() -> GaussianAsset {
+        tiny_packed_gaussian_asset()
     }
 
     #[cfg(feature = "3dgs")]
@@ -2053,24 +2013,31 @@ mod tests {
         GaussianAsset::new(
             vec![page],
             GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
-            Default::default(),
+            GaussianAssetSettings::default(),
         )
         .unwrap()
     }
 
     #[cfg(feature = "3dgs")]
-    fn tiny_sog_gaussian_asset() -> GaussianAsset {
+    fn tiny_codebook_q16_gaussian_asset() -> GaussianAsset {
         let tables = std::sync::Arc::new(
-            GaussianSogV2Tables::new(vec![0.0; 256], vec![0.0; 256], Vec::new(), Vec::new(), 0, 0)
-                .unwrap(),
+            GaussianCodebookQ16Tables::new(
+                vec![0.0; 256],
+                vec![0.0; 256],
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+            )
+            .unwrap(),
         );
         let stream = vec![
             u32::from_le_bytes([0, 0, 0, 0]),
             u32::from_le_bytes([128, 128, 128, 252]),
             u32::from_le_bytes([0, 0, 0, 255]),
         ];
-        let encoding = GaussianPageEncoding::SogV2Native(
-            GaussianSogV2Page::new(vec![[0.0; 3]], stream, tables).unwrap(),
+        let encoding = GaussianPageEncoding::CodebookQ16(
+            GaussianCodebookQ16Page::new(vec![[0.0; 3]], stream, tables).unwrap(),
         );
         let page = GaussianPage::new(
             GaussianPageId::new(0),
@@ -2084,7 +2051,7 @@ mod tests {
         GaussianAsset::new(
             vec![page],
             GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
-            Default::default(),
+            GaussianAssetSettings::default(),
         )
         .unwrap()
     }
@@ -2737,10 +2704,10 @@ mod tests {
     fn gaussian_extract_and_dead_path_keep_all_gpu_caches_cold() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
-        let cloud = assets.gaussian_clouds.add(tiny_gaussian_cloud());
+        let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
         let mut scene = Scene::new();
-        scene.add_gaussian_cloud("extract-only-a", cloud);
-        scene.add_gaussian_cloud("extract-only-b", cloud);
+        scene.add_gaussian_asset("extract-only-a", cloud);
+        scene.add_gaussian_asset("extract-only-b", cloud);
         let camera = make_camera();
 
         drop(
@@ -2758,6 +2725,10 @@ mod tests {
             &state.render_frame.extracted_scene,
             &assets,
             &camera,
+            glam::UVec2::new(
+                state.wgpu_ctx.target_width.max(1),
+                state.wgpu_ctx.target_height.max(1),
+            ),
             &state.wgpu_ctx.device,
             &attempt.view(),
             0,
@@ -2802,9 +2773,9 @@ mod tests {
     fn gaussian_relighting_is_a_live_graph_branch_only_while_enabled() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
-        let cloud = assets.gaussian_clouds.add(tiny_gaussian_cloud());
+        let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
         let mut scene = Scene::new();
-        scene.add_gaussian_cloud("relighting-contract", cloud);
+        scene.add_gaussian_asset("relighting-contract", cloud);
         let proxy = scene.spawn_box(
             1.0,
             1.0,
@@ -2837,9 +2808,9 @@ mod tests {
     fn gaussian_residency_reuses_metadata_and_replaces_exact_resources() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
-        let cloud = assets.gaussian_clouds.add(tiny_gaussian_cloud());
+        let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
         let mut scene = Scene::new();
-        let cloud_node = scene.add_gaussian_cloud("live-cache", cloud);
+        let cloud_node = scene.add_gaussian_asset("live-cache", cloud);
         let camera = make_camera();
 
         render_frame(&mut renderer, &mut scene, camera, &assets, 0);
@@ -2850,7 +2821,7 @@ mod tests {
             assert!(graph_contains_pass(state, "GS_Render"));
             assert!(graph_contains_pass(state, "GS_Composite"));
             assert!(state.gaussian_splatting_pass.static_cache_is_initialized());
-            assert_eq!(state.gaussian_splatting_pass.cloud_cache_len(), 1);
+            assert_eq!(state.gaussian_splatting_pass.asset_cache_len(), 1);
             assert!(
                 state
                     .graph_storage
@@ -2870,7 +2841,7 @@ mod tests {
                 state.gaussian_splatting_pass.static_cache_identity(),
                 state
                     .gaussian_splatting_pass
-                    .cloud_cache_identity(cloud)
+                    .asset_cache_identity(cloud)
                     .expect("live prepare must upload the cloud"),
             )
         };
@@ -2885,7 +2856,7 @@ mod tests {
                 "a stable second frame must reuse every Gaussian layout and pipeline"
             );
             assert_eq!(
-                state.gaussian_splatting_pass.cloud_cache_identity(cloud),
+                state.gaussian_splatting_pass.asset_cache_identity(cloud),
                 Some(first_cloud),
                 "a stable asset version must reuse both persistent cloud buffers"
             );
@@ -2895,18 +2866,18 @@ mod tests {
         assert_eq!(warm_stats.uploaded_units(), 0);
 
         let metadata_only = assets
-            .gaussian_clouds
+            .gaussian_assets
             .get(cloud)
             .expect("Gaussian test asset missing")
             .with_appearance_encoding(GaussianAppearanceEncoding::Gamma22);
-        assert_eq!(assets.gaussian_clouds.update(cloud, metadata_only), Some(2));
+        assert_eq!(assets.gaussian_assets.update(cloud, metadata_only), Some(2));
         render_frame(&mut renderer, &mut scene, camera, &assets, 2);
         let metadata_replacement = renderer
             .context
             .as_ref()
             .expect("renderer state missing")
             .gaussian_splatting_pass
-            .cloud_cache_identity(cloud)
+            .asset_cache_identity(cloud)
             .expect("metadata replacement must keep the cloud live");
         assert_eq!(metadata_replacement.0, 2);
         assert_eq!(
@@ -2923,16 +2894,16 @@ mod tests {
         );
 
         assets
-            .gaussian_clouds
-            .insert_ready(cloud, tiny_gaussian_cloud());
-        assert_eq!(assets.gaussian_clouds.get_version(cloud), Some(1));
+            .gaussian_assets
+            .insert_ready(cloud, tiny_gaussian_asset());
+        assert_eq!(assets.gaussian_assets.get_version(cloud), Some(1));
         render_frame(&mut renderer, &mut scene, camera, &assets, 3);
         let replacement = renderer
             .context
             .as_ref()
             .expect("renderer state missing")
             .gaussian_splatting_pass
-            .cloud_cache_identity(cloud)
+            .asset_cache_identity(cloud)
             .expect("replacement cloud must be uploaded");
         assert_eq!(
             renderer
@@ -2977,16 +2948,16 @@ mod tests {
 
     #[cfg(feature = "3dgs")]
     #[test]
-    fn gaussian_renderer_executes_all_source_encodings_in_one_mixed_appearance_workset() {
+    fn gaussian_renderer_executes_both_source_encodings_in_one_mixed_appearance_workset() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
-        let legacy = assets.gaussian_clouds.add(tiny_gaussian_cloud());
-        let packed = assets.gaussian_clouds.add(tiny_packed_gaussian_asset());
-        let sog = assets.gaussian_clouds.add(tiny_sog_gaussian_asset());
+        let packed = assets.gaussian_assets.add(tiny_packed_gaussian_asset());
+        let codebook_q16 = assets
+            .gaussian_assets
+            .add(tiny_codebook_q16_gaussian_asset());
         let mut scene = Scene::new();
-        scene.add_gaussian_cloud("legacy", legacy);
-        scene.add_gaussian_cloud("packed", packed);
-        scene.add_gaussian_cloud("sog", sog);
+        scene.add_gaussian_asset("packed", packed);
+        scene.add_gaussian_asset("codebook-q16", codebook_q16);
 
         for (frame, domain) in [
             crate::settings::GaussianCompositingDomain::ReferenceEncoded,
@@ -3007,12 +2978,12 @@ mod tests {
             );
 
             let state = renderer.context.as_ref().expect("renderer state missing");
-            assert_eq!(state.gaussian_splatting_pass.cloud_cache_len(), 3);
+            assert_eq!(state.gaussian_splatting_pass.asset_cache_len(), 2);
             assert!(state.gaussian_splatting_pass.static_cache_is_initialized());
-            let stats = renderer.gaussian_workset_stats().unwrap();
-            assert_eq!(stats.workset_count(), 1);
-            assert_eq!(stats.candidate_splats(), 3);
-            assert_eq!(stats.selected_splats(), 3);
+            let workset_stats = renderer.gaussian_workset_stats().unwrap();
+            assert_eq!(workset_stats.workset_count(), 1);
+            assert_eq!(workset_stats.candidate_splats(), 2);
+            assert_eq!(workset_stats.selected_splats(), 2);
         }
     }
 
@@ -3021,9 +2992,9 @@ mod tests {
     fn gaussian_visual_pick_is_on_demand_and_revalidates_asset_authority() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
-        let cloud = assets.gaussian_clouds.add(tiny_gaussian_cloud());
+        let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
         let mut scene = Scene::new();
-        let node = scene.add_gaussian_cloud("pickable", cloud);
+        let node = scene.add_gaussian_asset("pickable", cloud);
         scene.update_matrix_world();
         let camera = make_camera();
 
@@ -3091,8 +3062,8 @@ mod tests {
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("visual-pick GPU wait failed");
         assets
-            .gaussian_clouds
-            .update(cloud, tiny_gaussian_cloud())
+            .gaussian_assets
+            .update(cloud, tiny_gaussian_asset())
             .expect("test Gaussian replacement failed");
         assert_eq!(
             renderer.try_resolve_visual_pick(stale_request, &scene, &assets),

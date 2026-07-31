@@ -39,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DOCS_BASE: /myth/
+      DOCS_CANONICAL_BASE: /myth/
+      DOCS_EXTERNAL_BASES: /myth-gaussian-toolchain/
     steps:
       - uses: actions/checkout@v4
 
@@ -96,6 +98,12 @@ jobs:
       - name: Run Gaussian SOG v2 conformance
         run: cargo test --locked -p myth_assets --no-default-features --features 3dgs-sog
 
+      - name: Run Gaussian runtime policy test
+        run: cargo test --locked -p myth_app --no-default-features --features 3dgs-sog --lib gaussian_runtime::tests
+
+      - name: Run MGS-only Gaussian runtime policy test
+        run: cargo test --locked -p myth_app --no-default-features --features 3dgs --lib gaussian_runtime::tests
+
   # 3. WASM Environment Check
   check-wasm:
     name: Check WASM
@@ -116,8 +124,26 @@ jobs:
       - name: Install LLVM Toolchain
         run: sudo apt-get update && sudo apt-get install -y llvm clang
 
+      - name: Install wasm-bindgen test runner
+        uses: jetli/wasm-bindgen-action@v0.2.0
+        with:
+          version: 0.2.121
+
+      - name: Execute MGS conformance on Node/WASM
+        run: cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test mgs_1_0_fc_target_matrix
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+
+      - name: Execute MGS runtime Zstandard decode on Node/WASM
+        run: cargo test --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs --lib mgs_fc_zstd_resources_decode_in_node_wasm
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+
       - name: Check WASM with Meshopt Feature
         run: cargo check --target wasm32-unknown-unknown --features gltf-meshopt
 
-      - name: Check Gaussian SOG on WASM
-        run: cargo check --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs-sog,http
+      - name: Check Gaussian asset loaders on WASM
+        run: cargo check --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs-npz,3dgs-spz,3dgs-sog,http
+
+      - name: Check Gaussian viewer runtime API on WASM
+        run: cargo check --locked --target wasm32-unknown-unknown --example gaussian_splatting_viewer --no-default-features --features winit,http,3dgs-full

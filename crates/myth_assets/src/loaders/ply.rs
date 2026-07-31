@@ -16,12 +16,13 @@
 //! | `scale_0..2`       | Log-space scale (exponentiated on load) |
 //! | `rot_0..3`         | Quaternion rotation |
 
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use glam::Vec3;
 use half::f16;
 use myth_core::{AssetError, Error, Result};
+use myth_gaussian::reference_math::{exp_f32_v1, sigmoid_f32_v1, sqrt_f32_v1, sqrt_f64_v1};
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
@@ -60,10 +61,12 @@ struct PropertyOffsets {
 
 const MAX_PLY_HEADER_BYTES: usize = 1024 * 1024;
 
+/// Maximum encoded PLY source size accepted on this target.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const MAX_PLY_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_PLY_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum encoded PLY source size accepted on this target.
 #[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_PLY_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PLY_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlyScalarType {
@@ -349,17 +352,6 @@ fn parse_header<R: BufRead>(reader: &mut R) -> Result<PlyHeader> {
 
 // ─── Math Utilities ────────────────────────────────────────────────────────
 
-/// Numerically stable sigmoid activation.
-#[inline]
-pub(crate) fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
 /// Packs two `f32` values into a single `u32` via `f16` conversion.
 #[cfg(test)]
 #[inline]
@@ -371,115 +363,537 @@ pub(crate) fn pack2x16float(a: f32, b: f32) -> u32 {
 
 // ─── PLY Loader ────────────────────────────────────────────────────────────
 
-/// Loads a 3DGS `.ply` file into a paged [`GaussianAsset`].
-///
-/// # Errors
-///
-/// Returns an error if the file is not a valid binary PLY, or if required
-/// vertex properties are missing.
-pub fn load_gaussian_ply<R: Read + Seek>(reader: R) -> Result<GaussianAsset> {
-    let mut buf = BufReader::new(reader);
-    let header = parse_header(&mut buf)?;
+const PLY_ASSET_SETTINGS: GaussianAssetSettings = GaussianAssetSettings {
+    mip_splatting: false,
+    kernel_size: 0.3,
+    appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+};
 
-    if header.format == PlyFormat::BinaryBigEndian {
-        return Err(Error::Asset(AssetError::Format(
-            "big-endian PLY is not supported yet".into(),
-        )));
+/// Validated, format-level metadata available before PLY pages are decoded.
+///
+/// This is the profile needed by an offline page consumer to begin a bounded
+/// cook without first constructing a resident [`GaussianAsset`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaussianPlyInfo {
+    vertex_count: usize,
+    sh_degree: u32,
+}
+
+impl GaussianPlyInfo {
+    /// Number of Gaussian vertices declared by the PLY header.
+    #[inline]
+    #[must_use]
+    pub const fn vertex_count(self) -> usize {
+        self.vertex_count
     }
 
-    let sh_degree = sh_degree_from_coeffs(header.num_sh_coeffs)?;
-    let sh_words_per_record = sh_words_per_record(sh_degree).map_err(invalid_gaussian_data)?;
+    /// Number of fixed-capacity Myth pages produced by this source.
+    #[inline]
+    #[must_use]
+    pub const fn page_count(self) -> usize {
+        self.vertex_count.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+    }
 
-    let vertex_count = header.vertex_count;
-    u32::try_from(vertex_count).map_err(|_| {
-        Error::Asset(AssetError::InvalidData(
-            "PLY point count exceeds the u32 Gaussian runtime ABI".into(),
-        ))
-    })?;
-    let offsets = &header.property_offsets;
-    let stride = header.vertex_byte_size;
-    let num_sh_coeffs = header.num_sh_coeffs;
+    /// Maximum spherical-harmonic degree encoded by the source.
+    #[inline]
+    #[must_use]
+    pub const fn sh_degree(self) -> u32 {
+        self.sh_degree
+    }
 
-    // Keep only one source vertex plus one output page live at a time. This
-    // avoids retaining the complete N × source-stride buffer alongside the
-    // final compact asset.
-    let mut vertex = vec![0u8; stride];
-    let mut pages = Vec::with_capacity(vertex_count.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS));
+    /// Number of spherical-harmonic coefficients per color channel.
+    #[inline]
+    #[must_use]
+    pub const fn sh_coefficient_count(self) -> usize {
+        (self.sh_degree as usize + 1).pow(2)
+    }
 
-    for page_start in (0..vertex_count).step_by(DEFAULT_GAUSSIAN_PAGE_SPLATS) {
-        let page_count = (vertex_count - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
+    /// Exact PLY source-to-render-local basis.
+    #[inline]
+    #[must_use]
+    pub const fn source_basis(self) -> GaussianSourceBasis {
+        GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL
+    }
+
+    /// Runtime settings historically assigned to PLY assets.
+    #[inline]
+    #[must_use]
+    pub const fn settings(self) -> GaussianAssetSettings {
+        PLY_ASSET_SETTINGS
+    }
+}
+
+/// One page of source-domain PLY values for offline authoring.
+///
+/// Unlike [`GaussianPlySemanticPage`], this view does not activate opacity or
+/// scale and does not normalize quaternions. It preserves the source
+/// `float32` values needed by format-native offline encoders while retaining
+/// Myth's canonical splat-major, coefficient-major RGB SH layout. This is an
+/// authoring boundary, not a runtime representation.
+#[derive(Debug)]
+pub struct GaussianPlyRawAuthoringPage {
+    profile: GaussianPlyInfo,
+    first_source_ordinal: u64,
+    positions: Vec<[f32; 3]>,
+    raw_quaternions_wxyz: Vec<[f32; 4]>,
+    log_scales: Vec<[f32; 3]>,
+    opacity_logits: Vec<f32>,
+    sh_coefficients: Vec<f32>,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+impl GaussianPlyRawAuthoringPage {
+    /// Source profile shared by every splat in this page.
+    #[inline]
+    #[must_use]
+    pub const fn profile(&self) -> GaussianPlyInfo {
+        self.profile
+    }
+
+    /// Stable zero-based source ordinal of the first splat in this page.
+    #[inline]
+    #[must_use]
+    pub const fn first_source_ordinal(&self) -> u64 {
+        self.first_source_ordinal
+    }
+
+    /// Stable source ordinal for a page-local splat index.
+    #[inline]
+    #[must_use]
+    pub fn source_ordinal(&self, local_index: usize) -> Option<u64> {
+        (local_index < self.len()).then(|| self.first_source_ordinal + local_index as u64)
+    }
+
+    /// Number of splats in this page.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Whether this page contains no splats.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    /// Full-precision source positions.
+    #[inline]
+    #[must_use]
+    pub fn positions(&self) -> &[[f32; 3]] {
+        &self.positions
+    }
+
+    /// Unnormalized source quaternions in `(w, x, y, z)` order.
+    #[inline]
+    #[must_use]
+    pub fn raw_quaternions_wxyz(&self) -> &[[f32; 4]] {
+        &self.raw_quaternions_wxyz
+    }
+
+    /// Source log-space scale values.
+    #[inline]
+    #[must_use]
+    pub fn log_scales(&self) -> &[[f32; 3]] {
+        &self.log_scales
+    }
+
+    /// Source opacity logits.
+    #[inline]
+    #[must_use]
+    pub fn opacity_logits(&self) -> &[f32] {
+        &self.opacity_logits
+    }
+
+    /// Source DC/SH values in splat-major, coefficient-major RGB order.
+    #[inline]
+    #[must_use]
+    pub fn sh_coefficients(&self) -> &[f32] {
+        &self.sh_coefficients
+    }
+
+    /// Source DC/SH values belonging to one page-local splat.
+    #[must_use]
+    pub fn splat_sh_coefficients(&self, local_index: usize) -> Option<&[f32]> {
+        let stride = self.profile.sh_coefficient_count() * 3;
+        let start = local_index.checked_mul(stride)?;
+        let end = start.checked_add(stride)?;
+        self.sh_coefficients.get(start..end)
+    }
+
+    /// Tight minimum bound of source positions in this page.
+    #[inline]
+    #[must_use]
+    pub const fn aabb_min(&self) -> Vec3 {
+        self.aabb_min
+    }
+
+    /// Tight maximum bound of source positions in this page.
+    #[inline]
+    #[must_use]
+    pub const fn aabb_max(&self) -> Vec3 {
+        self.aabb_max
+    }
+}
+
+/// One page of decoded PLY Gaussians before runtime quantization.
+///
+/// Geometry is stored as property-oriented flat arrays: positions and
+/// activated scales retain source `f32` precision, quaternions are normalized
+/// `(w, x, y, z)` values, and opacity is sigmoid-activated. SH values are a
+/// single splat-major, coefficient-major RGB array, avoiding a heap allocation
+/// per splat.
+#[derive(Debug)]
+pub struct GaussianPlySemanticPage {
+    profile: GaussianPlyInfo,
+    first_source_ordinal: u64,
+    positions: Vec<[f32; 3]>,
+    quaternions_wxyz: Vec<[f32; 4]>,
+    scales: Vec<[f32; 3]>,
+    opacities: Vec<f32>,
+    sh_coefficients: Vec<f32>,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+impl GaussianPlySemanticPage {
+    /// Source profile shared by every splat in this page.
+    #[inline]
+    #[must_use]
+    pub const fn profile(&self) -> GaussianPlyInfo {
+        self.profile
+    }
+
+    /// Stable zero-based source ordinal of the first splat in this page.
+    #[inline]
+    #[must_use]
+    pub const fn first_source_ordinal(&self) -> u64 {
+        self.first_source_ordinal
+    }
+
+    /// Stable source ordinal for a page-local splat index.
+    #[inline]
+    #[must_use]
+    pub fn source_ordinal(&self, local_index: usize) -> Option<u64> {
+        (local_index < self.len()).then(|| self.first_source_ordinal + local_index as u64)
+    }
+
+    /// Number of splats in this page.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Whether this page contains no splats.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    /// Full-precision source positions.
+    #[inline]
+    #[must_use]
+    pub fn positions(&self) -> &[[f32; 3]] {
+        &self.positions
+    }
+
+    /// Normalized full-precision quaternions in `(w, x, y, z)` order.
+    #[inline]
+    #[must_use]
+    pub fn quaternions_wxyz(&self) -> &[[f32; 4]] {
+        &self.quaternions_wxyz
+    }
+
+    /// Activated full-precision scales.
+    #[inline]
+    #[must_use]
+    pub fn scales(&self) -> &[[f32; 3]] {
+        &self.scales
+    }
+
+    /// Sigmoid-activated full-precision opacity values.
+    #[inline]
+    #[must_use]
+    pub fn opacities(&self) -> &[f32] {
+        &self.opacities
+    }
+
+    /// Splat-major, coefficient-major RGB spherical-harmonic values.
+    #[inline]
+    #[must_use]
+    pub fn sh_coefficients(&self) -> &[f32] {
+        &self.sh_coefficients
+    }
+
+    /// SH values belonging to one page-local splat.
+    #[must_use]
+    pub fn splat_sh_coefficients(&self, local_index: usize) -> Option<&[f32]> {
+        let stride = self.profile.sh_coefficient_count() * 3;
+        let start = local_index.checked_mul(stride)?;
+        let end = start.checked_add(stride)?;
+        self.sh_coefficients.get(start..end)
+    }
+
+    /// Tight minimum bound of source positions in this page.
+    #[inline]
+    #[must_use]
+    pub const fn aabb_min(&self) -> Vec3 {
+        self.aabb_min
+    }
+
+    /// Tight maximum bound of source positions in this page.
+    #[inline]
+    #[must_use]
+    pub const fn aabb_max(&self) -> Vec3 {
+        self.aabb_max
+    }
+}
+
+/// Incremental decoder for binary 3DGS PLY sources.
+///
+/// Each decode method reads and materializes at most one
+/// [`DEFAULT_GAUSSIAN_PAGE_SPLATS`]-sized page. [`Self::next_page`] packs
+/// directly into the compact runtime representation, while
+/// [`Self::next_semantic_page`] retains full-precision values for offline
+/// consumers and [`Self::next_raw_authoring_page`] exposes unactivated source
+/// values to offline format encoders. Source vertices are read in bounded
+/// batches which never cross the current page.
+pub struct GaussianPlyPageReader<R> {
+    reader: R,
+    header: PlyHeader,
+    info: GaussianPlyInfo,
+    payload_start: u64,
+    sh_words_per_record: usize,
+    next_vertex: usize,
+    source_batch: Vec<u8>,
+    terminal: bool,
+}
+
+impl<R: Read + Seek> GaussianPlyPageReader<R> {
+    /// Parses and validates a PLY source without decoding its vertex payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the source exceeds the target limit, its header is
+    /// malformed, or its vertex/profile declarations are unsupported.
+    pub fn new(mut reader: R) -> Result<Self> {
+        let source_start = reader
+            .stream_position()
+            .map_err(|error| Error::Asset(AssetError::Io(error)))?;
+        let source_end = reader
+            .seek(SeekFrom::End(0))
+            .map_err(|error| Error::Asset(AssetError::Io(error)))?;
+        let source_bytes = source_end.saturating_sub(source_start);
+        if source_bytes > MAX_PLY_SOURCE_BYTES {
+            return Err(Error::Asset(AssetError::Format(format!(
+                "PLY source has {source_bytes} bytes, exceeding the {MAX_PLY_SOURCE_BYTES} byte limit"
+            ))));
+        }
+        reader
+            .seek(SeekFrom::Start(source_start))
+            .map_err(|error| Error::Asset(AssetError::Io(error)))?;
+
+        let mut buffered = BufReader::new(reader);
+        let header = parse_header(&mut buffered)?;
+        if header.format == PlyFormat::BinaryBigEndian {
+            return Err(Error::Asset(AssetError::Format(
+                "big-endian PLY is not supported yet".into(),
+            )));
+        }
+
+        let sh_degree = sh_degree_from_coeffs(header.num_sh_coeffs)?;
+        let sh_words_per_record = sh_words_per_record(sh_degree).map_err(invalid_gaussian_data)?;
+        u32::try_from(header.vertex_count).map_err(|_| {
+            Error::Asset(AssetError::InvalidData(
+                "PLY point count exceeds the u32 Gaussian runtime ABI".into(),
+            ))
+        })?;
+
+        // Header parsing may read ahead into the payload. Recover its logical
+        // position before taking ownership of the underlying reader so page
+        // reads begin exactly at the first vertex.
+        let payload_start = buffered
+            .stream_position()
+            .map_err(|error| Error::Asset(AssetError::Io(error)))?;
+        let mut reader = buffered.into_inner();
+        reader
+            .seek(SeekFrom::Start(payload_start))
+            .map_err(|error| Error::Asset(AssetError::Io(error)))?;
+
+        Ok(Self {
+            reader,
+            info: GaussianPlyInfo {
+                vertex_count: header.vertex_count,
+                sh_degree,
+            },
+            header,
+            payload_start,
+            sh_words_per_record,
+            next_vertex: 0,
+            source_batch: Vec::new(),
+            terminal: false,
+        })
+    }
+
+    /// Returns validated source metadata without decoding a page.
+    #[inline]
+    #[must_use]
+    pub const fn info(&self) -> GaussianPlyInfo {
+        self.info
+    }
+
+    /// Seeks to one canonical semantic/runtime page boundary.
+    ///
+    /// This is intended for resumable offline imports. Page boundaries are
+    /// derived from the fixed Myth page capacity rather than prior decoder
+    /// batches, so a recovered job resumes at the exact same source ordinal.
+    pub fn seek_to_page(&mut self, page_index: usize) -> Result<()> {
+        if page_index > self.info.page_count() {
+            return Err(Error::Asset(AssetError::InvalidData(format!(
+                "PLY page index {page_index} exceeds declared page count {}",
+                self.info.page_count()
+            ))));
+        }
+        let next_vertex = page_index
+            .checked_mul(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+            .ok_or_else(|| {
+                Error::Asset(AssetError::InvalidData(
+                    "PLY resume vertex index overflowed usize".into(),
+                ))
+            })?
+            .min(self.info.vertex_count);
+        let payload_offset = u64::try_from(next_vertex)
+            .ok()
+            .and_then(|vertex| {
+                vertex.checked_mul(
+                    u64::try_from(self.header.vertex_byte_size)
+                        .expect("validated PLY vertex stride fits u64"),
+                )
+            })
+            .and_then(|offset| self.payload_start.checked_add(offset))
+            .ok_or_else(|| {
+                Error::Asset(AssetError::InvalidData(
+                    "PLY resume byte offset overflowed u64".into(),
+                ))
+            })?;
+        self.reader
+            .seek(SeekFrom::Start(payload_offset))
+            .map_err(|error| Error::Asset(AssetError::Io(error)))?;
+        self.next_vertex = next_vertex;
+        self.source_batch.clear();
+        self.terminal = false;
+        Ok(())
+    }
+
+    /// Decodes the next dense Myth page, or `None` after all declared vertices.
+    ///
+    /// Page identifiers and point offsets retain the same dense source order
+    /// used by [`load_gaussian_ply`]. A decoding failure is terminal because
+    /// the underlying vertex stream may then be partially consumed.
+    pub fn next_page(&mut self) -> Result<Option<GaussianPage>> {
+        if self.terminal {
+            return Ok(None);
+        }
+        match self.decode_next_page() {
+            Ok(Some(page)) => Ok(Some(page)),
+            Ok(None) => {
+                self.terminal = true;
+                Ok(None)
+            }
+            Err(error) => {
+                self.terminal = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Decodes the next full-precision semantic page.
+    ///
+    /// The returned page retains activated `f32` geometry and SH values before
+    /// the compact runtime ABI performs f16 or smallest-three quantization.
+    /// A decoding failure is terminal because the underlying vertex stream may
+    /// then be partially consumed.
+    pub fn next_semantic_page(&mut self) -> Result<Option<GaussianPlySemanticPage>> {
+        if self.terminal {
+            return Ok(None);
+        }
+        match self.decode_next_semantic_page() {
+            Ok(Some(page)) => Ok(Some(page)),
+            Ok(None) => {
+                self.terminal = true;
+                Ok(None)
+            }
+            Err(error) => {
+                self.terminal = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Decodes the next source-domain page for an offline authoring consumer.
+    ///
+    /// The returned page preserves raw PLY `float32` log-scales, opacity
+    /// logits, quaternions, and DC/SH coefficients. It deliberately bypasses
+    /// semantic activation and runtime quantization. A decoding failure is
+    /// terminal because the underlying vertex stream may then be partially
+    /// consumed.
+    pub fn next_raw_authoring_page(&mut self) -> Result<Option<GaussianPlyRawAuthoringPage>> {
+        if self.terminal {
+            return Ok(None);
+        }
+        match self.decode_next_raw_authoring_page() {
+            Ok(Some(page)) => Ok(Some(page)),
+            Ok(None) => {
+                self.terminal = true;
+                Ok(None)
+            }
+            Err(error) => {
+                self.terminal = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn decode_next_page(&mut self) -> Result<Option<GaussianPage>> {
+        if self.next_vertex == self.info.vertex_count {
+            return Ok(None);
+        }
+
+        let page_start = self.next_vertex;
+        let page_count = (self.info.vertex_count - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
         let mut splats = Vec::with_capacity(page_count);
-        let mut sh_words = Vec::with_capacity(page_count * sh_words_per_record);
+        let mut sh_words = Vec::with_capacity(page_count * self.sh_words_per_record);
         let mut page_aabb_min = Vec3::splat(f32::INFINITY);
         let mut page_aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        let num_sh_coeffs = self.header.num_sh_coeffs;
+        let sh_words_per_record = self.sh_words_per_record;
 
-        for _ in 0..page_count {
-            buf.read_exact(&mut vertex)
-                .map_err(|e| Error::Asset(AssetError::Io(e)))?;
-
-            // Position
-            let x = read_f32(&vertex, offsets.position[0])?;
-            let y = read_f32(&vertex, offsets.position[1])?;
-            let z = read_f32(&vertex, offsets.position[2])?;
-            let position = [x, y, z];
-            let pos = Vec3::from_array(position);
+        self.decode_page_vertices(page_count, |raw_vertex| {
+            let vertex = activate_ply_vertex(raw_vertex);
+            let pos = Vec3::from_array(vertex.position);
             page_aabb_min = page_aabb_min.min(pos);
             page_aabb_max = page_aabb_max.max(pos);
-
-            // Opacity is stored in logit space and scale in log space.
-            let opacity = sigmoid(read_f32(&vertex, offsets.opacity)?);
-            let scale = [
-                read_f32(&vertex, offsets.scale[0])?.exp(),
-                read_f32(&vertex, offsets.scale[1])?.exp(),
-                read_f32(&vertex, offsets.scale[2])?.exp(),
-            ];
-
-            // PLY stores quaternion components as (w, x, y, z). Normalize
-            // explicitly before handing them to the compact geometry encoder.
-            let raw_quaternion = [
-                read_f32(&vertex, offsets.rotation[0])?,
-                read_f32(&vertex, offsets.rotation[1])?,
-                read_f32(&vertex, offsets.rotation[2])?,
-                read_f32(&vertex, offsets.rotation[3])?,
-            ];
-            let length_sq = raw_quaternion
-                .iter()
-                .map(|component| component * component)
-                .sum::<f32>();
-            let quaternion = if length_sq.is_finite() && length_sq > 1e-20 {
-                let inv_length = length_sq.sqrt().recip();
-                raw_quaternion.map(|component| component * inv_length)
-            } else {
-                raw_quaternion
-            };
-
             splats.push(
-                GaussianPackedV1Splat::try_from_components(position, quaternion, scale, opacity)
-                    .map_err(invalid_gaussian_data)?,
+                GaussianPackedV1Splat::try_from_components(
+                    vertex.position,
+                    vertex.quaternion_wxyz,
+                    vertex.scale,
+                    vertex.opacity,
+                )
+                .map_err(invalid_gaussian_data)?,
             );
 
-            // SH coefficients are packed in the legacy 24-word scratch record,
-            // then only the degree-dependent prefix is retained in the page.
             let mut sh_data = [0u32; 24];
-            let mut sh_flat = [[0.0f32; 3]; 16];
-            sh_flat[0] = [
-                read_f32(&vertex, offsets.f_dc[0])?,
-                read_f32(&vertex, offsets.f_dc[1])?,
-                read_f32(&vertex, offsets.f_dc[2])?,
-            ];
-
-            // Higher-order coefficients are channel-first in standard 3DGS
-            // PLY files: all R values, then all G values, then all B values.
-            let coeffs_per_channel = num_sh_coeffs - 1;
-            for (c_idx, coefficient) in sh_flat[1..].iter_mut().take(coeffs_per_channel).enumerate()
+            for (coefficient_index, coefficient) in vertex
+                .sh_coefficients
+                .iter()
+                .take(num_sh_coeffs)
+                .enumerate()
             {
-                for (channel, value) in coefficient.iter_mut().enumerate() {
-                    let offset = offsets.f_rest[channel * coeffs_per_channel + c_idx];
-                    *value = read_f32(&vertex, offset)?;
-                }
-            }
-
-            for (coefficient_index, coefficient) in sh_flat.iter().take(num_sh_coeffs).enumerate() {
                 for (channel, value) in coefficient.iter().copied().enumerate() {
                     let half_index = coefficient_index * 3 + channel;
                     let word_index = half_index / 2;
@@ -488,14 +902,17 @@ pub fn load_gaussian_ply<R: Read + Seek>(reader: R) -> Result<GaussianAsset> {
                 }
             }
             sh_words.extend_from_slice(&sh_data[..sh_words_per_record]);
-        }
+            Ok(())
+        })?;
 
-        let sh_table =
-            Arc::new(GaussianShTable::new(sh_degree, sh_words).map_err(invalid_gaussian_data)?);
+        let sh_table = Arc::new(
+            GaussianShTable::new(self.info.sh_degree, sh_words).map_err(invalid_gaussian_data)?,
+        );
         let encoding = GaussianPageEncoding::MythPackedV1(
             GaussianPackedV1Page::new(splats, sh_table, None).map_err(invalid_gaussian_data)?,
         );
-        let page_id = u32::try_from(pages.len()).map_err(|_| {
+        let page_index = page_start / DEFAULT_GAUSSIAN_PAGE_SPLATS;
+        let page_id = u32::try_from(page_index).map_err(|_| {
             Error::Asset(AssetError::InvalidData(
                 "PLY produces more pages than the u32 runtime ABI can address".into(),
             ))
@@ -505,34 +922,301 @@ pub fn load_gaussian_ply<R: Read + Seek>(reader: R) -> Result<GaussianAsset> {
                 "PLY point offset exceeds the u64 runtime ABI".into(),
             ))
         })?;
-        pages.push(
-            GaussianPage::new(
-                GaussianPageId::new(page_id),
-                point_offset,
-                page_aabb_min,
-                page_aabb_max,
-                0,
-                encoding,
-            )
-            .map_err(invalid_gaussian_data)?,
-        );
+        let page = GaussianPage::new(
+            GaussianPageId::new(page_id),
+            point_offset,
+            page_aabb_min,
+            page_aabb_max,
+            0,
+            encoding,
+        )
+        .map_err(invalid_gaussian_data)?;
+        self.next_vertex += page_count;
+        Ok(Some(page))
     }
 
-    GaussianAsset::new(
-        pages,
-        GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
-        GaussianAssetSettings {
-            mip_splatting: false,
-            kernel_size: 0.3,
-            appearance_encoding: GaussianAppearanceEncoding::Gamma22,
-        },
-    )
-    .map_err(invalid_gaussian_data)
+    fn decode_next_semantic_page(&mut self) -> Result<Option<GaussianPlySemanticPage>> {
+        if self.next_vertex == self.info.vertex_count {
+            return Ok(None);
+        }
+
+        let page_start = self.next_vertex;
+        let page_count = (self.info.vertex_count - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        let sh_values_per_splat = self.header.num_sh_coeffs.checked_mul(3).ok_or_else(|| {
+            Error::Asset(AssetError::InvalidData(
+                "PLY semantic SH stride overflow".into(),
+            ))
+        })?;
+        let sh_value_count = page_count.checked_mul(sh_values_per_splat).ok_or_else(|| {
+            Error::Asset(AssetError::InvalidData(
+                "PLY semantic page SH value count overflow".into(),
+            ))
+        })?;
+        let mut positions = Vec::with_capacity(page_count);
+        let mut quaternions_wxyz = Vec::with_capacity(page_count);
+        let mut scales = Vec::with_capacity(page_count);
+        let mut opacities = Vec::with_capacity(page_count);
+        let mut sh_coefficients = Vec::with_capacity(sh_value_count);
+        let mut page_aabb_min = Vec3::splat(f32::INFINITY);
+        let mut page_aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        let num_sh_coeffs = self.header.num_sh_coeffs;
+
+        self.decode_page_vertices(page_count, |raw_vertex| {
+            let vertex = activate_ply_vertex(raw_vertex);
+            let pos = Vec3::from_array(vertex.position);
+            page_aabb_min = page_aabb_min.min(pos);
+            page_aabb_max = page_aabb_max.max(pos);
+            positions.push(vertex.position);
+            quaternions_wxyz.push(vertex.quaternion_wxyz);
+            scales.push(vertex.scale);
+            opacities.push(vertex.opacity);
+            sh_coefficients.extend(
+                vertex
+                    .sh_coefficients
+                    .iter()
+                    .take(num_sh_coeffs)
+                    .flatten()
+                    .copied(),
+            );
+            Ok(())
+        })?;
+
+        let first_source_ordinal = u64::try_from(page_start).map_err(|_| {
+            Error::Asset(AssetError::InvalidData(
+                "PLY point offset exceeds the u64 runtime ABI".into(),
+            ))
+        })?;
+        self.next_vertex += page_count;
+        Ok(Some(GaussianPlySemanticPage {
+            profile: self.info,
+            first_source_ordinal,
+            positions,
+            quaternions_wxyz,
+            scales,
+            opacities,
+            sh_coefficients,
+            aabb_min: page_aabb_min,
+            aabb_max: page_aabb_max,
+        }))
+    }
+
+    fn decode_next_raw_authoring_page(&mut self) -> Result<Option<GaussianPlyRawAuthoringPage>> {
+        if self.next_vertex == self.info.vertex_count {
+            return Ok(None);
+        }
+
+        let page_start = self.next_vertex;
+        let page_count = (self.info.vertex_count - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        let sh_values_per_splat = self.header.num_sh_coeffs.checked_mul(3).ok_or_else(|| {
+            Error::Asset(AssetError::InvalidData(
+                "PLY raw authoring SH stride overflow".into(),
+            ))
+        })?;
+        let sh_value_count = page_count.checked_mul(sh_values_per_splat).ok_or_else(|| {
+            Error::Asset(AssetError::InvalidData(
+                "PLY raw authoring page SH value count overflow".into(),
+            ))
+        })?;
+        let mut positions = Vec::with_capacity(page_count);
+        let mut raw_quaternions_wxyz = Vec::with_capacity(page_count);
+        let mut log_scales = Vec::with_capacity(page_count);
+        let mut opacity_logits = Vec::with_capacity(page_count);
+        let mut sh_coefficients = Vec::with_capacity(sh_value_count);
+        let mut page_aabb_min = Vec3::splat(f32::INFINITY);
+        let mut page_aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        let num_sh_coeffs = self.header.num_sh_coeffs;
+
+        self.decode_page_vertices(page_count, |vertex| {
+            let pos = Vec3::from_array(vertex.position);
+            page_aabb_min = page_aabb_min.min(pos);
+            page_aabb_max = page_aabb_max.max(pos);
+            positions.push(vertex.position);
+            raw_quaternions_wxyz.push(vertex.raw_quaternion_wxyz);
+            log_scales.push(vertex.log_scale);
+            opacity_logits.push(vertex.opacity_logit);
+            sh_coefficients.extend(
+                vertex
+                    .sh_coefficients
+                    .iter()
+                    .take(num_sh_coeffs)
+                    .flatten()
+                    .copied(),
+            );
+            Ok(())
+        })?;
+
+        let first_source_ordinal = u64::try_from(page_start).map_err(|_| {
+            Error::Asset(AssetError::InvalidData(
+                "PLY point offset exceeds the u64 runtime ABI".into(),
+            ))
+        })?;
+        self.next_vertex += page_count;
+        Ok(Some(GaussianPlyRawAuthoringPage {
+            profile: self.info,
+            first_source_ordinal,
+            positions,
+            raw_quaternions_wxyz,
+            log_scales,
+            opacity_logits,
+            sh_coefficients,
+            aabb_min: page_aabb_min,
+            aabb_max: page_aabb_max,
+        }))
+    }
+
+    fn decode_page_vertices(
+        &mut self,
+        page_count: usize,
+        mut visit: impl FnMut(&RawPlyVertex) -> Result<()>,
+    ) -> Result<()> {
+        let stride = self.header.vertex_byte_size;
+        let offsets = &self.header.property_offsets;
+        let num_sh_coeffs = self.header.num_sh_coeffs;
+
+        // Decode a moderate raw batch at a time. Batches are explicitly
+        // clipped to the current page, unlike a generic buffered read which
+        // may fetch bytes belonging to a later page.
+        let target_batch_vertices = (1024 * 1024 / stride).max(1);
+        let mut remaining = page_count;
+        while remaining != 0 {
+            let batch_vertices = remaining.min(target_batch_vertices);
+            let batch_bytes = batch_vertices.checked_mul(stride).ok_or_else(|| {
+                Error::Asset(AssetError::InvalidData(
+                    "PLY source batch byte size overflow".into(),
+                ))
+            })?;
+            self.source_batch.resize(batch_bytes, 0);
+            self.reader
+                .read_exact(&mut self.source_batch)
+                .map_err(|error| Error::Asset(AssetError::Io(error)))?;
+
+            for source_vertex in self.source_batch.chunks_exact(stride) {
+                let vertex = decode_raw_ply_vertex(source_vertex, offsets, num_sh_coeffs)?;
+                visit(&vertex)?;
+            }
+            remaining -= batch_vertices;
+        }
+        Ok(())
+    }
+}
+
+struct RawPlyVertex {
+    position: [f32; 3],
+    raw_quaternion_wxyz: [f32; 4],
+    log_scale: [f32; 3],
+    opacity_logit: f32,
+    sh_coefficients: [[f32; 3]; 16],
+}
+
+struct DecodedPlyVertex {
+    position: [f32; 3],
+    quaternion_wxyz: [f32; 4],
+    scale: [f32; 3],
+    opacity: f32,
+    sh_coefficients: [[f32; 3]; 16],
+}
+
+fn decode_raw_ply_vertex(
+    vertex: &[u8],
+    offsets: &PropertyOffsets,
+    num_sh_coeffs: usize,
+) -> Result<RawPlyVertex> {
+    let position = [
+        read_f32(vertex, offsets.position[0])?,
+        read_f32(vertex, offsets.position[1])?,
+        read_f32(vertex, offsets.position[2])?,
+    ];
+
+    let opacity_logit = read_f32(vertex, offsets.opacity)?;
+    let log_scale = [
+        read_f32(vertex, offsets.scale[0])?,
+        read_f32(vertex, offsets.scale[1])?,
+        read_f32(vertex, offsets.scale[2])?,
+    ];
+
+    // PLY stores quaternion components as (w, x, y, z).
+    let raw_quaternion_wxyz = [
+        read_f32(vertex, offsets.rotation[0])?,
+        read_f32(vertex, offsets.rotation[1])?,
+        read_f32(vertex, offsets.rotation[2])?,
+        read_f32(vertex, offsets.rotation[3])?,
+    ];
+
+    let mut sh_coefficients = [[0.0f32; 3]; 16];
+    sh_coefficients[0] = [
+        read_f32(vertex, offsets.f_dc[0])?,
+        read_f32(vertex, offsets.f_dc[1])?,
+        read_f32(vertex, offsets.f_dc[2])?,
+    ];
+
+    // Higher-order coefficients are channel-first in standard 3DGS PLY: all
+    // R values, then all G values, then all B values.
+    let coeffs_per_channel = num_sh_coeffs - 1;
+    for coefficient in 0..coeffs_per_channel {
+        for (channel, value) in sh_coefficients[coefficient + 1].iter_mut().enumerate() {
+            let offset = offsets.f_rest[channel * coeffs_per_channel + coefficient];
+            *value = read_f32(vertex, offset)?;
+        }
+    }
+
+    Ok(RawPlyVertex {
+        position,
+        raw_quaternion_wxyz,
+        log_scale,
+        opacity_logit,
+        sh_coefficients,
+    })
+}
+
+fn activate_ply_vertex(raw: &RawPlyVertex) -> DecodedPlyVertex {
+    // Opacity is stored in logit space and scale in log space.
+    let opacity = sigmoid_f32_v1(raw.opacity_logit);
+    let scale = raw.log_scale.map(exp_f32_v1);
+
+    // Normalize explicitly before handing the quaternion to either the
+    // semantic or compact runtime consumer.
+    let length_sq = raw
+        .raw_quaternion_wxyz
+        .iter()
+        .map(|component| component * component)
+        .sum::<f32>();
+    let quaternion_wxyz = if length_sq.is_finite() && length_sq > 1e-20 {
+        let inv_length = sqrt_f32_v1(length_sq).recip();
+        raw.raw_quaternion_wxyz
+            .map(|component| component * inv_length)
+    } else {
+        raw.raw_quaternion_wxyz
+    };
+
+    DecodedPlyVertex {
+        position: raw.position,
+        quaternion_wxyz,
+        scale,
+        opacity,
+        sh_coefficients: raw.sh_coefficients,
+    }
+}
+
+/// Loads a 3DGS `.ply` file into a paged [`GaussianAsset`].
+///
+/// # Errors
+///
+/// Returns an error if the file is not a valid binary PLY, or if required
+/// vertex properties are missing.
+pub fn load_gaussian_ply<R: Read + Seek>(reader: R) -> Result<GaussianAsset> {
+    let mut source = GaussianPlyPageReader::new(reader)?;
+    let info = source.info();
+    let mut pages = Vec::with_capacity(info.page_count());
+    while let Some(page) = source.next_page()? {
+        pages.push(page);
+    }
+
+    GaussianAsset::new(pages, info.source_basis(), info.settings()).map_err(invalid_gaussian_data)
 }
 
 /// Derives the SH degree from the total number of coefficients per channel.
 fn sh_degree_from_coeffs(n: usize) -> Result<u32> {
-    let coefficient_side = (n as f64).sqrt() as usize;
+    let coefficient_side = sqrt_f64_v1(n as f64) as usize;
     if coefficient_side == 0 || coefficient_side.checked_mul(coefficient_side) != Some(n) {
         return Err(Error::Asset(AssetError::Format(format!(
             "PLY has {n} SH coefficients per channel; expected a non-zero perfect square"
@@ -577,8 +1261,31 @@ fn invalid_gaussian_data(error: impl std::fmt::Display) -> Error {
 mod tests {
     use std::fmt::Write as _;
     use std::io::Cursor;
+    use std::mem::size_of;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+
+    struct ReadExtent {
+        inner: Cursor<Vec<u8>>,
+        maximum_read_offset: Arc<AtomicU64>,
+    }
+
+    impl Read for ReadExtent {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.inner.read(buffer)?;
+            self.maximum_read_offset
+                .fetch_max(self.inner.position(), Ordering::Relaxed);
+            Ok(count)
+        }
+    }
+
+    impl Seek for ReadExtent {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
 
     fn ply_header(vertex_count: usize, rest_property_count: usize) -> Vec<u8> {
         let mut header = format!(
@@ -666,9 +1373,9 @@ mod tests {
 
     #[test]
     fn test_sigmoid() {
-        assert!((sigmoid(0.0) - 0.5).abs() < 1e-6);
-        assert!(sigmoid(100.0) > 0.999);
-        assert!(sigmoid(-100.0) < 0.001);
+        assert!((sigmoid_f32_v1(0.0) - 0.5).abs() < 1e-6);
+        assert!(sigmoid_f32_v1(100.0) > 0.999);
+        assert!(sigmoid_f32_v1(-100.0) < 0.001);
     }
 
     #[test]
@@ -732,6 +1439,152 @@ mod tests {
     }
 
     #[test]
+    fn semantic_page_preserves_f32_values_before_runtime_quantization() {
+        let scale_log = [0.123_456_79_f32, -0.234_567_9, 0.345_678_9];
+        let sh = [0.123_456_79_f32, -0.234_567_9, 0.345_678_9];
+        let raw_quaternion = [2.0_f32, 1.0, -0.5, 0.25];
+        let opacity_logit = 0.234_567_9_f32;
+        let properties = [
+            ("x", 1.25),
+            ("y", -2.5),
+            ("z", 3.75),
+            ("f_dc_0", sh[0]),
+            ("f_dc_1", sh[1]),
+            ("f_dc_2", sh[2]),
+            ("opacity", opacity_logit),
+            ("scale_0", scale_log[0]),
+            ("scale_1", scale_log[1]),
+            ("scale_2", scale_log[2]),
+            ("rot_0", raw_quaternion[0]),
+            ("rot_1", raw_quaternion[1]),
+            ("rot_2", raw_quaternion[2]),
+            ("rot_3", raw_quaternion[3]),
+        ];
+        let bytes = one_vertex_float_ply(&properties);
+        let mut semantic_reader = GaussianPlyPageReader::new(Cursor::new(bytes.clone())).unwrap();
+        let semantic = semantic_reader.next_semantic_page().unwrap().unwrap();
+
+        let length = raw_quaternion
+            .iter()
+            .map(|component| component * component)
+            .sum::<f32>()
+            .sqrt();
+        assert_eq!(semantic.profile().sh_degree(), 0);
+        assert_eq!(semantic.first_source_ordinal(), 0);
+        assert_eq!(semantic.source_ordinal(0), Some(0));
+        assert_eq!(semantic.source_ordinal(1), None);
+        assert_eq!(semantic.positions(), &[[1.25, -2.5, 3.75]]);
+        assert_eq!(
+            semantic.quaternions_wxyz(),
+            &[raw_quaternion.map(|component| component / length)]
+        );
+        assert_eq!(
+            semantic.scales(),
+            &[scale_log.map(exp_f32_v1)],
+            "semantic scales must remain activated f32 values"
+        );
+        assert_eq!(semantic.opacities(), &[sigmoid_f32_v1(opacity_logit)]);
+        assert_eq!(semantic.sh_coefficients(), &sh);
+        assert_eq!(semantic.splat_sh_coefficients(0), Some(sh.as_slice()));
+        assert_eq!(semantic.aabb_min(), Vec3::new(1.25, -2.5, 3.75));
+        assert_eq!(semantic.aabb_max(), Vec3::new(1.25, -2.5, 3.75));
+
+        let mut runtime_reader = GaussianPlyPageReader::new(Cursor::new(bytes)).unwrap();
+        let runtime = runtime_reader.next_page().unwrap().unwrap();
+        let GaussianPageEncoding::MythPackedV1(runtime) = runtime.encoding() else {
+            panic!("PLY did not produce MythPackedV1");
+        };
+        let packed_scale_x = f16::from_bits(runtime.splats()[0].words[4] as u16).to_f32();
+        let packed_sh_r = f16::from_bits(runtime.sh_table().words()[0] as u16).to_f32();
+        assert_ne!(packed_scale_x.to_bits(), semantic.scales()[0][0].to_bits());
+        assert_ne!(
+            packed_sh_r.to_bits(),
+            semantic.sh_coefficients()[0].to_bits()
+        );
+    }
+
+    #[test]
+    fn raw_authoring_page_preserves_source_domain_and_semantic_identity() {
+        let properties = [
+            ("f_rest_8", 18.0),
+            ("rot_2", -0.5),
+            ("y", -2.0),
+            ("f_dc_1", 2.0),
+            ("scale_2", 0.5),
+            ("f_rest_1", 11.0),
+            ("opacity", -0.75),
+            ("rot_0", 2.0),
+            ("f_rest_6", 16.0),
+            ("x", 4.0),
+            ("scale_0", 0.125),
+            ("f_dc_0", 1.0),
+            ("f_rest_3", 13.0),
+            ("rot_3", 0.25),
+            ("f_rest_0", 10.0),
+            ("z", 7.0),
+            ("scale_1", -0.25),
+            ("f_rest_5", 15.0),
+            ("f_dc_2", 3.0),
+            ("f_rest_2", 12.0),
+            ("rot_1", 1.0),
+            ("f_rest_7", 17.0),
+            ("f_rest_4", 14.0),
+        ];
+        let bytes = one_vertex_float_ply(&properties);
+        let mut raw_reader = GaussianPlyPageReader::new(Cursor::new(bytes.clone())).unwrap();
+        let raw = raw_reader.next_raw_authoring_page().unwrap().unwrap();
+        let mut semantic_reader = GaussianPlyPageReader::new(Cursor::new(bytes)).unwrap();
+        let semantic = semantic_reader.next_semantic_page().unwrap().unwrap();
+
+        let raw_quaternion = [2.0_f32, 1.0, -0.5, 0.25];
+        let log_scale = [0.125_f32, -0.25, 0.5];
+        let opacity_logit = -0.75_f32;
+        let expected_sh = [
+            1.0, 2.0, 3.0, 10.0, 13.0, 16.0, 11.0, 14.0, 17.0, 12.0, 15.0, 18.0,
+        ];
+        let quaternion_length = sqrt_f32_v1(
+            raw_quaternion
+                .iter()
+                .map(|component| component * component)
+                .sum(),
+        );
+
+        assert_eq!(raw.profile(), semantic.profile());
+        assert_eq!(raw.first_source_ordinal(), semantic.first_source_ordinal());
+        assert_eq!(raw.source_ordinal(0), semantic.source_ordinal(0));
+        assert_eq!(raw.source_ordinal(1), semantic.source_ordinal(1));
+        assert_eq!(raw.positions(), semantic.positions());
+        assert_eq!(raw.raw_quaternions_wxyz(), &[raw_quaternion]);
+        assert_eq!(
+            semantic.quaternions_wxyz(),
+            &[raw_quaternion.map(|component| component / quaternion_length)]
+        );
+        assert_ne!(
+            raw.raw_quaternions_wxyz(),
+            semantic.quaternions_wxyz(),
+            "semantic quaternions must be normalized without changing the raw authoring view"
+        );
+        assert_eq!(raw.log_scales(), &[log_scale]);
+        assert_eq!(semantic.scales(), &[log_scale.map(exp_f32_v1)]);
+        assert_ne!(raw.log_scales(), semantic.scales());
+        assert_eq!(raw.opacity_logits(), &[opacity_logit]);
+        assert_eq!(semantic.opacities(), &[sigmoid_f32_v1(opacity_logit)]);
+        assert_ne!(raw.opacity_logits(), semantic.opacities());
+
+        // Both authoring and semantic views retain one canonical
+        // coefficient-major RGB layout: DC first, then channel-first PLY
+        // f_rest properties transposed by their numeric suffix.
+        assert_eq!(raw.sh_coefficients(), expected_sh);
+        assert_eq!(raw.sh_coefficients(), semantic.sh_coefficients());
+        assert_eq!(
+            raw.splat_sh_coefficients(0),
+            semantic.splat_sh_coefficients(0)
+        );
+        assert_eq!(raw.aabb_min(), semantic.aabb_min());
+        assert_eq!(raw.aabb_max(), semantic.aabb_max());
+    }
+
+    #[test]
     fn ply_is_split_into_default_sized_pages() {
         let vertex_count = DEFAULT_GAUSSIAN_PAGE_SPLATS + 1;
         let asset = load_gaussian_ply(Cursor::new(degree_zero_ply(vertex_count))).unwrap();
@@ -748,6 +1601,64 @@ mod tests {
             asset.aabb_max(),
             Vec3::new((vertex_count - 1) as f32, -2.0, 3.0)
         );
+    }
+
+    #[test]
+    fn page_reader_exposes_profile_without_eagerly_reading_later_pages() {
+        let vertex_count = DEFAULT_GAUSSIAN_PAGE_SPLATS * 2 + 1;
+        let bytes = degree_zero_ply(vertex_count);
+        let header_marker = b"end_header\n";
+        let payload_start = bytes
+            .windows(header_marker.len())
+            .position(|window| window == header_marker)
+            .unwrap()
+            + header_marker.len();
+        let vertex_stride = 14 * size_of::<f32>();
+        let first_page_end = payload_start + DEFAULT_GAUSSIAN_PAGE_SPLATS * vertex_stride;
+        let maximum_read_offset = Arc::new(AtomicU64::new(0));
+        let reader = ReadExtent {
+            inner: Cursor::new(bytes),
+            maximum_read_offset: Arc::clone(&maximum_read_offset),
+        };
+
+        let mut source = GaussianPlyPageReader::new(reader).unwrap();
+        let info = source.info();
+        assert_eq!(info.vertex_count(), vertex_count);
+        assert_eq!(info.page_count(), 3);
+        assert_eq!(info.sh_degree(), 0);
+        assert_eq!(
+            info.source_basis(),
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL
+        );
+        assert_eq!(info.settings(), PLY_ASSET_SETTINGS);
+
+        let page = source.next_page().unwrap().unwrap();
+        assert_eq!(page.id(), GaussianPageId::new(0));
+        assert_eq!(page.point_offset(), 0);
+        assert_eq!(page.point_count(), DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        assert_eq!(
+            maximum_read_offset.load(Ordering::Relaxed),
+            first_page_end as u64
+        );
+    }
+
+    #[test]
+    fn page_reader_preserves_late_io_errors_as_terminal() {
+        let mut bytes = degree_zero_ply(DEFAULT_GAUSSIAN_PAGE_SPLATS + 1);
+        bytes.truncate(bytes.len() - size_of::<f32>());
+        let mut source = GaussianPlyPageReader::new(Cursor::new(bytes)).unwrap();
+
+        assert_eq!(
+            source.next_page().unwrap().unwrap().point_count(),
+            DEFAULT_GAUSSIAN_PAGE_SPLATS
+        );
+        let error = source.next_page().unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Asset(AssetError::Io(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        assert!(source.next_page().unwrap().is_none());
     }
 
     #[test]

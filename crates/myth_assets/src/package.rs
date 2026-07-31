@@ -1,0 +1,1208 @@
+//! Runtime loading for Myth Gaussian Package documents.
+//!
+//! Package resources are resolved through their logical catalog rather than
+//! through filesystem enumeration or format-specific path guessing. Every
+//! fetched resource is checked against its declared length and SHA-256 before
+//! a decoder can observe it.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::sync::Arc;
+
+#[cfg(feature = "3dgs-sog")]
+use futures::{StreamExt as _, TryStreamExt as _};
+#[cfg(feature = "3dgs-voxel")]
+use glam::Quat;
+use myth_core::{AssetError, Error, Result};
+#[cfg(feature = "3dgs-voxel")]
+use myth_gaussian::package::GaussianPackageCompanionFormat;
+#[cfg(feature = "3dgs-sog")]
+use myth_gaussian::package::GaussianStreamedSogCompatibility;
+use myth_gaussian::package::{
+    GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, GaussianContentFormat, GaussianPackage,
+    GaussianPackageCompanionKind, GaussianPackageResource, GaussianPackageTransform,
+    GaussianSpzUntaggedSourceFrame, parse_gaussian_package,
+};
+use myth_resources::gaussian_splat::GaussianAsset;
+use myth_resources::{GaussianAssetHandle, PrefabHandle, VoxelCollisionHandle};
+use sha2::{Digest as _, Sha256};
+
+use crate::AssetServer;
+use crate::io::{AssetReadCancellation, AssetReaderVariant, AssetSource, asset_source_for_log};
+use crate::server::GaussianAssetTransactionLease;
+
+/// Loaded experience document and its visual Gaussian runtime asset.
+///
+/// Streamed content is considered loaded once its manifest and bootstrap
+/// representation have settled; finer pages remain governed by the normal
+/// out-of-core runtime.
+#[derive(Clone, Debug)]
+pub struct GaussianPackageAsset {
+    document: Arc<GaussianPackage>,
+    visual: GaussianAssetHandle,
+    collision: Option<GaussianPackageCollisionBinding>,
+    relighting_proxy: Option<GaussianPackageRelightingBinding>,
+    source: Arc<str>,
+}
+
+/// Loaded collision companion and its effective asset-local to package-local
+/// transform.
+///
+/// Format canonicalization is already composed into this transform. For
+/// PlayCanvas voxel 1.1 this includes the 180-degree Y-axis adapter into
+/// Myth Gaussian render-local space; callers must not apply it a second time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaussianPackageCollisionBinding {
+    handle: VoxelCollisionHandle,
+    resource_to_package: GaussianPackageTransform,
+}
+
+impl GaussianPackageCollisionBinding {
+    #[must_use]
+    pub const fn handle(self) -> VoxelCollisionHandle {
+        self.handle
+    }
+
+    #[must_use]
+    pub const fn resource_to_package(self) -> GaussianPackageTransform {
+        self.resource_to_package
+    }
+}
+
+/// Loaded glTF relighting proxy and its package-local transform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaussianPackageRelightingBinding {
+    handle: PrefabHandle,
+    resource_to_package: GaussianPackageTransform,
+}
+
+impl GaussianPackageRelightingBinding {
+    #[must_use]
+    pub const fn handle(self) -> PrefabHandle {
+        self.handle
+    }
+
+    #[must_use]
+    pub const fn resource_to_package(self) -> GaussianPackageTransform {
+        self.resource_to_package
+    }
+}
+
+impl GaussianPackageAsset {
+    /// Immutable validated package document.
+    #[inline]
+    #[must_use]
+    pub fn document(&self) -> &GaussianPackage {
+        &self.document
+    }
+
+    /// Visual Gaussian asset or streamed metadata handle.
+    #[inline]
+    #[must_use]
+    pub const fn visual(&self) -> GaussianAssetHandle {
+        self.visual
+    }
+
+    /// Optional collision companion.
+    #[inline]
+    #[must_use]
+    pub const fn collision(&self) -> Option<GaussianPackageCollisionBinding> {
+        self.collision
+    }
+
+    /// Optional relighting-proxy companion.
+    #[inline]
+    #[must_use]
+    pub const fn relighting_proxy(&self) -> Option<GaussianPackageRelightingBinding> {
+        self.relighting_proxy
+    }
+
+    /// Original package path or URL.
+    #[inline]
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CatalogResource {
+    byte_length: u64,
+    sha256: Box<str>,
+}
+
+/// Transport-independent resolver used by package-aware decoders and the
+/// Gaussian stream scheduler.
+#[derive(Clone)]
+pub(crate) enum AssetResourceResolver {
+    Unrestricted(AssetReaderVariant),
+    Catalog {
+        reader: AssetReaderVariant,
+        resources: Arc<BTreeMap<String, CatalogResource>>,
+        scope: Arc<str>,
+    },
+}
+
+impl AssetResourceResolver {
+    #[cfg(feature = "3dgs-sog")]
+    pub(crate) const fn unrestricted(reader: AssetReaderVariant) -> Self {
+        Self::Unrestricted(reader)
+    }
+
+    fn catalog(reader: AssetReaderVariant, resources: &[GaussianPackageResource]) -> Self {
+        let resources = resources
+            .iter()
+            .map(|resource| {
+                (
+                    resource.uri().to_string(),
+                    CatalogResource {
+                        byte_length: resource.byte_length(),
+                        sha256: resource.sha256().into(),
+                    },
+                )
+            })
+            .collect();
+        Self::Catalog {
+            reader,
+            resources: Arc::new(resources),
+            scope: Arc::from(""),
+        }
+    }
+
+    pub(crate) fn scoped_to_resource(&self, uri: &str) -> Result<Self> {
+        match self {
+            Self::Unrestricted(reader) => Ok(Self::Unrestricted(reader.scoped_to_resource(uri)?)),
+            Self::Catalog {
+                reader,
+                resources,
+                scope,
+            } => {
+                let logical_uri = resolve_logical_uri(scope, uri)?;
+                if !resources.contains_key(&logical_uri) {
+                    return Err(undeclared_resource_error(&logical_uri));
+                }
+                let parent = logical_uri
+                    .rsplit_once('/')
+                    .map_or("", |(parent, _)| parent);
+                Ok(Self::Catalog {
+                    reader: reader.clone(),
+                    resources: Arc::clone(resources),
+                    scope: Arc::from(parent),
+                })
+            }
+        }
+    }
+
+    /// Returns the physical reader rooted beside one declared logical
+    /// resource. This is used only after a format-specific manifest has been
+    /// authenticated and its complete dependency catalog has been matched
+    /// against this package resolver.
+    pub(crate) fn reader_scoped_to_resource(&self, uri: &str) -> Result<AssetReaderVariant> {
+        match self {
+            Self::Unrestricted(reader) => reader.scoped_to_resource(uri),
+            Self::Catalog {
+                reader,
+                resources,
+                scope,
+            } => {
+                let logical_uri = resolve_logical_uri(scope, uri)?;
+                if !resources.contains_key(&logical_uri) {
+                    return Err(undeclared_resource_error(&logical_uri));
+                }
+                reader.scoped_to_resource(&logical_uri)
+            }
+        }
+    }
+
+    /// Proves that one authenticated child manifest names exactly the same
+    /// immutable object as the enclosing package catalog.
+    pub(crate) fn verify_catalog_binding(
+        &self,
+        uri: &str,
+        byte_length: u64,
+        sha256: &str,
+    ) -> Result<()> {
+        let Self::Catalog {
+            resources, scope, ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let logical_uri = resolve_logical_uri(scope, uri)?;
+        let resource = resources
+            .get(&logical_uri)
+            .ok_or_else(|| undeclared_resource_error(&logical_uri))?;
+        if resource.byte_length != byte_length || resource.sha256.as_ref() != sha256 {
+            return Err(Error::Asset(AssetError::InvalidData(format!(
+                "package resource '{logical_uri}' does not match the authenticated child \
+                 manifest length and SHA-256"
+            ))));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        self.read_bytes_limited_cancellable(uri, max_bytes, AssetReadCancellation::default())
+            .await
+    }
+
+    #[cfg(feature = "gltf")]
+    pub(crate) async fn read_bytes(&self, uri: &str) -> Result<Vec<u8>> {
+        #[cfg(target_arch = "wasm32")]
+        const MAX_RUNTIME_RESOURCE_BYTES: u64 = 256 * 1024 * 1024;
+        #[cfg(not(target_arch = "wasm32"))]
+        const MAX_RUNTIME_RESOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+        self.read_bytes_limited(uri, MAX_RUNTIME_RESOURCE_BYTES)
+            .await
+    }
+
+    pub(crate) async fn read_bytes_limited_cancellable(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+        cancellation: AssetReadCancellation,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Unrestricted(reader) => {
+                reader
+                    .read_bytes_limited_cancellable(uri, max_bytes, cancellation)
+                    .await
+            }
+            Self::Catalog {
+                reader,
+                resources,
+                scope,
+            } => {
+                let logical_uri = resolve_logical_uri(scope, uri)?;
+                let resource = resources
+                    .get(&logical_uri)
+                    .ok_or_else(|| undeclared_resource_error(&logical_uri))?;
+                if resource.byte_length > max_bytes {
+                    return Err(Error::Asset(AssetError::InvalidData(format!(
+                        "package resource '{logical_uri}' has {} bytes, exceeding the \
+                         {max_bytes} byte decoder limit",
+                        resource.byte_length
+                    ))));
+                }
+                let bytes = reader
+                    .read_bytes_limited_cancellable(
+                        &logical_uri,
+                        resource.byte_length,
+                        cancellation,
+                    )
+                    .await?;
+                verify_resource_bytes(&logical_uri, resource, &bytes)?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+fn resolve_logical_uri(scope: &str, reference: &str) -> Result<String> {
+    if reference.is_empty()
+        || reference.starts_with(['/', '\\'])
+        || reference.contains('\\')
+        || reference.contains(['?', '#', '%'])
+        || reference
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        return Err(Error::Asset(AssetError::Format(
+            "package resource reference is not a safe relative URI".to_string(),
+        )));
+    }
+    if scope.is_empty() {
+        Ok(reference.to_string())
+    } else {
+        Ok(format!("{scope}/{reference}"))
+    }
+}
+
+fn undeclared_resource_error(uri: &str) -> Error {
+    Error::Asset(AssetError::InvalidData(format!(
+        "package payload references undeclared resource '{uri}'"
+    )))
+}
+
+fn verify_resource_bytes(uri: &str, resource: &CatalogResource, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 != resource.byte_length {
+        return Err(Error::Asset(AssetError::InvalidData(format!(
+            "package resource '{uri}' has {} bytes, expected {}",
+            bytes.len(),
+            resource.byte_length
+        ))));
+    }
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    if digest != resource.sha256.as_ref() {
+        return Err(Error::Asset(AssetError::InvalidData(format!(
+            "package resource '{uri}' failed SHA-256 verification"
+        ))));
+    }
+    Ok(())
+}
+
+pub(crate) async fn load_gaussian_package_asset(
+    assets: &AssetServer,
+    source: impl AssetSource,
+) -> Result<GaussianPackageAsset> {
+    let source_uri = source.uri().into_owned();
+    let source_label = asset_source_for_log(&source_uri);
+    let filename = source.filename().ok_or_else(|| {
+        Error::Asset(AssetError::Format(format!(
+            "Gaussian package '{source_label}' has no filename"
+        )))
+    })?;
+    let reader = AssetReaderVariant::new(&source)?;
+    let maximum = u64::try_from(GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES)
+        .expect("package document limit fits u64");
+    let bytes = reader
+        .read_bytes_limited(filename.as_ref(), maximum)
+        .await
+        .map_err(|error| {
+            Error::Asset(AssetError::Format(format!(
+                "Failed to read Gaussian package '{source_label}': {error}"
+            )))
+        })?;
+    let document = Arc::new(parse_gaussian_package(&bytes).map_err(|error| {
+        Error::Asset(AssetError::Format(format!(
+            "Failed to parse Gaussian package '{source_label}': {error}"
+        )))
+    })?);
+    let resolver = AssetResourceResolver::catalog(reader, document.resources());
+    let entry = document
+        .resource(document.content().entry())
+        .expect("validated package content entry exists");
+    let visual = load_package_visual(assets, &source_uri, &document, &resolver, entry).await?;
+    let (collision, relighting_proxy) =
+        load_package_companions(assets, &document, &resolver).await?;
+    let visual = visual.commit();
+
+    Ok(GaussianPackageAsset {
+        document,
+        visual,
+        collision,
+        relighting_proxy,
+        source: source_uri.into(),
+    })
+}
+
+#[cfg(any(feature = "3dgs-voxel", feature = "gltf"))]
+async fn load_package_companions(
+    assets: &AssetServer,
+    package: &GaussianPackage,
+    resolver: &AssetResourceResolver,
+) -> Result<(
+    Option<GaussianPackageCollisionBinding>,
+    Option<GaussianPackageRelightingBinding>,
+)> {
+    #[cfg(feature = "3dgs-voxel")]
+    let mut collision = None;
+    #[cfg(not(feature = "3dgs-voxel"))]
+    let collision = None;
+    #[cfg(feature = "gltf")]
+    let mut relighting_proxy = None;
+    #[cfg(not(feature = "gltf"))]
+    let relighting_proxy = None;
+    for companion in package.companions() {
+        match companion.kind() {
+            GaussianPackageCompanionKind::Collision => {
+                #[cfg(feature = "3dgs-voxel")]
+                {
+                    let resource = package
+                        .resource(companion.resource())
+                        .expect("validated companion resource exists");
+                    let asset =
+                        match load_package_voxel(resolver, resource, companion.format()).await {
+                            Ok(asset) => asset,
+                            Err(error) => {
+                                release_package_companions(assets, collision, relighting_proxy);
+                                return Err(error);
+                            }
+                        };
+                    let resource_to_package =
+                        playcanvas_voxel_to_package_transform(companion.resource_to_package())?;
+                    collision = Some(GaussianPackageCollisionBinding {
+                        handle: assets.voxel_collisions.add(asset),
+                        resource_to_package,
+                    });
+                }
+                #[cfg(not(feature = "3dgs-voxel"))]
+                {
+                    release_package_companions(assets, collision, relighting_proxy);
+                    return Err(feature_not_enabled("3dgs-voxel"));
+                }
+            }
+            GaussianPackageCompanionKind::RelightingProxy => {
+                #[cfg(feature = "gltf")]
+                {
+                    let resource = package
+                        .resource(companion.resource())
+                        .expect("validated companion resource exists");
+                    let load = async {
+                        let scoped = resolver.scoped_to_resource(resource.uri())?;
+                        let filename = resource.uri().rsplit('/').next().unwrap_or(resource.uri());
+                        let bytes = scoped.read_bytes(filename).await?;
+                        crate::loaders::GltfLoader::load_with_package_resolver(
+                            bytes,
+                            scoped,
+                            Arc::new(assets.clone()),
+                        )
+                        .await
+                    }
+                    .await;
+                    let prefab = match load {
+                        Ok(prefab) => prefab,
+                        Err(error) => {
+                            release_package_companions(assets, collision, relighting_proxy);
+                            return Err(error);
+                        }
+                    };
+                    relighting_proxy = Some(GaussianPackageRelightingBinding {
+                        handle: assets.prefabs.add(prefab),
+                        resource_to_package: companion.resource_to_package(),
+                    });
+                }
+                #[cfg(not(feature = "gltf"))]
+                {
+                    release_package_companions(assets, collision, relighting_proxy);
+                    return Err(feature_not_enabled("gltf"));
+                }
+            }
+        }
+    }
+    Ok((collision, relighting_proxy))
+}
+
+#[cfg(not(any(feature = "3dgs-voxel", feature = "gltf")))]
+fn load_package_companions(
+    _assets: &AssetServer,
+    package: &GaussianPackage,
+    _resolver: &AssetResourceResolver,
+) -> std::future::Ready<
+    Result<(
+        Option<GaussianPackageCollisionBinding>,
+        Option<GaussianPackageRelightingBinding>,
+    )>,
+> {
+    let result = match package
+        .companions()
+        .first()
+        .map(myth_gaussian::package::GaussianPackageCompanion::kind)
+    {
+        Some(GaussianPackageCompanionKind::Collision) => Err(feature_not_enabled("3dgs-voxel")),
+        Some(GaussianPackageCompanionKind::RelightingProxy) => Err(feature_not_enabled("gltf")),
+        None => Ok((None, None)),
+    };
+    std::future::ready(result)
+}
+
+#[cfg(feature = "3dgs-voxel")]
+fn playcanvas_voxel_to_package_transform(
+    authored: GaussianPackageTransform,
+) -> Result<GaussianPackageTransform> {
+    // Voxel 1.1 is stored in PlayCanvas render space. Its decoder-canonical
+    // frame for Myth is a 180-degree Y rotation into Gaussian render-local
+    // space. The authored Package transform starts after that canonicalization.
+    //
+    // The adapter commutes with the positive diagonal authored scale, so the
+    // composed affine transform remains representable by the Package TRS
+    // contract without introducing a forbidden negative scale.
+    let rotation = (Quat::from_array(authored.rotation())
+        * Quat::from_rotation_y(std::f32::consts::PI))
+    .normalize();
+    GaussianPackageTransform::new(
+        authored.translation(),
+        rotation.to_array(),
+        authored.scale(),
+    )
+    .map_err(|error| {
+        Error::Asset(AssetError::InvalidData(format!(
+            "invalid effective voxel companion transform: {error}"
+        )))
+    })
+}
+
+#[cfg(any(feature = "3dgs-voxel", feature = "gltf"))]
+fn release_package_companions(
+    assets: &AssetServer,
+    collision: Option<GaussianPackageCollisionBinding>,
+    relighting_proxy: Option<GaussianPackageRelightingBinding>,
+) {
+    #[cfg(feature = "3dgs-voxel")]
+    if let Some(binding) = collision {
+        assets.voxel_collisions.remove(binding.handle());
+    }
+    #[cfg(not(feature = "3dgs-voxel"))]
+    let _ = collision;
+    if let Some(binding) = relighting_proxy {
+        assets.prefabs.remove(binding.handle());
+    }
+}
+
+#[cfg(feature = "3dgs-voxel")]
+async fn load_package_voxel(
+    resolver: &AssetResourceResolver,
+    resource: &GaussianPackageResource,
+    format: GaussianPackageCompanionFormat,
+) -> Result<myth_resources::VoxelCollisionAsset> {
+    let scoped = resolver.scoped_to_resource(resource.uri())?;
+    let filename = resource.uri().rsplit('/').next().unwrap_or(resource.uri());
+    match format {
+        GaussianPackageCompanionFormat::PlayCanvasVoxelZip => {
+            let bytes = scoped
+                .read_bytes_limited(filename, crate::loaders::voxel::MAX_VOXEL_ARCHIVE_BYTES)
+                .await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            return tokio::task::spawn_blocking(move || {
+                crate::loaders::voxel::decode_voxel_collision_archive(Cursor::new(bytes))
+            })
+            .await
+            .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+            #[cfg(target_arch = "wasm32")]
+            crate::loaders::voxel::decode_voxel_collision_archive(Cursor::new(bytes))
+        }
+        GaussianPackageCompanionFormat::PlayCanvasVoxelJson => {
+            const JSON_SUFFIX: &str = ".voxel.json";
+            let stem = filename
+                .get(..filename.len().saturating_sub(JSON_SUFFIX.len()))
+                .ok_or_else(|| {
+                    Error::Asset(AssetError::Format(
+                        "voxel JSON companion has an invalid filename".to_string(),
+                    ))
+                })?;
+            let binary_name = format!("{stem}.voxel.bin");
+            let metadata = scoped
+                .read_bytes_limited(filename, crate::loaders::voxel::MAX_VOXEL_METADATA_BYTES)
+                .await?;
+            let parsed = crate::loaders::voxel::parse_voxel_collision_metadata(&metadata)?;
+            let binary = scoped
+                .read_bytes_limited(&binary_name, parsed.binary_byte_len())
+                .await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            return tokio::task::spawn_blocking(move || {
+                crate::loaders::voxel::decode_voxel_collision(&metadata, &binary)
+            })
+            .await
+            .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
+            #[cfg(target_arch = "wasm32")]
+            crate::loaders::voxel::decode_voxel_collision(&metadata, &binary)
+        }
+        GaussianPackageCompanionFormat::Gltf20 => Err(Error::Asset(AssetError::InvalidData(
+            "glTF is not a collision companion format".to_string(),
+        ))),
+    }
+}
+
+async fn load_package_visual(
+    assets: &AssetServer,
+    package_source: &str,
+    package: &GaussianPackage,
+    resolver: &AssetResourceResolver,
+    entry: &GaussianPackageResource,
+) -> Result<GaussianAssetTransactionLease> {
+    #[cfg(not(feature = "3dgs-sog"))]
+    let _ = package_source;
+    let format = package.content().format();
+    if format.is_myth_gaussian_stream() {
+        return load_package_myth_gaussian_stream(assets, package_source, package, resolver, entry)
+            .await;
+    }
+    if format == GaussianContentFormat::PlayCanvasStreamedSogV1 {
+        #[cfg(feature = "3dgs-sog")]
+        {
+            let scoped = resolver.scoped_to_resource(entry.uri())?;
+            let filename = entry.uri().rsplit('/').next().unwrap_or(entry.uri());
+            let compatibility = match package.content().decoder_options().and_then(
+                myth_gaussian::package::GaussianPackageDecoderOptions::streamed_sog_compatibility,
+            ) {
+                None => crate::gaussian_stream::GaussianStreamCompatibilityPolicy::FormalV1,
+                Some(GaussianStreamedSogCompatibility::PlayCanvasCompat) => {
+                    crate::gaussian_stream::GaussianStreamCompatibilityPolicy::PlayCanvas
+                }
+            };
+            return assets
+                .load_package_gaussian_stream(
+                    package_source,
+                    entry.sha256(),
+                    scoped,
+                    filename.to_string(),
+                    compatibility,
+                )
+                .await;
+        }
+        #[cfg(not(feature = "3dgs-sog"))]
+        return Err(feature_not_enabled("3dgs-sog"));
+    }
+
+    let maximum = encoded_limit(format)?;
+    let bytes = resolver.read_bytes_limited(entry.uri(), maximum).await?;
+    let spz_frame = package
+        .content()
+        .decoder_options()
+        .and_then(myth_gaussian::package::GaussianPackageDecoderOptions::spz_untagged_source_frame);
+    let asset = if format == GaussianContentFormat::PlayCanvasSogV2Unbundled {
+        #[cfg(feature = "3dgs-sog")]
+        {
+            let scoped = resolver.scoped_to_resource(entry.uri())?;
+            let filename = entry.uri().rsplit('/').next().unwrap_or(entry.uri());
+            decode_unbundled_sog(scoped, filename, bytes).await?
+        }
+        #[cfg(not(feature = "3dgs-sog"))]
+        return Err(feature_not_enabled("3dgs-sog"));
+    } else {
+        decode_static(format, spz_frame, bytes).await?
+    };
+    Ok(assets.lease_exclusive_gaussian_asset(asset))
+}
+
+async fn load_package_myth_gaussian_stream(
+    assets: &AssetServer,
+    package_source: &str,
+    package: &GaussianPackage,
+    resolver: &AssetResourceResolver,
+    entry: &GaussianPackageResource,
+) -> Result<GaussianAssetTransactionLease> {
+    let format = package.content().format();
+    let filename = entry.uri().rsplit('/').next().unwrap_or(entry.uri());
+    let scoped_catalog = resolver.scoped_to_resource(entry.uri())?;
+
+    if format.is_myth_gaussian_stream_loose() {
+        // Authenticate and parse the child manifest once up front so the
+        // enclosing package can prove that its declared dependency closure is
+        // exact. The constrained MGS open below authenticates its own second
+        // read as well, closing the filesystem/HTTP TOCTOU window.
+        let bytes = scoped_catalog
+            .read_bytes_limited(
+                filename,
+                myth_gaussian::stream::GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES as u64,
+            )
+            .await?;
+        let stream =
+            myth_gaussian::stream::parse_gaussian_stream_canonical(&bytes).map_err(|error| {
+                Error::Asset(AssetError::InvalidData(format!(
+                    "invalid loose Myth Gaussian Stream package entry: {error}"
+                )))
+            })?;
+        for resource in stream.resources() {
+            scoped_catalog.verify_catalog_binding(
+                resource.uri(),
+                resource.byte_length(),
+                resource.sha256(),
+            )?;
+        }
+    }
+
+    let expected_root_sha256 = match format {
+        format if format.is_myth_gaussian_stream_loose() => entry.sha256(),
+        format if format.is_myth_gaussian_stream_packed() => package
+            .content()
+            .packed_index_digest()
+            .expect("package validation requires a packed MGS index digest")
+            .value(),
+        _ => unreachable!("caller admits only Myth Gaussian Stream formats"),
+    };
+    let reader = resolver.reader_scoped_to_resource(entry.uri())?;
+    let handle = assets
+        .load_myth_gaussian_stream_with_reader(
+            package_source,
+            entry.sha256(),
+            reader,
+            filename.to_string(),
+            Some(expected_root_sha256),
+            Some(entry.byte_length()),
+        )
+        .await?;
+    Ok(assets.lease_shared_gaussian_asset(handle))
+}
+
+fn encoded_limit(format: GaussianContentFormat) -> Result<u64> {
+    match format {
+        GaussianContentFormat::Ply => Ok(crate::loaders::ply::MAX_PLY_SOURCE_BYTES),
+        GaussianContentFormat::Npz => {
+            #[cfg(feature = "3dgs-npz")]
+            return Ok(crate::loaders::npz::MAX_NPZ_ARCHIVE_BYTES);
+            #[cfg(not(feature = "3dgs-npz"))]
+            Err(feature_not_enabled("3dgs-npz"))
+        }
+        GaussianContentFormat::SpzV4 => {
+            #[cfg(feature = "3dgs-spz")]
+            return Ok(crate::loaders::spz::MAX_SPZ_ENCODED_SOURCE_BYTES);
+            #[cfg(not(feature = "3dgs-spz"))]
+            Err(feature_not_enabled("3dgs-spz"))
+        }
+        GaussianContentFormat::PlayCanvasSogV2Bundled => {
+            #[cfg(feature = "3dgs-sog")]
+            return Ok(crate::loaders::sog::MAX_SOG_ARCHIVE_BYTES);
+            #[cfg(not(feature = "3dgs-sog"))]
+            Err(feature_not_enabled("3dgs-sog"))
+        }
+        GaussianContentFormat::PlayCanvasSogV2Unbundled => {
+            #[cfg(feature = "3dgs-sog")]
+            return Ok(crate::loaders::sog::MAX_SOG_METADATA_BYTES);
+            #[cfg(not(feature = "3dgs-sog"))]
+            Err(feature_not_enabled("3dgs-sog"))
+        }
+        GaussianContentFormat::PlayCanvasStreamedSogV1 => {
+            #[cfg(feature = "3dgs-sog")]
+            return Ok(crate::loaders::streamed_sog::MAX_STREAMED_SOG_MANIFEST_BYTES);
+            #[cfg(not(feature = "3dgs-sog"))]
+            Err(feature_not_enabled("3dgs-sog"))
+        }
+        GaussianContentFormat::MythGaussianStreamV06Loose => {
+            Ok(myth_gaussian::stream::GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES as u64)
+        }
+        GaussianContentFormat::MythGaussianStreamV06Packed => {
+            Err(Error::Asset(AssetError::InvalidData(
+                "packed Myth Gaussian Stream content must use the range-addressable loader"
+                    .to_string(),
+            )))
+        }
+    }
+}
+
+async fn decode_static(
+    format: GaussianContentFormat,
+    spz_frame: Option<GaussianSpzUntaggedSourceFrame>,
+    bytes: Vec<u8>,
+) -> Result<GaussianAsset> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::task::spawn_blocking(move || decode_static_sync(format, spz_frame, bytes))
+            .await
+            .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?
+    }
+    #[cfg(target_arch = "wasm32")]
+    decode_static_sync(format, spz_frame, bytes)
+}
+
+fn decode_static_sync(
+    format: GaussianContentFormat,
+    spz_frame: Option<GaussianSpzUntaggedSourceFrame>,
+    bytes: Vec<u8>,
+) -> Result<GaussianAsset> {
+    #[cfg(not(feature = "3dgs-spz"))]
+    let _ = spz_frame;
+    match format {
+        GaussianContentFormat::Ply => crate::loaders::load_gaussian_ply(Cursor::new(bytes)),
+        GaussianContentFormat::Npz => {
+            #[cfg(feature = "3dgs-npz")]
+            return crate::loaders::load_gaussian_npz(Cursor::new(bytes));
+            #[cfg(not(feature = "3dgs-npz"))]
+            Err(feature_not_enabled("3dgs-npz"))
+        }
+        GaussianContentFormat::SpzV4 => {
+            #[cfg(feature = "3dgs-spz")]
+            {
+                let untagged_source_frame =
+                    match spz_frame.expect("package validation requires an SPZ frame policy") {
+                        GaussianSpzUntaggedSourceFrame::OfficialRub => {
+                            crate::loaders::SpzUntaggedSourceFrame::OfficialRub
+                        }
+                        GaussianSpzUntaggedSourceFrame::SplatTransformRawRdf => {
+                            crate::loaders::SpzUntaggedSourceFrame::SplatTransformRawRdf
+                        }
+                    };
+                crate::loaders::load_gaussian_spz_with_options(
+                    Cursor::new(bytes),
+                    crate::loaders::SpzLoadOptions {
+                        untagged_source_frame,
+                    },
+                )
+            }
+            #[cfg(not(feature = "3dgs-spz"))]
+            Err(feature_not_enabled("3dgs-spz"))
+        }
+        GaussianContentFormat::PlayCanvasSogV2Bundled => {
+            #[cfg(feature = "3dgs-sog")]
+            return crate::loaders::load_gaussian_sog(Cursor::new(bytes));
+            #[cfg(not(feature = "3dgs-sog"))]
+            Err(feature_not_enabled("3dgs-sog"))
+        }
+        GaussianContentFormat::PlayCanvasSogV2Unbundled
+        | GaussianContentFormat::PlayCanvasStreamedSogV1
+        | GaussianContentFormat::MythGaussianStreamV06Loose
+        | GaussianContentFormat::MythGaussianStreamV06Packed => Err(Error::Asset(
+            AssetError::InvalidData("streaming Gaussian payload reached static decoder".into()),
+        )),
+    }
+}
+
+#[cfg(feature = "3dgs-sog")]
+async fn decode_unbundled_sog(
+    resolver: AssetResourceResolver,
+    metadata_name: &str,
+    metadata_bytes: Vec<u8>,
+) -> Result<GaussianAsset> {
+    let metadata = crate::loaders::sog::parse_gaussian_sog_meta(&metadata_bytes)?;
+    let files = metadata
+        .stream_files()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let stream_count = files.len();
+    let (streams, _) = futures::stream::iter(files.into_iter().map(|file| {
+        let resolver = resolver.clone();
+        async move {
+            let bytes = resolver
+                .read_bytes_limited(&file, crate::loaders::sog::MAX_SOG_ENCODED_STREAM_BYTES)
+                .await?;
+            Ok::<_, Error>((file, bytes))
+        }
+    }))
+    .buffer_unordered(3)
+    .try_fold(
+        (Vec::with_capacity(stream_count), 0_u64),
+        |(mut streams, total), (file, bytes)| async move {
+            let total = total.checked_add(bytes.len() as u64).ok_or_else(|| {
+                Error::Asset(AssetError::InvalidData(
+                    "Gaussian SOG stream byte total overflowed".to_string(),
+                ))
+            })?;
+            if total > crate::loaders::sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES {
+                return Err(Error::Asset(AssetError::InvalidData(format!(
+                    "SOG streams for '{metadata_name}' have {total} bytes, exceeding the {} \
+                     byte limit",
+                    crate::loaders::sog::MAX_SOG_TOTAL_ENCODED_STREAM_BYTES
+                ))));
+            }
+            streams.push((file, bytes));
+            Ok((streams, total))
+        },
+    )
+    .await?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::task::spawn_blocking(move || {
+            crate::loaders::sog::decode_gaussian_sog_streams(metadata, streams)
+        })
+        .await
+        .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?
+    }
+    #[cfg(target_arch = "wasm32")]
+    crate::loaders::sog::decode_gaussian_sog_streams(metadata, streams)
+}
+
+#[allow(dead_code)] // Used by intentionally supported reduced feature combinations.
+fn feature_not_enabled(feature: &str) -> Error {
+    Error::Platform(myth_core::PlatformError::FeatureNotEnabled(
+        feature.to_string(),
+    ))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(feature = "3dgs-voxel")]
+    use myth_gaussian::package::{
+        GaussianPackageCompanion, GaussianPackageCompanionFormat, GaussianPackageTransform,
+    };
+    use myth_gaussian::package::{GaussianPackageContent, GaussianPackageResource};
+    #[cfg(feature = "3dgs-voxel")]
+    use myth_gaussian::stream::{
+        GaussianRegion, GaussianRepresentation, GaussianRepresentationId, GaussianSharedTable,
+        GaussianSharedTableId, GaussianSpatialIndex, GaussianStream,
+        GaussianStreamAppearanceEncoding, GaussianStreamBounds, GaussianStreamPage,
+        GaussianStreamPageId, GaussianStreamProfile, GaussianStreamResource,
+        GaussianStreamResourceId, GaussianStreamSpan, GaussianStreamSpanId,
+    };
+    #[cfg(feature = "3dgs-voxel")]
+    use myth_resources::gaussian_splat::GaussianPackedV1Splat;
+
+    use super::*;
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
+
+    struct FixtureDirectory(PathBuf);
+
+    impl Drop for FixtureDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn one_splat_ply() -> Vec<u8> {
+        let mut header = String::from("ply\nformat binary_little_endian 1.0\nelement vertex 1\n");
+        for name in [
+            "x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1",
+            "scale_2", "rot_0", "rot_1", "rot_2", "rot_3",
+        ] {
+            let _ = writeln!(header, "property float {name}");
+        }
+        header.push_str("end_header\n");
+        let mut bytes = header.into_bytes();
+        for value in [
+            0.0_f32, 1.0, 2.0, 0.5, 0.4, 0.3, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        ] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[cfg(feature = "3dgs-voxel")]
+    fn loose_mgs_package_parts(
+        root: &std::path::Path,
+    ) -> (GaussianPackageContent, Vec<GaussianPackageResource>) {
+        const MANIFEST_NAME: &str = "scene.myth-gaussian-stream.json";
+
+        let splat = GaussianPackedV1Splat::try_from_components(
+            [0.0, 1.0, 2.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.1, 0.1, 0.1],
+            1.0,
+        )
+        .unwrap();
+        let geometry = splat
+            .words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let sh_table = vec![0_u8; 8];
+        let stored_resources = [("geometry.bin", geometry), ("sh.bin", sh_table)];
+        let catalog = stored_resources
+            .iter()
+            .map(|(uri, bytes)| {
+                GaussianStreamResource::new(
+                    *uri,
+                    bytes.len() as u64,
+                    format!("{:x}", Sha256::digest(bytes)),
+                )
+                .unwrap()
+            })
+            .collect();
+        let bounds = GaussianStreamBounds::new([0.0, 1.0, 2.0], [0.0, 1.0, 2.0]).unwrap();
+        let stream = GaussianStream::new(
+            GaussianStreamProfile::new(
+                0,
+                [1, 2, 3],
+                false,
+                0.3,
+                GaussianStreamAppearanceEncoding::Gamma22,
+            )
+            .unwrap(),
+            bounds,
+            catalog,
+            vec![GaussianSharedTable::myth_sh_f16_v1(
+                1,
+                GaussianStreamResourceId::new(1),
+            )],
+            vec![GaussianStreamPage::myth_packed_v1_direct(
+                1,
+                GaussianStreamResourceId::new(0),
+                GaussianSharedTableId::new(0),
+                0,
+            )],
+            vec![GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 1)],
+            vec![GaussianRepresentation::new(
+                0,
+                Some(0.0),
+                1,
+                vec![GaussianStreamSpanId::new(0)],
+            )],
+            vec![GaussianRegion::always_resident(
+                bounds,
+                GaussianRepresentationId::new(0),
+            )],
+            GaussianSpatialIndex::empty(),
+        )
+        .unwrap();
+        let manifest_bytes = stream.to_json_canonical().unwrap().into_bytes();
+        let stream_root = root.join("stream");
+        std::fs::create_dir_all(&stream_root).unwrap();
+        std::fs::write(stream_root.join(MANIFEST_NAME), &manifest_bytes).unwrap();
+        for (uri, bytes) in &stored_resources {
+            std::fs::write(stream_root.join(uri), bytes).unwrap();
+        }
+
+        let entry_uri = format!("stream/{MANIFEST_NAME}");
+        let mut resources = vec![
+            GaussianPackageResource::new(
+                "visual.entry",
+                entry_uri,
+                manifest_bytes.len() as u64,
+                format!("{:x}", Sha256::digest(&manifest_bytes)),
+            )
+            .unwrap(),
+        ];
+        resources.extend(
+            stored_resources
+                .iter()
+                .enumerate()
+                .map(|(index, (uri, bytes))| {
+                    GaussianPackageResource::new(
+                        format!("visual.payload.{index:06}"),
+                        format!("stream/{uri}"),
+                        bytes.len() as u64,
+                        format!("{:x}", Sha256::digest(bytes)),
+                    )
+                    .unwrap()
+                }),
+        );
+        let content = GaussianPackageContent::new(
+            "visual.entry",
+            GaussianContentFormat::MythGaussianStreamV06Loose,
+        )
+        .unwrap();
+        (content, resources)
+    }
+
+    #[test]
+    fn package_runtime_resolves_nested_catalog_and_rejects_tampering() {
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-runtime-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        let visual_dir = fixture.0.join("visual");
+        std::fs::create_dir_all(&visual_dir).unwrap();
+        let ply = one_splat_ply();
+        let ply_path = visual_dir.join("scene.ply");
+        std::fs::write(&ply_path, &ply).unwrap();
+
+        let digest = format!("{:x}", Sha256::digest(&ply));
+        let content =
+            GaussianPackageContent::new("visual.entry", GaussianContentFormat::Ply).unwrap();
+        let resource = GaussianPackageResource::new(
+            "visual.entry",
+            "visual/scene.ply",
+            ply.len() as u64,
+            digest,
+        )
+        .unwrap();
+        let package = GaussianPackage::new(content, vec![resource]).unwrap();
+        let package_path = fixture.0.join("scene.myth-gaussian.json");
+        std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
+
+        let assets = AssetServer::new();
+        let loaded = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            assets
+                .gaussian_assets
+                .get(loaded.visual())
+                .unwrap()
+                .num_points(),
+            1
+        );
+
+        let last = ply.len() - 1;
+        let mut tampered = ply;
+        tampered[last] ^= 1;
+        std::fs::write(ply_path, tampered).unwrap();
+        let error = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("SHA-256"));
+    }
+
+    #[cfg(feature = "3dgs-voxel")]
+    #[test]
+    fn failed_package_companion_does_not_remove_a_shared_stream_visual() {
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-shared-visual-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let (content, resources) = loose_mgs_package_parts(&fixture.0);
+        let package_path = fixture.0.join("scene.myth-gaussian.json");
+
+        let package = GaussianPackage::new(content.clone(), resources.clone()).unwrap();
+        std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
+
+        let assets = AssetServer::new();
+        let loaded = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        let shared_visual = loaded.visual();
+        assert!(assets.gaussian_assets.get(shared_visual).is_some());
+        assert!(
+            assets
+                .myth_gaussian_stream_snapshot(shared_visual)
+                .is_some()
+        );
+
+        // Reuse the same package URI and unchanged visual entry digest so the
+        // second transaction receives the existing deterministic MGS handle.
+        // Its malformed companion must roll back only transaction-exclusive
+        // resources, never the already shared visual.
+        let collision_bytes = b"not a voxel zip";
+        let collision_dir = fixture.0.join("collision");
+        std::fs::create_dir_all(&collision_dir).unwrap();
+        std::fs::write(collision_dir.join("broken.voxel.zip"), collision_bytes).unwrap();
+        let mut failing_resources = resources;
+        failing_resources.push(
+            GaussianPackageResource::new(
+                "collision.main",
+                "collision/broken.voxel.zip",
+                collision_bytes.len() as u64,
+                format!("{:x}", Sha256::digest(collision_bytes)),
+            )
+            .unwrap(),
+        );
+        let mut failing_package = GaussianPackage::new(content, failing_resources).unwrap();
+        failing_package
+            .set_companions(vec![
+                GaussianPackageCompanion::collision(
+                    "collision.main",
+                    GaussianPackageCompanionFormat::PlayCanvasVoxelZip,
+                    GaussianPackageTransform::default(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        std::fs::write(&package_path, failing_package.to_json_pretty().unwrap()).unwrap();
+
+        crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap_err();
+
+        assert!(
+            assets.gaussian_assets.get(shared_visual).is_some(),
+            "a failed package transaction removed a visual owned by another package"
+        );
+        assert!(
+            assets
+                .myth_gaussian_stream_snapshot(shared_visual)
+                .is_some(),
+            "a failed package transaction detached the shared MGS runtime"
+        );
+    }
+
+    #[cfg(feature = "3dgs-voxel")]
+    #[test]
+    fn playcanvas_voxel_binding_composes_the_decoder_canonical_frame() {
+        let authored = GaussianPackageTransform::new(
+            [3.0, -2.0, 5.0],
+            glam::Quat::from_rotation_y(0.37).to_array(),
+            [2.0, 3.0, 4.0],
+        )
+        .unwrap();
+        let effective = playcanvas_voxel_to_package_transform(authored).unwrap();
+        let point = glam::Vec3::new(1.0, 2.0, 3.0);
+
+        let expected = glam::Vec3::from(authored.translation())
+            + glam::Quat::from_array(authored.rotation())
+                * (glam::Vec3::from(authored.scale())
+                    * (glam::Quat::from_rotation_y(std::f32::consts::PI) * point));
+        let actual = glam::Vec3::from(effective.translation())
+            + glam::Quat::from_array(effective.rotation())
+                * (glam::Vec3::from(effective.scale()) * point);
+
+        assert!(actual.abs_diff_eq(expected, 1.0e-5));
+    }
+}

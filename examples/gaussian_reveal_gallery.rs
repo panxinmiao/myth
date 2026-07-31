@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use myth::assets::validate_http_asset_source;
 use myth::assets::{asset_diagnostic_for_log, asset_source_for_log};
 use myth::prelude::*;
-use myth::resources::{GaussianCloudHandle, Input, Key, MouseButton};
+use myth::resources::{GaussianAssetHandle, Input, Key, MouseButton};
 use myth::{
     GaussianGridReveal, GaussianInstance, GaussianLodConstraint, GaussianPresentation,
     SpzUntaggedSourceFrame,
@@ -138,7 +138,7 @@ impl SourceResidency {
 
 #[derive(Debug, Clone, Copy)]
 struct ActiveSource {
-    handle: GaussianCloudHandle,
+    handle: GaussianAssetHandle,
     format: GaussianFormat,
     residency: SourceResidency,
 }
@@ -146,7 +146,7 @@ struct ActiveSource {
 #[derive(Debug, Clone)]
 struct PendingSource {
     request_id: u64,
-    handle: GaussianCloudHandle,
+    handle: GaussianAssetHandle,
     format: GaussianFormat,
     label: String,
     diagnostic_source: String,
@@ -200,7 +200,7 @@ enum SourceEvent {
     LoadedBytes {
         request_id: u64,
         name: String,
-        result: Result<(GaussianCloudHandle, GaussianFormat), String>,
+        result: Result<(GaussianAssetHandle, GaussianFormat), String>,
     },
     Cancelled {
         request_id: u64,
@@ -601,7 +601,7 @@ impl GaussianRevealGallery {
         &mut self,
         assets: &AssetServer,
         request_id: u64,
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
         format: GaussianFormat,
         label: String,
         diagnostic_source: String,
@@ -612,7 +612,7 @@ impl GaussianRevealGallery {
                 .active_source
                 .is_none_or(|active| active.handle != previous.handle)
         {
-            assets.gaussian_clouds.remove(previous.handle);
+            assets.gaussian_assets.remove(previous.handle);
         }
         if self
             .active_source
@@ -826,7 +826,7 @@ impl GaussianRevealGallery {
             .active_source
             .is_none_or(|active| active.handle != pending.handle)
         {
-            assets.gaussian_clouds.remove(pending.handle);
+            assets.gaussian_assets.remove(pending.handle);
         }
         self.source_load_state = SourceLoadState::Error(error);
     }
@@ -840,7 +840,7 @@ impl GaussianRevealGallery {
         let Some(pending) = self.pending_source.clone() else {
             return;
         };
-        if let Some(asset) = assets.gaussian_clouds.get(pending.handle) {
+        if let Some(asset) = assets.gaussian_assets.get(pending.handle) {
             let residency = if asset.is_streaming_metadata() {
                 SourceResidency::StreamedSog
             } else {
@@ -849,7 +849,7 @@ impl GaussianRevealGallery {
             let frame = match residency {
                 SourceResidency::Resident => derive_resident_showcase_frame(&asset),
                 SourceResidency::StreamedSog => {
-                    let Some(snapshot) = assets.gaussian_stream_snapshot(pending.handle) else {
+                    let Some(snapshot) = assets.streamed_sog_snapshot(pending.handle) else {
                         return;
                     };
                     derive_streamed_showcase_frame(&asset, snapshot.manifest())
@@ -927,14 +927,14 @@ impl GaussianRevealGallery {
             if let Some(previous) = previous
                 && previous.handle != pending.handle
             {
-                assets.gaussian_clouds.remove(previous.handle);
+                assets.gaussian_assets.remove(previous.handle);
             }
             log::info!(
                 "{} Gaussian source installed as {}",
                 pending.format.label(),
                 residency.label()
             );
-        } else if let Some(error) = assets.gaussian_clouds.get_error(pending.handle) {
+        } else if let Some(error) = assets.gaussian_assets.get_error(pending.handle) {
             let error = asset_diagnostic_for_log(&error, &pending.diagnostic_source);
             self.fail_pending_source(assets, &pending, format!("Gaussian load failed: {error}"));
         }
@@ -955,7 +955,7 @@ impl GaussianRevealGallery {
         let stream_ready = match active.residency {
             SourceResidency::Resident => true,
             SourceResidency::StreamedSog => assets
-                .gaussian_stream_snapshot(active.handle)
+                .streamed_sog_snapshot(active.handle)
                 .is_some_and(|snapshot| snapshot.coarse_ready()),
         };
         stream_ready

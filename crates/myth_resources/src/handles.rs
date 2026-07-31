@@ -20,17 +20,11 @@ new_key_type! {
     ///
     /// Internally a SlotMap key with built-in generation checking.
     pub struct GpuBufferHandle;
-    /// Handle to a 3D Gaussian Splatting point cloud asset.
-    pub struct GaussianCloudHandle;
+    /// Handle to an encoding-aware 3D Gaussian runtime asset.
+    pub struct GaussianAssetHandle;
     /// Handle to a compressed voxel collision companion asset.
     pub struct VoxelCollisionHandle;
 }
-
-/// Preferred name for a handle to the encoding-aware Gaussian runtime asset.
-///
-/// This remains an alias so existing scenes and serialized handle plumbing do
-/// not need a disruptive key-type migration.
-pub type GaussianAssetHandle = GaussianCloudHandle;
 
 const DUMMY_ENV_MAP_ID: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 

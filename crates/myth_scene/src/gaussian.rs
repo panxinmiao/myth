@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt;
 
 use glam::Vec3;
-use myth_resources::GaussianCloudHandle;
+use myth_resources::GaussianAssetHandle;
 
 /// Scene-wide controls for transferring standard mesh lighting onto the
 /// Gaussian layer.
@@ -182,13 +182,13 @@ fn validate_relighting_range(
     }
 }
 
-/// A Gaussian cloud together with its per-scene-instance presentation state.
+/// A Gaussian asset together with its per-scene-instance presentation state.
 ///
 /// Presentation belongs to the scene instance rather than the asset: the same
-/// cloud may therefore be revealed independently by multiple nodes.
+/// asset may therefore be revealed independently by multiple nodes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GaussianInstance {
-    pub cloud: GaussianCloudHandle,
+    pub asset: GaussianAssetHandle,
     pub presentation: GaussianPresentation,
     pub lod_constraint: GaussianLodConstraint,
 }
@@ -196,9 +196,9 @@ pub struct GaussianInstance {
 impl GaussianInstance {
     #[inline]
     #[must_use]
-    pub const fn new(cloud: GaussianCloudHandle) -> Self {
+    pub const fn new(asset: GaussianAssetHandle) -> Self {
         Self {
-            cloud,
+            asset,
             presentation: GaussianPresentation {
                 reveal: GaussianReveal::None,
             },
@@ -209,11 +209,11 @@ impl GaussianInstance {
     #[inline]
     #[must_use]
     pub const fn with_presentation(
-        cloud: GaussianCloudHandle,
+        asset: GaussianAssetHandle,
         presentation: GaussianPresentation,
     ) -> Self {
         Self {
-            cloud,
+            asset,
             presentation,
             lod_constraint: GaussianLodConstraint::Adaptive,
         }
@@ -222,22 +222,22 @@ impl GaussianInstance {
     #[inline]
     #[must_use]
     pub const fn with_lod_constraint(
-        cloud: GaussianCloudHandle,
+        asset: GaussianAssetHandle,
         presentation: GaussianPresentation,
         lod_constraint: GaussianLodConstraint,
     ) -> Self {
         Self {
-            cloud,
+            asset,
             presentation,
             lod_constraint,
         }
     }
 }
 
-impl From<GaussianCloudHandle> for GaussianInstance {
+impl From<GaussianAssetHandle> for GaussianInstance {
     #[inline]
-    fn from(cloud: GaussianCloudHandle) -> Self {
-        Self::new(cloud)
+    fn from(asset: GaussianAssetHandle) -> Self {
+        Self::new(asset)
     }
 }
 

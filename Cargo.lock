@@ -1954,6 +1954,7 @@ dependencies = [
  "myth_core",
  "myth_dev_utils",
  "myth_egui",
+ "myth_gaussian",
  "myth_macros",
  "myth_render",
  "myth_resources",
@@ -2069,12 +2070,14 @@ dependencies = [
  "myth-gltf",
  "myth_animation",
  "myth_core",
+ "myth_gaussian",
  "myth_resources",
  "myth_scene",
  "parking_lot",
  "rustc-hash 2.1.2",
  "serde",
  "serde_json",
+ "sha2",
  "slotmap",
  "smallvec",
  "tokio",
@@ -2083,6 +2086,7 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-bindgen-test",
  "web-sys",
  "web-time",
  "wgpu",
@@ -2136,6 +2140,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "myth_gaussian"
+version = "0.3.0"
+dependencies = [
+ "glam",
+ "half",
+ "libm",
+ "serde",
+ "serde_json",
+ "sha2",
+ "wasm-bindgen-test",
+ "zmij",
+]
+
+[[package]]
 name = "myth_macros"
 version = "0.3.0"
 dependencies = [
@@ -2160,6 +2178,7 @@ dependencies = [
  "myth_animation",
  "myth_assets",
  "myth_core",
+ "myth_gaussian",
  "myth_resources",
  "myth_scene",
  "parking_lot",
@@ -2187,6 +2206,7 @@ dependencies = [
  "half",
  "log",
  "myth_core",
+ "myth_gaussian",
  "myth_macros",
  "parking_lot",
  "paste",

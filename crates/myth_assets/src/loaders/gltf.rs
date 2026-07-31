@@ -725,9 +725,26 @@ impl LoadContext<'_, '_> {
 ///
 /// Supports synchronous and asynchronous loading, outputs `Prefab` data structure,
 /// instantiated into the scene via `Scene::instantiate()`.
+#[derive(Clone)]
+enum GltfResourceReader {
+    Unrestricted(AssetReaderVariant),
+    #[cfg(feature = "3dgs")]
+    Package(crate::package::AssetResourceResolver),
+}
+
+impl GltfResourceReader {
+    async fn read_bytes(&self, uri: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Unrestricted(reader) => reader.read_bytes(uri).await,
+            #[cfg(feature = "3dgs")]
+            Self::Package(reader) => reader.read_bytes(uri).await,
+        }
+    }
+}
+
 pub struct GltfLoader {
     assets: Arc<AssetServer>,
-    reader: AssetReaderVariant,
+    reader: GltfResourceReader,
 
     intermediate_textures: Vec<IntermediateTexture>,
     created_images: HashMap<usize, ImageHandle>,
@@ -741,7 +758,7 @@ pub struct GltfLoader {
 }
 
 impl GltfLoader {
-    fn new_loader(assets: Arc<AssetServer>, reader: AssetReaderVariant, gltf: &gltf::Gltf) -> Self {
+    fn new_loader(assets: Arc<AssetServer>, reader: GltfResourceReader, gltf: &gltf::Gltf) -> Self {
         let mut loader = Self {
             assets,
             reader,
@@ -843,7 +860,7 @@ impl GltfLoader {
         source: impl AssetSource,
         assets: impl Into<Arc<AssetServer>>,
     ) -> Result<Arc<Prefab>> {
-        let reader = AssetReaderVariant::new(&source)?;
+        let reader = GltfResourceReader::Unrestricted(AssetReaderVariant::new(&source)?);
         let filename = source
             .filename()
             .unwrap_or(std::borrow::Cow::Borrowed("unknown"));
@@ -881,7 +898,7 @@ impl GltfLoader {
         // For load_from_bytes, we generally expect resources to be embedded (GLB) or Data URIs.
         // (unless we are in a context where "." makes sense).
         let s = ".".to_string();
-        let reader = AssetReaderVariant::new(&s)?;
+        let reader = GltfResourceReader::Unrestricted(AssetReaderVariant::new(&s)?);
 
         // 3. Load Buffers (Using common async logic)
         let buffers = Self::load_buffers_async(&gltf, &reader).await?;
@@ -890,6 +907,19 @@ impl GltfLoader {
         let loader = Self::new_loader(assets.into(), reader, &gltf);
 
         // 5. Execute common loading pipeline
+        loader.load_inner(&gltf, &buffers).await
+    }
+
+    #[cfg(feature = "3dgs")]
+    pub(crate) async fn load_with_package_resolver(
+        gltf_bytes: Vec<u8>,
+        reader: crate::package::AssetResourceResolver,
+        assets: Arc<AssetServer>,
+    ) -> Result<Arc<Prefab>> {
+        let gltf = Self::parse_gltf_bytes(&gltf_bytes)?;
+        let reader = GltfResourceReader::Package(reader);
+        let buffers = Self::load_buffers_async(&gltf, &reader).await?;
+        let loader = Self::new_loader(assets, reader, &gltf);
         loader.load_inner(&gltf, &buffers).await
     }
 
@@ -918,7 +948,7 @@ impl GltfLoader {
     /// Load buffers asynchronously
     async fn load_buffers_async(
         gltf: &gltf::Gltf,
-        reader: &AssetReaderVariant,
+        reader: &GltfResourceReader,
     ) -> Result<Vec<Vec<u8>>> {
         let mut tasks = Vec::new();
 

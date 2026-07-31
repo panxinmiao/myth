@@ -1015,7 +1015,7 @@ impl AppHandler for RealityRecompositionDemo {
 
         let gaussian = build_gaussian_sculpture();
         let splat_count = gaussian.num_points();
-        let cloud_handle = engine.assets.gaussian_clouds.add(gaussian);
+        let asset_handle = engine.assets.gaussian_assets.add(gaussian);
         let proxy_geometries = build_procedural_proxy_geometries(&engine.assets);
         let proxy_material = engine
             .assets
@@ -1041,7 +1041,7 @@ impl AppHandler for RealityRecompositionDemo {
         scene.bloom.set_radius(0.007);
         scene.bloom.set_karis_average(true);
 
-        let cloud = scene.add_gaussian_cloud("recomposition_gaussian", cloud_handle);
+        let cloud = scene.add_gaussian_asset("recomposition_gaussian", asset_handle);
         install_procedural_proxy(scene, proxy_geometries, proxy_material);
         let gate = build_hybrid_stage(scene, &engine.assets);
 

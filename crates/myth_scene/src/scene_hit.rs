@@ -8,7 +8,7 @@ use bitflags::bitflags;
 use glam::{Affine3A, Vec3};
 use myth_core::NodeHandle;
 use myth_resources::{
-    BoundingBox, GaussianCloudHandle, Geometry, GeometryHandle, IndexFormat, Ray3, VertexFormat,
+    BoundingBox, GaussianAssetHandle, Geometry, GeometryHandle, IndexFormat, Ray3, VertexFormat,
 };
 use wgpu::{PrimitiveTopology, VertexStepMode};
 
@@ -39,7 +39,7 @@ pub enum SceneHitSource {
     },
     /// Reserved for the on-demand Gaussian visual picker.
     Gaussian {
-        cloud: GaussianCloudHandle,
+        asset: GaussianAssetHandle,
         version: u32,
         identity: u64,
         source_identity: u64,

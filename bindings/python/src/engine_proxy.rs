@@ -179,16 +179,16 @@ impl PyEngine {
 
     /// Load a ``.ply`` file containing 3D Gaussian Splatting data.
     ///
-    /// Returns a ``GaussianCloud`` object that can be added to a scene.
-    fn load_gaussian_ply(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianCloud> {
+    /// Returns a ``GaussianAsset`` object that can be added to a scene.
+    fn load_gaussian_ply(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianAsset> {
         crate::gaussian::load_gaussian_ply_impl(path)
     }
 
     /// Load a compressed ``.npz`` file containing 3D Gaussian Splatting data.
     ///
-    /// Returns a ``GaussianCloud`` object that can be added to a scene.
+    /// Returns a ``GaussianAsset`` object that can be added to a scene.
     #[cfg(feature = "3dgs-npz")]
-    fn load_gaussian_npz(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianCloud> {
+    fn load_gaussian_npz(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianAsset> {
         crate::gaussian::load_gaussian_npz_impl(path)
     }
 
@@ -198,22 +198,22 @@ impl PyEngine {
     /// ``"splat_transform_raw_rdf"`` only for known untagged SplatTransform
     /// output; a concrete coordinate tag in the file takes precedence.
     ///
-    /// Returns a ``GaussianCloud`` object that can be added to a scene.
+    /// Returns a ``GaussianAsset`` object that can be added to a scene.
     #[cfg(feature = "3dgs-spz")]
     #[pyo3(signature = (path, *, untagged_source_frame="official_rub"))]
     fn load_gaussian_spz(
         &self,
         path: &str,
         untagged_source_frame: &str,
-    ) -> PyResult<crate::gaussian::PyGaussianCloud> {
+    ) -> PyResult<crate::gaussian::PyGaussianAsset> {
         crate::gaussian::load_gaussian_spz_impl(path, untagged_source_frame)
     }
 
     /// Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset.
     ///
-    /// Returns a ``GaussianCloud`` object that can be added to a scene.
+    /// Returns a ``GaussianAsset`` object that can be added to a scene.
     #[cfg(feature = "3dgs-sog")]
-    fn load_gaussian_sog(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianCloud> {
+    fn load_gaussian_sog(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianAsset> {
         crate::gaussian::load_gaussian_sog_impl(path)
     }
 }

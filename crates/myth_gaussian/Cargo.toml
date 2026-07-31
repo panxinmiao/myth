@@ -1,0 +1,29 @@
+[package]
+name = "myth_gaussian"
+description = "Experimental Gaussian package and stream schemas for the Myth engine."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+glam = { workspace = true }
+half = { workspace = true }
+# Exact workspace pin: changing this implementation is a Gaussian
+# authoring-content identity change.
+libm = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+zmij = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = { workspace = true }
+
+[lints]
+workspace = true

@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use myth::prelude::AssetServer;
-use myth::{GaussianCloudHandle, SpzLoadOptions, SpzUntaggedSourceFrame};
+use myth::{GaussianAssetHandle, SpzLoadOptions, SpzUntaggedSourceFrame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GaussianFormat {
@@ -79,7 +79,7 @@ impl GaussianFormat {
         assets: &AssetServer,
         source: impl myth::assets::io::AssetSource,
         spz_untagged_source_frame: SpzUntaggedSourceFrame,
-    ) -> GaussianCloudHandle {
+    ) -> GaussianAssetHandle {
         match self {
             Self::Ply => assets.load_gaussian_ply(source),
             Self::Npz => assets.load_gaussian_npz(source),
@@ -100,7 +100,7 @@ impl GaussianFormat {
         filename: &str,
         data: Vec<u8>,
         spz_untagged_source_frame: SpzUntaggedSourceFrame,
-    ) -> myth::Result<GaussianCloudHandle> {
+    ) -> myth::Result<GaussianAssetHandle> {
         if matches!(
             source_filename(filename).to_ascii_lowercase().as_str(),
             "meta.json" | "lod-meta.json"
@@ -121,7 +121,7 @@ impl GaussianFormat {
             )?,
             Self::Sog => myth::load_gaussian_sog(Cursor::new(data))?,
         };
-        Ok(assets.gaussian_clouds.add(asset))
+        Ok(assets.gaussian_assets.add(asset))
     }
 }
 

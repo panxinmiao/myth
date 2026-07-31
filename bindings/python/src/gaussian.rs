@@ -1,5 +1,5 @@
-//! Python bindings for 3D Gaussian Splatting — cloud loading, scene integration,
-//! and per-cloud rendering settings.
+//! Python bindings for 3D Gaussian Splatting — asset loading, scene integration,
+//! and per-asset rendering settings.
 
 use pyo3::prelude::*;
 
@@ -7,35 +7,35 @@ use crate::scene::PyObject3D;
 use crate::{with_active_scene, with_engine};
 
 // ============================================================================
-// PyGaussianCloud — opaque wrapper around a GaussianCloudHandle
+// PyGaussianAsset — opaque wrapper around a GaussianAssetHandle
 // ============================================================================
 
-/// A loaded Gaussian Splatting point cloud.
+/// A loaded Gaussian Splatting asset.
 ///
 /// Create one via an ``engine.load_gaussian_*`` method and add it to a scene
-/// with ``scene.add_gaussian_cloud(name, cloud)``.
-#[pyclass(name = "GaussianCloud")]
-pub struct PyGaussianCloud {
-    pub(crate) handle: myth_engine::GaussianCloudHandle,
+/// with ``scene.add_gaussian_asset(name, asset)``.
+#[pyclass(name = "GaussianAsset")]
+pub struct PyGaussianAsset {
+    pub(crate) handle: myth_engine::GaussianAssetHandle,
 }
 
 #[pymethods]
-impl PyGaussianCloud {
-    /// Number of Gaussian primitives in the cloud.
+impl PyGaussianAsset {
+    /// Number of Gaussian primitives in the asset.
     #[getter]
     fn count(&self) -> PyResult<usize> {
         self.num_points()
     }
 
-    /// Number of Gaussian primitives in the cloud.
+    /// Number of Gaussian primitives in the asset.
     #[getter]
     fn num_points(&self) -> PyResult<usize> {
         with_engine(|engine| {
             engine
                 .assets
-                .gaussian_clouds
+                .gaussian_assets
                 .get(self.handle)
-                .map(|c| c.num_points())
+                .map(|asset| asset.num_points())
                 .unwrap_or(0)
         })
     }
@@ -46,9 +46,9 @@ impl PyGaussianCloud {
         with_engine(|engine| {
             engine
                 .assets
-                .gaussian_clouds
+                .gaussian_assets
                 .get(self.handle)
-                .map(|c| c.sh_degree())
+                .map(|asset| asset.sh_degree())
                 .unwrap_or(0)
         })
     }
@@ -59,9 +59,9 @@ impl PyGaussianCloud {
         with_engine(|engine| {
             engine
                 .assets
-                .gaussian_clouds
+                .gaussian_assets
                 .get(self.handle)
-                .map(|c| c.aabb_min().to_array())
+                .map(|asset| asset.aabb_min().to_array())
                 .unwrap_or([0.0; 3])
         })
     }
@@ -72,9 +72,9 @@ impl PyGaussianCloud {
         with_engine(|engine| {
             engine
                 .assets
-                .gaussian_clouds
+                .gaussian_assets
                 .get(self.handle)
-                .map(|c| c.aabb_max().to_array())
+                .map(|asset| asset.aabb_max().to_array())
                 .unwrap_or([0.0; 3])
         })
     }
@@ -85,9 +85,9 @@ impl PyGaussianCloud {
         with_engine(|engine| {
             engine
                 .assets
-                .gaussian_clouds
+                .gaussian_assets
                 .get(self.handle)
-                .map(|c| c.center().to_array())
+                .map(|asset| asset.center().to_array())
                 .unwrap_or([0.0; 3])
         })
     }
@@ -98,9 +98,9 @@ impl PyGaussianCloud {
         with_engine(|engine| {
             engine
                 .assets
-                .gaussian_clouds
+                .gaussian_assets
                 .get(self.handle)
-                .map(|c| c.scene_extent())
+                .map(|asset| asset.scene_extent())
                 .unwrap_or(0.0)
         })
     }
@@ -111,9 +111,9 @@ impl PyGaussianCloud {
         with_engine(|engine| {
             engine
                 .assets
-                .gaussian_clouds
+                .gaussian_assets
                 .get(self.handle)
-                .map(|c| match c.settings().appearance_encoding {
+                .map(|asset| match asset.settings().appearance_encoding {
                     myth_engine::GaussianAppearanceEncoding::Gamma22 => "gamma22",
                     myth_engine::GaussianAppearanceEncoding::Linear => "linear",
                 })
@@ -134,22 +134,22 @@ impl PyGaussianCloud {
         };
 
         with_engine(|engine| {
-            let cloud = engine
+            let asset = engine
                 .assets
-                .gaussian_clouds
+                .gaussian_assets
                 .get(self.handle)
                 .ok_or_else(|| {
-                    pyo3::exceptions::PyRuntimeError::new_err("GaussianCloud asset not found")
+                    pyo3::exceptions::PyRuntimeError::new_err("GaussianAsset not found")
                 })?;
 
-            let updated_cloud = cloud.with_appearance_encoding(appearance_encoding);
+            let updated_asset = asset.with_appearance_encoding(appearance_encoding);
 
             engine
                 .assets
-                .gaussian_clouds
-                .update(self.handle, updated_cloud)
+                .gaussian_assets
+                .update(self.handle, updated_asset)
                 .ok_or_else(|| {
-                    pyo3::exceptions::PyRuntimeError::new_err("GaussianCloud asset not loaded")
+                    pyo3::exceptions::PyRuntimeError::new_err("GaussianAsset not loaded")
                 })?;
             Ok(())
         })?
@@ -157,14 +157,14 @@ impl PyGaussianCloud {
 
     fn __repr__(&self) -> PyResult<String> {
         with_engine(|engine| {
-            if let Some(c) = engine.assets.gaussian_clouds.get(self.handle) {
+            if let Some(asset) = engine.assets.gaussian_assets.get(self.handle) {
                 format!(
-                    "GaussianCloud(count={}, sh_degree={})",
-                    c.num_points(),
-                    c.sh_degree()
+                    "GaussianAsset(count={}, sh_degree={})",
+                    asset.num_points(),
+                    asset.sh_degree()
                 )
             } else {
-                "GaussianCloud(<released>)".to_string()
+                "GaussianAsset(<released>)".to_string()
             }
         })
     }
@@ -176,44 +176,42 @@ impl PyGaussianCloud {
 
 /// Load a ``.ply`` file containing 3D Gaussian Splatting data.
 ///
-/// Returns a ``GaussianCloud`` object.
-pub fn load_gaussian_ply_impl(path: &str) -> PyResult<PyGaussianCloud> {
-    let cloud = myth_engine::load_gaussian_ply_from_source(path).map_err(|e| {
+/// Returns a ``GaussianAsset`` object.
+pub fn load_gaussian_ply_impl(path: &str) -> PyResult<PyGaussianAsset> {
+    let asset = myth_engine::load_gaussian_ply_from_source(path).map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!(
             "Failed to load Gaussian PLY '{path}': {e}"
         ))
     })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_assets().add(cloud))?;
-    Ok(PyGaussianCloud { handle })
+    let handle = with_engine(|engine| engine.assets.gaussian_assets.add(asset))?;
+    Ok(PyGaussianAsset { handle })
 }
 
 /// Load a ``.npz`` file containing compressed 3D Gaussian Splatting data.
 ///
-/// Returns a ``GaussianCloud`` object.
+/// Returns a ``GaussianAsset`` object.
 #[cfg(feature = "3dgs-npz")]
-pub fn load_gaussian_npz_impl(path: &str) -> PyResult<PyGaussianCloud> {
-    let cloud = myth_engine::load_gaussian_npz_from_source(path).map_err(|e| {
+pub fn load_gaussian_npz_impl(path: &str) -> PyResult<PyGaussianAsset> {
+    let asset = myth_engine::load_gaussian_npz_from_source(path).map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!(
             "Failed to load Gaussian NPZ '{path}': {e}"
         ))
     })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_assets().add(cloud))?;
-    Ok(PyGaussianCloud { handle })
+    let handle = with_engine(|engine| engine.assets.gaussian_assets.add(asset))?;
+    Ok(PyGaussianAsset { handle })
 }
 
 /// Load a ``.spz`` file containing SPZ v4 compressed 3D Gaussian Splatting data.
 ///
-/// Returns a ``GaussianCloud`` object.
+/// Returns a ``GaussianAsset`` object.
 #[cfg(feature = "3dgs-spz")]
 pub fn load_gaussian_spz_impl(
     path: &str,
     untagged_source_frame: &str,
-) -> PyResult<PyGaussianCloud> {
+) -> PyResult<PyGaussianAsset> {
     let untagged_source_frame = match untagged_source_frame {
         "official_rub" => myth_engine::SpzUntaggedSourceFrame::OfficialRub,
-        "splat_transform_raw_rdf" => {
-            myth_engine::SpzUntaggedSourceFrame::SplatTransformRawRdf
-        }
+        "splat_transform_raw_rdf" => myth_engine::SpzUntaggedSourceFrame::SplatTransformRawRdf,
         value => {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "untagged_source_frame must be 'official_rub' or 'splat_transform_raw_rdf', got '{value}'"
@@ -223,38 +221,39 @@ pub fn load_gaussian_spz_impl(
     let options = myth_engine::SpzLoadOptions {
         untagged_source_frame,
     };
-    let cloud = myth_engine::load_gaussian_spz_from_source_with_options(path, options).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "Failed to load Gaussian SPZ '{path}': {e}"
-        ))
-    })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_assets().add(cloud))?;
-    Ok(PyGaussianCloud { handle })
+    let asset =
+        myth_engine::load_gaussian_spz_from_source_with_options(path, options).map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to load Gaussian SPZ '{path}': {e}"
+            ))
+        })?;
+    let handle = with_engine(|engine| engine.assets.gaussian_assets.add(asset))?;
+    Ok(PyGaussianAsset { handle })
 }
 
 /// Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset.
 ///
-/// Returns a ``GaussianCloud`` object.
+/// Returns a ``GaussianAsset`` object.
 #[cfg(feature = "3dgs-sog")]
-pub fn load_gaussian_sog_impl(path: &str) -> PyResult<PyGaussianCloud> {
+pub fn load_gaussian_sog_impl(path: &str) -> PyResult<PyGaussianAsset> {
     let asset = myth_engine::load_gaussian_sog_from_source(path).map_err(|error| {
         pyo3::exceptions::PyRuntimeError::new_err(format!(
             "Failed to load Gaussian SOG '{path}': {error}"
         ))
     })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_assets().add(asset))?;
-    Ok(PyGaussianCloud { handle })
+    let handle = with_engine(|engine| engine.assets.gaussian_assets.add(asset))?;
+    Ok(PyGaussianAsset { handle })
 }
 
 // ============================================================================
-// PyScene extensions (add_gaussian_cloud)
+// PyScene extensions (add_gaussian_asset)
 // ============================================================================
 
-/// Add a Gaussian splatting cloud to the active scene.
+/// Add a Gaussian splatting asset to the active scene.
 ///
-/// Returns an ``Object3D`` handle for positioning the cloud.
-pub fn add_gaussian_cloud_impl(name: &str, cloud: &PyGaussianCloud) -> PyResult<PyObject3D> {
-    let handle = cloud.handle;
-    let node = with_active_scene(|scene| scene.add_gaussian_cloud(name, handle))?;
+/// Returns an ``Object3D`` handle for positioning the asset.
+pub fn add_gaussian_asset_impl(name: &str, asset: &PyGaussianAsset) -> PyResult<PyObject3D> {
+    let handle = asset.handle;
+    let node = with_active_scene(|scene| scene.add_gaussian_asset(name, handle))?;
     Ok(PyObject3D::from_handle(node))
 }

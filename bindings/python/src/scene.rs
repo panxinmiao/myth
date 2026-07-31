@@ -170,19 +170,19 @@ impl PyScene {
     // Gaussian Splatting
     // ----------------------------------------------------------------
 
-    /// Add a Gaussian splatting point cloud to the scene.
+    /// Add a Gaussian splatting asset to the scene.
     ///
     /// Args:
     ///     name: Display name for the scene node.
-    ///     cloud: A ``GaussianCloud`` loaded via ``engine.load_gaussian_ply()``.
+    ///     asset: A ``GaussianAsset`` loaded via ``engine.load_gaussian_ply()``.
     ///
-    /// Returns an ``Object3D`` handle for positioning the cloud.
-    fn add_gaussian_cloud(
+    /// Returns an ``Object3D`` handle for positioning the asset.
+    fn add_gaussian_asset(
         &self,
         name: &str,
-        cloud: &crate::gaussian::PyGaussianCloud,
+        asset: &crate::gaussian::PyGaussianAsset,
     ) -> PyResult<PyObject3D> {
-        crate::gaussian::add_gaussian_cloud_impl(name, cloud)
+        crate::gaussian::add_gaussian_asset_impl(name, asset)
     }
 
     // ----------------------------------------------------------------
@@ -775,8 +775,7 @@ impl PyObject3D {
 
     #[getter]
     fn get_visible(&self) -> PyResult<bool> {
-        let result =
-            with_active_scene(|scene| scene.node(self.handle).is_none_or(|n| n.visible))?;
+        let result = with_active_scene(|scene| scene.node(self.handle).is_none_or(|n| n.visible))?;
         Ok(result)
     }
 
@@ -985,12 +984,7 @@ pub struct PyMeshComponent {
 impl PyMeshComponent {
     #[getter]
     fn get_visible(&self) -> PyResult<bool> {
-        with_active_scene(|scene| {
-            scene
-                .mesh(self.handle)
-                .map(|m| m.visible)
-                .unwrap_or(true)
-        })
+        with_active_scene(|scene| scene.mesh(self.handle).map(|m| m.visible).unwrap_or(true))
     }
 
     #[setter]
@@ -1042,12 +1036,7 @@ impl PyMeshComponent {
 
     #[getter]
     fn get_render_order(&self) -> PyResult<i32> {
-        with_active_scene(|scene| {
-            scene
-                .mesh(self.handle)
-                .map(|m| m.render_order)
-                .unwrap_or(0)
-        })
+        with_active_scene(|scene| scene.mesh(self.handle).map(|m| m.render_order).unwrap_or(0))
     }
 
     #[setter]

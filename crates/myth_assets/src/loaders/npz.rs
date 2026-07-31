@@ -26,6 +26,7 @@ use std::sync::Arc;
 use glam::Vec3;
 use half::f16;
 use myth_core::{AssetError, Error, Result};
+use myth_gaussian::reference_math::{exp_f32_v1, sqrt_f32_v1, sqrt_f64_v1};
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
@@ -33,9 +34,11 @@ use myth_resources::gaussian_splat::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const MAX_NPZ_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum encoded NPZ source size accepted by the native loader.
+pub const MAX_NPZ_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_NPZ_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum encoded NPZ source size accepted by the WebAssembly loader.
+pub const MAX_NPZ_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_NPZ_ENTRY_COMPRESSED_BYTES: u64 = 768 * 1024 * 1024;
@@ -78,6 +81,230 @@ impl Default for NpzDecodeLimits {
             max_total_decoded_bytes: MAX_NPZ_TOTAL_DECODED_BYTES,
         }
     }
+}
+
+/// Validated metadata shared by every page of one compact NPZ source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaussianNpzInfo {
+    splat_count: usize,
+    page_count: usize,
+    source_sh_degree: u32,
+    effective_sh_degree: u32,
+    source_basis: GaussianSourceBasis,
+    settings: GaussianAssetSettings,
+}
+
+impl GaussianNpzInfo {
+    /// Number of logical splats addressed by the source.
+    #[must_use]
+    pub const fn splat_count(self) -> usize {
+        self.splat_count
+    }
+
+    /// Number of canonical Myth-sized semantic/runtime pages.
+    #[must_use]
+    pub const fn page_count(self) -> usize {
+        self.page_count
+    }
+
+    /// SH degree declared by the compact source arrays.
+    #[must_use]
+    pub const fn source_sh_degree(self) -> u32 {
+        self.source_sh_degree
+    }
+
+    /// SH degree exposed to Myth consumers after source compatibility policy.
+    #[must_use]
+    pub const fn effective_sh_degree(self) -> u32 {
+        self.effective_sh_degree
+    }
+
+    /// SH degree exposed by semantic and runtime pages.
+    #[must_use]
+    pub const fn sh_degree(self) -> u32 {
+        self.effective_sh_degree
+    }
+
+    /// Number of SH coefficients per color channel.
+    #[must_use]
+    pub const fn sh_coefficient_count(self) -> usize {
+        (self.effective_sh_degree as usize + 1).pow(2)
+    }
+
+    /// Number of coefficient-major RGB scalar values per semantic splat.
+    #[must_use]
+    pub const fn sh_value_count(self) -> usize {
+        self.sh_coefficient_count() * 3
+    }
+
+    /// Coordinate basis attached to decoded source values.
+    #[must_use]
+    pub const fn source_basis(self) -> GaussianSourceBasis {
+        self.source_basis
+    }
+
+    /// Runtime rendering settings declared by the source.
+    #[must_use]
+    pub const fn settings(self) -> GaussianAssetSettings {
+        self.settings
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NpzQuantization {
+    opacity_scale: f32,
+    opacity_zero_point: i32,
+    scaling_scale: f32,
+    scaling_zero_point: i32,
+    rotation_scale: f32,
+    rotation_zero_point: i32,
+    features_dc_scale: f32,
+    features_dc_zero_point: i32,
+    features_rest_scale: f32,
+    features_rest_zero_point: i32,
+    scaling_factor_scale: f32,
+    scaling_factor_zero_point: i32,
+}
+
+/// One owned page of activated, normalized full-precision NPZ semantics.
+///
+/// SH values are laid out splat-major, then coefficient-major RGB. Shared
+/// feature records and `feature_indices` are resolved before the page is
+/// returned, so offline consumers never need to understand NPZ indirection.
+#[derive(Debug)]
+pub struct GaussianNpzSemanticPage {
+    info: GaussianNpzInfo,
+    first_source_ordinal: u64,
+    positions: Vec<[f32; 3]>,
+    quaternions_wxyz: Vec<[f32; 4]>,
+    scales: Vec<[f32; 3]>,
+    opacities: Vec<f32>,
+    sh_coefficients: Vec<f32>,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+impl GaussianNpzSemanticPage {
+    /// Source metadata shared by every splat in this page.
+    #[must_use]
+    pub const fn info(&self) -> GaussianNpzInfo {
+        self.info
+    }
+
+    /// Source profile shared by every splat in this page.
+    #[must_use]
+    pub const fn profile(&self) -> GaussianNpzInfo {
+        self.info
+    }
+
+    /// Stable zero-based source ordinal of the first splat in this page.
+    #[must_use]
+    pub const fn first_source_ordinal(&self) -> u64 {
+        self.first_source_ordinal
+    }
+
+    /// Stable source ordinal for a page-local splat.
+    #[must_use]
+    pub fn source_ordinal(&self, local_index: usize) -> Option<u64> {
+        (local_index < self.len()).then(|| self.first_source_ordinal + local_index as u64)
+    }
+
+    /// Number of splats in this page.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Whether the page contains no splats.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    /// Activated full-precision source positions.
+    #[must_use]
+    pub fn positions(&self) -> &[[f32; 3]] {
+        &self.positions
+    }
+
+    /// Normalized quaternions in `(w, x, y, z)` component order.
+    #[must_use]
+    pub fn quaternions_wxyz(&self) -> &[[f32; 4]] {
+        &self.quaternions_wxyz
+    }
+
+    /// Activated full-precision scales.
+    #[must_use]
+    pub fn scales(&self) -> &[[f32; 3]] {
+        &self.scales
+    }
+
+    /// Activated opacities in the inclusive range `0..=1`.
+    #[must_use]
+    pub fn opacities(&self) -> &[f32] {
+        &self.opacities
+    }
+
+    /// Splat-major, coefficient-major RGB SH values.
+    #[must_use]
+    pub fn sh_coefficients(&self) -> &[f32] {
+        &self.sh_coefficients
+    }
+
+    /// SH values for one page-local splat.
+    #[must_use]
+    pub fn splat_sh_coefficients(&self, local_index: usize) -> Option<&[f32]> {
+        let stride = self.info.sh_value_count();
+        let start = local_index.checked_mul(stride)?;
+        self.sh_coefficients.get(start..start.checked_add(stride)?)
+    }
+
+    /// Tight minimum bound of decoded source positions in this page.
+    #[must_use]
+    pub const fn aabb_min(&self) -> Vec3 {
+        self.aabb_min
+    }
+
+    /// Tight maximum bound of decoded source positions in this page.
+    #[must_use]
+    pub const fn aabb_max(&self) -> Vec3 {
+        self.aabb_max
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DecodedNpzGeometry {
+    position: [f32; 3],
+    quaternion_wxyz: [f32; 4],
+    scale: [f32; 3],
+    opacity: f32,
+    geometry_index: usize,
+}
+
+/// Compact decoded NPZ arrays with deterministic semantic page access.
+///
+/// The source retains the quantized typed arrays and optional indirection
+/// tables. Parsing allocates no packed runtime geometry; [`Self::next_page`]
+/// lazily builds the one shared packed SH table and then materializes at most
+/// one geometry page per call.
+#[derive(Debug)]
+pub struct GaussianNpzSource {
+    info: GaussianNpzInfo,
+    quantization: NpzQuantization,
+    xyz_f16: Vec<f16>,
+    opacity_raw: Vec<i8>,
+    scaling_raw: Vec<i8>,
+    rotation_raw: Vec<i8>,
+    features_dc_raw: Vec<i8>,
+    features_rest_raw: Option<Vec<i8>>,
+    rest_channels: usize,
+    sh_record_count: usize,
+    scaling_factor_raw: Option<Vec<i8>>,
+    feature_indices: Option<Vec<u32>>,
+    gaussian_indices: Option<Vec<u32>>,
+    runtime_sh_table: Option<Arc<GaussianShTable>>,
+    next_point: usize,
+    terminal: bool,
 }
 
 // ─── Minimal NumPy Array Parser ────────────────────────────────────────────
@@ -635,24 +862,20 @@ impl NpyScalar for bool {
 
 // ─── NPZ Loader ────────────────────────────────────────────────────────────
 
-/// Loads a compressed 3DGS `.npz` file into a paged [`GaussianAsset`].
-///
-/// Dequantizes integer-quantized attributes using per-attribute scale and
-/// zero-point values stored in the archive. Geometry is stored per page while
-/// the appearance table remains shared across all pages.
+/// Loads and validates the compact arrays of a 3DGS `.npz` source.
 ///
 /// # Errors
 ///
-/// Returns an error if the archive is malformed, required arrays are
-/// missing, or shapes are inconsistent.
-pub fn load_gaussian_npz<R: Read + Seek>(reader: R) -> Result<GaussianAsset> {
-    load_gaussian_npz_with_limits(reader, NpzDecodeLimits::default())
+/// Returns an error if the archive is malformed, required arrays are missing,
+/// source limits are exceeded, or array shapes and indices are inconsistent.
+pub fn load_gaussian_npz_source<R: Read + Seek>(reader: R) -> Result<GaussianNpzSource> {
+    load_gaussian_npz_source_with_limits(reader, NpzDecodeLimits::default())
 }
 
-fn load_gaussian_npz_with_limits<R: Read + Seek>(
+fn load_gaussian_npz_source_with_limits<R: Read + Seek>(
     reader: R,
     limits: NpzDecodeLimits,
-) -> Result<GaussianAsset> {
+) -> Result<GaussianNpzSource> {
     let mut archive = NpzArchiveReader::new(reader, limits)?;
 
     // ─── Read dequantization parameters ────────────────────────────
@@ -695,6 +918,11 @@ fn load_gaussian_npz_with_limits<R: Read + Seek>(
                 "NPZ '{name}' must be finite, got {value}"
             )));
         }
+    }
+    if kernel_size_val < 0.0 {
+        return Err(invalid_data(format!(
+            "NPZ 'kernel_size' must be non-negative, got {kernel_size_val}"
+        )));
     }
 
     // ─── Read data arrays ──────────────────────────────────────────
@@ -798,37 +1026,400 @@ fn load_gaussian_npz_with_limits<R: Read + Seek>(
             "NPZ SH degree {source_sh_degree} exceeds Myth's supported maximum degree {MAX_SH_DEGREE}"
         )));
     }
-    let sh_degree = source_sh_degree;
-    let coefficient_count = (sh_degree as usize + 1).pow(2);
-    let sh_record_words = sh_words_per_record(sh_degree)
-        .map_err(|error| invalid_data(format!("NPZ SH layout is invalid: {error}")))?;
+    let settings = GaussianAssetSettings {
+        mip_splatting: mip_splatting_flag,
+        kernel_size: kernel_size_val,
+        appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+    };
+    Ok(GaussianNpzSource {
+        info: GaussianNpzInfo {
+            splat_count: num_points,
+            page_count: num_points.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS),
+            source_sh_degree,
+            effective_sh_degree: source_sh_degree,
+            source_basis: GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+            settings,
+        },
+        quantization: NpzQuantization {
+            opacity_scale,
+            opacity_zero_point,
+            scaling_scale,
+            scaling_zero_point,
+            rotation_scale,
+            rotation_zero_point,
+            features_dc_scale,
+            features_dc_zero_point,
+            features_rest_scale,
+            features_rest_zero_point,
+            scaling_factor_scale,
+            scaling_factor_zero_point,
+        },
+        xyz_f16,
+        opacity_raw,
+        scaling_raw,
+        rotation_raw,
+        features_dc_raw,
+        features_rest_raw: features_rest_raw.map(|(_, values)| values),
+        rest_channels,
+        sh_record_count: num_dc_entries,
+        scaling_factor_raw,
+        feature_indices,
+        gaussian_indices,
+        runtime_sh_table: None,
+        next_point: 0,
+        terminal: false,
+    })
+}
 
-    let sh_word_count = num_dc_entries
-        .checked_mul(sh_record_words)
-        .ok_or_else(|| invalid_data("NPZ SH table word count overflow"))?;
-    let mut sh_words = Vec::with_capacity(sh_word_count);
-    for sh_index in 0..num_dc_entries {
+impl GaussianNpzSource {
+    /// Returns validated source metadata without materializing runtime pages.
+    #[must_use]
+    pub const fn info(&self) -> GaussianNpzInfo {
+        self.info
+    }
+
+    /// Seeks to one canonical Myth page boundary.
+    ///
+    /// The same cursor is consumed by [`Self::next_semantic_page`] and
+    /// [`Self::next_page`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `page_index` exceeds the declared page count.
+    pub fn seek_to_page(&mut self, page_index: usize) -> Result<()> {
+        if page_index > self.info.page_count {
+            return Err(invalid_data(format!(
+                "NPZ page index {page_index} exceeds declared page count {}",
+                self.info.page_count
+            )));
+        }
+        self.next_point = page_index
+            .checked_mul(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+            .ok_or_else(|| invalid_data("NPZ resume point index overflowed usize"))?
+            .min(self.info.splat_count);
+        self.terminal = false;
+        Ok(())
+    }
+
+    /// Decodes the next activated full-precision semantic page.
+    ///
+    /// At most one canonical page of expanded geometry and SH values is
+    /// allocated. A source error is terminal until [`Self::seek_to_page`] is
+    /// called.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a referenced compact record cannot be activated or
+    /// normalized into finite semantics.
+    pub fn next_semantic_page(&mut self) -> Result<Option<GaussianNpzSemanticPage>> {
+        if self.terminal {
+            return Ok(None);
+        }
+        match self.decode_next_semantic_page() {
+            Ok(Some(page)) => Ok(Some(page)),
+            Ok(None) => {
+                self.terminal = true;
+                Ok(None)
+            }
+            Err(error) => {
+                self.terminal = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Decodes and packs the next runtime page without constructing an asset.
+    ///
+    /// The first call materializes the source's shared packed SH table once.
+    /// Subsequent calls allocate only one geometry page and its SH-index list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if source semantics are invalid or cannot be represented
+    /// by the `MythPackedV1` runtime ABI.
+    pub fn next_page(&mut self) -> Result<Option<GaussianPage>> {
+        if self.terminal {
+            return Ok(None);
+        }
+        match self.decode_next_page() {
+            Ok(Some(page)) => Ok(Some(page)),
+            Ok(None) => {
+                self.terminal = true;
+                Ok(None)
+            }
+            Err(error) => {
+                self.terminal = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Materializes the complete paged runtime asset.
+    ///
+    /// This consumes the compact source. Runtime pages retain a single shared
+    /// SH table, matching the historical NPZ loader representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any source record is invalid or cannot be encoded by
+    /// the runtime representation.
+    pub fn materialize(mut self) -> Result<GaussianAsset> {
+        if self.info.splat_count != 0 {
+            self.ensure_runtime_sh_table()?;
+        }
+        self.features_dc_raw = Vec::new();
+        self.features_rest_raw = None;
+        self.seek_to_page(0)?;
+        let mut pages = Vec::with_capacity(self.info.page_count);
+        while let Some(page) = self.next_page()? {
+            pages.push(page);
+        }
+        GaussianAsset::new(pages, self.info.source_basis, self.info.settings)
+            .map_err(|error| invalid_data(format!("NPZ asset is invalid: {error}")))
+    }
+
+    fn decode_next_semantic_page(&mut self) -> Result<Option<GaussianNpzSemanticPage>> {
+        if self.next_point == self.info.splat_count {
+            return Ok(None);
+        }
+        let page_start = self.next_point;
+        let page_len = (self.info.splat_count - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        let page_end = page_start + page_len;
+        let sh_value_count = page_len
+            .checked_mul(self.info.sh_value_count())
+            .ok_or_else(|| invalid_data("NPZ semantic page SH value count overflow"))?;
+        let mut positions = Vec::with_capacity(page_len);
+        let mut quaternions_wxyz = Vec::with_capacity(page_len);
+        let mut scales = Vec::with_capacity(page_len);
+        let mut opacities = Vec::with_capacity(page_len);
+        let mut sh_coefficients = Vec::with_capacity(sh_value_count);
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        let coefficient_count = self.info.sh_value_count() / 3;
+
+        for point_index in page_start..page_end {
+            let geometry = self.decode_geometry(point_index)?;
+            positions.push(geometry.position);
+            quaternions_wxyz.push(geometry.quaternion_wxyz);
+            scales.push(geometry.scale);
+            opacities.push(geometry.opacity);
+            let position = Vec3::from_array(geometry.position);
+            aabb_min = aabb_min.min(position);
+            aabb_max = aabb_max.max(position);
+
+            let sh_index = self.sh_index(point_index)?;
+            let coefficients = self.decode_sh_record(sh_index)?;
+            for coefficient in coefficients.iter().take(coefficient_count) {
+                sh_coefficients.extend_from_slice(coefficient);
+            }
+        }
+        self.next_point = page_end;
+        Ok(Some(GaussianNpzSemanticPage {
+            info: self.info,
+            first_source_ordinal: u64::try_from(page_start)
+                .map_err(|_| invalid_data("NPZ point offset exceeds the u64 runtime ABI"))?,
+            positions,
+            quaternions_wxyz,
+            scales,
+            opacities,
+            sh_coefficients,
+            aabb_min,
+            aabb_max,
+        }))
+    }
+
+    fn decode_next_page(&mut self) -> Result<Option<GaussianPage>> {
+        if self.next_point == self.info.splat_count {
+            return Ok(None);
+        }
+        let page_start = self.next_point;
+        let page_len = (self.info.splat_count - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        let page_end = page_start + page_len;
+        let shared_sh_table = self.ensure_runtime_sh_table()?;
+        let mut splats = Vec::with_capacity(page_len);
+        let mut sh_indices = Vec::with_capacity(page_len);
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+
+        for point_index in page_start..page_end {
+            let geometry = self.decode_geometry(point_index)?;
+            let splat = GaussianPackedV1Splat::try_from_components(
+                geometry.position,
+                geometry.quaternion_wxyz,
+                geometry.scale,
+                geometry.opacity,
+            )
+            .map_err(|error| {
+                invalid_data(format!(
+                    "NPZ point {point_index}, geometry record {}, scale {:?}: {error}",
+                    geometry.geometry_index, geometry.scale
+                ))
+            })?;
+            let position = Vec3::from_array(geometry.position);
+            aabb_min = aabb_min.min(position);
+            aabb_max = aabb_max.max(position);
+            splats.push(splat);
+            sh_indices.push(
+                u32::try_from(self.sh_index(point_index)?)
+                    .map_err(|_| invalid_data("NPZ SH index exceeds the u32 runtime ABI"))?,
+            );
+        }
+
+        let page_index = page_start / DEFAULT_GAUSSIAN_PAGE_SPLATS;
+        let page_id = u32::try_from(page_index)
+            .map_err(|_| invalid_data("NPZ page count exceeds the u32 runtime ABI"))?;
+        let packed_page = GaussianPackedV1Page::new(splats, shared_sh_table, Some(sh_indices))
+            .map_err(|error| invalid_data(format!("NPZ page {page_id}: {error}")))?;
+        let page = GaussianPage::new(
+            GaussianPageId::new(page_id),
+            u64::try_from(page_start)
+                .map_err(|_| invalid_data("NPZ point offset exceeds the u64 runtime ABI"))?,
+            aabb_min,
+            aabb_max,
+            0,
+            GaussianPageEncoding::MythPackedV1(packed_page),
+        )
+        .map_err(|error| invalid_data(format!("NPZ page {page_id}: {error}")))?;
+        self.next_point = page_end;
+        Ok(Some(page))
+    }
+}
+
+impl GaussianNpzSource {
+    fn decode_geometry(&self, point_index: usize) -> Result<DecodedNpzGeometry> {
+        let position = [
+            self.xyz_f16[point_index * 3].to_f32(),
+            self.xyz_f16[point_index * 3 + 1].to_f32(),
+            self.xyz_f16[point_index * 3 + 2].to_f32(),
+        ];
+        if !position.iter().all(|value| value.is_finite()) {
+            return Err(invalid_data(format!(
+                "NPZ point {point_index} contains a non-finite position"
+            )));
+        }
+        let raw_opacity = (f32::from(self.opacity_raw[point_index])
+            - self.quantization.opacity_zero_point as f32)
+            * self.quantization.opacity_scale;
+        let opacity = raw_opacity.clamp(0.0, 1.0);
+
+        let geometry_index = self
+            .gaussian_indices
+            .as_ref()
+            .map_or(point_index, |indices| indices[point_index] as usize);
+        let scale_base = geometry_index * 3;
+        let raw_scale = [
+            (f32::from(self.scaling_raw[scale_base]) - self.quantization.scaling_zero_point as f32)
+                * self.quantization.scaling_scale,
+            (f32::from(self.scaling_raw[scale_base + 1])
+                - self.quantization.scaling_zero_point as f32)
+                * self.quantization.scaling_scale,
+            (f32::from(self.scaling_raw[scale_base + 2])
+                - self.quantization.scaling_zero_point as f32)
+                * self.quantization.scaling_scale,
+        ];
+        let scale = if let Some(scaling_factor_raw) = self.scaling_factor_raw.as_ref() {
+            let direction_length =
+                sqrt_f32_v1(raw_scale.iter().map(|value| value * value).sum::<f32>());
+            if !direction_length.is_finite() {
+                return Err(invalid_data(format!(
+                    "NPZ 'scaling' record {geometry_index}, used by point {point_index}, has non-finite direction length {direction_length}"
+                )));
+            }
+            let factor_log = (f32::from(scaling_factor_raw[point_index])
+                - self.quantization.scaling_factor_zero_point as f32)
+                * self.quantization.scaling_factor_scale;
+            let factor = exp_f32_v1(factor_log);
+            let divisor = direction_length.max(1e-12);
+            raw_scale.map(|value| (value / divisor * factor).abs())
+        } else {
+            raw_scale.map(exp_f32_v1)
+        };
+        if !scale.iter().all(|value| value.is_finite() && *value >= 0.0) {
+            return Err(invalid_data(format!(
+                "NPZ point {point_index}, geometry record {geometry_index} activates to invalid scale {scale:?}"
+            )));
+        }
+
+        let rotation_base = geometry_index * 4;
+        let mut quaternion_wxyz = [
+            (f32::from(self.rotation_raw[rotation_base])
+                - self.quantization.rotation_zero_point as f32)
+                * self.quantization.rotation_scale,
+            (f32::from(self.rotation_raw[rotation_base + 1])
+                - self.quantization.rotation_zero_point as f32)
+                * self.quantization.rotation_scale,
+            (f32::from(self.rotation_raw[rotation_base + 2])
+                - self.quantization.rotation_zero_point as f32)
+                * self.quantization.rotation_scale,
+            (f32::from(self.rotation_raw[rotation_base + 3])
+                - self.quantization.rotation_zero_point as f32)
+                * self.quantization.rotation_scale,
+        ];
+        let rotation_length = sqrt_f32_v1(
+            quaternion_wxyz
+                .iter()
+                .map(|value| value * value)
+                .sum::<f32>(),
+        );
+        if !rotation_length.is_finite() || rotation_length <= 1e-12 {
+            return Err(invalid_data(format!(
+                "NPZ 'rotation' record {geometry_index}, used by point {point_index}, has zero or non-finite length {rotation_length}"
+            )));
+        }
+        for value in &mut quaternion_wxyz {
+            *value /= rotation_length;
+        }
+        Ok(DecodedNpzGeometry {
+            position,
+            quaternion_wxyz,
+            scale,
+            opacity,
+            geometry_index,
+        })
+    }
+
+    fn sh_index(&self, point_index: usize) -> Result<usize> {
+        self.feature_indices.as_ref().map_or_else(
+            || {
+                if point_index < self.sh_record_count {
+                    Ok(point_index)
+                } else {
+                    Err(invalid_data(format!(
+                        "NPZ point {point_index} cannot directly address the SH table"
+                    )))
+                }
+            },
+            |indices| Ok(indices[point_index] as usize),
+        )
+    }
+
+    fn decode_sh_record(&self, sh_index: usize) -> Result<[[f32; 3]; 16]> {
+        let coefficient_count = self.info.sh_value_count() / 3;
         let mut coefficients = [[0.0f32; 3]; 16];
         coefficients[0] = [
-            (f32::from(features_dc_raw[sh_index * 3]) - features_dc_zero_point as f32)
-                * features_dc_scale,
-            (f32::from(features_dc_raw[sh_index * 3 + 1]) - features_dc_zero_point as f32)
-                * features_dc_scale,
-            (f32::from(features_dc_raw[sh_index * 3 + 2]) - features_dc_zero_point as f32)
-                * features_dc_scale,
+            (f32::from(self.features_dc_raw[sh_index * 3])
+                - self.quantization.features_dc_zero_point as f32)
+                * self.quantization.features_dc_scale,
+            (f32::from(self.features_dc_raw[sh_index * 3 + 1])
+                - self.quantization.features_dc_zero_point as f32)
+                * self.quantization.features_dc_scale,
+            (f32::from(self.features_dc_raw[sh_index * 3 + 2])
+                - self.quantization.features_dc_zero_point as f32)
+                * self.quantization.features_dc_scale,
         ];
-
-        if let Some((_, rest)) = &features_rest_raw {
-            let base = sh_index * rest_channels;
+        if let Some(rest) = self.features_rest_raw.as_ref() {
+            let base = sh_index * self.rest_channels;
             for coefficient_index in 0..coefficient_count.saturating_sub(1) {
                 let offset = base + coefficient_index * 3;
                 coefficients[coefficient_index + 1] = [
-                    (f32::from(rest[offset]) - features_rest_zero_point as f32)
-                        * features_rest_scale,
-                    (f32::from(rest[offset + 1]) - features_rest_zero_point as f32)
-                        * features_rest_scale,
-                    (f32::from(rest[offset + 2]) - features_rest_zero_point as f32)
-                        * features_rest_scale,
+                    (f32::from(rest[offset]) - self.quantization.features_rest_zero_point as f32)
+                        * self.quantization.features_rest_scale,
+                    (f32::from(rest[offset + 1])
+                        - self.quantization.features_rest_zero_point as f32)
+                        * self.quantization.features_rest_scale,
+                    (f32::from(rest[offset + 2])
+                        - self.quantization.features_rest_zero_point as f32)
+                        * self.quantization.features_rest_scale,
                 ];
             }
         }
@@ -841,155 +1432,73 @@ fn load_gaussian_npz_with_limits<R: Read + Seek>(
                     .iter()
                     .copied()
                     .enumerate()
-                    .find(|(_, value)| !value.is_finite() || value.abs() > f16::MAX.to_f32())
+                    .find(|(_, value)| !value.is_finite())
                     .map(|(channel_index, value)| (coefficient_index, channel_index, value))
             })
         {
             return Err(invalid_data(format!(
-                "NPZ SH record {sh_index}, coefficient {coefficient_index}, channel {channel_index} is not finite f16 data ({value})"
+                "NPZ SH record {sh_index}, coefficient {coefficient_index}, channel {channel_index} is non-finite ({value})"
             )));
         }
-        pack_sh_coefficients(&coefficients, coefficient_count, &mut sh_words);
+        Ok(coefficients)
     }
-    let shared_sh_table = Arc::new(
-        GaussianShTable::new(sh_degree, sh_words)
-            .map_err(|error| invalid_data(format!("NPZ SH table is invalid: {error}")))?,
-    );
-    drop(features_dc_raw);
-    drop(features_rest_raw);
 
-    let has_scaling_factor = scaling_factor_raw.is_some();
-
-    // ─── Decode and pack paged geometry ───────────────────────────
-    let mut pages = Vec::with_capacity(num_points.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS));
-    for page_start in (0..num_points).step_by(DEFAULT_GAUSSIAN_PAGE_SPLATS) {
-        let page_len = (num_points - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
-        let page_end = page_start + page_len;
-        let mut splats = Vec::with_capacity(page_len);
-        let mut sh_indices = Vec::with_capacity(page_len);
-        let mut aabb_min = Vec3::splat(f32::INFINITY);
-        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
-
-        for point_index in page_start..page_end {
-            let position = [
-                xyz_f16[point_index * 3].to_f32(),
-                xyz_f16[point_index * 3 + 1].to_f32(),
-                xyz_f16[point_index * 3 + 2].to_f32(),
-            ];
-            let raw_opacity =
-                (f32::from(opacity_raw[point_index]) - opacity_zero_point as f32) * opacity_scale;
-            let opacity = raw_opacity.clamp(0.0, 1.0);
-
-            let geometry_index = gaussian_indices
-                .as_ref()
-                .map_or(point_index, |indices| indices[point_index] as usize);
-            let scale_base = geometry_index * 3;
-            let raw_scale = [
-                (f32::from(scaling_raw[scale_base]) - scaling_zero_point as f32) * scaling_scale,
-                (f32::from(scaling_raw[scale_base + 1]) - scaling_zero_point as f32)
-                    * scaling_scale,
-                (f32::from(scaling_raw[scale_base + 2]) - scaling_zero_point as f32)
-                    * scaling_scale,
-            ];
-            let scale = if has_scaling_factor {
-                let direction_length = raw_scale
+    fn ensure_runtime_sh_table(&mut self) -> Result<Arc<GaussianShTable>> {
+        if self.runtime_sh_table.is_none() {
+            let sh_degree = self.info.effective_sh_degree;
+            let coefficient_count = self.info.sh_value_count() / 3;
+            let sh_record_words = sh_words_per_record(sh_degree)
+                .map_err(|error| invalid_data(format!("NPZ SH layout is invalid: {error}")))?;
+            let sh_word_count = self
+                .sh_record_count
+                .checked_mul(sh_record_words)
+                .ok_or_else(|| invalid_data("NPZ SH table word count overflow"))?;
+            let mut sh_words = Vec::with_capacity(sh_word_count);
+            for sh_index in 0..self.sh_record_count {
+                let coefficients = self.decode_sh_record(sh_index)?;
+                if let Some((coefficient_index, channel_index, value)) = coefficients
                     .iter()
-                    .map(|value| value * value)
-                    .sum::<f32>()
-                    .sqrt();
-                if !direction_length.is_finite() {
+                    .take(coefficient_count)
+                    .enumerate()
+                    .find_map(|(coefficient_index, coefficient)| {
+                        coefficient
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .find(|(_, value)| value.abs() > f16::MAX.to_f32())
+                            .map(|(channel_index, value)| (coefficient_index, channel_index, value))
+                    })
+                {
                     return Err(invalid_data(format!(
-                        "NPZ 'scaling' record {geometry_index}, used by point {point_index}, has non-finite direction length {direction_length}"
+                        "NPZ SH record {sh_index}, coefficient {coefficient_index}, channel {channel_index} is not representable as f16 ({value})"
                     )));
                 }
-                let factor_log = (f32::from(scaling_factor_raw.as_ref().unwrap()[point_index])
-                    - scaling_factor_zero_point as f32)
-                    * scaling_factor_scale;
-                let factor = factor_log.exp();
-                let divisor = direction_length.max(1e-12);
-                raw_scale.map(|value| (value / divisor * factor).abs())
-            } else {
-                raw_scale.map(f32::exp)
-            };
-
-            let rotation_base = geometry_index * 4;
-            let mut quaternion = [
-                (f32::from(rotation_raw[rotation_base]) - rotation_zero_point as f32)
-                    * rotation_scale,
-                (f32::from(rotation_raw[rotation_base + 1]) - rotation_zero_point as f32)
-                    * rotation_scale,
-                (f32::from(rotation_raw[rotation_base + 2]) - rotation_zero_point as f32)
-                    * rotation_scale,
-                (f32::from(rotation_raw[rotation_base + 3]) - rotation_zero_point as f32)
-                    * rotation_scale,
-            ];
-            let rotation_length = quaternion
-                .iter()
-                .map(|value| value * value)
-                .sum::<f32>()
-                .sqrt();
-            if !rotation_length.is_finite() || rotation_length <= 1e-12 {
-                return Err(invalid_data(format!(
-                    "NPZ 'rotation' record {geometry_index}, used by point {point_index}, has zero or non-finite length {rotation_length}"
-                )));
+                pack_sh_coefficients(&coefficients, coefficient_count, &mut sh_words);
             }
-            for value in &mut quaternion {
-                *value /= rotation_length;
-            }
-
-            let splat =
-                GaussianPackedV1Splat::try_from_components(position, quaternion, scale, opacity)
-            .map_err(|error| {
-                invalid_data(format!(
-                    "NPZ point {point_index}, geometry record {geometry_index}, scale {scale:?}: {error}"
-                ))
-            })?;
-            let position_vec = Vec3::from_array(position);
-            aabb_min = aabb_min.min(position_vec);
-            aabb_max = aabb_max.max(position_vec);
-            splats.push(splat);
-
-            let sh_index = match &feature_indices {
-                Some(indices) => indices[point_index],
-                None => u32::try_from(point_index).map_err(|_| {
-                    invalid_data(format!(
-                        "NPZ point {point_index} cannot directly address the u32 SH table"
-                    ))
-                })?,
-            };
-            sh_indices.push(sh_index);
+            self.runtime_sh_table = Some(Arc::new(
+                GaussianShTable::new(sh_degree, sh_words)
+                    .map_err(|error| invalid_data(format!("NPZ SH table is invalid: {error}")))?,
+            ));
         }
-
-        let packed_page =
-            GaussianPackedV1Page::new(splats, Arc::clone(&shared_sh_table), Some(sh_indices))
-                .map_err(|error| invalid_data(format!("NPZ page {}: {error}", pages.len())))?;
-        let page_id = u32::try_from(pages.len())
-            .map_err(|_| invalid_data("NPZ page count exceeds the u32 runtime ABI"))?;
-        let point_offset = u64::try_from(page_start)
-            .map_err(|_| invalid_data("NPZ point offset exceeds the u64 runtime ABI"))?;
-        pages.push(
-            GaussianPage::new(
-                GaussianPageId::new(page_id),
-                point_offset,
-                aabb_min,
-                aabb_max,
-                0,
-                GaussianPageEncoding::MythPackedV1(packed_page),
-            )
-            .map_err(|error| invalid_data(format!("NPZ page {page_id}: {error}")))?,
-        );
+        Ok(Arc::clone(
+            self.runtime_sh_table
+                .as_ref()
+                .expect("runtime SH table was initialized"),
+        ))
     }
+}
 
-    GaussianAsset::new(
-        pages,
-        GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
-        GaussianAssetSettings {
-            mip_splatting: mip_splatting_flag,
-            kernel_size: kernel_size_val,
-            appearance_encoding: GaussianAppearanceEncoding::Gamma22,
-        },
-    )
-    .map_err(|error| invalid_data(format!("NPZ asset is invalid: {error}")))
+/// Loads a compressed 3DGS `.npz` file into a paged [`GaussianAsset`].
+///
+/// Runtime materialization delegates through [`GaussianNpzSource`], keeping
+/// semantic and packed decode behavior on the same compact-source path.
+///
+/// # Errors
+///
+/// Returns an error if the source is malformed or cannot be represented by
+/// the runtime Gaussian ABI.
+pub fn load_gaussian_npz<R: Read + Seek>(reader: R) -> Result<GaussianAsset> {
+    load_gaussian_npz_source(reader)?.materialize()
 }
 
 /// Derives the SH degree from the number of coefficients per channel.
@@ -997,7 +1506,7 @@ fn sh_degree_from_coeffs(coefficient_count: usize) -> Result<u32> {
     if coefficient_count == 0 {
         return Err(invalid_data("NPZ SH coefficient count cannot be zero"));
     }
-    let approximate_root = (coefficient_count as f64).sqrt() as usize;
+    let approximate_root = sqrt_f64_v1(coefficient_count as f64) as usize;
     let root = [
         approximate_root.saturating_sub(1),
         approximate_root,
@@ -1080,6 +1589,7 @@ fn invalid_data(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // Binary fixtures intentionally compare exactly representable values.
 mod tests {
     use std::io::{Cursor, Write};
 
@@ -1317,11 +1827,61 @@ mod tests {
     }
 
     #[test]
-    fn bundled_npz_uses_one_shared_sh_table_across_pages() {
+    fn bundled_npz_source_resumes_and_materializes_shared_runtime_pages() {
         let bytes = include_bytes!("../../../../examples/assets/3dgs/point_cloud.npz");
-        let asset = load_gaussian_npz(Cursor::new(bytes)).unwrap();
-        assert!(asset.num_points() > DEFAULT_GAUSSIAN_PAGE_SPLATS);
-        assert!(asset.pages().len() > 1);
+        let mut source = load_gaussian_npz_source(Cursor::new(bytes)).unwrap();
+        let info = source.info();
+        assert_eq!(info.splat_count(), 310_920);
+        assert_eq!(
+            info.page_count(),
+            info.splat_count().div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+        );
+        assert_eq!(info.source_sh_degree(), info.effective_sh_degree());
+        assert_eq!(
+            info.source_basis(),
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL
+        );
+
+        let first = source.next_semantic_page().unwrap().unwrap();
+        assert_eq!(first.first_source_ordinal(), 0);
+        assert_eq!(first.len(), DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        assert_eq!(
+            first.sh_coefficients().len(),
+            first.len() * info.sh_value_count()
+        );
+        source.seek_to_page(1).unwrap();
+        let second = source.next_semantic_page().unwrap().unwrap();
+        assert_eq!(
+            second.first_source_ordinal(),
+            DEFAULT_GAUSSIAN_PAGE_SPLATS as u64
+        );
+        drop(second);
+        source.seek_to_page(0).unwrap();
+        let resumed = source.next_semantic_page().unwrap().unwrap();
+        assert_eq!(resumed.first_source_ordinal(), first.first_source_ordinal());
+        assert_eq!(resumed.positions(), first.positions());
+        assert_eq!(resumed.quaternions_wxyz(), first.quaternions_wxyz());
+        assert_eq!(resumed.scales(), first.scales());
+        assert_eq!(resumed.opacities(), first.opacities());
+        assert_eq!(resumed.sh_coefficients(), first.sh_coefficients());
+        drop(resumed);
+
+        let first_position = first.positions()[0];
+        drop(first);
+        source.seek_to_page(0).unwrap();
+        let runtime_page = source.next_page().unwrap().unwrap();
+        let GaussianPageEncoding::MythPackedV1(runtime_page_encoding) = runtime_page.encoding()
+        else {
+            panic!("NPZ page did not use MythPackedV1");
+        };
+        assert_eq!(runtime_page_encoding.splats()[0].position(), first_position);
+        drop(runtime_page);
+
+        let asset = source.materialize().unwrap();
+        assert_eq!(asset.num_points(), info.splat_count());
+        assert_eq!(asset.pages().len(), info.page_count());
+        assert_eq!(asset.source_basis(), info.source_basis());
+        assert_eq!(asset.settings(), info.settings());
 
         let mut shared_table = None;
         for page in asset.pages() {

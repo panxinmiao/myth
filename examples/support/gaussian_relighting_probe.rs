@@ -82,7 +82,7 @@ fn setup() -> myth::Result<(Engine, ProbeScene)> {
     let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
 
     let gaussian = build_gaussian_sculpture();
-    let cloud = engine.assets.gaussian_clouds.add(gaussian);
+    let cloud = engine.assets.gaussian_assets.add(gaussian);
     let proxy_material = engine
         .assets
         .materials
@@ -97,7 +97,7 @@ fn setup() -> myth::Result<(Engine, ProbeScene)> {
         Vec4::new(0.003, 0.005, 0.012, 1.0),
     ));
     scene.tone_mapping.set_exposure(1.05);
-    scene.add_gaussian_cloud("relighting_probe_cloud", cloud);
+    scene.add_gaussian_asset("relighting_probe_cloud", cloud);
     install_procedural_proxy(scene, proxy_geometries, proxy_material);
     scene.edit_gaussian_relighting_settings(|settings| {
         settings.set_enabled(false);

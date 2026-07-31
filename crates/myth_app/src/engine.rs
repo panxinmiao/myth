@@ -240,31 +240,27 @@ impl Engine {
         self.renderer.cancel_visual_pick(request)
     }
 
-    /// Applies one coherent Gaussian runtime preset across rendering and,
-    /// when Streamed SOG is enabled, streamed-asset resource policies.
+    /// Applies one coherent Gaussian runtime preset across rendering, MGS
+    /// resources and, when enabled, Streamed SOG compatibility resources.
     ///
     /// The preset updates only Gaussian settings. All other renderer settings
-    /// are retained, and callers may still tune the individual low-level
-    /// policies after applying a preset.
+    /// and the packed-MGS complete-response safety choice are retained.
+    /// Callers may still tune the individual low-level policies afterwards.
     #[cfg(feature = "3dgs")]
     pub fn apply_gaussian_runtime_preset(&mut self, preset: GaussianRuntimePreset) {
-        let policies = preset.resolve();
+        let policies = preset.resolve(self.assets.gaussian_streaming_resource_policy());
 
         // Built-in presets are validated as one mapping. Apply the fallible
         // AssetServer half first so the renderer cannot be left on a new
         // preset if that invariant is ever broken during development.
-        #[cfg(feature = "3dgs-sog")]
         self.assets
-            .set_gaussian_stream_policy(policies.asset_stream)
-            .expect("built-in Gaussian runtime preset must contain a valid stream policy");
+            .set_gaussian_streaming_resource_policy(policies.resources)
+            .expect("built-in Gaussian runtime preset must contain valid resource policies");
 
         let mut settings = self.renderer.settings().clone();
         settings.gaussian_residency = policies.residency;
         settings.gaussian_workset = policies.workset;
-        #[cfg(feature = "3dgs-sog")]
-        {
-            settings.gaussian_streaming = policies.streaming;
-        }
+        settings.gaussian_lod = policies.lod;
         self.renderer.update_settings(settings);
     }
 

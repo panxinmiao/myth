@@ -16,9 +16,8 @@ const GS_SORT_KEYS_PER_WG: u32 = {{ GS_SORT_KEYS_PER_WG }}u;
 const GS_SOURCE_ENCODING: u32 = {{ GS_SOURCE_ENCODING }}u;
 const GS_PRESENTATION_MODE: u32 = {{ GS_PRESENTATION_MODE }}u;
 
-const GS_LEGACY_EXPANDED: u32 = 0u;
-const GS_MYTH_PACKED_V1: u32 = 1u;
-const GS_SOG_V2_NATIVE: u32 = 2u;
+const GS_MYTH_PACKED_V1: u32 = 0u;
+const GS_CODEBOOK_Q16: u32 = 1u;
 const GS_PRESENTATION_NONE: u32 = 0u;
 const GS_PRESENTATION_RADIAL_REVEAL: u32 = 1u;
 const GS_PRESENTATION_GRID_REVEAL: u32 = 2u;
@@ -64,7 +63,7 @@ struct DecodedGaussian {
 
 struct ShAddress {
     record_base: u32,
-    sog_stream_base: u32,
+    codebook_stream_base: u32,
 };
 
 struct Splat2D {
@@ -215,7 +214,7 @@ fn decode_packed_quaternion(word: u32) -> array<f32, 4> {
     return array<f32, 4>(a, b, c, reconstructed);
 }
 
-fn decode_sog_quaternion(word: u32) -> array<f32, 4> {
+fn decode_codebook_q16_quaternion(word: u32) -> array<f32, 4> {
     let a = (f32(rgba8_byte(word, 0u)) / 255.0 - 0.5) * sqrt(2.0);
     let b = (f32(rgba8_byte(word, 1u)) / 255.0 - 0.5) * sqrt(2.0);
     let c = (f32(rgba8_byte(word, 2u)) / 255.0 - 0.5) * sqrt(2.0);
@@ -238,15 +237,6 @@ fn decode_sog_quaternion(word: u32) -> array<f32, 4> {
 }
 
 fn decode_position(index: u32) -> vec3<f32> {
-    if GS_SOURCE_ENCODING == GS_LEGACY_EXPANDED {
-        let base = 8u + index * 8u;
-        return vec3<f32>(
-            bitcast<f32>(source_points[base]),
-            bitcast<f32>(source_points[base + 1u]),
-            bitcast<f32>(source_points[base + 2u]),
-        );
-    }
-
     if GS_SOURCE_ENCODING == GS_MYTH_PACKED_V1 {
         let base = 8u + index * 6u;
         return vec3<f32>(
@@ -265,18 +255,6 @@ fn decode_position(index: u32) -> vec3<f32> {
 }
 
 fn decode_gaussian(index: u32) -> DecodedGaussian {
-    if GS_SOURCE_ENCODING == GS_LEGACY_EXPANDED {
-        let base = 8u + index * 8u;
-        let a = unpack2x16float(source_points[base + 3u]);
-        let c0 = unpack2x16float(source_points[base + 5u]);
-        let c1 = unpack2x16float(source_points[base + 6u]);
-        let c2 = unpack2x16float(source_points[base + 7u]);
-        return DecodedGaussian(
-            a.x,
-            array<f32, 6>(c0.x, c0.y, c1.x, c1.y, c2.x, c2.y),
-        );
-    }
-
     if GS_SOURCE_ENCODING == GS_MYTH_PACKED_V1 {
         let base = 8u + index * 6u;
         let q = decode_packed_quaternion(source_points[base + 3u]);
@@ -295,13 +273,13 @@ fn decode_gaussian(index: u32) -> DecodedGaussian {
     let sh0_word = source_points[stream_base + 2u];
     let scale_codebook = source_tables[3];
     let scale = vec3<f32>(
-        exp(bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 0u)])),
-        exp(bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 1u)])),
-        exp(bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 2u)])),
+        bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 0u)]),
+        bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 1u)]),
+        bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 2u)]),
     );
     return DecodedGaussian(
         f32(rgba8_byte(sh0_word, 3u)) / 255.0,
-        covariance_from_quaternion_scale(decode_sog_quaternion(quaternion_word), scale),
+        covariance_from_quaternion_scale(decode_codebook_q16_quaternion(quaternion_word), scale),
     );
 }
 
@@ -314,12 +292,6 @@ fn codebook_rgb(word: u32, codebook_offset: u32) -> vec3<f32> {
 }
 
 fn resolve_sh_address(point_index: u32) -> ShAddress {
-    if GS_SOURCE_ENCODING == GS_LEGACY_EXPANDED {
-        let point_base = 8u + point_index * 8u;
-        let sh_index = source_points[point_base + 4u];
-        return ShAddress(sh_index * 24u, 0u);
-    }
-
     if GS_SOURCE_ENCODING == GS_MYTH_PACKED_V1 {
         let words_per_record = source_points[3];
         var sh_index = point_index;
@@ -333,14 +305,14 @@ fn resolve_sh_address(point_index: u32) -> ShAddress {
 }
 
 fn sh_coef(address: ShAddress, coefficient_index: u32) -> vec3<f32> {
-    if GS_SOURCE_ENCODING == GS_SOG_V2_NATIVE {
+    if GS_SOURCE_ENCODING == GS_CODEBOOK_Q16 {
         if coefficient_index == 0u {
             return codebook_rgb(
-                source_points[address.sog_stream_base + 2u],
+                source_points[address.codebook_stream_base + 2u],
                 source_tables[4],
             );
         }
-        let label_word = source_points[address.sog_stream_base + 3u];
+        let label_word = source_points[address.codebook_stream_base + 3u];
         let label = rgba8_byte(label_word, 0u) | (rgba8_byte(label_word, 1u) << 8u);
         let centroid_word = source_tables[
             source_tables[6] + label * source_tables[2] + coefficient_index - 1u

@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use myth::assets::validate_http_asset_source;
 use myth::assets::{asset_diagnostic_for_log, asset_source_for_log};
 use myth::prelude::*;
-use myth::resources::{GaussianCloudHandle, Input, Key};
+use myth::resources::{GaussianAssetHandle, Input, Key};
 use myth::{
     GaussianGridReveal, GaussianInstance, GaussianLodConstraint, GaussianPresentation,
     GaussianReveal, ToneMappingMode,
@@ -475,7 +475,7 @@ impl CinematicPhase {
 struct GaussianCinematicReveal {
     ui_pass: UiPass,
     controls: OrbitControls,
-    cloud_handle: Option<GaussianCloudHandle>,
+    asset_handle: Option<GaussianAssetHandle>,
     cloud_node: Option<NodeHandle>,
     source: String,
     source_origin: SourceOrigin,
@@ -501,9 +501,9 @@ impl AppHandler for GaussianCinematicReveal {
         ui_pass.resize(width, height, render_pixels_per_point(engine, window));
 
         let scene = engine.scene_manager.create_active();
-        scene
-            .background
-            .set_mode(BackgroundMode::color(0.2, 0.2, 0.2));
+        // scene
+        //     .background
+        //     .set_mode(BackgroundMode::color(0.2, 0.2, 0.2));
         scene.tone_mapping.set_mode(ToneMappingMode::ACESFilmic);
         scene.tone_mapping.set_exposure(1.5);
 
@@ -518,7 +518,7 @@ impl AppHandler for GaussianCinematicReveal {
             .look_at(PLAYCANVAS_FOCUS);
         scene.active_camera = Some(camera);
 
-        let (source, source_origin, cloud_handle, load_error, phase) = match launch_source() {
+        let (source, source_origin, asset_handle, load_error, phase) = match launch_source() {
             Ok(launch) => {
                 log::info!(
                     "Skatepark source: {} ({})",
@@ -550,7 +550,7 @@ impl AppHandler for GaussianCinematicReveal {
         Self {
             ui_pass,
             controls,
-            cloud_handle,
+            asset_handle,
             cloud_node: None,
             source,
             source_origin,
@@ -582,8 +582,8 @@ impl AppHandler for GaussianCinematicReveal {
         let residency = engine.renderer.gaussian_residency_stats();
         let workset = engine.renderer.gaussian_workset_stats();
         let stream_observation = self
-            .cloud_handle
-            .and_then(|handle| engine.assets.gaussian_stream_snapshot(handle))
+            .asset_handle
+            .and_then(|handle| engine.assets.streamed_sog_snapshot(handle))
             .map(|snapshot| {
                 let stats = snapshot.stats();
                 StreamObservation {
@@ -679,11 +679,11 @@ impl GaussianCinematicReveal {
         if self.cloud_node.is_some() || !matches!(self.phase, CinematicPhase::Loading) {
             return;
         }
-        let Some(handle) = self.cloud_handle else {
+        let Some(handle) = self.asset_handle else {
             return;
         };
-        if assets.gaussian_clouds.get(handle).is_some()
-            && assets.gaussian_stream_snapshot(handle).is_some()
+        if assets.gaussian_assets.get(handle).is_some()
+            && assets.streamed_sog_snapshot(handle).is_some()
         {
             let instance = GaussianInstance::with_lod_constraint(
                 handle,
@@ -706,7 +706,7 @@ impl GaussianCinematicReveal {
                 baseline_frame: workset.map(GaussianWorksetStats::submitted_frame),
             };
             log::info!("Skatepark coarse CPU bootstrap ready; waiting for a submitted GPU frame");
-        } else if let Some(error) = assets.gaussian_clouds.get_error(handle) {
+        } else if let Some(error) = assets.gaussian_assets.get_error(handle) {
             let diagnostic = asset_diagnostic_for_log(&error, &self.source);
             self.load_error = Some(format!("Streamed SOG load failed: {diagnostic}"));
             self.phase = CinematicPhase::Failed;
@@ -1176,10 +1176,10 @@ fn main() -> myth::Result<()> {
     };
     // Match the official PlayCanvas Skatepark preset. On the web, zero means
     // "use Myth's device-derived safe capacity"; native gets the authored 3M cap.
-    renderer_settings.gaussian_streaming.lod_base_distance = 15.0;
-    renderer_settings.gaussian_streaming.lod_multiplier = 4.0;
-    renderer_settings.gaussian_streaming.behind_penalty = 2.0;
-    renderer_settings.gaussian_streaming.scene_splat_budget = if cfg!(target_arch = "wasm32") {
+    renderer_settings.gaussian_lod.fallback_lod_base_distance = 15.0;
+    renderer_settings.gaussian_lod.fallback_lod_multiplier = 4.0;
+    renderer_settings.gaussian_lod.behind_penalty = 2.0;
+    renderer_settings.gaussian_lod.scene_splat_budget = if cfg!(target_arch = "wasm32") {
         0
     } else {
         3_000_000

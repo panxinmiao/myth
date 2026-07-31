@@ -20,7 +20,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use myth::assets::validate_http_asset_source;
 use myth::assets::{asset_diagnostic_for_log, asset_source_for_log};
 use myth::prelude::*;
-use myth::resources::{GaussianCloudHandle, Input, Key, MouseButton};
+use myth::resources::{GaussianAssetHandle, Input, Key, MouseButton};
 use myth::{GaussianGridReveal, GaussianInstance, GaussianLodConstraint, GaussianPresentation};
 use myth_dev_utils::FpsCounter;
 use myth_egui::{UiPass, UiPassNode, egui};
@@ -206,7 +206,7 @@ enum SourceLoadState {
 #[derive(Debug, Clone)]
 struct PendingSource {
     request_id: u64,
-    handle: GaussianCloudHandle,
+    handle: GaussianAssetHandle,
     label: String,
     diagnostic_source: String,
 }
@@ -268,7 +268,7 @@ struct GaussianLodStreamingDemo {
     controls: OrbitControls,
     fps_counter: FpsCounter,
     cloud_node: Option<NodeHandle>,
-    cloud_handle: Option<GaussianCloudHandle>,
+    asset_handle: Option<GaussianAssetHandle>,
     pending_source: Option<PendingSource>,
     source_load_state: SourceLoadState,
     request_serial: u64,
@@ -424,7 +424,7 @@ impl AppHandler for GaussianLodStreamingDemo {
             controls,
             fps_counter: FpsCounter::new(),
             cloud_node: None,
-            cloud_handle: None,
+            asset_handle: None,
             pending_source,
             source_load_state,
             request_serial,
@@ -626,17 +626,17 @@ impl GaussianLodStreamingDemo {
         &mut self,
         assets: &AssetServer,
         request_id: u64,
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
         label: String,
         diagnostic_source: String,
     ) {
         if let Some(previous) = self.pending_source.take()
             && previous.handle != handle
-            && Some(previous.handle) != self.cloud_handle
+            && Some(previous.handle) != self.asset_handle
         {
-            assets.gaussian_clouds.remove(previous.handle);
+            assets.gaussian_assets.remove(previous.handle);
         }
-        if Some(handle) == self.cloud_handle {
+        if Some(handle) == self.asset_handle {
             self.source_label = label;
             self.source_load_state = SourceLoadState::Idle;
             return;
@@ -648,7 +648,7 @@ impl GaussianLodStreamingDemo {
             diagnostic_source,
         });
         self.source_load_state = SourceLoadState::Loading(label);
-        if self.cloud_handle.is_none() {
+        if self.asset_handle.is_none() {
             self.phase = ShowcasePhase::Loading;
         }
     }
@@ -676,7 +676,7 @@ impl GaussianLodStreamingDemo {
                         }
                         Err(error) => {
                             self.source_load_state = SourceLoadState::Error(error);
-                            if self.cloud_handle.is_none() {
+                            if self.asset_handle.is_none() {
                                 self.phase = ShowcasePhase::AwaitingSource;
                             }
                         }
@@ -692,7 +692,7 @@ impl GaussianLodStreamingDemo {
                         .map_or(SourceLoadState::Idle, |pending| {
                             SourceLoadState::Loading(pending.label.clone())
                         });
-                    if self.cloud_handle.is_none() {
+                    if self.asset_handle.is_none() {
                         self.phase = if self.pending_source.is_some() {
                             ShowcasePhase::Loading
                         } else {
@@ -746,7 +746,7 @@ impl GaussianLodStreamingDemo {
             Err(error) => {
                 self.source_load_state =
                     SourceLoadState::Error(asset_diagnostic_for_log(&error, requested.trim()));
-                if self.cloud_handle.is_none() {
+                if self.asset_handle.is_none() {
                     self.phase = ShowcasePhase::AwaitingSource;
                 }
             }
@@ -755,9 +755,9 @@ impl GaussianLodStreamingDemo {
 
     fn stream_stats(&self, assets: &AssetServer) -> Option<StreamUiStats> {
         let handle = self
-            .cloud_handle
+            .asset_handle
             .or_else(|| self.pending_source.as_ref().map(|pending| pending.handle))?;
-        let snapshot = assets.gaussian_stream_snapshot(handle)?;
+        let snapshot = assets.streamed_sog_snapshot(handle)?;
         let stats = snapshot.stats();
         let counts = snapshot.manifest().counts();
         Some(StreamUiStats {
@@ -789,11 +789,11 @@ impl GaussianLodStreamingDemo {
         }
 
         self.pending_source = None;
-        if Some(pending.handle) != self.cloud_handle {
-            assets.gaussian_clouds.remove(pending.handle);
+        if Some(pending.handle) != self.asset_handle {
+            assets.gaussian_assets.remove(pending.handle);
         }
         self.source_load_state = SourceLoadState::Error(error);
-        if self.cloud_handle.is_none() {
+        if self.asset_handle.is_none() {
             self.phase = ShowcasePhase::AwaitingSource;
         }
     }
@@ -807,8 +807,8 @@ impl GaussianLodStreamingDemo {
         let Some(pending) = self.pending_source.clone() else {
             return;
         };
-        if let Some(asset) = assets.gaussian_clouds.get(pending.handle) {
-            let Some(snapshot) = assets.gaussian_stream_snapshot(pending.handle) else {
+        if let Some(asset) = assets.gaussian_assets.get(pending.handle) {
+            let Some(snapshot) = assets.streamed_sog_snapshot(pending.handle) else {
                 return;
             };
             let frame = match derive_streamed_showcase_frame(&asset, snapshot.manifest()) {
@@ -863,7 +863,7 @@ impl GaussianLodStreamingDemo {
             self.authored_camera = None;
             self.camera_framing = next_camera_framing;
             self.apply_camera_placement(scene, placement);
-            let previous = self.cloud_handle.replace(pending.handle);
+            let previous = self.asset_handle.replace(pending.handle);
             self.pending_source = None;
             self.source_label = pending.label;
             self.source_load_state = SourceLoadState::Idle;
@@ -876,7 +876,7 @@ impl GaussianLodStreamingDemo {
             if let Some(previous) = previous
                 && previous != pending.handle
             {
-                assets.gaussian_clouds.remove(previous);
+                assets.gaussian_assets.remove(previous);
             }
             log::info!(
                 "Streamed SOG coarse CPU bootstrap is ready; cinematic view radius {:.3}, focus radius {:.3}, root coverage radius {:.3}",
@@ -884,7 +884,7 @@ impl GaussianLodStreamingDemo {
                 frame.focus_radius,
                 frame.root_cover_radius
             );
-        } else if let Some(error) = assets.gaussian_clouds.get_error(pending.handle) {
+        } else if let Some(error) = assets.gaussian_assets.get_error(pending.handle) {
             let error = asset_diagnostic_for_log(&error, &pending.diagnostic_source);
             self.fail_pending_source(
                 assets,
@@ -1144,7 +1144,7 @@ impl GaussianLodStreamingDemo {
 
                 match &self.source_load_state {
                     SourceLoadState::Idle => {
-                        if self.cloud_handle.is_none() {
+                        if self.asset_handle.is_none() {
                             ui.label("Choose a Streamed SOG source to begin.");
                         }
                     }

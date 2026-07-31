@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 #[cfg(all(not(target_arch = "wasm32"), feature = "http"))]
 use std::io::Read as _;
+use std::num::NonZeroU64;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(all(target_arch = "wasm32", feature = "http"))]
@@ -12,11 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "http")]
 use std::time::Duration;
 
-#[cfg(feature = "http")]
-use myth_core::AssetError;
-use myth_core::{Error, Result};
+use myth_core::{AssetError, Error, Result};
 #[cfg(not(target_arch = "wasm32"))]
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 #[cfg(all(not(target_arch = "wasm32"), feature = "http"))]
 use ureq::ResponseExt as _;
 #[cfg(all(target_arch = "wasm32", feature = "http"))]
@@ -489,6 +488,129 @@ impl Drop for WebAbortRegistration {
     }
 }
 
+/// A non-empty, zero-based byte range within one complete asset resource.
+///
+/// Construction rejects zero lengths and `offset + length` overflow. The
+/// latter also guarantees that both the exclusive end and the HTTP inclusive
+/// end can be represented without wrapping.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct AssetByteRange {
+    offset: u64,
+    length: NonZeroU64,
+}
+
+impl AssetByteRange {
+    /// Creates a checked byte range.
+    pub fn new(offset: u64, length: u64) -> Result<Self> {
+        let Some(length) = NonZeroU64::new(length) else {
+            return Err(Error::Asset(AssetError::InvalidByteRange {
+                offset,
+                length,
+            }));
+        };
+        if offset.checked_add(length.get()).is_none() {
+            return Err(Error::Asset(AssetError::InvalidByteRange {
+                offset,
+                length: length.get(),
+            }));
+        }
+        Ok(Self { offset, length })
+    }
+
+    /// Zero-based start offset.
+    #[inline]
+    #[must_use]
+    pub const fn offset(self) -> u64 {
+        self.offset
+    }
+
+    /// Non-zero number of requested bytes.
+    #[inline]
+    #[must_use]
+    pub const fn length(self) -> NonZeroU64 {
+        self.length
+    }
+
+    /// Exclusive end offset.
+    #[inline]
+    #[must_use]
+    pub const fn end_exclusive(self) -> u64 {
+        // SAFETY: the public constructor proves this addition cannot overflow.
+        self.offset + self.length.get()
+    }
+
+    #[cfg(feature = "http")]
+    fn http_header_value(self) -> String {
+        format!("bytes={}-{}", self.offset, self.end_exclusive() - 1)
+    }
+}
+
+/// Policy for a server that ignores an HTTP `Range` request and returns `200`.
+///
+/// The default rejects full responses. A fallback must opt in explicitly and
+/// provide a non-zero cap so a server cannot turn a small range request into an
+/// unbounded allocation.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum AssetFullResponsePolicy {
+    /// Require a standards-compliant `206 Partial Content` response.
+    #[default]
+    Reject,
+    /// Accept a complete `200 OK` response up to the given encoded byte cap.
+    AcceptBounded {
+        /// Maximum accepted complete response size.
+        max_bytes: NonZeroU64,
+    },
+}
+
+/// Result of one exact asset byte-range read.
+///
+/// File and `206` reads contain only [`requested_range`](Self::requested_range).
+/// An explicitly permitted `200` fallback contains the complete object so the
+/// caller can cache and reuse it without discarding bytes already transferred.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetRangeRead {
+    requested_range: AssetByteRange,
+    bytes: Vec<u8>,
+    complete_length: u64,
+    used_full_response: bool,
+}
+
+impl AssetRangeRead {
+    /// Requested byte range.
+    #[inline]
+    #[must_use]
+    pub const fn requested_range(&self) -> AssetByteRange {
+        self.requested_range
+    }
+
+    /// Returned bytes. See the type-level documentation for fallback behavior.
+    #[inline]
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Authoritative complete object length.
+    #[inline]
+    #[must_use]
+    pub const fn complete_length(&self) -> u64 {
+        self.complete_length
+    }
+
+    /// Whether the server ignored `Range` and a bounded `200` was accepted.
+    #[inline]
+    #[must_use]
+    pub const fn used_full_response(&self) -> bool {
+        self.used_full_response
+    }
+
+    /// Moves the returned bytes out of this result.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
 /// Cooperative cancellation token for asynchronous asset reads.
 ///
 /// Built-in file and HTTP readers observe the token before I/O and between
@@ -549,19 +671,28 @@ fn asset_read_cancelled_error() -> Error {
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "http"))]
 fn size_limit_error(uri: &str, actual: u64, max_bytes: u64) -> Error {
-    Error::Asset(myth_core::AssetError::InvalidData(format!(
+    Error::Asset(AssetError::InvalidData(format!(
         "asset '{uri}' has {actual} bytes, exceeding the {max_bytes} byte limit"
     )))
 }
 
-#[cfg(all(
-    feature = "3dgs-voxel",
-    any(not(target_arch = "wasm32"), feature = "http")
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    all(feature = "http", feature = "3dgs-voxel")
 ))]
 fn exact_size_error(uri: &str, actual: u64, expected_bytes: u64) -> Error {
-    Error::Asset(myth_core::AssetError::InvalidData(format!(
+    Error::Asset(AssetError::InvalidData(format!(
         "asset '{uri}' has {actual} bytes; expected exactly {expected_bytes}"
     )))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "http"))]
+fn byte_range_out_of_bounds_error(range: AssetByteRange, complete_length: u64) -> Error {
+    Error::Asset(AssetError::ByteRangeOutOfBounds {
+        offset: range.offset(),
+        length: range.length().get(),
+        resource_length: complete_length,
+    })
 }
 
 /// Owned destination for an exact, bounded streaming asset read.
@@ -602,10 +733,206 @@ fn validate_final_http_url(requested: &url::Url, final_url: &str) -> Result<()> 
 }
 
 #[cfg(feature = "http")]
+#[derive(Clone, Copy)]
+enum HttpRequestContract {
+    Full,
+    Range {
+        requested: AssetByteRange,
+        full_response: AssetFullResponsePolicy,
+    },
+}
+
+#[cfg(feature = "http")]
+#[derive(Clone, Copy)]
+enum HttpRangeBodyContract {
+    Partial {
+        complete_length: u64,
+    },
+    Full {
+        max_bytes: NonZeroU64,
+        declared_length: Option<u64>,
+    },
+}
+
+#[cfg(feature = "http")]
+#[derive(Clone, Copy)]
+struct HttpBodyContract {
+    declared_length: Option<u64>,
+    range: Option<HttpRangeBodyContract>,
+}
+
+#[cfg(feature = "http")]
+fn http_range_response_error(status: u16, reason: impl Into<String>) -> Error {
+    Error::Asset(AssetError::HttpRangeResponse {
+        status,
+        reason: reason.into(),
+    })
+}
+
+#[cfg(feature = "http")]
+fn parse_strict_decimal_header(status: u16, name: &str, value: &str) -> Result<u64> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(http_range_response_error(
+            status,
+            format!("{name} is not an unsigned decimal integer"),
+        ));
+    }
+    value
+        .parse::<u64>()
+        .map_err(|_| http_range_response_error(status, format!("{name} does not fit in 64 bits")))
+}
+
+#[cfg(feature = "http")]
+fn parse_content_range(status: u16, value: &str) -> Result<(u64, u64, u64)> {
+    let value = value.trim();
+    let Some((unit, value)) = value.split_once(' ') else {
+        return Err(http_range_response_error(
+            status,
+            "Content-Range is missing its byte unit",
+        ));
+    };
+    if !unit.eq_ignore_ascii_case("bytes") || value.contains(char::is_whitespace) {
+        return Err(http_range_response_error(
+            status,
+            "Content-Range is not a single bytes range",
+        ));
+    }
+    let Some((bounds, complete_length)) = value.split_once('/') else {
+        return Err(http_range_response_error(
+            status,
+            "Content-Range is missing the complete length",
+        ));
+    };
+    let Some((start, end)) = bounds.split_once('-') else {
+        return Err(http_range_response_error(
+            status,
+            "Content-Range is missing byte bounds",
+        ));
+    };
+    let start = parse_strict_decimal_header(status, "Content-Range start", start)?;
+    let end = parse_strict_decimal_header(status, "Content-Range end", end)?;
+    let complete_length =
+        parse_strict_decimal_header(status, "Content-Range complete length", complete_length)?;
+    if start > end || end >= complete_length {
+        return Err(http_range_response_error(
+            status,
+            "Content-Range bounds are outside the complete object",
+        ));
+    }
+    Ok((start, end, complete_length))
+}
+
+#[cfg(feature = "http")]
+fn validate_http_body_contract(
+    status: u16,
+    content_length: Option<&str>,
+    content_range: Option<&str>,
+    content_encoding: Option<&str>,
+    request: HttpRequestContract,
+) -> Result<HttpBodyContract> {
+    match request {
+        HttpRequestContract::Full => {
+            if !(200..300).contains(&status) {
+                return Err(Error::Asset(AssetError::HttpResponse { status }));
+            }
+            let declared_length = content_length.and_then(|value| value.trim().parse().ok());
+            Ok(HttpBodyContract {
+                declared_length,
+                range: None,
+            })
+        }
+        HttpRequestContract::Range {
+            requested,
+            full_response,
+        } => {
+            if content_encoding
+                .is_some_and(|encoding| !encoding.trim().eq_ignore_ascii_case("identity"))
+            {
+                return Err(http_range_response_error(
+                    status,
+                    "range response Content-Encoding is not identity",
+                ));
+            }
+            match status {
+                206 => {
+                    let content_length = content_length.ok_or_else(|| {
+                        http_range_response_error(status, "206 response is missing Content-Length")
+                    })?;
+                    let declared_length =
+                        parse_strict_decimal_header(status, "Content-Length", content_length)?;
+                    if declared_length != requested.length().get() {
+                        return Err(http_range_response_error(
+                            status,
+                            "206 Content-Length does not equal the requested length",
+                        ));
+                    }
+                    let content_range = content_range.ok_or_else(|| {
+                        http_range_response_error(status, "206 response is missing Content-Range")
+                    })?;
+                    let (start, end, complete_length) = parse_content_range(status, content_range)?;
+                    if start != requested.offset()
+                        || end != requested.end_exclusive().saturating_sub(1)
+                    {
+                        return Err(http_range_response_error(
+                            status,
+                            "206 Content-Range does not exactly match the requested range",
+                        ));
+                    }
+                    Ok(HttpBodyContract {
+                        declared_length: Some(declared_length),
+                        range: Some(HttpRangeBodyContract::Partial { complete_length }),
+                    })
+                }
+                200 => {
+                    let AssetFullResponsePolicy::AcceptBounded { max_bytes } = full_response else {
+                        return Err(http_range_response_error(
+                            status,
+                            "server ignored Range and full-response fallback is disabled",
+                        ));
+                    };
+                    if content_range.is_some() {
+                        return Err(http_range_response_error(
+                            status,
+                            "200 full response must not include Content-Range",
+                        ));
+                    }
+                    let declared_length = content_length
+                        .map(|value| parse_strict_decimal_header(status, "Content-Length", value))
+                        .transpose()?;
+                    if declared_length.is_some_and(|length| length > max_bytes.get()) {
+                        return Err(http_range_response_error(
+                            status,
+                            "200 full response exceeds its explicit byte cap",
+                        ));
+                    }
+                    if let Some(length) = declared_length
+                        && requested.end_exclusive() > length
+                    {
+                        return Err(byte_range_out_of_bounds_error(requested, length));
+                    }
+                    Ok(HttpBodyContract {
+                        declared_length,
+                        range: Some(HttpRangeBodyContract::Full {
+                            max_bytes,
+                            declared_length,
+                        }),
+                    })
+                }
+                _ => Err(http_range_response_error(
+                    status,
+                    "expected 206 Partial Content or an explicitly bounded 200 fallback",
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "http")]
 trait HttpBodyTarget: Send + 'static {
     type Output: Send + 'static;
 
-    fn accept_declared_length(&mut self, declared_bytes: Option<u64>) -> Result<()>;
+    fn accept_response(&mut self, contract: HttpBodyContract) -> Result<()>;
     fn write_chunk(&mut self, chunk: &[u8]) -> Result<()>;
     fn finish(self) -> Result<Self::Output>;
 }
@@ -632,7 +959,8 @@ impl VecHttpBodyTarget {
 impl HttpBodyTarget for VecHttpBodyTarget {
     type Output = Vec<u8>;
 
-    fn accept_declared_length(&mut self, declared_bytes: Option<u64>) -> Result<()> {
+    fn accept_response(&mut self, contract: HttpBodyContract) -> Result<()> {
+        let declared_bytes = contract.declared_length;
         if let (Some(actual), Some(max_bytes)) = (declared_bytes, self.max_bytes)
             && actual > max_bytes
         {
@@ -698,7 +1026,8 @@ impl<S: AssetReadSink> ExactHttpBodyTarget<S> {
 impl<S: AssetReadSink> HttpBodyTarget for ExactHttpBodyTarget<S> {
     type Output = S;
 
-    fn accept_declared_length(&mut self, declared_bytes: Option<u64>) -> Result<()> {
+    fn accept_response(&mut self, contract: HttpBodyContract) -> Result<()> {
+        let declared_bytes = contract.declared_length;
         if let Some(actual) = declared_bytes
             && actual > self.expected_bytes
         {
@@ -732,12 +1061,157 @@ impl<S: AssetReadSink> HttpBodyTarget for ExactHttpBodyTarget<S> {
     }
 }
 
+#[cfg(feature = "http")]
+struct RangeHttpBodyTarget {
+    requested: AssetByteRange,
+    label: String,
+    bytes: Vec<u8>,
+    response: Option<HttpRangeBodyContract>,
+}
+
+#[cfg(feature = "http")]
+impl RangeHttpBodyTarget {
+    fn new(requested: AssetByteRange, label: String) -> Self {
+        Self {
+            requested,
+            label,
+            bytes: Vec::new(),
+            response: None,
+        }
+    }
+
+    fn body_limit(&self) -> u64 {
+        match self
+            .response
+            .expect("response contract is accepted before body chunks")
+        {
+            HttpRangeBodyContract::Partial { .. } => self.requested.length().get(),
+            HttpRangeBodyContract::Full { max_bytes, .. } => max_bytes.get(),
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+impl HttpBodyTarget for RangeHttpBodyTarget {
+    type Output = AssetRangeRead;
+
+    fn accept_response(&mut self, contract: HttpBodyContract) -> Result<()> {
+        let response = contract.range.ok_or_else(|| {
+            http_range_response_error(0, "internal range response contract is missing")
+        })?;
+        let reserve = match response {
+            HttpRangeBodyContract::Partial { .. } => self.requested.length().get(),
+            HttpRangeBodyContract::Full { max_bytes, .. } => {
+                contract.declared_length.unwrap_or(max_bytes.get())
+            }
+        }
+        .min(1024 * 1024);
+        let reserve = usize::try_from(reserve).map_err(|_| {
+            Error::Asset(AssetError::InvalidData(format!(
+                "range read for asset '{}' does not fit in usize",
+                self.label
+            )))
+        })?;
+        self.bytes.try_reserve_exact(reserve).map_err(|error| {
+            Error::Asset(AssetError::InvalidData(format!(
+                "unable to allocate range read for asset '{}': {error}",
+                self.label
+            )))
+        })?;
+        self.response = Some(response);
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        let next_len = self.bytes.len().checked_add(chunk.len()).ok_or_else(|| {
+            Error::Asset(AssetError::InvalidData(format!(
+                "asset '{}' byte length overflowed usize",
+                self.label
+            )))
+        })?;
+        let body_limit = self.body_limit();
+        if next_len as u64 > body_limit {
+            let status = match self
+                .response
+                .expect("response contract is accepted before body chunks")
+            {
+                HttpRangeBodyContract::Partial { .. } => 206,
+                HttpRangeBodyContract::Full { .. } => 200,
+            };
+            return Err(http_range_response_error(
+                status,
+                "range response body exceeds its validated byte limit",
+            ));
+        }
+        self.bytes.try_reserve(chunk.len()).map_err(|error| {
+            Error::Asset(AssetError::InvalidData(format!(
+                "unable to grow range read for asset '{}': {error}",
+                self.label
+            )))
+        })?;
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Output> {
+        let response = self.response.ok_or_else(|| {
+            http_range_response_error(0, "internal range response contract is missing")
+        })?;
+        match response {
+            HttpRangeBodyContract::Partial { complete_length } => {
+                let actual = self.bytes.len() as u64;
+                let expected = self.requested.length().get();
+                if actual != expected {
+                    return Err(http_range_response_error(
+                        206,
+                        format!(
+                            "206 response body has {actual} bytes; expected exactly {expected}"
+                        ),
+                    ));
+                }
+                Ok(AssetRangeRead {
+                    requested_range: self.requested,
+                    bytes: self.bytes,
+                    complete_length,
+                    used_full_response: false,
+                })
+            }
+            HttpRangeBodyContract::Full {
+                max_bytes: _,
+                declared_length,
+            } => {
+                let complete_length = self.bytes.len() as u64;
+                if declared_length.is_some_and(|declared| declared != complete_length) {
+                    return Err(http_range_response_error(
+                        200,
+                        "200 Content-Length does not equal the complete response body length",
+                    ));
+                }
+                if self.requested.end_exclusive() > complete_length {
+                    return Err(byte_range_out_of_bounds_error(
+                        self.requested,
+                        complete_length,
+                    ));
+                }
+                Ok(AssetRangeRead {
+                    requested_range: self.requested,
+                    bytes: self.bytes,
+                    complete_length,
+                    used_full_response: true,
+                })
+            }
+        }
+    }
+}
+
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 async fn read_http_body_native<T, C>(
+    agent: ureq::Agent,
     requested: url::Url,
     label: String,
     is_cancelled: C,
     target: T,
+    request_contract: HttpRequestContract,
 ) -> Result<T::Output>
 where
     T: HttpBodyTarget,
@@ -748,12 +1222,17 @@ where
             return Err(asset_read_cancelled_error());
         }
 
-        let request = ureq::get(requested.as_str())
+        let request = agent
+            .get(requested.as_str())
             .config()
-            .timeout_global(Some(HTTP_REQUEST_TIMEOUT))
             .https_only(requested.scheme() == "https")
-            .http_status_as_error(false)
             .build();
+        let request = match request_contract {
+            HttpRequestContract::Full => request,
+            HttpRequestContract::Range { requested, .. } => request
+                .header("Range", requested.http_header_value())
+                .header("Accept-Encoding", "identity"),
+        };
         let response = request.call();
         if is_cancelled() {
             return Err(asset_read_cancelled_error());
@@ -761,22 +1240,52 @@ where
         let mut response = response
             .map_err(|error| http_transport_error(&label, &requested, &error.to_string()))?;
         validate_final_http_url(&requested, &response.get_uri().to_string())?;
-        if !response.status().is_success() {
-            return Err(Error::Asset(AssetError::HttpResponse {
-                status: response.status().as_u16(),
-            }));
-        }
         if is_cancelled() {
             return Err(asset_read_cancelled_error());
         }
 
-        let declared_bytes = response
-            .headers()
-            .get("content-length")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
+        let status = response.status().as_u16();
+        let strict_headers = matches!(request_contract, HttpRequestContract::Range { .. });
+        let response_header = |name: &str| -> Result<Option<String>> {
+            response
+                .headers()
+                .get(name)
+                .map(|value| {
+                    value.to_str().map(str::to_owned).map_err(|_| {
+                        http_range_response_error(
+                            status,
+                            format!("{name} is not a valid HTTP header value"),
+                        )
+                    })
+                })
+                .transpose()
+        };
+        let content_length = if strict_headers {
+            response_header("Content-Length")?
+        } else {
+            response
+                .headers()
+                .get("Content-Length")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let (content_range, content_encoding) = if strict_headers {
+            (
+                response_header("Content-Range")?,
+                response_header("Content-Encoding")?,
+            )
+        } else {
+            (None, None)
+        };
+        let body_contract = validate_http_body_contract(
+            status,
+            content_length.as_deref(),
+            content_range.as_deref(),
+            content_encoding.as_deref(),
+            request_contract,
+        )?;
         let mut target = target;
-        target.accept_declared_length(declared_bytes)?;
+        target.accept_response(body_contract)?;
         let mut reader = response.body_mut().as_reader();
         let mut buffer = vec![0_u8; HTTP_READ_BUFFER_BYTES];
         loop {
@@ -871,6 +1380,7 @@ async fn read_http_body_web<T, C>(
     abort: Option<Rc<WebAbortBroadcast>>,
     is_cancelled: C,
     target: T,
+    request_contract: HttpRequestContract,
 ) -> Result<T::Output>
 where
     T: HttpBodyTarget,
@@ -917,6 +1427,19 @@ where
                 "unable to construct browser HTTP request".to_string(),
             ))
         })?;
+    if let HttpRequestContract::Range { requested, .. } = request_contract {
+        // Accept-Encoding is a forbidden Fetch request header. Exact
+        // Content-Range/Content-Length/body validation below provides the
+        // equivalent fail-closed guarantee when the browser owns negotiation.
+        request
+            .headers()
+            .set("Range", &requested.http_header_value())
+            .map_err(|_| {
+                Error::Asset(AssetError::Format(
+                    "unable to set browser HTTP Range header".to_string(),
+                ))
+            })?;
+    }
     let response = JsFuture::from(window.fetch_with_request(&request)).await;
     if is_cancelled() {
         controller.abort();
@@ -936,21 +1459,49 @@ where
             ))
         })?;
     validate_final_http_url(&requested, &response.url())?;
-    if !response.ok() {
-        return Err(Error::Asset(AssetError::HttpResponse {
-            status: response.status(),
-        }));
-    }
     if is_cancelled() {
         controller.abort();
         return Err(asset_read_cancelled_error());
     }
 
-    // Browser Fetch exposes a decoded body stream, while Content-Length can
-    // still describe the compressed entity. Decoded chunks remain the
-    // authoritative length check on Web.
+    let status = response.status();
+    let response_header = |name: &str| -> Result<Option<String>> {
+        response.headers().get(name).map_err(|_| {
+            if matches!(request_contract, HttpRequestContract::Range { .. }) {
+                http_range_response_error(
+                    status,
+                    format!("browser cannot read the {name} response header"),
+                )
+            } else {
+                Error::Asset(AssetError::Network(format!(
+                    "browser cannot read the {name} response header"
+                )))
+            }
+        })
+    };
+    let strict_headers = matches!(request_contract, HttpRequestContract::Range { .. });
+    let (content_length, content_range, content_encoding) = if strict_headers {
+        (
+            response_header("Content-Length")?,
+            response_header("Content-Range")?,
+            response_header("Content-Encoding")?,
+        )
+    } else {
+        (None, None, None)
+    };
+    // Fetch can expose a decoded full-response body while Content-Length
+    // describes the encoded transfer. Existing bounded full reads therefore
+    // remain chunk-authoritative. Range reads require identity semantics and
+    // validate all three headers exactly.
+    let body_contract = validate_http_body_contract(
+        status,
+        content_length.as_deref(),
+        content_range.as_deref(),
+        content_encoding.as_deref(),
+        request_contract,
+    )?;
     let mut target = target;
-    target.accept_declared_length(None)?;
+    target.accept_response(body_contract)?;
     let body = response.body().ok_or_else(|| {
         Error::Asset(AssetError::Network(
             "browser HTTP response has no readable body".to_string(),
@@ -1047,6 +1598,43 @@ pub trait AssetReader: Send + Sync {
         }
     }
 
+    /// Reads an exact byte range, rejecting an ignored HTTP `Range` request by
+    /// default.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_bytes_range<'a>(
+        &'a self,
+        uri: &'a str,
+        range: AssetByteRange,
+        full_response: AssetFullResponsePolicy,
+    ) -> impl std::future::Future<Output = Result<AssetRangeRead>> + Send + 'a {
+        self.read_bytes_range_cancellable(
+            uri,
+            range,
+            full_response,
+            AssetReadCancellation::default(),
+        )
+    }
+
+    /// Cancellable counterpart of [`AssetReader::read_bytes_range`].
+    ///
+    /// Custom readers must override this method to advertise range support;
+    /// the default fails closed without performing a full read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_bytes_range_cancellable<'a>(
+        &'a self,
+        _uri: &'a str,
+        _range: AssetByteRange,
+        _full_response: AssetFullResponsePolicy,
+        cancellation: AssetReadCancellation,
+    ) -> impl std::future::Future<Output = Result<AssetRangeRead>> + Send + 'a {
+        async move {
+            if cancellation.is_cancelled() {
+                return Err(asset_read_cancelled_error());
+            }
+            Err(Error::Asset(AssetError::ByteRangeUnsupported))
+        }
+    }
+
     /// On WASM, Futures do not need to be `Send`.
     #[cfg(target_arch = "wasm32")]
     fn read_bytes(&self, uri: &str) -> impl std::future::Future<Output = Result<Vec<u8>>>;
@@ -1067,6 +1655,40 @@ pub trait AssetReader: Send + Sync {
                 return Err(asset_read_cancelled_error());
             }
             result
+        }
+    }
+
+    /// WASM counterpart of [`AssetReader::read_bytes_range`].
+    #[cfg(target_arch = "wasm32")]
+    fn read_bytes_range<'a>(
+        &'a self,
+        uri: &'a str,
+        range: AssetByteRange,
+        full_response: AssetFullResponsePolicy,
+    ) -> impl std::future::Future<Output = Result<AssetRangeRead>> + 'a {
+        self.read_bytes_range_cancellable(
+            uri,
+            range,
+            full_response,
+            AssetReadCancellation::default(),
+        )
+    }
+
+    /// WASM cancellable byte-range read. Custom readers must override this
+    /// method to advertise range support.
+    #[cfg(target_arch = "wasm32")]
+    fn read_bytes_range_cancellable<'a>(
+        &'a self,
+        _uri: &'a str,
+        _range: AssetByteRange,
+        _full_response: AssetFullResponsePolicy,
+        cancellation: AssetReadCancellation,
+    ) -> impl std::future::Future<Output = Result<AssetRangeRead>> + 'a {
+        async move {
+            if cancellation.is_cancelled() {
+                return Err(asset_read_cancelled_error());
+            }
+            Err(Error::Asset(AssetError::ByteRangeUnsupported))
         }
     }
 }
@@ -1168,7 +1790,6 @@ impl FileAssetReader {
         Ok(bytes)
     }
 
-    #[cfg(feature = "3dgs")]
     async fn read_bytes_limited(
         &self,
         uri: &str,
@@ -1237,6 +1858,82 @@ impl FileAssetReader {
         }
         Ok(sink)
     }
+
+    async fn read_bytes_range_inner(
+        &self,
+        uri: &str,
+        range: AssetByteRange,
+        cancellation: &AssetReadCancellation,
+    ) -> Result<AssetRangeRead> {
+        if cancellation.is_cancelled() {
+            return Err(asset_read_cancelled_error());
+        }
+        let path = self.root_path.join(uri);
+        let file = tokio::fs::File::open(&path).await;
+        if cancellation.is_cancelled() {
+            return Err(asset_read_cancelled_error());
+        }
+        let mut file = file?;
+        let metadata = file.metadata().await;
+        if cancellation.is_cancelled() {
+            return Err(asset_read_cancelled_error());
+        }
+        let complete_length = metadata?.len();
+        if range.end_exclusive() > complete_length {
+            return Err(byte_range_out_of_bounds_error(range, complete_length));
+        }
+        file.seek(std::io::SeekFrom::Start(range.offset())).await?;
+        if cancellation.is_cancelled() {
+            return Err(asset_read_cancelled_error());
+        }
+
+        let expected = usize::try_from(range.length().get()).map_err(|_| {
+            Error::Asset(AssetError::InvalidData(format!(
+                "asset '{uri}' range length does not fit in usize"
+            )))
+        })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(expected).map_err(|error| {
+            Error::Asset(AssetError::InvalidData(format!(
+                "unable to allocate range read for asset '{uri}': {error}"
+            )))
+        })?;
+        let mut chunk = vec![0_u8; (64 * 1024).min(expected)];
+        while bytes.len() < expected {
+            if cancellation.is_cancelled() {
+                return Err(asset_read_cancelled_error());
+            }
+            let remaining = expected - bytes.len();
+            let read_capacity = remaining.min(chunk.len());
+            let read = file.read(&mut chunk[..read_capacity]).await;
+            if cancellation.is_cancelled() {
+                return Err(asset_read_cancelled_error());
+            }
+            let read = read?;
+            if read == 0 {
+                return Err(exact_size_error(
+                    uri,
+                    bytes.len() as u64,
+                    range.length().get(),
+                ));
+            }
+            bytes.try_reserve(read).map_err(|error| {
+                Error::Asset(AssetError::InvalidData(format!(
+                    "unable to grow range read for asset '{uri}': {error}"
+                )))
+            })?;
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        if cancellation.is_cancelled() {
+            return Err(asset_read_cancelled_error());
+        }
+        Ok(AssetRangeRead {
+            requested_range: range,
+            bytes,
+            complete_length,
+            used_full_response: false,
+        })
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1255,6 +1952,16 @@ impl AssetReader for FileAssetReader {
         self.read_bytes_cancellable_inner(uri, None, &cancellation)
             .await
     }
+
+    async fn read_bytes_range_cancellable(
+        &self,
+        uri: &str,
+        range: AssetByteRange,
+        _full_response: AssetFullResponsePolicy,
+        cancellation: AssetReadCancellation,
+    ) -> Result<AssetRangeRead> {
+        self.read_bytes_range_inner(uri, range, &cancellation).await
+    }
 }
 
 /// HTTP network asset reader.
@@ -1265,10 +1972,25 @@ impl AssetReader for FileAssetReader {
 #[cfg(feature = "http")]
 pub struct HttpAssetReader {
     root_url: url::Url,
+    #[cfg(not(target_arch = "wasm32"))]
+    agent: ureq::Agent,
 }
 
 #[cfg(feature = "http")]
 impl HttpAssetReader {
+    fn directory_root_url(url: url::Url) -> url::Url {
+        if url.path().ends_with('/') {
+            url
+        } else {
+            let mut root = url;
+            if let Ok(mut segments) = root.path_segments_mut() {
+                segments.pop();
+                segments.push("");
+            }
+            root
+        }
+    }
+
     /// Creates a new reader rooted at the given URL.
     ///
     /// If `url_str` points to a file (no trailing `/`), the parent directory
@@ -1292,18 +2014,21 @@ impl HttpAssetReader {
         let url = url::Url::parse(url_str)
             .map_err(|_| Error::Asset(AssetError::Format("asset URL is invalid".to_string())))?;
         validate_parsed_http_asset_url(&url)?;
-        let root_url = if url.path().ends_with('/') {
-            url
-        } else {
-            let mut u = url.clone();
-            if let Ok(mut segments) = u.path_segments_mut() {
-                segments.pop();
-                segments.push("");
-            }
-            u
-        };
+        let root_url = Self::directory_root_url(url);
+        #[cfg(not(target_arch = "wasm32"))]
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(HTTP_REQUEST_TIMEOUT))
+                .https_only(root_url.scheme() == "https")
+                .http_status_as_error(false)
+                .build(),
+        );
 
-        Ok(Self { root_url })
+        Ok(Self {
+            root_url,
+            #[cfg(not(target_arch = "wasm32"))]
+            agent,
+        })
     }
 
     /// Returns the resolved root URL.
@@ -1330,17 +2055,41 @@ impl HttpAssetReader {
         Ok(url)
     }
 
+    fn scoped_to_url(&self, resource: url::Url) -> Self {
+        Self {
+            root_url: Self::directory_root_url(resource),
+            #[cfg(not(target_arch = "wasm32"))]
+            agent: self.agent.clone(),
+        }
+    }
+
     async fn read_bytes_full(&self, uri: &str) -> Result<Vec<u8>> {
         let url = self.resolve_url(uri)?;
         let label = asset_reference_for_log(uri, self.root_url.as_str());
         let target = VecHttpBodyTarget::new(label.clone(), None);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            read_http_body_native(url, label, || false, target).await
+            read_http_body_native(
+                self.agent.clone(),
+                url,
+                label,
+                || false,
+                target,
+                HttpRequestContract::Full,
+            )
+            .await
         }
         #[cfg(target_arch = "wasm32")]
         {
-            read_http_body_web(url, label, None, || false, target).await
+            read_http_body_web(
+                url,
+                label,
+                None,
+                || false,
+                target,
+                HttpRequestContract::Full,
+            )
+            .await
         }
     }
 
@@ -1358,7 +2107,15 @@ impl HttpAssetReader {
         let target = VecHttpBodyTarget::new(label.clone(), max_bytes);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            read_http_body_native(url, label, move || cancellation.is_cancelled(), target).await
+            read_http_body_native(
+                self.agent.clone(),
+                url,
+                label,
+                move || cancellation.is_cancelled(),
+                target,
+                HttpRequestContract::Full,
+            )
+            .await
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1369,12 +2126,12 @@ impl HttpAssetReader {
                 Some(abort),
                 move || cancellation.is_cancelled(),
                 target,
+                HttpRequestContract::Full,
             )
             .await
         }
     }
 
-    #[cfg(feature = "3dgs")]
     async fn read_bytes_limited(
         &self,
         uri: &str,
@@ -1401,7 +2158,15 @@ impl HttpAssetReader {
         let target = ExactHttpBodyTarget::new(label.clone(), expected_bytes, sink);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            read_http_body_native(url, label, move || cancellation.is_cancelled(), target).await
+            read_http_body_native(
+                self.agent.clone(),
+                url,
+                label,
+                move || cancellation.is_cancelled(),
+                target,
+                HttpRequestContract::Full,
+            )
+            .await
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1412,6 +2177,51 @@ impl HttpAssetReader {
                 Some(abort),
                 move || cancellation.is_cancelled(),
                 target,
+                HttpRequestContract::Full,
+            )
+            .await
+        }
+    }
+
+    async fn read_bytes_range_inner(
+        &self,
+        uri: &str,
+        range: AssetByteRange,
+        full_response: AssetFullResponsePolicy,
+        cancellation: AssetReadCancellation,
+    ) -> Result<AssetRangeRead> {
+        if cancellation.is_cancelled() {
+            return Err(asset_read_cancelled_error());
+        }
+        let url = self.resolve_url(uri)?;
+        let label = asset_reference_for_log(uri, self.root_url.as_str());
+        let target = RangeHttpBodyTarget::new(range, label.clone());
+        let request_contract = HttpRequestContract::Range {
+            requested: range,
+            full_response,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            read_http_body_native(
+                self.agent.clone(),
+                url,
+                label,
+                move || cancellation.is_cancelled(),
+                target,
+                request_contract,
+            )
+            .await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let abort = cancellation.web_abort();
+            read_http_body_web(
+                url,
+                label,
+                Some(abort),
+                move || cancellation.is_cancelled(),
+                target,
+                request_contract,
             )
             .await
         }
@@ -1430,6 +2240,17 @@ impl AssetReader for HttpAssetReader {
         cancellation: AssetReadCancellation,
     ) -> Result<Vec<u8>> {
         self.read_bytes_cancellable_inner(uri, None, cancellation)
+            .await
+    }
+
+    async fn read_bytes_range_cancellable(
+        &self,
+        uri: &str,
+        range: AssetByteRange,
+        full_response: AssetFullResponsePolicy,
+        cancellation: AssetReadCancellation,
+    ) -> Result<AssetRangeRead> {
+        self.read_bytes_range_inner(uri, range, full_response, cancellation)
             .await
     }
 }
@@ -1554,11 +2375,9 @@ impl AssetReaderVariant {
     }
 
     /// Creates a reader whose base directory is the directory containing a
-    /// child metadata resource. This is required for nested manifests such as
-    /// Streamed SOG's `0_0/meta.json` chunks.
-    #[cfg(feature = "3dgs-sog")]
+    /// child metadata resource.
     #[allow(clippy::unnecessary_wraps)] // HTTP URL scoping is fallible in feature-complete builds.
-    pub(crate) fn scoped_to_resource(&self, uri: &str) -> Result<Self> {
+    pub fn scoped_to_resource(&self, uri: &str) -> Result<Self> {
         #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
         let _ = uri;
         match self {
@@ -1571,9 +2390,7 @@ impl AssetReaderVariant {
             #[cfg(feature = "http")]
             Self::Http(reader) => {
                 let resource = reader.resolve_url(uri)?;
-                Ok(Self::Http(Arc::new(HttpAssetReader::new(
-                    resource.as_str(),
-                )?)))
+                Ok(Self::Http(Arc::new(reader.scoped_to_url(resource))))
             }
             #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
             Self::Unsupported => Err(Error::Platform(
@@ -1586,8 +2403,7 @@ impl AssetReaderVariant {
     ///
     /// Native file reads and HTTP response bodies are both capped while they
     /// stream, before an unbounded response allocation can occur.
-    #[cfg(feature = "3dgs")]
-    pub(crate) async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    pub async fn read_bytes_limited(&self, uri: &str, max_bytes: u64) -> Result<Vec<u8>> {
         self.read_bytes_limited_cancellable(uri, max_bytes, AssetReadCancellation::default())
             .await
     }
@@ -1595,8 +2411,7 @@ impl AssetReaderVariant {
     /// Reads a complete resource with an encoded-byte cap and cooperative
     /// cancellation. Callers must additionally reject late results by request
     /// generation because cancellation cannot interrupt every transport phase.
-    #[cfg(feature = "3dgs")]
-    pub(crate) async fn read_bytes_limited_cancellable(
+    pub async fn read_bytes_limited_cancellable(
         &self,
         uri: &str,
         max_bytes: u64,
@@ -1657,6 +2472,52 @@ impl AssetReaderVariant {
                     myth_core::PlatformError::FeatureNotEnabled("http".to_string()),
                 ))
             }
+        }
+    }
+
+    /// Reads an exact byte range from a local file or HTTP resource.
+    pub async fn read_bytes_range(
+        &self,
+        uri: &str,
+        range: AssetByteRange,
+        full_response: AssetFullResponsePolicy,
+    ) -> Result<AssetRangeRead> {
+        self.read_bytes_range_cancellable(
+            uri,
+            range,
+            full_response,
+            AssetReadCancellation::default(),
+        )
+        .await
+    }
+
+    /// Reads an exact byte range with cooperative cancellation.
+    pub async fn read_bytes_range_cancellable(
+        &self,
+        uri: &str,
+        range: AssetByteRange,
+        full_response: AssetFullResponsePolicy,
+        cancellation: AssetReadCancellation,
+    ) -> Result<AssetRangeRead> {
+        #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+        let _ = (uri, range, full_response, cancellation);
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(reader) => {
+                reader
+                    .read_bytes_range_cancellable(uri, range, full_response, cancellation)
+                    .await
+            }
+            #[cfg(feature = "http")]
+            Self::Http(reader) => {
+                reader
+                    .read_bytes_range_cancellable(uri, range, full_response, cancellation)
+                    .await
+            }
+            #[cfg(all(target_arch = "wasm32", not(feature = "http")))]
+            Self::Unsupported => Err(Error::Platform(
+                myth_core::PlatformError::FeatureNotEnabled("http".to_string()),
+            )),
         }
     }
 }
@@ -1832,6 +2693,8 @@ mod tests {
     #[cfg(feature = "3dgs")]
     use std::borrow::Cow;
     #[cfg(not(target_arch = "wasm32"))]
+    use std::num::NonZeroU64;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[cfg(any(feature = "http", feature = "3dgs"))]
@@ -1839,12 +2702,15 @@ mod tests {
     #[cfg(feature = "3dgs")]
     use super::OwnedAssetSource;
     #[cfg(not(target_arch = "wasm32"))]
-    use super::{AssetReadCancellation, AssetReader, Error, Result};
+    use super::{
+        AssetByteRange, AssetError, AssetFullResponsePolicy, AssetReadCancellation, AssetReader,
+        Error, FileAssetReader, Result,
+    };
 
     #[cfg(feature = "http")]
     use super::{
-        HttpAssetReader, asset_diagnostic_for_log, asset_reference_for_log, asset_source_for_log,
-        validate_http_asset_source,
+        HttpAssetReader, HttpRangeBodyContract, HttpRequestContract, asset_diagnostic_for_log,
+        asset_reference_for_log, asset_source_for_log, validate_http_asset_source,
     };
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1893,6 +2759,194 @@ mod tests {
             Err(Error::Asset(myth_core::AssetError::Cancelled))
         ));
         assert_eq!(reader.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn byte_range_contract_is_checked_and_file_reads_are_exact() {
+        assert!(matches!(
+            AssetByteRange::new(4, 0),
+            Err(Error::Asset(AssetError::InvalidByteRange {
+                offset: 4,
+                length: 0
+            }))
+        ));
+        assert!(matches!(
+            AssetByteRange::new(u64::MAX, 1),
+            Err(Error::Asset(AssetError::InvalidByteRange { .. }))
+        ));
+
+        #[cfg(feature = "http")]
+        {
+            struct ResponseCase {
+                status: u16,
+                content_length: Option<&'static str>,
+                content_range: Option<&'static str>,
+                content_encoding: Option<&'static str>,
+                full_response: AssetFullResponsePolicy,
+                expected: Option<(bool, u64)>,
+            }
+
+            let requested = AssetByteRange::new(4, 3).unwrap();
+            let bounded = AssetFullResponsePolicy::AcceptBounded {
+                max_bytes: NonZeroU64::new(16).unwrap(),
+            };
+            let cases = [
+                ResponseCase {
+                    status: 206,
+                    content_length: Some("3"),
+                    content_range: Some("bytes 4-6/16"),
+                    content_encoding: Some("identity"),
+                    full_response: AssetFullResponsePolicy::Reject,
+                    expected: Some((false, 16)),
+                },
+                ResponseCase {
+                    status: 206,
+                    content_length: Some("3"),
+                    content_range: Some("bytes 5-7/16"),
+                    content_encoding: None,
+                    full_response: AssetFullResponsePolicy::Reject,
+                    expected: None,
+                },
+                ResponseCase {
+                    status: 206,
+                    content_length: None,
+                    content_range: Some("bytes 4-6/16"),
+                    content_encoding: None,
+                    full_response: AssetFullResponsePolicy::Reject,
+                    expected: None,
+                },
+                ResponseCase {
+                    status: 206,
+                    content_length: Some("3"),
+                    content_range: Some("bytes 4-6/16"),
+                    content_encoding: Some("gzip"),
+                    full_response: AssetFullResponsePolicy::Reject,
+                    expected: None,
+                },
+                ResponseCase {
+                    status: 200,
+                    content_length: Some("16"),
+                    content_range: None,
+                    content_encoding: None,
+                    full_response: AssetFullResponsePolicy::Reject,
+                    expected: None,
+                },
+                ResponseCase {
+                    status: 200,
+                    content_length: Some("16"),
+                    content_range: None,
+                    content_encoding: Some("identity"),
+                    full_response: bounded,
+                    expected: Some((true, 16)),
+                },
+                ResponseCase {
+                    status: 200,
+                    content_length: Some("17"),
+                    content_range: None,
+                    content_encoding: None,
+                    full_response: bounded,
+                    expected: None,
+                },
+            ];
+
+            for case in cases {
+                let result = super::validate_http_body_contract(
+                    case.status,
+                    case.content_length,
+                    case.content_range,
+                    case.content_encoding,
+                    HttpRequestContract::Range {
+                        requested,
+                        full_response: case.full_response,
+                    },
+                );
+                match case.expected {
+                    Some((used_full_response, complete_length)) => {
+                        let contract = result.unwrap();
+                        match contract.range.unwrap() {
+                            HttpRangeBodyContract::Partial {
+                                complete_length: actual,
+                            } => {
+                                assert!(!used_full_response);
+                                assert_eq!(actual, complete_length);
+                            }
+                            HttpRangeBodyContract::Full {
+                                declared_length, ..
+                            } => {
+                                assert!(used_full_response);
+                                assert_eq!(declared_length, Some(complete_length));
+                            }
+                        }
+                    }
+                    None => assert!(matches!(
+                        result,
+                        Err(Error::Asset(AssetError::HttpRangeResponse { .. }))
+                    )),
+                }
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("myth-asset-range-{}-{unique}", std::process::id()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let path = directory.join("asset.bin");
+        let source = (0_u8..16).collect::<Vec<_>>();
+        tokio::fs::write(&path, &source).await.unwrap();
+
+        let reader = FileAssetReader::new(&directory);
+        for (offset, length) in [(0, 1), (3, 5), (14, 2)] {
+            let range = AssetByteRange::new(offset, length).unwrap();
+            let read = reader
+                .read_bytes_range("asset.bin", range, AssetFullResponsePolicy::Reject)
+                .await
+                .unwrap();
+            assert_eq!(read.requested_range(), range);
+            assert_eq!(
+                read.bytes(),
+                &source[offset as usize..(offset + length) as usize]
+            );
+            assert_eq!(read.complete_length(), source.len() as u64);
+            assert!(!read.used_full_response());
+        }
+
+        let outside = reader
+            .read_bytes_range(
+                "asset.bin",
+                AssetByteRange::new(15, 2).unwrap(),
+                AssetFullResponsePolicy::AcceptBounded {
+                    max_bytes: NonZeroU64::new(1024).unwrap(),
+                },
+            )
+            .await;
+        assert!(matches!(
+            outside,
+            Err(Error::Asset(AssetError::ByteRangeOutOfBounds {
+                resource_length: 16,
+                ..
+            }))
+        ));
+
+        let cancellation = AssetReadCancellation::new();
+        cancellation.cancel();
+        let cancelled = reader
+            .read_bytes_range_cancellable(
+                "asset.bin",
+                AssetByteRange::new(0, 1).unwrap(),
+                AssetFullResponsePolicy::Reject,
+                cancellation,
+            )
+            .await;
+        assert!(matches!(
+            cancelled,
+            Err(Error::Asset(AssetError::Cancelled))
+        ));
+
+        tokio::fs::remove_dir_all(&directory).await.unwrap();
     }
 
     #[cfg(feature = "http")]

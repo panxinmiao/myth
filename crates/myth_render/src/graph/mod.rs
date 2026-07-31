@@ -28,6 +28,8 @@ pub(crate) mod gpu_scene;
 pub(crate) mod gpu_scene_capacity;
 pub(crate) mod gpu_scene_submission;
 pub(crate) mod material_plan;
+#[cfg(feature = "3dgs")]
+pub mod myth_gaussian_streaming;
 pub mod passes;
 pub mod render_state;
 pub(crate) mod render_world;

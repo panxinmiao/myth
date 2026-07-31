@@ -51,8 +51,8 @@ pub mod voxel_collision;
 
 // Re-export handle types
 pub use handles::{
-    GaussianAssetHandle, GaussianCloudHandle, GeometryHandle, GpuBufferHandle, ImageHandle,
-    MaterialHandle, PrefabHandle, TextureHandle, VoxelCollisionHandle,
+    GaussianAssetHandle, GeometryHandle, GpuBufferHandle, ImageHandle, MaterialHandle,
+    PrefabHandle, TextureHandle, VoxelCollisionHandle,
 };
 
 // Re-export common resource types
@@ -80,9 +80,9 @@ pub use fxaa::{FxaaQuality, FxaaSettings};
 #[cfg(feature = "3dgs")]
 pub use gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
-    GaussianCloud, GaussianDataError, GaussianLegacyPage, GaussianPackedV1Page,
-    GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId,
-    GaussianSHCoefficients, GaussianShTable, GaussianSogV2Page, GaussianSogV2Tables,
+    GaussianCloud, GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianDataError,
+    GaussianPackedV1Builder, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
+    GaussianPageEncoding, GaussianPageId, GaussianSHCoefficients, GaussianShTable,
     GaussianSourceBasis, GaussianSplat, Splat2D,
 };
 pub use geometry::{

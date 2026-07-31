@@ -4,17 +4,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
 
+#[cfg(feature = "3dgs")]
+use crate::gaussian_policy::{
+    GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError,
+};
 #[cfg(feature = "3dgs-sog")]
 use crate::gaussian_stream::{
-    GaussianStreamLodDemand, GaussianStreamManager, GaussianStreamPolicy,
-    GaussianStreamPolicyError, GaussianStreamSnapshot, run_chunk_job, run_manifest_job,
+    GaussianStreamCompatibilityPolicy, GaussianStreamLodDemand as StreamedSogLodDemand,
+    GaussianStreamManager, GaussianStreamSnapshot as StreamedSogSnapshot, run_chunk_job,
+    run_manifest_job,
 };
 #[cfg(feature = "3dgs")]
 use crate::io::OwnedAssetSource;
 use crate::io::{AssetReaderVariant, AssetSource, asset_diagnostic_for_log, asset_source_for_log};
+#[cfg(feature = "3dgs")]
+use crate::mgs::{MgsRegionDemand, MythGaussianStreamManager, MythGaussianStreamSnapshot};
+#[cfg(feature = "3dgs-sog")]
+use crate::package::AssetResourceResolver;
 use crate::prefab::SharedPrefab;
 use crate::storage::AssetStorage;
 use myth_core::{AssetError, Error, Result};
+#[cfg(feature = "3dgs")]
+use myth_resources::GaussianAssetHandle;
 #[cfg(feature = "3dgs")]
 use myth_resources::gaussian_splat::GaussianAsset;
 use myth_resources::geometry::Geometry;
@@ -22,8 +33,6 @@ use myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
 use myth_resources::material::Material;
 use myth_resources::ssss::SssRegistry;
 use myth_resources::texture::Texture;
-#[cfg(feature = "3dgs")]
-use myth_resources::{GaussianAssetHandle, GaussianCloudHandle};
 use myth_resources::{GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle};
 #[cfg(feature = "3dgs-voxel")]
 use myth_resources::{VoxelCollisionAsset, VoxelCollisionHandle};
@@ -78,8 +87,8 @@ struct PrefabLoadEvent {
 
 /// Completed 3D Gaussian runtime-asset load event.
 #[cfg(feature = "3dgs")]
-struct GaussianLoadEvent {
-    handle: GaussianCloudHandle,
+struct GaussianAssetLoadEvent {
+    handle: GaussianAssetHandle,
     source: String,
     result: std::result::Result<GaussianAsset, String>,
 }
@@ -182,7 +191,7 @@ struct LoadingPipeline {
     image_channel: LoadingChannel<ImageLoadEvent>,
     prefab_channel: LoadingChannel<PrefabLoadEvent>,
     #[cfg(feature = "3dgs")]
-    gaussian_channel: LoadingChannel<GaussianLoadEvent>,
+    gaussian_asset_channel: LoadingChannel<GaussianAssetLoadEvent>,
     #[cfg(feature = "3dgs-voxel")]
     voxel_collision_channel: LoadingChannel<VoxelCollisionLoadEvent>,
     stats: LoadingStats,
@@ -233,11 +242,13 @@ pub struct AssetServer {
     pub textures: Arc<AssetStorage<TextureHandle, Texture>>,
     pub prefabs: Arc<AssetStorage<PrefabHandle, SharedPrefab>>,
     #[cfg(feature = "3dgs")]
-    pub gaussian_clouds: Arc<AssetStorage<GaussianCloudHandle, GaussianAsset>>,
+    pub gaussian_assets: Arc<AssetStorage<GaussianAssetHandle, GaussianAsset>>,
     #[cfg(feature = "3dgs-voxel")]
     pub voxel_collisions: Arc<AssetStorage<VoxelCollisionHandle, VoxelCollisionAsset>>,
     #[cfg(feature = "3dgs-sog")]
     gaussian_streams: Arc<GaussianStreamManager>,
+    #[cfg(feature = "3dgs")]
+    myth_gaussian_streams: Arc<MythGaussianStreamManager>,
 
     pub sss_registry: Arc<RwLock<SssRegistry>>,
 
@@ -250,6 +261,58 @@ pub struct AssetServer {
     pub default_black_texture: TextureHandle,
     /// 1×1 flat normal map (`[128, 128, 255, 255]`).
     pub default_normal_texture: TextureHandle,
+}
+
+#[cfg(feature = "3dgs")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GaussianAssetLeaseOwnership {
+    TransactionExclusive,
+    ServerShared,
+}
+
+/// Transaction guard for a Gaussian visual being assembled into a compound asset.
+///
+/// Anonymous assets inserted specifically for the transaction are removed if the
+/// transaction fails. Deterministically cached assets remain owned by the
+/// `AssetServer`: even the request that first created such a handle cannot assume
+/// exclusivity because another request may reuse it before the transaction commits.
+#[cfg(feature = "3dgs")]
+pub(crate) struct GaussianAssetTransactionLease {
+    assets: AssetServer,
+    handle: GaussianAssetHandle,
+    ownership: GaussianAssetLeaseOwnership,
+    committed: bool,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianAssetTransactionLease {
+    fn new(
+        assets: &AssetServer,
+        handle: GaussianAssetHandle,
+        ownership: GaussianAssetLeaseOwnership,
+    ) -> Self {
+        Self {
+            assets: assets.clone(),
+            handle,
+            ownership,
+            committed: false,
+        }
+    }
+
+    /// Transfers the visual handle out of the loading transaction.
+    pub(crate) fn commit(mut self) -> GaussianAssetHandle {
+        self.committed = true;
+        self.handle
+    }
+}
+
+#[cfg(feature = "3dgs")]
+impl Drop for GaussianAssetTransactionLease {
+    fn drop(&mut self) {
+        if !self.committed && self.ownership == GaussianAssetLeaseOwnership::TransactionExclusive {
+            self.assets.gaussian_assets.remove(self.handle);
+        }
+    }
 }
 
 impl Default for AssetServer {
@@ -286,11 +349,13 @@ impl AssetServer {
             textures,
             prefabs: Arc::new(AssetStorage::new()),
             #[cfg(feature = "3dgs")]
-            gaussian_clouds: Arc::new(AssetStorage::new()),
+            gaussian_assets: Arc::new(AssetStorage::new()),
             #[cfg(feature = "3dgs-voxel")]
             voxel_collisions: Arc::new(AssetStorage::new()),
             #[cfg(feature = "3dgs-sog")]
             gaussian_streams: Arc::new(GaussianStreamManager::new()),
+            #[cfg(feature = "3dgs")]
+            myth_gaussian_streams: Arc::new(MythGaussianStreamManager::default()),
 
             sss_registry: Arc::new(RwLock::new(SssRegistry::new())),
 
@@ -298,7 +363,7 @@ impl AssetServer {
                 image_channel: LoadingChannel::new(),
                 prefab_channel: LoadingChannel::new(),
                 #[cfg(feature = "3dgs")]
-                gaussian_channel: LoadingChannel::new(),
+                gaussian_asset_channel: LoadingChannel::new(),
                 #[cfg(feature = "3dgs-voxel")]
                 voxel_collision_channel: LoadingChannel::new(),
                 stats: LoadingStats::new(),
@@ -639,22 +704,22 @@ impl AssetServer {
     /// Duplicate requests for the same URI return the same handle.
     #[cfg(feature = "3dgs")]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn load_gaussian_ply(&self, source: impl AssetSource) -> GaussianCloudHandle {
+    pub fn load_gaussian_ply(&self, source: impl AssetSource) -> GaussianAssetHandle {
         let source = OwnedAssetSource::new(&source);
         let uri = source.uri().into_owned();
         let uuid = Self::generate_asset_uuid("GaussianPly", &uri, "");
-        let (handle, is_new) = self.gaussian_clouds.reserve_with_uuid(uuid);
+        let (handle, is_new) = self.gaussian_assets.reserve_with_uuid(uuid);
         if !is_new {
             return handle;
         }
 
         self.begin_background_load();
-        let tx = self.loading.gaussian_channel.sender();
+        let tx = self.loading.gaussian_asset_channel.sender();
         let source_str = uri.clone();
 
         spawn_asset_task(async move {
             let result = crate::load_gaussian_ply_from_source_async(source).await;
-            let event = GaussianLoadEvent {
+            let event = GaussianAssetLoadEvent {
                 handle,
                 source: source_str,
                 result: result.map_err(|e| e.to_string()),
@@ -673,22 +738,22 @@ impl AssetServer {
     /// Duplicate requests for the same URI return the same handle.
     #[cfg(feature = "3dgs-npz")]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn load_gaussian_npz(&self, source: impl AssetSource) -> GaussianCloudHandle {
+    pub fn load_gaussian_npz(&self, source: impl AssetSource) -> GaussianAssetHandle {
         let source = OwnedAssetSource::new(&source);
         let uri = source.uri().into_owned();
         let uuid = Self::generate_asset_uuid("GaussianNpz", &uri, "");
-        let (handle, is_new) = self.gaussian_clouds.reserve_with_uuid(uuid);
+        let (handle, is_new) = self.gaussian_assets.reserve_with_uuid(uuid);
         if !is_new {
             return handle;
         }
 
         self.begin_background_load();
-        let tx = self.loading.gaussian_channel.sender();
+        let tx = self.loading.gaussian_asset_channel.sender();
         let source_str = uri.clone();
 
         spawn_asset_task(async move {
             let result = crate::load_gaussian_npz_from_source_async(source).await;
-            let event = GaussianLoadEvent {
+            let event = GaussianAssetLoadEvent {
                 handle,
                 source: source_str,
                 result: result.map_err(|e| e.to_string()),
@@ -707,7 +772,7 @@ impl AssetServer {
     /// Duplicate requests for the same URI return the same handle.
     #[cfg(feature = "3dgs-spz")]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn load_gaussian_spz(&self, source: impl AssetSource) -> GaussianCloudHandle {
+    pub fn load_gaussian_spz(&self, source: impl AssetSource) -> GaussianAssetHandle {
         self.load_gaussian_spz_with_options(source, crate::loaders::spz::SpzLoadOptions::default())
     }
 
@@ -722,7 +787,7 @@ impl AssetServer {
         &self,
         source: impl AssetSource,
         options: crate::loaders::spz::SpzLoadOptions,
-    ) -> GaussianCloudHandle {
+    ) -> GaussianAssetHandle {
         let source = OwnedAssetSource::new(&source);
         let uri = source.uri().into_owned();
         let uuid = Self::generate_asset_uuid(
@@ -730,19 +795,19 @@ impl AssetServer {
             &uri,
             options.untagged_source_frame.cache_key(),
         );
-        let (handle, is_new) = self.gaussian_clouds.reserve_with_uuid(uuid);
+        let (handle, is_new) = self.gaussian_assets.reserve_with_uuid(uuid);
         if !is_new {
             return handle;
         }
 
         self.begin_background_load();
-        let tx = self.loading.gaussian_channel.sender();
+        let tx = self.loading.gaussian_asset_channel.sender();
         let source_str = uri.clone();
 
         spawn_asset_task(async move {
             let result =
                 crate::load_gaussian_spz_from_source_with_options_async(source, options).await;
-            let event = GaussianLoadEvent {
+            let event = GaussianAssetLoadEvent {
                 handle,
                 source: source_str,
                 result: result.map_err(|e| e.to_string()),
@@ -753,14 +818,116 @@ impl AssetServer {
         handle
     }
 
-    /// Preferred encoding-aware view of the Gaussian asset storage.
-    ///
-    /// The public [`Self::gaussian_clouds`] field remains available as a
-    /// compatibility name for existing callers.
+    /// Returns the immutable runtime view of a Myth Gaussian Stream source.
     #[cfg(feature = "3dgs")]
     #[must_use]
-    pub fn gaussian_assets(&self) -> &Arc<AssetStorage<GaussianAssetHandle, GaussianAsset>> {
-        &self.gaussian_clouds
+    pub fn myth_gaussian_stream_snapshot(
+        &self,
+        handle: GaussianAssetHandle,
+    ) -> Option<MythGaussianStreamSnapshot> {
+        self.prune_myth_gaussian_streams();
+        self.myth_gaussian_streams.snapshot(handle)
+    }
+
+    /// Replaces the complete adaptive-region demand set for one MGS source and
+    /// waits until its retained physical pages are ready.
+    ///
+    /// An epoch older than the most recently accepted epoch returns `false`
+    /// without changing source state. The top-level streaming metadata asset is
+    /// never replaced by demand processing.
+    #[cfg(feature = "3dgs")]
+    pub async fn submit_myth_gaussian_stream_demands(
+        &self,
+        handle: GaussianAssetHandle,
+        epoch: u64,
+        demands: &[MgsRegionDemand],
+    ) -> Result<bool> {
+        self.myth_gaussian_streams
+            .submit_demands(handle, epoch, demands)
+            .await
+    }
+
+    /// Queues a complete adaptive-region demand set without blocking the frame.
+    ///
+    /// Repeated calls coalesce to the newest epoch while at most one worker is
+    /// active for this source. Returns `false` for a stale epoch.
+    #[cfg(feature = "3dgs")]
+    pub fn request_myth_gaussian_stream_demands(
+        &self,
+        handle: GaussianAssetHandle,
+        epoch: u64,
+        demands: &[MgsRegionDemand],
+    ) -> Result<bool> {
+        let outcome = self
+            .myth_gaussian_streams
+            .queue_demands(handle, epoch, demands)?;
+        if outcome.start_worker {
+            let streams = Arc::clone(&self.myth_gaussian_streams);
+            spawn_asset_task(async move {
+                streams.run_queued_demands(handle).await;
+            });
+        }
+        Ok(outcome.accepted)
+    }
+
+    /// Queues a complete adaptive-region demand set using the next process-wide
+    /// MGS epoch and returns that epoch without blocking the frame.
+    ///
+    /// This is the standard renderer path. Custom schedulers that already own
+    /// a monotonic epoch may use [`Self::request_myth_gaussian_stream_demands`].
+    #[cfg(feature = "3dgs")]
+    pub fn request_myth_gaussian_stream_demands_next(
+        &self,
+        handle: GaussianAssetHandle,
+        demands: &[MgsRegionDemand],
+    ) -> Result<u64> {
+        let (epoch, outcome) = self
+            .myth_gaussian_streams
+            .queue_demands_next(handle, demands)?;
+        if outcome.start_worker {
+            let streams = Arc::clone(&self.myth_gaussian_streams);
+            spawn_asset_task(async move {
+                streams.run_queued_demands(handle).await;
+            });
+        }
+        Ok(epoch)
+    }
+
+    /// Returns the complete out-of-core Gaussian resource policy.
+    ///
+    /// MGS and Streamed SOG retain independent cache accounting. The returned
+    /// policy exposes both backends explicitly rather than presenting their
+    /// budgets as one shared physical cache.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn gaussian_streaming_resource_policy(&self) -> GaussianStreamingResourcePolicy {
+        GaussianStreamingResourcePolicy {
+            mgs: self.myth_gaussian_streams.policy().into(),
+            #[cfg(feature = "3dgs-sog")]
+            streamed_sog: self.gaussian_streams.policy().into(),
+        }
+    }
+
+    /// Validates the complete policy before replacing both out-of-core
+    /// Gaussian resource sub-policies.
+    ///
+    /// MGS cache changes take effect immediately. Streamed SOG request
+    /// concurrency changes apply to subsequent scheduling, and its cache
+    /// budget is enforced by the next asset update. Tightening the packed-MGS
+    /// complete-response policy immediately releases responses that are no
+    /// longer permitted.
+    #[cfg(feature = "3dgs")]
+    pub fn set_gaussian_streaming_resource_policy(
+        &self,
+        policy: GaussianStreamingResourcePolicy,
+    ) -> std::result::Result<(), GaussianStreamingResourcePolicyError> {
+        policy.validate()?;
+        self.myth_gaussian_streams.set_policy(policy.mgs.into());
+        #[cfg(feature = "3dgs-sog")]
+        self.gaussian_streams
+            .set_policy(policy.streamed_sog.into())
+            .expect("validated Streamed SOG resource policy diverged");
+        Ok(())
     }
 
     /// Loads a PlayCanvas/SplatTransform 1.1 voxel collision companion,
@@ -805,11 +972,11 @@ impl AssetServer {
     /// Duplicate requests for the same URI return the same handle.
     #[cfg(feature = "3dgs-sog")]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn load_gaussian_sog(&self, source: impl AssetSource) -> GaussianCloudHandle {
+    pub fn load_gaussian_sog(&self, source: impl AssetSource) -> GaussianAssetHandle {
         let source = OwnedAssetSource::new(&source);
         let uri = source.uri().into_owned();
         let uuid = Self::generate_asset_uuid("GaussianSog", &uri, "");
-        let (handle, is_new) = self.gaussian_clouds.reserve_with_uuid(uuid);
+        let (handle, is_new) = self.gaussian_assets.reserve_with_uuid(uuid);
         if !is_new {
             return handle;
         }
@@ -821,30 +988,31 @@ impl AssetServer {
                     let job = self.gaussian_streams.begin_source(
                         handle,
                         uri,
-                        reader,
+                        AssetResourceResolver::unrestricted(reader),
                         "lod-meta.json".to_string(),
+                        GaussianStreamCompatibilityPolicy::PlayCanvas,
                     );
                     let tx = self.gaussian_streams.sender();
                     spawn_asset_task(run_manifest_job(job, tx));
                 }
                 Err(error) => {
-                    let event = GaussianLoadEvent {
+                    let event = GaussianAssetLoadEvent {
                         handle,
                         source: uri,
                         result: Err(error.to_string()),
                     };
-                    let _ = self.loading.gaussian_channel.sender().send(event);
+                    let _ = self.loading.gaussian_asset_channel.sender().send(event);
                 }
             }
             return handle;
         }
 
-        let tx = self.loading.gaussian_channel.sender();
+        let tx = self.loading.gaussian_asset_channel.sender();
         let source_str = uri.clone();
 
         spawn_asset_task(async move {
             let result = crate::load_gaussian_sog_from_source_async(source).await;
-            let event = GaussianLoadEvent {
+            let event = GaussianAssetLoadEvent {
                 handle,
                 source: source_str,
                 result: result.map_err(|error| error.to_string()),
@@ -855,44 +1023,77 @@ impl AssetServer {
         handle
     }
 
+    #[cfg(feature = "3dgs")]
+    pub(crate) fn lease_exclusive_gaussian_asset(
+        &self,
+        asset: GaussianAsset,
+    ) -> GaussianAssetTransactionLease {
+        let handle = self.gaussian_assets.add(asset);
+        GaussianAssetTransactionLease::new(
+            self,
+            handle,
+            GaussianAssetLeaseOwnership::TransactionExclusive,
+        )
+    }
+
+    #[cfg(feature = "3dgs")]
+    pub(crate) fn lease_shared_gaussian_asset(
+        &self,
+        handle: GaussianAssetHandle,
+    ) -> GaussianAssetTransactionLease {
+        GaussianAssetTransactionLease::new(self, handle, GaussianAssetLeaseOwnership::ServerShared)
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    pub(crate) async fn load_package_gaussian_stream(
+        &self,
+        package_source: &str,
+        entry_digest: &str,
+        reader: AssetResourceResolver,
+        filename: String,
+        compatibility: GaussianStreamCompatibilityPolicy,
+    ) -> Result<GaussianAssetTransactionLease> {
+        let compatibility_identity = match compatibility {
+            GaussianStreamCompatibilityPolicy::FormalV1 => "formal-v1",
+            GaussianStreamCompatibilityPolicy::PlayCanvas => "playcanvas-compat",
+        };
+        let identity = format!("{entry_digest}\0compatibility={compatibility_identity}");
+        let uuid = Self::generate_asset_uuid("GaussianPackageStream", package_source, &identity);
+        let (handle, is_new) = self.gaussian_assets.reserve_with_uuid(uuid);
+        if is_new {
+            self.begin_background_load();
+            let job = self.gaussian_streams.begin_source(
+                handle,
+                package_source.to_string(),
+                reader,
+                filename,
+                compatibility,
+            );
+            let tx = self.gaussian_streams.sender();
+            spawn_asset_task(run_manifest_job(job, tx));
+        }
+        self.wait_for_gaussian_asset(handle).await?;
+        Ok(self.lease_shared_gaussian_asset(handle))
+    }
+
     /// Returns the immutable runtime view of a Streamed SOG source.
     #[cfg(feature = "3dgs-sog")]
     #[must_use]
-    pub fn gaussian_stream_snapshot(
+    pub fn streamed_sog_snapshot(
         &self,
-        handle: GaussianCloudHandle,
-    ) -> Option<GaussianStreamSnapshot> {
+        handle: GaussianAssetHandle,
+    ) -> Option<StreamedSogSnapshot> {
         self.gaussian_streams.snapshot(handle)
-    }
-
-    /// Returns the resource policy shared by all Streamed SOG sources.
-    #[cfg(feature = "3dgs-sog")]
-    #[must_use]
-    pub fn gaussian_stream_policy(&self) -> GaussianStreamPolicy {
-        self.gaussian_streams.policy()
-    }
-
-    /// Updates the resource policy shared by all Streamed SOG sources.
-    ///
-    /// Invalid policies are rejected without changing the active policy.
-    /// Already-running requests are allowed to finish; the concurrency limit
-    /// applies when subsequent jobs are scheduled.
-    #[cfg(feature = "3dgs-sog")]
-    pub fn set_gaussian_stream_policy(
-        &self,
-        policy: GaussianStreamPolicy,
-    ) -> std::result::Result<(), GaussianStreamPolicyError> {
-        self.gaussian_streams.set_policy(policy)
     }
 
     /// Replaces the renderer demand set for `epoch` with aggregated leaf/LOD requests.
     #[cfg(feature = "3dgs-sog")]
     #[must_use]
-    pub fn submit_gaussian_stream_demands(
+    pub fn submit_streamed_sog_demands(
         &self,
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
         epoch: u64,
-        demands: &[GaussianStreamLodDemand],
+        demands: &[StreamedSogLodDemand],
     ) -> bool {
         self.gaussian_streams.submit_demands(handle, epoch, demands)
     }
@@ -903,7 +1104,7 @@ impl AssetServer {
     /// visible, then submit every visible source with the same `epoch`.
     #[cfg(feature = "3dgs-sog")]
     #[must_use]
-    pub fn begin_gaussian_stream_demand_epoch(&self, epoch: u64) -> bool {
+    pub fn begin_streamed_sog_demand_epoch(&self, epoch: u64) -> bool {
         self.gaussian_streams.begin_demand_epoch(epoch)
     }
 
@@ -953,6 +1154,8 @@ impl AssetServer {
     ///
     /// This is called automatically by the engine's `Engine::update` each frame.
     pub fn process_loading_events(&self) {
+        #[cfg(feature = "3dgs")]
+        self.prune_myth_gaussian_streams();
         #[cfg(feature = "3dgs-sog")]
         self.prune_gaussian_streams();
 
@@ -990,20 +1193,20 @@ impl AssetServer {
         }
 
         #[cfg(feature = "3dgs")]
-        while let Ok(event) = self.loading.gaussian_channel.rx.try_recv() {
+        while let Ok(event) = self.loading.gaussian_asset_channel.rx.try_recv() {
             match event.result {
-                Ok(cloud) => {
-                    self.gaussian_clouds.insert_ready(event.handle, cloud);
+                Ok(asset) => {
+                    self.gaussian_assets.insert_ready(event.handle, asset);
                     log::info!(
-                        "Gaussian cloud loaded: {}",
+                        "Gaussian asset loaded: {}",
                         asset_source_for_log(&event.source)
                     );
                 }
                 Err(ref msg) => {
                     let source = asset_source_for_log(&event.source);
                     let message = asset_diagnostic_for_log(msg, &event.source);
-                    log::error!("Gaussian cloud load failed ({source}): {message}");
-                    self.gaussian_clouds.mark_failed(event.handle, message);
+                    log::error!("Gaussian asset load failed ({source}): {message}");
+                    self.gaussian_assets.mark_failed(event.handle, message);
                 }
             }
 
@@ -1041,7 +1244,7 @@ impl AssetServer {
             for settlement in update.settlements {
                 match settlement.result {
                     Ok(metadata) => {
-                        self.gaussian_clouds
+                        self.gaussian_assets
                             .insert_ready(settlement.handle, metadata);
                         log::info!(
                             "Streamed Gaussian coarse set loaded: {}",
@@ -1052,7 +1255,7 @@ impl AssetServer {
                         let source = asset_source_for_log(&settlement.source);
                         let message = asset_diagnostic_for_log(&message, &settlement.source);
                         log::error!("Streamed Gaussian load failed ({source}): {message}");
-                        self.gaussian_clouds.mark_failed(settlement.handle, message);
+                        self.gaussian_assets.mark_failed(settlement.handle, message);
                     }
                 }
                 self.finish_background_load();
@@ -1063,6 +1266,16 @@ impl AssetServer {
     /// Responds to operating-system memory pressure without evicting currently
     /// protected streamed-Gaussian worksets.
     pub fn handle_memory_pressure(&self) {
+        #[cfg(feature = "3dgs")]
+        {
+            self.prune_myth_gaussian_streams();
+            let (evicted, evicted_bytes) = self.myth_gaussian_streams.handle_memory_pressure();
+            if evicted > 0 || evicted_bytes > 0 {
+                log::info!(
+                    "Myth Gaussian Stream memory pressure: evicted {evicted} cache entries and {evicted_bytes} CPU bytes"
+                );
+            }
+        }
         #[cfg(feature = "3dgs-sog")]
         {
             self.prune_gaussian_streams();
@@ -1075,11 +1288,21 @@ impl AssetServer {
         }
     }
 
+    #[cfg(feature = "3dgs")]
+    fn prune_myth_gaussian_streams(&self) {
+        let removed = self
+            .myth_gaussian_streams
+            .prune_sources(&self.gaussian_assets);
+        if removed > 0 {
+            log::debug!("Pruned {removed} detached Myth Gaussian Stream source(s)");
+        }
+    }
+
     #[cfg(feature = "3dgs-sog")]
     fn prune_gaussian_streams(&self) {
         let tracked = self
             .gaussian_streams
-            .tracked_sources(self.gaussian_clouds.global_version());
+            .tracked_sources(self.gaussian_assets.global_version());
         if tracked.is_empty() {
             return;
         }
@@ -1087,14 +1310,14 @@ impl AssetServer {
             .into_iter()
             .filter_map(|source| {
                 let keep = if source.top_settled {
-                    self.gaussian_clouds
+                    self.gaussian_assets
                         .get(source.handle)
                         .is_some_and(|asset| {
                             asset.is_streaming_metadata()
                                 && Some(asset.source_identity()) == source.metadata_source_identity
                         })
                 } else {
-                    self.gaussian_clouds.is_loading(source.handle)
+                    self.gaussian_assets.is_loading(source.handle)
                 };
                 (!keep).then_some(source.handle)
             })
@@ -1247,9 +1470,9 @@ impl AssetServer {
     pub async fn load_gaussian_ply_async(
         &self,
         source: impl AssetSource,
-    ) -> Result<GaussianCloudHandle> {
+    ) -> Result<GaussianAssetHandle> {
         let handle = self.load_gaussian_ply(source);
-        self.wait_for_gaussian_cloud(handle).await?;
+        self.wait_for_gaussian_asset(handle).await?;
         Ok(handle)
     }
 
@@ -1259,9 +1482,9 @@ impl AssetServer {
     pub async fn load_gaussian_npz_async(
         &self,
         source: impl AssetSource,
-    ) -> Result<GaussianCloudHandle> {
+    ) -> Result<GaussianAssetHandle> {
         let handle = self.load_gaussian_npz(source);
-        self.wait_for_gaussian_cloud(handle).await?;
+        self.wait_for_gaussian_asset(handle).await?;
         Ok(handle)
     }
 
@@ -1271,9 +1494,9 @@ impl AssetServer {
     pub async fn load_gaussian_spz_async(
         &self,
         source: impl AssetSource,
-    ) -> Result<GaussianCloudHandle> {
+    ) -> Result<GaussianAssetHandle> {
         let handle = self.load_gaussian_spz(source);
-        self.wait_for_gaussian_cloud(handle).await?;
+        self.wait_for_gaussian_asset(handle).await?;
         Ok(handle)
     }
 
@@ -1284,9 +1507,9 @@ impl AssetServer {
         &self,
         source: impl AssetSource,
         options: crate::loaders::spz::SpzLoadOptions,
-    ) -> Result<GaussianCloudHandle> {
+    ) -> Result<GaussianAssetHandle> {
         let handle = self.load_gaussian_spz_with_options(source, options);
-        self.wait_for_gaussian_cloud(handle).await?;
+        self.wait_for_gaussian_asset(handle).await?;
         Ok(handle)
     }
 
@@ -1296,10 +1519,120 @@ impl AssetServer {
     pub async fn load_gaussian_sog_async(
         &self,
         source: impl AssetSource,
-    ) -> Result<GaussianCloudHandle> {
+    ) -> Result<GaussianAssetHandle> {
         let handle = self.load_gaussian_sog(source);
-        self.wait_for_gaussian_cloud(handle).await?;
+        self.wait_for_gaussian_asset(handle).await?;
         Ok(handle)
+    }
+
+    /// Opens a loose `.myth-gaussian-stream.json` or packed `.mgs` source,
+    /// verifies and decodes every always-resident representation, and
+    /// publishes that bootstrap set as a directly renderable Gaussian asset.
+    ///
+    /// Adaptive regions remain out of core until
+    /// [`submit_myth_gaussian_stream_demands`](Self::submit_myth_gaussian_stream_demands)
+    /// selects their representations.
+    #[cfg(feature = "3dgs")]
+    #[allow(clippy::needless_pass_by_value)]
+    pub async fn load_myth_gaussian_stream_async(
+        &self,
+        source: impl AssetSource,
+    ) -> Result<GaussianAssetHandle> {
+        let source = OwnedAssetSource::new(&source);
+        let uri = source.uri().into_owned();
+        let filename = source
+            .filename()
+            .map(std::borrow::Cow::into_owned)
+            .ok_or_else(|| {
+                Error::Asset(AssetError::Format(
+                    "Myth Gaussian Stream source has no filename".to_string(),
+                ))
+            })?;
+        let reader = AssetReaderVariant::new(&source)?;
+        self.load_myth_gaussian_stream_with_reader(&uri, "", reader, filename, None, None)
+            .await
+    }
+
+    /// Internal MGS entry point for callers that already own a correctly
+    /// scoped reader (for example, a package resource closure).
+    ///
+    /// `expected_root_sha256` binds the complete loose manifest, or exactly the
+    /// packed `header || canonical manifest || binding table`. The length
+    /// constraint binds the loose manifest or complete packed container.
+    #[cfg(feature = "3dgs")]
+    pub(crate) async fn load_myth_gaussian_stream_with_reader(
+        &self,
+        identity_uri: &str,
+        identity_digest: &str,
+        reader: AssetReaderVariant,
+        filename: String,
+        expected_root_sha256: Option<&str>,
+        expected_complete_length: Option<u64>,
+    ) -> Result<GaussianAssetHandle> {
+        let transport_identity = if filename
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("mgs"))
+        {
+            "packed-v1"
+        } else if filename.ends_with(".myth-gaussian-stream.json") {
+            "loose"
+        } else {
+            "unsupported"
+        };
+        let root_identity = expected_root_sha256.unwrap_or("<unconstrained>");
+        let length_identity = expected_complete_length.map_or_else(
+            || "<unconstrained>".to_string(),
+            |length| length.to_string(),
+        );
+        let identity = format!(
+            "{identity_digest}\0transport={transport_identity}\0root={root_identity}\0length={length_identity}"
+        );
+        let uuid = Self::generate_asset_uuid("MythGaussianStream", identity_uri, &identity);
+        let (handle, is_new) = self.gaussian_assets.reserve_with_uuid(uuid);
+        if !is_new {
+            self.wait_for_gaussian_asset(handle).await?;
+            return Ok(handle);
+        }
+
+        self.begin_background_load();
+        let result = self
+            .myth_gaussian_streams
+            .open_and_bootstrap_constrained(
+                reader,
+                filename,
+                expected_root_sha256,
+                expected_complete_length,
+            )
+            .await;
+        match result {
+            Ok((runtime, bootstrap)) => {
+                self.myth_gaussian_streams
+                    .insert_provisional(handle, runtime);
+                self.gaussian_assets.insert_ready(handle, bootstrap);
+                self.myth_gaussian_streams.complete_publication(handle);
+                self.finish_background_load();
+                Ok(handle)
+            }
+            Err(error) => {
+                self.gaussian_assets.mark_failed(handle, error.to_string());
+                self.finish_background_load();
+                Err(error)
+            }
+        }
+    }
+
+    /// Loads and validates a Myth Gaussian Package, then resolves its visual
+    /// asset through the package's integrity-constrained resource catalog.
+    ///
+    /// Streamed content returns after its bootstrap representation settles;
+    /// finer LOD requests continue through the normal Gaussian stream runtime.
+    #[cfg(feature = "3dgs")]
+    #[allow(clippy::needless_pass_by_value)]
+    pub async fn load_gaussian_package_async(
+        &self,
+        source: impl AssetSource,
+    ) -> Result<crate::package::GaussianPackageAsset> {
+        crate::package::load_gaussian_package_asset(self, source).await
     }
 
     /// Asynchronously loads a voxel collision companion and waits for it to
@@ -1769,14 +2102,14 @@ impl AssetServer {
     /// Polls the loading channel and waits until the [`GaussianAsset`] behind
     /// `handle` transitions out of the `Loading` state.
     #[cfg(feature = "3dgs")]
-    async fn wait_for_gaussian_cloud(&self, handle: GaussianCloudHandle) -> Result<()> {
+    pub(crate) async fn wait_for_gaussian_asset(&self, handle: GaussianAssetHandle) -> Result<()> {
         loop {
             self.process_loading_events();
 
-            if self.gaussian_clouds.is_loaded(handle) {
+            if self.gaussian_assets.is_loaded(handle) {
                 return Ok(());
             }
-            if let Some(msg) = self.gaussian_clouds.get_error(handle) {
+            if let Some(msg) = self.gaussian_assets.get_error(handle) {
                 return Err(Error::Asset(AssetError::Format(msg)));
             }
 

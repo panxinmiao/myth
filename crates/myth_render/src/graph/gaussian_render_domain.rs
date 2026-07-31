@@ -10,7 +10,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::core::gpu::Tracked;
-use myth_resources::GaussianCloudHandle;
+use myth_resources::GaussianAssetHandle;
 use myth_resources::gaussian_splat::GaussianSourcePageKey;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,13 +21,12 @@ use smallvec::SmallVec;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub(crate) enum GaussianSourceKind {
-    LegacyExpanded = 0,
-    MythPackedV1 = 1,
-    SogV2Native = 2,
+    MythPackedV1 = 0,
+    CodebookQ16 = 1,
 }
 
 impl GaussianSourceKind {
-    pub(crate) const ALL: [Self; 3] = [Self::LegacyExpanded, Self::MythPackedV1, Self::SogV2Native];
+    pub(crate) const ALL: [Self; 2] = [Self::MythPackedV1, Self::CodebookQ16];
 
     #[inline]
     pub(crate) const fn index(self) -> usize {
@@ -58,7 +57,7 @@ pub(crate) struct GaussianGpuPage {
 ///
 /// Callers should use the identity assigned by their GPU resource wrapper. The
 /// same identifier and byte size may be charged by several pages when, for
-/// example, they share one SOG codebook buffer.
+/// example, they share one Codebook-Q16 table buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct GaussianPhysicalBufferId(u64);
 
@@ -250,7 +249,7 @@ impl fmt::Display for GaussianAttemptCommitError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PageKey {
-    source: GaussianCloudHandle,
+    source: GaussianAssetHandle,
     page: GaussianSourcePageKey,
 }
 
@@ -281,7 +280,7 @@ struct DomainState<P> {
     last_committed_frame: Option<u64>,
     residency_clock_seconds: f64,
     last_residency_sample_seconds: Option<f64>,
-    sources: FxHashMap<GaussianCloudHandle, ResidentSource<P>>,
+    sources: FxHashMap<GaussianAssetHandle, ResidentSource<P>>,
     physical_buffers: FxHashMap<GaussianPhysicalBufferId, PhysicalBufferState>,
     resident_pages: u64,
     resident_bytes: u64,
@@ -416,7 +415,7 @@ impl<P: Clone> GaussianRenderDomain<P> {
     #[must_use]
     pub(crate) fn source_has_resident_pages(
         &self,
-        source: GaussianCloudHandle,
+        source: GaussianAssetHandle,
         identity: u64,
         pages: impl IntoIterator<Item = GaussianSourcePageKey>,
     ) -> bool {
@@ -450,7 +449,7 @@ impl<P: Clone> GaussianRenderDomain<P> {
 
     #[must_use]
     #[cfg(test)]
-    pub(crate) fn source_version(&self, source: GaussianCloudHandle) -> Option<u32> {
+    pub(crate) fn source_version(&self, source: GaussianAssetHandle) -> Option<u32> {
         self.state
             .lock()
             .sources
@@ -462,7 +461,7 @@ impl<P: Clone> GaussianRenderDomain<P> {
     #[cfg(test)]
     pub(crate) fn resident_payload(
         &self,
-        source: GaussianCloudHandle,
+        source: GaussianAssetHandle,
         page: GaussianSourcePageKey,
     ) -> Option<P> {
         self.state
@@ -488,7 +487,7 @@ struct WorkingAttempt<P> {
     frame: u64,
     elapsed_seconds: f64,
     closed: bool,
-    sources: FxHashMap<GaussianCloudHandle, WorkingSource<P>>,
+    sources: FxHashMap<GaussianAssetHandle, WorkingSource<P>>,
     requests: FxHashMap<PageKey, u64>,
     missing: FxHashSet<PageKey>,
     reservations: FxHashMap<PageKey, u64>,
@@ -518,7 +517,7 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
     /// rejected because it would mix asset snapshots inside one submission.
     pub(crate) fn observe_source(
         &self,
-        source: GaussianCloudHandle,
+        source: GaussianAssetHandle,
         version: u32,
         identity: u64,
     ) -> GaussianSourceObservation {
@@ -565,7 +564,7 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
     #[must_use]
     pub(crate) fn page(
         &self,
-        source: GaussianCloudHandle,
+        source: GaussianAssetHandle,
         page: GaussianSourcePageKey,
     ) -> Option<P> {
         let working = self.working.lock();
@@ -597,7 +596,7 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
     /// page cannot permanently stall. Every later page obeys both limits.
     pub(crate) fn request_page(
         &self,
-        source: GaussianCloudHandle,
+        source: GaussianAssetHandle,
         page: GaussianSourcePageKey,
         upload_bytes: u64,
     ) -> GaussianPageRequest<P> {
@@ -681,7 +680,7 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
     /// Publishes a successfully created GPU payload into this attempt overlay.
     pub(crate) fn publish_page(
         &self,
-        source: GaussianCloudHandle,
+        source: GaussianAssetHandle,
         page: GaussianSourcePageKey,
         payload: P,
         charges: &[GaussianPhysicalBufferCharge],
@@ -1015,8 +1014,8 @@ mod tests {
 
     use super::*;
 
-    fn handle(index: u64) -> GaussianCloudHandle {
-        GaussianCloudHandle::from(KeyData::from_ffi(index))
+    fn handle(index: u64) -> GaussianAssetHandle {
+        GaussianAssetHandle::from(KeyData::from_ffi(index))
     }
 
     fn charge(id: u64, bytes: u64) -> GaussianPhysicalBufferCharge {

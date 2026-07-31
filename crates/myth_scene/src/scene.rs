@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use myth_animation::{AnimationMixer, AnimationTarget};
 use myth_core::{NodeHandle, SkeletonKey, Transform};
 #[cfg(feature = "3dgs")]
-use myth_resources::GaussianCloudHandle;
+use myth_resources::GaussianAssetHandle;
 use myth_resources::Input;
 use myth_resources::bloom::BloomSettings;
 use myth_resources::mesh::Mesh;
@@ -1090,32 +1090,32 @@ impl Scene {
     }
 
     #[cfg(feature = "3dgs")]
-    /// Attaches a Gaussian splatting point cloud to a node.
+    /// Attaches a Gaussian runtime asset to a node.
     ///
-    /// Replacing the cloud preserves presentation state already configured for
-    /// the node. A newly attached cloud starts with no presentation effect.
-    pub fn set_gaussian_cloud(&mut self, handle: NodeHandle, cloud: GaussianCloudHandle) {
+    /// Replacing the asset preserves presentation state already configured for
+    /// the node. A newly attached asset starts with no presentation effect.
+    pub fn set_gaussian_asset(&mut self, handle: NodeHandle, asset: GaussianAssetHandle) {
         match self
             .gaussian_instances
             .inner_mut_for(self.id)
             .get_mut(handle)
         {
-            Some(instance) => instance.cloud = cloud,
+            Some(instance) => instance.asset = asset,
             None => {
                 self.gaussian_instances
                     .inner_mut_for(self.id)
-                    .insert(handle, GaussianInstance::new(cloud));
+                    .insert(handle, GaussianInstance::new(asset));
             }
         }
         self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
     }
 
     #[cfg(feature = "3dgs")]
-    /// Gets the Gaussian cloud handle attached to a node.
-    pub fn gaussian_cloud(&self, handle: NodeHandle) -> Option<GaussianCloudHandle> {
+    /// Gets the Gaussian asset handle attached to a node.
+    pub fn gaussian_asset(&self, handle: NodeHandle) -> Option<GaussianAssetHandle> {
         self.gaussian_instances
             .get(handle)
-            .map(|instance| instance.cloud)
+            .map(|instance| instance.asset)
     }
 
     #[cfg(feature = "3dgs")]
@@ -1252,16 +1252,16 @@ impl Scene {
     }
 
     #[cfg(feature = "3dgs")]
-    /// Creates a named node with a Gaussian splatting point cloud and adds it as a root.
-    pub fn add_gaussian_cloud(
+    /// Creates a named node with a Gaussian runtime asset and adds it as a root.
+    pub fn add_gaussian_asset(
         &mut self,
         name: &str,
-        cloud_handle: GaussianCloudHandle,
+        asset_handle: GaussianAssetHandle,
     ) -> NodeHandle {
         let handle = self.create_node_with_name(name);
         self.gaussian_instances
             .inner_mut_for(self.id)
-            .insert(handle, GaussianInstance::new(cloud_handle));
+            .insert(handle, GaussianInstance::new(asset_handle));
         self.root_nodes.push(handle);
         self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
         handle
@@ -1280,9 +1280,9 @@ impl Scene {
     }
 
     #[cfg(feature = "3dgs")]
-    /// Returns `true` if the scene contains any Gaussian splatting clouds.
+    /// Returns `true` if the scene contains any Gaussian splatting assets.
     #[inline]
-    pub fn has_gaussian_clouds(&self) -> bool {
+    pub fn has_gaussian_assets(&self) -> bool {
         !self.gaussian_instances.is_empty()
     }
 
@@ -2279,10 +2279,10 @@ mod tests {
     #[test]
     fn gaussian_instance_edits_are_tracked_and_removed_with_the_node() {
         let mut scene = Scene::new();
-        let cloud = GaussianCloudHandle::from(slotmap::KeyData::from_ffi(0x0000_0001_0000_0001));
-        let node = scene.add_gaussian_cloud("cloud", cloud);
+        let cloud = GaussianAssetHandle::from(slotmap::KeyData::from_ffi(0x0000_0001_0000_0001));
+        let node = scene.add_gaussian_asset("cloud", cloud);
 
-        assert_eq!(scene.gaussian_cloud(node), Some(cloud));
+        assert_eq!(scene.gaussian_asset(node), Some(cloud));
         assert_eq!(
             scene.gaussian_instance(node),
             Some(&GaussianInstance::new(cloud))
@@ -2316,7 +2316,7 @@ mod tests {
 
         scene.remove_node(node);
 
-        assert!(scene.gaussian_cloud(node).is_none());
+        assert!(scene.gaussian_asset(node).is_none());
         assert!(!scene.gaussian_instances.contains_key(node));
     }
 

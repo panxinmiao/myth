@@ -238,7 +238,7 @@ fn myth_binding(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<readback::PyReadbackStream>()?;
 
     // Gaussian Splatting
-    m.add_class::<gaussian::PyGaussianCloud>()?;
+    m.add_class::<gaussian::PyGaussianAsset>()?;
 
     Ok(())
 }

@@ -27,7 +27,7 @@ use bitflags::{Flags, bitflags};
 use myth_assets::storage::AssetEntry;
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
 #[cfg(feature = "3dgs")]
-use myth_resources::GaussianCloudHandle;
+use myth_resources::GaussianAssetHandle;
 use myth_resources::buffer::CpuBuffer;
 use myth_resources::geometry::Geometry;
 use myth_resources::material::Material;
@@ -354,7 +354,7 @@ impl ExtractedRenderItem {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExtractedGaussianInstance {
     pub(crate) node_handle: NodeHandle,
-    pub(crate) cloud_handle: GaussianCloudHandle,
+    pub(crate) asset_handle: GaussianAssetHandle,
     pub(crate) presentation: myth_scene::GaussianPresentation,
     pub(crate) lod_constraint: myth_scene::GaussianLodConstraint,
     pub(crate) visible: bool,
@@ -2393,46 +2393,46 @@ mod tests {
     #[test]
     fn gaussian_instances_follow_incremental_mutations_and_scene_residency() {
         let assets = AssetServer::new();
-        let first_cloud = assets.gaussian_clouds.reserve();
-        let replacement_cloud = assets.gaussian_clouds.reserve();
-        let other_cloud = assets.gaussian_clouds.reserve();
+        let first_cloud = assets.gaussian_assets.reserve();
+        let replacement_cloud = assets.gaussian_assets.reserve();
+        let other_cloud = assets.gaussian_assets.reserve();
         let mut first_scene = Scene::new();
-        let first_node = first_scene.add_gaussian_cloud("first", first_cloud);
+        let first_node = first_scene.add_gaussian_asset("first", first_cloud);
         let mut other_scene = Scene::new();
-        other_scene.add_gaussian_cloud("other", other_cloud);
+        other_scene.add_gaussian_asset("other", other_cloud);
         let mut extracted = ExtractedScene::new();
 
         extract(&mut extracted, &mut first_scene, &assets);
         let first = extracted.gaussian_instances();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].node_handle, first_node);
-        assert_eq!(first[0].cloud_handle, first_cloud);
+        assert_eq!(first[0].asset_handle, first_cloud);
         assert!(first[0].visible);
 
         first_scene
             .edit_node(first_node)
             .set_position(4.0, 0.0, 0.0)
             .set_visible(false);
-        first_scene.set_gaussian_cloud(first_node, replacement_cloud);
+        first_scene.set_gaussian_asset(first_node, replacement_cloud);
         let updated = extract(&mut extracted, &mut first_scene, &assets);
         assert_eq!(
             updated.full_rebuild_reason,
             RenderWorldFullRebuildReason::None
         );
         let first = extracted.gaussian_instances();
-        assert_eq!(first[0].cloud_handle, replacement_cloud);
+        assert_eq!(first[0].asset_handle, replacement_cloud);
         assert!(!first[0].visible);
         assert_eq!(first[0].world_matrix.w_axis.x, 4.0);
 
         extract(&mut extracted, &mut other_scene, &assets);
-        assert_eq!(extracted.gaussian_instances()[0].cloud_handle, other_cloud);
+        assert_eq!(extracted.gaussian_instances()[0].asset_handle, other_cloud);
         let restored = extract(&mut extracted, &mut first_scene, &assets);
         assert_eq!(
             restored.full_rebuild_reason,
             RenderWorldFullRebuildReason::None
         );
         let first = extracted.gaussian_instances();
-        assert_eq!(first[0].cloud_handle, replacement_cloud);
+        assert_eq!(first[0].asset_handle, replacement_cloud);
         assert!(!first[0].visible);
         assert_eq!(first[0].world_matrix.w_axis.x, 4.0);
     }

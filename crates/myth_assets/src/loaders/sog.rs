@@ -1,38 +1,47 @@
 //! PlayCanvas Spatially Ordered Gaussians (SOG) v2 loader.
 //!
-//! The implementation deliberately separates source assembly from decoding:
-//! bundled `.sog` archives are handled by [`load_gaussian_sog`], while the
-//! asset layer can fetch an unbundled `meta.json` and its image streams with
-//! `SogMeta::stream_files` before calling
-//! `decode_gaussian_sog_streams`. All image and Gaussian decoding is pure
-//! CPU work and is available on native and WebAssembly targets.
+//! The implementation deliberately separates source assembly from runtime
+//! materialization. Bundled `.sog` archives are handled by
+//! [`load_gaussian_sog`], while unbundled callers can fetch a `meta.json` and
+//! its declared image streams before calling
+//! [`decode_gaussian_sog_v2_unbundled`]. Offline pipelines which must preserve
+//! the original quantized fields can instead construct a
+//! [`GaussianSogV2Source`]. All image and Gaussian decoding is pure CPU work
+//! and is available on native and WebAssembly targets.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use glam::Vec3;
 use image::{ImageFormat, ImageReader, Limits};
 use myth_core::{AssetError, Error, Result};
+use myth_gaussian::reference_math::{exp_f32_v1, sqrt_f32_v1};
+use myth_gaussian::stream::codebook_q16::{
+    canonical_gaussian_codebook_q16_position_f32, decode_gaussian_codebook_q16_position_component,
+};
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
-    GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianSogV2Page, GaussianSogV2Tables,
-    GaussianSourceBasis,
+    GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianPage, GaussianPageEncoding,
+    GaussianPageId, GaussianSourceBasis,
 };
 use serde::{Deserialize, Deserializer};
 
 const SOG_VERSION: u32 = 2;
 const META_FILE: &str = "meta.json";
-pub(crate) const MAX_SOG_METADATA_BYTES: u64 = 2 * 1024 * 1024;
-pub(crate) const MAX_SOG_ENCODED_STREAM_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum encoded size of one SOG v2 `meta.json`.
+pub const MAX_SOG_METADATA_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum encoded size of one SOG v2 image stream.
+pub const MAX_SOG_ENCODED_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const MAX_SOG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SOG_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_SOG_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_SOG_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 
-pub(crate) const MAX_SOG_TOTAL_ENCODED_STREAM_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum combined encoded size of all streams in one SOG v2 payload.
+pub const MAX_SOG_TOTAL_ENCODED_STREAM_BYTES: u64 = 128 * 1024 * 1024;
 
 const MAX_TOTAL_DECODED_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -177,6 +186,68 @@ impl SogMeta {
     }
 }
 
+/// Opaque, validated dependency description for one unbundled SOG v2 payload.
+///
+/// The public façade exposes only the information needed by asset pipelines;
+/// decoder-specific codebooks and quantization fields remain private.
+#[derive(Clone, Debug)]
+pub struct GaussianSogV2Metadata {
+    inner: SogMeta,
+}
+
+impl GaussianSogV2Metadata {
+    /// Number of Gaussians addressed by the payload.
+    #[must_use]
+    pub const fn count(&self) -> u32 {
+        self.inner.count()
+    }
+
+    /// Maximum spherical-harmonic degree encoded by the payload.
+    #[must_use]
+    pub fn sh_degree(&self) -> u32 {
+        self.inner.sh_degree()
+    }
+
+    /// Whether the producer marked the source as antialiased.
+    #[must_use]
+    pub const fn antialias(&self) -> bool {
+        self.inner.antialias
+    }
+
+    /// Required image resources in normative stream order.
+    #[must_use]
+    pub fn stream_files(&self) -> Vec<&str> {
+        self.inner.stream_files()
+    }
+}
+
+/// Parses and validates one unbundled SOG v2 `meta.json`.
+pub fn parse_gaussian_sog_v2_metadata(bytes: &[u8]) -> Result<GaussianSogV2Metadata> {
+    parse_gaussian_sog_meta(bytes).map(|inner| GaussianSogV2Metadata { inner })
+}
+
+/// Fully decodes an unbundled SOG v2 payload from validated metadata and
+/// exactly the image resources returned by [`GaussianSogV2Metadata::stream_files`].
+pub fn decode_gaussian_sog_v2_unbundled(
+    metadata: GaussianSogV2Metadata,
+    streams: Vec<(String, Vec<u8>)>,
+) -> Result<GaussianAsset> {
+    decode_gaussian_sog_v2_unbundled_source(metadata, streams)?.materialize()
+}
+
+/// Image-decodes an unbundled SOG v2 payload without expanding its quantized
+/// splat records.
+///
+/// This is the lossless offline counterpart to
+/// [`decode_gaussian_sog_v2_unbundled`]. The supplied streams must exactly
+/// match [`GaussianSogV2Metadata::stream_files`].
+pub fn decode_gaussian_sog_v2_unbundled_source(
+    metadata: GaussianSogV2Metadata,
+    streams: Vec<(String, Vec<u8>)>,
+) -> Result<GaussianSogV2Source> {
+    decode_gaussian_sog_chunk_with_limits(metadata.inner, streams, SogDecodeLimits::default())
+}
+
 /// Decoded RGBA8 image whose texels retain the SOG byte values exactly.
 #[derive(Clone, Debug)]
 pub(crate) struct SogRgba8Image {
@@ -224,12 +295,741 @@ pub(crate) struct DecodedGaussianSogStreams {
     sh_n: Option<(SogRgba8Image, SogRgba8Image)>,
 }
 
-/// One fully decoded unbundled SOG chunk whose shared tables can be reused
-/// while materializing several Streamed SOG leaf ranges.
-pub(crate) struct DecodedGaussianSogChunk {
+/// Opaque, image-decoded SOG v2 source for lossless offline conversion.
+///
+/// This adapter retains the semantic quantized fields from the source images
+/// so an asset cooker does not need to recover 16-bit position codes from
+/// rounded `f32` positions. It is format-specific ingestion state, not Myth's
+/// universal Gaussian runtime layout. Runtime users should normally call
+/// [`load_gaussian_sog`] or [`decode_gaussian_sog_v2_unbundled`].
+pub struct GaussianSogV2Source {
     meta: SogMeta,
     streams: DecodedGaussianSogStreams,
-    tables: Arc<GaussianSogV2Tables>,
+    runtime_tables: OnceLock<Arc<GaussianCodebookQ16Tables>>,
+    next_semantic_page: usize,
+}
+
+impl std::fmt::Debug for GaussianSogV2Source {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GaussianSogV2Source")
+            .field("count", &self.count())
+            .field("sh_degree", &self.sh_degree())
+            .field("antialias", &self.antialias())
+            .field("page_count", &self.page_count())
+            .field("next_semantic_page", &self.next_semantic_page)
+            .field(
+                "runtime_tables_initialized",
+                &self.runtime_tables.get().is_some(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// One semantic SOG v2 splat record retained before runtime expansion.
+///
+/// Bytes which are unused by the SOG v2 decoding contract, such as the alpha
+/// channel of the scale image and the upper label channels, are deliberately
+/// not exposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GaussianSogV2SourceSplat {
+    position_code: [u16; 3],
+    scale_indices: [u8; 3],
+    quaternion: [u8; 4],
+    sh0: [u8; 4],
+    sh_label: Option<u16>,
+}
+
+impl GaussianSogV2SourceSplat {
+    /// Original 16-bit symmetric-log position code for XYZ.
+    #[must_use]
+    pub const fn position_code(self) -> [u16; 3] {
+        self.position_code
+    }
+
+    /// RGB codebook indices from the SOG scale image.
+    #[must_use]
+    pub const fn scale_indices(self) -> [u8; 3] {
+        self.scale_indices
+    }
+
+    /// Three encoded quaternion components and the original selector byte.
+    #[must_use]
+    pub const fn quaternion(self) -> [u8; 4] {
+        self.quaternion
+    }
+
+    /// DC SH codebook indices and activated opacity byte.
+    #[must_use]
+    pub const fn sh0(self) -> [u8; 4] {
+        self.sh0
+    }
+
+    /// Optional 16-bit higher-order SH palette label.
+    #[must_use]
+    pub const fn sh_label(self) -> Option<u16> {
+        self.sh_label
+    }
+}
+
+/// Borrowed, page-bounded view of quantized SOG v2 splats.
+///
+/// Pages follow Myth's static Gaussian page capacity. The final page may
+/// contain any non-zero number of splats; callers must use [`Self::len`]
+/// rather than assuming a padded or four-splat-aligned payload.
+#[derive(Clone, Copy, Debug)]
+pub struct GaussianSogV2SourcePage<'a> {
+    source: &'a GaussianSogV2Source,
+    start: usize,
+    end: usize,
+}
+
+impl<'a> GaussianSogV2SourcePage<'a> {
+    /// Source-local splat offset of this page.
+    #[must_use]
+    pub const fn first_splat(self) -> usize {
+        self.start
+    }
+
+    /// Number of real splats in this page.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.end - self.start
+    }
+
+    /// Whether the view is empty. Valid source pages are never empty.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+
+    /// Returns one page-local source record without copying image storage.
+    #[must_use]
+    pub fn get(self, index: usize) -> Option<GaussianSogV2SourceSplat> {
+        if index >= self.len() {
+            return None;
+        }
+        self.source.source_splat(self.start + index)
+    }
+
+    /// Iterates semantic records in source order.
+    #[must_use]
+    pub fn splats(self) -> impl ExactSizeIterator<Item = GaussianSogV2SourceSplat> + 'a {
+        let source = self.source;
+        (self.start..self.end).map(move |index| {
+            source
+                .source_splat(index)
+                .expect("validated source page range stays inside the SOG splat count")
+        })
+    }
+}
+
+/// One owned page of activated SOG v2 semantics before runtime quantization.
+///
+/// Positions retain the source decoder's final `f32` precision, rotations are
+/// normalized `(w, x, y, z)` quaternions, scales and opacity are activated,
+/// and SH values are laid out splat-major, coefficient-major RGB. The page
+/// never passes through [`GaussianAsset`] or Myth's packed `f16` runtime
+/// representation, so native authoring can consume the original SOG semantic
+/// precision with bounded scratch memory.
+#[derive(Debug)]
+pub struct GaussianSogV2SemanticPage {
+    sh_degree: u32,
+    first_source_ordinal: u64,
+    positions: Vec<[f32; 3]>,
+    quaternions_wxyz: Vec<[f32; 4]>,
+    scales: Vec<[f32; 3]>,
+    opacities: Vec<f32>,
+    sh_coefficients: Vec<f32>,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+impl GaussianSogV2SemanticPage {
+    /// Maximum spherical-harmonic degree represented by this page.
+    #[inline]
+    #[must_use]
+    pub const fn sh_degree(&self) -> u32 {
+        self.sh_degree
+    }
+
+    /// Number of flat SH scalar values stored for every splat.
+    #[inline]
+    #[must_use]
+    pub const fn sh_value_count(&self) -> usize {
+        (self.sh_degree as usize + 1).pow(2) * 3
+    }
+
+    /// Stable caller-selected ordinal of the first splat in this page.
+    #[inline]
+    #[must_use]
+    pub const fn first_source_ordinal(&self) -> u64 {
+        self.first_source_ordinal
+    }
+
+    /// Stable source ordinal for one page-local splat.
+    #[inline]
+    #[must_use]
+    pub fn source_ordinal(&self, local_index: usize) -> Option<u64> {
+        (local_index < self.len()).then(|| self.first_source_ordinal + local_index as u64)
+    }
+
+    /// Number of splats in this page.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Whether this page contains no splats.
+    ///
+    /// Valid semantic pages are always non-empty.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    /// Source-space positions after the normative SOG symmetric-log decode.
+    #[inline]
+    #[must_use]
+    pub fn positions(&self) -> &[[f32; 3]] {
+        &self.positions
+    }
+
+    /// Normalized quaternions in `(w, x, y, z)` component order.
+    #[inline]
+    #[must_use]
+    pub fn quaternions_wxyz(&self) -> &[[f32; 4]] {
+        &self.quaternions_wxyz
+    }
+
+    /// Activated non-negative scales.
+    #[inline]
+    #[must_use]
+    pub fn scales(&self) -> &[[f32; 3]] {
+        &self.scales
+    }
+
+    /// Activated opacity values in the inclusive range `0..=1`.
+    #[inline]
+    #[must_use]
+    pub fn opacities(&self) -> &[f32] {
+        &self.opacities
+    }
+
+    /// Splat-major, coefficient-major RGB spherical-harmonic values.
+    #[inline]
+    #[must_use]
+    pub fn sh_coefficients(&self) -> &[f32] {
+        &self.sh_coefficients
+    }
+
+    /// SH values belonging to one page-local splat.
+    #[must_use]
+    pub fn splat_sh_coefficients(&self, local_index: usize) -> Option<&[f32]> {
+        let start = local_index.checked_mul(self.sh_value_count())?;
+        let end = start.checked_add(self.sh_value_count())?;
+        self.sh_coefficients.get(start..end)
+    }
+
+    /// Tight center-position minimum for this page.
+    #[inline]
+    #[must_use]
+    pub const fn aabb_min(&self) -> Vec3 {
+        self.aabb_min
+    }
+
+    /// Tight center-position maximum for this page.
+    #[inline]
+    #[must_use]
+    pub const fn aabb_max(&self) -> Vec3 {
+        self.aabb_max
+    }
+
+    /// Appends an adjacent semantic fragment without changing source order.
+    ///
+    /// Streamed SOG ranges are owned by spatial leaves and therefore need not
+    /// align with Myth's fixed semantic-cache page boundary. This operation
+    /// lets an authenticated adapter coalesce those exact range fragments into
+    /// one canonical page while retaining their caller-assigned ordinal space.
+    pub fn try_append_contiguous(&mut self, mut tail: Self) -> Result<()> {
+        if self.sh_degree != tail.sh_degree {
+            return format_error(format!(
+                "SOG semantic fragments use different SH degrees ({} and {})",
+                self.sh_degree, tail.sh_degree
+            ));
+        }
+        let expected_ordinal = self
+            .first_source_ordinal
+            .checked_add(self.len() as u64)
+            .ok_or_else(|| {
+                format_asset_error("SOG semantic fragment ordinal range overflowed u64")
+            })?;
+        if tail.first_source_ordinal != expected_ordinal {
+            return format_error(format!(
+                "SOG semantic fragment begins at ordinal {}; expected {expected_ordinal}",
+                tail.first_source_ordinal
+            ));
+        }
+        let combined_count = self
+            .len()
+            .checked_add(tail.len())
+            .ok_or_else(|| format_asset_error("SOG semantic page size overflowed usize"))?;
+        if combined_count > DEFAULT_GAUSSIAN_PAGE_SPLATS {
+            return format_error(format!(
+                "combined SOG semantic page contains {combined_count} splats; maximum page size is \
+                 {DEFAULT_GAUSSIAN_PAGE_SPLATS}"
+            ));
+        }
+
+        self.positions.append(&mut tail.positions);
+        self.quaternions_wxyz.append(&mut tail.quaternions_wxyz);
+        self.scales.append(&mut tail.scales);
+        self.opacities.append(&mut tail.opacities);
+        self.sh_coefficients.append(&mut tail.sh_coefficients);
+        self.aabb_min = self.aabb_min.min(tail.aabb_min);
+        self.aabb_max = self.aabb_max.max(tail.aabb_max);
+        Ok(())
+    }
+}
+
+impl GaussianSogV2Source {
+    /// Number of splats declared by the validated source.
+    #[must_use]
+    pub const fn count(&self) -> u32 {
+        self.meta.count
+    }
+
+    /// Number of fixed-capacity source pages, including a partial tail page.
+    #[must_use]
+    pub fn page_count(&self) -> usize {
+        (self.meta.count as usize).div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+    }
+
+    /// Returns a borrowed source page by dense page index.
+    #[must_use]
+    pub fn page(&self, page_index: usize) -> Option<GaussianSogV2SourcePage<'_>> {
+        let start = page_index.checked_mul(DEFAULT_GAUSSIAN_PAGE_SPLATS)?;
+        let count = self.meta.count as usize;
+        if start >= count {
+            return None;
+        }
+        Some(GaussianSogV2SourcePage {
+            source: self,
+            start,
+            end: start
+                .saturating_add(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+                .min(count),
+        })
+    }
+
+    /// Decodes one arbitrary, non-empty source range into activated semantics.
+    ///
+    /// The range may begin at any source splat but is bounded to one standard
+    /// Gaussian page. `first_source_ordinal` is deliberately supplied by the
+    /// caller: a static SOG normally uses `range.start`, while a Streamed SOG
+    /// adapter can concatenate selected ranges from multiple chunks into one
+    /// stable global ordinal space.
+    pub fn semantic_range(
+        &self,
+        range: Range<usize>,
+        first_source_ordinal: u64,
+    ) -> Result<GaussianSogV2SemanticPage> {
+        if range.start >= range.end {
+            return format_error("SOG semantic source range must be non-empty");
+        }
+        if range.end > self.meta.count as usize {
+            return format_error(format!(
+                "SOG semantic source range {:?} exceeds source count {}",
+                range, self.meta.count
+            ));
+        }
+        let point_count = range.end - range.start;
+        if point_count > DEFAULT_GAUSSIAN_PAGE_SPLATS {
+            return format_error(format!(
+                "SOG semantic source range contains {point_count} splats; maximum page size is \
+                 {DEFAULT_GAUSSIAN_PAGE_SPLATS}"
+            ));
+        }
+        first_source_ordinal
+            .checked_add(point_count as u64 - 1)
+            .ok_or_else(|| {
+                format_asset_error("SOG semantic source ordinal range overflowed u64")
+            })?;
+
+        let sh_degree = self.sh_degree();
+        let sh_value_count = (sh_degree as usize + 1)
+            .pow(2)
+            .checked_mul(3)
+            .ok_or_else(|| format_asset_error("SOG semantic SH width overflowed usize"))?;
+        let flat_sh_count = point_count
+            .checked_mul(sh_value_count)
+            .ok_or_else(|| format_asset_error("SOG semantic SH page size overflowed usize"))?;
+
+        let mut positions = Vec::new();
+        let mut quaternions_wxyz = Vec::new();
+        let mut scales = Vec::new();
+        let mut opacities = Vec::new();
+        let mut sh_coefficients = Vec::new();
+        positions.try_reserve_exact(point_count).map_err(|error| {
+            format_asset_error(format!(
+                "Unable to allocate SOG semantic positions: {error}"
+            ))
+        })?;
+        quaternions_wxyz
+            .try_reserve_exact(point_count)
+            .map_err(|error| {
+                format_asset_error(format!(
+                    "Unable to allocate SOG semantic quaternions: {error}"
+                ))
+            })?;
+        scales.try_reserve_exact(point_count).map_err(|error| {
+            format_asset_error(format!("Unable to allocate SOG semantic scales: {error}"))
+        })?;
+        opacities.try_reserve_exact(point_count).map_err(|error| {
+            format_asset_error(format!(
+                "Unable to allocate SOG semantic opacities: {error}"
+            ))
+        })?;
+        sh_coefficients
+            .try_reserve_exact(flat_sh_count)
+            .map_err(|error| {
+                format_asset_error(format!(
+                    "Unable to allocate SOG semantic spherical harmonics: {error}"
+                ))
+            })?;
+
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        for source_index in range {
+            let source_splat = self.source_splat(source_index).ok_or_else(|| {
+                format_asset_error(format!(
+                    "Validated SOG semantic range lost source splat {source_index}"
+                ))
+            })?;
+            let position = self.decode_position_code(source_splat.position_code())?;
+            let position_vec = Vec3::from_array(position);
+            aabb_min = aabb_min.min(position_vec);
+            aabb_max = aabb_max.max(position_vec);
+            positions.push(position);
+            quaternions_wxyz.push(decode_sog_semantic_quaternion(
+                source_splat.quaternion(),
+                source_index,
+            )?);
+
+            let scale_indices = source_splat.scale_indices();
+            scales.push([
+                exp_f32_v1(self.meta.scales.codebook[scale_indices[0] as usize]),
+                exp_f32_v1(self.meta.scales.codebook[scale_indices[1] as usize]),
+                exp_f32_v1(self.meta.scales.codebook[scale_indices[2] as usize]),
+            ]);
+            let sh0 = source_splat.sh0();
+            opacities.push(f32::from(sh0[3]) / 255.0);
+            sh_coefficients.extend([
+                self.meta.sh0.codebook[sh0[0] as usize],
+                self.meta.sh0.codebook[sh0[1] as usize],
+                self.meta.sh0.codebook[sh0[2] as usize],
+            ]);
+
+            if sh_degree > 0 {
+                let label = source_splat.sh_label().ok_or_else(|| {
+                    format_asset_error(format!(
+                        "SOG semantic splat {source_index} is missing its SH palette label"
+                    ))
+                })?;
+                let sh_n_codebook = self.meta.sh_n.as_ref().ok_or_else(|| {
+                    format_asset_error(
+                        "SOG semantic source declares higher-order SH without a codebook",
+                    )
+                })?;
+                for coefficient in 0..self.sh_ac_coefficient_count() {
+                    let rgb = self
+                        .sh_palette_rgb(u32::from(label), coefficient)
+                        .ok_or_else(|| {
+                            format_asset_error(format!(
+                                "SOG semantic splat {source_index} references unavailable SH \
+                                 palette label {label} coefficient {coefficient}"
+                            ))
+                        })?;
+                    sh_coefficients.extend([
+                        sh_n_codebook.codebook[rgb[0] as usize],
+                        sh_n_codebook.codebook[rgb[1] as usize],
+                        sh_n_codebook.codebook[rgb[2] as usize],
+                    ]);
+                }
+            }
+        }
+        debug_assert_eq!(sh_coefficients.len(), flat_sh_count);
+
+        Ok(GaussianSogV2SemanticPage {
+            sh_degree,
+            first_source_ordinal,
+            positions,
+            quaternions_wxyz,
+            scales,
+            opacities,
+            sh_coefficients,
+            aabb_min,
+            aabb_max,
+        })
+    }
+
+    /// Decodes one indexed source page into activated semantics.
+    ///
+    /// This lookup does not inspect or change the sequential semantic cursor.
+    pub fn semantic_page(&self, page_index: usize) -> Result<Option<GaussianSogV2SemanticPage>> {
+        let Some(page) = self.page(page_index) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.semantic_range(page.start..page.end, page.start as u64)?,
+        ))
+    }
+
+    /// Moves the sequential semantic cursor to an indexed page boundary.
+    pub fn seek_to_page(&mut self, page_index: usize) -> Result<()> {
+        if page_index > self.page_count() {
+            return format_error(format!(
+                "SOG semantic page index {page_index} exceeds page count {}",
+                self.page_count()
+            ));
+        }
+        self.next_semantic_page = page_index;
+        Ok(())
+    }
+
+    /// Decodes the next owned semantic page.
+    ///
+    /// A failed decode leaves the cursor unchanged and can be retried or
+    /// replaced with [`Self::seek_to_page`].
+    pub fn next_semantic_page(&mut self) -> Result<Option<GaussianSogV2SemanticPage>> {
+        let Some(page) = self.semantic_page(self.next_semantic_page)? else {
+            return Ok(None);
+        };
+        self.next_semantic_page += 1;
+        Ok(Some(page))
+    }
+
+    /// Maximum spherical-harmonic degree encoded by the source.
+    #[must_use]
+    pub fn sh_degree(&self) -> u32 {
+        self.meta.sh_degree()
+    }
+
+    /// Whether the producer marked this source as antialiased.
+    #[must_use]
+    pub const fn antialias(&self) -> bool {
+        self.meta.antialias
+    }
+
+    /// Runtime settings used by the existing SOG materialization path.
+    #[must_use]
+    pub const fn runtime_settings(&self) -> GaussianAssetSettings {
+        GaussianAssetSettings {
+            mip_splatting: self.meta.antialias,
+            kernel_size: 0.3,
+            appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+        }
+    }
+
+    /// Exact source-to-render-local basis used by SOG assets.
+    #[must_use]
+    pub const fn source_basis(&self) -> GaussianSourceBasis {
+        GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL
+    }
+
+    /// Per-axis minimum bounds in the SOG symmetric-log position domain.
+    #[must_use]
+    pub const fn means_log_min(&self) -> [f64; 3] {
+        self.meta.means.mins
+    }
+
+    /// Per-axis maximum bounds in the SOG symmetric-log position domain.
+    #[must_use]
+    pub const fn means_log_max(&self) -> [f64; 3] {
+        self.meta.means.maxs
+    }
+
+    /// Original 256-entry logarithmic-scale codebook.
+    #[must_use]
+    pub fn scale_codebook(&self) -> &[f32] {
+        &self.meta.scales.codebook
+    }
+
+    /// Original 256-entry degree-zero SH codebook.
+    #[must_use]
+    pub fn sh0_codebook(&self) -> &[f32] {
+        &self.meta.sh0.codebook
+    }
+
+    /// Original 256-entry higher-order SH codebook, when present.
+    #[must_use]
+    pub fn sh_n_codebook(&self) -> Option<&[f32]> {
+        self.meta
+            .sh_n
+            .as_ref()
+            .map(|description| description.codebook.as_slice())
+    }
+
+    /// Number of higher-order SH palette records.
+    #[must_use]
+    pub fn sh_palette_count(&self) -> u32 {
+        self.meta
+            .sh_n
+            .as_ref()
+            .map_or(0, |description| description.count)
+    }
+
+    /// Number of AC coefficient RGB entries in each palette record.
+    #[must_use]
+    pub fn sh_ac_coefficient_count(&self) -> usize {
+        self.meta
+            .sh_n
+            .as_ref()
+            .map_or(0, |description| match description.bands {
+                1 => 3,
+                2 => 8,
+                3 => 15,
+                _ => unreachable!("SOG metadata validation constrains SH bands"),
+            })
+    }
+
+    /// Returns one palette coefficient as its semantic RGB codebook indices.
+    #[must_use]
+    pub fn sh_palette_rgb(&self, label: u32, coefficient: usize) -> Option<[u8; 3]> {
+        let description = self.meta.sh_n.as_ref()?;
+        let (centroids, _) = self.streams.sh_n.as_ref()?;
+        let coefficient_count = self.sh_ac_coefficient_count();
+        if label >= description.count || coefficient >= coefficient_count {
+            return None;
+        }
+        let label = label as usize;
+        let source_x = (label % 64) * coefficient_count + coefficient;
+        let source_y = label / 64;
+        let texel = centroids.texel_xy(source_x, source_y);
+        Some([texel[0], texel[1], texel[2]])
+    }
+
+    /// Iterates the semantic SH palette in label-major, coefficient-major
+    /// order. Alpha padding from the source image is omitted.
+    pub fn sh_palette_rgb_entries(
+        &self,
+    ) -> impl ExactSizeIterator<Item = [u8; 3]> + DoubleEndedIterator + '_ {
+        let coefficient_count = self.sh_ac_coefficient_count();
+        let entry_count = self.sh_palette_count() as usize * coefficient_count;
+        (0..entry_count).map(move |index| {
+            let label = index / coefficient_count;
+            let coefficient = index % coefficient_count;
+            self.sh_palette_rgb(label as u32, coefficient)
+                .expect("validated SOG palette coordinates remain addressable")
+        })
+    }
+
+    /// Expands one raw position code with the same f64 interpolation and
+    /// final f32 cast used by runtime materialization.
+    pub fn decode_position_code(&self, code: [u16; 3]) -> Result<[f32; 3]> {
+        let mut position = [0.0; 3];
+        for axis in 0..3 {
+            let [low, high] = code[axis].to_le_bytes();
+            position[axis] = decode_sog_mean(
+                self.meta.means.mins[axis],
+                self.meta.means.maxs[axis],
+                low,
+                high,
+            )?;
+        }
+        Ok(position)
+    }
+
+    /// Materializes the complete source into the existing compact runtime
+    /// representation.
+    pub fn materialize(&self) -> Result<GaussianAsset> {
+        self.materialize_range(0..self.meta.count as usize, 0)
+    }
+
+    /// Materializes one source-index range for the existing runtime path.
+    ///
+    /// `lod` is semantic metadata only; streamed callers retain ownership of
+    /// stable cache and GPU page identity.
+    pub fn materialize_range(&self, range: Range<usize>, lod: u16) -> Result<GaussianAsset> {
+        let tables = self.runtime_tables()?;
+        decode_gaussian_sog_range_with_tables(&self.meta, &self.streams, range, lod, &tables)
+    }
+
+    fn source_splat(&self, index: usize) -> Option<GaussianSogV2SourceSplat> {
+        if index >= self.meta.count as usize {
+            return None;
+        }
+        let means_l = self.streams.means_l.texel(index);
+        let means_u = self.streams.means_u.texel(index);
+        let scales = self.streams.scales.texel(index);
+        let quaternion = self.streams.quats.texel(index);
+        let sh0 = self.streams.sh0.texel(index);
+        let sh_label = self.streams.sh_n.as_ref().map(|(_, labels)| {
+            let label = labels.texel(index);
+            u16::from_le_bytes([label[0], label[1]])
+        });
+        Some(GaussianSogV2SourceSplat {
+            position_code: [
+                u16::from_le_bytes([means_l[0], means_u[0]]),
+                u16::from_le_bytes([means_l[1], means_u[1]]),
+                u16::from_le_bytes([means_l[2], means_u[2]]),
+            ],
+            scale_indices: [scales[0], scales[1], scales[2]],
+            quaternion,
+            sh0,
+            sh_label,
+        })
+    }
+
+    fn runtime_tables(&self) -> Result<Arc<GaussianCodebookQ16Tables>> {
+        if let Some(tables) = self.runtime_tables.get() {
+            return Ok(Arc::clone(tables));
+        }
+        let tables = build_sog_tables(&self.meta, &self.streams)?;
+        if self.runtime_tables.set(Arc::clone(&tables)).is_ok() {
+            return Ok(tables);
+        }
+        Ok(Arc::clone(self.runtime_tables.get().expect(
+            "another caller initialized the SOG runtime tables",
+        )))
+    }
+}
+
+fn decode_sog_semantic_quaternion(encoded: [u8; 4], source_index: usize) -> Result<[f32; 4]> {
+    // Keep this scalar sequence bit-for-bit aligned with the existing SOG
+    // runtime materialization in `myth_resources::gaussian_splat`.
+    let values = [
+        (f32::from(encoded[0]) / 255.0 - 0.5) * std::f32::consts::SQRT_2,
+        (f32::from(encoded[1]) / 255.0 - 0.5) * std::f32::consts::SQRT_2,
+        (f32::from(encoded[2]) / 255.0 - 0.5) * std::f32::consts::SQRT_2,
+    ];
+    let omitted = encoded[3].checked_sub(252).ok_or_else(|| {
+        format_asset_error(format!(
+            "SOG quaternion selector {} at splat {source_index} is outside 252..=255",
+            encoded[3]
+        ))
+    })? as usize;
+    if omitted > 3 {
+        return format_error(format!(
+            "SOG quaternion selector {} at splat {source_index} is outside 252..=255",
+            encoded[3]
+        ));
+    }
+    let omitted_value =
+        sqrt_f32_v1((1.0 - values.iter().map(|value| value * value).sum::<f32>()).max(0.0));
+    let mut quaternion = [0.0; 4];
+    let mut source = 0;
+    for (component, output) in quaternion.iter_mut().enumerate() {
+        if component == omitted {
+            *output = omitted_value;
+        } else {
+            *output = values[source];
+            source += 1;
+        }
+    }
+    Ok(quaternion)
 }
 
 /// Parses and validates an official SOG v2 `meta.json` document.
@@ -272,10 +1072,26 @@ pub fn load_gaussian_sog<R: Read + Seek>(reader: R) -> Result<GaussianAsset> {
     load_gaussian_sog_with_limits(reader, SogDecodeLimits::default())
 }
 
+/// Loads a bundled `.sog` archive as an opaque quantized offline source.
+///
+/// The archive and image validation contract is identical to
+/// [`load_gaussian_sog`], but the original 16-bit position codes and compact
+/// attribute channels remain available through page-bounded source views.
+pub fn load_gaussian_sog_v2_source<R: Read + Seek>(reader: R) -> Result<GaussianSogV2Source> {
+    load_gaussian_sog_source_with_limits(reader, SogDecodeLimits::default())
+}
+
 fn load_gaussian_sog_with_limits<R: Read + Seek>(
-    mut reader: R,
+    reader: R,
     limits: SogDecodeLimits,
 ) -> Result<GaussianAsset> {
+    load_gaussian_sog_source_with_limits(reader, limits)?.materialize()
+}
+
+fn load_gaussian_sog_source_with_limits<R: Read + Seek>(
+    mut reader: R,
+    limits: SogDecodeLimits,
+) -> Result<GaussianSogV2Source> {
     let archive_start = reader.stream_position().map_err(|error| {
         format_asset_error(format!("Unable to inspect SOG archive position: {error}"))
     })?;
@@ -340,7 +1156,7 @@ fn load_gaussian_sog_with_limits<R: Read + Seek>(
         streams.push((filename.to_owned(), bytes));
     }
 
-    decode_gaussian_sog_streams_with_limits(&meta, streams, limits)
+    decode_gaussian_sog_chunk_with_limits(meta, streams, limits)
 }
 
 /// Decodes bytes fetched for an unbundled SOG into compact, paged storage.
@@ -372,7 +1188,7 @@ fn decode_gaussian_sog_streams_with_limits(
 pub(crate) fn decode_gaussian_sog_chunk(
     meta: SogMeta,
     streams: Vec<(String, Vec<u8>)>,
-) -> Result<DecodedGaussianSogChunk> {
+) -> Result<GaussianSogV2Source> {
     decode_gaussian_sog_chunk_with_limits(meta, streams, SogDecodeLimits::default())
 }
 
@@ -380,14 +1196,14 @@ fn decode_gaussian_sog_chunk_with_limits(
     meta: SogMeta,
     streams: Vec<(String, Vec<u8>)>,
     limits: SogDecodeLimits,
-) -> Result<DecodedGaussianSogChunk> {
+) -> Result<GaussianSogV2Source> {
     validate_gaussian_sog_meta(&meta)?;
     let decoded = decode_gaussian_sog_images(&meta, streams, limits)?;
-    let tables = build_sog_tables(&meta, &decoded)?;
-    Ok(DecodedGaussianSogChunk {
+    Ok(GaussianSogV2Source {
         meta,
         streams: decoded,
-        tables,
+        runtime_tables: OnceLock::new(),
+        next_semantic_page: 0,
     })
 }
 
@@ -395,11 +1211,11 @@ fn decode_gaussian_sog_chunk_with_limits(
 /// metadata only; the outer Streamed SOG page key remains responsible for
 /// stable cache and GPU identity.
 pub(crate) fn decode_gaussian_sog_chunk_range(
-    chunk: &DecodedGaussianSogChunk,
+    chunk: &GaussianSogV2Source,
     range: Range<usize>,
     lod: u16,
 ) -> Result<GaussianAsset> {
-    decode_gaussian_sog_range_with_tables(&chunk.meta, &chunk.streams, range, lod, &chunk.tables)
+    chunk.materialize_range(range, lod)
 }
 
 #[cfg(test)]
@@ -417,7 +1233,7 @@ fn decode_gaussian_sog_range_with_tables(
     streams: &DecodedGaussianSogStreams,
     range: Range<usize>,
     lod: u16,
-    tables: &Arc<GaussianSogV2Tables>,
+    tables: &Arc<GaussianCodebookQ16Tables>,
 ) -> Result<GaussianAsset> {
     let count = meta.count as usize;
     if range.start > range.end || range.end > count {
@@ -469,7 +1285,7 @@ fn decode_gaussian_sog_range_with_tables(
 fn build_sog_tables(
     meta: &SogMeta,
     streams: &DecodedGaussianSogStreams,
-) -> Result<Arc<GaussianSogV2Tables>> {
+) -> Result<Arc<GaussianCodebookQ16Tables>> {
     let (sh_n_codebook, sh_centroids, palette_count) =
         if let (Some(desc), Some((centroids, _))) = (&meta.sh_n, &streams.sh_n) {
             let coefficient_count = sh_coeff_count(desc.bands)?;
@@ -496,7 +1312,7 @@ fn build_sog_tables(
             (Vec::new(), Vec::new(), 0)
         };
 
-    GaussianSogV2Tables::new(
+    GaussianCodebookQ16Tables::new(
         meta.scales.codebook.clone(),
         meta.sh0.codebook.clone(),
         sh_n_codebook,
@@ -515,7 +1331,7 @@ fn decode_gaussian_sog_page(
     page_index: usize,
     point_offset: u64,
     lod: u16,
-    tables: Arc<GaussianSogV2Tables>,
+    tables: Arc<GaussianCodebookQ16Tables>,
 ) -> Result<GaussianPage> {
     let point_count = range.end - range.start;
     let point_stride = if meta.sh_n.is_some() { 4 } else { 3 };
@@ -574,8 +1390,8 @@ fn decode_gaussian_sog_page(
     let page_id = u32::try_from(page_index)
         .map(GaussianPageId::new)
         .map_err(|_| format_asset_error("SOG page count exceeds the u32 runtime ABI"))?;
-    let encoding = GaussianSogV2Page::new(positions, point_stream, tables)
-        .map(GaussianPageEncoding::SogV2Native)
+    let encoding = GaussianCodebookQ16Page::new(positions, point_stream, tables)
+        .map(GaussianPageEncoding::CodebookQ16)
         .map_err(|error| format_asset_error(format!("Invalid SOG page {page_index}: {error}")))?;
     GaussianPage::new(page_id, point_offset, aabb_min, aabb_max, lod, encoding)
         .map_err(|error| format_asset_error(format!("Invalid SOG page {page_index}: {error}")))
@@ -608,6 +1424,14 @@ fn validate_gaussian_sog_meta(meta: &SogMeta) -> Result<()> {
     require_file_count("quats", &meta.quats.files, 1)?;
     require_file_count("sh0", &meta.sh0.files, 1)?;
     validate_codebook("scales", &meta.scales.codebook)?;
+    if !meta.scales.codebook.iter().all(|value| {
+        let scale = exp_f32_v1(*value);
+        scale.is_finite() && scale > 0.0 && (scale * scale).is_finite()
+    }) {
+        return format_error(
+            "SOG scales codebook does not expand to finite positive values with finite squares",
+        );
+    }
     validate_codebook("sh0", &meta.sh0.codebook)?;
 
     if let Some(sh_n) = &meta.sh_n {
@@ -1030,6 +1854,14 @@ fn validate_decoded_streams(meta: &SogMeta, streams: &DecodedGaussianSogStreams)
             streams.means_l.texel_count()
         ));
     }
+    for index in 0..count {
+        let selector = streams.quats.texel(index)[3];
+        if !(252..=255).contains(&selector) {
+            return format_error(format!(
+                "SOG quaternion selector {selector} at splat {index} is outside 252..=255"
+            ));
+        }
+    }
 
     match (&meta.sh_n, &streams.sh_n) {
         (None, None) => {}
@@ -1082,13 +1914,13 @@ fn decode_sog_mean(min: f64, max: f64, low: u8, high: u8) -> Result<f32> {
     let quantized = (u16::from(high) << 8) | u16::from(low);
     let normalized = f64::from(quantized) / 65_535.0;
     let log_value = min * (1.0 - normalized) + max * normalized;
-    let value = log_value.signum() * log_value.abs().exp_m1();
+    let value = decode_gaussian_codebook_q16_position_component(min, max, quantized);
     if !value.is_finite() || value < f64::from(f32::MIN) || value > f64::from(f32::MAX) {
         return format_error(format!(
             "Decoded SOG mean cannot be represented as finite f32 for log-domain value {log_value}"
         ));
     }
-    Ok(value as f32)
+    Ok(canonical_gaussian_codebook_q16_position_f32(value))
 }
 
 fn sh_coeff_count(bands: u8) -> Result<usize> {
@@ -1200,8 +2032,8 @@ mod tests {
         }
     }
 
-    fn sog_page(asset: &GaussianAsset, index: usize) -> &GaussianSogV2Page {
-        let GaussianPageEncoding::SogV2Native(page) = asset.pages()[index].encoding() else {
+    fn sog_page(asset: &GaussianAsset, index: usize) -> &GaussianCodebookQ16Page {
+        let GaussianPageEncoding::CodebookQ16(page) = asset.pages()[index].encoding() else {
             panic!("SOG loader returned a non-SOG page encoding");
         };
         page
@@ -1295,24 +2127,313 @@ mod tests {
             page.point_stream(),
             &[0, u32::from_le_bytes([128, 128, 128, 252]), 0x8000_0000]
         );
-        assert_eq!(asset.resident_source_bytes(), 2 * 256 * 4 + 24);
+        // Log-scale, decoded linear-scale, and SH0 tables are shared.
+        assert_eq!(asset.resident_source_bytes(), 3 * 256 * 4 + 24);
 
         let full = decode_gaussian_sog_streams(meta, streams).unwrap();
         assert_eq!(full.num_points(), 2);
-        assert_eq!(full.resident_source_bytes(), 2 * 256 * 4 + 2 * 24);
+        assert_eq!(full.resident_source_bytes(), 3 * 256 * 4 + 2 * 24);
     }
 
     #[test]
-    fn splits_native_storage_into_65536_point_pages() {
-        let count = DEFAULT_GAUSSIAN_PAGE_SPLATS + 1;
+    fn raw_source_codes_and_f64_bounds_match_runtime_materialization() {
+        let metadata_json = meta_json(2, true, None)
+            .replace("\"mins\": [0.0, 0.0, 0.0]", "\"mins\": [-2.0, -1.0, -0.5]")
+            .replace("\"maxs\": [0.0, 0.0, 0.0]", "\"maxs\": [2.0, 1.0, 0.5]");
+        let metadata = parse_gaussian_sog_v2_metadata(metadata_json.as_bytes()).unwrap();
+        let mut streams = basic_streams(2, 1);
+        let replacement = [
+            ("means_l.webp", vec![0x34, 0x78, 0xbc, 0xaa, 1, 2, 3, 4]),
+            ("means_u.webp", vec![0x12, 0x56, 0x9a, 0xbb, 5, 6, 7, 8]),
+            ("scales.webp", vec![9, 10, 11, 240, 12, 13, 14, 241]),
+            ("quats.webp", vec![101, 102, 103, 252, 104, 105, 106, 253]),
+            ("sh0.webp", vec![15, 16, 17, 200, 18, 19, 20, 201]),
+        ];
+        for (name, rgba) in replacement {
+            streams
+                .iter_mut()
+                .find(|(stream_name, _)| stream_name == name)
+                .unwrap()
+                .1 = encode_webp(2, 1, &rgba);
+        }
+
+        let source = decode_gaussian_sog_v2_unbundled_source(metadata, streams).unwrap();
+        assert_eq!(source.count(), 2);
+        assert!(source.runtime_tables.get().is_none());
+        assert_eq!(
+            source.means_log_min().map(f64::to_bits),
+            [-2.0_f64, -1.0, -0.5].map(f64::to_bits)
+        );
+        assert_eq!(
+            source.means_log_max().map(f64::to_bits),
+            [2.0_f64, 1.0, 0.5].map(f64::to_bits)
+        );
+        assert_eq!(
+            source.source_basis(),
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL
+        );
+        assert_eq!(
+            source.runtime_settings(),
+            GaussianAssetSettings {
+                mip_splatting: true,
+                kernel_size: 0.3,
+                appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+            }
+        );
+
+        let page = source.page(0).unwrap();
+        let first = page.get(0).unwrap();
+        assert_eq!(first.position_code(), [0x1234, 0x5678, 0x9abc]);
+        assert_eq!(first.scale_indices(), [9, 10, 11]);
+        assert_eq!(first.quaternion(), [101, 102, 103, 252]);
+        assert_eq!(first.sh0(), [15, 16, 17, 200]);
+        assert_eq!(first.sh_label(), None);
+        assert_eq!(page.splats().count(), 2);
+
+        let expected_position = source.decode_position_code(first.position_code()).unwrap();
+        assert!(source.runtime_tables.get().is_none());
+        let asset = source.materialize().unwrap();
+        assert!(source.runtime_tables.get().is_some());
+        let runtime_page = sog_page(&asset, 0);
+        assert_eq!(
+            runtime_page.positions()[0].map(f32::to_bits),
+            expected_position.map(f32::to_bits)
+        );
+        let runtime_words = &runtime_page.point_stream()[..3];
+        assert_eq!(&runtime_words[0].to_le_bytes()[..3], &first.scale_indices());
+        assert_eq!(runtime_words[1].to_le_bytes(), first.quaternion());
+        assert_eq!(runtime_words[2].to_le_bytes(), first.sh0());
+    }
+
+    #[test]
+    fn semantic_page_matches_the_existing_sog_runtime_materialization() {
+        let scale_codebook = (0..256)
+            .map(|index| (index as f32 - 128.0) / 64.0)
+            .collect::<Vec<_>>();
+        let sh0_codebook = (0..256)
+            .map(|index| index as f32 / 16.0 - 8.0)
+            .collect::<Vec<_>>();
+        let sh_n_codebook = (0..256)
+            .map(|index| index as f32 / 32.0 - 4.0)
+            .collect::<Vec<_>>();
+        let encode_codebook = |values: &[f32]| {
+            values
+                .iter()
+                .map(f32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let metadata_json = format!(
+            r#"{{
+                "version": 2,
+                "asset": {{ "generator": "myth-semantic-page-test" }},
+                "count": 2,
+                "antialias": true,
+                "means": {{
+                    "mins": [-2.0, -1.0, -0.5],
+                    "maxs": [2.0, 1.0, 0.5],
+                    "files": ["means_l.webp", "means_u.webp"]
+                }},
+                "scales": {{
+                    "codebook": [{}],
+                    "files": ["scales.webp"]
+                }},
+                "quats": {{ "files": ["quats.webp"] }},
+                "sh0": {{
+                    "codebook": [{}],
+                    "files": ["sh0.webp"]
+                }},
+                "shN": {{
+                    "count": 1,
+                    "bands": 1,
+                    "codebook": [{}],
+                    "files": ["shN_centroids.webp", "shN_labels.webp"]
+                }}
+            }}"#,
+            encode_codebook(&scale_codebook),
+            encode_codebook(&sh0_codebook),
+            encode_codebook(&sh_n_codebook),
+        );
+        let metadata = parse_gaussian_sog_v2_metadata(metadata_json.as_bytes()).unwrap();
+        let mut centroids = vec![0_u8; 192 * 4];
+        for (coefficient, rgb) in [[21, 22, 23], [24, 25, 26], [27, 28, 29]]
+            .into_iter()
+            .enumerate()
+        {
+            centroids[coefficient * 4..coefficient * 4 + 4]
+                .copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        let streams = vec![
+            (
+                "means_l.webp".into(),
+                encode_webp(2, 1, &[0x34, 0x78, 0xbc, 0, 1, 2, 3, 0]),
+            ),
+            (
+                "means_u.webp".into(),
+                encode_webp(2, 1, &[0x12, 0x56, 0x9a, 0, 5, 6, 7, 0]),
+            ),
+            (
+                "scales.webp".into(),
+                encode_webp(2, 1, &[9, 10, 11, 0, 12, 13, 14, 0]),
+            ),
+            (
+                "quats.webp".into(),
+                encode_webp(2, 1, &[101, 102, 103, 252, 104, 105, 106, 253]),
+            ),
+            (
+                "sh0.webp".into(),
+                encode_webp(2, 1, &[15, 16, 17, 200, 18, 19, 20, 201]),
+            ),
+            ("shN_centroids.webp".into(), encode_webp(192, 1, &centroids)),
+            (
+                "shN_labels.webp".into(),
+                encode_webp(2, 1, &[0, 0, 0, 255, 0, 0, 0, 255]),
+            ),
+        ];
+        let mut source = decode_gaussian_sog_v2_unbundled_source(metadata, streams).unwrap();
+
+        // Select the second splat to prove arbitrary source ranges retain a
+        // caller-defined global ordinal rather than assuming local chunk order.
+        let semantic = source.semantic_range(1..2, 41).unwrap();
+        let expected_position = [
+            decode_sog_mean(-2.0, 2.0, 1, 5).unwrap(),
+            decode_sog_mean(-1.0, 1.0, 2, 6).unwrap(),
+            decode_sog_mean(-0.5, 0.5, 3, 7).unwrap(),
+        ];
+        let expected_sh = [
+            sh0_codebook[18],
+            sh0_codebook[19],
+            sh0_codebook[20],
+            sh_n_codebook[21],
+            sh_n_codebook[22],
+            sh_n_codebook[23],
+            sh_n_codebook[24],
+            sh_n_codebook[25],
+            sh_n_codebook[26],
+            sh_n_codebook[27],
+            sh_n_codebook[28],
+            sh_n_codebook[29],
+        ];
+        assert_eq!(semantic.sh_degree(), 1);
+        assert_eq!(semantic.sh_value_count(), 12);
+        assert_eq!(semantic.first_source_ordinal(), 41);
+        assert_eq!(semantic.source_ordinal(0), Some(41));
+        assert_eq!(semantic.source_ordinal(1), None);
+        assert_eq!(
+            semantic.positions()[0].map(f32::to_bits),
+            expected_position.map(f32::to_bits)
+        );
+        assert_eq!(
+            semantic.scales()[0].map(f32::to_bits),
+            [
+                exp_f32_v1(scale_codebook[12]),
+                exp_f32_v1(scale_codebook[13]),
+                exp_f32_v1(scale_codebook[14]),
+            ]
+            .map(f32::to_bits)
+        );
+        assert_eq!(
+            semantic.opacities()[0].to_bits(),
+            (201.0_f32 / 255.0).to_bits()
+        );
+        assert_eq!(
+            semantic.splat_sh_coefficients(0).unwrap(),
+            expected_sh.as_slice()
+        );
+        assert_eq!(semantic.aabb_min(), Vec3::from_array(expected_position));
+        assert_eq!(semantic.aabb_max(), Vec3::from_array(expected_position));
+        let quaternion_length = semantic.quaternions_wxyz()[0]
+            .iter()
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt();
+        assert!((quaternion_length - 1.0).abs() <= 1e-6);
+
+        // The established runtime path intentionally rounds activated values
+        // to f16 and quaternions to smallest-three. Compare after those known
+        // runtime quantizers, proving the semantic page has the same meaning
+        // without using GaussianAsset as its decoder.
+        let runtime_asset = source.materialize_range(1..2, 0).unwrap();
+        let runtime_page = runtime_asset.pages()[0]
+            .encoding()
+            .transcode_to_myth_packed_v1()
+            .unwrap();
+        let runtime_splat = runtime_page.splats()[0];
+        assert_eq!(
+            runtime_splat.position().map(f32::to_bits),
+            semantic.positions()[0].map(f32::to_bits)
+        );
+        let (runtime_quaternion, runtime_scale, runtime_opacity) =
+            runtime_splat.runtime_components();
+        for (runtime, decoded) in runtime_quaternion
+            .into_iter()
+            .zip(semantic.quaternions_wxyz()[0])
+        {
+            assert!((runtime - decoded).abs() <= 0.002);
+        }
+        assert_eq!(
+            runtime_scale.map(f32::to_bits),
+            semantic.scales()[0].map(|value| half::f16::from_f32(value).to_f32().to_bits())
+        );
+        assert_eq!(
+            runtime_opacity.to_bits(),
+            half::f16::from_f32(semantic.opacities()[0])
+                .to_f32()
+                .to_bits()
+        );
+        let runtime_sh = runtime_page
+            .sh_table()
+            .words()
+            .iter()
+            .flat_map(|word| {
+                [
+                    half::f16::from_bits(*word as u16).to_f32(),
+                    half::f16::from_bits((*word >> 16) as u16).to_f32(),
+                ]
+            })
+            .take(semantic.sh_value_count())
+            .collect::<Vec<_>>();
+        let rounded_semantic_sh = semantic
+            .sh_coefficients()
+            .iter()
+            .copied()
+            .map(|value| half::f16::from_f32(value).to_f32())
+            .collect::<Vec<_>>();
+        assert_eq!(runtime_sh, rounded_semantic_sh);
+
+        source.seek_to_page(0).unwrap();
+        let sequential = source.next_semantic_page().unwrap().unwrap();
+        assert_eq!(sequential.len(), 2);
+        assert_eq!(sequential.first_source_ordinal(), 0);
+        assert!(source.next_semantic_page().unwrap().is_none());
+    }
+
+    #[test]
+    fn splits_native_and_raw_source_storage_with_a_non_four_splat_tail() {
+        let count = DEFAULT_GAUSSIAN_PAGE_SPLATS + 3;
         let meta =
             parse_gaussian_sog_meta(meta_json(count as u32, false, None).as_bytes()).unwrap();
         let decoded = basic_decoded_streams(count);
-        let asset = decode_gaussian_sog_range(&meta, &decoded, 0..count).unwrap();
+        let source = GaussianSogV2Source {
+            meta,
+            streams: decoded,
+            runtime_tables: OnceLock::new(),
+            next_semantic_page: 0,
+        };
+        let tail = source.page(1).unwrap();
+        assert_eq!(source.page_count(), 2);
+        assert_eq!(tail.first_splat(), DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail.splats().len(), 3);
+        assert!(tail.get(2).is_some());
+        assert!(tail.get(3).is_none());
+        assert!(source.page(2).is_none());
+
+        let asset = source.materialize().unwrap();
 
         assert_eq!(asset.pages().len(), 2);
         assert_eq!(asset.pages()[0].point_count(), DEFAULT_GAUSSIAN_PAGE_SPLATS);
-        assert_eq!(asset.pages()[1].point_count(), 1);
+        assert_eq!(asset.pages()[1].point_count(), 3);
         assert_eq!(asset.pages()[0].point_offset(), 0);
         assert_eq!(
             asset.pages()[1].point_offset(),
@@ -1323,7 +2444,7 @@ mod tests {
             sog_page(&asset, 1).tables()
         ));
 
-        let expected_bytes = 2 * 256 * 4 + count * (3 * 4 + 3 * 4);
+        let expected_bytes = 3 * 256 * 4 + count * (3 * 4 + 3 * 4);
         assert_eq!(asset.resident_source_bytes(), expected_bytes);
         assert!(asset.resident_source_bytes() < count * 32);
     }
@@ -1333,7 +2454,10 @@ mod tests {
         let meta = meta_json(2, true, None);
         let streams = basic_streams(2, 1);
         let bytes = bundle(&meta, &streams);
-        let asset = load_gaussian_sog(Cursor::new(bytes)).unwrap();
+        let source = load_gaussian_sog_v2_source(Cursor::new(bytes.clone())).unwrap();
+        assert_eq!(source.count(), 2);
+        assert_eq!(source.page_count(), 1);
+        let asset = source.materialize().unwrap();
 
         assert_eq!(asset.num_points(), 2);
         assert_eq!(asset.pages().len(), 1);
@@ -1341,6 +2465,9 @@ mod tests {
         assert!(asset.settings().mip_splatting);
         assert_eq!(asset.aabb_min(), Vec3::ZERO);
         assert_eq!(asset.aabb_max(), Vec3::ZERO);
+
+        let wrapped = load_gaussian_sog(Cursor::new(bytes)).unwrap();
+        assert_eq!(wrapped.num_points(), asset.num_points());
     }
 
     #[test]
@@ -1452,7 +2579,15 @@ mod tests {
         let raw_label = [64, 0, 77, 255];
         streams.push(("shN_labels.webp".into(), encode_webp(1, 1, &raw_label)));
 
-        let asset = decode_gaussian_sog_streams(meta, streams).unwrap();
+        let source = decode_gaussian_sog_chunk(meta, streams).unwrap();
+        assert_eq!(source.sh_degree(), 1);
+        assert_eq!(source.sh_palette_count(), 65);
+        assert_eq!(source.sh_ac_coefficient_count(), 3);
+        assert_eq!(source.sh_palette_rgb(0, 0), Some([1, 2, 3]));
+        assert_eq!(source.sh_palette_rgb(64, 2), Some([109, 110, 111]));
+        assert_eq!(source.sh_palette_rgb(65, 0), None);
+        assert_eq!(source.page(0).unwrap().get(0).unwrap().sh_label(), Some(64));
+        let asset = source.materialize().unwrap();
         let page = sog_page(&asset, 0);
         assert_eq!(asset.sh_degree(), 1);
         assert_eq!(page.point_stride_words(), 4);

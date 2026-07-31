@@ -11,6 +11,12 @@ const docsDir = path.resolve(projectRoot, 'docs')
 const localOrigin = 'https://docs.example.invalid'
 const productionOrigin = new URL(process.env.DOCS_ORIGIN ?? 'https://panxinmiao.github.io').origin
 const canonicalBase = normalizeBase(process.env.DOCS_CANONICAL_BASE ?? '/myth/')
+const externalProductionBases = (process.env.DOCS_EXTERNAL_BASES ?? '/myth-gaussian-toolchain/')
+  .split(',')
+  .map(value => value.trim())
+  .filter(Boolean)
+  .map(value => normalizeBase(value))
+  .filter(value => value !== '/' && value !== canonicalBase)
 const errors = new Set()
 
 const options = parseArguments(process.argv.slice(2))
@@ -59,6 +65,11 @@ function parseArguments(args) {
 function normalizeBase(value) {
   const withLeadingSlash = value.startsWith('/') ? value : `/${value}`
   return withLeadingSlash.endsWith('/') ? withLeadingSlash : `${withLeadingSlash}/`
+}
+
+function isExternalProductionPath(pathname) {
+  return externalProductionBases.some(prefix =>
+    pathname === prefix.slice(0, -1) || pathname.startsWith(prefix))
 }
 
 function toPosix(relativePath) {
@@ -445,6 +456,7 @@ function validateInternalUrl(page, rawUrl, validTargets, pageByTarget, forbidden
   const isGeneratedInternal = target.origin === localOrigin
   const isProductionInternal = target.origin === productionOrigin
   if (!isGeneratedInternal && !isProductionInternal) return
+  if (isProductionInternal && isExternalProductionPath(target.pathname)) return
 
   const selectedBase = isGeneratedInternal ? base : canonicalBase
   const unpacked = unpackSitePath(target.pathname, selectedBase)

@@ -1628,7 +1628,7 @@ impl<'a> FrameComposer<'a> {
         let _ = self
             .ctx
             .assets
-            .begin_gaussian_stream_demand_epoch(self.ctx.resource_manager.frame_index());
+            .begin_streamed_sog_demand_epoch(self.ctx.resource_manager.frame_index());
         #[cfg(feature = "3dgs")]
         let gaussian_snapshot = if is_high_fidelity {
             let attempt = gaussian_residency_attempt
@@ -1638,6 +1638,7 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.extracted_scene,
                 self.ctx.assets,
                 &self.ctx.camera,
+                glam::UVec2::new(self.frame_config.width, self.frame_config.height),
                 &self.ctx.wgpu_ctx.device,
                 &attempt.view(),
                 self.ctx.resource_manager.frame_index(),

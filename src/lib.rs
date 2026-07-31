@@ -58,7 +58,7 @@
 //! | `debug_view` | no | Render graph debug view targets |
 //! | `rdg_inspector` | no | Render graph inspector |
 //! | `3dgs` | no | Core 3D Gaussian Splatting support, including PLY loading |
-//! | `3dgs-full` | no | All 3DGS formats plus voxel-collision support |
+//! | `3dgs-full` | no | All 3DGS formats, voxel collision, and glTF/meshopt proxy support |
 //! | `3dgs-npz` | no | NPZ loader for 3D Gaussian Splatting (includes `3dgs`) |
 //! | `3dgs-spz` | no | SPZ v4 loader for 3D Gaussian Splatting (includes `3dgs`) |
 //! | `3dgs-sog` | no | Static and streamed PlayCanvas / SuperSplat SOG v2 support (includes `3dgs`) |
@@ -84,6 +84,10 @@ pub use myth_animation as animation;
 
 /// Asset loading – server, storage, glTF loaders.
 pub use myth_assets as assets;
+
+/// Gaussian package and stream schemas.
+#[cfg(feature = "3dgs")]
+pub use myth_gaussian as gaussian;
 
 /// Renderer internals – core, graph, pipeline.
 pub use myth_render as renderer;
@@ -137,8 +141,8 @@ pub mod math {
 pub mod render {
     pub use myth_render::graph::{FrameComposer, RenderState};
     pub use myth_render::renderer::Renderer;
-    #[cfg(feature = "3dgs-sog")]
-    pub use myth_render::settings::GaussianStreamingSettings;
+    #[cfg(feature = "3dgs")]
+    pub use myth_render::settings::GaussianLodPolicy;
     #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
     pub use myth_render::settings::GaussianVisibleWorksetDiagnostics;
     pub use myth_render::settings::{
@@ -226,10 +230,19 @@ pub mod prelude {
     #[cfg(feature = "gltf")]
     pub use myth_assets::loaders::gltf::GltfLoader;
     pub use myth_assets::{
-        AssetServer, GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle,
+        AssetFullResponsePolicy, AssetServer, GeometryHandle, ImageHandle, MaterialHandle,
+        PrefabHandle, TextureHandle,
+    };
+    #[cfg(feature = "3dgs")]
+    pub use myth_assets::{
+        GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,
+        GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
+        GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsRegionDemand,
+        MgsResourcePolicy, MythGaussianStreamPageSnapshot, MythGaussianStreamSnapshot,
+        MythGaussianStreamStats, MythGaussianStreamTransportKind, MythGaussianStreamWorkState,
     };
     #[cfg(feature = "3dgs-sog")]
-    pub use myth_assets::{GaussianStreamPolicy, GaussianStreamPolicyError};
+    pub use myth_assets::{StreamedSogResourcePolicy, StreamedSogSnapshot, StreamedSogStats};
 
     // Animation
     pub use myth_animation::{
@@ -256,8 +269,8 @@ pub mod prelude {
 
     // Renderer
     pub use myth_render::graph::FrameComposer;
-    #[cfg(feature = "3dgs-sog")]
-    pub use myth_render::settings::GaussianStreamingSettings;
+    #[cfg(feature = "3dgs")]
+    pub use myth_render::settings::GaussianLodPolicy;
     #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
     pub use myth_render::settings::GaussianVisibleWorksetDiagnostics;
     pub use myth_render::settings::{
@@ -289,8 +302,8 @@ pub use myth_app::{
 pub use myth_app::{Engine, FrameState};
 pub use myth_macros::main;
 pub use myth_render::ClusteredShadingMode;
-#[cfg(feature = "3dgs-sog")]
-pub use myth_render::GaussianStreamingSettings;
+#[cfg(feature = "3dgs")]
+pub use myth_render::GaussianLodPolicy;
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
 pub use myth_render::GaussianVisibleWorksetDiagnostics;
 #[cfg(feature = "3dgs")]
@@ -319,11 +332,29 @@ pub use myth_scene::{
 
 // Resources
 #[cfg(feature = "3dgs")]
+pub use myth_gaussian::package::{
+    GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE, GAUSSIAN_PACKAGE_FILE_SUFFIX, GAUSSIAN_PACKAGE_KIND,
+    GAUSSIAN_PACKAGE_MAX_ATTACHMENTS, GAUSSIAN_PACKAGE_MAX_COMPANIONS,
+    GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, GAUSSIAN_PACKAGE_MAX_RESOURCES,
+    GAUSSIAN_PACKAGE_MAX_VIEWS, GAUSSIAN_PACKAGE_SCHEMA_VERSION,
+    GAUSSIAN_PACKAGE_VIEW_HANDOFF_FILE_SUFFIX, GAUSSIAN_PACKAGE_VIEW_HANDOFF_KIND,
+    GAUSSIAN_PACKAGE_VIEW_HANDOFF_MAX_DOCUMENT_BYTES, GAUSSIAN_PACKAGE_VIEW_HANDOFF_SCHEMA_VERSION,
+    GAUSSIAN_VISUAL_BUILD_KEY_PROFILE, GaussianContentFormat, GaussianPackage,
+    GaussianPackageAttachment, GaussianPackageAttachmentKind, GaussianPackageBuildKey,
+    GaussianPackageCompanion, GaussianPackageCompanionFormat, GaussianPackageCompanionKind,
+    GaussianPackageContent, GaussianPackageDecoderOptions, GaussianPackageDigest,
+    GaussianPackageDigestAlgorithm, GaussianPackageError, GaussianPackageErrorCode,
+    GaussianPackageProjection, GaussianPackageProvenance, GaussianPackageResource,
+    GaussianPackageTransform, GaussianPackageView, GaussianPackageViewHandoff,
+    GaussianSpzUntaggedSourceFrame, GaussianStreamedSogCompatibility, GaussianVisualBuildKey,
+    parse_gaussian_package, parse_gaussian_package_view_handoff,
+};
+#[cfg(feature = "3dgs")]
 pub use myth_resources::gaussian_splat::{
     GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings, GaussianCloud,
-    GaussianDataError, GaussianLegacyPage, GaussianPackedV1Page, GaussianPackedV1Splat,
-    GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable, GaussianSogV2Page,
-    GaussianSogV2Tables, GaussianSourceBasis,
+    GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianDataError, GaussianPackedV1Builder,
+    GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
+    GaussianPageId, GaussianShTable, GaussianSourceBasis,
 };
 pub use myth_resources::primitives::{
     ConeOptions, CylinderOptions, PlaneOptions, SphereOptions, TorusOptions, create_box,
@@ -379,13 +410,21 @@ pub use myth_assets::loaders::spz::{
 };
 #[cfg(feature = "3dgs-voxel")]
 pub use myth_assets::loaders::{decode_voxel_collision, decode_voxel_collision_archive};
-pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
 pub use myth_assets::{
-    AssetSource, ColorSpace, GaussianAssetHandle, GaussianCloudHandle, ResolveGeometry,
+    AssetFullResponsePolicy, AssetSource, ColorSpace, GaussianAssetHandle, ResolveGeometry,
     ResolveMaterial, SceneExt,
 };
+pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
+#[cfg(feature = "3dgs")]
+pub use myth_assets::{
+    GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,
+    GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
+    GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsRegionDemand,
+    MgsResourcePolicy, MythGaussianStreamPageSnapshot, MythGaussianStreamSnapshot,
+    MythGaussianStreamStats, MythGaussianStreamTransportKind, MythGaussianStreamWorkState,
+};
 #[cfg(feature = "3dgs-sog")]
-pub use myth_assets::{GaussianStreamPolicy, GaussianStreamPolicyError};
+pub use myth_assets::{StreamedSogResourcePolicy, StreamedSogSnapshot, StreamedSogStats};
 #[cfg(all(feature = "3dgs-spz", not(target_arch = "wasm32")))]
 pub use myth_assets::{load_gaussian_spz_from_source, load_gaussian_spz_from_source_with_options};
 #[cfg(feature = "3dgs-spz")]

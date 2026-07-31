@@ -2,10 +2,8 @@
 
 use std::fmt;
 
-#[cfg(feature = "3dgs-sog")]
-use myth_assets::GaussianStreamPolicy;
-#[cfg(feature = "3dgs-sog")]
-use myth_render::settings::GaussianStreamingSettings;
+use myth_assets::GaussianStreamingResourcePolicy;
+use myth_render::settings::GaussianLodPolicy;
 use myth_render::settings::{GaussianResidencyPolicy, GaussianWorksetPolicy};
 
 /// Coherent resource and quality presets for the Gaussian runtime.
@@ -19,7 +17,7 @@ use myth_render::settings::{GaussianResidencyPolicy, GaussianWorksetPolicy};
 pub enum GaussianRuntimePreset {
     /// Favors bounded memory use and lower upload/request pressure.
     Performance,
-    /// Uses the platform-specific defaults of every Gaussian policy.
+    /// Uses platform-specific defaults while retaining transport safety choices.
     #[default]
     Balanced,
     /// Favors a larger resident set and higher streamed LODs.
@@ -37,8 +35,13 @@ impl fmt::Display for GaussianRuntimePreset {
 }
 
 impl GaussianRuntimePreset {
-    pub(crate) fn resolve(self) -> GaussianRuntimePolicies {
+    pub(crate) fn resolve(
+        self,
+        current_resources: GaussianStreamingResourcePolicy,
+    ) -> GaussianRuntimePolicies {
         let mut policies = GaussianRuntimePolicies::default();
+        policies.resources.mgs.packed_full_response_policy =
+            current_resources.mgs.packed_full_response_policy;
         match self {
             Self::Performance => {
                 policies.residency.gpu_source_budget_bytes =
@@ -47,14 +50,20 @@ impl GaussianRuntimePreset {
                     (policies.residency.upload_budget_bytes_per_frame / 2).max(1);
                 policies.workset.max_active_splats =
                     (policies.workset.max_active_splats / 2).max(1);
+                policies.lod.target_error_pixels *= 4.0 / 3.0;
+                policies.lod.fallback_lod_base_distance *= 0.75;
+                policies.lod.fallback_lod_multiplier *= 0.75;
+                policies.lod.scene_splat_budget = u64::from(policies.workset.max_active_splats);
+                policies.resources.mgs.cpu_cache_budget_bytes =
+                    (policies.resources.mgs.cpu_cache_budget_bytes / 2).max(1);
                 #[cfg(feature = "3dgs-sog")]
                 {
-                    policies.streaming.lod_base_distance *= 0.75;
-                    policies.streaming.lod_multiplier *= 0.75;
-                    policies.streaming.scene_splat_budget =
-                        u64::from(policies.workset.max_active_splats);
-                    policies.asset_stream.cpu_cache_budget_bytes /= 2;
-                    policies.asset_stream.max_concurrent_chunk_requests = 1;
+                    policies.resources.streamed_sog.cpu_cache_budget_bytes =
+                        (policies.resources.streamed_sog.cpu_cache_budget_bytes / 2).max(1);
+                    policies
+                        .resources
+                        .streamed_sog
+                        .max_concurrent_chunk_requests = 1;
                 }
             }
             Self::Balanced => {}
@@ -67,15 +76,25 @@ impl GaussianRuntimePreset {
                     .saturating_mul(2);
                 policies.workset.max_active_splats =
                     policies.workset.max_active_splats.saturating_mul(2);
+                policies.lod.target_error_pixels *= 2.0 / 3.0;
+                policies.lod.fallback_lod_base_distance *= 1.5;
+                policies.lod.fallback_lod_multiplier *= 1.5;
+                policies.resources.mgs.cpu_cache_budget_bytes = policies
+                    .resources
+                    .mgs
+                    .cpu_cache_budget_bytes
+                    .saturating_mul(2);
                 #[cfg(feature = "3dgs-sog")]
                 {
-                    policies.streaming.lod_base_distance *= 1.5;
-                    policies.streaming.lod_multiplier *= 1.5;
-                    policies.asset_stream.cpu_cache_budget_bytes = policies
-                        .asset_stream
+                    policies.resources.streamed_sog.cpu_cache_budget_bytes = policies
+                        .resources
+                        .streamed_sog
                         .cpu_cache_budget_bytes
                         .saturating_mul(2);
-                    policies.asset_stream.max_concurrent_chunk_requests = 4;
+                    policies
+                        .resources
+                        .streamed_sog
+                        .max_concurrent_chunk_requests = 4;
                 }
             }
         }
@@ -87,10 +106,8 @@ impl GaussianRuntimePreset {
 pub(crate) struct GaussianRuntimePolicies {
     pub(crate) residency: GaussianResidencyPolicy,
     pub(crate) workset: GaussianWorksetPolicy,
-    #[cfg(feature = "3dgs-sog")]
-    pub(crate) streaming: GaussianStreamingSettings,
-    #[cfg(feature = "3dgs-sog")]
-    pub(crate) asset_stream: GaussianStreamPolicy,
+    pub(crate) lod: GaussianLodPolicy,
+    pub(crate) resources: GaussianStreamingResourcePolicy,
 }
 
 #[cfg(test)]
@@ -99,17 +116,26 @@ mod tests {
 
     #[test]
     fn preset_mapping_preserves_defaults_and_monotonic_resource_quality() {
-        let performance = GaussianRuntimePreset::Performance.resolve();
-        let balanced = GaussianRuntimePreset::Balanced.resolve();
-        let quality = GaussianRuntimePreset::Quality.resolve();
+        use std::num::NonZeroU64;
+
+        use myth_assets::AssetFullResponsePolicy;
+
+        let mut current_resources = GaussianStreamingResourcePolicy::default();
+        current_resources.mgs.packed_full_response_policy =
+            AssetFullResponsePolicy::AcceptBounded {
+                max_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
+            };
+        let performance = GaussianRuntimePreset::Performance.resolve(current_resources);
+        let balanced = GaussianRuntimePreset::Balanced.resolve(current_resources);
+        let quality = GaussianRuntimePreset::Quality.resolve(current_resources);
 
         assert_eq!(balanced.residency, GaussianResidencyPolicy::default());
         assert_eq!(balanced.workset, GaussianWorksetPolicy::default());
-        #[cfg(feature = "3dgs-sog")]
-        {
-            assert_eq!(balanced.streaming, GaussianStreamingSettings::default());
-            assert_eq!(balanced.asset_stream, GaussianStreamPolicy::default());
-        }
+        assert_eq!(balanced.lod, GaussianLodPolicy::default());
+        assert_eq!(
+            balanced.resources.mgs.packed_full_response_policy,
+            current_resources.mgs.packed_full_response_policy
+        );
 
         assert!(
             performance.residency.gpu_source_budget_bytes
@@ -127,31 +153,57 @@ mod tests {
             performance.workset.max_active_splats < balanced.workset.max_active_splats
                 && balanced.workset.max_active_splats < quality.workset.max_active_splats
         );
+        assert!(
+            performance.lod.target_error_pixels > balanced.lod.target_error_pixels
+                && balanced.lod.target_error_pixels > quality.lod.target_error_pixels
+                && performance.lod.fallback_lod_base_distance
+                    < balanced.lod.fallback_lod_base_distance
+                && balanced.lod.fallback_lod_base_distance < quality.lod.fallback_lod_base_distance
+                && performance.lod.fallback_lod_multiplier < balanced.lod.fallback_lod_multiplier
+                && balanced.lod.fallback_lod_multiplier < quality.lod.fallback_lod_multiplier
+        );
+        assert_eq!(
+            performance.lod.scene_splat_budget,
+            u64::from(performance.workset.max_active_splats)
+        );
+        assert_eq!(balanced.lod.scene_splat_budget, 0);
+        assert_eq!(quality.lod.scene_splat_budget, 0);
+        assert!(
+            performance.resources.mgs.cpu_cache_budget_bytes
+                < balanced.resources.mgs.cpu_cache_budget_bytes
+                && balanced.resources.mgs.cpu_cache_budget_bytes
+                    < quality.resources.mgs.cpu_cache_budget_bytes
+        );
+        assert_eq!(
+            performance.resources.mgs.packed_full_response_policy,
+            current_resources.mgs.packed_full_response_policy
+        );
+        assert_eq!(
+            quality.resources.mgs.packed_full_response_policy,
+            current_resources.mgs.packed_full_response_policy
+        );
         #[cfg(feature = "3dgs-sog")]
         {
             assert!(
-                performance.streaming.lod_base_distance < balanced.streaming.lod_base_distance
-                    && balanced.streaming.lod_base_distance < quality.streaming.lod_base_distance
-                    && performance.streaming.lod_multiplier < balanced.streaming.lod_multiplier
-                    && balanced.streaming.lod_multiplier < quality.streaming.lod_multiplier
-            );
-            assert_eq!(
-                performance.streaming.scene_splat_budget,
-                u64::from(performance.workset.max_active_splats)
-            );
-            assert_eq!(balanced.streaming.scene_splat_budget, 0);
-            assert_eq!(quality.streaming.scene_splat_budget, 0);
-            assert!(
-                performance.asset_stream.cpu_cache_budget_bytes
-                    < balanced.asset_stream.cpu_cache_budget_bytes
-                    && balanced.asset_stream.cpu_cache_budget_bytes
-                        < quality.asset_stream.cpu_cache_budget_bytes
+                performance.resources.streamed_sog.cpu_cache_budget_bytes
+                    < balanced.resources.streamed_sog.cpu_cache_budget_bytes
+                    && balanced.resources.streamed_sog.cpu_cache_budget_bytes
+                        < quality.resources.streamed_sog.cpu_cache_budget_bytes
             );
             assert!(
-                performance.asset_stream.max_concurrent_chunk_requests
-                    < balanced.asset_stream.max_concurrent_chunk_requests
-                    && balanced.asset_stream.max_concurrent_chunk_requests
-                        < quality.asset_stream.max_concurrent_chunk_requests
+                performance
+                    .resources
+                    .streamed_sog
+                    .max_concurrent_chunk_requests
+                    < balanced
+                        .resources
+                        .streamed_sog
+                        .max_concurrent_chunk_requests
+                    && balanced
+                        .resources
+                        .streamed_sog
+                        .max_concurrent_chunk_requests
+                        < quality.resources.streamed_sog.max_concurrent_chunk_requests
             );
         }
     }

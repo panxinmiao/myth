@@ -4,7 +4,8 @@
 //! live here instead of being folded into the static [`GaussianAsset`] model.
 //! Chunk offsets are splat indices inside standard unbundled SOG images; they
 //! are deliberately not treated as HTTP byte ranges. The optional environment
-//! may additionally use the official bounded `.sog` archive layout.
+//! normally uses unbundled SOG; legacy bounded `.sog` archives require the
+//! explicit PlayCanvas compatibility policy.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -22,27 +23,24 @@ use web_time::Instant;
 use flume::{Receiver, Sender};
 use futures::StreamExt as _;
 use myth_core::{AssetError, Error, Result};
-use myth_resources::GaussianCloudHandle;
+use myth_resources::GaussianAssetHandle;
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianPage,
     GaussianSourceBasis, GaussianSourcePageKey,
 };
 use parking_lot::Mutex;
 
-use crate::io::{AssetReadCancellation, AssetReaderVariant};
+use crate::io::AssetReadCancellation;
 use crate::loaders::sog::{
     self, SogMeta, decode_gaussian_sog_chunk, decode_gaussian_sog_chunk_range,
     parse_gaussian_sog_meta,
 };
 use crate::loaders::streamed_sog::{
-    StreamedSogChunkId, StreamedSogEnvironmentKind, StreamedSogManifest, StreamedSogRange,
-    StreamedSogRangeId, parse_streamed_sog_manifest,
+    MAX_STREAMED_SOG_MANIFEST_BYTES, StreamedSogChunkId, StreamedSogCompatibility,
+    StreamedSogEnvironmentKind, StreamedSogManifest, StreamedSogRange, StreamedSogRangeId,
+    parse_streamed_sog_manifest,
 };
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const MAX_STREAMED_SOG_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
-#[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_STREAMED_SOG_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+use crate::package::AssetResourceResolver;
 
 const MAX_CONFIGURED_CHUNK_REQUESTS: u32 = 32;
 const MAX_CHUNK_RETRIES: u8 = 2;
@@ -52,6 +50,12 @@ const RETRY_RECOVERY_UPDATES: u64 = 300;
 const ENVIRONMENT_PAGE_NAMESPACE: u64 = 1 << 62;
 
 static NEXT_STREAM_SOURCE_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GaussianStreamCompatibilityPolicy {
+    FormalV1,
+    PlayCanvas,
+}
 
 /// Runtime resource policy for out-of-core Streamed SOG sources.
 ///
@@ -64,8 +68,7 @@ static NEXT_STREAM_SOURCE_IDENTITY: AtomicU64 = AtomicU64::new(1);
 ///
 /// [`AssetServer`]: crate::AssetServer
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct GaussianStreamPolicy {
+pub(crate) struct GaussianStreamPolicy {
     /// Soft global CPU budget for decoded Streamed SOG chunks.
     ///
     /// A zero budget retains only chunks that are currently protected by
@@ -103,12 +106,12 @@ impl Default for GaussianStreamPolicy {
 
 /// Invalid [`GaussianStreamPolicy`] supplied at runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GaussianStreamPolicyError {
+pub(crate) struct GaussianStreamPolicyError {
     message: String,
 }
 
 impl GaussianStreamPolicyError {
-    fn validate(policy: GaussianStreamPolicy) -> std::result::Result<(), Self> {
+    pub(crate) fn validate(policy: GaussianStreamPolicy) -> std::result::Result<(), Self> {
         if !(1..=MAX_CONFIGURED_CHUNK_REQUESTS).contains(&policy.max_concurrent_chunk_requests) {
             return Err(Self {
                 message: format!(
@@ -532,7 +535,7 @@ struct SourceState {
     identity: GaussianStreamSourceIdentity,
     generation: u64,
     source: String,
-    reader: AssetReaderVariant,
+    reader: AssetResourceResolver,
     phase: SourcePhase,
     manifest_cancellation: Option<AssetReadCancellation>,
     manifest: Option<Arc<StreamedSogManifest>>,
@@ -640,7 +643,7 @@ struct ManagerState {
     policy: GaussianStreamPolicy,
     demand_epoch: Option<u64>,
     storage_epoch: Option<u64>,
-    sources: HashMap<GaussianCloudHandle, SourceState>,
+    sources: HashMap<GaussianAssetHandle, SourceState>,
     // Physical jobs remain here until their completion is drained, even when
     // their logical request generation has already been cancelled. Keeping a
     // bounded amount of that cancellation grace lets the current view make
@@ -655,22 +658,23 @@ pub(crate) struct GaussianStreamManager {
 }
 
 pub(crate) struct ManifestJob {
-    handle: GaussianCloudHandle,
+    handle: GaussianAssetHandle,
     identity: GaussianStreamSourceIdentity,
     generation: u64,
-    reader: AssetReaderVariant,
+    reader: AssetResourceResolver,
+    compatibility: GaussianStreamCompatibilityPolicy,
     filename: String,
     cancellation: AssetReadCancellation,
 }
 
 pub(crate) struct ChunkJob {
-    handle: GaussianCloudHandle,
+    handle: GaussianAssetHandle,
     identity: GaussianStreamSourceIdentity,
     generation: u64,
     request_id: u64,
     request_generation: u64,
     key: ChunkKey,
-    reader: AssetReaderVariant,
+    reader: AssetResourceResolver,
     descriptor: ChunkDescriptor,
     cancellation: AssetReadCancellation,
 }
@@ -682,13 +686,13 @@ pub(crate) struct ChunkFailure {
 
 pub(crate) enum Completion {
     Manifest {
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
         identity: GaussianStreamSourceIdentity,
         generation: u64,
         result: std::result::Result<StreamedSogManifest, String>,
     },
     Chunk {
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
         identity: GaussianStreamSourceIdentity,
         generation: u64,
         request_id: u64,
@@ -700,13 +704,13 @@ pub(crate) enum Completion {
 }
 
 pub(crate) struct GaussianStreamSettlement {
-    pub(crate) handle: GaussianCloudHandle,
+    pub(crate) handle: GaussianAssetHandle,
     pub(crate) source: String,
     pub(crate) result: std::result::Result<GaussianAsset, String>,
 }
 
 pub(crate) struct GaussianStreamTrackedSource {
-    pub(crate) handle: GaussianCloudHandle,
+    pub(crate) handle: GaussianAssetHandle,
     pub(crate) top_settled: bool,
     pub(crate) metadata_source_identity: Option<u64>,
 }
@@ -736,10 +740,11 @@ impl GaussianStreamManager {
 
     pub(crate) fn begin_source(
         &self,
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
         source: String,
-        reader: AssetReaderVariant,
+        reader: AssetResourceResolver,
         filename: String,
+        compatibility: GaussianStreamCompatibilityPolicy,
     ) -> ManifestJob {
         let identity = GaussianStreamSourceIdentity(
             NEXT_STREAM_SOURCE_IDENTITY
@@ -779,6 +784,7 @@ impl GaussianStreamManager {
             generation: 1,
             reader,
             filename,
+            compatibility,
             cancellation,
         }
     }
@@ -800,7 +806,7 @@ impl GaussianStreamManager {
         Ok(())
     }
 
-    pub(crate) fn snapshot(&self, handle: GaussianCloudHandle) -> Option<GaussianStreamSnapshot> {
+    pub(crate) fn snapshot(&self, handle: GaussianAssetHandle) -> Option<GaussianStreamSnapshot> {
         let mut state = self.state.lock();
         let source = state.sources.get_mut(&handle)?;
         let manifest = Arc::clone(source.manifest.as_ref()?);
@@ -837,7 +843,7 @@ impl GaussianStreamManager {
     }
 
     /// Cancels and drops sources whose top-level storage slots were removed or replaced.
-    pub(crate) fn prune_sources(&self, handles: &[GaussianCloudHandle]) -> usize {
+    pub(crate) fn prune_sources(&self, handles: &[GaussianAssetHandle]) -> usize {
         let mut state = self.state.lock();
         let mut unsettled = 0;
         for handle in handles {
@@ -897,7 +903,7 @@ impl GaussianStreamManager {
 
     pub(crate) fn submit_demands(
         &self,
-        handle: GaussianCloudHandle,
+        handle: GaussianAssetHandle,
         epoch: u64,
         demands: &[GaussianStreamLodDemand],
     ) -> bool {
@@ -1364,7 +1370,7 @@ fn build_streaming_metadata(source: &SourceState) -> std::result::Result<Gaussia
 
 fn settle_source(
     source: &mut SourceState,
-    handle: GaussianCloudHandle,
+    handle: GaussianAssetHandle,
     result: std::result::Result<GaussianAsset, String>,
     settlements: &mut Vec<GaussianStreamSettlement>,
 ) {
@@ -1470,7 +1476,7 @@ fn evict_cache(state: &mut ManagerState, now: u64) {
 
 #[derive(Clone, Copy)]
 struct Candidate {
-    handle: GaussianCloudHandle,
+    handle: GaussianAssetHandle,
     identity: GaussianStreamSourceIdentity,
     key: ChunkKey,
     bootstrap: bool,
@@ -1573,6 +1579,10 @@ pub(crate) async fn run_manifest_job(job: ManifestJob, tx: Sender<Completion>) {
         )
         .await
         .and_then(|bytes| parse_streamed_sog_manifest(&bytes))
+        .and_then(|manifest| {
+            validate_manifest_compatibility(&manifest, job.compatibility)?;
+            Ok(manifest)
+        })
         .map_err(|error| error.to_string());
     let _ = tx.send(Completion::Manifest {
         handle: job.handle,
@@ -1580,6 +1590,30 @@ pub(crate) async fn run_manifest_job(job: ManifestJob, tx: Sender<Completion>) {
         generation: job.generation,
         result,
     });
+}
+
+fn validate_manifest_compatibility(
+    manifest: &StreamedSogManifest,
+    policy: GaussianStreamCompatibilityPolicy,
+) -> Result<()> {
+    if policy == GaussianStreamCompatibilityPolicy::FormalV1
+        && manifest.compatibility() != StreamedSogCompatibility::FormalV1
+    {
+        return Err(Error::Asset(AssetError::Format(
+            "Gaussian package requires formal Streamed SOG v1; pre-release manifests need the \
+             explicit PlayCanvas compatibility policy"
+                .to_string(),
+        )));
+    }
+    if policy == GaussianStreamCompatibilityPolicy::FormalV1
+        && manifest.environment_kind() == Some(StreamedSogEnvironmentKind::Bundled)
+    {
+        return Err(Error::Asset(AssetError::Format(
+            "Gaussian package formal Streamed SOG v1 requires an unbundled environment meta.json"
+                .to_string(),
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) async fn run_chunk_job(job: ChunkJob, tx: Sender<Completion>) {
@@ -1723,7 +1757,7 @@ impl FetchedSogChunk {
 }
 
 async fn fetch_sog_chunk(
-    root_reader: &AssetReaderVariant,
+    root_reader: &AssetResourceResolver,
     descriptor: &ChunkDescriptor,
     cancellation: AssetReadCancellation,
 ) -> Result<FetchedSogChunk> {
@@ -1749,7 +1783,7 @@ async fn fetch_sog_chunk(
 }
 
 async fn fetch_unbundled_sog(
-    root_reader: &AssetReaderVariant,
+    root_reader: &AssetResourceResolver,
     metadata_path: &str,
     cancellation: AssetReadCancellation,
 ) -> Result<FetchedSogChunk> {
@@ -2000,6 +2034,7 @@ mod tests {
     use glam::Vec3;
 
     use crate::AssetServer;
+    use crate::io::AssetReaderVariant;
     use crate::storage::AssetStorage;
 
     use super::*;
@@ -2060,7 +2095,6 @@ mod tests {
             "count": 16,
             "counts": [16],
             "lodLevels": 1,
-            "environment": null,
             "filenames": ["chunks/coarse/meta.json"],
             "tree": {
                 "bound": { "min": [-1, 0, -2], "max": [2, 0, 1] },
@@ -2083,18 +2117,18 @@ mod tests {
     fn set_fixture_environment(fixture: &FixtureDirectory, environment: &str) {
         let manifest_path = fixture.0.join("lod-meta.json");
         let manifest = std::fs::read_to_string(&manifest_path).unwrap().replacen(
-            "\"environment\": null",
-            &format!("\"environment\": \"{environment}\""),
+            "\"filenames\":",
+            &format!("\"environment\": \"{environment}\",\n            \"filenames\":"),
             1,
         );
         std::fs::write(manifest_path, manifest).unwrap();
     }
 
-    fn wait_for_stream(assets: &AssetServer, handle: GaussianCloudHandle) {
+    fn wait_for_stream(assets: &AssetServer, handle: GaussianAssetHandle) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !assets.gaussian_clouds.is_loaded(handle) {
+        while !assets.gaussian_assets.is_loaded(handle) {
             assets.process_loading_events();
-            if let Some(error) = assets.gaussian_clouds.get_error(handle) {
+            if let Some(error) = assets.gaussian_assets.get_error(handle) {
                 panic!("Streamed SOG fixture failed: {error}");
             }
             assert!(Instant::now() < deadline, "Streamed SOG fixture timed out");
@@ -2115,12 +2149,12 @@ mod tests {
         let handle = assets.load_gaussian_sog(source);
         wait_for_stream(&assets, handle);
 
-        let metadata = assets.gaussian_clouds.get(handle).unwrap();
+        let metadata = assets.gaussian_assets.get(handle).unwrap();
         assert!(metadata.is_streaming_metadata());
         assert_eq!(metadata.num_points(), 16);
         assert!(metadata.pages().is_empty());
 
-        let snapshot = assets.gaussian_stream_snapshot(handle).unwrap();
+        let snapshot = assets.streamed_sog_snapshot(handle).unwrap();
         assert!(snapshot.coarse_ready());
         assert_eq!(snapshot.source_identity(), metadata.source_identity());
         let first_range = snapshot.manifest().leaves()[0].lod(0).unwrap();
@@ -2142,9 +2176,9 @@ mod tests {
         assert_eq!((second_page.source_start(), second_page.count()), (8, 8));
         assert!(first_page.key().streamed_key().is_some());
 
-        assets.gaussian_clouds.remove(handle).unwrap();
+        assets.gaussian_assets.remove(handle).unwrap();
         assets.process_loading_events();
-        assert!(assets.gaussian_stream_snapshot(handle).is_none());
+        assert!(assets.streamed_sog_snapshot(handle).is_none());
         let reloaded = assets.load_gaussian_sog(
             fixture
                 .0
@@ -2154,7 +2188,7 @@ mod tests {
         );
         assert_ne!(reloaded, handle);
         wait_for_stream(&assets, reloaded);
-        assert!(assets.gaussian_stream_snapshot(reloaded).is_some());
+        assert!(assets.streamed_sog_snapshot(reloaded).is_some());
 
         let pending_assets = AssetServer::new();
         let pending = pending_assets.load_gaussian_sog(
@@ -2166,12 +2200,12 @@ mod tests {
         );
         assert_eq!(pending_assets.loading_progress().pending, 1);
         pending_assets
-            .gaussian_clouds
+            .gaussian_assets
             .mark_failed(pending, "external replacement".to_string());
         pending_assets.process_loading_events();
         assert_eq!(pending_assets.loading_progress().pending, 0);
         assert_eq!(pending_assets.loading_progress().completed, 1);
-        assert!(pending_assets.gaussian_stream_snapshot(pending).is_none());
+        assert!(pending_assets.streamed_sog_snapshot(pending).is_none());
     }
 
     #[test]
@@ -2192,10 +2226,10 @@ mod tests {
         );
         wait_for_stream(&assets, handle);
 
-        let metadata = assets.gaussian_clouds.get(handle).unwrap();
+        let metadata = assets.gaussian_assets.get(handle).unwrap();
         assert!(metadata.is_streaming_metadata());
         assert_eq!(metadata.num_points(), 16);
-        let snapshot = assets.gaussian_stream_snapshot(handle).unwrap();
+        let snapshot = assets.streamed_sog_snapshot(handle).unwrap();
         assert!(snapshot.coarse_ready());
         assert_eq!(
             snapshot.manifest().environment(),
@@ -2227,9 +2261,9 @@ mod tests {
         );
         wait_for_stream(&assets, handle);
 
-        let metadata = assets.gaussian_clouds.get(handle).unwrap();
+        let metadata = assets.gaussian_assets.get(handle).unwrap();
         assert_eq!(metadata.num_points(), 16);
-        let snapshot = assets.gaussian_stream_snapshot(handle).unwrap();
+        let snapshot = assets.streamed_sog_snapshot(handle).unwrap();
         assert_eq!(
             snapshot.manifest().environment(),
             Some("chunks/coarse/meta.json")
@@ -2248,7 +2282,6 @@ mod tests {
                 "count": 36,
                 "counts": [30, 6],
                 "lodLevels": 2,
-                "environment": null,
                 "filenames": [
                     "coarse/a/meta.json",
                     "coarse/b/meta.json",
@@ -2364,7 +2397,7 @@ mod tests {
 
     #[test]
     fn cancelled_requests_yield_logical_capacity_without_exceeding_physical_cap() {
-        let storage = AssetStorage::<GaussianCloudHandle, GaussianAsset>::new();
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
         let handle = storage.reserve();
         let manager = GaussianStreamManager::new();
         manager
@@ -2374,9 +2407,14 @@ mod tests {
             })
             .unwrap();
         let source = String::from(r"C:\virtual\lod-meta.json");
-        let reader = AssetReaderVariant::new(&source).unwrap();
-        let manifest_job =
-            manager.begin_source(handle, source, reader, "lod-meta.json".to_string());
+        let reader = AssetResourceResolver::unrestricted(AssetReaderVariant::new(&source).unwrap());
+        let manifest_job = manager.begin_source(
+            handle,
+            source,
+            reader,
+            "lod-meta.json".to_string(),
+            GaussianStreamCompatibilityPolicy::PlayCanvas,
+        );
         manager
             .sender()
             .send(Completion::Manifest {
@@ -2441,13 +2479,18 @@ mod tests {
 
     #[test]
     fn demand_epochs_publish_only_current_generation_work_and_telemetry() {
-        let storage = AssetStorage::<GaussianCloudHandle, GaussianAsset>::new();
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
         let handle = storage.reserve();
         let manager = GaussianStreamManager::new();
         let source = String::from(r"C:\virtual\lod-meta.json");
-        let reader = AssetReaderVariant::new(&source).unwrap();
-        let manifest_job =
-            manager.begin_source(handle, source, reader, "lod-meta.json".to_string());
+        let reader = AssetResourceResolver::unrestricted(AssetReaderVariant::new(&source).unwrap());
+        let manifest_job = manager.begin_source(
+            handle,
+            source,
+            reader,
+            "lod-meta.json".to_string(),
+            GaussianStreamCompatibilityPolicy::PlayCanvas,
+        );
         manager
             .sender()
             .send(Completion::Manifest {

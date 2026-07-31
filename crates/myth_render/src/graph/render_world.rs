@@ -1726,7 +1726,7 @@ fn gaussian_instance(
     let node = scene.nodes.get(node_handle)?;
     Some(ExtractedGaussianInstance {
         node_handle,
-        cloud_handle: instance.cloud,
+        asset_handle: instance.asset,
         presentation: instance.presentation,
         lod_constraint: instance.lod_constraint,
         visible: node.visible,

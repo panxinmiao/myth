@@ -16,6 +16,10 @@ use myth_dev_utils::FpsCounter;
 mod gaussian_quality;
 
 #[cfg(not(target_arch = "wasm32"))]
+use myth::assets::asset_source_for_log;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Read as _;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
@@ -39,8 +43,12 @@ const PROBE_TIMEOUT_SECS_ENV: &str = "MYTH_GAUSSIAN_PROBE_TIMEOUT_SECS";
 const PROBE_INSTANCES_ENV: &str = "MYTH_GAUSSIAN_PROBE_INSTANCES";
 #[cfg(not(target_arch = "wasm32"))]
 const PROBE_GPU_SYNC_FRAMES_ENV: &str = "MYTH_GAUSSIAN_PROBE_GPU_SYNC_FRAMES";
+#[cfg(not(target_arch = "wasm32"))]
+const PROBE_CAMERA_PATH_ENV: &str = "MYTH_GAUSSIAN_PROBE_CAMERA_PATH";
 #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
 const PROBE_VISIBLE_STATS_ENV: &str = "MYTH_GAUSSIAN_PROBE_VISIBLE_STATS";
+#[cfg(not(target_arch = "wasm32"))]
+const PACKAGE_PROBE_ENV: &str = "MYTH_GAUSSIAN_PACKAGE";
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_PROBE_WARMUP_FRAMES: usize = 120;
 #[cfg(not(target_arch = "wasm32"))]
@@ -55,6 +63,12 @@ const PROBE_STATIC_SETTLE_STABLE_FRAMES: usize = 2;
 const PROBE_STREAM_SETTLE_STABLE_FRAMES: usize = 12;
 #[cfg(not(target_arch = "wasm32"))]
 const PROBE_NEAR_DISTANCE_SCALE: f32 = 1.3;
+#[cfg(not(target_arch = "wasm32"))]
+const PROBE_CAMERA_PATH_KIND: &str = "myth.gaussian-probe-camera-path";
+#[cfg(not(target_arch = "wasm32"))]
+const PROBE_CAMERA_PATH_SCHEMA_VERSION: &str = "0.1";
+#[cfg(not(target_arch = "wasm32"))]
+const PROBE_CAMERA_PATH_MAX_BYTES: u64 = 4 * 1024;
 #[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
 const WALK_SEED_ENV: &str = "MYTH_GAUSSIAN_WALK_SEED";
 #[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
@@ -68,7 +82,7 @@ const WALK_GATE_PATH_STEPS: usize = 1_800;
 struct GaussianSplattingDemo {
     controls: OrbitControls,
     fps_counter: FpsCounter,
-    external_cloud: Option<myth::GaussianCloudHandle>,
+    external_cloud: Option<myth::GaussianAssetHandle>,
     external_cloud_framed: bool,
     external_load_error_reported: bool,
 }
@@ -81,6 +95,28 @@ fn requested_gaussian_asset() -> Option<PathBuf> {
     } else {
         path
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn requested_gaussian_package() -> Option<String> {
+    let source = std::env::var(PACKAGE_PROBE_ENV).ok()?;
+    assert!(
+        !source.is_empty() && source == source.trim(),
+        "{PACKAGE_PROBE_ENV} must be a non-empty path or HTTP(S) URL without surrounding whitespace"
+    );
+    Some(source)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_myth_gaussian_stream_path(path: &Path) -> bool {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mgs"))
+        || filename.ends_with(".myth-gaussian-stream.json")
 }
 
 #[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
@@ -111,7 +147,7 @@ fn requested_walk_seed() -> Option<Vec3> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_requested_gaussian_asset(assets: &AssetServer, path: &Path) -> myth::GaussianCloudHandle {
+fn load_requested_gaussian_asset(assets: &AssetServer, path: &Path) -> myth::GaussianAssetHandle {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -160,7 +196,7 @@ fn load_requested_gaussian_asset(assets: &AssetServer, path: &Path) -> myth::Gau
 async fn load_requested_gaussian_asset_async(
     assets: &AssetServer,
     path: &Path,
-) -> myth::Result<myth::GaussianCloudHandle> {
+) -> myth::Result<myth::GaussianAssetHandle> {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -169,6 +205,12 @@ async fn load_requested_gaussian_asset_async(
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or_default();
+
+    if is_myth_gaussian_stream_path(path) {
+        return assets
+            .load_myth_gaussian_stream_async(path.to_path_buf())
+            .await;
+    }
 
     let is_sog =
         filename.eq_ignore_ascii_case("lod-meta.json") || extension.eq_ignore_ascii_case("sog");
@@ -200,7 +242,7 @@ async fn load_requested_gaussian_asset_async(
     );
 
     panic!(
-        "unsupported MYTH_GAUSSIAN_ASSET '{}'; expected .npz, .ply, .spz, .sog, lod-meta.json, or a Streamed SOG directory",
+        "unsupported MYTH_GAUSSIAN_ASSET '{}'; expected .mgs, .myth-gaussian-stream.json, .npz, .ply, .spz, .sog, lod-meta.json, or a Streamed SOG directory",
         path.display()
     );
 }
@@ -215,6 +257,22 @@ struct ProbeConfig {
     gpu_sync_frames: usize,
     #[cfg(feature = "rdg_bench_support")]
     visible_stats: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ProbeCameraPathDocument {
+    kind: String,
+    schema_version: String,
+    target: [f32; 3],
+    radius: f32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ProbeCameraPath {
+    target: Vec3,
+    radius: f32,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -248,25 +306,29 @@ impl ProbeConfig {
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "3dgs-sog"))]
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Default)]
 struct ProbeStreamTotals {
+    #[cfg(feature = "3dgs-sog")]
     retries: u64,
     evictions: u64,
     successful_fetches: u64,
     fetched_encoded_bytes: u64,
     successful_decodes: u64,
     decoded_resident_bytes: u64,
+    range_fetch_wall_time_ns: u64,
     fetch_wall_time_ns: u64,
     decode_wall_time_ns: u64,
     fetch_failures: u64,
     decode_failures: u64,
+    #[cfg(feature = "3dgs-sog")]
     cancelled_requests: u64,
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "3dgs-sog"))]
-fn probe_stream_totals(engine: &Engine, handle: myth::GaussianCloudHandle) -> ProbeStreamTotals {
-    if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_stream_totals(engine: &Engine, handle: myth::GaussianAssetHandle) -> ProbeStreamTotals {
+    #[cfg(feature = "3dgs-sog")]
+    if let Some(snapshot) = engine.assets.streamed_sog_snapshot(handle) {
         let stats = snapshot.stats();
         return ProbeStreamTotals {
             retries: stats.retries,
@@ -275,11 +337,37 @@ fn probe_stream_totals(engine: &Engine, handle: myth::GaussianCloudHandle) -> Pr
             fetched_encoded_bytes: stats.fetched_encoded_bytes,
             successful_decodes: stats.successful_decodes,
             decoded_resident_bytes: stats.decoded_resident_bytes,
+            range_fetch_wall_time_ns: 0,
             fetch_wall_time_ns: stats.fetch_wall_time_ns,
             decode_wall_time_ns: stats.decode_wall_time_ns,
             fetch_failures: stats.fetch_failures,
             decode_failures: stats.decode_failures,
             cancelled_requests: stats.cancelled_requests,
+        };
+    }
+
+    if let Some(snapshot) = engine.assets.myth_gaussian_stream_snapshot(handle) {
+        let stats = snapshot.stats();
+        return ProbeStreamTotals {
+            #[cfg(feature = "3dgs-sog")]
+            retries: 0,
+            evictions: stats.evictions,
+            successful_fetches: stats.resource_fetches,
+            fetched_encoded_bytes: stats.resource_bytes,
+            successful_decodes: stats.decoded_pages,
+            decoded_resident_bytes: stats.decoded_resource_bytes,
+            range_fetch_wall_time_ns: stats.range_fetch_wall_time_ns,
+            fetch_wall_time_ns: stats.resource_fetch_wall_time_ns,
+            decode_wall_time_ns: stats.page_decode_wall_time_ns,
+            fetch_failures: stats
+                .range_failures
+                .saturating_add(stats.resource_failures)
+                .saturating_add(stats.hash_failures),
+            decode_failures: stats
+                .decompression_failures
+                .saturating_add(stats.decode_failures),
+            #[cfg(feature = "3dgs-sog")]
+            cancelled_requests: 0,
         };
     }
 
@@ -289,8 +377,8 @@ fn probe_stream_totals(engine: &Engine, handle: myth::GaussianCloudHandle) -> Pr
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct ProbeTelemetry {
-    #[cfg(feature = "3dgs-sog")]
     stream_baseline: ProbeStreamTotals,
+    observe_mgs: bool,
     stream_requested_peak: u32,
     stream_ready_peak: u32,
     stream_failed_peak: u32,
@@ -301,6 +389,7 @@ struct ProbeTelemetry {
     stream_fetched_encoded_bytes: u64,
     stream_successful_decodes: u64,
     stream_decoded_resident_bytes: u64,
+    stream_range_fetch_wall_time_ns: u64,
     stream_fetch_wall_time_ns: u64,
     stream_decode_wall_time_ns: u64,
     stream_fetch_failures: u64,
@@ -310,6 +399,7 @@ struct ProbeTelemetry {
     gpu_upload_bytes: u64,
     gpu_deferred_bytes_peak: u64,
     gpu_over_budget_frames: u64,
+    first_workset_submitted_frame: Option<u64>,
     last_workset_submitted_frame: Option<u64>,
     #[cfg(feature = "rdg_bench_support")]
     last_workset_visible_frame: Option<u64>,
@@ -334,12 +424,11 @@ struct ProbeTelemetry {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ProbeTelemetry {
-    fn begin_phase(
-        #[cfg(any(feature = "3dgs-sog", feature = "rdg_bench_support"))] engine: &Engine,
-        #[cfg(not(any(feature = "3dgs-sog", feature = "rdg_bench_support")))] _: &Engine,
-        #[cfg(feature = "3dgs-sog")] handle: myth::GaussianCloudHandle,
-        #[cfg(not(feature = "3dgs-sog"))] _: myth::GaussianCloudHandle,
-    ) -> Self {
+    fn begin_phase(engine: &Engine, handle: myth::GaussianAssetHandle) -> Self {
+        let last_workset_submitted_frame = engine
+            .renderer
+            .gaussian_workset_stats()
+            .map(myth::GaussianWorksetStats::submitted_frame);
         #[cfg(feature = "rdg_bench_support")]
         let last_workset_visible_frame = engine
             .renderer
@@ -351,8 +440,12 @@ impl ProbeTelemetry {
             .gaussian_visible_workset_diagnostics()
             .unwrap_or_default();
         Self {
-            #[cfg(feature = "3dgs-sog")]
             stream_baseline: probe_stream_totals(engine, handle),
+            observe_mgs: engine
+                .assets
+                .myth_gaussian_stream_snapshot(handle)
+                .is_some(),
+            last_workset_submitted_frame,
             #[cfg(feature = "rdg_bench_support")]
             last_workset_visible_frame,
             #[cfg(feature = "rdg_bench_support")]
@@ -363,50 +456,110 @@ impl ProbeTelemetry {
         }
     }
 
-    fn record(
-        &mut self,
-        engine: &Engine,
-        #[cfg(feature = "3dgs-sog")] handle: myth::GaussianCloudHandle,
-        #[cfg(not(feature = "3dgs-sog"))] _: myth::GaussianCloudHandle,
-    ) {
+    fn record(&mut self, engine: &Engine, handle: myth::GaussianAssetHandle) {
         #[cfg(feature = "3dgs-sog")]
-        if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
+        let observed_playcanvas =
+            if let Some(snapshot) = engine.assets.streamed_sog_snapshot(handle) {
+                let stats = snapshot.stats();
+                self.stream_requested_peak = self.stream_requested_peak.max(stats.requested);
+                self.stream_ready_peak = self.stream_ready_peak.max(stats.ready);
+                self.stream_failed_peak = self.stream_failed_peak.max(stats.failed);
+                self.stream_retries = stats.retries.saturating_sub(self.stream_baseline.retries);
+                self.stream_cache_bytes_peak = self.stream_cache_bytes_peak.max(stats.cache_bytes);
+                self.stream_evictions = stats
+                    .evictions
+                    .saturating_sub(self.stream_baseline.evictions);
+                self.stream_successful_fetches = stats
+                    .successful_fetches
+                    .saturating_sub(self.stream_baseline.successful_fetches);
+                self.stream_fetched_encoded_bytes = stats
+                    .fetched_encoded_bytes
+                    .saturating_sub(self.stream_baseline.fetched_encoded_bytes);
+                self.stream_successful_decodes = stats
+                    .successful_decodes
+                    .saturating_sub(self.stream_baseline.successful_decodes);
+                self.stream_decoded_resident_bytes = stats
+                    .decoded_resident_bytes
+                    .saturating_sub(self.stream_baseline.decoded_resident_bytes);
+                self.stream_range_fetch_wall_time_ns = 0;
+                self.stream_fetch_wall_time_ns = stats
+                    .fetch_wall_time_ns
+                    .saturating_sub(self.stream_baseline.fetch_wall_time_ns);
+                self.stream_decode_wall_time_ns = stats
+                    .decode_wall_time_ns
+                    .saturating_sub(self.stream_baseline.decode_wall_time_ns);
+                self.stream_fetch_failures = stats
+                    .fetch_failures
+                    .saturating_sub(self.stream_baseline.fetch_failures);
+                self.stream_decode_failures = stats
+                    .decode_failures
+                    .saturating_sub(self.stream_baseline.decode_failures);
+                self.stream_cancelled_requests = stats
+                    .cancelled_requests
+                    .saturating_sub(self.stream_baseline.cancelled_requests);
+                true
+            } else {
+                false
+            };
+        #[cfg(not(feature = "3dgs-sog"))]
+        let observed_playcanvas = false;
+
+        if self.observe_mgs
+            && !observed_playcanvas
+            && let Some(snapshot) = engine.assets.myth_gaussian_stream_snapshot(handle)
+        {
             let stats = snapshot.stats();
-            self.stream_requested_peak = self.stream_requested_peak.max(stats.requested);
-            self.stream_ready_peak = self.stream_ready_peak.max(stats.ready);
-            self.stream_failed_peak = self.stream_failed_peak.max(stats.failed);
-            self.stream_retries = stats.retries.saturating_sub(self.stream_baseline.retries);
+            let failures = stats
+                .range_failures
+                .saturating_add(stats.resource_failures)
+                .saturating_add(stats.hash_failures)
+                .saturating_add(stats.decompression_failures)
+                .saturating_add(stats.decode_failures);
+            self.stream_requested_peak = self
+                .stream_requested_peak
+                .max(u32::try_from(stats.resource_fetches).unwrap_or(u32::MAX));
+            self.stream_ready_peak = self
+                .stream_ready_peak
+                .max(u32::try_from(snapshot.ready_pages().len()).unwrap_or(u32::MAX));
+            self.stream_failed_peak = self
+                .stream_failed_peak
+                .max(u32::try_from(failures).unwrap_or(u32::MAX));
+            self.stream_retries = 0;
             self.stream_cache_bytes_peak = self.stream_cache_bytes_peak.max(stats.cache_bytes);
             self.stream_evictions = stats
                 .evictions
                 .saturating_sub(self.stream_baseline.evictions);
             self.stream_successful_fetches = stats
-                .successful_fetches
+                .resource_fetches
                 .saturating_sub(self.stream_baseline.successful_fetches);
             self.stream_fetched_encoded_bytes = stats
-                .fetched_encoded_bytes
+                .resource_bytes
                 .saturating_sub(self.stream_baseline.fetched_encoded_bytes);
             self.stream_successful_decodes = stats
-                .successful_decodes
+                .decoded_pages
                 .saturating_sub(self.stream_baseline.successful_decodes);
             self.stream_decoded_resident_bytes = stats
-                .decoded_resident_bytes
+                .decoded_resource_bytes
                 .saturating_sub(self.stream_baseline.decoded_resident_bytes);
+            self.stream_range_fetch_wall_time_ns = stats
+                .range_fetch_wall_time_ns
+                .saturating_sub(self.stream_baseline.range_fetch_wall_time_ns);
             self.stream_fetch_wall_time_ns = stats
-                .fetch_wall_time_ns
+                .resource_fetch_wall_time_ns
                 .saturating_sub(self.stream_baseline.fetch_wall_time_ns);
             self.stream_decode_wall_time_ns = stats
-                .decode_wall_time_ns
+                .page_decode_wall_time_ns
                 .saturating_sub(self.stream_baseline.decode_wall_time_ns);
             self.stream_fetch_failures = stats
-                .fetch_failures
+                .range_failures
+                .saturating_add(stats.resource_failures)
+                .saturating_add(stats.hash_failures)
                 .saturating_sub(self.stream_baseline.fetch_failures);
             self.stream_decode_failures = stats
-                .decode_failures
+                .decompression_failures
+                .saturating_add(stats.decode_failures)
                 .saturating_sub(self.stream_baseline.decode_failures);
-            self.stream_cancelled_requests = stats
-                .cancelled_requests
-                .saturating_sub(self.stream_baseline.cancelled_requests);
+            self.stream_cancelled_requests = 0;
         }
 
         if let Some(stats) = engine.renderer.gaussian_residency_stats() {
@@ -422,6 +575,10 @@ impl ProbeTelemetry {
 
         if let Some(stats) = engine.renderer.gaussian_workset_stats() {
             let submitted_frame = stats.submitted_frame();
+            if stats.workset_count() != 0 && stats.selected_splats() != 0 {
+                self.first_workset_submitted_frame
+                    .get_or_insert(submitted_frame);
+            }
             if self.last_workset_submitted_frame != Some(submitted_frame) {
                 self.last_workset_submitted_frame = Some(submitted_frame);
                 self.workset_samples = self.workset_samples.saturating_add(1);
@@ -520,6 +677,101 @@ fn read_probe_bool(name: &str, default: bool) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn requested_probe_camera_path() -> myth::Result<Option<ProbeCameraPath>> {
+    let Some(raw_path) = std::env::var_os(PROBE_CAMERA_PATH_ENV) else {
+        return Ok(None);
+    };
+    if raw_path.is_empty() {
+        return Err(myth::errors::Error::General(format!(
+            "{PROBE_CAMERA_PATH_ENV} must identify a non-empty JSON file path"
+        )));
+    }
+    let path = PathBuf::from(raw_path);
+    let metadata = std::fs::metadata(&path).map_err(|error| {
+        myth::errors::Error::General(format!(
+            "Failed to inspect {PROBE_CAMERA_PATH_ENV} '{}': {error}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(myth::errors::Error::General(format!(
+            "{PROBE_CAMERA_PATH_ENV} '{}' is not a file",
+            path.display()
+        )));
+    }
+    if metadata.len() == 0 || metadata.len() > PROBE_CAMERA_PATH_MAX_BYTES {
+        return Err(myth::errors::Error::General(format!(
+            "{PROBE_CAMERA_PATH_ENV} '{}' has {} bytes; expected 1..={PROBE_CAMERA_PATH_MAX_BYTES}",
+            path.display(),
+            metadata.len()
+        )));
+    }
+    let file = std::fs::File::open(&path).map_err(|error| {
+        myth::errors::Error::General(format!(
+            "Failed to open {PROBE_CAMERA_PATH_ENV} '{}': {error}",
+            path.display()
+        ))
+    })?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(PROBE_CAMERA_PATH_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            myth::errors::Error::General(format!(
+                "Failed to read {PROBE_CAMERA_PATH_ENV} '{}': {error}",
+                path.display()
+            ))
+        })?;
+    if bytes.is_empty()
+        || bytes.len() as u64 > PROBE_CAMERA_PATH_MAX_BYTES
+        || bytes.len() as u64 != metadata.len()
+    {
+        return Err(myth::errors::Error::General(format!(
+            "{PROBE_CAMERA_PATH_ENV} '{}' changed from {} to {} bytes while being read; expected a stable 1..={PROBE_CAMERA_PATH_MAX_BYTES}-byte file",
+            path.display(),
+            metadata.len(),
+            bytes.len()
+        )));
+    }
+    let document = serde_json::from_slice::<ProbeCameraPathDocument>(&bytes).map_err(|error| {
+        myth::errors::Error::General(format!(
+            "Failed to parse {PROBE_CAMERA_PATH_ENV} '{}' as strict camera-path JSON: {error}",
+            path.display()
+        ))
+    })?;
+    if document.kind != PROBE_CAMERA_PATH_KIND {
+        return Err(myth::errors::Error::General(format!(
+            "{PROBE_CAMERA_PATH_ENV} '{}' kind must be {PROBE_CAMERA_PATH_KIND:?}, got {:?}",
+            path.display(),
+            document.kind
+        )));
+    }
+    if document.schema_version != PROBE_CAMERA_PATH_SCHEMA_VERSION {
+        return Err(myth::errors::Error::General(format!(
+            "{PROBE_CAMERA_PATH_ENV} '{}' schemaVersion must be {PROBE_CAMERA_PATH_SCHEMA_VERSION:?}, got {:?}",
+            path.display(),
+            document.schema_version
+        )));
+    }
+    let target = Vec3::from_array(document.target);
+    if !target.is_finite() {
+        return Err(myth::errors::Error::General(format!(
+            "{PROBE_CAMERA_PATH_ENV} '{}' target must contain exactly three finite f32 values",
+            path.display()
+        )));
+    }
+    if !document.radius.is_finite() || document.radius <= 0.0 {
+        return Err(myth::errors::Error::General(format!(
+            "{PROBE_CAMERA_PATH_ENV} '{}' radius must be a finite positive f32",
+            path.display()
+        )));
+    }
+    Ok(Some(ProbeCameraPath {
+        target,
+        radius: document.radius,
+    }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn probe_is_enabled() -> bool {
     read_probe_bool(PROBE_ENV, false)
 }
@@ -536,9 +788,18 @@ fn run_load_probe() -> myth::Result<()> {
         DEFAULT_PROBE_TIMEOUT_SECS,
         false,
     ));
-    let source = requested_gaussian_asset()
+    let requested_asset = requested_gaussian_asset();
+    let requested_package = requested_gaussian_package();
+    if requested_asset.is_some() && requested_package.is_some() {
+        return Err(myth::errors::Error::General(format!(
+            "MYTH_GAUSSIAN_ASSET and {PACKAGE_PROBE_ENV} are mutually exclusive"
+        )));
+    }
+    let source = requested_asset
         .unwrap_or_else(|| PathBuf::from(format!("{ASSET_PATH}3dgs/point_cloud.npz")));
-    let source_label = source.display().to_string();
+    let source_label = requested_package
+        .as_deref()
+        .map_or_else(|| source.display().to_string(), asset_source_for_log);
     let assets = AssetServer::new();
 
     // Runtime startup is harness setup, not asset-loading work, and must not
@@ -553,22 +814,38 @@ fn run_load_probe() -> myth::Result<()> {
     // AssetServer through its public async API. Start before dispatch; that API
     // returns only after the completion event has promoted the asset to storage.
     let started = Instant::now();
-    let handle = runtime
-        .block_on(async {
-            tokio::time::timeout(
-                timeout,
-                load_requested_gaussian_asset_async(&assets, &source),
-            )
-            .await
-        })
-        .map_err(|_| {
-            myth::errors::Error::General(format!(
-                "Gaussian load probe did not reach asset storage within {:.1}s",
-                timeout.as_secs_f64()
-            ))
-        })??;
+    let (handle, package_owner) = if let Some(package_source) = requested_package {
+        let package = runtime
+            .block_on(async {
+                tokio::time::timeout(timeout, assets.load_gaussian_package_async(package_source))
+                    .await
+            })
+            .map_err(|_| {
+                myth::errors::Error::General(format!(
+                    "Gaussian Package load probe did not reach asset storage within {:.1}s",
+                    timeout.as_secs_f64()
+                ))
+            })??;
+        (package.visual(), Some(package))
+    } else {
+        let handle = runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    timeout,
+                    load_requested_gaussian_asset_async(&assets, &source),
+                )
+                .await
+            })
+            .map_err(|_| {
+                myth::errors::Error::General(format!(
+                    "Gaussian load probe did not reach asset storage within {:.1}s",
+                    timeout.as_secs_f64()
+                ))
+            })??;
+        (handle, None)
+    };
     let request_ready = started.elapsed();
-    let asset = assets.gaussian_clouds.get(handle).ok_or_else(|| {
+    let asset = assets.gaussian_assets.get(handle).ok_or_else(|| {
         myth::errors::Error::General(
             "Gaussian load probe async API returned before asset storage was ready".into(),
         )
@@ -580,7 +857,8 @@ fn run_load_probe() -> myth::Result<()> {
         ));
     }
     println!(
-        "GAUSSIAN_LOAD_GATE version=1 source={source_label:?} request_ready_ms={:.3} splats={splats} clean=true",
+        "GAUSSIAN_LOAD_GATE version=1 source={source_label:?} package={} request_ready_ms={:.3} splats={splats} clean=true",
+        package_owner.is_some(),
         request_ready.as_secs_f64() * 1_000.0,
     );
     Ok(())
@@ -592,6 +870,31 @@ fn set_probe_camera(scene: &mut Scene, camera: NodeHandle, position: Vec3, targe
         .edit_node(camera)
         .set_position(position.x, position.y, position.z)
         .look_at(target);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_package_affine(transform: myth::GaussianPackageTransform) -> Affine3A {
+    Affine3A::from_scale_rotation_translation(
+        Vec3::from_array(transform.scale()),
+        Quat::from_array(transform.rotation()),
+        Vec3::from_array(transform.translation()),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_probe_package_transform(
+    scene: &mut Scene,
+    node: NodeHandle,
+    transform: myth::GaussianPackageTransform,
+) {
+    let translation = transform.translation();
+    let rotation = transform.rotation();
+    let scale = transform.scale();
+    scene
+        .edit_node(node)
+        .set_position(translation[0], translation[1], translation[2])
+        .set_rotation(Quat::from_array(rotation))
+        .set_scale_xyz(scale[0], scale[1], scale[2]);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -620,7 +923,7 @@ fn probe_camera_position(target: Vec3, radius: f32, trace_frame: usize, frames: 
 struct ProbeSettleSnapshot {
     stream_cache_revision: Option<u64>,
     stream_busy: bool,
-    stream_failed: u32,
+    stream_failed: u64,
     resident_units: u64,
     resident_source_bytes: u64,
     requested_units: u64,
@@ -647,23 +950,29 @@ impl ProbeSettleSnapshot {
 #[cfg(not(target_arch = "wasm32"))]
 fn probe_settle_snapshot(
     engine: &Engine,
-    #[cfg(feature = "3dgs-sog")] handle: myth::GaussianCloudHandle,
-    #[cfg(not(feature = "3dgs-sog"))] _: myth::GaussianCloudHandle,
+    handle: myth::GaussianAssetHandle,
 ) -> Option<ProbeSettleSnapshot> {
     #[cfg(feature = "3dgs-sog")]
     let (stream_cache_revision, stream_busy, stream_failed) =
-        if let Some(snapshot) = engine.assets.gaussian_stream_snapshot(handle) {
+        if let Some(snapshot) = engine.assets.streamed_sog_snapshot(handle) {
             let stats = snapshot.stats();
             (
                 Some(snapshot.cache_revision()),
                 !snapshot.coarse_ready() || stats.queued != 0 || stats.loading != 0,
-                stats.failed,
+                u64::from(stats.failed),
             )
+        } else if let Some(snapshot) = engine.assets.myth_gaussian_stream_snapshot(handle) {
+            mgs_probe_settle_state(&snapshot)
         } else {
             (None, false, 0)
         };
     #[cfg(not(feature = "3dgs-sog"))]
-    let (stream_cache_revision, stream_busy, stream_failed) = (None, false, 0);
+    let (stream_cache_revision, stream_busy, stream_failed) = engine
+        .assets
+        .myth_gaussian_stream_snapshot(handle)
+        .map_or((None, false, 0), |snapshot| {
+            mgs_probe_settle_state(&snapshot)
+        });
 
     let residency = engine.renderer.gaussian_residency_stats()?;
     Some(ProbeSettleSnapshot {
@@ -675,6 +984,143 @@ fn probe_settle_snapshot(
         requested_units: residency.requested_units(),
         over_budget: residency.over_budget(),
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mgs_probe_settle_state(snapshot: &myth::MythGaussianStreamSnapshot) -> (Option<u64>, bool, u64) {
+    let stats = snapshot.stats();
+    let has_adaptive_regions =
+        snapshot.manifest().regions().len() > snapshot.always_resident().len();
+    let coarse_ready = !snapshot.ready_pages().is_empty()
+        && (!has_adaptive_regions || !snapshot.active_adaptive().is_empty());
+    let failures = stats
+        .range_failures
+        .saturating_add(stats.resource_failures)
+        .saturating_add(stats.hash_failures)
+        .saturating_add(stats.decompression_failures)
+        .saturating_add(stats.decode_failures);
+    (
+        Some(snapshot.cache_revision()),
+        !coarse_ready || snapshot.has_pending_work() || !snapshot.is_settled(),
+        failures,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_native_package_runtime(
+    engine: &Engine,
+    handle: myth::GaussianAssetHandle,
+    package: &myth::GaussianPackageAsset,
+    source_label: &str,
+    initial_settle: Duration,
+    fine_settle: Duration,
+    telemetry: &ProbeTelemetry,
+) -> myth::Result<()> {
+    if package.visual() != handle {
+        return Err(myth::errors::Error::General(
+            "Gaussian Package probe lost its active visual binding".into(),
+        ));
+    }
+    if !package
+        .document()
+        .content()
+        .format()
+        .is_myth_gaussian_stream_packed()
+    {
+        return Err(myth::errors::Error::General(
+            "Gaussian Package URL gate requires Packed MGS content".into(),
+        ));
+    }
+    let provenance = package.document().provenance().ok_or_else(|| {
+        myth::errors::Error::General(
+            "Gaussian Package URL gate requires reproducible build provenance".into(),
+        )
+    })?;
+    let snapshot = engine
+        .assets
+        .myth_gaussian_stream_snapshot(handle)
+        .ok_or_else(|| {
+            myth::errors::Error::General(
+                "Gaussian Package URL gate did not retain an MGS runtime snapshot".into(),
+            )
+        })?;
+    if snapshot.transport() != myth::MythGaussianStreamTransportKind::Packed {
+        return Err(myth::errors::Error::General(
+            "Gaussian Package URL gate resolved a non-Packed MGS transport".into(),
+        ));
+    }
+    let stats = snapshot.stats();
+    let failures = stats
+        .range_failures
+        .saturating_add(stats.resource_failures)
+        .saturating_add(stats.hash_failures)
+        .saturating_add(stats.decompression_failures)
+        .saturating_add(stats.decode_failures);
+    let has_adaptive_regions =
+        snapshot.manifest().regions().len() > snapshot.always_resident().len();
+    if failures != 0
+        || stats.full_response_fallbacks != 0
+        || stats.range_requests == 0
+        || stats.resource_fetches == 0
+        || stats.decoded_pages == 0
+        || snapshot.ready_pages().is_empty()
+        || (has_adaptive_regions && snapshot.active_adaptive().is_empty())
+        || !snapshot.is_settled()
+    {
+        return Err(myth::errors::Error::General(format!(
+            "Gaussian Package URL gate did not close cleanly: range_requests={}, \
+             range_failures={}, full_response_fallbacks={}, resource_fetches={}, \
+             resource_failures={}, hash_failures={}, decompression_failures={}, \
+             decode_failures={}, decoded_pages={}, ready_pages={}, adaptive_selections={}, \
+             settled={}",
+            stats.range_requests,
+            stats.range_failures,
+            stats.full_response_fallbacks,
+            stats.resource_fetches,
+            stats.resource_failures,
+            stats.hash_failures,
+            stats.decompression_failures,
+            stats.decode_failures,
+            stats.decoded_pages,
+            snapshot.ready_pages().len(),
+            snapshot.active_adaptive().len(),
+            snapshot.is_settled(),
+        )));
+    }
+    let first_submitted_frame = telemetry.first_workset_submitted_frame.ok_or_else(|| {
+        myth::errors::Error::General(
+            "Gaussian Package URL gate never submitted a non-empty GPU workset".into(),
+        )
+    })?;
+    println!(
+        "GAUSSIAN_PACKAGE_URL_GATE version=1 source={source_label:?} package=true \
+         transport=packed initial_settle_ms={:.3} fine_settle_ms={:.3} \
+         first_submitted_frame={first_submitted_frame} range_requests={} range_failures={} \
+         range_fetch_wall_time_ns={} full_response_fallbacks={} resource_fetches={} \
+         resource_fetch_wall_time_ns={} resource_bytes={} decoded_pages={} \
+         page_decode_wall_time_ns={} decoded_cache_bytes={} packed_metadata_bytes={} ready_pages={} \
+         adaptive_selections={} package_recipe_sha256={} visual_build_key_sha256={} \
+         package_build_key_sha256={} clean=true",
+        initial_settle.as_secs_f64() * 1_000.0,
+        fine_settle.as_secs_f64() * 1_000.0,
+        stats.range_requests,
+        stats.range_failures,
+        stats.range_fetch_wall_time_ns,
+        stats.full_response_fallbacks,
+        stats.resource_fetches,
+        stats.resource_fetch_wall_time_ns,
+        stats.resource_bytes,
+        stats.decoded_pages,
+        stats.page_decode_wall_time_ns,
+        stats.decoded_cache_bytes,
+        stats.packed_metadata_bytes,
+        snapshot.ready_pages().len(),
+        snapshot.active_adaptive().len(),
+        provenance.package_build_key().package_recipe_sha256(),
+        provenance.visual_build_key().sha256(),
+        provenance.package_build_key().sha256(),
+    );
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -739,7 +1185,7 @@ fn drain_probe_gpu(engine: &Engine) -> myth::Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 fn wait_for_probe_settle(
     engine: &mut Engine,
-    handle: myth::GaussianCloudHandle,
+    handle: myth::GaussianAssetHandle,
     camera: NodeHandle,
     position: Vec3,
     target: Vec3,
@@ -774,7 +1220,7 @@ fn wait_for_probe_settle(
             }
         }
 
-        if let Some(error) = engine.assets.gaussian_clouds.get_error(handle) {
+        if let Some(error) = engine.assets.gaussian_assets.get_error(handle) {
             return Err(myth::errors::Error::General(format!(
                 "Gaussian probe asset load failed: {error}"
             )));
@@ -826,7 +1272,7 @@ fn wait_for_probe_settle(
 #[cfg(not(target_arch = "wasm32"))]
 fn run_probe_trace(
     engine: &mut Engine,
-    handle: myth::GaussianCloudHandle,
+    handle: myth::GaussianAssetHandle,
     camera: NodeHandle,
     target: Vec3,
     radius: f32,
@@ -846,7 +1292,7 @@ fn run_probe_trace(
         let position = probe_camera_position(target, radius, frame, frames);
         drive_probe_frame(engine, camera, position, target)?;
 
-        if let Some(error) = engine.assets.gaussian_clouds.get_error(handle) {
+        if let Some(error) = engine.assets.gaussian_assets.get_error(handle) {
             return Err(myth::errors::Error::General(format!(
                 "Gaussian probe asset load failed: {error}"
             )));
@@ -895,6 +1341,7 @@ struct ProbeGpuSample {
     renderer_frame: u64,
     frame_ns: u64,
     gaussian_ns: u64,
+    gaussian_passes: usize,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "rdg_bench_support"))]
@@ -938,15 +1385,27 @@ fn record_completed_gpu_sample(
             timings.renderer_frame()
         )));
     }
+    let (gaussian_passes, gaussian_ns) = timings
+        .passes()
+        .iter()
+        .filter(|pass| pass.name().starts_with("GS_"))
+        .fold((0usize, 0u64), |(count, duration_ns), pass| {
+            (
+                count.saturating_add(1),
+                duration_ns.saturating_add(pass.duration_ns() as u64),
+            )
+        });
+    if gaussian_passes == 0 {
+        return Err(myth::errors::Error::General(format!(
+            "Gaussian probe GPU timing for measured renderer frame {} contained no GS_ passes",
+            timings.renderer_frame()
+        )));
+    }
     samples.push(ProbeGpuSample {
         renderer_frame: timings.renderer_frame(),
         frame_ns: timings.gpu_total_ns() as u64,
-        gaussian_ns: timings
-            .passes()
-            .iter()
-            .filter(|pass| pass.name().starts_with("GS_"))
-            .map(|pass| pass.duration_ns() as u64)
-            .sum(),
+        gaussian_ns,
+        gaussian_passes,
     });
     Ok(())
 }
@@ -971,9 +1430,14 @@ fn run_probe_gpu_trace(
     // select an arbitrary subset of a moving-camera trace.
     let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
     let phase_baseline = engine.renderer.latest_rdg_gpu_timings();
-    let phase_baseline_frame = phase_baseline.map(|timings| timings.renderer_frame());
-    let dropped_baseline = phase_baseline.map_or(0, |timings| timings.dropped_samples());
-    let errors_baseline = phase_baseline.map_or(0, |timings| timings.map_errors());
+    let (phase_baseline_frame, dropped_baseline, errors_baseline) =
+        phase_baseline.map_or((None, 0, 0), |timings| {
+            (
+                Some(timings.renderer_frame()),
+                timings.dropped_samples(),
+                timings.map_errors(),
+            )
+        });
     let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(1);
 
     let mut submitted_frames = Vec::with_capacity(frames);
@@ -1063,7 +1527,7 @@ fn print_probe_trace(name: &str, result: &ProbeTraceResult) {
     let wall_fps = result.frames as f64 / result.wall_elapsed.as_secs_f64();
     let cpu_fps = result.frames as f64 * 1_000_000_000.0 / result.cpu_elapsed_ns as f64;
     println!(
-        "GAUSSIAN_TRACE_PHASE version=1 name={name} paced={} gpu_sync_frames={} frames={} wall_elapsed_ms={:.3} wall_fps={wall_fps:.3} cpu_fps={cpu_fps:.3} median_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} stream_requested_peak={} stream_ready_peak={} stream_failed_peak={} stream_retries={} stream_cache_mib_peak={:.3} stream_evictions={} stream_fetches={} stream_fetched_mib={:.3} stream_decodes={} stream_decoded_mib={:.3} stream_fetch_ms={:.3} stream_decode_ms={:.3} stream_fetch_failures={} stream_decode_failures={} stream_cancelled={} gpu_source_mib_peak={:.3} gpu_upload_mib={:.3} gpu_deferred_mib_peak={:.3} gpu_over_budget_frames={} workset_samples={} workset_count_peak={} workset_candidate_splats_peak={} workset_selected_splats_peak={} workset_visible_samples={} workset_visible_splats_peak={} workset_visible_readback_dropped={} workset_visible_readback_errors={} workset_capacity_splats_peak={} workset_radix_sort_padding_splats_peak={} workset_dropped_splats_peak={} workset_dropped_frames={} workset_utilization_peak={:.6}",
+        "GAUSSIAN_TRACE_PHASE version=1 name={name} paced={} gpu_sync_frames={} frames={} wall_elapsed_ms={:.3} wall_fps={wall_fps:.3} cpu_fps={cpu_fps:.3} median_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} stream_requested_peak={} stream_ready_peak={} stream_failed_peak={} stream_retries={} stream_cache_mib_peak={:.3} stream_evictions={} stream_fetches={} stream_fetched_mib={:.3} stream_decodes={} stream_decoded_mib={:.3} stream_range_fetch_ms={:.3} stream_fetch_ms={:.3} stream_decode_ms={:.3} stream_fetch_failures={} stream_decode_failures={} stream_cancelled={} gpu_source_mib_peak={:.3} gpu_upload_mib={:.3} gpu_deferred_mib_peak={:.3} gpu_over_budget_frames={} workset_samples={} workset_count_peak={} workset_candidate_splats_peak={} workset_selected_splats_peak={} workset_visible_samples={} workset_visible_splats_peak={} workset_visible_readback_dropped={} workset_visible_readback_errors={} workset_capacity_splats_peak={} workset_radix_sort_padding_splats_peak={} workset_dropped_splats_peak={} workset_dropped_frames={} workset_utilization_peak={:.6}",
         result.paced,
         result.gpu_sync_frames,
         result.frames,
@@ -1082,6 +1546,7 @@ fn print_probe_trace(name: &str, result: &ProbeTraceResult) {
         result.telemetry.stream_fetched_encoded_bytes as f64 / (1024.0 * 1024.0),
         result.telemetry.stream_successful_decodes,
         result.telemetry.stream_decoded_resident_bytes as f64 / (1024.0 * 1024.0),
+        result.telemetry.stream_range_fetch_wall_time_ns as f64 / 1_000_000.0,
         result.telemetry.stream_fetch_wall_time_ns as f64 / 1_000_000.0,
         result.telemetry.stream_decode_wall_time_ns as f64 / 1_000_000.0,
         result.telemetry.stream_fetch_failures,
@@ -1121,10 +1586,22 @@ fn print_probe_gpu_trace(name: &str, result: &ProbeGpuTraceResult) {
         .collect::<Vec<_>>();
     frame_ns.sort_unstable();
     gaussian_ns.sort_unstable();
+    let gaussian_passes_min = result
+        .samples
+        .iter()
+        .map(|sample| sample.gaussian_passes)
+        .min()
+        .expect("GPU trace requires at least one sample");
+    let gaussian_passes_max = result
+        .samples
+        .iter()
+        .map(|sample| sample.gaussian_passes)
+        .max()
+        .expect("GPU trace requires at least one sample");
     let first_renderer_frame = result.samples[0].renderer_frame;
     let last_renderer_frame = result.samples[result.samples.len() - 1].renderer_frame;
     println!(
-        "GAUSSIAN_TRACE_GPU version=1 name={name} serialized=true samples={} first_renderer_frame={first_renderer_frame} last_renderer_frame={last_renderer_frame} contiguous=true frame_median_ms={:.3} frame_p95_ms={:.3} gaussian_median_ms={:.3} gaussian_p95_ms={:.3} dropped={} errors={}",
+        "GAUSSIAN_TRACE_GPU version=1 name={name} serialized=true samples={} first_renderer_frame={first_renderer_frame} last_renderer_frame={last_renderer_frame} contiguous=true frame_median_ms={:.3} frame_p95_ms={:.3} gaussian_median_ms={:.3} gaussian_p95_ms={:.3} gaussian_passes_min={gaussian_passes_min} gaussian_passes_max={gaussian_passes_max} dropped={} errors={}",
         frame_ns.len(),
         percentile(&frame_ns, 0.50) as f64 / 1_000_000.0,
         percentile(&frame_ns, 0.95) as f64 / 1_000_000.0,
@@ -1464,14 +1941,37 @@ fn run_walk_sidecar_gate(
 #[cfg(not(target_arch = "wasm32"))]
 fn run_headless_probe() -> myth::Result<()> {
     let config = ProbeConfig::from_env();
+    let fixed_camera_path = requested_probe_camera_path()?;
     let source = requested_gaussian_asset();
-    let source_label = source.as_deref().map_or_else(
-        || "gallery-default".to_owned(),
-        |path| path.display().to_string(),
+    let package_source = requested_gaussian_package();
+    if source.is_some() && package_source.is_some() {
+        return Err(myth::errors::Error::General(format!(
+            "MYTH_GAUSSIAN_ASSET and {PACKAGE_PROBE_ENV} are mutually exclusive"
+        )));
+    }
+    if package_source.is_some() && config.instances != 1 {
+        return Err(myth::errors::Error::General(format!(
+            "{PACKAGE_PROBE_ENV} requires MYTH_GAUSSIAN_PROBE_INSTANCES=1"
+        )));
+    }
+    let source_label = package_source.as_deref().map_or_else(
+        || {
+            source.as_deref().map_or_else(
+                || "gallery-default".to_owned(),
+                |path| path.display().to_string(),
+            )
+        },
+        asset_source_for_log,
     );
     #[cfg(feature = "3dgs-voxel")]
     let walk_gate = match requested_voxel_asset() {
         Some(voxel_source) => {
+            if package_source.is_some() {
+                return Err(myth::errors::Error::General(format!(
+                    "MYTH_GAUSSIAN_VOXEL is not accepted with {PACKAGE_PROBE_ENV}; declare \
+                     collision in the Package instead"
+                )));
+            }
             let gaussian_source = source.clone().ok_or_else(|| {
                 myth::errors::Error::General(
                     "MYTH_GAUSSIAN_VOXEL requires an explicit MYTH_GAUSSIAN_ASSET in probe mode"
@@ -1513,18 +2013,76 @@ fn run_headless_probe() -> myth::Result<()> {
     // scene setup races the background decoder and makes a single process
     // sample depend on how much loading happened during unrelated setup.
     let load_started = Instant::now();
-    let (handle, external) = if let Some(path) = source.as_deref() {
-        (load_requested_gaussian_asset(&engine.assets, path), true)
-    } else {
-        let npz_path = format!("{ASSET_PATH}3dgs/point_cloud.npz");
-        (engine.assets.load_gaussian_npz(npz_path), false)
-    };
+    let (handle, external, package_owner, _io_runtime) =
+        if let Some(package_source) = package_source.as_deref() {
+            let runtime = tokio::runtime::Runtime::new().map_err(|error| {
+                myth::errors::Error::General(format!(
+                    "Failed to create Gaussian Package probe runtime: {error}"
+                ))
+            })?;
+            let package = runtime
+                .block_on(async {
+                    tokio::time::timeout(
+                        config.timeout,
+                        engine
+                            .assets
+                            .load_gaussian_package_async(package_source.to_owned()),
+                    )
+                    .await
+                })
+                .map_err(|_| {
+                    myth::errors::Error::General(format!(
+                        "Gaussian Package probe did not bootstrap within {:.1}s",
+                        config.timeout.as_secs_f64()
+                    ))
+                })??;
+            (package.visual(), true, Some(package), Some(runtime))
+        } else if let Some(path) = source
+            .as_deref()
+            .filter(|path| is_myth_gaussian_stream_path(path))
+        {
+            let runtime = tokio::runtime::Runtime::new().map_err(|error| {
+                myth::errors::Error::General(format!("Failed to create MGS probe runtime: {error}"))
+            })?;
+            let handle = runtime
+                .block_on(async {
+                    tokio::time::timeout(
+                        config.timeout,
+                        engine
+                            .assets
+                            .load_myth_gaussian_stream_async(path.to_path_buf()),
+                    )
+                    .await
+                })
+                .map_err(|_| {
+                    myth::errors::Error::General(format!(
+                        "MGS probe did not bootstrap within {:.1}s",
+                        config.timeout.as_secs_f64()
+                    ))
+                })??;
+            (handle, true, None, Some(runtime))
+        } else if let Some(path) = source.as_deref() {
+            (
+                load_requested_gaussian_asset(&engine.assets, path),
+                true,
+                None,
+                None,
+            )
+        } else {
+            let npz_path = format!("{ASSET_PATH}3dgs/point_cloud.npz");
+            (engine.assets.load_gaussian_npz(npz_path), false, None, None)
+        };
+    let package_transform = package_owner
+        .as_ref()
+        .map(|package| package.document().content().resource_to_package());
     let scene = engine.scene_manager.create_active();
     let mut clouds = Vec::with_capacity(config.instances);
     for instance in 0..config.instances {
         let name = format!("gaussian_cloud_{instance}");
-        let cloud = scene.add_gaussian_cloud(&name, handle);
-        if !external {
+        let cloud = scene.add_gaussian_asset(&name, handle);
+        if let Some(transform) = package_transform {
+            apply_probe_package_transform(scene, cloud, transform);
+        } else if !external {
             scene.edit_node(cloud).set_rotation_euler(
                 std::f32::consts::FRAC_PI_2,
                 0.0,
@@ -1538,9 +2096,9 @@ fn run_headless_probe() -> myth::Result<()> {
     set_probe_camera(scene, camera, initial_position, Vec3::ZERO);
     scene.active_camera = Some(camera);
 
-    while engine.assets.gaussian_clouds.get(handle).is_none() {
+    while engine.assets.gaussian_assets.get(handle).is_none() {
         engine.update(1.0 / 60.0);
-        if let Some(error) = engine.assets.gaussian_clouds.get_error(handle) {
+        if let Some(error) = engine.assets.gaussian_assets.get_error(handle) {
             return Err(myth::errors::Error::General(format!(
                 "Gaussian probe asset load failed: {error}"
             )));
@@ -1558,17 +2116,53 @@ fn run_headless_probe() -> myth::Result<()> {
     let coarse_ready = load_started.elapsed();
     let asset = engine
         .assets
-        .gaussian_clouds
+        .gaussian_assets
         .get(handle)
         .expect("Gaussian asset was ready one statement earlier");
-    let target = if external {
+    let derived_target = if external {
         let center = asset.center();
-        asset.source_to_render_local_point(center)
+        let render_local = asset.source_to_render_local_point(center);
+        package_transform.map_or(render_local, |transform| {
+            probe_package_affine(transform).transform_point3(render_local)
+        })
     } else {
         Vec3::ZERO
     };
-    let radius = asset.scene_extent().max(0.1);
+    let derived_radius = package_transform.map_or(asset.scene_extent(), |transform| {
+        asset.scene_extent() * Vec3::from_array(transform.scale()).max_element()
+    });
+    let derived_radius = derived_radius.max(0.1);
     drop(asset);
+    let (camera_mode, target, radius) = fixed_camera_path.as_ref().map_or_else(
+        || ("derived", derived_target, derived_radius),
+        |camera| ("fixed", camera.target, camera.radius),
+    );
+    println!(
+        "GAUSSIAN_PROBE_CAMERA version=1 camera_mode={camera_mode} camera_target_x={} camera_target_y={} camera_target_z={} camera_radius={}",
+        target.x, target.y, target.z, radius
+    );
+    let adapter = engine
+        .renderer
+        .wgpu_ctx()
+        .and_then(|context| context.adapter_info())
+        .ok_or_else(|| {
+            myth::errors::Error::General(
+                "Gaussian probe renderer did not expose its WGPU AdapterInfo".into(),
+            )
+        })?;
+    println!(
+        "GAUSSIAN_PROBE_ADAPTER {}",
+        serde_json::json!({
+            "profile": "myth.wgpu-adapter-info.v1",
+            "name": adapter.name,
+            "vendor": adapter.vendor,
+            "device": adapter.device,
+            "deviceType": format!("{:?}", adapter.device_type),
+            "driver": adapter.driver,
+            "driverInfo": adapter.driver_info,
+            "backend": format!("{:?}", adapter.backend),
+        })
+    );
     if config.instances > 1 {
         let center = (config.instances - 1) as f32 * 0.5;
         let scene = engine
@@ -1585,12 +2179,19 @@ fn run_headless_probe() -> myth::Result<()> {
         }
     }
     #[cfg(feature = "3dgs-sog")]
-    let streamed = engine.assets.gaussian_stream_snapshot(handle).is_some();
+    let streamed = engine.assets.streamed_sog_snapshot(handle).is_some()
+        || engine
+            .assets
+            .myth_gaussian_stream_snapshot(handle)
+            .is_some();
     #[cfg(not(feature = "3dgs-sog"))]
-    let streamed = false;
+    let streamed = engine
+        .assets
+        .myth_gaussian_stream_snapshot(handle)
+        .is_some();
 
     let far_position = probe_camera_position(target, radius, 0, config.trace_frames);
-    let mut settle_telemetry = ProbeTelemetry::default();
+    let mut settle_telemetry = ProbeTelemetry::begin_phase(&engine, handle);
     let initial_settle = wait_for_probe_settle(
         &mut engine,
         handle,
@@ -1612,15 +2213,19 @@ fn run_headless_probe() -> myth::Result<()> {
     }
 
     println!(
-        "GAUSSIAN_TRACE_LOAD version=1 source={source_label:?} coarse_ready_ms={:.3} initial_settle_ms={:.3} splats={} instances={} scene_extent={radius:.6} warmup_frames={} trace_frames={} gpu_sync_frames={}",
+        "GAUSSIAN_TRACE_LOAD version=1 source={source_label:?} coarse_ready_ms={:.3} initial_settle_ms={:.3} splats={} instances={} scene_extent={derived_radius:.6} camera_mode={camera_mode} camera_target_x={} camera_target_y={} camera_target_z={} camera_radius={} warmup_frames={} trace_frames={} gpu_sync_frames={}",
         coarse_ready.as_secs_f64() * 1_000.0,
         initial_settle.as_secs_f64() * 1_000.0,
         engine
             .assets
-            .gaussian_clouds
+            .gaussian_assets
             .get(handle)
             .map_or(0, |asset| asset.num_points()),
         config.instances,
+        target.x,
+        target.y,
+        target.z,
+        radius,
         config.warmup_frames,
         config.trace_frames,
         config.gpu_sync_frames,
@@ -1719,6 +2324,17 @@ fn run_headless_probe() -> myth::Result<()> {
             "Gaussian probe final readback did not differ from the hidden-cloud background".into(),
         ));
     }
+    if let Some(package) = package_owner.as_ref() {
+        validate_native_package_runtime(
+            &engine,
+            handle,
+            package,
+            &source_label,
+            initial_settle,
+            fine_settle,
+            &settle_telemetry,
+        )?;
+    }
     println!(
         "GAUSSIAN_TRACE_FINAL version=1 fine_settle_ms={:.3} colored_pixels={} gaussian_changed_pixels={} total_pixels={} stream_failed_peak={} stream_retries={} gpu_over_budget_frames={} workset_samples={} workset_dropped_splats_peak={} workset_dropped_frames={}",
         fine_settle.as_secs_f64() * 1_000.0,
@@ -1763,7 +2379,7 @@ impl AppHandler for GaussianSplattingDemo {
         // runtime path is useful for format and performance validation without
         // adding an egui layer to this example.
         #[cfg(not(target_arch = "wasm32"))]
-        let (cloud_handle, external_cloud) = if let Some(path) = requested_asset.as_deref() {
+        let (asset_handle, external_cloud) = if let Some(path) = requested_asset.as_deref() {
             let handle = load_requested_gaussian_asset(&engine.assets, path);
             (handle, Some(handle))
         } else {
@@ -1771,11 +2387,11 @@ impl AppHandler for GaussianSplattingDemo {
             (engine.assets.load_gaussian_npz(npz_path), None)
         };
         #[cfg(target_arch = "wasm32")]
-        let (cloud_handle, external_cloud) = {
+        let (asset_handle, external_cloud) = {
             let npz_path = format!("{}3dgs/point_cloud.npz", ASSET_PATH);
             (engine.assets.load_gaussian_npz(npz_path), None)
         };
-        let cloud_node = scene.add_gaussian_cloud("gaussian_cloud", cloud_handle);
+        let cloud_node = scene.add_gaussian_asset("gaussian_cloud", asset_handle);
 
         if external_cloud.is_none() {
             scene.edit_node(cloud_node).set_rotation_euler(
@@ -1808,7 +2424,7 @@ impl AppHandler for GaussianSplattingDemo {
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         let external_frame = self.external_cloud.and_then(|handle| {
             (!self.external_cloud_framed)
-                .then(|| engine.assets.gaussian_clouds.get(handle))
+                .then(|| engine.assets.gaussian_assets.get(handle))
                 .flatten()
                 .map(|asset| {
                     let source_center = asset.center();
@@ -1839,9 +2455,9 @@ impl AppHandler for GaussianSplattingDemo {
 
         if !self.external_load_error_reported
             && let Some(handle) = self.external_cloud
-            && let Some(error) = engine.assets.gaussian_clouds.get_error(handle)
+            && let Some(error) = engine.assets.gaussian_assets.get_error(handle)
         {
-            log::error!("Gaussian cloud load failed: {error}");
+            log::error!("Gaussian asset load failed: {error}");
             self.external_load_error_reported = true;
         }
 

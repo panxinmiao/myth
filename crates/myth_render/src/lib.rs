@@ -23,8 +23,8 @@ pub(crate) mod test_support;
 
 pub use core::{GpuDrivenCapabilities, GpuDrivenTier};
 pub use renderer::Renderer;
-#[cfg(feature = "3dgs-sog")]
-pub use settings::GaussianStreamingSettings;
+#[cfg(feature = "3dgs")]
+pub use settings::GaussianLodPolicy;
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
 pub use settings::GaussianVisibleWorksetDiagnostics;
 pub use settings::{

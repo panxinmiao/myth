@@ -2,7 +2,7 @@
 Myth Engine — 3D Gaussian Splatting Demo (Python)
 ==================================================
 
-Loads and renders a 3D Gaussian Splatting point cloud from a compressed NPZ file.
+Loads and renders a 3D Gaussian Splatting asset from a compressed NPZ file.
 
 Usage:
     pip install maturin
@@ -31,10 +31,10 @@ def on_init(ctx: myth.Engine):
     global cam
     scene = ctx.create_scene()
 
-    # Load the compressed NPZ Gaussian cloud
-    cloud = ctx.load_gaussian_npz(get_asset("3dgs/point_cloud.npz"))
+    # Load the compressed NPZ Gaussian asset
+    asset = ctx.load_gaussian_npz(get_asset("3dgs/point_cloud.npz"))
 
-    gs = scene.add_gaussian_cloud("gaussian_cloud", cloud)
+    gs = scene.add_gaussian_asset("gaussian_asset", asset)
 
     gs.rotation_euler = [90, 0, 0]
 
@@ -44,7 +44,7 @@ def on_init(ctx: myth.Engine):
     cam.look_at([0, 0, 0])
     scene.active_camera = cam
 
-    print(f"Loaded Gaussian cloud with {cloud.count} splats")
+    print(f"Loaded Gaussian asset with {asset.count} splats")
 
 
 @app.update

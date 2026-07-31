@@ -2,14 +2,18 @@
 //!
 //! SPZ stores Gaussian attributes as independently ZSTD-compressed streams.
 //! This loader decodes the current v4 `NGSP` layout and converts the result
-//! into Myth's paged [`GaussianAsset`] representation.
+//! into Myth's paged [`GaussianAsset`] representation. Offline consumers can
+//! inspect metadata without decompression or retain compact streams and decode
+//! one semantic/runtime page at a time through [`GaussianSpzV4Source`].
 
+use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use glam::Vec3;
 use half::f16;
 use myth_core::{AssetError, Error, Result};
+use myth_gaussian::reference_math::{exp_f32_v1, sqrt_f32_v1};
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
@@ -31,6 +35,33 @@ const COORD_RDF: u32 = 6;
 const SPZ_MAX_SH_DEGREE: u32 = 4;
 const COLOR_SCALE: f32 = 0.15;
 const SQRT_1_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+struct SpzShRotationRootsV1 {
+    two: f32,
+    three: f32,
+    five: f32,
+    seven: f32,
+    fourteen: f32,
+    fifteen: f32,
+    thirty_five: f32,
+    three_eighths: f32,
+    five_eighths: f32,
+}
+
+// Freeze the analytic SH constants through reference-math V1 once, without
+// paying for software square roots for every splat.
+static SPZ_SH_ROTATION_ROOTS_V1: LazyLock<SpzShRotationRootsV1> =
+    LazyLock::new(|| SpzShRotationRootsV1 {
+        two: sqrt_f32_v1(2.0),
+        three: sqrt_f32_v1(3.0),
+        five: sqrt_f32_v1(5.0),
+        seven: sqrt_f32_v1(7.0),
+        fourteen: sqrt_f32_v1(14.0),
+        fifteen: sqrt_f32_v1(15.0),
+        thirty_five: sqrt_f32_v1(35.0),
+        three_eighths: sqrt_f32_v1(3.0 / 8.0),
+        five_eighths: sqrt_f32_v1(5.0 / 8.0),
+    });
 
 /// Coordinate frame assumed for an SPZ v4 file without a usable Adobe
 /// coordinate-system extension.
@@ -75,13 +106,210 @@ pub struct SpzLoadOptions {
     pub untagged_source_frame: SpzUntaggedSourceFrame,
 }
 
+/// Validated SPZ v4 metadata shared by compact source and semantic pages.
+///
+/// SPZ can encode degree-4 spherical harmonics, while Myth currently consumes
+/// at most degree 3. [`Self::encoded_sh_degree`] reports the file-level value;
+/// [`Self::sh_degree`] and [`Self::sh_coefficient_count`] report the
+/// coordinate-converted, runtime-compatible semantic profile exposed by this
+/// loader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaussianSpzV4Info {
+    splat_count: usize,
+    encoded_sh_degree: u32,
+    sh_degree: u32,
+    settings: GaussianAssetSettings,
+}
+
+impl GaussianSpzV4Info {
+    /// Number of splats declared by the SPZ header.
+    #[inline]
+    #[must_use]
+    pub const fn splat_count(self) -> usize {
+        self.splat_count
+    }
+
+    /// Number of fixed-capacity Myth semantic pages produced by this source.
+    #[inline]
+    #[must_use]
+    pub const fn page_count(self) -> usize {
+        self.splat_count.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+    }
+
+    /// SH degree encoded by the SPZ file, before Myth's degree-3 truncation.
+    #[inline]
+    #[must_use]
+    pub const fn encoded_sh_degree(self) -> u32 {
+        self.encoded_sh_degree
+    }
+
+    /// Number of encoded SH coefficients per color channel, including DC.
+    #[inline]
+    #[must_use]
+    pub const fn encoded_sh_coefficient_count(self) -> usize {
+        coeff_count_for_degree(self.encoded_sh_degree)
+    }
+
+    /// SH degree exposed by semantic pages and runtime materialization.
+    #[inline]
+    #[must_use]
+    pub const fn sh_degree(self) -> u32 {
+        self.sh_degree
+    }
+
+    /// Number of exposed SH coefficients per color channel, including DC.
+    #[inline]
+    #[must_use]
+    pub const fn sh_coefficient_count(self) -> usize {
+        coeff_count_for_degree(self.sh_degree)
+    }
+
+    /// Exact source-to-render-local basis used after SPZ coordinate conversion.
+    #[inline]
+    #[must_use]
+    pub const fn source_basis(self) -> GaussianSourceBasis {
+        GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL
+    }
+
+    /// Runtime settings historically assigned to SPZ assets.
+    #[inline]
+    #[must_use]
+    pub const fn settings(self) -> GaussianAssetSettings {
+        self.settings
+    }
+}
+
+/// One owned page of decoded SPZ v4 Gaussians before runtime quantization.
+///
+/// Geometry is property-oriented: positions and activated scales are `f32`,
+/// quaternions are normalized `(w, x, y, z)` values, and opacity is already in
+/// `0..=1`. SH values are coordinate-converted, truncated to Myth's supported
+/// degree, and stored as one splat-major, coefficient-major RGB array.
+#[derive(Debug)]
+pub struct GaussianSpzV4SemanticPage {
+    profile: GaussianSpzV4Info,
+    first_source_ordinal: u64,
+    positions: Vec<[f32; 3]>,
+    quaternions_wxyz: Vec<[f32; 4]>,
+    scales: Vec<[f32; 3]>,
+    opacities: Vec<f32>,
+    sh_coefficients: Vec<f32>,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+impl GaussianSpzV4SemanticPage {
+    /// Source profile shared by every splat in this page.
+    #[inline]
+    #[must_use]
+    pub const fn profile(&self) -> GaussianSpzV4Info {
+        self.profile
+    }
+
+    /// Stable zero-based source ordinal of the first splat in this page.
+    #[inline]
+    #[must_use]
+    pub const fn first_source_ordinal(&self) -> u64 {
+        self.first_source_ordinal
+    }
+
+    /// Stable source ordinal for a page-local splat index.
+    #[inline]
+    #[must_use]
+    pub fn source_ordinal(&self, local_index: usize) -> Option<u64> {
+        (local_index < self.len()).then(|| self.first_source_ordinal + local_index as u64)
+    }
+
+    /// Number of splats in this page.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Whether this page contains no splats.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    /// Coordinate-converted source positions.
+    #[inline]
+    #[must_use]
+    pub fn positions(&self) -> &[[f32; 3]] {
+        &self.positions
+    }
+
+    /// Normalized quaternions in `(w, x, y, z)` order.
+    #[inline]
+    #[must_use]
+    pub fn quaternions_wxyz(&self) -> &[[f32; 4]] {
+        &self.quaternions_wxyz
+    }
+
+    /// Activated scales.
+    #[inline]
+    #[must_use]
+    pub fn scales(&self) -> &[[f32; 3]] {
+        &self.scales
+    }
+
+    /// Activated opacity values in `0..=1`.
+    #[inline]
+    #[must_use]
+    pub fn opacities(&self) -> &[f32] {
+        &self.opacities
+    }
+
+    /// Splat-major, coefficient-major RGB spherical-harmonic values.
+    #[inline]
+    #[must_use]
+    pub fn sh_coefficients(&self) -> &[f32] {
+        &self.sh_coefficients
+    }
+
+    /// SH values belonging to one page-local splat.
+    #[must_use]
+    pub fn splat_sh_coefficients(&self, local_index: usize) -> Option<&[f32]> {
+        let stride = self.profile.sh_coefficient_count() * 3;
+        let start = local_index.checked_mul(stride)?;
+        let end = start.checked_add(stride)?;
+        self.sh_coefficients.get(start..end)
+    }
+
+    /// Tight minimum bound of source positions in this page.
+    #[inline]
+    #[must_use]
+    pub const fn aabb_min(&self) -> Vec3 {
+        self.aabb_min
+    }
+
+    /// Tight maximum bound of source positions in this page.
+    #[inline]
+    #[must_use]
+    pub const fn aabb_max(&self) -> Vec3 {
+        self.aabb_max
+    }
+}
+
 // SPZ stores all attributes in a small number of potentially high-ratio ZSTD
 // streams. Keep the safety policy byte-oriented so it scales with the actual
 // representation instead of imposing a format-specific splat-count cap.
+/// Maximum encoded SPZ source bytes accepted by the loader on native targets.
+///
+/// Offline immutable-snapshot tooling should enforce this same limit before
+/// retaining a source copy, so inspection and full source opening share one
+/// safety contract.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const MAX_SPZ_ENCODED_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_SPZ_ENCODED_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum encoded SPZ source bytes accepted by the loader on WebAssembly.
+///
+/// Offline immutable-snapshot tooling should enforce this same limit before
+/// retaining a source copy, so inspection and full source opening share one
+/// safety contract.
 #[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_SPZ_ENCODED_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_SPZ_ENCODED_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_SPZ_DECODED_STREAM_BYTES: u64 = 512 * 1024 * 1024;
@@ -126,6 +354,107 @@ struct StreamInfo {
     compressed_size: u64,
     uncompressed_size: usize,
     compressed_offset: u64,
+}
+
+struct SpzV4Layout {
+    header: SpzHeader,
+    info: GaussianSpzV4Info,
+    converter: CoordinateConverter,
+    streams: Vec<StreamInfo>,
+}
+
+struct SpzAttributeStreams {
+    positions: Vec<u8>,
+    alphas: Vec<u8>,
+    colors: Vec<u8>,
+    scales: Vec<u8>,
+    rotations: Vec<u8>,
+    sh: Vec<u8>,
+}
+
+impl SpzAttributeStreams {
+    fn from_decompressed(streams: Vec<Vec<u8>>) -> Result<Self> {
+        if streams.is_empty() {
+            return Ok(Self {
+                positions: Vec::new(),
+                alphas: Vec::new(),
+                colors: Vec::new(),
+                scales: Vec::new(),
+                rotations: Vec::new(),
+                sh: Vec::new(),
+            });
+        }
+        if !(5..=6).contains(&streams.len()) {
+            return Err(invalid_data(format!(
+                "SPZ compact source has {} attribute streams, expected 5 or 6",
+                streams.len()
+            )));
+        }
+
+        let mut streams = streams.into_iter();
+        let positions = streams
+            .next()
+            .ok_or_else(|| invalid_data("SPZ positions stream is missing"))?;
+        let alphas = streams
+            .next()
+            .ok_or_else(|| invalid_data("SPZ alpha stream is missing"))?;
+        let colors = streams
+            .next()
+            .ok_or_else(|| invalid_data("SPZ color stream is missing"))?;
+        let scales = streams
+            .next()
+            .ok_or_else(|| invalid_data("SPZ scale stream is missing"))?;
+        let rotations = streams
+            .next()
+            .ok_or_else(|| invalid_data("SPZ rotation stream is missing"))?;
+        let sh = streams.next().unwrap_or_default();
+        debug_assert!(streams.next().is_none());
+        Ok(Self {
+            positions,
+            alphas,
+            colors,
+            scales,
+            rotations,
+            sh,
+        })
+    }
+
+    fn decoded_bytes(&self) -> usize {
+        self.positions.len()
+            + self.alphas.len()
+            + self.colors.len()
+            + self.scales.len()
+            + self.rotations.len()
+            + self.sh.len()
+    }
+}
+
+/// Compact decoded SPZ v4 source for bounded offline page consumers.
+///
+/// Construction decompresses and retains the format's quantized attribute
+/// streams, but does not expand them into a [`GaussianAsset`] or resident
+/// semantic arrays. Each page call owns only one activated `f32` page.
+/// [`inspect_gaussian_spz_v4`] is the cheaper metadata-only entry point when a
+/// cache hit does not need any attribute stream.
+pub struct GaussianSpzV4Source {
+    info: GaussianSpzV4Info,
+    fractional_bits: u8,
+    source_sh_dim: usize,
+    converter: CoordinateConverter,
+    streams: SpzAttributeStreams,
+    next_page: usize,
+}
+
+impl fmt::Debug for GaussianSpzV4Source {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GaussianSpzV4Source")
+            .field("info", &self.info)
+            .field("fractional_bits", &self.fractional_bits)
+            .field("decoded_stream_bytes", &self.streams.decoded_bytes())
+            .field("next_page", &self.next_page)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -322,6 +651,204 @@ impl CoordinateConverter {
     }
 }
 
+impl GaussianSpzV4Source {
+    /// Returns validated source metadata without expanding a semantic page.
+    #[inline]
+    #[must_use]
+    pub const fn info(&self) -> GaussianSpzV4Info {
+        self.info
+    }
+
+    /// Index of the page returned by the next sequential page call.
+    #[inline]
+    #[must_use]
+    pub const fn next_page_index(&self) -> usize {
+        self.next_page
+    }
+
+    /// Seeks the sequential semantic decoder to a canonical page boundary.
+    ///
+    /// Page indices are independent of prior reads because SPZ attribute
+    /// streams are retained in indexed compact form. Seeking to
+    /// `info().page_count()` positions the source at end-of-stream.
+    pub fn seek_to_page(&mut self, page_index: usize) -> Result<()> {
+        if page_index > self.info.page_count() {
+            return Err(invalid_data(format!(
+                "SPZ page index {page_index} exceeds declared page count {}",
+                self.info.page_count()
+            )));
+        }
+        self.next_page = page_index;
+        Ok(())
+    }
+
+    /// Decodes one indexed semantic page without changing sequential state.
+    ///
+    /// `Ok(None)` denotes an index at or beyond the declared page count. The
+    /// returned page owns its activated arrays; the source retains only the
+    /// compact SPZ streams.
+    pub fn semantic_page(&self, page_index: usize) -> Result<Option<GaussianSpzV4SemanticPage>> {
+        if page_index >= self.info.page_count() {
+            return Ok(None);
+        }
+
+        let page_start = page_index
+            .checked_mul(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+            .ok_or_else(|| invalid_data("SPZ semantic page start overflowed usize"))?;
+        let page_count = (self.info.splat_count() - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
+        let coefficient_count = self.info.sh_coefficient_count();
+        let sh_values_per_splat = coefficient_count
+            .checked_mul(3)
+            .ok_or_else(|| invalid_data("SPZ semantic SH stride overflowed usize"))?;
+        let sh_value_count = page_count
+            .checked_mul(sh_values_per_splat)
+            .ok_or_else(|| invalid_data("SPZ semantic page SH value count overflowed usize"))?;
+
+        let mut positions = Vec::with_capacity(page_count);
+        let mut quaternions_wxyz = Vec::with_capacity(page_count);
+        let mut scales = Vec::with_capacity(page_count);
+        let mut opacities = Vec::with_capacity(page_count);
+        let mut sh_coefficients = Vec::with_capacity(sh_value_count);
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        let position_scale = 1.0 / ((1u32 << u32::from(self.fractional_bits)) as f32);
+        let source_rest_to_copy = self.source_sh_dim.min(coefficient_count.saturating_sub(1));
+
+        for source_index in page_start..page_start + page_count {
+            let position_base = source_index * 9;
+            let mut position = [
+                decode_fixed24(
+                    &self.streams.positions[position_base..position_base.saturating_add(3)],
+                )? * position_scale,
+                decode_fixed24(
+                    &self.streams.positions[position_base + 3..position_base.saturating_add(6)],
+                )? * position_scale,
+                decode_fixed24(
+                    &self.streams.positions[position_base + 6..position_base.saturating_add(9)],
+                )? * position_scale,
+            ];
+            self.converter.convert_position(&mut position);
+
+            let scale_base = source_index * 3;
+            let scale = [
+                exp_f32_v1(f32::from(self.streams.scales[scale_base]) / 16.0 - 10.0),
+                exp_f32_v1(f32::from(self.streams.scales[scale_base + 1]) / 16.0 - 10.0),
+                exp_f32_v1(f32::from(self.streams.scales[scale_base + 2]) / 16.0 - 10.0),
+            ];
+
+            let rotation_base = source_index * 4;
+            let mut rotation_xyzw = unpack_quaternion_smallest_three(
+                self.streams.rotations[rotation_base..rotation_base + 4]
+                    .try_into()
+                    .expect("validated SPZ rotation stride is four bytes"),
+            );
+            self.converter.convert_quaternion_xyzw(&mut rotation_xyzw);
+            let quaternion = [
+                rotation_xyzw[3],
+                rotation_xyzw[0],
+                rotation_xyzw[1],
+                rotation_xyzw[2],
+            ];
+            let opacity = f32::from(self.streams.alphas[source_index]) / 255.0;
+
+            let position_vec = Vec3::from_array(position);
+            aabb_min = aabb_min.min(position_vec);
+            aabb_max = aabb_max.max(position_vec);
+            positions.push(position);
+            quaternions_wxyz.push(quaternion);
+            scales.push(scale);
+            opacities.push(opacity);
+
+            let mut sh = [[0.0f32; 3]; 16];
+            let color_base = source_index * 3;
+            sh[0] = [
+                decode_color(self.streams.colors[color_base]),
+                decode_color(self.streams.colors[color_base + 1]),
+                decode_color(self.streams.colors[color_base + 2]),
+            ];
+            let source_sh_base = source_index * self.source_sh_dim * 3;
+            for coefficient in 0..source_rest_to_copy {
+                let base = source_sh_base + coefficient * 3;
+                sh[coefficient + 1] = [
+                    unquantize_sh(self.streams.sh[base]),
+                    unquantize_sh(self.streams.sh[base + 1]),
+                    unquantize_sh(self.streams.sh[base + 2]),
+                ];
+            }
+            self.converter.convert_sh(&mut sh, self.info.sh_degree());
+            sh_coefficients.extend(sh.iter().take(coefficient_count).flatten().copied());
+        }
+
+        let first_source_ordinal = u64::try_from(page_start)
+            .map_err(|_| invalid_data("SPZ point offset exceeds the u64 runtime ABI"))?;
+        Ok(Some(GaussianSpzV4SemanticPage {
+            profile: self.info,
+            first_source_ordinal,
+            positions,
+            quaternions_wxyz,
+            scales,
+            opacities,
+            sh_coefficients,
+            aabb_min,
+            aabb_max,
+        }))
+    }
+
+    /// Decodes and packs one indexed runtime page without building an asset.
+    ///
+    /// The conversion is bounded to one semantic page plus its compact runtime
+    /// result and does not change sequential state.
+    pub fn runtime_page(&self, page_index: usize) -> Result<Option<GaussianPage>> {
+        self.semantic_page(page_index)?
+            .map(|page| materialize_semantic_page(page_index, &page))
+            .transpose()
+    }
+
+    /// Decodes and packs the next compact runtime page.
+    ///
+    /// Semantic and runtime sequential calls share one cursor, allowing an
+    /// offline consumer to resume either representation with
+    /// [`Self::seek_to_page`].
+    pub fn next_page(&mut self) -> Result<Option<GaussianPage>> {
+        let page_index = self.next_page;
+        let Some(page) = self.runtime_page(page_index)? else {
+            return Ok(None);
+        };
+        self.next_page += 1;
+        Ok(Some(page))
+    }
+
+    /// Decodes the next owned semantic page.
+    ///
+    /// A failed indexed decode leaves the cursor unchanged and can be retried
+    /// or replaced with [`Self::seek_to_page`].
+    pub fn next_semantic_page(&mut self) -> Result<Option<GaussianSpzV4SemanticPage>> {
+        let Some(page) = self.semantic_page(self.next_page)? else {
+            return Ok(None);
+        };
+        self.next_page += 1;
+        Ok(Some(page))
+    }
+
+    /// Materializes the compact source into the historical runtime asset.
+    ///
+    /// Materialization does not depend on or change the sequential cursor and
+    /// keeps temporary activated data bounded to one semantic page.
+    pub fn materialize(&self) -> Result<GaussianAsset> {
+        let mut pages = Vec::with_capacity(self.info.page_count());
+        for page_index in 0..self.info.page_count() {
+            let page = self.runtime_page(page_index)?.ok_or_else(|| {
+                invalid_data(format!(
+                    "SPZ runtime page {page_index} disappeared during materialization"
+                ))
+            })?;
+            pages.push(page);
+        }
+        GaussianAsset::new(pages, self.info.source_basis(), self.info.settings())
+            .map_err(|error| invalid_data(format!("SPZ asset is invalid: {error}")))
+    }
+}
+
 fn multiply_first_three<const N: usize>(values: &mut [f32; N], factors: [f32; 3]) {
     for (value, factor) in values[..3].iter_mut().zip(factors) {
         *value *= factor;
@@ -333,6 +860,7 @@ fn multiply_first_three<const N: usize>(values: &mut [f32; N], factors: [f32; 3]
 // https://github.com/adobe/spz/blob/main/src/cc/splat-types.h
 // `band` 0..=3 denotes l=1..=4.
 fn rotate_sh_plus_pi_half_about_x(band: usize, p: &mut [f32]) {
+    let roots = &*SPZ_SH_ROTATION_ROOTS_V1;
     match band {
         0 => {
             let [s0, s1, s2] = [p[0], p[1], p[2]];
@@ -342,45 +870,41 @@ fn rotate_sh_plus_pi_half_about_x(band: usize, p: &mut [f32]) {
         }
         1 => {
             let s: [f32; 5] = p.try_into().unwrap();
-            let sqrt_3 = 3.0f32.sqrt();
             p[0] = s[3];
             p[1] = -s[1];
-            p[2] = -0.5 * s[2] - (sqrt_3 / 2.0) * s[4];
+            p[2] = -0.5 * s[2] - (roots.three / 2.0) * s[4];
             p[3] = -s[0];
-            p[4] = -(sqrt_3 / 2.0) * s[2] + 0.5 * s[4];
+            p[4] = -(roots.three / 2.0) * s[2] + 0.5 * s[4];
         }
         2 => {
             let s: [f32; 7] = p.try_into().unwrap();
-            let sqrt_15 = 15.0f32.sqrt();
-            p[0] = -(5.0f32 / 8.0).sqrt() * s[3] + (3.0f32 / 8.0).sqrt() * s[5];
+            p[0] = -roots.five_eighths * s[3] + roots.three_eighths * s[5];
             p[1] = -s[1];
-            p[2] = -(3.0f32 / 8.0).sqrt() * s[3] - (5.0f32 / 8.0).sqrt() * s[5];
-            p[3] = (5.0f32 / 8.0).sqrt() * s[0] + (3.0f32 / 8.0).sqrt() * s[2];
-            p[4] = -0.25 * s[4] - (sqrt_15 / 4.0) * s[6];
-            p[5] = -(3.0f32 / 8.0).sqrt() * s[0] + (5.0f32 / 8.0).sqrt() * s[2];
-            p[6] = -(sqrt_15 / 4.0) * s[4] + 0.25 * s[6];
+            p[2] = -roots.three_eighths * s[3] - roots.five_eighths * s[5];
+            p[3] = roots.five_eighths * s[0] + roots.three_eighths * s[2];
+            p[4] = -0.25 * s[4] - (roots.fifteen / 4.0) * s[6];
+            p[5] = -roots.three_eighths * s[0] + roots.five_eighths * s[2];
+            p[6] = -(roots.fifteen / 4.0) * s[4] + 0.25 * s[6];
         }
         3 => {
             let s: [f32; 9] = p.try_into().unwrap();
-            let sqrt_2 = 2.0f32.sqrt();
-            let sqrt_5 = 5.0f32.sqrt();
-            let sqrt_7 = 7.0f32.sqrt();
-            let sqrt_14 = 14.0f32.sqrt();
-            p[0] = -(sqrt_14 / 4.0) * s[5] + (sqrt_2 / 4.0) * s[7];
-            p[1] = -0.75 * s[1] + (sqrt_7 / 4.0) * s[3];
-            p[2] = -(sqrt_2 / 4.0) * s[5] - (sqrt_14 / 4.0) * s[7];
-            p[3] = (sqrt_7 / 4.0) * s[1] + 0.75 * s[3];
-            p[4] = (3.0 / 8.0) * s[4] + (sqrt_5 / 4.0) * s[6] + (35.0f32.sqrt() / 8.0) * s[8];
-            p[5] = (sqrt_14 / 4.0) * s[0] + (sqrt_2 / 4.0) * s[2];
-            p[6] = (sqrt_5 / 4.0) * s[4] + 0.5 * s[6] - (sqrt_7 / 4.0) * s[8];
-            p[7] = -(sqrt_2 / 4.0) * s[0] + (sqrt_14 / 4.0) * s[2];
-            p[8] = (35.0f32.sqrt() / 8.0) * s[4] - (sqrt_7 / 4.0) * s[6] + 0.125 * s[8];
+            p[0] = -(roots.fourteen / 4.0) * s[5] + (roots.two / 4.0) * s[7];
+            p[1] = -0.75 * s[1] + (roots.seven / 4.0) * s[3];
+            p[2] = -(roots.two / 4.0) * s[5] - (roots.fourteen / 4.0) * s[7];
+            p[3] = (roots.seven / 4.0) * s[1] + 0.75 * s[3];
+            p[4] =
+                (3.0 / 8.0) * s[4] + (roots.five / 4.0) * s[6] + (roots.thirty_five / 8.0) * s[8];
+            p[5] = (roots.fourteen / 4.0) * s[0] + (roots.two / 4.0) * s[2];
+            p[6] = (roots.five / 4.0) * s[4] + 0.5 * s[6] - (roots.seven / 4.0) * s[8];
+            p[7] = -(roots.two / 4.0) * s[0] + (roots.fourteen / 4.0) * s[2];
+            p[8] = (roots.thirty_five / 8.0) * s[4] - (roots.seven / 4.0) * s[6] + 0.125 * s[8];
         }
         _ => unreachable!("SPZ supports SH bands l=1..=4"),
     }
 }
 
 fn rotate_sh_minus_pi_half_about_x(band: usize, p: &mut [f32]) {
+    let roots = &*SPZ_SH_ROTATION_ROOTS_V1;
     match band {
         0 => {
             let [s0, s1, s2] = [p[0], p[1], p[2]];
@@ -390,39 +914,34 @@ fn rotate_sh_minus_pi_half_about_x(band: usize, p: &mut [f32]) {
         }
         1 => {
             let s: [f32; 5] = p.try_into().unwrap();
-            let sqrt_3 = 3.0f32.sqrt();
             p[0] = -s[3];
             p[1] = -s[1];
-            p[2] = -0.5 * s[2] - (sqrt_3 / 2.0) * s[4];
+            p[2] = -0.5 * s[2] - (roots.three / 2.0) * s[4];
             p[3] = s[0];
-            p[4] = -(sqrt_3 / 2.0) * s[2] + 0.5 * s[4];
+            p[4] = -(roots.three / 2.0) * s[2] + 0.5 * s[4];
         }
         2 => {
             let s: [f32; 7] = p.try_into().unwrap();
-            let sqrt_15 = 15.0f32.sqrt();
-            p[0] = (5.0f32 / 8.0).sqrt() * s[3] - (3.0f32 / 8.0).sqrt() * s[5];
+            p[0] = roots.five_eighths * s[3] - roots.three_eighths * s[5];
             p[1] = -s[1];
-            p[2] = (3.0f32 / 8.0).sqrt() * s[3] + (5.0f32 / 8.0).sqrt() * s[5];
-            p[3] = -(5.0f32 / 8.0).sqrt() * s[0] - (3.0f32 / 8.0).sqrt() * s[2];
-            p[4] = -0.25 * s[4] - (sqrt_15 / 4.0) * s[6];
-            p[5] = (3.0f32 / 8.0).sqrt() * s[0] - (5.0f32 / 8.0).sqrt() * s[2];
-            p[6] = -(sqrt_15 / 4.0) * s[4] + 0.25 * s[6];
+            p[2] = roots.three_eighths * s[3] + roots.five_eighths * s[5];
+            p[3] = -roots.five_eighths * s[0] - roots.three_eighths * s[2];
+            p[4] = -0.25 * s[4] - (roots.fifteen / 4.0) * s[6];
+            p[5] = roots.three_eighths * s[0] - roots.five_eighths * s[2];
+            p[6] = -(roots.fifteen / 4.0) * s[4] + 0.25 * s[6];
         }
         3 => {
             let s: [f32; 9] = p.try_into().unwrap();
-            let sqrt_2 = 2.0f32.sqrt();
-            let sqrt_5 = 5.0f32.sqrt();
-            let sqrt_7 = 7.0f32.sqrt();
-            let sqrt_14 = 14.0f32.sqrt();
-            p[0] = (sqrt_14 / 4.0) * s[5] - (sqrt_2 / 4.0) * s[7];
-            p[1] = -0.75 * s[1] + (sqrt_7 / 4.0) * s[3];
-            p[2] = (sqrt_2 / 4.0) * s[5] + (sqrt_14 / 4.0) * s[7];
-            p[3] = (sqrt_7 / 4.0) * s[1] + 0.75 * s[3];
-            p[4] = (3.0 / 8.0) * s[4] + (sqrt_5 / 4.0) * s[6] + (35.0f32.sqrt() / 8.0) * s[8];
-            p[5] = -(sqrt_14 / 4.0) * s[0] - (sqrt_2 / 4.0) * s[2];
-            p[6] = (sqrt_5 / 4.0) * s[4] + 0.5 * s[6] - (sqrt_7 / 4.0) * s[8];
-            p[7] = (sqrt_2 / 4.0) * s[0] - (sqrt_14 / 4.0) * s[2];
-            p[8] = (35.0f32.sqrt() / 8.0) * s[4] - (sqrt_7 / 4.0) * s[6] + 0.125 * s[8];
+            p[0] = (roots.fourteen / 4.0) * s[5] - (roots.two / 4.0) * s[7];
+            p[1] = -0.75 * s[1] + (roots.seven / 4.0) * s[3];
+            p[2] = (roots.two / 4.0) * s[5] + (roots.fourteen / 4.0) * s[7];
+            p[3] = (roots.seven / 4.0) * s[1] + 0.75 * s[3];
+            p[4] =
+                (3.0 / 8.0) * s[4] + (roots.five / 4.0) * s[6] + (roots.thirty_five / 8.0) * s[8];
+            p[5] = -(roots.fourteen / 4.0) * s[0] - (roots.two / 4.0) * s[2];
+            p[6] = (roots.five / 4.0) * s[4] + 0.5 * s[6] - (roots.seven / 4.0) * s[8];
+            p[7] = (roots.two / 4.0) * s[0] - (roots.fourteen / 4.0) * s[2];
+            p[8] = (roots.thirty_five / 8.0) * s[4] - (roots.seven / 4.0) * s[6] + 0.125 * s[8];
         }
         _ => unreachable!("SPZ supports SH bands l=1..=4"),
     }
@@ -435,7 +954,7 @@ fn rotate_sh_minus_pi_half_about_x(band: usize, p: &mut [f32]) {
 /// degree-4 files are accepted, with their highest SH band omitted because
 /// the current Myth renderer supports degrees 0 through 3.
 pub fn load_gaussian_spz<R: Read + Seek>(mut reader: R) -> Result<GaussianAsset> {
-    load_gaussian_spz_with_options(&mut reader, SpzLoadOptions::default())
+    load_gaussian_spz_v4_source(&mut reader)?.materialize()
 }
 
 /// Loads an SPZ v4 Gaussian splat file with an explicit policy for untagged
@@ -447,14 +966,93 @@ pub fn load_gaussian_spz_with_options<R: Read + Seek>(
     mut reader: R,
     options: SpzLoadOptions,
 ) -> Result<GaussianAsset> {
-    load_gaussian_spz_with_limits(&mut reader, options, SpzDecodeLimits::default())
+    load_gaussian_spz_v4_source_with_options(&mut reader, options)?.materialize()
 }
 
+/// Inspects validated SPZ v4 metadata without decompressing attribute streams.
+///
+/// This reads the fixed header, extension records, and complete stream table,
+/// including compressed-range and trailing-byte validation. It is intended for
+/// offline cache probes which can stop after establishing source metadata.
+pub fn inspect_gaussian_spz_v4<R: Read + Seek>(mut reader: R) -> Result<GaussianSpzV4Info> {
+    inspect_gaussian_spz_v4_with_options(&mut reader, SpzLoadOptions::default())
+}
+
+/// Metadata-only SPZ v4 inspection with an explicit untagged-frame policy.
+///
+/// A concrete Adobe coordinate-system extension always overrides `options`.
+/// No ZSTD decoder is constructed by this function.
+pub fn inspect_gaussian_spz_v4_with_options<R: Read + Seek>(
+    mut reader: R,
+    options: SpzLoadOptions,
+) -> Result<GaussianSpzV4Info> {
+    Ok(parse_spz_v4_layout(&mut reader, options, SpzDecodeLimits::default())?.info)
+}
+
+/// Opens an SPZ v4 source backed by retained compact attribute streams.
+///
+/// Unlike [`load_gaussian_spz`], this does not build a resident runtime asset.
+/// Offline consumers can decode, process, and drop one semantic page at a
+/// time.
+pub fn load_gaussian_spz_v4_source<R: Read + Seek>(mut reader: R) -> Result<GaussianSpzV4Source> {
+    load_gaussian_spz_v4_source_with_options(&mut reader, SpzLoadOptions::default())
+}
+
+/// Opens an SPZ v4 compact source with an explicit untagged-frame policy.
+pub fn load_gaussian_spz_v4_source_with_options<R: Read + Seek>(
+    mut reader: R,
+    options: SpzLoadOptions,
+) -> Result<GaussianSpzV4Source> {
+    load_gaussian_spz_v4_source_with_limits(&mut reader, options, SpzDecodeLimits::default())
+}
+
+#[cfg(test)]
 fn load_gaussian_spz_with_limits<R: Read + Seek>(
     reader: &mut R,
     options: SpzLoadOptions,
     limits: SpzDecodeLimits,
 ) -> Result<GaussianAsset> {
+    load_gaussian_spz_v4_source_with_limits(reader, options, limits)?.materialize()
+}
+
+fn load_gaussian_spz_v4_source_with_limits<R: Read + Seek>(
+    reader: &mut R,
+    options: SpzLoadOptions,
+    limits: SpzDecodeLimits,
+) -> Result<GaussianSpzV4Source> {
+    let layout = parse_spz_v4_layout(reader, options, limits)?;
+    let streams = layout
+        .streams
+        .iter()
+        .enumerate()
+        .map(|(index, info)| {
+            decompress_stream(reader, index, info, limits.max_decoded_stream_bytes)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let streams = SpzAttributeStreams::from_decompressed(streams)?;
+    if layout.info.encoded_sh_degree() > MAX_SH_DEGREE {
+        log::warn!(
+            "SPZ SH degree {} exceeds Myth's runtime maximum {}; omitting the highest SH band",
+            layout.info.encoded_sh_degree(),
+            MAX_SH_DEGREE
+        );
+    }
+    let source_sh_dim = sh_dim_for_degree(layout.header.sh_degree)?;
+    Ok(GaussianSpzV4Source {
+        info: layout.info,
+        fractional_bits: layout.header.fractional_bits,
+        source_sh_dim,
+        converter: layout.converter,
+        streams,
+        next_page: 0,
+    })
+}
+
+fn parse_spz_v4_layout<R: Read + Seek>(
+    reader: &mut R,
+    options: SpzLoadOptions,
+    limits: SpzDecodeLimits,
+) -> Result<SpzV4Layout> {
     let source_len = reader
         .seek(SeekFrom::End(0))
         .map_err(|error| Error::Asset(AssetError::Io(error)))?;
@@ -494,8 +1092,24 @@ fn load_gaussian_spz_with_limits<R: Read + Seek>(
         .unwrap_or_else(|| options.untagged_source_frame.storage_coordinate_system());
     let converter = CoordinateConverter::from_to(storage_coord, COORD_RDF)?;
 
-    let streams = decompress_streams(reader, source_len, &header, limits)?;
-    build_asset(&header, &streams, &converter)
+    let streams = parse_stream_infos(reader, source_len, &header, limits)?;
+    let settings = GaussianAssetSettings {
+        mip_splatting: (header.flags & FLAG_ANTIALIASED) != 0,
+        kernel_size: 0.3,
+        appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+    };
+    let info = GaussianSpzV4Info {
+        splat_count: header.num_points,
+        encoded_sh_degree: header.sh_degree,
+        sh_degree: header.sh_degree.min(MAX_SH_DEGREE),
+        settings,
+    };
+    Ok(SpzV4Layout {
+        header,
+        info,
+        converter,
+        streams,
+    })
 }
 
 fn parse_header(bytes: &[u8]) -> Result<SpzHeader> {
@@ -666,12 +1280,12 @@ fn parse_storage_coordinate_system<R: Read + Seek>(
     Ok(coordinate_system)
 }
 
-fn decompress_streams<R: Read + Seek>(
+fn parse_stream_infos<R: Read + Seek>(
     reader: &mut R,
     source_len: u64,
     header: &SpzHeader,
     limits: SpzDecodeLimits,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<Vec<StreamInfo>> {
     let toc_size = u64::from(header.num_streams)
         .checked_mul(TOC_ENTRY_SIZE as u64)
         .ok_or_else(|| Error::Asset(AssetError::InvalidData("SPZ TOC size overflow".into())))?;
@@ -739,7 +1353,7 @@ fn decompress_streams<R: Read + Seek>(
         .map(|&(_, uncompressed_size, _)| uncompressed_size)
         .collect::<Vec<_>>();
     let toc_decoded_sizes = validate_decoded_stream_sizes("TOC", &toc_decoded_sizes, limits)?;
-    let infos = raw_infos
+    Ok(raw_infos
         .into_iter()
         .zip(toc_decoded_sizes)
         .map(
@@ -749,13 +1363,7 @@ fn decompress_streams<R: Read + Seek>(
                 compressed_offset,
             },
         )
-        .collect::<Vec<_>>();
-
-    infos
-        .iter()
-        .enumerate()
-        .map(|(i, info)| decompress_stream(reader, i, info, limits.max_decoded_stream_bytes))
-        .collect()
+        .collect())
 }
 
 fn expected_stream_sizes(header: &SpzHeader) -> Result<Vec<u64>> {
@@ -887,149 +1495,55 @@ fn ceil_log2(value: u64) -> u32 {
     u64::BITS - value.saturating_sub(1).leading_zeros()
 }
 
-fn build_asset(
-    header: &SpzHeader,
-    streams: &[Vec<u8>],
-    converter: &CoordinateConverter,
-) -> Result<GaussianAsset> {
-    let settings = GaussianAssetSettings {
-        mip_splatting: (header.flags & FLAG_ANTIALIASED) != 0,
-        kernel_size: 0.3,
-        appearance_encoding: GaussianAppearanceEncoding::Gamma22,
-    };
-    if header.num_points == 0 {
-        return GaussianAsset::new(
-            Vec::new(),
-            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
-            settings,
-        )
-        .map_err(|error| invalid_data(format!("SPZ asset is invalid: {error}")));
-    }
-
-    let positions = &streams[0];
-    let alphas = &streams[1];
-    let colors = &streams[2];
-    let scales = &streams[3];
-    let rotations = &streams[4];
-    let sh: &[u8] = streams.get(5).map_or(&[], Vec::as_slice);
-
-    let n = header.num_points;
-    let source_sh_dim = sh_dim_for_degree(header.sh_degree)?;
-    let myth_sh_degree = header.sh_degree.min(MAX_SH_DEGREE);
-    if header.sh_degree > MAX_SH_DEGREE {
-        log::warn!(
-            "SPZ SH degree {} exceeds Myth's runtime maximum {}; omitting the highest SH band",
-            header.sh_degree,
-            MAX_SH_DEGREE
-        );
-    }
-    let myth_coeff_count = coeff_count_for_degree(myth_sh_degree);
-    let source_rest_to_copy = source_sh_dim.min(myth_coeff_count.saturating_sub(1));
-
-    let sh_words_per_record = sh_words_per_record(myth_sh_degree)
+fn materialize_semantic_page(
+    page_index: usize,
+    semantic: &GaussianSpzV4SemanticPage,
+) -> Result<GaussianPage> {
+    let sh_words_per_record = sh_words_per_record(semantic.profile.sh_degree())
         .map_err(|error| invalid_data(format!("SPZ SH layout is invalid: {error}")))?;
-    let mut pages = Vec::with_capacity(n.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS));
-    let position_scale = 1.0 / ((1u32 << u32::from(header.fractional_bits)) as f32);
+    let sh_word_count = semantic
+        .len()
+        .checked_mul(sh_words_per_record)
+        .ok_or_else(|| invalid_data(format!("SPZ page {page_index} SH table size overflow")))?;
+    let mut splats = Vec::with_capacity(semantic.len());
+    let mut sh_words = Vec::with_capacity(sh_word_count);
 
-    for page_start in (0..n).step_by(DEFAULT_GAUSSIAN_PAGE_SPLATS) {
-        let page_len = (n - page_start).min(DEFAULT_GAUSSIAN_PAGE_SPLATS);
-        let page_end = page_start + page_len;
-        let mut splats = Vec::with_capacity(page_len);
-        let sh_word_count = page_len.checked_mul(sh_words_per_record).ok_or_else(|| {
-            invalid_data(format!("SPZ page {} SH table size overflow", pages.len()))
-        })?;
-        let mut sh_words = Vec::with_capacity(sh_word_count);
-        let mut aabb_min = Vec3::splat(f32::INFINITY);
-        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
-
-        for (i, &alpha) in alphas.iter().enumerate().take(page_end).skip(page_start) {
-            let position_base = i * 9;
-            let mut position = [
-                decode_fixed24(&positions[position_base..position_base + 3])? * position_scale,
-                decode_fixed24(&positions[position_base + 3..position_base + 6])? * position_scale,
-                decode_fixed24(&positions[position_base + 6..position_base + 9])? * position_scale,
-            ];
-            converter.convert_position(&mut position);
-
-            let scale_base = i * 3;
-            let scale = [
-                (f32::from(scales[scale_base]) / 16.0 - 10.0).exp(),
-                (f32::from(scales[scale_base + 1]) / 16.0 - 10.0).exp(),
-                (f32::from(scales[scale_base + 2]) / 16.0 - 10.0).exp(),
-            ];
-
-            let rotation_base = i * 4;
-            let mut rotation_xyzw = unpack_quaternion_smallest_three(
-                rotations[rotation_base..rotation_base + 4]
-                    .try_into()
-                    .unwrap(),
-            );
-            converter.convert_quaternion_xyzw(&mut rotation_xyzw);
-            let quaternion = [
-                rotation_xyzw[3],
-                rotation_xyzw[0],
-                rotation_xyzw[1],
-                rotation_xyzw[2],
-            ];
-            let opacity = f32::from(alpha) / 255.0;
-            let splat =
-                GaussianPackedV1Splat::try_from_components(position, quaternion, scale, opacity)
-                    .map_err(|error| invalid_data(format!("SPZ point {i}: {error}")))?;
-            let position_vec = Vec3::from_array(position);
-            aabb_min = aabb_min.min(position_vec);
-            aabb_max = aabb_max.max(position_vec);
-            splats.push(splat);
-
-            let mut sh_flat = [[0.0f32; 3]; 16];
-            let color_base = i * 3;
-            sh_flat[0] = [
-                decode_color(colors[color_base]),
-                decode_color(colors[color_base + 1]),
-                decode_color(colors[color_base + 2]),
-            ];
-
-            let sh_base = i * source_sh_dim * 3;
-            for coeff in 0..source_rest_to_copy {
-                let base = sh_base + coeff * 3;
-                sh_flat[coeff + 1] = [
-                    unquantize_sh(sh[base]),
-                    unquantize_sh(sh[base + 1]),
-                    unquantize_sh(sh[base + 2]),
-                ];
-            }
-            converter.convert_sh(&mut sh_flat, myth_sh_degree);
-            pack_sh_coefficients(&sh_flat, myth_coeff_count, &mut sh_words);
-        }
-
-        let sh_table = Arc::new(
-            GaussianShTable::new(myth_sh_degree, sh_words)
-                .map_err(|error| invalid_data(format!("SPZ SH table is invalid: {error}")))?,
-        );
-        let packed_page = GaussianPackedV1Page::new(splats, sh_table, None)
-            .map_err(|error| invalid_data(format!("SPZ page {}: {error}", pages.len())))?;
-        let page_id = u32::try_from(pages.len())
-            .map_err(|_| invalid_data("SPZ page count exceeds the u32 runtime ABI"))?;
-        let point_offset = u64::try_from(page_start)
-            .map_err(|_| invalid_data("SPZ point offset exceeds the u64 runtime ABI"))?;
-        pages.push(
-            GaussianPage::new(
-                GaussianPageId::new(page_id),
-                point_offset,
-                aabb_min,
-                aabb_max,
-                0,
-                GaussianPageEncoding::MythPackedV1(packed_page),
+    for local_index in 0..semantic.len() {
+        let source_ordinal = semantic
+            .source_ordinal(local_index)
+            .expect("page-local SPZ ordinal must be addressable");
+        splats.push(
+            GaussianPackedV1Splat::try_from_components(
+                semantic.positions[local_index],
+                semantic.quaternions_wxyz[local_index],
+                semantic.scales[local_index],
+                semantic.opacities[local_index],
             )
-            .map_err(|error| invalid_data(format!("SPZ page {page_id}: {error}")))?,
+            .map_err(|error| invalid_data(format!("SPZ point {source_ordinal}: {error}")))?,
         );
+        let coefficients = semantic
+            .splat_sh_coefficients(local_index)
+            .expect("validated SPZ semantic SH record must be addressable");
+        pack_sh_coefficients(coefficients, &mut sh_words);
     }
 
-    GaussianAsset::new(
-        pages,
-        GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
-        settings,
+    let sh_table = Arc::new(
+        GaussianShTable::new(semantic.profile.sh_degree(), sh_words)
+            .map_err(|error| invalid_data(format!("SPZ SH table is invalid: {error}")))?,
+    );
+    let packed_page = GaussianPackedV1Page::new(splats, sh_table, None)
+        .map_err(|error| invalid_data(format!("SPZ page {page_index}: {error}")))?;
+    let page_id = u32::try_from(page_index)
+        .map_err(|_| invalid_data("SPZ page count exceeds the u32 runtime ABI"))?;
+    GaussianPage::new(
+        GaussianPageId::new(page_id),
+        semantic.first_source_ordinal,
+        semantic.aabb_min,
+        semantic.aabb_max,
+        0,
+        GaussianPageEncoding::MythPackedV1(packed_page),
     )
-    .map_err(|error| invalid_data(format!("SPZ asset is invalid: {error}")))
+    .map_err(|error| invalid_data(format!("SPZ page {page_id}: {error}")))
 }
 
 fn decode_fixed24(bytes: &[u8]) -> Result<f32> {
@@ -1061,7 +1575,7 @@ fn unpack_quaternion_smallest_three(bytes: [u8; 4]) -> [f32; 4] {
         q[i] = if neg { -value } else { value };
         sum_squares += q[i] * q[i];
     }
-    q[largest] = (1.0 - sum_squares).max(0.0).sqrt();
+    q[largest] = sqrt_f32_v1((1.0 - sum_squares).max(0.0));
     q
 }
 
@@ -1075,22 +1589,14 @@ fn unquantize_sh(value: u8) -> f32 {
     (f32::from(value) - 128.0) / 128.0
 }
 
-fn pack_sh_coefficients(
-    coefficients: &[[f32; 3]; 16],
-    coefficient_count: usize,
-    packed: &mut Vec<u32>,
-) {
+fn pack_sh_coefficients(coefficients: &[f32], packed: &mut Vec<u32>) {
     let record_start = packed.len();
-    let record_words = (coefficient_count * 3).div_ceil(2);
+    let record_words = coefficients.len().div_ceil(2);
     packed.resize(record_start + record_words, 0);
-    for (coeff_idx, coeff) in coefficients.iter().take(coefficient_count).enumerate() {
-        for (ch, value) in coeff.iter().enumerate() {
-            let half_idx = coeff_idx * 3 + ch;
-            let u32_idx = record_start + half_idx / 2;
-            let sub_idx = half_idx % 2;
-            let half = f16::from_f32(*value).to_bits();
-            packed[u32_idx] |= u32::from(half) << (sub_idx * 16);
-        }
+    for (half_index, value) in coefficients.iter().copied().enumerate() {
+        let word_index = record_start + half_index / 2;
+        let half_shift = (half_index % 2) * 16;
+        packed[word_index] |= u32::from(f16::from_f32(value).to_bits()) << half_shift;
     }
 }
 
@@ -1111,11 +1617,12 @@ fn sh_dim_for_degree(degree: u32) -> Result<usize> {
     }
 }
 
-fn coeff_count_for_degree(degree: u32) -> usize {
+const fn coeff_count_for_degree(degree: u32) -> usize {
     ((degree + 1) * (degree + 1)) as usize
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // Binary fixtures intentionally compare exact coordinate transforms.
 mod tests {
     use super::*;
     use std::io::Cursor;
@@ -1158,6 +1665,7 @@ mod tests {
         bytes
     }
 
+    #[allow(clippy::needless_pass_by_value)] // Fixture callers hand over temporary stream vectors.
     fn make_spz_v4(
         num_points: u32,
         sh_degree: u8,
@@ -1284,8 +1792,8 @@ mod tests {
             let mut expected_sh = [[0.0; 3]; 16];
             for (coefficient, value) in expected_sh.iter_mut().zip(0..) {
                 coefficient[0] = value as f32 * 0.03125 - 0.2;
-                coefficient[1] = value as f32 * -0.015625 + 0.1;
-                coefficient[2] = value as f32 * 0.0078125;
+                coefficient[1] = value as f32 * -0.015_625 + 0.1;
+                coefficient[2] = value as f32 * 0.007_812_5;
             }
             let mut sh = expected_sh;
             to_rdf.convert_sh(&mut sh, MAX_SH_DEGREE);
@@ -1308,19 +1816,78 @@ mod tests {
     }
 
     #[test]
-    fn loads_degree_four_and_truncates_to_runtime_degree_three() {
+    fn compact_source_resumes_and_materializes_like_the_runtime_loader() {
         let mut streams = base_streams([0; 3]);
         streams.push((0..72).map(|value| 128 + value).collect());
-        let asset = load_gaussian_spz(Cursor::new(make_spz_v4(1, 4, None, streams))).unwrap();
+        let bytes = make_spz_v4(1, 4, None, streams);
 
-        assert_eq!(asset.num_points(), 1);
-        assert_eq!(asset.sh_degree(), MAX_SH_DEGREE);
-        let GaussianPageEncoding::MythPackedV1(page) = asset.pages()[0].encoding() else {
-            panic!("SPZ should decode into MythPackedV1");
-        };
-        assert_eq!(page.sh_table().degree(), MAX_SH_DEGREE);
+        let inspected = inspect_gaussian_spz_v4(Cursor::new(bytes.clone())).unwrap();
+        assert_eq!(inspected.splat_count(), 1);
+        assert_eq!(inspected.page_count(), 1);
+        assert_eq!(inspected.encoded_sh_degree(), 4);
+        assert_eq!(inspected.encoded_sh_coefficient_count(), 25);
+        assert_eq!(inspected.sh_degree(), MAX_SH_DEGREE);
+        assert_eq!(inspected.sh_coefficient_count(), 16);
         assert_eq!(
-            page.sh_table().words_per_record() as usize,
+            inspected.source_basis(),
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL
+        );
+        let mut corrupt_payload = bytes.clone();
+        let toc_offset = u32::from_le_bytes(corrupt_payload[16..20].try_into().unwrap()) as usize;
+        let payload_offset = toc_offset + usize::from(corrupt_payload[15]) * TOC_ENTRY_SIZE;
+        corrupt_payload[payload_offset] ^= 0xff;
+        assert_eq!(
+            inspect_gaussian_spz_v4(Cursor::new(corrupt_payload.clone())).unwrap(),
+            inspected
+        );
+        assert!(load_gaussian_spz_v4_source(Cursor::new(corrupt_payload)).is_err());
+
+        let mut source = load_gaussian_spz_v4_source(Cursor::new(bytes.clone())).unwrap();
+        assert_eq!(source.info(), inspected);
+        let semantic = source.next_semantic_page().unwrap().unwrap();
+        assert_eq!(semantic.profile(), inspected);
+        assert_eq!(semantic.first_source_ordinal(), 0);
+        assert_eq!(semantic.source_ordinal(0), Some(0));
+        assert_eq!(semantic.source_ordinal(1), None);
+        assert_eq!(semantic.len(), 1);
+        assert_eq!(semantic.sh_coefficients().len(), 16 * 3);
+        assert_eq!(semantic.splat_sh_coefficients(0).unwrap().len(), 16 * 3);
+        let expected_positions = semantic.positions().to_vec();
+        let expected_sh = semantic.sh_coefficients().to_vec();
+
+        source.seek_to_page(source.info().page_count()).unwrap();
+        assert!(source.next_semantic_page().unwrap().is_none());
+        source.seek_to_page(0).unwrap();
+        let resumed = source.next_semantic_page().unwrap().unwrap();
+        assert_eq!(resumed.positions(), expected_positions);
+        assert_eq!(resumed.sh_coefficients(), expected_sh);
+        assert!(source.seek_to_page(source.info().page_count() + 1).is_err());
+
+        let bounded_page = source.runtime_page(0).unwrap().unwrap();
+        let materialized = source.materialize().unwrap();
+        let runtime = load_gaussian_spz(Cursor::new(bytes)).unwrap();
+        assert_eq!(materialized.num_points(), runtime.num_points());
+        assert_eq!(materialized.sh_degree(), runtime.sh_degree());
+        assert_eq!(materialized.source_basis(), runtime.source_basis());
+        assert_eq!(materialized.settings(), runtime.settings());
+        assert_eq!(materialized.pages().len(), runtime.pages().len());
+
+        let expected_page = &runtime.pages()[0];
+        assert_eq!(bounded_page.id(), expected_page.id());
+        assert_eq!(bounded_page.point_offset(), expected_page.point_offset());
+        assert_eq!(bounded_page.aabb_min(), expected_page.aabb_min());
+        assert_eq!(bounded_page.aabb_max(), expected_page.aabb_max());
+        let GaussianPageEncoding::MythPackedV1(bounded) = bounded_page.encoding() else {
+            panic!("SPZ bounded page should use MythPackedV1");
+        };
+        let GaussianPageEncoding::MythPackedV1(expected) = expected_page.encoding() else {
+            panic!("SPZ runtime page should use MythPackedV1");
+        };
+        assert_eq!(bounded.splats(), expected.splats());
+        assert_eq!(bounded.sh_table().words(), expected.sh_table().words());
+        assert_eq!(bounded.sh_table().degree(), MAX_SH_DEGREE);
+        assert_eq!(
+            bounded.sh_table().words_per_record() as usize,
             sh_words_per_record(MAX_SH_DEGREE).unwrap()
         );
     }

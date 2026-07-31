@@ -409,14 +409,10 @@ pub fn derive_resident_showcase_frame(asset: &GaussianAsset) -> Result<ShowcaseF
 
 fn resident_page_position(page: &GaussianPage, local_index: usize) -> Vec3 {
     match page.encoding() {
-        GaussianPageEncoding::LegacyExpanded(encoded) => {
-            let splat = encoded.splats()[local_index];
-            Vec3::new(splat.x, splat.y, splat.z)
-        }
         GaussianPageEncoding::MythPackedV1(encoded) => {
             Vec3::from_array(encoded.splats()[local_index].position())
         }
-        GaussianPageEncoding::SogV2Native(encoded) => {
+        GaussianPageEncoding::CodebookQ16(encoded) => {
             Vec3::from_array(encoded.positions()[local_index])
         }
     }
@@ -619,43 +615,51 @@ pub fn camera_placement(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use myth::resources::{GaussianSHCoefficients, GaussianSplat};
     use myth::{
-        GaussianAppearanceEncoding, GaussianAssetSettings, GaussianCloud, GaussianSourceBasis,
+        GaussianAppearanceEncoding, GaussianAssetSettings, GaussianPackedV1Page,
+        GaussianPackedV1Splat, GaussianPageId, GaussianShTable, GaussianSourceBasis,
     };
 
     fn resident_asset(positions: &[Vec3]) -> GaussianAsset {
         let mut aabb_min = Vec3::splat(f32::INFINITY);
         let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
-        let gaussians = positions
+        let splats = positions
             .iter()
             .map(|position| {
                 aabb_min = aabb_min.min(*position);
                 aabb_max = aabb_max.max(*position);
-                GaussianSplat {
-                    x: position.x,
-                    y: position.y,
-                    z: position.z,
-                    opacity: 0,
-                    sh_idx: 0,
-                    cov: [0; 3],
-                }
+                GaussianPackedV1Splat::try_from_components(
+                    position.to_array(),
+                    [1.0, 0.0, 0.0, 0.0],
+                    [1.0; 3],
+                    1.0,
+                )
+                .unwrap()
             })
             .collect::<Vec<_>>();
-        GaussianAsset::from_legacy(GaussianCloud {
-            gaussians,
-            sh_coefficients: vec![GaussianSHCoefficients { data: [0; 24] }],
-            sh_degree: 0,
-            num_points: positions.len(),
+        let table = Arc::new(GaussianShTable::new(0, vec![0; 2]).unwrap());
+        let page = GaussianPage::new(
+            GaussianPageId::new(0),
+            0,
             aabb_min,
             aabb_max,
-            center: aabb_min * 0.5 + aabb_max * 0.5,
-            source_basis: GaussianSourceBasis::IDENTITY,
-            mip_splatting: false,
-            kernel_size: 0.3,
-            appearance_encoding: GaussianAppearanceEncoding::Linear,
-        })
+            0,
+            GaussianPageEncoding::MythPackedV1(
+                GaussianPackedV1Page::new(splats, table, Some(vec![0; positions.len()])).unwrap(),
+            ),
+        )
+        .unwrap();
+        GaussianAsset::new(
+            vec![page],
+            GaussianSourceBasis::IDENTITY,
+            GaussianAssetSettings {
+                appearance_encoding: GaussianAppearanceEncoding::Linear,
+                ..Default::default()
+            },
+        )
         .unwrap()
     }
 

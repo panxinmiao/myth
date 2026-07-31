@@ -6,12 +6,18 @@
 //! various formats (glTF, textures, HDR), and scene prefab/instantiation
 //! helpers.
 
+#[cfg(feature = "3dgs")]
+mod gaussian_policy;
 #[cfg(feature = "3dgs-sog")]
-pub mod gaussian_stream;
+mod gaussian_stream;
 pub mod handle;
 pub mod io;
 pub mod loaders;
 pub mod manager;
+#[cfg(feature = "3dgs")]
+pub mod mgs;
+#[cfg(feature = "3dgs")]
+pub mod package;
 pub mod prefab;
 pub mod resolve;
 pub mod scene_ext;
@@ -20,24 +26,49 @@ pub mod skeleton_asset;
 pub mod storage;
 
 #[cfg(feature = "3dgs-sog")]
-pub use gaussian_stream::{GaussianStreamPolicy, GaussianStreamPolicyError};
+pub use gaussian_policy::StreamedSogResourcePolicy;
+#[cfg(feature = "3dgs")]
+pub use gaussian_policy::{
+    GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsResourcePolicy,
+};
+#[cfg(feature = "3dgs-sog")]
+pub use gaussian_stream::{
+    GaussianStreamLodDemand as StreamedSogLodDemand,
+    GaussianStreamPageSnapshot as StreamedSogPageSnapshot,
+    GaussianStreamPayloadId as StreamedSogPayloadId,
+    GaussianStreamPayloadSnapshot as StreamedSogPayloadSnapshot,
+    GaussianStreamSnapshot as StreamedSogSnapshot,
+    GaussianStreamSourceIdentity as StreamedSogSourceIdentity,
+    GaussianStreamStats as StreamedSogStats,
+};
 #[cfg(feature = "3dgs-spz")]
 pub use loaders::spz::{SpzLoadOptions, SpzUntaggedSourceFrame};
 pub use myth_resources::{
-    GaussianAssetHandle, GaussianCloudHandle, GeometryHandle, ImageHandle, MaterialHandle,
-    PrefabHandle, TextureHandle, VoxelCollisionHandle,
+    GaussianAssetHandle, GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle,
+    VoxelCollisionHandle,
 };
 pub use server::{AssetLoadingProgress, AssetServer};
 
 pub use handle::{AssetTracker, StrongHandle, TrackedAsset, WeakHandle};
 pub use io::{
-    AssetReadCancellation, AssetReader, AssetReaderVariant, AssetSource, asset_diagnostic_for_log,
-    asset_reference_for_log, asset_source_for_log, validate_http_asset_source,
+    AssetByteRange, AssetFullResponsePolicy, AssetRangeRead, AssetReadCancellation, AssetReader,
+    AssetReaderVariant, AssetSource, asset_diagnostic_for_log, asset_reference_for_log,
+    asset_source_for_log, validate_http_asset_source,
 };
 #[cfg(feature = "gltf")]
 pub use loaders::GltfLoader;
 pub use manager::{SceneHandle, SceneManager};
+#[cfg(feature = "3dgs")]
+pub use mgs::{
+    GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
+    MgsRegionDemand, MythGaussianStreamPageSnapshot, MythGaussianStreamSnapshot,
+    MythGaussianStreamStats, MythGaussianStreamTransportKind, MythGaussianStreamWorkState,
+};
 pub use myth_scene::{GeometryQuery, GeometrySnapshot};
+#[cfg(feature = "3dgs")]
+pub use package::{
+    GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,
+};
 pub use prefab::{Prefab, PrefabNode, PrefabSkeleton, SharedPrefab};
 pub use resolve::{ResolveGeometry, ResolveMaterial};
 pub use scene_ext::SceneExt;

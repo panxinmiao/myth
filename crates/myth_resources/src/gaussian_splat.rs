@@ -1,18 +1,18 @@
 //! 3D Gaussian Splatting data types.
 //!
 //! Defines GPU-aligned structures for representing 3D Gaussian primitives,
-//! the encoding-aware [`GaussianAsset`] runtime model, and the legacy expanded
-//! [`GaussianCloud`] representation retained for explicit compatibility tools.
+//! the encoding-aware [`GaussianAsset`] runtime model, and the expanded
+//! [`GaussianCloud`] representation retained for CPU reference tooling.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Affine3A, Mat3, Vec3};
+use glam::{Affine3A, Mat3, Quat, Vec3};
 use half::f16;
+use myth_gaussian::reference_math::{exp_f32_v1, sqrt_f32_v1};
 
 /// Exact axis mapping from decoded Gaussian source coordinates to render-local
 /// coordinates.
@@ -114,18 +114,22 @@ fn allocate_gaussian_table_identity() -> u64 {
         .expect("Gaussian table identity space exhausted")
 }
 
-// ─── GPU Structures ────────────────────────────────────────────────────────
+// ─── Reference and GPU Structures ──────────────────────────────────────────
 
-/// A single 3D Gaussian primitive in GPU-ready layout.
+/// A single Gaussian in the expanded CPU reference layout.
 ///
-/// Position (`x`, `y`, `z`) and opacity are stored as `f32`.
+/// Position (`x`, `y`, `z`) is stored as `f32`; activated opacity uses the
+/// lower half of one packed `f16` pair.
 /// Covariance is stored as the upper triangle of a symmetric 3×3 matrix
-/// (6 `f16` values packed into 3 `u32` slots) to match the format used
-/// in the preprocessing compute shader.
+/// (6 `f16` values packed into 3 `u32` slots).
 ///
 /// The spherical-harmonic data lives in a separate [`GaussianSHCoefficients`]
-/// table. Each splat stores an index into that table so NPZ assets can keep
-/// their shared SH features compressed instead of expanding them per point.
+/// table. Each splat stores an index into that table.
+///
+/// This is not a runtime page encoding. Use
+/// [`GaussianCloud::try_pack_myth_packed_v1`] when adapting expanded data for
+/// rendering, or construct packed data directly with
+/// [`GaussianPackedV1Builder`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GaussianSplat {
@@ -145,7 +149,7 @@ pub struct GaussianSplat {
     pub cov: [u32; 3],
 }
 
-/// Per-Gaussian spherical harmonic coefficients (up to degree 3).
+/// Expanded CPU reference storage for spherical-harmonic coefficients.
 ///
 /// 16 RGB coefficients × 3 channels = 48 half-floats packed into 24 `u32`
 /// slots via `pack2x16float`.  Degree-0 is the base colour; higher degrees
@@ -184,11 +188,12 @@ pub struct Splat2D {
 /// Maximum supported spherical-harmonic degree.
 pub const MAX_SH_DEGREE: u32 = 3;
 
-/// Legacy fully-expanded CPU representation of a Gaussian asset.
+/// Fully expanded CPU reference representation of a Gaussian asset.
 ///
 /// New loaders and the renderer use [`GaussianAsset`] pages directly. This
-/// structure remains available for programmatic compatibility, reference
-/// expansion and CPU-side tooling.
+/// structure remains available for reference expansion, export, conformance
+/// checks, and adapters for programmatically generated covariance data. It is
+/// deliberately not a runtime page encoding.
 #[derive(Clone, Debug)]
 pub struct GaussianCloud {
     /// Raw Gaussian primitive data.
@@ -222,6 +227,23 @@ impl GaussianCloud {
     #[must_use]
     pub fn scene_extent(&self) -> f32 {
         (self.aabb_max - self.aabb_min).length() * 0.5
+    }
+
+    /// Consumes and quantizes this expanded reference cloud into a renderable
+    /// [`GaussianAsset`] whose pages use [`GaussianPageEncoding::MythPackedV1`].
+    ///
+    /// This is an explicit adaptation boundary, not a lossless container
+    /// conversion. Every packed covariance is first diagonalized into a
+    /// quaternion and non-negative scale, then the quaternion is quantized to
+    /// the 10-bit smallest-three representation while scale and opacity remain
+    /// `f16`. Invalid or materially non-positive-semidefinite covariance
+    /// matrices are rejected.
+    ///
+    /// New programmatic producers which already have rotation and scale should
+    /// use [`GaussianPackedV1Builder`] instead, avoiding covariance
+    /// decomposition and its additional quantization.
+    pub fn try_pack_myth_packed_v1(self) -> Result<GaussianAsset, GaussianDataError> {
+        pack_expanded_cloud_to_myth_packed_v1(self)
     }
 }
 
@@ -435,6 +457,18 @@ impl GaussianPackedV1Splat {
             f32::from_bits(self.words[2]),
         ]
     }
+
+    /// Decodes the exact runtime quaternion, scale, and opacity represented by
+    /// this packed record.
+    ///
+    /// This is the scalar reference for offline validation and conservative
+    /// authoring error propagation. The quaternion is returned in
+    /// `(w, x, y, z)` order after smallest-three reconstruction; scale and
+    /// opacity contain the stored `f16` values expanded to `f32`.
+    #[must_use]
+    pub fn runtime_components(self) -> ([f32; 4], [f32; 3], f32) {
+        decode_packed_v1_components(self)
+    }
 }
 
 /// Degree-aware packed f16 spherical-harmonic record table.
@@ -624,11 +658,12 @@ impl GaussianPackedV1Page {
     }
 }
 
-/// Shared SOG v2 codebooks and higher-order SH palette.
+/// Shared codebook-Q16 scalar tables and higher-order SH palette.
 #[derive(Debug)]
-pub struct GaussianSogV2Tables {
+pub struct GaussianCodebookQ16Tables {
     identity: u64,
     scale_codebook: Box<[f32]>,
+    decoded_scale_codebook: Box<[f32]>,
     sh0_codebook: Box<[f32]>,
     sh_n_codebook: Box<[f32]>,
     sh_centroids: Box<[u32]>,
@@ -636,8 +671,8 @@ pub struct GaussianSogV2Tables {
     palette_count: u32,
 }
 
-impl GaussianSogV2Tables {
-    /// Constructs validated SOG tables. Centroids are label-major and contain
+impl GaussianCodebookQ16Tables {
+    /// Constructs validated codebook-Q16 tables. Centroids are label-major and contain
     /// one packed RGBA8 word per AC coefficient.
     pub fn new(
         scale_codebook: Vec<f32>,
@@ -649,7 +684,7 @@ impl GaussianSogV2Tables {
     ) -> Result<Self, GaussianDataError> {
         if scale_codebook.len() != 256 || sh0_codebook.len() != 256 {
             return Err(GaussianDataError::new(
-                "SOG scale and SH0 codebooks must each contain 256 entries",
+                "Codebook-Q16 scale and SH0 codebooks must each contain 256 entries",
             ));
         }
         if !scale_codebook
@@ -659,15 +694,20 @@ impl GaussianSogV2Tables {
             .all(|value| value.is_finite())
         {
             return Err(GaussianDataError::new(
-                "SOG codebook contains a non-finite value",
+                "Codebook-Q16 scalar table contains a non-finite value",
             ));
         }
-        if !scale_codebook.iter().all(|value| {
-            let scale = value.exp();
-            scale.is_finite() && scale > 0.0 && (scale * scale).is_finite()
-        }) {
+        let decoded_scale_codebook = scale_codebook
+            .iter()
+            .copied()
+            .map(exp_f32_v1)
+            .collect::<Vec<_>>();
+        if !decoded_scale_codebook
+            .iter()
+            .all(|scale| scale.is_finite() && *scale >= 0.0 && (*scale * *scale).is_finite())
+        {
             return Err(GaussianDataError::new(
-                "SOG scale codebook does not expand to finite positive values with finite squares",
+                "Codebook-Q16 scale codebook does not expand to finite non-negative values with finite squares",
             ));
         }
 
@@ -675,26 +715,28 @@ impl GaussianSogV2Tables {
         if sh_degree == 0 {
             if palette_count != 0 || !sh_n_codebook.is_empty() || !sh_centroids.is_empty() {
                 return Err(GaussianDataError::new(
-                    "Degree-0 SOG tables must not contain an AC palette",
+                    "Degree-0 codebook-Q16 tables must not contain an AC palette",
                 ));
             }
         } else {
             if sh_n_codebook.len() != 256 {
                 return Err(GaussianDataError::new(
-                    "SOG SHN codebook must contain 256 entries",
+                    "Codebook-Q16 SHN codebook must contain 256 entries",
                 ));
             }
             if palette_count > 65_536 {
                 return Err(GaussianDataError::new(
-                    "SOG palette count exceeds the 16-bit label representation",
+                    "Codebook-Q16 palette count exceeds the 16-bit label representation",
                 ));
             }
             let expected = (palette_count as usize)
                 .checked_mul(ac_count)
-                .ok_or_else(|| GaussianDataError::new("SOG centroid count overflowed usize"))?;
+                .ok_or_else(|| {
+                    GaussianDataError::new("Codebook-Q16 centroid count overflowed usize")
+                })?;
             if palette_count == 0 || sh_centroids.len() != expected {
                 return Err(GaussianDataError::new(format!(
-                    "SOG centroid word count {} does not match palette {palette_count} × {ac_count}",
+                    "Codebook-Q16 centroid word count {} does not match palette {palette_count} × {ac_count}",
                     sh_centroids.len()
                 )));
             }
@@ -703,6 +745,7 @@ impl GaussianSogV2Tables {
         Ok(Self {
             identity: allocate_gaussian_table_identity(),
             scale_codebook: scale_codebook.into_boxed_slice(),
+            decoded_scale_codebook: decoded_scale_codebook.into_boxed_slice(),
             sh0_codebook: sh0_codebook.into_boxed_slice(),
             sh_n_codebook: sh_n_codebook.into_boxed_slice(),
             sh_centroids: sh_centroids.into_boxed_slice(),
@@ -723,6 +766,14 @@ impl GaussianSogV2Tables {
     #[must_use]
     pub fn scale_codebook(&self) -> &[f32] {
         &self.scale_codebook
+    }
+
+    /// Linear-scale lookup table decoded once with the MGS reference
+    /// `exp_f32_v1` contract.
+    #[inline]
+    #[must_use]
+    pub fn decoded_scale_codebook(&self) -> &[f32] {
+        &self.decoded_scale_codebook
     }
 
     /// Degree-0 SH lookup table.
@@ -763,43 +814,45 @@ impl GaussianSogV2Tables {
     /// Resident payload bytes, excluding allocator metadata.
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        (self.scale_codebook.len() + self.sh0_codebook.len() + self.sh_n_codebook.len())
+        (self.scale_codebook.len()
+            + self.decoded_scale_codebook.len()
+            + self.sh0_codebook.len()
+            + self.sh_n_codebook.len())
             * std::mem::size_of::<f32>()
             + self.sh_centroids.len() * std::mem::size_of::<u32>()
     }
 }
 
-/// A SOG v2 page which only expands positions to f32.
+/// A codebook-Q16 page which only expands positions to f32.
 ///
 /// Each point stores three packed RGBA8 words for scale, quaternion and SH0;
 /// degree 1–3 pages add a fourth word containing the 16-bit palette label.
 #[derive(Debug)]
-pub struct GaussianSogV2Page {
+pub struct GaussianCodebookQ16Page {
     positions: Box<[[f32; 3]]>,
     point_stream: Box<[u32]>,
-    tables: Arc<GaussianSogV2Tables>,
+    tables: Arc<GaussianCodebookQ16Tables>,
 }
 
-impl GaussianSogV2Page {
-    /// Constructs a validated compact SOG page.
+impl GaussianCodebookQ16Page {
+    /// Constructs a validated compact codebook-Q16 page.
     pub fn new(
         positions: Vec<[f32; 3]>,
         point_stream: Vec<u32>,
-        tables: Arc<GaussianSogV2Tables>,
+        tables: Arc<GaussianCodebookQ16Tables>,
     ) -> Result<Self, GaussianDataError> {
         if !positions.iter().flatten().all(|value| value.is_finite()) {
             return Err(GaussianDataError::new(
-                "SOG position page contains a non-finite value",
+                "Codebook-Q16 position page contains a non-finite value",
             ));
         }
         let stride = if tables.sh_degree() == 0 { 3 } else { 4 };
-        let expected_words = positions
-            .len()
-            .checked_mul(stride)
-            .ok_or_else(|| GaussianDataError::new("SOG page point stream size overflowed"))?;
+        let expected_words = positions.len().checked_mul(stride).ok_or_else(|| {
+            GaussianDataError::new("Codebook-Q16 page point stream size overflowed")
+        })?;
         if point_stream.len() != expected_words {
             return Err(GaussianDataError::new(format!(
-                "SOG point stream has {} words for {} positions with stride {stride}",
+                "Codebook-Q16 point stream has {} words for {} positions with stride {stride}",
                 point_stream.len(),
                 positions.len()
             )));
@@ -807,14 +860,14 @@ impl GaussianSogV2Page {
         for words in point_stream.chunks_exact(stride) {
             if !(252..=255).contains(&rgba8_byte(words[1], 3)) {
                 return Err(GaussianDataError::new(
-                    "SOG quaternion selector is outside 252..=255",
+                    "Codebook-Q16 quaternion selector is outside 252..=255",
                 ));
             }
             if stride == 4 {
                 let label = words[3] & 0xffff;
                 if label >= tables.palette_count() {
                     return Err(GaussianDataError::new(format!(
-                        "SOG palette label {label} exceeds palette count {}",
+                        "Codebook-Q16 palette label {label} exceeds palette count {}",
                         tables.palette_count()
                     )));
                 }
@@ -834,7 +887,7 @@ impl GaussianSogV2Page {
         &self.positions
     }
 
-    /// Interleaved packed SOG scale/quaternion/SH0/(optional label) words.
+    /// Interleaved packed codebook-Q16 scale/quaternion/SH0/(optional label) words.
     #[inline]
     #[must_use]
     pub fn point_stream(&self) -> &[u32] {
@@ -844,7 +897,7 @@ impl GaussianSogV2Page {
     /// Shared codebooks and appearance palette.
     #[inline]
     #[must_use]
-    pub fn tables(&self) -> &Arc<GaussianSogV2Tables> {
+    pub fn tables(&self) -> &Arc<GaussianCodebookQ16Tables> {
         &self.tables
     }
 
@@ -861,142 +914,13 @@ impl GaussianSogV2Page {
     }
 }
 
-/// A bounded page view into the legacy expanded representation.
-///
-/// Multiple pages can share one [`GaussianCloud`] allocation while exposing
-/// device-safe geometry ranges. The renderer may additionally remap the
-/// shared SH table per page when it exceeds a device binding limit.
-#[derive(Debug)]
-pub struct GaussianLegacyPage {
-    cloud: Arc<GaussianCloud>,
-    range: Range<usize>,
-    table_identity: u64,
-}
-
-impl GaussianLegacyPage {
-    /// Constructs and validates a page-sized range of a legacy cloud.
-    pub fn new(cloud: Arc<GaussianCloud>, range: Range<usize>) -> Result<Self, GaussianDataError> {
-        Self::new_with_table_identity(cloud, range, allocate_gaussian_table_identity())
-    }
-
-    fn new_with_table_identity(
-        cloud: Arc<GaussianCloud>,
-        range: Range<usize>,
-        table_identity: u64,
-    ) -> Result<Self, GaussianDataError> {
-        if cloud.num_points != cloud.gaussians.len() {
-            return Err(GaussianDataError::new(format!(
-                "Legacy Gaussian count {} does not match geometry length {}",
-                cloud.num_points,
-                cloud.gaussians.len()
-            )));
-        }
-        if cloud.sh_degree > MAX_SH_DEGREE {
-            return Err(GaussianDataError::new(format!(
-                "Legacy Gaussian SH degree {} exceeds maximum {MAX_SH_DEGREE}",
-                cloud.sh_degree
-            )));
-        }
-        if range.start > range.end || range.end > cloud.gaussians.len() {
-            return Err(GaussianDataError::new(format!(
-                "Legacy Gaussian page range {:?} exceeds geometry length {}",
-                range,
-                cloud.gaussians.len()
-            )));
-        }
-        if range.len() > DEFAULT_GAUSSIAN_PAGE_SPLATS {
-            return Err(GaussianDataError::new(format!(
-                "Legacy Gaussian page has {} splats, exceeding the {DEFAULT_GAUSSIAN_PAGE_SPLATS} page limit",
-                range.len()
-            )));
-        }
-        let sh_words = sh_words_per_record(cloud.sh_degree)?;
-        for (page_index, splat) in cloud.gaussians[range.clone()].iter().enumerate() {
-            let source_index = range.start + page_index;
-            if !Vec3::new(splat.x, splat.y, splat.z).is_finite() {
-                return Err(GaussianDataError::new(format!(
-                    "Legacy Gaussian {source_index} has a non-finite position"
-                )));
-            }
-            let opacity = unpack_f16_pair(splat.opacity)[0];
-            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
-                return Err(GaussianDataError::new(format!(
-                    "Legacy Gaussian {source_index} has invalid activated opacity {opacity}"
-                )));
-            }
-            if !splat
-                .cov
-                .iter()
-                .flat_map(|word| unpack_f16_pair(*word))
-                .all(f32::is_finite)
-            {
-                return Err(GaussianDataError::new(format!(
-                    "Legacy Gaussian {source_index} has non-finite covariance"
-                )));
-            }
-            let sh_index = splat.sh_idx as usize;
-            let Some(sh) = cloud.sh_coefficients.get(sh_index) else {
-                return Err(GaussianDataError::new(format!(
-                    "Legacy Gaussian SH index {} exceeds table length {}",
-                    splat.sh_idx,
-                    cloud.sh_coefficients.len()
-                )));
-            };
-            if !sh.data[..sh_words]
-                .iter()
-                .flat_map(|word| unpack_f16_pair(*word))
-                .all(f32::is_finite)
-            {
-                return Err(GaussianDataError::new(format!(
-                    "Legacy Gaussian SH record {sh_index} contains non-finite coefficients"
-                )));
-            }
-        }
-        Ok(Self {
-            cloud,
-            range,
-            table_identity,
-        })
-    }
-
-    /// Shared legacy allocation retained by this page.
-    #[inline]
-    #[must_use]
-    pub const fn cloud(&self) -> &Arc<GaussianCloud> {
-        &self.cloud
-    }
-
-    /// Page-local legacy splats.
-    #[inline]
-    #[must_use]
-    pub fn splats(&self) -> &[GaussianSplat] {
-        &self.cloud.gaussians[self.range.clone()]
-    }
-
-    /// Shared expanded SH table.
-    #[inline]
-    #[must_use]
-    pub fn sh_table(&self) -> &[GaussianSHCoefficients] {
-        &self.cloud.sh_coefficients
-    }
-
-    /// Stable identity shared by pages which reference the same legacy table.
-    #[inline]
-    #[must_use]
-    pub const fn table_identity(&self) -> u64 {
-        self.table_identity
-    }
-}
-
 /// Physical source representation of one Gaussian page.
 #[derive(Debug)]
 pub enum GaussianPageEncoding {
-    /// Temporary compatibility path for programmatic and unmigrated assets.
-    LegacyExpanded(GaussianLegacyPage),
     /// Myth-owned compact decoded representation.
     MythPackedV1(GaussianPackedV1Page),
-    /// PlayCanvas SOG v2 streams with only position expanded to f32.
-    SogV2Native(GaussianSogV2Page),
+    /// Codebook-Q16 streams with only positions expanded to f32.
+    CodebookQ16(GaussianCodebookQ16Page),
 }
 
 impl GaussianPageEncoding {
@@ -1004,9 +928,8 @@ impl GaussianPageEncoding {
     #[must_use]
     pub fn point_count(&self) -> usize {
         match self {
-            Self::LegacyExpanded(page) => page.splats().len(),
             Self::MythPackedV1(page) => page.splats().len(),
-            Self::SogV2Native(page) => page.positions().len(),
+            Self::CodebookQ16(page) => page.positions().len(),
         }
     }
 
@@ -1014,9 +937,27 @@ impl GaussianPageEncoding {
     #[must_use]
     pub fn sh_degree(&self) -> u32 {
         match self {
-            Self::LegacyExpanded(page) => page.cloud().sh_degree,
             Self::MythPackedV1(page) => page.sh_table().degree(),
-            Self::SogV2Native(page) => page.tables().sh_degree(),
+            Self::CodebookQ16(page) => page.tables().sh_degree(),
+        }
+    }
+
+    /// Converts exactly one resident source page to Myth's compact native
+    /// representation.
+    ///
+    /// This is the bounded conversion primitive intended for offline tooling.
+    /// It never expands the containing [`GaussianAsset`] and therefore keeps
+    /// peak scratch memory proportional to one runtime page. Existing
+    /// `MythPackedV1` pages are copied losslessly; codebook-Q16 pages are
+    /// decoded into compact geometry and degree-aware SH records.
+    pub fn transcode_to_myth_packed_v1(&self) -> Result<GaussianPackedV1Page, GaussianDataError> {
+        match self {
+            Self::MythPackedV1(page) => GaussianPackedV1Page::new(
+                page.splats().to_vec(),
+                Arc::clone(page.sh_table()),
+                page.sh_indices().map(<[u32]>::to_vec),
+            ),
+            Self::CodebookQ16(page) => transcode_codebook_q16_page(page),
         }
     }
 
@@ -1024,22 +965,204 @@ impl GaussianPageEncoding {
         let contains =
             |position: Vec3| position.cmpge(aabb_min).all() && position.cmple(aabb_max).all();
         match self {
-            Self::LegacyExpanded(page) => page
-                .splats()
-                .iter()
-                .all(|splat| contains(Vec3::new(splat.x, splat.y, splat.z))),
             Self::MythPackedV1(page) => page
                 .splats()
                 .iter()
                 .copied()
                 .all(|splat| contains(Vec3::from_array(splat.position()))),
-            Self::SogV2Native(page) => page
+            Self::CodebookQ16(page) => page
                 .positions()
                 .iter()
                 .copied()
                 .all(|position| contains(Vec3::from_array(position))),
         }
     }
+}
+
+fn transcode_codebook_q16_page(
+    page: &GaussianCodebookQ16Page,
+) -> Result<GaussianPackedV1Page, GaussianDataError> {
+    let degree = page.tables().sh_degree();
+    let sh_stride = sh_words_per_record(degree)?;
+    let point_stride = page.point_stride_words() as usize;
+    let mut splats = Vec::with_capacity(page.positions().len());
+    let mut sh_words = Vec::with_capacity(
+        page.positions()
+            .len()
+            .checked_mul(sh_stride)
+            .ok_or_else(|| GaussianDataError::new("Codebook-Q16 SH table size overflowed usize"))?,
+    );
+
+    for (index, position) in page.positions().iter().copied().enumerate() {
+        let words = &page.point_stream()[index * point_stride..(index + 1) * point_stride];
+        let scale_word = words[0];
+        let quaternion = decode_codebook_q16_quaternion(words[1])?;
+        let sh0_word = words[2];
+        let tables = page.tables();
+        let scale = [
+            tables.decoded_scale_codebook()[rgba8_byte(scale_word, 0) as usize],
+            tables.decoded_scale_codebook()[rgba8_byte(scale_word, 1) as usize],
+            tables.decoded_scale_codebook()[rgba8_byte(scale_word, 2) as usize],
+        ];
+        let opacity = f32::from(rgba8_byte(sh0_word, 3)) / 255.0;
+        splats.push(GaussianPackedV1Splat::try_from_components(
+            position, quaternion, scale, opacity,
+        )?);
+
+        let mut record = [0_u32; 24];
+        write_sh_coefficient(
+            &mut record,
+            0,
+            codebook_rgb(tables.sh0_codebook(), sh0_word),
+        )?;
+        if degree > 0 {
+            let label_word = words[3];
+            let label =
+                rgba8_byte(label_word, 0) as usize | (rgba8_byte(label_word, 1) as usize) << 8;
+            let ac_count = sh_ac_coefficient_count(degree)?;
+            for coefficient in 0..ac_count {
+                let centroid = tables.sh_centroids()[label * ac_count + coefficient];
+                write_sh_coefficient(
+                    &mut record,
+                    coefficient + 1,
+                    codebook_rgb(tables.sh_n_codebook(), centroid),
+                )?;
+            }
+        }
+        sh_words.extend_from_slice(&record[..sh_stride]);
+    }
+
+    GaussianPackedV1Page::new(
+        splats,
+        Arc::new(GaussianShTable::new(degree, sh_words)?),
+        None,
+    )
+}
+
+#[allow(clippy::needless_range_loop)]
+fn expanded_covariance_to_quaternion_scale(
+    words: [u32; 3],
+) -> Result<([f32; 4], [f32; 3]), GaussianDataError> {
+    let c01 = unpack_f16_pair(words[0]);
+    let c23 = unpack_f16_pair(words[1]);
+    let c45 = unpack_f16_pair(words[2]);
+    let mut covariance = [
+        [c01[0], c01[1], c23[0]],
+        [c01[1], c23[1], c45[0]],
+        [c23[0], c45[0], c45[1]],
+    ];
+    if !covariance.iter().flatten().all(|value| value.is_finite()) {
+        return Err(GaussianDataError::new(
+            "Expanded Gaussian covariance contains a non-finite value",
+        ));
+    }
+
+    // Deterministic Jacobi diagonalization of the symmetric covariance.
+    let mut eigenvectors = [[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..16 {
+        let (p, q) = [(0, 1), (0, 2), (1, 2)]
+            .into_iter()
+            .max_by(|&(lp, lq), &(rp, rq)| {
+                covariance[lp][lq]
+                    .abs()
+                    .total_cmp(&covariance[rp][rq].abs())
+            })
+            .expect("the fixed candidate array is non-empty");
+        let off_diagonal = covariance[p][q];
+        let scale = covariance
+            .iter()
+            .enumerate()
+            .map(|(index, row)| row[index].abs())
+            .fold(0.0_f32, f32::max);
+        if off_diagonal.abs() <= (scale * 1e-6).max(1e-12) {
+            break;
+        }
+
+        let tau = (covariance[q][q] - covariance[p][p]) / (2.0 * off_diagonal);
+        let tangent = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let cosine = 1.0 / (1.0 + tangent * tangent).sqrt();
+        let sine = tangent * cosine;
+        let app = covariance[p][p];
+        let aqq = covariance[q][q];
+
+        for index in 0..3 {
+            if index == p || index == q {
+                continue;
+            }
+            let aip = covariance[index][p];
+            let aiq = covariance[index][q];
+            covariance[index][p] = cosine * aip - sine * aiq;
+            covariance[p][index] = covariance[index][p];
+            covariance[index][q] = sine * aip + cosine * aiq;
+            covariance[q][index] = covariance[index][q];
+        }
+        covariance[p][p] =
+            cosine * cosine * app - 2.0 * sine * cosine * off_diagonal + sine * sine * aqq;
+        covariance[q][q] =
+            sine * sine * app + 2.0 * sine * cosine * off_diagonal + cosine * cosine * aqq;
+        covariance[p][q] = 0.0;
+        covariance[q][p] = 0.0;
+
+        for row in &mut eigenvectors {
+            let vip = row[p];
+            let viq = row[q];
+            row[p] = cosine * vip - sine * viq;
+            row[q] = sine * vip + cosine * viq;
+        }
+    }
+
+    let mut order = [0_usize, 1, 2];
+    order.sort_by(|left, right| covariance[*right][*right].total_cmp(&covariance[*left][*left]));
+    let largest = covariance
+        .iter()
+        .enumerate()
+        .map(|(index, row)| row[index].abs())
+        .fold(0.0_f32, f32::max);
+    let negative_tolerance = (largest * 2e-3).max(2e-5);
+    let mut columns = [Vec3::ZERO; 3];
+    let mut scales = [0.0_f32; 3];
+    for (output, source) in order.into_iter().enumerate() {
+        let eigenvalue = covariance[source][source];
+        if eigenvalue < -negative_tolerance {
+            return Err(GaussianDataError::new(format!(
+                "Expanded Gaussian covariance is not positive semidefinite (eigenvalue {eigenvalue})"
+            )));
+        }
+        scales[output] = eigenvalue.max(0.0).sqrt();
+        let mut column = Vec3::new(
+            eigenvectors[0][source],
+            eigenvectors[1][source],
+            eigenvectors[2][source],
+        )
+        .normalize_or_zero();
+        let canonical_component = column
+            .to_array()
+            .into_iter()
+            .max_by(|left, right| left.abs().total_cmp(&right.abs()))
+            .unwrap_or(0.0);
+        if canonical_component < 0.0 {
+            column = -column;
+        }
+        columns[output] = column;
+    }
+    if Mat3::from_cols(columns[0], columns[1], columns[2]).determinant() < 0.0 {
+        columns[2] = -columns[2];
+    }
+    let quaternion_xyzw =
+        Quat::from_mat3(&Mat3::from_cols(columns[0], columns[1], columns[2])).to_array();
+    Ok((
+        [
+            quaternion_xyzw[3],
+            quaternion_xyzw[0],
+            quaternion_xyzw[1],
+            quaternion_xyzw[2],
+        ],
+        scales,
+    ))
 }
 
 /// One validated upload and residency unit inside a [`GaussianAsset`].
@@ -1288,65 +1411,6 @@ impl GaussianAsset {
         })
     }
 
-    /// Wraps the old expanded structure as bounded compatibility pages.
-    pub fn from_legacy(cloud: GaussianCloud) -> Result<Self, GaussianDataError> {
-        if cloud.num_points != cloud.gaussians.len() {
-            return Err(GaussianDataError::new(format!(
-                "Legacy Gaussian count {} does not match geometry length {}",
-                cloud.num_points,
-                cloud.gaussians.len()
-            )));
-        }
-        if let Some(index) = cloud
-            .gaussians
-            .iter()
-            .map(|splat| splat.sh_idx)
-            .find(|index| *index as usize >= cloud.sh_coefficients.len())
-        {
-            return Err(GaussianDataError::new(format!(
-                "Legacy Gaussian SH index {index} exceeds table length {}",
-                cloud.sh_coefficients.len()
-            )));
-        }
-        let settings = GaussianAssetSettings {
-            mip_splatting: cloud.mip_splatting,
-            kernel_size: cloud.kernel_size,
-            appearance_encoding: cloud.appearance_encoding,
-        };
-        let source_basis = cloud.source_basis;
-        let cloud = Arc::new(cloud);
-        let table_identity = allocate_gaussian_table_identity();
-        let mut pages =
-            Vec::with_capacity(cloud.gaussians.len().div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS));
-        for page_start in (0..cloud.gaussians.len()).step_by(DEFAULT_GAUSSIAN_PAGE_SPLATS) {
-            let page_end = (page_start + DEFAULT_GAUSSIAN_PAGE_SPLATS).min(cloud.gaussians.len());
-            let mut aabb_min = Vec3::splat(f32::INFINITY);
-            let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
-            for splat in &cloud.gaussians[page_start..page_end] {
-                let position = Vec3::new(splat.x, splat.y, splat.z);
-                aabb_min = aabb_min.min(position);
-                aabb_max = aabb_max.max(position);
-            }
-            let page_id = u32::try_from(pages.len())
-                .map_err(|_| GaussianDataError::new("Legacy Gaussian page count exceeds u32"))?;
-            let encoding =
-                GaussianPageEncoding::LegacyExpanded(GaussianLegacyPage::new_with_table_identity(
-                    Arc::clone(&cloud),
-                    page_start..page_end,
-                    table_identity,
-                )?);
-            pages.push(GaussianPage::new(
-                GaussianPageId::new(page_id),
-                page_start as u64,
-                aabb_min,
-                aabb_max,
-                0,
-                encoding,
-            )?);
-        }
-        Self::new(pages, source_basis, settings)
-    }
-
     /// Validated source pages.
     #[inline]
     #[must_use]
@@ -1480,24 +1544,14 @@ impl GaussianAsset {
 
     /// Exact encoded payload bytes retained by this asset.
     ///
-    /// Shared SH/SOG tables are counted once even when referenced by many pages.
+    /// Shared SH/codebook-Q16 tables are counted once even when referenced by many pages.
     #[must_use]
     pub fn resident_source_bytes(&self) -> usize {
         let mut bytes = 0usize;
-        let mut legacy_clouds = HashSet::new();
         let mut packed_tables = HashSet::new();
-        let mut sog_tables = HashSet::new();
+        let mut codebook_q16_tables = HashSet::new();
         for page in self.pages.iter() {
             match page.encoding() {
-                GaussianPageEncoding::LegacyExpanded(page) => {
-                    let cloud = page.cloud();
-                    let identity = page.table_identity();
-                    if legacy_clouds.insert(identity) {
-                        bytes += cloud.gaussians.len() * std::mem::size_of::<GaussianSplat>();
-                        bytes += cloud.sh_coefficients.len()
-                            * std::mem::size_of::<GaussianSHCoefficients>();
-                    }
-                }
                 GaussianPageEncoding::MythPackedV1(page) => {
                     bytes += page.resident_unique_bytes();
                     let identity = page.sh_table().identity();
@@ -1505,10 +1559,10 @@ impl GaussianAsset {
                         bytes += page.sh_table().resident_bytes();
                     }
                 }
-                GaussianPageEncoding::SogV2Native(page) => {
+                GaussianPageEncoding::CodebookQ16(page) => {
                     bytes += page.resident_unique_bytes();
                     let identity = page.tables().identity();
-                    if sog_tables.insert(identity) {
+                    if codebook_q16_tables.insert(identity) {
                         bytes += page.tables().resident_bytes();
                     }
                 }
@@ -1517,7 +1571,7 @@ impl GaussianAsset {
         bytes
     }
 
-    /// Explicitly expands every page into the legacy CPU representation.
+    /// Explicitly expands every page into the CPU reference representation.
     ///
     /// This is intended for conformance tests, exporters and CPU tooling. It
     /// defeats the runtime memory model and must not be used as a render upload
@@ -1530,33 +1584,10 @@ impl GaussianAsset {
         }
         let mut gaussians = Vec::with_capacity(self.num_points);
         let mut sh_coefficients = Vec::new();
-        let mut legacy_sh_bases = HashMap::new();
         let mut packed_sh_bases = HashMap::new();
 
         for page in self.pages.iter() {
             match page.encoding() {
-                GaussianPageEncoding::LegacyExpanded(page) => {
-                    let cloud = page.cloud();
-                    let identity = page.table_identity();
-                    let sh_base = if let Some(&base) = legacy_sh_bases.get(&identity) {
-                        base
-                    } else {
-                        let base = u32::try_from(sh_coefficients.len()).map_err(|_| {
-                            GaussianDataError::new("Expanded Gaussian SH table exceeds u32")
-                        })?;
-                        sh_coefficients.extend_from_slice(&cloud.sh_coefficients);
-                        legacy_sh_bases.insert(identity, base);
-                        base
-                    };
-                    for splat in page.splats() {
-                        let mut adjusted = *splat;
-                        adjusted.sh_idx =
-                            adjusted.sh_idx.checked_add(sh_base).ok_or_else(|| {
-                                GaussianDataError::new("Expanded Gaussian SH index overflowed u32")
-                            })?;
-                        gaussians.push(adjusted);
-                    }
-                }
                 GaussianPageEncoding::MythPackedV1(packed) => {
                     let table = packed.sh_table();
                     let stride = table.words_per_record() as usize;
@@ -1582,7 +1613,7 @@ impl GaussianAsset {
                         let local_sh_index = packed
                             .sh_indices()
                             .map_or(index as u32, |indices| indices[index]);
-                        let packed_covariance = pack_legacy_covariance(covariance)?;
+                        let packed_covariance = pack_expanded_covariance(covariance)?;
                         gaussians.push(GaussianSplat {
                             x: f32::from_bits(splat.words[0]),
                             y: f32::from_bits(splat.words[1]),
@@ -1595,22 +1626,23 @@ impl GaussianAsset {
                         });
                     }
                 }
-                GaussianPageEncoding::SogV2Native(sog) => {
-                    let stride = sog.point_stride_words() as usize;
-                    for (index, position) in sog.positions().iter().copied().enumerate() {
-                        let words = &sog.point_stream()[index * stride..(index + 1) * stride];
+                GaussianPageEncoding::CodebookQ16(codebook_q16) => {
+                    let stride = codebook_q16.point_stride_words() as usize;
+                    for (index, position) in codebook_q16.positions().iter().copied().enumerate() {
+                        let words =
+                            &codebook_q16.point_stream()[index * stride..(index + 1) * stride];
                         let scale_word = words[0];
-                        let quaternion = decode_sog_quaternion(words[1])?;
+                        let quaternion = decode_codebook_q16_quaternion(words[1])?;
                         let sh0_word = words[2];
-                        let tables = sog.tables();
+                        let tables = codebook_q16.tables();
                         let scale = [
-                            tables.scale_codebook()[rgba8_byte(scale_word, 0) as usize].exp(),
-                            tables.scale_codebook()[rgba8_byte(scale_word, 1) as usize].exp(),
-                            tables.scale_codebook()[rgba8_byte(scale_word, 2) as usize].exp(),
+                            tables.decoded_scale_codebook()[rgba8_byte(scale_word, 0) as usize],
+                            tables.decoded_scale_codebook()[rgba8_byte(scale_word, 1) as usize],
+                            tables.decoded_scale_codebook()[rgba8_byte(scale_word, 2) as usize],
                         ];
                         if !scale.iter().all(|value| value.is_finite()) {
                             return Err(GaussianDataError::new(
-                                "SOG scale codebook expands to a non-finite value",
+                                "Codebook-Q16 scale codebook expands to a non-finite value",
                             ));
                         }
                         let covariance = covariance_from_quaternion_scale(quaternion, scale);
@@ -1618,7 +1650,7 @@ impl GaussianAsset {
                         let sh_idx = u32::try_from(sh_coefficients.len()).map_err(|_| {
                             GaussianDataError::new("Expanded Gaussian SH table exceeds u32")
                         })?;
-                        let packed_covariance = pack_legacy_covariance(covariance)?;
+                        let packed_covariance = pack_expanded_covariance(covariance)?;
                         gaussians.push(GaussianSplat {
                             x: position[0],
                             y: position[1],
@@ -1671,6 +1703,304 @@ impl GaussianAsset {
     }
 }
 
+fn pack_expanded_cloud_to_myth_packed_v1(
+    cloud: GaussianCloud,
+) -> Result<GaussianAsset, GaussianDataError> {
+    let GaussianCloud {
+        gaussians,
+        sh_coefficients,
+        sh_degree,
+        num_points,
+        source_basis,
+        mip_splatting,
+        kernel_size,
+        appearance_encoding,
+        ..
+    } = cloud;
+    if num_points != gaussians.len() {
+        return Err(GaussianDataError::new(format!(
+            "Expanded Gaussian count {num_points} does not match geometry length {}",
+            gaussians.len()
+        )));
+    }
+
+    let settings = GaussianAssetSettings {
+        mip_splatting,
+        kernel_size,
+        appearance_encoding,
+    };
+    validate_asset_settings(settings)?;
+    let sh_stride = sh_words_per_record(sh_degree)?;
+    let sh_word_count = sh_coefficients
+        .len()
+        .checked_mul(sh_stride)
+        .ok_or_else(|| GaussianDataError::new("Expanded SH table size overflowed usize"))?;
+    let mut sh_words = Vec::with_capacity(sh_word_count);
+    for record in sh_coefficients {
+        sh_words.extend_from_slice(&record.data[..sh_stride]);
+    }
+    let sh_table = Arc::new(GaussianShTable::new(sh_degree, sh_words)?);
+
+    let mut pages = Vec::with_capacity(gaussians.len().div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS));
+    for (page_index, source_splats) in gaussians.chunks(DEFAULT_GAUSSIAN_PAGE_SPLATS).enumerate() {
+        let page_start = page_index
+            .checked_mul(DEFAULT_GAUSSIAN_PAGE_SPLATS)
+            .ok_or_else(|| GaussianDataError::new("Expanded Gaussian page offset overflowed"))?;
+        let mut packed_splats = Vec::with_capacity(source_splats.len());
+        let mut sh_indices = Vec::with_capacity(source_splats.len());
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        for (local_index, splat) in source_splats.iter().copied().enumerate() {
+            let source_index = page_start + local_index;
+            if splat.sh_idx >= sh_table.record_count() {
+                return Err(GaussianDataError::new(format!(
+                    "Expanded Gaussian {source_index} SH index {} exceeds table record count {}",
+                    splat.sh_idx,
+                    sh_table.record_count()
+                )));
+            }
+            let (quaternion, scale) =
+                expanded_covariance_to_quaternion_scale(splat.cov).map_err(|error| {
+                    GaussianDataError::new(format!(
+                        "Could not decompose expanded Gaussian {source_index}: {error}"
+                    ))
+                })?;
+            let position = [splat.x, splat.y, splat.z];
+            let opacity = unpack_f16_pair(splat.opacity)[0];
+            packed_splats.push(GaussianPackedV1Splat::try_from_components(
+                position, quaternion, scale, opacity,
+            )?);
+            sh_indices.push(splat.sh_idx);
+            let position = Vec3::from_array(position);
+            aabb_min = aabb_min.min(position);
+            aabb_max = aabb_max.max(position);
+        }
+
+        let page_id = u32::try_from(page_index)
+            .map_err(|_| GaussianDataError::new("Expanded Gaussian page count exceeds u32"))?;
+        let point_offset = u64::try_from(page_start)
+            .map_err(|_| GaussianDataError::new("Expanded Gaussian page offset exceeds u64"))?;
+        pages.push(GaussianPage::new(
+            GaussianPageId::new(page_id),
+            point_offset,
+            aabb_min,
+            aabb_max,
+            0,
+            GaussianPageEncoding::MythPackedV1(GaussianPackedV1Page::new(
+                packed_splats,
+                Arc::clone(&sh_table),
+                Some(sh_indices),
+            )?),
+        )?);
+    }
+
+    GaussianAsset::new(pages, source_basis, settings)
+}
+
+/// Incremental builder for programmatic [`GaussianAsset`] data stored directly
+/// as [`GaussianPageEncoding::MythPackedV1`] pages.
+///
+/// Each call to [`Self::push_splat`] supplies one semantic Gaussian and its
+/// complete RGB SH record. Pages are emitted automatically at
+/// [`DEFAULT_GAUSSIAN_PAGE_SPLATS`], with page-local direct SH tables and no
+/// per-splat appearance-index allocation.
+///
+/// Rotation is accepted as a `(w, x, y, z)` quaternion and quantized to the
+/// packed 10-bit smallest-three representation. Scale, opacity, and SH values
+/// are quantized to `f16`. Producers importing an already-expanded covariance
+/// representation should instead use [`GaussianCloud::try_pack_myth_packed_v1`].
+#[derive(Debug)]
+pub struct GaussianPackedV1Builder {
+    pages: Vec<GaussianPage>,
+    current_splats: Vec<GaussianPackedV1Splat>,
+    current_sh_words: Vec<u32>,
+    current_aabb_min: Vec3,
+    current_aabb_max: Vec3,
+    completed_points: usize,
+    sh_degree: u32,
+    sh_words_per_record: usize,
+    source_basis: GaussianSourceBasis,
+    settings: GaussianAssetSettings,
+}
+
+impl GaussianPackedV1Builder {
+    /// Creates an empty builder for one SH degree and asset profile.
+    pub fn new(
+        sh_degree: u32,
+        source_basis: GaussianSourceBasis,
+        settings: GaussianAssetSettings,
+    ) -> Result<Self, GaussianDataError> {
+        let sh_words_per_record = sh_words_per_record(sh_degree)?;
+        validate_asset_settings(settings)?;
+        Ok(Self {
+            pages: Vec::new(),
+            current_splats: Vec::new(),
+            current_sh_words: Vec::new(),
+            current_aabb_min: Vec3::splat(f32::INFINITY),
+            current_aabb_max: Vec3::splat(f32::NEG_INFINITY),
+            completed_points: 0,
+            sh_degree,
+            sh_words_per_record,
+            source_basis,
+            settings,
+        })
+    }
+
+    /// Number of semantic Gaussians accumulated so far.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.completed_points + self.current_splats.len()
+    }
+
+    /// Whether no Gaussian has been added.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Adds one Gaussian and its complete degree-specific RGB SH record.
+    ///
+    /// `sh_coefficients` must contain exactly `(sh_degree + 1)^2` entries in
+    /// the coefficient order consumed by Myth's Gaussian SH evaluator.
+    pub fn push_splat(
+        &mut self,
+        position: [f32; 3],
+        quaternion_wxyz: [f32; 4],
+        scale: [f32; 3],
+        opacity: f32,
+        sh_coefficients: &[[f32; 3]],
+    ) -> Result<(), GaussianDataError> {
+        let expected_coefficients = (self.sh_degree as usize + 1).pow(2);
+        if sh_coefficients.len() != expected_coefficients {
+            return Err(GaussianDataError::new(format!(
+                "Degree-{} Gaussian requires {expected_coefficients} SH coefficients, received {}",
+                self.sh_degree,
+                sh_coefficients.len()
+            )));
+        }
+        let packed =
+            GaussianPackedV1Splat::try_from_components(position, quaternion_wxyz, scale, opacity)?;
+        let mut sh_record = [0u32; 24];
+        for (coefficient, values) in sh_coefficients.iter().copied().enumerate() {
+            write_sh_coefficient(&mut sh_record, coefficient, values)?;
+        }
+        self.append_packed_record(packed, &sh_record[..self.sh_words_per_record])
+    }
+
+    /// Appends an already packed geometry record and its exact packed SH words.
+    ///
+    /// This is the bit-preserving path for offline transforms which carry an
+    /// existing runtime record into another Page. The SH slice must contain
+    /// exactly one degree-specific record.
+    pub fn push_packed_record(
+        &mut self,
+        packed: GaussianPackedV1Splat,
+        sh_words: &[u32],
+    ) -> Result<(), GaussianDataError> {
+        if !packed.position().iter().all(|value| value.is_finite()) {
+            return Err(GaussianDataError::new(
+                "Packed Gaussian builder record has a non-finite position",
+            ));
+        }
+        let scale_xy = unpack_f16_pair(packed.words[4]);
+        let scale_z_opacity = unpack_f16_pair(packed.words[5]);
+        if !scale_xy
+            .into_iter()
+            .chain(std::iter::once(scale_z_opacity[0]))
+            .all(|value| value.is_finite() && value >= 0.0)
+        {
+            return Err(GaussianDataError::new(
+                "Packed Gaussian builder record has an invalid scale",
+            ));
+        }
+        let opacity = scale_z_opacity[1];
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(GaussianDataError::new(format!(
+                "Packed Gaussian builder record has invalid activated opacity {opacity}"
+            )));
+        }
+        if sh_words.len() != self.sh_words_per_record {
+            return Err(GaussianDataError::new(format!(
+                "Degree-{} packed Gaussian requires {} SH words, received {}",
+                self.sh_degree,
+                self.sh_words_per_record,
+                sh_words.len()
+            )));
+        }
+        if !sh_words
+            .iter()
+            .copied()
+            .flat_map(unpack_f16_pair)
+            .all(f32::is_finite)
+        {
+            return Err(GaussianDataError::new(
+                "Packed Gaussian builder SH record contains a non-finite coefficient",
+            ));
+        }
+        self.append_packed_record(packed, sh_words)
+    }
+
+    fn append_packed_record(
+        &mut self,
+        packed: GaussianPackedV1Splat,
+        sh_words: &[u32],
+    ) -> Result<(), GaussianDataError> {
+        if self.len() >= u32::MAX as usize {
+            return Err(GaussianDataError::new(
+                "Gaussian point count exceeds the u32 runtime ABI",
+            ));
+        }
+        if self.current_splats.len() == DEFAULT_GAUSSIAN_PAGE_SPLATS {
+            self.finish_page()?;
+        }
+        self.current_splats.push(packed);
+        self.current_sh_words.extend_from_slice(sh_words);
+        let position = Vec3::from_array(packed.position());
+        self.current_aabb_min = self.current_aabb_min.min(position);
+        self.current_aabb_max = self.current_aabb_max.max(position);
+        Ok(())
+    }
+
+    /// Finishes all pending pages and returns the validated runtime asset.
+    pub fn build(mut self) -> Result<GaussianAsset, GaussianDataError> {
+        self.finish_page()?;
+        GaussianAsset::new(self.pages, self.source_basis, self.settings)
+    }
+
+    fn finish_page(&mut self) -> Result<(), GaussianDataError> {
+        if self.current_splats.is_empty() {
+            return Ok(());
+        }
+
+        let point_count = self.current_splats.len();
+        let page_id = u32::try_from(self.pages.len())
+            .map_err(|_| GaussianDataError::new("Gaussian page count exceeds u32"))?;
+        let point_offset = u64::try_from(self.completed_points)
+            .map_err(|_| GaussianDataError::new("Gaussian page offset exceeds u64"))?;
+        let splats = std::mem::take(&mut self.current_splats);
+        let sh_words = std::mem::take(&mut self.current_sh_words);
+        let sh_table = Arc::new(GaussianShTable::new(self.sh_degree, sh_words)?);
+        let page = GaussianPage::new(
+            GaussianPageId::new(page_id),
+            point_offset,
+            self.current_aabb_min,
+            self.current_aabb_max,
+            0,
+            GaussianPageEncoding::MythPackedV1(GaussianPackedV1Page::new(splats, sh_table, None)?),
+        )?;
+        self.pages.push(page);
+        self.completed_points = self
+            .completed_points
+            .checked_add(point_count)
+            .ok_or_else(|| GaussianDataError::new("Gaussian point count overflowed usize"))?;
+        self.current_aabb_min = Vec3::splat(f32::INFINITY);
+        self.current_aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        Ok(())
+    }
+}
+
 fn validate_asset_settings(settings: GaussianAssetSettings) -> Result<(), GaussianDataError> {
     if !settings.kernel_size.is_finite() || settings.kernel_size < 0.0 {
         return Err(GaussianDataError::new(
@@ -1714,7 +2044,7 @@ fn unpack_f16_pair(word: u32) -> [f32; 2] {
     ]
 }
 
-fn pack_legacy_covariance(covariance: [f32; 6]) -> Result<[u32; 3], GaussianDataError> {
+fn pack_expanded_covariance(covariance: [f32; 6]) -> Result<[u32; 3], GaussianDataError> {
     if !covariance
         .iter()
         .all(|value| value.is_finite() && value.abs() <= f16::MAX.to_f32())
@@ -1802,24 +2132,22 @@ fn rgba8_byte(word: u32, channel: u32) -> u8 {
     ((word >> (channel * 8)) & 0xff) as u8
 }
 
-fn decode_sog_quaternion(word: u32) -> Result<[f32; 4], GaussianDataError> {
+fn decode_codebook_q16_quaternion(word: u32) -> Result<[f32; 4], GaussianDataError> {
     let values = [
         (f32::from(rgba8_byte(word, 0)) / 255.0 - 0.5) * std::f32::consts::SQRT_2,
         (f32::from(rgba8_byte(word, 1)) / 255.0 - 0.5) * std::f32::consts::SQRT_2,
         (f32::from(rgba8_byte(word, 2)) / 255.0 - 0.5) * std::f32::consts::SQRT_2,
     ];
-    let omitted = rgba8_byte(word, 3)
-        .checked_sub(252)
-        .ok_or_else(|| GaussianDataError::new("SOG quaternion selector is outside 252..=255"))?
-        as usize;
+    let omitted = rgba8_byte(word, 3).checked_sub(252).ok_or_else(|| {
+        GaussianDataError::new("Codebook-Q16 quaternion selector is outside 252..=255")
+    })? as usize;
     if omitted > 3 {
         return Err(GaussianDataError::new(
-            "SOG quaternion selector is outside 252..=255",
+            "Codebook-Q16 quaternion selector is outside 252..=255",
         ));
     }
-    let omitted_value = (1.0 - values.iter().map(|value| value * value).sum::<f32>())
-        .max(0.0)
-        .sqrt();
+    let omitted_value =
+        sqrt_f32_v1((1.0 - values.iter().map(|value| value * value).sum::<f32>()).max(0.0));
     let mut quaternion = [0.0; 4];
     let mut source = 0;
     for (component, output) in quaternion.iter_mut().enumerate() {
@@ -1851,7 +2179,7 @@ fn write_sh_coefficient(
         .all(|value| value.is_finite() && value.abs() <= f16::MAX.to_f32())
     {
         return Err(GaussianDataError::new(
-            "Expanded Gaussian SH coefficient is not representable as finite f16",
+            "Gaussian SH coefficient is not representable as finite f16",
         ));
     }
     for (channel, value) in values.into_iter().enumerate() {
@@ -2072,7 +2400,7 @@ mod runtime_asset_tests {
     }
 
     #[test]
-    fn legacy_cloud_is_split_into_bounded_pages_without_duplication() {
+    fn expanded_reference_cloud_is_quantized_into_bounded_packed_pages() {
         let point_count = DEFAULT_GAUSSIAN_PAGE_SPLATS + 1;
         let splat = GaussianSplat {
             x: 0.0,
@@ -2082,7 +2410,7 @@ mod runtime_asset_tests {
             sh_idx: 0,
             cov: [0; 3],
         };
-        let asset = GaussianAsset::from_legacy(GaussianCloud {
+        let asset = GaussianCloud {
             gaussians: vec![splat; point_count],
             sh_coefficients: vec![GaussianSHCoefficients { data: [0; 24] }],
             sh_degree: 0,
@@ -2094,31 +2422,91 @@ mod runtime_asset_tests {
             mip_splatting: false,
             kernel_size: 0.3,
             appearance_encoding: GaussianAppearanceEncoding::Linear,
-        })
+        }
+        .try_pack_myth_packed_v1()
         .unwrap();
 
         assert_eq!(asset.pages().len(), 2);
         assert_eq!(asset.pages()[0].point_count(), DEFAULT_GAUSSIAN_PAGE_SPLATS);
         assert_eq!(asset.pages()[1].point_count(), 1);
-        let GaussianPageEncoding::LegacyExpanded(first) = asset.pages()[0].encoding() else {
+        let GaussianPageEncoding::MythPackedV1(first) = asset.pages()[0].encoding() else {
             unreachable!();
         };
-        let GaussianPageEncoding::LegacyExpanded(second) = asset.pages()[1].encoding() else {
+        let GaussianPageEncoding::MythPackedV1(second) = asset.pages()[1].encoding() else {
             unreachable!();
         };
-        assert!(Arc::ptr_eq(first.cloud(), second.cloud()));
+        assert!(Arc::ptr_eq(first.sh_table(), second.sh_table()));
+        assert_eq!(
+            first.sh_indices().unwrap().len(),
+            DEFAULT_GAUSSIAN_PAGE_SPLATS
+        );
+        assert_eq!(second.sh_indices(), Some([0].as_slice()));
         assert_eq!(
             asset.resident_source_bytes(),
-            point_count * std::mem::size_of::<GaussianSplat>()
-                + std::mem::size_of::<GaussianSHCoefficients>()
+            point_count
+                * (std::mem::size_of::<GaussianPackedV1Splat>() + std::mem::size_of::<u32>())
+                + 2 * std::mem::size_of::<u32>()
         );
     }
 
     #[test]
-    fn sog_native_rejects_invalid_gpu_decode_inputs() {
+    fn programmatic_builder_emits_direct_degree_aware_packed_data() {
+        let settings = GaussianAssetSettings {
+            mip_splatting: true,
+            kernel_size: 0.25,
+            appearance_encoding: GaussianAppearanceEncoding::Linear,
+        };
+        let mut builder =
+            GaussianPackedV1Builder::new(1, GaussianSourceBasis::IDENTITY, settings).unwrap();
+        assert!(builder.is_empty());
+        assert!(
+            builder
+                .push_splat(
+                    [1.0, 2.0, 3.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.5, 0.25, 0.125],
+                    0.75,
+                    &[[0.0; 3]; 3],
+                )
+                .is_err()
+        );
+        assert!(builder.is_empty());
+
+        let sh = [
+            [0.25, 0.5, 0.75],
+            [1.0, 0.0, -1.0],
+            [0.125, 0.25, 0.5],
+            [-0.5, -0.25, -0.125],
+        ];
+        builder
+            .push_splat(
+                [1.0, 2.0, 3.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.5, 0.25, 0.125],
+                0.75,
+                &sh,
+            )
+            .unwrap();
+        assert_eq!(builder.len(), 1);
+
+        let asset = builder.build().unwrap();
+        assert_eq!(asset.num_points(), 1);
+        assert_eq!(asset.sh_degree(), 1);
+        assert_eq!(asset.aabb_min(), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(asset.settings(), settings);
+        let GaussianPageEncoding::MythPackedV1(page) = asset.pages()[0].encoding() else {
+            unreachable!();
+        };
+        assert!(page.sh_indices().is_none());
+        assert_eq!(page.sh_table().record_count(), 1);
+        assert_eq!(page.sh_table().words_per_record(), 6);
+    }
+
+    #[test]
+    fn codebook_q16_validates_gpu_decode_scale_and_quaternion_boundaries() {
         let zero_codebook = vec![0.0; 256];
         let tables = Arc::new(
-            GaussianSogV2Tables::new(
+            GaussianCodebookQ16Tables::new(
                 zero_codebook.clone(),
                 zero_codebook,
                 Vec::new(),
@@ -2130,21 +2518,28 @@ mod runtime_asset_tests {
         );
         let invalid_quaternion = u32::from_le_bytes([128, 128, 128, 0]);
         assert!(
-            GaussianSogV2Page::new(vec![[0.0; 3]], vec![0, invalid_quaternion, 0], tables,)
+            GaussianCodebookQ16Page::new(vec![[0.0; 3]], vec![0, invalid_quaternion, 0], tables,)
                 .is_err()
         );
 
         let mut invalid_scales = vec![0.0; 256];
         invalid_scales[17] = f32::MAX;
         assert!(
-            GaussianSogV2Tables::new(invalid_scales, vec![0.0; 256], Vec::new(), Vec::new(), 0, 0,)
-                .is_err()
+            GaussianCodebookQ16Tables::new(
+                invalid_scales,
+                vec![0.0; 256],
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+            )
+            .is_err()
         );
 
         let mut square_overflow_scales = vec![0.0; 256];
         square_overflow_scales[17] = 80.0;
         assert!(
-            GaussianSogV2Tables::new(
+            GaussianCodebookQ16Tables::new(
                 square_overflow_scales,
                 vec![0.0; 256],
                 Vec::new(),
@@ -2153,6 +2548,20 @@ mod runtime_asset_tests {
                 0,
             )
             .is_err()
+        );
+
+        let mut exact_zero_scales = vec![0.0; 256];
+        exact_zero_scales[17] = -65_504.0;
+        assert!(
+            GaussianCodebookQ16Tables::new(
+                exact_zero_scales,
+                vec![0.0; 256],
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+            )
+            .is_ok()
         );
     }
 
@@ -2188,29 +2597,41 @@ mod runtime_asset_tests {
         let scale_codebook = vec![0.0; 256];
         let mut sh0_codebook = vec![0.0; 256];
         sh0_codebook[0] = 100_000.0;
-        let sog_tables = Arc::new(
-            GaussianSogV2Tables::new(scale_codebook, sh0_codebook, Vec::new(), Vec::new(), 0, 0)
-                .unwrap(),
+        let codebook_q16_tables = Arc::new(
+            GaussianCodebookQ16Tables::new(
+                scale_codebook,
+                sh0_codebook,
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+            )
+            .unwrap(),
         );
         let quaternion = u32::from_le_bytes([128, 128, 128, 252]);
-        let sog_page = GaussianPage::new(
+        let codebook_q16_page = GaussianPage::new(
             GaussianPageId::new(0),
             0,
             Vec3::ZERO,
             Vec3::ZERO,
             0,
-            GaussianPageEncoding::SogV2Native(
-                GaussianSogV2Page::new(vec![[0.0; 3]], vec![0, quaternion, 0], sog_tables).unwrap(),
+            GaussianPageEncoding::CodebookQ16(
+                GaussianCodebookQ16Page::new(
+                    vec![[0.0; 3]],
+                    vec![0, quaternion, 0],
+                    codebook_q16_tables,
+                )
+                .unwrap(),
             ),
         )
         .unwrap();
-        let sog_asset = GaussianAsset::new(
-            vec![sog_page],
+        let codebook_q16_asset = GaussianAsset::new(
+            vec![codebook_q16_page],
             GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
             GaussianAssetSettings::default(),
         )
         .unwrap();
-        assert!(sog_asset.expand_for_reference().is_err());
+        assert!(codebook_q16_asset.expand_for_reference().is_err());
     }
 
     #[test]

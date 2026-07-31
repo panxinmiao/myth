@@ -59,6 +59,41 @@ pub enum AssetError {
         status: u16,
     },
 
+    /// A byte-range request was empty or overflowed the 64-bit address space.
+    #[error("Invalid asset byte range: offset {offset}, length {length}")]
+    InvalidByteRange {
+        /// Zero-based byte offset.
+        offset: u64,
+        /// Requested byte length.
+        length: u64,
+    },
+
+    /// A byte range extends beyond the complete resource.
+    #[error(
+        "Asset byte range is out of bounds: offset {offset}, length {length}, resource length {resource_length}"
+    )]
+    ByteRangeOutOfBounds {
+        /// Zero-based byte offset.
+        offset: u64,
+        /// Requested byte length.
+        length: u64,
+        /// Authoritative complete resource length.
+        resource_length: u64,
+    },
+
+    /// The selected asset reader cannot address byte ranges directly.
+    #[error("Asset reader does not support byte-range reads")]
+    ByteRangeUnsupported,
+
+    /// An HTTP server did not honor the byte-range response contract.
+    #[error("Invalid HTTP byte-range response (status {status}): {reason}")]
+    HttpRangeResponse {
+        /// HTTP response status code.
+        status: u16,
+        /// Protocol validation failure without a source URL.
+        reason: String,
+    },
+
     /// Asset reading was explicitly cancelled by the caller.
     #[error("Asset read was cancelled")]
     Cancelled,

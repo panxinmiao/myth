@@ -558,8 +558,17 @@ fn resolve_available_lod(leaf: &StreamedSogLeaf, requested_lod: u32) -> Option<S
         .find_map(|lod_level| leaf.lod(lod_level))
 }
 
-fn next_coarser_lod(leaf: &StreamedSogLeaf, current_lod: u32) -> Option<StreamedSogRange> {
-    (current_lod + 1..leaf.lods().len() as u32).find_map(|lod_level| leaf.lod(lod_level))
+fn next_budget_coarser_lod(
+    leaf: &StreamedSogLeaf,
+    current_lod: u32,
+    current_count: u64,
+) -> Option<StreamedSogRange> {
+    // Independently authored SSOG levels can be locally non-monotonic even
+    // when their asset-wide counts decrease. Preserve every level for distance
+    // selection, but a budget move must reduce the active workset.
+    (current_lod + 1..leaf.lods().len() as u32)
+        .filter_map(|lod_level| leaf.lod(lod_level))
+        .find(|range| range.count() < current_count)
 }
 
 fn next_finer_lod(leaf: &StreamedSogLeaf, current_lod: u32) -> Option<StreamedSogRange> {
@@ -594,7 +603,9 @@ fn balance_budget(
                     .budgeted_lod
                     .expect("distance order contains visible leaves only");
                 let leaf = &manifest.leaves()[index];
-                if let Some(coarser) = next_coarser_lod(leaf, current_lod) {
+                if let Some(coarser) =
+                    next_budget_coarser_lod(leaf, current_lod, selections[index].budgeted_count)
+                {
                     current_splats = replace_count(
                         current_splats,
                         selections[index].budgeted_count,
@@ -683,7 +694,9 @@ fn balance_scene_budget(
                     .budgeted_lod
                     .expect("distance order contains visible leaves only");
                 let leaf = &inputs[instance_index].manifest.leaves()[leaf_index];
-                if let Some(coarser) = next_coarser_lod(leaf, current_lod) {
+                if let Some(coarser) =
+                    next_budget_coarser_lod(leaf, current_lod, selection.budgeted_count)
+                {
                     current_splats =
                         replace_count(current_splats, selection.budgeted_count, coarser.count())?;
                     selection.budgeted_lod = Some(coarser.id().lod_level());
@@ -811,6 +824,22 @@ mod tests {
                     }
                 }
             ]
+        }
+    }"#;
+
+    const NON_MONOTONIC_SINGLE_LEAF: &str = r#"{
+        "version": 1,
+        "count": 260,
+        "counts": [100, 120, 40],
+        "lodLevels": 3,
+        "filenames": ["0/meta.json", "1/meta.json", "2/meta.json"],
+        "tree": {
+            "bound": { "min": [0, 0, 1], "max": [0, 0, 1] },
+            "lods": {
+                "0": { "file": 0, "offset": 0, "count": 100 },
+                "1": { "file": 1, "offset": 0, "count": 120 },
+                "2": { "file": 2, "offset": 0, "count": 40 }
+            }
         }
     }"#;
 
@@ -963,5 +992,37 @@ mod tests {
         assert_eq!(scene.instances()[1].streaming_splat_count(), 100);
         assert_eq!(scene.streaming_splat_count(), 120);
         assert_eq!(scene.scene_splat_count(), 127);
+    }
+
+    #[test]
+    fn budget_coarsening_skips_authored_lods_that_do_not_reduce_splats() {
+        let manifest = parse_streamed_sog_manifest(NON_MONOTONIC_SINGLE_LEAF.as_bytes()).unwrap();
+        let visible = [true];
+        let view = GaussianStreamingView {
+            position: Vec3::ZERO,
+            forward: Vec3::Z,
+            tan_half_vertical_fov: STREAMED_SOG_REFERENCE_TAN_HALF_FOV,
+            tan_half_horizontal_fov: STREAMED_SOG_REFERENCE_TAN_HALF_FOV,
+            uniform_scale: 1.0,
+        };
+        let policy = GaussianStreamingPolicy {
+            splat_budget: 50,
+            ..GaussianStreamingPolicy::default()
+        };
+
+        let plan = plan_streamed_sog_lods(&manifest, view, &visible, 0, policy).unwrap();
+        assert_eq!(plan.selections()[0].optimal_lod, Some(0));
+        assert_eq!(plan.selections()[0].budgeted_lod, Some(2));
+        assert_eq!(plan.streaming_splat_count(), 40);
+
+        let inputs = [GaussianStreamingSceneInput {
+            manifest: &manifest,
+            view,
+            visible_leaves: &visible,
+            coarsest_only: false,
+        }];
+        let scene = plan_streamed_sog_scene_lods(&inputs, 0, policy).unwrap();
+        assert_eq!(scene.instances()[0].selections()[0].budgeted_lod, Some(2));
+        assert_eq!(scene.streaming_splat_count(), 40);
     }
 }
