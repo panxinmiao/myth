@@ -44,6 +44,11 @@ const MGS_PACKED_FILE_SUFFIX: &str = ".mgs";
 const WALK_PICK_MAX_DISTANCE: f32 = 10_000.0;
 const WALK_CLICK_DRAG_THRESHOLD: f32 = 10.0;
 const WALK_FOV: f32 = 90.0_f32.to_radians();
+const FRAME_TIMING_WINDOW: usize = 240;
+const FRAME_TIMING_MIN_SAMPLES: usize = 30;
+const FRAME_TIMING_REFRESH_INTERVAL: usize = 15;
+#[cfg(feature = "rdg_bench_support")]
+const VIEWER_VISIBLE_STATS_SAMPLE_INTERVAL: u64 = 15;
 #[cfg(target_arch = "wasm32")]
 const WEB_POINTER_LOCK_FAILURE_GRACE_SECONDS: f32 = 1.0;
 const WALK_SPAWN_POLICY: VoxelWalkSpawnPolicy = VoxelWalkSpawnPolicy {
@@ -79,6 +84,354 @@ fn format_splat_count(splats: impl Into<u64>) -> String {
     } else {
         splats.to_string()
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FrameTimingSummary {
+    median_ms: f32,
+    p95_ms: f32,
+}
+
+struct FrameTimingHistory {
+    samples_ms: [f32; FRAME_TIMING_WINDOW],
+    len: usize,
+    next: usize,
+    samples_since_refresh: usize,
+    summary: Option<FrameTimingSummary>,
+}
+
+impl FrameTimingHistory {
+    fn new() -> Self {
+        Self {
+            samples_ms: [0.0; FRAME_TIMING_WINDOW],
+            len: 0,
+            next: 0,
+            samples_since_refresh: 0,
+            summary: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+        self.samples_since_refresh = 0;
+        self.summary = None;
+    }
+
+    fn record(&mut self, seconds: f32) {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        self.samples_ms[self.next] = seconds * 1_000.0;
+        self.next = (self.next + 1) % FRAME_TIMING_WINDOW;
+        self.len = self.len.saturating_add(1).min(FRAME_TIMING_WINDOW);
+        self.samples_since_refresh = self.samples_since_refresh.saturating_add(1);
+        if self.len >= FRAME_TIMING_MIN_SAMPLES
+            && (self.summary.is_none()
+                || self.samples_since_refresh >= FRAME_TIMING_REFRESH_INTERVAL)
+        {
+            self.refresh();
+        }
+    }
+
+    fn refresh(&mut self) {
+        let mut sorted = self.samples_ms[..self.len].to_vec();
+        sorted.sort_unstable_by(f32::total_cmp);
+        self.summary = Some(FrameTimingSummary {
+            median_ms: sample_percentile(&sorted, 0.50),
+            p95_ms: sample_percentile(&sorted, 0.95),
+        });
+        self.samples_since_refresh = 0;
+    }
+
+    const fn summary(&self) -> Option<FrameTimingSummary> {
+        self.summary
+    }
+}
+
+fn sample_percentile(sorted: &[f32], percentile: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let index = ((sorted.len() - 1) as f32 * percentile)
+        .round()
+        .clamp(0.0, (sorted.len() - 1) as f32) as usize;
+    sorted[index]
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VisibleWorksetSample {
+    splats: u64,
+    frame_lag: u64,
+}
+
+fn matching_visible_sample(
+    current: GaussianWorksetStats,
+    completed: Option<GaussianWorksetStats>,
+) -> Option<VisibleWorksetSample> {
+    if let Some(splats) = current.visible_splats() {
+        return Some(VisibleWorksetSample {
+            splats,
+            frame_lag: 0,
+        });
+    }
+    let completed = completed?;
+    if completed.scene_id() != current.scene_id()
+        || completed.camera_id() != current.camera_id()
+        || completed.submitted_frame() > current.submitted_frame()
+    {
+        return None;
+    }
+    Some(VisibleWorksetSample {
+        splats: completed.visible_splats()?,
+        frame_lag: current
+            .submitted_frame()
+            .saturating_sub(completed.submitted_frame()),
+    })
+}
+
+fn runtime_preset_description(preset: GaussianRuntimePreset) -> &'static str {
+    match preset {
+        GaussianRuntimePreset::Performance => {
+            "Lower resource pressure and coarser LODs; favors responsiveness over maximum detail."
+        }
+        GaussianRuntimePreset::Balanced => {
+            "Recommended: balances screen-space detail against the device workset and caches."
+        }
+        GaussianRuntimePreset::Quality => {
+            "Larger workset and caches with finer LODs; may reduce FPS substantially."
+        }
+        _ => "Application-defined Gaussian runtime policy.",
+    }
+}
+
+fn budget_strategy_label(strategy: myth::renderer::GaussianBudgetStrategy) -> &'static str {
+    match strategy {
+        myth::renderer::GaussianBudgetStrategy::FillVisible => "Fill visible detail",
+        myth::renderer::GaussianBudgetStrategy::PreserveReferenceDensity => {
+            "Preserve reference density"
+        }
+        _ => "Application-defined selection",
+    }
+}
+
+fn budget_strategy_description(strategy: myth::renderer::GaussianBudgetStrategy) -> &'static str {
+    match strategy {
+        myth::renderer::GaussianBudgetStrategy::FillVisible => {
+            "Reuses capacity released by invisible Regions. This improves visible detail, so raw FPS may not match static formats."
+        }
+        myth::renderer::GaussianBudgetStrategy::PreserveReferenceDensity => {
+            "Leaves invisible reference shares unused. Use this to compare formats at equivalent reference sampling density."
+        }
+        _ => "The application controls how Region visibility changes workset sampling.",
+    }
+}
+
+struct GaussianAssetCapabilitySummary {
+    label: String,
+    detail: &'static str,
+}
+
+fn gaussian_asset_capability_summary(
+    assets: &AssetServer,
+    handle: GaussianAssetHandle,
+    display_name: &str,
+) -> GaussianAssetCapabilitySummary {
+    if let Some(snapshot) = assets.myth_gaussian_stream_snapshot(handle) {
+        let manifest = snapshot.manifest();
+        let multi_lod = manifest
+            .representations()
+            .iter()
+            .any(|representation| representation.level() > 0);
+        return GaussianAssetCapabilitySummary {
+            label: format!(
+                "MGS · {} Regions · {}",
+                manifest.regions().len(),
+                if multi_lod {
+                    "authored multi-LOD"
+                } else {
+                    "LOD0 only"
+                }
+            ),
+            detail: "Region-aware CPU selection removes inactive spatial regions before the shared GPU workset.",
+        };
+    }
+    if assets.streamed_sog_snapshot(handle).is_some() {
+        return GaussianAssetCapabilitySummary {
+            label: "Streamed SOG · chunked distance LOD".to_string(),
+            detail: "Chunk visibility and distance LOD are selected before the shared GPU workset.",
+        };
+    }
+    let format = source_filename(display_name)
+        .rsplit('.')
+        .next()
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| "STATIC".to_string());
+    GaussianAssetCapabilitySummary {
+        label: format!("Static {format} · full-source candidates"),
+        detail: "The static source is sampled as one reference domain; camera culling happens later on the GPU.",
+    }
+}
+
+#[cfg(feature = "rdg_bench_support")]
+fn enable_viewer_gaussian_diagnostics(engine: &mut Engine) {
+    let mut settings = engine.renderer.settings().clone();
+    settings.gaussian_workset.visible_stats_sample_interval = VIEWER_VISIBLE_STATS_SAMPLE_INTERVAL;
+    engine.renderer.update_settings(settings);
+}
+
+fn format_ratio_percent(numerator: u64, denominator: u64) -> String {
+    if denominator == 0 {
+        return "n/a".to_string();
+    }
+    format!("{:.1}%", numerator as f64 * 100.0 / denominator as f64)
+}
+
+fn render_work_funnel(
+    ui: &mut egui::Ui,
+    stats: GaussianWorksetStats,
+    completed_visible: Option<GaussianWorksetStats>,
+    recorder_health: Option<(u64, u64)>,
+    budget_strategy: myth::renderer::GaussianBudgetStrategy,
+) {
+    let visible = matching_visible_sample(stats, completed_visible);
+    let reference = stats.reference_splats();
+    let candidate = stats.candidate_splats();
+    let preserved = stats.preserve_selected_splats();
+    let refilled = stats.refilled_splats();
+    let selected = stats.selected_splats();
+    let capacity = stats.capacity_splats();
+    let refilled_visible_capacity = matches!(
+        budget_strategy,
+        myth::renderer::GaussianBudgetStrategy::FillVisible
+    ) && refilled > 0;
+    let preserved_reference_holes = matches!(
+        budget_strategy,
+        myth::renderer::GaussianBudgetStrategy::PreserveReferenceDensity
+    ) && selected < candidate;
+    let visible_label = visible.map_or_else(
+        || "pending".to_string(),
+        |sample| {
+            let lag = if sample.frame_lag == 0 {
+                String::new()
+            } else {
+                format!(", {}f lag", sample.frame_lag)
+            };
+            format!("~{} visible{lag}", format_splat_count(sample.splats))
+        },
+    );
+
+    ui.group(|ui| {
+        ui.label(egui::RichText::new("Render work funnel").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} reference", format_splat_count(reference)))
+                .on_hover_text("LOD-selected reference domain before MGS Region visibility.");
+            ui.label("→");
+            ui.label(format!("{} candidates", format_splat_count(candidate)))
+                .on_hover_text("CPU candidates after Region visibility.");
+            ui.label("→");
+            ui.label(format!("{} preserved", format_splat_count(preserved)))
+                .on_hover_text(
+                    "Reference-domain samples that still land in active Region intervals.",
+                );
+            ui.label(format!("+ {} refill", format_splat_count(refilled)))
+                .on_hover_text("Visibility-aware samples used to refill unused capacity.");
+            ui.label("→");
+            ui.label(format!("{} selected", format_splat_count(selected)))
+                .on_hover_text("Splats admitted to GPU preprocess before point culling.");
+            ui.label("→");
+            ui.label(visible_label).on_hover_text(
+                "Asynchronous post-cull GPU sample; it can trail the current workset.",
+            );
+        });
+
+        if refilled_visible_capacity {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "Fill Visible reused capacity from rejected Regions. The visible sample density is higher, so raw FPS is not an equal-density format comparison.",
+            );
+        } else if preserved_reference_holes {
+            ui.weak(
+                "Preserve Reference Density left rejected Region shares unused. This is the fair mode for cross-format throughput comparisons.",
+            );
+        }
+
+        ui.collapsing("Advanced work diagnostics", |ui| {
+            egui::Grid::new("gaussian_work_funnel_diagnostics")
+                .num_columns(3)
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label("Stage");
+                    ui.label("Splats");
+                    ui.label("Retention");
+                    ui.end_row();
+
+                    ui.label("Reference (post-LOD)");
+                    ui.label(format_splat_count(reference));
+                    ui.label("100%");
+                    ui.end_row();
+
+                    ui.label("Candidate (Region-visible)");
+                    ui.label(format_splat_count(candidate));
+                    ui.label(format_ratio_percent(candidate, reference));
+                    ui.end_row();
+
+                    ui.label("Reference-preserved");
+                    ui.label(format_splat_count(preserved));
+                    ui.label(format_ratio_percent(preserved, reference));
+                    ui.end_row();
+
+                    ui.label("Visibility refill");
+                    ui.label(format_splat_count(refilled));
+                    ui.label(format_ratio_percent(refilled, selected));
+                    ui.end_row();
+
+                    ui.label("Selected (pre-cull)");
+                    ui.label(format_splat_count(selected));
+                    ui.label(format_ratio_percent(selected, capacity));
+                    ui.end_row();
+
+                    ui.label("Visible (post-cull)");
+                    if let Some(sample) = visible {
+                        ui.label(format_splat_count(sample.splats));
+                        ui.label(format_ratio_percent(sample.splats, selected));
+                    } else {
+                        ui.label("unavailable");
+                        ui.label("n/a");
+                    }
+                    ui.end_row();
+                });
+
+            ui.label(format!(
+                "Configured strategy: {}",
+                budget_strategy_label(budget_strategy)
+            ));
+            ui.weak(budget_strategy_description(budget_strategy));
+            ui.label(format!(
+                "Capacity / dropped: {} / {}",
+                format_splat_count(capacity),
+                format_splat_count(stats.dropped_splats()),
+            ));
+            match recorder_health {
+                Some((0, 0)) => {
+                    ui.weak("Post-cull recorder: healthy (diagnostic sampling enabled).");
+                }
+                Some((dropped, errors)) => {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        format!(
+                            "Post-cull recorder: {dropped} dropped samples / {errors} map errors"
+                        ),
+                    );
+                }
+                None => {
+                    ui.weak(
+                        "Post-cull sampling unavailable in this build; enable rdg_bench_support for equal-work diagnostics.",
+                    );
+                }
+            }
+        });
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -548,6 +901,7 @@ struct GaussianSplattingDemo {
     ui_pass: UiPass,
     controls: OrbitControls,
     fps_counter: FpsCounter,
+    frame_timings: FrameTimingHistory,
     runtime_preset: GaussianRuntimePreset,
     spz_untagged_source_frame: SpzUntaggedSourceFrame,
     cloud_node: NodeHandle,
@@ -606,6 +960,8 @@ struct GaussianSplattingDemo {
 
 impl AppHandler for GaussianSplattingDemo {
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
+        let runtime_preset = GaussianRuntimePreset::Balanced;
+        engine.apply_gaussian_runtime_preset(runtime_preset);
         let wgpu_ctx = engine
             .renderer
             .wgpu_ctx()
@@ -621,6 +977,8 @@ impl AppHandler for GaussianSplattingDemo {
             render_height,
             render_pixels_per_point(engine, window),
         );
+        #[cfg(feature = "rdg_bench_support")]
+        enable_viewer_gaussian_diagnostics(engine);
 
         let scene = engine.scene_manager.create_active();
         let default_path = format!("{ASSET_PATH}3dgs/{DEFAULT_CLOUD_NAME}");
@@ -695,7 +1053,8 @@ impl AppHandler for GaussianSplattingDemo {
             ui_pass,
             controls: OrbitControls::new(camera_pos, target),
             fps_counter: FpsCounter::new(),
-            runtime_preset: GaussianRuntimePreset::Balanced,
+            frame_timings: FrameTimingHistory::new(),
+            runtime_preset,
             #[cfg(target_arch = "wasm32")]
             spz_untagged_source_frame: initial_spz_untagged_source_frame,
             #[cfg(not(target_arch = "wasm32"))]
@@ -849,6 +1208,7 @@ impl AppHandler for GaussianSplattingDemo {
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
+        self.frame_timings.record(frame.dt);
         #[cfg(target_arch = "wasm32")]
         self.process_web_pointer_lock_events(&mut engine.input, window, frame.time);
         self.poll_visual_selection(engine);
@@ -856,6 +1216,17 @@ impl AppHandler for GaussianSplattingDemo {
             engine.renderer.gaussian_residency_stats(),
             engine.renderer.gaussian_workset_stats(),
         );
+        #[cfg(feature = "rdg_bench_support")]
+        let visible_workset_stats = engine.renderer.gaussian_visible_workset_stats();
+        #[cfg(not(feature = "rdg_bench_support"))]
+        let visible_workset_stats: Option<GaussianWorksetStats> = None;
+        #[cfg(feature = "rdg_bench_support")]
+        let visible_recorder_health = engine
+            .renderer
+            .gaussian_visible_workset_diagnostics()
+            .map(|diagnostics| (diagnostics.dropped_samples(), diagnostics.map_errors()));
+        #[cfg(not(feature = "rdg_bench_support"))]
+        let visible_recorder_health: Option<(u64, u64)> = None;
         #[cfg(target_arch = "wasm32")]
         let web_gpu_stats = gaussian_gpu_stats;
         #[cfg(target_arch = "wasm32")]
@@ -1373,11 +1744,15 @@ impl AppHandler for GaussianSplattingDemo {
             engine.renderer.settings(),
             gaussian_gpu_stats.0,
             gaussian_gpu_stats.1,
+            visible_workset_stats,
+            visible_recorder_health,
             camera_snapshot,
         );
         self.ui_pass.end_frame(winit_window);
         if preset_changed {
             engine.apply_gaussian_runtime_preset(self.runtime_preset);
+            #[cfg(feature = "rdg_bench_support")]
+            enable_viewer_gaussian_diagnostics(engine);
         }
     }
 
@@ -2528,6 +2903,7 @@ impl GaussianSplattingDemo {
         self.current_cloud_name = Some(name);
 
         if cloud_changed {
+            self.frame_timings.clear();
             // A completed cloud replacement is the transaction boundary for
             // navigation. Picker cancellation and load failure leave the
             // previous controller untouched; a successful replacement starts
@@ -3380,6 +3756,8 @@ impl GaussianSplattingDemo {
         renderer_settings: &RendererSettings,
         residency_stats: Option<GaussianResidencyStats>,
         workset_stats: Option<GaussianWorksetStats>,
+        visible_workset_stats: Option<GaussianWorksetStats>,
+        visible_recorder_health: Option<(u64, u64)>,
         camera_snapshot: Option<CameraSnapshot>,
     ) -> bool {
         let previous_preset = self.runtime_preset;
@@ -3387,6 +3765,9 @@ impl GaussianSplattingDemo {
         let workset = renderer_settings.gaussian_workset;
         let lod = renderer_settings.gaussian_lod;
         let streaming_resources = assets.gaussian_streaming_resource_policy();
+        let frame_timing = self.frame_timings.summary();
+        let asset_capability =
+            gaussian_asset_capability_summary(assets, self.active_cloud, self.display_name());
         let view_handoff_available = self
             .active_package
             .as_ref()
@@ -3435,6 +3816,18 @@ impl GaussianSplattingDemo {
                 }
                 Self::render_loading_state(ui, "Cloud", &self.cloud_loading_state);
                 ui.label(format!("Current asset: {}", self.display_name()));
+                ui.label(egui::RichText::new(&asset_capability.label).strong());
+                ui.weak(asset_capability.detail);
+                if let Some(timing) = frame_timing {
+                    ui.label(format!(
+                        "Frame time: {:.2} ms median / {:.2} ms p95 (rolling {})",
+                        timing.median_ms, timing.p95_ms, FRAME_TIMING_WINDOW,
+                    ));
+                } else {
+                    ui.weak(format!(
+                        "Frame time: collecting at least {FRAME_TIMING_MIN_SAMPLES} samples..."
+                    ));
+                }
                 if let Some(snapshot) =
                     assets.myth_gaussian_stream_snapshot(self.active_cloud)
                 {
@@ -3506,6 +3899,12 @@ impl GaussianSplattingDemo {
                             "Quality",
                         );
                     });
+                ui.weak(runtime_preset_description(self.runtime_preset));
+                ui.label(format!(
+                    "Workset strategy: {}",
+                    budget_strategy_label(workset.budget_strategy)
+                ));
+                ui.weak(budget_strategy_description(workset.budget_strategy));
                 ui.label(format!(
                     "GPU source / upload: {} MiB / {} MiB per frame",
                     bytes_to_mib(residency.gpu_source_budget_bytes),
@@ -3523,7 +3922,7 @@ impl GaussianSplattingDemo {
                     format_splat_count(lod.scene_splat_budget)
                 };
                 ui.label(format!(
-                    "Stream cap / SSOG chunk jobs: {scene_budget} / {}",
+                    "Pre-cull scene cap / SSOG chunk jobs: {scene_budget} / {}",
                     streaming_resources
                         .streamed_sog
                         .max_concurrent_chunk_requests,
@@ -3537,20 +3936,13 @@ impl GaussianSplattingDemo {
                 if let Some(stats) = workset_stats
                     && stats.capacity_splats() > 0
                 {
-                    ui.label(format!(
-                        "Device workset: {} capacity / {} selected",
-                        format_splat_count(stats.capacity_splats()),
-                        format_splat_count(stats.selected_splats()),
-                    ));
-                    if stats.dropped_splats() > 0 {
-                        ui.colored_label(
-                            egui::Color32::YELLOW,
-                            format!(
-                                "Workset limited: {} splats dropped",
-                                format_splat_count(stats.dropped_splats()),
-                            ),
-                        );
-                    }
+                    render_work_funnel(
+                        ui,
+                        stats,
+                        visible_workset_stats,
+                        visible_recorder_health,
+                        workset.budget_strategy,
+                    );
                 }
                 if let Some(stats) = residency_stats {
                     let suffix = if stats.over_budget() {
