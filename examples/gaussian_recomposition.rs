@@ -421,7 +421,7 @@ fn overlay_frame(context: &egui::Context) -> egui::Frame {
         .corner_radius(10)
         .fill(egui::Color32::from_rgba_unmultiplied(5, 9, 19, 224))
         .stroke(egui::Stroke::new(
-            1.0,
+            1.0_f32,
             egui::Color32::from_rgba_unmultiplied(94, 205, 255, 88),
         ))
 }
