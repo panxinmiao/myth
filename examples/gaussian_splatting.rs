@@ -45,6 +45,10 @@ const PROBE_INSTANCES_ENV: &str = "MYTH_GAUSSIAN_PROBE_INSTANCES";
 const PROBE_GPU_SYNC_FRAMES_ENV: &str = "MYTH_GAUSSIAN_PROBE_GPU_SYNC_FRAMES";
 #[cfg(not(target_arch = "wasm32"))]
 const PROBE_CAMERA_PATH_ENV: &str = "MYTH_GAUSSIAN_PROBE_CAMERA_PATH";
+#[cfg(not(target_arch = "wasm32"))]
+const PROBE_RUNTIME_PRESET_ENV: &str = "MYTH_GAUSSIAN_PROBE_RUNTIME_PRESET";
+#[cfg(not(target_arch = "wasm32"))]
+const PROBE_BUDGET_STRATEGY_ENV: &str = "MYTH_GAUSSIAN_PROBE_BUDGET_STRATEGY";
 #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
 const PROBE_VISIBLE_STATS_ENV: &str = "MYTH_GAUSSIAN_PROBE_VISIBLE_STATS";
 #[cfg(not(target_arch = "wasm32"))]
@@ -255,8 +259,33 @@ struct ProbeConfig {
     timeout: Duration,
     instances: usize,
     gpu_sync_frames: usize,
+    runtime: ProbeRuntimeConfig,
     #[cfg(feature = "rdg_bench_support")]
     visible_stats: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbeRuntimeConfig {
+    preset: GaussianRuntimePreset,
+    budget_strategy_override: Option<GaussianBudgetStrategy>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for ProbeRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            preset: GaussianRuntimePreset::Balanced,
+            budget_strategy_override: None,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbeRuntimeTraceConfig {
+    preset: GaussianRuntimePreset,
+    strategy: GaussianBudgetStrategy,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -277,8 +306,8 @@ struct ProbeCameraPath {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ProbeConfig {
-    fn from_env() -> Self {
-        Self {
+    fn from_env() -> myth::Result<Self> {
+        Ok(Self {
             warmup_frames: read_probe_usize(
                 PROBE_WARMUP_FRAMES_ENV,
                 DEFAULT_PROBE_WARMUP_FRAMES,
@@ -300,9 +329,10 @@ impl ProbeConfig {
                 DEFAULT_PROBE_GPU_SYNC_FRAMES,
                 true,
             ),
+            runtime: requested_probe_runtime_config()?,
             #[cfg(feature = "rdg_bench_support")]
             visible_stats: read_probe_bool(PROBE_VISIBLE_STATS_ENV, false),
-        }
+        })
     }
 }
 
@@ -405,7 +435,10 @@ struct ProbeTelemetry {
     last_workset_visible_frame: Option<u64>,
     workset_samples: u64,
     workset_count_peak: u32,
+    workset_reference_splats_peak: u64,
     workset_candidate_splats_peak: u64,
+    workset_preserve_selected_splats_peak: u64,
+    workset_refilled_splats_peak: u64,
     workset_selected_splats_peak: u64,
     workset_visible_samples: u64,
     workset_visible_splats_peak: u64,
@@ -583,9 +616,18 @@ impl ProbeTelemetry {
                 self.last_workset_submitted_frame = Some(submitted_frame);
                 self.workset_samples = self.workset_samples.saturating_add(1);
                 self.workset_count_peak = self.workset_count_peak.max(stats.workset_count());
+                self.workset_reference_splats_peak = self
+                    .workset_reference_splats_peak
+                    .max(stats.reference_splats());
                 self.workset_candidate_splats_peak = self
                     .workset_candidate_splats_peak
                     .max(stats.candidate_splats());
+                self.workset_preserve_selected_splats_peak = self
+                    .workset_preserve_selected_splats_peak
+                    .max(stats.preserve_selected_splats());
+                self.workset_refilled_splats_peak = self
+                    .workset_refilled_splats_peak
+                    .max(stats.refilled_splats());
                 self.workset_selected_splats_peak = self
                     .workset_selected_splats_peak
                     .max(stats.selected_splats());
@@ -673,6 +715,79 @@ fn read_probe_bool(name: &str, default: bool) -> bool {
         "1" | "true" | "yes" | "on" => true,
         "" | "0" | "false" | "no" | "off" => false,
         _ => panic!("{name} must be a boolean (1/0, true/false, yes/no, or on/off), got {value:?}"),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_probe_runtime_config(
+    preset: Option<&str>,
+    budget_strategy: Option<&str>,
+) -> Result<ProbeRuntimeConfig, String> {
+    let preset = match preset {
+        None | Some("balanced") => GaussianRuntimePreset::Balanced,
+        Some("performance") => GaussianRuntimePreset::Performance,
+        Some("quality") => GaussianRuntimePreset::Quality,
+        Some(value) => {
+            return Err(format!(
+                "{PROBE_RUNTIME_PRESET_ENV} must be exactly performance, balanced, or quality; got {value:?}"
+            ));
+        }
+    };
+    let budget_strategy_override = match budget_strategy {
+        None => None,
+        Some("preserve-reference-density") => {
+            Some(GaussianBudgetStrategy::PreserveReferenceDensity)
+        }
+        Some("fill-visible") => Some(GaussianBudgetStrategy::FillVisible),
+        Some(value) => {
+            return Err(format!(
+                "{PROBE_BUDGET_STRATEGY_ENV} must be exactly preserve-reference-density or fill-visible; got {value:?}"
+            ));
+        }
+    };
+    Ok(ProbeRuntimeConfig {
+        preset,
+        budget_strategy_override,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_probe_utf8_env(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{name} must contain valid UTF-8 text"))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn requested_probe_runtime_config() -> myth::Result<ProbeRuntimeConfig> {
+    let preset =
+        read_probe_utf8_env(PROBE_RUNTIME_PRESET_ENV).map_err(myth::errors::Error::General)?;
+    let budget_strategy =
+        read_probe_utf8_env(PROBE_BUDGET_STRATEGY_ENV).map_err(myth::errors::Error::General)?;
+    parse_probe_runtime_config(preset.as_deref(), budget_strategy.as_deref())
+        .map_err(myth::errors::Error::General)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_runtime_preset_label(preset: GaussianRuntimePreset) -> &'static str {
+    match preset {
+        GaussianRuntimePreset::Performance => "performance",
+        GaussianRuntimePreset::Balanced => "balanced",
+        GaussianRuntimePreset::Quality => "quality",
+        _ => "unknown",
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_budget_strategy_label(strategy: GaussianBudgetStrategy) -> &'static str {
+    match strategy {
+        GaussianBudgetStrategy::PreserveReferenceDensity => "preserve-reference-density",
+        GaussianBudgetStrategy::FillVisible => "fill-visible",
+        _ => "unknown",
     }
 }
 
@@ -1523,11 +1638,29 @@ fn percentile(sorted: &[u64], percentile: f64) -> u64 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn print_probe_trace(name: &str, result: &ProbeTraceResult) {
+fn format_probe_budget_trace_fields(
+    runtime: ProbeRuntimeTraceConfig,
+    telemetry: &ProbeTelemetry,
+) -> String {
+    format!(
+        "runtime_preset={} strategy={} workset_reference_splats_peak={} workset_candidate_splats_peak={} workset_preserve_selected_splats_peak={} workset_refilled_splats_peak={} workset_selected_splats_peak={}",
+        probe_runtime_preset_label(runtime.preset),
+        probe_budget_strategy_label(runtime.strategy),
+        telemetry.workset_reference_splats_peak,
+        telemetry.workset_candidate_splats_peak,
+        telemetry.workset_preserve_selected_splats_peak,
+        telemetry.workset_refilled_splats_peak,
+        telemetry.workset_selected_splats_peak,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_probe_trace(name: &str, result: &ProbeTraceResult, runtime: ProbeRuntimeTraceConfig) {
     let wall_fps = result.frames as f64 / result.wall_elapsed.as_secs_f64();
     let cpu_fps = result.frames as f64 * 1_000_000_000.0 / result.cpu_elapsed_ns as f64;
+    let budget_fields = format_probe_budget_trace_fields(runtime, &result.telemetry);
     println!(
-        "GAUSSIAN_TRACE_PHASE version=1 name={name} paced={} gpu_sync_frames={} frames={} wall_elapsed_ms={:.3} wall_fps={wall_fps:.3} cpu_fps={cpu_fps:.3} median_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} stream_requested_peak={} stream_ready_peak={} stream_failed_peak={} stream_retries={} stream_cache_mib_peak={:.3} stream_evictions={} stream_fetches={} stream_fetched_mib={:.3} stream_decodes={} stream_decoded_mib={:.3} stream_range_fetch_ms={:.3} stream_fetch_ms={:.3} stream_decode_ms={:.3} stream_fetch_failures={} stream_decode_failures={} stream_cancelled={} gpu_source_mib_peak={:.3} gpu_upload_mib={:.3} gpu_deferred_mib_peak={:.3} gpu_over_budget_frames={} workset_samples={} workset_count_peak={} workset_candidate_splats_peak={} workset_selected_splats_peak={} workset_visible_samples={} workset_visible_splats_peak={} workset_visible_readback_dropped={} workset_visible_readback_errors={} workset_capacity_splats_peak={} workset_radix_sort_padding_splats_peak={} workset_dropped_splats_peak={} workset_dropped_frames={} workset_utilization_peak={:.6}",
+        "GAUSSIAN_TRACE_PHASE version=2 name={name} paced={} gpu_sync_frames={} frames={} wall_elapsed_ms={:.3} wall_fps={wall_fps:.3} cpu_fps={cpu_fps:.3} median_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} stream_requested_peak={} stream_ready_peak={} stream_failed_peak={} stream_retries={} stream_cache_mib_peak={:.3} stream_evictions={} stream_fetches={} stream_fetched_mib={:.3} stream_decodes={} stream_decoded_mib={:.3} stream_range_fetch_ms={:.3} stream_fetch_ms={:.3} stream_decode_ms={:.3} stream_fetch_failures={} stream_decode_failures={} stream_cancelled={} gpu_source_mib_peak={:.3} gpu_upload_mib={:.3} gpu_deferred_mib_peak={:.3} gpu_over_budget_frames={} workset_samples={} workset_count_peak={} workset_visible_samples={} workset_visible_splats_peak={} workset_visible_readback_dropped={} workset_visible_readback_errors={} workset_capacity_splats_peak={} workset_radix_sort_padding_splats_peak={} workset_dropped_splats_peak={} workset_dropped_frames={} workset_utilization_peak={:.6} {budget_fields}",
         result.paced,
         result.gpu_sync_frames,
         result.frames,
@@ -1558,8 +1691,6 @@ fn print_probe_trace(name: &str, result: &ProbeTraceResult) {
         result.telemetry.gpu_over_budget_frames,
         result.telemetry.workset_samples,
         result.telemetry.workset_count_peak,
-        result.telemetry.workset_candidate_splats_peak,
-        result.telemetry.workset_selected_splats_peak,
         result.telemetry.workset_visible_samples,
         result.telemetry.workset_visible_splats_peak,
         result.telemetry.workset_visible_readback_dropped,
@@ -1573,7 +1704,11 @@ fn print_probe_trace(name: &str, result: &ProbeTraceResult) {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "rdg_bench_support"))]
-fn print_probe_gpu_trace(name: &str, result: &ProbeGpuTraceResult) {
+fn print_probe_gpu_trace(
+    name: &str,
+    result: &ProbeGpuTraceResult,
+    runtime: ProbeRuntimeTraceConfig,
+) {
     let mut frame_ns = result
         .samples
         .iter()
@@ -1600,8 +1735,10 @@ fn print_probe_gpu_trace(name: &str, result: &ProbeGpuTraceResult) {
         .expect("GPU trace requires at least one sample");
     let first_renderer_frame = result.samples[0].renderer_frame;
     let last_renderer_frame = result.samples[result.samples.len() - 1].renderer_frame;
+    let runtime_preset = probe_runtime_preset_label(runtime.preset);
+    let strategy = probe_budget_strategy_label(runtime.strategy);
     println!(
-        "GAUSSIAN_TRACE_GPU version=1 name={name} serialized=true samples={} first_renderer_frame={first_renderer_frame} last_renderer_frame={last_renderer_frame} contiguous=true frame_median_ms={:.3} frame_p95_ms={:.3} gaussian_median_ms={:.3} gaussian_p95_ms={:.3} gaussian_passes_min={gaussian_passes_min} gaussian_passes_max={gaussian_passes_max} dropped={} errors={}",
+        "GAUSSIAN_TRACE_GPU version=2 name={name} runtime_preset={runtime_preset} strategy={strategy} serialized=true samples={} first_renderer_frame={first_renderer_frame} last_renderer_frame={last_renderer_frame} contiguous=true frame_median_ms={:.3} frame_p95_ms={:.3} gaussian_median_ms={:.3} gaussian_p95_ms={:.3} gaussian_passes_min={gaussian_passes_min} gaussian_passes_max={gaussian_passes_max} dropped={} errors={}",
         frame_ns.len(),
         percentile(&frame_ns, 0.50) as f64 / 1_000_000.0,
         percentile(&frame_ns, 0.95) as f64 / 1_000_000.0,
@@ -1940,7 +2077,7 @@ fn run_walk_sidecar_gate(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_headless_probe() -> myth::Result<()> {
-    let config = ProbeConfig::from_env();
+    let config = ProbeConfig::from_env()?;
     let fixed_camera_path = requested_probe_camera_path()?;
     let source = requested_gaussian_asset();
     let package_source = requested_gaussian_package();
@@ -1996,15 +2133,25 @@ fn run_headless_probe() -> myth::Result<()> {
         vsync: false,
         ..Default::default()
     };
+    let mut engine = Engine::new(RendererInitConfig::default(), renderer_settings);
+    engine.apply_gaussian_runtime_preset(config.runtime.preset);
+    let mut renderer_settings = engine.renderer.settings().clone();
+    if let Some(strategy) = config.runtime.budget_strategy_override {
+        renderer_settings.gaussian_workset.budget_strategy = strategy;
+    }
     #[cfg(feature = "rdg_bench_support")]
-    let renderer_settings = {
-        let mut renderer_settings = renderer_settings;
+    {
         renderer_settings
             .gaussian_workset
             .visible_stats_sample_interval = u64::from(config.visible_stats);
-        renderer_settings
+    }
+    let runtime_trace = ProbeRuntimeTraceConfig {
+        preset: config.runtime.preset,
+        strategy: renderer_settings.gaussian_workset.budget_strategy,
     };
-    let mut engine = Engine::new(RendererInitConfig::default(), renderer_settings);
+    let runtime_preset_label = probe_runtime_preset_label(runtime_trace.preset);
+    let budget_strategy_label = probe_budget_strategy_label(runtime_trace.strategy);
+    engine.renderer.update_settings(renderer_settings);
     pollster::block_on(engine.init_headless(1280, 720, None))?;
     #[cfg(feature = "rdg_bench_support")]
     let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
@@ -2213,7 +2360,7 @@ fn run_headless_probe() -> myth::Result<()> {
     }
 
     println!(
-        "GAUSSIAN_TRACE_LOAD version=1 source={source_label:?} coarse_ready_ms={:.3} initial_settle_ms={:.3} splats={} instances={} scene_extent={derived_radius:.6} camera_mode={camera_mode} camera_target_x={} camera_target_y={} camera_target_z={} camera_radius={} warmup_frames={} trace_frames={} gpu_sync_frames={}",
+        "GAUSSIAN_TRACE_LOAD version=2 source={source_label:?} runtime_preset={runtime_preset_label} strategy={budget_strategy_label} coarse_ready_ms={:.3} initial_settle_ms={:.3} splats={} instances={} scene_extent={derived_radius:.6} camera_mode={camera_mode} camera_target_x={} camera_target_y={} camera_target_z={} camera_radius={} warmup_frames={} trace_frames={} gpu_sync_frames={}",
         coarse_ready.as_secs_f64() * 1_000.0,
         initial_settle.as_secs_f64() * 1_000.0,
         engine
@@ -2241,12 +2388,12 @@ fn run_headless_probe() -> myth::Result<()> {
         streamed,
         config.gpu_sync_frames,
     )?;
-    print_probe_trace("cold", &cold);
+    print_probe_trace("cold", &cold, runtime_trace);
     #[cfg(feature = "rdg_bench_support")]
     {
         let cold_gpu =
             run_probe_gpu_trace(&mut engine, camera, target, radius, config.trace_frames)?;
-        print_probe_gpu_trace("cold", &cold_gpu);
+        print_probe_gpu_trace("cold", &cold_gpu, runtime_trace);
     }
 
     let near_position =
@@ -2284,12 +2431,12 @@ fn run_headless_probe() -> myth::Result<()> {
         false,
         config.gpu_sync_frames,
     )?;
-    print_probe_trace("warm", &warm);
+    print_probe_trace("warm", &warm, runtime_trace);
     #[cfg(feature = "rdg_bench_support")]
     {
         let warm_gpu =
             run_probe_gpu_trace(&mut engine, camera, target, radius, config.trace_frames)?;
-        print_probe_gpu_trace("warm", &warm_gpu);
+        print_probe_gpu_trace("warm", &warm_gpu, runtime_trace);
     }
 
     drive_probe_frame(&mut engine, camera, near_position, target)?;
@@ -2335,8 +2482,9 @@ fn run_headless_probe() -> myth::Result<()> {
             &settle_telemetry,
         )?;
     }
+    let settle_budget_fields = format_probe_budget_trace_fields(runtime_trace, &settle_telemetry);
     println!(
-        "GAUSSIAN_TRACE_FINAL version=1 fine_settle_ms={:.3} colored_pixels={} gaussian_changed_pixels={} total_pixels={} stream_failed_peak={} stream_retries={} gpu_over_budget_frames={} workset_samples={} workset_dropped_splats_peak={} workset_dropped_frames={}",
+        "GAUSSIAN_TRACE_FINAL version=2 fine_settle_ms={:.3} colored_pixels={} gaussian_changed_pixels={} total_pixels={} stream_failed_peak={} stream_retries={} gpu_over_budget_frames={} workset_samples={} workset_dropped_splats_peak={} workset_dropped_frames={} {settle_budget_fields}",
         fine_settle.as_secs_f64() * 1_000.0,
         colored_pixels,
         gaussian_changed_pixels,
@@ -2366,6 +2514,71 @@ fn run_headless_probe() -> myth::Result<()> {
         run_walk_sidecar_gate(&voxel_source, &gaussian_source, node_to_world, walk_seed)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_config_defaults_to_balanced_without_strategy_override() {
+        let config = parse_probe_runtime_config(None, None).unwrap();
+        assert_eq!(config, ProbeRuntimeConfig::default());
+        assert_eq!(config.preset, GaussianRuntimePreset::Balanced);
+        assert_eq!(config.budget_strategy_override, None);
+    }
+
+    #[test]
+    fn runtime_config_accepts_fill_visible_as_an_explicit_preset_override() {
+        let config = parse_probe_runtime_config(Some("balanced"), Some("fill-visible")).unwrap();
+        assert_eq!(config.preset, GaussianRuntimePreset::Balanced);
+        assert_eq!(
+            config.budget_strategy_override,
+            Some(GaussianBudgetStrategy::FillVisible)
+        );
+
+        let config =
+            parse_probe_runtime_config(Some("quality"), Some("preserve-reference-density"))
+                .unwrap();
+        assert_eq!(config.preset, GaussianRuntimePreset::Quality);
+        assert_eq!(
+            config.budget_strategy_override,
+            Some(GaussianBudgetStrategy::PreserveReferenceDensity)
+        );
+    }
+
+    #[test]
+    fn runtime_config_rejects_noncanonical_values() {
+        let preset_error = parse_probe_runtime_config(Some("Balanced"), None).unwrap_err();
+        assert!(preset_error.contains(PROBE_RUNTIME_PRESET_ENV));
+        let strategy_error = parse_probe_runtime_config(None, Some(" fill-visible")).unwrap_err();
+        assert!(strategy_error.contains(PROBE_BUDGET_STRATEGY_ENV));
+        assert!(parse_probe_runtime_config(Some(""), None).is_err());
+        assert!(parse_probe_runtime_config(None, Some("")).is_err());
+    }
+
+    #[test]
+    fn budget_trace_fields_report_the_complete_work_funnel() {
+        let telemetry = ProbeTelemetry {
+            workset_reference_splats_peak: 100,
+            workset_candidate_splats_peak: 40,
+            workset_preserve_selected_splats_peak: 16,
+            workset_refilled_splats_peak: 24,
+            workset_selected_splats_peak: 40,
+            ..Default::default()
+        };
+        let fields = format_probe_budget_trace_fields(
+            ProbeRuntimeTraceConfig {
+                preset: GaussianRuntimePreset::Balanced,
+                strategy: GaussianBudgetStrategy::FillVisible,
+            },
+            &telemetry,
+        );
+        assert_eq!(
+            fields,
+            "runtime_preset=balanced strategy=fill-visible workset_reference_splats_peak=100 workset_candidate_splats_peak=40 workset_preserve_selected_splats_peak=16 workset_refilled_splats_peak=24 workset_selected_splats_peak=40"
+        );
+    }
 }
 
 impl AppHandler for GaussianSplattingDemo {
