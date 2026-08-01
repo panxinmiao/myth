@@ -49,6 +49,8 @@ const PROBE_CAMERA_PATH_ENV: &str = "MYTH_GAUSSIAN_PROBE_CAMERA_PATH";
 const PROBE_RUNTIME_PRESET_ENV: &str = "MYTH_GAUSSIAN_PROBE_RUNTIME_PRESET";
 #[cfg(not(target_arch = "wasm32"))]
 const PROBE_BUDGET_STRATEGY_ENV: &str = "MYTH_GAUSSIAN_PROBE_BUDGET_STRATEGY";
+#[cfg(not(target_arch = "wasm32"))]
+const PROBE_CAMERA_MOTION_ENV: &str = "MYTH_GAUSSIAN_PROBE_CAMERA_MOTION";
 #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
 const PROBE_VISIBLE_STATS_ENV: &str = "MYTH_GAUSSIAN_PROBE_VISIBLE_STATS";
 #[cfg(not(target_arch = "wasm32"))]
@@ -260,8 +262,17 @@ struct ProbeConfig {
     instances: usize,
     gpu_sync_frames: usize,
     runtime: ProbeRuntimeConfig,
+    camera_motion: ProbeCameraMotion,
     #[cfg(feature = "rdg_bench_support")]
     visible_stats: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ProbeCameraMotion {
+    #[default]
+    Orbit,
+    FixedNear,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -330,6 +341,7 @@ impl ProbeConfig {
                 true,
             ),
             runtime: requested_probe_runtime_config()?,
+            camera_motion: requested_probe_camera_motion()?,
             #[cfg(feature = "rdg_bench_support")]
             visible_stats: read_probe_bool(PROBE_VISIBLE_STATS_ENV, false),
         })
@@ -436,10 +448,20 @@ struct ProbeTelemetry {
     workset_samples: u64,
     workset_count_peak: u32,
     workset_reference_splats_peak: u64,
+    workset_reference_splats_total: u128,
+    workset_reference_splats_last: u64,
     workset_candidate_splats_peak: u64,
+    workset_candidate_splats_total: u128,
+    workset_candidate_splats_last: u64,
     workset_preserve_selected_splats_peak: u64,
+    workset_preserve_selected_splats_total: u128,
+    workset_preserve_selected_splats_last: u64,
     workset_refilled_splats_peak: u64,
+    workset_refilled_splats_total: u128,
+    workset_refilled_splats_last: u64,
     workset_selected_splats_peak: u64,
+    workset_selected_splats_total: u128,
+    workset_selected_splats_last: u64,
     workset_visible_samples: u64,
     workset_visible_splats_peak: u64,
     workset_visible_readback_dropped: u64,
@@ -453,6 +475,13 @@ struct ProbeTelemetry {
     visible_readback_dropped_baseline: u64,
     #[cfg(feature = "rdg_bench_support")]
     visible_readback_errors_baseline: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_probe_splat_stage(peak: &mut u64, total: &mut u128, last: &mut u64, value: u64) {
+    *peak = (*peak).max(value);
+    *total = total.saturating_add(u128::from(value));
+    *last = value;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -616,21 +645,36 @@ impl ProbeTelemetry {
                 self.last_workset_submitted_frame = Some(submitted_frame);
                 self.workset_samples = self.workset_samples.saturating_add(1);
                 self.workset_count_peak = self.workset_count_peak.max(stats.workset_count());
-                self.workset_reference_splats_peak = self
-                    .workset_reference_splats_peak
-                    .max(stats.reference_splats());
-                self.workset_candidate_splats_peak = self
-                    .workset_candidate_splats_peak
-                    .max(stats.candidate_splats());
-                self.workset_preserve_selected_splats_peak = self
-                    .workset_preserve_selected_splats_peak
-                    .max(stats.preserve_selected_splats());
-                self.workset_refilled_splats_peak = self
-                    .workset_refilled_splats_peak
-                    .max(stats.refilled_splats());
-                self.workset_selected_splats_peak = self
-                    .workset_selected_splats_peak
-                    .max(stats.selected_splats());
+                record_probe_splat_stage(
+                    &mut self.workset_reference_splats_peak,
+                    &mut self.workset_reference_splats_total,
+                    &mut self.workset_reference_splats_last,
+                    stats.reference_splats(),
+                );
+                record_probe_splat_stage(
+                    &mut self.workset_candidate_splats_peak,
+                    &mut self.workset_candidate_splats_total,
+                    &mut self.workset_candidate_splats_last,
+                    stats.candidate_splats(),
+                );
+                record_probe_splat_stage(
+                    &mut self.workset_preserve_selected_splats_peak,
+                    &mut self.workset_preserve_selected_splats_total,
+                    &mut self.workset_preserve_selected_splats_last,
+                    stats.preserve_selected_splats(),
+                );
+                record_probe_splat_stage(
+                    &mut self.workset_refilled_splats_peak,
+                    &mut self.workset_refilled_splats_total,
+                    &mut self.workset_refilled_splats_last,
+                    stats.refilled_splats(),
+                );
+                record_probe_splat_stage(
+                    &mut self.workset_selected_splats_peak,
+                    &mut self.workset_selected_splats_total,
+                    &mut self.workset_selected_splats_last,
+                    stats.selected_splats(),
+                );
                 self.workset_capacity_splats_peak = self
                     .workset_capacity_splats_peak
                     .max(stats.capacity_splats());
@@ -770,6 +814,32 @@ fn requested_probe_runtime_config() -> myth::Result<ProbeRuntimeConfig> {
         read_probe_utf8_env(PROBE_BUDGET_STRATEGY_ENV).map_err(myth::errors::Error::General)?;
     parse_probe_runtime_config(preset.as_deref(), budget_strategy.as_deref())
         .map_err(myth::errors::Error::General)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_probe_camera_motion(value: Option<&str>) -> Result<ProbeCameraMotion, String> {
+    match value {
+        None | Some("orbit") => Ok(ProbeCameraMotion::Orbit),
+        Some("fixed-near") => Ok(ProbeCameraMotion::FixedNear),
+        Some(value) => Err(format!(
+            "{PROBE_CAMERA_MOTION_ENV} must be exactly orbit or fixed-near; got {value:?}"
+        )),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn requested_probe_camera_motion() -> myth::Result<ProbeCameraMotion> {
+    let value =
+        read_probe_utf8_env(PROBE_CAMERA_MOTION_ENV).map_err(myth::errors::Error::General)?;
+    parse_probe_camera_motion(value.as_deref()).map_err(myth::errors::Error::General)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_camera_motion_label(motion: ProbeCameraMotion) -> &'static str {
+    match motion {
+        ProbeCameraMotion::Orbit => "orbit",
+        ProbeCameraMotion::FixedNear => "fixed-near",
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1031,6 +1101,22 @@ fn probe_camera_position(target: Vec3, radius: f32, trace_frame: usize, frames: 
             radius * (0.15 + 0.2 * (angle * 0.5).sin()),
             angle.cos() * distance,
         )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_trace_camera_position(
+    target: Vec3,
+    radius: f32,
+    trace_frame: usize,
+    frames: usize,
+    motion: ProbeCameraMotion,
+) -> Vec3 {
+    match motion {
+        ProbeCameraMotion::Orbit => probe_camera_position(target, radius, trace_frame, frames),
+        // `frames <= 1` selects the near endpoint in `probe_camera_position`.
+        // Repeat that exact view so A/B timing is not diluted by a moving path.
+        ProbeCameraMotion::FixedNear => probe_camera_position(target, radius, 0, 1),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1394,6 +1480,7 @@ fn run_probe_trace(
     frames: usize,
     paced: bool,
     gpu_sync_frames: usize,
+    camera_motion: ProbeCameraMotion,
 ) -> myth::Result<ProbeTraceResult> {
     #[cfg(feature = "rdg_bench_support")]
     let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
@@ -1404,7 +1491,7 @@ fn run_probe_trace(
     let mut next_frame = trace_started;
     for frame in 0..frames {
         let frame_started = Instant::now();
-        let position = probe_camera_position(target, radius, frame, frames);
+        let position = probe_trace_camera_position(target, radius, frame, frames, camera_motion);
         drive_probe_frame(engine, camera, position, target)?;
 
         if let Some(error) = engine.assets.gaussian_assets.get_error(handle) {
@@ -1532,6 +1619,7 @@ fn run_probe_gpu_trace(
     target: Vec3,
     radius: f32,
     frames: usize,
+    camera_motion: ProbeCameraMotion,
 ) -> myth::Result<ProbeGpuTraceResult> {
     if !engine.renderer.rdg_gpu_timings_supported() {
         return Err(myth::errors::Error::General(
@@ -1558,7 +1646,7 @@ fn run_probe_gpu_trace(
     let mut submitted_frames = Vec::with_capacity(frames);
     let mut samples = Vec::with_capacity(frames);
     for frame in 0..frames {
-        let position = probe_camera_position(target, radius, frame, frames);
+        let position = probe_trace_camera_position(target, radius, frame, frames, camera_motion);
         drive_probe_frame(engine, camera, position, target)?;
         let submitted_frame = engine
             .renderer
@@ -1590,7 +1678,8 @@ fn run_probe_gpu_trace(
     // render one unmeasured flush frame so the final measured completion is
     // consumed without creating a sample that could fold into the next phase.
     let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
-    let flush_position = probe_camera_position(target, radius, frames - 1, frames);
+    let flush_position =
+        probe_trace_camera_position(target, radius, frames - 1, frames, camera_motion);
     drive_probe_frame(engine, camera, flush_position, target)?;
     drain_probe_gpu(engine)?;
     record_completed_gpu_sample(
@@ -1642,25 +1731,48 @@ fn format_probe_budget_trace_fields(
     runtime: ProbeRuntimeTraceConfig,
     telemetry: &ProbeTelemetry,
 ) -> String {
+    let mean = |total: u128| {
+        if telemetry.workset_samples == 0 {
+            0.0
+        } else {
+            total as f64 / telemetry.workset_samples as f64
+        }
+    };
     format!(
-        "runtime_preset={} strategy={} workset_reference_splats_peak={} workset_candidate_splats_peak={} workset_preserve_selected_splats_peak={} workset_refilled_splats_peak={} workset_selected_splats_peak={}",
+        "runtime_preset={} strategy={} workset_reference_splats_peak={} workset_reference_splats_mean={:.3} workset_reference_splats_last={} workset_candidate_splats_peak={} workset_candidate_splats_mean={:.3} workset_candidate_splats_last={} workset_preserve_selected_splats_peak={} workset_preserve_selected_splats_mean={:.3} workset_preserve_selected_splats_last={} workset_refilled_splats_peak={} workset_refilled_splats_mean={:.3} workset_refilled_splats_last={} workset_selected_splats_peak={} workset_selected_splats_mean={:.3} workset_selected_splats_last={}",
         probe_runtime_preset_label(runtime.preset),
         probe_budget_strategy_label(runtime.strategy),
         telemetry.workset_reference_splats_peak,
+        mean(telemetry.workset_reference_splats_total),
+        telemetry.workset_reference_splats_last,
         telemetry.workset_candidate_splats_peak,
+        mean(telemetry.workset_candidate_splats_total),
+        telemetry.workset_candidate_splats_last,
         telemetry.workset_preserve_selected_splats_peak,
+        mean(telemetry.workset_preserve_selected_splats_total),
+        telemetry.workset_preserve_selected_splats_last,
         telemetry.workset_refilled_splats_peak,
+        mean(telemetry.workset_refilled_splats_total),
+        telemetry.workset_refilled_splats_last,
         telemetry.workset_selected_splats_peak,
+        mean(telemetry.workset_selected_splats_total),
+        telemetry.workset_selected_splats_last,
     )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn print_probe_trace(name: &str, result: &ProbeTraceResult, runtime: ProbeRuntimeTraceConfig) {
+fn print_probe_trace(
+    name: &str,
+    result: &ProbeTraceResult,
+    runtime: ProbeRuntimeTraceConfig,
+    camera_motion: ProbeCameraMotion,
+) {
     let wall_fps = result.frames as f64 / result.wall_elapsed.as_secs_f64();
     let cpu_fps = result.frames as f64 * 1_000_000_000.0 / result.cpu_elapsed_ns as f64;
     let budget_fields = format_probe_budget_trace_fields(runtime, &result.telemetry);
+    let camera_motion = probe_camera_motion_label(camera_motion);
     println!(
-        "GAUSSIAN_TRACE_PHASE version=2 name={name} paced={} gpu_sync_frames={} frames={} wall_elapsed_ms={:.3} wall_fps={wall_fps:.3} cpu_fps={cpu_fps:.3} median_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} stream_requested_peak={} stream_ready_peak={} stream_failed_peak={} stream_retries={} stream_cache_mib_peak={:.3} stream_evictions={} stream_fetches={} stream_fetched_mib={:.3} stream_decodes={} stream_decoded_mib={:.3} stream_range_fetch_ms={:.3} stream_fetch_ms={:.3} stream_decode_ms={:.3} stream_fetch_failures={} stream_decode_failures={} stream_cancelled={} gpu_source_mib_peak={:.3} gpu_upload_mib={:.3} gpu_deferred_mib_peak={:.3} gpu_over_budget_frames={} workset_samples={} workset_count_peak={} workset_visible_samples={} workset_visible_splats_peak={} workset_visible_readback_dropped={} workset_visible_readback_errors={} workset_capacity_splats_peak={} workset_radix_sort_padding_splats_peak={} workset_dropped_splats_peak={} workset_dropped_frames={} workset_utilization_peak={:.6} {budget_fields}",
+        "GAUSSIAN_TRACE_PHASE version=2 name={name} camera_motion={camera_motion} paced={} gpu_sync_frames={} frames={} wall_elapsed_ms={:.3} wall_fps={wall_fps:.3} cpu_fps={cpu_fps:.3} median_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} stream_requested_peak={} stream_ready_peak={} stream_failed_peak={} stream_retries={} stream_cache_mib_peak={:.3} stream_evictions={} stream_fetches={} stream_fetched_mib={:.3} stream_decodes={} stream_decoded_mib={:.3} stream_range_fetch_ms={:.3} stream_fetch_ms={:.3} stream_decode_ms={:.3} stream_fetch_failures={} stream_decode_failures={} stream_cancelled={} gpu_source_mib_peak={:.3} gpu_upload_mib={:.3} gpu_deferred_mib_peak={:.3} gpu_over_budget_frames={} workset_samples={} workset_count_peak={} workset_visible_samples={} workset_visible_splats_peak={} workset_visible_readback_dropped={} workset_visible_readback_errors={} workset_capacity_splats_peak={} workset_radix_sort_padding_splats_peak={} workset_dropped_splats_peak={} workset_dropped_frames={} workset_utilization_peak={:.6} {budget_fields}",
         result.paced,
         result.gpu_sync_frames,
         result.frames,
@@ -1708,6 +1820,7 @@ fn print_probe_gpu_trace(
     name: &str,
     result: &ProbeGpuTraceResult,
     runtime: ProbeRuntimeTraceConfig,
+    camera_motion: ProbeCameraMotion,
 ) {
     let mut frame_ns = result
         .samples
@@ -1737,8 +1850,9 @@ fn print_probe_gpu_trace(
     let last_renderer_frame = result.samples[result.samples.len() - 1].renderer_frame;
     let runtime_preset = probe_runtime_preset_label(runtime.preset);
     let strategy = probe_budget_strategy_label(runtime.strategy);
+    let camera_motion = probe_camera_motion_label(camera_motion);
     println!(
-        "GAUSSIAN_TRACE_GPU version=2 name={name} runtime_preset={runtime_preset} strategy={strategy} serialized=true samples={} first_renderer_frame={first_renderer_frame} last_renderer_frame={last_renderer_frame} contiguous=true frame_median_ms={:.3} frame_p95_ms={:.3} gaussian_median_ms={:.3} gaussian_p95_ms={:.3} gaussian_passes_min={gaussian_passes_min} gaussian_passes_max={gaussian_passes_max} dropped={} errors={}",
+        "GAUSSIAN_TRACE_GPU version=2 name={name} runtime_preset={runtime_preset} strategy={strategy} camera_motion={camera_motion} serialized=true samples={} first_renderer_frame={first_renderer_frame} last_renderer_frame={last_renderer_frame} contiguous=true frame_median_ms={:.3} frame_p95_ms={:.3} gaussian_median_ms={:.3} gaussian_p95_ms={:.3} gaussian_passes_min={gaussian_passes_min} gaussian_passes_max={gaussian_passes_max} dropped={} errors={}",
         frame_ns.len(),
         percentile(&frame_ns, 0.50) as f64 / 1_000_000.0,
         percentile(&frame_ns, 0.95) as f64 / 1_000_000.0,
@@ -2359,8 +2473,9 @@ fn run_headless_probe() -> myth::Result<()> {
         drain_probe_gpu(&engine)?;
     }
 
+    let camera_motion_label = probe_camera_motion_label(config.camera_motion);
     println!(
-        "GAUSSIAN_TRACE_LOAD version=2 source={source_label:?} runtime_preset={runtime_preset_label} strategy={budget_strategy_label} coarse_ready_ms={:.3} initial_settle_ms={:.3} splats={} instances={} scene_extent={derived_radius:.6} camera_mode={camera_mode} camera_target_x={} camera_target_y={} camera_target_z={} camera_radius={} warmup_frames={} trace_frames={} gpu_sync_frames={}",
+        "GAUSSIAN_TRACE_LOAD version=2 source={source_label:?} runtime_preset={runtime_preset_label} strategy={budget_strategy_label} camera_motion={camera_motion_label} coarse_ready_ms={:.3} initial_settle_ms={:.3} splats={} instances={} scene_extent={derived_radius:.6} camera_mode={camera_mode} camera_target_x={} camera_target_y={} camera_target_z={} camera_radius={} warmup_frames={} trace_frames={} gpu_sync_frames={}",
         coarse_ready.as_secs_f64() * 1_000.0,
         initial_settle.as_secs_f64() * 1_000.0,
         engine
@@ -2387,13 +2502,20 @@ fn run_headless_probe() -> myth::Result<()> {
         config.trace_frames,
         streamed,
         config.gpu_sync_frames,
+        config.camera_motion,
     )?;
-    print_probe_trace("cold", &cold, runtime_trace);
+    print_probe_trace("cold", &cold, runtime_trace, config.camera_motion);
     #[cfg(feature = "rdg_bench_support")]
     {
-        let cold_gpu =
-            run_probe_gpu_trace(&mut engine, camera, target, radius, config.trace_frames)?;
-        print_probe_gpu_trace("cold", &cold_gpu, runtime_trace);
+        let cold_gpu = run_probe_gpu_trace(
+            &mut engine,
+            camera,
+            target,
+            radius,
+            config.trace_frames,
+            config.camera_motion,
+        )?;
+        print_probe_gpu_trace("cold", &cold_gpu, runtime_trace, config.camera_motion);
     }
 
     let near_position =
@@ -2411,11 +2533,15 @@ fn run_headless_probe() -> myth::Result<()> {
     // Begin the warm pass at exactly the same far-camera sample as the cold
     // pass. Cached chunks/pages remain warm, but the measured path no longer
     // contains an unreported near-to-far teleport in its first frame.
+    let warm_start_position = match config.camera_motion {
+        ProbeCameraMotion::Orbit => far_position,
+        ProbeCameraMotion::FixedNear => near_position,
+    };
     let _warm_reset = wait_for_probe_settle(
         &mut engine,
         handle,
         camera,
-        far_position,
+        warm_start_position,
         target,
         config.timeout,
         config.gpu_sync_frames,
@@ -2430,13 +2556,20 @@ fn run_headless_probe() -> myth::Result<()> {
         config.trace_frames,
         false,
         config.gpu_sync_frames,
+        config.camera_motion,
     )?;
-    print_probe_trace("warm", &warm, runtime_trace);
+    print_probe_trace("warm", &warm, runtime_trace, config.camera_motion);
     #[cfg(feature = "rdg_bench_support")]
     {
-        let warm_gpu =
-            run_probe_gpu_trace(&mut engine, camera, target, radius, config.trace_frames)?;
-        print_probe_gpu_trace("warm", &warm_gpu, runtime_trace);
+        let warm_gpu = run_probe_gpu_trace(
+            &mut engine,
+            camera,
+            target,
+            radius,
+            config.trace_frames,
+            config.camera_motion,
+        )?;
+        print_probe_gpu_trace("warm", &warm_gpu, runtime_trace, config.camera_motion);
     }
 
     drive_probe_frame(&mut engine, camera, near_position, target)?;
@@ -2484,7 +2617,7 @@ fn run_headless_probe() -> myth::Result<()> {
     }
     let settle_budget_fields = format_probe_budget_trace_fields(runtime_trace, &settle_telemetry);
     println!(
-        "GAUSSIAN_TRACE_FINAL version=2 fine_settle_ms={:.3} colored_pixels={} gaussian_changed_pixels={} total_pixels={} stream_failed_peak={} stream_retries={} gpu_over_budget_frames={} workset_samples={} workset_dropped_splats_peak={} workset_dropped_frames={} {settle_budget_fields}",
+        "GAUSSIAN_TRACE_FINAL version=2 camera_motion={camera_motion_label} fine_settle_ms={:.3} colored_pixels={} gaussian_changed_pixels={} total_pixels={} stream_failed_peak={} stream_retries={} gpu_over_budget_frames={} workset_samples={} workset_dropped_splats_peak={} workset_dropped_frames={} {settle_budget_fields}",
         fine_settle.as_secs_f64() * 1_000.0,
         colored_pixels,
         gaussian_changed_pixels,
@@ -2558,13 +2691,46 @@ mod probe_tests {
     }
 
     #[test]
+    fn camera_motion_is_strict_and_fixed_near_repeats_one_view() {
+        assert_eq!(
+            parse_probe_camera_motion(None).unwrap(),
+            ProbeCameraMotion::Orbit
+        );
+        assert_eq!(
+            parse_probe_camera_motion(Some("fixed-near")).unwrap(),
+            ProbeCameraMotion::FixedNear
+        );
+        assert!(parse_probe_camera_motion(Some("near")).is_err());
+
+        let target = Vec3::new(1.0, 2.0, 3.0);
+        let first = probe_trace_camera_position(target, 4.0, 0, 60, ProbeCameraMotion::FixedNear);
+        let last = probe_trace_camera_position(target, 4.0, 59, 60, ProbeCameraMotion::FixedNear);
+        assert_eq!(first, last);
+        assert_ne!(
+            probe_trace_camera_position(target, 4.0, 0, 60, ProbeCameraMotion::Orbit),
+            probe_trace_camera_position(target, 4.0, 59, 60, ProbeCameraMotion::Orbit),
+        );
+    }
+
+    #[test]
     fn budget_trace_fields_report_the_complete_work_funnel() {
         let telemetry = ProbeTelemetry {
+            workset_samples: 2,
             workset_reference_splats_peak: 100,
+            workset_reference_splats_total: 180,
+            workset_reference_splats_last: 80,
             workset_candidate_splats_peak: 40,
+            workset_candidate_splats_total: 70,
+            workset_candidate_splats_last: 30,
             workset_preserve_selected_splats_peak: 16,
+            workset_preserve_selected_splats_total: 28,
+            workset_preserve_selected_splats_last: 12,
             workset_refilled_splats_peak: 24,
+            workset_refilled_splats_total: 42,
+            workset_refilled_splats_last: 18,
             workset_selected_splats_peak: 40,
+            workset_selected_splats_total: 70,
+            workset_selected_splats_last: 30,
             ..Default::default()
         };
         let fields = format_probe_budget_trace_fields(
@@ -2576,7 +2742,7 @@ mod probe_tests {
         );
         assert_eq!(
             fields,
-            "runtime_preset=balanced strategy=fill-visible workset_reference_splats_peak=100 workset_candidate_splats_peak=40 workset_preserve_selected_splats_peak=16 workset_refilled_splats_peak=24 workset_selected_splats_peak=40"
+            "runtime_preset=balanced strategy=fill-visible workset_reference_splats_peak=100 workset_reference_splats_mean=90.000 workset_reference_splats_last=80 workset_candidate_splats_peak=40 workset_candidate_splats_mean=35.000 workset_candidate_splats_last=30 workset_preserve_selected_splats_peak=16 workset_preserve_selected_splats_mean=14.000 workset_preserve_selected_splats_last=12 workset_refilled_splats_peak=24 workset_refilled_splats_mean=21.000 workset_refilled_splats_last=18 workset_selected_splats_peak=40 workset_selected_splats_mean=35.000 workset_selected_splats_last=30"
         );
     }
 }
