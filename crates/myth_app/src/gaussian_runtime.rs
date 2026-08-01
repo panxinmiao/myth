@@ -3,7 +3,7 @@
 use std::fmt;
 
 use myth_assets::GaussianStreamingResourcePolicy;
-use myth_render::settings::GaussianLodPolicy;
+use myth_render::settings::{GaussianBudgetStrategy, GaussianLodPolicy};
 use myth_render::settings::{GaussianResidencyPolicy, GaussianWorksetPolicy};
 
 /// Coherent resource and quality presets for the Gaussian runtime.
@@ -11,13 +11,15 @@ use myth_render::settings::{GaussianResidencyPolicy, GaussianWorksetPolicy};
 /// Presets are a convenient starting point, not a replacement for the
 /// renderer and asset server's low-level Gaussian policies. Only the policies
 /// enabled by the crate's 3DGS features participate. [`Balanced`](Self::Balanced)
-/// resolves to their platform-specific defaults in every feature combination.
+/// keeps the platform-specific resource and LOD defaults while selecting
+/// reference-density-preserving workset sampling.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GaussianRuntimePreset {
     /// Favors bounded memory use and lower upload/request pressure.
     Performance,
-    /// Uses platform-specific defaults while retaining transport safety choices.
+    /// Uses platform-specific resource defaults while preserving reference-domain
+    /// sampling density after streamed Region visibility.
     #[default]
     Balanced,
     /// Favors a larger resident set and higher streamed LODs.
@@ -44,6 +46,7 @@ impl GaussianRuntimePreset {
             current_resources.mgs.packed_full_response_policy;
         match self {
             Self::Performance => {
+                policies.workset.budget_strategy = GaussianBudgetStrategy::PreserveReferenceDensity;
                 policies.residency.gpu_source_budget_bytes =
                     (policies.residency.gpu_source_budget_bytes / 2).max(1);
                 policies.residency.upload_budget_bytes_per_frame =
@@ -66,8 +69,11 @@ impl GaussianRuntimePreset {
                         .max_concurrent_chunk_requests = 1;
                 }
             }
-            Self::Balanced => {}
+            Self::Balanced => {
+                policies.workset.budget_strategy = GaussianBudgetStrategy::PreserveReferenceDensity;
+            }
             Self::Quality => {
+                policies.workset.budget_strategy = GaussianBudgetStrategy::FillVisible;
                 policies.residency.gpu_source_budget_bytes =
                     policies.residency.gpu_source_budget_bytes.saturating_mul(2);
                 policies.residency.upload_budget_bytes_per_frame = policies
@@ -130,7 +136,14 @@ mod tests {
         let quality = GaussianRuntimePreset::Quality.resolve(current_resources);
 
         assert_eq!(balanced.residency, GaussianResidencyPolicy::default());
-        assert_eq!(balanced.workset, GaussianWorksetPolicy::default());
+        assert_eq!(
+            balanced.workset.budget_strategy,
+            GaussianBudgetStrategy::PreserveReferenceDensity
+        );
+        assert_eq!(
+            balanced.workset.max_active_splats,
+            GaussianWorksetPolicy::default().max_active_splats
+        );
         assert_eq!(balanced.lod, GaussianLodPolicy::default());
         assert_eq!(
             balanced.resources.mgs.packed_full_response_policy,
@@ -152,6 +165,14 @@ mod tests {
         assert!(
             performance.workset.max_active_splats < balanced.workset.max_active_splats
                 && balanced.workset.max_active_splats < quality.workset.max_active_splats
+        );
+        assert_eq!(
+            performance.workset.budget_strategy,
+            GaussianBudgetStrategy::PreserveReferenceDensity
+        );
+        assert_eq!(
+            quality.workset.budget_strategy,
+            GaussianBudgetStrategy::FillVisible
         );
         assert!(
             performance.lod.target_error_pixels > balanced.lod.target_error_pixels

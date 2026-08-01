@@ -150,8 +150,8 @@ pub mod render {
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::{
-        GaussianCompositingDomain, GaussianResidencyPolicy, GaussianResidencyStats,
-        GaussianWorksetPolicy, GaussianWorksetStats,
+        GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,
+        GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::{
@@ -279,8 +279,8 @@ pub mod prelude {
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::{
-        GaussianCompositingDomain, GaussianResidencyPolicy, GaussianResidencyStats,
-        GaussianWorksetPolicy, GaussianWorksetStats,
+        GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,
+        GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
     };
     #[cfg(feature = "debug_view")]
     pub use myth_scene::{DebugViewMode, DebugViewSettings};
@@ -308,8 +308,8 @@ pub use myth_render::GaussianLodPolicy;
 pub use myth_render::GaussianVisibleWorksetDiagnostics;
 #[cfg(feature = "3dgs")]
 pub use myth_render::{
-    GaussianCompositingDomain, GaussianResidencyPolicy, GaussianResidencyStats,
-    GaussianWorksetPolicy, GaussianWorksetStats,
+    GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,
+    GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
 };
 pub use myth_render::{GpuDrivenCapabilities, GpuDrivenMode, GpuDrivenTier};
 

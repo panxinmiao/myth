@@ -72,12 +72,15 @@ pub struct MythGaussianRegionLodSelection {
     visible: bool,
     optimal: Option<GaussianRepresentationId>,
     budgeted: Option<GaussianRepresentationId>,
+    reference_budgeted: Option<GaussianRepresentationId>,
     world_distance: f32,
     pixels_per_source_unit: f64,
     optimal_error_pixels: Option<f64>,
     budgeted_error_pixels: Option<f64>,
+    reference_budgeted_error_pixels: Option<f64>,
     optimal_count: u64,
     budgeted_count: u64,
+    reference_budgeted_count: u64,
 }
 
 impl MythGaussianRegionLodSelection {
@@ -93,16 +96,40 @@ impl MythGaussianRegionLodSelection {
 
     #[must_use]
     pub const fn optimal(self) -> Option<GaussianRepresentationId> {
-        self.optimal
+        if self.visible { self.optimal } else { None }
     }
 
     #[must_use]
     pub const fn budgeted(self) -> Option<GaussianRepresentationId> {
-        self.budgeted
+        if self.visible { self.budgeted } else { None }
+    }
+
+    /// Camera-optimal representation in the post-LOD reference domain,
+    /// including Regions rejected by source-level visibility.
+    #[must_use]
+    pub const fn reference_optimal(self) -> Option<GaussianRepresentationId> {
+        self.optimal
+    }
+
+    /// Budgeted representation in the post-LOD reference domain, including
+    /// Regions rejected by source-level visibility.
+    #[must_use]
+    pub const fn reference_budgeted(self) -> Option<GaussianRepresentationId> {
+        self.reference_budgeted
     }
 
     #[must_use]
     pub const fn world_distance(self) -> f32 {
+        if self.visible {
+            self.world_distance
+        } else {
+            0.0
+        }
+    }
+
+    /// Camera/FOV-adjusted world-space distance in the complete reference plan.
+    #[must_use]
+    pub const fn reference_world_distance(self) -> f32 {
         self.world_distance
     }
 
@@ -111,37 +138,65 @@ impl MythGaussianRegionLodSelection {
     /// This is retained as a clearer alias for [`Self::world_distance`].
     #[must_use]
     pub const fn priority_distance(self) -> f32 {
-        self.world_distance
+        self.world_distance()
     }
 
     /// Pixels represented by one source-space unit at this Region.
     #[must_use]
     pub const fn pixels_per_source_unit(self) -> f64 {
-        self.pixels_per_source_unit
+        if self.visible {
+            self.pixels_per_source_unit
+        } else {
+            0.0
+        }
     }
 
     /// Projected error of the camera-optimal representation, or `None` when
     /// the Region uses distance fallback.
     #[must_use]
     pub const fn optimal_error_pixels(self) -> Option<f64> {
-        self.optimal_error_pixels
+        if self.visible {
+            self.optimal_error_pixels
+        } else {
+            None
+        }
     }
 
     /// Projected error after optional scene-budget coarsening, or `None` when
     /// the Region uses distance fallback.
     #[must_use]
     pub const fn budgeted_error_pixels(self) -> Option<f64> {
-        self.budgeted_error_pixels
+        if self.visible {
+            self.budgeted_error_pixels
+        } else {
+            None
+        }
+    }
+
+    /// Projected error after reference-domain scene-budget coarsening.
+    #[must_use]
+    pub const fn reference_budgeted_error_pixels(self) -> Option<f64> {
+        self.reference_budgeted_error_pixels
     }
 
     #[must_use]
     pub const fn optimal_count(self) -> u64 {
-        self.optimal_count
+        if self.visible { self.optimal_count } else { 0 }
     }
 
     #[must_use]
     pub const fn budgeted_count(self) -> u64 {
-        self.budgeted_count
+        if self.visible { self.budgeted_count } else { 0 }
+    }
+
+    #[must_use]
+    pub const fn reference_optimal_count(self) -> u64 {
+        self.optimal_count
+    }
+
+    #[must_use]
+    pub const fn reference_budgeted_count(self) -> u64 {
+        self.reference_budgeted_count
     }
 }
 
@@ -153,6 +208,9 @@ pub struct MythGaussianStreamingPlan {
     adaptive_splats: u64,
     scene_splats: u64,
     budget_satisfied: bool,
+    reference_adaptive_splats: u64,
+    reference_scene_splats: u64,
+    reference_budget_satisfied: bool,
 }
 
 impl MythGaussianStreamingPlan {
@@ -180,6 +238,23 @@ impl MythGaussianStreamingPlan {
     pub const fn budget_satisfied(&self) -> bool {
         self.budget_satisfied
     }
+
+    /// Adaptive splats after LOD selection but before Region visibility.
+    #[must_use]
+    pub const fn reference_adaptive_splats(&self) -> u64 {
+        self.reference_adaptive_splats
+    }
+
+    /// Complete post-LOD scene population before Region visibility.
+    #[must_use]
+    pub const fn reference_scene_splats(&self) -> u64 {
+        self.reference_scene_splats
+    }
+
+    #[must_use]
+    pub const fn reference_budget_satisfied(&self) -> bool {
+        self.reference_budget_satisfied
+    }
 }
 
 /// Invalid camera/policy input or an inconsistent already-validated graph.
@@ -204,11 +279,13 @@ impl fmt::Display for MythGaussianStreamingPolicyError {
 
 impl Error for MythGaussianStreamingPolicyError {}
 
-/// Selects one representation for every visible adaptive Region.
+/// Selects one representation for every adaptive Region.
 ///
 /// `visible_regions` is indexed by dense Region ID. `fixed_scene_splats`
 /// accounts for static Gaussian instances outside this stream. Always-resident
-/// representations are added by the planner itself.
+/// representations are added by the planner itself. Visibility is retained on
+/// each decision for demand filtering, but LOD selection and scene-budget
+/// coarsening deliberately operate on the complete post-LOD reference domain.
 pub fn plan_myth_gaussian_stream_lods(
     stream: &GaussianStream,
     view: MythGaussianStreamingView,
@@ -242,21 +319,6 @@ pub fn plan_myth_gaussian_stream_lods(
             GaussianRegionSelection::Adaptive { representations } => {
                 let region_id = GaussianRegionId::new(region_index as u32);
                 let visible = visible_regions[region_index];
-                if !visible {
-                    selections.push(MythGaussianRegionLodSelection {
-                        region: region_id,
-                        visible: false,
-                        optimal: None,
-                        budgeted: None,
-                        world_distance: 0.0,
-                        pixels_per_source_unit: 0.0,
-                        optimal_error_pixels: None,
-                        budgeted_error_pixels: None,
-                        optimal_count: 0,
-                        budgeted_count: 0,
-                    });
-                    continue;
-                }
                 let (screen_distance, adjusted_distance, world_distance) = region_distances(
                     region.bounds(),
                     view,
@@ -288,15 +350,18 @@ pub fn plan_myth_gaussian_stream_lods(
                     .map(|error| f64::from(error) * pixels_per_source_unit);
                 selections.push(MythGaussianRegionLodSelection {
                     region: region_id,
-                    visible: true,
+                    visible,
                     optimal: Some(representation),
                     budgeted: Some(representation),
+                    reference_budgeted: Some(representation),
                     world_distance,
                     pixels_per_source_unit,
                     optimal_error_pixels: projected_error,
                     budgeted_error_pixels: projected_error,
+                    reference_budgeted_error_pixels: projected_error,
                     optimal_count: count,
                     budgeted_count: count,
+                    reference_budgeted_count: count,
                 });
             }
         }
@@ -305,22 +370,49 @@ pub fn plan_myth_gaussian_stream_lods(
     let fixed = fixed_scene_splats
         .checked_add(always_resident_splats)
         .ok_or_else(|| policy_error("fixed scene splat count overflowed u64"))?;
-    let mut adaptive_splats = sum_budgeted(&selections)?;
+    let mut reference_selections = selections.clone();
+    let mut adaptive_splats = sum_budgeted(&selections, true)?;
+    let mut reference_adaptive_splats = sum_budgeted(&reference_selections, false)?;
     if policy.splat_budget > 0 {
         let adaptive_budget = policy.splat_budget.saturating_sub(fixed);
-        adaptive_splats =
-            coarsen_to_budget(stream, &mut selections, adaptive_splats, adaptive_budget)?;
+        adaptive_splats = coarsen_to_budget(
+            stream,
+            &mut selections,
+            adaptive_splats,
+            adaptive_budget,
+            true,
+        )?;
+        reference_adaptive_splats = coarsen_to_budget(
+            stream,
+            &mut reference_selections,
+            reference_adaptive_splats,
+            adaptive_budget,
+            false,
+        )?;
+    }
+    for (selection, reference) in selections.iter_mut().zip(reference_selections) {
+        selection.reference_budgeted = reference.budgeted;
+        selection.reference_budgeted_count = reference.budgeted_count;
+        selection.reference_budgeted_error_pixels = reference.budgeted_error_pixels;
     }
     let scene_splats = fixed
         .checked_add(adaptive_splats)
         .ok_or_else(|| policy_error("planned scene splat count overflowed u64"))?;
     let budget_satisfied = policy.splat_budget == 0 || scene_splats <= policy.splat_budget;
+    let reference_scene_splats = fixed
+        .checked_add(reference_adaptive_splats)
+        .ok_or_else(|| policy_error("reference scene splat count overflowed u64"))?;
+    let reference_budget_satisfied =
+        policy.splat_budget == 0 || reference_scene_splats <= policy.splat_budget;
     Ok(MythGaussianStreamingPlan {
         selections,
         always_resident_splats,
         adaptive_splats,
         scene_splats,
         budget_satisfied,
+        reference_adaptive_splats,
+        reference_scene_splats,
+        reference_budget_satisfied,
     })
 }
 
@@ -494,8 +586,12 @@ fn projection_pixels_per_source_unit(screen_distance: f64, view: MythGaussianStr
 
 fn sum_budgeted(
     selections: &[MythGaussianRegionLodSelection],
+    visible_only: bool,
 ) -> Result<u64, MythGaussianStreamingPolicyError> {
     selections.iter().try_fold(0_u64, |total, selection| {
+        if visible_only && !selection.visible {
+            return Ok(total);
+        }
         total
             .checked_add(selection.budgeted_count)
             .ok_or_else(|| policy_error("adaptive splat count overflowed u64"))
@@ -507,11 +603,12 @@ fn coarsen_to_budget(
     selections: &mut [MythGaussianRegionLodSelection],
     mut current: u64,
     budget: u64,
+    visible_only: bool,
 ) -> Result<u64, MythGaussianStreamingPolicyError> {
     let mut far_first = selections
         .iter()
         .enumerate()
-        .filter(|(_, selection)| selection.visible)
+        .filter(|(_, selection)| !visible_only || selection.visible)
         .map(|(selection_index, selection)| {
             let region = stream
                 .region(selection.region)
@@ -523,7 +620,7 @@ fn coarsen_to_budget(
             };
             let current_id = selection
                 .budgeted
-                .ok_or_else(|| policy_error("visible MGS Region has no representation"))?;
+                .ok_or_else(|| policy_error("adaptive MGS Region has no representation"))?;
             let current_slot = representations
                 .iter()
                 .position(|id| *id == current_id)
@@ -1006,6 +1103,51 @@ mod tests {
             Some(GaussianRepresentationId::new(1))
         );
         assert_eq!(fallback_far.selections()[0].budgeted_error_pixels(), None);
+    }
+
+    #[test]
+    fn invisible_regions_keep_active_getters_empty_but_form_a_reference_plan() {
+        let stream = two_level_stream(Some(1.0));
+        let plan = plan_myth_gaussian_stream_lods(
+            &stream,
+            view(10.0),
+            &[false],
+            0,
+            false,
+            MythGaussianStreamingPolicy {
+                splat_budget: 2,
+                ..MythGaussianStreamingPolicy::default()
+            },
+        )
+        .unwrap();
+        let selection = plan.selections()[0];
+
+        assert!(!selection.visible());
+        assert_eq!(selection.optimal(), None);
+        assert_eq!(selection.budgeted(), None);
+        assert_eq!(selection.optimal_count(), 0);
+        assert_eq!(selection.budgeted_count(), 0);
+        assert_eq!(selection.world_distance(), 0.0);
+        assert_eq!(selection.optimal_error_pixels(), None);
+        assert_eq!(selection.budgeted_error_pixels(), None);
+        assert_eq!(plan.adaptive_splats(), 0);
+        assert_eq!(plan.scene_splats(), 0);
+        assert!(plan.budget_satisfied());
+
+        assert_eq!(
+            selection.reference_optimal(),
+            Some(GaussianRepresentationId::new(0))
+        );
+        assert_eq!(
+            selection.reference_budgeted(),
+            Some(GaussianRepresentationId::new(1))
+        );
+        assert_eq!(selection.reference_optimal_count(), 4);
+        assert_eq!(selection.reference_budgeted_count(), 2);
+        assert!(selection.reference_world_distance() > 0.0);
+        assert_eq!(plan.reference_adaptive_splats(), 2);
+        assert_eq!(plan.reference_scene_splats(), 2);
+        assert!(plan.reference_budget_satisfied());
     }
 
     #[test]

@@ -143,22 +143,17 @@ fn source_point_count() -> u32 {
     return source_points[0];
 }
 
-fn source_point_selected(index: u32) -> bool {
+fn selected_source_index(ordinal: u32) -> u32 {
     let page_count = page_dispatch.source_count;
     let selected_count = page_dispatch.selected_count;
-    if selected_count == 0u || page_count == 0u {
-        return false;
-    }
     if selected_count >= page_count {
-        return true;
+        return ordinal;
     }
 
-    // The CPU assigns each page an exact share of the instance budget using
-    // u64 prefix arithmetic. Because selected_count < page_count <= 65,536,
-    // these products fit u32 and distribute that share without float aliases.
-    let before = index * selected_count / page_count;
-    let after = (index + 1u) * selected_count / page_count;
-    return after > before;
+    // Exact inverse of the historical prefix predicate. In this branch
+    // selected_count < page_count <= 65,536, so the largest product is
+    // 65,535 * 65,536 and remains representable by u32.
+    return ((ordinal + 1u) * page_count - 1u) / selected_count;
 }
 
 fn covariance_from_quaternion_scale(q: array<f32, 4>, s: vec3<f32>) -> array<f32, 6> {
@@ -425,8 +420,8 @@ fn reserve_output_splat() -> u32 {
 
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let segment_index = gid.x;
-    if segment_index >= page_dispatch.source_count {
+    let ordinal = gid.x;
+    if ordinal >= page_dispatch.selected_count {
         return;
     }
     if GS_PRESENTATION_MODE == GS_PRESENTATION_RADIAL_REVEAL
@@ -437,9 +432,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         && render_settings.reveal_shape.w <= 0.0 {
         return;
     }
-    if !source_point_selected(segment_index) {
-        return;
-    }
+    let segment_index = selected_source_index(ordinal);
     let index = page_dispatch.source_start + segment_index;
     if index < page_dispatch.source_start || index >= source_point_count() {
         return;

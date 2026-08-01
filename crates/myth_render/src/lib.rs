@@ -32,8 +32,8 @@ pub use settings::{
 };
 #[cfg(feature = "3dgs")]
 pub use settings::{
-    GaussianCompositingDomain, GaussianResidencyPolicy, GaussianResidencyStats,
-    GaussianWorksetPolicy, GaussianWorksetStats,
+    GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,
+    GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
 };
 #[cfg(feature = "3dgs")]
 pub use visual_picker::{

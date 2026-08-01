@@ -58,8 +58,8 @@ use crate::pipeline::{
 #[cfg(feature = "rdg_bench_support")]
 use crate::settings::GaussianVisibleWorksetDiagnostics;
 use crate::settings::{
-    GaussianCompositingDomain, GaussianLodPolicy, GaussianResidencyPolicy, GaussianResidencyStats,
-    GaussianWorksetPolicy, GaussianWorksetStats,
+    GaussianBudgetStrategy, GaussianCompositingDomain, GaussianLodPolicy, GaussianResidencyPolicy,
+    GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
 };
 use crate::visual_picker::{
     VisualPickCoverage, VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickResult,
@@ -926,9 +926,11 @@ fn myth_stream_region_visibility(
         .collect()
 }
 
-fn append_myth_stream_representation(
+fn append_myth_stream_reference_representation(
     snapshot: &MythGaussianStreamSnapshot,
     representation: GaussianRepresentationId,
+    active: bool,
+    reference_offset: &mut u64,
     output: &mut Vec<MythStreamedPagePlan>,
 ) {
     let descriptor = snapshot
@@ -940,30 +942,60 @@ fn append_myth_stream_representation(
             .manifest()
             .span(*span_id)
             .expect("active MGS span vanished from a validated manifest");
-        let physical = snapshot
-            .page(span.page())
-            .expect("active MGS representation references a non-ready physical page");
-        output.push(MythStreamedPagePlan {
-            page_index: span.page().index(),
-            source_page_key: physical.key(),
-            point_count: u32::try_from(physical.page().point_count())
-                .expect("MGS physical page exceeds the u32 runtime ABI"),
-            source_start: span.first_splat(),
-            source_count: span.splat_count(),
-            source_kind: gaussian_source_kind(physical.page()),
-        });
+        if active {
+            let physical = snapshot
+                .page(span.page())
+                .expect("active MGS representation references a non-ready physical page");
+            output.push(MythStreamedPagePlan {
+                page_index: span.page().index(),
+                source_page_key: physical.key(),
+                point_count: u32::try_from(physical.page().point_count())
+                    .expect("MGS physical page exceeds the u32 runtime ABI"),
+                source_start: span.first_splat(),
+                source_count: span.splat_count(),
+                source_kind: gaussian_source_kind(physical.page()),
+                reference_offset: *reference_offset,
+            });
+        }
+        *reference_offset = reference_offset
+            .checked_add(u64::from(span.splat_count()))
+            .expect("MGS reference-domain offset overflowed u64");
+    }
+}
+
+const fn myth_stream_reference_representation(
+    active: Option<GaussianRepresentationId>,
+    planned: Option<GaussianRepresentationId>,
+) -> Option<GaussianRepresentationId> {
+    // During an asynchronous LOD transition the dispatched physical spans
+    // still belong to the active representation. It therefore owns the
+    // reference interval until the source atomically publishes the target.
+    match active {
+        Some(active) => Some(active),
+        None => planned,
     }
 }
 
 fn merge_myth_stream_segments(mut pages: Vec<MythStreamedPagePlan>) -> Vec<MythStreamedPagePlan> {
     pages.sort_unstable_by(|left, right| {
-        (left.source_page_key, left.source_start).cmp(&(right.source_page_key, right.source_start))
+        (
+            left.source_page_key,
+            left.source_start,
+            left.reference_offset,
+        )
+            .cmp(&(
+                right.source_page_key,
+                right.source_start,
+                right.reference_offset,
+            ))
     });
     let mut merged: Vec<MythStreamedPagePlan> = Vec::with_capacity(pages.len());
-    for page in pages {
+    for mut page in pages {
         if let Some(previous) = merged.last_mut()
             && previous.source_page_key == page.source_page_key
         {
+            debug_assert_eq!(previous.point_count, page.point_count);
+            debug_assert_eq!(previous.source_kind, page.source_kind);
             let previous_end = previous
                 .source_start
                 .checked_add(previous.source_count)
@@ -972,10 +1004,31 @@ fn merge_myth_stream_segments(mut pages: Vec<MythStreamedPagePlan>) -> Vec<MythS
                 .source_start
                 .checked_add(page.source_count)
                 .expect("MGS stream segment end overflowed u32");
-            if page.source_start <= previous_end {
-                debug_assert_eq!(previous.point_count, page.point_count);
-                debug_assert_eq!(previous.source_kind, page.source_kind);
-                previous.source_count = previous_end.max(page_end) - previous.source_start;
+            if page.source_start < previous_end {
+                if page_end <= previous_end {
+                    // The physical splats already have a deterministic owner:
+                    // sorting by reference offset makes the earliest logical
+                    // interval win an exact overlap.
+                    continue;
+                }
+                let covered_prefix = previous_end - page.source_start;
+                page.source_start = previous_end;
+                page.source_count = page_end - previous_end;
+                page.reference_offset = page
+                    .reference_offset
+                    .checked_add(u64::from(covered_prefix))
+                    .expect("trimmed MGS reference offset overflowed u64");
+            }
+            let previous_reference_end = previous
+                .reference_offset
+                .checked_add(u64::from(previous.source_count))
+                .expect("MGS reference segment end overflowed u64");
+            if page.source_start == previous_end && page.reference_offset == previous_reference_end
+            {
+                previous.source_count = previous
+                    .source_count
+                    .checked_add(page.source_count)
+                    .expect("merged MGS stream segment overflowed u32");
                 continue;
             }
         }
@@ -1637,6 +1690,53 @@ fn page_active_splat_count(
     u32::try_from(end - start).expect("Gaussian page active count exceeds u32")
 }
 
+fn page_workset_splat_counts(
+    strategy: GaussianBudgetStrategy,
+    reference_offset: u64,
+    candidate_offset: u64,
+    point_count: u32,
+    reference_splats: u64,
+    candidate_splats: u64,
+    hard_capacity: u32,
+) -> (u32, u32) {
+    let preserved = page_active_splat_count(
+        reference_offset,
+        point_count,
+        reference_splats,
+        hard_capacity,
+    );
+    let selected = match strategy {
+        GaussianBudgetStrategy::PreserveReferenceDensity => preserved,
+        GaussianBudgetStrategy::FillVisible => page_active_splat_count(
+            candidate_offset,
+            point_count,
+            candidate_splats,
+            hard_capacity,
+        ),
+    };
+    (preserved, selected)
+}
+
+const fn workset_hard_capacity(device_capacity: u64, scene_splat_budget: u64) -> u64 {
+    if scene_splat_budget == 0 {
+        device_capacity
+    } else if scene_splat_budget < device_capacity {
+        scene_splat_budget
+    } else {
+        device_capacity
+    }
+}
+
+#[cfg(test)]
+fn compact_selected_source_index(ordinal: u32, page_count: u32, selected_count: u32) -> u32 {
+    assert!(selected_count > 0 && selected_count <= page_count);
+    if selected_count == page_count {
+        ordinal
+    } else {
+        ((ordinal + 1) * page_count - 1) / selected_count
+    }
+}
+
 fn align_up(value: u64, alignment: u64) -> u64 {
     debug_assert!(alignment > 0);
     value.div_ceil(alignment) * alignment
@@ -1875,8 +1975,10 @@ struct GaussianInstancePlan {
 /// screen-space projection and camera-dependent SH colour.
 #[derive(Clone, Copy)]
 struct GaussianViewWorksetPlan {
+    reference_count: u64,
     candidate_count: u64,
     device_capacity: u32,
+    preserve_capacity: u32,
     active_capacity: u32,
     instance_plan_start: u32,
     instance_plan_count: u32,
@@ -1910,6 +2012,8 @@ struct GaussianPageDispatchPlan {
     /// Upload-priority ordering may differ from source ordering, so global
     /// budget distribution cannot derive this value from page-plan position.
     selection_offset: u64,
+    /// Stable offset in the post-LOD domain before Region visibility.
+    reference_offset: u64,
     selected_count: u32,
 }
 
@@ -2022,6 +2126,8 @@ struct StreamedPagePlan {
 
 struct OrderedGaussianPlan {
     plan: GaussianInstancePlan,
+    /// Post-LOD logical population before source-level visibility rejection.
+    reference_count: u64,
     distance_sq: f32,
     #[cfg(feature = "3dgs-sog")]
     streamed_pages: Option<Vec<StreamedPagePlan>>,
@@ -2036,6 +2142,8 @@ struct MythStreamedPagePlan {
     source_start: u32,
     source_count: u32,
     source_kind: GaussianSourceKind,
+    /// Stable instance-local offset before Region visibility rejection.
+    reference_offset: u64,
 }
 
 struct PendingMythStreamedInstance {
@@ -2059,6 +2167,7 @@ struct EvaluatedMythStreamedInstance {
 #[derive(Clone, Copy)]
 struct AggregatedMythStreamRegionDemand {
     representation: GaussianRepresentationId,
+    reference_instance_count: u64,
     visible_instance_count: u64,
     nearest_world_distance: f32,
 }
@@ -2625,6 +2734,19 @@ impl GaussianWorksetSubmission {
         }
     }
 
+    fn reference_only(
+        submitted_frame: u64,
+        scene_id: u32,
+        camera_id: u128,
+        reference_splats: u64,
+        device_capacity: u32,
+    ) -> Self {
+        let mut submission = Self::empty(submitted_frame, scene_id, camera_id);
+        submission.stats.reference_splats = reference_splats;
+        submission.stats.capacity_splats = u64::from(device_capacity);
+        submission
+    }
+
     fn from_worksets(
         submitted_frame: u64,
         scene_id: u32,
@@ -2648,7 +2770,11 @@ impl GaussianWorksetSubmission {
             u32::try_from(worksets.len()).expect("Gaussian view-workset count exceeds u32");
         if let Some(workset) = worksets.first() {
             let selected = u64::from(workset.active_capacity);
+            let preserve_selected = u64::from(workset.preserve_capacity);
+            submission.stats.reference_splats = workset.reference_count;
             submission.stats.candidate_splats = workset.candidate_count;
+            submission.stats.preserve_selected_splats = preserve_selected;
+            submission.stats.refilled_splats = selected.saturating_sub(preserve_selected);
             submission.stats.selected_splats = selected;
             submission.stats.capacity_splats = u64::from(workset.device_capacity);
             // The portable sorter allocates exact key ranges and bounds-checks
@@ -2685,6 +2811,11 @@ impl GaussianExtract {
     #[must_use]
     pub(crate) const fn workset_submission(&self) -> GaussianWorksetSubmission {
         self.workset_submission
+    }
+
+    #[must_use]
+    pub(crate) const fn has_worksets(&self) -> bool {
+        !self.worksets.is_empty()
     }
 
     #[cfg(feature = "rdg_bench_support")]
@@ -3671,6 +3802,7 @@ impl GaussianSplattingFeature {
                     source_to_world: source_to_world.to_cols_array(),
                     node_model_signature: matrix_signature(model_matrix),
                 },
+                reference_count: u64::from(num_points),
                 distance_sq,
                 #[cfg(feature = "3dgs-sog")]
                 streamed_pages: None,
@@ -3688,18 +3820,10 @@ impl GaussianSplattingFeature {
                 .then_with(|| left.asset_index.cmp(&right.asset_index))
                 .then_with(|| left.node_handle.cmp(&right.node_handle))
         });
-        let device_stream_capacity = u64::from(view_workset_device_capacity(
-            device,
-            sort_config,
-            self.workset_policy.max_active_splats,
-        ));
-        let mgs_scene_budget = if self.mgs_streaming_policy.splat_budget == 0 {
-            device_stream_capacity
-        } else {
-            self.mgs_streaming_policy
-                .splat_budget
-                .min(device_stream_capacity)
-        };
+        // LOD population and transient GPU workset capacity are separate
+        // controls. Zero disables LOD-budget coarsening, as promised by the
+        // public policy, while the workset remains device-capped below.
+        let mgs_scene_budget = self.mgs_streaming_policy.splat_budget;
         let mut mgs_fixed_occupancy = static_candidate_count;
         let mut evaluated_mgs = Vec::with_capacity(pending_mgs.len());
         let mut mgs_demands: FxHashMap<
@@ -3744,7 +3868,7 @@ impl GaussianSplattingFeature {
                         mgs_fixed_occupancy.saturating_add(plan.always_resident_splats());
                     let source_demands = mgs_demands.entry(frame_asset.handle).or_default();
                     for selection in plan.selections() {
-                        let Some(representation) = selection.budgeted() else {
+                        let Some(representation) = selection.reference_budgeted() else {
                             continue;
                         };
                         source_demands
@@ -3762,16 +3886,20 @@ impl GaussianSplattingFeature {
                                 {
                                     current.representation = representation;
                                 }
-                                current.visible_instance_count =
-                                    current.visible_instance_count.saturating_add(1);
+                                current.reference_instance_count =
+                                    current.reference_instance_count.saturating_add(1);
+                                current.visible_instance_count = current
+                                    .visible_instance_count
+                                    .saturating_add(u64::from(selection.visible()));
                                 current.nearest_world_distance = current
                                     .nearest_world_distance
-                                    .min(selection.world_distance());
+                                    .min(selection.reference_world_distance());
                             })
                             .or_insert(AggregatedMythStreamRegionDemand {
                                 representation,
-                                visible_instance_count: 1,
-                                nearest_world_distance: selection.world_distance(),
+                                reference_instance_count: 1,
+                                visible_instance_count: u64::from(selection.visible()),
+                                nearest_world_distance: selection.reference_world_distance(),
                             });
                     }
                 }
@@ -3788,9 +3916,9 @@ impl GaussianSplattingFeature {
 
         // MGS active selection is intentionally source-scoped so decoded
         // pages and GPU residency are shared by every instance of one handle.
-        // Charge each selected representation by the number of visible
-        // instances that will render it, then coarsen farthest source-regions
-        // until the real view workset budget is met.
+        // Charge each selected representation by every participating instance
+        // before Region visibility. The application LOD budget therefore
+        // coarsens the reference population, not the already-filtered workset.
         let mut mgs_adaptive_occupancy = 0_u64;
         let mut coarsening_order = Vec::new();
         for (handle, regions) in &mgs_demands {
@@ -3805,7 +3933,7 @@ impl GaussianSplattingFeature {
                     .representation(demand.representation)
                     .expect("aggregated MGS representation vanished")
                     .splat_count()
-                    .saturating_mul(demand.visible_instance_count);
+                    .saturating_mul(demand.reference_instance_count);
                 mgs_adaptive_occupancy = mgs_adaptive_occupancy.saturating_add(count);
                 let GaussianRegionSelection::Adaptive { representations } = snapshot
                     .manifest()
@@ -3837,7 +3965,8 @@ impl GaussianSplattingFeature {
                     .then_with(|| left_region.cmp(right_region))
             },
         );
-        while mgs_fixed_occupancy.saturating_add(mgs_adaptive_occupancy) > mgs_scene_budget
+        while mgs_scene_budget != 0
+            && mgs_fixed_occupancy.saturating_add(mgs_adaptive_occupancy) > mgs_scene_budget
             && !coarsening_order.is_empty()
         {
             let mut next_round = Vec::with_capacity(coarsening_order.len());
@@ -3887,7 +4016,7 @@ impl GaussianSplattingFeature {
                 };
                 let saved = current_count
                     .saturating_sub(next_count)
-                    .saturating_mul(demand.visible_instance_count);
+                    .saturating_mul(demand.reference_instance_count);
                 demand.representation = next;
                 mgs_adaptive_occupancy = mgs_adaptive_occupancy.saturating_sub(saved);
                 if next_slot + 1 < representations.len() {
@@ -3906,13 +4035,15 @@ impl GaussianSplattingFeature {
             coarsening_order = next_round;
         }
 
-        for (handle, demands) in mgs_demands {
+        for (handle, demands) in &mgs_demands {
             let mut demands = demands
-                .into_iter()
-                .map(|(region, demand)| MgsRegionDemand::new(region, demand.representation))
+                .iter()
+                .filter(|(_, demand)| demand.visible_instance_count != 0)
+                .map(|(region, demand)| MgsRegionDemand::new(*region, demand.representation))
                 .collect::<Vec<_>>();
             demands.sort_unstable_by_key(|demand| demand.region());
-            if let Err(error) = assets.request_myth_gaussian_stream_demands_next(handle, &demands) {
+            if let Err(error) = assets.request_myth_gaussian_stream_demands_next(*handle, &demands)
+            {
                 log::warn!("Myth Gaussian Stream demand was rejected: {error}");
             }
         }
@@ -3923,20 +4054,48 @@ impl GaussianSplattingFeature {
                 snapshot,
                 visible_regions,
             } = evaluated;
+            let frame_asset = &frame_assets[pending.asset_index as usize];
+            let source_regions = mgs_demands.get(&frame_asset.handle);
+            let active_representations = snapshot
+                .active_adaptive()
+                .iter()
+                .copied()
+                .collect::<FxHashMap<_, _>>();
             let mut active_pages = Vec::new();
+            let mut reference_count = 0_u64;
             for representation in snapshot.always_resident() {
-                append_myth_stream_representation(&snapshot, *representation, &mut active_pages);
+                append_myth_stream_reference_representation(
+                    &snapshot,
+                    *representation,
+                    true,
+                    &mut reference_count,
+                    &mut active_pages,
+                );
             }
-            for (region, representation) in snapshot.active_adaptive() {
-                if !visible_regions[region.index() as usize] {
+            for (region_index, region) in snapshot.manifest().regions().iter().enumerate() {
+                let GaussianRegionSelection::Adaptive { .. } = region.selection() else {
                     continue;
-                }
-                append_myth_stream_representation(&snapshot, *representation, &mut active_pages);
+                };
+                let region_id = GaussianRegionId::new(region_index as u32);
+                let active = active_representations.get(&region_id).copied();
+                let planned = source_regions
+                    .and_then(|regions| regions.get(&region_id))
+                    .map(|demand| demand.representation);
+                let Some(reference_representation) =
+                    myth_stream_reference_representation(active, planned)
+                else {
+                    continue;
+                };
+                append_myth_stream_reference_representation(
+                    &snapshot,
+                    reference_representation,
+                    active == Some(reference_representation)
+                        && visible_regions[region_id.index() as usize],
+                    &mut reference_count,
+                    &mut active_pages,
+                );
             }
             let active_pages = merge_myth_stream_segments(active_pages);
-            if active_pages.is_empty() {
-                continue;
-            }
             let num_points_u64 = active_pages.iter().fold(0_u64, |total, page| {
                 total.saturating_add(u64::from(page.source_count))
             });
@@ -3946,7 +4105,6 @@ impl GaussianSplattingFeature {
             };
             static_candidate_count = static_candidate_count.saturating_add(num_points_u64);
 
-            let frame_asset = &frame_assets[pending.asset_index as usize];
             let metadata = &frame_asset.asset;
             let settings = metadata.settings();
             ordered_plans.push(OrderedGaussianPlan {
@@ -3973,6 +4131,7 @@ impl GaussianSplattingFeature {
                     source_to_world: pending.source_to_world.to_cols_array(),
                     node_model_signature: matrix_signature(pending.model_matrix),
                 },
+                reference_count,
                 distance_sq: pending.distance_sq,
                 #[cfg(feature = "3dgs-sog")]
                 streamed_pages: None,
@@ -4374,6 +4533,7 @@ impl GaussianSplattingFeature {
                         source_to_world: pending.source_to_world.to_cols_array(),
                         node_model_signature: matrix_signature(pending.model_matrix),
                     },
+                    reference_count: u64::from(num_points),
                     distance_sq: pending.distance_sq,
                     streamed_pages: Some(streamed_pages),
                     mgs_pages: None,
@@ -4426,23 +4586,66 @@ impl GaussianSplattingFeature {
                 total.checked_add(u64::from(ordered.plan.num_points))
             })
             .expect("Gaussian view-workset candidate count overflowed u64");
+        let reference_count = ordered_plans
+            .iter()
+            .try_fold(0_u64, |total, ordered| {
+                total.checked_add(ordered.reference_count)
+            })
+            .expect("Gaussian view-workset reference count overflowed u64");
+        debug_assert!(candidate_count <= reference_count);
         let device_capacity = u64::from(view_workset_device_capacity(
             device,
             sort_config,
             self.workset_policy.max_active_splats,
         ));
-        let active_capacity = if self.mgs_streaming_policy.splat_budget == 0 {
-            candidate_count.min(device_capacity)
-        } else {
-            candidate_count
-                .min(device_capacity)
-                .min(self.mgs_streaming_policy.splat_budget)
+        let device_capacity_u32 =
+            u32::try_from(device_capacity).expect("Gaussian device workset capacity exceeds u32");
+        // Publish the real post-LOD reference population even when Region
+        // visibility rejects every candidate. Composer recognizes the empty
+        // workset vector and does not stage compute, sort, or draw passes.
+        if candidate_count == 0 {
+            if reference_count == 0 {
+                return None;
+            }
+            return Some(GaussianExtract {
+                assets: frame_assets,
+                worksets: Vec::new(),
+                plans: Vec::new(),
+                page_plans: Vec::new(),
+                compositing_domain: self.compositing_domain,
+                sort_config,
+                page_dispatch_stride: align_up(
+                    GPU_PAGE_DISPATCH_SIZE,
+                    u64::from(device.limits().min_uniform_buffer_offset_alignment)
+                        .max(GPU_PAGE_DISPATCH_SIZE),
+                ),
+                workset_submission: GaussianWorksetSubmission::reference_only(
+                    frame_epoch,
+                    scene.scene_id,
+                    camera.camera_id,
+                    reference_count,
+                    device_capacity_u32,
+                ),
+                pick_sample: None,
+                #[cfg(feature = "rdg_bench_support")]
+                visible_sample: None,
+            });
+        }
+        // Preserve the public non-zero scene-budget contract as an additional
+        // workset ceiling. Only zero changes semantics: it no longer causes the
+        // LOD planner itself to coarsen to the device-derived capacity.
+        let hard_capacity =
+            workset_hard_capacity(device_capacity, self.mgs_streaming_policy.splat_budget);
+        let hard_capacity_u32 =
+            u32::try_from(hard_capacity).expect("Gaussian hard workset capacity exceeds u32");
+        let fill_capacity = candidate_count.min(hard_capacity);
+        let sampling_required = match self.workset_policy.budget_strategy {
+            GaussianBudgetStrategy::PreserveReferenceDensity => reference_count > hard_capacity,
+            GaussianBudgetStrategy::FillVisible => candidate_count > hard_capacity,
         };
-        let active_capacity =
-            u32::try_from(active_capacity).expect("Gaussian view-workset capacity exceeds u32");
         for ordered in &ordered_plans {
             let frame_asset = &mut frame_assets[ordered.plan.asset_index as usize];
-            if frame_asset.batched && candidate_count > u64::from(active_capacity) {
+            if frame_asset.batched && sampling_required {
                 // The whole-asset path may only dispatch a fully selected
                 // source. Fall back to the original bounded pages for this
                 // view, and recompute both upload priority and table reuse from
@@ -4466,7 +4669,12 @@ impl GaussianSplattingFeature {
         let workset_index = 0;
         let instance_plan_start = 0;
         let workset_page_start = 0;
+        let mut reference_instance_offset = 0_u64;
         for ordered in ordered_plans {
+            let instance_reference_offset = reference_instance_offset;
+            reference_instance_offset = reference_instance_offset
+                .checked_add(ordered.reference_count)
+                .expect("Gaussian reference instance prefix overflowed u64");
             let mut plan = ordered.plan;
             plan.workset_index = workset_index;
             let instance_plan_index =
@@ -4491,6 +4699,9 @@ impl GaussianSplattingFeature {
                         source_start: page.source_start,
                         source_count: page.source_count,
                         selection_offset,
+                        reference_offset: instance_reference_offset
+                            .checked_add(page.reference_offset)
+                            .expect("MGS global reference offset overflowed u64"),
                         selected_count: page.source_count,
                     });
                     selection_offset = selection_offset
@@ -4522,6 +4733,9 @@ impl GaussianSplattingFeature {
                         source_start: page.source_start,
                         source_count: page.source_count,
                         selection_offset,
+                        reference_offset: instance_reference_offset
+                            .checked_add(selection_offset)
+                            .expect("streamed global reference offset overflowed u64"),
                         // Reassigned across the complete view workset below.
                         selected_count: page.source_count,
                     });
@@ -4557,6 +4771,7 @@ impl GaussianSplattingFeature {
                     source_start: 0,
                     source_count: plan.num_points,
                     selection_offset: 0,
+                    reference_offset: instance_reference_offset,
                     selected_count: plan.num_points,
                 });
             } else {
@@ -4579,6 +4794,9 @@ impl GaussianSplattingFeature {
                         source_start: 0,
                         source_count: point_count,
                         selection_offset: page.point_offset(),
+                        reference_offset: instance_reference_offset
+                            .checked_add(page.point_offset())
+                            .expect("static global reference offset overflowed u64"),
                         selected_count: point_count,
                     });
                 };
@@ -4614,23 +4832,33 @@ impl GaussianSplattingFeature {
                 - plan.page_plan_start;
             plans.push(plan);
         }
+        debug_assert_eq!(reference_instance_offset, reference_count);
 
         let instance_plan_end = plans.len();
         let mut instance_offset = 0_u64;
+        let mut preserve_selected_total = 0_u64;
         let mut selected_total = 0_u64;
         for instance in &mut plans[instance_plan_start as usize..instance_plan_end] {
             let page_start = instance.page_plan_start as usize;
             let page_end = page_start + instance.page_plan_count as usize;
             let mut instance_selected = 0_u64;
             for page in &mut page_plans[page_start..page_end] {
-                page.selected_count = page_active_splat_count(
-                    instance_offset
-                        .checked_add(page.selection_offset)
-                        .expect("Gaussian global selection offset overflowed u64"),
+                let candidate_offset = instance_offset
+                    .checked_add(page.selection_offset)
+                    .expect("Gaussian global selection offset overflowed u64");
+                let (preserve_selected, selected) = page_workset_splat_counts(
+                    self.workset_policy.budget_strategy,
+                    page.reference_offset,
+                    candidate_offset,
                     page.source_count,
+                    reference_count,
                     candidate_count,
-                    active_capacity,
+                    hard_capacity_u32,
                 );
+                preserve_selected_total = preserve_selected_total
+                    .checked_add(u64::from(preserve_selected))
+                    .expect("Gaussian preserved selection count overflowed u64");
+                page.selected_count = selected;
                 assert!(
                     !page.batched || page.selected_count == page.source_count,
                     "a batched Gaussian dispatch must never enter the sampled-page shader path"
@@ -4649,7 +4877,15 @@ impl GaussianSplattingFeature {
                 .expect("Gaussian instance prefix overflowed u64");
         }
         debug_assert_eq!(instance_offset, candidate_count);
-        debug_assert_eq!(selected_total, u64::from(active_capacity));
+        debug_assert!(preserve_selected_total <= hard_capacity);
+        if matches!(
+            self.workset_policy.budget_strategy,
+            GaussianBudgetStrategy::FillVisible
+        ) {
+            debug_assert_eq!(selected_total, fill_capacity);
+        } else {
+            debug_assert_eq!(selected_total, preserve_selected_total);
+        }
         debug_assert_eq!(
             page_plans[workset_page_start..]
                 .iter()
@@ -4658,12 +4894,17 @@ impl GaussianSplattingFeature {
             candidate_count
         );
 
+        let preserve_capacity = u32::try_from(preserve_selected_total)
+            .expect("Gaussian preserve-reference capacity exceeds u32");
+        let active_capacity =
+            u32::try_from(selected_total).expect("Gaussian selected capacity exceeds u32");
         let sort_layout = GaussianSortConfig::buffer_layout(active_capacity as usize);
         validate_sort_layout(device, sort_layout);
         worksets.push(GaussianViewWorksetPlan {
+            reference_count,
             candidate_count,
-            device_capacity: u32::try_from(device_capacity)
-                .expect("Gaussian device workset capacity exceeds u32"),
+            device_capacity: device_capacity_u32,
+            preserve_capacity,
             active_capacity,
             instance_plan_start,
             instance_plan_count: u32::try_from(instance_plan_end)
@@ -7074,8 +7315,11 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                             preprocess_bg1,
                             &[page_state.dispatch_dynamic_offset],
                         );
-                        let workgroups = page_state.plan.source_count.div_ceil(PREPROCESS_WG_SIZE);
-                        cpass.dispatch_workgroups(workgroups, 1, 1);
+                        if page_state.plan.selected_count != 0 {
+                            let workgroups =
+                                page_state.plan.selected_count.div_ceil(PREPROCESS_WG_SIZE);
+                            cpass.dispatch_workgroups(workgroups, 1, 1);
+                        }
                     }
                 }
             }
@@ -8574,6 +8818,224 @@ mod tests {
     }
 
     #[test]
+    fn preserve_reference_density_leaves_region_visibility_holes_unfilled() {
+        let active_intervals = [(0_u64, 20_u32), (60, 20)];
+        let reference_splats = 100;
+        let candidate_splats = 40;
+        let hard_capacity = 40;
+        let mut candidate_offset = 0_u64;
+        let mut preserved = 0_u64;
+        let mut filled = 0_u64;
+
+        for (reference_offset, count) in active_intervals {
+            let (page_preserved, page_selected) = page_workset_splat_counts(
+                GaussianBudgetStrategy::PreserveReferenceDensity,
+                reference_offset,
+                candidate_offset,
+                count,
+                reference_splats,
+                candidate_splats,
+                hard_capacity,
+            );
+            let (_, page_filled) = page_workset_splat_counts(
+                GaussianBudgetStrategy::FillVisible,
+                reference_offset,
+                candidate_offset,
+                count,
+                reference_splats,
+                candidate_splats,
+                hard_capacity,
+            );
+            assert_eq!(page_selected, page_preserved);
+            preserved += u64::from(page_preserved);
+            filled += u64::from(page_filled);
+            candidate_offset += u64::from(count);
+        }
+
+        assert_eq!(preserved, 16);
+        assert_eq!(filled, 40);
+        assert_eq!(candidate_offset, candidate_splats);
+        assert_eq!(
+            active_intervals
+                .into_iter()
+                .map(|(offset, count)| page_active_splat_count(
+                    offset,
+                    count,
+                    reference_splats,
+                    hard_capacity,
+                ))
+                .map(u64::from)
+                .sum::<u64>(),
+            preserved
+        );
+    }
+
+    #[test]
+    fn preserve_reference_density_all_invisible_selects_nothing() {
+        let active_intervals: [(u64, u32); 0] = [];
+        let selected = active_intervals
+            .into_iter()
+            .map(|(offset, count)| page_active_splat_count(offset, count, 100, 40))
+            .map(u64::from)
+            .sum::<u64>();
+        assert_eq!(selected, 0);
+    }
+
+    #[test]
+    fn preserve_reference_density_keeps_holes_across_multiple_instances() {
+        let reference_offsets = [0_u64, 160];
+        let mut candidate_offset = 0_u64;
+        let mut preserved = 0_u64;
+        let mut filled = 0_u64;
+        for reference_offset in reference_offsets {
+            let (page_preserved, page_filled) = page_workset_splat_counts(
+                GaussianBudgetStrategy::FillVisible,
+                reference_offset,
+                candidate_offset,
+                20,
+                200,
+                40,
+                80,
+            );
+            preserved += u64::from(page_preserved);
+            filled += u64::from(page_filled);
+            candidate_offset += 20;
+        }
+        assert_eq!(preserved, 16);
+        assert_eq!(filled, 40);
+    }
+
+    #[test]
+    fn zero_scene_budget_uses_device_workset_cap_and_nonzero_remains_additional_cap() {
+        assert_eq!(workset_hard_capacity(4_000_000, 0), 4_000_000);
+        assert_eq!(workset_hard_capacity(4_000_000, 2_000_000), 2_000_000);
+        assert_eq!(workset_hard_capacity(4_000_000, 8_000_000), 4_000_000);
+    }
+
+    #[test]
+    fn workset_stats_publish_the_reference_preserve_and_refill_funnel() {
+        let workset = GaussianViewWorksetPlan {
+            reference_count: 100,
+            candidate_count: 40,
+            device_capacity: 64,
+            preserve_capacity: 16,
+            active_capacity: 40,
+            instance_plan_start: 0,
+            instance_plan_count: 1,
+            sort_layout: GaussianSortConfig.buffer_layout(40),
+        };
+        let submission = GaussianWorksetSubmission::from_worksets(
+            7,
+            3,
+            11,
+            &[workset],
+            #[cfg(feature = "3dgs-sog")]
+            1.0,
+            #[cfg(feature = "3dgs-sog")]
+            false,
+        );
+        let stats = submission.stats;
+
+        assert_eq!(stats.reference_splats(), 100);
+        assert_eq!(stats.candidate_splats(), 40);
+        assert_eq!(stats.preserve_selected_splats(), 16);
+        assert_eq!(stats.refilled_splats(), 24);
+        assert_eq!(stats.selected_splats(), 40);
+        assert_eq!(stats.capacity_splats(), 64);
+        assert_eq!(stats.dropped_splats(), 0);
+    }
+
+    #[test]
+    fn all_invisible_submission_publishes_reference_telemetry_without_a_workset() {
+        let stats = GaussianWorksetSubmission::reference_only(7, 3, 11, 100, 64).stats;
+
+        assert_eq!(stats.workset_count(), 0);
+        assert_eq!(stats.reference_splats(), 100);
+        assert_eq!(stats.candidate_splats(), 0);
+        assert_eq!(stats.preserve_selected_splats(), 0);
+        assert_eq!(stats.refilled_splats(), 0);
+        assert_eq!(stats.selected_splats(), 0);
+        assert_eq!(stats.capacity_splats(), 64);
+        assert_eq!(stats.dropped_splats(), 0);
+    }
+
+    #[test]
+    fn compact_dispatch_exactly_inverts_the_previous_page_predicate() {
+        for page_count in [1_u32, 2, 3, 7, 64, 257, 65_536] {
+            for selected_count in [1, page_count / 2, page_count.saturating_sub(1), page_count]
+                .into_iter()
+                .filter(|count| *count > 0)
+            {
+                let previous = if selected_count == page_count {
+                    (0..page_count).collect::<Vec<_>>()
+                } else {
+                    (0..page_count)
+                        .filter(|index| {
+                            let before = index * selected_count / page_count;
+                            let after = (index + 1) * selected_count / page_count;
+                            after > before
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let compact = (0..selected_count)
+                    .map(|ordinal| {
+                        compact_selected_source_index(ordinal, page_count, selected_count)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(compact, previous);
+            }
+        }
+    }
+
+    #[test]
+    fn mgs_segment_merge_preserves_non_contiguous_reference_offsets() {
+        let page = |source_start, reference_offset| MythStreamedPagePlan {
+            page_index: 0,
+            source_page_key: GaussianSourcePageKey::from(GaussianPageId::new(3)),
+            point_count: 64,
+            source_start,
+            source_count: 10,
+            source_kind: GaussianSourceKind::MythPackedV1,
+            reference_offset,
+        };
+
+        let contiguous = merge_myth_stream_segments(vec![page(0, 0), page(10, 10)]);
+        assert_eq!(contiguous.len(), 1);
+        assert_eq!(contiguous[0].source_count, 20);
+
+        let hole = merge_myth_stream_segments(vec![page(0, 0), page(10, 20)]);
+        assert_eq!(hole.len(), 2);
+
+        let exact_overlap = merge_myth_stream_segments(vec![page(0, 20), page(0, 0)]);
+        assert_eq!(exact_overlap.len(), 1);
+        assert_eq!(exact_overlap[0].source_count, 10);
+        assert_eq!(exact_overlap[0].reference_offset, 0);
+
+        let partial_overlap = merge_myth_stream_segments(vec![page(0, 0), page(5, 20)]);
+        assert_eq!(partial_overlap.len(), 2);
+        assert_eq!(partial_overlap[0].source_start, 0);
+        assert_eq!(partial_overlap[0].source_count, 10);
+        assert_eq!(partial_overlap[1].source_start, 10);
+        assert_eq!(partial_overlap[1].source_count, 5);
+        assert_eq!(partial_overlap[1].reference_offset, 25);
+    }
+
+    #[test]
+    fn mgs_reference_domain_uses_the_active_representation_during_transition() {
+        let planned = GaussianRepresentationId::new(2);
+        let active = GaussianRepresentationId::new(1);
+
+        assert_eq!(
+            myth_stream_reference_representation(Some(active), Some(planned)),
+            Some(active)
+        );
+        assert_eq!(
+            myth_stream_reference_representation(None, Some(planned)),
+            Some(planned)
+        );
+    }
+
+    #[test]
     fn workset_capacity_rejects_a_radix_layout_that_exceeds_device_limits() {
         let sort_config = GaussianSortConfig;
         let minimum_layout = GaussianSortConfig::buffer_layout(1);
@@ -8748,6 +9210,7 @@ mod tests {
             source_start: 0,
             source_count: 64,
             selection_offset: 0,
+            reference_offset: 0,
             selected_count,
         };
         let plans = [plan(0, 11), plan(1, 37)];
@@ -8824,8 +9287,10 @@ mod tests {
             );
             let plans = arena.alloc_slice_copy(&[plan]);
             let worksets = arena.alloc_slice_copy(&[GaussianViewWorksetPlan {
+                reference_count: 1,
                 candidate_count: 1,
                 device_capacity: 1,
+                preserve_capacity: 1,
                 active_capacity: 1,
                 instance_plan_start: 0,
                 instance_plan_count: 1,
@@ -8845,6 +9310,7 @@ mod tests {
                 source_start: 0,
                 source_count: 1,
                 selection_offset: 0,
+                reference_offset: 0,
                 selected_count: 1,
             }]);
             let snapshot = GaussianSnapshot {

@@ -1645,20 +1645,23 @@ impl<'a> FrameComposer<'a> {
                 gaussian_pick_sample.as_ref(),
             );
             if let Some(extract) = extract {
+                let has_worksets = extract.has_worksets();
                 gaussian_workset_submission = extract.workset_submission();
                 #[cfg(feature = "rdg_bench_support")]
                 {
                     gaussian_visible_sample = extract.visible_sample();
                 }
-                Some(GaussianSplattingFeature::stage_snapshot(
-                    &mut graph_ctx,
-                    extract,
-                    attempt.view(),
-                    GlobalStateKey::new(
-                        self.ctx.render_state.id,
-                        self.ctx.extracted_scene.scene_id,
-                    ),
-                ))
+                has_worksets.then(|| {
+                    GaussianSplattingFeature::stage_snapshot(
+                        &mut graph_ctx,
+                        extract,
+                        attempt.view(),
+                        GlobalStateKey::new(
+                            self.ctx.render_state.id,
+                            self.ctx.extracted_scene.scene_id,
+                        ),
+                    )
+                })
             } else {
                 None
             }

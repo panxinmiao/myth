@@ -298,6 +298,23 @@ impl Default for GaussianResidencyPolicy {
 // GaussianWorksetPolicy
 // ---------------------------------------------------------------------------
 
+/// How a per-view Gaussian workset spends capacity released by coarse
+/// source-level visibility rejection.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Default, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GaussianBudgetStrategy {
+    /// Sample the post-LOD, pre-visibility reference domain and leave the
+    /// shares of rejected Regions unused.
+    PreserveReferenceDensity,
+    /// Redistribute the complete workset capacity over surviving candidates.
+    ///
+    /// This is the historical renderer behaviour and remains the default for
+    /// visual compatibility.
+    #[default]
+    FillVisible,
+}
+
 /// Per-view transient Gaussian workset policy.
 ///
 /// The configured limit is always intersected with the device's storage
@@ -312,6 +329,9 @@ pub struct GaussianWorksetPolicy {
     /// Values must be non-zero. Invalid runtime updates retain the last valid
     /// policy instead of making Gaussian rendering disappear.
     pub max_active_splats: u32,
+
+    /// Capacity redistribution semantics after source-level visibility tests.
+    pub budget_strategy: GaussianBudgetStrategy,
 
     /// Frame interval for asynchronous post-cull visibility samples.
     ///
@@ -329,6 +349,7 @@ impl Default for GaussianWorksetPolicy {
         {
             Self {
                 max_active_splats: 2_000_000,
+                budget_strategy: GaussianBudgetStrategy::default(),
                 #[cfg(feature = "rdg_bench_support")]
                 visible_stats_sample_interval: 0,
             }
@@ -337,6 +358,7 @@ impl Default for GaussianWorksetPolicy {
         {
             Self {
                 max_active_splats: 4_000_000,
+                budget_strategy: GaussianBudgetStrategy::default(),
                 #[cfg(feature = "rdg_bench_support")]
                 visible_stats_sample_interval: 0,
             }
@@ -537,7 +559,10 @@ pub struct GaussianWorksetStats {
     pub(crate) scene_id: u32,
     pub(crate) camera_id: u128,
     pub(crate) workset_count: u32,
+    pub(crate) reference_splats: u64,
     pub(crate) candidate_splats: u64,
+    pub(crate) preserve_selected_splats: u64,
+    pub(crate) refilled_splats: u64,
     pub(crate) selected_splats: u64,
     pub(crate) visible_splats: Option<u64>,
     pub(crate) capacity_splats: u64,
@@ -571,10 +596,31 @@ impl GaussianWorksetStats {
         self.workset_count
     }
 
+    /// Post-LOD splats in the reference domain before source-level Region
+    /// visibility rejection.
+    #[must_use]
+    pub const fn reference_splats(self) -> u64 {
+        self.reference_splats
+    }
+
     /// Source splats offered to the per-view worksets before capacity sampling.
     #[must_use]
     pub const fn candidate_splats(self) -> u64 {
         self.candidate_splats
+    }
+
+    /// Candidates retained when sampling the reference domain without
+    /// redistributing shares assigned to rejected Regions.
+    #[must_use]
+    pub const fn preserve_selected_splats(self) -> u64 {
+        self.preserve_selected_splats
+    }
+
+    /// Additional candidates admitted by redistributing unused reference-domain
+    /// capacity over visible candidates.
+    #[must_use]
+    pub const fn refilled_splats(self) -> u64 {
+        self.refilled_splats
     }
 
     /// Splats admitted to preprocess before frustum and projection culling.
@@ -606,7 +652,11 @@ impl GaussianWorksetStats {
         self.radix_sort_padding_splats
     }
 
-    /// Candidates rejected by the pre-cull workset capacity.
+    /// Candidates not selected by the active workset policy.
+    ///
+    /// Under [`GaussianBudgetStrategy::PreserveReferenceDensity`] this includes
+    /// capacity intentionally left with source-level visibility holes rather
+    /// than only candidates rejected by a hard capacity ceiling.
     #[must_use]
     pub const fn dropped_splats(self) -> u64 {
         self.dropped_splats
