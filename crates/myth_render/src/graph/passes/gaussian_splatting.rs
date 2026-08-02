@@ -2863,6 +2863,84 @@ struct ReusableGaussianTable {
     size: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GaussianGpuSourceBufferKind {
+    Points,
+    Tables,
+}
+
+impl std::fmt::Display for GaussianGpuSourceBufferKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Points => "point",
+            Self::Tables => "table",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GaussianGpuPageCreationError {
+    ExceedsMaxBufferSize {
+        buffer: GaussianGpuSourceBufferKind,
+        required_bytes: u64,
+        max_buffer_size: u64,
+    },
+    ExceedsMaxStorageBufferBindingSize {
+        buffer: GaussianGpuSourceBufferKind,
+        required_bytes: u64,
+        max_storage_buffer_binding_size: u64,
+    },
+}
+
+impl std::fmt::Display for GaussianGpuPageCreationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::ExceedsMaxBufferSize {
+                buffer,
+                required_bytes,
+                max_buffer_size,
+            } => write!(
+                formatter,
+                "Gaussian Codebook-Q16 {buffer} buffer requires {required_bytes} bytes, exceeding device max_buffer_size {max_buffer_size}"
+            ),
+            Self::ExceedsMaxStorageBufferBindingSize {
+                buffer,
+                required_bytes,
+                max_storage_buffer_binding_size,
+            } => write!(
+                formatter,
+                "Gaussian Codebook-Q16 {buffer} buffer requires {required_bytes} bytes, exceeding device max_storage_buffer_binding_size {max_storage_buffer_binding_size}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GaussianGpuPageCreationError {}
+
+fn validate_gaussian_storage_buffer_limit(
+    limits: &wgpu::Limits,
+    buffer: GaussianGpuSourceBufferKind,
+    required_bytes: u64,
+) -> Result<(), GaussianGpuPageCreationError> {
+    if required_bytes > limits.max_buffer_size {
+        return Err(GaussianGpuPageCreationError::ExceedsMaxBufferSize {
+            buffer,
+            required_bytes,
+            max_buffer_size: limits.max_buffer_size,
+        });
+    }
+    if required_bytes > limits.max_storage_buffer_binding_size {
+        return Err(
+            GaussianGpuPageCreationError::ExceedsMaxStorageBufferBindingSize {
+                buffer,
+                required_bytes,
+                max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+            },
+        );
+    }
+    Ok(())
+}
+
 pub(crate) struct GaussianExtract {
     assets: Vec<GaussianFrameAsset>,
     worksets: Vec<GaussianViewWorksetPlan>,
@@ -5883,6 +5961,36 @@ impl GaussianComputeResources {
         u64::try_from(bytes.max(4)).unwrap_or(u64::MAX)
     }
 
+    fn validate_codebook_q16_gpu_buffer_limits(
+        limits: &wgpu::Limits,
+        page: &GaussianPage,
+        table_is_resident: bool,
+    ) -> Result<(), GaussianGpuPageCreationError> {
+        if !matches!(page.encoding(), GaussianPageEncoding::CodebookQ16(_)) {
+            return Ok(());
+        }
+        validate_gaussian_storage_buffer_limit(
+            limits,
+            GaussianGpuSourceBufferKind::Points,
+            Self::point_buffer_size(page),
+        )?;
+        if !table_is_resident {
+            let bytes = match page.encoding() {
+                GaussianPageEncoding::CodebookQ16(codebook_q16) => {
+                    Self::codebook_q16_table_word_count(codebook_q16)
+                        .saturating_mul(std::mem::size_of::<u32>())
+                }
+                GaussianPageEncoding::MythPackedV1(_) => unreachable!(),
+            };
+            validate_gaussian_storage_buffer_limit(
+                limits,
+                GaussianGpuSourceBufferKind::Tables,
+                u64::try_from(bytes.max(4)).unwrap_or(u64::MAX),
+            )?;
+        }
+        Ok(())
+    }
+
     fn page_upload_upper_bound(
         device: &wgpu::Device,
         page: &GaussianPage,
@@ -6011,7 +6119,12 @@ impl GaussianComputeResources {
         queue_writes: &RdgQueueWrites<'_>,
         page: &GaussianPage,
         reusable_table: Option<&ReusableGaussianTable>,
-    ) -> GaussianGpuPage {
+    ) -> Result<GaussianGpuPage, GaussianGpuPageCreationError> {
+        Self::validate_codebook_q16_gpu_buffer_limits(
+            &device.limits(),
+            page,
+            reusable_table.is_some(),
+        )?;
         let point_count =
             u32::try_from(page.point_count()).expect("Gaussian page exceeds the u32 source ABI");
         let shared_table_identity = Self::shared_table_identity(device, page);
@@ -6019,7 +6132,7 @@ impl GaussianComputeResources {
             assert_eq!(expected, reusable.identity);
         }
 
-        match page.encoding() {
+        Ok(match page.encoding() {
             GaussianPageEncoding::MythPackedV1(packed) => {
                 let localize_table = shared_table_identity.is_none();
                 let (localized_table_words, localized_indices) = if localize_table {
@@ -6153,7 +6266,7 @@ impl GaussianComputeResources {
                     shared_table_identity,
                 }
             }
-        }
+        })
     }
 
     fn physical_charges(page: &GaussianGpuPage) -> [GaussianPhysicalBufferCharge; 2] {
@@ -7290,9 +7403,20 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 let upload_bytes = if page_state.plan.batched {
                     GaussianComputeResources::batched_upload_bytes(asset)
                 } else {
+                    let source_page = dispatch_source_page(frame_asset, &page_state.plan);
+                    if let Err(error) =
+                        GaussianComputeResources::validate_codebook_q16_gpu_buffer_limits(
+                            &ctx.device.limits(),
+                            source_page,
+                            reusable_table.is_some(),
+                        )
+                    {
+                        log::error!("Skipping Gaussian page upload: {error}");
+                        continue;
+                    }
                     GaussianComputeResources::page_upload_upper_bound(
                         ctx.device,
-                        dispatch_source_page(frame_asset, &page_state.plan),
+                        source_page,
                         reusable_table.is_some(),
                     )
                 };
@@ -7301,11 +7425,11 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         GaussianPageRequest::Resident(page) => page,
                         GaussianPageRequest::UploadAllowed { .. } => {
                             let page = if page_state.plan.batched {
-                                GaussianComputeResources::create_batched_gpu_page(
+                                Ok(GaussianComputeResources::create_batched_gpu_page(
                                     ctx.device,
                                     &ctx.queue_writes,
                                     asset,
-                                )
+                                ))
                             } else {
                                 GaussianComputeResources::create_gpu_page(
                                     ctx.device,
@@ -7313,6 +7437,13 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                                     dispatch_source_page(frame_asset, &page_state.plan),
                                     reusable_table.as_ref(),
                                 )
+                            };
+                            let page = match page {
+                                Ok(page) => page,
+                                Err(error) => {
+                                    log::error!("Skipping Gaussian page upload: {error}");
+                                    continue;
+                                }
                             };
                             let charges = GaussianComputeResources::physical_charges(&page);
                             residency
@@ -7810,6 +7941,55 @@ mod tests {
         GaussianStreamProfile, GaussianStreamResource, GaussianStreamResourceId,
         GaussianStreamSpan, GaussianStreamSpanId,
     };
+
+    #[test]
+    fn codebook_q16_storage_buffer_limits_are_checked_before_gpu_creation() {
+        let limits = wgpu::Limits {
+            max_buffer_size: 128,
+            max_storage_buffer_binding_size: 96,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(
+            validate_gaussian_storage_buffer_limit(
+                &limits,
+                GaussianGpuSourceBufferKind::Points,
+                96,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_gaussian_storage_buffer_limit(
+                &limits,
+                GaussianGpuSourceBufferKind::Tables,
+                97,
+            ),
+            Err(
+                GaussianGpuPageCreationError::ExceedsMaxStorageBufferBindingSize {
+                    buffer: GaussianGpuSourceBufferKind::Tables,
+                    required_bytes: 97,
+                    max_storage_buffer_binding_size: 96,
+                }
+            )
+        );
+
+        let limits = wgpu::Limits {
+            max_buffer_size: 80,
+            max_storage_buffer_binding_size: 96,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(
+            validate_gaussian_storage_buffer_limit(
+                &limits,
+                GaussianGpuSourceBufferKind::Points,
+                81,
+            ),
+            Err(GaussianGpuPageCreationError::ExceedsMaxBufferSize {
+                buffer: GaussianGpuSourceBufferKind::Points,
+                required_bytes: 81,
+                max_buffer_size: 80,
+            })
+        );
+    }
 
     fn test_storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {

@@ -2056,6 +2056,99 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(feature = "3dgs")]
+    fn codebook_q16_sh3_oracle_assets() -> (GaussianAsset, GaussianAsset) {
+        const SH3_AC_COEFFICIENTS: usize = 15;
+        const PALETTE_COUNT: usize = u16::MAX as usize + 1;
+
+        let mut scale_codebook = vec![-2.0; 256];
+        scale_codebook[1] = -2.0;
+        scale_codebook[2] = -1.5;
+        scale_codebook[3] = -2.5;
+        let mut sh0_codebook = vec![0.0; 256];
+        sh0_codebook[10] = 0.25;
+        sh0_codebook[20] = 0.125;
+        sh0_codebook[30] = -0.0625;
+        let mut sh_n_codebook = vec![0.0; 256];
+        for (index, value) in [
+            (1, 0.03125),
+            (2, -0.03125),
+            (3, 0.015625),
+            (4, -0.015625),
+            (5, 0.0078125),
+            (6, -0.0078125),
+        ] {
+            sh_n_codebook[index] = value;
+        }
+        let mut sh_centroids = vec![0; PALETTE_COUNT * SH3_AC_COEFFICIENTS];
+        for (label, phase) in [(1usize, 0usize), (u16::MAX as usize, 1usize)] {
+            for coefficient in 0..SH3_AC_COEFFICIENTS {
+                let base = 1 + (coefficient + phase) % 6;
+                sh_centroids[label * SH3_AC_COEFFICIENTS + coefficient] = u32::from_le_bytes([
+                    base as u8,
+                    (1 + base % 6) as u8,
+                    (1 + (base + 1) % 6) as u8,
+                    0,
+                ]);
+            }
+        }
+        let tables = std::sync::Arc::new(
+            GaussianCodebookQ16Tables::new(
+                scale_codebook,
+                sh0_codebook,
+                sh_n_codebook,
+                sh_centroids,
+                3,
+                PALETTE_COUNT as u32,
+            )
+            .unwrap(),
+        );
+        let word = |bytes| u32::from_le_bytes(bytes);
+        let mut stream = Vec::new();
+        for (quaternion, opacity, label) in [
+            ([96, 128, 160, 252], 255, 1_u16),
+            ([112, 144, 176, 255], 255, u16::MAX),
+            ([128, 128, 128, 252], 0, 1_u16),
+        ] {
+            stream.extend_from_slice(&[
+                word([1, 2, 3, 0]),
+                word(quaternion),
+                word([10, 20, 30, opacity]),
+                u32::from(label),
+            ]);
+        }
+        let codebook_encoding = GaussianPageEncoding::CodebookQ16(
+            GaussianCodebookQ16Page::new(
+                vec![[-0.45, 0.0, 0.0], [0.45, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                stream,
+                tables,
+            )
+            .unwrap(),
+        );
+        let packed_encoding = GaussianPageEncoding::MythPackedV1(
+            codebook_encoding.transcode_to_myth_packed_v1().unwrap(),
+        );
+        let make_asset = |encoding| {
+            GaussianAsset::new(
+                vec![
+                    GaussianPage::new(
+                        GaussianPageId::new(0),
+                        0,
+                        Vec3::new(-0.5, 0.0, 0.0),
+                        Vec3::new(0.5, 0.0, 0.0),
+                        0,
+                        encoding,
+                    )
+                    .unwrap(),
+                ],
+                GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+                GaussianAssetSettings::default(),
+            )
+            .unwrap()
+        };
+        (make_asset(codebook_encoding), make_asset(packed_encoding))
+    }
+
     fn render_frame(
         renderer: &mut Renderer,
         scene: &mut Scene,
@@ -2985,6 +3078,52 @@ mod tests {
             assert_eq!(workset_stats.candidate_splats(), 2);
             assert_eq!(workset_stats.selected_splats(), 2);
         }
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn codebook_q16_sh3_gpu_decode_matches_the_packed_cpu_oracle() {
+        let (codebook, packed) = codebook_q16_sh3_oracle_assets();
+        let render = |asset| {
+            let mut renderer = init_headless_renderer();
+            let assets = AssetServer::new();
+            let cloud = assets.gaussian_assets.add(asset);
+            let mut scene = Scene::new();
+            scene.add_gaussian_asset("codebook-q16-oracle", cloud);
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+            assert_eq!(
+                renderer
+                    .gaussian_workset_stats()
+                    .expect("Gaussian workset stats missing")
+                    .selected_splats(),
+                3
+            );
+            renderer
+                .readback_pixels()
+                .expect("Gaussian oracle readback failed")
+        };
+
+        let codebook_pixels = render(codebook);
+        let packed_pixels = render(packed);
+        assert_eq!(codebook_pixels.len(), packed_pixels.len());
+        assert!(
+            codebook_pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel[..3] != [0, 0, 0]),
+            "the SH3 oracle fixture did not produce visible colour"
+        );
+        let mut maximum_error = 0_u8;
+        let mut total_error = 0_u64;
+        for (actual, expected) in codebook_pixels.iter().zip(&packed_pixels) {
+            let error = actual.abs_diff(*expected);
+            maximum_error = maximum_error.max(error);
+            total_error += u64::from(error);
+        }
+        let mean_error = total_error as f64 / codebook_pixels.len() as f64;
+        assert!(
+            maximum_error <= 2 && mean_error <= 0.01,
+            "Codebook-Q16 SH3 GPU decode diverged from its packed CPU oracle: max={maximum_error}, mean={mean_error}"
+        );
     }
 
     #[cfg(feature = "3dgs")]

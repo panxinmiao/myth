@@ -864,6 +864,11 @@ impl GaussianCodebookQ16Page {
                 ));
             }
             if stride == 4 {
+                if words[3] >> 16 != 0 {
+                    return Err(GaussianDataError::new(
+                        "Codebook-Q16 palette label word has non-zero reserved high bits",
+                    ));
+                }
                 let label = words[3] & 0xffff;
                 if label >= tables.palette_count() {
                     return Err(GaussianDataError::new(format!(
@@ -2562,6 +2567,30 @@ mod runtime_asset_tests {
                 0,
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn codebook_q16_rejects_noncanonical_palette_label_words() {
+        let tables = Arc::new(
+            GaussianCodebookQ16Tables::new(
+                vec![0.0; 256],
+                vec![0.0; 256],
+                vec![0.0; 256],
+                vec![0; 3],
+                1,
+                1,
+            )
+            .unwrap(),
+        );
+        let quaternion = u32::from_le_bytes([128, 128, 128, 252]);
+        let error =
+            GaussianCodebookQ16Page::new(vec![[0.0; 3]], vec![0, quaternion, 0, 1 << 16], tables)
+                .expect_err("reserved label-word bits must be canonical zero");
+
+        assert_eq!(
+            error.to_string(),
+            "Codebook-Q16 palette label word has non-zero reserved high bits"
         );
     }
 
