@@ -937,7 +937,7 @@ fn myth_stream_region_visibility(
     };
     for (region_index, region) in stream.regions().iter().enumerate() {
         if let GaussianRegionSelection::AlwaysResident { representation } = region.selection() {
-            // Residency is unconditional, but submission is not. Schema 0.7
+            // Residency is unconditional, but submission is not. Schema 0.8
             // gives even an always-resident Representation an exact support
             // bound, so keeping an off-screen bootstrap Page in preprocess and
             // sort would throw away that contract's runtime value.
@@ -3996,7 +3996,7 @@ impl GaussianSplattingFeature {
             // shared source-selection level below.
             policy.splat_budget = 0;
             // Reference-domain LOD choice is deliberately independent of
-            // source visibility. Resolve it first so schema-0.7 culling can
+            // source visibility. Resolve it first so schema-0.8 culling can
             // use the active (during transition) or planned Representation's
             // Representation support instead of the Region-wide union.
             let reference_visibility = vec![false; snapshot.manifest().regions().len()];

@@ -134,8 +134,8 @@ jobs:
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
-      - name: Execute MGS runtime Zstandard decode on Node/WASM
-        run: cargo test --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs --lib mgs_fc_zstd_resources_decode_in_node_wasm
+      - name: Execute MGS runtime Resource decode on Node/WASM
+        run: cargo test --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs --lib mgs_fc_
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 

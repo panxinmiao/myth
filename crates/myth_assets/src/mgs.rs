@@ -18,10 +18,15 @@ use web_time::Instant;
 
 use futures::lock::Mutex as AsyncMutex;
 use glam::Vec3;
+use image::codecs::webp::WebPDecoder;
+use image::{ColorType, ImageDecoder as _};
 use myth_core::{AssetError, Error, Result};
 use myth_gaussian::stream::block_q16::parse_gaussian_block_position_q16_page;
 use myth_gaussian::stream::codebook_q16::{
     parse_gaussian_codebook_q16_page, parse_gaussian_codebook_q16_table,
+};
+use myth_gaussian::stream::codebook_q16_vp8l::{
+    parse_gaussian_codebook_q16_vp8l_resource, reconstruct_gaussian_codebook_q16_vp8l_resource,
 };
 use myth_gaussian::stream::packed::{
     GAUSSIAN_STREAM_PACKED_HEADER_BYTES, GaussianStreamPackedLayout,
@@ -719,6 +724,12 @@ enum MgsTransport {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CodebookQ16Vp8lExpectation {
+    splat_count: u32,
+    sh_degree: u8,
+}
+
 impl MgsTransport {
     const fn kind(&self) -> MythGaussianStreamTransportKind {
         match self {
@@ -796,6 +807,7 @@ impl MgsTransport {
         &self,
         manifest: &GaussianStream,
         id: GaussianStreamResourceId,
+        codebook_q16_vp8l: Option<CodebookQ16Vp8lExpectation>,
         stats: &MgsStatsCounters,
     ) -> Result<Vec<u8>> {
         let resource = manifest
@@ -869,6 +881,27 @@ impl MgsTransport {
             GaussianStreamResourceEncoding::Identity => bytes,
             GaussianStreamResourceEncoding::ZstdFrameV1 => {
                 match decode_zstd_frame_v1(&bytes, resource.decoded_byte_length(), id) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        stats.decompression_failures.fetch_add(1, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
+            }
+            GaussianStreamResourceEncoding::CodebookQ16Vp8lV1 => {
+                let Some(expectation) = codebook_q16_vp8l else {
+                    stats.decompression_failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(invalid_mgs(format!(
+                        "resource {} uses codebook-q16-vp8l-v1 outside Codebook-Q16 Page geometry",
+                        id.index()
+                    )));
+                };
+                match decode_codebook_q16_vp8l_v1(
+                    &bytes,
+                    resource.decoded_byte_length(),
+                    expectation,
+                    id,
+                ) {
                     Ok(decoded) => decoded,
                     Err(error) => {
                         stats.decompression_failures.fetch_add(1, Ordering::Relaxed);
@@ -987,6 +1020,158 @@ fn decode_zstd_frame_v1(
         )));
     }
     Ok(output)
+}
+
+fn decode_codebook_q16_vp8l_v1(
+    bytes: &[u8],
+    expected_length: u64,
+    expectation: CodebookQ16Vp8lExpectation,
+    id: GaussianStreamResourceId,
+) -> Result<Vec<u8>> {
+    let envelope = parse_gaussian_codebook_q16_vp8l_resource(
+        bytes,
+        expected_length,
+        expectation.splat_count,
+        expectation.sh_degree,
+    )
+    .map_err(|error| {
+        invalid_mgs(format!(
+            "resource {} Codebook-Q16 VP8L envelope is invalid: {error}",
+            id.index()
+        ))
+    })?;
+    let mut decoded_planes = Vec::new();
+    decoded_planes
+        .try_reserve_exact(envelope.streams().len())
+        .map_err(|error| {
+            invalid_mgs(format!(
+                "resource {} cannot reserve decoded VP8L planes: {error}",
+                id.index()
+            ))
+        })?;
+    for (index, stream) in envelope.streams().iter().enumerate() {
+        decoded_planes.push(decode_simple_vp8l_rgba(
+            stream.bytes(),
+            stream.width(),
+            stream.height(),
+            id,
+            index,
+        )?);
+    }
+    reconstruct_gaussian_codebook_q16_vp8l_resource(&envelope, &decoded_planes).map_err(|error| {
+        invalid_mgs(format!(
+            "resource {} Codebook-Q16 VP8L planes are invalid: {error}",
+            id.index()
+        ))
+    })
+}
+
+fn decode_simple_vp8l_rgba(
+    bytes: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+    id: GaussianStreamResourceId,
+    plane_index: usize,
+) -> Result<Vec<u8>> {
+    let decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(|error| {
+        invalid_mgs(format!(
+            "resource {} VP8L plane {plane_index} cannot initialize decoder: {error}",
+            id.index()
+        ))
+    })?;
+    if decoder.has_animation() {
+        return Err(invalid_mgs(format!(
+            "resource {} VP8L plane {plane_index} must not be animated",
+            id.index()
+        )));
+    }
+    let dimensions = decoder.dimensions();
+    if dimensions != (expected_width, expected_height) {
+        return Err(invalid_mgs(format!(
+            "resource {} VP8L plane {plane_index} decoded to {}x{}; expected \
+             {expected_width}x{expected_height}",
+            id.index(),
+            dimensions.0,
+            dimensions.1
+        )));
+    }
+    let pixel_count = u64::from(expected_width)
+        .checked_mul(u64::from(expected_height))
+        .ok_or_else(|| {
+            invalid_mgs(format!(
+                "resource {} VP8L plane {plane_index} pixel count overflowed u64",
+                id.index()
+            ))
+        })?;
+    let color_type = decoder.color_type();
+    let channels = match color_type {
+        ColorType::Rgb8 => 3_u64,
+        ColorType::Rgba8 => 4,
+        other => {
+            return Err(invalid_mgs(format!(
+                "resource {} VP8L plane {plane_index} has unsupported color type {other:?}",
+                id.index()
+            )));
+        }
+    };
+    let native_length = pixel_count
+        .checked_mul(channels)
+        .and_then(|length| usize::try_from(length).ok())
+        .ok_or_else(|| {
+            invalid_mgs(format!(
+                "resource {} VP8L plane {plane_index} decoded length exceeds usize",
+                id.index()
+            ))
+        })?;
+    if decoder.total_bytes() != native_length as u64 {
+        return Err(invalid_mgs(format!(
+            "resource {} VP8L plane {plane_index} decoder reports {} bytes; expected \
+             {native_length}",
+            id.index(),
+            decoder.total_bytes()
+        )));
+    }
+    let mut native = Vec::new();
+    native.try_reserve_exact(native_length).map_err(|error| {
+        invalid_mgs(format!(
+            "resource {} cannot reserve {native_length} bytes for VP8L plane {plane_index}: \
+             {error}",
+            id.index()
+        ))
+    })?;
+    native.resize(native_length, 0);
+    decoder.read_image(&mut native).map_err(|error| {
+        invalid_mgs(format!(
+            "resource {} VP8L plane {plane_index} decode failed: {error}",
+            id.index()
+        ))
+    })?;
+    if color_type == ColorType::Rgba8 {
+        return Ok(native);
+    }
+    let rgba_length = pixel_count
+        .checked_mul(4)
+        .and_then(|length| usize::try_from(length).ok())
+        .ok_or_else(|| {
+            invalid_mgs(format!(
+                "resource {} VP8L plane {plane_index} RGBA length exceeds usize",
+                id.index()
+            ))
+        })?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_length).map_err(|error| {
+        invalid_mgs(format!(
+            "resource {} cannot reserve {rgba_length} RGBA bytes for VP8L plane {plane_index}: \
+             {error}",
+            id.index()
+        ))
+    })?;
+    for rgb in native.chunks_exact(3) {
+        rgba.extend_from_slice(rgb);
+        rgba.push(255);
+    }
+    debug_assert_eq!(rgba.len(), rgba_length);
+    Ok(rgba)
 }
 
 fn ceil_log2(value: u64) -> u32 {
@@ -1615,7 +1800,17 @@ impl MgsSource {
         }
         let geometry = self
             .transport
-            .read_resource(&self.manifest, page.geometry(), &self.stats)
+            .read_resource(
+                &self.manifest,
+                page.geometry(),
+                (page.codec() == GaussianStreamPageCodec::MythCodebookQ16V1).then_some(
+                    CodebookQ16Vp8lExpectation {
+                        splat_count: page.splat_count(),
+                        sh_degree: self.manifest.profile().sh_degree(),
+                    },
+                ),
+                &self.stats,
+            )
             .await?;
         let (
             encoding,
@@ -1777,7 +1972,7 @@ impl MgsSource {
         let sh_indices = if let Some(resource) = page.sh_indices() {
             let bytes = self
                 .transport
-                .read_resource(&self.manifest, resource, &self.stats)
+                .read_resource(&self.manifest, resource, None, &self.stats)
                 .await?;
             let expected = splat_count.checked_mul(4).ok_or_else(|| {
                 invalid_mgs(format!(
@@ -2004,7 +2199,7 @@ impl MgsSource {
         }
         let bytes = self
             .transport
-            .read_resource(&self.manifest, descriptor.coefficients(), &self.stats)
+            .read_resource(&self.manifest, descriptor.coefficients(), None, &self.stats)
             .await?;
         if !bytes.len().is_multiple_of(4) {
             return Err(invalid_mgs(format!(
@@ -2066,7 +2261,7 @@ impl MgsSource {
         }
         let bytes = self
             .transport
-            .read_resource(&self.manifest, descriptor.coefficients(), &self.stats)
+            .read_resource(&self.manifest, descriptor.coefficients(), None, &self.stats)
             .await?;
         let degree = self.manifest.profile().sh_degree();
         let encoded = parse_gaussian_codebook_q16_table(&bytes, degree, descriptor.entry_count())
@@ -2921,16 +3116,46 @@ fn invalid_mgs(message: impl Into<String>) -> Error {
     Error::Asset(AssetError::InvalidData(message.into()))
 }
 
+#[cfg(test)]
+fn mgs_fc_codebook_q16_canonical_page() -> Vec<u8> {
+    let record = myth_gaussian::stream::codebook_q16::GaussianCodebookQ16Record::new(
+        [0, 0, 0],
+        [0, 0, 0],
+        [128, 128, 128],
+        3,
+        [0, 0, 0],
+        192,
+        Some(0),
+    )
+    .unwrap();
+    myth_gaussian::stream::codebook_q16::encode_gaussian_codebook_q16_page(
+        1,
+        [1.098_612_288_668_109_8, 0.223_143_551_314_209_76, 0.0],
+        [1.098_612_288_668_109_8, 0.223_143_551_314_209_76, 0.0],
+        &vec![record; 64],
+    )
+    .unwrap()
+}
+
 #[cfg(all(test, target_arch = "wasm32"))]
 mod wasm_tests {
     use super::*;
-    use myth_gaussian::stream::codebook_q16::parse_gaussian_codebook_q16_table;
+    use myth_gaussian::stream::codebook_q16::{
+        GaussianCodebookQ16Record, encode_gaussian_codebook_q16_page,
+        parse_gaussian_codebook_q16_table,
+    };
+    use myth_gaussian::stream::codebook_q16_vp8l::{
+        finish_gaussian_codebook_q16_vp8l_resource, plan_gaussian_codebook_q16_vp8l_resource,
+    };
     use wasm_bindgen_test::wasm_bindgen_test;
 
     const SH_F16_ZSTD: &[u8] =
         include_bytes!("../../../tests/fixtures/mgs-1.0-fc/loose/resources/100-runtime-sh-f16.zst");
     const CODEBOOK_Q16_ZSTD: &[u8] = include_bytes!(
         "../../../tests/fixtures/mgs-1.0-fc/loose/resources/110-codebook-q16-table.zst"
+    );
+    const CODEBOOK_Q16_VP8L: &[u8] = include_bytes!(
+        "../../../tests/fixtures/mgs-1.0-fc/loose/resources/020-adaptive-fine-codebook.vp8l"
     );
 
     #[wasm_bindgen_test]
@@ -2959,6 +3184,76 @@ mod wasm_tests {
         );
         assert_eq!(parsed.palette_count(), 1);
     }
+
+    #[wasm_bindgen_test]
+    fn codebook_q16_vp8l_resource_decodes_in_node_wasm() {
+        let records = [GaussianCodebookQ16Record::new(
+            [17, 32_768, 65_535],
+            [1, 127, 255],
+            [5, 91, 233],
+            3,
+            [9, 101, 201],
+            255,
+            None,
+        )
+        .unwrap()];
+        let canonical =
+            encode_gaussian_codebook_q16_page(0, [-1.0, -0.5, 0.0], [0.25, 1.0, 2.0], &records)
+                .unwrap();
+        let plan = plan_gaussian_codebook_q16_vp8l_resource(&canonical, 1, 0).unwrap();
+        let streams = plan
+            .planes()
+            .iter()
+            .map(|plane| {
+                let mut encoded = Vec::new();
+                image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
+                    .encode(
+                        plane.rgba(),
+                        plane.width(),
+                        plane.height(),
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .unwrap();
+                encoded
+            })
+            .collect::<Vec<_>>();
+        let encoded = finish_gaussian_codebook_q16_vp8l_resource(&plan, &streams).unwrap();
+        let decoded = decode_codebook_q16_vp8l_v1(
+            &encoded,
+            canonical.len() as u64,
+            CodebookQ16Vp8lExpectation {
+                splat_count: 1,
+                sh_degree: 0,
+            },
+            GaussianStreamResourceId::new(5),
+        )
+        .unwrap();
+        assert_eq!(decoded, canonical);
+    }
+
+    #[wasm_bindgen_test]
+    fn mgs_fc_codebook_q16_vp8l_decodes_canonical_bytes_in_node_wasm() {
+        let canonical = mgs_fc_codebook_q16_canonical_page();
+        let decoded = decode_codebook_q16_vp8l_v1(
+            CODEBOOK_Q16_VP8L,
+            canonical.len() as u64,
+            CodebookQ16Vp8lExpectation {
+                splat_count: 64,
+                sh_degree: 1,
+            },
+            GaussianStreamResourceId::new(2),
+        )
+        .expect("the checked-in FC VP8L Resource must decode on Node/WASM");
+        assert_eq!(decoded, canonical);
+        let page =
+            myth_gaussian::stream::codebook_q16::parse_gaussian_codebook_q16_page(&decoded, 64, 1)
+                .unwrap();
+        assert!(page.decode_records().unwrap().iter().all(|record| {
+            page.decode_position_codes_f32(record.position_codes())
+                .map(f32::to_bits)
+                == [0x4000_0000, 0x3e80_0000, 0]
+        }));
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2975,6 +3270,9 @@ mod tests {
         GaussianCodebookQ16Record, decode_gaussian_codebook_q16_position_component,
         encode_gaussian_codebook_q16_page, encode_gaussian_codebook_q16_table,
     };
+    use myth_gaussian::stream::codebook_q16_vp8l::{
+        finish_gaussian_codebook_q16_vp8l_resource, plan_gaussian_codebook_q16_vp8l_resource,
+    };
     use myth_gaussian::stream::packed::GaussianStreamPackedLayout;
     use myth_gaussian::stream::{
         GaussianRegion, GaussianRepresentation, GaussianSharedTable, GaussianSpatialIndex,
@@ -2982,6 +3280,10 @@ mod tests {
         GaussianStreamProfile, GaussianStreamResource, GaussianStreamSpan, GaussianStreamSpanId,
     };
     use uuid::Uuid;
+
+    const FC_CODEBOOK_Q16_VP8L: &[u8] = include_bytes!(
+        "../../../tests/fixtures/mgs-1.0-fc/loose/resources/020-adaptive-fine-codebook.vp8l"
+    );
 
     struct Fixture {
         stream: GaussianStream,
@@ -3001,6 +3303,124 @@ mod tests {
 
     fn digest(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn codebook_q16_vp8l_fixture(degree: u8) -> (Vec<u8>, Vec<u8>) {
+        let records = (0..5_u16)
+            .map(|index| {
+                GaussianCodebookQ16Record::new(
+                    [index * 17, 65_535 - index, index * 1_003],
+                    [index as u8, 255 - index as u8, 41],
+                    [17, index as u8, 230],
+                    (index % 4) as u8,
+                    [3, 127, index as u8],
+                    if index == 4 { 255 } else { (index * 63) as u8 },
+                    (degree != 0).then_some(index * 9_001),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let canonical = encode_gaussian_codebook_q16_page(
+            degree,
+            [-1.0, -0.5, 0.0],
+            [0.25, 1.0, 2.0],
+            &records,
+        )
+        .unwrap();
+        let plan =
+            plan_gaussian_codebook_q16_vp8l_resource(&canonical, records.len() as u32, degree)
+                .unwrap();
+        let streams = plan
+            .planes()
+            .iter()
+            .map(|plane| {
+                let mut encoded = Vec::new();
+                image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
+                    .encode(
+                        plane.rgba(),
+                        plane.width(),
+                        plane.height(),
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .unwrap();
+                encoded
+            })
+            .collect::<Vec<_>>();
+        let encoded = finish_gaussian_codebook_q16_vp8l_resource(&plan, &streams).unwrap();
+        (canonical, encoded)
+    }
+
+    #[test]
+    fn codebook_q16_vp8l_runtime_restores_canonical_pages_exactly() {
+        for degree in [0, 3] {
+            let (canonical, encoded) = codebook_q16_vp8l_fixture(degree);
+            let decoded = decode_codebook_q16_vp8l_v1(
+                &encoded,
+                canonical.len() as u64,
+                CodebookQ16Vp8lExpectation {
+                    splat_count: 5,
+                    sh_degree: degree,
+                },
+                GaussianStreamResourceId::new(7),
+            )
+            .unwrap();
+            assert_eq!(decoded, canonical);
+        }
+    }
+
+    #[test]
+    fn mgs_fc_codebook_q16_vp8l_restores_canonical_bytes_and_positions() {
+        let canonical = mgs_fc_codebook_q16_canonical_page();
+        let decoded = decode_codebook_q16_vp8l_v1(
+            FC_CODEBOOK_Q16_VP8L,
+            canonical.len() as u64,
+            CodebookQ16Vp8lExpectation {
+                splat_count: 64,
+                sh_degree: 1,
+            },
+            GaussianStreamResourceId::new(2),
+        )
+        .expect("the checked-in FC VP8L Resource must decode on Native");
+        assert_eq!(decoded, canonical);
+        let page =
+            myth_gaussian::stream::codebook_q16::parse_gaussian_codebook_q16_page(&decoded, 64, 1)
+                .unwrap();
+        assert!(page.decode_records().unwrap().iter().all(|record| {
+            page.decode_position_codes_f32(record.position_codes())
+                .map(f32::to_bits)
+                == [0x4000_0000, 0x3e80_0000, 0]
+        }));
+    }
+
+    #[test]
+    fn codebook_q16_vp8l_runtime_rejects_manifest_and_envelope_mismatches() {
+        let (canonical, encoded) = codebook_q16_vp8l_fixture(0);
+        assert!(
+            decode_codebook_q16_vp8l_v1(
+                &encoded,
+                canonical.len() as u64,
+                CodebookQ16Vp8lExpectation {
+                    splat_count: 4,
+                    sh_degree: 0,
+                },
+                GaussianStreamResourceId::new(7),
+            )
+            .is_err()
+        );
+        let mut trailing = encoded;
+        trailing.push(0);
+        assert!(
+            decode_codebook_q16_vp8l_v1(
+                &trailing,
+                canonical.len() as u64,
+                CodebookQ16Vp8lExpectation {
+                    splat_count: 5,
+                    sh_degree: 0,
+                },
+                GaussianStreamResourceId::new(7),
+            )
+            .is_err()
+        );
     }
 
     fn adaptive_fixture() -> Fixture {

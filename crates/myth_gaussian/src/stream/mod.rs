@@ -7,6 +7,7 @@
 
 pub mod block_q16;
 pub mod codebook_q16;
+pub mod codebook_q16_vp8l;
 pub mod packed;
 pub mod quaternion;
 pub mod selection;
@@ -23,8 +24,8 @@ use serde::{Deserialize, Serialize};
 pub const GAUSSIAN_STREAM_KIND: &str = "myth.gaussian-stream";
 /// Current experimental MGS schema generation emitted by writers.
 ///
-/// Schema 0.7 requires per-Representation finite-support bounds.
-pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.7";
+/// Schema 0.8 adds the specialized Codebook-Q16 VP8L ResourceEncoding.
+pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.8";
 /// Recommended suffix while the stream schema remains experimental.
 pub const GAUSSIAN_STREAM_FILE_SUFFIX: &str = ".myth-gaussian-stream.json";
 /// Stable spelling profile for canonical Manifest binary32 values.
@@ -433,9 +434,10 @@ impl GaussianStreamProfile {
 
 /// Transport encoding of one immutable physical resource.
 ///
-/// This is deliberately independent of page and table codecs. Packed MGS
-/// binds the encoded bytes to a byte range; consumers verify those bytes
-/// before decoding the resource.
+/// This is a separate physical layer from page and table codecs. Individual
+/// registered encodings may restrict which canonical payload they can wrap.
+/// Packed MGS binds the encoded bytes to a byte range; consumers verify those
+/// bytes before decoding the resource.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianStreamResourceEncoding {
     /// Resource bytes are already the bytes consumed by the page/table codec.
@@ -445,6 +447,10 @@ pub enum GaussianStreamResourceEncoding {
     /// One independent, dictionary-free Zstandard frame.
     #[serde(rename = "zstd-frame-v1")]
     ZstdFrameV1,
+    /// One exact, independently decodable Codebook-Q16 Page envelope whose
+    /// canonical point planes are stored as simple lossless VP8L images.
+    #[serde(rename = "codebook-q16-vp8l-v1")]
+    CodebookQ16Vp8lV1,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -508,6 +514,28 @@ impl GaussianStreamResource {
         Ok(value)
     }
 
+    /// Creates one independently encoded Codebook-Q16 VP8L Page Resource.
+    ///
+    /// The stored bytes are integrity-bound by `sha256`; `decoded_byte_length`
+    /// is the exact canonical `myth-codebook-q16-v1` Page byte length restored
+    /// by the Resource decoder.
+    pub fn codebook_q16_vp8l_v1(
+        uri: impl Into<String>,
+        byte_length: u64,
+        sha256: impl Into<String>,
+        decoded_byte_length: u64,
+    ) -> Result<Self, GaussianStreamError> {
+        let value = Self {
+            uri: uri.into(),
+            byte_length,
+            sha256: sha256.into(),
+            encoding: GaussianStreamResourceEncoding::CodebookQ16Vp8lV1,
+            decoded_byte_length: Some(decoded_byte_length),
+        };
+        value.validate("/")?;
+        Ok(value)
+    }
+
     #[must_use]
     pub fn uri(&self) -> &str {
         &self.uri
@@ -555,11 +583,18 @@ impl GaussianStreamResource {
                     "identity resources must omit decodedByteLength",
                 );
             }
-            (GaussianStreamResourceEncoding::ZstdFrameV1, Some(length))
-                if length != 0
-                    && length <= GAUSSIAN_STREAM_MAX_RESOURCE_BYTES
-                    && self.byte_length < length => {}
-            (GaussianStreamResourceEncoding::ZstdFrameV1, Some(_)) => {
+            (
+                GaussianStreamResourceEncoding::ZstdFrameV1
+                | GaussianStreamResourceEncoding::CodebookQ16Vp8lV1,
+                Some(length),
+            ) if length != 0
+                && length <= GAUSSIAN_STREAM_MAX_RESOURCE_BYTES
+                && self.byte_length < length => {}
+            (
+                GaussianStreamResourceEncoding::ZstdFrameV1
+                | GaussianStreamResourceEncoding::CodebookQ16Vp8lV1,
+                Some(_),
+            ) => {
                 return limit(
                     format!("{pointer}/decodedByteLength"),
                     format!(
@@ -568,10 +603,14 @@ impl GaussianStreamResource {
                     ),
                 );
             }
-            (GaussianStreamResourceEncoding::ZstdFrameV1, None) => {
+            (
+                GaussianStreamResourceEncoding::ZstdFrameV1
+                | GaussianStreamResourceEncoding::CodebookQ16Vp8lV1,
+                None,
+            ) => {
                 return invalid(
                     format!("{pointer}/decodedByteLength"),
-                    "zstd-frame-v1 resources require decodedByteLength",
+                    "compressed resources require decodedByteLength",
                 );
             }
         }
@@ -1683,6 +1722,12 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
             &format!("{pointer}/payload/coefficients"),
             "resource",
         )?;
+        if resource.encoding() == GaussianStreamResourceEncoding::CodebookQ16Vp8lV1 {
+            return format_mismatch(
+                format!("{pointer}/payload/coefficients"),
+                "codebook-q16-vp8l-v1 may encode only myth-codebook-q16-v1 Page geometry",
+            );
+        }
         let expected_length = match table.codec() {
             GaussianSharedTableCodec::MythShF16V1 => {
                 if table.entry_count == 0 {
@@ -1786,6 +1831,14 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
                 })?
             }
         };
+        if geometry.encoding() == GaussianStreamResourceEncoding::CodebookQ16Vp8lV1
+            && page.codec() != GaussianStreamPageCodec::MythCodebookQ16V1
+        {
+            return format_mismatch(
+                format!("{pointer}/payload/geometry"),
+                "codebook-q16-vp8l-v1 requires myth-codebook-q16-v1 Page geometry",
+            );
+        }
         if geometry.decoded_byte_length() != expected_geometry_length {
             return format_mismatch(
                 format!("{pointer}/geometry"),
@@ -1844,6 +1897,12 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
                     &format!("{pointer}/payload/shAddressing/indices"),
                     "resource",
                 )?;
+                if indices.encoding() == GaussianStreamResourceEncoding::CodebookQ16Vp8lV1 {
+                    return format_mismatch(
+                        format!("{pointer}/payload/shAddressing/indices"),
+                        "codebook-q16-vp8l-v1 may encode only myth-codebook-q16-v1 Page geometry",
+                    );
+                }
                 let expected_indices_length = u64::from(page.splat_count) * 4;
                 if indices.decoded_byte_length() != expected_indices_length {
                     return format_mismatch(
@@ -2788,10 +2847,10 @@ mod tests {
     }
 
     #[test]
-    fn schema_06_is_explicitly_unsupported() {
+    fn schema_07_is_explicitly_unsupported() {
         let canonical = shared_page_stream().to_json_pretty().unwrap();
         let mut legacy: serde_json::Value = serde_json::from_str(&canonical).unwrap();
-        legacy["schemaVersion"] = serde_json::json!("0.6");
+        legacy["schemaVersion"] = serde_json::json!("0.7");
         let error = parse_gaussian_stream(serde_json::to_vec(&legacy).unwrap().as_slice())
             .expect_err("pre-1.0 schemas are not a compatibility contract");
         assert_eq!(error.code(), GaussianStreamErrorCode::UnsupportedVersion);
@@ -2812,7 +2871,7 @@ mod tests {
                 .unwrap()
                 .as_slice(),
         )
-        .expect_err("schema 0.7 must require Representation bounds");
+        .expect_err("schema 0.8 must require Representation bounds");
         assert_eq!(error.code(), GaussianStreamErrorCode::InvalidJson);
 
         let mut outside = shared_page_stream();
@@ -2982,6 +3041,110 @@ mod tests {
     }
 
     #[test]
+    fn codebook_q16_vp8l_resource_is_geometry_only_and_canonical() {
+        let resource = GaussianStreamResource::codebook_q16_vp8l_v1(
+            "pages/codebook.vp8l",
+            100,
+            digest('d'),
+            121,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&resource).unwrap(),
+            serde_json::json!({
+                "uri": "pages/codebook.vp8l",
+                "byteLength": 100,
+                "sha256": digest('d'),
+                "encoding": "codebook-q16-vp8l-v1",
+                "decodedByteLength": 121
+            })
+        );
+
+        let mut valid: serde_json::Value =
+            serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
+        valid["resources"] = serde_json::json!([
+            {
+                "uri": "pages/codebook.vp8l",
+                "byteLength": 100,
+                "sha256": digest('d'),
+                "encoding": "codebook-q16-vp8l-v1",
+                "decodedByteLength": 121
+            },
+            {
+                "uri": "tables/codebook.bin",
+                "byteLength": 3108,
+                "sha256": digest('e')
+            }
+        ]);
+        valid["sharedTables"] = serde_json::json!([{
+            "entryCount": 4,
+            "payload": {
+                "codec": "myth-codebook-q16-v1",
+                "coefficients": 1
+            }
+        }]);
+        valid["pages"] = serde_json::json!([{
+            "splatCount": 4,
+            "payload": {
+                "codec": "myth-codebook-q16-v1",
+                "geometry": 0,
+                "sharedTable": 0
+            }
+        }]);
+        parse_gaussian_stream(serde_json::to_vec(&valid).unwrap().as_slice())
+            .expect("one VP8L Resource may encode one Codebook-Q16 Page geometry");
+
+        let mut shared_resource = valid.clone();
+        let duplicate_page = shared_resource["pages"][0].clone();
+        shared_resource["pages"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate_page);
+        let error = parse_gaussian_stream(serde_json::to_vec(&shared_resource).unwrap().as_slice())
+            .expect_err("one VP8L Resource must not be shared by multiple Pages");
+        assert_eq!(error.code(), GaussianStreamErrorCode::DuplicateId);
+        assert_eq!(error.pointer(), "/pages/1/payload/geometry");
+
+        let mut table_encoded = valid.clone();
+        table_encoded["resources"][0] = serde_json::json!({
+            "uri": "pages/codebook.bin",
+            "byteLength": 121,
+            "sha256": digest('d')
+        });
+        table_encoded["resources"][1] = serde_json::json!({
+            "uri": "tables/codebook.vp8l",
+            "byteLength": 100,
+            "sha256": digest('e'),
+            "encoding": "codebook-q16-vp8l-v1",
+            "decodedByteLength": 3108
+        });
+        let error = parse_gaussian_stream(serde_json::to_vec(&table_encoded).unwrap().as_slice())
+            .expect_err("VP8L ResourceEncoding must not bind a shared table");
+        assert_eq!(error.code(), GaussianStreamErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/sharedTables/0/payload/coefficients");
+
+        let mut packed_geometry: serde_json::Value =
+            serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
+        packed_geometry["resources"][0]["byteLength"] = serde_json::json!(80);
+        packed_geometry["resources"][0]["encoding"] = serde_json::json!("codebook-q16-vp8l-v1");
+        packed_geometry["resources"][0]["decodedByteLength"] = serde_json::json!(96);
+        let error = parse_gaussian_stream(serde_json::to_vec(&packed_geometry).unwrap().as_slice())
+            .expect_err("VP8L ResourceEncoding must not bind Packed Page geometry");
+        assert_eq!(error.code(), GaussianStreamErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/pages/0/payload/geometry");
+
+        let mut indices: serde_json::Value =
+            serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
+        indices["resources"][1]["byteLength"] = serde_json::json!(8);
+        indices["resources"][1]["encoding"] = serde_json::json!("codebook-q16-vp8l-v1");
+        indices["resources"][1]["decodedByteLength"] = serde_json::json!(16);
+        let error = parse_gaussian_stream(serde_json::to_vec(&indices).unwrap().as_slice())
+            .expect_err("VP8L ResourceEncoding must not bind SH indices");
+        assert_eq!(error.code(), GaussianStreamErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/pages/0/payload/shAddressing/indices");
+    }
+
+    #[test]
     fn block_q16_manifest_enforces_exact_geometry_length_and_myth_table() {
         let mut document: serde_json::Value =
             serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
@@ -3080,7 +3243,7 @@ mod tests {
         assert_eq!(error.code(), GaussianStreamErrorCode::UnsupportedVersion);
 
         let mut future_version: serde_json::Value = serde_json::from_str(&canonical).unwrap();
-        future_version["schemaVersion"] = serde_json::json!("0.8");
+        future_version["schemaVersion"] = serde_json::json!("0.9");
         let error = parse_gaussian_stream(serde_json::to_vec(&future_version).unwrap().as_slice())
             .expect_err("future versions must fail before schema interpretation");
         assert_eq!(error.code(), GaussianStreamErrorCode::UnsupportedVersion);

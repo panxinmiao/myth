@@ -1,10 +1,10 @@
 # MGS current-preview conformance vector
 
-`mgs-1.0-fc-codecs-v2` is the compact development conformance vector for the
-current MGS `0.7` candidate. It is generated entirely by Myth code under the
+`mgs-1.0-fc-codecs-v3` is the compact development conformance vector for the
+current MGS `0.8` candidate. It is generated entirely by Myth code under the
 repository's MIT/Apache-2.0 license; it contains no third-party scene data.
 
-The checked-in manifest carries the exact current `schemaVersion: "0.7"` wire
+The checked-in manifest carries the exact current `schemaVersion: "0.8"` wire
 value and required per-Representation finite-support bounds. MGS has not been
 frozen or released: this vector is replaced when the pre-release schema
 changes, and it does not create a backward-compatibility promise for older
@@ -12,7 +12,7 @@ development artifacts.
 
 ## Coverage
 
-One four-splat logical asset deliberately crosses the important contracts
+One 67-splat logical asset deliberately crosses the important contracts
 without multiplying fixtures:
 
 | Contract | Covered values |
@@ -20,15 +20,16 @@ without multiplying fixtures:
 | Page codec | `myth-packed-v1`, `myth-block-position-q16-v1`, `myth-codebook-q16-v1` |
 | SharedTable codec | `myth-sh-f16-v1`, `myth-codebook-q16-v1` |
 | SH addressing | Indexed Packed Page and direct block-Q16 Page |
-| Resource encoding | `identity` geometry, plus `zstd-frame-v1` SharedTables |
+| Resource encoding | `identity` Packed/block geometry, `codebook-q16-vp8l-v1` Codebook geometry, and `zstd-frame-v1` SharedTables |
 | Transport | Loose directory, Packed `.mgs` |
 | Residency | One always-resident Region; one adaptive Region with LOD0 and LOD1 |
 | Spatial structure | One adaptive Region indexed by one root node |
 
-The adaptive Region contains a two-splat block-Q16 LOD0 and a one-splat
-codebook-Q16 LOD1. The always-resident Region contains one Packed splat.
-Consequently complete decode visits three physical Pages and four physical
-splats, while the finest active scene selection contains three splats.
+The adaptive Region contains a 64-splat Codebook-Q16 LOD0 stored in one exact
+VP8L envelope and a two-splat block-Q16 LOD1. The always-resident Region
+contains one Packed splat. Consequently complete decode visits three physical
+Pages and 67 physical splats, while the finest active scene selection contains
+65 splats.
 
 All Resource URIs are ASCII and are unique under ASCII case folding, matching
 the current preview's cross-platform URI contract. The global total of logical
@@ -36,12 +37,16 @@ Representation splats is bounded by `u32::MAX` for native/WASM parity. That is
 a schema limit contract rather than a reason to add a multi-gigabyte binary
 fixture.
 
-All three geometry Pages and the Packed Page's four-byte SH index Resource are
-identity-encoded so the lightweight Native/WASM matrix can execute every Page
-decoder and both SH-addressing modes without bringing a Zstandard decoder into
-the schema crate. The block-Q16 Page retains direct addressing. The two
-compressed SharedTables are decoded both by the complete cooker validation and
-by the asset runtime in the Node/WASM matrix.
+The Packed and block-Q16 geometry Pages and the Packed Page's four-byte SH
+index Resource are identity-encoded. The Codebook-Q16 Page uses one real
+`codebook-q16-vp8l-v1` Resource: 266 stored bytes restore a 1,216-byte canonical
+Page. The target-independent Native/WASM schema matrix verifies its complete
+envelope, RIFF framing, dimensions, Loose/Packed byte identity, and digest
+without adding an image decoder to the schema crate. `myth_assets` separately
+decodes this exact checked-in Resource on Native and Node/WASM, compares every
+canonical Page byte, and verifies the reconstructed position bits. The two
+Zstandard SharedTables are decoded by complete cooker validation and by the
+asset runtime Node/WASM matrix. The block-Q16 Page retains direct addressing.
 
 The adjacent
 [`mgs-support-reference-v1.json`](../mgs-support-reference-v1.json) vector
@@ -66,18 +71,20 @@ Top-level identities:
 
 | Object | SHA-256 |
 | --- | --- |
-| `index.json` | `e37441eec96bcd5437390e297e76220259e22ae21a2250927d3109c479f9c649` |
-| `scene.mgs` | `b0beb0537c04cfdf0c9fcf7dc87b26f784a4375a4ed700eedd2ead074e521c68` |
-| Packed metadata index | `200966307d2be9ff662ca5164b89a2b5583fbc5eaf73b5d76487dc894048d00a` |
-| Canonical Loose manifest | `481e915a36236ce5d75c7bcc50caea57bf781df9808a2755718fc5c88f47d15b` |
+| `index.json` | `4a192117453758cc5c137d79b70fc75412b0fae37b5639fa32522227bf934a62` |
+| `scene.mgs` | `992ee9b5faf6042d48dac818f81bc650f662e4d951d0039931f13846f3d47b44` |
+| Packed metadata index | `9186952fb9ad3be61d8ce5f6bee32c0d86e0bdc2609a5948ca7d450e0148e74f` |
+| Canonical Loose manifest | `6dae614f671bd3037df3811de1c6b874411bcd096c62162b561a7e2ae538c879` |
 
 The integration verifier independently pins both `index.json` and
 `scene.mgs`, validates every file listed by the index, performs complete
 Resource and CPU decode validation through both transports, verifies the
 indexed and direct SH-addressing Resources, and compares the decoded position
 summary. Its one negative check mutates a Packed payload in a temporary file
-and proves that the SHA-256 integrity boundary rejects it. Invalid binary
-fixtures are not stored in the repository.
+and proves that the SHA-256 integrity boundary rejects it. Envelope and runtime
+tests additionally reject malformed headers, RIFFs, dimensions, decoded
+lengths, effective alpha contracts, and nonzero padding alpha. Invalid binary
+fixtures are synthesized in tests rather than stored in the repository.
 
 ## Reader verification
 
@@ -110,7 +117,7 @@ focused writer-side conformance gates:
 
 ```powershell
 cargo run -p myth_gaussian_cook --example generate_mgs_conformance -- `
-  target/mgs-1.0-fc-v2-reproduction
+  target/mgs-1.0-fc-v3-reproduction
 cargo test -p myth_gaussian_cook --test mgs_1_0_fc_conformance
 cargo test -p myth_gaussian_cook --test mgs_support_reference_conformance
 ```

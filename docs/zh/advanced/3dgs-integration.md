@@ -218,10 +218,17 @@ strategy、viewport 与 workset limit；用不同 strategy 比较，测量的是
 
 对于新的发布管线，MGS 是 Myth 格式无关的原生 streaming contract。Camera planner 只消费 Region 与 Representation，不依赖 SOG 文件组织；Loose/Packed MGS 共用同一逻辑 manifest 与 Page decoder。标准 renderer 会自动提交 non-blocking/coalesced demand，在切换期间保留旧的 ready selection，并与静态及 Streamed SOG 资产共用同一 per-view workset budget。
 
-Schema 0.7 要求每个 Representation 提供完整有限支撑边界。它与空间局部的 Page
+Schema 0.8 要求每个 Representation 提供完整有限支撑边界。它与空间局部的 Page
 结合后，近景镜头可以在 preprocess 与 sort 之前拒绝无关 Representation。MGS 的
 额外元数据必须通过选择性工作、LOD、可 Range 寻址传输与有界驻留体现价值；仅把
 source-order Page 套进 manifest 并不会自动带来这种性能收益。
+
+Schema 0.8 还注册了只用于单个 Codebook-Q16 Page geometry Resource 的
+`codebook-q16-vp8l-v1`。Loose/Packed loader 会验证 stored length 与 digest，
+解码 Page-local VP8L envelope，并在进入既有 Codebook parser 前恢复 exact
+canonical Page；GPU layout 与稳态渲染路径因此不变。VP8L 是第一种经 corpus
+验证的专用 encoding，不是 MGS 永久唯一的压缩方案；未来 encoding 必须保留
+Page/Range 粒度，并通过相同的 Native/WASM 体积、decode 时间与峰值 memory 门槛。
 
 ### 源格式图像等价门禁
 

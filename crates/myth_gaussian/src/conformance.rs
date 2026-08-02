@@ -22,6 +22,7 @@ use crate::stream::codebook_q16::{
     decode_gaussian_codebook_q16_position_component, encode_gaussian_codebook_q16_page,
     parse_gaussian_codebook_q16_page,
 };
+use crate::stream::codebook_q16_vp8l::parse_gaussian_codebook_q16_vp8l_resource;
 use crate::stream::packed::{
     GAUSSIAN_STREAM_PACKED_HEADER_BYTES, parse_gaussian_stream_packed_header,
     parse_gaussian_stream_packed_index,
@@ -37,8 +38,8 @@ use crate::stream::{
     parse_gaussian_stream_canonical,
 };
 
-/// Public identity of the compact MGS FC structure/codec vector.
-pub const MGS_FC_CODEC_VECTOR_V2: &str = "mgs-1.0-fc-codecs-v2";
+/// Public identity of the compact MGS FC structure/codec/resource vector.
+pub const MGS_FC_CODEC_VECTOR_V3: &str = "mgs-1.0-fc-codecs-v3";
 /// Public identity of the first MGS reference-math vector.
 pub const MGS_SUPPORT_REFERENCE_VECTOR_V1: &str = "mgs-support-reference-v1";
 /// Canonical finite-binary32 JSON spelling profile used by MGS v1 manifests.
@@ -55,13 +56,11 @@ const MAX_SUPPORT_QUATERNION_CASES: usize = 16;
 const MAX_CANONICAL_JSON_CASES: usize = 32;
 const FC_INDEX_KIND: &str = "myth.mgs.conformance-index";
 const FC_INDEX_SCHEMA_VERSION: &str = "0.1";
-const FC_INDEX_SCOPE: &str = "structure-codec-container";
+const FC_INDEX_SCOPE: &str = "structure-codec-resource-container";
 const SUPPORT_VECTOR_KIND: &str = "myth.mgs.support-reference-vector";
 const SUPPORT_VECTOR_SCHEMA_VERSION: &str = "1.0";
 const FC_MANIFEST_PATH: &str = "loose/scene.myth-gaussian-stream.json";
 const FC_PACKED_PATH: &str = "scene.mgs";
-
-type FcDecodedPage = (String, u32, Vec<[String; 3]>);
 
 /// One caller-owned Loose fixture file, addressed by its conformance-index
 /// path.
@@ -234,7 +233,7 @@ impl Error for GaussianConformanceError {}
 /// `loose_files` contains only Resource payloads. The manifest and Packed
 /// container are passed separately because their canonical paths are fixed by
 /// this vector generation.
-pub fn verify_mgs_fc_codec_vector_v2(
+pub fn verify_mgs_fc_codec_vector_v3(
     index_bytes: &[u8],
     manifest_bytes: &[u8],
     packed_bytes: &[u8],
@@ -274,7 +273,7 @@ pub fn verify_mgs_fc_codec_vector_v2(
     }
     if index.kind != FC_INDEX_KIND
         || index.schema_version != FC_INDEX_SCHEMA_VERSION
-        || index.vector_id != MGS_FC_CODEC_VECTOR_V2
+        || index.vector_id != MGS_FC_CODEC_VECTOR_V3
         || index.scope != FC_INDEX_SCOPE
     {
         return Err(invalid("unsupported FC structure/codec vector header"));
@@ -383,11 +382,11 @@ pub fn verify_mgs_fc_codec_vector_v2(
         }
     }
 
-    let decoded_pages = decode_fc_page_positions(&loose_stream, loose_files)?;
-    if decoded_pages.len() as u32 != index.decode.page_count
-        || decoded_pages
+    if loose_stream.pages().len() as u32 != index.decode.page_count
+        || loose_stream
+            .pages()
             .iter()
-            .map(|(_, splats, _)| u64::from(*splats))
+            .map(|page| u64::from(page.splat_count()))
             .sum::<u64>()
             != index.decode.physical_splat_count
     {
@@ -395,17 +394,7 @@ pub fn verify_mgs_fc_codec_vector_v2(
             "FC decoded Page/splat counts differ from the index",
         ));
     }
-    let expected_pages = index
-        .decode
-        .pages
-        .into_iter()
-        .map(|page| (page.codec, page.splat_count, page.position_f32_bits))
-        .collect::<Vec<_>>();
-    if decoded_pages != expected_pages {
-        return Err(invalid(
-            "FC decoded Page positions differ from fixed f32 bit patterns",
-        ));
-    }
+    verify_fc_page_contracts(&loose_stream, loose_files, &index.decode.pages)?;
 
     Ok(GaussianFcCodecValidation {
         vector_sha256: sha256(index_bytes),
@@ -998,94 +987,112 @@ fn verify_canonical_json_f32(
     Ok(())
 }
 
-fn decode_fc_page_positions(
+fn verify_fc_page_contracts(
     stream: &GaussianStream,
     files: &[GaussianConformanceFile<'_>],
-) -> Result<Vec<FcDecodedPage>, GaussianConformanceError> {
-    stream
-        .pages()
-        .iter()
-        .map(|page| {
-            let resource = stream
-                .resource(page.geometry())
-                .ok_or_else(|| invalid("FC Page geometry Resource does not resolve"))?;
-            if resource.encoding() != GaussianStreamResourceEncoding::Identity {
-                return Err(invalid(
-                    "FC cross-target Page geometry must use identity Resources",
-                ));
-            }
-            let path = format!("loose/{}", resource.uri());
-            let bytes = find_file(files, &path)
-                .ok_or_else(|| invalid(format!("FC Page geometry '{path}' was not supplied")))?;
-            let positions = match page.codec() {
-                GaussianStreamPageCodec::MythPackedV1 => {
-                    if bytes.len() != page.splat_count() as usize * 24 {
-                        return Err(invalid("FC Packed Page length is invalid"));
-                    }
-                    bytes
-                        .chunks_exact(24)
-                        .map(|record| {
-                            let quaternion_word =
-                                u32::from_le_bytes(record[12..16].try_into().unwrap());
-                            decode_gaussian_packed_v1_quaternion(quaternion_word).map_err(
-                                |error| invalid(format!("FC Packed quaternion: {error}")),
-                            )?;
-                            Ok(std::array::from_fn(|axis| {
-                                f32::from_le_bytes(
-                                    record[axis * 4..axis * 4 + 4].try_into().unwrap(),
-                                )
-                            }))
-                        })
-                        .collect::<Result<Vec<_>, GaussianConformanceError>>()?
-                }
-                GaussianStreamPageCodec::MythBlockPositionQ16V1 => {
-                    parse_gaussian_block_position_q16_page(bytes, page.splat_count())
-                        .map_err(|error| invalid(format!("FC block-Q16 Page: {error}")))?
-                        .decode_records()
-                        .map_err(|error| invalid(format!("FC block-Q16 records: {error}")))?
-                        .into_iter()
-                        .map(|record| {
-                            decode_gaussian_packed_v1_quaternion(record.packed_tail()[0]).map_err(
-                                |error| invalid(format!("FC block-Q16 quaternion: {error}")),
-                            )?;
-                            Ok(record.position())
-                        })
-                        .collect::<Result<Vec<_>, GaussianConformanceError>>()?
-                }
-                GaussianStreamPageCodec::MythCodebookQ16V1 => {
-                    let encoded = parse_gaussian_codebook_q16_page(
-                        bytes,
-                        page.splat_count(),
-                        stream.profile().sh_degree(),
-                    )
-                    .map_err(|error| invalid(format!("FC codebook-Q16 Page: {error}")))?;
-                    encoded
-                        .decode_records()
-                        .map_err(|error| invalid(format!("FC codebook-Q16 records: {error}")))?
-                        .into_iter()
-                        .map(|record| {
-                            decode_gaussian_codebook_q16_v1_quaternion(
-                                record.quaternion_codes(),
-                                record.quaternion_selector(),
-                            )
-                            .map_err(|error| {
-                                invalid(format!("FC codebook-Q16 quaternion: {error}"))
-                            })?;
-                            Ok(encoded.decode_position_codes_f32(record.position_codes()))
-                        })
-                        .collect::<Result<Vec<_>, GaussianConformanceError>>()?
-                }
-            };
-            Ok((
-                page_codec_name(page.codec()).to_string(),
+    expected_pages: &[FcPageSummary],
+) -> Result<(), GaussianConformanceError> {
+    if stream.pages().len() != expected_pages.len() {
+        return Err(invalid("FC Page summary count differs from the manifest"));
+    }
+    for (page_index, (page, expected)) in stream.pages().iter().zip(expected_pages).enumerate() {
+        if expected.codec != page_codec_name(page.codec())
+            || expected.splat_count != page.splat_count()
+            || expected.position_f32_bits.len() != page.splat_count() as usize
+        {
+            return Err(invalid(format!(
+                "FC Page {page_index} summary metadata differs from the manifest"
+            )));
+        }
+        let resource = stream
+            .resource(page.geometry())
+            .ok_or_else(|| invalid("FC Page geometry Resource does not resolve"))?;
+        let path = format!("loose/{}", resource.uri());
+        let bytes = find_file(files, &path)
+            .ok_or_else(|| invalid(format!("FC Page geometry '{path}' was not supplied")))?;
+        if resource.encoding() == GaussianStreamResourceEncoding::CodebookQ16Vp8lV1 {
+            parse_gaussian_codebook_q16_vp8l_resource(
+                bytes,
+                resource.decoded_byte_length(),
                 page.splat_count(),
-                positions
+                stream.profile().sh_degree(),
+            )
+            .map_err(|error| invalid(format!("FC Codebook-Q16 VP8L envelope: {error}")))?;
+            // This target-independent crate deliberately has no image decoder.
+            // Native/WASM myth_assets tests decode this exact checked-in
+            // Resource, reconstruct the canonical Page, and compare its bytes.
+            continue;
+        }
+        if resource.encoding() != GaussianStreamResourceEncoding::Identity {
+            return Err(invalid(
+                "FC Page geometry must use identity or codebook-q16-vp8l-v1",
+            ));
+        }
+        let positions = match page.codec() {
+            GaussianStreamPageCodec::MythPackedV1 => {
+                if bytes.len() != page.splat_count() as usize * 24 {
+                    return Err(invalid("FC Packed Page length is invalid"));
+                }
+                bytes
+                    .chunks_exact(24)
+                    .map(|record| {
+                        let quaternion_word =
+                            u32::from_le_bytes(record[12..16].try_into().unwrap());
+                        decode_gaussian_packed_v1_quaternion(quaternion_word)
+                            .map_err(|error| invalid(format!("FC Packed quaternion: {error}")))?;
+                        Ok(std::array::from_fn(|axis| {
+                            f32::from_le_bytes(record[axis * 4..axis * 4 + 4].try_into().unwrap())
+                        }))
+                    })
+                    .collect::<Result<Vec<_>, GaussianConformanceError>>()?
+            }
+            GaussianStreamPageCodec::MythBlockPositionQ16V1 => {
+                parse_gaussian_block_position_q16_page(bytes, page.splat_count())
+                    .map_err(|error| invalid(format!("FC block-Q16 Page: {error}")))?
+                    .decode_records()
+                    .map_err(|error| invalid(format!("FC block-Q16 records: {error}")))?
                     .into_iter()
-                    .map(|position| position.map(|value| format!("{:08x}", value.to_bits())))
-                    .collect(),
-            ))
-        })
-        .collect()
+                    .map(|record| {
+                        decode_gaussian_packed_v1_quaternion(record.packed_tail()[0]).map_err(
+                            |error| invalid(format!("FC block-Q16 quaternion: {error}")),
+                        )?;
+                        Ok(record.position())
+                    })
+                    .collect::<Result<Vec<_>, GaussianConformanceError>>()?
+            }
+            GaussianStreamPageCodec::MythCodebookQ16V1 => {
+                let encoded = parse_gaussian_codebook_q16_page(
+                    bytes,
+                    page.splat_count(),
+                    stream.profile().sh_degree(),
+                )
+                .map_err(|error| invalid(format!("FC codebook-Q16 Page: {error}")))?;
+                encoded
+                    .decode_records()
+                    .map_err(|error| invalid(format!("FC codebook-Q16 records: {error}")))?
+                    .into_iter()
+                    .map(|record| {
+                        decode_gaussian_codebook_q16_v1_quaternion(
+                            record.quaternion_codes(),
+                            record.quaternion_selector(),
+                        )
+                        .map_err(|error| invalid(format!("FC codebook-Q16 quaternion: {error}")))?;
+                        Ok(encoded.decode_position_codes_f32(record.position_codes()))
+                    })
+                    .collect::<Result<Vec<_>, GaussianConformanceError>>()?
+            }
+        };
+        let actual = positions
+            .into_iter()
+            .map(|position| position.map(|value| format!("{:08x}", value.to_bits())))
+            .collect::<Vec<_>>();
+        if actual != expected.position_f32_bits {
+            return Err(invalid(format!(
+                "FC Page {page_index} positions differ from fixed f32 bit patterns"
+            )));
+        }
+    }
+    Ok(())
 }
 
 const fn page_codec_name(codec: GaussianStreamPageCodec) -> &'static str {
@@ -1232,7 +1239,7 @@ fn f64_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v2,
+        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v3,
         verify_mgs_support_reference_core_v1,
     };
 
@@ -1249,7 +1256,7 @@ mod tests {
                 .contains("maximum")
         );
         assert!(
-            verify_mgs_fc_codec_vector_v2(&[], &[], &oversized, &[])
+            verify_mgs_fc_codec_vector_v3(&[], &[], &oversized, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("Packed container")

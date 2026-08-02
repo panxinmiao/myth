@@ -40,17 +40,20 @@ flowchart TB
   `MythPackedV1`, storing compact geometry and appearance data for the asset's
   actual SH degree.
 - Static and streamed SOG use `CodebookQ16`, preserving the sharing relationships between quantized attributes, codebooks, and SH palettes.
-- MGS `0.7` uses strict codec-tagged Page payloads and requires conservative
+- MGS `0.8` uses strict codec-tagged Page payloads and requires conservative
   finite-support bounds on every Representation. Those bounds let the runtime
   cull the selected LOD instead of retaining a Region-wide union. `myth-packed-v1` maps
   directly to `MythPackedV1`; `myth-block-position-q16-v1` is selected per
   Myth-native LOD Page with `myth-packed-v1` fallback and decodes to that same
   runtime layout; `myth-codebook-q16-v1` Page and table payloads decode to
   `CodebookQ16`.
-  Page codec, optional lossless Resource zstd, and Loose/Packed transport are
-  independent contracts.
-- MGS remains a pre-release current-schema-only format. The runtime does not
-  migrate older preview revisions; assets must be recooked when the schema changes.
+  Page codec, lossless Resource encoding, and Loose/Packed transport are
+  independent contracts. `codebook-q16-vp8l-v1` is a Page-local physical
+  encoding: the loader restores the exact canonical Codebook-Q16 Page before
+  the existing parser runs, so runtime Page and GPU layouts do not change.
+- MGS remains a pre-release current-schema-only format. The runtime accepts
+  only `0.8`; it does not migrate `0.7` or any older preview revision. Assets
+  must be recooked when the schema changes.
 - Expanded `GaussianCloud` is a CPU-only reference DTO and never enters the runtime page model directly. `GaussianCloud::try_pack_myth_packed_v1()` is the explicit adapter for existing covariance data; it decomposes covariance and quantizes the result. New programmatic producers should build `MythPackedV1` directly with `GaussianPackedV1Builder`.
 
 The normal loading path does not construct fully expanded data and then recompress it. `GaussianAsset::expand_for_reference()` substantially increases CPU memory use and is intended only for export, debugging, or conformance validation.
@@ -62,6 +65,12 @@ not endorsed by PlayCanvas. SplatTransform's
 [MIT license](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE)
 does not license converted scene content; asset licensing remains an
 independent Package and deployment concern.
+
+VP8L is the first specialized MGS ResourceEncoding promoted by the SOG/Coffee
+corpus evidence, not a permanent choice of WebP as Myth's only compressor.
+Future MGS-native encodings remain possible, but must preserve independent
+Page/Range access and pass the same Native/WASM size, decode-time, peak-memory,
+and deterministic-authoring gates.
 
 A page is a transfer unit between the CPU asset and GPU source residency, not an independent transparency layer. Small static assets that fit device limits may merge physical residency units to preserve a low-overhead fast path.
 

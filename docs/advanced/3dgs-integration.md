@@ -230,12 +230,21 @@ submits non-blocking, coalesced demands, retains the previous ready selection
 during transition, and applies the same per-view workset budget used by static
 and Streamed SOG assets.
 
-Schema 0.7 requires finite-support bounds for every Representation. Combined
+Schema 0.8 requires finite-support bounds for every Representation. Combined
 with spatially coherent Pages, this lets a close camera reject unrelated
 Representations before preprocess and sort. MGS therefore earns its additional
 metadata through selective work, LOD, range-addressable transport, and bounded
 residency; wrapping source-order Pages in a manifest alone provides none of
 that performance value.
+
+Schema 0.8 also registers `codebook-q16-vp8l-v1` for one Codebook-Q16 Page
+geometry Resource. Loose and Packed loaders verify the stored length and digest,
+decode the Page-local VP8L envelope, and reconstruct the exact canonical Page
+before the existing Codebook parser. The GPU layout and steady-state render
+path are therefore unchanged. VP8L is the first corpus-proven specialized
+encoding, not MGS's permanent only compression option; future encodings must
+preserve Page/Range granularity and pass the same Native/WASM size, decode-time,
+and peak-memory gates.
 
 ### Source-equivalence image gate
 
