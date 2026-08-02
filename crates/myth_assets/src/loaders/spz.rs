@@ -99,6 +99,22 @@ impl SpzUntaggedSourceFrame {
     }
 }
 
+/// Coordinate-system declaration carried by an SPZ v4 source.
+///
+/// This records what the file declares, independently of the
+/// [`SpzUntaggedSourceFrame`] compatibility policy used to decode it. Offline
+/// consumers can therefore inspect a source before deciding whether an
+/// untagged-frame policy is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpzCoordinateDeclaration {
+    /// The file has no Adobe coordinate-system extension, or the extension is
+    /// present with the `UNSPECIFIED` value (`0`).
+    Untagged,
+    /// The file declares a concrete Adobe coordinate-system value in
+    /// `1..=16`.
+    Tagged(u32),
+}
+
 /// Options for decoding SPZ v4 assets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SpzLoadOptions {
@@ -118,6 +134,7 @@ pub struct GaussianSpzV4Info {
     splat_count: usize,
     encoded_sh_degree: u32,
     sh_degree: u32,
+    coordinate_declaration: SpzCoordinateDeclaration,
     settings: GaussianAssetSettings,
 }
 
@@ -162,6 +179,18 @@ impl GaussianSpzV4Info {
     #[must_use]
     pub const fn sh_coefficient_count(self) -> usize {
         coeff_count_for_degree(self.sh_degree)
+    }
+
+    /// Coordinate-system declaration read from the SPZ source.
+    ///
+    /// This is [`SpzCoordinateDeclaration::Untagged`] both when the Adobe
+    /// coordinate-system extension is absent and when it contains the
+    /// `UNSPECIFIED` value (`0`). It is not affected by the load options used
+    /// during inspection.
+    #[inline]
+    #[must_use]
+    pub const fn coordinate_declaration(self) -> SpzCoordinateDeclaration {
+        self.coordinate_declaration
     }
 
     /// Exact source-to-render-local basis used after SPZ coordinate conversion.
@@ -1088,6 +1117,10 @@ fn parse_spz_v4_layout<R: Read + Seek>(
     } else {
         None
     };
+    let coordinate_declaration = tagged_storage_coord.map_or(
+        SpzCoordinateDeclaration::Untagged,
+        SpzCoordinateDeclaration::Tagged,
+    );
     let storage_coord = tagged_storage_coord
         .unwrap_or_else(|| options.untagged_source_frame.storage_coordinate_system());
     let converter = CoordinateConverter::from_to(storage_coord, COORD_RDF)?;
@@ -1102,6 +1135,7 @@ fn parse_spz_v4_layout<R: Read + Seek>(
         splat_count: header.num_points,
         encoded_sh_degree: header.sh_degree,
         sh_degree: header.sh_degree.min(MAX_SH_DEGREE),
+        coordinate_declaration,
         settings,
     };
     Ok(SpzV4Layout {
@@ -1816,6 +1850,45 @@ mod tests {
     }
 
     #[test]
+    fn inspection_reports_source_coordinate_declaration_before_fallback() {
+        let raw_rdf_options = SpzLoadOptions {
+            untagged_source_frame: SpzUntaggedSourceFrame::SplatTransformRawRdf,
+        };
+
+        let untagged = make_spz_v4(1, 0, None, base_streams([0; 3]));
+        assert_eq!(
+            inspect_gaussian_spz_v4(Cursor::new(&untagged))
+                .unwrap()
+                .coordinate_declaration(),
+            SpzCoordinateDeclaration::Untagged
+        );
+        assert_eq!(
+            inspect_gaussian_spz_v4_with_options(Cursor::new(&untagged), raw_rdf_options)
+                .unwrap()
+                .coordinate_declaration(),
+            SpzCoordinateDeclaration::Untagged
+        );
+
+        let unspecified = make_spz_v4(1, 0, Some(0), base_streams([0; 3]));
+        assert_eq!(
+            inspect_gaussian_spz_v4(Cursor::new(unspecified))
+                .unwrap()
+                .coordinate_declaration(),
+            SpzCoordinateDeclaration::Untagged
+        );
+
+        for tag in 1..=16 {
+            let tagged = make_spz_v4(1, 0, Some(tag), base_streams([0; 3]));
+            assert_eq!(
+                inspect_gaussian_spz_v4_with_options(Cursor::new(tagged), raw_rdf_options)
+                    .unwrap()
+                    .coordinate_declaration(),
+                SpzCoordinateDeclaration::Tagged(tag)
+            );
+        }
+    }
+
+    #[test]
     fn compact_source_resumes_and_materializes_like_the_runtime_loader() {
         let mut streams = base_streams([0; 3]);
         streams.push((0..72).map(|value| 128 + value).collect());
@@ -1828,6 +1901,10 @@ mod tests {
         assert_eq!(inspected.encoded_sh_coefficient_count(), 25);
         assert_eq!(inspected.sh_degree(), MAX_SH_DEGREE);
         assert_eq!(inspected.sh_coefficient_count(), 16);
+        assert_eq!(
+            inspected.coordinate_declaration(),
+            SpzCoordinateDeclaration::Untagged
+        );
         assert_eq!(
             inspected.source_basis(),
             GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL

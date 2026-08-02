@@ -21,8 +21,9 @@ use crate::stream::GAUSSIAN_STREAM_SCHEMA_VERSION;
 pub const GAUSSIAN_PACKAGE_KIND: &str = "myth.gaussian-package";
 /// Current experimental Package schema generation emitted by writers.
 ///
-/// Schema 0.7 adds typed MGS-0.7 content identifiers.
-pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.7";
+/// Schema 0.8 resolves and verifies SPZ coordinate declarations and advances
+/// the Build Recipe-bound identity profiles.
+pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.8";
 /// Recommended suffix while the package schema remains experimental.
 pub const GAUSSIAN_PACKAGE_FILE_SUFFIX: &str = ".myth-gaussian.json";
 /// Identifies the runtime-to-authoring camera-view handoff document.
@@ -32,14 +33,14 @@ pub const GAUSSIAN_PACKAGE_VIEW_HANDOFF_SCHEMA_VERSION: &str = "0.1";
 /// Recommended suffix for a camera-view handoff document.
 pub const GAUSSIAN_PACKAGE_VIEW_HANDOFF_FILE_SUFFIX: &str = ".myth-gaussian-view.json";
 /// Domain profile of the resolved visual build key.
-pub const GAUSSIAN_VISUAL_BUILD_KEY_PROFILE: &str = "myth.gaussian-visual-build-identity.v0.3";
+pub const GAUSSIAN_VISUAL_BUILD_KEY_PROFILE: &str = "myth.gaussian-visual-build-identity.v0.4";
 /// Domain profile of the resolved Package publication key.
-pub const GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE: &str = "myth.gaussian-package-build-identity.v0.3";
-const GAUSSIAN_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.3";
+pub const GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE: &str = "myth.gaussian-package-build-identity.v0.4";
+const GAUSSIAN_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.4";
 const GAUSSIAN_VISUAL_BUILD_IDENTITY_KIND: &str = "myth.gaussian-visual-build-identity";
 const GAUSSIAN_PACKAGE_BUILD_IDENTITY_KIND: &str = "myth.gaussian-package-build-identity";
-const GAUSSIAN_VISUAL_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-visual-build-identity.v0.3\0";
-const GAUSSIAN_PACKAGE_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-package-build-identity.v0.3\0";
+const GAUSSIAN_VISUAL_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-visual-build-identity.v0.4\0";
+const GAUSSIAN_PACKAGE_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-package-build-identity.v0.4\0";
 /// Maximum accepted package document size on every supported target.
 pub const GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum accepted camera-view handoff size on every supported target.
@@ -293,14 +294,20 @@ impl FromStr for GaussianContentFormat {
     }
 }
 
-/// Fallback coordinate convention for SPZ v4 files without a concrete Adobe
-/// coordinate-system extension.
+/// Resolved coordinate declaration required of an SPZ v4 package entry.
+///
+/// Package authors record whether the source carries a concrete Adobe
+/// coordinate-system tag or is an untagged source using one of the two
+/// supported producer conventions. Runtime loaders verify this declaration
+/// against the source before decoding it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GaussianSpzUntaggedSourceFrame {
-    #[serde(rename = "official-rub")]
-    OfficialRub,
-    #[serde(rename = "splat-transform-raw-rdf")]
-    SplatTransformRawRdf,
+pub enum GaussianSpzFrame {
+    #[serde(rename = "tagged")]
+    Tagged,
+    #[serde(rename = "rub")]
+    Rub,
+    #[serde(rename = "rdf")]
+    Rdf,
 }
 
 /// Explicit compatibility policy for non-formal Streamed SOG assets.
@@ -316,17 +323,17 @@ pub enum GaussianStreamedSogCompatibility {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GaussianPackageDecoderOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    spz_untagged_source_frame: Option<GaussianSpzUntaggedSourceFrame>,
+    spz_frame: Option<GaussianSpzFrame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     streamed_sog_compatibility: Option<GaussianStreamedSogCompatibility>,
 }
 
 impl GaussianPackageDecoderOptions {
-    /// Explicit policy for SPZ v4 inputs without a usable coordinate tag.
+    /// Records the coordinate declaration required of an SPZ v4 entry.
     #[must_use]
-    pub const fn spz(untagged_source_frame: GaussianSpzUntaggedSourceFrame) -> Self {
+    pub const fn spz(frame: GaussianSpzFrame) -> Self {
         Self {
-            spz_untagged_source_frame: Some(untagged_source_frame),
+            spz_frame: Some(frame),
             streamed_sog_compatibility: None,
         }
     }
@@ -335,15 +342,15 @@ impl GaussianPackageDecoderOptions {
     #[must_use]
     pub const fn streamed_sog(compatibility: GaussianStreamedSogCompatibility) -> Self {
         Self {
-            spz_untagged_source_frame: None,
+            spz_frame: None,
             streamed_sog_compatibility: Some(compatibility),
         }
     }
 
-    /// Returns the SPZ untagged-frame policy, if present.
+    /// Returns the required SPZ coordinate declaration, if present.
     #[must_use]
-    pub const fn spz_untagged_source_frame(&self) -> Option<GaussianSpzUntaggedSourceFrame> {
-        self.spz_untagged_source_frame
+    pub const fn spz_frame(&self) -> Option<GaussianSpzFrame> {
+        self.spz_frame
     }
 
     /// Returns the explicit Streamed SOG compatibility policy, if any.
@@ -528,15 +535,16 @@ impl GaussianPackageContent {
         Ok(value)
     }
 
-    /// Creates SPZ v4 content with an explicit untagged-frame fallback.
+    /// Creates SPZ v4 content with an explicit, runtime-verified coordinate
+    /// declaration.
     pub fn spz(
         entry: impl Into<String>,
-        untagged_source_frame: GaussianSpzUntaggedSourceFrame,
+        frame: GaussianSpzFrame,
     ) -> Result<Self, GaussianPackageError> {
         let value = Self {
             entry: entry.into(),
             format: GaussianContentFormat::SpzV4,
-            decoder_options: Some(GaussianPackageDecoderOptions::spz(untagged_source_frame)),
+            decoder_options: Some(GaussianPackageDecoderOptions::spz(frame)),
             packed_index_digest: None,
             resource_to_package: None,
         };
@@ -633,19 +641,18 @@ impl GaussianPackageContent {
         match self.format {
             GaussianContentFormat::SpzV4
                 if self.decoder_options.as_ref().is_some_and(|options| {
-                    options.spz_untagged_source_frame().is_some()
-                        && options.streamed_sog_compatibility().is_none()
+                    options.spz_frame().is_some() && options.streamed_sog_compatibility().is_none()
                 }) => {}
             GaussianContentFormat::SpzV4 => {
                 return invalid(
-                    format!("{pointer}/decoderOptions/spzUntaggedSourceFrame"),
-                    "SPZ v4 content requires an explicit untagged source-frame policy",
+                    format!("{pointer}/decoderOptions/spzFrame"),
+                    "SPZ v4 content requires an explicit coordinate declaration",
                 );
             }
             GaussianContentFormat::PlayCanvasStreamedSogV1
                 if self.decoder_options.is_none()
                     || self.decoder_options.as_ref().is_some_and(|options| {
-                        options.spz_untagged_source_frame().is_none()
+                        options.spz_frame().is_none()
                             && options.streamed_sog_compatibility().is_some()
                     }) => {}
             GaussianContentFormat::PlayCanvasStreamedSogV1 => {
@@ -715,7 +722,7 @@ impl GaussianPackageCompanionKind {
     }
 }
 
-/// Closed set of physical companion formats understood by schema `0.7`.
+/// Closed set of physical companion formats understood by schema `0.8`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianPackageCompanionFormat {
     /// PlayCanvas voxel 1.1 JSON descriptor with a sibling binary resource.
@@ -2613,6 +2620,10 @@ mod tests {
         package.upsert_view(view, true).unwrap();
         let visual_build_key =
             GaussianVisualBuildKey::new(digest('d'), digest('e'), digest('f')).unwrap();
+        assert_eq!(
+            visual_build_key.sha256(),
+            "f8f19c07218e5ee66d2a450a7c8b20a9a95d6dfbcb6cc0e6597aa5b56ea6a24a"
+        );
         let package_build_key = GaussianPackageBuildKey::new(
             digest('c'),
             visual_build_key.sha256(),
@@ -2620,6 +2631,10 @@ mod tests {
             digest('a'),
         )
         .unwrap();
+        assert_eq!(
+            package_build_key.sha256(),
+            "56feeb7b6a6dda61e81a143abdac01df1239bc6059ea161cd00279a70a040266"
+        );
         let provenance =
             GaussianPackageProvenance::new(visual_build_key.clone(), package_build_key.clone())
                 .unwrap();
@@ -2631,8 +2646,8 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.ends_with('\n'));
-        assert!(first.contains(r#""schemaVersion": "0.7""#));
-        let legacy = first.replace(r#""schemaVersion": "0.7""#, r#""schemaVersion": "0.6""#);
+        assert!(first.contains(r#""schemaVersion": "0.8""#));
+        let legacy = first.replace(r#""schemaVersion": "0.8""#, r#""schemaVersion": "0.7""#);
         let error = parse_gaussian_package(legacy.as_bytes())
             .expect_err("pre-1.0 Package schemas are not a compatibility contract");
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
@@ -2670,6 +2685,70 @@ mod tests {
                 .and_then(GaussianPackageDecoderOptions::streamed_sog_compatibility),
             Some(GaussianStreamedSogCompatibility::PlayCanvasCompat)
         );
+    }
+
+    #[test]
+    fn spz_frame_schema_records_only_the_resolved_source_contract() {
+        for (frame, serialized) in [
+            (GaussianSpzFrame::Tagged, "tagged"),
+            (GaussianSpzFrame::Rub, "rub"),
+            (GaussianSpzFrame::Rdf, "rdf"),
+        ] {
+            let content = GaussianPackageContent::spz("visual", frame).unwrap();
+            let package = GaussianPackage::new(
+                content,
+                vec![GaussianPackageResource::new("visual", "scene.spz", 1, digest('a')).unwrap()],
+            )
+            .unwrap();
+            let json = package.to_json_pretty().unwrap();
+            assert!(json.contains(&format!(r#""spzFrame": "{serialized}""#)));
+            assert!(!json.contains("spzUntaggedSourceFrame"));
+
+            let reparsed = parse_gaussian_package(json.as_bytes()).unwrap();
+            assert_eq!(
+                reparsed
+                    .content()
+                    .decoder_options()
+                    .and_then(GaussianPackageDecoderOptions::spz_frame),
+                Some(frame)
+            );
+        }
+
+        let missing =
+            GaussianPackageContent::new("visual", GaussianContentFormat::SpzV4).unwrap_err();
+        assert_eq!(missing.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(missing.pointer(), "/content/decoderOptions/spzFrame");
+
+        let content = GaussianPackageContent::spz("visual", GaussianSpzFrame::Rub).unwrap();
+        let package = GaussianPackage::new(
+            content,
+            vec![GaussianPackageResource::new("visual", "scene.spz", 1, digest('a')).unwrap()],
+        )
+        .unwrap();
+        let current = package.to_json_pretty().unwrap();
+        assert!(current.contains(r#""schemaVersion": "0.8""#));
+        let legacy_field = current.replace(
+            r#""spzFrame": "rub""#,
+            r#""spzUntaggedSourceFrame": "official-rub""#,
+        );
+        assert_eq!(
+            parse_gaussian_package(legacy_field.as_bytes())
+                .unwrap_err()
+                .code(),
+            GaussianPackageErrorCode::InvalidJson
+        );
+        for legacy_value in ["official-rub", "splat-transform-raw-rdf"] {
+            let legacy_value = current.replace(
+                r#""spzFrame": "rub""#,
+                &format!(r#""spzFrame": "{legacy_value}""#),
+            );
+            assert_eq!(
+                parse_gaussian_package(legacy_value.as_bytes())
+                    .unwrap_err()
+                    .code(),
+                GaussianPackageErrorCode::InvalidJson
+            );
+        }
     }
 
     #[test]
@@ -2746,7 +2825,7 @@ mod tests {
     }
 
     #[test]
-    fn provenance_keys_are_current_role_typed_and_schema_05_is_rejected() {
+    fn provenance_keys_are_current_role_typed_and_profiles_are_current_only() {
         let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
         let resource = GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap();
         let mut package = GaussianPackage::new(content, vec![resource]).unwrap();
@@ -2764,6 +2843,32 @@ mod tests {
                 GaussianPackageProvenance::new(visual_key.clone(), package_key).unwrap(),
             ))
             .unwrap();
+
+        let mut old_visual_profile: serde_json::Value =
+            serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
+        old_visual_profile["provenance"]["visualBuildKey"]["profile"] =
+            serde_json::json!("myth.gaussian-visual-build-identity.v0.3");
+        let error = parse_gaussian_package(
+            serde_json::to_string(&old_visual_profile)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/provenance/visualBuildKey/profile");
+
+        let mut old_package_profile: serde_json::Value =
+            serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
+        old_package_profile["provenance"]["packageBuildKey"]["profile"] =
+            serde_json::json!("myth.gaussian-package-build-identity.v0.3");
+        let error = parse_gaussian_package(
+            serde_json::to_string(&old_package_profile)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/provenance/packageBuildKey/profile");
 
         let mut swapped: serde_json::Value =
             serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
@@ -2793,12 +2898,6 @@ mod tests {
             error.pointer(),
             "/provenance/packageBuildKey/visualBuildKeySha256"
         );
-
-        swapped["schemaVersion"] = serde_json::json!("0.5");
-        let error = parse_gaussian_package(serde_json::to_string(&swapped).unwrap().as_bytes())
-            .unwrap_err();
-        assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
-        assert_eq!(error.pointer(), "/schemaVersion");
     }
 
     #[test]
@@ -2813,7 +2912,7 @@ mod tests {
         let invalid = format!(
             r#"{{
   "kind": "myth.gaussian-package",
-  "schemaVersion": "0.7",
+  "schemaVersion": "0.8",
   "resources": [
     {{"id":"visual","uri":"scene.ply","byteLength":1,"sha256":"{}"}},
     {{"id":"other","uri":"SCENE.PLY","byteLength":1,"sha256":"{}"}}
@@ -2839,7 +2938,7 @@ mod tests {
         let duplicate = br#"{
           "kind":"myth.gaussian-package",
           "kind":"myth.gaussian-package",
-          "schemaVersion":"0.7"
+          "schemaVersion":"0.8"
         }"#;
         let duplicate_error = parse_gaussian_package(duplicate).unwrap_err();
         assert_eq!(
@@ -2990,7 +3089,7 @@ mod tests {
         );
         let mut invalid_legacy: serde_json::Value =
             serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
-        invalid_legacy["schemaVersion"] = serde_json::json!("0.6");
+        invalid_legacy["schemaVersion"] = serde_json::json!("0.7");
         let error = parse_gaussian_package(serde_json::to_vec(&invalid_legacy).unwrap().as_slice())
             .expect_err("pre-1.0 Package schemas are unsupported");
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);

@@ -42,7 +42,7 @@ pub use gaussian_stream::{
     GaussianStreamStats as StreamedSogStats,
 };
 #[cfg(feature = "3dgs-spz")]
-pub use loaders::spz::{SpzLoadOptions, SpzUntaggedSourceFrame};
+pub use loaders::spz::{SpzCoordinateDeclaration, SpzLoadOptions, SpzUntaggedSourceFrame};
 pub use myth_resources::{
     GaussianAssetHandle, GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle,
     VoxelCollisionHandle,

@@ -6,7 +6,8 @@ use glam::Vec3;
 use half::f16;
 use myth_assets::loaders::ply::load_gaussian_ply;
 use myth_assets::loaders::spz::{
-    SpzLoadOptions, SpzUntaggedSourceFrame, load_gaussian_spz, load_gaussian_spz_with_options,
+    SpzCoordinateDeclaration, SpzLoadOptions, SpzUntaggedSourceFrame, inspect_gaussian_spz_v4,
+    load_gaussian_spz, load_gaussian_spz_with_options,
 };
 use myth_resources::gaussian_splat::{GaussianCloud, GaussianSplat};
 
@@ -315,6 +316,18 @@ fn untagged_spz_producers_match_the_binary_ply_in_render_space() {
     assert_untagged_v4(SPLAT_TRANSFORM_SPZ);
     assert_untagged_v4(OFFICIAL_SPZ);
     assert_ne!(SPLAT_TRANSFORM_SPZ, OFFICIAL_SPZ);
+    assert_eq!(
+        inspect_gaussian_spz_v4(Cursor::new(SPLAT_TRANSFORM_SPZ))
+            .unwrap()
+            .coordinate_declaration(),
+        SpzCoordinateDeclaration::Untagged
+    );
+    assert_eq!(
+        inspect_gaussian_spz_v4(Cursor::new(OFFICIAL_SPZ))
+            .unwrap()
+            .coordinate_declaration(),
+        SpzCoordinateDeclaration::Untagged
+    );
 
     let ply = load_gaussian_ply(Cursor::new(PLY))
         .unwrap()

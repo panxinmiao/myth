@@ -21,7 +21,7 @@ use myth_gaussian::package::GaussianStreamedSogCompatibility;
 use myth_gaussian::package::{
     GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, GaussianContentFormat, GaussianPackage,
     GaussianPackageCompanionKind, GaussianPackageResource, GaussianPackageTransform,
-    GaussianSpzUntaggedSourceFrame, parse_gaussian_package,
+    GaussianSpzFrame, parse_gaussian_package,
 };
 use myth_resources::gaussian_splat::GaussianAsset;
 use myth_resources::{GaussianAssetHandle, PrefabHandle, VoxelCollisionHandle};
@@ -639,7 +639,7 @@ async fn load_package_visual(
     let spz_frame = package
         .content()
         .decoder_options()
-        .and_then(myth_gaussian::package::GaussianPackageDecoderOptions::spz_untagged_source_frame);
+        .and_then(myth_gaussian::package::GaussianPackageDecoderOptions::spz_frame);
     let asset = if format == GaussianContentFormat::PlayCanvasSogV2Unbundled {
         #[cfg(feature = "3dgs-sog")]
         {
@@ -784,7 +784,7 @@ fn encoded_limit(format: GaussianContentFormat) -> Result<u64> {
 
 async fn decode_static(
     format: GaussianContentFormat,
-    spz_frame: Option<GaussianSpzUntaggedSourceFrame>,
+    spz_frame: Option<GaussianSpzFrame>,
     bytes: Vec<u8>,
 ) -> Result<GaussianAsset> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -799,7 +799,7 @@ async fn decode_static(
 
 fn decode_static_sync(
     format: GaussianContentFormat,
-    spz_frame: Option<GaussianSpzUntaggedSourceFrame>,
+    spz_frame: Option<GaussianSpzFrame>,
     bytes: Vec<u8>,
 ) -> Result<GaussianAsset> {
     #[cfg(not(feature = "3dgs-spz"))]
@@ -815,15 +815,42 @@ fn decode_static_sync(
         GaussianContentFormat::SpzV4 => {
             #[cfg(feature = "3dgs-spz")]
             {
-                let untagged_source_frame =
-                    match spz_frame.expect("package validation requires an SPZ frame policy") {
-                        GaussianSpzUntaggedSourceFrame::OfficialRub => {
-                            crate::loaders::SpzUntaggedSourceFrame::OfficialRub
-                        }
-                        GaussianSpzUntaggedSourceFrame::SplatTransformRawRdf => {
-                            crate::loaders::SpzUntaggedSourceFrame::SplatTransformRawRdf
-                        }
-                    };
+                let expected = spz_frame.ok_or_else(|| {
+                    Error::Asset(AssetError::InvalidData(
+                        "SPZ package entry is missing decoderOptions.spzFrame".to_string(),
+                    ))
+                })?;
+                let declaration = crate::loaders::inspect_gaussian_spz_v4(Cursor::new(&bytes))?
+                    .coordinate_declaration();
+                let untagged_source_frame = match (expected, declaration) {
+                    (
+                        GaussianSpzFrame::Tagged,
+                        crate::loaders::SpzCoordinateDeclaration::Tagged(_),
+                    )
+                    | (GaussianSpzFrame::Rub, crate::loaders::SpzCoordinateDeclaration::Untagged) => {
+                        crate::loaders::SpzUntaggedSourceFrame::OfficialRub
+                    }
+                    (GaussianSpzFrame::Rdf, crate::loaders::SpzCoordinateDeclaration::Untagged) => {
+                        crate::loaders::SpzUntaggedSourceFrame::SplatTransformRawRdf
+                    }
+                    (
+                        GaussianSpzFrame::Tagged,
+                        crate::loaders::SpzCoordinateDeclaration::Untagged,
+                    ) => {
+                        return Err(Error::Asset(AssetError::InvalidData(
+                            "package decoderOptions.spzFrame is 'tagged', but the SPZ entry has no concrete Adobe coordinate-system tag"
+                                .to_string(),
+                        )));
+                    }
+                    (
+                        GaussianSpzFrame::Rub | GaussianSpzFrame::Rdf,
+                        crate::loaders::SpzCoordinateDeclaration::Tagged(tag),
+                    ) => {
+                        return Err(Error::Asset(AssetError::InvalidData(format!(
+                            "package decoderOptions.spzFrame requires an untagged SPZ entry, but the entry declares Adobe coordinate-system tag {tag}; use 'tagged'"
+                        ))));
+                    }
+                };
                 crate::loaders::load_gaussian_spz_with_options(
                     Cursor::new(bytes),
                     crate::loaders::SpzLoadOptions {
@@ -962,6 +989,111 @@ mod tests {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes
+    }
+
+    #[cfg(feature = "3dgs-spz")]
+    fn with_spz_coordinate_tag(mut bytes: Vec<u8>, tag: u32) -> Vec<u8> {
+        const HEADER_SIZE: usize = 32;
+        const FLAG_HAS_EXTENSIONS: u8 = 0x2;
+        const EXT_ADOBE_COORDINATE_SYSTEM: u32 = 0xADBE_0003;
+
+        assert_eq!(bytes[14] & FLAG_HAS_EXTENSIONS, 0);
+        assert_eq!(
+            u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            HEADER_SIZE as u32
+        );
+        let mut extension = Vec::with_capacity(12);
+        extension.extend_from_slice(&EXT_ADOBE_COORDINATE_SYSTEM.to_le_bytes());
+        extension.extend_from_slice(&4_u32.to_le_bytes());
+        extension.extend_from_slice(&tag.to_le_bytes());
+        bytes[14] |= FLAG_HAS_EXTENSIONS;
+        bytes[16..20].copy_from_slice(
+            &u32::try_from(HEADER_SIZE + extension.len())
+                .unwrap()
+                .to_le_bytes(),
+        );
+        bytes.splice(HEADER_SIZE..HEADER_SIZE, extension);
+        bytes
+    }
+
+    #[cfg(feature = "3dgs-spz")]
+    #[test]
+    fn package_spz_frame_must_match_the_entry_declaration() {
+        let untagged = include_bytes!(
+            "../tests/fixtures/spz_v4_producer_pair/adobe_spz_0_2_2_sh3_rdf_to_rub.spz"
+        )
+        .to_vec();
+
+        assert!(
+            decode_static_sync(
+                GaussianContentFormat::SpzV4,
+                Some(GaussianSpzFrame::Rub),
+                untagged.clone(),
+            )
+            .is_ok()
+        );
+        assert!(
+            decode_static_sync(
+                GaussianContentFormat::SpzV4,
+                Some(GaussianSpzFrame::Rdf),
+                untagged.clone(),
+            )
+            .is_ok()
+        );
+        let error = decode_static_sync(
+            GaussianContentFormat::SpzV4,
+            Some(GaussianSpzFrame::Tagged),
+            untagged.clone(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("has no concrete Adobe"));
+
+        let unspecified = with_spz_coordinate_tag(untagged.clone(), 0);
+        assert!(
+            decode_static_sync(
+                GaussianContentFormat::SpzV4,
+                Some(GaussianSpzFrame::Rub),
+                unspecified.clone(),
+            )
+            .is_ok()
+        );
+        assert!(
+            decode_static_sync(
+                GaussianContentFormat::SpzV4,
+                Some(GaussianSpzFrame::Tagged),
+                unspecified,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("has no concrete Adobe")
+        );
+
+        let tagged = with_spz_coordinate_tag(untagged, 4);
+        assert!(
+            decode_static_sync(
+                GaussianContentFormat::SpzV4,
+                Some(GaussianSpzFrame::Tagged),
+                tagged.clone(),
+            )
+            .is_ok()
+        );
+        for frame in [GaussianSpzFrame::Rub, GaussianSpzFrame::Rdf] {
+            let error =
+                decode_static_sync(GaussianContentFormat::SpzV4, Some(frame), tagged.clone())
+                    .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("declares Adobe coordinate-system tag 4")
+            );
+        }
+
+        let error = decode_static_sync(GaussianContentFormat::SpzV4, None, tagged).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing decoderOptions.spzFrame")
+        );
     }
 
     #[test]

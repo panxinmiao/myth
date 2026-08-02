@@ -24,9 +24,10 @@ pub mod spz;
 #[cfg(feature = "3dgs-spz")]
 pub use spz::{
     GaussianSpzV4Info, GaussianSpzV4SemanticPage, GaussianSpzV4Source,
-    MAX_SPZ_ENCODED_SOURCE_BYTES, SpzLoadOptions, SpzUntaggedSourceFrame, inspect_gaussian_spz_v4,
-    inspect_gaussian_spz_v4_with_options, load_gaussian_spz, load_gaussian_spz_v4_source,
-    load_gaussian_spz_v4_source_with_options, load_gaussian_spz_with_options,
+    MAX_SPZ_ENCODED_SOURCE_BYTES, SpzCoordinateDeclaration, SpzLoadOptions, SpzUntaggedSourceFrame,
+    inspect_gaussian_spz_v4, inspect_gaussian_spz_v4_with_options, load_gaussian_spz,
+    load_gaussian_spz_v4_source, load_gaussian_spz_v4_source_with_options,
+    load_gaussian_spz_with_options,
 };
 
 #[cfg(feature = "3dgs-sog")]

@@ -345,9 +345,9 @@ pub use myth_gaussian::package::{
     GaussianPackageContent, GaussianPackageDecoderOptions, GaussianPackageDigest,
     GaussianPackageDigestAlgorithm, GaussianPackageError, GaussianPackageErrorCode,
     GaussianPackageProjection, GaussianPackageProvenance, GaussianPackageResource,
-    GaussianPackageTransform, GaussianPackageView, GaussianPackageViewHandoff,
-    GaussianSpzUntaggedSourceFrame, GaussianStreamedSogCompatibility, GaussianVisualBuildKey,
-    parse_gaussian_package, parse_gaussian_package_view_handoff,
+    GaussianPackageTransform, GaussianPackageView, GaussianPackageViewHandoff, GaussianSpzFrame,
+    GaussianStreamedSogCompatibility, GaussianVisualBuildKey, parse_gaussian_package,
+    parse_gaussian_package_view_handoff,
 };
 #[cfg(feature = "3dgs")]
 pub use myth_resources::gaussian_splat::{
