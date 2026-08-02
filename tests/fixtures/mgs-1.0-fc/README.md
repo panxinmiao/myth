@@ -1,12 +1,14 @@
-# MGS 1.0 Freeze Candidate conformance vector
+# MGS current-preview conformance vector
 
-`mgs-1.0-fc-codecs-v1` is the first compact, public conformance vector for
-the MGS 1.0 Freeze Candidate. It is generated entirely by Myth code under the
+`mgs-1.0-fc-codecs-v2` is the compact development conformance vector for the
+current MGS `0.7` candidate. It is generated entirely by Myth code under the
 repository's MIT/Apache-2.0 license; it contains no third-party scene data.
 
-The checked-in manifest still carries `schemaVersion: "0.6"`. That is the
-exact wire value assigned to the Freeze Candidate while the final `1.0` value
-remains unpublished.
+The checked-in manifest carries the exact current `schemaVersion: "0.7"` wire
+value and required per-Representation finite-support bounds. MGS has not been
+frozen or released: this vector is replaced when the pre-release schema
+changes, and it does not create a backward-compatibility promise for older
+development artifacts.
 
 ## Coverage
 
@@ -29,7 +31,7 @@ Consequently complete decode visits three physical Pages and four physical
 splats, while the finest active scene selection contains three splats.
 
 All Resource URIs are ASCII and are unique under ASCII case folding, matching
-the FC's cross-platform URI contract. The global total of logical
+the current preview's cross-platform URI contract. The global total of logical
 Representation splats is bounded by `u32::MAX` for native/WASM parity. That is
 a schema limit contract rather than a reason to add a multi-gigabyte binary
 fixture.
@@ -64,10 +66,10 @@ Top-level identities:
 
 | Object | SHA-256 |
 | --- | --- |
-| `index.json` | `1a581e375ca5f5047a34261815a455479d2a04fa5160bb79473223ef8932849b` |
-| `scene.mgs` | `c09ae66cc99416a516ec4b18ce7158fb2556760430a3590405496a9e7ea352c1` |
-| Packed metadata index | `4dfff31ee83186af0b9a04238cf5d3b94b9f59542c9fad0581f9db7e2300d66e` |
-| Canonical Loose manifest | `87fdf9005b01a4a1e4c9ad90b6967e9001128ff3f50d3175512236d9cbab5dca` |
+| `index.json` | `e37441eec96bcd5437390e297e76220259e22ae21a2250927d3109c479f9c649` |
+| `scene.mgs` | `b0beb0537c04cfdf0c9fcf7dc87b26f784a4375a4ed700eedd2ead074e521c68` |
+| Packed metadata index | `200966307d2be9ff662ca5164b89a2b5583fbc5eaf73b5d76487dc894048d00a` |
+| Canonical Loose manifest | `481e915a36236ce5d75c7bcc50caea57bf781df9808a2755718fc5c88f47d15b` |
 
 The integration verifier independently pins both `index.json` and
 `scene.mgs`, validates every file listed by the index, performs complete
@@ -79,9 +81,10 @@ fixtures are not stored in the repository.
 
 ## Reader verification
 
-The public Myth Engine repository carries this immutable vector as reader
-input. Verify its canonical structure, codecs, container, and reference math
-without an authoring dependency:
+The Myth Engine repository carries the same current vector as reader input.
+It is a cross-repository conformance check, not a promise to retain an older
+preview reader. Verify its canonical structure, codecs, container, and
+reference math without an authoring dependency:
 
 ```powershell
 cargo test --locked -p myth_gaussian --test mgs_1_0_fc_target_matrix
@@ -107,7 +110,7 @@ focused writer-side conformance gates:
 
 ```powershell
 cargo run -p myth_gaussian_cook --example generate_mgs_conformance -- `
-  target/mgs-1.0-fc-reproduction
+  target/mgs-1.0-fc-v2-reproduction
 cargo test -p myth_gaussian_cook --test mgs_1_0_fc_conformance
 cargo test -p myth_gaussian_cook --test mgs_support_reference_conformance
 ```

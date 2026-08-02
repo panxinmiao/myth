@@ -38,7 +38,7 @@ use crate::stream::{
 };
 
 /// Public identity of the compact MGS FC structure/codec vector.
-pub const MGS_FC_CODEC_VECTOR_V1: &str = "mgs-1.0-fc-codecs-v1";
+pub const MGS_FC_CODEC_VECTOR_V2: &str = "mgs-1.0-fc-codecs-v2";
 /// Public identity of the first MGS reference-math vector.
 pub const MGS_SUPPORT_REFERENCE_VECTOR_V1: &str = "mgs-support-reference-v1";
 /// Canonical finite-binary32 JSON spelling profile used by MGS v1 manifests.
@@ -234,7 +234,7 @@ impl Error for GaussianConformanceError {}
 /// `loose_files` contains only Resource payloads. The manifest and Packed
 /// container are passed separately because their canonical paths are fixed by
 /// this vector generation.
-pub fn verify_mgs_fc_codec_vector_v1(
+pub fn verify_mgs_fc_codec_vector_v2(
     index_bytes: &[u8],
     manifest_bytes: &[u8],
     packed_bytes: &[u8],
@@ -274,7 +274,7 @@ pub fn verify_mgs_fc_codec_vector_v1(
     }
     if index.kind != FC_INDEX_KIND
         || index.schema_version != FC_INDEX_SCHEMA_VERSION
-        || index.vector_id != MGS_FC_CODEC_VECTOR_V1
+        || index.vector_id != MGS_FC_CODEC_VECTOR_V2
         || index.scope != FC_INDEX_SCOPE
     {
         return Err(invalid("unsupported FC structure/codec vector header"));
@@ -1232,7 +1232,7 @@ fn f64_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v1,
+        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v2,
         verify_mgs_support_reference_core_v1,
     };
 
@@ -1249,7 +1249,7 @@ mod tests {
                 .contains("maximum")
         );
         assert!(
-            verify_mgs_fc_codec_vector_v1(&[], &[], &oversized, &[])
+            verify_mgs_fc_codec_vector_v2(&[], &[], &oversized, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("Packed container")

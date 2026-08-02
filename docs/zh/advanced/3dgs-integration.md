@@ -201,9 +201,46 @@ MGS 与已启用的 Streamed SOG 质量和资源预算，但不会修改其他 r
 也不会重置 packed-MGS 的完整响应安全选择。需要精细控制时，仍可在应用 preset
 后覆盖上述低层配置。
 
+`Performance` 与 `Balanced` 使用
+`GaussianBudgetStrategy::PreserveReferenceDensity`：source-level visibility
+拒绝某些 Region 后，会保留其 reference share 为空洞，从而让空间分块 MGS 与
+静态源格式在相同采样密度下比较。`Quality` 使用 `FillVisible`，有意把释放的容量
+重新分配给仍可见的 Region，以额外成本换取细节。格式基准必须固定 camera、preset、
+strategy、viewport 与 workset limit；用不同 strategy 比较，测量的是不同渲染采样
+密度，而不是 codec 开销。
+
+`GaussianWorksetStats` 通过 `reference_splats()`、`candidate_splats()`、
+`preserve_selected_splats()`、`refilled_splats()` 与 `selected_splats()` 暴露完整
+漏斗。有效的 MGS 资产应当在局部视角降低 candidate；非零 refill 则说明质量预设
+有意再次花掉了这部分容量。
+
 ## 5. Streamed SOG 与 Myth Gaussian Stream
 
 对于新的发布管线，MGS 是 Myth 格式无关的原生 streaming contract。Camera planner 只消费 Region 与 Representation，不依赖 SOG 文件组织；Loose/Packed MGS 共用同一逻辑 manifest 与 Page decoder。标准 renderer 会自动提交 non-blocking/coalesced demand，在切换期间保留旧的 ready selection，并与静态及 Streamed SOG 资产共用同一 per-view workset budget。
+
+Schema 0.7 要求每个 Representation 提供完整有限支撑边界。它与空间局部的 Page
+结合后，近景镜头可以在 preprocess 与 sort 之前拒绝无关 Representation。MGS 的
+额外元数据必须通过选择性工作、LOD、可 Range 寻址传输与有界驻留体现价值；仅把
+source-order Page 套进 manifest 并不会自动带来这种性能收益。
+
+### 源格式图像等价门禁
+
+空间重排版本在发布前必须通过相对于源资产的图像门禁。启用
+`rdg_bench_support` 的 native build 可通过 `MYTH_GAUSSIAN_QUALITY_PROBE`
+读取 `myth.gaussian-quality-fixture.v1` manifest，并向
+`MYTH_GAUSSIAN_QUALITY_OUTPUT` 写出 linear、premultiplied HDR RGBA16F、EXR
+和 JSON sidecar。比较源格式与 MGS 时，两者必须使用同一个完整场景相机和
+compositing contract；`frame.max_active_splats` 必须足以容纳完整的最细
+Representation，并设置 `frame.require_full_workset: true`。MGS fixture 还必须
+用 `asset.mgs_representation_level: 0` 固定最细层级。
+
+每个 fixture 都必须显式声明 `gate`：源捕获使用 `{"mode":"capture"}`；MGS 比较
+使用 `{"mode":"compare", ...}`，并提供 fixture 目录内的 `.rgba16f` 相对路径、
+必填 SHA-256、最大绝对误差与均方根误差上限。未知或缺失字段、逃出 fixture 目录的
+reference、摘要不匹配、不完整 workset、非有限数据、尺寸不匹配以及超出阈值都会使
+运行失败；sidecar 会记录已验证的 reference 摘要与实测误差。两个阈值均为零时要求
+RGBA16F 字节完全一致。这个门禁验证源格式等价性；近景性能矩阵是另一项测试，必须
+固定 preset、budget strategy、workset、viewport 与 camera。
 
 ### 通过 HTTP 加载 Packed MGS
 

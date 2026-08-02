@@ -73,7 +73,10 @@ use myth_assets::loaders::streamed_sog::{
 use myth_assets::mgs::{MgsRegionDemand, MythGaussianStreamSnapshot};
 #[cfg(feature = "3dgs-sog")]
 use myth_assets::{StreamedSogLodDemand, StreamedSogPayloadId, StreamedSogSnapshot};
-use myth_gaussian::stream::{GaussianRegionId, GaussianRegionSelection, GaussianRepresentationId};
+use myth_gaussian::stream::{
+    GaussianRegionId, GaussianRegionSelection, GaussianRepresentationId, GaussianStream,
+    GaussianStreamBounds,
+};
 use myth_resources::GaussianAssetHandle;
 #[cfg(test)]
 use myth_resources::gaussian_splat::{
@@ -861,69 +864,136 @@ fn myth_streamed_instance_view(
     ))
 }
 
+struct MythStreamRegionVisibility {
+    active: Vec<bool>,
+    planned: Vec<bool>,
+}
+
+fn myth_stream_bounds_intersect_view(
+    bounds: GaussianStreamBounds,
+    source_to_world: Mat4,
+    presentation_bounds: GaussianStreamingPresentationBounds,
+    camera: &RenderCamera,
+    frustum_margin: Option<StreamedFrustumMarginProfile>,
+) -> bool {
+    let source_min = Vec3::from_array(bounds.min());
+    let source_max = Vec3::from_array(bounds.max());
+    let (min, max) = match presentation_bounds {
+        GaussianStreamingPresentationBounds::Baseline => {
+            transformed_streamed_aabb(source_min, source_max, source_to_world)
+        }
+        GaussianStreamingPresentationBounds::WorldExpansion(expansion) => {
+            let (mut min, mut max) =
+                transformed_streamed_aabb(source_min, source_max, source_to_world);
+            min -= expansion;
+            max += expansion;
+            (min, max)
+        }
+        GaussianStreamingPresentationBounds::GridSweep {
+            center_source,
+            swept_radius_source,
+        } => {
+            let baseline = transformed_streamed_aabb(source_min, source_max, source_to_world);
+            if streamed_aabb_intersects_frustum(camera, baseline.0, baseline.1, frustum_margin) {
+                return true;
+            }
+            let Some(bounds) = grid_streamed_leaf_swept_world_bounds(
+                source_min,
+                source_max,
+                source_to_world,
+                center_source,
+                swept_radius_source,
+            ) else {
+                return false;
+            };
+            bounds
+        }
+    };
+    streamed_aabb_intersects_frustum(camera, min, max, frustum_margin)
+}
+
 fn myth_stream_region_visibility(
-    snapshot: &MythGaussianStreamSnapshot,
+    stream: &GaussianStream,
+    active_adaptive: &[(GaussianRegionId, GaussianRepresentationId)],
+    reference_representations: &FxHashMap<GaussianRegionId, GaussianRepresentationId>,
     source_to_world: Mat4,
     presentation_bounds: GaussianStreamingPresentationBounds,
     camera: &RenderCamera,
     viewport: UVec2,
     kernel_size: f32,
-) -> Vec<bool> {
+) -> MythStreamRegionVisibility {
     let frustum_margin = streamed_frustum_margin_profile(camera, viewport, kernel_size);
-    snapshot
-        .manifest()
-        .regions()
-        .iter()
-        .map(|region| {
-            if matches!(
-                region.selection(),
-                GaussianRegionSelection::AlwaysResident { .. }
-            ) {
-                return true;
-            }
-            let bounds = region.bounds();
-            let source_min = Vec3::from_array(bounds.min());
-            let source_max = Vec3::from_array(bounds.max());
-            let (min, max) = match presentation_bounds {
-                GaussianStreamingPresentationBounds::Baseline => {
-                    transformed_streamed_aabb(source_min, source_max, source_to_world)
-                }
-                GaussianStreamingPresentationBounds::WorldExpansion(expansion) => {
-                    let (mut min, mut max) =
-                        transformed_streamed_aabb(source_min, source_max, source_to_world);
-                    min -= expansion;
-                    max += expansion;
-                    (min, max)
-                }
-                GaussianStreamingPresentationBounds::GridSweep {
-                    center_source,
-                    swept_radius_source,
-                } => {
-                    let baseline =
-                        transformed_streamed_aabb(source_min, source_max, source_to_world);
-                    if streamed_aabb_intersects_frustum(
-                        camera,
-                        baseline.0,
-                        baseline.1,
-                        frustum_margin,
-                    ) {
-                        return true;
-                    }
-                    let Some(bounds) = grid_streamed_leaf_swept_world_bounds(
-                        source_min,
-                        source_max,
-                        source_to_world,
-                        center_source,
-                        swept_radius_source,
-                    ) else {
-                        return false;
-                    };
-                    bounds
-                }
-            };
-            streamed_aabb_intersects_frustum(camera, min, max, frustum_margin)
-        })
-        .collect()
+    let active_representations = active_adaptive.iter().copied().collect::<FxHashMap<_, _>>();
+    let mut active_visibility = Vec::with_capacity(stream.regions().len());
+    let mut planned_visibility = Vec::with_capacity(stream.regions().len());
+    let intersects = |bounds| {
+        myth_stream_bounds_intersect_view(
+            bounds,
+            source_to_world,
+            presentation_bounds,
+            camera,
+            frustum_margin,
+        )
+    };
+    for (region_index, region) in stream.regions().iter().enumerate() {
+        if let GaussianRegionSelection::AlwaysResident { representation } = region.selection() {
+            // Residency is unconditional, but submission is not. Schema 0.7
+            // gives even an always-resident Representation an exact support
+            // bound, so keeping an off-screen bootstrap Page in preprocess and
+            // sort would throw away that contract's runtime value.
+            let visible = stream
+                .representation(*representation)
+                .map(|representation| representation.bounds())
+                .is_some_and(intersects);
+            active_visibility.push(visible);
+            planned_visibility.push(visible);
+            continue;
+        }
+        let region_id = GaussianRegionId::new(region_index as u32);
+        let active = active_representations.get(&region_id).copied();
+        let planned = reference_representations.get(&region_id).copied();
+        let active_bounds = active.map(|representation| {
+            stream
+                .representation(representation)
+                .map(|representation| representation.bounds())
+        });
+        let planned_bounds = planned.map(|representation| {
+            stream
+                .representation(representation)
+                .map(|representation| representation.bounds())
+        });
+        // Current active spans determine this frame's candidate visibility.
+        // Planned support independently determines whether the target must be
+        // requested; conflating the two can starve a non-nested LOD transition.
+        active_visibility.push(
+            myth_stream_effective_representation_bounds(
+                active_bounds.flatten(),
+                planned_bounds.flatten(),
+            )
+            .is_some_and(intersects),
+        );
+        planned_visibility.push(
+            myth_stream_effective_representation_bounds(
+                planned_bounds.flatten(),
+                active_bounds.flatten(),
+            )
+            .is_some_and(intersects),
+        );
+    }
+    MythStreamRegionVisibility {
+        active: active_visibility,
+        planned: planned_visibility,
+    }
+}
+
+fn myth_stream_effective_representation_bounds(
+    primary: Option<GaussianStreamBounds>,
+    secondary: Option<GaussianStreamBounds>,
+) -> Option<GaussianStreamBounds> {
+    // Active physical spans and planned demand retain independent visibility
+    // during asynchronous transitions. The other role is used only before
+    // the primary role has selected a Representation.
+    primary.or(secondary)
 }
 
 fn append_myth_stream_reference_representation(
@@ -3842,27 +3912,25 @@ impl GaussianSplattingFeature {
                 frame_asset.version,
                 frame_asset.residency_identity(),
             );
-            let visible = myth_stream_region_visibility(
-                &snapshot,
-                pending.source_to_world,
-                pending.presentation_bounds,
-                camera,
-                viewport,
-                frame_asset.asset.settings().kernel_size,
-            );
             let mut policy = self.mgs_streaming_policy;
             // One source can be instantiated more than once. Quality is
             // planned per instance first, then aggregated and budgeted at the
             // shared source-selection level below.
             policy.splat_budget = 0;
-            match plan_myth_gaussian_stream_lods(
+            // Reference-domain LOD choice is deliberately independent of
+            // source visibility. Resolve it first so schema-0.7 culling can
+            // use the active (during transition) or planned Representation's
+            // Representation support instead of the Region-wide union.
+            let reference_visibility = vec![false; snapshot.manifest().regions().len()];
+            let plan = plan_myth_gaussian_stream_lods(
                 snapshot.manifest(),
                 pending.view,
-                &visible,
+                &reference_visibility,
                 0,
                 matches!(pending.lod_constraint, GaussianLodConstraint::CoarsestOnly),
                 policy,
-            ) {
+            );
+            match plan {
                 Ok(plan) => {
                     mgs_fixed_occupancy =
                         mgs_fixed_occupancy.saturating_add(plan.always_resident_splats());
@@ -3888,9 +3956,6 @@ impl GaussianSplattingFeature {
                                 }
                                 current.reference_instance_count =
                                     current.reference_instance_count.saturating_add(1);
-                                current.visible_instance_count = current
-                                    .visible_instance_count
-                                    .saturating_add(u64::from(selection.visible()));
                                 current.nearest_world_distance = current
                                     .nearest_world_distance
                                     .min(selection.reference_world_distance());
@@ -3898,7 +3963,9 @@ impl GaussianSplattingFeature {
                             .or_insert(AggregatedMythStreamRegionDemand {
                                 representation,
                                 reference_instance_count: 1,
-                                visible_instance_count: u64::from(selection.visible()),
+                                // Planned visibility is recomputed from the
+                                // final, post-scene-budget Representation.
+                                visible_instance_count: 0,
                                 nearest_world_distance: selection.reference_world_distance(),
                             });
                     }
@@ -3910,7 +3977,8 @@ impl GaussianSplattingFeature {
             evaluated_mgs.push(EvaluatedMythStreamedInstance {
                 pending,
                 snapshot,
-                visible_regions: visible,
+                // Filled once from the final post-budget Representation map.
+                visible_regions: Vec::new(),
             });
         }
 
@@ -3919,120 +3987,169 @@ impl GaussianSplattingFeature {
         // Charge each selected representation by every participating instance
         // before Region visibility. The application LOD budget therefore
         // coarsens the reference population, not the already-filtered workset.
-        let mut mgs_adaptive_occupancy = 0_u64;
-        let mut coarsening_order = Vec::new();
-        for (handle, regions) in &mgs_demands {
-            let asset_index = asset_indices.get(handle).copied().unwrap_or(u32::MAX);
-            let snapshot = frame_assets
-                .get(asset_index as usize)
-                .and_then(|cloud| cloud.mgs.as_ref())
-                .expect("aggregated MGS source lost its frame snapshot");
-            for (region, demand) in regions {
-                let count = snapshot
-                    .manifest()
-                    .representation(demand.representation)
-                    .expect("aggregated MGS representation vanished")
-                    .splat_count()
-                    .saturating_mul(demand.reference_instance_count);
-                mgs_adaptive_occupancy = mgs_adaptive_occupancy.saturating_add(count);
-                let GaussianRegionSelection::Adaptive { representations } = snapshot
-                    .manifest()
-                    .region(*region)
-                    .expect("aggregated MGS Region vanished")
-                    .selection()
-                else {
-                    continue;
-                };
-                let representation_slot = representations
-                    .iter()
-                    .position(|candidate| *candidate == demand.representation)
-                    .expect("aggregated MGS representation left its Region");
-                coarsening_order.push((
-                    *handle,
-                    *region,
-                    asset_index,
-                    demand.nearest_world_distance,
-                    representation_slot,
-                ));
-            }
-        }
-        coarsening_order.sort_unstable_by(
-            |(_, left_region, left_asset, left_distance, _),
-             (_, right_region, right_asset, right_distance, _)| {
-                right_distance
-                    .total_cmp(left_distance)
-                    .then_with(|| left_asset.cmp(right_asset))
-                    .then_with(|| left_region.cmp(right_region))
-            },
-        );
-        while mgs_scene_budget != 0
-            && mgs_fixed_occupancy.saturating_add(mgs_adaptive_occupancy) > mgs_scene_budget
-            && !coarsening_order.is_empty()
-        {
-            let mut next_round = Vec::with_capacity(coarsening_order.len());
-            for (handle, region, asset_index, _, slot) in coarsening_order {
-                let snapshot = frame_assets[asset_index as usize]
-                    .mgs
-                    .as_ref()
-                    .expect("coarsened MGS source lost its frame snapshot");
-                let demand = mgs_demands
-                    .get_mut(&handle)
-                    .and_then(|regions| regions.get_mut(&region))
-                    .expect("coarsened MGS demand vanished");
-                let descriptor = snapshot
-                    .manifest()
-                    .representation(demand.representation)
-                    .expect("coarsened MGS representation vanished");
-                let GaussianRegionSelection::Adaptive { representations } = snapshot
-                    .manifest()
-                    .region(region)
-                    .expect("coarsened MGS Region vanished")
-                    .selection()
-                else {
-                    continue;
-                };
-                let current_count = descriptor.splat_count();
-                // Budget coarsening must reduce real work. Skip any authored
-                // intermediate representation that is not locally cheaper.
-                let Some((next_slot, next, next_count)) = representations
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .skip(slot + 1)
-                    .find_map(|(candidate_slot, candidate)| {
-                        let candidate_count = snapshot
-                            .manifest()
-                            .representation(candidate)
-                            .expect("coarser MGS representation vanished")
-                            .splat_count();
-                        (candidate_count < current_count).then_some((
-                            candidate_slot,
-                            candidate,
-                            candidate_count,
-                        ))
-                    })
-                else {
-                    continue;
-                };
-                let saved = current_count
-                    .saturating_sub(next_count)
-                    .saturating_mul(demand.reference_instance_count);
-                demand.representation = next;
-                mgs_adaptive_occupancy = mgs_adaptive_occupancy.saturating_sub(saved);
-                if next_slot + 1 < representations.len() {
-                    next_round.push((
-                        handle,
-                        region,
+        if mgs_scene_budget != 0 {
+            let mut mgs_adaptive_occupancy = 0_u64;
+            let mut coarsening_order = Vec::new();
+            for (handle, regions) in &mgs_demands {
+                let asset_index = asset_indices.get(handle).copied().unwrap_or(u32::MAX);
+                let snapshot = frame_assets
+                    .get(asset_index as usize)
+                    .and_then(|cloud| cloud.mgs.as_ref())
+                    .expect("aggregated MGS source lost its frame snapshot");
+                for (region, demand) in regions {
+                    let count = snapshot
+                        .manifest()
+                        .representation(demand.representation)
+                        .expect("aggregated MGS representation vanished")
+                        .splat_count()
+                        .saturating_mul(demand.reference_instance_count);
+                    mgs_adaptive_occupancy = mgs_adaptive_occupancy.saturating_add(count);
+                    let GaussianRegionSelection::Adaptive { representations } = snapshot
+                        .manifest()
+                        .region(*region)
+                        .expect("aggregated MGS Region vanished")
+                        .selection()
+                    else {
+                        continue;
+                    };
+                    let representation_slot = representations
+                        .iter()
+                        .position(|candidate| *candidate == demand.representation)
+                        .expect("aggregated MGS representation left its Region");
+                    coarsening_order.push((
+                        *handle,
+                        *region,
                         asset_index,
                         demand.nearest_world_distance,
-                        next_slot,
+                        representation_slot,
                     ));
                 }
-                if mgs_fixed_occupancy.saturating_add(mgs_adaptive_occupancy) <= mgs_scene_budget {
-                    break;
+            }
+            coarsening_order.sort_unstable_by(
+                |(_, left_region, left_asset, left_distance, _),
+                 (_, right_region, right_asset, right_distance, _)| {
+                    right_distance
+                        .total_cmp(left_distance)
+                        .then_with(|| left_asset.cmp(right_asset))
+                        .then_with(|| left_region.cmp(right_region))
+                },
+            );
+            while mgs_fixed_occupancy.saturating_add(mgs_adaptive_occupancy) > mgs_scene_budget
+                && !coarsening_order.is_empty()
+            {
+                let mut next_round = Vec::with_capacity(coarsening_order.len());
+                for (handle, region, asset_index, _, slot) in coarsening_order {
+                    let snapshot = frame_assets[asset_index as usize]
+                        .mgs
+                        .as_ref()
+                        .expect("coarsened MGS source lost its frame snapshot");
+                    let demand = mgs_demands
+                        .get_mut(&handle)
+                        .and_then(|regions| regions.get_mut(&region))
+                        .expect("coarsened MGS demand vanished");
+                    let descriptor = snapshot
+                        .manifest()
+                        .representation(demand.representation)
+                        .expect("coarsened MGS representation vanished");
+                    let GaussianRegionSelection::Adaptive { representations } = snapshot
+                        .manifest()
+                        .region(region)
+                        .expect("coarsened MGS Region vanished")
+                        .selection()
+                    else {
+                        continue;
+                    };
+                    let current_count = descriptor.splat_count();
+                    // Budget coarsening must reduce real work. Skip any authored
+                    // intermediate representation that is not locally cheaper.
+                    let Some((next_slot, next, next_count)) = representations
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .skip(slot + 1)
+                        .find_map(|(candidate_slot, candidate)| {
+                            let candidate_count = snapshot
+                                .manifest()
+                                .representation(candidate)
+                                .expect("coarser MGS representation vanished")
+                                .splat_count();
+                            (candidate_count < current_count).then_some((
+                                candidate_slot,
+                                candidate,
+                                candidate_count,
+                            ))
+                        })
+                    else {
+                        continue;
+                    };
+                    let saved = current_count
+                        .saturating_sub(next_count)
+                        .saturating_mul(demand.reference_instance_count);
+                    demand.representation = next;
+                    mgs_adaptive_occupancy = mgs_adaptive_occupancy.saturating_sub(saved);
+                    if next_slot + 1 < representations.len() {
+                        next_round.push((
+                            handle,
+                            region,
+                            asset_index,
+                            demand.nearest_world_distance,
+                            next_slot,
+                        ));
+                    }
+                    if mgs_fixed_occupancy.saturating_add(mgs_adaptive_occupancy)
+                        <= mgs_scene_budget
+                    {
+                        break;
+                    }
+                }
+                coarsening_order = next_round;
+            }
+        }
+
+        // A non-zero scene budget can replace the initially planned level
+        // with a Representation whose finite-support bounds do not nest the
+        // original bounds. Re-evaluate demand visibility after coarsening so
+        // the final target neither inherits a stale visible bit nor gets
+        // starved by an off-screen finer level.
+        for regions in mgs_demands.values_mut() {
+            for demand in regions.values_mut() {
+                demand.visible_instance_count = 0;
+            }
+        }
+        let final_mgs_representations = mgs_demands
+            .iter()
+            .map(|(handle, source_demands)| {
+                let representations = source_demands
+                    .iter()
+                    .map(|(region, demand)| (*region, demand.representation))
+                    .collect::<FxHashMap<_, _>>();
+                (*handle, representations)
+            })
+            .collect::<FxHashMap<_, _>>();
+        let empty_final_representations = FxHashMap::default();
+        for evaluated in &mut evaluated_mgs {
+            let frame_asset = &frame_assets[evaluated.pending.asset_index as usize];
+            let final_representations = final_mgs_representations
+                .get(&frame_asset.handle)
+                .unwrap_or(&empty_final_representations);
+            let visibility = myth_stream_region_visibility(
+                evaluated.snapshot.manifest(),
+                evaluated.snapshot.active_adaptive(),
+                final_representations,
+                evaluated.pending.source_to_world,
+                evaluated.pending.presentation_bounds,
+                camera,
+                viewport,
+                frame_asset.asset.settings().kernel_size,
+            );
+            evaluated.visible_regions = visibility.active;
+            if let Some(source_demands) = mgs_demands.get_mut(&frame_asset.handle) {
+                for (region, demand) in source_demands {
+                    demand.visible_instance_count = demand
+                        .visible_instance_count
+                        .saturating_add(u64::from(visibility.planned[region.index() as usize]));
                 }
             }
-            coarsening_order = next_round;
         }
 
         for (handle, demands) in &mgs_demands {
@@ -4063,11 +4180,15 @@ impl GaussianSplattingFeature {
                 .collect::<FxHashMap<_, _>>();
             let mut active_pages = Vec::new();
             let mut reference_count = 0_u64;
-            for representation in snapshot.always_resident() {
+            for (region_index, region) in snapshot.manifest().regions().iter().enumerate() {
+                let GaussianRegionSelection::AlwaysResident { representation } = region.selection()
+                else {
+                    continue;
+                };
                 append_myth_stream_reference_representation(
                     &snapshot,
                     *representation,
-                    true,
+                    visible_regions[region_index],
                     &mut reference_count,
                     &mut active_pages,
                 );
@@ -7682,6 +7803,13 @@ mod tests {
     use crate::graph::core::{FrameArena, GraphStorage, RenderGraph};
     use crate::settings::{RendererInitConfig, RendererSettings};
     use crate::test_support::SharedTestContext;
+    use myth_gaussian::stream::{
+        GaussianRegion, GaussianRepresentation, GaussianSharedTable, GaussianSharedTableId,
+        GaussianSpatialIndex, GaussianSpatialNode, GaussianSpatialNodeId,
+        GaussianStreamAppearanceEncoding, GaussianStreamPage, GaussianStreamPageId,
+        GaussianStreamProfile, GaussianStreamResource, GaussianStreamResourceId,
+        GaussianStreamSpan, GaussianStreamSpanId,
+    };
 
     fn test_storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {
@@ -7740,6 +7868,145 @@ mod tests {
                 eprintln!("skipping Gaussian sort GPU test: device request failed ({error})");
             })
             .ok()
+    }
+
+    fn mgs_visibility_test_stream(
+        fine_bounds: GaussianStreamBounds,
+        coarse_bounds: GaussianStreamBounds,
+        region_bounds: GaussianStreamBounds,
+    ) -> GaussianStream {
+        let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
+        let profile = GaussianStreamProfile::new(
+            0,
+            [1, 2, 3],
+            false,
+            0.0,
+            GaussianStreamAppearanceEncoding::Gamma22,
+        )
+        .unwrap();
+        let resources = vec![
+            GaussianStreamResource::new("fine.geometry", 96, digest('a')).unwrap(),
+            GaussianStreamResource::new("fine.sh", 32, digest('b')).unwrap(),
+            GaussianStreamResource::new("coarse.geometry", 48, digest('c')).unwrap(),
+            GaussianStreamResource::new("coarse.sh", 16, digest('d')).unwrap(),
+        ];
+        let shared_tables = vec![
+            GaussianSharedTable::myth_sh_f16_v1(4, GaussianStreamResourceId::new(1)),
+            GaussianSharedTable::myth_sh_f16_v1(2, GaussianStreamResourceId::new(3)),
+        ];
+        let pages = vec![
+            GaussianStreamPage::myth_packed_v1_direct(
+                4,
+                GaussianStreamResourceId::new(0),
+                GaussianSharedTableId::new(0),
+                0,
+            ),
+            GaussianStreamPage::myth_packed_v1_direct(
+                2,
+                GaussianStreamResourceId::new(2),
+                GaussianSharedTableId::new(1),
+                0,
+            ),
+        ];
+        let spans = vec![
+            GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 4),
+            GaussianStreamSpan::new(GaussianStreamPageId::new(1), 0, 2),
+        ];
+        let representations = vec![
+            GaussianRepresentation::new(
+                0,
+                Some(0.0),
+                fine_bounds,
+                4,
+                vec![GaussianStreamSpanId::new(0)],
+            ),
+            GaussianRepresentation::new(
+                1,
+                Some(1.0),
+                coarse_bounds,
+                2,
+                vec![GaussianStreamSpanId::new(1)],
+            ),
+        ];
+        let regions = vec![GaussianRegion::adaptive(
+            region_bounds,
+            vec![
+                GaussianRepresentationId::new(0),
+                GaussianRepresentationId::new(1),
+            ],
+        )];
+        GaussianStream::new(
+            profile,
+            region_bounds,
+            resources,
+            shared_tables,
+            pages,
+            spans,
+            representations,
+            regions,
+            GaussianSpatialIndex::new(
+                GaussianSpatialNodeId::new(0),
+                vec![GaussianSpatialNode::new(
+                    region_bounds,
+                    vec![GaussianRegionId::new(0)],
+                    Vec::new(),
+                )],
+            ),
+        )
+        .unwrap()
+    }
+
+    fn mgs_always_resident_visibility_test_stream(
+        representation_bounds: GaussianStreamBounds,
+        region_bounds: GaussianStreamBounds,
+    ) -> GaussianStream {
+        let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
+        let profile = GaussianStreamProfile::new(
+            0,
+            [1, 2, 3],
+            false,
+            0.0,
+            GaussianStreamAppearanceEncoding::Gamma22,
+        )
+        .unwrap();
+        let resources = vec![
+            GaussianStreamResource::new("resident.geometry", 96, digest('a')).unwrap(),
+            GaussianStreamResource::new("resident.sh", 32, digest('b')).unwrap(),
+        ];
+        let shared_tables = vec![GaussianSharedTable::myth_sh_f16_v1(
+            4,
+            GaussianStreamResourceId::new(1),
+        )];
+        let pages = vec![GaussianStreamPage::myth_packed_v1_direct(
+            4,
+            GaussianStreamResourceId::new(0),
+            GaussianSharedTableId::new(0),
+            0,
+        )];
+        let spans = vec![GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 4)];
+        let representations = vec![GaussianRepresentation::new(
+            0,
+            Some(0.0),
+            representation_bounds,
+            4,
+            vec![GaussianStreamSpanId::new(0)],
+        )];
+        let regions = vec![GaussianRegion::always_resident(
+            region_bounds,
+            GaussianRepresentationId::new(0),
+        )];
+        GaussianStream::new(
+            profile,
+            region_bounds,
+            resources,
+            shared_tables,
+            pages,
+            spans,
+            representations,
+            regions,
+            GaussianSpatialIndex::empty(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -8569,6 +8836,88 @@ mod tests {
             just_outside,
             Some(margin_profile),
         ));
+    }
+
+    #[test]
+    fn mgs_visibility_uses_representation_bounds_per_transition_role() {
+        let mut camera = myth_scene::Camera::new_perspective(45.0, 1.0, 0.1);
+        camera.update_view_projection(&glam::Affine3A::IDENTITY);
+        let camera = camera.extract_render_camera();
+        let visible = GaussianStreamBounds::new([-1.0, -1.0, -11.0], [1.0, 1.0, -9.0]).unwrap();
+        let behind = GaussianStreamBounds::new([-1.0, -1.0, 9.0], [1.0, 1.0, 11.0]).unwrap();
+        let region = GaussianStreamBounds::new([-1.0, -1.0, -11.0], [1.0, 1.0, 11.0]).unwrap();
+        let stream = mgs_visibility_test_stream(behind, visible, region);
+        let region_id = GaussianRegionId::new(0);
+        let fine = GaussianRepresentationId::new(0);
+        let coarse = GaussianRepresentationId::new(1);
+
+        let final_coarse = FxHashMap::from_iter([(region_id, coarse)]);
+        let fine_active = [(region_id, fine)];
+        let coarsened = myth_stream_region_visibility(
+            &stream,
+            &fine_active,
+            &final_coarse,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            &camera,
+            UVec2::new(1000, 1000),
+            0.0,
+        );
+        assert_eq!(coarsened.active, [false]);
+        assert_eq!(coarsened.planned, [true]);
+
+        let final_fine = FxHashMap::from_iter([(region_id, fine)]);
+        let coarse_active = [(region_id, coarse)];
+        let reverse = myth_stream_region_visibility(
+            &stream,
+            &coarse_active,
+            &final_fine,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            &camera,
+            UVec2::new(1000, 1000),
+            0.0,
+        );
+        assert_eq!(reverse.active, [true]);
+        assert_eq!(reverse.planned, [false]);
+
+        assert_eq!(
+            myth_stream_effective_representation_bounds(None, None),
+            None,
+            "an unplanned invalid stream must not fall back to Region-wide bounds"
+        );
+    }
+
+    #[test]
+    fn mgs_always_resident_pages_stay_resident_but_use_representation_bounds_for_submission() {
+        let mut camera = myth_scene::Camera::new_perspective(45.0, 1.0, 0.1);
+        camera.update_view_projection(&glam::Affine3A::IDENTITY);
+        let camera = camera.extract_render_camera();
+        let visible = GaussianStreamBounds::new([-1.0, -1.0, -11.0], [1.0, 1.0, -9.0]).unwrap();
+        let behind = GaussianStreamBounds::new([-1.0, -1.0, 9.0], [1.0, 1.0, 11.0]).unwrap();
+        let broad_region =
+            GaussianStreamBounds::new([-1.0, -1.0, -11.0], [1.0, 1.0, 11.0]).unwrap();
+        let visibility_for = |representation_bounds| {
+            let stream =
+                mgs_always_resident_visibility_test_stream(representation_bounds, broad_region);
+            myth_stream_region_visibility(
+                &stream,
+                &[],
+                &FxHashMap::default(),
+                Mat4::IDENTITY,
+                GaussianStreamingPresentationBounds::Baseline,
+                &camera,
+                UVec2::new(1000, 1000),
+                0.0,
+            )
+        };
+
+        let behind_visibility = visibility_for(behind);
+        assert_eq!(behind_visibility.active, [false]);
+        assert_eq!(behind_visibility.planned, [false]);
+        let visible_visibility = visibility_for(visible);
+        assert_eq!(visible_visibility.active, [true]);
+        assert_eq!(visible_visibility.planned, [true]);
     }
 
     #[test]

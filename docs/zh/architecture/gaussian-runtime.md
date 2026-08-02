@@ -39,12 +39,16 @@ flowchart TB
 - 作为源资产直接加载时，PLY、NPZ 和 SPZ 使用 `MythPackedV1`，按实际 SH degree
   保存紧凑几何与外观数据。
 - 静态和流式 SOG 使用 `CodebookQ16`，保留量化属性、codebook 和 SH palette 的共享关系。
-- MGS `0.6` 使用严格、带 codec tag 的 Page payload。`myth-packed-v1`
+- MGS `0.7` 使用严格、带 codec tag 的 Page payload，并要求每个 Representation
+  提供保守的完整有限支撑边界。运行时因此可以裁剪当前选中的 LOD，而不必保留
+  Region 各级边界的宽泛并集。`myth-packed-v1`
   直接映射到 `MythPackedV1`；`myth-block-position-q16-v1` 由 Myth-native
   LOD 逐 Page 选择，以 `myth-packed-v1` fallback，并解码到同一运行时布局；
   `myth-codebook-q16-v1` Page 与 table payload 解码为 `CodebookQ16`。
   Page codec、可选无损
   Resource zstd 与 Loose/Packed transport 是彼此独立的契约。
+- MGS 仍是仅支持当前 Schema 的预发布格式。Runtime 不迁移旧预览版本；Schema
+  变化后必须重新 cook 资产。
 - 展开的 `GaussianCloud` 是纯 CPU reference DTO，不会直接进入运行时页面模型。已有 covariance 数据必须显式调用 `GaussianCloud::try_pack_myth_packed_v1()`；该适配器会分解 covariance 并量化结果。新的程序化数据生产者应使用 `GaussianPackedV1Builder` 直接构造 `MythPackedV1`。
 
 正常加载路径不会先构造完整展开数据再重新压缩。`GaussianAsset::expand_for_reference()` 会显著增加 CPU 内存，只适合导出、调试或一致性验证。

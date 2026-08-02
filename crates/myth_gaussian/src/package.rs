@@ -19,8 +19,10 @@ use crate::stream::GAUSSIAN_STREAM_SCHEMA_VERSION;
 
 /// Identifies a Myth Gaussian package document.
 pub const GAUSSIAN_PACKAGE_KIND: &str = "myth.gaussian-package";
-/// Exact experimental schema generation supported by this crate.
-pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.6";
+/// Current experimental Package schema generation emitted by writers.
+///
+/// Schema 0.7 adds typed MGS-0.7 content identifiers.
+pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.7";
 /// Recommended suffix while the package schema remains experimental.
 pub const GAUSSIAN_PACKAGE_FILE_SUFFIX: &str = ".myth-gaussian.json";
 /// Identifies the runtime-to-authoring camera-view handoff document.
@@ -167,11 +169,11 @@ pub enum GaussianContentFormat {
     #[serde(rename = "playcanvas-streamed-sog-v1")]
     PlayCanvasStreamedSogV1,
     /// Current Myth Gaussian Stream manifest with immutable package-local resources.
-    #[serde(rename = "myth-gaussian-stream-v0.6-loose")]
-    MythGaussianStreamV06Loose,
+    #[serde(rename = "myth-gaussian-stream-v0.7-loose")]
+    MythGaussianStreamV07Loose,
     /// Current Myth Gaussian Stream packed container with range-addressable resources.
-    #[serde(rename = "myth-gaussian-stream-v0.6-packed")]
-    MythGaussianStreamV06Packed,
+    #[serde(rename = "myth-gaussian-stream-v0.7-packed")]
+    MythGaussianStreamV07Packed,
 }
 
 impl GaussianContentFormat {
@@ -182,8 +184,8 @@ impl GaussianContentFormat {
         Self::PlayCanvasSogV2Bundled,
         Self::PlayCanvasSogV2Unbundled,
         Self::PlayCanvasStreamedSogV1,
-        Self::MythGaussianStreamV06Loose,
-        Self::MythGaussianStreamV06Packed,
+        Self::MythGaussianStreamV07Loose,
+        Self::MythGaussianStreamV07Packed,
     ];
 
     /// Stable manifest spelling.
@@ -196,8 +198,8 @@ impl GaussianContentFormat {
             Self::PlayCanvasSogV2Bundled => "playcanvas-sog-v2-bundled",
             Self::PlayCanvasSogV2Unbundled => "playcanvas-sog-v2-unbundled",
             Self::PlayCanvasStreamedSogV1 => "playcanvas-streamed-sog-v1",
-            Self::MythGaussianStreamV06Loose => "myth-gaussian-stream-v0.6-loose",
-            Self::MythGaussianStreamV06Packed => "myth-gaussian-stream-v0.6-packed",
+            Self::MythGaussianStreamV07Loose => "myth-gaussian-stream-v0.7-loose",
+            Self::MythGaussianStreamV07Packed => "myth-gaussian-stream-v0.7-packed",
         }
     }
 
@@ -205,7 +207,7 @@ impl GaussianContentFormat {
     #[must_use]
     pub const fn myth_gaussian_stream_schema_version(self) -> Option<&'static str> {
         match self {
-            Self::MythGaussianStreamV06Loose | Self::MythGaussianStreamV06Packed => {
+            Self::MythGaussianStreamV07Loose | Self::MythGaussianStreamV07Packed => {
                 Some(GAUSSIAN_STREAM_SCHEMA_VERSION)
             }
             _ => None,
@@ -221,13 +223,13 @@ impl GaussianContentFormat {
     /// Whether this format names a loose MGS manifest.
     #[must_use]
     pub const fn is_myth_gaussian_stream_loose(self) -> bool {
-        matches!(self, Self::MythGaussianStreamV06Loose)
+        matches!(self, Self::MythGaussianStreamV07Loose)
     }
 
     /// Whether this format names a packed, range-addressable MGS container.
     #[must_use]
     pub const fn is_myth_gaussian_stream_packed(self) -> bool {
-        matches!(self, Self::MythGaussianStreamV06Packed)
+        matches!(self, Self::MythGaussianStreamV07Packed)
     }
 
     /// Whether a portable entry URI has the conventional spelling for this
@@ -245,8 +247,8 @@ impl GaussianContentFormat {
             Self::PlayCanvasSogV2Bundled => extension_is(filename, "sog"),
             Self::PlayCanvasSogV2Unbundled => filename == "meta.json",
             Self::PlayCanvasStreamedSogV1 => filename == "lod-meta.json",
-            Self::MythGaussianStreamV06Loose => filename.ends_with(".myth-gaussian-stream.json"),
-            Self::MythGaussianStreamV06Packed => extension_is(filename, "mgs"),
+            Self::MythGaussianStreamV07Loose => filename.ends_with(".myth-gaussian-stream.json"),
+            Self::MythGaussianStreamV07Packed => extension_is(filename, "mgs"),
         }
     }
 
@@ -280,8 +282,8 @@ impl FromStr for GaussianContentFormat {
             "playcanvas-sog-v2-bundled" => Ok(Self::PlayCanvasSogV2Bundled),
             "playcanvas-sog-v2-unbundled" => Ok(Self::PlayCanvasSogV2Unbundled),
             "playcanvas-streamed-sog-v1" => Ok(Self::PlayCanvasStreamedSogV1),
-            "myth-gaussian-stream-v0.6-loose" => Ok(Self::MythGaussianStreamV06Loose),
-            "myth-gaussian-stream-v0.6-packed" => Ok(Self::MythGaussianStreamV06Packed),
+            "myth-gaussian-stream-v0.7-loose" => Ok(Self::MythGaussianStreamV07Loose),
+            "myth-gaussian-stream-v0.7-packed" => Ok(Self::MythGaussianStreamV07Packed),
             _ => Err(GaussianPackageError::new(
                 GaussianPackageErrorCode::InvalidValue,
                 "/content/format",
@@ -570,7 +572,7 @@ impl GaussianPackageContent {
     ) -> Result<Self, GaussianPackageError> {
         let value = Self {
             entry: entry.into(),
-            format: GaussianContentFormat::MythGaussianStreamV06Packed,
+            format: GaussianContentFormat::MythGaussianStreamV07Packed,
             decoder_options: None,
             packed_index_digest: Some(packed_index_digest),
             resource_to_package: None,
@@ -713,7 +715,7 @@ impl GaussianPackageCompanionKind {
     }
 }
 
-/// Closed set of physical companion formats understood by schema `0.6`.
+/// Closed set of physical companion formats understood by schema `0.7`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianPackageCompanionFormat {
     /// PlayCanvas voxel 1.1 JSON descriptor with a sibling binary resource.
@@ -1642,8 +1644,8 @@ impl GaussianPackage {
                 GaussianPackageErrorCode::UnsupportedVersion,
                 "/schemaVersion",
                 format!(
-                    "unsupported schema version '{}'; expected '{GAUSSIAN_PACKAGE_SCHEMA_VERSION}'",
-                    self.schema_version
+                    "unsupported schema version '{}'; expected '{}'",
+                    self.schema_version, GAUSSIAN_PACKAGE_SCHEMA_VERSION
                 ),
             ));
         }
@@ -2210,8 +2212,8 @@ pub fn parse_gaussian_package(bytes: &[u8]) -> Result<GaussianPackage, GaussianP
             GaussianPackageErrorCode::UnsupportedVersion,
             "/schemaVersion",
             format!(
-                "unsupported schema version '{}'; expected '{GAUSSIAN_PACKAGE_SCHEMA_VERSION}'",
-                header.schema_version
+                "unsupported schema version '{}'; expected '{}'",
+                header.schema_version, GAUSSIAN_PACKAGE_SCHEMA_VERSION
             ),
         ));
     }
@@ -2629,7 +2631,12 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.ends_with('\n'));
-        assert!(first.contains(r#""schemaVersion": "0.6""#));
+        assert!(first.contains(r#""schemaVersion": "0.7""#));
+        let legacy = first.replace(r#""schemaVersion": "0.7""#, r#""schemaVersion": "0.6""#);
+        let error = parse_gaussian_package(legacy.as_bytes())
+            .expect_err("pre-1.0 Package schemas are not a compatibility contract");
+        assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
+        assert_eq!(error.pointer(), "/schemaVersion");
         assert_eq!(parsed.resources()[0].id(), "legal.attribution");
         assert_eq!(
             parsed.companions()[0].kind(),
@@ -2806,7 +2813,7 @@ mod tests {
         let invalid = format!(
             r#"{{
   "kind": "myth.gaussian-package",
-  "schemaVersion": "0.6",
+  "schemaVersion": "0.7",
   "resources": [
     {{"id":"visual","uri":"scene.ply","byteLength":1,"sha256":"{}"}},
     {{"id":"other","uri":"SCENE.PLY","byteLength":1,"sha256":"{}"}}
@@ -2832,7 +2839,7 @@ mod tests {
         let duplicate = br#"{
           "kind":"myth.gaussian-package",
           "kind":"myth.gaussian-package",
-          "schemaVersion":"0.6"
+          "schemaVersion":"0.7"
         }"#;
         let duplicate_error = parse_gaussian_package(duplicate).unwrap_err();
         assert_eq!(
@@ -2891,7 +2898,7 @@ mod tests {
 
         let missing_packed_digest = GaussianPackageContent::new(
             "visual",
-            GaussianContentFormat::MythGaussianStreamV06Packed,
+            GaussianContentFormat::MythGaussianStreamV07Packed,
         )
         .unwrap_err();
         assert_eq!(
@@ -2929,15 +2936,15 @@ mod tests {
     fn current_mgs_content_formats_preserve_schema_and_transport_routing() {
         let cases = [
             (
-                "myth-gaussian-stream-v0.6-loose",
-                GaussianContentFormat::MythGaussianStreamV06Loose,
-                "0.6",
+                "myth-gaussian-stream-v0.7-loose",
+                GaussianContentFormat::MythGaussianStreamV07Loose,
+                "0.7",
                 true,
             ),
             (
-                "myth-gaussian-stream-v0.6-packed",
-                GaussianContentFormat::MythGaussianStreamV06Packed,
-                "0.6",
+                "myth-gaussian-stream-v0.7-packed",
+                GaussianContentFormat::MythGaussianStreamV07Packed,
+                "0.7",
                 false,
             ),
         ];
@@ -2950,6 +2957,8 @@ mod tests {
             assert_eq!(parsed.is_myth_gaussian_stream_packed(), !loose);
         }
         for retired in [
+            "myth-gaussian-stream-v0.6-loose",
+            "myth-gaussian-stream-v0.6-packed",
             "myth-gaussian-stream-v0.5-loose",
             "myth-gaussian-stream-v0.5-packed",
         ] {
@@ -2966,7 +2975,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             packed.format(),
-            GaussianContentFormat::MythGaussianStreamV06Packed
+            GaussianContentFormat::MythGaussianStreamV07Packed
         );
         let package = GaussianPackage::new(
             packed,
@@ -2977,8 +2986,15 @@ mod tests {
             parse_gaussian_package(package.to_json_pretty().unwrap().as_bytes()).unwrap();
         assert_eq!(
             reparsed.content().format(),
-            GaussianContentFormat::MythGaussianStreamV06Packed
+            GaussianContentFormat::MythGaussianStreamV07Packed
         );
+        let mut invalid_legacy: serde_json::Value =
+            serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
+        invalid_legacy["schemaVersion"] = serde_json::json!("0.6");
+        let error = parse_gaussian_package(serde_json::to_vec(&invalid_legacy).unwrap().as_slice())
+            .expect_err("pre-1.0 Package schemas are unsupported");
+        assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
+        assert_eq!(error.pointer(), "/schemaVersion");
     }
 
     #[test]
@@ -2998,11 +3014,11 @@ mod tests {
             ),
             (
                 "scene/scene.myth-gaussian-stream.json",
-                GaussianContentFormat::MythGaussianStreamV06Loose,
+                GaussianContentFormat::MythGaussianStreamV07Loose,
             ),
             (
                 "scene.mgs",
-                GaussianContentFormat::MythGaussianStreamV06Packed,
+                GaussianContentFormat::MythGaussianStreamV07Packed,
             ),
         ] {
             assert_eq!(

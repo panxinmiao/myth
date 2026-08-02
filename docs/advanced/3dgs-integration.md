@@ -205,6 +205,21 @@ Streamed SOG when enabled, and leave unrelated renderer settings unchanged.
 The packed-MGS complete-response safety choice is preserved. Applications can
 still override the low-level settings above after applying a preset.
 
+`Performance` and `Balanced` use
+`GaussianBudgetStrategy::PreserveReferenceDensity`: source-level visibility
+leaves rejected Regions' reference shares unused, so a spatially partitioned
+MGS is compared with a static source at equivalent sampling density. `Quality`
+uses `FillVisible`, redistributing that capacity over surviving Regions for a
+deliberate detail-for-cost trade. For format benchmarks, hold the camera,
+preset, strategy, viewport, and workset limit constant; comparing different
+strategies measures different rendered sample densities, not codec overhead.
+
+`GaussianWorksetStats` exposes the complete funnel through
+`reference_splats()`, `candidate_splats()`, `preserve_selected_splats()`,
+`refilled_splats()`, and `selected_splats()`. A useful MGS asset should reduce
+the candidate stage in partial views; a nonzero refill count explains when a
+quality preset intentionally spends the recovered capacity again.
+
 ## 5. Streamed SOG and Myth Gaussian Stream
 
 For new publish pipelines, MGS is Myth's format-independent native streaming
@@ -214,6 +229,36 @@ logical manifests and Page decoding. The standard renderer automatically
 submits non-blocking, coalesced demands, retains the previous ready selection
 during transition, and applies the same per-view workset budget used by static
 and Streamed SOG assets.
+
+Schema 0.7 requires finite-support bounds for every Representation. Combined
+with spatially coherent Pages, this lets a close camera reject unrelated
+Representations before preprocess and sort. MGS therefore earns its additional
+metadata through selective work, LOD, range-addressable transport, and bounded
+residency; wrapping source-order Pages in a manifest alone provides none of
+that performance value.
+
+### Source-equivalence image gate
+
+Spatial reordering must pass an image gate against the source asset before it
+is published. A native `rdg_bench_support` build accepts a
+`myth.gaussian-quality-fixture.v1` manifest through
+`MYTH_GAUSSIAN_QUALITY_PROBE` and writes linear, premultiplied HDR RGBA16F plus
+an EXR and JSON sidecar to `MYTH_GAUSSIAN_QUALITY_OUTPUT`. For a source/MGS
+comparison, use the same full-scene camera and compositing contract, set
+`frame.max_active_splats` high enough for the complete finest representation,
+and require `frame.require_full_workset: true`. The MGS fixture must also pin
+`asset.mgs_representation_level: 0`.
+
+Every fixture declares an explicit `gate`: source capture uses
+`{"mode":"capture"}`; MGS comparison uses `{"mode":"compare", ...}` with a
+fixture-relative `.rgba16f` path, its required SHA-256, and maximum absolute and
+root-mean-square error limits. Unknown or missing fields, a reference that
+escapes the fixture directory, a digest mismatch, a partial workset, non-finite
+data, a dimension mismatch, or an exceeded threshold all fail the run. The
+sidecar records the verified reference digest and measured errors. Zero
+thresholds require byte-identical RGBA16F output. This gate tests source
+equivalence; the close-camera performance matrix is a separate test and must
+keep preset, budget strategy, workset, viewport, and camera fixed.
 
 ### Packed MGS over HTTP
 

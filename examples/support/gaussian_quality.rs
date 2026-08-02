@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -47,6 +47,7 @@ const QUALITY_EXR_PIXEL_FORMAT: &str = "rgba32float";
 const BYTES_PER_PIXEL: u32 = 8;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QualityFixture {
     schema: String,
     id: String,
@@ -55,20 +56,20 @@ struct QualityFixture {
     camera: QualityCamera,
     node: QualityNode,
     contract: QualityContract,
+    gate: QualityGate,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QualityAsset {
     path: PathBuf,
     sha256: String,
-    #[serde(default)]
     spz_untagged_source_frame: Option<QualitySpzUntaggedSourceFrame>,
-    #[serde(default)]
     mgs_representation_level: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum QualitySpzUntaggedSourceFrame {
     OfficialRub,
     SplatTransformRawRdf,
@@ -84,13 +85,29 @@ impl QualitySpzUntaggedSourceFrame {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QualityFrame {
     width: u32,
     height: u32,
     warmup_frames: usize,
+    max_active_splats: u32,
+    require_full_workset: bool,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum QualityGate {
+    Capture {},
+    Compare {
+        reference: PathBuf,
+        reference_sha256: String,
+        maximum_absolute_error: f64,
+        maximum_root_mean_square_error: f64,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QualityCamera {
     projection: QualityProjection,
     position: [f32; 3],
@@ -99,7 +116,7 @@ struct QualityCamera {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 enum QualityProjection {
     Perspective {
         vertical_fov_degrees: f32,
@@ -113,6 +130,7 @@ enum QualityProjection {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QualityNode {
     position: [f32; 3],
     rotation_euler_radians: [f32; 3],
@@ -120,6 +138,7 @@ struct QualityNode {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QualityContract {
     stage: String,
     pixel_format: String,
@@ -132,7 +151,7 @@ struct QualityContract {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum QualityGaussianCompositing {
     ReferenceEncoded,
     LinearLight,
@@ -169,6 +188,26 @@ struct QualityCaptureSidecar<'a> {
     adapter: Option<QualityAdapter>,
     artifact: QualityArtifact,
     observations: QualityObservations,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison: Option<QualityComparisonObservation>,
+}
+
+#[derive(Debug, Serialize)]
+struct QualityComparisonObservation {
+    reference_file: String,
+    reference_sha256: String,
+    actual_maximum_absolute_error: f64,
+    actual_root_mean_square_error: f64,
+    maximum_absolute_error_threshold: f64,
+    maximum_root_mean_square_error_threshold: f64,
+    pass: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct QualityComparisonMetrics {
+    maximum_absolute_error: f64,
+    root_mean_square_error: f64,
+    pass: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -401,6 +440,28 @@ pub(super) fn is_enabled() -> bool {
     std::env::var_os(QUALITY_MANIFEST_ENV).is_some()
 }
 
+fn parse_fixture_manifest(
+    manifest_path: &Path,
+    manifest_bytes: &[u8],
+) -> myth::Result<(QualityFixture, serde_json::Value)> {
+    // Deserialize the strict typed schema from the original byte stream first.
+    // Going through Value would collapse duplicate object keys with last-write
+    // wins semantics before Serde's derived duplicate-field checks can run.
+    let fixture: QualityFixture = serde_json::from_slice(manifest_bytes).map_err(|error| {
+        quality_error(format!(
+            "invalid quality fixture '{}': {error}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest_value = serde_json::from_slice(manifest_bytes).map_err(|error| {
+        quality_error(format!(
+            "failed to preserve quality fixture '{}' for its sidecar: {error}",
+            manifest_path.display()
+        ))
+    })?;
+    Ok((fixture, manifest_value))
+}
+
 pub(super) fn run() -> myth::Result<()> {
     let manifest_path = PathBuf::from(std::env::var_os(QUALITY_MANIFEST_ENV).ok_or_else(|| {
         quality_error(format!(
@@ -418,20 +479,7 @@ pub(super) fn run() -> myth::Result<()> {
             manifest_path.display()
         ))
     })?;
-    let manifest_value: serde_json::Value =
-        serde_json::from_slice(&manifest_bytes).map_err(|error| {
-            quality_error(format!(
-                "failed to parse quality fixture '{}': {error}",
-                manifest_path.display()
-            ))
-        })?;
-    let fixture: QualityFixture =
-        serde_json::from_value(manifest_value.clone()).map_err(|error| {
-            quality_error(format!(
-                "invalid quality fixture '{}': {error}",
-                manifest_path.display()
-            ))
-        })?;
+    let (fixture, manifest_value) = parse_fixture_manifest(&manifest_path, &manifest_bytes)?;
     validate_fixture(&fixture)?;
 
     let asset_path = resolve_asset_path(&manifest_path, &fixture.asset.path)?;
@@ -446,10 +494,20 @@ pub(super) fn run() -> myth::Result<()> {
         )));
     }
 
+    let comparison_path = match &fixture.gate {
+        QualityGate::Capture {} => None,
+        QualityGate::Compare { reference, .. } => {
+            Some(resolve_comparison_path(&manifest_path, reference)?)
+        }
+    };
+
+    let mut gaussian_workset = GaussianWorksetPolicy::default();
+    gaussian_workset.max_active_splats = fixture.frame.max_active_splats;
     let renderer_settings = RendererSettings {
         path: RenderPath::HighFidelity,
         vsync: false,
         gaussian_compositing_domain: fixture.contract.gaussian_compositing.renderer_domain(),
+        gaussian_workset,
         ..Default::default()
     };
     let mut engine = Engine::new(RendererInitConfig::default(), renderer_settings);
@@ -736,6 +794,23 @@ pub(super) fn run() -> myth::Result<()> {
             workset.dropped_splats(),
         )?;
     }
+    let static_splats = u64::try_from(splats)
+        .map_err(|_| quality_error("quality asset splat count does not fit u64"))?;
+    let expected_full_workset_splats = mgs_selection
+        .as_ref()
+        .map_or(static_splats, |selection| selection.logical_splats);
+    if fixture.frame.require_full_workset
+        && (workset.candidate_splats() != expected_full_workset_splats
+            || workset.selected_splats() != expected_full_workset_splats
+            || workset.dropped_splats() != 0)
+    {
+        return Err(quality_error(format!(
+            "quality fixture requires the complete {expected_full_workset_splats}-splat Gaussian workset, but candidate={}, selected={}, dropped={}",
+            workset.candidate_splats(),
+            workset.selected_splats(),
+            workset.dropped_splats()
+        )));
+    }
     let runtime_observations = QualityRuntimeObservations {
         workset: QualityWorksetObservations {
             count: workset.workset_count(),
@@ -754,6 +829,39 @@ pub(super) fn run() -> myth::Result<()> {
         asset_observations,
         runtime_observations,
     )?;
+    let comparison_observation = match (&fixture.gate, comparison_path.as_ref()) {
+        (QualityGate::Capture {}, None) => None,
+        (
+            QualityGate::Compare {
+                reference_sha256,
+                maximum_absolute_error,
+                maximum_root_mean_square_error,
+                ..
+            },
+            Some(reference_path),
+        ) => {
+            let (reference, actual_reference_sha256) =
+                read_comparison_reference(reference_path, reference_sha256)?;
+            let metrics = compare_rgba16f(
+                &pixels,
+                &reference,
+                fixture.frame.width,
+                fixture.frame.height,
+                *maximum_absolute_error,
+                *maximum_root_mean_square_error,
+            )?;
+            Some(QualityComparisonObservation {
+                reference_file: display_absolute(reference_path),
+                reference_sha256: actual_reference_sha256,
+                actual_maximum_absolute_error: metrics.maximum_absolute_error,
+                actual_root_mean_square_error: metrics.root_mean_square_error,
+                maximum_absolute_error_threshold: *maximum_absolute_error,
+                maximum_root_mean_square_error_threshold: *maximum_root_mean_square_error,
+                pass: metrics.pass,
+            })
+        }
+        _ => unreachable!("quality comparison path must match its validated gate mode"),
+    };
 
     if output_dir.exists()
         && (output_dir.join(format!("{}.rgba16f", fixture.id)).exists()
@@ -835,11 +943,28 @@ pub(super) fn run() -> myth::Result<()> {
             },
         },
         observations,
+        comparison: comparison_observation,
     };
     let sidecar_json = serde_json::to_vec_pretty(&sidecar)
         .map_err(|error| quality_error(format!("failed to encode quality sidecar: {error}")))?;
-    fs::write(output_dir.join(&sidecar_name), sidecar_json)
+    let sidecar_path = output_dir.join(&sidecar_name);
+    fs::write(&sidecar_path, sidecar_json)
         .map_err(|error| quality_error(format!("failed to write quality sidecar: {error}")))?;
+
+    if let Some(comparison) = sidecar
+        .comparison
+        .as_ref()
+        .filter(|comparison| !comparison.pass)
+    {
+        return Err(quality_error(format!(
+            "quality comparison exceeded its threshold: max_abs={} (allowed {}), RMSE={} (allowed {}); failure sidecar written to '{}'",
+            comparison.actual_maximum_absolute_error,
+            comparison.maximum_absolute_error_threshold,
+            comparison.actual_root_mean_square_error,
+            comparison.maximum_root_mean_square_error_threshold,
+            sidecar_path.display()
+        )));
+    }
 
     println!(
         "GAUSSIAN_QUALITY_CAPTURE version=1 fixture={:?} gaussian_compositing={} splats={} width={} height={} nonzero_alpha_pixels={} raw={:?} exr={:?} sidecar={:?}",
@@ -857,7 +982,7 @@ pub(super) fn run() -> myth::Result<()> {
             .join(&sidecar.artifact.exr.file)
             .display()
             .to_string(),
-        output_dir.join(sidecar_name).display().to_string(),
+        sidecar_path.display().to_string(),
     );
     Ok(())
 }
@@ -892,6 +1017,43 @@ fn validate_fixture(fixture: &QualityFixture) -> myth::Result<()> {
         return Err(quality_error(
             "quality fixture warmup_frames must not exceed 120",
         ));
+    }
+    if fixture.frame.max_active_splats == 0 {
+        return Err(quality_error(
+            "quality fixture frame.max_active_splats must be greater than zero",
+        ));
+    }
+    if let QualityGate::Compare {
+        reference,
+        reference_sha256,
+        maximum_absolute_error,
+        maximum_root_mean_square_error,
+    } = &fixture.gate
+    {
+        validate_comparison_thresholds(*maximum_absolute_error, *maximum_root_mean_square_error)?;
+        validate_sha256(reference_sha256, "quality comparison reference_sha256")?;
+        if reference.as_os_str().is_empty() || reference.is_absolute() {
+            return Err(quality_error(
+                "quality comparison reference must be a non-empty path relative to the fixture manifest",
+            ));
+        }
+        if reference
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(quality_error(
+                "quality comparison reference must not contain '..' components",
+            ));
+        }
+        if !reference
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("rgba16f"))
+        {
+            return Err(quality_error(
+                "quality comparison reference must name an .rgba16f artifact",
+            ));
+        }
     }
     if fixture.contract.stage != QUALITY_STAGE
         || fixture.contract.pixel_format != QUALITY_PIXEL_FORMAT
@@ -979,6 +1141,44 @@ fn resolve_asset_path(manifest: &Path, relative: &Path) -> myth::Result<PathBuf>
             manifest.display()
         ))
     })
+}
+
+fn resolve_comparison_path(manifest: &Path, relative: &Path) -> myth::Result<PathBuf> {
+    let parent = manifest.parent().ok_or_else(|| {
+        quality_error(format!(
+            "quality manifest '{}' has no parent directory",
+            manifest.display()
+        ))
+    })?;
+    if relative
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(quality_error(
+            "quality comparison reference must not contain '..' components",
+        ));
+    }
+    let canonical_parent = parent.canonicalize().map_err(|error| {
+        quality_error(format!(
+            "failed to resolve quality manifest directory '{}': {error}",
+            parent.display()
+        ))
+    })?;
+    let reference = parent.join(relative).canonicalize().map_err(|error| {
+        quality_error(format!(
+            "failed to resolve quality comparison reference '{}' relative to '{}': {error}",
+            relative.display(),
+            manifest.display()
+        ))
+    })?;
+    if !reference.starts_with(&canonical_parent) {
+        return Err(quality_error(format!(
+            "quality comparison reference '{}' resolves outside fixture directory '{}'",
+            reference.display(),
+            canonical_parent.display()
+        )));
+    }
+    Ok(reference)
 }
 
 fn validate_quality_asset_path(path: &Path) -> myth::Result<&'static str> {
@@ -1457,6 +1657,129 @@ fn validate_asset_source_contract(
     Ok(())
 }
 
+fn validate_sha256(value: &str, field: &str) -> myth::Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(quality_error(format!(
+            "{field} must contain exactly 64 lowercase hexadecimal characters"
+        )));
+    }
+    Ok(())
+}
+
+fn read_comparison_reference(
+    reference_path: &Path,
+    expected_sha256: &str,
+) -> myth::Result<(Vec<u8>, String)> {
+    let reference = fs::read(reference_path).map_err(|error| {
+        quality_error(format!(
+            "failed to read quality comparison reference '{}': {error}",
+            reference_path.display()
+        ))
+    })?;
+    let actual_sha256 = sha256_hex(&reference);
+    if actual_sha256 != expected_sha256 {
+        return Err(quality_error(format!(
+            "quality comparison reference digest mismatch for '{}': expected {expected_sha256}, got {actual_sha256}",
+            reference_path.display()
+        )));
+    }
+    Ok((reference, actual_sha256))
+}
+
+fn validate_comparison_thresholds(
+    maximum_absolute_error: f64,
+    maximum_root_mean_square_error: f64,
+) -> myth::Result<()> {
+    if !maximum_absolute_error.is_finite()
+        || maximum_absolute_error < 0.0
+        || !maximum_root_mean_square_error.is_finite()
+        || maximum_root_mean_square_error < 0.0
+    {
+        return Err(quality_error(
+            "quality comparison thresholds must be finite and non-negative",
+        ));
+    }
+    Ok(())
+}
+
+fn compare_rgba16f(
+    captured: &[u8],
+    reference: &[u8],
+    width: u32,
+    height: u32,
+    maximum_absolute_error: f64,
+    maximum_root_mean_square_error: f64,
+) -> myth::Result<QualityComparisonMetrics> {
+    validate_comparison_thresholds(maximum_absolute_error, maximum_root_mean_square_error)?;
+    if width == 0 || height == 0 {
+        return Err(quality_error(
+            "quality comparison dimensions must be non-zero",
+        ));
+    }
+    let expected = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(u64::from(BYTES_PER_PIXEL)))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| quality_error("quality comparison byte count exceeds host usize"))?;
+    if captured.len() != expected || reference.len() != expected {
+        return Err(quality_error(format!(
+            "quality comparison requires two {width}x{height} {QUALITY_PIXEL_FORMAT} images ({expected} bytes each), got captured={} and reference={}",
+            captured.len(),
+            reference.len()
+        )));
+    }
+
+    let mut actual_maximum_absolute_error = 0.0_f64;
+    let mut squared_error_sum = 0.0_f64;
+    for (channel_index, (captured_channel, reference_channel)) in captured
+        .chunks_exact(2)
+        .zip(reference.chunks_exact(2))
+        .enumerate()
+    {
+        let captured_value = f16::from_bits(u16::from_le_bytes([
+            captured_channel[0],
+            captured_channel[1],
+        ]))
+        .to_f32();
+        let reference_value = f16::from_bits(u16::from_le_bytes([
+            reference_channel[0],
+            reference_channel[1],
+        ]))
+        .to_f32();
+        if !captured_value.is_finite() || !reference_value.is_finite() {
+            return Err(quality_error(format!(
+                "quality comparison contains a non-finite value at pixel {}, channel {}",
+                channel_index / 4,
+                channel_index % 4
+            )));
+        }
+        let error = (f64::from(captured_value) - f64::from(reference_value)).abs();
+        actual_maximum_absolute_error = actual_maximum_absolute_error.max(error);
+        squared_error_sum += error * error;
+    }
+    if !squared_error_sum.is_finite() {
+        return Err(quality_error(
+            "quality comparison squared error is not finite",
+        ));
+    }
+    let channel_count = expected / 2;
+    let root_mean_square_error = (squared_error_sum / channel_count as f64).sqrt();
+    let exact_bytes_required =
+        maximum_absolute_error == 0.0 && maximum_root_mean_square_error == 0.0;
+    let pass = actual_maximum_absolute_error <= maximum_absolute_error
+        && root_mean_square_error <= maximum_root_mean_square_error
+        && (!exact_bytes_required || captured == reference);
+    Ok(QualityComparisonMetrics {
+        maximum_absolute_error: actual_maximum_absolute_error,
+        root_mean_square_error,
+        pass,
+    })
+}
+
 fn inspect_pixels(
     bytes: &[u8],
     width: u32,
@@ -1588,4 +1911,334 @@ fn display_absolute(path: &Path) -> String {
 
 fn quality_error(message: impl Into<String>) -> myth::errors::Error {
     myth::errors::Error::General(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_json(gate: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "schema": QUALITY_SCHEMA,
+            "id": "strict-fixture",
+            "asset": {
+                "path": "scene.sog",
+                "sha256": "0".repeat(64)
+            },
+            "frame": {
+                "width": 640,
+                "height": 360,
+                "warmup_frames": 2,
+                "max_active_splats": 1,
+                "require_full_workset": true
+            },
+            "camera": {
+                "projection": {
+                    "kind": "perspective",
+                    "vertical_fov_degrees": 45.0,
+                    "near": 0.1
+                },
+                "position": [0.0, 0.0, 1.0],
+                "target": [0.0, 0.0, 0.0],
+                "up": [0.0, 1.0, 0.0]
+            },
+            "node": {
+                "position": [0.0, 0.0, 0.0],
+                "rotation_euler_radians": [0.0, 0.0, 0.0],
+                "scale": [1.0, 1.0, 1.0]
+            },
+            "contract": {
+                "stage": QUALITY_STAGE,
+                "pixel_format": QUALITY_PIXEL_FORMAT,
+                "color_space": QUALITY_COLOR_SPACE,
+                "alpha": QUALITY_ALPHA,
+                "row_order": QUALITY_ROW_ORDER,
+                "source_to_node": QUALITY_SOURCE_TO_NODE_PLY_RDF,
+                "gaussian_compositing": "reference_encoded",
+                "background": [0.0, 0.0, 0.0, 0.0]
+            },
+            "gate": gate
+        })
+    }
+
+    fn comparison_gate(reference_sha256: &str) -> serde_json::Value {
+        serde_json::json!({
+            "mode": "compare",
+            "reference": "reference.rgba16f",
+            "reference_sha256": reference_sha256,
+            "maximum_absolute_error": 0.01,
+            "maximum_root_mean_square_error": 0.001
+        })
+    }
+
+    fn fixture_source(gate: serde_json::Value) -> String {
+        serde_json::to_string(&fixture_json(gate)).unwrap()
+    }
+
+    fn insert_after_once(source: &str, marker: &str, insertion: &str) -> String {
+        assert!(source.contains(marker));
+        source.replacen(marker, &format!("{marker}{insertion}"), 1)
+    }
+
+    fn parse_fixture_source(source: &str) -> myth::Result<(QualityFixture, serde_json::Value)> {
+        parse_fixture_manifest(Path::new("fixture.json"), source.as_bytes())
+    }
+
+    fn test_directory(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "myth-gaussian-quality-{label}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    fn rgba16f(values: [f32; 4]) -> Vec<u8> {
+        values
+            .into_iter()
+            .flat_map(|value| f16::from_f32(value).to_bits().to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn rgba16f_comparison_reports_maximum_and_rmse() {
+        let captured = rgba16f([0.0, 1.0, 2.0, 3.0]);
+        let reference = rgba16f([0.0, 1.0, 1.0, 3.0]);
+        let metrics = compare_rgba16f(&captured, &reference, 1, 1, 1.0, 0.5).unwrap();
+
+        assert_eq!(metrics.maximum_absolute_error, 1.0);
+        assert_eq!(metrics.root_mean_square_error, 0.5);
+        assert!(metrics.pass);
+    }
+
+    #[test]
+    fn strict_manifest_requires_gate_and_full_frame_policy() {
+        let mut missing_gate = fixture_json(serde_json::json!({"mode": "capture"}));
+        missing_gate.as_object_mut().unwrap().remove("gate");
+        let error = serde_json::from_value::<QualityFixture>(missing_gate).unwrap_err();
+        assert!(error.to_string().contains("missing field `gate`"));
+
+        let mut missing_maximum = fixture_json(serde_json::json!({"mode": "capture"}));
+        missing_maximum["frame"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_active_splats");
+        let error = serde_json::from_value::<QualityFixture>(missing_maximum).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing field `max_active_splats`")
+        );
+
+        let mut missing_full_workset = fixture_json(serde_json::json!({"mode": "capture"}));
+        missing_full_workset["frame"]
+            .as_object_mut()
+            .unwrap()
+            .remove("require_full_workset");
+        let error = serde_json::from_value::<QualityFixture>(missing_full_workset).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing field `require_full_workset`")
+        );
+
+        let mut missing_reference_digest = fixture_json(comparison_gate(&"0".repeat(64)));
+        missing_reference_digest["gate"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reference_sha256");
+        let error = serde_json::from_value::<QualityFixture>(missing_reference_digest).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing field `reference_sha256`")
+        );
+    }
+
+    #[test]
+    fn strict_manifest_rejects_unknown_fields_at_every_object_boundary() {
+        let mut top_level = fixture_json(serde_json::json!({"mode": "capture"}));
+        top_level["legacy"] = serde_json::json!(true);
+        let error = serde_json::from_value::<QualityFixture>(top_level).unwrap_err();
+        assert!(error.to_string().contains("unknown field `legacy`"));
+
+        let mut nested = fixture_json(serde_json::json!({"mode": "capture"}));
+        nested["frame"]["maximum_splats"] = serde_json::json!(1);
+        let error = serde_json::from_value::<QualityFixture>(nested).unwrap_err();
+        assert!(error.to_string().contains("unknown field `maximum_splats`"));
+
+        let mut projection = fixture_json(serde_json::json!({"mode": "capture"}));
+        projection["camera"]["projection"]["far"] = serde_json::json!(1000.0);
+        let error = serde_json::from_value::<QualityFixture>(projection).unwrap_err();
+        assert!(error.to_string().contains("unknown field `far`"));
+
+        let capture_with_compare_field = fixture_json(serde_json::json!({
+            "mode": "capture",
+            "reference": "reference.rgba16f"
+        }));
+        let error =
+            serde_json::from_value::<QualityFixture>(capture_with_compare_field).unwrap_err();
+        assert!(error.to_string().contains("unknown field `reference`"));
+    }
+
+    #[test]
+    fn strict_manifest_rejects_duplicate_top_level_fields_from_original_bytes() {
+        let source = fixture_source(serde_json::json!({"mode": "capture"}));
+        let duplicate = insert_after_once(&source, "{", r#""id":"shadow-fixture","#);
+        let error = parse_fixture_source(&duplicate).unwrap_err();
+
+        assert!(error.to_string().contains("duplicate field `id`"));
+    }
+
+    #[test]
+    fn strict_manifest_rejects_duplicate_nested_frame_fields_from_original_bytes() {
+        let source = fixture_source(serde_json::json!({"mode": "capture"}));
+        let duplicate = insert_after_once(&source, r#""frame":{"#, r#""max_active_splats":2,"#);
+        let error = parse_fixture_source(&duplicate).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate field `max_active_splats`")
+        );
+    }
+
+    #[test]
+    fn strict_manifest_rejects_duplicate_gate_tag_and_variant_fields_from_original_bytes() {
+        let capture = fixture_source(serde_json::json!({"mode": "capture"}));
+        let duplicate_mode = insert_after_once(&capture, r#""gate":{"#, r#""mode":"capture","#);
+        let error = parse_fixture_source(&duplicate_mode).unwrap_err();
+        assert!(error.to_string().contains("duplicate field `mode`"));
+
+        let compare = fixture_source(comparison_gate(&"a".repeat(64)));
+        let duplicate_reference =
+            insert_after_once(&compare, r#""gate":{"#, r#""reference":"shadow.rgba16f","#);
+        let error = parse_fixture_source(&duplicate_reference).unwrap_err();
+        assert!(error.to_string().contains("duplicate field `reference`"));
+    }
+
+    #[test]
+    fn comparison_gate_requires_canonical_sha256() {
+        let valid = serde_json::from_value::<QualityFixture>(fixture_json(comparison_gate(
+            &"a".repeat(64),
+        )))
+        .unwrap();
+        validate_fixture(&valid).unwrap();
+
+        let uppercase = serde_json::from_value::<QualityFixture>(fixture_json(comparison_gate(
+            &"A".repeat(64),
+        )))
+        .unwrap();
+        let error = validate_fixture(&uppercase).unwrap_err();
+        assert!(error.to_string().contains("64 lowercase hexadecimal"));
+
+        let short =
+            serde_json::from_value::<QualityFixture>(fixture_json(comparison_gate("abc"))).unwrap();
+        let error = validate_fixture(&short).unwrap_err();
+        assert!(error.to_string().contains("64 lowercase hexadecimal"));
+    }
+
+    #[test]
+    fn comparison_reference_digest_must_match_before_pixel_comparison() {
+        let root = test_directory("digest");
+        fs::create_dir_all(&root).unwrap();
+        let reference_path = root.join("reference.rgba16f");
+        let reference = rgba16f([0.0, 1.0, 2.0, 3.0]);
+        fs::write(&reference_path, &reference).unwrap();
+        let expected_sha256 = sha256_hex(&reference);
+
+        let (loaded, actual_sha256) =
+            read_comparison_reference(&reference_path, &expected_sha256).unwrap();
+        assert_eq!(loaded, reference);
+        assert_eq!(actual_sha256, expected_sha256);
+
+        let error = read_comparison_reference(&reference_path, &"0".repeat(64)).unwrap_err();
+        assert!(error.to_string().contains("reference digest mismatch"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn comparison_reference_must_remain_inside_manifest_directory() {
+        let root = test_directory("path-root");
+        let fixture_dir = root.join("fixture");
+        fs::create_dir_all(&fixture_dir).unwrap();
+        let manifest = fixture_dir.join("fixture.json");
+        let reference = fixture_dir.join("reference.rgba16f");
+        let outside = root.join("outside.rgba16f");
+        fs::write(&manifest, b"{}").unwrap();
+        fs::write(&reference, b"reference").unwrap();
+        fs::write(&outside, b"outside").unwrap();
+
+        assert_eq!(
+            resolve_comparison_path(&manifest, Path::new("reference.rgba16f")).unwrap(),
+            reference.canonicalize().unwrap()
+        );
+        let error = resolve_comparison_path(&manifest, Path::new("../outside.rgba16f"))
+            .expect_err("parent traversal must fail closed");
+        assert!(error.to_string().contains("must not contain '..'"));
+
+        #[cfg(unix)]
+        {
+            let link = fixture_dir.join("escaped.rgba16f");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let error = resolve_comparison_path(&manifest, Path::new("escaped.rgba16f"))
+                .expect_err("a symlink escape must fail closed");
+            assert!(
+                error
+                    .to_string()
+                    .contains("resolves outside fixture directory")
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let link = fixture_dir.join("escaped.rgba16f");
+            if std::os::windows::fs::symlink_file(&outside, &link).is_ok() {
+                let error = resolve_comparison_path(&manifest, Path::new("escaped.rgba16f"))
+                    .expect_err("a symlink escape must fail closed");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("resolves outside fixture directory")
+                );
+            }
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rgba16f_comparison_rejects_wrong_length() {
+        let captured = rgba16f([0.0; 4]);
+        let error = compare_rgba16f(&captured, &captured[..6], 1, 1, 0.0, 0.0)
+            .expect_err("a truncated reference must fail closed");
+
+        assert!(error.to_string().contains("8 bytes each"));
+    }
+
+    #[test]
+    fn rgba16f_comparison_fails_thresholds_and_invalid_limits() {
+        let captured = rgba16f([0.0, 1.0, 2.0, 3.0]);
+        let reference = rgba16f([0.0, 1.0, 1.0, 3.0]);
+        let metrics = compare_rgba16f(&captured, &reference, 1, 1, 0.5, 0.49).unwrap();
+        assert!(!metrics.pass);
+
+        let error = compare_rgba16f(&captured, &reference, 1, 1, f64::NAN, 0.0)
+            .expect_err("non-finite thresholds must fail closed");
+        assert!(error.to_string().contains("finite and non-negative"));
+    }
+
+    #[test]
+    fn zero_thresholds_require_exact_rgba16f_bytes() {
+        let captured = rgba16f([0.0; 4]);
+        let mut negative_zero = captured.clone();
+        negative_zero[..2].copy_from_slice(&0x8000_u16.to_le_bytes());
+        let metrics = compare_rgba16f(&captured, &negative_zero, 1, 1, 0.0, 0.0).unwrap();
+
+        assert_eq!(metrics.maximum_absolute_error, 0.0);
+        assert_eq!(metrics.root_mean_square_error, 0.0);
+        assert!(!metrics.pass);
+    }
 }

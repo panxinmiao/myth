@@ -21,12 +21,10 @@ use serde::{Deserialize, Serialize};
 
 /// Identifies a Myth Gaussian stream manifest.
 pub const GAUSSIAN_STREAM_KIND: &str = "myth.gaussian-stream";
-/// Current experimental MGS schema generation.
+/// Current experimental MGS schema generation emitted by writers.
 ///
-/// MGS has not been publicly frozen. Until that happens, readers intentionally
-/// accept only this revision instead of carrying compatibility code for
-/// unpublished intermediate formats.
-pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.6";
+/// Schema 0.7 requires per-Representation finite-support bounds.
+pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.7";
 /// Recommended suffix while the stream schema remains experimental.
 pub const GAUSSIAN_STREAM_FILE_SUFFIX: &str = ".myth-gaussian-stream.json";
 /// Stable spelling profile for canonical Manifest binary32 values.
@@ -1064,6 +1062,8 @@ pub struct GaussianRepresentation {
     /// serialization always emits `geometricError`, using `null` for `None`.
     #[serde(default)]
     geometric_error: Option<f32>,
+    /// Conservative finite-support bounds for this Representation.
+    bounds: GaussianStreamBounds,
     splat_count: u64,
     spans: Vec<GaussianStreamSpanId>,
 }
@@ -1080,12 +1080,14 @@ impl GaussianRepresentation {
     pub fn new(
         level: u32,
         geometric_error: Option<f32>,
+        bounds: GaussianStreamBounds,
         splat_count: u64,
         spans: Vec<GaussianStreamSpanId>,
     ) -> Self {
         Self {
             level,
             geometric_error: geometric_error.map(canonical_f32_zero),
+            bounds,
             splat_count,
             spans,
         }
@@ -1101,6 +1103,12 @@ impl GaussianRepresentation {
     /// the provider did not author a geometric-error metric.
     pub const fn geometric_error(&self) -> Option<f32> {
         self.geometric_error
+    }
+
+    /// Conservative finite-support bounds.
+    #[must_use]
+    pub const fn bounds(&self) -> GaussianStreamBounds {
+        self.bounds
     }
 
     #[must_use]
@@ -1463,6 +1471,22 @@ struct RawGaussianStream {
     spatial_index: GaussianSpatialIndex,
 }
 
+fn stream_from_raw(raw: RawGaussianStream) -> GaussianStream {
+    GaussianStream {
+        kind: raw.kind,
+        schema_version: raw.schema_version,
+        profile: raw.profile,
+        bounds: raw.bounds,
+        resources: raw.resources,
+        shared_tables: raw.shared_tables,
+        pages: raw.pages,
+        spans: raw.spans,
+        representations: raw.representations,
+        regions: raw.regions,
+        spatial_index: raw.spatial_index,
+    }
+}
+
 /// Parses and strictly validates one experimental stream document.
 pub fn parse_gaussian_stream(bytes: &[u8]) -> Result<GaussianStream, GaussianStreamError> {
     if bytes.len() > GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES {
@@ -1492,33 +1516,21 @@ pub fn parse_gaussian_stream(bytes: &[u8]) -> Result<GaussianStream, GaussianStr
             GaussianStreamErrorCode::UnsupportedVersion,
             "/schemaVersion",
             format!(
-                "unsupported schema version '{}'; the current experimental revision is '{}'",
+                "unsupported schema version '{}'; expected '{}'",
                 header.schema_version, GAUSSIAN_STREAM_SCHEMA_VERSION
             ),
         ));
     }
     let raw: RawGaussianStream =
         serde_json::from_slice(bytes).map_err(|error| json_error(&error))?;
-    if raw.schema_version != header.schema_version {
+    let stream = stream_from_raw(raw);
+    if stream.schema_version != header.schema_version {
         return Err(GaussianStreamError::new(
             GaussianStreamErrorCode::UnsupportedVersion,
             "/schemaVersion",
             "stream header and document schema versions disagree",
         ));
     }
-    let stream = GaussianStream {
-        kind: raw.kind,
-        schema_version: raw.schema_version,
-        profile: raw.profile,
-        bounds: raw.bounds,
-        resources: raw.resources,
-        shared_tables: raw.shared_tables,
-        pages: raw.pages,
-        spans: raw.spans,
-        representations: raw.representations,
-        regions: raw.regions,
-        spatial_index: raw.spatial_index,
-    };
     stream.validate()?;
     Ok(stream)
 }
@@ -1558,7 +1570,7 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
             GaussianStreamErrorCode::UnsupportedVersion,
             "/schemaVersion",
             format!(
-                "unsupported schema version '{}'; the current experimental revision is '{}'",
+                "unsupported schema version '{}'; expected '{}'",
                 stream.schema_version, GAUSSIAN_STREAM_SCHEMA_VERSION
             ),
         ));
@@ -1936,6 +1948,9 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
     let mut total_logical_splats = 0_u64;
     for (index, representation) in stream.representations.iter().enumerate() {
         let pointer = format!("/representations/{index}");
+        representation
+            .bounds
+            .validate(&format!("{pointer}/bounds"))?;
         if representation
             .geometric_error
             .is_some_and(|error| !error.is_finite() || error < 0.0)
@@ -2074,6 +2089,11 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
                         representation_pointer,
                         "representation",
                     )?;
+                    validate_representation_region_bounds(
+                        region,
+                        representation_id,
+                        representation,
+                    )?;
                     let has_authored_error = representation.geometric_error.is_some();
                     if authored_errors.is_some_and(|expected| expected != has_authored_error) {
                         return format_mismatch(
@@ -2143,6 +2163,7 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
                     format!("{pointer}/representation"),
                     "representation",
                 )?;
+                validate_representation_region_bounds(region, *representation, value)?;
                 if value.level != 0 || value.geometric_error != Some(0.0) {
                     return format_mismatch(
                         format!("{pointer}/representation"),
@@ -2174,6 +2195,23 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
             ),
         );
     }
+    Ok(())
+}
+
+fn validate_representation_region_bounds(
+    region: &GaussianRegion,
+    representation_id: GaussianRepresentationId,
+    representation: &GaussianRepresentation,
+) -> Result<(), GaussianStreamError> {
+    if !region.bounds.contains(representation.bounds) {
+        return format_mismatch(
+            format!("/representations/{}/bounds", representation_id.index()),
+            "Representation bounds must lie inside its owning Region bounds",
+        );
+    }
+    // The logical manifest has no per-splat support records. Production
+    // cookers/full-decode validators are responsible for proving that these
+    // bounds cover the finite support of every referenced Span.
     Ok(())
 }
 
@@ -2684,10 +2722,17 @@ mod tests {
             GaussianRepresentation::new(
                 0,
                 Some(0.0),
+                bounds,
                 4,
                 vec![GaussianStreamSpanId::new(0), GaussianStreamSpanId::new(1)],
             ),
-            GaussianRepresentation::new(1, Some(0.5), 2, vec![GaussianStreamSpanId::new(0)]),
+            GaussianRepresentation::new(
+                1,
+                Some(0.5),
+                bounds,
+                2,
+                vec![GaussianStreamSpanId::new(0)],
+            ),
         ];
         let regions = vec![GaussianRegion::adaptive(
             bounds,
@@ -2737,6 +2782,55 @@ mod tests {
             parsed.representations()[1].spans(),
             &[GaussianStreamSpanId::new(0)]
         );
+        assert!(first.contains(
+            "\"level\":0,\"geometricError\":0.0,\"bounds\":{\"min\":[-1.0,-1.0,-1.0],\"max\":[1.0,1.0,1.0]},\"splatCount\":4"
+        ));
+    }
+
+    #[test]
+    fn schema_06_is_explicitly_unsupported() {
+        let canonical = shared_page_stream().to_json_pretty().unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        legacy["schemaVersion"] = serde_json::json!("0.6");
+        let error = parse_gaussian_stream(serde_json::to_vec(&legacy).unwrap().as_slice())
+            .expect_err("pre-1.0 schemas are not a compatibility contract");
+        assert_eq!(error.code(), GaussianStreamErrorCode::UnsupportedVersion);
+        assert_eq!(error.pointer(), "/schemaVersion");
+    }
+
+    #[test]
+    fn representation_bounds_are_required_and_region_contained() {
+        let canonical = shared_page_stream().to_json_pretty().unwrap();
+        let mut current_without_bounds: serde_json::Value =
+            serde_json::from_str(&canonical).unwrap();
+        current_without_bounds["representations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("bounds");
+        let error = parse_gaussian_stream(
+            serde_json::to_vec(&current_without_bounds)
+                .unwrap()
+                .as_slice(),
+        )
+        .expect_err("schema 0.7 must require Representation bounds");
+        assert_eq!(error.code(), GaussianStreamErrorCode::InvalidJson);
+
+        let mut outside = shared_page_stream();
+        outside.representations[1].bounds = GaussianStreamBounds::new([-2.0; 3], [2.0; 3]).unwrap();
+        let error = outside
+            .validate()
+            .expect_err("Representation support cannot exceed its owning Region");
+        assert_eq!(error.code(), GaussianStreamErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/representations/1/bounds");
+
+        let mut non_nested = shared_page_stream();
+        non_nested.representations[0].bounds =
+            GaussianStreamBounds::new([-1.0, -1.0, -1.0], [0.0, 1.0, 1.0]).unwrap();
+        non_nested.representations[1].bounds =
+            GaussianStreamBounds::new([0.0, -1.0, -1.0], [1.0, 1.0, 1.0]).unwrap();
+        non_nested
+            .validate()
+            .expect("LOD bounds need not nest when both lie inside the Region union");
     }
 
     #[test]
@@ -2986,7 +3080,7 @@ mod tests {
         assert_eq!(error.code(), GaussianStreamErrorCode::UnsupportedVersion);
 
         let mut future_version: serde_json::Value = serde_json::from_str(&canonical).unwrap();
-        future_version["schemaVersion"] = serde_json::json!("0.7");
+        future_version["schemaVersion"] = serde_json::json!("0.8");
         let error = parse_gaussian_stream(serde_json::to_vec(&future_version).unwrap().as_slice())
             .expect_err("future versions must fail before schema interpretation");
         assert_eq!(error.code(), GaussianStreamErrorCode::UnsupportedVersion);
@@ -3062,8 +3156,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(profile.kernel_size().to_bits(), 0);
-        let representation =
-            GaussianRepresentation::new(0, Some(-0.0), 1, vec![GaussianStreamSpanId::new(0)]);
+        let representation = GaussianRepresentation::new(
+            0,
+            Some(-0.0),
+            bounds,
+            1,
+            vec![GaussianStreamSpanId::new(0)],
+        );
         assert_eq!(
             representation.geometric_error().unwrap().to_bits(),
             0,
@@ -3080,13 +3179,13 @@ mod tests {
         // These literals pin the little-endian ABI independently of the parser.
         let expected_header = [
             77, 89, 84, 72, 77, 71, 83, 0, 1, 0, 64, 0, 32, 0, 64, 0, 0, 0, 0, 0, 3, 0, 0, 0, 64,
-            0, 0, 0, 0, 0, 0, 0, 17, 5, 0, 0, 0, 0, 0, 0, 128, 5, 0, 0, 0, 0, 0, 0, 240, 6, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 125, 5, 0, 0, 0, 0, 0, 0, 192, 5, 0, 0, 0, 0, 0, 0, 48, 7, 0, 0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         let expected_bindings = [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 128, 6, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 192, 6, 0, 0, 0, 0, 0, 0, 48, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0, 0, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 192, 6, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 48, 0, 0, 0, 0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         assert_eq!(header_bytes, expected_header);
@@ -3154,7 +3253,7 @@ mod tests {
         ));
 
         let mut overlap = layout.binding_table_bytes();
-        overlap[72..80].copy_from_slice(&1_536_u64.to_le_bytes());
+        overlap[72..80].copy_from_slice(&1_728_u64.to_le_bytes());
         let error = parse_gaussian_stream_packed_layout(
             parsed_header,
             &overlap,
@@ -3169,8 +3268,10 @@ mod tests {
         sparse_header_bytes[48..56].copy_from_slice(&sparse_length.to_le_bytes());
         let sparse_header = parse_gaussian_stream_packed_header(&sparse_header_bytes).unwrap();
         let mut sparse_bindings = layout.binding_table_bytes();
-        sparse_bindings[40..48].copy_from_slice(&1_728_u64.to_le_bytes());
-        sparse_bindings[72..80].copy_from_slice(&1_792_u64.to_le_bytes());
+        sparse_bindings[40..48]
+            .copy_from_slice(&(layout.bindings()[1].offset() + 64).to_le_bytes());
+        sparse_bindings[72..80]
+            .copy_from_slice(&(layout.bindings()[2].offset() + 64).to_le_bytes());
         let error = parse_gaussian_stream_packed_layout(
             sparse_header,
             &sparse_bindings,

@@ -40,13 +40,17 @@ flowchart TB
   `MythPackedV1`, storing compact geometry and appearance data for the asset's
   actual SH degree.
 - Static and streamed SOG use `CodebookQ16`, preserving the sharing relationships between quantized attributes, codebooks, and SH palettes.
-- MGS `0.6` uses strict codec-tagged Page payloads. `myth-packed-v1` maps
+- MGS `0.7` uses strict codec-tagged Page payloads and requires conservative
+  finite-support bounds on every Representation. Those bounds let the runtime
+  cull the selected LOD instead of retaining a Region-wide union. `myth-packed-v1` maps
   directly to `MythPackedV1`; `myth-block-position-q16-v1` is selected per
   Myth-native LOD Page with `myth-packed-v1` fallback and decodes to that same
   runtime layout; `myth-codebook-q16-v1` Page and table payloads decode to
   `CodebookQ16`.
   Page codec, optional lossless Resource zstd, and Loose/Packed transport are
   independent contracts.
+- MGS remains a pre-release current-schema-only format. The runtime does not
+  migrate older preview revisions; assets must be recooked when the schema changes.
 - Expanded `GaussianCloud` is a CPU-only reference DTO and never enters the runtime page model directly. `GaussianCloud::try_pack_myth_packed_v1()` is the explicit adapter for existing covariance data; it decomposes covariance and quantizes the result. New programmatic producers should build `MythPackedV1` directly with `GaussianPackedV1Builder`.
 
 The normal loading path does not construct fully expanded data and then recompress it. `GaussianAsset::expand_for_reference()` substantially increases CPU memory use and is intended only for export, debugging, or conformance validation.

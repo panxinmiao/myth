@@ -683,6 +683,7 @@ async fn load_package_myth_gaussian_stream(
                     "invalid loose Myth Gaussian Stream package entry: {error}"
                 )))
             })?;
+        validate_package_mgs_schema(format, stream.schema_version())?;
         for resource in stream.resources() {
             scoped_catalog.verify_catalog_binding(
                 resource.uri(),
@@ -712,7 +713,28 @@ async fn load_package_myth_gaussian_stream(
             Some(entry.byte_length()),
         )
         .await?;
+    let snapshot = assets
+        .myth_gaussian_stream_snapshot(handle)
+        .ok_or_else(|| {
+            Error::Asset(AssetError::InvalidData(
+                "loaded Myth Gaussian Stream package entry has no runtime snapshot".to_string(),
+            ))
+        })?;
+    validate_package_mgs_schema(format, snapshot.manifest().schema_version())?;
     Ok(assets.lease_shared_gaussian_asset(handle))
+}
+
+fn validate_package_mgs_schema(format: GaussianContentFormat, actual: &str) -> Result<()> {
+    let expected = format
+        .myth_gaussian_stream_schema_version()
+        .expect("caller admits only typed Myth Gaussian Stream formats");
+    if actual != expected {
+        return Err(Error::Asset(AssetError::InvalidData(format!(
+            "package content format '{}' requires MGS schema {expected}, but the entry declares {actual}",
+            format.as_str()
+        ))));
+    }
+    Ok(())
 }
 
 fn encoded_limit(format: GaussianContentFormat) -> Result<u64> {
@@ -748,10 +770,10 @@ fn encoded_limit(format: GaussianContentFormat) -> Result<u64> {
             #[cfg(not(feature = "3dgs-sog"))]
             Err(feature_not_enabled("3dgs-sog"))
         }
-        GaussianContentFormat::MythGaussianStreamV06Loose => {
+        GaussianContentFormat::MythGaussianStreamV07Loose => {
             Ok(myth_gaussian::stream::GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES as u64)
         }
-        GaussianContentFormat::MythGaussianStreamV06Packed => {
+        GaussianContentFormat::MythGaussianStreamV07Packed => {
             Err(Error::Asset(AssetError::InvalidData(
                 "packed Myth Gaussian Stream content must use the range-addressable loader"
                     .to_string(),
@@ -820,8 +842,8 @@ fn decode_static_sync(
         }
         GaussianContentFormat::PlayCanvasSogV2Unbundled
         | GaussianContentFormat::PlayCanvasStreamedSogV1
-        | GaussianContentFormat::MythGaussianStreamV06Loose
-        | GaussianContentFormat::MythGaussianStreamV06Packed => Err(Error::Asset(
+        | GaussianContentFormat::MythGaussianStreamV07Loose
+        | GaussianContentFormat::MythGaussianStreamV07Packed => Err(Error::Asset(
             AssetError::InvalidData("streaming Gaussian payload reached static decoder".into()),
         )),
     }
@@ -942,6 +964,24 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn typed_mgs_package_format_must_match_entry_schema() {
+        assert!(
+            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV07Loose, "0.7")
+                .is_ok()
+        );
+        assert!(
+            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV07Packed, "0.7")
+                .is_ok()
+        );
+        assert!(
+            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV07Loose, "0.6")
+                .unwrap_err()
+                .to_string()
+                .contains("requires MGS schema 0.7")
+        );
+    }
+
     #[cfg(feature = "3dgs-voxel")]
     fn loose_mgs_package_parts(
         root: &std::path::Path,
@@ -999,6 +1039,7 @@ mod tests {
             vec![GaussianRepresentation::new(
                 0,
                 Some(0.0),
+                bounds,
                 1,
                 vec![GaussianStreamSpanId::new(0)],
             )],
@@ -1043,7 +1084,7 @@ mod tests {
         );
         let content = GaussianPackageContent::new(
             "visual.entry",
-            GaussianContentFormat::MythGaussianStreamV06Loose,
+            GaussianContentFormat::MythGaussianStreamV07Loose,
         )
         .unwrap();
         (content, resources)

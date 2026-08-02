@@ -162,6 +162,13 @@ impl MythGaussianRegionLodSelection {
         }
     }
 
+    /// Projected error of the camera-optimal representation in the complete
+    /// post-LOD reference domain, including source-invisible Regions.
+    #[must_use]
+    pub const fn reference_optimal_error_pixels(self) -> Option<f64> {
+        self.optimal_error_pixels
+    }
+
     /// Projected error after optional scene-budget coarsening, or `None` when
     /// the Region uses distance fallback.
     #[must_use]
@@ -319,6 +326,10 @@ pub fn plan_myth_gaussian_stream_lods(
             GaussianRegionSelection::Adaptive { representations } => {
                 let region_id = GaussianRegionId::new(region_index as u32);
                 let visible = visible_regions[region_index];
+                // Region bounds are the stable authored domain for LOD error
+                // and fallback-distance thresholds. Representation bounds may
+                // be non-nested and are therefore reserved for visibility and
+                // demand culling rather than changing level choice semantics.
                 let (screen_distance, adjusted_distance, world_distance) = region_distances(
                     region.bounds(),
                     view,
@@ -370,10 +381,10 @@ pub fn plan_myth_gaussian_stream_lods(
     let fixed = fixed_scene_splats
         .checked_add(always_resident_splats)
         .ok_or_else(|| policy_error("fixed scene splat count overflowed u64"))?;
-    let mut reference_selections = selections.clone();
     let mut adaptive_splats = sum_budgeted(&selections, true)?;
-    let mut reference_adaptive_splats = sum_budgeted(&reference_selections, false)?;
+    let mut reference_adaptive_splats = sum_budgeted(&selections, false)?;
     if policy.splat_budget > 0 {
+        let mut reference_selections = selections.clone();
         let adaptive_budget = policy.splat_budget.saturating_sub(fixed);
         adaptive_splats = coarsen_to_budget(
             stream,
@@ -389,11 +400,11 @@ pub fn plan_myth_gaussian_stream_lods(
             adaptive_budget,
             false,
         )?;
-    }
-    for (selection, reference) in selections.iter_mut().zip(reference_selections) {
-        selection.reference_budgeted = reference.budgeted;
-        selection.reference_budgeted_count = reference.budgeted_count;
-        selection.reference_budgeted_error_pixels = reference.budgeted_error_pixels;
+        for (selection, reference) in selections.iter_mut().zip(reference_selections) {
+            selection.reference_budgeted = reference.budgeted;
+            selection.reference_budgeted_count = reference.budgeted_count;
+            selection.reference_budgeted_error_pixels = reference.budgeted_error_pixels;
+        }
     }
     let scene_splats = fixed
         .checked_add(adaptive_splats)
@@ -929,10 +940,17 @@ mod tests {
             GaussianRepresentation::new(
                 0,
                 coarse_error.map(|_| 0.0),
+                bounds,
                 4,
                 vec![GaussianStreamSpanId::new(0)],
             ),
-            GaussianRepresentation::new(1, coarse_error, 2, vec![GaussianStreamSpanId::new(1)]),
+            GaussianRepresentation::new(
+                1,
+                coarse_error,
+                bounds,
+                2,
+                vec![GaussianStreamSpanId::new(1)],
+            ),
         ];
         let regions = vec![GaussianRegion::adaptive(
             bounds,
@@ -1011,9 +1029,9 @@ mod tests {
             GaussianStreamSpan::new(GaussianStreamPageId::new(2), 0, 2),
         ];
         let representations = vec![
-            GaussianRepresentation::new(0, None, 4, vec![GaussianStreamSpanId::new(0)]),
-            GaussianRepresentation::new(2, None, 5, vec![GaussianStreamSpanId::new(1)]),
-            GaussianRepresentation::new(4, None, 2, vec![GaussianStreamSpanId::new(2)]),
+            GaussianRepresentation::new(0, None, bounds, 4, vec![GaussianStreamSpanId::new(0)]),
+            GaussianRepresentation::new(2, None, bounds, 5, vec![GaussianStreamSpanId::new(1)]),
+            GaussianRepresentation::new(4, None, bounds, 2, vec![GaussianStreamSpanId::new(2)]),
         ];
         let regions = vec![GaussianRegion::adaptive(
             bounds,
@@ -1106,6 +1124,31 @@ mod tests {
     }
 
     #[test]
+    fn lod_distance_stays_in_the_region_domain_when_representation_bounds_are_tighter() {
+        let mut current = two_level_stream(None);
+        let broad = GaussianStreamBounds::new([-1.0, -1.0, -1.0], [1.0, 1.0, 10.0]).unwrap();
+        current.bounds = broad;
+        current.regions[0].bounds = broad;
+        current.spatial_index.nodes[0].bounds = broad;
+        current.validate().unwrap();
+
+        let plan = plan_myth_gaussian_stream_lods(
+            &current,
+            view(10.0),
+            &[true],
+            0,
+            false,
+            MythGaussianStreamingPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.selections()[0].reference_optimal(),
+            Some(GaussianRepresentationId::new(0))
+        );
+        assert_eq!(plan.selections()[0].reference_world_distance(), 0.0);
+    }
+
+    #[test]
     fn invisible_regions_keep_active_getters_empty_but_form_a_reference_plan() {
         let stream = two_level_stream(Some(1.0));
         let plan = plan_myth_gaussian_stream_lods(
@@ -1145,9 +1188,44 @@ mod tests {
         assert_eq!(selection.reference_optimal_count(), 4);
         assert_eq!(selection.reference_budgeted_count(), 2);
         assert!(selection.reference_world_distance() > 0.0);
+        assert_eq!(selection.reference_optimal_error_pixels(), Some(0.0));
+        assert!(selection.reference_budgeted_error_pixels().is_some());
         assert_eq!(plan.reference_adaptive_splats(), 2);
         assert_eq!(plan.reference_scene_splats(), 2);
         assert!(plan.reference_budget_satisfied());
+    }
+
+    #[test]
+    fn zero_budget_fast_path_matches_a_non_binding_budget() {
+        for stream in [two_level_stream(None), two_level_stream(Some(1.0))] {
+            for visible in [false, true] {
+                for coarsest_only in [false, true] {
+                    let zero_budget = plan_myth_gaussian_stream_lods(
+                        &stream,
+                        view(10.0),
+                        &[visible],
+                        3,
+                        coarsest_only,
+                        MythGaussianStreamingPolicy::default(),
+                    )
+                    .unwrap();
+                    let non_binding_budget = plan_myth_gaussian_stream_lods(
+                        &stream,
+                        view(10.0),
+                        &[visible],
+                        3,
+                        coarsest_only,
+                        MythGaussianStreamingPolicy {
+                            splat_budget: u64::MAX,
+                            ..MythGaussianStreamingPolicy::default()
+                        },
+                    )
+                    .unwrap();
+
+                    assert_eq!(zero_budget, non_binding_budget);
+                }
+            }
+        }
     }
 
     #[test]

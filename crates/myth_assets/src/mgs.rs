@@ -1139,6 +1139,14 @@ struct PendingMgsDemand {
     requested: BTreeMap<GaussianRegionId, GaussianRepresentationId>,
 }
 
+#[derive(Debug)]
+struct CachedMgsStructuralSnapshot {
+    cache_revision: u64,
+    active_adaptive: Arc<[(GaussianRegionId, GaussianRepresentationId)]>,
+    ready_pages: Arc<[GaussianStreamPageId]>,
+    pages: Arc<[MythGaussianStreamPageSnapshot]>,
+}
+
 #[derive(Debug, Default)]
 struct MgsSourceState {
     demand_epoch: u64,
@@ -1157,6 +1165,16 @@ struct MgsSourceState {
     pending: Option<PendingMgsDemand>,
     worker_running: bool,
     published_source_identity: Option<u64>,
+    cached_structural_snapshot: Option<CachedMgsStructuralSnapshot>,
+}
+
+impl MgsSourceState {
+    fn invalidate_structural_snapshot(&mut self) {
+        self.cache_revision = self.cache_revision.saturating_add(1);
+        // Explicit invalidation remains correct after the public revision
+        // counter saturates at u64::MAX.
+        self.cached_structural_snapshot = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1421,7 +1439,7 @@ impl MgsSource {
             }
         }
         if changed {
-            state.cache_revision = state.cache_revision.saturating_add(1);
+            state.invalidate_structural_snapshot();
         }
         true
     }
@@ -1556,7 +1574,7 @@ impl MgsSource {
             );
         }
         state.pages.insert(id, page);
-        state.cache_revision = state.cache_revision.saturating_add(1);
+        state.invalidate_structural_snapshot();
         self.stats.decoded_pages.fetch_add(1, Ordering::Relaxed);
         self.stats
             .decoded_cache_bytes
@@ -2218,7 +2236,7 @@ impl MgsSource {
             freed = freed.saturating_add(table.bytes);
             self.remove_weak_table_entry(&mut state, &page);
         }
-        state.cache_revision = state.cache_revision.saturating_add(1);
+        state.invalidate_structural_snapshot();
         self.stats.evictions.fetch_add(1, Ordering::Relaxed);
         self.stats
             .decoded_cache_bytes
@@ -2260,7 +2278,7 @@ impl MgsSource {
     }
 
     fn snapshot(&self) -> MythGaussianStreamSnapshot {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
         let queued_demands = u32::from(state.pending.is_some());
         let target_page_count =
             u32::try_from(state.target_pages.len()).expect("MGS target page count exceeds u32");
@@ -2274,22 +2292,42 @@ impl MgsSource {
             has_pending_work,
             settled: !has_pending_work && state.demand_epoch == state.latest_requested_epoch,
         };
-        let active_adaptive = state
-            .active_adaptive
-            .iter()
-            .map(|(region, representation)| (*region, *representation))
-            .collect::<Vec<_>>()
-            .into();
-        let mut pages = state
-            .pages
-            .values()
-            .map(|page| page.snapshot.clone())
-            .collect::<Vec<_>>();
-        pages.sort_unstable_by_key(MythGaussianStreamPageSnapshot::id);
-        let ready_pages = pages
-            .iter()
-            .map(MythGaussianStreamPageSnapshot::id)
-            .collect();
+        if state
+            .cached_structural_snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.cache_revision != state.cache_revision)
+        {
+            let active_adaptive = state
+                .active_adaptive
+                .iter()
+                .map(|(region, representation)| (*region, *representation))
+                .collect::<Vec<_>>()
+                .into();
+            let mut pages = state
+                .pages
+                .values()
+                .map(|page| page.snapshot.clone())
+                .collect::<Vec<_>>();
+            pages.sort_unstable_by_key(MythGaussianStreamPageSnapshot::id);
+            let ready_pages = pages
+                .iter()
+                .map(MythGaussianStreamPageSnapshot::id)
+                .collect::<Vec<_>>()
+                .into();
+            state.cached_structural_snapshot = Some(CachedMgsStructuralSnapshot {
+                cache_revision: state.cache_revision,
+                active_adaptive,
+                ready_pages,
+                pages: pages.into(),
+            });
+        }
+        let structural = state
+            .cached_structural_snapshot
+            .as_ref()
+            .expect("MGS structural snapshot cache must be initialized");
+        let active_adaptive = Arc::clone(&structural.active_adaptive);
+        let ready_pages = Arc::clone(&structural.ready_pages);
+        let pages = Arc::clone(&structural.pages);
         MythGaussianStreamSnapshot {
             manifest: Arc::clone(&self.manifest),
             transport: self.transport.kind(),
@@ -2298,7 +2336,7 @@ impl MgsSource {
             always_resident: Arc::clone(&self.always_resident),
             active_adaptive,
             ready_pages,
-            pages: pages.into(),
+            pages,
             work,
             stats: self.stats.snapshot(),
         }
@@ -3023,8 +3061,20 @@ mod tests {
                 GaussianStreamSpan::new(GaussianStreamPageId::new(1), 0, 1),
             ],
             vec![
-                GaussianRepresentation::new(0, Some(0.0), 1, vec![GaussianStreamSpanId::new(0)]),
-                GaussianRepresentation::new(0, Some(0.0), 1, vec![GaussianStreamSpanId::new(1)]),
+                GaussianRepresentation::new(
+                    0,
+                    Some(0.0),
+                    always_bounds,
+                    1,
+                    vec![GaussianStreamSpanId::new(0)],
+                ),
+                GaussianRepresentation::new(
+                    0,
+                    Some(0.0),
+                    adaptive_bounds,
+                    1,
+                    vec![GaussianStreamSpanId::new(1)],
+                ),
             ],
             vec![
                 GaussianRegion::always_resident(always_bounds, GaussianRepresentationId::new(0)),
@@ -3118,6 +3168,7 @@ mod tests {
             vec![GaussianRepresentation::new(
                 0,
                 Some(0.0),
+                bounds,
                 2,
                 vec![GaussianStreamSpanId::new(0), GaussianStreamSpanId::new(1)],
             )],
@@ -3339,6 +3390,7 @@ mod tests {
             vec![GaussianRepresentation::new(
                 0,
                 Some(0.0),
+                bounds,
                 records.iter().map(Vec::len).sum::<usize>() as u64,
                 vec![GaussianStreamSpanId::new(0), GaussianStreamSpanId::new(1)],
             )],
@@ -3883,6 +3935,96 @@ mod tests {
                     .source_identity(),
                 evicted_source_identity
             );
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_reuses_structural_arcs_until_cache_revision_changes() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let source_path = loose.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, _) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            source.state.lock().cache_revision = u64::MAX;
+            let handle = GaussianAssetHandle::default();
+            manager.insert(handle, source);
+
+            let first = manager.snapshot(handle).unwrap();
+            let same_revision = manager.snapshot(handle).unwrap();
+            assert_eq!(first.cache_revision(), u64::MAX);
+            assert_eq!(first.cache_revision(), same_revision.cache_revision());
+            assert!(Arc::ptr_eq(
+                &first.active_adaptive,
+                &same_revision.active_adaptive
+            ));
+            assert!(Arc::ptr_eq(&first.ready_pages, &same_revision.ready_pages));
+            assert!(Arc::ptr_eq(&first.pages, &same_revision.pages));
+
+            let demand = [MgsRegionDemand::new(
+                GaussianRegionId::new(1),
+                GaussianRepresentationId::new(1),
+            )];
+            let queued = manager.queue_demands(handle, 1, &demand).unwrap();
+            assert!(queued.accepted);
+            assert!(queued.start_worker);
+            let queued_snapshot = manager.snapshot(handle).unwrap();
+            assert_eq!(queued_snapshot.cache_revision(), u64::MAX);
+            assert!(queued_snapshot.has_pending_work());
+            assert_eq!(queued_snapshot.queued_demands(), 1);
+            assert!(Arc::ptr_eq(
+                &same_revision.active_adaptive,
+                &queued_snapshot.active_adaptive
+            ));
+            assert!(Arc::ptr_eq(
+                &same_revision.ready_pages,
+                &queued_snapshot.ready_pages
+            ));
+            assert!(Arc::ptr_eq(&same_revision.pages, &queued_snapshot.pages));
+            manager.run_queued_demands(handle).await;
+
+            let changed = manager.snapshot(handle).unwrap();
+            assert_eq!(changed.cache_revision(), u64::MAX);
+            assert!(!Arc::ptr_eq(
+                &first.active_adaptive,
+                &changed.active_adaptive
+            ));
+            assert!(!Arc::ptr_eq(&first.ready_pages, &changed.ready_pages));
+            assert!(!Arc::ptr_eq(&first.pages, &changed.pages));
+            assert_eq!(
+                changed.active_adaptive(),
+                &[(GaussianRegionId::new(1), GaussianRepresentationId::new(1))]
+            );
+            assert_eq!(
+                changed.ready_pages(),
+                &[GaussianStreamPageId::new(0), GaussianStreamPageId::new(1)]
+            );
+            assert_eq!(
+                changed
+                    .pages()
+                    .iter()
+                    .map(MythGaussianStreamPageSnapshot::id)
+                    .collect::<Vec<_>>(),
+                vec![GaussianStreamPageId::new(0), GaussianStreamPageId::new(1)]
+            );
+
+            let stable_changed = manager.snapshot(handle).unwrap();
+            assert!(Arc::ptr_eq(
+                &changed.active_adaptive,
+                &stable_changed.active_adaptive
+            ));
+            assert!(Arc::ptr_eq(
+                &changed.ready_pages,
+                &stable_changed.ready_pages
+            ));
+            assert!(Arc::ptr_eq(&changed.pages, &stable_changed.pages));
         });
         fs::remove_dir_all(root).unwrap();
     }
