@@ -1,7 +1,7 @@
 {
   "kind": "myth.mgs.conformance-index",
   "schemaVersion": "0.1",
-  "vectorId": "mgs-1.0-fc-codecs-v3",
+  "vectorId": "mgs-1.0-fc-codecs-v4",
   "scope": "structure-codec-resource-container",
   "files": [
     {
@@ -30,19 +30,19 @@
       "sha256": "eea6785297712ba01400bfe333172aa98234ca9d5eafda78971fd3f2d356b633"
     },
     {
-      "path": "loose/resources/110-codebook-q16-table.zst",
-      "byteLength": 28,
-      "sha256": "899cc05037abdc02ae4dbd2166ef787cd8c88510105479ea1fa70e13cbf9dfd1"
+      "path": "loose/resources/110-codebook-q16-table.rans",
+      "byteLength": 3631,
+      "sha256": "793cfdc16006dc96bee20dd67cfb6f31469afe66c6578306342c0b420ffc5a34"
     },
     {
       "path": "loose/scene.myth-gaussian-stream.json",
-      "byteLength": 2741,
-      "sha256": "6dae614f671bd3037df3811de1c6b874411bcd096c62162b561a7e2ae538c879"
+      "byteLength": 2759,
+      "sha256": "8f544bcb2ca710dac9d102141f98399fd56ef4f82602665a6254107f460cdebe"
     },
     {
       "path": "scene.mgs",
-      "byteLength": 3716,
-      "sha256": "992ee9b5faf6042d48dac818f81bc650f662e4d951d0039931f13846f3d47b44"
+      "byteLength": 7364,
+      "sha256": "ca7f51f1e3f86360b95f718e6ba4945d0a52d247bf6c3309d66f7585908f0699"
     }
   ],
   "coverage": {
@@ -62,7 +62,8 @@
     "resourceEncodings": [
       "identity",
       "zstd-frame-v1",
-      "codebook-q16-vp8l-v1"
+      "codebook-q16-vp8l-v1",
+      "codebook-q16-table-rans-v1"
     ],
     "transports": [
       "loose",
@@ -444,8 +445,8 @@
     ]
   },
   "packed": {
-    "byteLength": 3716,
-    "indexSha256": "9186952fb9ad3be61d8ce5f6bee32c0d86e0bdc2609a5948ca7d450e0148e74f",
-    "containerSha256": "992ee9b5faf6042d48dac818f81bc650f662e4d951d0039931f13846f3d47b44"
+    "byteLength": 7364,
+    "indexSha256": "09c6aeb37f5d628a10fd84aa326f84ee27098b7662c888b31c3ee3cc06ace5a8",
+    "containerSha256": "ca7f51f1e3f86360b95f718e6ba4945d0a52d247bf6c3309d66f7585908f0699"
   }
 }

@@ -40,7 +40,7 @@ flowchart TB
   `MythPackedV1`, storing compact geometry and appearance data for the asset's
   actual SH degree.
 - Static and streamed SOG use `CodebookQ16`, preserving the sharing relationships between quantized attributes, codebooks, and SH palettes.
-- MGS `0.8` uses strict codec-tagged Page payloads and requires conservative
+- MGS `0.9` uses strict codec-tagged Page payloads and requires conservative
   finite-support bounds on every Representation. Those bounds let the runtime
   cull the selected LOD instead of retaining a Region-wide union. `myth-packed-v1` maps
   directly to `MythPackedV1`; `myth-block-position-q16-v1` is selected per
@@ -48,12 +48,26 @@ flowchart TB
   runtime layout; `myth-codebook-q16-v1` Page and table payloads decode to
   `CodebookQ16`.
   Page codec, lossless Resource encoding, and Loose/Packed transport are
-  independent contracts. `codebook-q16-vp8l-v1` is a Page-local physical
-  encoding: the loader restores the exact canonical Codebook-Q16 Page before
-  the existing parser runs, so runtime Page and GPU layouts do not change.
+  independent contracts. `codebook-q16-vp8l-v1`
+  (`CodebookQ16Vp8lV1`) may encode only Codebook-Q16 Page geometry, while
+  `codebook-q16-table-rans-v1` (`CodebookQ16TableRansV1`) may encode only the
+  coefficient Resource owned by a `myth-codebook-q16-v1` SharedTable. The
+  runtime selects either specialized decoder only from that validated owning
+  context and binds reconstruction to the Page's `splatCount`/`shDegree` or
+  the SharedTable's `entryCount`/`shDegree`. Using either encoding with a
+  generic Resource or the other context is rejected. Both restore exact
+  canonical bytes before the existing parser runs, so runtime Page, table,
+  and GPU layouts do not change.
+  Table-rANS v1 header byte 10 selects one complete-table transform: `0` is the
+  reversible wrapping-byte RGB chain `[R, G-R, B-G]`, and `1` is absolute
+  `[R, G, B]`; byte 11 is reserved zero. Authoring constructs both complete
+  framed stream catalogs, performs predictor/raw/rANS14 selection per plane in
+  each, and stores the shorter whole-table result, with RGB-chain winning an
+  exact tie. Runtime rejects unknown selectors and has no separate legacy path.
 - MGS remains a pre-release current-schema-only format. The runtime accepts
-  only `0.8`; it does not migrate `0.7` or any older preview revision. Assets
-  must be recooked when the schema changes.
+  only `0.9`. V08 assets are rejected, and there is no V08 migration or
+  compatibility path; assets must be recooked with the current toolchain when
+  the schema changes.
 - Expanded `GaussianCloud` is a CPU-only reference DTO and never enters the runtime page model directly. `GaussianCloud::try_pack_myth_packed_v1()` is the explicit adapter for existing covariance data; it decomposes covariance and quantizes the result. New programmatic producers should build `MythPackedV1` directly with `GaussianPackedV1Builder`.
 
 The normal loading path does not construct fully expanded data and then recompress it. `GaussianAsset::expand_for_reference()` substantially increases CPU memory use and is intended only for export, debugging, or conformance validation.
@@ -66,9 +80,10 @@ not endorsed by PlayCanvas. SplatTransform's
 does not license converted scene content; asset licensing remains an
 independent Package and deployment concern.
 
-VP8L is the first specialized MGS ResourceEncoding promoted by the SOG/Coffee
-corpus evidence, not a permanent choice of WebP as Myth's only compressor.
-Future MGS-native encodings remain possible, but must preserve independent
+VP8L was the first specialized MGS ResourceEncoding promoted by the SOG/Coffee
+corpus evidence. Schema 0.9 adds the MGS-native SharedTable rANS encoding from
+SH corpus evidence; neither permanently selects one compressor for all MGS
+data. Future encodings remain possible, but must preserve independent
 Page/Range access and pass the same Native/WASM size, decode-time, peak-memory,
 and deterministic-authoring gates.
 

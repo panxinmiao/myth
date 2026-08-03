@@ -25,6 +25,7 @@ use myth_gaussian::stream::block_q16::parse_gaussian_block_position_q16_page;
 use myth_gaussian::stream::codebook_q16::{
     parse_gaussian_codebook_q16_page, parse_gaussian_codebook_q16_table,
 };
+use myth_gaussian::stream::codebook_q16_table_rans::decode_gaussian_codebook_q16_table_rans_v1 as decode_gaussian_codebook_q16_table_rans_resource_v1;
 use myth_gaussian::stream::codebook_q16_vp8l::{
     parse_gaussian_codebook_q16_vp8l_resource, reconstruct_gaussian_codebook_q16_vp8l_resource,
 };
@@ -724,10 +725,21 @@ enum MgsTransport {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CodebookQ16Vp8lExpectation {
-    splat_count: u32,
-    sh_degree: u8,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceDecodeContext {
+    Generic,
+    CodebookPage { splat_count: u32, sh_degree: u8 },
+    CodebookTable { entry_count: u32, sh_degree: u8 },
+}
+
+impl ResourceDecodeContext {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Generic => "generic resource",
+            Self::CodebookPage { .. } => "Codebook-Q16 Page geometry",
+            Self::CodebookTable { .. } => "Codebook-Q16 SharedTable coefficients",
+        }
+    }
 }
 
 impl MgsTransport {
@@ -807,12 +819,18 @@ impl MgsTransport {
         &self,
         manifest: &GaussianStream,
         id: GaussianStreamResourceId,
-        codebook_q16_vp8l: Option<CodebookQ16Vp8lExpectation>,
+        decode_context: ResourceDecodeContext,
         stats: &MgsStatsCounters,
     ) -> Result<Vec<u8>> {
         let resource = manifest
             .resource(id)
             .ok_or_else(|| invalid_mgs(format!("resource {} is absent", id.index())))?;
+        if let Err(error) =
+            validate_resource_decode_context(resource.encoding(), decode_context, id)
+        {
+            stats.decompression_failures.fetch_add(1, Ordering::Relaxed);
+            return Err(error);
+        }
         stats.resource_fetches.fetch_add(1, Ordering::Relaxed);
         let _fetch_time = MgsWallTimeObservation::begin(&stats.resource_fetch_wall_time_ns);
         let bytes_result = match self {
@@ -889,17 +907,40 @@ impl MgsTransport {
                 }
             }
             GaussianStreamResourceEncoding::CodebookQ16Vp8lV1 => {
-                let Some(expectation) = codebook_q16_vp8l else {
-                    stats.decompression_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(invalid_mgs(format!(
-                        "resource {} uses codebook-q16-vp8l-v1 outside Codebook-Q16 Page geometry",
-                        id.index()
-                    )));
+                let ResourceDecodeContext::CodebookPage {
+                    splat_count,
+                    sh_degree,
+                } = decode_context
+                else {
+                    unreachable!("resource decode context was validated above");
                 };
                 match decode_codebook_q16_vp8l_v1(
                     &bytes,
                     resource.decoded_byte_length(),
-                    expectation,
+                    splat_count,
+                    sh_degree,
+                    id,
+                ) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        stats.decompression_failures.fetch_add(1, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
+            }
+            GaussianStreamResourceEncoding::CodebookQ16TableRansV1 => {
+                let ResourceDecodeContext::CodebookTable {
+                    entry_count,
+                    sh_degree,
+                } = decode_context
+                else {
+                    unreachable!("resource decode context was validated above");
+                };
+                match decode_codebook_q16_table_rans_v1(
+                    &bytes,
+                    resource.decoded_byte_length(),
+                    entry_count,
+                    sh_degree,
                     id,
                 ) {
                     Ok(decoded) => decoded,
@@ -915,6 +956,40 @@ impl MgsTransport {
             Ordering::Relaxed,
         );
         Ok(decoded)
+    }
+}
+
+fn validate_resource_decode_context(
+    encoding: GaussianStreamResourceEncoding,
+    context: ResourceDecodeContext,
+    id: GaussianStreamResourceId,
+) -> Result<()> {
+    match (encoding, context) {
+        (
+            GaussianStreamResourceEncoding::Identity | GaussianStreamResourceEncoding::ZstdFrameV1,
+            _,
+        )
+        | (
+            GaussianStreamResourceEncoding::CodebookQ16Vp8lV1,
+            ResourceDecodeContext::CodebookPage { .. },
+        )
+        | (
+            GaussianStreamResourceEncoding::CodebookQ16TableRansV1,
+            ResourceDecodeContext::CodebookTable { .. },
+        ) => Ok(()),
+        (GaussianStreamResourceEncoding::CodebookQ16Vp8lV1, context) => Err(invalid_mgs(format!(
+            "resource {} uses codebook-q16-vp8l-v1 with {}; expected Codebook-Q16 Page geometry",
+            id.index(),
+            context.name()
+        ))),
+        (GaussianStreamResourceEncoding::CodebookQ16TableRansV1, context) => {
+            Err(invalid_mgs(format!(
+                "resource {} uses codebook-q16-table-rans-v1 with {}; expected Codebook-Q16 \
+                 SharedTable coefficients",
+                id.index(),
+                context.name()
+            )))
+        }
     }
 }
 
@@ -1025,21 +1100,18 @@ fn decode_zstd_frame_v1(
 fn decode_codebook_q16_vp8l_v1(
     bytes: &[u8],
     expected_length: u64,
-    expectation: CodebookQ16Vp8lExpectation,
+    splat_count: u32,
+    sh_degree: u8,
     id: GaussianStreamResourceId,
 ) -> Result<Vec<u8>> {
-    let envelope = parse_gaussian_codebook_q16_vp8l_resource(
-        bytes,
-        expected_length,
-        expectation.splat_count,
-        expectation.sh_degree,
-    )
-    .map_err(|error| {
-        invalid_mgs(format!(
-            "resource {} Codebook-Q16 VP8L envelope is invalid: {error}",
-            id.index()
-        ))
-    })?;
+    let envelope =
+        parse_gaussian_codebook_q16_vp8l_resource(bytes, expected_length, splat_count, sh_degree)
+            .map_err(|error| {
+            invalid_mgs(format!(
+                "resource {} Codebook-Q16 VP8L envelope is invalid: {error}",
+                id.index()
+            ))
+        })?;
     let mut decoded_planes = Vec::new();
     decoded_planes
         .try_reserve_exact(envelope.streams().len())
@@ -1064,6 +1136,37 @@ fn decode_codebook_q16_vp8l_v1(
             id.index()
         ))
     })
+}
+
+fn decode_codebook_q16_table_rans_v1(
+    bytes: &[u8],
+    expected_length: u64,
+    entry_count: u32,
+    sh_degree: u8,
+    id: GaussianStreamResourceId,
+) -> Result<Vec<u8>> {
+    let decoded =
+        decode_gaussian_codebook_q16_table_rans_resource_v1(bytes, entry_count, sh_degree)
+            .map_err(|error| {
+                invalid_mgs(format!(
+                    "resource {} Codebook-Q16 SharedTable rANS envelope is invalid: {error}",
+                    id.index()
+                ))
+            })?;
+    let actual_length = u64::try_from(decoded.len()).map_err(|_| {
+        invalid_mgs(format!(
+            "resource {} decoded Codebook-Q16 SharedTable length does not fit u64",
+            id.index()
+        ))
+    })?;
+    if actual_length != expected_length {
+        return Err(invalid_mgs(format!(
+            "resource {} decoded Codebook-Q16 SharedTable to {actual_length} bytes; manifest \
+             declares {expected_length}",
+            id.index()
+        )));
+    }
+    Ok(decoded)
 }
 
 fn decode_simple_vp8l_rgba(
@@ -1803,12 +1906,14 @@ impl MgsSource {
             .read_resource(
                 &self.manifest,
                 page.geometry(),
-                (page.codec() == GaussianStreamPageCodec::MythCodebookQ16V1).then_some(
-                    CodebookQ16Vp8lExpectation {
+                if page.codec() == GaussianStreamPageCodec::MythCodebookQ16V1 {
+                    ResourceDecodeContext::CodebookPage {
                         splat_count: page.splat_count(),
                         sh_degree: self.manifest.profile().sh_degree(),
-                    },
-                ),
+                    }
+                } else {
+                    ResourceDecodeContext::Generic
+                },
                 &self.stats,
             )
             .await?;
@@ -1972,7 +2077,12 @@ impl MgsSource {
         let sh_indices = if let Some(resource) = page.sh_indices() {
             let bytes = self
                 .transport
-                .read_resource(&self.manifest, resource, None, &self.stats)
+                .read_resource(
+                    &self.manifest,
+                    resource,
+                    ResourceDecodeContext::Generic,
+                    &self.stats,
+                )
                 .await?;
             let expected = splat_count.checked_mul(4).ok_or_else(|| {
                 invalid_mgs(format!(
@@ -2199,7 +2309,12 @@ impl MgsSource {
         }
         let bytes = self
             .transport
-            .read_resource(&self.manifest, descriptor.coefficients(), None, &self.stats)
+            .read_resource(
+                &self.manifest,
+                descriptor.coefficients(),
+                ResourceDecodeContext::Generic,
+                &self.stats,
+            )
             .await?;
         if !bytes.len().is_multiple_of(4) {
             return Err(invalid_mgs(format!(
@@ -2261,7 +2376,15 @@ impl MgsSource {
         }
         let bytes = self
             .transport
-            .read_resource(&self.manifest, descriptor.coefficients(), None, &self.stats)
+            .read_resource(
+                &self.manifest,
+                descriptor.coefficients(),
+                ResourceDecodeContext::CodebookTable {
+                    entry_count: descriptor.entry_count(),
+                    sh_degree: self.manifest.profile().sh_degree(),
+                },
+                &self.stats,
+            )
             .await?;
         let degree = self.manifest.profile().sh_degree();
         let encoded = parse_gaussian_codebook_q16_table(&bytes, degree, descriptor.entry_count())
@@ -3151,15 +3274,15 @@ mod wasm_tests {
 
     const SH_F16_ZSTD: &[u8] =
         include_bytes!("../../../tests/fixtures/mgs-1.0-fc/loose/resources/100-runtime-sh-f16.zst");
-    const CODEBOOK_Q16_ZSTD: &[u8] = include_bytes!(
-        "../../../tests/fixtures/mgs-1.0-fc/loose/resources/110-codebook-q16-table.zst"
+    const CODEBOOK_Q16_TABLE_RANS: &[u8] = include_bytes!(
+        "../../../tests/fixtures/mgs-1.0-fc/loose/resources/110-codebook-q16-table.rans"
     );
     const CODEBOOK_Q16_VP8L: &[u8] = include_bytes!(
         "../../../tests/fixtures/mgs-1.0-fc/loose/resources/020-adaptive-fine-codebook.vp8l"
     );
 
     #[wasm_bindgen_test]
-    fn mgs_fc_zstd_resources_decode_in_node_wasm() {
+    fn mgs_fc_shared_table_resources_decode_in_node_wasm() {
         let decoded_sh = decode_zstd_frame_v1(SH_F16_ZSTD, 72, GaussianStreamResourceId::new(3))
             .expect("the FC SH table must decode through the runtime WASM path");
         let expected_f16 = [
@@ -3173,16 +3296,21 @@ mod wasm_tests {
         .collect::<Vec<_>>();
         assert_eq!(decoded_sh, expected_f16);
 
-        let decoded_codebook =
-            decode_zstd_frame_v1(CODEBOOK_Q16_ZSTD, 3_081, GaussianStreamResourceId::new(4))
-                .expect("the FC codebook table must decode through the runtime WASM path");
-        let parsed = parse_gaussian_codebook_q16_table(&decoded_codebook, 1, 1)
+        let decoded_codebook = decode_codebook_q16_table_rans_v1(
+            CODEBOOK_Q16_TABLE_RANS,
+            5_376,
+            256,
+            1,
+            GaussianStreamResourceId::new(4),
+        )
+        .expect("the FC codebook table must decode through the runtime WASM path");
+        let parsed = parse_gaussian_codebook_q16_table(&decoded_codebook, 1, 256)
             .expect("decoded FC codebook bytes must remain schema-valid");
         assert_eq!(
             parsed.scale_codebook_value(0).to_bits(),
             (-std::f32::consts::LN_10).to_bits()
         );
-        assert_eq!(parsed.palette_count(), 1);
+        assert_eq!(parsed.palette_count(), 256);
     }
 
     #[wasm_bindgen_test]
@@ -3221,10 +3349,8 @@ mod wasm_tests {
         let decoded = decode_codebook_q16_vp8l_v1(
             &encoded,
             canonical.len() as u64,
-            CodebookQ16Vp8lExpectation {
-                splat_count: 1,
-                sh_degree: 0,
-            },
+            1,
+            0,
             GaussianStreamResourceId::new(5),
         )
         .unwrap();
@@ -3237,10 +3363,8 @@ mod wasm_tests {
         let decoded = decode_codebook_q16_vp8l_v1(
             CODEBOOK_Q16_VP8L,
             canonical.len() as u64,
-            CodebookQ16Vp8lExpectation {
-                splat_count: 64,
-                sh_degree: 1,
-            },
+            64,
+            1,
             GaussianStreamResourceId::new(2),
         )
         .expect("the checked-in FC VP8L Resource must decode on Node/WASM");
@@ -3270,6 +3394,7 @@ mod tests {
         GaussianCodebookQ16Record, decode_gaussian_codebook_q16_position_component,
         encode_gaussian_codebook_q16_page, encode_gaussian_codebook_q16_table,
     };
+    use myth_gaussian::stream::codebook_q16_table_rans::encode_gaussian_codebook_q16_table_rans_v1;
     use myth_gaussian::stream::codebook_q16_vp8l::{
         finish_gaussian_codebook_q16_vp8l_resource, plan_gaussian_codebook_q16_vp8l_resource,
     };
@@ -3350,6 +3475,134 @@ mod tests {
         (canonical, encoded)
     }
 
+    fn codebook_q16_table_fixture() -> Vec<u8> {
+        let scale_codebook = [0.0_f32; 256];
+        let sh0_codebook = [0.25_f32; 256];
+        let sh_n_codebook = [-0.5_f32; 256];
+        let mut centroid_rgb = vec![
+            [1, 2, 3],
+            [4, 5, 6],
+            [7, 8, 9],
+            [10, 11, 12],
+            [13, 14, 15],
+            [16, 17, 18],
+        ];
+        centroid_rgb.resize(256 * 3, [16, 17, 18]);
+        encode_gaussian_codebook_q16_table(
+            1,
+            256,
+            &scale_codebook,
+            &sh0_codebook,
+            Some(&sh_n_codebook),
+            &centroid_rgb,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn codebook_q16_table_rans_runtime_restores_canonical_tables_exactly() {
+        let canonical = codebook_q16_table_fixture();
+        let encoded = encode_gaussian_codebook_q16_table_rans_v1(&canonical, 256, 1).unwrap();
+        let decoded = decode_codebook_q16_table_rans_v1(
+            &encoded,
+            canonical.len() as u64,
+            256,
+            1,
+            GaussianStreamResourceId::new(8),
+        )
+        .unwrap();
+        assert_eq!(decoded, canonical);
+        assert!(
+            decode_codebook_q16_table_rans_v1(
+                &encoded,
+                canonical.len() as u64,
+                255,
+                1,
+                GaussianStreamResourceId::new(8),
+            )
+            .is_err()
+        );
+        assert!(
+            decode_codebook_q16_table_rans_v1(
+                &encoded,
+                canonical.len() as u64 + 1,
+                256,
+                1,
+                GaussianStreamResourceId::new(8),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn specialized_resource_encodings_require_their_semantic_context() {
+        let id = GaussianStreamResourceId::new(9);
+        let generic = ResourceDecodeContext::Generic;
+        let page = ResourceDecodeContext::CodebookPage {
+            splat_count: 64,
+            sh_degree: 1,
+        };
+        let table = ResourceDecodeContext::CodebookTable {
+            entry_count: 2,
+            sh_degree: 1,
+        };
+
+        for encoding in [
+            GaussianStreamResourceEncoding::Identity,
+            GaussianStreamResourceEncoding::ZstdFrameV1,
+        ] {
+            for context in [generic, page, table] {
+                validate_resource_decode_context(encoding, context, id).unwrap();
+            }
+        }
+
+        validate_resource_decode_context(
+            GaussianStreamResourceEncoding::CodebookQ16Vp8lV1,
+            page,
+            id,
+        )
+        .unwrap();
+        assert!(
+            validate_resource_decode_context(
+                GaussianStreamResourceEncoding::CodebookQ16Vp8lV1,
+                generic,
+                id,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_resource_decode_context(
+                GaussianStreamResourceEncoding::CodebookQ16Vp8lV1,
+                table,
+                id,
+            )
+            .is_err()
+        );
+
+        validate_resource_decode_context(
+            GaussianStreamResourceEncoding::CodebookQ16TableRansV1,
+            table,
+            id,
+        )
+        .unwrap();
+        assert!(
+            validate_resource_decode_context(
+                GaussianStreamResourceEncoding::CodebookQ16TableRansV1,
+                generic,
+                id,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_resource_decode_context(
+                GaussianStreamResourceEncoding::CodebookQ16TableRansV1,
+                page,
+                id,
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn codebook_q16_vp8l_runtime_restores_canonical_pages_exactly() {
         for degree in [0, 3] {
@@ -3357,10 +3610,8 @@ mod tests {
             let decoded = decode_codebook_q16_vp8l_v1(
                 &encoded,
                 canonical.len() as u64,
-                CodebookQ16Vp8lExpectation {
-                    splat_count: 5,
-                    sh_degree: degree,
-                },
+                5,
+                degree,
                 GaussianStreamResourceId::new(7),
             )
             .unwrap();
@@ -3374,10 +3625,8 @@ mod tests {
         let decoded = decode_codebook_q16_vp8l_v1(
             FC_CODEBOOK_Q16_VP8L,
             canonical.len() as u64,
-            CodebookQ16Vp8lExpectation {
-                splat_count: 64,
-                sh_degree: 1,
-            },
+            64,
+            1,
             GaussianStreamResourceId::new(2),
         )
         .expect("the checked-in FC VP8L Resource must decode on Native");
@@ -3399,10 +3648,8 @@ mod tests {
             decode_codebook_q16_vp8l_v1(
                 &encoded,
                 canonical.len() as u64,
-                CodebookQ16Vp8lExpectation {
-                    splat_count: 4,
-                    sh_degree: 0,
-                },
+                4,
+                0,
                 GaussianStreamResourceId::new(7),
             )
             .is_err()
@@ -3413,10 +3660,8 @@ mod tests {
             decode_codebook_q16_vp8l_v1(
                 &trailing,
                 canonical.len() as u64,
-                CodebookQ16Vp8lExpectation {
-                    splat_count: 5,
-                    sh_degree: 0,
-                },
+                5,
+                0,
                 GaussianStreamResourceId::new(7),
             )
             .is_err()
@@ -3715,17 +3960,6 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let scale_codebook = [0.0_f32; 256];
-        let sh0_codebook = [0.25_f32; 256];
-        let sh_n_codebook = [-0.5_f32; 256];
-        let centroid_rgb = [
-            [1, 2, 3],
-            [4, 5, 6],
-            [7, 8, 9],
-            [10, 11, 12],
-            [13, 14, 15],
-            [16, 17, 18],
-        ];
         let mut decoded_resources = records
             .iter()
             .zip(position_log_bounds)
@@ -3734,29 +3968,17 @@ mod tests {
                     .unwrap()
             })
             .collect::<Vec<_>>();
-        decoded_resources.push(
-            encode_gaussian_codebook_q16_table(
-                1,
-                2,
-                &scale_codebook,
-                &sh0_codebook,
-                Some(&sh_n_codebook),
-                &centroid_rgb,
-            )
-            .unwrap(),
-        );
-        let resources = decoded_resources
+        decoded_resources.push(codebook_q16_table_fixture());
+        let mut resources = decoded_resources[..2]
             .iter()
             .map(|bytes| zstd::bulk::compress(bytes, 3).unwrap())
             .collect::<Vec<_>>();
-        let names = [
-            "first.codebook-q16.zst",
-            "second.codebook-q16.zst",
-            "table.codebook-q16.zst",
-        ];
-        let catalog = names
+        resources.push(
+            encode_gaussian_codebook_q16_table_rans_v1(&decoded_resources[2], 256, 1).unwrap(),
+        );
+        let mut catalog = ["first.codebook-q16.zst", "second.codebook-q16.zst"]
             .iter()
-            .zip(resources.iter().zip(&decoded_resources))
+            .zip(resources[..2].iter().zip(&decoded_resources[..2]))
             .map(|(name, (stored, decoded))| {
                 GaussianStreamResource::zstd_frame_v1(
                     *name,
@@ -3766,7 +3988,16 @@ mod tests {
                 )
                 .unwrap()
             })
-            .collect();
+            .collect::<Vec<_>>();
+        catalog.push(
+            GaussianStreamResource::codebook_q16_table_rans_v1(
+                "table.codebook-q16.rans",
+                resources[2].len() as u64,
+                digest(&resources[2]),
+                decoded_resources[2].len() as u64,
+            )
+            .unwrap(),
+        );
         let profile = GaussianStreamProfile::new(
             1,
             [1, 2, 3],
@@ -3788,7 +4019,7 @@ mod tests {
             bounds,
             catalog,
             vec![GaussianSharedTable::myth_codebook_q16_v1(
-                2,
+                256,
                 GaussianStreamResourceId::new(2),
             )],
             vec![
@@ -4243,6 +4474,36 @@ mod tests {
                 tables.push(Arc::clone(decoded.tables()));
             }
             assert!(Arc::ptr_eq(&tables[0], &tables[1]));
+            assert!(
+                tables[0]
+                    .scale_codebook()
+                    .iter()
+                    .all(|value| value.to_bits() == 0.0_f32.to_bits())
+            );
+            assert!(
+                tables[0]
+                    .sh0_codebook()
+                    .iter()
+                    .all(|value| value.to_bits() == 0.25_f32.to_bits())
+            );
+            assert!(
+                tables[0]
+                    .sh_n_codebook()
+                    .iter()
+                    .all(|value| value.to_bits() == (-0.5_f32).to_bits())
+            );
+            assert_eq!(tables[0].sh_centroids().len(), 256 * 3);
+            assert_eq!(
+                &tables[0].sh_centroids()[..6],
+                &[
+                    u32::from_le_bytes([1, 2, 3, 0]),
+                    u32::from_le_bytes([4, 5, 6, 0]),
+                    u32::from_le_bytes([7, 8, 9, 0]),
+                    u32::from_le_bytes([10, 11, 12, 0]),
+                    u32::from_le_bytes([13, 14, 15, 0]),
+                    u32::from_le_bytes([16, 17, 18, 0]),
+                ]
+            );
             let stats = snapshot.stats();
             assert_eq!(stats.resource_fetches, 3);
             assert_eq!(stats.decoded_pages, 2);
@@ -4254,7 +4515,7 @@ mod tests {
                 .unwrap();
             let table_bytes =
                 mgs_shared_table_resident_bytes(snapshot.manifest(), table_descriptor).unwrap();
-            assert_eq!(table_bytes, 4_120);
+            assert_eq!(table_bytes, 7_168);
             assert_eq!(stats.decoded_cache_bytes, 2 * 64 * 28 + table_bytes);
 
             let retained_runtime_table = Arc::clone(&tables[0]);

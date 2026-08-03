@@ -230,21 +230,39 @@ submits non-blocking, coalesced demands, retains the previous ready selection
 during transition, and applies the same per-view workset budget used by static
 and Streamed SOG assets.
 
-Schema 0.8 requires finite-support bounds for every Representation. Combined
+Schema 0.9 requires finite-support bounds for every Representation. Combined
 with spatially coherent Pages, this lets a close camera reject unrelated
 Representations before preprocess and sort. MGS therefore earns its additional
 metadata through selective work, LOD, range-addressable transport, and bounded
 residency; wrapping source-order Pages in a manifest alone provides none of
 that performance value.
 
-Schema 0.8 also registers `codebook-q16-vp8l-v1` for one Codebook-Q16 Page
-geometry Resource. Loose and Packed loaders verify the stored length and digest,
-decode the Page-local VP8L envelope, and reconstruct the exact canonical Page
-before the existing Codebook parser. The GPU layout and steady-state render
-path are therefore unchanged. VP8L is the first corpus-proven specialized
-encoding, not MGS's permanent only compression option; future encodings must
-preserve Page/Range granularity and pass the same Native/WASM size, decode-time,
-and peak-memory gates.
+Schema 0.9 registers two context-specific lossless encodings.
+`codebook-q16-vp8l-v1` (`CodebookQ16Vp8lV1`) is restricted to one
+Codebook-Q16 Page geometry Resource. `codebook-q16-table-rans-v1`
+(`CodebookQ16TableRansV1`) is restricted to the coefficient Resource owned by
+a `myth-codebook-q16-v1` SharedTable. Loose and Packed loaders verify stored
+length and digest, then dispatch only from the validated owner context: Page
+VP8L is bound to `splatCount`/`shDegree`, and table rANS to
+`entryCount`/`shDegree`. Generic use and cross-context use are rejected. Each
+decoder reconstructs exact canonical bytes before the existing Codebook
+parser, so the GPU layout and steady-state render path remain unchanged.
+
+Table-rANS v1 uses header byte 10 as a whole-table transform selector: `0`
+means the reversible wrapping-byte RGB chain `[R, G-R, B-G]`, while `1` means
+absolute `[R, G, B]` planes; byte 11 is reserved and must be zero. The writer
+builds both complete framed stream catalogs, independently selects predictor
+and raw/rANS14 storage per plane inside each, then records the shorter complete
+catalog. RGB-chain wins an exact whole-table tie. The decoder rejects every
+other transform value and does not retain a separate legacy path.
+
+MGS is still pre-release and current-schema-only. The runtime accepts only
+Schema 0.9; V08 assets are rejected and have no migration or compatibility
+path. Recook them with the current toolchain. VP8L and native SharedTable rANS
+are corpus-proven choices for different data, not permanent compression
+defaults for every Resource. Future encodings must preserve Page/Range
+granularity and pass the same Native/WASM size, decode-time, and peak-memory
+gates.
 
 ### Source-equivalence image gate
 

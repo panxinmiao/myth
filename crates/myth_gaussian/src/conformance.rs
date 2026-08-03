@@ -22,6 +22,7 @@ use crate::stream::codebook_q16::{
     decode_gaussian_codebook_q16_position_component, encode_gaussian_codebook_q16_page,
     parse_gaussian_codebook_q16_page,
 };
+use crate::stream::codebook_q16_table_rans::decode_gaussian_codebook_q16_table_rans_v1;
 use crate::stream::codebook_q16_vp8l::parse_gaussian_codebook_q16_vp8l_resource;
 use crate::stream::packed::{
     GAUSSIAN_STREAM_PACKED_HEADER_BYTES, parse_gaussian_stream_packed_header,
@@ -39,7 +40,7 @@ use crate::stream::{
 };
 
 /// Public identity of the compact MGS FC structure/codec/resource vector.
-pub const MGS_FC_CODEC_VECTOR_V3: &str = "mgs-1.0-fc-codecs-v3";
+pub const MGS_FC_CODEC_VECTOR_V4: &str = "mgs-1.0-fc-codecs-v4";
 /// Public identity of the first MGS reference-math vector.
 pub const MGS_SUPPORT_REFERENCE_VECTOR_V1: &str = "mgs-support-reference-v1";
 /// Canonical finite-binary32 JSON spelling profile used by MGS v1 manifests.
@@ -233,7 +234,7 @@ impl Error for GaussianConformanceError {}
 /// `loose_files` contains only Resource payloads. The manifest and Packed
 /// container are passed separately because their canonical paths are fixed by
 /// this vector generation.
-pub fn verify_mgs_fc_codec_vector_v3(
+pub fn verify_mgs_fc_codec_vector_v4(
     index_bytes: &[u8],
     manifest_bytes: &[u8],
     packed_bytes: &[u8],
@@ -273,7 +274,7 @@ pub fn verify_mgs_fc_codec_vector_v3(
     }
     if index.kind != FC_INDEX_KIND
         || index.schema_version != FC_INDEX_SCHEMA_VERSION
-        || index.vector_id != MGS_FC_CODEC_VECTOR_V3
+        || index.vector_id != MGS_FC_CODEC_VECTOR_V4
         || index.scope != FC_INDEX_SCOPE
     {
         return Err(invalid("unsupported FC structure/codec vector header"));
@@ -395,6 +396,7 @@ pub fn verify_mgs_fc_codec_vector_v3(
         ));
     }
     verify_fc_page_contracts(&loose_stream, loose_files, &index.decode.pages)?;
+    verify_fc_shared_table_contracts(&loose_stream, loose_files)?;
 
     Ok(GaussianFcCodecValidation {
         vector_sha256: sha256(index_bytes),
@@ -1095,6 +1097,52 @@ fn verify_fc_page_contracts(
     Ok(())
 }
 
+fn verify_fc_shared_table_contracts(
+    stream: &GaussianStream,
+    files: &[GaussianConformanceFile<'_>],
+) -> Result<(), GaussianConformanceError> {
+    let mut native_table_count = 0_u32;
+    for (table_index, table) in stream.shared_tables().iter().enumerate() {
+        let resource = stream
+            .resource(table.coefficients())
+            .ok_or_else(|| invalid("FC SharedTable coefficients Resource does not resolve"))?;
+        if resource.encoding() != GaussianStreamResourceEncoding::CodebookQ16TableRansV1 {
+            continue;
+        }
+        native_table_count = native_table_count
+            .checked_add(1)
+            .ok_or_else(|| invalid("FC native SharedTable count overflowed u32"))?;
+        let path = format!("loose/{}", resource.uri());
+        let bytes = find_file(files, &path)
+            .ok_or_else(|| invalid(format!("FC SharedTable Resource '{path}' was not supplied")))?;
+        let decoded = decode_gaussian_codebook_q16_table_rans_v1(
+            bytes,
+            table.entry_count(),
+            stream.profile().sh_degree(),
+        )
+        .map_err(|error| {
+            invalid(format!(
+                "FC SharedTable {table_index} Codebook-Q16 native rANS envelope: {error}"
+            ))
+        })?;
+        let decoded_length = u64::try_from(decoded.len())
+            .map_err(|_| invalid("FC decoded SharedTable length exceeds u64"))?;
+        if decoded_length != resource.decoded_byte_length() {
+            return Err(invalid(format!(
+                "FC SharedTable {table_index} decoded to {} bytes; manifest declares {}",
+                decoded.len(),
+                resource.decoded_byte_length()
+            )));
+        }
+    }
+    if native_table_count != 1 {
+        return Err(invalid(format!(
+            "FC v4 must contain exactly one native Codebook-Q16 SharedTable Resource; found {native_table_count}"
+        )));
+    }
+    Ok(())
+}
+
 const fn page_codec_name(codec: GaussianStreamPageCodec) -> &'static str {
     match codec {
         GaussianStreamPageCodec::MythPackedV1 => "myth-packed-v1",
@@ -1239,7 +1287,7 @@ fn f64_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v3,
+        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v4,
         verify_mgs_support_reference_core_v1,
     };
 
@@ -1256,7 +1304,7 @@ mod tests {
                 .contains("maximum")
         );
         assert!(
-            verify_mgs_fc_codec_vector_v3(&[], &[], &oversized, &[])
+            verify_mgs_fc_codec_vector_v4(&[], &[], &oversized, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("Packed container")
