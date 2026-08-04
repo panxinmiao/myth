@@ -1141,21 +1141,50 @@ fn inverse_u16_pair_streams(
         return Err(length("streams", "u16-pair streams have different lengths"));
     }
     let width = spatial_width(count)?;
-    for index in 0..count {
-        let folded =
-            u16::from(streams[indices[0]][index]) | u16::from(streams[indices[1]][index]) << 8;
-        let signed = (folded >> 1).cast_signed() ^ -((folded & 1).cast_signed());
-        let predicted = if index % width == 0 {
-            0
-        } else {
-            u16::from(streams[indices[0]][index - 1])
-                | u16::from(streams[indices[1]][index - 1]) << 8
-        };
-        let value = predicted.wrapping_add(signed.cast_unsigned());
-        streams[indices[0]][index] = value as u8;
-        streams[indices[1]][index] = (value >> 8) as u8;
+    let (low, high) = two_streams_mut(streams, indices, "u16-pair")?;
+    for (low_row, high_row) in low.chunks_mut(width).zip(high.chunks_mut(width)) {
+        let mut previous = 0_u16;
+        for (low, high) in low_row.iter_mut().zip(high_row) {
+            let folded = u16::from(*low) | u16::from(*high) << 8;
+            let signed = (folded >> 1).cast_signed() ^ -((folded & 1).cast_signed());
+            let value = previous.wrapping_add(signed.cast_unsigned());
+            *low = value as u8;
+            *high = (value >> 8) as u8;
+            previous = value;
+        }
     }
     Ok(())
+}
+
+fn two_streams_mut<'a>(
+    streams: &'a mut [Vec<u8>],
+    indices: [usize; 2],
+    field: &str,
+) -> PageResult<(&'a mut Vec<u8>, &'a mut Vec<u8>)> {
+    if indices[0] == indices[1] {
+        return Err(stream(field, "stream indices must be distinct"));
+    }
+    if indices[0] < indices[1] {
+        let (before, after) = streams.split_at_mut(indices[1]);
+        Ok((
+            before
+                .get_mut(indices[0])
+                .ok_or_else(|| stream(field, "first stream is absent"))?,
+            after
+                .first_mut()
+                .ok_or_else(|| stream(field, "second stream is absent"))?,
+        ))
+    } else {
+        let (before, after) = streams.split_at_mut(indices[0]);
+        Ok((
+            after
+                .first_mut()
+                .ok_or_else(|| stream(field, "first stream is absent"))?,
+            before
+                .get_mut(indices[1])
+                .ok_or_else(|| stream(field, "second stream is absent"))?,
+        ))
+    }
 }
 
 fn transform_sh_labels(
@@ -1172,7 +1201,7 @@ fn transform_sh_labels(
     if transform == ShLabelTransform::None {
         return Ok([low.to_vec(), high.to_vec()]);
     }
-    let mut state = MoveToFrontState::new(low.len())?;
+    let mut state = MoveToFrontEncoderState::new(low.len())?;
     let mut rank_low = Vec::with_capacity(low.len());
     let mut rank_high = Vec::with_capacity(low.len());
     for (&low, &high) in low.iter().zip(high) {
@@ -1209,7 +1238,7 @@ fn inverse_sh_label_streams(
             "SH-label streams have different lengths",
         ));
     }
-    let mut state = MoveToFrontState::new(low.len())?;
+    let mut state = MoveToFrontDecoderState::new(low.len())?;
     for (low, high) in low.iter_mut().zip(high) {
         let rank = u16::from(*low) | u16::from(*high) << 8;
         let symbol = state.decode(rank)?;
@@ -1499,13 +1528,12 @@ fn inverse_spatial_predictor_in_place(
         return Ok(());
     }
     let width = spatial_width(bytes.len())?;
-    for index in 0..bytes.len() {
-        let predicted = if index % width == 0 {
-            0
-        } else {
-            bytes[index - 1]
-        };
-        bytes[index] = bytes[index].wrapping_add(predicted);
+    for row in bytes.chunks_mut(width) {
+        let mut previous = 0_u8;
+        for value in row {
+            *value = value.wrapping_add(previous);
+            previous = *value;
+        }
     }
     Ok(())
 }
@@ -1528,14 +1556,13 @@ fn spatial_width(length: usize) -> PageResult<usize> {
 const SH_LABEL_ALPHABET_SIZE: usize = u16::MAX as usize + 1;
 const EMPTY_MTF_SYMBOL: u32 = u32::MAX;
 
-struct MoveToFrontState {
+struct MoveToFrontEncoderState {
     tree: FenwickTree,
     symbol_positions: Vec<usize>,
-    position_symbols: Vec<u32>,
     front: usize,
 }
 
-impl MoveToFrontState {
+impl MoveToFrontEncoderState {
     fn new(sequence_length: usize) -> PageResult<Self> {
         let position_count = sequence_length
             .checked_add(SH_LABEL_ALPHABET_SIZE)
@@ -1558,18 +1585,9 @@ impl MoveToFrontState {
             .try_reserve_exact(SH_LABEL_ALPHABET_SIZE)
             .map_err(|error| allocation("shLabels", &error))?;
         symbol_positions.extend(first_symbol_position..=position_count);
-        let mut position_symbols = Vec::new();
-        position_symbols
-            .try_reserve_exact(active_length)
-            .map_err(|error| allocation("shLabels", &error))?;
-        position_symbols.resize(active_length, EMPTY_MTF_SYMBOL);
-        for (symbol, position) in symbol_positions.iter().copied().enumerate() {
-            position_symbols[position] = symbol as u32;
-        }
         Ok(Self {
             tree,
             symbol_positions,
-            position_symbols,
             front: sequence_length,
         })
     }
@@ -1582,8 +1600,298 @@ impl MoveToFrontState {
         Ok(rank)
     }
 
+    fn move_symbol(&mut self, symbol: u16, old_position: usize) -> PageResult<()> {
+        if self.front == 0 {
+            return Err(stream(
+                "shLabels",
+                "move-to-front exhausted its reserved positions",
+            ));
+        }
+        self.tree.add(old_position, -1)?;
+        self.tree.add(self.front, 1)?;
+        self.symbol_positions[usize::from(symbol)] = self.front;
+        self.front -= 1;
+        Ok(())
+    }
+}
+
+const MTF_WORD_BITS: usize = u64::BITS as usize;
+const MTF_WORDS_PER_BLOCK: usize = 16;
+const MTF_BLOCKS_PER_SUPERBLOCK: usize = 16;
+
+/// Decoder-oriented order-statistic set for move-to-front positions.
+///
+/// Encoding needs prefix sums for an already-known symbol and keeps the
+/// Fenwick tree above. Decoding instead performs one select and two updates for
+/// every SH label. A compact three-level bitset makes those updates constant
+/// time and keeps selection scans short and contiguous, avoiding three
+/// independent Fenwick walks through a roughly 512-KiB tree per label.
+struct MoveToFrontActivePositions {
+    words: Vec<u64>,
+    block_counts: Vec<u16>,
+    superblock_counts: Vec<u16>,
+    position_count: usize,
+    total: u32,
+}
+
+impl MoveToFrontActivePositions {
+    fn new(position_count: usize, first_active: usize) -> PageResult<Self> {
+        if first_active == 0 || first_active > position_count {
+            return Err(stream("shLabels", "move-to-front active range is invalid"));
+        }
+        let bit_count = position_count
+            .checked_add(1)
+            .ok_or_else(|| limit("shLabels", "move-to-front bit count overflowed usize"))?;
+        let word_count = bit_count.div_ceil(MTF_WORD_BITS);
+        let block_count = word_count.div_ceil(MTF_WORDS_PER_BLOCK);
+        let superblock_count = block_count.div_ceil(MTF_BLOCKS_PER_SUPERBLOCK);
+
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(word_count)
+            .map_err(|error| allocation("shLabels", &error))?;
+        words.resize(word_count, 0_u64);
+        for position in first_active..=position_count {
+            words[position / MTF_WORD_BITS] |= 1_u64 << (position % MTF_WORD_BITS);
+        }
+
+        let mut block_counts = Vec::new();
+        block_counts
+            .try_reserve_exact(block_count)
+            .map_err(|error| allocation("shLabels", &error))?;
+        for block in words.chunks(MTF_WORDS_PER_BLOCK) {
+            let count = block.iter().map(|word| word.count_ones()).sum::<u32>();
+            block_counts.push(
+                u16::try_from(count)
+                    .map_err(|_| limit("shLabels", "move-to-front block count exceeds u16"))?,
+            );
+        }
+
+        let mut superblock_counts = Vec::new();
+        superblock_counts
+            .try_reserve_exact(superblock_count)
+            .map_err(|error| allocation("shLabels", &error))?;
+        for superblock in block_counts.chunks(MTF_BLOCKS_PER_SUPERBLOCK) {
+            let count = superblock
+                .iter()
+                .map(|&value| u32::from(value))
+                .sum::<u32>();
+            superblock_counts
+                .push(u16::try_from(count).map_err(|_| {
+                    limit("shLabels", "move-to-front superblock count exceeds u16")
+                })?);
+        }
+
+        let total = u32::try_from(position_count - first_active + 1)
+            .map_err(|_| limit("shLabels", "move-to-front active count exceeds u32"))?;
+        if superblock_counts
+            .iter()
+            .map(|&value| u32::from(value))
+            .sum::<u32>()
+            != total
+        {
+            return Err(stream(
+                "shLabels",
+                "move-to-front active hierarchy is inconsistent",
+            ));
+        }
+        Ok(Self {
+            words,
+            block_counts,
+            superblock_counts,
+            position_count,
+            total,
+        })
+    }
+
+    fn select(&self, order: u32) -> PageResult<usize> {
+        if order == 0 || order > self.total {
+            return Err(stream(
+                "shLabels",
+                format!("move-to-front order {order} is outside 1..={}", self.total),
+            ));
+        }
+        let mut remaining = order;
+        let superblock = select_count_bucket(&self.superblock_counts, &mut remaining)
+            .ok_or_else(|| stream("shLabels", "move-to-front superblock selection failed"))?;
+        let block_start = superblock * MTF_BLOCKS_PER_SUPERBLOCK;
+        let block_end = (block_start + MTF_BLOCKS_PER_SUPERBLOCK).min(self.block_counts.len());
+        let block = block_start
+            + select_count_bucket(&self.block_counts[block_start..block_end], &mut remaining)
+                .ok_or_else(|| stream("shLabels", "move-to-front block selection failed"))?;
+        let word_start = block * MTF_WORDS_PER_BLOCK;
+        let word_end = (word_start + MTF_WORDS_PER_BLOCK).min(self.words.len());
+        let mut word_index = word_start;
+        while word_index < word_end {
+            let count = self.words[word_index].count_ones();
+            if remaining <= count {
+                break;
+            }
+            remaining -= count;
+            word_index += 1;
+        }
+        let word = *self
+            .words
+            .get(word_start..word_end)
+            .and_then(|words| words.get(word_index - word_start))
+            .ok_or_else(|| stream("shLabels", "move-to-front word selection failed"))?;
+        let bit = select_set_bit(word, remaining)?;
+        let position = word_index
+            .checked_mul(MTF_WORD_BITS)
+            .and_then(|base| base.checked_add(bit))
+            .ok_or_else(|| limit("shLabels", "move-to-front selected position overflowed"))?;
+        if position == 0 || position > self.position_count {
+            return Err(stream(
+                "shLabels",
+                "move-to-front selected position is outside its table",
+            ));
+        }
+        Ok(position)
+    }
+
+    fn move_position(&mut self, old_position: usize, new_position: usize) -> PageResult<()> {
+        self.update(old_position, false)?;
+        self.update(new_position, true)
+    }
+
+    fn update(&mut self, position: usize, insert: bool) -> PageResult<()> {
+        if position == 0 || position > self.position_count {
+            return Err(stream("shLabels", "move-to-front update index is invalid"));
+        }
+        let word_index = position / MTF_WORD_BITS;
+        let mask = 1_u64 << (position % MTF_WORD_BITS);
+        let word = self
+            .words
+            .get_mut(word_index)
+            .ok_or_else(|| stream("shLabels", "move-to-front update word is absent"))?;
+        let was_active = *word & mask != 0;
+        if was_active == insert {
+            return Err(stream(
+                "shLabels",
+                if insert {
+                    "move-to-front inserted an active position"
+                } else {
+                    "move-to-front removed an inactive position"
+                },
+            ));
+        }
+        if insert {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
+        let block = word_index / MTF_WORDS_PER_BLOCK;
+        let superblock = block / MTF_BLOCKS_PER_SUPERBLOCK;
+        let block_count = self
+            .block_counts
+            .get_mut(block)
+            .ok_or_else(|| stream("shLabels", "move-to-front update block is absent"))?;
+        let superblock_count = self
+            .superblock_counts
+            .get_mut(superblock)
+            .ok_or_else(|| stream("shLabels", "move-to-front update superblock is absent"))?;
+        if insert {
+            *block_count = block_count
+                .checked_add(1)
+                .ok_or_else(|| limit("shLabels", "move-to-front block count overflowed"))?;
+            *superblock_count = superblock_count
+                .checked_add(1)
+                .ok_or_else(|| limit("shLabels", "move-to-front superblock count overflowed"))?;
+            self.total = self
+                .total
+                .checked_add(1)
+                .ok_or_else(|| limit("shLabels", "move-to-front total overflowed"))?;
+        } else {
+            *block_count = block_count
+                .checked_sub(1)
+                .ok_or_else(|| stream("shLabels", "move-to-front block count underflowed"))?;
+            *superblock_count = superblock_count
+                .checked_sub(1)
+                .ok_or_else(|| stream("shLabels", "move-to-front superblock count underflowed"))?;
+            self.total = self
+                .total
+                .checked_sub(1)
+                .ok_or_else(|| stream("shLabels", "move-to-front total underflowed"))?;
+        }
+        Ok(())
+    }
+}
+
+fn select_count_bucket(counts: &[u16], remaining: &mut u32) -> Option<usize> {
+    for (index, &count) in counts.iter().enumerate() {
+        let count = u32::from(count);
+        if *remaining <= count {
+            return Some(index);
+        }
+        *remaining -= count;
+    }
+    None
+}
+
+fn select_set_bit(mut word: u64, mut order: u32) -> PageResult<usize> {
+    if order == 0 || order > word.count_ones() {
+        return Err(stream(
+            "shLabels",
+            "move-to-front bit order is outside the selected word",
+        ));
+    }
+    let mut offset = 0_usize;
+    for half in [32_u32, 16, 8, 4, 2, 1] {
+        let mask = (1_u64 << half) - 1;
+        let lower = word & mask;
+        let lower_count = lower.count_ones();
+        if order > lower_count {
+            order -= lower_count;
+            word >>= half;
+            offset += half as usize;
+        } else {
+            word = lower;
+        }
+    }
+    if word & 1 == 0 || order != 1 {
+        return Err(stream(
+            "shLabels",
+            "move-to-front bit selection did not converge",
+        ));
+    }
+    Ok(offset)
+}
+
+struct MoveToFrontDecoderState {
+    active: MoveToFrontActivePositions,
+    position_symbols: Vec<u32>,
+    front: usize,
+}
+
+impl MoveToFrontDecoderState {
+    fn new(sequence_length: usize) -> PageResult<Self> {
+        let position_count = sequence_length
+            .checked_add(SH_LABEL_ALPHABET_SIZE)
+            .ok_or_else(|| limit("shLabels", "move-to-front position count overflowed usize"))?;
+        let first_symbol_position = sequence_length
+            .checked_add(1)
+            .ok_or_else(|| limit("shLabels", "move-to-front offset overflowed usize"))?;
+        let active_length = position_count
+            .checked_add(1)
+            .ok_or_else(|| limit("shLabels", "move-to-front storage length overflowed usize"))?;
+        let active = MoveToFrontActivePositions::new(position_count, first_symbol_position)?;
+        let mut position_symbols = Vec::new();
+        position_symbols
+            .try_reserve_exact(active_length)
+            .map_err(|error| allocation("shLabels", &error))?;
+        position_symbols.resize(active_length, EMPTY_MTF_SYMBOL);
+        for symbol in 0..SH_LABEL_ALPHABET_SIZE {
+            position_symbols[first_symbol_position + symbol] = symbol as u32;
+        }
+        Ok(Self {
+            active,
+            position_symbols,
+            front: sequence_length,
+        })
+    }
+
     fn decode(&mut self, rank: u16) -> PageResult<u16> {
-        let position = self.tree.select(u32::from(rank) + 1)?;
+        let position = self.active.select(u32::from(rank) + 1)?;
         let symbol = *self
             .position_symbols
             .get(position)
@@ -1607,11 +1915,9 @@ impl MoveToFrontState {
                 "move-to-front exhausted its reserved positions",
             ));
         }
-        self.tree.add(old_position, -1)?;
+        self.active.move_position(old_position, self.front)?;
         self.position_symbols[old_position] = EMPTY_MTF_SYMBOL;
-        self.tree.add(self.front, 1)?;
         self.position_symbols[self.front] = u32::from(symbol);
-        self.symbol_positions[usize::from(symbol)] = self.front;
         self.front -= 1;
         Ok(())
     }
@@ -1664,31 +1970,6 @@ impl FenwickTree {
                 .ok_or_else(|| limit("shLabels", "Fenwick update overflowed usize"))?;
         }
         Ok(())
-    }
-
-    fn select(&self, order: u32) -> PageResult<usize> {
-        let total = self.prefix_sum(self.values.len() - 1);
-        if order == 0 || order > total {
-            return Err(stream(
-                "shLabels",
-                format!("move-to-front order {order} is outside 1..={total}"),
-            ));
-        }
-        let mut index = 0_usize;
-        let mut remaining = order;
-        let mut step = 1_usize;
-        while step <= (self.values.len() - 1) / 2 {
-            step <<= 1;
-        }
-        while step != 0 {
-            let next = index + step;
-            if next < self.values.len() && self.values[next] < remaining {
-                index = next;
-                remaining -= self.values[next];
-            }
-            step >>= 1;
-        }
-        Ok(index + 1)
     }
 }
 
@@ -2230,16 +2511,69 @@ impl RansDecodeScratch {
         output
             .try_reserve_exact(length)
             .map_err(|error| allocation(field, &error))?;
-        for index in 0..length {
-            let state = &mut states[index & (RANS_LANES - 1)];
-            let slot = (*state & SCALE_MASK) as usize;
-            let symbol = self.symbols[slot];
-            output.push(symbol);
-            *state = u32::from(frequencies[usize::from(symbol)])
-                * (*state >> GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1)
-                + u32::try_from(slot).expect("rANS slot fits u32")
-                - u32::from(cumulative[usize::from(symbol)]);
-            renormalize_state(state, payload, &mut payload_cursor, field)?;
+        output.resize(length, 0);
+        let symbols = self
+            .symbols
+            .get(..SCALE as usize)
+            .ok_or_else(|| stream(field, "rANS decode table is incomplete"))?;
+        let unrolled_length = length - length % RANS_LANES;
+        let mut index = 0;
+        while index < unrolled_length {
+            output[index] = decode_rans_symbol(
+                &mut states[0],
+                payload,
+                &mut payload_cursor,
+                symbols,
+                0,
+                frequencies,
+                &cumulative,
+                field,
+            )?;
+            output[index + 1] = decode_rans_symbol(
+                &mut states[1],
+                payload,
+                &mut payload_cursor,
+                symbols,
+                0,
+                frequencies,
+                &cumulative,
+                field,
+            )?;
+            output[index + 2] = decode_rans_symbol(
+                &mut states[2],
+                payload,
+                &mut payload_cursor,
+                symbols,
+                0,
+                frequencies,
+                &cumulative,
+                field,
+            )?;
+            output[index + 3] = decode_rans_symbol(
+                &mut states[3],
+                payload,
+                &mut payload_cursor,
+                symbols,
+                0,
+                frequencies,
+                &cumulative,
+                field,
+            )?;
+            index += RANS_LANES;
+        }
+        while index < length {
+            let lane = index & (RANS_LANES - 1);
+            output[index] = decode_rans_symbol(
+                &mut states[lane],
+                payload,
+                &mut payload_cursor,
+                symbols,
+                0,
+                frequencies,
+                &cumulative,
+                field,
+            )?;
+            index += 1;
         }
         validate_rans_close(states, payload_cursor, payload.len(), field)?;
         Ok(output)
@@ -2275,6 +2609,7 @@ impl RansDecodeScratch {
         output
             .try_reserve_exact(contexts.len())
             .map_err(|error| allocation(field, &error))?;
+        output.resize(contexts.len(), 0);
         for index in 0..contexts.len() {
             let context = usize::from(
                 contexts
@@ -2287,19 +2622,44 @@ impl RansDecodeScratch {
                     format!("semantic context {context} has no active model"),
                 ));
             }
-            let state = &mut states[index & (RANS_LANES - 1)];
-            let slot = (*state & SCALE_MASK) as usize;
-            let symbol = self.symbols[context * SCALE as usize + slot];
-            output.push(symbol);
-            *state = u32::from(frequencies[context][usize::from(symbol)])
-                * (*state >> GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1)
-                + u32::try_from(slot).expect("rANS slot fits u32")
-                - u32::from(cumulative[context][usize::from(symbol)]);
-            renormalize_state(state, payload, &mut payload_cursor, field)?;
+            let table_start = context * SCALE as usize;
+            output[index] = decode_rans_symbol(
+                &mut states[index & (RANS_LANES - 1)],
+                payload,
+                &mut payload_cursor,
+                &self.symbols,
+                table_start,
+                &frequencies[context],
+                &cumulative[context],
+                field,
+            )?;
         }
         validate_rans_close(states, payload_cursor, payload.len(), field)?;
         Ok(output)
     }
+}
+
+#[inline]
+fn decode_rans_symbol(
+    state: &mut u32,
+    payload: &[u8],
+    payload_cursor: &mut usize,
+    symbols: &[u8],
+    table_start: usize,
+    frequencies: &[u16; 256],
+    cumulative: &[u16; 256],
+    field: &str,
+) -> PageResult<u8> {
+    let slot = (*state & SCALE_MASK) as usize;
+    let symbol = *symbols
+        .get(table_start + slot)
+        .ok_or_else(|| stream(field, "rANS slot is outside its decode table"))?;
+    *state = u32::from(frequencies[usize::from(symbol)])
+        * (*state >> GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1)
+        + slot as u32
+        - u32::from(cumulative[usize::from(symbol)]);
+    renormalize_state(state, payload, payload_cursor, field)?;
+    Ok(symbol)
 }
 
 fn read_rans_states(payload: &[u8], field: &str) -> PageResult<[u32; RANS_LANES]> {
@@ -2548,6 +2908,189 @@ mod tests {
                 "degree {degree}"
             );
         }
+    }
+
+    #[test]
+    fn move_to_front_decoder_matches_encoder_across_hierarchy_boundaries() {
+        const LENGTH: usize = 65_536;
+        let mut encoder = MoveToFrontEncoderState::new(LENGTH).unwrap();
+        let mut decoder = MoveToFrontDecoderState::new(LENGTH).unwrap();
+        for index in 0..LENGTH {
+            let symbol = (index as u16)
+                .wrapping_mul(25_173)
+                .wrapping_add((index / 17) as u16);
+            let rank = encoder.encode(symbol).unwrap();
+            assert_eq!(decoder.decode(rank).unwrap(), symbol, "index {index}");
+        }
+    }
+
+    #[test]
+    fn move_to_front_hierarchy_matches_a_reference_ordered_set() {
+        const RESERVED_POSITIONS: usize = 4_096;
+        const STEPS: usize = 512;
+        let position_count = RESERVED_POSITIONS + SH_LABEL_ALPHABET_SIZE;
+        let first_active = RESERVED_POSITIONS + 1;
+        let mut hierarchy = MoveToFrontActivePositions::new(position_count, first_active).unwrap();
+        let mut reference = (first_active..=position_count).collect::<Vec<_>>();
+        let mut front = RESERVED_POSITIONS;
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+
+        for step in 0..STEPS {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let order = (random as usize % reference.len()) + 1;
+            let expected = reference[order - 1];
+            assert_eq!(hierarchy.select(order as u32).unwrap(), expected);
+
+            hierarchy.move_position(expected, front).unwrap();
+            reference.remove(order - 1);
+            reference.insert(0, front);
+            front -= 1;
+
+            for probe in [1, reference.len() / 2, reference.len()] {
+                assert_eq!(
+                    hierarchy.select(probe as u32).unwrap(),
+                    reference[probe - 1],
+                    "step {step}, order {probe}"
+                );
+            }
+            assert_eq!(hierarchy.total as usize, SH_LABEL_ALPHABET_SIZE);
+        }
+    }
+
+    #[test]
+    fn move_to_front_word_select_covers_bits_and_rejects_bad_orders() {
+        for word in [
+            u64::MAX,
+            0xaaaa_aaaa_aaaa_aaaa,
+            0x8000_0000_0000_0001,
+            0x0102_0408_1020_4080,
+        ] {
+            let expected = (0..u64::BITS)
+                .filter(|bit| word & (1_u64 << bit) != 0)
+                .map(|bit| bit as usize)
+                .collect::<Vec<_>>();
+            for (index, &bit) in expected.iter().enumerate() {
+                assert_eq!(select_set_bit(word, index as u32 + 1).unwrap(), bit);
+            }
+            assert!(select_set_bit(word, expected.len() as u32 + 1).is_err());
+        }
+        assert!(select_set_bit(0, 0).is_err());
+        assert!(select_set_bit(0, 1).is_err());
+    }
+
+    #[test]
+    fn rans_fixed_outputs_cover_all_lane_tails_and_fail_closed() {
+        let mut scratch = RansDecodeScratch::default();
+        for decoded_length in 1..=35 {
+            let bytes = (0..decoded_length)
+                .map(|index| {
+                    (index as u8)
+                        .wrapping_mul(73)
+                        .wrapping_add(decoded_length as u8)
+                })
+                .collect::<Vec<_>>();
+            let (frequencies, payload) = rans_encode(&bytes).unwrap();
+            assert_eq!(
+                scratch
+                    .decode(&payload, &frequencies, decoded_length, "test/rans")
+                    .unwrap(),
+                bytes
+            );
+            assert!(
+                scratch
+                    .decode(
+                        &payload[..payload.len() - 1],
+                        &frequencies,
+                        decoded_length,
+                        "test/rans",
+                    )
+                    .is_err()
+            );
+            let mut trailing = payload.clone();
+            trailing.push(0);
+            assert!(
+                scratch
+                    .decode(&trailing, &frequencies, decoded_length, "test/rans",)
+                    .is_err()
+            );
+
+            let contexts = (0..decoded_length)
+                .map(|index| ((index * 3 + decoded_length) & 3) as u8)
+                .collect::<Vec<_>>();
+            let context_bytes = bytes
+                .iter()
+                .zip(&contexts)
+                .map(|(&byte, &context)| byte.rotate_left(u32::from(context)))
+                .collect::<Vec<_>>();
+            let (context_frequencies, context_payload) =
+                rans_encode_context4(&context_bytes, &contexts).unwrap();
+            let context_source = contexts
+                .iter()
+                .map(|context| context << 6)
+                .collect::<Vec<_>>();
+            let context_source = SemanticContexts::HighBits(&context_source);
+            assert_eq!(
+                scratch
+                    .decode_context4(
+                        &context_payload,
+                        &context_frequencies,
+                        &context_source,
+                        "test/contextRans",
+                    )
+                    .unwrap(),
+                context_bytes
+            );
+            assert!(
+                scratch
+                    .decode_context4(
+                        &context_payload[..context_payload.len() - 1],
+                        &context_frequencies,
+                        &context_source,
+                        "test/contextRans",
+                    )
+                    .is_err()
+            );
+            let mut context_trailing = context_payload;
+            context_trailing.push(0);
+            assert!(
+                scratch
+                    .decode_context4(
+                        &context_trailing,
+                        &context_frequencies,
+                        &context_source,
+                        "test/contextRans",
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    /// A stable decode-only probe for comparing release builds without timing
+    /// Page authoring, package I/O, or the VP8L control candidate.
+    #[test]
+    #[ignore = "release-only performance probe"]
+    fn benchmark_native_page_decode_release() {
+        const COUNT: u32 = 65_536;
+        const ITERATIONS: usize = 32;
+        let canonical = page(COUNT as usize, 3, 0, 0);
+        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, 3).unwrap();
+        assert_eq!(
+            decode_gaussian_codebook_q16_page_rans_v1(&encoded, COUNT, 3).unwrap(),
+            canonical
+        );
+        let started = std::time::Instant::now();
+        for _ in 0..ITERATIONS {
+            let decoded = decode_gaussian_codebook_q16_page_rans_v1(&encoded, COUNT, 3).unwrap();
+            std::hint::black_box(decoded);
+        }
+        let elapsed = started.elapsed();
+        let canonical_mib = (canonical.len() * ITERATIONS) as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "native Page decode: {canonical_mib:.3} MiB in {elapsed:?} ({:.3} MiB/s)",
+            canonical_mib / elapsed.as_secs_f64()
+        );
     }
 
     #[test]
