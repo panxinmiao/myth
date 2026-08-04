@@ -39,29 +39,30 @@ flowchart TB
 - 作为源资产直接加载时，PLY、NPZ 和 SPZ 使用 `MythPackedV1`，按实际 SH degree
   保存紧凑几何与外观数据。
 - 静态和流式 SOG 使用 `CodebookQ16`，保留量化属性、codebook 和 SH palette 的共享关系。
-- MGS `0.9` 使用严格、带 codec tag 的 Page payload，并要求每个 Representation
+- MGS `0.10` 使用严格、带 codec tag 的 Page payload，并要求每个 Representation
   提供保守的完整有限支撑边界。运行时因此可以裁剪当前选中的 LOD，而不必保留
   Region 各级边界的宽泛并集。`myth-packed-v1`
   直接映射到 `MythPackedV1`；`myth-block-position-q16-v1` 由 Myth-native
   LOD 逐 Page 选择，以 `myth-packed-v1` fallback，并解码到同一运行时布局；
   `myth-codebook-q16-v1` Page 与 table payload 解码为 `CodebookQ16`。
   Page codec、无损 Resource encoding 与 Loose/Packed transport 是彼此独立的
-  契约。`codebook-q16-vp8l-v1`（`CodebookQ16Vp8lV1`）只能编码
+  契约。`codebook-q16-page-rans-v1`（`CodebookQ16PageRansV1`）只能编码
   Codebook-Q16 Page geometry；`codebook-q16-table-rans-v1`
   （`CodebookQ16TableRansV1`）只能编码 `myth-codebook-q16-v1` SharedTable
   所拥有的 coefficient Resource。Runtime 只根据已经验证的 owner context 选择
-  专用 decoder，并分别绑定 Page 的 `splatCount`/`shDegree` 或 SharedTable 的
+  Native rANS decoder，并分别绑定 Page 的 `splatCount`/`shDegree` 或 SharedTable 的
   `entryCount`/`shDegree`。任何 generic Resource 或错配 context 都会被拒绝。
-  两种 encoding 都会在进入既有 parser 前精确恢复 canonical bytes，因此 runtime
-  Page、table 与 GPU layout 不变。
+  Page-rANS 使用 current-only 的 `MGSNPA13` v13 envelope、固定 74-byte header 与
+  17 或 19 条依赖有序的 semantic stream。两种 Native encoding 都会在进入既有
+  parser 前精确恢复 canonical bytes，因此 runtime Page、table 与 GPU layout 不变。
   Table-rANS v1 的 header byte 10 选择一套完整的整表 transform：`0` 是可逆
   wrapping-byte RGB chain `[R, G-R, B-G]`，`1` 是 absolute `[R, G, B]`；byte 11
   必须为 reserved zero。Authoring 会构造两套完整 framed stream catalog，在每套中
   逐 plane 选择 predictor/raw/rANS14，再存储较短的整表结果；完全同大小时 RGB-chain
   获胜。Runtime 会拒绝未知 selector，不保留单独的 legacy 路径。
-- MGS 仍是仅支持当前 Schema 的预发布格式。Runtime 只接受 `0.9`；V08 资产会被
-  拒绝，且不提供 V08 migration 或 compatibility path。Schema 变化后必须用当前
-  toolchain 重新 cook 资产。
+- MGS 仍是仅支持当前 Schema 的预发布格式。Runtime 只接受 `0.10`；Schema 0.9
+  及所有更早资产都会被拒绝，且不提供 migration 或 compatibility path。Schema
+  变化后必须用当前 toolchain 重新 cook 资产。
 - 展开的 `GaussianCloud` 是纯 CPU reference DTO，不会直接进入运行时页面模型。已有 covariance 数据必须显式调用 `GaussianCloud::try_pack_myth_packed_v1()`；该适配器会分解 covariance 并量化结果。新的程序化数据生产者应使用 `GaussianPackedV1Builder` 直接构造 `MythPackedV1`。
 
 正常加载路径不会先构造完整展开数据再重新压缩。`GaussianAsset::expand_for_reference()` 会显著增加 CPU 内存，只适合导出、调试或一致性验证。
@@ -73,11 +74,10 @@ SOG v2 source semantics 由 PlayCanvas
 [MIT 许可证](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE)
 不会授予转换后场景内容的使用权；资产许可始终是独立的 Package 与部署职责。
 
-VP8L 是根据 SOG/Coffee corpus 证据晋升的第一种专用 MGS ResourceEncoding。
-Schema 0.9 又根据 SH corpus 证据加入了 MGS-native SharedTable rANS encoding；
-两者都不表示 Myth 会为全部 MGS 数据永久固定一种压缩器。未来仍可加入新 encoding，
-但必须保留独立 Page/Range 访问，并通过相同的 Native/WASM 体积、decode 时间、
-峰值 memory 与确定性 authoring 门槛。
+Schema 0.10 在既有 MGS-native SharedTable rANS 旁正式加入 MGS-native Page rANS。
+它们仍是针对不同 context 的专用 encoding，而不是为全部 MGS Resource 固定一种
+压缩器。未来仍可加入新 encoding，但必须保留独立 Page/Range 访问，并通过相同的
+Native/WASM 体积、decode 时间、峰值 memory 与确定性 authoring 门槛。
 
 页面是 CPU 资产和 GPU source residency 之间的传输单位，不是独立透明度层。满足设备限制的小型静态资产可以合并物理驻留单元，以保留低开销快速路径。
 

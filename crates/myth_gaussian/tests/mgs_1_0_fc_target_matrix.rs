@@ -1,5 +1,5 @@
 use myth_gaussian::conformance::{
-    GaussianConformanceFile, verify_mgs_fc_codec_vector_v4, verify_mgs_support_reference_core_v1,
+    GaussianConformanceFile, verify_mgs_fc_codec_vector_v5, verify_mgs_support_reference_core_v1,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -23,9 +23,9 @@ const LOOSE_FILES: [GaussianConformanceFile<'static>; 6] = [
         ),
     ),
     GaussianConformanceFile::new(
-        "loose/resources/020-adaptive-fine-codebook.vp8l",
+        "loose/resources/020-adaptive-fine-codebook.rans",
         include_bytes!(
-            "../../../tests/fixtures/mgs-1.0-fc/loose/resources/020-adaptive-fine-codebook.vp8l"
+            "../../../tests/fixtures/mgs-1.0-fc/loose/resources/020-adaptive-fine-codebook.rans"
         ),
     ),
     GaussianConformanceFile::new(
@@ -46,14 +46,14 @@ const LOOSE_FILES: [GaussianConformanceFile<'static>; 6] = [
     ),
 ];
 
-const INDEX_SHA256: &str = "4136d35d60da3c76f62767054302bf16493a7fbb24e699d2b460b35e0ce62f41";
+const INDEX_SHA256: &str = "e7e8e288c1cad8a4159ced006923b153bc3d8a3fe3da060af0bcdd05f24fef3e";
 const SUPPORT_REFERENCE_SHA256: &str =
     "ac8791c5a8e4972d4aa6ae105aa4efe217ff6bb3c99f20bc0b65203df6197049";
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn fc_bytes_and_math_match_on_native_and_wasm() {
-    let fc = verify_mgs_fc_codec_vector_v4(INDEX, MANIFEST, PACKED, &LOOSE_FILES)
+    let fc = verify_mgs_fc_codec_vector_v5(INDEX, MANIFEST, PACKED, &LOOSE_FILES)
         .expect("the embedded FC structure/codec vector must validate");
     assert_eq!(fc.vector_sha256(), INDEX_SHA256);
     assert_eq!(fc.resource_count(), 6);
@@ -61,11 +61,11 @@ fn fc_bytes_and_math_match_on_native_and_wasm() {
     assert_eq!(fc.physical_splat_count(), 67);
     assert_eq!(
         fc.packed_container_sha256(),
-        "ca7f51f1e3f86360b95f718e6ba4945d0a52d247bf6c3309d66f7585908f0699"
+        "306754a7d74b8994e66421211bf7fd7392080ba2083c717d9dd89e71403ffdb8"
     );
     assert_eq!(
         fc.packed_index_sha256(),
-        "09c6aeb37f5d628a10fd84aa326f84ee27098b7662c888b31c3ee3cc06ace5a8"
+        "17341ec9b2183596f9cbc7ce24ed9135a95d460a966e76089df2bff5aff0936e"
     );
 
     let support = verify_mgs_support_reference_core_v1(SUPPORT_REFERENCE)

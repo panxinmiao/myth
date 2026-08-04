@@ -22,8 +22,8 @@ use crate::stream::codebook_q16::{
     decode_gaussian_codebook_q16_position_component, encode_gaussian_codebook_q16_page,
     parse_gaussian_codebook_q16_page,
 };
+use crate::stream::codebook_q16_page_rans::decode_gaussian_codebook_q16_page_rans_v1;
 use crate::stream::codebook_q16_table_rans::decode_gaussian_codebook_q16_table_rans_v1;
-use crate::stream::codebook_q16_vp8l::parse_gaussian_codebook_q16_vp8l_resource;
 use crate::stream::packed::{
     GAUSSIAN_STREAM_PACKED_HEADER_BYTES, parse_gaussian_stream_packed_header,
     parse_gaussian_stream_packed_index,
@@ -40,7 +40,7 @@ use crate::stream::{
 };
 
 /// Public identity of the compact MGS FC structure/codec/resource vector.
-pub const MGS_FC_CODEC_VECTOR_V4: &str = "mgs-1.0-fc-codecs-v4";
+pub const MGS_FC_CODEC_VECTOR_V5: &str = "mgs-1.0-fc-codecs-v5";
 /// Public identity of the first MGS reference-math vector.
 pub const MGS_SUPPORT_REFERENCE_VECTOR_V1: &str = "mgs-support-reference-v1";
 /// Canonical finite-binary32 JSON spelling profile used by MGS v1 manifests.
@@ -234,7 +234,7 @@ impl Error for GaussianConformanceError {}
 /// `loose_files` contains only Resource payloads. The manifest and Packed
 /// container are passed separately because their canonical paths are fixed by
 /// this vector generation.
-pub fn verify_mgs_fc_codec_vector_v4(
+pub fn verify_mgs_fc_codec_vector_v5(
     index_bytes: &[u8],
     manifest_bytes: &[u8],
     packed_bytes: &[u8],
@@ -274,7 +274,7 @@ pub fn verify_mgs_fc_codec_vector_v4(
     }
     if index.kind != FC_INDEX_KIND
         || index.schema_version != FC_INDEX_SCHEMA_VERSION
-        || index.vector_id != MGS_FC_CODEC_VECTOR_V4
+        || index.vector_id != MGS_FC_CODEC_VECTOR_V5
         || index.scope != FC_INDEX_SCOPE
     {
         return Err(invalid("unsupported FC structure/codec vector header"));
@@ -997,6 +997,7 @@ fn verify_fc_page_contracts(
     if stream.pages().len() != expected_pages.len() {
         return Err(invalid("FC Page summary count differs from the manifest"));
     }
+    let mut native_page_count = 0_u32;
     for (page_index, (page, expected)) in stream.pages().iter().zip(expected_pages).enumerate() {
         if expected.codec != page_codec_name(page.codec())
             || expected.splat_count != page.splat_count()
@@ -1010,26 +1011,38 @@ fn verify_fc_page_contracts(
             .resource(page.geometry())
             .ok_or_else(|| invalid("FC Page geometry Resource does not resolve"))?;
         let path = format!("loose/{}", resource.uri());
-        let bytes = find_file(files, &path)
+        let stored_bytes = find_file(files, &path)
             .ok_or_else(|| invalid(format!("FC Page geometry '{path}' was not supplied")))?;
-        if resource.encoding() == GaussianStreamResourceEncoding::CodebookQ16Vp8lV1 {
-            parse_gaussian_codebook_q16_vp8l_resource(
-                bytes,
-                resource.decoded_byte_length(),
-                page.splat_count(),
-                stream.profile().sh_degree(),
-            )
-            .map_err(|error| invalid(format!("FC Codebook-Q16 VP8L envelope: {error}")))?;
-            // This target-independent crate deliberately has no image decoder.
-            // Native/WASM myth_assets tests decode this exact checked-in
-            // Resource, reconstruct the canonical Page, and compare its bytes.
-            continue;
-        }
-        if resource.encoding() != GaussianStreamResourceEncoding::Identity {
-            return Err(invalid(
-                "FC Page geometry must use identity or codebook-q16-vp8l-v1",
-            ));
-        }
+        let decoded;
+        let bytes = match resource.encoding() {
+            GaussianStreamResourceEncoding::Identity => stored_bytes,
+            GaussianStreamResourceEncoding::CodebookQ16PageRansV1 => {
+                native_page_count = native_page_count
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("FC native Page count overflowed u32"))?;
+                decoded = decode_gaussian_codebook_q16_page_rans_v1(
+                    stored_bytes,
+                    page.splat_count(),
+                    stream.profile().sh_degree(),
+                )
+                .map_err(|error| invalid(format!("FC Codebook-Q16 Page rANS envelope: {error}")))?;
+                let decoded_length = u64::try_from(decoded.len())
+                    .map_err(|_| invalid("FC decoded Page length exceeds u64"))?;
+                if decoded_length != resource.decoded_byte_length() {
+                    return Err(invalid(format!(
+                        "FC Page {page_index} decoded to {} bytes; manifest declares {}",
+                        decoded.len(),
+                        resource.decoded_byte_length()
+                    )));
+                }
+                decoded.as_slice()
+            }
+            _ => {
+                return Err(invalid(
+                    "FC Page geometry must use identity or codebook-q16-page-rans-v1",
+                ));
+            }
+        };
         let positions = match page.codec() {
             GaussianStreamPageCodec::MythPackedV1 => {
                 if bytes.len() != page.splat_count() as usize * 24 {
@@ -1094,6 +1107,11 @@ fn verify_fc_page_contracts(
             )));
         }
     }
+    if native_page_count != 1 {
+        return Err(invalid(format!(
+            "FC v5 must contain exactly one native Codebook-Q16 Page Resource; found {native_page_count}"
+        )));
+    }
     Ok(())
 }
 
@@ -1137,7 +1155,7 @@ fn verify_fc_shared_table_contracts(
     }
     if native_table_count != 1 {
         return Err(invalid(format!(
-            "FC v4 must contain exactly one native Codebook-Q16 SharedTable Resource; found {native_table_count}"
+            "FC v5 must contain exactly one native Codebook-Q16 SharedTable Resource; found {native_table_count}"
         )));
     }
     Ok(())
@@ -1287,7 +1305,7 @@ fn f64_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v4,
+        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v5,
         verify_mgs_support_reference_core_v1,
     };
 
@@ -1304,7 +1322,7 @@ mod tests {
                 .contains("maximum")
         );
         assert!(
-            verify_mgs_fc_codec_vector_v4(&[], &[], &oversized, &[])
+            verify_mgs_fc_codec_vector_v5(&[], &[], &oversized, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("Packed container")

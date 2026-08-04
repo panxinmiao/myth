@@ -218,20 +218,27 @@ strategy、viewport 与 workset limit；用不同 strategy 比较，测量的是
 
 对于新的发布管线，MGS 是 Myth 格式无关的原生 streaming contract。Camera planner 只消费 Region 与 Representation，不依赖 SOG 文件组织；Loose/Packed MGS 共用同一逻辑 manifest 与 Page decoder。标准 renderer 会自动提交 non-blocking/coalesced demand，在切换期间保留旧的 ready selection，并与静态及 Streamed SOG 资产共用同一 per-view workset budget。
 
-Schema 0.9 要求每个 Representation 提供完整有限支撑边界。它与空间局部的 Page
+Schema 0.10 要求每个 Representation 提供完整有限支撑边界。它与空间局部的 Page
 结合后，近景镜头可以在 preprocess 与 sort 之前拒绝无关 Representation。MGS 的
 额外元数据必须通过选择性工作、LOD、可 Range 寻址传输与有界驻留体现价值；仅把
 source-order Page 套进 manifest 并不会自动带来这种性能收益。
 
-Schema 0.9 注册了两种具有严格 context 的无损 encoding。
-`codebook-q16-vp8l-v1`（`CodebookQ16Vp8lV1`）只能用于单个 Codebook-Q16
+Schema 0.10 注册了两种具有严格 context 的 MGS-native 无损 encoding。
+`codebook-q16-page-rans-v1`（`CodebookQ16PageRansV1`）只能用于单个 Codebook-Q16
 Page geometry Resource；`codebook-q16-table-rans-v1`
 （`CodebookQ16TableRansV1`）只能用于 `myth-codebook-q16-v1` SharedTable 所拥有的
 coefficient Resource。Loose/Packed loader 会先验证 stored length 与 digest，再仅从
-已验证的 owner context 分派：Page VP8L 绑定 `splatCount`/`shDegree`，table rANS
+已验证的 owner context 分派：Page rANS 绑定 `splatCount`/`shDegree`，table rANS
 绑定 `entryCount`/`shDegree`。Generic 使用或跨 context 使用都会被拒绝。两种
 decoder 都会在进入既有 Codebook parser 前精确恢复 canonical bytes，因此 GPU
 layout 与稳态渲染路径不变。
+
+Page-rANS v1 只使用已经晋升的 `MGSNPA13` version-13 wire：固定 74-byte header
+绑定 Page context，随后在 degree zero 时存储 17 条 stream，否则存储 19 条。
+可逆 transform、byte predictor、raw/rANS14 mode 与可选 four-context rANS stream
+都保持在一个可独立获取的 Page Resource 内。Decoder 会拒绝所有更早的实验 envelope，
+以及任何不能在 manifest-bound context 下精确闭合的 header、stream dependency、model、
+payload 或 canonical reconstruction。
 
 Table-rANS v1 使用 header byte 10 作为整表 transform selector：`0` 表示可逆
 wrapping-byte RGB chain `[R, G-R, B-G]`，`1` 表示 absolute `[R, G, B]` plane；
@@ -240,11 +247,11 @@ catalog 内逐 plane 独立选择 predictor 与 raw/rANS14 storage，再记录�
 catalog；整表完全同大小时 RGB-chain 获胜。Decoder 会拒绝其他 transform 值，不保留
 单独的 legacy 路径。
 
-MGS 仍是仅支持当前 Schema 的预发布格式。Runtime 只接受 Schema 0.9；V08 资产会被
-拒绝，且没有 migration 或 compatibility path，必须使用当前 toolchain 重新 cook。
-VP8L 与 native SharedTable rANS 是针对不同数据、由 corpus 验证的选择，并非所有
-Resource 永久固定的压缩方案。未来 encoding 必须保留 Page/Range 粒度，并通过相同
-的 Native/WASM 体积、decode 时间与峰值 memory 门槛。
+MGS 仍是仅支持当前 Schema 的预发布格式。Runtime 只接受 Schema 0.10；Schema 0.9
+及所有更早资产都会被拒绝，且没有 migration 或 compatibility path，必须使用当前
+toolchain 重新 cook。Native Page 与 SharedTable rANS 是针对不同 context 的生产选择，
+并非所有 Resource 永久固定的压缩方案。未来 encoding 必须保留 Page/Range 粒度，
+并通过相同的 Native/WASM 体积、decode 时间与峰值 memory 门槛。
 
 ### 源格式图像等价门禁
 

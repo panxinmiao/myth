@@ -1,0 +1,2635 @@
+//! Exact MGS-native rANS Resource envelope for canonical Codebook-Q16 Pages.
+//!
+//! The byte contract is the promoted `MGSNPA13` laboratory envelope. It keeps
+//! the canonical position bounds verbatim, transposes the delta-planar Page
+//! into absolute semantic streams, and RDO-selects reversible predictors,
+//! transforms, raw storage, or four-lane rANS14. Decoding is always bound to
+//! the manifest's splat count and SH degree and reconstructs the canonical
+//! Codebook-Q16 Page exactly.
+
+use super::codebook_q16::{
+    GAUSSIAN_CODEBOOK_Q16_POSITION_BOUNDS_BYTES, gaussian_codebook_q16_page_bytes,
+    parse_gaussian_codebook_q16_page,
+};
+use std::collections::TryReserveError;
+use std::error::Error;
+use std::fmt;
+
+/// Fixed magic promoted from the final native Page entropy laboratory.
+pub const GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_MAGIC_V1: [u8; 8] = *b"MGSNPA13";
+/// Envelope version promoted from the final native Page entropy laboratory.
+pub const GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_VERSION_V1: u8 = 13;
+/// Fixed bytes before the first semantic stream descriptor.
+pub const GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_HEADER_BYTES_V1: usize = 74;
+/// rANS normalization precision frozen by the v1 byte contract.
+pub const GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1: u32 = 14;
+/// Maximum semantic stream count (nonzero SH degree).
+pub const GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_MAX_STREAMS_V1: usize = 19;
+
+const SCALE: u32 = 1 << GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1;
+const SCALE_MASK: u32 = SCALE - 1;
+const RANS_L: u32 = 1 << 23;
+const RANS_LANES: usize = 4;
+const STREAM_DESCRIPTOR_BYTES: usize = 1 + 1 + 4 + 4;
+const POSITION_BOUNDS_BYTES: usize = GAUSSIAN_CODEBOOK_Q16_POSITION_BOUNDS_BYTES as usize;
+
+/// Stable category for native Codebook-Q16 Page entropy failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GaussianCodebookQ16PageRansErrorCode {
+    LimitExceeded,
+    LengthMismatch,
+    InvalidHeader,
+    InvalidModel,
+    InvalidStream,
+    AllocationFailed,
+    CodebookQ16,
+}
+
+impl GaussianCodebookQ16PageRansErrorCode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LimitExceeded => "limit-exceeded",
+            Self::LengthMismatch => "length-mismatch",
+            Self::InvalidHeader => "invalid-header",
+            Self::InvalidModel => "invalid-model",
+            Self::InvalidStream => "invalid-stream",
+            Self::AllocationFailed => "allocation-failed",
+            Self::CodebookQ16 => "codebook-q16",
+        }
+    }
+}
+
+/// Structured diagnostic from Page preparation, encoding, or reconstruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GaussianCodebookQ16PageRansError {
+    code: GaussianCodebookQ16PageRansErrorCode,
+    field: String,
+    message: String,
+}
+
+impl GaussianCodebookQ16PageRansError {
+    fn new(
+        code: GaussianCodebookQ16PageRansErrorCode,
+        field: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub const fn code(&self) -> GaussianCodebookQ16PageRansErrorCode {
+        self.code
+    }
+
+    #[must_use]
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for GaussianCodebookQ16PageRansError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} at {}: {}",
+            self.code.as_str(),
+            self.field,
+            self.message
+        )
+    }
+}
+
+impl Error for GaussianCodebookQ16PageRansError {}
+
+type PageResult<T> = Result<T, GaussianCodebookQ16PageRansError>;
+
+#[derive(Clone, Copy, Debug)]
+struct PageShape {
+    count: usize,
+    splat_count: u32,
+    sh_degree: u8,
+    canonical_bytes: usize,
+    stream_count: usize,
+}
+
+impl PageShape {
+    fn plan(splat_count: u32, sh_degree: u8) -> PageResult<Self> {
+        let canonical_bytes =
+            gaussian_codebook_q16_page_bytes(splat_count, sh_degree).ok_or_else(|| {
+                limit(
+                    "page",
+                    "splat count must be in 1..=65536 and SH degree in 0..=3",
+                )
+            })?;
+        let canonical_bytes = usize::try_from(canonical_bytes).map_err(|_| {
+            limit(
+                "canonicalByteLength",
+                "canonical Page length cannot be represented on this target",
+            )
+        })?;
+        let count = usize::try_from(splat_count).map_err(|_| {
+            limit(
+                "splatCount",
+                "splat count cannot be represented on this target",
+            )
+        })?;
+        let stream_count = if sh_degree == 0 { 17 } else { 19 };
+        Ok(Self {
+            count,
+            splat_count,
+            sh_degree,
+            canonical_bytes,
+            stream_count,
+        })
+    }
+
+    fn stream_lengths(self) -> Vec<usize> {
+        let mut lengths = Vec::with_capacity(self.stream_count);
+        lengths.extend(std::iter::repeat_n(self.count, 12));
+        lengths.push(self.count.div_ceil(4));
+        lengths.extend(std::iter::repeat_n(self.count, 4));
+        if self.sh_degree != 0 {
+            lengths.extend(std::iter::repeat_n(self.count, 2));
+        }
+        lengths
+    }
+
+    fn non_position_offset(self) -> PageResult<usize> {
+        POSITION_BOUNDS_BYTES
+            .checked_add(
+                self.count
+                    .checked_mul(6)
+                    .ok_or_else(|| limit("page", "position plane length overflowed usize"))?,
+            )
+            .ok_or_else(|| limit("page", "non-position offset overflowed usize"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum StreamMode {
+    Raw = 0,
+    Rans = 1,
+    SemanticContext4Rans = 2,
+}
+
+impl StreamMode {
+    fn parse(value: u8, field: &str) -> PageResult<Self> {
+        match value {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::Rans),
+            2 => Ok(Self::SemanticContext4Rans),
+            _ => Err(stream(field, format!("unknown stream mode {value}"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum FrequencyModelEncoding {
+    DenseUleb = 0,
+    SparseBitmapUleb = 1,
+}
+
+impl FrequencyModelEncoding {
+    fn parse(value: u8, field: &str) -> PageResult<Self> {
+        match value {
+            0 => Ok(Self::DenseUleb),
+            1 => Ok(Self::SparseBitmapUleb),
+            _ => Err(model(
+                field,
+                format!("unknown frequency-model encoding {value}"),
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum SpatialPredictor {
+    None = 0,
+    Left = 1,
+}
+
+impl SpatialPredictor {
+    const ALL: [Self; 2] = [Self::None, Self::Left];
+
+    fn parse(value: u8, field: &str) -> PageResult<Self> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Left),
+            // Value 2 belongs to the SharedTable laboratory predictor and is
+            // deliberately not legal in a Page Resource.
+            _ => Err(stream(field, format!("unknown Page predictor {value}"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum TripletTransform {
+    None = 0,
+    GreenAnchor = 1,
+    RedAnchor = 2,
+    BlueAnchor = 3,
+    Chain = 4,
+}
+
+impl TripletTransform {
+    const ALL: [Self; 5] = [
+        Self::None,
+        Self::GreenAnchor,
+        Self::RedAnchor,
+        Self::BlueAnchor,
+        Self::Chain,
+    ];
+
+    fn parse(value: u8, field: &str) -> PageResult<Self> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::GreenAnchor),
+            2 => Ok(Self::RedAnchor),
+            3 => Ok(Self::BlueAnchor),
+            4 => Ok(Self::Chain),
+            _ => Err(header(field, format!("unknown triplet transform {value}"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum U16PairTransform {
+    None = 0,
+    LeftFold = 1,
+}
+
+impl U16PairTransform {
+    const ALL: [Self; 2] = [Self::None, Self::LeftFold];
+
+    fn parse(value: u8, field: &str) -> PageResult<Self> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::LeftFold),
+            _ => Err(header(field, format!("unknown u16-pair transform {value}"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum ShLabelTransform {
+    None = 0,
+    MoveToFront = 1,
+}
+
+impl ShLabelTransform {
+    const ALL: [Self; 2] = [Self::None, Self::MoveToFront];
+
+    fn parse(value: u8, field: &str) -> PageResult<Self> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::MoveToFront),
+            _ => Err(header(field, format!("unknown SH-label transform {value}"))),
+        }
+    }
+}
+
+type ContextFrequencyModels = Box<[[u16; 256]; 4]>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EncodedStream {
+    mode: StreamMode,
+    predictor: SpatialPredictor,
+    decoded_length: u32,
+    frequencies: Option<[u16; 256]>,
+    context_frequencies: Option<ContextFrequencyModels>,
+    payload: Vec<u8>,
+}
+
+impl EncodedStream {
+    fn model_length(&self) -> usize {
+        match (&self.frequencies, &self.context_frequencies) {
+            (Some(frequencies), None) => {
+                1 + frequency_model_payload_length(
+                    frequencies,
+                    select_frequency_model_encoding(frequencies),
+                )
+            }
+            (None, Some(frequencies)) => context_frequency_models_length(frequencies),
+            (None, None) => 0,
+            (Some(_), Some(_)) => unreachable!("one stream cannot carry two model kinds"),
+        }
+    }
+
+    fn framed_length(&self) -> usize {
+        STREAM_DESCRIPTOR_BYTES + self.model_length() + self.payload.len()
+    }
+
+    fn write_to(&self, output: &mut Vec<u8>) {
+        output.push(self.mode as u8);
+        output.push(self.predictor as u8);
+        output.extend_from_slice(&self.decoded_length.to_le_bytes());
+        output.extend_from_slice(
+            &u32::try_from(self.payload.len())
+                .expect("schema-bounded native Page payload fits u32")
+                .to_le_bytes(),
+        );
+        if let Some(frequencies) = &self.frequencies {
+            let encoding = select_frequency_model_encoding(frequencies);
+            output.push(encoding as u8);
+            write_frequency_model(frequencies, encoding, output);
+        } else if let Some(frequencies) = &self.context_frequencies {
+            write_context_frequency_models(frequencies, output);
+        }
+        output.extend_from_slice(&self.payload);
+    }
+}
+
+/// Reusable non-position work for Page candidates that differ only in Q16
+/// position bounds/codes (the Max-effort ownership-root RDO case).
+///
+/// The representation is intentionally opaque. [`Self::encode_candidate`]
+/// rejects a candidate unless every canonical non-position byte equals the
+/// Page used to prepare this object.
+#[derive(Clone, Debug)]
+pub struct GaussianCodebookQ16PageRansPreparedV1 {
+    shape: PageShape,
+    reference_canonical: Vec<u8>,
+    streams: Vec<Option<EncodedStream>>,
+    scale_transform: TripletTransform,
+    quaternion_transform: TripletTransform,
+    sh0_transform: TripletTransform,
+    sh_label_transform: ShLabelTransform,
+}
+
+impl GaussianCodebookQ16PageRansPreparedV1 {
+    /// Encodes a position candidate while reusing all prepared non-position
+    /// stream decisions and payloads.
+    #[allow(clippy::similar_names)]
+    pub fn encode_candidate(
+        &self,
+        canonical_page: &[u8],
+    ) -> Result<Vec<u8>, GaussianCodebookQ16PageRansError> {
+        let non_position_offset = self.shape.non_position_offset()?;
+        if canonical_page != self.reference_canonical {
+            validate_canonical_page(canonical_page, self.shape)?;
+        }
+        if canonical_page
+            .get(non_position_offset..)
+            .ok_or_else(|| length("canonicalPage", "Page lacks non-position planes"))?
+            != &self.reference_canonical[non_position_offset..]
+        {
+            return Err(stream(
+                "canonicalPage",
+                "prepared Page candidate changes non-position canonical bytes",
+            ));
+        }
+
+        let absolute_positions = absolute_position_streams(canonical_page, self.shape)?;
+        let mut positions = absolute_positions
+            .iter()
+            .map(|plane| encode_predictor_stream(plane))
+            .collect::<PageResult<Vec<_>>>()?;
+        let position_x_transform =
+            select_u16_pair_transform(&absolute_positions, &mut positions, [0, 1])?;
+        let position_y_transform =
+            select_u16_pair_transform(&absolute_positions, &mut positions, [2, 3])?;
+        let position_z_transform =
+            select_u16_pair_transform(&absolute_positions, &mut positions, [4, 5])?;
+
+        let order = stream_storage_order(self.shape.sh_degree, self.sh0_transform)?;
+        let stream_for = |index: usize| -> PageResult<&EncodedStream> {
+            if index < 6 {
+                positions
+                    .get(index)
+                    .ok_or_else(|| stream("streams", format!("position stream {index} is absent")))
+            } else {
+                self.streams
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| stream("streams", format!("prepared stream {index} is absent")))
+            }
+        };
+        let stream_bytes = order.iter().try_fold(0_usize, |sum, &index| {
+            sum.checked_add(stream_for(index)?.framed_length())
+                .ok_or_else(|| limit("resource", "stream catalog length overflowed usize"))
+        })?;
+        let capacity = GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_HEADER_BYTES_V1
+            .checked_add(stream_bytes)
+            .ok_or_else(|| limit("resource", "encoded Page length overflowed usize"))?;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(capacity)
+            .map_err(|error| allocation("resource", &error))?;
+        output.extend_from_slice(&GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_MAGIC_V1);
+        output.push(GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_VERSION_V1);
+        output.push(self.shape.sh_degree);
+        output.push(
+            u8::try_from(self.shape.stream_count)
+                .expect("native Page stream count is smaller than 256"),
+        );
+        output.push(self.scale_transform as u8);
+        output.push(self.quaternion_transform as u8);
+        output.push(self.sh0_transform as u8);
+        output.push(self.sh_label_transform as u8);
+        output.push(position_x_transform as u8);
+        output.push(position_y_transform as u8);
+        output.push(position_z_transform as u8);
+        output.extend_from_slice(&self.shape.splat_count.to_le_bytes());
+        output.extend_from_slice(
+            &u32::try_from(self.shape.canonical_bytes)
+                .expect("schema-bounded canonical Page length fits u32")
+                .to_le_bytes(),
+        );
+        output.extend_from_slice(&canonical_page[..POSITION_BOUNDS_BYTES]);
+        for index in order {
+            stream_for(index)?.write_to(&mut output);
+        }
+        debug_assert_eq!(output.len(), capacity);
+        Ok(output)
+    }
+
+    #[must_use]
+    pub const fn splat_count(&self) -> u32 {
+        self.shape.splat_count
+    }
+
+    #[must_use]
+    pub const fn sh_degree(&self) -> u8 {
+        self.shape.sh_degree
+    }
+}
+
+/// Pre-encodes every non-position semantic stream once.
+pub fn prepare_gaussian_codebook_q16_page_rans_v1(
+    canonical_page: &[u8],
+    splat_count: u32,
+    sh_degree: u8,
+) -> Result<GaussianCodebookQ16PageRansPreparedV1, GaussianCodebookQ16PageRansError> {
+    let shape = PageShape::plan(splat_count, sh_degree)?;
+    validate_canonical_page(canonical_page, shape)?;
+    let absolute = absolute_streams(canonical_page, shape)?;
+    let mut streams = vec![None; shape.stream_count];
+    for index in 6..shape.stream_count {
+        streams[index] = Some(encode_predictor_stream(&absolute[index])?);
+    }
+    let scale_transform = select_triplet_transform(&absolute, &mut streams, [6, 7, 8])?;
+    let quaternion_transform = select_triplet_transform(&absolute, &mut streams, [9, 10, 11])?;
+    let sh0_transform = select_triplet_transform(&absolute, &mut streams, [13, 14, 15])?;
+    improve_quaternion_semantic_context(&absolute, &mut streams, quaternion_transform)?;
+    improve_sh0_semantic_context(&absolute, &mut streams, sh0_transform)?;
+    let sh_label_transform = if sh_degree == 0 {
+        ShLabelTransform::None
+    } else {
+        select_sh_label_transform(&absolute, &mut streams, [17, 18])?
+    };
+    if streams
+        .iter()
+        .enumerate()
+        .any(|(index, value)| (index < 6) == value.is_some())
+    {
+        return Err(stream(
+            "streams",
+            "prepared native Page has an invalid stream catalog",
+        ));
+    }
+    Ok(GaussianCodebookQ16PageRansPreparedV1 {
+        shape,
+        reference_canonical: canonical_page.to_vec(),
+        streams,
+        scale_transform,
+        quaternion_transform,
+        sh0_transform,
+        sh_label_transform,
+    })
+}
+
+/// Encodes one validated canonical `myth-codebook-q16-v1` Page.
+///
+/// The output is deterministic for identical canonical bytes and binding
+/// context. Max-effort callers should use
+/// [`prepare_gaussian_codebook_q16_page_rans_v1`] and
+/// [`GaussianCodebookQ16PageRansPreparedV1::encode_candidate`] to avoid
+/// re-encoding non-position streams for position-only candidates.
+pub fn encode_gaussian_codebook_q16_page_rans_v1(
+    canonical_page: &[u8],
+    splat_count: u32,
+    sh_degree: u8,
+) -> Result<Vec<u8>, GaussianCodebookQ16PageRansError> {
+    prepare_gaussian_codebook_q16_page_rans_v1(canonical_page, splat_count, sh_degree)?
+        .encode_candidate(canonical_page)
+}
+
+/// Restores one exact canonical `myth-codebook-q16-v1` Page.
+///
+/// `splat_count` and `sh_degree` are authoritative manifest context. The
+/// decoder rejects disagreement in duplicated context, stream shape, model
+/// framing, canonical length, transform dependencies, or trailing bytes.
+#[allow(clippy::similar_names)]
+pub fn decode_gaussian_codebook_q16_page_rans_v1(
+    resource: &[u8],
+    splat_count: u32,
+    sh_degree: u8,
+) -> Result<Vec<u8>, GaussianCodebookQ16PageRansError> {
+    let shape = PageShape::plan(splat_count, sh_degree)?;
+    let lengths = shape.stream_lengths();
+    let mut cursor = Cursor::new(resource);
+    if cursor.take(8, "magic")? != GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_MAGIC_V1 {
+        return Err(header("magic", "native Page magic is not MGSNPA13"));
+    }
+    let version = cursor.u8("version")?;
+    if version != GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_VERSION_V1 {
+        return Err(header(
+            "version",
+            format!("unsupported native Page version {version}"),
+        ));
+    }
+    let stored_degree = cursor.u8("shDegree")?;
+    if stored_degree != sh_degree {
+        return Err(header(
+            "shDegree",
+            format!("envelope degree {stored_degree} does not match bound degree {sh_degree}"),
+        ));
+    }
+    let stored_stream_count = usize::from(cursor.u8("streamCount")?);
+    if stored_stream_count != shape.stream_count {
+        return Err(header(
+            "streamCount",
+            format!(
+                "envelope has {stored_stream_count} streams; expected {}",
+                shape.stream_count
+            ),
+        ));
+    }
+    let scale_transform = TripletTransform::parse(cursor.u8("scaleTransform")?, "scaleTransform")?;
+    let quaternion_transform =
+        TripletTransform::parse(cursor.u8("quaternionTransform")?, "quaternionTransform")?;
+    let sh0_transform = TripletTransform::parse(cursor.u8("sh0Transform")?, "sh0Transform")?;
+    let sh_label_transform =
+        ShLabelTransform::parse(cursor.u8("shLabelTransform")?, "shLabelTransform")?;
+    if sh_degree == 0 && sh_label_transform != ShLabelTransform::None {
+        return Err(header(
+            "shLabelTransform",
+            "degree-zero Page must not carry an SH-label transform",
+        ));
+    }
+    let position_x_transform =
+        U16PairTransform::parse(cursor.u8("positionXTransform")?, "positionXTransform")?;
+    let position_y_transform =
+        U16PairTransform::parse(cursor.u8("positionYTransform")?, "positionYTransform")?;
+    let position_z_transform =
+        U16PairTransform::parse(cursor.u8("positionZTransform")?, "positionZTransform")?;
+    let stored_count = cursor.u32("splatCount")?;
+    if stored_count != splat_count {
+        return Err(header(
+            "splatCount",
+            format!("envelope count {stored_count} does not match bound count {splat_count}"),
+        ));
+    }
+    let stored_length = usize::try_from(cursor.u32("canonicalByteLength")?).map_err(|_| {
+        limit(
+            "canonicalByteLength",
+            "canonical length cannot be represented on this target",
+        )
+    })?;
+    if stored_length != shape.canonical_bytes {
+        return Err(header(
+            "canonicalByteLength",
+            format!(
+                "envelope canonical length {stored_length} does not match schema length {}",
+                shape.canonical_bytes
+            ),
+        ));
+    }
+    let bounds = cursor.take(POSITION_BOUNDS_BYTES, "positionBounds")?;
+    let order = stream_storage_order(sh_degree, sh0_transform)?;
+    let mut decoded_streams = vec![None; shape.stream_count];
+    let mut scratch = RansDecodeScratch::default();
+    for logical_index in order {
+        let field = format!("streams/{logical_index}");
+        let mode = StreamMode::parse(cursor.u8(&format!("{field}/mode"))?, &field)?;
+        let predictor = SpatialPredictor::parse(cursor.u8(&format!("{field}/predictor"))?, &field)?;
+        let decoded_length = usize::try_from(cursor.u32(&format!("{field}/decodedLength"))?)
+            .map_err(|_| {
+                limit(
+                    &field,
+                    "decoded length cannot be represented on this target",
+                )
+            })?;
+        if decoded_length != lengths[logical_index] {
+            return Err(length(
+                &field,
+                format!(
+                    "decoded length {decoded_length} does not match expected {}",
+                    lengths[logical_index]
+                ),
+            ));
+        }
+        let payload_length = usize::try_from(cursor.u32(&format!("{field}/payloadLength"))?)
+            .map_err(|_| {
+                limit(
+                    &field,
+                    "payload length cannot be represented on this target",
+                )
+            })?;
+        let frequencies = match mode {
+            StreamMode::Rans => {
+                let encoding = FrequencyModelEncoding::parse(
+                    cursor.u8(&format!("{field}/modelEncoding"))?,
+                    &field,
+                )?;
+                Some(read_frequency_model(&mut cursor, encoding, &field)?)
+            }
+            StreamMode::Raw | StreamMode::SemanticContext4Rans => None,
+        };
+        let context_frequencies = match mode {
+            StreamMode::SemanticContext4Rans => {
+                if predictor != SpatialPredictor::None {
+                    return Err(stream(
+                        &field,
+                        "semantic-context rANS must not carry a spatial predictor",
+                    ));
+                }
+                Some(read_context_frequency_models(&mut cursor, &field)?)
+            }
+            StreamMode::Raw | StreamMode::Rans => None,
+        };
+        let payload = cursor.take(payload_length, &format!("{field}/payload"))?;
+        let mut decoded = match mode {
+            StreamMode::Raw => {
+                if payload.len() != decoded_length {
+                    return Err(length(
+                        &field,
+                        "raw stream payload length differs from decoded length",
+                    ));
+                }
+                payload.to_vec()
+            }
+            StreamMode::Rans => scratch.decode(
+                payload,
+                frequencies.as_ref().expect("rANS mode has one model"),
+                decoded_length,
+                &field,
+            )?,
+            StreamMode::SemanticContext4Rans => {
+                let contexts = semantic_contexts_for_stream(
+                    logical_index,
+                    &decoded_streams,
+                    sh0_transform,
+                    decoded_length,
+                )?;
+                scratch.decode_context4(
+                    payload,
+                    context_frequencies
+                        .as_deref()
+                        .expect("semantic rANS mode has context models"),
+                    &contexts,
+                    &field,
+                )?
+            }
+        };
+        inverse_spatial_predictor_in_place(&mut decoded, predictor)?;
+        if decoded_streams[logical_index].replace(decoded).is_some() {
+            return Err(stream(
+                "streams",
+                format!("storage order repeats semantic stream {logical_index}"),
+            ));
+        }
+    }
+    if !cursor.is_empty() {
+        return Err(length(
+            "resource",
+            format!("Resource has {} trailing bytes", cursor.remaining()),
+        ));
+    }
+    let mut streams = decoded_streams
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            value.ok_or_else(|| stream("streams", format!("semantic stream {index} is absent")))
+        })
+        .collect::<PageResult<Vec<_>>>()?;
+    inverse_u16_pair_streams(&mut streams, [0, 1], position_x_transform)?;
+    inverse_u16_pair_streams(&mut streams, [2, 3], position_y_transform)?;
+    inverse_u16_pair_streams(&mut streams, [4, 5], position_z_transform)?;
+    inverse_triplet_streams(&mut streams, [6, 7, 8], scale_transform)?;
+    inverse_triplet_streams(&mut streams, [9, 10, 11], quaternion_transform)?;
+    inverse_triplet_streams(&mut streams, [13, 14, 15], sh0_transform)?;
+    if sh_degree != 0 {
+        inverse_sh_label_streams(&mut streams, [17, 18], sh_label_transform)?;
+    }
+    canonical_from_absolute_streams(bounds, &streams, shape)
+}
+
+fn validate_canonical_page(canonical: &[u8], shape: PageShape) -> PageResult<()> {
+    if canonical.len() != shape.canonical_bytes {
+        return Err(length(
+            "canonicalPage",
+            format!(
+                "canonical Page has {} bytes; expected {}",
+                canonical.len(),
+                shape.canonical_bytes
+            ),
+        ));
+    }
+    parse_gaussian_codebook_q16_page(canonical, shape.splat_count, shape.sh_degree)
+        .map_err(|error| codebook("canonicalPage", &error))?;
+    Ok(())
+}
+
+fn plane_offsets(lengths: &[usize]) -> PageResult<Vec<usize>> {
+    let mut offsets = Vec::new();
+    offsets
+        .try_reserve_exact(lengths.len())
+        .map_err(|error| allocation("planeOffsets", &error))?;
+    let mut offset = POSITION_BOUNDS_BYTES;
+    for &length in lengths {
+        offsets.push(offset);
+        offset = offset
+            .checked_add(length)
+            .ok_or_else(|| limit("planeOffsets", "canonical plane offset overflowed usize"))?;
+    }
+    Ok(offsets)
+}
+
+fn absolute_position_streams(canonical: &[u8], shape: PageShape) -> PageResult<Vec<Vec<u8>>> {
+    let lengths = shape.stream_lengths();
+    let offsets = plane_offsets(&lengths)?;
+    let mut streams = Vec::new();
+    streams
+        .try_reserve_exact(6)
+        .map_err(|error| allocation("positionStreams", &error))?;
+    for _ in 0..6 {
+        let mut plane = Vec::new();
+        plane
+            .try_reserve_exact(shape.count)
+            .map_err(|error| allocation("positionStream", &error))?;
+        plane.resize(shape.count, 0);
+        streams.push(plane);
+    }
+    for axis in 0..3 {
+        let low_offset = offsets[axis * 2];
+        let high_offset = offsets[axis * 2 + 1];
+        let mut value = 0_u16;
+        for index in 0..shape.count {
+            let delta = u16::from(canonical[low_offset + index])
+                | u16::from(canonical[high_offset + index]) << 8;
+            value = value.wrapping_add(delta);
+            streams[axis * 2][index] = value as u8;
+            streams[axis * 2 + 1][index] = (value >> 8) as u8;
+        }
+    }
+    Ok(streams)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn absolute_streams(canonical: &[u8], shape: PageShape) -> PageResult<Vec<Vec<u8>>> {
+    let lengths = shape.stream_lengths();
+    let offsets = plane_offsets(&lengths)?;
+    let mut streams = Vec::new();
+    streams
+        .try_reserve_exact(shape.stream_count)
+        .map_err(|error| allocation("streams", &error))?;
+    for (index, &plane_length) in lengths.iter().enumerate() {
+        let end = offsets[index]
+            .checked_add(plane_length)
+            .ok_or_else(|| limit("canonicalPage", "plane range overflowed usize"))?;
+        streams.push(
+            canonical
+                .get(offsets[index]..end)
+                .ok_or_else(|| length("canonicalPage", "canonical plane is truncated"))?
+                .to_vec(),
+        );
+    }
+    for axis in 0..3 {
+        let mut value = 0_u16;
+        for index in 0..shape.count {
+            let delta =
+                u16::from(streams[axis * 2][index]) | u16::from(streams[axis * 2 + 1][index]) << 8;
+            value = value.wrapping_add(delta);
+            streams[axis * 2][index] = value as u8;
+            streams[axis * 2 + 1][index] = (value >> 8) as u8;
+        }
+    }
+    for stream_index in [6, 7, 8, 9, 10, 11, 13, 14, 15, 16] {
+        let mut value = 0_u8;
+        for byte in &mut streams[stream_index] {
+            value = value.wrapping_add(*byte);
+            *byte = value;
+        }
+    }
+    if shape.sh_degree != 0 {
+        let mut value = 0_u16;
+        for index in 0..shape.count {
+            let delta = u16::from(streams[17][index]) | u16::from(streams[18][index]) << 8;
+            value = value.wrapping_add(delta);
+            streams[17][index] = value as u8;
+            streams[18][index] = (value >> 8) as u8;
+        }
+    }
+    Ok(streams)
+}
+
+fn canonical_from_absolute_streams(
+    bounds: &[u8],
+    streams: &[Vec<u8>],
+    shape: PageShape,
+) -> PageResult<Vec<u8>> {
+    if bounds.len() != POSITION_BOUNDS_BYTES {
+        return Err(length(
+            "positionBounds",
+            "position bounds have the wrong length",
+        ));
+    }
+    let lengths = shape.stream_lengths();
+    if streams.len() != shape.stream_count
+        || streams
+            .iter()
+            .zip(&lengths)
+            .any(|(stream, &length)| stream.len() != length)
+    {
+        return Err(length(
+            "streams",
+            "semantic stream catalog has inconsistent lengths",
+        ));
+    }
+    let offsets = plane_offsets(&lengths)?;
+    let mut canonical = Vec::new();
+    canonical
+        .try_reserve_exact(shape.canonical_bytes)
+        .map_err(|error| allocation("canonicalPage", &error))?;
+    canonical.resize(shape.canonical_bytes, 0);
+    canonical[..POSITION_BOUNDS_BYTES].copy_from_slice(bounds);
+    for axis in 0..3 {
+        let mut previous = 0_u16;
+        for index in 0..shape.count {
+            let value =
+                u16::from(streams[axis * 2][index]) | u16::from(streams[axis * 2 + 1][index]) << 8;
+            let delta = value.wrapping_sub(previous);
+            previous = value;
+            canonical[offsets[axis * 2] + index] = delta as u8;
+            canonical[offsets[axis * 2 + 1] + index] = (delta >> 8) as u8;
+        }
+    }
+    for stream_index in [6, 7, 8, 9, 10, 11, 13, 14, 15, 16] {
+        let mut previous = 0_u8;
+        for (index, &value) in streams[stream_index].iter().enumerate() {
+            canonical[offsets[stream_index] + index] = value.wrapping_sub(previous);
+            previous = value;
+        }
+    }
+    canonical[offsets[12]..offsets[12] + lengths[12]].copy_from_slice(&streams[12]);
+    if shape.sh_degree != 0 {
+        let mut previous = 0_u16;
+        for index in 0..shape.count {
+            let value = u16::from(streams[17][index]) | u16::from(streams[18][index]) << 8;
+            let delta = value.wrapping_sub(previous);
+            previous = value;
+            canonical[offsets[17] + index] = delta as u8;
+            canonical[offsets[18] + index] = (delta >> 8) as u8;
+        }
+    }
+    validate_canonical_page(&canonical, shape)?;
+    Ok(canonical)
+}
+
+fn stream_storage_order(sh_degree: u8, sh0_transform: TripletTransform) -> PageResult<Vec<usize>> {
+    let expected = if sh_degree == 0 {
+        17
+    } else if sh_degree <= 3 {
+        19
+    } else {
+        return Err(limit("shDegree", "SH degree must be in 0..=3"));
+    };
+    let mut order = Vec::with_capacity(expected);
+    order.extend(0..9);
+    order.push(12);
+    order.extend(9..12);
+    order.extend(match sh0_transform {
+        TripletTransform::None | TripletTransform::RedAnchor | TripletTransform::Chain => {
+            [13, 14, 15]
+        }
+        TripletTransform::GreenAnchor => [14, 13, 15],
+        TripletTransform::BlueAnchor => [15, 13, 14],
+    });
+    order.push(16);
+    if sh_degree != 0 {
+        order.extend([17, 18]);
+    }
+    if order.len() != expected {
+        return Err(stream("streams", "storage order has the wrong length"));
+    }
+    Ok(order)
+}
+
+enum SemanticContexts<'a> {
+    PackedSelectors { bytes: &'a [u8], length: usize },
+    HighBits(&'a [u8]),
+    ChainHighBits { first: &'a [u8], delta: &'a [u8] },
+}
+
+impl SemanticContexts<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::PackedSelectors { length, .. } => *length,
+            Self::HighBits(bytes) | Self::ChainHighBits { first: bytes, .. } => bytes.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<u8> {
+        match self {
+            Self::PackedSelectors { bytes, length } => {
+                (index < *length).then(|| (bytes[index / 4] >> ((index % 4) * 2)) & 3)
+            }
+            Self::HighBits(bytes) => bytes.get(index).map(|value| value >> 6),
+            Self::ChainHighBits { first, delta } => first
+                .get(index)
+                .zip(delta.get(index))
+                .map(|(&first, &delta)| first.wrapping_add(delta) >> 6),
+        }
+    }
+}
+
+fn semantic_contexts_for_stream(
+    logical_index: usize,
+    streams: &[Option<Vec<u8>>],
+    sh0_transform: TripletTransform,
+    expected_length: usize,
+) -> PageResult<SemanticContexts<'_>> {
+    let require = |index: usize| -> PageResult<&[u8]> {
+        let value = streams
+            .get(index)
+            .and_then(Option::as_deref)
+            .ok_or_else(|| {
+                stream(
+                    "streams",
+                    format!("semantic context dependency stream {index} is unavailable"),
+                )
+            })?;
+        if index == 12 || value.len() == expected_length {
+            Ok(value)
+        } else {
+            Err(length(
+                "streams",
+                format!("semantic context dependency stream {index} has the wrong length"),
+            ))
+        }
+    };
+    if (9..=11).contains(&logical_index) {
+        let packed = require(12)?;
+        if packed.len() < expected_length.div_ceil(4) {
+            return Err(length(
+                "streams/12",
+                "packed quaternion selector stream is truncated",
+            ));
+        }
+        return Ok(SemanticContexts::PackedSelectors {
+            bytes: packed,
+            length: expected_length,
+        });
+    }
+    match (sh0_transform, logical_index) {
+        (TripletTransform::None | TripletTransform::RedAnchor, 14 | 15) => {
+            Ok(SemanticContexts::HighBits(require(13)?))
+        }
+        (TripletTransform::GreenAnchor, 13 | 15) => Ok(SemanticContexts::HighBits(require(14)?)),
+        (TripletTransform::BlueAnchor, 13 | 14) => Ok(SemanticContexts::HighBits(require(15)?)),
+        (TripletTransform::Chain, 14) => Ok(SemanticContexts::HighBits(require(13)?)),
+        (TripletTransform::Chain, 15) => Ok(SemanticContexts::ChainHighBits {
+            first: require(13)?,
+            delta: require(14)?,
+        }),
+        _ => Err(stream(
+            "streams",
+            format!("semantic context mode is invalid for stream {logical_index}"),
+        )),
+    }
+}
+
+fn transform_triplet(
+    first: &[u8],
+    second: &[u8],
+    third: &[u8],
+    transform: TripletTransform,
+) -> PageResult<[Vec<u8>; 3]> {
+    if first.len() != second.len() || first.len() != third.len() {
+        return Err(length("triplet", "triplet streams have different lengths"));
+    }
+    let mut a = Vec::with_capacity(first.len());
+    let mut b = Vec::with_capacity(first.len());
+    let mut c = Vec::with_capacity(first.len());
+    for ((&first, &second), &third) in first.iter().zip(second).zip(third) {
+        let value = match transform {
+            TripletTransform::None => [first, second, third],
+            TripletTransform::GreenAnchor => [
+                first.wrapping_sub(second),
+                second,
+                third.wrapping_sub(second),
+            ],
+            TripletTransform::RedAnchor => {
+                [first, second.wrapping_sub(first), third.wrapping_sub(first)]
+            }
+            TripletTransform::BlueAnchor => {
+                [first.wrapping_sub(third), second.wrapping_sub(third), third]
+            }
+            TripletTransform::Chain => [
+                first,
+                second.wrapping_sub(first),
+                third.wrapping_sub(second),
+            ],
+        };
+        a.push(value[0]);
+        b.push(value[1]);
+        c.push(value[2]);
+    }
+    Ok([a, b, c])
+}
+
+#[allow(clippy::needless_range_loop)]
+fn inverse_triplet_streams(
+    streams: &mut [Vec<u8>],
+    indices: [usize; 3],
+    transform: TripletTransform,
+) -> PageResult<()> {
+    if transform == TripletTransform::None {
+        return Ok(());
+    }
+    let count = streams
+        .get(indices[0])
+        .ok_or_else(|| stream("streams", "triplet stream is absent"))?
+        .len();
+    if streams.get(indices[1]).map(Vec::len) != Some(count)
+        || streams.get(indices[2]).map(Vec::len) != Some(count)
+    {
+        return Err(length("streams", "triplet streams have different lengths"));
+    }
+    for index in 0..count {
+        let a = streams[indices[0]][index];
+        let b = streams[indices[1]][index];
+        let c = streams[indices[2]][index];
+        let original = match transform {
+            TripletTransform::None => [a, b, c],
+            TripletTransform::GreenAnchor => [a.wrapping_add(b), b, c.wrapping_add(b)],
+            TripletTransform::RedAnchor => [a, b.wrapping_add(a), c.wrapping_add(a)],
+            TripletTransform::BlueAnchor => [a.wrapping_add(c), b.wrapping_add(c), c],
+            TripletTransform::Chain => {
+                let second = b.wrapping_add(a);
+                [a, second, c.wrapping_add(second)]
+            }
+        };
+        streams[indices[0]][index] = original[0];
+        streams[indices[1]][index] = original[1];
+        streams[indices[2]][index] = original[2];
+    }
+    Ok(())
+}
+
+fn transform_u16_pair(
+    low: &[u8],
+    high: &[u8],
+    transform: U16PairTransform,
+) -> PageResult<[Vec<u8>; 2]> {
+    if low.len() != high.len() {
+        return Err(length("u16Pair", "u16-pair streams have different lengths"));
+    }
+    if transform == U16PairTransform::None {
+        return Ok([low.to_vec(), high.to_vec()]);
+    }
+    let width = spatial_width(low.len())?;
+    let mut folded_low = Vec::with_capacity(low.len());
+    let mut folded_high = Vec::with_capacity(low.len());
+    for index in 0..low.len() {
+        let value = u16::from(low[index]) | u16::from(high[index]) << 8;
+        let predicted = if index % width == 0 {
+            0
+        } else {
+            u16::from(low[index - 1]) | u16::from(high[index - 1]) << 8
+        };
+        let signed = value.wrapping_sub(predicted).cast_signed();
+        let signed = i32::from(signed);
+        let folded = u16::try_from((signed << 1) ^ (signed >> 15))
+            .expect("signed-u16 fold stays in 0..=65535");
+        folded_low.push(folded as u8);
+        folded_high.push((folded >> 8) as u8);
+    }
+    Ok([folded_low, folded_high])
+}
+
+fn inverse_u16_pair_streams(
+    streams: &mut [Vec<u8>],
+    indices: [usize; 2],
+    transform: U16PairTransform,
+) -> PageResult<()> {
+    if transform == U16PairTransform::None {
+        return Ok(());
+    }
+    let count = streams
+        .get(indices[0])
+        .ok_or_else(|| stream("streams", "u16-pair stream is absent"))?
+        .len();
+    if streams.get(indices[1]).map(Vec::len) != Some(count) {
+        return Err(length("streams", "u16-pair streams have different lengths"));
+    }
+    let width = spatial_width(count)?;
+    for index in 0..count {
+        let folded =
+            u16::from(streams[indices[0]][index]) | u16::from(streams[indices[1]][index]) << 8;
+        let signed = (folded >> 1).cast_signed() ^ -((folded & 1).cast_signed());
+        let predicted = if index % width == 0 {
+            0
+        } else {
+            u16::from(streams[indices[0]][index - 1])
+                | u16::from(streams[indices[1]][index - 1]) << 8
+        };
+        let value = predicted.wrapping_add(signed.cast_unsigned());
+        streams[indices[0]][index] = value as u8;
+        streams[indices[1]][index] = (value >> 8) as u8;
+    }
+    Ok(())
+}
+
+fn transform_sh_labels(
+    low: &[u8],
+    high: &[u8],
+    transform: ShLabelTransform,
+) -> PageResult<[Vec<u8>; 2]> {
+    if low.len() != high.len() {
+        return Err(length(
+            "shLabels",
+            "SH-label streams have different lengths",
+        ));
+    }
+    if transform == ShLabelTransform::None {
+        return Ok([low.to_vec(), high.to_vec()]);
+    }
+    let mut state = MoveToFrontState::new(low.len())?;
+    let mut rank_low = Vec::with_capacity(low.len());
+    let mut rank_high = Vec::with_capacity(low.len());
+    for (&low, &high) in low.iter().zip(high) {
+        let symbol = u16::from(low) | u16::from(high) << 8;
+        let rank = state.encode(symbol)?;
+        rank_low.push(rank as u8);
+        rank_high.push((rank >> 8) as u8);
+    }
+    Ok([rank_low, rank_high])
+}
+
+fn inverse_sh_label_streams(
+    streams: &mut [Vec<u8>],
+    indices: [usize; 2],
+    transform: ShLabelTransform,
+) -> PageResult<()> {
+    if transform == ShLabelTransform::None {
+        return Ok(());
+    }
+    let [low_index, high_index] = indices;
+    if low_index == high_index || low_index >= streams.len() || high_index >= streams.len() {
+        return Err(stream("shLabels", "SH-label stream indices are invalid"));
+    }
+    let (low, high) = if low_index < high_index {
+        let (before_high, from_high) = streams.split_at_mut(high_index);
+        (&mut before_high[low_index], &mut from_high[0])
+    } else {
+        let (before_low, from_low) = streams.split_at_mut(low_index);
+        (&mut from_low[0], &mut before_low[high_index])
+    };
+    if low.len() != high.len() {
+        return Err(length(
+            "shLabels",
+            "SH-label streams have different lengths",
+        ));
+    }
+    let mut state = MoveToFrontState::new(low.len())?;
+    for (low, high) in low.iter_mut().zip(high) {
+        let rank = u16::from(*low) | u16::from(*high) << 8;
+        let symbol = state.decode(rank)?;
+        *low = symbol as u8;
+        *high = (symbol >> 8) as u8;
+    }
+    Ok(())
+}
+
+fn select_triplet_transform(
+    absolute: &[Vec<u8>],
+    encoded: &mut [Option<EncodedStream>],
+    indices: [usize; 3],
+) -> PageResult<TripletTransform> {
+    let source = indices.map(|index| {
+        absolute
+            .get(index)
+            .ok_or_else(|| stream("streams", format!("triplet source {index} is absent")))
+    });
+    let [first_source, second_source, third_source] = source;
+    let source = [first_source?, second_source?, third_source?];
+    let current = indices.map(|index| {
+        encoded
+            .get(index)
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or_else(|| stream("streams", format!("triplet stream {index} is absent")))
+    });
+    let mut best_transform = TripletTransform::None;
+    let mut best_streams = [
+        current[0].clone()?,
+        current[1].clone()?,
+        current[2].clone()?,
+    ];
+    let mut best_length: usize = best_streams.iter().map(EncodedStream::framed_length).sum();
+    for transform in TripletTransform::ALL.into_iter().skip(1) {
+        let transformed = transform_triplet(source[0], source[1], source[2], transform)?;
+        let candidate = [
+            encode_predictor_stream(&transformed[0])?,
+            encode_predictor_stream(&transformed[1])?,
+            encode_predictor_stream(&transformed[2])?,
+        ];
+        let candidate_length = candidate.iter().map(EncodedStream::framed_length).sum();
+        if (candidate_length, transform) < (best_length, best_transform) {
+            best_length = candidate_length;
+            best_transform = transform;
+            best_streams = candidate;
+        }
+    }
+    for (index, value) in indices.into_iter().zip(best_streams) {
+        encoded[index] = Some(value);
+    }
+    Ok(best_transform)
+}
+
+fn select_u16_pair_transform(
+    absolute: &[Vec<u8>],
+    encoded: &mut [EncodedStream],
+    indices: [usize; 2],
+) -> PageResult<U16PairTransform> {
+    let low = absolute
+        .get(indices[0])
+        .ok_or_else(|| stream("positions", "low-byte position stream is absent"))?;
+    let high = absolute
+        .get(indices[1])
+        .ok_or_else(|| stream("positions", "high-byte position stream is absent"))?;
+    let mut best_transform = U16PairTransform::None;
+    let mut best_streams = [
+        encoded
+            .get(indices[0])
+            .cloned()
+            .ok_or_else(|| stream("positions", "encoded low-byte stream is absent"))?,
+        encoded
+            .get(indices[1])
+            .cloned()
+            .ok_or_else(|| stream("positions", "encoded high-byte stream is absent"))?,
+    ];
+    let mut best_length: usize = best_streams.iter().map(EncodedStream::framed_length).sum();
+    for transform in U16PairTransform::ALL.into_iter().skip(1) {
+        let transformed = transform_u16_pair(low, high, transform)?;
+        let candidate = [
+            encode_predictor_stream(&transformed[0])?,
+            encode_predictor_stream(&transformed[1])?,
+        ];
+        let candidate_length = candidate.iter().map(EncodedStream::framed_length).sum();
+        if (candidate_length, transform) < (best_length, best_transform) {
+            best_length = candidate_length;
+            best_transform = transform;
+            best_streams = candidate;
+        }
+    }
+    for (index, value) in indices.into_iter().zip(best_streams) {
+        encoded[index] = value;
+    }
+    Ok(best_transform)
+}
+
+fn select_sh_label_transform(
+    absolute: &[Vec<u8>],
+    encoded: &mut [Option<EncodedStream>],
+    indices: [usize; 2],
+) -> PageResult<ShLabelTransform> {
+    let low = absolute
+        .get(indices[0])
+        .ok_or_else(|| stream("shLabels", "low-byte SH-label stream is absent"))?;
+    let high = absolute
+        .get(indices[1])
+        .ok_or_else(|| stream("shLabels", "high-byte SH-label stream is absent"))?;
+    let mut best_transform = ShLabelTransform::None;
+    let mut best_streams = [
+        encoded[indices[0]]
+            .clone()
+            .ok_or_else(|| stream("shLabels", "encoded low-byte SH-label stream is absent"))?,
+        encoded[indices[1]]
+            .clone()
+            .ok_or_else(|| stream("shLabels", "encoded high-byte SH-label stream is absent"))?,
+    ];
+    let mut best_length: usize = best_streams.iter().map(EncodedStream::framed_length).sum();
+    for transform in ShLabelTransform::ALL.into_iter().skip(1) {
+        let transformed = transform_sh_labels(low, high, transform)?;
+        let candidate = [
+            encode_predictor_stream(&transformed[0])?,
+            encode_predictor_stream(&transformed[1])?,
+        ];
+        let candidate_length = candidate.iter().map(EncodedStream::framed_length).sum();
+        if (candidate_length, transform) < (best_length, best_transform) {
+            best_length = candidate_length;
+            best_transform = transform;
+            best_streams = candidate;
+        }
+    }
+    for (index, value) in indices.into_iter().zip(best_streams) {
+        encoded[index] = Some(value);
+    }
+    Ok(best_transform)
+}
+
+fn improve_quaternion_semantic_context(
+    absolute: &[Vec<u8>],
+    encoded: &mut [Option<EncodedStream>],
+    transform: TripletTransform,
+) -> PageResult<()> {
+    let source = transform_triplet(&absolute[9], &absolute[10], &absolute[11], transform)?;
+    let packed = &absolute[12];
+    let count = source[0].len();
+    let mut contexts = Vec::with_capacity(count);
+    for index in 0..count {
+        contexts.push((packed[index / 4] >> ((index % 4) * 2)) & 3);
+    }
+    for (index, bytes) in [9, 10, 11].into_iter().zip(source.iter()) {
+        let candidate = encode_semantic_context_stream(bytes, &contexts)?;
+        let current = encoded[index]
+            .as_ref()
+            .ok_or_else(|| stream("streams", format!("quaternion stream {index} is absent")))?;
+        if (candidate.framed_length(), candidate.mode) < (current.framed_length(), current.mode) {
+            encoded[index] = Some(candidate);
+        }
+    }
+    Ok(())
+}
+
+fn improve_sh0_semantic_context(
+    absolute: &[Vec<u8>],
+    encoded: &mut [Option<EncodedStream>],
+    transform: TripletTransform,
+) -> PageResult<()> {
+    let source = transform_triplet(&absolute[13], &absolute[14], &absolute[15], transform)?;
+    let context_sources: [Option<Vec<u8>>; 3] = match transform {
+        TripletTransform::None | TripletTransform::RedAnchor => {
+            [None, Some(source[0].clone()), Some(source[0].clone())]
+        }
+        TripletTransform::GreenAnchor => [Some(source[1].clone()), None, Some(source[1].clone())],
+        TripletTransform::BlueAnchor => [Some(source[2].clone()), Some(source[2].clone()), None],
+        TripletTransform::Chain => {
+            let second = source[0]
+                .iter()
+                .zip(&source[1])
+                .map(|(&first, &second_minus_first)| first.wrapping_add(second_minus_first))
+                .collect::<Vec<_>>();
+            [None, Some(source[0].clone()), Some(second)]
+        }
+    };
+    for (local_index, context_source) in context_sources.into_iter().enumerate() {
+        let Some(context_source) = context_source else {
+            continue;
+        };
+        let contexts = context_source
+            .into_iter()
+            .map(|value| value >> 6)
+            .collect::<Vec<_>>();
+        let candidate = encode_semantic_context_stream(&source[local_index], &contexts)?;
+        let index = 13 + local_index;
+        let current = encoded[index]
+            .as_ref()
+            .ok_or_else(|| stream("streams", format!("SH0 stream {index} is absent")))?;
+        if (candidate.framed_length(), candidate.mode) < (current.framed_length(), current.mode) {
+            encoded[index] = Some(candidate);
+        }
+    }
+    Ok(())
+}
+
+fn encode_stream(bytes: &[u8]) -> PageResult<EncodedStream> {
+    let decoded_length =
+        u32::try_from(bytes.len()).map_err(|_| limit("stream", "decoded length exceeds u32"))?;
+    let mut best = EncodedStream {
+        mode: StreamMode::Raw,
+        predictor: SpatialPredictor::None,
+        decoded_length,
+        frequencies: None,
+        context_frequencies: None,
+        payload: bytes.to_vec(),
+    };
+    if bytes.is_empty() {
+        return Ok(best);
+    }
+    let (frequencies, payload) = rans_encode(bytes)?;
+    let candidate = EncodedStream {
+        mode: StreamMode::Rans,
+        predictor: SpatialPredictor::None,
+        decoded_length,
+        frequencies: Some(frequencies),
+        context_frequencies: None,
+        payload,
+    };
+    if (candidate.framed_length(), candidate.mode) < (best.framed_length(), best.mode) {
+        best = candidate;
+    }
+    Ok(best)
+}
+
+fn encode_predictor_stream(bytes: &[u8]) -> PageResult<EncodedStream> {
+    let mut best = None::<EncodedStream>;
+    for predictor in SpatialPredictor::ALL {
+        let residual = apply_spatial_predictor(bytes, predictor)?;
+        let mut candidate = encode_stream(&residual)?;
+        candidate.predictor = predictor;
+        if best.as_ref().is_none_or(|current| {
+            (
+                candidate.framed_length(),
+                candidate.predictor,
+                candidate.mode,
+            ) < (current.framed_length(), current.predictor, current.mode)
+        }) {
+            best = Some(candidate);
+        }
+    }
+    best.ok_or_else(|| stream("stream", "predictor search produced no candidate"))
+}
+
+fn encode_semantic_context_stream(bytes: &[u8], contexts: &[u8]) -> PageResult<EncodedStream> {
+    let decoded_length =
+        u32::try_from(bytes.len()).map_err(|_| limit("stream", "decoded length exceeds u32"))?;
+    let (context_frequencies, payload) = rans_encode_context4(bytes, contexts)?;
+    Ok(EncodedStream {
+        mode: StreamMode::SemanticContext4Rans,
+        predictor: SpatialPredictor::None,
+        decoded_length,
+        frequencies: None,
+        context_frequencies: Some(context_frequencies),
+        payload,
+    })
+}
+
+fn apply_spatial_predictor(bytes: &[u8], predictor: SpatialPredictor) -> PageResult<Vec<u8>> {
+    if predictor == SpatialPredictor::None {
+        return Ok(bytes.to_vec());
+    }
+    let width = spatial_width(bytes.len())?;
+    let mut residual = Vec::with_capacity(bytes.len());
+    for index in 0..bytes.len() {
+        let predicted = if index % width == 0 {
+            0
+        } else {
+            bytes[index - 1]
+        };
+        residual.push(bytes[index].wrapping_sub(predicted));
+    }
+    Ok(residual)
+}
+
+fn inverse_spatial_predictor_in_place(
+    bytes: &mut [u8],
+    predictor: SpatialPredictor,
+) -> PageResult<()> {
+    if predictor == SpatialPredictor::None {
+        return Ok(());
+    }
+    let width = spatial_width(bytes.len())?;
+    for index in 0..bytes.len() {
+        let predicted = if index % width == 0 {
+            0
+        } else {
+            bytes[index - 1]
+        };
+        bytes[index] = bytes[index].wrapping_add(predicted);
+    }
+    Ok(())
+}
+
+fn spatial_width(length: usize) -> PageResult<usize> {
+    if length == 0 {
+        return Err(limit("stream", "spatial predictor stream must be nonempty"));
+    }
+    let mut width = 1_usize;
+    while width
+        .checked_mul(width)
+        .ok_or_else(|| limit("stream", "spatial predictor width overflowed usize"))?
+        < length
+    {
+        width += 1;
+    }
+    Ok(width)
+}
+
+const SH_LABEL_ALPHABET_SIZE: usize = u16::MAX as usize + 1;
+const EMPTY_MTF_SYMBOL: u32 = u32::MAX;
+
+struct MoveToFrontState {
+    tree: FenwickTree,
+    symbol_positions: Vec<usize>,
+    position_symbols: Vec<u32>,
+    front: usize,
+}
+
+impl MoveToFrontState {
+    fn new(sequence_length: usize) -> PageResult<Self> {
+        let position_count = sequence_length
+            .checked_add(SH_LABEL_ALPHABET_SIZE)
+            .ok_or_else(|| limit("shLabels", "move-to-front position count overflowed usize"))?;
+        let first_symbol_position = sequence_length
+            .checked_add(1)
+            .ok_or_else(|| limit("shLabels", "move-to-front offset overflowed usize"))?;
+        let active_length = position_count
+            .checked_add(1)
+            .ok_or_else(|| limit("shLabels", "move-to-front storage length overflowed usize"))?;
+        let mut active = Vec::new();
+        active
+            .try_reserve_exact(active_length)
+            .map_err(|error| allocation("shLabels", &error))?;
+        active.resize(active_length, 0_u32);
+        active[first_symbol_position..].fill(1);
+        let tree = FenwickTree::from_values(active)?;
+        let mut symbol_positions = Vec::new();
+        symbol_positions
+            .try_reserve_exact(SH_LABEL_ALPHABET_SIZE)
+            .map_err(|error| allocation("shLabels", &error))?;
+        symbol_positions.extend(first_symbol_position..=position_count);
+        let mut position_symbols = Vec::new();
+        position_symbols
+            .try_reserve_exact(active_length)
+            .map_err(|error| allocation("shLabels", &error))?;
+        position_symbols.resize(active_length, EMPTY_MTF_SYMBOL);
+        for (symbol, position) in symbol_positions.iter().copied().enumerate() {
+            position_symbols[position] = symbol as u32;
+        }
+        Ok(Self {
+            tree,
+            symbol_positions,
+            position_symbols,
+            front: sequence_length,
+        })
+    }
+
+    fn encode(&mut self, symbol: u16) -> PageResult<u16> {
+        let position = self.symbol_positions[usize::from(symbol)];
+        let rank = u16::try_from(self.tree.prefix_sum(position - 1))
+            .map_err(|_| stream("shLabels", "move-to-front rank exceeds u16"))?;
+        self.move_symbol(symbol, position)?;
+        Ok(rank)
+    }
+
+    fn decode(&mut self, rank: u16) -> PageResult<u16> {
+        let position = self.tree.select(u32::from(rank) + 1)?;
+        let symbol = *self
+            .position_symbols
+            .get(position)
+            .ok_or_else(|| stream("shLabels", "move-to-front position exceeds its table"))?;
+        if symbol == EMPTY_MTF_SYMBOL {
+            return Err(stream(
+                "shLabels",
+                "move-to-front rank selected an empty position",
+            ));
+        }
+        let symbol = u16::try_from(symbol)
+            .map_err(|_| stream("shLabels", "move-to-front symbol exceeds u16"))?;
+        self.move_symbol(symbol, position)?;
+        Ok(symbol)
+    }
+
+    fn move_symbol(&mut self, symbol: u16, old_position: usize) -> PageResult<()> {
+        if self.front == 0 {
+            return Err(stream(
+                "shLabels",
+                "move-to-front exhausted its reserved positions",
+            ));
+        }
+        self.tree.add(old_position, -1)?;
+        self.position_symbols[old_position] = EMPTY_MTF_SYMBOL;
+        self.tree.add(self.front, 1)?;
+        self.position_symbols[self.front] = u32::from(symbol);
+        self.symbol_positions[usize::from(symbol)] = self.front;
+        self.front -= 1;
+        Ok(())
+    }
+}
+
+struct FenwickTree {
+    values: Vec<u32>,
+}
+
+impl FenwickTree {
+    fn from_values(mut values: Vec<u32>) -> PageResult<Self> {
+        for index in 1..values.len() {
+            let parent = index
+                .checked_add(index & index.wrapping_neg())
+                .ok_or_else(|| limit("shLabels", "Fenwick parent overflowed usize"))?;
+            if parent < values.len() {
+                values[parent] = values[parent]
+                    .checked_add(values[index])
+                    .ok_or_else(|| limit("shLabels", "Fenwick count overflowed u32"))?;
+            }
+        }
+        Ok(Self { values })
+    }
+
+    fn prefix_sum(&self, mut index: usize) -> u32 {
+        let mut sum = 0_u32;
+        while index != 0 {
+            sum += self.values[index];
+            index &= index - 1;
+        }
+        sum
+    }
+
+    fn add(&mut self, mut index: usize, delta: i32) -> PageResult<()> {
+        if index == 0 || index >= self.values.len() {
+            return Err(stream("shLabels", "Fenwick update index is invalid"));
+        }
+        while index < self.values.len() {
+            self.values[index] = if delta >= 0 {
+                self.values[index]
+                    .checked_add(delta as u32)
+                    .ok_or_else(|| limit("shLabels", "Fenwick count overflowed u32"))?
+            } else {
+                self.values[index]
+                    .checked_sub(delta.unsigned_abs())
+                    .ok_or_else(|| stream("shLabels", "Fenwick count underflowed u32"))?
+            };
+            index = index
+                .checked_add(index & index.wrapping_neg())
+                .ok_or_else(|| limit("shLabels", "Fenwick update overflowed usize"))?;
+        }
+        Ok(())
+    }
+
+    fn select(&self, order: u32) -> PageResult<usize> {
+        let total = self.prefix_sum(self.values.len() - 1);
+        if order == 0 || order > total {
+            return Err(stream(
+                "shLabels",
+                format!("move-to-front order {order} is outside 1..={total}"),
+            ));
+        }
+        let mut index = 0_usize;
+        let mut remaining = order;
+        let mut step = 1_usize;
+        while step <= (self.values.len() - 1) / 2 {
+            step <<= 1;
+        }
+        while step != 0 {
+            let next = index + step;
+            if next < self.values.len() && self.values[next] < remaining {
+                index = next;
+                remaining -= self.values[next];
+            }
+            step >>= 1;
+        }
+        Ok(index + 1)
+    }
+}
+
+fn normalized_frequencies(bytes: &[u8]) -> PageResult<[u16; 256]> {
+    if bytes.is_empty() {
+        return Err(model("model", "cannot build a model for an empty stream"));
+    }
+    let mut counts = [0_u64; 256];
+    for &byte in bytes {
+        counts[usize::from(byte)] += 1;
+    }
+    normalized_frequencies_from_counts(&counts, bytes.len() as u64)
+}
+
+fn normalized_frequencies_from_counts(counts: &[u64; 256], total: u64) -> PageResult<[u16; 256]> {
+    if total == 0 {
+        return Err(model("model", "cannot normalize an empty histogram"));
+    }
+    let observed_total = counts.iter().try_fold(0_u64, |sum, &count| {
+        sum.checked_add(count)
+            .ok_or_else(|| limit("model", "histogram total overflowed u64"))
+    })?;
+    if observed_total != total {
+        return Err(model(
+            "model",
+            format!("histogram total {observed_total} differs from expected {total}"),
+        ));
+    }
+    let nonzero = counts.iter().filter(|&&count| count != 0).count();
+    if nonzero > SCALE as usize {
+        return Err(limit(
+            "model",
+            "alphabet exceeds the rANS normalization total",
+        ));
+    }
+    let remaining = u64::from(SCALE) - nonzero as u64;
+    let mut frequencies = [0_u16; 256];
+    let mut remainders = Vec::with_capacity(nonzero);
+    let mut assigned = 0_u64;
+    for (symbol, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let scaled = count
+            .checked_mul(remaining)
+            .ok_or_else(|| limit("model", "frequency normalization overflowed u64"))?;
+        let extra = scaled / total;
+        frequencies[symbol] = u16::try_from(1 + extra)
+            .map_err(|_| limit("model", "normalized frequency exceeds u16"))?;
+        assigned += extra;
+        remainders.push((scaled % total, symbol));
+    }
+    let leftover = usize::try_from(remaining - assigned)
+        .map_err(|_| limit("model", "leftover frequency exceeds usize"))?;
+    remainders.sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    if leftover > remainders.len() {
+        return Err(model("model", "normalization produced excess leftovers"));
+    }
+    for &(_, symbol) in remainders.iter().take(leftover) {
+        frequencies[symbol] = frequencies[symbol]
+            .checked_add(1)
+            .ok_or_else(|| limit("model", "normalized frequency overflowed u16"))?;
+    }
+    validate_frequencies(&frequencies, "model")?;
+    Ok(frequencies)
+}
+
+fn validate_frequencies(frequencies: &[u16; 256], field: &str) -> PageResult<()> {
+    let sum = frequencies.iter().try_fold(0_u32, |sum, &frequency| {
+        sum.checked_add(u32::from(frequency))
+            .ok_or_else(|| limit(field, "frequency sum overflowed u32"))
+    })?;
+    if sum != SCALE {
+        return Err(model(
+            field,
+            format!("normalized frequencies sum to {sum}; expected {SCALE}"),
+        ));
+    }
+    Ok(())
+}
+
+fn compact_uleb_length(value: u16) -> usize {
+    if value < 1 << 7 {
+        1
+    } else if value < 1 << 14 {
+        2
+    } else {
+        3
+    }
+}
+
+fn write_compact_uleb(mut value: u16, output: &mut Vec<u8>) {
+    loop {
+        let byte = value as u8 & 0x7f;
+        value >>= 7;
+        if value == 0 {
+            output.push(byte);
+            return;
+        }
+        output.push(byte | 0x80);
+    }
+}
+
+fn read_compact_uleb(cursor: &mut Cursor<'_>, symbol: usize, field: &str) -> PageResult<u16> {
+    let mut value = 0_u32;
+    for index in 0..3 {
+        let byte = cursor.u8(field)?;
+        value |= u32::from(byte & 0x7f) << (index * 7);
+        if byte & 0x80 == 0 {
+            if index != 0 && byte == 0 {
+                return Err(model(
+                    field,
+                    format!("frequency {symbol} has a noncanonical compact encoding"),
+                ));
+            }
+            if value > SCALE {
+                return Err(model(
+                    field,
+                    format!("frequency {symbol} exceeds normalization total"),
+                ));
+            }
+            return u16::try_from(value)
+                .map_err(|_| limit(field, "frequency cannot be represented as u16"));
+        }
+    }
+    Err(model(
+        field,
+        format!("frequency {symbol} has an overlong compact encoding"),
+    ))
+}
+
+fn dense_frequency_model_length(frequencies: &[u16; 256]) -> usize {
+    frequencies[..255]
+        .iter()
+        .map(|&frequency| compact_uleb_length(frequency))
+        .sum()
+}
+
+fn sparse_frequency_model_length(frequencies: &[u16; 256]) -> usize {
+    let mut present = frequencies
+        .iter()
+        .enumerate()
+        .filter(|&(_, &frequency)| frequency != 0)
+        .peekable();
+    let mut length = 32;
+    while let Some((_, &frequency)) = present.next() {
+        if present.peek().is_some() {
+            length += compact_uleb_length(frequency);
+        }
+    }
+    length
+}
+
+fn select_frequency_model_encoding(frequencies: &[u16; 256]) -> FrequencyModelEncoding {
+    [
+        (
+            dense_frequency_model_length(frequencies),
+            FrequencyModelEncoding::DenseUleb,
+        ),
+        (
+            sparse_frequency_model_length(frequencies),
+            FrequencyModelEncoding::SparseBitmapUleb,
+        ),
+    ]
+    .into_iter()
+    .min()
+    .expect("frequency-model candidate set is nonempty")
+    .1
+}
+
+fn frequency_model_payload_length(
+    frequencies: &[u16; 256],
+    encoding: FrequencyModelEncoding,
+) -> usize {
+    match encoding {
+        FrequencyModelEncoding::DenseUleb => dense_frequency_model_length(frequencies),
+        FrequencyModelEncoding::SparseBitmapUleb => sparse_frequency_model_length(frequencies),
+    }
+}
+
+fn write_frequency_model(
+    frequencies: &[u16; 256],
+    encoding: FrequencyModelEncoding,
+    output: &mut Vec<u8>,
+) {
+    match encoding {
+        FrequencyModelEncoding::DenseUleb => {
+            for &frequency in &frequencies[..255] {
+                write_compact_uleb(frequency, output);
+            }
+        }
+        FrequencyModelEncoding::SparseBitmapUleb => {
+            let mut bitmap = [0_u8; 32];
+            let last_present = frequencies
+                .iter()
+                .rposition(|&frequency| frequency != 0)
+                .expect("validated model has one symbol");
+            for (symbol, &frequency) in frequencies.iter().enumerate() {
+                if frequency != 0 {
+                    bitmap[symbol / 8] |= 1 << (symbol % 8);
+                }
+            }
+            output.extend_from_slice(&bitmap);
+            for (symbol, &frequency) in frequencies.iter().enumerate() {
+                if frequency != 0 && symbol != last_present {
+                    write_compact_uleb(frequency, output);
+                }
+            }
+        }
+    }
+}
+
+fn read_frequency_model(
+    cursor: &mut Cursor<'_>,
+    encoding: FrequencyModelEncoding,
+    field: &str,
+) -> PageResult<[u16; 256]> {
+    let mut frequencies = [0_u16; 256];
+    let mut partial_sum = 0_u32;
+    match encoding {
+        FrequencyModelEncoding::DenseUleb => {
+            for (symbol, frequency) in frequencies[..255].iter_mut().enumerate() {
+                let value = read_compact_uleb(cursor, symbol, field)?;
+                partial_sum = partial_sum
+                    .checked_add(u32::from(value))
+                    .ok_or_else(|| limit(field, "compact model sum overflowed u32"))?;
+                if partial_sum > SCALE {
+                    return Err(model(field, "compact model exceeds normalization total"));
+                }
+                *frequency = value;
+            }
+            frequencies[255] =
+                u16::try_from(SCALE - partial_sum).expect("rANS residual frequency fits u16");
+        }
+        FrequencyModelEncoding::SparseBitmapUleb => {
+            let bitmap = cursor.take(32, field)?;
+            let last = (0..256)
+                .rfind(|&symbol| bitmap[symbol / 8] & (1 << (symbol % 8)) != 0)
+                .ok_or_else(|| model(field, "sparse model has no symbols"))?;
+            for symbol in 0..last {
+                if bitmap[symbol / 8] & (1 << (symbol % 8)) == 0 {
+                    continue;
+                }
+                let value = read_compact_uleb(cursor, symbol, field)?;
+                if value == 0 {
+                    return Err(model(field, format!("sparse frequency {symbol} is zero")));
+                }
+                partial_sum = partial_sum
+                    .checked_add(u32::from(value))
+                    .ok_or_else(|| limit(field, "sparse model sum overflowed u32"))?;
+                if partial_sum >= SCALE {
+                    return Err(model(
+                        field,
+                        "sparse model leaves no frequency for its final symbol",
+                    ));
+                }
+                frequencies[symbol] = value;
+            }
+            frequencies[last] =
+                u16::try_from(SCALE - partial_sum).expect("rANS residual frequency fits u16");
+        }
+    }
+    validate_frequencies(&frequencies, field)?;
+    if select_frequency_model_encoding(&frequencies) != encoding {
+        return Err(model(
+            field,
+            "frequency model does not use its canonical shortest encoding",
+        ));
+    }
+    Ok(frequencies)
+}
+
+fn context_frequency_models_length(frequencies: &[[u16; 256]; 4]) -> usize {
+    frequencies
+        .iter()
+        .map(|model| {
+            if model.iter().all(|&frequency| frequency == 0) {
+                1
+            } else {
+                let encoding = select_frequency_model_encoding(model);
+                2 + frequency_model_payload_length(model, encoding)
+            }
+        })
+        .sum()
+}
+
+fn write_context_frequency_models(frequencies: &[[u16; 256]; 4], output: &mut Vec<u8>) {
+    for model in frequencies {
+        if model.iter().all(|&frequency| frequency == 0) {
+            output.push(0);
+        } else {
+            output.push(1);
+            let encoding = select_frequency_model_encoding(model);
+            output.push(encoding as u8);
+            write_frequency_model(model, encoding, output);
+        }
+    }
+}
+
+fn read_context_frequency_models(
+    cursor: &mut Cursor<'_>,
+    field: &str,
+) -> PageResult<ContextFrequencyModels> {
+    let mut frequencies = Box::new([[0_u16; 256]; 4]);
+    for (context, model_slot) in frequencies.iter_mut().enumerate() {
+        match cursor.u8(field)? {
+            0 => {}
+            1 => {
+                let encoding = FrequencyModelEncoding::parse(cursor.u8(field)?, field)?;
+                *model_slot = read_frequency_model(cursor, encoding, field)?;
+            }
+            marker => {
+                return Err(model(
+                    field,
+                    format!("semantic context {context} has invalid marker {marker}"),
+                ));
+            }
+        }
+    }
+    if frequencies
+        .iter()
+        .all(|model| model.iter().all(|&frequency| frequency == 0))
+    {
+        return Err(model(field, "semantic-context rANS has no active models"));
+    }
+    Ok(frequencies)
+}
+
+fn cumulative_frequencies(frequencies: &[u16; 256]) -> [u16; 256] {
+    let mut cumulative = [0_u16; 256];
+    let mut next = 0_u16;
+    for (slot, &frequency) in cumulative.iter_mut().zip(frequencies) {
+        *slot = next;
+        next = next.wrapping_add(frequency);
+    }
+    cumulative
+}
+
+fn rans_encode(bytes: &[u8]) -> PageResult<([u16; 256], Vec<u8>)> {
+    let frequencies = normalized_frequencies(bytes)?;
+    let payload = rans_encode_with_frequencies(bytes, &frequencies)?;
+    Ok((frequencies, payload))
+}
+
+fn rans_encode_context4(
+    bytes: &[u8],
+    contexts: &[u8],
+) -> PageResult<(ContextFrequencyModels, Vec<u8>)> {
+    if bytes.is_empty() || bytes.len() != contexts.len() {
+        return Err(stream(
+            "stream",
+            "semantic-context input lengths are invalid",
+        ));
+    }
+    let mut counts = Box::new([[0_u64; 256]; 4]);
+    let mut totals = [0_u64; 4];
+    for (&byte, &context) in bytes.iter().zip(contexts) {
+        let context = usize::from(context);
+        if context >= 4 {
+            return Err(stream(
+                "stream",
+                format!("semantic context {context} is outside 0..4"),
+            ));
+        }
+        counts[context][usize::from(byte)] += 1;
+        totals[context] += 1;
+    }
+    let mut frequencies = Box::new([[0_u16; 256]; 4]);
+    for context in 0..4 {
+        if totals[context] != 0 {
+            frequencies[context] =
+                normalized_frequencies_from_counts(&counts[context], totals[context])?;
+        }
+    }
+    let payload = rans_encode_with_context4_frequencies(bytes, contexts, &frequencies)?;
+    Ok((frequencies, payload))
+}
+
+fn rans_encode_with_context4_frequencies(
+    bytes: &[u8],
+    contexts: &[u8],
+    frequencies: &[[u16; 256]; 4],
+) -> PageResult<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() != contexts.len() {
+        return Err(stream(
+            "stream",
+            "semantic-context input lengths are invalid",
+        ));
+    }
+    let cumulative = frequencies.map(|model| {
+        if model.iter().all(|&frequency| frequency == 0) {
+            [0_u16; 256]
+        } else {
+            cumulative_frequencies(&model)
+        }
+    });
+    let mut states = [RANS_L; RANS_LANES];
+    let mut renormalized = Vec::new();
+    renormalized
+        .try_reserve(bytes.len())
+        .map_err(|error| allocation("payload", &error))?;
+    for (index, (&byte, &context)) in bytes.iter().zip(contexts).enumerate().rev() {
+        let context = usize::from(context);
+        if context >= 4 {
+            return Err(stream(
+                "stream",
+                format!("semantic context {context} is outside 0..4"),
+            ));
+        }
+        let frequency = u32::from(frequencies[context][usize::from(byte)]);
+        if frequency == 0 {
+            return Err(model(
+                "stream",
+                format!("context {context} assigns zero frequency to symbol {byte}"),
+            ));
+        }
+        let start = u32::from(cumulative[context][usize::from(byte)]);
+        let maximum = ((RANS_L >> GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1) << 8)
+            .checked_mul(frequency)
+            .ok_or_else(|| limit("payload", "rANS renormalization bound overflowed u32"))?;
+        let state = &mut states[index & (RANS_LANES - 1)];
+        while *state >= maximum {
+            renormalized.push(*state as u8);
+            *state >>= 8;
+        }
+        *state = ((*state / frequency) << GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1)
+            + (*state % frequency)
+            + start;
+    }
+    frame_rans_payload(states, renormalized)
+}
+
+fn rans_encode_with_frequencies(bytes: &[u8], frequencies: &[u16; 256]) -> PageResult<Vec<u8>> {
+    validate_frequencies(frequencies, "model")?;
+    if bytes.is_empty() {
+        return Err(stream("stream", "rANS input must be nonempty"));
+    }
+    let cumulative = cumulative_frequencies(frequencies);
+    let mut states = [RANS_L; RANS_LANES];
+    let mut renormalized = Vec::new();
+    renormalized
+        .try_reserve(bytes.len())
+        .map_err(|error| allocation("payload", &error))?;
+    for (index, &byte) in bytes.iter().enumerate().rev() {
+        let frequency = u32::from(frequencies[usize::from(byte)]);
+        if frequency == 0 {
+            return Err(model(
+                "model",
+                format!("model assigns zero frequency to symbol {byte}"),
+            ));
+        }
+        let start = u32::from(cumulative[usize::from(byte)]);
+        let maximum = ((RANS_L >> GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1) << 8)
+            .checked_mul(frequency)
+            .ok_or_else(|| limit("payload", "rANS renormalization bound overflowed u32"))?;
+        let state = &mut states[index & (RANS_LANES - 1)];
+        while *state >= maximum {
+            renormalized.push(*state as u8);
+            *state >>= 8;
+        }
+        *state = ((*state / frequency) << GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1)
+            + (*state % frequency)
+            + start;
+    }
+    frame_rans_payload(states, renormalized)
+}
+
+fn frame_rans_payload(states: [u32; RANS_LANES], mut renormalized: Vec<u8>) -> PageResult<Vec<u8>> {
+    renormalized.reverse();
+    let capacity = RANS_LANES
+        .checked_mul(4)
+        .and_then(|prefix| prefix.checked_add(renormalized.len()))
+        .ok_or_else(|| limit("payload", "framed rANS payload length overflowed usize"))?;
+    let mut payload = Vec::new();
+    payload
+        .try_reserve_exact(capacity)
+        .map_err(|error| allocation("payload", &error))?;
+    for state in states {
+        payload.extend_from_slice(&state.to_le_bytes());
+    }
+    payload.extend_from_slice(&renormalized);
+    Ok(payload)
+}
+
+#[derive(Default)]
+struct RansDecodeScratch {
+    symbols: Vec<u8>,
+}
+
+impl RansDecodeScratch {
+    fn ensure_symbols(&mut self, count: usize, field: &str) -> PageResult<()> {
+        if self.symbols.len() < count {
+            self.symbols
+                .try_reserve_exact(count - self.symbols.len())
+                .map_err(|error| allocation(field, &error))?;
+            self.symbols.resize(count, 0);
+        }
+        Ok(())
+    }
+
+    fn build_table(
+        &mut self,
+        frequencies: &[u16; 256],
+        cumulative: &[u16; 256],
+        table_index: usize,
+        field: &str,
+    ) -> PageResult<()> {
+        validate_frequencies(frequencies, field)?;
+        let table_start = table_index
+            .checked_mul(SCALE as usize)
+            .ok_or_else(|| limit(field, "decode-table offset overflowed usize"))?;
+        let table_end = table_start
+            .checked_add(SCALE as usize)
+            .ok_or_else(|| limit(field, "decode-table length overflowed usize"))?;
+        self.ensure_symbols(table_end, field)?;
+        for symbol in 0..256 {
+            let start = usize::from(cumulative[symbol]);
+            let end = start + usize::from(frequencies[symbol]);
+            self.symbols[table_start + start..table_start + end].fill(symbol as u8);
+        }
+        Ok(())
+    }
+
+    fn decode(
+        &mut self,
+        payload: &[u8],
+        frequencies: &[u16; 256],
+        length: usize,
+        field: &str,
+    ) -> PageResult<Vec<u8>> {
+        if length == 0 {
+            return Err(stream(field, "rANS decoded length must be nonzero"));
+        }
+        let cumulative = cumulative_frequencies(frequencies);
+        self.build_table(frequencies, &cumulative, 0, field)?;
+        let mut states = read_rans_states(payload, field)?;
+        let mut payload_cursor = RANS_LANES * 4;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(length)
+            .map_err(|error| allocation(field, &error))?;
+        for index in 0..length {
+            let state = &mut states[index & (RANS_LANES - 1)];
+            let slot = (*state & SCALE_MASK) as usize;
+            let symbol = self.symbols[slot];
+            output.push(symbol);
+            *state = u32::from(frequencies[usize::from(symbol)])
+                * (*state >> GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1)
+                + u32::try_from(slot).expect("rANS slot fits u32")
+                - u32::from(cumulative[usize::from(symbol)]);
+            renormalize_state(state, payload, &mut payload_cursor, field)?;
+        }
+        validate_rans_close(states, payload_cursor, payload.len(), field)?;
+        Ok(output)
+    }
+
+    fn decode_context4(
+        &mut self,
+        payload: &[u8],
+        frequencies: &[[u16; 256]; 4],
+        contexts: &SemanticContexts<'_>,
+        field: &str,
+    ) -> PageResult<Vec<u8>> {
+        if contexts.len() == 0 {
+            return Err(stream(field, "semantic-context output must be nonempty"));
+        }
+        let cumulative = frequencies.map(|model| {
+            if model.iter().all(|&frequency| frequency == 0) {
+                [0_u16; 256]
+            } else {
+                cumulative_frequencies(&model)
+            }
+        });
+        let mut active = [false; 4];
+        for (context, frequency) in frequencies.iter().enumerate() {
+            if frequency.iter().any(|&value| value != 0) {
+                self.build_table(frequency, &cumulative[context], context, field)?;
+                active[context] = true;
+            }
+        }
+        let mut states = read_rans_states(payload, field)?;
+        let mut payload_cursor = RANS_LANES * 4;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(contexts.len())
+            .map_err(|error| allocation(field, &error))?;
+        for index in 0..contexts.len() {
+            let context = usize::from(
+                contexts
+                    .get(index)
+                    .ok_or_else(|| length(field, "semantic context source is truncated"))?,
+            );
+            if context >= 4 || !active[context] {
+                return Err(model(
+                    field,
+                    format!("semantic context {context} has no active model"),
+                ));
+            }
+            let state = &mut states[index & (RANS_LANES - 1)];
+            let slot = (*state & SCALE_MASK) as usize;
+            let symbol = self.symbols[context * SCALE as usize + slot];
+            output.push(symbol);
+            *state = u32::from(frequencies[context][usize::from(symbol)])
+                * (*state >> GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_SCALE_BITS_V1)
+                + u32::try_from(slot).expect("rANS slot fits u32")
+                - u32::from(cumulative[context][usize::from(symbol)]);
+            renormalize_state(state, payload, &mut payload_cursor, field)?;
+        }
+        validate_rans_close(states, payload_cursor, payload.len(), field)?;
+        Ok(output)
+    }
+}
+
+fn read_rans_states(payload: &[u8], field: &str) -> PageResult<[u32; RANS_LANES]> {
+    if payload.len() < RANS_LANES * 4 {
+        return Err(length(
+            field,
+            "rANS payload is truncated before lane states",
+        ));
+    }
+    let mut states = [0_u32; RANS_LANES];
+    for (lane, state) in states.iter_mut().enumerate() {
+        let start = lane * 4;
+        *state = u32::from_le_bytes(
+            payload[start..start + 4]
+                .try_into()
+                .expect("checked lane state has four bytes"),
+        );
+        if *state < RANS_L {
+            return Err(stream(
+                field,
+                format!("rANS lane {lane} starts below its normalization bound"),
+            ));
+        }
+    }
+    Ok(states)
+}
+
+fn renormalize_state(
+    state: &mut u32,
+    payload: &[u8],
+    cursor: &mut usize,
+    field: &str,
+) -> PageResult<()> {
+    while *state < RANS_L {
+        let byte = payload
+            .get(*cursor)
+            .copied()
+            .ok_or_else(|| length(field, "rANS payload is truncated during renormalization"))?;
+        *cursor += 1;
+        *state = (*state << 8) | u32::from(byte);
+    }
+    Ok(())
+}
+
+fn validate_rans_close(
+    states: [u32; RANS_LANES],
+    cursor: usize,
+    payload_length: usize,
+    field: &str,
+) -> PageResult<()> {
+    if cursor != payload_length {
+        return Err(length(
+            field,
+            format!(
+                "rANS payload has {} trailing bytes",
+                payload_length - cursor
+            ),
+        ));
+    }
+    if states.iter().any(|&state| state != RANS_L) {
+        return Err(stream(field, "rANS final lane state is noncanonical"));
+    }
+    Ok(())
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn take(&mut self, length: usize, field: &str) -> PageResult<&'a [u8]> {
+        let end = self
+            .offset
+            .checked_add(length)
+            .ok_or_else(|| limit(field, "Resource offset overflowed usize"))?;
+        let value = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or_else(|| length_error(field, "Resource is truncated"))?;
+        self.offset = end;
+        Ok(value)
+    }
+
+    fn u8(&mut self, field: &str) -> PageResult<u8> {
+        Ok(self.take(1, field)?[0])
+    }
+
+    fn u32(&mut self, field: &str) -> PageResult<u32> {
+        Ok(u32::from_le_bytes(
+            self.take(4, field)?
+                .try_into()
+                .expect("checked u32 field has four bytes"),
+        ))
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.offset == self.bytes.len()
+    }
+
+    const fn remaining(&self) -> usize {
+        self.bytes.len() - self.offset
+    }
+}
+
+fn limit(field: impl Into<String>, message: impl Into<String>) -> GaussianCodebookQ16PageRansError {
+    GaussianCodebookQ16PageRansError::new(
+        GaussianCodebookQ16PageRansErrorCode::LimitExceeded,
+        field,
+        message,
+    )
+}
+
+fn length(
+    field: impl Into<String>,
+    message: impl Into<String>,
+) -> GaussianCodebookQ16PageRansError {
+    length_error(field, message)
+}
+
+fn length_error(
+    field: impl Into<String>,
+    message: impl Into<String>,
+) -> GaussianCodebookQ16PageRansError {
+    GaussianCodebookQ16PageRansError::new(
+        GaussianCodebookQ16PageRansErrorCode::LengthMismatch,
+        field,
+        message,
+    )
+}
+
+fn header(
+    field: impl Into<String>,
+    message: impl Into<String>,
+) -> GaussianCodebookQ16PageRansError {
+    GaussianCodebookQ16PageRansError::new(
+        GaussianCodebookQ16PageRansErrorCode::InvalidHeader,
+        field,
+        message,
+    )
+}
+
+fn model(field: impl Into<String>, message: impl Into<String>) -> GaussianCodebookQ16PageRansError {
+    GaussianCodebookQ16PageRansError::new(
+        GaussianCodebookQ16PageRansErrorCode::InvalidModel,
+        field,
+        message,
+    )
+}
+
+fn stream(
+    field: impl Into<String>,
+    message: impl Into<String>,
+) -> GaussianCodebookQ16PageRansError {
+    GaussianCodebookQ16PageRansError::new(
+        GaussianCodebookQ16PageRansErrorCode::InvalidStream,
+        field,
+        message,
+    )
+}
+
+fn allocation(
+    field: impl Into<String>,
+    error: &TryReserveError,
+) -> GaussianCodebookQ16PageRansError {
+    GaussianCodebookQ16PageRansError::new(
+        GaussianCodebookQ16PageRansErrorCode::AllocationFailed,
+        field,
+        format!("could not allocate native Page storage: {error}"),
+    )
+}
+
+fn codebook(
+    field: impl Into<String>,
+    error: &impl fmt::Display,
+) -> GaussianCodebookQ16PageRansError {
+    GaussianCodebookQ16PageRansError::new(
+        GaussianCodebookQ16PageRansErrorCode::CodebookQ16,
+        field,
+        error.to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::codebook_q16::{
+        GaussianCodebookQ16Record, encode_gaussian_codebook_q16_page,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    fn page(count: usize, degree: u8, position_variant: u16, appearance_bias: u8) -> Vec<u8> {
+        let records = (0..count)
+            .map(|index| {
+                let value = index as u16;
+                GaussianCodebookQ16Record::new(
+                    [
+                        value.wrapping_mul(251_u16.wrapping_add(position_variant)),
+                        value.wrapping_mul(509_u16.wrapping_sub(position_variant)),
+                        value.wrapping_add(position_variant),
+                    ],
+                    [
+                        (index as u8).wrapping_add(appearance_bias),
+                        127_u8.wrapping_add(appearance_bias),
+                        (255 - index as u8).wrapping_add(appearance_bias),
+                    ],
+                    [1, 128, 254],
+                    (index & 3) as u8,
+                    [
+                        (index as u8).wrapping_add(appearance_bias),
+                        128,
+                        255 - index as u8,
+                    ],
+                    index as u8,
+                    (degree != 0).then_some(value.wrapping_mul(17)),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let variant = f64::from(position_variant) / 1024.0;
+        encode_gaussian_codebook_q16_page(
+            degree,
+            [-2.0 - variant, -3.0, -4.0],
+            [2.0 + variant, 3.0, 4.0],
+            &records,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn native_page_roundtrips_all_degrees_deterministically() {
+        for degree in 0..=3 {
+            let canonical = page(1_025, degree, 0, 0);
+            let first =
+                encode_gaussian_codebook_q16_page_rans_v1(&canonical, 1_025, degree).unwrap();
+            let second =
+                encode_gaussian_codebook_q16_page_rans_v1(&canonical, 1_025, degree).unwrap();
+            assert_eq!(first, second, "degree {degree}");
+            assert_eq!(
+                decode_gaussian_codebook_q16_page_rans_v1(&first, 1_025, degree).unwrap(),
+                canonical,
+                "degree {degree}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_page_reuses_only_identical_non_position_planes() {
+        let reference = page(2_049, 3, 0, 0);
+        let position_candidate = page(2_049, 3, 19, 0);
+        let changed_appearance = page(2_049, 3, 19, 1);
+        let prepared = prepare_gaussian_codebook_q16_page_rans_v1(&reference, 2_049, 3).unwrap();
+        assert_eq!(prepared.splat_count(), 2_049);
+        assert_eq!(prepared.sh_degree(), 3);
+        let candidate = prepared.encode_candidate(&position_candidate).unwrap();
+        assert_eq!(
+            candidate,
+            encode_gaussian_codebook_q16_page_rans_v1(&position_candidate, 2_049, 3).unwrap()
+        );
+        assert_eq!(
+            decode_gaussian_codebook_q16_page_rans_v1(&candidate, 2_049, 3).unwrap(),
+            position_candidate
+        );
+        assert!(prepared.encode_candidate(&changed_appearance).is_err());
+    }
+
+    #[test]
+    fn native_page_rejects_hostile_headers_streams_and_framing() {
+        let canonical = page(1_025, 3, 0, 0);
+        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, 1_025, 3).unwrap();
+        for length in [
+            0,
+            7,
+            GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_HEADER_BYTES_V1 - 1,
+            encoded.len() - 1,
+        ] {
+            assert!(
+                decode_gaussian_codebook_q16_page_rans_v1(&encoded[..length], 1_025, 3).is_err(),
+                "truncation at {length}"
+            );
+        }
+        let mut hostile = encoded.clone();
+        hostile.push(0);
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+
+        for (offset, value) in [(8, 12), (10, 0), (11, u8::MAX), (15, u8::MAX)] {
+            let mut hostile = encoded.clone();
+            hostile[offset] = value;
+            assert!(
+                decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err(),
+                "hostile header byte {offset}"
+            );
+        }
+        let mut hostile = encoded.clone();
+        hostile[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        let mut hostile = encoded.clone();
+        hostile[22..26].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        let mut hostile = encoded.clone();
+        hostile[GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_HEADER_BYTES_V1] = u8::MAX;
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        let mut hostile = encoded.clone();
+        hostile[GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_HEADER_BYTES_V1 + 1] = u8::MAX;
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        let mut hostile = encoded;
+        let payload_length = GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_HEADER_BYTES_V1 + 6;
+        hostile[payload_length..payload_length + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&[], 0, 3).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&[], 65_537, 3).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&[], 1, 4).is_err());
+    }
+
+    #[test]
+    fn promoted_lab_v13_envelope_has_a_fixed_golden_digest() {
+        let canonical = page(257, 3, 0, 0);
+        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, 257, 3).unwrap();
+        assert_eq!(&encoded[..8], b"MGSNPA13");
+        assert_eq!(encoded[8], 13);
+        assert_eq!(encoded[9], 3);
+        assert_eq!(encoded[10], 19);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&encoded)),
+            "30730e3afdd6ef1090c0c0e3600a6812879e1ddce72e073d5a014c970c203a75"
+        );
+    }
+}

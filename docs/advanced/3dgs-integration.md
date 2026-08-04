@@ -230,23 +230,31 @@ submits non-blocking, coalesced demands, retains the previous ready selection
 during transition, and applies the same per-view workset budget used by static
 and Streamed SOG assets.
 
-Schema 0.9 requires finite-support bounds for every Representation. Combined
+Schema 0.10 requires finite-support bounds for every Representation. Combined
 with spatially coherent Pages, this lets a close camera reject unrelated
 Representations before preprocess and sort. MGS therefore earns its additional
 metadata through selective work, LOD, range-addressable transport, and bounded
 residency; wrapping source-order Pages in a manifest alone provides none of
 that performance value.
 
-Schema 0.9 registers two context-specific lossless encodings.
-`codebook-q16-vp8l-v1` (`CodebookQ16Vp8lV1`) is restricted to one
+Schema 0.10 registers two context-specific MGS-native lossless encodings.
+`codebook-q16-page-rans-v1` (`CodebookQ16PageRansV1`) is restricted to one
 Codebook-Q16 Page geometry Resource. `codebook-q16-table-rans-v1`
 (`CodebookQ16TableRansV1`) is restricted to the coefficient Resource owned by
 a `myth-codebook-q16-v1` SharedTable. Loose and Packed loaders verify stored
 length and digest, then dispatch only from the validated owner context: Page
-VP8L is bound to `splatCount`/`shDegree`, and table rANS to
+rANS is bound to `splatCount`/`shDegree`, and table rANS to
 `entryCount`/`shDegree`. Generic use and cross-context use are rejected. Each
 decoder reconstructs exact canonical bytes before the existing Codebook
 parser, so the GPU layout and steady-state render path remain unchanged.
+
+Page-rANS v1 uses only the promoted `MGSNPA13` version-13 wire: a fixed
+74-byte header binds the Page context and precedes 17 streams at degree zero
+or 19 otherwise. Its reversible transforms, byte predictors, raw/rANS14 modes,
+and optional four-context rANS streams remain inside one independently fetched
+Page Resource. The decoder rejects every earlier laboratory envelope and any
+header, stream dependency, model, payload, or canonical reconstruction that
+does not close exactly under the manifest-bound context.
 
 Table-rANS v1 uses header byte 10 as a whole-table transform selector: `0`
 means the reversible wrapping-byte RGB chain `[R, G-R, B-G]`, while `1` means
@@ -257,12 +265,12 @@ catalog. RGB-chain wins an exact whole-table tie. The decoder rejects every
 other transform value and does not retain a separate legacy path.
 
 MGS is still pre-release and current-schema-only. The runtime accepts only
-Schema 0.9; V08 assets are rejected and have no migration or compatibility
-path. Recook them with the current toolchain. VP8L and native SharedTable rANS
-are corpus-proven choices for different data, not permanent compression
-defaults for every Resource. Future encodings must preserve Page/Range
-granularity and pass the same Native/WASM size, decode-time, and peak-memory
-gates.
+Schema 0.10; Schema 0.9 and every earlier asset are rejected and have no
+migration or compatibility path. Recook them with the current toolchain.
+Native Page and SharedTable rANS are context-specific production choices, not
+permanent compression defaults for every Resource. Future encodings must
+preserve Page/Range granularity and pass the same Native/WASM size, decode-time,
+and peak-memory gates.
 
 ### Source-equivalence image gate
 

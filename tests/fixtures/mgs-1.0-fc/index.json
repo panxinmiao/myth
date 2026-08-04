@@ -1,7 +1,7 @@
 {
   "kind": "myth.mgs.conformance-index",
   "schemaVersion": "0.1",
-  "vectorId": "mgs-1.0-fc-codecs-v4",
+  "vectorId": "mgs-1.0-fc-codecs-v5",
   "scope": "structure-codec-resource-container",
   "files": [
     {
@@ -15,9 +15,9 @@
       "sha256": "a238cac270612792aabc5debc0ac331b054198479856d14a7843fee1315e8eac"
     },
     {
-      "path": "loose/resources/020-adaptive-fine-codebook.vp8l",
-      "byteLength": 266,
-      "sha256": "e24b6b17897b7da1fe8ab3dd929dabed5cf3164c11226c7c8d58cad51d7492f7"
+      "path": "loose/resources/020-adaptive-fine-codebook.rans",
+      "byteLength": 1162,
+      "sha256": "39868888938f45d26ca3b5e672d5072022a6879c4bf31b152ad0336e7685365f"
     },
     {
       "path": "loose/resources/030-always-packed-sh-indices.bin",
@@ -36,13 +36,13 @@
     },
     {
       "path": "loose/scene.myth-gaussian-stream.json",
-      "byteLength": 2759,
-      "sha256": "8f544bcb2ca710dac9d102141f98399fd56ef4f82602665a6254107f460cdebe"
+      "byteLength": 2766,
+      "sha256": "2002312612690bbb2144673499506619f6f705a538ebcc0b1341a85133f4771b"
     },
     {
       "path": "scene.mgs",
-      "byteLength": 7364,
-      "sha256": "ca7f51f1e3f86360b95f718e6ba4945d0a52d247bf6c3309d66f7585908f0699"
+      "byteLength": 8260,
+      "sha256": "306754a7d74b8994e66421211bf7fd7392080ba2083c717d9dd89e71403ffdb8"
     }
   ],
   "coverage": {
@@ -62,7 +62,7 @@
     "resourceEncodings": [
       "identity",
       "zstd-frame-v1",
-      "codebook-q16-vp8l-v1",
+      "codebook-q16-page-rans-v1",
       "codebook-q16-table-rans-v1"
     ],
     "transports": [
@@ -445,8 +445,8 @@
     ]
   },
   "packed": {
-    "byteLength": 7364,
-    "indexSha256": "09c6aeb37f5d628a10fd84aa326f84ee27098b7662c888b31c3ee3cc06ace5a8",
-    "containerSha256": "ca7f51f1e3f86360b95f718e6ba4945d0a52d247bf6c3309d66f7585908f0699"
+    "byteLength": 8260,
+    "indexSha256": "17341ec9b2183596f9cbc7ce24ed9135a95d460a966e76089df2bff5aff0936e",
+    "containerSha256": "306754a7d74b8994e66421211bf7fd7392080ba2083c717d9dd89e71403ffdb8"
   }
 }

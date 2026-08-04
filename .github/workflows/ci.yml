@@ -98,6 +98,14 @@ jobs:
       - name: Run Gaussian SOG v2 conformance
         run: cargo test --locked -p myth_assets --no-default-features --features 3dgs-sog
 
+      - name: Run MGS codec and runtime conformance
+        run: |
+          cargo test --locked -p myth_gaussian --test codebook_q16_page_rans_target_matrix
+          cargo test --locked -p myth_gaussian --test codebook_q16_table_rans_target_matrix
+          cargo test --locked -p myth_gaussian --test mgs_1_0_fc_target_matrix
+          cargo test --locked -p myth_assets --no-default-features --features 3dgs --lib mgs::tests::
+        shell: bash
+
       - name: Run Gaussian runtime policy test
         run: cargo test --locked -p myth_app --no-default-features --features 3dgs-sog --lib gaussian_runtime::tests
 
@@ -129,13 +137,16 @@ jobs:
         with:
           version: 0.2.121
 
-      - name: Execute MGS conformance on Node/WASM
-        run: cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test mgs_1_0_fc_target_matrix
+      - name: Execute MGS codec conformance on Node/WASM
+        run: |
+          cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test codebook_q16_page_rans_target_matrix
+          cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test codebook_q16_table_rans_target_matrix
+          cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test mgs_1_0_fc_target_matrix
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
       - name: Execute MGS runtime Resource decode on Node/WASM
-        run: cargo test --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs --lib mgs_fc_
+        run: cargo test --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs --lib
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
