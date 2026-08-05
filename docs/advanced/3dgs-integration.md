@@ -281,8 +281,11 @@ is published. A native `rdg_bench_support` build accepts a
 an EXR and JSON sidecar to `MYTH_GAUSSIAN_QUALITY_OUTPUT`. For a source/MGS
 comparison, use the same full-scene camera and compositing contract, set
 `frame.max_active_splats` high enough for the complete finest representation,
-and require `frame.require_full_workset: true`. The MGS fixture must also pin
-`asset.mgs_representation_level: 0`.
+and require `frame.require_full_workset: true`. The MGS fixture declares the
+expected exact level with `asset.mgs_representation_level: 0`. The probe holds
+RAII CPU leases for that closure and rejects the capture unless submitted
+renderer presentation telemetry confirms every Region drew and settled on the
+same Representation level; CPU readiness alone never passes the gate.
 
 Every fixture declares an explicit `gate`: source capture uses
 `{"mode":"capture"}`; MGS comparison uses `{"mode":"compare", ...}` with a
@@ -389,19 +392,23 @@ let node = scene.add_gaussian_instance("streamed_gaussian", instance);
 scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Progressive);
 ```
 
-Streamed SOG keeps instance/leaf transition state. MGS currently shares one
-physical selection across every visible instance of the same handle. When
-those MGS constraints conflict, quality priority wins (`Adaptive` over
-`Progressive` over `CoarsestOnly`), so a shared MGS handle is hard-pinned only
-when all of its visible instances request `CoarsestOnly`.
+Streamed SOG keeps instance/leaf transition state. MGS keeps logical active and
+target state per scene, camera, node, and Region. Nodes sharing one handle may
+therefore use conflicting constraints without overriding one another, while
+common physical Pages remain decoded, uploaded, and resident only once.
 
 MGS transport/decode readiness and presentation readiness are intentionally
-separate. `MythGaussianStreamSnapshot::target_cpu_ready()` means the complete
-target closure can be prefetched. When driven by the standard renderer,
-`active_adaptive()` changes only after every target Page is already committed
-to GPU residency. Applications can use `target_adaptive()`, `target_pages()`,
-and `target_generation()` to present meaningful “loading coarse” and
-“refining” UI instead of treating metadata load as the first drawable frame.
+separate. `MythGaussianStreamSnapshot` reports cache and aggregate RAII-demand
+work; it does not claim that CPU-ready data was drawn. Use
+`Renderer::gaussian_streaming_presentation_stats()` for submission-transactional
+Region state, including the active/desired/intermediate Representation,
+transition CPU/GPU readiness, first submitted draw, and the normalized
+`LoadingInitial`, `UploadingInitial`, `Recovering`, `Refining`, `SingleLevel`,
+`PinnedCoarsest`, or `Settled` phase. A first submitted draw is a queue
+submission boundary, not proof of GPU completion or visible pixels. If an
+active closure is evicted, `Recovering` may report a complete resident fallback
+through `active()` while `transition_target()` names the closure being restored;
+partial closures are never exposed as active.
 
 `gaussian_lod_streaming` is the high-quality coarse-to-fine / radial-reveal showcase for Streamed SOG. On Native, it can start without an asset and then open either a Streamed SOG directory or `lod-meta.json` from the UI:
 

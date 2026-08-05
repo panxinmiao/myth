@@ -33,7 +33,10 @@ pub use settings::{
 #[cfg(feature = "3dgs")]
 pub use settings::{
     GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,
-    GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+    GaussianResidencyStats, GaussianStreamingPresentationStats, GaussianStreamingRegionKey,
+    GaussianStreamingRegionPhase, GaussianStreamingRegionStats, GaussianStreamingRepresentationKey,
+    GaussianStreamingSourceKind, GaussianStreamingSourceStats, GaussianWorksetPolicy,
+    GaussianWorksetStats,
 };
 #[cfg(feature = "3dgs")]
 pub use visual_picker::{

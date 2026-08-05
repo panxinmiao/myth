@@ -19,8 +19,8 @@ use crate::io::OwnedAssetSource;
 use crate::io::{AssetReaderVariant, AssetSource, asset_diagnostic_for_log, asset_source_for_log};
 #[cfg(feature = "3dgs")]
 use crate::mgs::{
-    MgsRegionDemand, MythGaussianStreamManager, MythGaussianStreamSnapshot,
-    MythGaussianStreamTargetToken,
+    GaussianRepresentationId, MythGaussianStreamDemandToken, MythGaussianStreamManager,
+    MythGaussianStreamRepresentationDemand, MythGaussianStreamSnapshot,
 };
 #[cfg(feature = "3dgs-sog")]
 use crate::package::AssetResourceResolver;
@@ -877,115 +877,42 @@ impl AssetServer {
         self.myth_gaussian_streams.snapshot(handle)
     }
 
-    /// Replaces the complete adaptive-region demand set for one MGS source and
-    /// waits until its retained physical pages are CPU-ready.
+    /// Creates one immutable RAII lease for an authored MGS Representation.
     ///
-    /// An epoch older than the most recently accepted epoch returns `false`
-    /// without changing source state. A ready target remains separate from the
-    /// draw-authoritative active selection until
-    /// [`Self::acknowledge_myth_gaussian_stream_gpu_target`] acknowledges
-    /// complete GPU residency. The top-level streaming metadata asset is never
-    /// replaced by demand processing.
-    ///
-    /// Dropping this future stops waiting but does not cancel the independently
-    /// owned operation. Equivalent queued requests may already have inherited
-    /// its target; newer demands retain their usual epoch precedence.
+    /// The demand starts in a pending state and automatically joins the
+    /// source's single background worker. Clones share one identity and one set
+    /// of physical Page pins. Dropping the final clone releases those pins and
+    /// immediately reapplies the global MGS CPU cache budget.
     #[cfg(feature = "3dgs")]
-    pub async fn submit_myth_gaussian_stream_demands(
+    pub fn request_myth_gaussian_stream_representation(
         &self,
         handle: GaussianAssetHandle,
-        epoch: u64,
-        demands: &[MgsRegionDemand],
-    ) -> Result<bool> {
-        let streams = Arc::clone(&self.myth_gaussian_streams);
-        let demands = demands.to_vec();
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        // Equivalent queued requests can inherit this target's epoch. Keep its
-        // owner alive if the original caller stops waiting for the result.
-        spawn_asset_task(async move {
-            let result = streams.submit_demands(handle, epoch, &demands).await;
-            let _ = sender.send(result);
-        });
-        receiver
-            .await
-            .map_err(|_| Error::Asset(AssetError::Cancelled))?
-    }
-
-    /// Acknowledges complete GPU residency and atomically publishes one
-    /// CPU-ready MGS target as the active selection.
-    ///
-    /// This is a trusted compositor primitive. The standard renderer calls it
-    /// only after every Page named by the same snapshot as `token` is resident
-    /// in the GPU cache and the residency transaction has been submitted. The
-    /// asset runtime validates CPU readiness and token freshness, but cannot
-    /// itself inspect GPU residency. Applications using the standard renderer
-    /// do not call this method directly. Stale tokens return `false` without
-    /// disturbing a newer target.
-    #[cfg(feature = "3dgs")]
-    pub fn acknowledge_myth_gaussian_stream_gpu_target(
-        &self,
-        token: MythGaussianStreamTargetToken,
-    ) -> Result<bool> {
-        self.myth_gaussian_streams.commit_target(token)
-    }
-
-    /// Forces a CPU-ready target active for deterministic offline validation.
-    ///
-    /// This deliberately bypasses the standard renderer's GPU-residency
-    /// acknowledgement and must never drive interactive presentation.
-    #[cfg(all(feature = "3dgs", any(test, feature = "3dgs-validation")))]
-    #[doc(hidden)]
-    pub fn force_myth_gaussian_stream_cpu_target_for_validation(
-        &self,
-        token: MythGaussianStreamTargetToken,
-    ) -> Result<bool> {
-        self.myth_gaussian_streams.commit_target(token)
-    }
-
-    /// Queues a complete adaptive-region demand set without blocking the frame.
-    ///
-    /// Repeated calls coalesce to the newest epoch while at most one worker is
-    /// active for this source. Returns `false` for a stale epoch.
-    #[cfg(feature = "3dgs")]
-    pub fn request_myth_gaussian_stream_demands(
-        &self,
-        handle: GaussianAssetHandle,
-        epoch: u64,
-        demands: &[MgsRegionDemand],
-    ) -> Result<bool> {
-        let outcome = self
+        representation: GaussianRepresentationId,
+    ) -> Result<MythGaussianStreamRepresentationDemand> {
+        let (demand, worker_source) = self
             .myth_gaussian_streams
-            .queue_demands(handle, epoch, demands)?;
-        if outcome.start_worker {
+            .request_representation(handle, representation)?;
+        if let Some(source) = worker_source {
             let streams = Arc::clone(&self.myth_gaussian_streams);
             spawn_asset_task(async move {
-                streams.run_queued_demands(handle).await;
+                streams.run_queued_demands(source).await;
             });
         }
-        Ok(outcome.accepted)
+        Ok(demand)
     }
 
-    /// Queues a complete adaptive-region demand set using the next process-wide
-    /// MGS epoch and returns that epoch without blocking the frame.
+    /// Validates that a demand token still names a live CPU-ready closure.
     ///
-    /// This is the standard renderer path. Custom schedulers that already own
-    /// a monotonic epoch may use [`Self::request_myth_gaussian_stream_demands`].
+    /// Pending, failed, dropped, stale, and handle-reused tokens return
+    /// `false`. This does not publish Asset-side presentation state; the
+    /// renderer remains the owner of GPU residency and view presentation.
     #[cfg(feature = "3dgs")]
-    pub fn request_myth_gaussian_stream_demands_next(
+    #[must_use]
+    pub fn validate_myth_gaussian_stream_gpu_demand(
         &self,
-        handle: GaussianAssetHandle,
-        demands: &[MgsRegionDemand],
-    ) -> Result<u64> {
-        let (epoch, outcome) = self
-            .myth_gaussian_streams
-            .queue_demands_next(handle, demands)?;
-        if outcome.start_worker {
-            let streams = Arc::clone(&self.myth_gaussian_streams);
-            spawn_asset_task(async move {
-                streams.run_queued_demands(handle).await;
-            });
-        }
-        Ok(epoch)
+        token: MythGaussianStreamDemandToken,
+    ) -> bool {
+        self.myth_gaussian_streams.validate_demand(token)
     }
 
     /// Returns the complete out-of-core Gaussian resource policy.
@@ -1626,8 +1553,8 @@ impl AssetServer {
     /// publishes that bootstrap set as a directly renderable Gaussian asset.
     ///
     /// Adaptive regions remain out of core until
-    /// [`submit_myth_gaussian_stream_demands`](Self::submit_myth_gaussian_stream_demands)
-    /// selects their representations.
+    /// [`request_myth_gaussian_stream_representation`](Self::request_myth_gaussian_stream_representation)
+    /// retains an authored Representation.
     #[cfg(feature = "3dgs")]
     #[allow(clippy::needless_pass_by_value)]
     pub async fn load_myth_gaussian_stream_async(

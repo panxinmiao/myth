@@ -105,11 +105,17 @@ Applications can inspect the latest successfully submitted state through these r
 - `Renderer::gaussian_residency_stats()`: persistent source residency, misses, uploads, deferrals, and evictions.
 - `Renderer::gaussian_workset_stats()`: candidate and selected points, device capacity, dropped points, and utilization.
 
-For MGS, `AssetServer::myth_gaussian_stream_snapshot()` additionally exposes
-the draw-authoritative active selection, the CPU-ready target selection and
-Page closure, a stable target generation, and whether decode has completed.
-Equivalent per-frame demands may advance the scheduling epoch without changing
-the target generation.
+For MGS, `AssetServer::myth_gaussian_stream_snapshot()` exposes immutable
+transport/cache state and aggregate RAII-demand work counts. Presentation is
+renderer-owned: `Renderer::gaussian_streaming_presentation_stats()` normalizes
+MGS and Streamed SOG and reports the active, desired, and intermediate
+Representation for each submitted scene-instance Region, CPU/GPU readiness,
+first submitted draw, and the `LoadingInitial`, `UploadingInitial`,
+`Recovering`, `Refining`, `SingleLevel`, `PinnedCoarsest`, or `Settled`
+lifecycle. During recovery, `active()` is the complete fallback actually
+selected for submission, if one exists, while `transition_target()` identifies
+the closure being restored. These are queue-submission facts, not blocking
+GPU-completion or visible-pixel queries.
 
 ## 4. Static and Streamed Lifecycles
 
@@ -136,15 +142,15 @@ MGS provides Myth's format-independent out-of-core contract. A validated
 `Region → Representation → Span → Page` graph preserves spatial and LOD
 structure without exposing source chunk names to the renderer. Loose MGS uses
 independent immutable resources; Packed `.mgs` binds the same resources to
-authenticated HTTP byte ranges. Decode completion creates a CPU-ready target
-without replacing the active selection. The renderer continues drawing and
-protecting the old selection while it uploads the complete target closure with
-zero dispatches; only a closure already committed to GPU residency is
-published atomically on the next extraction. A missing Page in an active
-Representation never produces a partial draw. Progressive first recovers the
-coarsest closure when it preserves every currently active-visible instance;
-otherwise it reacquires the complete active closure. Shared tables and decoded
-pages are deduplicated under a separate global soft cache budget.
+authenticated HTTP byte ranges. AssetServer creates immutable, cloneable RAII
+demands for individual Representation closures; the final lease release makes
+their decoded Pages eligible for cache eviction. The renderer owns active and
+target state per scene, camera, instance, and Region. It continues drawing and
+protecting the old closure while the complete target is decoded and uploaded
+with zero dispatches, then publishes the target only after a successful queue
+submission and complete GPU-residency validation. A missing Page never
+produces a partial Representation draw. Overlapping demand closures share
+tables, decoded Pages, and GPU residency by source/Page identity.
 
 The standard renderer plans both Streamed SOG and MGS from the camera and the
 effective scene/device splat budget. Their source transports and CPU caches are
@@ -156,13 +162,12 @@ directly, and `CoarsestOnly` pins an independently selected stream. Coarsening
 may converge in one switch, and a single-level MGS naturally performs only one
 transition.
 
-MGS physical selection is currently source-scoped so instances sharing one
-handle also share decoded pages and GPU residency. If their visible-instance
-constraints conflict, the highest-quality request wins for that source:
-`Adaptive`, then `Progressive`, then `CoarsestOnly`. Consequently,
-`CoarsestOnly` is a hard MGS pin only when every visible instance sharing the
-handle is pinned. Strict conflicting per-instance MGS targets require the
-active selection to move to renderer/view-owned state in a later milestone.
+MGS logical selection is view/instance-owned. Two nodes that share one handle
+may independently use `Adaptive`, `Progressive`, or `CoarsestOnly`; two cameras
+may also hold different active levels. This independence does not duplicate
+physical data: overlapping Representation closures share the same decoded and
+GPU-resident Pages. Hidden or removed instances release their view leases,
+while stale inactive views are bounded by a runtime TTL.
 
 ## 5. Hybrid Rendering
 

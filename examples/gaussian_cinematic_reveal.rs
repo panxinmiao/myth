@@ -363,10 +363,11 @@ fn paint_indeterminate_loading(
 
 #[derive(Debug, Clone, Copy)]
 struct StreamObservation {
-    coarse_ready: bool,
+    source_identity: u64,
     cache_revision: u64,
     requested_chunks: u32,
-    demand_settled: bool,
+    demand_busy: bool,
+    failed_chunks: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,30 +582,31 @@ impl AppHandler for GaussianCinematicReveal {
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         let residency = engine.renderer.gaussian_residency_stats();
         let workset = engine.renderer.gaussian_workset_stats();
+        let presentation = engine.renderer.gaussian_streaming_presentation_stats();
         let stream_observation = self
             .asset_handle
             .and_then(|handle| engine.assets.streamed_sog_snapshot(handle))
             .map(|snapshot| {
                 let stats = snapshot.stats();
                 StreamObservation {
-                    coarse_ready: snapshot.coarse_ready(),
+                    source_identity: snapshot.source_identity(),
                     cache_revision: snapshot.cache_revision(),
                     requested_chunks: stats.requested,
-                    demand_settled: stats.requested > 0
-                        && stats.queued == 0
-                        && stats.loading == 0
-                        && stats.failed == 0
-                        && stats.ready >= stats.requested,
+                    demand_busy: stats.queued != 0 || stats.loading != 0,
+                    failed_chunks: stats.failed,
                 }
             });
 
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
         };
-        self.poll_asset(scene, &engine.assets, workset);
+        let presentation_frame = presentation
+            .as_ref()
+            .map(GaussianStreamingPresentationStats::submitted_frame);
+        self.poll_asset(scene, &engine.assets, presentation_frame);
 
         if engine.input.get_key_down(Key::R) && self.cloud_node.is_some() {
-            self.begin_replay(scene, workset);
+            self.begin_replay(scene, presentation_frame);
         }
         if engine.input.get_key_down(Key::Space)
             && matches!(
@@ -626,7 +628,14 @@ impl AppHandler for GaussianCinematicReveal {
             self.show_hud = !self.show_hud;
         }
 
-        self.advance_timeline(scene, residency, workset, stream_observation, frame.dt);
+        self.advance_timeline(
+            scene,
+            residency,
+            workset,
+            presentation.as_ref(),
+            stream_observation,
+            frame.dt,
+        );
         self.update_camera(scene, &engine.input, frame.dt);
 
         let winit_window = window
@@ -670,12 +679,7 @@ impl AppHandler for GaussianCinematicReveal {
 }
 
 impl GaussianCinematicReveal {
-    fn poll_asset(
-        &mut self,
-        scene: &mut Scene,
-        assets: &AssetServer,
-        workset: Option<GaussianWorksetStats>,
-    ) {
+    fn poll_asset(&mut self, scene: &mut Scene, assets: &AssetServer, baseline_frame: Option<u64>) {
         if self.cloud_node.is_some() || !matches!(self.phase, CinematicPhase::Loading) {
             return;
         }
@@ -702,10 +706,8 @@ impl GaussianCinematicReveal {
                 .set_rotation(Quat::from_rotation_x(FRAC_PI_2));
             self.cloud_node = Some(node);
             self.reset_camera(scene);
-            self.phase = CinematicPhase::PrimingBaseline {
-                baseline_frame: workset.map(GaussianWorksetStats::submitted_frame),
-            };
-            log::info!("Skatepark coarse CPU bootstrap ready; waiting for a submitted GPU frame");
+            self.phase = CinematicPhase::PrimingBaseline { baseline_frame };
+            log::info!("Skatepark metadata is ready; waiting for the coarse GPU presentation");
         } else if let Some(error) = assets.gaussian_assets.get_error(handle) {
             let diagnostic = asset_diagnostic_for_log(&error, &self.source);
             self.load_error = Some(format!("Streamed SOG load failed: {diagnostic}"));
@@ -714,34 +716,45 @@ impl GaussianCinematicReveal {
     }
 
     fn gpu_ready_after(
+        handle: GaussianAssetHandle,
+        source_identity: u64,
         baseline_frame: Option<u64>,
-        residency: Option<GaussianResidencyStats>,
-        workset: Option<GaussianWorksetStats>,
-        stream_ready: bool,
+        presentation: Option<&GaussianStreamingPresentationStats>,
     ) -> bool {
-        let (Some(residency), Some(workset)) = (residency, workset) else {
+        let Some(presentation) = presentation else {
             return false;
         };
-        stream_ready
-            && residency.submitted_frame() == workset.submitted_frame()
-            && baseline_frame.is_none_or(|baseline| workset.submitted_frame() > baseline)
-            && residency.requested_units() > 0
-            && residency.cache_miss_units() == 0
-            && residency.deferred_units() == 0
-            && residency.resident_units() > 0
-            && residency.resident_source_bytes() > 0
-            && workset.workset_count() > 0
-            && workset.candidate_splats() > 0
-            && workset.selected_splats() > 0
+        baseline_frame.is_none_or(|baseline| presentation.submitted_frame() > baseline)
+            && presentation.sources().iter().any(|source| {
+                source.handle() == handle
+                    && source.source_identity() == source_identity
+                    && source.kind() == GaussianStreamingSourceKind::StreamedSog
+                    && source.draw_submitted_region_instances() > 0
+                    && source.submitted_selected_splats() > 0
+                    && source.lod_settled()
+            })
     }
 
     fn lod_settle_sample(
+        handle: GaussianAssetHandle,
         residency: Option<GaussianResidencyStats>,
         workset: Option<GaussianWorksetStats>,
+        presentation: Option<&GaussianStreamingPresentationStats>,
         stream: Option<StreamObservation>,
     ) -> Option<LodSettleSample> {
-        let (residency, workset, stream) = (residency?, workset?, stream?);
-        if !stream.demand_settled
+        let (residency, workset, presentation, stream) =
+            (residency?, workset?, presentation?, stream?);
+        let source = presentation.sources().iter().find(|source| {
+            source.handle() == handle
+                && source.source_identity() == stream.source_identity
+                && source.kind() == GaussianStreamingSourceKind::StreamedSog
+        })?;
+        if stream.demand_busy
+            || stream.failed_chunks != 0
+            || !source.lod_settled()
+            || source.draw_submitted_region_instances() == 0
+            || source.submitted_selected_splats() == 0
+            || presentation.submitted_frame() != workset.submitted_frame()
             || residency.submitted_frame() != workset.submitted_frame()
             || residency.requested_units() == 0
             || residency.cache_miss_units() != 0
@@ -774,30 +787,34 @@ impl GaussianCinematicReveal {
         scene: &mut Scene,
         residency: Option<GaussianResidencyStats>,
         workset: Option<GaussianWorksetStats>,
+        presentation: Option<&GaussianStreamingPresentationStats>,
         stream: Option<StreamObservation>,
         dt: f32,
     ) {
+        let handle = self.asset_handle;
+        let source_identity = stream.map(|stream| stream.source_identity);
         match self.phase.clone() {
             CinematicPhase::PrimingBaseline { baseline_frame } => {
-                if Self::gpu_ready_after(
-                    baseline_frame,
-                    residency,
-                    workset,
-                    stream.is_some_and(|observation| observation.coarse_ready),
-                ) {
+                if handle
+                    .zip(source_identity)
+                    .is_some_and(|(handle, source_identity)| {
+                        Self::gpu_ready_after(handle, source_identity, baseline_frame, presentation)
+                    })
+                {
                     self.apply_grid_reveal(scene, 0.0);
                     self.phase = CinematicPhase::PrimingGrid {
-                        baseline_frame: workset.map(GaussianWorksetStats::submitted_frame),
+                        baseline_frame: presentation
+                            .map(GaussianStreamingPresentationStats::submitted_frame),
                     };
                 }
             }
             CinematicPhase::PrimingGrid { baseline_frame } => {
-                if Self::gpu_ready_after(
-                    baseline_frame,
-                    residency,
-                    workset,
-                    stream.is_some_and(|observation| observation.coarse_ready),
-                ) {
+                if handle
+                    .zip(source_identity)
+                    .is_some_and(|(handle, source_identity)| {
+                        Self::gpu_ready_after(handle, source_identity, baseline_frame, presentation)
+                    })
+                {
                     self.phase = CinematicPhase::Playing {
                         elapsed: 0.0,
                         adaptive_lod: false,
@@ -855,7 +872,9 @@ impl GaussianCinematicReveal {
             } => {
                 let dt = if self.paused { 0.0 } else { dt.max(0.0) };
                 let elapsed = (elapsed + dt).min(MAX_LOD_SETTLE_SECONDS);
-                let sample = Self::lod_settle_sample(residency, workset, stream);
+                let sample = handle.and_then(|handle| {
+                    Self::lod_settle_sample(handle, residency, workset, presentation, stream)
+                });
                 let (stable_frames, last_submitted_frame, last_signature) = match sample {
                     Some(sample)
                         if last_submitted_frame
@@ -931,15 +950,13 @@ impl GaussianCinematicReveal {
         }
     }
 
-    fn begin_replay(&mut self, scene: &mut Scene, workset: Option<GaussianWorksetStats>) {
+    fn begin_replay(&mut self, scene: &mut Scene, baseline_frame: Option<u64>) {
         let Some(node) = self.cloud_node else {
             return;
         };
         scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::CoarsestOnly);
         self.apply_grid_reveal(scene, 0.0);
-        self.phase = CinematicPhase::PrimingGrid {
-            baseline_frame: workset.map(GaussianWorksetStats::submitted_frame),
-        };
+        self.phase = CinematicPhase::PrimingGrid { baseline_frame };
         self.paused = false;
         self.cinematic_camera = true;
         self.reset_camera(scene);

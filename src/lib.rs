@@ -151,7 +151,10 @@ pub mod render {
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::{
         GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,
-        GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+        GaussianResidencyStats, GaussianStreamingPresentationStats, GaussianStreamingRegionKey,
+        GaussianStreamingRegionPhase, GaussianStreamingRegionStats,
+        GaussianStreamingRepresentationKey, GaussianStreamingSourceKind,
+        GaussianStreamingSourceStats, GaussianWorksetPolicy, GaussianWorksetStats,
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::{
@@ -237,9 +240,11 @@ pub mod prelude {
     pub use myth_assets::{
         GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,
         GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
-        GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsRegionDemand,
-        MgsResourcePolicy, MythGaussianStreamPageSnapshot, MythGaussianStreamSnapshot,
-        MythGaussianStreamStats, MythGaussianStreamTransportKind, MythGaussianStreamWorkState,
+        GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsResourcePolicy,
+        MythGaussianStreamDemandState, MythGaussianStreamDemandToken,
+        MythGaussianStreamPageSnapshot, MythGaussianStreamRepresentationDemand,
+        MythGaussianStreamSnapshot, MythGaussianStreamStats, MythGaussianStreamTransportKind,
+        MythGaussianStreamWorkState,
     };
     #[cfg(feature = "3dgs-sog")]
     pub use myth_assets::{StreamedSogResourcePolicy, StreamedSogSnapshot, StreamedSogStats};
@@ -280,7 +285,10 @@ pub mod prelude {
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::{
         GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,
-        GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+        GaussianResidencyStats, GaussianStreamingPresentationStats, GaussianStreamingRegionKey,
+        GaussianStreamingRegionPhase, GaussianStreamingRegionStats,
+        GaussianStreamingRepresentationKey, GaussianStreamingSourceKind,
+        GaussianStreamingSourceStats, GaussianWorksetPolicy, GaussianWorksetStats,
     };
     #[cfg(feature = "debug_view")]
     pub use myth_scene::{DebugViewMode, DebugViewSettings};
@@ -309,7 +317,10 @@ pub use myth_render::GaussianVisibleWorksetDiagnostics;
 #[cfg(feature = "3dgs")]
 pub use myth_render::{
     GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,
-    GaussianResidencyStats, GaussianWorksetPolicy, GaussianWorksetStats,
+    GaussianResidencyStats, GaussianStreamingPresentationStats, GaussianStreamingRegionKey,
+    GaussianStreamingRegionPhase, GaussianStreamingRegionStats, GaussianStreamingRepresentationKey,
+    GaussianStreamingSourceKind, GaussianStreamingSourceStats, GaussianWorksetPolicy,
+    GaussianWorksetStats,
 };
 pub use myth_render::{GpuDrivenCapabilities, GpuDrivenMode, GpuDrivenTier};
 
@@ -419,9 +430,10 @@ pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, 
 pub use myth_assets::{
     GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,
     GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
-    GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsRegionDemand,
-    MgsResourcePolicy, MythGaussianStreamPageSnapshot, MythGaussianStreamSnapshot,
-    MythGaussianStreamStats, MythGaussianStreamTransportKind, MythGaussianStreamWorkState,
+    GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsResourcePolicy,
+    MythGaussianStreamDemandState, MythGaussianStreamDemandToken, MythGaussianStreamPageSnapshot,
+    MythGaussianStreamRepresentationDemand, MythGaussianStreamSnapshot, MythGaussianStreamStats,
+    MythGaussianStreamTransportKind, MythGaussianStreamWorkState,
 };
 #[cfg(feature = "3dgs-sog")]
 pub use myth_assets::{StreamedSogResourcePolicy, StreamedSogSnapshot, StreamedSogStats};

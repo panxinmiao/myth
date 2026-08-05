@@ -219,7 +219,7 @@ enum SourcePickerEvent {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct StreamUiStats {
-    coarse_ready: bool,
+    source_identity: u64,
     cache_revision: u64,
     requested: u32,
     queued: u32,
@@ -480,6 +480,7 @@ impl AppHandler for GaussianLodStreamingDemo {
 
         let residency = engine.renderer.gaussian_residency_stats();
         let workset = engine.renderer.gaussian_workset_stats();
+        let presentation = engine.renderer.gaussian_streaming_presentation_stats();
         let stream_stats = self.stream_stats(&engine.assets);
         let shortcuts_enabled =
             !self.ui_visibility.is_visible() || !self.ui_pass.wants_keyboard_input();
@@ -491,7 +492,10 @@ impl AppHandler for GaussianLodStreamingDemo {
             return;
         };
 
-        self.poll_pending_source(scene, &engine.assets, workset);
+        let presentation_frame = presentation
+            .as_ref()
+            .map(GaussianStreamingPresentationStats::submitted_frame);
+        self.poll_pending_source(scene, &engine.assets, presentation_frame);
 
         let keyboard_profile = if !shortcuts_enabled {
             None
@@ -514,7 +518,7 @@ impl AppHandler for GaussianLodStreamingDemo {
         if ((shortcuts_enabled && engine.input.get_key_down(Key::R)) || keyboard_profile_changed)
             && self.asset_framed
         {
-            self.begin_replay(scene, workset);
+            self.begin_replay(scene, presentation_frame);
         }
         if shortcuts_enabled
             && engine.input.get_key_down(Key::Space)
@@ -523,7 +527,7 @@ impl AppHandler for GaussianLodStreamingDemo {
             self.paused = !self.paused;
         }
 
-        self.advance_showcase(scene, residency, workset, stream_stats, frame.dt);
+        self.advance_showcase(scene, presentation.as_ref(), stream_stats, frame.dt);
         self.update_camera(scene, &engine.input, frame.dt);
 
         let winit_window = window
@@ -547,7 +551,7 @@ impl AppHandler for GaussianLodStreamingDemo {
             true
         });
         if (actions.replay || ui_profile_changed) && self.asset_framed {
-            self.begin_replay(scene, workset);
+            self.begin_replay(scene, presentation_frame);
         }
         if actions.toggle_pause && matches!(self.phase, ShowcasePhase::Reveal { .. }) {
             self.paused = !self.paused;
@@ -761,7 +765,7 @@ impl GaussianLodStreamingDemo {
         let stats = snapshot.stats();
         let counts = snapshot.manifest().counts();
         Some(StreamUiStats {
-            coarse_ready: snapshot.coarse_ready(),
+            source_identity: snapshot.source_identity(),
             cache_revision: snapshot.cache_revision(),
             requested: stats.requested,
             queued: stats.queued,
@@ -802,7 +806,7 @@ impl GaussianLodStreamingDemo {
         &mut self,
         scene: &mut Scene,
         assets: &AssetServer,
-        workset: Option<GaussianWorksetStats>,
+        baseline_frame: Option<u64>,
     ) {
         let Some(pending) = self.pending_source.clone() else {
             return;
@@ -868,9 +872,7 @@ impl GaussianLodStreamingDemo {
             self.source_label = pending.label;
             self.source_load_state = SourceLoadState::Idle;
             self.apply_reveal(scene, 0.0);
-            self.phase = ShowcasePhase::WaitingGpu {
-                baseline_frame: workset.map(GaussianWorksetStats::submitted_frame),
-            };
+            self.phase = ShowcasePhase::WaitingGpu { baseline_frame };
             self.asset_framed = true;
             self.paused = false;
             if let Some(previous) = previous
@@ -879,7 +881,7 @@ impl GaussianLodStreamingDemo {
                 assets.gaussian_assets.remove(previous);
             }
             log::info!(
-                "Streamed SOG coarse CPU bootstrap is ready; cinematic view radius {:.3}, focus radius {:.3}, root coverage radius {:.3}",
+                "Streamed SOG metadata is ready; waiting for the coarse GPU presentation (view radius {:.3}, focus radius {:.3}, root coverage radius {:.3})",
                 frame.presentation_radius,
                 frame.focus_radius,
                 frame.root_cover_radius
@@ -895,37 +897,43 @@ impl GaussianLodStreamingDemo {
     }
 
     fn gpu_ready_after(
+        handle: GaussianAssetHandle,
+        source_identity: u64,
         baseline_frame: Option<u64>,
-        residency: Option<GaussianResidencyStats>,
-        workset: Option<GaussianWorksetStats>,
-        stream: Option<StreamUiStats>,
+        presentation: Option<&GaussianStreamingPresentationStats>,
     ) -> bool {
-        let (Some(residency), Some(workset), Some(stream)) = (residency, workset, stream) else {
+        let Some(presentation) = presentation else {
             return false;
         };
-        stream.coarse_ready
-            && residency.submitted_frame() == workset.submitted_frame()
-            && baseline_frame.is_none_or(|baseline| workset.submitted_frame() > baseline)
-            && residency.requested_units() > 0
-            && residency.deferred_units() == 0
-            && residency.resident_units() > 0
-            && residency.resident_source_bytes() > 0
-            && workset.workset_count() > 0
-            && workset.candidate_splats() > 0
-            && workset.selected_splats() > 0
+        baseline_frame.is_none_or(|baseline| presentation.submitted_frame() > baseline)
+            && presentation.sources().iter().any(|source| {
+                source.handle() == handle
+                    && source.source_identity() == source_identity
+                    && source.kind() == GaussianStreamingSourceKind::StreamedSog
+                    && source.draw_submitted_region_instances() > 0
+                    && source.submitted_selected_splats() > 0
+                    && source.lod_settled()
+            })
     }
 
     fn advance_showcase(
         &mut self,
         scene: &mut Scene,
-        residency: Option<GaussianResidencyStats>,
-        workset: Option<GaussianWorksetStats>,
+        presentation: Option<&GaussianStreamingPresentationStats>,
         stream: Option<StreamUiStats>,
         dt: f32,
     ) {
+        let source = self
+            .asset_handle
+            .zip(stream.map(|stream| stream.source_identity));
+        let source_ready_after = |baseline_frame| {
+            source.is_some_and(|(handle, source_identity)| {
+                Self::gpu_ready_after(handle, source_identity, baseline_frame, presentation)
+            })
+        };
         match self.phase.clone() {
             ShowcasePhase::WaitingGpu { baseline_frame } => {
-                if Self::gpu_ready_after(baseline_frame, residency, workset, stream) {
+                if source_ready_after(baseline_frame) {
                     self.start_reveal(scene);
                 }
             }
@@ -957,7 +965,7 @@ impl GaussianLodStreamingDemo {
                 baseline_frame,
                 stable_frames,
             } => {
-                if Self::gpu_ready_after(baseline_frame, residency, workset, stream) {
+                if source_ready_after(baseline_frame) {
                     let stable_frames = stable_frames.saturating_add(1);
                     if stable_frames >= 2 {
                         self.start_reveal(scene);
@@ -989,7 +997,7 @@ impl GaussianLodStreamingDemo {
         );
     }
 
-    fn begin_replay(&mut self, scene: &mut Scene, workset: Option<GaussianWorksetStats>) {
+    fn begin_replay(&mut self, scene: &mut Scene, baseline_frame: Option<u64>) {
         let Some(node) = self.cloud_node else {
             return;
         };
@@ -997,7 +1005,7 @@ impl GaussianLodStreamingDemo {
         self.active_lod_constraint = GaussianLodConstraint::CoarsestOnly;
         self.apply_reveal(scene, 0.0);
         self.phase = ShowcasePhase::Replay {
-            baseline_frame: workset.map(GaussianWorksetStats::submitted_frame),
+            baseline_frame,
             stable_frames: 0,
         };
         self.paused = false;

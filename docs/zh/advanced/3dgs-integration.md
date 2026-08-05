@@ -262,7 +262,9 @@ toolchain 重新 cook。Native Page 与 SharedTable rANS 是针对不同 context
 和 JSON sidecar。比较源格式与 MGS 时，两者必须使用同一个完整场景相机和
 compositing contract；`frame.max_active_splats` 必须足以容纳完整的最细
 Representation，并设置 `frame.require_full_workset: true`。MGS fixture 还必须
-用 `asset.mgs_representation_level: 0` 固定最细层级。
+用 `asset.mgs_representation_level: 0` 声明预期的精确层级。Probe 会为该 closure
+持有 RAII CPU lease，并要求 renderer 的已提交 presentation telemetry 证明每个 Region
+确实绘制且 settled 到同一 Representation level；仅 CPU-ready 不能通过门禁。
 
 每个 fixture 都必须显式声明 `gate`：源捕获使用 `{"mode":"capture"}`；MGS 比较
 使用 `{"mode":"compare", ...}`，并提供 fixture 目录内的 `.rgba16f` 相对路径、
@@ -359,17 +361,19 @@ let node = scene.add_gaussian_instance("streamed_gaussian", instance);
 scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Progressive);
 ```
 
-Streamed SOG 会保留逐实例/逐叶的切换状态。MGS 当前让共享同一 handle 的所有可见
-实例共用一个物理 selection。当这些 MGS constraint 冲突时，按质量优先级选择：
-`Adaptive` 高于 `Progressive`，后者高于 `CoarsestOnly`。因此，只有共享该 handle
-的全部可见实例都要求 `CoarsestOnly` 时，它才是严格的硬锁定。
+Streamed SOG 会保留逐实例/逐叶的切换状态。MGS 则按 scene、camera、node 与 Region
+持有逻辑 active/target；共享同一 handle 的节点可以采用相互冲突的 constraint，而
+共同物理 Page 仍只解码、上传和驻留一次。
 
 MGS 的 transport/decode readiness 与 presentation readiness 有意分离。
-`MythGaussianStreamSnapshot::target_cpu_ready()` 表示完整 target closure 已可进入预取；
-由标准 renderer 驱动时，只有 target 的全部 Page 已由成功提交的事务写入 GPU
-residency，`active_adaptive()` 才会变化。应用可以通过 `target_adaptive()`、`target_pages()` 与
-`target_generation()` 展示“正在加载粗层级”或“正在细化”，而不是把 metadata loaded
-误当成首个可绘制帧。
+`MythGaussianStreamSnapshot` 提供 cache 与 RAII demand 聚合工作量，但不会把 CPU-ready
+误报成已绘制。应用应使用 `Renderer::gaussian_streaming_presentation_stats()` 获取提交
+事务级 Region 状态，包括 active/desired/中间 Representation、transition CPU/GPU
+readiness、首次提交绘制帧，以及 `LoadingInitial`、`UploadingInitial`、`Recovering`、
+`Refining`、`SingleLevel`、`PinnedCoarsest` 或 `Settled` phase。首次提交绘制只表示
+queue submission 边界，不表示 GPU 已执行完毕或屏幕中一定产生了可见像素。若 active
+closure 被回收，`Recovering` 可以通过 `active()` 报告实际提交的完整 resident fallback，
+并由 `transition_target()` 指出正在恢复的 closure；不完整 closure 永远不会成为 active。
 
 `gaussian_lod_streaming` 是面向 Streamed SOG 的高质量 coarse-to-fine / radial reveal 示例。Native 可以不传资产直接启动，再通过 UI 选择 Streamed SOG 目录或 `lod-meta.json`：
 

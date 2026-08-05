@@ -57,7 +57,9 @@ use crate::settings::{
     ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
 };
 #[cfg(feature = "3dgs")]
-use crate::settings::{GaussianResidencyStats, GaussianWorksetStats};
+use crate::settings::{
+    GaussianResidencyStats, GaussianStreamingPresentationStats, GaussianWorksetStats,
+};
 #[cfg(feature = "3dgs")]
 use crate::visual_picker::{
     VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickStatus,
@@ -841,6 +843,25 @@ impl Renderer {
         self.context
             .as_ref()
             .map(|state| state.gaussian_splatting_pass.workset_stats())
+    }
+
+    /// Returns normalized streaming presentation state for the last submitted
+    /// Gaussian view.
+    ///
+    /// The normalized snapshot covers MGS and Streamed SOG. Publication is
+    /// transactional with successful queue submission; abandoned graph
+    /// attempts do not replace it. A Region's `first_draw_submitted_frame`
+    /// therefore records a queue-submission boundary, not completion of GPU
+    /// execution and not proof that visible pixels reached the display.
+    /// `None` means the renderer has not been initialized.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn gaussian_streaming_presentation_stats(
+        &self,
+    ) -> Option<GaussianStreamingPresentationStats> {
+        self.context
+            .as_ref()
+            .map(|state| state.gaussian_splatting_pass.presentation_stats())
     }
 
     /// Queues an asynchronous visual pick against a subsequent submitted view.

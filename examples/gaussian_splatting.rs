@@ -1125,6 +1125,7 @@ struct ProbeSettleSnapshot {
     stream_cache_revision: Option<u64>,
     stream_busy: bool,
     stream_failed: u64,
+    stream_presentation_ready: bool,
     resident_units: u64,
     resident_source_bytes: u64,
     requested_units: u64,
@@ -1137,6 +1138,7 @@ impl ProbeSettleSnapshot {
     fn is_quiet(self) -> bool {
         !self.stream_busy
             && self.stream_failed == 0
+            && self.stream_presentation_ready
             && self.resident_units > 0
             && self.deferred_units == 0
     }
@@ -1158,32 +1160,43 @@ fn probe_settle_snapshot(
     handle: myth::GaussianAssetHandle,
 ) -> Option<ProbeSettleSnapshot> {
     #[cfg(feature = "3dgs-sog")]
-    let (stream_cache_revision, stream_busy, stream_failed) =
+    let (stream_cache_revision, stream_busy, stream_failed, stream_source_identity) =
         if let Some(snapshot) = engine.assets.streamed_sog_snapshot(handle) {
             let stats = snapshot.stats();
             (
                 Some(snapshot.cache_revision()),
-                !snapshot.coarse_ready() || stats.queued != 0 || stats.loading != 0,
+                stats.queued != 0 || stats.loading != 0,
                 u64::from(stats.failed),
+                Some(snapshot.source_identity()),
             )
         } else if let Some(snapshot) = engine.assets.myth_gaussian_stream_snapshot(handle) {
             mgs_probe_settle_state(&snapshot)
         } else {
-            (None, false, 0)
+            (None, false, 0, None)
         };
     #[cfg(not(feature = "3dgs-sog"))]
-    let (stream_cache_revision, stream_busy, stream_failed) = engine
+    let (stream_cache_revision, stream_busy, stream_failed, stream_source_identity) = engine
         .assets
         .myth_gaussian_stream_snapshot(handle)
-        .map_or((None, false, 0), |snapshot| {
+        .map_or((None, false, 0, None), |snapshot| {
             mgs_probe_settle_state(&snapshot)
         });
+
+    let stream_presentation_ready = stream_source_identity.is_none_or(|source_identity| {
+        probe_streaming_source(engine, handle, source_identity).is_some_and(|source| {
+            source.demanded_region_instances() > 0
+                && source.draw_submitted_region_instances() > 0
+                && source.submitted_selected_splats() > 0
+                && source.lod_settled()
+        })
+    });
 
     let residency = engine.renderer.gaussian_residency_stats()?;
     Some(ProbeSettleSnapshot {
         stream_cache_revision,
         stream_busy,
         stream_failed,
+        stream_presentation_ready,
         resident_units: residency.resident_units(),
         resident_source_bytes: residency.resident_source_bytes(),
         requested_units: residency.requested_units(),
@@ -1193,22 +1206,38 @@ fn probe_settle_snapshot(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn mgs_probe_settle_state(snapshot: &myth::MythGaussianStreamSnapshot) -> (Option<u64>, bool, u64) {
+fn probe_streaming_source(
+    engine: &Engine,
+    handle: myth::GaussianAssetHandle,
+    source_identity: u64,
+) -> Option<myth::GaussianStreamingSourceStats> {
+    engine
+        .renderer
+        .gaussian_streaming_presentation_stats()?
+        .sources()
+        .iter()
+        .copied()
+        .find(|source| source.handle() == handle && source.source_identity() == source_identity)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mgs_probe_settle_state(
+    snapshot: &myth::MythGaussianStreamSnapshot,
+) -> (Option<u64>, bool, u64, Option<u64>) {
     let stats = snapshot.stats();
-    let has_adaptive_regions =
-        snapshot.manifest().regions().len() > snapshot.always_resident().len();
-    let coarse_ready = !snapshot.ready_pages().is_empty()
-        && (!has_adaptive_regions || !snapshot.active_adaptive().is_empty());
+    let work = snapshot.work_state();
     let failures = stats
         .range_failures
         .saturating_add(stats.resource_failures)
         .saturating_add(stats.hash_failures)
         .saturating_add(stats.decompression_failures)
-        .saturating_add(stats.decode_failures);
+        .saturating_add(stats.decode_failures)
+        .saturating_add(u64::from(work.failed_demands()));
     (
         Some(snapshot.cache_revision()),
-        !coarse_ready || snapshot.has_pending_work() || !snapshot.is_settled(),
+        work.has_pending_work(),
         failures,
+        Some(snapshot.source_identity()),
     )
 }
 
@@ -1220,7 +1249,6 @@ fn validate_native_package_runtime(
     source_label: &str,
     initial_settle: Duration,
     fine_settle: Duration,
-    telemetry: &ProbeTelemetry,
 ) -> myth::Result<()> {
     if package.visual() != handle {
         return Err(myth::errors::Error::General(
@@ -1256,29 +1284,41 @@ fn validate_native_package_runtime(
         ));
     }
     let stats = snapshot.stats();
+    let work = snapshot.work_state();
     let failures = stats
         .range_failures
         .saturating_add(stats.resource_failures)
         .saturating_add(stats.hash_failures)
         .saturating_add(stats.decompression_failures)
-        .saturating_add(stats.decode_failures);
-    let has_adaptive_regions =
-        snapshot.manifest().regions().len() > snapshot.always_resident().len();
+        .saturating_add(stats.decode_failures)
+        .saturating_add(u64::from(work.failed_demands()));
+    let presentation = probe_streaming_source(engine, handle, snapshot.source_identity())
+        .ok_or_else(|| {
+            myth::errors::Error::General(
+                "Gaussian Package URL gate never submitted its MGS source for drawing".into(),
+            )
+        })?;
     if failures != 0
         || stats.full_response_fallbacks != 0
         || stats.range_requests == 0
         || stats.resource_fetches == 0
         || stats.decoded_pages == 0
-        || snapshot.ready_pages().is_empty()
-        || (has_adaptive_regions && snapshot.active_adaptive().is_empty())
-        || !snapshot.is_settled()
+        || work.has_pending_work()
+        || presentation.demanded_region_instances() == 0
+        || presentation.cpu_ready_region_instances() != presentation.demanded_region_instances()
+        || presentation.gpu_resident_region_instances() != presentation.demanded_region_instances()
+        || presentation.draw_submitted_region_instances() == 0
+        || presentation.submitted_selected_splats() == 0
+        || !presentation.lod_settled()
     {
         return Err(myth::errors::Error::General(format!(
             "Gaussian Package URL gate did not close cleanly: range_requests={}, \
              range_failures={}, full_response_fallbacks={}, resource_fetches={}, \
              resource_failures={}, hash_failures={}, decompression_failures={}, \
-             decode_failures={}, decoded_pages={}, ready_pages={}, adaptive_selections={}, \
-             settled={}",
+             decode_failures={}, decoded_pages={}, ready_pages={}, live_demands={}, \
+             queued_demands={}, in_flight_demands={}, cpu_ready_demands={}, failed_demands={}, \
+             demanded_regions={}, cpu_ready_regions={}, gpu_resident_regions={}, \
+             drawn_regions={}, selected_splats={}, lod_settled={}",
             stats.range_requests,
             stats.range_failures,
             stats.full_response_fallbacks,
@@ -1289,23 +1329,33 @@ fn validate_native_package_runtime(
             stats.decode_failures,
             stats.decoded_pages,
             snapshot.ready_pages().len(),
-            snapshot.active_adaptive().len(),
-            snapshot.is_settled(),
+            work.live_demands(),
+            work.queued_demands(),
+            work.in_flight_demands(),
+            work.cpu_ready_demands(),
+            work.failed_demands(),
+            presentation.demanded_region_instances(),
+            presentation.cpu_ready_region_instances(),
+            presentation.gpu_resident_region_instances(),
+            presentation.draw_submitted_region_instances(),
+            presentation.submitted_selected_splats(),
+            presentation.lod_settled(),
         )));
     }
-    let first_submitted_frame = telemetry.first_workset_submitted_frame.ok_or_else(|| {
+    let first_submitted_frame = presentation.first_draw_submitted_frame().ok_or_else(|| {
         myth::errors::Error::General(
-            "Gaussian Package URL gate never submitted a non-empty GPU workset".into(),
+            "Gaussian Package URL gate never submitted a non-empty MGS draw".into(),
         )
     })?;
     println!(
-        "GAUSSIAN_PACKAGE_URL_GATE version=1 source={source_label:?} package=true \
+        "GAUSSIAN_PACKAGE_URL_GATE version=2 source={source_label:?} package=true \
          transport=packed initial_settle_ms={:.3} fine_settle_ms={:.3} \
          first_submitted_frame={first_submitted_frame} range_requests={} range_failures={} \
          range_fetch_wall_time_ns={} full_response_fallbacks={} resource_fetches={} \
          resource_fetch_wall_time_ns={} resource_bytes={} decoded_pages={} \
          page_decode_wall_time_ns={} decoded_cache_bytes={} packed_metadata_bytes={} ready_pages={} \
-         adaptive_selections={} package_recipe_sha256={} visual_build_key_sha256={} \
+         live_demands={} cpu_ready_demands={} demanded_regions={} drawn_regions={} \
+         selected_splats={} lod_settled={} package_recipe_sha256={} visual_build_key_sha256={} \
          package_build_key_sha256={} clean=true",
         initial_settle.as_secs_f64() * 1_000.0,
         fine_settle.as_secs_f64() * 1_000.0,
@@ -1321,7 +1371,12 @@ fn validate_native_package_runtime(
         stats.decoded_cache_bytes,
         stats.packed_metadata_bytes,
         snapshot.ready_pages().len(),
-        snapshot.active_adaptive().len(),
+        work.live_demands(),
+        work.cpu_ready_demands(),
+        presentation.demanded_region_instances(),
+        presentation.draw_submitted_region_instances(),
+        presentation.submitted_selected_splats(),
+        presentation.lod_settled(),
         provenance.package_build_key().package_recipe_sha256(),
         provenance.visual_build_key().sha256(),
         provenance.package_build_key().sha256(),
@@ -2590,6 +2645,16 @@ fn run_headless_probe() -> myth::Result<()> {
             "Gaussian probe final readback contained no colored pixels".into(),
         ));
     }
+    if let Some(package) = package_owner.as_ref() {
+        validate_native_package_runtime(
+            &engine,
+            handle,
+            package,
+            &source_label,
+            initial_settle,
+            fine_settle,
+        )?;
+    }
     {
         let scene = engine
             .scene_manager
@@ -2610,17 +2675,6 @@ fn run_headless_probe() -> myth::Result<()> {
         return Err(myth::errors::Error::General(
             "Gaussian probe final readback did not differ from the hidden-cloud background".into(),
         ));
-    }
-    if let Some(package) = package_owner.as_ref() {
-        validate_native_package_runtime(
-            &engine,
-            handle,
-            package,
-            &source_label,
-            initial_settle,
-            fine_settle,
-            &settle_telemetry,
-        )?;
     }
     let settle_budget_fields = format_probe_budget_trace_fields(runtime_trace, &settle_telemetry);
     println!(

@@ -216,6 +216,13 @@ impl GaussianStreamPayloadSnapshot {
         self.segments.len()
     }
 
+    /// Stable physical Page-key closure shared by every snapshot clone.
+    #[inline]
+    #[must_use]
+    pub const fn page_keys(&self) -> &Arc<[GaussianSourcePageKey]> {
+        &self.page_keys
+    }
+
     /// Chunk-local splat offset of this complete logical payload.
     #[inline]
     #[must_use]
@@ -238,7 +245,7 @@ impl GaussianStreamPayloadSnapshot {
             .copied()
             .enumerate()
             .map(|(range_page_index, segment)| GaussianStreamPageSnapshot {
-                key: self.page_keys[segment.page_index as usize],
+                key: self.page_keys[range_page_index],
                 range_page_index: range_page_index as u32,
                 physical_page_index: segment.page_index,
                 page: &self.asset.pages()[segment.page_index as usize],
@@ -1906,13 +1913,15 @@ fn materialize_chunk(
         ))));
     }
     let count = asset.num_points();
-    let page_keys = stable_page_keys(descriptor.stable_page_base, asset.pages().len(), "chunk")?;
+    let chunk_page_keys =
+        stable_page_keys(descriptor.stable_page_base, asset.pages().len(), "chunk")?;
     let resident_bytes = asset.resident_source_bytes() as u64;
     let mut entries = Vec::new();
     match key {
         ChunkKey::Environment => {
             let range_count = count as u64;
             let segments = page_segments(&asset, 0, range_count)?;
+            let page_keys = payload_page_keys(&chunk_page_keys, &segments)?;
             entries.push(GaussianStreamPayloadSnapshot {
                 id: GaussianStreamPayloadId::Environment,
                 asset,
@@ -1925,10 +1934,11 @@ fn materialize_chunk(
         ChunkKey::Data(_) => {
             for range in descriptor.ranges.iter().copied() {
                 let segments = page_segments(&asset, range.offset(), range.count())?;
+                let page_keys = payload_page_keys(&chunk_page_keys, &segments)?;
                 entries.push(GaussianStreamPayloadSnapshot {
                     id: GaussianStreamPayloadId::Range(range.id()),
                     asset: Arc::clone(&asset),
-                    page_keys: Arc::clone(&page_keys),
+                    page_keys,
                     segments,
                     range_offset: range.offset(),
                     range_count: range.count(),
@@ -1995,6 +2005,27 @@ fn page_segments(
         ))));
     }
     Ok(segments.into())
+}
+
+fn payload_page_keys(
+    chunk_page_keys: &[GaussianSourcePageKey],
+    segments: &[GaussianStreamPageSegment],
+) -> Result<Arc<[GaussianSourcePageKey]>> {
+    segments
+        .iter()
+        .map(|segment| {
+            chunk_page_keys
+                .get(segment.page_index as usize)
+                .copied()
+                .ok_or_else(|| {
+                    Error::Asset(AssetError::InvalidData(format!(
+                        "Streamed SOG payload references missing physical page {}",
+                        segment.page_index
+                    )))
+                })
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Arc::from)
 }
 
 fn stable_page_keys(
@@ -2166,6 +2197,14 @@ mod tests {
             .payload(GaussianStreamPayloadId::Range(second_range.id()))
             .unwrap();
         assert!(first.is_complete() && second.is_complete());
+        assert_eq!(
+            first.page_keys().as_ref(),
+            first.pages().map(|page| page.key()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            second.page_keys().as_ref(),
+            second.pages().map(|page| page.key()).collect::<Vec<_>>()
+        );
         assert_eq!((first.range_offset(), first.range_count()), (0, 8));
         assert_eq!((second.range_offset(), second.range_count()), (8, 8));
         assert!(Arc::ptr_eq(first.asset(), second.asset()));
@@ -2206,6 +2245,31 @@ mod tests {
         assert_eq!(pending_assets.loading_progress().pending, 0);
         assert_eq!(pending_assets.loading_progress().completed, 1);
         assert!(pending_assets.streamed_sog_snapshot(pending).is_none());
+    }
+
+    #[test]
+    fn payload_page_keys_exclude_unreferenced_chunk_pages() {
+        let chunk_page_keys = stable_page_keys(40, 3, "test chunk").unwrap();
+        let segments = [
+            GaussianStreamPageSegment {
+                page_index: 1,
+                source_start: 3,
+                count: 5,
+            },
+            GaussianStreamPageSegment {
+                page_index: 2,
+                source_start: 0,
+                count: 7,
+            },
+        ];
+
+        let payload_page_keys = payload_page_keys(&chunk_page_keys, &segments).unwrap();
+
+        assert_eq!(
+            payload_page_keys.as_ref(),
+            &chunk_page_keys[1..=2],
+            "a Range closure must not inherit unrelated Pages from its source chunk"
+        );
     }
 
     #[test]

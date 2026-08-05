@@ -248,9 +248,8 @@ impl From<GaussianAssetHandle> for GaussianInstance {
 /// representation, then refine one stored tier per atomic transition.
 /// `Adaptive` targets the camera-optimal representation immediately, while
 /// `CoarsestOnly` is a hard quality pin for an independently selected stream.
-/// MGS currently shares one physical selection across instances of the same
-/// asset handle; conflicting visible-instance constraints resolve by quality
-/// priority (`Adaptive`, then `Progressive`, then `CoarsestOnly`).
+/// MGS owns logical selection per view and instance while deduplicating shared
+/// physical Pages by source identity.
 #[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum GaussianLodConstraint {

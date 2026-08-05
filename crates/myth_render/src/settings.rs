@@ -35,6 +35,11 @@
 //!     .run::<MyApp>()?;
 //! ```
 
+#[cfg(feature = "3dgs")]
+use myth_scene::GaussianLodConstraint;
+#[cfg(feature = "3dgs")]
+use std::sync::Arc;
+
 // Re-export AntiAliasingMode from myth_resources so downstream code can
 // reference it via `myth_render::settings::AntiAliasingMode`.
 pub use myth_resources::AntiAliasingMode;
@@ -423,6 +428,455 @@ impl Default for GaussianLodPolicy {
             behind_penalty: 1.0,
             scene_splat_budget: 0,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GaussianStreamingPresentationStats
+// ---------------------------------------------------------------------------
+
+/// Streaming transport represented by Gaussian presentation telemetry.
+///
+/// MGS and Streamed SOG publish through the same submission-transactional
+/// schema, while retaining their transport identity here.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum GaussianStreamingSourceKind {
+    /// A Myth Gaussian Stream source.
+    MythGaussianStream,
+    /// A spatially streamed PlayCanvas SOG source.
+    StreamedSog,
+}
+
+/// Stable, transport-neutral identity of a streamed Region within one source.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum GaussianStreamingRegionKey {
+    /// Source-wide environment data that is not selected by spatial LOD.
+    Environment,
+    /// A spatial Region, addressed by its source-local dense index.
+    Spatial(u32),
+}
+
+/// User-facing lifecycle of one streamed Region-instance.
+///
+/// The phase is derived from state captured at a successful queue-submission
+/// boundary. It describes logical presentation progress and CPU-known GPU
+/// residency; it is not a blocking GPU-completion or visible-pixel query.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum GaussianStreamingRegionPhase {
+    /// The first complete Representation closure is still decoding.
+    LoadingInitial,
+    /// The first closure is CPU-ready and is being made GPU-resident and
+    /// atomically publishable.
+    UploadingInitial,
+    /// The logical active closure lost physical GPU residency and is being
+    /// restored without exposing a partial Representation.
+    Recovering,
+    /// A complete active Representation remains available while another
+    /// authored tier is prepared.
+    Refining,
+    /// The Region has one authored Representation, which is active and fully
+    /// resident. LOD0-only streams reach this phase without an extra gate.
+    SingleLevel,
+    /// `CoarsestOnly` is satisfied by a complete active Representation.
+    PinnedCoarsest,
+    /// The camera-policy result is active and fully GPU-resident.
+    Settled,
+}
+
+/// Transport-neutral identity of one authored Region representation.
+///
+/// `index` is the representation's source-local dense identity. `level` is
+/// the authored LOD level, where smaller values conventionally denote finer
+/// detail. They are both retained because levels need not be dense or unique
+/// across different Regions.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub struct GaussianStreamingRepresentationKey {
+    pub(crate) index: u32,
+    pub(crate) level: u32,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianStreamingRepresentationKey {
+    /// Creates a normalized representation key.
+    #[must_use]
+    pub const fn new(index: u32, level: u32) -> Self {
+        Self { index, level }
+    }
+
+    /// Returns the representation's source-local dense index.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// Returns the authored LOD level; smaller levels conventionally mean
+    /// finer detail.
+    #[must_use]
+    pub const fn level(self) -> u32 {
+        self.level
+    }
+}
+
+/// Presentation state for one `(source, scene instance, Region)` tuple in the
+/// last successfully submitted Gaussian view.
+///
+/// A Region may have a desired representation while its active representation
+/// remains coarser. `transition_target` identifies the intermediate atomic
+/// step currently being prepared. Readiness and residency booleans describe
+/// that submitted view's CPU-known state; querying this snapshot never causes
+/// a synchronous GPU readback.
+#[cfg(feature = "3dgs")]
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GaussianStreamingRegionStats {
+    pub(crate) source_index: u32,
+    pub(crate) instance: myth_core::NodeHandle,
+    pub(crate) region: GaussianStreamingRegionKey,
+    pub(crate) lod_constraint: GaussianLodConstraint,
+    pub(crate) authored_representation_count: u32,
+    pub(crate) active: Option<GaussianStreamingRepresentationKey>,
+    pub(crate) desired: Option<GaussianStreamingRepresentationKey>,
+    pub(crate) transition_target: Option<GaussianStreamingRepresentationKey>,
+    pub(crate) transition_cpu_ready: bool,
+    pub(crate) transition_gpu_resident: bool,
+    pub(crate) desired_cpu_ready: bool,
+    pub(crate) desired_gpu_resident: bool,
+    pub(crate) active_gpu_resident: bool,
+    pub(crate) recovering: bool,
+    pub(crate) draw_submitted: bool,
+    pub(crate) submitted_selected_splats: u64,
+    pub(crate) first_draw_submitted_frame: Option<u64>,
+    pub(crate) lod_settled: bool,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianStreamingRegionStats {
+    /// Index of the owning source in
+    /// [`GaussianStreamingPresentationStats::sources`].
+    #[must_use]
+    pub const fn source_index(self) -> u32 {
+        self.source_index
+    }
+
+    /// Scene node that instantiates this Region.
+    #[must_use]
+    pub const fn instance(self) -> myth_core::NodeHandle {
+        self.instance
+    }
+
+    /// Normalized Region identity within the owning source.
+    #[must_use]
+    pub const fn region(self) -> GaussianStreamingRegionKey {
+        self.region
+    }
+
+    /// Per-instance LOD constraint applied to this Region.
+    #[must_use]
+    pub const fn lod_constraint(self) -> GaussianLodConstraint {
+        self.lod_constraint
+    }
+
+    /// Number of authored Representation tiers available to this Region.
+    #[must_use]
+    pub const fn authored_representation_count(self) -> u32 {
+        self.authored_representation_count
+    }
+
+    /// Representation currently authoritative for drawing, if any.
+    #[must_use]
+    pub const fn active(self) -> Option<GaussianStreamingRepresentationKey> {
+        self.active
+    }
+
+    /// Camera-policy result for this Region, if it is currently demanded.
+    #[must_use]
+    pub const fn desired(self) -> Option<GaussianStreamingRepresentationKey> {
+        self.desired
+    }
+
+    /// Atomic representation step currently being prepared, if it differs
+    /// from the active representation.
+    #[must_use]
+    pub const fn transition_target(self) -> Option<GaussianStreamingRepresentationKey> {
+        self.transition_target
+    }
+
+    /// Whether the complete current transition target is ready in the CPU
+    /// stream cache.
+    #[must_use]
+    pub const fn transition_cpu_ready(self) -> bool {
+        self.transition_cpu_ready
+    }
+
+    /// Whether every GPU residency unit required by the current transition
+    /// target was resident at the successful submission boundary.
+    #[must_use]
+    pub const fn transition_gpu_resident(self) -> bool {
+        self.transition_gpu_resident
+    }
+
+    /// Whether the complete desired representation is ready in the CPU stream
+    /// cache for this submitted view.
+    #[must_use]
+    pub const fn desired_cpu_ready(self) -> bool {
+        self.desired_cpu_ready
+    }
+
+    /// Whether every GPU residency unit required by the desired
+    /// representation was resident at the successful submission boundary.
+    #[must_use]
+    pub const fn desired_gpu_resident(self) -> bool {
+        self.desired_gpu_resident
+    }
+
+    /// Whether every GPU residency unit required by the active
+    /// representation was resident at the successful submission boundary.
+    #[must_use]
+    pub const fn active_gpu_resident(self) -> bool {
+        self.active_gpu_resident
+    }
+
+    /// Whether this submission is restoring an evicted logical active
+    /// closure. A resident fallback may still be drawn while recovery is in
+    /// progress.
+    #[must_use]
+    pub const fn recovering(self) -> bool {
+        self.recovering
+    }
+
+    /// Whether this Region-instance contributed a non-empty Gaussian draw to
+    /// the successfully submitted frame.
+    #[must_use]
+    pub const fn draw_submitted(self) -> bool {
+        self.draw_submitted
+    }
+
+    /// Splats selected for this Region-instance in the successfully submitted
+    /// frame, before GPU preprocess culling.
+    #[must_use]
+    pub const fn submitted_selected_splats(self) -> u64 {
+        self.submitted_selected_splats
+    }
+
+    /// First renderer frame in this Region-instance lifecycle for which a
+    /// non-empty Gaussian draw reached a successful queue submission.
+    ///
+    /// This is a **queue-submission boundary**, not proof that GPU execution
+    /// completed and not proof that any pixel became visible on screen.
+    #[must_use]
+    pub const fn first_draw_submitted_frame(self) -> Option<u64> {
+        self.first_draw_submitted_frame
+    }
+
+    /// Whether the active representation equals the desired representation
+    /// and its complete GPU closure was resident at submission.
+    #[must_use]
+    pub const fn lod_settled(self) -> bool {
+        self.lod_settled
+    }
+
+    /// Returns the normalized presentation lifecycle for this Region.
+    #[must_use]
+    pub fn phase(self) -> GaussianStreamingRegionPhase {
+        if self.recovering {
+            return GaussianStreamingRegionPhase::Recovering;
+        }
+        if self.active.is_none() {
+            return if self.transition_cpu_ready {
+                GaussianStreamingRegionPhase::UploadingInitial
+            } else {
+                GaussianStreamingRegionPhase::LoadingInitial
+            };
+        }
+        if !self.active_gpu_resident {
+            return GaussianStreamingRegionPhase::Recovering;
+        }
+        if !self.lod_settled {
+            return GaussianStreamingRegionPhase::Refining;
+        }
+        if self.authored_representation_count <= 1 {
+            return GaussianStreamingRegionPhase::SingleLevel;
+        }
+        if matches!(self.lod_constraint, GaussianLodConstraint::CoarsestOnly) {
+            return GaussianStreamingRegionPhase::PinnedCoarsest;
+        }
+        GaussianStreamingRegionPhase::Settled
+    }
+}
+
+/// Aggregated presentation state for one streamed Gaussian source in the last
+/// successfully submitted view.
+///
+/// Region counters count Region-instance tuples, not unique authored Regions.
+/// The source's contiguous subrange in
+/// [`GaussianStreamingPresentationStats::regions`] is described by
+/// [`region_start`](Self::region_start) and [`region_count`](Self::region_count).
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GaussianStreamingSourceStats {
+    pub(crate) handle: myth_resources::GaussianAssetHandle,
+    pub(crate) source_identity: u64,
+    pub(crate) kind: GaussianStreamingSourceKind,
+    pub(crate) demanded_region_instances: u32,
+    pub(crate) cpu_ready_region_instances: u32,
+    pub(crate) gpu_resident_region_instances: u32,
+    pub(crate) draw_submitted_region_instances: u32,
+    pub(crate) submitted_selected_splats: u64,
+    pub(crate) first_draw_submitted_frame: Option<u64>,
+    pub(crate) lod_settled: bool,
+    pub(crate) region_start: u32,
+    pub(crate) region_count: u32,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianStreamingSourceStats {
+    /// Asset handle used by this submitted view.
+    #[must_use]
+    pub const fn handle(self) -> myth_resources::GaussianAssetHandle {
+        self.handle
+    }
+
+    /// Immutable content identity captured with the source snapshot.
+    #[must_use]
+    pub const fn source_identity(self) -> u64 {
+        self.source_identity
+    }
+
+    /// Streaming transport used by this source.
+    #[must_use]
+    pub const fn kind(self) -> GaussianStreamingSourceKind {
+        self.kind
+    }
+
+    /// Number of Region-instance tuples with a desired representation.
+    #[must_use]
+    pub const fn demanded_region_instances(self) -> u32 {
+        self.demanded_region_instances
+    }
+
+    /// Number of demanded Region-instance tuples whose complete desired
+    /// representation is ready in the CPU stream cache.
+    #[must_use]
+    pub const fn cpu_ready_region_instances(self) -> u32 {
+        self.cpu_ready_region_instances
+    }
+
+    /// Number of demanded Region-instance tuples whose complete desired
+    /// representation was GPU-resident at successful submission.
+    #[must_use]
+    pub const fn gpu_resident_region_instances(self) -> u32 {
+        self.gpu_resident_region_instances
+    }
+
+    /// Number of Region-instance tuples that contributed a non-empty draw to
+    /// the successfully submitted frame.
+    #[must_use]
+    pub const fn draw_submitted_region_instances(self) -> u32 {
+        self.draw_submitted_region_instances
+    }
+
+    /// Splats selected from this source in the successfully submitted frame,
+    /// before GPU preprocess culling.
+    #[must_use]
+    pub const fn submitted_selected_splats(self) -> u64 {
+        self.submitted_selected_splats
+    }
+
+    /// First renderer frame in this source-identity lifecycle for which a
+    /// non-empty Gaussian draw reached a successful queue submission.
+    ///
+    /// This is a **queue-submission boundary**, not proof that GPU execution
+    /// completed and not proof that any pixel became visible on screen.
+    #[must_use]
+    pub const fn first_draw_submitted_frame(self) -> Option<u64> {
+        self.first_draw_submitted_frame
+    }
+
+    /// Whether every demanded Region-instance has its desired representation
+    /// active and completely GPU-resident at submission.
+    #[must_use]
+    pub const fn lod_settled(self) -> bool {
+        self.lod_settled
+    }
+
+    /// Start of this source's contiguous subrange in
+    /// [`GaussianStreamingPresentationStats::regions`].
+    #[must_use]
+    pub const fn region_start(self) -> u32 {
+        self.region_start
+    }
+
+    /// Length of this source's contiguous Region-instance subrange.
+    #[must_use]
+    pub const fn region_count(self) -> u32 {
+        self.region_count
+    }
+}
+
+/// Per-source and per-Region streaming presentation snapshot for the last
+/// successfully submitted Gaussian view.
+///
+/// The snapshot is immutable and cheap to clone. It is published only after
+/// the GPU queue accepts the frame, so abandoned or failed render-graph
+/// attempts never replace it. All readiness and residency values are
+/// CPU-known submission state and do not require a blocking GPU readback.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GaussianStreamingPresentationStats {
+    pub(crate) submitted_frame: u64,
+    pub(crate) scene_id: u32,
+    pub(crate) camera_id: u128,
+    pub(crate) sources: Arc<[GaussianStreamingSourceStats]>,
+    pub(crate) regions: Arc<[GaussianStreamingRegionStats]>,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianStreamingPresentationStats {
+    /// Returns an empty snapshot for use before the first submitted view.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Renderer frame index of the successfully submitted view.
+    #[must_use]
+    pub const fn submitted_frame(&self) -> u64 {
+        self.submitted_frame
+    }
+
+    /// Scene identity of the successfully submitted view.
+    #[must_use]
+    pub const fn scene_id(&self) -> u32 {
+        self.scene_id
+    }
+
+    /// Camera identity of the successfully submitted view.
+    #[must_use]
+    pub const fn camera_id(&self) -> u128 {
+        self.camera_id
+    }
+
+    /// Streamed sources referenced by the submitted view.
+    #[must_use]
+    pub fn sources(&self) -> &[GaussianStreamingSourceStats] {
+        &self.sources
+    }
+
+    /// Region-instance records, grouped into each source's contiguous range.
+    #[must_use]
+    pub fn regions(&self) -> &[GaussianStreamingRegionStats] {
+        &self.regions
+    }
+
+    /// Returns `true` when the submitted view contains no streamed source or
+    /// Region-instance records.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty() && self.regions.is_empty()
     }
 }
 
@@ -881,6 +1335,39 @@ impl Default for RendererSettings {
 mod tests {
     use super::{ClusteredShadingMode, RendererSettings};
 
+    #[cfg(feature = "3dgs")]
+    use super::{
+        GaussianLodConstraint, GaussianStreamingRegionKey, GaussianStreamingRegionPhase,
+        GaussianStreamingRegionStats, GaussianStreamingRepresentationKey,
+    };
+    #[cfg(feature = "3dgs")]
+    use slotmap::Key;
+
+    #[cfg(feature = "3dgs")]
+    fn settled_streaming_region() -> GaussianStreamingRegionStats {
+        let representation = GaussianStreamingRepresentationKey::new(2, 0);
+        GaussianStreamingRegionStats {
+            source_index: 0,
+            instance: myth_core::NodeHandle::null(),
+            region: GaussianStreamingRegionKey::Spatial(3),
+            lod_constraint: GaussianLodConstraint::Adaptive,
+            authored_representation_count: 3,
+            active: Some(representation),
+            desired: Some(representation),
+            transition_target: None,
+            transition_cpu_ready: true,
+            transition_gpu_resident: true,
+            desired_cpu_ready: true,
+            desired_gpu_resident: true,
+            active_gpu_resident: true,
+            recovering: false,
+            draw_submitted: true,
+            submitted_selected_splats: 1,
+            first_draw_submitted_frame: Some(1),
+            lod_settled: true,
+        }
+    }
+
     #[test]
     fn clustered_auto_threshold_switches_at_threshold() {
         let mode = ClusteredShadingMode::Auto { threshold: 16 };
@@ -900,6 +1387,72 @@ mod tests {
         assert_eq!(
             RendererSettings::default().clustered_shading,
             ClusteredShadingMode::Auto { threshold: 32 }
+        );
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_streaming_region_phase_covers_progressive_lifecycle() {
+        let settled = settled_streaming_region();
+        assert_eq!(settled.phase(), GaussianStreamingRegionPhase::Settled);
+
+        assert_eq!(
+            GaussianStreamingRegionStats {
+                active: None,
+                transition_cpu_ready: false,
+                lod_settled: false,
+                ..settled
+            }
+            .phase(),
+            GaussianStreamingRegionPhase::LoadingInitial
+        );
+        assert_eq!(
+            GaussianStreamingRegionStats {
+                active: None,
+                lod_settled: false,
+                ..settled
+            }
+            .phase(),
+            GaussianStreamingRegionPhase::UploadingInitial
+        );
+        assert_eq!(
+            GaussianStreamingRegionStats {
+                recovering: true,
+                lod_settled: false,
+                ..settled
+            }
+            .phase(),
+            GaussianStreamingRegionPhase::Recovering
+        );
+        assert_eq!(
+            GaussianStreamingRegionStats {
+                lod_settled: false,
+                ..settled
+            }
+            .phase(),
+            GaussianStreamingRegionPhase::Refining
+        );
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_streaming_region_phase_distinguishes_terminal_lod_policies() {
+        let settled = settled_streaming_region();
+        assert_eq!(
+            GaussianStreamingRegionStats {
+                authored_representation_count: 1,
+                ..settled
+            }
+            .phase(),
+            GaussianStreamingRegionPhase::SingleLevel
+        );
+        assert_eq!(
+            GaussianStreamingRegionStats {
+                lod_constraint: GaussianLodConstraint::CoarsestOnly,
+                ..settled
+            }
+            .phase(),
+            GaussianStreamingRegionPhase::PinnedCoarsest
         );
     }
 }

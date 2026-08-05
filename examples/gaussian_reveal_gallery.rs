@@ -141,6 +141,7 @@ struct ActiveSource {
     handle: GaussianAssetHandle,
     format: GaussianFormat,
     residency: SourceResidency,
+    source_identity: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -459,6 +460,7 @@ impl AppHandler for GaussianRevealGallery {
         self.handle_source_events(&engine.assets);
         let residency = engine.renderer.gaussian_residency_stats();
         let workset = engine.renderer.gaussian_workset_stats();
+        let presentation = engine.renderer.gaussian_streaming_presentation_stats();
         let shortcuts_enabled =
             !self.ui_visibility.is_visible() || !self.ui_pass.wants_keyboard_input();
         if shortcuts_enabled && engine.input.get_key_down(Key::H) {
@@ -468,7 +470,7 @@ impl AppHandler for GaussianRevealGallery {
             return;
         };
 
-        self.poll_pending_source(scene, &engine.assets, workset);
+        self.poll_pending_source(scene, &engine.assets, presentation.as_ref(), workset);
         let keyboard_profile = if !shortcuts_enabled {
             None
         } else if engine.input.get_key_down(Key::Key1) {
@@ -490,7 +492,7 @@ impl AppHandler for GaussianRevealGallery {
         if ((shortcuts_enabled && engine.input.get_key_down(Key::R)) || keyboard_profile_changed)
             && self.active_source.is_some()
         {
-            self.begin_replay(scene, workset);
+            self.begin_replay(scene, presentation.as_ref(), workset);
         }
         if shortcuts_enabled
             && engine.input.get_key_down(Key::Space)
@@ -499,7 +501,7 @@ impl AppHandler for GaussianRevealGallery {
             self.paused = !self.paused;
         }
 
-        self.advance_showcase(scene, &engine.assets, residency, workset, frame.dt);
+        self.advance_showcase(scene, presentation.as_ref(), residency, workset, frame.dt);
         self.update_camera(scene, &engine.input, frame.dt);
 
         let winit_window = window
@@ -523,7 +525,7 @@ impl AppHandler for GaussianRevealGallery {
             true
         });
         if (actions.replay || profile_changed) && self.active_source.is_some() {
-            self.begin_replay(scene, workset);
+            self.begin_replay(scene, presentation.as_ref(), workset);
         }
         if actions.toggle_pause && matches!(self.phase, ShowcasePhase::Reveal { .. }) {
             self.paused = !self.paused;
@@ -835,6 +837,7 @@ impl GaussianRevealGallery {
         &mut self,
         scene: &mut Scene,
         assets: &AssetServer,
+        presentation: Option<&GaussianStreamingPresentationStats>,
         workset: Option<GaussianWorksetStats>,
     ) {
         let Some(pending) = self.pending_source.clone() else {
@@ -846,13 +849,16 @@ impl GaussianRevealGallery {
             } else {
                 SourceResidency::Resident
             };
-            let frame = match residency {
-                SourceResidency::Resident => derive_resident_showcase_frame(&asset),
+            let (frame, source_identity) = match residency {
+                SourceResidency::Resident => (derive_resident_showcase_frame(&asset), None),
                 SourceResidency::StreamedSog => {
                     let Some(snapshot) = assets.streamed_sog_snapshot(pending.handle) else {
                         return;
                     };
-                    derive_streamed_showcase_frame(&asset, snapshot.manifest())
+                    (
+                        derive_streamed_showcase_frame(&asset, snapshot.manifest()),
+                        Some(snapshot.source_identity()),
+                    )
                 }
             };
             let frame = match frame {
@@ -915,12 +921,19 @@ impl GaussianRevealGallery {
                 handle: pending.handle,
                 format: pending.format,
                 residency,
+                source_identity,
             });
             self.pending_source = None;
             self.source_label = pending.label;
             self.source_load_state = SourceLoadState::Idle;
+            let baseline_frame = match residency {
+                SourceResidency::Resident => workset.map(GaussianWorksetStats::submitted_frame),
+                SourceResidency::StreamedSog => {
+                    presentation.map(GaussianStreamingPresentationStats::submitted_frame)
+                }
+            };
             self.phase = ShowcasePhase::PrimingGpu {
-                baseline_frame: workset.map(GaussianWorksetStats::submitted_frame),
+                baseline_frame,
                 stable_frames: 0,
             };
             self.paused = false;
@@ -942,38 +955,47 @@ impl GaussianRevealGallery {
 
     fn gpu_ready_after(
         &self,
-        assets: &AssetServer,
         baseline_frame: Option<u64>,
+        presentation: Option<&GaussianStreamingPresentationStats>,
         residency: Option<GaussianResidencyStats>,
         workset: Option<GaussianWorksetStats>,
     ) -> bool {
-        let (Some(active), Some(residency), Some(workset)) =
-            (self.active_source, residency, workset)
-        else {
+        let Some(active) = self.active_source else {
             return false;
         };
-        let stream_ready = match active.residency {
-            SourceResidency::Resident => true,
-            SourceResidency::StreamedSog => assets
-                .streamed_sog_snapshot(active.handle)
-                .is_some_and(|snapshot| snapshot.coarse_ready()),
-        };
-        stream_ready
-            && residency.submitted_frame() == workset.submitted_frame()
-            && baseline_frame.is_none_or(|baseline| workset.submitted_frame() > baseline)
-            && residency.requested_units() > 0
-            && residency.resident_units() > 0
-            && residency.cache_miss_units() == 0
-            && residency.deferred_units() == 0
-            && workset.workset_count() > 0
-            && workset.candidate_splats() > 0
-            && workset.selected_splats() > 0
+        match active.residency {
+            SourceResidency::Resident => {
+                let (Some(residency), Some(workset)) = (residency, workset) else {
+                    return false;
+                };
+                residency.submitted_frame() == workset.submitted_frame()
+                    && baseline_frame.is_none_or(|baseline| workset.submitted_frame() > baseline)
+                    && residency.requested_units() > 0
+                    && residency.resident_units() > 0
+                    && residency.cache_miss_units() == 0
+                    && residency.deferred_units() == 0
+                    && workset.workset_count() > 0
+                    && workset.candidate_splats() > 0
+                    && workset.selected_splats() > 0
+            }
+            SourceResidency::StreamedSog => presentation.is_some_and(|presentation| {
+                baseline_frame.is_none_or(|baseline| presentation.submitted_frame() > baseline)
+                    && presentation.sources().iter().any(|source| {
+                        source.handle() == active.handle
+                            && active.source_identity == Some(source.source_identity())
+                            && source.kind() == GaussianStreamingSourceKind::StreamedSog
+                            && source.draw_submitted_region_instances() > 0
+                            && source.submitted_selected_splats() > 0
+                            && source.lod_settled()
+                    })
+            }),
+        }
     }
 
     fn advance_showcase(
         &mut self,
         scene: &mut Scene,
-        assets: &AssetServer,
+        presentation: Option<&GaussianStreamingPresentationStats>,
         residency: Option<GaussianResidencyStats>,
         workset: Option<GaussianWorksetStats>,
         dt: f32,
@@ -987,7 +1009,7 @@ impl GaussianRevealGallery {
                 baseline_frame,
                 stable_frames,
             } => {
-                if self.gpu_ready_after(assets, baseline_frame, residency, workset) {
+                if self.gpu_ready_after(baseline_frame, presentation, residency, workset) {
                     let stable_frames = stable_frames.saturating_add(1);
                     if stable_frames >= GPU_STABLE_FRAMES {
                         self.start_reveal(scene);
@@ -1052,7 +1074,12 @@ impl GaussianRevealGallery {
         self.paused = false;
     }
 
-    fn begin_replay(&mut self, scene: &mut Scene, workset: Option<GaussianWorksetStats>) {
+    fn begin_replay(
+        &mut self,
+        scene: &mut Scene,
+        presentation: Option<&GaussianStreamingPresentationStats>,
+        workset: Option<GaussianWorksetStats>,
+    ) {
         let (Some(node), Some(active)) = (self.cloud_node, self.active_source) else {
             return;
         };
@@ -1062,8 +1089,14 @@ impl GaussianRevealGallery {
         };
         scene.set_gaussian_lod_constraint(node, constraint);
         self.apply_reveal(scene, 0.0);
+        let baseline_frame = match active.residency {
+            SourceResidency::Resident => workset.map(GaussianWorksetStats::submitted_frame),
+            SourceResidency::StreamedSog => {
+                presentation.map(GaussianStreamingPresentationStats::submitted_frame)
+            }
+        };
         self.phase = ShowcasePhase::Replay {
-            baseline_frame: workset.map(GaussianWorksetStats::submitted_frame),
+            baseline_frame,
             stable_frames: 0,
         };
         self.paused = false;

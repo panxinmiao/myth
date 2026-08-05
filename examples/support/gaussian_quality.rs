@@ -22,8 +22,9 @@ use myth::renderer::graph::core::{
 };
 use myth::{
     GaussianAppearanceEncoding, GaussianAsset, GaussianCompositingDomain, GaussianPageEncoding,
-    GaussianRegionId, GaussianRepresentationId, GaussianStreamPageId, MgsRegionDemand,
-    MythGaussianStreamSnapshot,
+    GaussianRepresentationId, GaussianStreamPageId, GaussianStreamingPresentationStats,
+    GaussianStreamingRegionKey, GaussianStreamingSourceKind, MythGaussianStreamDemandState,
+    MythGaussianStreamRepresentationDemand, MythGaussianStreamSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -299,7 +300,7 @@ struct QualityMgsObservations {
     selected_representation_ids: Vec<u32>,
     selected_page_ids: Vec<u32>,
     logical_splats: u64,
-    demand_epoch: u64,
+    live_demands: u32,
     cache_revision: u64,
 }
 
@@ -311,12 +312,18 @@ struct QualityMgsAdaptiveSelection {
 
 struct QualityMgsSelection {
     requested_representation_level: u32,
-    demands: Vec<MgsRegionDemand>,
+    demands: Vec<GaussianRepresentationId>,
     adaptive_selections: Vec<QualityMgsAdaptiveSelection>,
+    region_selections: Vec<QualityMgsAdaptiveSelection>,
     always_resident_representations: Vec<GaussianRepresentationId>,
     selected_representation_ids: Vec<u32>,
     selected_page_ids: Vec<u32>,
     logical_splats: u64,
+}
+
+struct QualityMgsPin {
+    snapshot: MythGaussianStreamSnapshot,
+    _demands: Vec<MythGaussianStreamRepresentationDemand>,
 }
 
 struct HdrReadbackTarget {
@@ -633,16 +640,13 @@ pub(super) fn run() -> myth::Result<()> {
         .transpose()?;
 
     let mut telemetry = ProbeTelemetry::default();
-    if let Some(selection) = &mgs_selection {
-        pin_mgs_selection(
+    let mut capture_mgs_pin = if let Some(selection) = &mgs_selection {
+        Some(pin_mgs_selection(
             &engine.assets,
             handle,
             selection,
-            mgs_runtime
-                .as_ref()
-                .expect("MGS selection requires its I/O runtime"),
             timeout,
-        )?;
+        )?)
     } else {
         wait_for_probe_settle(
             &mut engine,
@@ -654,19 +658,9 @@ pub(super) fn run() -> myth::Result<()> {
             1,
             &mut telemetry,
         )?;
-    }
+        None
+    };
     for _ in 0..fixture.frame.warmup_frames {
-        if let Some(selection) = &mgs_selection {
-            pin_mgs_selection(
-                &engine.assets,
-                handle,
-                selection,
-                mgs_runtime
-                    .as_ref()
-                    .expect("MGS selection requires its I/O runtime"),
-                timeout,
-            )?;
-        }
         super::drive_probe_frame(&mut engine, camera, camera_position, camera_target)?;
     }
 
@@ -691,19 +685,14 @@ pub(super) fn run() -> myth::Result<()> {
             );
     }
     engine.update(1.0 / 60.0);
-    let capture_mgs_snapshot = if let Some(selection) = &mgs_selection {
-        Some(pin_mgs_selection(
+    if let Some(selection) = &mgs_selection {
+        capture_mgs_pin = Some(pin_mgs_selection(
             &engine.assets,
             handle,
             selection,
-            mgs_runtime
-                .as_ref()
-                .expect("MGS selection requires its I/O runtime"),
             timeout,
-        )?)
-    } else {
-        None
-    };
+        )?);
+    }
 
     let device = engine
         .renderer
@@ -760,26 +749,23 @@ pub(super) fn run() -> myth::Result<()> {
         .device()
         .ok_or_else(|| quality_error("quality renderer disappeared after submission"))?;
     let pixels = target.read_tightly_packed(device, timeout)?;
+    if let Some(selection) = &mgs_selection {
+        let pin = capture_mgs_pin
+            .as_ref()
+            .ok_or_else(|| quality_error("MGS capture lost its explicitly pinned stream state"))?;
+        let presentation = engine
+            .renderer
+            .gaussian_streaming_presentation_stats()
+            .ok_or_else(|| quality_error("MGS capture produced no presentation telemetry"))?;
+        validate_mgs_presentation(selection, &pin.snapshot, &presentation, handle, cloud_node)?;
+    }
     let mgs_observations = mgs_selection
         .as_ref()
         .map(|selection| {
-            // The normal renderer is still allowed to issue its camera-driven
-            // next demand while composing the benchmark frame. The composer
-            // captured the explicitly pinned snapshot above; repin afterward
-            // so the recorded terminal state is exact and settled as well.
-            pin_mgs_selection(
-                &engine.assets,
-                handle,
-                selection,
-                mgs_runtime
-                    .as_ref()
-                    .expect("MGS selection requires its I/O runtime"),
-                timeout,
-            )?;
-            let captured = capture_mgs_snapshot.as_ref().ok_or_else(|| {
+            let captured = capture_mgs_pin.as_ref().ok_or_else(|| {
                 quality_error("MGS capture lost its explicitly pinned stream snapshot")
             })?;
-            Ok::<_, myth::errors::Error>(mgs_observations(selection, captured))
+            Ok::<_, myth::errors::Error>(mgs_observations(selection, &captured.snapshot))
         })
         .transpose()?;
     let workset = engine
@@ -1310,6 +1296,7 @@ fn prepare_mgs_selection(
     let manifest = snapshot.manifest();
     let mut demands = Vec::new();
     let mut adaptive_selections = Vec::new();
+    let mut region_selections = Vec::new();
     let mut always_resident_representations = Vec::new();
     let mut selected_representations = BTreeSet::new();
     let mut selected_pages = BTreeSet::new();
@@ -1318,7 +1305,6 @@ fn prepare_mgs_selection(
     for (region_index, region) in manifest.regions().iter().enumerate() {
         let region_index = u32::try_from(region_index)
             .map_err(|_| quality_error("MGS quality fixture Region index exceeds u32"))?;
-        let region_id = GaussianRegionId::new(region_index);
         let representation = match region.selection() {
             GaussianRegionSelection::AlwaysResident { representation } => {
                 always_resident_representations.push(*representation);
@@ -1340,7 +1326,7 @@ fn prepare_mgs_selection(
                         "MGS adaptive Region {region_index} has more than one Representation at requested level {requested_level}"
                     )));
                 }
-                demands.push(MgsRegionDemand::new(region_id, representation));
+                demands.push(representation);
                 adaptive_selections.push(QualityMgsAdaptiveSelection {
                     region_id: region_index,
                     representation_id: representation.index(),
@@ -1348,6 +1334,10 @@ fn prepare_mgs_selection(
                 representation
             }
         };
+        region_selections.push(QualityMgsAdaptiveSelection {
+            region_id: region_index,
+            representation_id: representation.index(),
+        });
 
         let descriptor = manifest.representation(representation).ok_or_else(|| {
             quality_error(format!(
@@ -1387,25 +1377,11 @@ fn prepare_mgs_selection(
             }
         }
     }
-    let snapshot_always = snapshot.always_resident();
-    if snapshot_always != always_resident_representations {
-        return Err(quality_error(format!(
-            "MGS bootstrap always-resident selection differs from its manifest: expected {:?}, got {:?}",
-            always_resident_representations
-                .iter()
-                .map(|id| id.index())
-                .collect::<Vec<_>>(),
-            snapshot_always
-                .iter()
-                .map(|id| id.index())
-                .collect::<Vec<_>>()
-        )));
-    }
-
     Ok(QualityMgsSelection {
         requested_representation_level: requested_level,
         demands,
         adaptive_selections,
+        region_selections,
         always_resident_representations,
         selected_representation_ids: selected_representations.into_iter().collect(),
         selected_page_ids: selected_pages.into_iter().collect(),
@@ -1417,158 +1393,73 @@ fn pin_mgs_selection(
     assets: &AssetServer,
     handle: myth::GaussianAssetHandle,
     selection: &QualityMgsSelection,
-    runtime: &tokio::runtime::Runtime,
     timeout: Duration,
-) -> myth::Result<MythGaussianStreamSnapshot> {
+) -> myth::Result<QualityMgsPin> {
+    let demands = selection
+        .demands
+        .iter()
+        .copied()
+        .map(|representation| {
+            assets
+                .request_myth_gaussian_stream_representation(handle, representation)
+                .map_err(|error| {
+                    quality_error(format!(
+                        "MGS quality Representation {} demand failed: {error}",
+                        representation.index()
+                    ))
+                })
+        })
+        .collect::<myth::Result<Vec<_>>>()?;
     let started = Instant::now();
-    if selection.demands.is_empty() {
-        loop {
-            let snapshot = assets
-                .myth_gaussian_stream_snapshot(handle)
-                .ok_or_else(|| {
-                    quality_error("static MGS quality stream snapshot disappeared before capture")
-                })?;
-            let pages_ready = selection.selected_page_ids.iter().all(|page_id| {
-                snapshot
-                    .ready_pages()
-                    .binary_search(&GaussianStreamPageId::new(*page_id))
-                    .is_ok()
-            });
-            if snapshot.is_settled()
-                && snapshot.active_adaptive().is_empty()
-                && snapshot.always_resident() == selection.always_resident_representations
-                && pages_ready
-            {
-                return Ok(snapshot);
-            }
-            if snapshot.is_settled() {
-                return Err(quality_error(format!(
-                    "static MGS quality stream settled to the wrong bootstrap selection: \
-                     expected Representations {:?} and Pages {:?}, got Representations {:?} and \
-                     Pages {:?}",
-                    selection
-                        .always_resident_representations
-                        .iter()
-                        .map(|id| id.index())
-                        .collect::<Vec<_>>(),
-                    selection.selected_page_ids,
-                    snapshot
-                        .always_resident()
-                        .iter()
-                        .map(|id| id.index())
-                        .collect::<Vec<_>>(),
-                    snapshot
-                        .ready_pages()
-                        .iter()
-                        .map(|id| id.index())
-                        .collect::<Vec<_>>()
-                )));
-            }
-            if started.elapsed() >= timeout {
-                return Err(quality_error(format!(
-                    "static MGS quality bootstrap did not settle within {:.1}s",
-                    timeout.as_secs_f64()
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
     loop {
-        let before = assets
-            .myth_gaussian_stream_snapshot(handle)
-            .ok_or_else(|| quality_error("MGS quality stream snapshot disappeared before pin"))?;
-        let epoch = before
-            .latest_requested_epoch()
-            .max(before.demand_epoch())
-            .checked_add(1)
-            .ok_or_else(|| quality_error("MGS quality demand epoch overflowed u64"))?;
-        let accepted = runtime
-            .block_on(assets.submit_myth_gaussian_stream_demands(handle, epoch, &selection.demands))
-            .map_err(|error| quality_error(format!("MGS quality demand failed: {error}")))?;
-        if accepted {
-            let staged = assets
-                .myth_gaussian_stream_snapshot(handle)
-                .ok_or_else(|| {
-                    quality_error("MGS quality stream snapshot disappeared before pin publication")
-                })?;
-            if staged.target_cpu_ready() {
-                let token = staged.target_token().ok_or_else(|| {
-                    quality_error("CPU-ready MGS quality target has no publication token")
-                })?;
-                let published = assets
-                    .force_myth_gaussian_stream_cpu_target_for_validation(token)
-                    .map_err(|error| {
-                        quality_error(format!("MGS quality pin publication failed: {error}"))
-                    })?;
-                if !published {
-                    return Err(quality_error(
-                        "MGS quality pin target was superseded before publication",
-                    ));
-                }
-            }
+        if let Some(failed) = demands
+            .iter()
+            .find(|demand| demand.state() == MythGaussianStreamDemandState::Failed)
+        {
+            return Err(quality_error(format!(
+                "MGS quality Representation {} demand failed during decode",
+                failed.representation().index()
+            )));
         }
         let snapshot = assets
             .myth_gaussian_stream_snapshot(handle)
-            .ok_or_else(|| quality_error("MGS quality stream snapshot disappeared after pin"))?;
-
-        if accepted
-            && snapshot.demand_epoch() == epoch
-            && snapshot.latest_requested_epoch() == epoch
-            && snapshot.is_settled()
-            && snapshot.active_adaptive()
-                == selection
-                    .demands
-                    .iter()
-                    .map(|demand| (demand.region(), demand.representation()))
-                    .collect::<Vec<_>>()
-            && selection.selected_page_ids.iter().all(|page_id| {
-                snapshot
-                    .ready_pages()
-                    .binary_search(&GaussianStreamPageId::new(*page_id))
-                    .is_ok()
-            })
-        {
-            return Ok(snapshot);
+            .ok_or_else(|| {
+                quality_error("MGS quality stream snapshot disappeared while pinning")
+            })?;
+        let cpu_ready = demands
+            .iter()
+            .all(|demand| demand.state() == MythGaussianStreamDemandState::CpuReady);
+        let pages_ready = selection.selected_page_ids.iter().all(|page_id| {
+            snapshot
+                .ready_pages()
+                .binary_search(&GaussianStreamPageId::new(*page_id))
+                .is_ok()
+        });
+        if cpu_ready && pages_ready {
+            return Ok(QualityMgsPin {
+                snapshot,
+                _demands: demands,
+            });
         }
-
-        if accepted && snapshot.latest_requested_epoch() == epoch && snapshot.is_settled() {
+        if started.elapsed() >= timeout {
+            let demand_states = demands
+                .iter()
+                .map(|demand| (demand.representation().index(), demand.state()))
+                .collect::<Vec<_>>();
             return Err(quality_error(format!(
-                "MGS quality pin settled to the wrong selection at epoch {epoch}: expected {:?}, got {:?}, ready Pages {:?}",
-                selection
-                    .adaptive_selections
-                    .iter()
-                    .map(|value| (value.region_id, value.representation_id))
-                    .collect::<Vec<_>>(),
-                snapshot
-                    .active_adaptive()
-                    .iter()
-                    .map(|(region, representation)| (region.index(), representation.index()))
-                    .collect::<Vec<_>>(),
+                "MGS quality selection did not become CPU-ready within {:.1}s; demands={demand_states:?}, ready Pages {:?}, work={:?}",
+                timeout.as_secs_f64(),
                 snapshot
                     .ready_pages()
                     .iter()
                     .map(|page| page.index())
-                    .collect::<Vec<_>>()
-            )));
-        }
-        if started.elapsed() >= timeout {
-            return Err(quality_error(format!(
-                "MGS quality selection did not pin and settle within {:.1}s; latest epoch {}, published epoch {}, pending={}, active={:?}",
-                timeout.as_secs_f64(),
-                snapshot.latest_requested_epoch(),
-                snapshot.demand_epoch(),
-                snapshot.has_pending_work(),
-                snapshot
-                    .active_adaptive()
-                    .iter()
-                    .map(|(region, representation)| (region.index(), representation.index()))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>(),
+                snapshot.work_state(),
             )));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-
 fn mgs_observations(
     selection: &QualityMgsSelection,
     snapshot: &MythGaussianStreamSnapshot,
@@ -1584,9 +1475,66 @@ fn mgs_observations(
         selected_representation_ids: selection.selected_representation_ids.clone(),
         selected_page_ids: selection.selected_page_ids.clone(),
         logical_splats: selection.logical_splats,
-        demand_epoch: snapshot.demand_epoch(),
+        live_demands: snapshot.live_demands(),
         cache_revision: snapshot.cache_revision(),
     }
+}
+
+fn validate_mgs_presentation(
+    selection: &QualityMgsSelection,
+    snapshot: &MythGaussianStreamSnapshot,
+    presentation: &GaussianStreamingPresentationStats,
+    handle: myth::GaussianAssetHandle,
+    instance: NodeHandle,
+) -> myth::Result<()> {
+    let source_index = presentation
+        .sources()
+        .iter()
+        .position(|source| {
+            source.kind() == GaussianStreamingSourceKind::MythGaussianStream
+                && source.handle() == handle
+                && source.source_identity() == snapshot.source_identity()
+        })
+        .and_then(|index| u32::try_from(index).ok())
+        .ok_or_else(|| quality_error("MGS quality capture has no submitted presentation source"))?;
+
+    for expected in &selection.region_selections {
+        let region = presentation
+            .regions()
+            .iter()
+            .copied()
+            .find(|region| {
+                region.source_index() == source_index
+                    && region.instance() == instance
+                    && region.region() == GaussianStreamingRegionKey::Spatial(expected.region_id)
+            })
+            .ok_or_else(|| {
+                quality_error(format!(
+                    "MGS quality capture has no submitted Region {}",
+                    expected.region_id
+                ))
+            })?;
+        let active = region
+            .active()
+            .map(myth::GaussianStreamingRepresentationKey::index);
+        let desired = region
+            .desired()
+            .map(myth::GaussianStreamingRepresentationKey::index);
+        if active != Some(expected.representation_id)
+            || desired != Some(expected.representation_id)
+            || !region.lod_settled()
+            || !region.draw_submitted()
+        {
+            return Err(quality_error(format!(
+                "MGS quality Region {} did not submit the exact requested Representation {}: active={active:?}, desired={desired:?}, phase={:?}, draw_submitted={}",
+                expected.region_id,
+                expected.representation_id,
+                region.phase(),
+                region.draw_submitted(),
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_mgs_workset(

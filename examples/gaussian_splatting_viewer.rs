@@ -265,11 +265,175 @@ fn gaussian_asset_capability_summary(
     let format = source_filename(display_name)
         .rsplit('.')
         .next()
-        .map(str::to_ascii_uppercase)
-        .unwrap_or_else(|| "STATIC".to_string());
+        .map_or_else(|| "STATIC".to_string(), str::to_ascii_uppercase);
     GaussianAssetCapabilitySummary {
         label: format!("Static {format} · full-source candidates"),
         detail: "The static source is sampled as one reference domain; camera culling happens later on the GPU.",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamingGpuPresentationPhase {
+    AwaitingDemand,
+    AwaitingFirstDraw,
+    Recovering,
+    Refining,
+    LodSettled,
+}
+
+impl StreamingGpuPresentationPhase {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::AwaitingDemand => "waiting for a visible Region demand",
+            Self::AwaitingFirstDraw => "GPU first draw pending",
+            Self::Recovering => "Recovering",
+            Self::Refining => "Refining",
+            Self::LodSettled => "LOD settled",
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::AwaitingDemand => "awaiting-demand",
+            Self::AwaitingFirstDraw => "awaiting-first-draw",
+            Self::Recovering => "recovering",
+            Self::Refining => "refining",
+            Self::LodSettled => "lod-settled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StreamingPresentationTelemetry {
+    presentation_submitted_frame: Option<u64>,
+    demanded_regions: u32,
+    cpu_ready_regions: u32,
+    gpu_resident_regions: u32,
+    draw_submitted_regions: u32,
+    submitted_selected_splats: u64,
+    first_draw_submitted_frame: Option<u64>,
+    phase: StreamingGpuPresentationPhase,
+}
+
+impl StreamingPresentationTelemetry {
+    const fn recovering(self) -> bool {
+        matches!(self.phase, StreamingGpuPresentationPhase::Recovering)
+    }
+
+    const fn refining(self) -> bool {
+        matches!(self.phase, StreamingGpuPresentationPhase::Refining)
+    }
+
+    const fn lod_settled(self) -> bool {
+        matches!(self.phase, StreamingGpuPresentationPhase::LodSettled)
+    }
+}
+
+fn streaming_presentation_telemetry(
+    handle: GaussianAssetHandle,
+    source_identity: u64,
+    kind: myth::GaussianStreamingSourceKind,
+    presentation: Option<&myth::GaussianStreamingPresentationStats>,
+) -> StreamingPresentationTelemetry {
+    let source = presentation.and_then(|presentation| {
+        presentation.sources().iter().copied().find(|source| {
+            source.kind() == kind
+                && source.handle() == handle
+                && source.source_identity() == source_identity
+        })
+    });
+    let first_draw_submitted_frame =
+        source.and_then(myth::GaussianStreamingSourceStats::first_draw_submitted_frame);
+    let recovering = source.is_some_and(|source| {
+        let presentation = presentation.expect("matched streaming source lost its snapshot");
+        let start = source.region_start() as usize;
+        let end = start.saturating_add(source.region_count() as usize);
+        presentation
+            .regions()
+            .get(start..end)
+            .is_some_and(|regions| regions.iter().any(|region| region.recovering()))
+    });
+    let phase = match source {
+        None => StreamingGpuPresentationPhase::AwaitingDemand,
+        Some(source) if source.demanded_region_instances() == 0 => {
+            StreamingGpuPresentationPhase::AwaitingDemand
+        }
+        Some(_) if recovering => StreamingGpuPresentationPhase::Recovering,
+        Some(_) if first_draw_submitted_frame.is_none() => {
+            StreamingGpuPresentationPhase::AwaitingFirstDraw
+        }
+        // Renderer telemetry owns this decision (`active == desired` and the
+        // complete active closure was GPU-resident). In particular, an LOD0 or
+        // single-level source goes directly from first-draw pending to settled
+        // instead of being mislabeled as permanently refining.
+        Some(source) if source.lod_settled() => StreamingGpuPresentationPhase::LodSettled,
+        Some(_) => StreamingGpuPresentationPhase::Refining,
+    };
+
+    StreamingPresentationTelemetry {
+        presentation_submitted_frame: source.and_then(|_| {
+            presentation.map(myth::GaussianStreamingPresentationStats::submitted_frame)
+        }),
+        demanded_regions: source.map_or(
+            0,
+            myth::GaussianStreamingSourceStats::demanded_region_instances,
+        ),
+        cpu_ready_regions: source.map_or(
+            0,
+            myth::GaussianStreamingSourceStats::cpu_ready_region_instances,
+        ),
+        gpu_resident_regions: source.map_or(
+            0,
+            myth::GaussianStreamingSourceStats::gpu_resident_region_instances,
+        ),
+        draw_submitted_regions: source.map_or(
+            0,
+            myth::GaussianStreamingSourceStats::draw_submitted_region_instances,
+        ),
+        submitted_selected_splats: source.map_or(
+            0,
+            myth::GaussianStreamingSourceStats::submitted_selected_splats,
+        ),
+        first_draw_submitted_frame,
+        phase,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MgsViewerTelemetry {
+    live_demands: u32,
+    queued_demands: u32,
+    in_flight_demands: u32,
+    cpu_ready_demands: u32,
+    failed_demands: u32,
+    presentation: StreamingPresentationTelemetry,
+}
+
+impl MgsViewerTelemetry {
+    const fn cpu_demand_work(self) -> bool {
+        self.queued_demands != 0 || self.in_flight_demands != 0
+    }
+}
+
+fn mgs_viewer_telemetry(
+    handle: GaussianAssetHandle,
+    snapshot: &myth::MythGaussianStreamSnapshot,
+    presentation: Option<&myth::GaussianStreamingPresentationStats>,
+) -> MgsViewerTelemetry {
+    let work = snapshot.work_state();
+    MgsViewerTelemetry {
+        live_demands: work.live_demands(),
+        queued_demands: work.queued_demands(),
+        in_flight_demands: work.in_flight_demands(),
+        cpu_ready_demands: work.cpu_ready_demands(),
+        failed_demands: work.failed_demands(),
+        presentation: streaming_presentation_telemetry(
+            handle,
+            snapshot.source_identity(),
+            myth::GaussianStreamingSourceKind::MythGaussianStream,
+            presentation,
+        ),
     }
 }
 
@@ -643,7 +807,6 @@ struct WebStreamObservation {
     kind: WebStreamKind,
     transport: Option<&'static str>,
     cache_revision: u64,
-    coarse_ready: bool,
     requested: u64,
     queued: u64,
     loading: u64,
@@ -658,13 +821,21 @@ struct WebStreamObservation {
     full_response_evictions: Option<u64>,
     pending: bool,
     settled: bool,
-    active_generation: Option<u64>,
-    demand_epoch: Option<u64>,
-    latest_requested_epoch: Option<u64>,
-    target_epoch: Option<u64>,
-    target_generation: Option<u64>,
-    target_pages: Option<u64>,
-    target_cpu_ready: Option<bool>,
+    cpu_demand_work: bool,
+    live_demands: Option<u64>,
+    in_flight_demands: Option<u64>,
+    cpu_ready_demands: Option<u64>,
+    failed_demands: Option<u64>,
+    presentation_submitted_frame: Option<u64>,
+    demanded_regions: Option<u64>,
+    cpu_ready_regions: Option<u64>,
+    gpu_resident_regions: Option<u64>,
+    draw_submitted_regions: Option<u64>,
+    submitted_selected_splats: Option<u64>,
+    first_draw_submitted_frame: Option<u64>,
+    presentation_phase: Option<&'static str>,
+    refining: Option<bool>,
+    lod_settled: Option<bool>,
     range_requests: Option<u64>,
     range_fetch_wall_time_ns: Option<u64>,
     range_failures: Option<u64>,
@@ -690,7 +861,6 @@ impl WebStreamObservation {
         self.kind == other.kind
             && self.transport == other.transport
             && self.cache_revision == other.cache_revision
-            && self.coarse_ready == other.coarse_ready
             && self.requested == other.requested
             && self.queued == other.queued
             && self.loading == other.loading
@@ -705,10 +875,19 @@ impl WebStreamObservation {
             && self.full_response_evictions == other.full_response_evictions
             && self.pending == other.pending
             && self.settled == other.settled
-            && self.active_generation == other.active_generation
-            && self.target_generation == other.target_generation
-            && self.target_pages == other.target_pages
-            && self.target_cpu_ready == other.target_cpu_ready
+            && self.cpu_demand_work == other.cpu_demand_work
+            && self.live_demands == other.live_demands
+            && self.in_flight_demands == other.in_flight_demands
+            && self.cpu_ready_demands == other.cpu_ready_demands
+            && self.failed_demands == other.failed_demands
+            && self.demanded_regions == other.demanded_regions
+            && self.cpu_ready_regions == other.cpu_ready_regions
+            && self.gpu_resident_regions == other.gpu_resident_regions
+            && self.draw_submitted_regions == other.draw_submitted_regions
+            && self.first_draw_submitted_frame == other.first_draw_submitted_frame
+            && self.presentation_phase == other.presentation_phase
+            && self.refining == other.refining
+            && self.lod_settled == other.lod_settled
             && self.range_requests == other.range_requests
             && self.range_fetch_wall_time_ns == other.range_fetch_wall_time_ns
             && self.range_failures == other.range_failures
@@ -1222,6 +1401,7 @@ impl AppHandler for GaussianSplattingDemo {
             engine.renderer.gaussian_residency_stats(),
             engine.renderer.gaussian_workset_stats(),
         );
+        let gaussian_presentation_stats = engine.renderer.gaussian_streaming_presentation_stats();
         #[cfg(feature = "rdg_bench_support")]
         let visible_workset_stats = engine.renderer.gaussian_visible_workset_stats();
         #[cfg(not(feature = "rdg_bench_support"))]
@@ -1254,7 +1434,7 @@ impl AppHandler for GaussianSplattingDemo {
         #[cfg(target_arch = "wasm32")]
         {
             let cloud = scene.gaussian_asset(self.cloud_node);
-            self.log_web_stream_state(cloud, &engine.assets);
+            self.log_web_stream_state(cloud, &engine.assets, gaussian_presentation_stats.as_ref());
             self.log_web_gpu_state(cloud, web_gpu_stats.0, web_gpu_stats.1, web_adapter_info);
         }
         if self.navigation_invalidated {
@@ -1750,6 +1930,7 @@ impl AppHandler for GaussianSplattingDemo {
             engine.renderer.settings(),
             gaussian_gpu_stats.0,
             gaussian_gpu_stats.1,
+            gaussian_presentation_stats.as_ref(),
             visible_workset_stats,
             visible_recorder_health,
             camera_snapshot,
@@ -2034,7 +2215,12 @@ impl GaussianSplattingDemo {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn log_web_stream_state(&mut self, handle: Option<GaussianAssetHandle>, assets: &AssetServer) {
+    fn log_web_stream_state(
+        &mut self,
+        handle: Option<GaussianAssetHandle>,
+        assets: &AssetServer,
+        presentation: Option<&myth::GaussianStreamingPresentationStats>,
+    ) {
         if self.web_stream_handle != handle {
             self.web_stream_handle = handle;
             self.web_stream_observation = None;
@@ -2045,12 +2231,16 @@ impl GaussianSplattingDemo {
         let observation = if let Some(snapshot) = assets.streamed_sog_snapshot(handle) {
             let stats = snapshot.stats();
             let pending = stats.queued != 0 || stats.loading != 0;
-            let settled = snapshot.coarse_ready() && !pending && stats.failed == 0;
+            let gpu = streaming_presentation_telemetry(
+                handle,
+                snapshot.source_identity(),
+                myth::GaussianStreamingSourceKind::StreamedSog,
+                presentation,
+            );
             WebStreamObservation {
                 kind: WebStreamKind::PlayCanvas,
                 transport: None,
                 cache_revision: snapshot.cache_revision(),
-                coarse_ready: snapshot.coarse_ready(),
                 requested: u64::from(stats.requested),
                 queued: u64::from(stats.queued),
                 loading: u64::from(stats.loading),
@@ -2064,14 +2254,22 @@ impl GaussianSplattingDemo {
                 full_response_cache_bytes: None,
                 full_response_evictions: None,
                 pending,
-                settled,
-                active_generation: None,
-                demand_epoch: None,
-                latest_requested_epoch: None,
-                target_epoch: None,
-                target_generation: None,
-                target_pages: None,
-                target_cpu_ready: None,
+                settled: gpu.lod_settled(),
+                cpu_demand_work: pending,
+                live_demands: None,
+                in_flight_demands: None,
+                cpu_ready_demands: None,
+                failed_demands: None,
+                presentation_submitted_frame: gpu.presentation_submitted_frame,
+                demanded_regions: Some(u64::from(gpu.demanded_regions)),
+                cpu_ready_regions: Some(u64::from(gpu.cpu_ready_regions)),
+                gpu_resident_regions: Some(u64::from(gpu.gpu_resident_regions)),
+                draw_submitted_regions: Some(u64::from(gpu.draw_submitted_regions)),
+                submitted_selected_splats: Some(gpu.submitted_selected_splats),
+                first_draw_submitted_frame: gpu.first_draw_submitted_frame,
+                presentation_phase: Some(gpu.phase.as_str()),
+                refining: Some(gpu.refining()),
+                lod_settled: Some(gpu.lod_settled()),
                 range_requests: None,
                 range_fetch_wall_time_ns: None,
                 range_failures: None,
@@ -2112,24 +2310,14 @@ impl GaussianSplattingDemo {
                     }
                 }
             }
-            let has_adaptive_regions =
-                snapshot.manifest().regions().len() > snapshot.always_resident().len();
-            // The bootstrap snapshot may contain only an always-resident environment.
-            // An adaptive stream becomes useful only after its first camera demand
-            // publishes a complete region selection.
-            let coarse_ready = !snapshot.ready_pages().is_empty()
-                && (!has_adaptive_regions || !snapshot.active_adaptive().is_empty());
             let failed = stats
                 .range_failures
                 .saturating_add(stats.resource_failures)
                 .saturating_add(stats.hash_failures)
                 .saturating_add(stats.decompression_failures)
                 .saturating_add(stats.decode_failures);
-            let pending = snapshot.has_pending_work();
-            // Failure counters are lifetime telemetry: a later demand can retry
-            // successfully, while a currently failed latest epoch remains
-            // observably unsettled in the runtime work state.
-            let settled = coarse_ready && snapshot.is_settled();
+            let telemetry = mgs_viewer_telemetry(handle, &snapshot, presentation);
+            let pending = telemetry.cpu_demand_work();
             WebStreamObservation {
                 kind: WebStreamKind::Mgs,
                 transport: Some(match snapshot.transport() {
@@ -2137,10 +2325,9 @@ impl GaussianSplattingDemo {
                     myth::MythGaussianStreamTransportKind::Packed => "packed",
                 }),
                 cache_revision: snapshot.cache_revision(),
-                coarse_ready,
                 requested: stats.resource_fetches,
-                queued: u64::from(snapshot.queued_demands()),
-                loading: u64::from(pending),
+                queued: u64::from(telemetry.queued_demands),
+                loading: u64::from(telemetry.in_flight_demands),
                 ready: u64::try_from(snapshot.ready_pages().len()).unwrap_or(u64::MAX),
                 failed,
                 retries: 0,
@@ -2151,14 +2338,24 @@ impl GaussianSplattingDemo {
                 full_response_cache_bytes: Some(stats.full_response_cache_bytes),
                 full_response_evictions: Some(stats.full_response_evictions),
                 pending,
-                settled,
-                active_generation: Some(snapshot.active_generation()),
-                demand_epoch: Some(snapshot.demand_epoch()),
-                latest_requested_epoch: Some(snapshot.latest_requested_epoch()),
-                target_epoch: snapshot.target_epoch(),
-                target_generation: snapshot.target_generation(),
-                target_pages: Some(u64::from(snapshot.target_page_count())),
-                target_cpu_ready: Some(snapshot.target_cpu_ready()),
+                settled: telemetry.presentation.lod_settled(),
+                cpu_demand_work: pending,
+                live_demands: Some(u64::from(telemetry.live_demands)),
+                in_flight_demands: Some(u64::from(telemetry.in_flight_demands)),
+                cpu_ready_demands: Some(u64::from(telemetry.cpu_ready_demands)),
+                failed_demands: Some(u64::from(telemetry.failed_demands)),
+                presentation_submitted_frame: telemetry.presentation.presentation_submitted_frame,
+                demanded_regions: Some(u64::from(telemetry.presentation.demanded_regions)),
+                cpu_ready_regions: Some(u64::from(telemetry.presentation.cpu_ready_regions)),
+                gpu_resident_regions: Some(u64::from(telemetry.presentation.gpu_resident_regions)),
+                draw_submitted_regions: Some(u64::from(
+                    telemetry.presentation.draw_submitted_regions,
+                )),
+                submitted_selected_splats: Some(telemetry.presentation.submitted_selected_splats),
+                first_draw_submitted_frame: telemetry.presentation.first_draw_submitted_frame,
+                presentation_phase: Some(telemetry.presentation.phase.as_str()),
+                refining: Some(telemetry.presentation.refining()),
+                lod_settled: Some(telemetry.presentation.lod_settled()),
                 range_requests: Some(stats.range_requests),
                 range_fetch_wall_time_ns: Some(stats.range_fetch_wall_time_ns),
                 range_failures: Some(stats.range_failures),
@@ -2181,10 +2378,9 @@ impl GaussianSplattingDemo {
             return;
         };
         let previous = self.web_stream_observation.replace(observation);
-        // The renderer intentionally advances the MGS demand epoch every frame,
-        // even when the selected regions are unchanged. Keep the newest epoch
-        // available for the next material transition without spamming console
-        // telemetry for epoch-only updates.
+        // Submission frames and selected splat counts can advance every frame.
+        // `materially_matches` intentionally ignores those two raw counters and
+        // emits updates for lifecycle/readiness transitions instead.
         if previous.is_some_and(|value| observation.materially_matches(value)) {
             return;
         }
@@ -2205,48 +2401,83 @@ impl GaussianSplattingDemo {
             );
         }
         log::info!("GAUSSIAN_WEB_VIEWER {stream_stats}");
-        if observation.coarse_ready && !previous.is_some_and(|value| value.coarse_ready) {
+        if observation.cpu_demand_work && !previous.is_some_and(|value| value.cpu_demand_work) {
             let content = web_source_display(&self.web_content_source);
             log::info!(
                 "GAUSSIAN_WEB_VIEWER {}",
                 serde_json::json!({
                     "version": 1,
-                    "event": "coarse_ready",
+                    "event": "cpu_demand_work",
                     "content": content,
                     "stream_kind": observation.kind.as_str(),
                     "transport": observation.transport,
-                    "cache_revision": observation.cache_revision,
-                    "ready": observation.ready,
-                    "cache_bytes": observation.cache_bytes,
-                    "decoded_cache_bytes": observation.decoded_cache_bytes,
-                    "packed_metadata_bytes": observation.packed_metadata_bytes,
-                    "full_response_cache_bytes": observation.full_response_cache_bytes,
-                    "full_response_evictions": observation.full_response_evictions,
+                    "queued": observation.queued,
+                    "loading": observation.loading,
+                    "live_demands": observation.live_demands,
+                    "queued_demands": matches!(observation.kind, WebStreamKind::Mgs)
+                        .then_some(observation.queued),
+                    "in_flight_demands": observation.in_flight_demands,
+                    "cpu_ready_demands": observation.cpu_ready_demands,
+                    "failed_demands": observation.failed_demands,
                 })
             );
         }
-        if observation.settled && !previous.is_some_and(|value| value.settled) {
+        if let Some(first_draw) = observation.first_draw_submitted_frame
+            && !previous.is_some_and(|value| value.first_draw_submitted_frame == Some(first_draw))
+        {
             let content = web_source_display(&self.web_content_source);
             log::info!(
                 "GAUSSIAN_WEB_VIEWER {}",
                 serde_json::json!({
                     "version": 1,
-                    "event": "settled",
+                    "event": "gpu_first_draw",
                     "content": content,
                     "stream_kind": observation.kind.as_str(),
                     "transport": observation.transport,
-                    "cache_revision": observation.cache_revision,
-                    "ready": observation.ready,
-                    "failed": observation.failed,
-                    "cache_bytes": observation.cache_bytes,
-                    "decoded_cache_bytes": observation.decoded_cache_bytes,
-                    "packed_metadata_bytes": observation.packed_metadata_bytes,
-                    "full_response_cache_bytes": observation.full_response_cache_bytes,
-                    "full_response_evictions": observation.full_response_evictions,
-                    "pending": observation.pending,
-                    "active_generation": observation.active_generation,
-                    "demand_epoch": observation.demand_epoch,
-                    "latest_requested_epoch": observation.latest_requested_epoch,
+                    "first_draw_submitted_frame": first_draw,
+                    "presentation_submitted_frame": observation.presentation_submitted_frame,
+                    "draw_submitted_regions": observation.draw_submitted_regions,
+                    "submitted_selected_splats": observation.submitted_selected_splats,
+                })
+            );
+        }
+        if observation.refining == Some(true)
+            && !previous.is_some_and(|value| value.refining == Some(true))
+        {
+            let content = web_source_display(&self.web_content_source);
+            log::info!(
+                "GAUSSIAN_WEB_VIEWER {}",
+                serde_json::json!({
+                    "version": 1,
+                    "event": "refining",
+                    "content": content,
+                    "stream_kind": observation.kind.as_str(),
+                    "transport": observation.transport,
+                    "presentation_submitted_frame": observation.presentation_submitted_frame,
+                    "demanded_regions": observation.demanded_regions,
+                    "cpu_ready_regions": observation.cpu_ready_regions,
+                    "gpu_resident_regions": observation.gpu_resident_regions,
+                    "draw_submitted_regions": observation.draw_submitted_regions,
+                })
+            );
+        }
+        if observation.lod_settled == Some(true)
+            && !previous.is_some_and(|value| value.lod_settled == Some(true))
+        {
+            let content = web_source_display(&self.web_content_source);
+            log::info!(
+                "GAUSSIAN_WEB_VIEWER {}",
+                serde_json::json!({
+                    "version": 1,
+                    "event": "lod_settled",
+                    "content": content,
+                    "stream_kind": observation.kind.as_str(),
+                    "transport": observation.transport,
+                    "first_draw_submitted_frame": observation.first_draw_submitted_frame,
+                    "presentation_submitted_frame": observation.presentation_submitted_frame,
+                    "demanded_regions": observation.demanded_regions,
+                    "gpu_resident_regions": observation.gpu_resident_regions,
+                    "draw_submitted_regions": observation.draw_submitted_regions,
                 })
             );
         }
@@ -2301,7 +2532,7 @@ impl GaussianSplattingDemo {
             || workset.selected_splats() == 0
             || self
                 .web_stream_observation
-                .is_some_and(|observation| !observation.coarse_ready)
+                .is_some_and(|observation| observation.first_draw_submitted_frame.is_none())
         {
             return;
         }
@@ -3770,6 +4001,7 @@ impl GaussianSplattingDemo {
         renderer_settings: &RendererSettings,
         residency_stats: Option<GaussianResidencyStats>,
         workset_stats: Option<GaussianWorksetStats>,
+        presentation_stats: Option<&myth::GaussianStreamingPresentationStats>,
         visible_workset_stats: Option<GaussianWorksetStats>,
         visible_recorder_health: Option<(u64, u64)>,
         camera_snapshot: Option<CameraSnapshot>,
@@ -3842,41 +4074,55 @@ impl GaussianSplattingDemo {
                         "Frame time: collecting at least {FRAME_TIMING_MIN_SAMPLES} samples..."
                     ));
                 }
-                if let Some(snapshot) =
-                    assets.myth_gaussian_stream_snapshot(self.active_cloud)
-                {
+                if let Some(snapshot) = assets.myth_gaussian_stream_snapshot(self.active_cloud) {
                     let stats = snapshot.stats();
+                    let telemetry = mgs_viewer_telemetry(
+                        self.active_cloud,
+                        &snapshot,
+                        presentation_stats,
+                    );
                     ui.label(format!(
-                        "MGS: {} ready pages / {} MiB CPU cache / epoch {}",
+                        "MGS: {} ready pages / {} MiB CPU cache",
                         snapshot.ready_pages().len(),
                         bytes_to_mib(stats.cache_bytes),
-                        snapshot.demand_epoch(),
                     ));
-                    let lod_phase = if snapshot.is_settled() {
-                        "settled"
-                    } else if snapshot.target_cpu_ready() {
-                        "GPU prefetch"
-                    } else if snapshot.has_pending_work() {
-                        "transport / decode"
+                    let cpu_work = if telemetry.cpu_demand_work() {
+                        "working"
                     } else {
-                        "latest demand unresolved"
+                        "idle"
                     };
                     ui.label(format!(
-                        "LOD: {lod_phase} · {} active Regions → {} target Regions · {} target Pages",
-                        snapshot.active_adaptive().len(),
-                        snapshot.target_adaptive().len(),
-                        snapshot.target_page_count(),
+                        "CPU demand: {cpu_work} · {} live / {} queued / {} in-flight / {} ready / {} failed",
+                        telemetry.live_demands,
+                        telemetry.queued_demands,
+                        telemetry.in_flight_demands,
+                        telemetry.cpu_ready_demands,
+                        telemetry.failed_demands,
                     ));
-                    ui.weak(match snapshot.target_generation() {
-                        Some(generation) => format!(
-                            "Selection generation: {} → {generation}",
-                            snapshot.active_generation()
+                    ui.label(format!(
+                        "GPU presentation: {}",
+                        telemetry.presentation.phase.label()
+                    ));
+                    ui.label(format!(
+                        "Regions: {} demanded / {} CPU-ready / {} GPU-resident / {} drawn",
+                        telemetry.presentation.demanded_regions,
+                        telemetry.presentation.cpu_ready_regions,
+                        telemetry.presentation.gpu_resident_regions,
+                        telemetry.presentation.draw_submitted_regions,
+                    ));
+                    match telemetry.presentation.first_draw_submitted_frame {
+                        Some(first_draw) => ui.weak(format!(
+                            "First draw submitted at renderer frame {first_draw}; latest submitted view {} selected {} splats.",
+                            telemetry
+                                .presentation
+                                .presentation_submitted_frame
+                                .map_or_else(|| "n/a".to_string(), |frame| frame.to_string()),
+                            format_splat_count(telemetry.presentation.submitted_selected_splats),
+                        )),
+                        None => ui.weak(
+                            "The latest submitted presentation has not recorded a first draw for any currently demanded Region.",
                         ),
-                        None => format!(
-                            "Active selection generation: {}",
-                            snapshot.active_generation()
-                        ),
-                    });
+                    };
                     ui.label(format!(
                         "Decoded cache: {}",
                         format_byte_size(stats.decoded_cache_bytes),
@@ -3890,12 +4136,89 @@ impl GaussianSplattingDemo {
                         "Decoded / full-response evictions: {} / {}",
                         stats.evictions, stats.full_response_evictions,
                     ));
-                    if snapshot.active_adaptive().is_empty()
-                        && snapshot.manifest().regions().len()
-                            > snapshot.always_resident().len()
+                    if telemetry.cpu_demand_work()
+                        && telemetry.presentation.first_draw_submitted_frame.is_none()
                     {
                         ui.weak(
-                            "Progressive startup is preparing the first complete coarse selection; partial LOD Pages are never presented.",
+                            "CPU transport/decode is preparing immutable Representation demands; partial closures are never activated.",
+                        );
+                    } else if telemetry.presentation.recovering() {
+                        ui.weak(
+                            "Recovering: a complete resident fallback may remain visible while the renderer atomically restores an evicted closure.",
+                        );
+                    } else if telemetry.presentation.refining() {
+                        ui.weak(
+                            "Refining: a first draw is already submitted while one or more demanded Regions still differ from their desired GPU-resident LOD.",
+                        );
+                    } else if telemetry.presentation.lod_settled() {
+                        ui.weak(
+                            "LOD settled: every demanded Region has its desired Representation active and GPU-resident. Single-level/LOD0 sources settle here immediately after first draw.",
+                        );
+                    }
+                } else if let Some(snapshot) = assets.streamed_sog_snapshot(self.active_cloud) {
+                    let stats = snapshot.stats();
+                    let presentation = streaming_presentation_telemetry(
+                        self.active_cloud,
+                        snapshot.source_identity(),
+                        myth::GaussianStreamingSourceKind::StreamedSog,
+                        presentation_stats,
+                    );
+                    let cpu_transport_work = stats.queued != 0 || stats.loading != 0;
+                    ui.label(format!(
+                        "Streamed SOG: {} ready chunks / {} MiB CPU cache",
+                        stats.ready,
+                        bytes_to_mib(stats.cache_bytes),
+                    ));
+                    ui.label(format!(
+                        "CPU transport: {} · {} queued / {} loading / {} ready / {} failed",
+                        if cpu_transport_work { "working" } else { "idle" },
+                        stats.queued,
+                        stats.loading,
+                        stats.ready,
+                        stats.failed,
+                    ));
+                    ui.label(format!(
+                        "GPU presentation: {}",
+                        presentation.phase.label()
+                    ));
+                    ui.label(format!(
+                        "Regions: {} demanded / {} CPU-ready / {} GPU-resident / {} drawn",
+                        presentation.demanded_regions,
+                        presentation.cpu_ready_regions,
+                        presentation.gpu_resident_regions,
+                        presentation.draw_submitted_regions,
+                    ));
+                    match presentation.first_draw_submitted_frame {
+                        Some(first_draw) => ui.weak(format!(
+                            "First draw submitted at renderer frame {first_draw}; latest submitted view {} selected {} splats.",
+                            presentation
+                                .presentation_submitted_frame
+                                .map_or_else(|| "n/a".to_string(), |frame| frame.to_string()),
+                            format_splat_count(presentation.submitted_selected_splats),
+                        )),
+                        None => ui.weak(
+                            "The latest submitted presentation has not recorded a first draw for any currently demanded Region.",
+                        ),
+                    };
+                    ui.label(format!(
+                        "Transport requests / retries / evictions: {} / {} / {}",
+                        stats.requested, stats.retries, stats.evictions,
+                    ));
+                    if cpu_transport_work && presentation.first_draw_submitted_frame.is_none() {
+                        ui.weak(
+                            "CPU transport/decode is preparing visible SOG chunks for renderer submission.",
+                        );
+                    } else if presentation.recovering() {
+                        ui.weak(
+                            "Recovering: a complete resident fallback may remain visible while the renderer atomically restores an evicted closure.",
+                        );
+                    } else if presentation.refining() {
+                        ui.weak(
+                            "Refining: a first draw is already submitted while one or more demanded Regions still differ from their desired GPU-resident LOD.",
+                        );
+                    } else if presentation.lod_settled() {
+                        ui.weak(
+                            "LOD settled: every demanded Region has its desired Representation active and GPU-resident. Single-level sources settle here immediately after first draw.",
                         );
                     }
                 }
