@@ -45,6 +45,7 @@ use gaussian_reveal_showcase::{
 use gaussian_streamed_framing::derive_streamed_showcase_frame;
 
 const AUTO_ORBIT_RADIANS_PER_SECOND: f32 = 0.055;
+const STREAM_STATS_REFRESH_SECONDS: f32 = 0.2;
 
 fn render_pixels_per_point(engine: &Engine, window: &dyn Window) -> f32 {
     let logical_width = window.inner_size().x / window.scale_factor().max(f32::EPSILON);
@@ -298,6 +299,11 @@ struct GaussianLodStreamingDemo {
     tuning: RevealTuning,
     paused: bool,
     auto_orbit: bool,
+    cached_stream_stats: Option<(GaussianAssetHandle, StreamUiStats)>,
+    stream_stats_refresh_remaining: f32,
+    cached_residency_stats: Option<GaussianResidencyStats>,
+    cached_workset_stats: Option<GaussianWorksetStats>,
+    renderer_stats_refresh_remaining: f32,
 }
 
 impl AppHandler for GaussianLodStreamingDemo {
@@ -454,6 +460,11 @@ impl AppHandler for GaussianLodStreamingDemo {
             tuning: RevealTuning::default(),
             paused: false,
             auto_orbit: true,
+            cached_stream_stats: None,
+            stream_stats_refresh_remaining: 0.0,
+            cached_residency_stats: None,
+            cached_workset_stats: None,
+            renderer_stats_refresh_remaining: 0.0,
         }
     }
 
@@ -478,21 +489,31 @@ impl AppHandler for GaussianLodStreamingDemo {
         #[cfg(not(target_arch = "wasm32"))]
         self.handle_source_picker_events(&engine.assets);
 
-        let residency = engine.renderer.gaussian_residency_stats();
-        let workset = engine.renderer.gaussian_workset_stats();
-        let presentation = engine.renderer.gaussian_streaming_presentation_stats();
-        let stream_stats = self.stream_stats(&engine.assets);
+        // Presentation evidence is only part of source hand-off and the
+        // WaitingGpu/Replay state machine. Once the showcase reaches its
+        // steady Reveal/Complete path, do not acquire the renderer telemetry
+        // lock every frame merely to obtain an unused snapshot.
+        let presentation_required = self.pending_source.is_some()
+            || matches!(
+                self.phase,
+                ShowcasePhase::WaitingGpu { .. } | ShowcasePhase::Replay { .. }
+            );
+        let mut presentation = presentation_required
+            .then(|| engine.renderer.gaussian_streaming_presentation_stats())
+            .flatten();
         let shortcuts_enabled =
             !self.ui_visibility.is_visible() || !self.ui_pass.wants_keyboard_input();
         if shortcuts_enabled && engine.input.get_key_down(Key::H) {
             self.ui_visibility.toggle();
         }
+        let stream_stats = self.sample_stream_stats(&engine.assets, frame.dt);
+        let (residency, workset) = self.sample_renderer_stats(engine, frame.dt);
 
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
         };
 
-        let presentation_frame = presentation
+        let mut presentation_frame = presentation
             .as_ref()
             .map(GaussianStreamingPresentationStats::submitted_frame);
         self.poll_pending_source(scene, &engine.assets, presentation_frame);
@@ -518,6 +539,12 @@ impl AppHandler for GaussianLodStreamingDemo {
         if ((shortcuts_enabled && engine.input.get_key_down(Key::R)) || keyboard_profile_changed)
             && self.asset_framed
         {
+            if presentation.is_none() {
+                presentation = engine.renderer.gaussian_streaming_presentation_stats();
+                presentation_frame = presentation
+                    .as_ref()
+                    .map(GaussianStreamingPresentationStats::submitted_frame);
+            }
             self.begin_replay(scene, presentation_frame);
         }
         if shortcuts_enabled
@@ -551,6 +578,13 @@ impl AppHandler for GaussianLodStreamingDemo {
             true
         });
         if (actions.replay || ui_profile_changed) && self.asset_framed {
+            if presentation_frame.is_none() {
+                presentation_frame = engine
+                    .renderer
+                    .gaussian_streaming_presentation_stats()
+                    .as_ref()
+                    .map(GaussianStreamingPresentationStats::submitted_frame);
+            }
             self.begin_replay(scene, presentation_frame);
         }
         if actions.toggle_pause && matches!(self.phase, ShowcasePhase::Reveal { .. }) {
@@ -757,10 +791,61 @@ impl GaussianLodStreamingDemo {
         }
     }
 
-    fn stream_stats(&self, assets: &AssetServer) -> Option<StreamUiStats> {
+    fn sample_stream_stats(&mut self, assets: &AssetServer, dt: f32) -> Option<StreamUiStats> {
         let handle = self
             .asset_handle
-            .or_else(|| self.pending_source.as_ref().map(|pending| pending.handle))?;
+            .or_else(|| self.pending_source.as_ref().map(|pending| pending.handle));
+        let Some(handle) = handle else {
+            self.cached_stream_stats = None;
+            self.stream_stats_refresh_remaining = 0.0;
+            return None;
+        };
+        let source_changed = self
+            .cached_stream_stats
+            .as_ref()
+            .is_none_or(|(cached_handle, _)| *cached_handle != handle);
+        let telemetry_is_observed = self.ui_visibility.is_visible()
+            || self.pending_source.is_some()
+            || matches!(
+                self.phase,
+                ShowcasePhase::Loading
+                    | ShowcasePhase::WaitingGpu { .. }
+                    | ShowcasePhase::Replay { .. }
+            );
+        self.stream_stats_refresh_remaining =
+            (self.stream_stats_refresh_remaining - dt.max(0.0)).max(0.0);
+        if source_changed
+            || (telemetry_is_observed && self.stream_stats_refresh_remaining <= f32::EPSILON)
+        {
+            self.cached_stream_stats =
+                Self::read_stream_stats(assets, handle).map(|stats| (handle, stats));
+            self.stream_stats_refresh_remaining = STREAM_STATS_REFRESH_SECONDS;
+        }
+        self.cached_stream_stats
+            .filter(|(cached_handle, _)| *cached_handle == handle)
+            .map(|(_, stats)| stats)
+    }
+
+    fn sample_renderer_stats(
+        &mut self,
+        engine: &Engine,
+        dt: f32,
+    ) -> (Option<GaussianResidencyStats>, Option<GaussianWorksetStats>) {
+        self.renderer_stats_refresh_remaining =
+            (self.renderer_stats_refresh_remaining - dt.max(0.0)).max(0.0);
+        if self.ui_visibility.is_visible() && self.renderer_stats_refresh_remaining <= f32::EPSILON
+        {
+            self.cached_residency_stats = engine.renderer.gaussian_residency_stats();
+            self.cached_workset_stats = engine.renderer.gaussian_workset_stats();
+            self.renderer_stats_refresh_remaining = STREAM_STATS_REFRESH_SECONDS;
+        }
+        (self.cached_residency_stats, self.cached_workset_stats)
+    }
+
+    fn read_stream_stats(
+        assets: &AssetServer,
+        handle: GaussianAssetHandle,
+    ) -> Option<StreamUiStats> {
         let snapshot = assets.streamed_sog_snapshot(handle)?;
         let stats = snapshot.stats();
         let counts = snapshot.manifest().counts();
