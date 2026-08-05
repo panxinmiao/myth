@@ -14,6 +14,8 @@ use super::codebook_q16::{
 use std::collections::TryReserveError;
 use std::error::Error;
 use std::fmt;
+#[cfg(feature = "page-rans-profile")]
+use std::time::{Duration, Instant};
 
 /// Fixed magic promoted from the final native Page entropy laboratory.
 pub const GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_MAGIC_V1: [u8; 8] = *b"MGSNPA13";
@@ -32,6 +34,119 @@ const RANS_L: u32 = 1 << 23;
 const RANS_LANES: usize = 4;
 const STREAM_DESCRIPTOR_BYTES: usize = 1 + 1 + 4 + 4;
 const POSITION_BOUNDS_BYTES: usize = GAUSSIAN_CODEBOOK_Q16_POSITION_BOUNDS_BYTES as usize;
+
+/// Opt-in wall-clock breakdown for one production Page decode.
+///
+/// The regular [`decode_gaussian_codebook_q16_page_rans_v1`] entry point does
+/// not collect this profile and never reads the clock. Durations can include
+/// scheduler noise and are intended for repeated codec-laboratory sampling,
+/// not for Resource validation or runtime control flow.
+#[cfg(feature = "page-rans-profile")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GaussianCodebookQ16PageRansDecodeProfileV1 {
+    /// Complete profiled decoder wall clock, from implementation entry through
+    /// the validated canonical result.
+    pub wall_clock: Duration,
+    /// Envelope header, stream descriptor, and payload framing parsing.
+    pub envelope_parse: Duration,
+    /// Frequency-model parsing, validation, cumulative tables, and symbol tables.
+    pub model_parse_and_table_build: Duration,
+    /// Raw copying or four-lane rANS symbol reconstruction.
+    pub entropy_decode: Duration,
+    /// Inverse spatial predictors and reversible semantic transforms.
+    pub inverse_spatial_and_semantic_transforms: Duration,
+    /// Inverse SH-label move-to-front reconstruction.
+    pub move_to_front: Duration,
+    /// Canonical delta-planar materialization and final Codebook-Q16 validation.
+    pub canonical_materialization: Duration,
+    /// Stream-catalog allocation, insertion, and final catalog collection.
+    pub bookkeeping: Duration,
+    /// Wall-clock time not attributed to an instrumented stage, including
+    /// clock reads, dispatch glue, loop control, and error-free control flow.
+    pub unattributed: Duration,
+}
+
+#[cfg(feature = "page-rans-profile")]
+impl GaussianCodebookQ16PageRansDecodeProfileV1 {
+    /// Sum of all explicitly instrumented production decode stages.
+    #[must_use]
+    pub fn stage_total(self) -> Duration {
+        self.envelope_parse
+            + self.model_parse_and_table_build
+            + self.entropy_decode
+            + self.inverse_spatial_and_semantic_transforms
+            + self.move_to_front
+            + self.canonical_materialization
+            + self.bookkeeping
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DecodeProfileStage {
+    EnvelopeParse,
+    ModelParseAndTableBuild,
+    EntropyDecode,
+    InverseSpatialAndSemanticTransforms,
+    MoveToFront,
+    CanonicalMaterialization,
+    Bookkeeping,
+}
+
+trait DecodeProfileSink {
+    type Marker;
+
+    fn begin(&mut self) -> Self::Marker;
+    fn finish(&mut self, marker: Self::Marker, stage: DecodeProfileStage);
+}
+
+#[derive(Default)]
+struct NoDecodeProfile;
+
+impl DecodeProfileSink for NoDecodeProfile {
+    type Marker = ();
+
+    #[inline(always)]
+    fn begin(&mut self) {}
+
+    #[inline(always)]
+    fn finish(&mut self, (): (), _stage: DecodeProfileStage) {}
+}
+
+#[derive(Default)]
+#[cfg(feature = "page-rans-profile")]
+struct WallClockDecodeProfile {
+    profile: GaussianCodebookQ16PageRansDecodeProfileV1,
+}
+
+#[cfg(feature = "page-rans-profile")]
+impl DecodeProfileSink for WallClockDecodeProfile {
+    type Marker = Instant;
+
+    #[inline]
+    fn begin(&mut self) -> Instant {
+        Instant::now()
+    }
+
+    #[inline]
+    fn finish(&mut self, marker: Instant, stage: DecodeProfileStage) {
+        let elapsed = marker.elapsed();
+        match stage {
+            DecodeProfileStage::EnvelopeParse => self.profile.envelope_parse += elapsed,
+            DecodeProfileStage::ModelParseAndTableBuild => {
+                self.profile.model_parse_and_table_build += elapsed;
+            }
+            DecodeProfileStage::EntropyDecode => self.profile.entropy_decode += elapsed,
+            DecodeProfileStage::InverseSpatialAndSemanticTransforms => {
+                self.profile.inverse_spatial_and_semantic_transforms += elapsed;
+            }
+            DecodeProfileStage::MoveToFront => self.profile.move_to_front += elapsed,
+            DecodeProfileStage::CanonicalMaterialization => {
+                self.profile.canonical_materialization += elapsed;
+            }
+            DecodeProfileStage::Bookkeeping => self.profile.bookkeeping += elapsed,
+        }
+    }
+}
 
 /// Stable category for native Codebook-Q16 Page entropy failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -541,6 +656,52 @@ pub fn decode_gaussian_codebook_q16_page_rans_v1(
     splat_count: u32,
     sh_degree: u8,
 ) -> Result<Vec<u8>, GaussianCodebookQ16PageRansError> {
+    decode_gaussian_codebook_q16_page_rans_impl(
+        resource,
+        splat_count,
+        sh_degree,
+        &mut NoDecodeProfile,
+    )
+}
+
+/// Restores one exact Page and returns an opt-in production-stage profile.
+///
+/// This calls the same decoder implementation as
+/// [`decode_gaussian_codebook_q16_page_rans_v1`], but reads the monotonic clock
+/// around each stage. It is intended for offline codec laboratories and should
+/// not replace the unprofiled runtime path.
+#[cfg(feature = "page-rans-profile")]
+#[allow(clippy::similar_names)]
+pub fn decode_gaussian_codebook_q16_page_rans_profiled_v1(
+    resource: &[u8],
+    splat_count: u32,
+    sh_degree: u8,
+) -> Result<(Vec<u8>, GaussianCodebookQ16PageRansDecodeProfileV1), GaussianCodebookQ16PageRansError>
+{
+    let wall_clock_marker = Instant::now();
+    let mut profiler = WallClockDecodeProfile::default();
+    let canonical = decode_gaussian_codebook_q16_page_rans_impl(
+        resource,
+        splat_count,
+        sh_degree,
+        &mut profiler,
+    )?;
+    profiler.profile.wall_clock = wall_clock_marker.elapsed();
+    profiler.profile.unattributed = profiler
+        .profile
+        .wall_clock
+        .saturating_sub(profiler.profile.stage_total());
+    Ok((canonical, profiler.profile))
+}
+
+#[allow(clippy::similar_names)]
+fn decode_gaussian_codebook_q16_page_rans_impl<P: DecodeProfileSink>(
+    resource: &[u8],
+    splat_count: u32,
+    sh_degree: u8,
+    profiler: &mut P,
+) -> Result<Vec<u8>, GaussianCodebookQ16PageRansError> {
+    let envelope_marker = profiler.begin();
     let shape = PageShape::plan(splat_count, sh_degree)?;
     let lengths = shape.stream_lengths();
     let mut cursor = Cursor::new(resource);
@@ -613,9 +774,13 @@ pub fn decode_gaussian_codebook_q16_page_rans_v1(
     }
     let bounds = cursor.take(POSITION_BOUNDS_BYTES, "positionBounds")?;
     let order = stream_storage_order(sh_degree, sh0_transform)?;
+    profiler.finish(envelope_marker, DecodeProfileStage::EnvelopeParse);
+    let bookkeeping_marker = profiler.begin();
     let mut decoded_streams = vec![None; shape.stream_count];
     let mut scratch = RansDecodeScratch::default();
+    profiler.finish(bookkeeping_marker, DecodeProfileStage::Bookkeeping);
     for logical_index in order {
+        let envelope_marker = profiler.begin();
         let field = format!("streams/{logical_index}");
         let mode = StreamMode::parse(cursor.u8(&format!("{field}/mode"))?, &field)?;
         let predictor = SpatialPredictor::parse(cursor.u8(&format!("{field}/predictor"))?, &field)?;
@@ -642,76 +807,76 @@ pub fn decode_gaussian_codebook_q16_page_rans_v1(
                     "payload length cannot be represented on this target",
                 )
             })?;
-        let frequencies = match mode {
-            StreamMode::Rans => {
-                let encoding = FrequencyModelEncoding::parse(
-                    cursor.u8(&format!("{field}/modelEncoding"))?,
-                    &field,
-                )?;
-                Some(read_frequency_model(&mut cursor, encoding, &field)?)
-            }
-            StreamMode::Raw | StreamMode::SemanticContext4Rans => None,
-        };
-        let context_frequencies = match mode {
-            StreamMode::SemanticContext4Rans => {
-                if predictor != SpatialPredictor::None {
-                    return Err(stream(
-                        &field,
-                        "semantic-context rANS must not carry a spatial predictor",
-                    ));
-                }
-                Some(read_context_frequency_models(&mut cursor, &field)?)
-            }
-            StreamMode::Raw | StreamMode::Rans => None,
-        };
-        let payload = cursor.take(payload_length, &format!("{field}/payload"))?;
+        profiler.finish(envelope_marker, DecodeProfileStage::EnvelopeParse);
         let mut decoded = match mode {
             StreamMode::Raw => {
+                let payload = take_profiled_payload(&mut cursor, payload_length, &field, profiler)?;
+                let entropy_marker = profiler.begin();
                 if payload.len() != decoded_length {
                     return Err(length(
                         &field,
                         "raw stream payload length differs from decoded length",
                     ));
                 }
-                payload.to_vec()
+                let decoded = payload.to_vec();
+                profiler.finish(entropy_marker, DecodeProfileStage::EntropyDecode);
+                decoded
             }
-            StreamMode::Rans => scratch.decode(
-                payload,
-                frequencies.as_ref().expect("rANS mode has one model"),
-                decoded_length,
-                &field,
-            )?,
+            StreamMode::Rans => {
+                let model_marker = profiler.begin();
+                let encoding = FrequencyModelEncoding::parse(
+                    cursor.u8(&format!("{field}/modelEncoding"))?,
+                    &field,
+                )?;
+                let frequencies = read_frequency_model(&mut cursor, encoding, &field)?;
+                profiler.finish(model_marker, DecodeProfileStage::ModelParseAndTableBuild);
+                let payload = take_profiled_payload(&mut cursor, payload_length, &field, profiler)?;
+                scratch.decode(payload, &frequencies, decoded_length, &field, profiler)?
+            }
             StreamMode::SemanticContext4Rans => {
+                let model_marker = profiler.begin();
+                if predictor != SpatialPredictor::None {
+                    return Err(stream(
+                        &field,
+                        "semantic-context rANS must not carry a spatial predictor",
+                    ));
+                }
+                let frequencies = read_context_frequency_models(&mut cursor, &field)?;
+                profiler.finish(model_marker, DecodeProfileStage::ModelParseAndTableBuild);
+                let payload = take_profiled_payload(&mut cursor, payload_length, &field, profiler)?;
                 let contexts = semantic_contexts_for_stream(
                     logical_index,
                     &decoded_streams,
                     sh0_transform,
                     decoded_length,
                 )?;
-                scratch.decode_context4(
-                    payload,
-                    context_frequencies
-                        .as_deref()
-                        .expect("semantic rANS mode has context models"),
-                    &contexts,
-                    &field,
-                )?
+                scratch.decode_context4(payload, &frequencies, &contexts, &field, profiler)?
             }
         };
+        let transform_marker = profiler.begin();
         inverse_spatial_predictor_in_place(&mut decoded, predictor)?;
+        profiler.finish(
+            transform_marker,
+            DecodeProfileStage::InverseSpatialAndSemanticTransforms,
+        );
+        let bookkeeping_marker = profiler.begin();
         if decoded_streams[logical_index].replace(decoded).is_some() {
             return Err(stream(
                 "streams",
                 format!("storage order repeats semantic stream {logical_index}"),
             ));
         }
+        profiler.finish(bookkeeping_marker, DecodeProfileStage::Bookkeeping);
     }
+    let envelope_marker = profiler.begin();
     if !cursor.is_empty() {
         return Err(length(
             "resource",
             format!("Resource has {} trailing bytes", cursor.remaining()),
         ));
     }
+    profiler.finish(envelope_marker, DecodeProfileStage::EnvelopeParse);
+    let bookkeeping_marker = profiler.begin();
     let mut streams = decoded_streams
         .into_iter()
         .enumerate()
@@ -719,16 +884,43 @@ pub fn decode_gaussian_codebook_q16_page_rans_v1(
             value.ok_or_else(|| stream("streams", format!("semantic stream {index} is absent")))
         })
         .collect::<PageResult<Vec<_>>>()?;
+    profiler.finish(bookkeeping_marker, DecodeProfileStage::Bookkeeping);
+    let transform_marker = profiler.begin();
     inverse_u16_pair_streams(&mut streams, [0, 1], position_x_transform)?;
     inverse_u16_pair_streams(&mut streams, [2, 3], position_y_transform)?;
     inverse_u16_pair_streams(&mut streams, [4, 5], position_z_transform)?;
     inverse_triplet_streams(&mut streams, [6, 7, 8], scale_transform)?;
     inverse_triplet_streams(&mut streams, [9, 10, 11], quaternion_transform)?;
     inverse_triplet_streams(&mut streams, [13, 14, 15], sh0_transform)?;
+    profiler.finish(
+        transform_marker,
+        DecodeProfileStage::InverseSpatialAndSemanticTransforms,
+    );
+    let move_to_front_marker = profiler.begin();
     if sh_degree != 0 {
         inverse_sh_label_streams(&mut streams, [17, 18], sh_label_transform)?;
     }
-    canonical_from_absolute_streams(bounds, &streams, shape)
+    profiler.finish(move_to_front_marker, DecodeProfileStage::MoveToFront);
+    let materialization_marker = profiler.begin();
+    let canonical = canonical_from_absolute_streams(bounds, &streams, shape)?;
+    profiler.finish(
+        materialization_marker,
+        DecodeProfileStage::CanonicalMaterialization,
+    );
+    Ok(canonical)
+}
+
+#[inline(always)]
+fn take_profiled_payload<'a, P: DecodeProfileSink>(
+    cursor: &mut Cursor<'a>,
+    payload_length: usize,
+    field: &str,
+    profiler: &mut P,
+) -> PageResult<&'a [u8]> {
+    let marker = profiler.begin();
+    let payload = cursor.take(payload_length, &format!("{field}/payload"))?;
+    profiler.finish(marker, DecodeProfileStage::EnvelopeParse);
+    Ok(payload)
 }
 
 fn validate_canonical_page(canonical: &[u8], shape: PageShape) -> PageResult<()> {
@@ -2493,18 +2685,22 @@ impl RansDecodeScratch {
         Ok(())
     }
 
-    fn decode(
+    fn decode<P: DecodeProfileSink>(
         &mut self,
         payload: &[u8],
         frequencies: &[u16; 256],
         length: usize,
         field: &str,
+        profiler: &mut P,
     ) -> PageResult<Vec<u8>> {
         if length == 0 {
             return Err(stream(field, "rANS decoded length must be nonzero"));
         }
+        let model_marker = profiler.begin();
         let cumulative = cumulative_frequencies(frequencies);
         self.build_table(frequencies, &cumulative, 0, field)?;
+        profiler.finish(model_marker, DecodeProfileStage::ModelParseAndTableBuild);
+        let entropy_marker = profiler.begin();
         let mut states = read_rans_states(payload, field)?;
         let mut payload_cursor = RANS_LANES * 4;
         let mut output = Vec::new();
@@ -2576,19 +2772,22 @@ impl RansDecodeScratch {
             index += 1;
         }
         validate_rans_close(states, payload_cursor, payload.len(), field)?;
+        profiler.finish(entropy_marker, DecodeProfileStage::EntropyDecode);
         Ok(output)
     }
 
-    fn decode_context4(
+    fn decode_context4<P: DecodeProfileSink>(
         &mut self,
         payload: &[u8],
         frequencies: &[[u16; 256]; 4],
         contexts: &SemanticContexts<'_>,
         field: &str,
+        profiler: &mut P,
     ) -> PageResult<Vec<u8>> {
         if contexts.len() == 0 {
             return Err(stream(field, "semantic-context output must be nonempty"));
         }
+        let model_marker = profiler.begin();
         let cumulative = frequencies.map(|model| {
             if model.iter().all(|&frequency| frequency == 0) {
                 [0_u16; 256]
@@ -2603,6 +2802,8 @@ impl RansDecodeScratch {
                 active[context] = true;
             }
         }
+        profiler.finish(model_marker, DecodeProfileStage::ModelParseAndTableBuild);
+        let entropy_marker = profiler.begin();
         let mut states = read_rans_states(payload, field)?;
         let mut payload_cursor = RANS_LANES * 4;
         let mut output = Vec::new();
@@ -2635,6 +2836,7 @@ impl RansDecodeScratch {
             )?;
         }
         validate_rans_close(states, payload_cursor, payload.len(), field)?;
+        profiler.finish(entropy_marker, DecodeProfileStage::EntropyDecode);
         Ok(output)
     }
 }
@@ -2910,6 +3112,97 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct CountingDecodeProfile {
+        envelope: usize,
+        model: usize,
+        entropy: usize,
+        transforms: usize,
+        move_to_front: usize,
+        materialization: usize,
+        bookkeeping: usize,
+    }
+
+    impl DecodeProfileSink for CountingDecodeProfile {
+        type Marker = ();
+
+        fn begin(&mut self) {}
+
+        fn finish(&mut self, (): (), stage: DecodeProfileStage) {
+            match stage {
+                DecodeProfileStage::EnvelopeParse => self.envelope += 1,
+                DecodeProfileStage::ModelParseAndTableBuild => self.model += 1,
+                DecodeProfileStage::EntropyDecode => self.entropy += 1,
+                DecodeProfileStage::InverseSpatialAndSemanticTransforms => {
+                    self.transforms += 1;
+                }
+                DecodeProfileStage::MoveToFront => self.move_to_front += 1,
+                DecodeProfileStage::CanonicalMaterialization => self.materialization += 1,
+                DecodeProfileStage::Bookkeeping => self.bookkeeping += 1,
+            }
+        }
+    }
+
+    #[test]
+    fn production_decode_stage_boundaries_cover_every_stream_and_final_transform() {
+        const COUNT: u32 = 1_025;
+        const DEGREE: u8 = 3;
+        let canonical = page(COUNT as usize, DEGREE, 0, 0);
+        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, DEGREE).unwrap();
+        let mut profile = CountingDecodeProfile::default();
+        assert_eq!(
+            decode_gaussian_codebook_q16_page_rans_impl(&encoded, COUNT, DEGREE, &mut profile,)
+                .unwrap(),
+            canonical
+        );
+
+        assert_eq!(std::mem::size_of::<NoDecodeProfile>(), 0);
+        assert_eq!(profile.envelope, 2 + 2 * 19);
+        assert!(profile.model > 0);
+        assert_eq!(profile.entropy, 19);
+        assert_eq!(profile.transforms, 20);
+        assert_eq!(profile.move_to_front, 1);
+        assert_eq!(profile.materialization, 1);
+        assert_eq!(profile.bookkeeping, 21);
+    }
+
+    #[cfg(feature = "page-rans-profile")]
+    #[test]
+    fn opt_in_wall_clock_profile_preserves_exact_decode_and_error_contracts() {
+        const COUNT: u32 = 1_025;
+        const DEGREE: u8 = 3;
+        let canonical = page(COUNT as usize, DEGREE, 0, 0);
+        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, DEGREE).unwrap();
+        let regular = decode_gaussian_codebook_q16_page_rans_v1(&encoded, COUNT, DEGREE).unwrap();
+        let (profiled, profile) =
+            decode_gaussian_codebook_q16_page_rans_profiled_v1(&encoded, COUNT, DEGREE).unwrap();
+        assert_eq!(profiled, regular);
+        assert_eq!(profiled, canonical);
+        assert_eq!(
+            profile.stage_total(),
+            profile.envelope_parse
+                + profile.model_parse_and_table_build
+                + profile.entropy_decode
+                + profile.inverse_spatial_and_semantic_transforms
+                + profile.move_to_front
+                + profile.canonical_materialization
+                + profile.bookkeeping
+        );
+        assert_eq!(
+            profile.wall_clock,
+            profile.stage_total() + profile.unattributed
+        );
+
+        let mut hostile = encoded;
+        hostile.push(0);
+        let regular_error =
+            decode_gaussian_codebook_q16_page_rans_v1(&hostile, COUNT, DEGREE).unwrap_err();
+        let profiled_error =
+            decode_gaussian_codebook_q16_page_rans_profiled_v1(&hostile, COUNT, DEGREE)
+                .unwrap_err();
+        assert_eq!(profiled_error, regular_error);
+    }
+
     #[test]
     fn move_to_front_decoder_matches_encoder_across_hierarchy_boundaries() {
         const LENGTH: usize = 65_536;
@@ -2983,6 +3276,7 @@ mod tests {
     #[test]
     fn rans_fixed_outputs_cover_all_lane_tails_and_fail_closed() {
         let mut scratch = RansDecodeScratch::default();
+        let mut profiler = NoDecodeProfile;
         for decoded_length in 1..=35 {
             let bytes = (0..decoded_length)
                 .map(|index| {
@@ -2994,7 +3288,13 @@ mod tests {
             let (frequencies, payload) = rans_encode(&bytes).unwrap();
             assert_eq!(
                 scratch
-                    .decode(&payload, &frequencies, decoded_length, "test/rans")
+                    .decode(
+                        &payload,
+                        &frequencies,
+                        decoded_length,
+                        "test/rans",
+                        &mut profiler,
+                    )
                     .unwrap(),
                 bytes
             );
@@ -3005,6 +3305,7 @@ mod tests {
                         &frequencies,
                         decoded_length,
                         "test/rans",
+                        &mut profiler,
                     )
                     .is_err()
             );
@@ -3012,7 +3313,13 @@ mod tests {
             trailing.push(0);
             assert!(
                 scratch
-                    .decode(&trailing, &frequencies, decoded_length, "test/rans",)
+                    .decode(
+                        &trailing,
+                        &frequencies,
+                        decoded_length,
+                        "test/rans",
+                        &mut profiler,
+                    )
                     .is_err()
             );
 
@@ -3038,6 +3345,7 @@ mod tests {
                         &context_frequencies,
                         &context_source,
                         "test/contextRans",
+                        &mut profiler,
                     )
                     .unwrap(),
                 context_bytes
@@ -3049,6 +3357,7 @@ mod tests {
                         &context_frequencies,
                         &context_source,
                         "test/contextRans",
+                        &mut profiler,
                     )
                     .is_err()
             );
@@ -3061,6 +3370,7 @@ mod tests {
                         &context_frequencies,
                         &context_source,
                         "test/contextRans",
+                        &mut profiler,
                     )
                     .is_err()
             );

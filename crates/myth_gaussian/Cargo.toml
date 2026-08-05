@@ -11,6 +11,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[features]
+page-rans-profile = []
+
 [dependencies]
 glam = { workspace = true }
 half = { workspace = true }
