@@ -980,6 +980,89 @@ mod tests {
         .unwrap()
     }
 
+    fn sparse_source_authored_error_stream() -> GaussianStream {
+        let bounds = GaussianStreamBounds::new([-1.0; 3], [1.0; 3]).unwrap();
+        let profile = GaussianStreamProfile::new(
+            0,
+            [1, 2, 3],
+            false,
+            0.3,
+            GaussianStreamAppearanceEncoding::Gamma22,
+        )
+        .unwrap();
+        let resources = vec![
+            GaussianStreamResource::new("sparse-source.geometry", 96, digest('e')).unwrap(),
+            GaussianStreamResource::new("sparse-source.sh", 32, digest('f')).unwrap(),
+        ];
+        let tables = vec![GaussianSharedTable::myth_sh_f16_v1(
+            4,
+            GaussianStreamResourceId::new(1),
+        )];
+        let pages = vec![GaussianStreamPage::myth_packed_v1_direct(
+            4,
+            GaussianStreamResourceId::new(0),
+            GaussianSharedTableId::new(0),
+            0,
+        )];
+        let spans = vec![
+            GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 4),
+            GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 3),
+            GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 2),
+        ];
+        // Preserve the monotonic geometric errors authored for sparse source
+        // levels 0, 2, and 4 while assigning dense MGS wire levels 0, 1, and 2.
+        let representations = vec![
+            GaussianRepresentation::new(
+                0,
+                Some(0.0),
+                bounds,
+                4,
+                vec![GaussianStreamSpanId::new(0)],
+            ),
+            GaussianRepresentation::new(
+                1,
+                Some(0.02),
+                bounds,
+                3,
+                vec![GaussianStreamSpanId::new(1)],
+            ),
+            GaussianRepresentation::new(
+                2,
+                Some(0.08),
+                bounds,
+                2,
+                vec![GaussianStreamSpanId::new(2)],
+            ),
+        ];
+        let regions = vec![GaussianRegion::adaptive(
+            bounds,
+            vec![
+                GaussianRepresentationId::new(0),
+                GaussianRepresentationId::new(1),
+                GaussianRepresentationId::new(2),
+            ],
+        )];
+        GaussianStream::new(
+            profile,
+            bounds,
+            resources,
+            tables,
+            pages,
+            spans,
+            representations,
+            regions,
+            GaussianSpatialIndex::new(
+                GaussianSpatialNodeId::new(0),
+                vec![GaussianSpatialNode::new(
+                    bounds,
+                    vec![GaussianRegionId::new(0)],
+                    Vec::new(),
+                )],
+            ),
+        )
+        .unwrap()
+    }
+
     fn authored_level_hole_stream() -> GaussianStream {
         let bounds = GaussianStreamBounds::new([-1.0; 3], [1.0; 3]).unwrap();
         let profile = GaussianStreamProfile::new(
@@ -1121,6 +1204,29 @@ mod tests {
             Some(GaussianRepresentationId::new(1))
         );
         assert_eq!(fallback_far.selections()[0].budgeted_error_pixels(), None);
+    }
+
+    #[test]
+    fn sparse_source_authored_errors_select_dense_wire_levels_by_error() {
+        let stream = sparse_source_authored_error_stream();
+        let selected = |pixels_per_source_unit| {
+            let mut orthographic = view(10.0);
+            orthographic.orthographic_pixels_per_source_unit = Some(pixels_per_source_unit);
+            let plan = plan_myth_gaussian_stream_lods(
+                &stream,
+                orthographic,
+                &[true],
+                0,
+                false,
+                MythGaussianStreamingPolicy::default(),
+            )
+            .unwrap();
+            plan.selections()[0].optimal()
+        };
+
+        assert_eq!(selected(100.0), Some(GaussianRepresentationId::new(0)));
+        assert_eq!(selected(50.0), Some(GaussianRepresentationId::new(1)));
+        assert_eq!(selected(10.0), Some(GaussianRepresentationId::new(2)));
     }
 
     #[test]

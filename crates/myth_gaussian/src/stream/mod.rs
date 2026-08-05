@@ -2878,6 +2878,23 @@ mod tests {
         .unwrap()
     }
 
+    fn sparse_source_authored_error_document() -> serde_json::Value {
+        let mut document: serde_json::Value =
+            serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
+
+        // These monotonic errors came from authored source levels 0, 2, and 4.
+        // The MGS wire levels are intentionally the dense sequence 0, 1, and 2.
+        let mut coarsest = document["representations"][1].clone();
+        coarsest["level"] = serde_json::json!(2);
+        coarsest["geometricError"] = serde_json::json!(1.0);
+        document["representations"]
+            .as_array_mut()
+            .unwrap()
+            .push(coarsest);
+        document["regions"][0]["selection"]["representations"] = serde_json::json!([0, 1, 2]);
+        document
+    }
+
     #[test]
     fn shared_page_spans_round_trip_without_conflating_regions_and_pages() {
         let stream = shared_page_stream();
@@ -3357,6 +3374,46 @@ mod tests {
                 .expect("unknown-error source LODs may contain level holes and local count growth");
         assert_eq!(authored_holes.representations()[0].level(), 1);
         assert_eq!(authored_holes.representations()[1].level(), 4);
+    }
+
+    #[test]
+    fn sparse_source_authored_errors_use_dense_wire_levels() {
+        let stream = parse_gaussian_stream(
+            serde_json::to_vec(&sparse_source_authored_error_document())
+                .unwrap()
+                .as_slice(),
+        )
+        .expect("sparse source levels must be remapped to dense authored-error wire levels");
+
+        assert_eq!(
+            stream
+                .representations()
+                .iter()
+                .map(GaussianRepresentation::level)
+                .collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(
+            stream
+                .representations()
+                .iter()
+                .map(GaussianRepresentation::geometric_error)
+                .collect::<Vec<_>>(),
+            [Some(0.0), Some(0.5), Some(1.0)]
+        );
+    }
+
+    #[test]
+    fn authored_errors_still_reject_sparse_wire_levels() {
+        let mut document = sparse_source_authored_error_document();
+        document["representations"][1]["level"] = serde_json::json!(2);
+        document["representations"][2]["level"] = serde_json::json!(4);
+
+        let error = parse_gaussian_stream(serde_json::to_vec(&document).unwrap().as_slice())
+            .expect_err("authored errors must not relax dense wire-level validation");
+        assert_eq!(error.code(), GaussianStreamErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/regions/0/representations/1");
+        assert!(error.message().contains("contiguous levels"));
     }
 
     #[test]
