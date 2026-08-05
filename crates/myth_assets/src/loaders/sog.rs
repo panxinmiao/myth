@@ -1383,7 +1383,10 @@ fn decode_gaussian_sog_page(
         point_stream.push(pack_rgba8(streams.quats.texel(source_index)));
         point_stream.push(pack_rgba8(streams.sh0.texel(source_index)));
         if let Some((_, labels)) = &streams.sh_n {
-            point_stream.push(pack_rgba8(labels.texel(source_index)));
+            let label = labels.texel(source_index);
+            // SOG stores the u16 label in RG; BA are image padding, while the
+            // Codebook-Q16 runtime word reserves its high 16 bits as zero.
+            point_stream.push(u32::from(u16::from_le_bytes([label[0], label[1]])));
         }
     }
 
@@ -2544,7 +2547,7 @@ mod tests {
     }
 
     #[test]
-    fn stores_sh_palette_label_major_and_preserves_label_rgba8() {
+    fn stores_sh_palette_label_major_and_canonicalizes_label_padding() {
         let codebook = zero_codebook();
         let sh_n = format!(
             r#", "shN": {{
@@ -2591,7 +2594,7 @@ mod tests {
         let page = sog_page(&asset, 0);
         assert_eq!(asset.sh_degree(), 1);
         assert_eq!(page.point_stride_words(), 4);
-        assert_eq!(page.point_stream()[3], u32::from_le_bytes(raw_label));
+        assert_eq!(page.point_stream()[3], 64);
         assert_eq!(page.tables().palette_count(), 65);
         assert_eq!(page.tables().sh_centroids().len(), 65 * 3);
         assert_eq!(
