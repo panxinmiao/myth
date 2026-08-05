@@ -475,6 +475,16 @@ struct ProbeTelemetry {
     visible_readback_dropped_baseline: u64,
     #[cfg(feature = "rdg_bench_support")]
     visible_readback_errors_baseline: u64,
+    #[cfg(feature = "rdg_bench_support")]
+    rdg_extract_elapsed_ns: Vec<u64>,
+    #[cfg(feature = "rdg_bench_support")]
+    rdg_prepare_elapsed_ns: Vec<u64>,
+    #[cfg(feature = "rdg_bench_support")]
+    rdg_finalize_elapsed_ns: Vec<u64>,
+    #[cfg(feature = "rdg_bench_support")]
+    rdg_record_elapsed_ns: Vec<u64>,
+    #[cfg(feature = "rdg_bench_support")]
+    rdg_submit_elapsed_ns: Vec<u64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -708,6 +718,22 @@ impl ProbeTelemetry {
                     .workset_visible_splats_peak
                     .max(stats.visible_splats().unwrap_or_default());
             }
+        }
+
+        #[cfg(feature = "rdg_bench_support")]
+        if let Some(diagnostics) = engine.renderer.latest_rdg_diagnostics() {
+            use myth::renderer::graph::core::RdgFramePhase;
+
+            self.rdg_extract_elapsed_ns
+                .push(diagnostics.phase_elapsed_ns(RdgFramePhase::Extract));
+            self.rdg_prepare_elapsed_ns
+                .push(diagnostics.phase_elapsed_ns(RdgFramePhase::PreparePasses));
+            self.rdg_finalize_elapsed_ns
+                .push(diagnostics.phase_elapsed_ns(RdgFramePhase::FinalizeDrawPlans));
+            self.rdg_record_elapsed_ns
+                .push(diagnostics.phase_elapsed_ns(RdgFramePhase::RecordCommands));
+            self.rdg_submit_elapsed_ns
+                .push(diagnostics.phase_elapsed_ns(RdgFramePhase::Submit));
         }
     }
 }
@@ -1830,9 +1856,10 @@ fn print_probe_trace(
     let wall_fps = result.frames as f64 / result.wall_elapsed.as_secs_f64();
     let cpu_fps = result.frames as f64 * 1_000_000_000.0 / result.cpu_elapsed_ns as f64;
     let budget_fields = format_probe_budget_trace_fields(runtime, &result.telemetry);
+    let rdg_fields = format_probe_rdg_trace_fields(&result.telemetry);
     let camera_motion = probe_camera_motion_label(camera_motion);
     println!(
-        "GAUSSIAN_TRACE_PHASE version=2 name={name} camera_motion={camera_motion} paced={} gpu_sync_frames={} frames={} wall_elapsed_ms={:.3} wall_fps={wall_fps:.3} cpu_fps={cpu_fps:.3} median_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} stream_requested_peak={} stream_ready_peak={} stream_failed_peak={} stream_retries={} stream_cache_mib_peak={:.3} stream_evictions={} stream_fetches={} stream_fetched_mib={:.3} stream_decodes={} stream_decoded_mib={:.3} stream_range_fetch_ms={:.3} stream_fetch_ms={:.3} stream_decode_ms={:.3} stream_fetch_failures={} stream_decode_failures={} stream_cancelled={} gpu_source_mib_peak={:.3} gpu_upload_mib={:.3} gpu_deferred_mib_peak={:.3} gpu_over_budget_frames={} workset_samples={} workset_count_peak={} workset_visible_samples={} workset_visible_splats_peak={} workset_visible_readback_dropped={} workset_visible_readback_errors={} workset_capacity_splats_peak={} workset_radix_sort_padding_splats_peak={} workset_dropped_splats_peak={} workset_dropped_frames={} workset_utilization_peak={:.6} {budget_fields}",
+        "GAUSSIAN_TRACE_PHASE version=2 name={name} camera_motion={camera_motion} paced={} gpu_sync_frames={} frames={} wall_elapsed_ms={:.3} wall_fps={wall_fps:.3} cpu_fps={cpu_fps:.3} median_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} stream_requested_peak={} stream_ready_peak={} stream_failed_peak={} stream_retries={} stream_cache_mib_peak={:.3} stream_evictions={} stream_fetches={} stream_fetched_mib={:.3} stream_decodes={} stream_decoded_mib={:.3} stream_range_fetch_ms={:.3} stream_fetch_ms={:.3} stream_decode_ms={:.3} stream_fetch_failures={} stream_decode_failures={} stream_cancelled={} gpu_source_mib_peak={:.3} gpu_upload_mib={:.3} gpu_deferred_mib_peak={:.3} gpu_over_budget_frames={} workset_samples={} workset_count_peak={} workset_visible_samples={} workset_visible_splats_peak={} workset_visible_readback_dropped={} workset_visible_readback_errors={} workset_capacity_splats_peak={} workset_radix_sort_padding_splats_peak={} workset_dropped_splats_peak={} workset_dropped_frames={} workset_utilization_peak={:.6} {budget_fields} {rdg_fields}",
         result.paced,
         result.gpu_sync_frames,
         result.frames,
@@ -1873,6 +1900,30 @@ fn print_probe_trace(
         result.telemetry.workset_dropped_frames,
         result.telemetry.workset_utilization_peak,
     );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "rdg_bench_support"))]
+fn format_probe_rdg_trace_fields(telemetry: &ProbeTelemetry) -> String {
+    let median_ms = |samples: &[u64]| {
+        let mut samples = samples.to_vec();
+        samples.sort_unstable();
+        percentile(&samples, 0.50) as f64 / 1_000_000.0
+    };
+    format!(
+        "rdg_samples={} rdg_extract_median_ms={:.6} rdg_prepare_median_ms={:.6} \
+         rdg_finalize_median_ms={:.6} rdg_record_median_ms={:.6} rdg_submit_median_ms={:.6}",
+        telemetry.rdg_extract_elapsed_ns.len(),
+        median_ms(&telemetry.rdg_extract_elapsed_ns),
+        median_ms(&telemetry.rdg_prepare_elapsed_ns),
+        median_ms(&telemetry.rdg_finalize_elapsed_ns),
+        median_ms(&telemetry.rdg_record_elapsed_ns),
+        median_ms(&telemetry.rdg_submit_elapsed_ns),
+    )
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "rdg_bench_support")))]
+fn format_probe_rdg_trace_fields(_telemetry: &ProbeTelemetry) -> &'static str {
+    ""
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "rdg_bench_support"))]
