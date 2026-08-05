@@ -96,6 +96,11 @@ Native/WASM 体积、decode 时间、峰值 memory 与确定性 authoring 门槛
 - `Renderer::gaussian_residency_stats()`：持久 source residency、miss、upload、defer 与 eviction。
 - `Renderer::gaussian_workset_stats()`：候选点、选择点、设备容量、丢弃量与利用率。
 
+对于 MGS，`AssetServer::myth_gaussian_stream_snapshot()` 还会公开实际绘制的
+active selection、CPU-ready target selection 及其完整 Page closure、稳定的 target
+generation，以及 decode 是否完成。逐帧重复的等价 demand 可以推进调度 epoch，
+但不会改变 target generation。
+
 ## 4. 静态与流式生命周期
 
 静态 PLY、NPZ、SPZ 和 SOG 在加载完成后由 CPU 完整持有。GPU pages 可以按预算逐帧上传和回收，但这不会把静态资产变成网络或空间 LOD 流式资产。
@@ -118,14 +123,29 @@ splat budget 由 `RendererSettings::gaussian_lod` 控制。
 MGS 是 Myth 格式无关的 out-of-core 契约。经过验证的
 `Region → Representation → Span → Page` 图保留空间与 LOD 结构，但不会把源
 chunk 名称暴露给 renderer。Loose MGS 使用独立 immutable resource；Packed
-`.mgs` 则把同一组 resource 绑定到经过认证的 HTTP byte range。运行时只在目标
-页面全部 ready 后发布新的 Region 选择，会合并更新的相机需求，并在替换期间继续
-显示上一组 ready selection。共享 table 与解码页面在独立的全局 soft cache budget
-下去重。
+`.mgs` 则把同一组 resource 绑定到经过认证的 HTTP byte range。Decode 完成只会
+形成 CPU-ready target，不会替换 active selection。Renderer 会继续绘制并保护旧
+selection，同时以 zero-dispatch 方式上传完整 target closure；只有已经由前一成功
+提交事务写入 GPU residency 的完整 closure，才会在下一次 extraction 原子发布。
+若 active Representation 的任一 Page 被回收，绝不会绘制不完整内容：当最粗
+closure 仍能覆盖所有当前 active-visible 实例时，Progressive 会优先恢复最粗层；
+否则会重新获取完整的 active closure。共享 table 与解码页面在独立的全局 soft
+cache budget 下去重。
 
 标准 renderer 会结合相机和有效的 scene/device splat budget，为 Streamed SOG
 与 MGS 自动规划需求。两者的源 transport 和 CPU cache 相互独立，但选中页面会
-进入同一套 GPU residency 与全局 workset。
+进入同一套 GPU residency 与全局 workset。实例默认使用
+`GaussianLodConstraint::Progressive`：新可见 Region 先显示最粗的已制作
+Representation，随后每次原子切换只向更细一级推进；`Adaptive` 会直接追踪相机
+最优层级，`CoarsestOnly` 会锁定具有独立 selection 的流。降级可一次收敛，只有
+单层的 MGS 自然只进行一次切换。
+
+MGS 的物理 selection 当前是 source-scoped，因此共享同一 handle 的实例也会共享
+解码 Page 与 GPU residency。如果多个可见实例的 constraint 冲突，则该 source 采用
+质量优先级最高的请求：`Adaptive`、`Progressive`、`CoarsestOnly`。所以，只有共享
+该 MGS handle 的所有可见实例都要求锁定时，`CoarsestOnly` 才是严格的硬锁定。
+要支持相互冲突的逐实例 MGS target，需要在后续里程碑把 active selection 下沉到
+renderer/view-owned 状态。
 
 ## 5. 混合渲染
 

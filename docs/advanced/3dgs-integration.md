@@ -374,7 +374,7 @@ Static PLY, NPZ, SPZ, and SOG data remains fully resident on the CPU. Streamed
 SOG and MGS have out-of-core lifecycles; MGS additionally supports one packed
 range-addressable object and per-resource integrity.
 
-Every Gaussian scene instance supports independent presentation state, so separate nodes that share one asset can each set a `GaussianPresentation`. The built-in `GaussianRadialReveal` takes an application-provided `progress`; the renderer does not own a playback clock, and the default `GaussianReveal::None` has no presentation effect. For Streamed SOG, `GaussianLodConstraint::CoarsestOnly` temporarily pins an instance to its coarsest level, while the default `Adaptive` restores camera-driven LOD selection:
+Every Gaussian scene instance supports independent presentation state, so separate nodes that share one asset can each set a `GaussianPresentation`. The built-in `GaussianRadialReveal` takes an application-provided `progress`; the renderer does not own a playback clock, and the default `GaussianReveal::None` has no presentation effect. Streamed SOG and MGS share the same LOD constraints. The default `Progressive` mode starts newly visible content at the coarsest authored tier and refines one tier per atomic transition. `Adaptive` skips the staged refinement and targets the current camera-optimal tier directly; `CoarsestOnly` is a hard pin:
 
 ```rust
 let mut reveal = GaussianRadialReveal::new(center, end_radius)?;
@@ -386,8 +386,22 @@ let instance = GaussianInstance::with_lod_constraint(
 );
 let node = scene.add_gaussian_instance("streamed_gaussian", instance);
 
-scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Adaptive);
+scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Progressive);
 ```
+
+Streamed SOG keeps instance/leaf transition state. MGS currently shares one
+physical selection across every visible instance of the same handle. When
+those MGS constraints conflict, quality priority wins (`Adaptive` over
+`Progressive` over `CoarsestOnly`), so a shared MGS handle is hard-pinned only
+when all of its visible instances request `CoarsestOnly`.
+
+MGS transport/decode readiness and presentation readiness are intentionally
+separate. `MythGaussianStreamSnapshot::target_cpu_ready()` means the complete
+target closure can be prefetched. When driven by the standard renderer,
+`active_adaptive()` changes only after every target Page is already committed
+to GPU residency. Applications can use `target_adaptive()`, `target_pages()`,
+and `target_generation()` to present meaningful “loading coarse” and
+“refining” UI instead of treating metadata load as the first drawable frame.
 
 `gaussian_lod_streaming` is the high-quality coarse-to-fine / radial-reveal showcase for Streamed SOG. On Native, it can start without an asset and then open either a Streamed SOG directory or `lod-meta.json` from the UI:
 

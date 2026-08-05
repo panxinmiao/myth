@@ -105,6 +105,12 @@ Applications can inspect the latest successfully submitted state through these r
 - `Renderer::gaussian_residency_stats()`: persistent source residency, misses, uploads, deferrals, and evictions.
 - `Renderer::gaussian_workset_stats()`: candidate and selected points, device capacity, dropped points, and utilization.
 
+For MGS, `AssetServer::myth_gaussian_stream_snapshot()` additionally exposes
+the draw-authoritative active selection, the CPU-ready target selection and
+Page closure, a stable target generation, and whether decode has completed.
+Equivalent per-frame demands may advance the scheduling epoch without changing
+the target generation.
+
 ## 4. Static and Streamed Lifecycles
 
 Static PLY, NPZ, SPZ, and SOG assets are fully retained by the CPU after loading. GPU pages may be uploaded and evicted incrementally under the configured budgets, but that does not turn a static asset into a network- or spatially streamed LOD asset.
@@ -130,15 +136,33 @@ MGS provides Myth's format-independent out-of-core contract. A validated
 `Region → Representation → Span → Page` graph preserves spatial and LOD
 structure without exposing source chunk names to the renderer. Loose MGS uses
 independent immutable resources; Packed `.mgs` binds the same resources to
-authenticated HTTP byte ranges. The runtime publishes a new region selection
-only after all required pages are ready, coalesces newer camera demand, and
-keeps the previous ready selection visible during replacement. Shared tables
-and decoded pages are deduplicated under a separate global soft cache budget.
+authenticated HTTP byte ranges. Decode completion creates a CPU-ready target
+without replacing the active selection. The renderer continues drawing and
+protecting the old selection while it uploads the complete target closure with
+zero dispatches; only a closure already committed to GPU residency is
+published atomically on the next extraction. A missing Page in an active
+Representation never produces a partial draw. Progressive first recovers the
+coarsest closure when it preserves every currently active-visible instance;
+otherwise it reacquires the complete active closure. Shared tables and decoded
+pages are deduplicated under a separate global soft cache budget.
 
 The standard renderer plans both Streamed SOG and MGS from the camera and the
 effective scene/device splat budget. Their source transports and CPU caches are
 independent, but selected pages enter the same GPU residency and global
-workset.
+workset. `GaussianLodConstraint::Progressive` is the instance default: a newly
+visible region starts at its coarsest authored Representation and refines one
+stored tier per atomic switch. `Adaptive` targets the camera-optimal tier
+directly, and `CoarsestOnly` pins an independently selected stream. Coarsening
+may converge in one switch, and a single-level MGS naturally performs only one
+transition.
+
+MGS physical selection is currently source-scoped so instances sharing one
+handle also share decoded pages and GPU residency. If their visible-instance
+constraints conflict, the highest-quality request wins for that source:
+`Adaptive`, then `Progressive`, then `CoarsestOnly`. Consequently,
+`CoarsestOnly` is a hard MGS pin only when every visible instance sharing the
+handle is pinned. Strict conflicting per-instance MGS targets require the
+active selection to move to renderer/view-owned state in a later milestone.
 
 ## 5. Hybrid Rendering
 

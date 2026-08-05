@@ -1485,6 +1485,28 @@ fn pin_mgs_selection(
         let accepted = runtime
             .block_on(assets.submit_myth_gaussian_stream_demands(handle, epoch, &selection.demands))
             .map_err(|error| quality_error(format!("MGS quality demand failed: {error}")))?;
+        if accepted {
+            let staged = assets
+                .myth_gaussian_stream_snapshot(handle)
+                .ok_or_else(|| {
+                    quality_error("MGS quality stream snapshot disappeared before pin publication")
+                })?;
+            if staged.target_cpu_ready() {
+                let token = staged.target_token().ok_or_else(|| {
+                    quality_error("CPU-ready MGS quality target has no publication token")
+                })?;
+                let published = assets
+                    .force_myth_gaussian_stream_cpu_target_for_validation(token)
+                    .map_err(|error| {
+                        quality_error(format!("MGS quality pin publication failed: {error}"))
+                    })?;
+                if !published {
+                    return Err(quality_error(
+                        "MGS quality pin target was superseded before publication",
+                    ));
+                }
+            }
+        }
         let snapshot = assets
             .myth_gaussian_stream_snapshot(handle)
             .ok_or_else(|| quality_error("MGS quality stream snapshot disappeared after pin"))?;

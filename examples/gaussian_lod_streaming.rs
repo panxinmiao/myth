@@ -1274,6 +1274,7 @@ impl GaussianLodStreamingDemo {
                 ui.small(format!(
                     "LOD constraint  {}",
                     match self.active_lod_constraint {
+                        GaussianLodConstraint::Progressive => "Progressive",
                         GaussianLodConstraint::Adaptive => "Adaptive",
                         GaussianLodConstraint::CoarsestOnly => "Coarsest only",
                         _ => "Custom",

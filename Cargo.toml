@@ -343,7 +343,7 @@ gltf = ["myth_assets/gltf"]
     "gltf-meshopt",
 ]
 rdg_inspector = ["myth_render/rdg_inspector"]
-rdg_bench_support = ["myth_render/rdg_bench_support"]
+rdg_bench_support = ["myth_render/rdg_bench_support", "myth_assets/3dgs-validation"]
 egui = ["dep:myth_egui"]
 debug_view = ["myth_render/debug_view", "myth_scene/debug_view"]
 gltf-meshopt = ["gltf", "myth_assets/gltf-meshopt"]

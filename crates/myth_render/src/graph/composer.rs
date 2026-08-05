@@ -101,7 +101,7 @@ use crate::graph::passes::GaussianSplattingFeature;
 use crate::graph::passes::gaussian_relighting::add_gaussian_relighting_to_graph;
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::gaussian_splatting::{
-    GaussianRelightingCompositeInput, GaussianWorksetSubmission,
+    GaussianRelightingCompositeInput, GaussianWorksetSubmission, MgsTargetCommit,
 };
 use crate::graph::passes::gpu_scene::{
     GPU_SCENE_CULL_WORKGROUP_SIZE, GPU_SCENE_INDEXED_ARGUMENT_SIZE,
@@ -1622,6 +1622,8 @@ impl<'a> FrameComposer<'a> {
             self.ctx.extracted_scene.scene_id,
             self.ctx.camera.camera_id,
         );
+        #[cfg(feature = "3dgs")]
+        let mut gaussian_mgs_target_commits: Vec<MgsTargetCommit> = Vec::new();
         #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
         let mut gaussian_visible_sample = None;
         #[cfg(feature = "3dgs-sog")]
@@ -1645,13 +1647,14 @@ impl<'a> FrameComposer<'a> {
                 gaussian_pick_sample.as_ref(),
             );
             if let Some(extract) = extract {
-                let has_worksets = extract.has_worksets();
+                let has_gpu_work = extract.has_gpu_work();
                 gaussian_workset_submission = extract.workset_submission();
+                gaussian_mgs_target_commits.extend_from_slice(extract.mgs_target_commits());
                 #[cfg(feature = "rdg_bench_support")]
                 {
                     gaussian_visible_sample = extract.visible_sample();
                 }
-                has_worksets.then(|| {
+                has_gpu_work.then(|| {
                     GaussianSplattingFeature::stage_snapshot(
                         &mut graph_ctx,
                         extract,
@@ -1669,7 +1672,10 @@ impl<'a> FrameComposer<'a> {
             None
         };
         #[cfg(feature = "3dgs")]
-        if gaussian_snapshot.is_none() {
+        let gaussian_has_worksets =
+            gaussian_snapshot.is_some_and(|snapshot| snapshot.has_worksets());
+        #[cfg(feature = "3dgs")]
+        if !gaussian_has_worksets {
             self.ctx
                 .render_lists
                 .prune_hidden_relighting_shadows_without_gaussian(self.ctx.extracted_scene);
@@ -1677,7 +1683,7 @@ impl<'a> FrameComposer<'a> {
         #[cfg(feature = "3dgs")]
         let gaussian_relighting_settings = self.ctx.scene.gaussian_relighting_settings();
         #[cfg(feature = "3dgs")]
-        let gaussian_relighting_enabled = gaussian_snapshot.is_some()
+        let gaussian_relighting_enabled = gaussian_has_worksets
             && gaussian_relighting_settings.is_active()
             && !self.ctx.render_lists.relighting_proxies.is_empty();
 
@@ -3744,13 +3750,33 @@ impl<'a> FrameComposer<'a> {
                 &graph.storage.draw_plans,
             );
             #[cfg(feature = "3dgs")]
-            if let Some(attempt) = gaussian_residency_attempt.take()
-                && let Err(reason) = attempt.commit_submitted()
+            let gaussian_residency_committed = if let Some(attempt) =
+                gaussian_residency_attempt.take()
             {
-                log::error!(
-                    "submitted Gaussian residency transaction could not be published: {reason}"
-                );
-                debug_assert!(false, "submitted Gaussian residency transaction drifted");
+                match attempt.commit_submitted() {
+                    Ok(_) => true,
+                    Err(reason) => {
+                        log::error!(
+                            "submitted Gaussian residency transaction could not be published: {reason}"
+                        );
+                        debug_assert!(false, "submitted Gaussian residency transaction drifted");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            #[cfg(feature = "3dgs")]
+            if gaussian_residency_committed {
+                for target in gaussian_mgs_target_commits {
+                    if let Err(error) = self
+                        .ctx
+                        .assets
+                        .acknowledge_myth_gaussian_stream_gpu_target(target.token())
+                    {
+                        log::warn!("Myth Gaussian Stream target publication failed: {error}");
+                    }
+                }
             }
             #[cfg(feature = "3dgs")]
             gaussian_workset_commit.commit(gaussian_workset_submission);

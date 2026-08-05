@@ -62,7 +62,8 @@ pub use manager::{SceneHandle, SceneManager};
 pub use mgs::{
     GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
     MgsRegionDemand, MythGaussianStreamPageSnapshot, MythGaussianStreamSnapshot,
-    MythGaussianStreamStats, MythGaussianStreamTransportKind, MythGaussianStreamWorkState,
+    MythGaussianStreamStats, MythGaussianStreamTargetToken, MythGaussianStreamTransportKind,
+    MythGaussianStreamWorkState,
 };
 pub use myth_scene::{GeometryQuery, GeometrySnapshot};
 #[cfg(feature = "3dgs")]

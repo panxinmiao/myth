@@ -344,7 +344,7 @@ manifest 中的 `offset/count` 是 chunk 解码后的 splat-index 区间，不�
 
 静态 PLY/NPZ/SPZ/SOG 的 CPU 数据会完整驻留。Streamed SOG 与 MGS 都具有 out-of-core 生命周期；MGS 还支持单个 packed range-addressable object 与 per-resource integrity。
 
-所有 Gaussian 场景实例都支持逐实例展示状态；同一资产的不同节点可以分别设置 `GaussianPresentation`。内置的 `GaussianRadialReveal` 由应用提供 `progress`，renderer 不持有播放时钟；默认的 `GaussianReveal::None` 不产生展示效果。对于 Streamed SOG，`GaussianLodConstraint::CoarsestOnly` 可将实例暂时锁在最粗层级，切回默认的 `Adaptive` 后恢复相机驱动的 LOD：
+所有 Gaussian 场景实例都支持逐实例展示状态；同一资产的不同节点可以分别设置 `GaussianPresentation`。内置的 `GaussianRadialReveal` 由应用提供 `progress`，renderer 不持有播放时钟；默认的 `GaussianReveal::None` 不产生展示效果。Streamed SOG 与 MGS 使用同一组 LOD constraint。默认的 `Progressive` 会让新可见内容从最粗的已制作层级开始，并在每次原子切换时只细化一级；`Adaptive` 跳过分级细化，直接追踪当前相机最优层级；`CoarsestOnly` 是硬锁定：
 
 ```rust
 let mut reveal = GaussianRadialReveal::new(center, end_radius)?;
@@ -356,8 +356,20 @@ let instance = GaussianInstance::with_lod_constraint(
 );
 let node = scene.add_gaussian_instance("streamed_gaussian", instance);
 
-scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Adaptive);
+scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Progressive);
 ```
+
+Streamed SOG 会保留逐实例/逐叶的切换状态。MGS 当前让共享同一 handle 的所有可见
+实例共用一个物理 selection。当这些 MGS constraint 冲突时，按质量优先级选择：
+`Adaptive` 高于 `Progressive`，后者高于 `CoarsestOnly`。因此，只有共享该 handle
+的全部可见实例都要求 `CoarsestOnly` 时，它才是严格的硬锁定。
+
+MGS 的 transport/decode readiness 与 presentation readiness 有意分离。
+`MythGaussianStreamSnapshot::target_cpu_ready()` 表示完整 target closure 已可进入预取；
+由标准 renderer 驱动时，只有 target 的全部 Page 已由成功提交的事务写入 GPU
+residency，`active_adaptive()` 才会变化。应用可以通过 `target_adaptive()`、`target_pages()` 与
+`target_generation()` 展示“正在加载粗层级”或“正在细化”，而不是把 metadata loaded
+误当成首个可绘制帧。
 
 `gaussian_lod_streaming` 是面向 Streamed SOG 的高质量 coarse-to-fine / radial reveal 示例。Native 可以不传资产直接启动，再通过 UI 选择 Streamed SOG 目录或 `lod-meta.json`：
 

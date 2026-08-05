@@ -547,9 +547,12 @@ impl MythGaussianStreamPageSnapshot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MythGaussianStreamWorkState {
     latest_requested_epoch: u64,
+    active_generation: u64,
     queued_demands: u32,
     target_epoch: Option<u64>,
+    target_generation: Option<u64>,
     target_page_count: u32,
+    target_cpu_ready: bool,
     has_pending_work: bool,
     settled: bool,
 }
@@ -559,6 +562,14 @@ impl MythGaussianStreamWorkState {
     #[must_use]
     pub const fn latest_requested_epoch(self) -> u64 {
         self.latest_requested_epoch
+    }
+
+    /// Stable generation of the draw-authoritative adaptive selection. Zero
+    /// identifies the bootstrap selection before the first adaptive target is
+    /// published.
+    #[must_use]
+    pub const fn active_generation(self) -> u64 {
+        self.active_generation
     }
 
     /// Number of coalesced demands waiting behind the worker: zero or one.
@@ -573,10 +584,25 @@ impl MythGaussianStreamWorkState {
         self.target_epoch
     }
 
+    /// Stable activation identity for the current target. Equivalent demand
+    /// epochs inherit this value so a renderer acknowledgement cannot be
+    /// invalidated merely by the next frame repeating the same selection.
+    #[must_use]
+    pub const fn target_generation(self) -> Option<u64> {
+        self.target_generation
+    }
+
     /// Number of physical pages protected by the current activation target.
     #[must_use]
     pub const fn target_page_count(self) -> u32 {
         self.target_page_count
+    }
+
+    /// Whether every physical Page in the current target has reached the CPU
+    /// cache and the target is waiting only for renderer-side GPU residency.
+    #[must_use]
+    pub const fn target_cpu_ready(self) -> bool {
+        self.target_cpu_ready
     }
 
     /// Whether a worker, queued demand or active target still owns work.
@@ -595,15 +621,32 @@ impl MythGaussianStreamWorkState {
     }
 }
 
+/// Opaque acknowledgement for one fully decoded MGS activation target.
+///
+/// The token binds the asset handle, published source identity, and stable
+/// target generation captured by one snapshot. Consumers must not synthesize
+/// those fields independently because doing so can acknowledge the wrong
+/// source after handle reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MythGaussianStreamTargetToken {
+    handle: GaussianAssetHandle,
+    source_identity: u64,
+    generation: u64,
+}
+
 /// Immutable public observation of one MGS source generation.
 #[derive(Clone, Debug)]
 pub struct MythGaussianStreamSnapshot {
     manifest: Arc<GaussianStream>,
     transport: MythGaussianStreamTransportKind,
+    source_identity: u64,
     demand_epoch: u64,
     cache_revision: u64,
     always_resident: Arc<[GaussianRepresentationId]>,
     active_adaptive: Arc<[(GaussianRegionId, GaussianRepresentationId)]>,
+    target_adaptive: Arc<[(GaussianRegionId, GaussianRepresentationId)]>,
+    target_pages: Arc<[GaussianStreamPageId]>,
+    target_token: Option<MythGaussianStreamTargetToken>,
     ready_pages: Arc<[GaussianStreamPageId]>,
     pages: Arc<[MythGaussianStreamPageSnapshot]>,
     work: MythGaussianStreamWorkState,
@@ -619,6 +662,13 @@ impl MythGaussianStreamSnapshot {
     #[must_use]
     pub const fn transport(&self) -> MythGaussianStreamTransportKind {
         self.transport
+    }
+
+    /// Identity of the top-level streaming metadata asset that owns this
+    /// source generation.
+    #[must_use]
+    pub const fn source_identity(&self) -> u64 {
+        self.source_identity
     }
 
     #[must_use]
@@ -639,6 +689,28 @@ impl MythGaussianStreamSnapshot {
     #[must_use]
     pub fn active_adaptive(&self) -> &[(GaussianRegionId, GaussianRepresentationId)] {
         &self.active_adaptive
+    }
+
+    /// CPU activation target retained alongside the currently active adaptive
+    /// selection. It is published as active only after the renderer confirms
+    /// that every target Page is GPU-resident.
+    #[must_use]
+    pub fn target_adaptive(&self) -> &[(GaussianRegionId, GaussianRepresentationId)] {
+        &self.target_adaptive
+    }
+
+    /// Complete physical Page closure protected for [`Self::target_adaptive`].
+    #[must_use]
+    pub fn target_pages(&self) -> &[GaussianStreamPageId] {
+        &self.target_pages
+    }
+
+    /// Opaque publication token captured with this snapshot's CPU-ready
+    /// target. This is `Some` only while a current target is CPU-ready; `None`
+    /// means there is no target or its closure is not CPU-ready yet.
+    #[must_use]
+    pub const fn target_token(&self) -> Option<MythGaussianStreamTargetToken> {
+        self.target_token
     }
 
     #[must_use]
@@ -670,6 +742,12 @@ impl MythGaussianStreamSnapshot {
         self.work.latest_requested_epoch()
     }
 
+    /// Stable generation of [`Self::active_adaptive`].
+    #[must_use]
+    pub const fn active_generation(&self) -> u64 {
+        self.work.active_generation()
+    }
+
     #[must_use]
     pub const fn queued_demands(&self) -> u32 {
         self.work.queued_demands()
@@ -683,6 +761,20 @@ impl MythGaussianStreamSnapshot {
     #[must_use]
     pub const fn target_page_count(&self) -> u32 {
         self.work.target_page_count()
+    }
+
+    /// Stable target identity for telemetry. Publication uses
+    /// [`Self::target_token`] so callers cannot mix fields from different
+    /// snapshots.
+    #[must_use]
+    pub const fn target_generation(&self) -> Option<u64> {
+        self.work.target_generation()
+    }
+
+    /// Whether the current target has completed transport and CPU decoding.
+    #[must_use]
+    pub const fn target_cpu_ready(&self) -> bool {
+        self.work.target_cpu_ready()
     }
 
     #[must_use]
@@ -1333,6 +1425,8 @@ struct CachedMgsStructuralSnapshot {
 struct MgsSourceState {
     demand_epoch: u64,
     latest_requested_epoch: u64,
+    generation_clock: u64,
+    active_generation: u64,
     cache_revision: u64,
     active_adaptive: BTreeMap<GaussianRegionId, GaussianRepresentationId>,
     active_pages: HashSet<GaussianStreamPageId>,
@@ -1342,6 +1436,7 @@ struct MgsSourceState {
     codebook_q16_tables: HashMap<GaussianSharedTableId, GaussianCodebookQ16TableCatalogEntry>,
     cache_bytes: u64,
     target_epoch: Option<u64>,
+    target_generation: Option<u64>,
     target_requested: Option<BTreeMap<GaussianRegionId, GaussianRepresentationId>>,
     target_pages: HashSet<GaussianStreamPageId>,
     pending: Option<PendingMgsDemand>,
@@ -1369,6 +1464,7 @@ enum MgsEvictionCandidate {
 pub(crate) struct MgsQueueOutcome {
     pub(crate) accepted: bool,
     pub(crate) start_worker: bool,
+    pub(crate) released_protection: bool,
 }
 
 pub(crate) struct MgsSource {
@@ -1482,6 +1578,7 @@ impl MgsSource {
             state.pending = None;
             if requested == state.active_adaptive {
                 state.demand_epoch = epoch;
+                Self::clear_target_locked(&mut state);
                 return Ok(true);
             }
             if state.target_requested.as_ref() == Some(&requested) {
@@ -1498,15 +1595,19 @@ impl MgsSource {
             return Ok(MgsQueueOutcome {
                 accepted: false,
                 start_worker: false,
+                released_protection: false,
             });
         }
         state.latest_requested_epoch = epoch;
         if requested == state.active_adaptive {
+            let released_protection = !state.target_pages.is_empty();
             state.demand_epoch = epoch;
             state.pending = None;
+            Self::clear_target_locked(&mut state);
             return Ok(MgsQueueOutcome {
                 accepted: true,
                 start_worker: false,
+                released_protection,
             });
         }
         if state.target_requested.as_ref() == Some(&requested) {
@@ -1515,13 +1616,17 @@ impl MgsSource {
             return Ok(MgsQueueOutcome {
                 accepted: true,
                 start_worker: false,
+                released_protection: false,
             });
         }
+        let released_protection = !state.target_pages.is_empty();
+        Self::clear_target_locked(&mut state);
         state.pending = Some(PendingMgsDemand { epoch, requested });
         let start_worker = !std::mem::replace(&mut state.worker_running, true);
         Ok(MgsQueueOutcome {
             accepted: true,
             start_worker,
+            released_protection,
         })
     }
 
@@ -1556,10 +1661,10 @@ impl MgsSource {
             return Ok(false);
         }
         if let Err(error) = self.ensure_representations(&representations).await {
-            self.clear_target();
+            self.clear_target_if(&requested);
             return Err(error);
         }
-        Ok(self.finish_target(&requested, &target_pages))
+        Ok(self.target_is_cpu_ready(&requested, &target_pages))
     }
 
     fn begin_target(
@@ -1585,38 +1690,66 @@ impl MgsSource {
         }) {
             state.pending = None;
         }
+        let inherited_generation = (state.target_requested.as_ref() == Some(requested))
+            .then_some(state.target_generation)
+            .flatten();
+        let generation = inherited_generation.unwrap_or_else(|| {
+            state.generation_clock = state
+                .generation_clock
+                .checked_add(1)
+                .expect("MGS target generation clock exhausted");
+            state.generation_clock
+        });
         state.target_epoch = Some(effective_epoch);
+        state.target_generation = Some(generation);
         state.target_requested = Some(requested.clone());
         state.target_pages = target_pages.iter().copied().collect();
         true
     }
 
-    fn finish_target(
+    fn target_is_cpu_ready(
         &self,
         requested: &BTreeMap<GaussianRegionId, GaussianRepresentationId>,
         target_pages: &[GaussianStreamPageId],
     ) -> bool {
+        let state = self.state.lock();
+        state.target_requested.as_ref() == Some(requested)
+            && state.target_epoch == Some(state.latest_requested_epoch)
+            && state.target_pages.len() == target_pages.len()
+            && target_pages
+                .iter()
+                .all(|page| state.target_pages.contains(page) && state.pages.contains_key(page))
+    }
+
+    fn commit_target(&self, expected_source_identity: u64, generation: u64) -> bool {
         let mut state = self.state.lock();
         let Some(epoch) = state.target_epoch else {
             return false;
         };
-        if state.target_requested.as_ref() != Some(requested)
+        if state.published_source_identity != Some(expected_source_identity)
+            || state.target_generation != Some(generation)
             || epoch != state.latest_requested_epoch
+            || !state
+                .target_pages
+                .iter()
+                .all(|page| state.pages.contains_key(page))
         {
-            state.target_epoch = None;
-            state.target_requested = None;
-            state.target_pages.clear();
             return false;
         }
-        let changed = &state.active_adaptive != requested;
-        state.active_adaptive = requested.clone();
+        let Some(requested) = state.target_requested.take() else {
+            return false;
+        };
+        let changed = state.active_adaptive != requested;
+        state.active_adaptive = requested;
         state.active_pages = std::mem::take(&mut state.target_pages);
         state.demand_epoch = epoch;
+        state.active_generation = generation;
         state.target_epoch = None;
-        state.target_requested = None;
-        for page_id in target_pages {
+        state.target_generation = None;
+        let active_pages = state.active_pages.iter().copied().collect::<Vec<_>>();
+        for page_id in active_pages {
             let tick = next_access_tick(&self.access_clock);
-            if let Some(page) = state.pages.get_mut(page_id) {
+            if let Some(page) = state.pages.get_mut(&page_id) {
                 page.last_used = tick;
             }
         }
@@ -1626,9 +1759,16 @@ impl MgsSource {
         true
     }
 
-    fn clear_target(&self) {
+    fn clear_target_if(&self, requested: &BTreeMap<GaussianRegionId, GaussianRepresentationId>) {
         let mut state = self.state.lock();
+        if state.target_requested.as_ref() == Some(requested) {
+            Self::clear_target_locked(&mut state);
+        }
+    }
+
+    fn clear_target_locked(state: &mut MgsSourceState) {
         state.target_epoch = None;
+        state.target_generation = None;
         state.target_requested = None;
         state.target_pages.clear();
     }
@@ -2503,21 +2643,53 @@ impl MgsSource {
         self.transport.enforce_full_response_policy(&self.stats)
     }
 
-    fn snapshot(&self) -> MythGaussianStreamSnapshot {
+    fn snapshot(&self, handle: GaussianAssetHandle) -> MythGaussianStreamSnapshot {
         let mut state = self.state.lock();
         let queued_demands = u32::from(state.pending.is_some());
         let target_page_count =
             u32::try_from(state.target_pages.len()).expect("MGS target page count exceeds u32");
+        let target_cpu_ready = state.target_epoch.is_some()
+            && state
+                .target_pages
+                .iter()
+                .all(|page| state.pages.contains_key(page));
+        let source_identity = state
+            .published_source_identity
+            .expect("published MGS snapshot must retain its source identity");
+        let target_token = target_cpu_ready.then(|| MythGaussianStreamTargetToken {
+            handle,
+            source_identity,
+            generation: state
+                .target_generation
+                .expect("CPU-ready MGS target must have a stable generation"),
+        });
         let has_pending_work =
             state.worker_running || queued_demands != 0 || state.target_epoch.is_some();
         let work = MythGaussianStreamWorkState {
             latest_requested_epoch: state.latest_requested_epoch,
+            active_generation: state.active_generation,
             queued_demands,
             target_epoch: state.target_epoch,
+            target_generation: state.target_generation,
             target_page_count,
+            target_cpu_ready,
             has_pending_work,
             settled: !has_pending_work && state.demand_epoch == state.latest_requested_epoch,
         };
+        let target_adaptive = state
+            .target_requested
+            .as_ref()
+            .map(|requested| {
+                requested
+                    .iter()
+                    .map(|(region, representation)| (*region, *representation))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+            .into();
+        let mut target_pages = state.target_pages.iter().copied().collect::<Vec<_>>();
+        target_pages.sort_unstable();
+        let target_pages = target_pages.into();
         if state
             .cached_structural_snapshot
             .as_ref()
@@ -2557,10 +2729,14 @@ impl MgsSource {
         MythGaussianStreamSnapshot {
             manifest: Arc::clone(&self.manifest),
             transport: self.transport.kind(),
+            source_identity,
             demand_epoch: state.demand_epoch,
             cache_revision: state.cache_revision,
             always_resident: Arc::clone(&self.always_resident),
             active_adaptive,
+            target_adaptive,
+            target_pages,
+            target_token,
             ready_pages,
             pages,
             work,
@@ -2695,7 +2871,7 @@ impl MythGaussianStreamManager {
         handle: GaussianAssetHandle,
     ) -> Option<MythGaussianStreamSnapshot> {
         let source = self.sources.read().get(&handle).cloned()?;
-        Some(source.snapshot())
+        Some(source.snapshot(handle))
     }
 
     pub(crate) async fn submit_demands(
@@ -2713,6 +2889,22 @@ impl MythGaussianStreamManager {
         Ok(accepted)
     }
 
+    pub(crate) fn commit_target(&self, token: MythGaussianStreamTargetToken) -> Result<bool> {
+        let source = self
+            .sources
+            .read()
+            .get(&token.handle)
+            .cloned()
+            .ok_or_else(|| {
+                invalid_mgs("Gaussian handle is not backed by a Myth Gaussian Stream")
+            })?;
+        let committed = source.commit_target(token.source_identity, token.generation);
+        if committed {
+            self.enforce_cache_budget();
+        }
+        Ok(committed)
+    }
+
     pub(crate) fn queue_demands(
         &self,
         handle: GaussianAssetHandle,
@@ -2723,7 +2915,11 @@ impl MythGaussianStreamManager {
             invalid_mgs("Gaussian handle is not backed by a Myth Gaussian Stream")
         })?;
         self.observe_demand_epoch(epoch);
-        source.queue_demands(epoch, demands)
+        let outcome = source.queue_demands(epoch, demands)?;
+        if outcome.released_protection {
+            self.enforce_cache_budget();
+        }
+        Ok(outcome)
     }
 
     pub(crate) fn queue_demands_next(
@@ -2738,6 +2934,9 @@ impl MythGaussianStreamManager {
             let epoch = self.next_demand_epoch()?;
             let outcome = source.queue_demands(epoch, demands)?;
             if outcome.accepted {
+                if outcome.released_protection {
+                    self.enforce_cache_budget();
+                }
                 return Ok((epoch, outcome));
             }
         }
@@ -3965,6 +4164,19 @@ mod tests {
         packed
     }
 
+    fn publish_cpu_ready_target(assets: &crate::AssetServer, handle: GaussianAssetHandle) {
+        let snapshot = assets.myth_gaussian_stream_snapshot(handle).unwrap();
+        assert!(snapshot.target_cpu_ready());
+        let token = snapshot
+            .target_token()
+            .expect("CPU-ready MGS target must have a publication token");
+        assert!(
+            assets
+                .force_myth_gaussian_stream_cpu_target_for_validation(token)
+                .unwrap()
+        );
+    }
+
     fn packed_index_digest(path: &Path) -> String {
         let bytes = fs::read(path).unwrap();
         let header_bytes = &bytes[..GAUSSIAN_STREAM_PACKED_HEADER_BYTES];
@@ -4348,6 +4560,8 @@ mod tests {
                     .await
                     .unwrap()
             );
+            publish_cpu_ready_target(&assets, loose_handle);
+            publish_cpu_ready_target(&assets, packed_handle);
             let loose_demanded = assets.myth_gaussian_stream_snapshot(loose_handle).unwrap();
             let packed_demanded = assets.myth_gaussian_stream_snapshot(packed_handle).unwrap();
             assert_eq!(loose_demanded.pages().len(), 2);
@@ -4429,12 +4643,14 @@ mod tests {
                     .await
                     .unwrap()
             );
+            publish_cpu_ready_target(&assets, packed_handle);
             assert!(
                 assets
                     .submit_myth_gaussian_stream_demands(packed_handle, 3, &demand)
                     .await
                     .unwrap()
             );
+            publish_cpu_ready_target(&assets, packed_handle);
             let final_snapshot = assets.myth_gaussian_stream_snapshot(packed_handle).unwrap();
             assert_eq!(final_snapshot.stats().resource_fetches, fetched);
             assert_eq!(final_snapshot.stats().decoded_pages, decoded);
@@ -4737,6 +4953,7 @@ mod tests {
                     .await
                     .unwrap()
             );
+            publish_cpu_ready_target(&assets, handle);
             let populated = assets.myth_gaussian_stream_snapshot(handle).unwrap();
             let evicted_source_identity = populated
                 .page(GaussianStreamPageId::new(1))
@@ -4753,6 +4970,7 @@ mod tests {
                     .await
                     .unwrap()
             );
+            publish_cpu_ready_target(&assets, handle);
             let mut resource_policy = assets.gaussian_streaming_resource_policy();
             resource_policy.mgs.cpu_cache_budget_bytes = 36;
             assets
@@ -4770,6 +4988,7 @@ mod tests {
                     .await
                     .unwrap()
             );
+            publish_cpu_ready_target(&assets, handle);
             let restored = assets.myth_gaussian_stream_snapshot(handle).unwrap();
             assert_eq!(restored.stats().resource_fetches, fetched + 2);
             assert_eq!(restored.stats().decoded_pages, 3);
@@ -4801,7 +5020,7 @@ mod tests {
                 .unwrap();
             source.state.lock().cache_revision = u64::MAX;
             let handle = GaussianAssetHandle::default();
-            manager.insert(handle, source);
+            manager.insert(handle, Arc::clone(&source));
 
             let first = manager.snapshot(handle).unwrap();
             let same_revision = manager.snapshot(handle).unwrap();
@@ -4836,18 +5055,34 @@ mod tests {
             assert!(Arc::ptr_eq(&same_revision.pages, &queued_snapshot.pages));
             manager.run_queued_demands(handle).await;
 
-            let changed = manager.snapshot(handle).unwrap();
-            assert_eq!(changed.cache_revision(), u64::MAX);
+            let staged = manager.snapshot(handle).unwrap();
+            assert_eq!(staged.cache_revision(), u64::MAX);
+            assert!(staged.active_adaptive().is_empty());
+            assert_eq!(
+                staged.target_adaptive(),
+                &[(GaussianRegionId::new(1), GaussianRepresentationId::new(1))]
+            );
+            assert!(staged.target_cpu_ready());
+            assert_eq!(staged.target_page_count(), 2);
             assert!(!Arc::ptr_eq(
                 &first.active_adaptive,
-                &changed.active_adaptive
+                &staged.active_adaptive
             ));
-            assert!(!Arc::ptr_eq(&first.ready_pages, &changed.ready_pages));
-            assert!(!Arc::ptr_eq(&first.pages, &changed.pages));
+            assert!(!Arc::ptr_eq(&first.ready_pages, &staged.ready_pages));
+            assert!(!Arc::ptr_eq(&first.pages, &staged.pages));
+            assert!(
+                manager
+                    .commit_target(staged.target_token().unwrap())
+                    .unwrap()
+            );
+
+            let changed = manager.snapshot(handle).unwrap();
             assert_eq!(
                 changed.active_adaptive(),
                 &[(GaussianRegionId::new(1), GaussianRepresentationId::new(1))]
             );
+            assert!(changed.target_adaptive().is_empty());
+            assert!(changed.is_settled());
             assert_eq!(
                 changed.ready_pages(),
                 &[GaussianStreamPageId::new(0), GaussianStreamPageId::new(1)]
@@ -4890,7 +5125,7 @@ mod tests {
                 .await
                 .unwrap();
             let handle = GaussianAssetHandle::default();
-            manager.insert(handle, source);
+            manager.insert(handle, Arc::clone(&source));
             let demand = [MgsRegionDemand::new(
                 GaussianRegionId::new(1),
                 GaussianRepresentationId::new(1),
@@ -4903,6 +5138,7 @@ mod tests {
                 MgsQueueOutcome {
                     accepted: true,
                     start_worker: true,
+                    released_protection: false,
                 }
             );
             assert_eq!(
@@ -4910,17 +5146,30 @@ mod tests {
                 MgsQueueOutcome {
                     accepted: true,
                     start_worker: false,
+                    released_protection: false,
                 }
             );
 
             manager.run_queued_demands(handle).await;
-            let snapshot = manager.snapshot(handle).unwrap();
-            assert_eq!(snapshot.demand_epoch(), 11);
+            let staged = manager.snapshot(handle).unwrap();
+            assert_eq!(staged.demand_epoch(), 0);
+            assert_eq!(staged.target_epoch(), Some(11));
+            assert!(staged.target_cpu_ready());
             assert_eq!(
-                snapshot.active_adaptive(),
+                staged.target_adaptive(),
                 &[(GaussianRegionId::new(1), GaussianRepresentationId::new(1))]
             );
-            assert_eq!(snapshot.stats().decoded_pages, 2);
+            assert_eq!(staged.stats().decoded_pages, 2);
+            assert!(
+                manager
+                    .commit_target(staged.target_token().unwrap())
+                    .unwrap()
+            );
+            let committed = manager.snapshot(handle).unwrap();
+            assert_eq!(committed.demand_epoch(), 11);
+            assert_eq!(committed.active_generation(), 1);
+            assert_eq!(committed.active_adaptive(), staged.target_adaptive());
+            assert!(committed.is_settled());
             assert!(!manager.queue_demands(handle, 9, &demand).unwrap().accepted);
         });
         fs::remove_dir_all(root).unwrap();
@@ -4941,7 +5190,7 @@ mod tests {
                 .await
                 .unwrap();
             let handle = GaussianAssetHandle::default();
-            manager.insert(handle, source);
+            manager.insert(handle, Arc::clone(&source));
             let demand = [MgsRegionDemand::new(
                 GaussianRegionId::new(1),
                 GaussianRepresentationId::new(1),
@@ -4956,10 +5205,20 @@ mod tests {
             assert!(!generated.start_worker);
 
             manager.run_queued_demands(handle).await;
-            let snapshot = manager.snapshot(handle).unwrap();
-            assert_eq!(snapshot.demand_epoch(), 101);
-            assert_eq!(snapshot.latest_requested_epoch(), 101);
-            assert!(snapshot.is_settled());
+            let staged = manager.snapshot(handle).unwrap();
+            assert_eq!(staged.demand_epoch(), 0);
+            assert_eq!(staged.latest_requested_epoch(), 101);
+            assert!(!staged.is_settled());
+            assert!(
+                manager
+                    .commit_target(staged.target_token().unwrap())
+                    .unwrap()
+            );
+            let committed = manager.snapshot(handle).unwrap();
+            assert_eq!(committed.demand_epoch(), 101);
+            assert_eq!(committed.active_generation(), 1);
+            assert_eq!(committed.latest_requested_epoch(), 101);
+            assert!(committed.is_settled());
         });
         fs::remove_dir_all(root).unwrap();
     }
@@ -5011,7 +5270,9 @@ mod tests {
             assert_eq!(inherited.latest_requested_epoch(), 11);
             assert_eq!(inherited.queued_demands(), 0);
             assert_eq!(inherited.target_epoch(), Some(11));
+            assert_eq!(inherited.target_generation(), Some(1));
             assert_eq!(inherited.target_page_count(), 2);
+            assert!(!inherited.target_cpu_ready());
 
             source
                 .ensure_representations(&representations)
@@ -5025,12 +5286,21 @@ mod tests {
                 footprint.decoded_cache_bytes()
             );
             assert_eq!(targeted.stats().evictions, 0);
+            assert!(targeted.target_cpu_ready());
+            assert_eq!(targeted.target_generation(), Some(1));
 
-            assert!(source.finish_target(&pending.requested, &target_pages));
+            let source_identity = source.state.lock().published_source_identity.unwrap();
+            assert!(!source.commit_target(source_identity ^ 1, 1));
+            assert!(!source.commit_target(source_identity, 2));
+            let after_stale_ack = manager.snapshot(handle).unwrap();
+            assert_eq!(after_stale_ack.target_generation(), Some(1));
+            assert!(after_stale_ack.target_cpu_ready());
+            assert!(source.commit_target(source_identity, 1));
             assert!(source.take_pending_or_stop().is_none());
             manager.enforce_cache_budget();
             let completed = manager.snapshot(handle).unwrap();
             assert_eq!(completed.demand_epoch(), 11);
+            assert_eq!(completed.active_generation(), 1);
             assert_eq!(completed.stats().decoded_pages, 2);
             assert_eq!(completed.stats().evictions, 0);
             assert!(completed.page(GaussianStreamPageId::new(1)).is_some());
@@ -5040,6 +5310,170 @@ mod tests {
             assert!(unchanged.accepted);
             assert!(!unchanged.start_worker);
             assert_eq!(manager.snapshot(handle).unwrap().stats().decoded_pages, 2);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_cpu_ready_target_releases_its_cache_protection_immediately() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let source_path = loose.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, _) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            let handle = GaussianAssetHandle::default();
+            manager.insert(handle, source);
+            let demand = [MgsRegionDemand::new(
+                GaussianRegionId::new(1),
+                GaussianRepresentationId::new(1),
+            )];
+
+            assert!(manager.queue_demands(handle, 10, &demand).unwrap().accepted);
+            manager.run_queued_demands(handle).await;
+            manager.set_policy(MythGaussianStreamCachePolicy::new(36));
+            let protected = manager.snapshot(handle).unwrap();
+            assert!(protected.target_cpu_ready());
+            assert_eq!(protected.stats().decoded_cache_bytes, 72);
+            assert_eq!(protected.stats().evictions, 0);
+
+            let cancelled = manager.queue_demands(handle, 11, &[]).unwrap();
+            assert!(cancelled.accepted);
+            assert!(!cancelled.start_worker);
+            assert!(cancelled.released_protection);
+            let pruned = manager.snapshot(handle).unwrap();
+            assert!(pruned.is_settled());
+            assert!(pruned.target_adaptive().is_empty());
+            assert_eq!(pruned.stats().decoded_cache_bytes, 36);
+            assert_eq!(pruned.stats().evictions, 1);
+            assert!(pruned.page(GaussianStreamPageId::new(1)).is_none());
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn material_retarget_at_the_same_epoch_gets_a_new_generation() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let source_path = loose.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, _) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            let handle = GaussianAssetHandle::default();
+            manager.insert(handle, Arc::clone(&source));
+            let demand = [MgsRegionDemand::new(
+                GaussianRegionId::new(1),
+                GaussianRepresentationId::new(1),
+            )];
+
+            assert!(manager.queue_demands(handle, 5, &demand).unwrap().accepted);
+            manager.run_queued_demands(handle).await;
+            let first = manager.snapshot(handle).unwrap();
+            let first_generation = first.target_generation().unwrap();
+            assert!(first.target_cpu_ready());
+
+            // Returning to the current bootstrap selection cancels the first
+            // target. Retargeting again at the same legal scheduling epoch
+            // must not let the first acknowledgement activate the new target.
+            assert!(manager.queue_demands(handle, 5, &[]).unwrap().accepted);
+            let second = manager.queue_demands(handle, 5, &demand).unwrap();
+            assert!(second.accepted);
+            assert!(second.start_worker);
+            manager.run_queued_demands(handle).await;
+            let retargeted = manager.snapshot(handle).unwrap();
+            let second_generation = retargeted.target_generation().unwrap();
+            assert_ne!(first_generation, second_generation);
+            assert!(retargeted.target_cpu_ready());
+
+            let source_identity = source.state.lock().published_source_identity.unwrap();
+            assert!(!source.commit_target(source_identity, first_generation));
+            assert_eq!(
+                manager.snapshot(handle).unwrap().target_generation(),
+                Some(second_generation)
+            );
+            assert!(source.commit_target(source_identity, second_generation));
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn target_token_cannot_acknowledge_a_reused_handle() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let source_path = loose.to_string_lossy().into_owned();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let demand = [MgsRegionDemand::new(
+                GaussianRegionId::new(1),
+                GaussianRepresentationId::new(1),
+            )];
+            let handle = GaussianAssetHandle::default();
+
+            let (old_source, old_metadata) = manager
+                .open_and_bootstrap_constrained(
+                    AssetReaderVariant::new(&source_path).unwrap(),
+                    filename.clone(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            manager.insert(handle, old_source);
+            assert!(manager.queue_demands(handle, 1, &demand).unwrap().accepted);
+            manager.run_queued_demands(handle).await;
+            let old_snapshot = manager.snapshot(handle).unwrap();
+            assert_eq!(
+                old_snapshot.source_identity(),
+                old_metadata.source_identity()
+            );
+            assert_eq!(old_snapshot.target_generation(), Some(1));
+            let old_token = old_snapshot.target_token().unwrap();
+
+            let (new_source, new_metadata) = manager
+                .open_and_bootstrap_constrained(
+                    AssetReaderVariant::new(&source_path).unwrap(),
+                    filename,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            manager.insert(handle, new_source);
+            assert!(manager.queue_demands(handle, 1, &demand).unwrap().accepted);
+            manager.run_queued_demands(handle).await;
+            let new_snapshot = manager.snapshot(handle).unwrap();
+            assert_eq!(
+                new_snapshot.source_identity(),
+                new_metadata.source_identity()
+            );
+            assert_ne!(
+                old_snapshot.source_identity(),
+                new_snapshot.source_identity()
+            );
+            assert_eq!(new_snapshot.target_generation(), Some(1));
+            let new_token = new_snapshot.target_token().unwrap();
+            assert_ne!(old_token, new_token);
+
+            assert!(!manager.commit_target(old_token).unwrap());
+            let after_stale = manager.snapshot(handle).unwrap();
+            assert!(after_stale.active_adaptive().is_empty());
+            assert_eq!(after_stale.target_token(), Some(new_token));
+            assert!(manager.commit_target(new_token).unwrap());
+            assert!(manager.snapshot(handle).unwrap().is_settled());
         });
         fs::remove_dir_all(root).unwrap();
     }

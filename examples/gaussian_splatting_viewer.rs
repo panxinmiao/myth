@@ -658,10 +658,13 @@ struct WebStreamObservation {
     full_response_evictions: Option<u64>,
     pending: bool,
     settled: bool,
+    active_generation: Option<u64>,
     demand_epoch: Option<u64>,
     latest_requested_epoch: Option<u64>,
     target_epoch: Option<u64>,
+    target_generation: Option<u64>,
     target_pages: Option<u64>,
+    target_cpu_ready: Option<bool>,
     range_requests: Option<u64>,
     range_fetch_wall_time_ns: Option<u64>,
     range_failures: Option<u64>,
@@ -702,7 +705,10 @@ impl WebStreamObservation {
             && self.full_response_evictions == other.full_response_evictions
             && self.pending == other.pending
             && self.settled == other.settled
+            && self.active_generation == other.active_generation
+            && self.target_generation == other.target_generation
             && self.target_pages == other.target_pages
+            && self.target_cpu_ready == other.target_cpu_ready
             && self.range_requests == other.range_requests
             && self.range_fetch_wall_time_ns == other.range_fetch_wall_time_ns
             && self.range_failures == other.range_failures
@@ -2059,10 +2065,13 @@ impl GaussianSplattingDemo {
                 full_response_evictions: None,
                 pending,
                 settled,
+                active_generation: None,
                 demand_epoch: None,
                 latest_requested_epoch: None,
                 target_epoch: None,
+                target_generation: None,
                 target_pages: None,
+                target_cpu_ready: None,
                 range_requests: None,
                 range_fetch_wall_time_ns: None,
                 range_failures: None,
@@ -2143,10 +2152,13 @@ impl GaussianSplattingDemo {
                 full_response_evictions: Some(stats.full_response_evictions),
                 pending,
                 settled,
+                active_generation: Some(snapshot.active_generation()),
                 demand_epoch: Some(snapshot.demand_epoch()),
                 latest_requested_epoch: Some(snapshot.latest_requested_epoch()),
                 target_epoch: snapshot.target_epoch(),
+                target_generation: snapshot.target_generation(),
                 target_pages: Some(u64::from(snapshot.target_page_count())),
+                target_cpu_ready: Some(snapshot.target_cpu_ready()),
                 range_requests: Some(stats.range_requests),
                 range_fetch_wall_time_ns: Some(stats.range_fetch_wall_time_ns),
                 range_failures: Some(stats.range_failures),
@@ -2232,6 +2244,7 @@ impl GaussianSplattingDemo {
                     "full_response_cache_bytes": observation.full_response_cache_bytes,
                     "full_response_evictions": observation.full_response_evictions,
                     "pending": observation.pending,
+                    "active_generation": observation.active_generation,
                     "demand_epoch": observation.demand_epoch,
                     "latest_requested_epoch": observation.latest_requested_epoch,
                 })
@@ -2282,6 +2295,7 @@ impl GaussianSplattingDemo {
                 .is_some_and(|baseline| workset.submitted_frame() <= baseline)
             || residency.resident_units() == 0
             || residency.resident_source_bytes() == 0
+            || residency.deferred_units() != 0
             || workset.workset_count() == 0
             || workset.candidate_splats() == 0
             || workset.selected_splats() == 0
@@ -3838,6 +3852,31 @@ impl GaussianSplattingDemo {
                         bytes_to_mib(stats.cache_bytes),
                         snapshot.demand_epoch(),
                     ));
+                    let lod_phase = if snapshot.is_settled() {
+                        "settled"
+                    } else if snapshot.target_cpu_ready() {
+                        "GPU prefetch"
+                    } else if snapshot.has_pending_work() {
+                        "transport / decode"
+                    } else {
+                        "latest demand unresolved"
+                    };
+                    ui.label(format!(
+                        "LOD: {lod_phase} · {} active Regions → {} target Regions · {} target Pages",
+                        snapshot.active_adaptive().len(),
+                        snapshot.target_adaptive().len(),
+                        snapshot.target_page_count(),
+                    ));
+                    ui.weak(match snapshot.target_generation() {
+                        Some(generation) => format!(
+                            "Selection generation: {} → {generation}",
+                            snapshot.active_generation()
+                        ),
+                        None => format!(
+                            "Active selection generation: {}",
+                            snapshot.active_generation()
+                        ),
+                    });
                     ui.label(format!(
                         "Decoded cache: {}",
                         format_byte_size(stats.decoded_cache_bytes),
@@ -3856,7 +3895,7 @@ impl GaussianSplattingDemo {
                             > snapshot.always_resident().len()
                     {
                         ui.weak(
-                            "No adaptive MGS region is active yet; the renderer schedules visible LODs automatically.",
+                            "Progressive startup is preparing the first complete coarse selection; partial LOD Pages are never presented.",
                         );
                     }
                 }

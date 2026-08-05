@@ -1128,13 +1128,17 @@ struct ProbeSettleSnapshot {
     resident_units: u64,
     resident_source_bytes: u64,
     requested_units: u64,
+    deferred_units: u64,
     over_budget: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ProbeSettleSnapshot {
     fn is_quiet(self) -> bool {
-        !self.stream_busy && self.stream_failed == 0 && self.resident_units > 0
+        !self.stream_busy
+            && self.stream_failed == 0
+            && self.resident_units > 0
+            && self.deferred_units == 0
     }
 
     fn stable_frames_required(self) -> usize {
@@ -1183,6 +1187,7 @@ fn probe_settle_snapshot(
         resident_units: residency.resident_units(),
         resident_source_bytes: residency.resident_source_bytes(),
         requested_units: residency.requested_units(),
+        deferred_units: residency.deferred_units(),
         over_budget: residency.over_budget(),
     })
 }
@@ -2366,7 +2371,7 @@ fn run_headless_probe() -> myth::Result<()> {
         }
         if load_started.elapsed() >= config.timeout {
             return Err(myth::errors::Error::General(format!(
-                "Gaussian probe asset did not reach coarse-ready within {:.1}s",
+                "Gaussian probe asset did not become ready within {:.1}s",
                 config.timeout.as_secs_f64()
             )));
         }
@@ -2374,7 +2379,9 @@ fn run_headless_probe() -> myth::Result<()> {
         // harmless foreground bookkeeping changes into false load regressions.
         std::thread::sleep(Duration::from_millis(1));
     }
-    let coarse_ready = load_started.elapsed();
+    // For MGS this is the metadata bootstrap; fully resident formats complete
+    // their CPU decode before the same top-level asset becomes available.
+    let asset_ready = load_started.elapsed();
     let asset = engine
         .assets
         .gaussian_assets
@@ -2475,8 +2482,8 @@ fn run_headless_probe() -> myth::Result<()> {
 
     let camera_motion_label = probe_camera_motion_label(config.camera_motion);
     println!(
-        "GAUSSIAN_TRACE_LOAD version=2 source={source_label:?} runtime_preset={runtime_preset_label} strategy={budget_strategy_label} camera_motion={camera_motion_label} coarse_ready_ms={:.3} initial_settle_ms={:.3} splats={} instances={} scene_extent={derived_radius:.6} camera_mode={camera_mode} camera_target_x={} camera_target_y={} camera_target_z={} camera_radius={} warmup_frames={} trace_frames={} gpu_sync_frames={}",
-        coarse_ready.as_secs_f64() * 1_000.0,
+        "GAUSSIAN_TRACE_LOAD version=3 source={source_label:?} runtime_preset={runtime_preset_label} strategy={budget_strategy_label} camera_motion={camera_motion_label} asset_ready_ms={:.3} initial_settle_ms={:.3} splats={} instances={} scene_extent={derived_radius:.6} camera_mode={camera_mode} camera_target_x={} camera_target_y={} camera_target_z={} camera_radius={} warmup_frames={} trace_frames={} gpu_sync_frames={}",
+        asset_ready.as_secs_f64() * 1_000.0,
         initial_settle.as_secs_f64() * 1_000.0,
         engine
             .assets

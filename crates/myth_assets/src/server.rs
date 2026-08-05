@@ -18,7 +18,10 @@ use crate::gaussian_stream::{
 use crate::io::OwnedAssetSource;
 use crate::io::{AssetReaderVariant, AssetSource, asset_diagnostic_for_log, asset_source_for_log};
 #[cfg(feature = "3dgs")]
-use crate::mgs::{MgsRegionDemand, MythGaussianStreamManager, MythGaussianStreamSnapshot};
+use crate::mgs::{
+    MgsRegionDemand, MythGaussianStreamManager, MythGaussianStreamSnapshot,
+    MythGaussianStreamTargetToken,
+};
 #[cfg(feature = "3dgs-sog")]
 use crate::package::AssetResourceResolver;
 use crate::prefab::SharedPrefab;
@@ -875,11 +878,14 @@ impl AssetServer {
     }
 
     /// Replaces the complete adaptive-region demand set for one MGS source and
-    /// waits until its retained physical pages are ready.
+    /// waits until its retained physical pages are CPU-ready.
     ///
     /// An epoch older than the most recently accepted epoch returns `false`
-    /// without changing source state. The top-level streaming metadata asset is
-    /// never replaced by demand processing.
+    /// without changing source state. A ready target remains separate from the
+    /// draw-authoritative active selection until
+    /// [`Self::acknowledge_myth_gaussian_stream_gpu_target`] acknowledges
+    /// complete GPU residency. The top-level streaming metadata asset is never
+    /// replaced by demand processing.
     ///
     /// Dropping this future stops waiting but does not cancel the independently
     /// owned operation. Equivalent queued requests may already have inherited
@@ -903,6 +909,37 @@ impl AssetServer {
         receiver
             .await
             .map_err(|_| Error::Asset(AssetError::Cancelled))?
+    }
+
+    /// Acknowledges complete GPU residency and atomically publishes one
+    /// CPU-ready MGS target as the active selection.
+    ///
+    /// This is a trusted compositor primitive. The standard renderer calls it
+    /// only after every Page named by the same snapshot as `token` is resident
+    /// in the GPU cache and the residency transaction has been submitted. The
+    /// asset runtime validates CPU readiness and token freshness, but cannot
+    /// itself inspect GPU residency. Applications using the standard renderer
+    /// do not call this method directly. Stale tokens return `false` without
+    /// disturbing a newer target.
+    #[cfg(feature = "3dgs")]
+    pub fn acknowledge_myth_gaussian_stream_gpu_target(
+        &self,
+        token: MythGaussianStreamTargetToken,
+    ) -> Result<bool> {
+        self.myth_gaussian_streams.commit_target(token)
+    }
+
+    /// Forces a CPU-ready target active for deterministic offline validation.
+    ///
+    /// This deliberately bypasses the standard renderer's GPU-residency
+    /// acknowledgement and must never drive interactive presentation.
+    #[cfg(all(feature = "3dgs", any(test, feature = "3dgs-validation")))]
+    #[doc(hidden)]
+    pub fn force_myth_gaussian_stream_cpu_target_for_validation(
+        &self,
+        token: MythGaussianStreamTargetToken,
+    ) -> Result<bool> {
+        self.myth_gaussian_streams.commit_target(token)
     }
 
     /// Queues a complete adaptive-region demand set without blocking the frame.

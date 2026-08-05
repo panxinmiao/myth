@@ -202,7 +202,7 @@ impl GaussianInstance {
             presentation: GaussianPresentation {
                 reveal: GaussianReveal::None,
             },
-            lod_constraint: GaussianLodConstraint::Adaptive,
+            lod_constraint: GaussianLodConstraint::Progressive,
         }
     }
 
@@ -215,7 +215,7 @@ impl GaussianInstance {
         Self {
             asset,
             presentation,
-            lod_constraint: GaussianLodConstraint::Adaptive,
+            lod_constraint: GaussianLodConstraint::Progressive,
         }
     }
 
@@ -243,12 +243,19 @@ impl From<GaussianAssetHandle> for GaussianInstance {
 
 /// Per-instance constraint applied to streamed Gaussian LOD selection.
 ///
-/// Non-streamed assets ignore this setting. `CoarsestOnly` is useful while an
-/// application prepares a coarse first frame before releasing adaptive LOD.
+/// Non-streamed assets ignore this setting. `Progressive` is the product
+/// default: newly visible regions start from their coarsest authored
+/// representation, then refine one stored tier per atomic transition.
+/// `Adaptive` targets the camera-optimal representation immediately, while
+/// `CoarsestOnly` is a hard quality pin for an independently selected stream.
+/// MGS currently shares one physical selection across instances of the same
+/// asset handle; conflicting visible-instance constraints resolve by quality
+/// priority (`Adaptive`, then `Progressive`, then `CoarsestOnly`).
 #[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum GaussianLodConstraint {
     #[default]
+    Progressive,
     Adaptive,
     CoarsestOnly,
 }
@@ -1455,6 +1462,24 @@ fn validate_unit(parameter: &'static str, value: f32) -> Result<(), GaussianRadi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gaussian_instances_default_to_progressive_lod() {
+        let asset = GaussianAssetHandle::default();
+        assert_eq!(
+            GaussianInstance::new(asset).lod_constraint,
+            GaussianLodConstraint::Progressive
+        );
+        assert_eq!(
+            GaussianInstance::with_presentation(asset, GaussianPresentation::default())
+                .lod_constraint,
+            GaussianLodConstraint::Progressive
+        );
+        assert_eq!(
+            GaussianLodConstraint::default(),
+            GaussianLodConstraint::Progressive
+        );
+    }
 
     #[test]
     fn relighting_settings_preserve_valid_state_when_an_edit_is_rejected() {

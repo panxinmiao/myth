@@ -92,6 +92,7 @@ http = ["dep:ureq", "dep:url"]
 3dgs-spz = ["3dgs"]
 3dgs-sog = ["3dgs", "dep:zip"]
 3dgs-voxel = ["3dgs", "myth_resources/3dgs-voxel", "dep:zip"]
+3dgs-validation = ["3dgs"]
 
 [lints]
 workspace = true
