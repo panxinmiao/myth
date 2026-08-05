@@ -1010,6 +1010,10 @@ fn verify_fc_page_contracts(
         let resource = stream
             .resource(page.geometry())
             .ok_or_else(|| invalid("FC Page geometry Resource does not resolve"))?;
+        let entry_count = stream
+            .shared_table(page.shared_table())
+            .ok_or_else(|| invalid("FC Page SharedTable does not resolve"))?
+            .entry_count();
         let path = format!("loose/{}", resource.uri());
         let stored_bytes = find_file(files, &path)
             .ok_or_else(|| invalid(format!("FC Page geometry '{path}' was not supplied")))?;
@@ -1024,6 +1028,7 @@ fn verify_fc_page_contracts(
                     stored_bytes,
                     page.splat_count(),
                     stream.profile().sh_degree(),
+                    entry_count,
                 )
                 .map_err(|error| invalid(format!("FC Codebook-Q16 Page rANS envelope: {error}")))?;
                 let decoded_length = u64::try_from(decoded.len())

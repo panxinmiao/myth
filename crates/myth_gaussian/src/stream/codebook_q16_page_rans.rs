@@ -4,8 +4,8 @@
 //! the canonical position bounds verbatim, transposes the delta-planar Page
 //! into absolute semantic streams, and RDO-selects reversible predictors,
 //! transforms, raw storage, or four-lane rANS14. Decoding is always bound to
-//! the manifest's splat count and SH degree and reconstructs the canonical
-//! Codebook-Q16 Page exactly.
+//! the manifest's splat count, SH degree, and SharedTable entry count and
+//! reconstructs the canonical Codebook-Q16 Page exactly.
 
 use super::codebook_q16::{
     GAUSSIAN_CODEBOOK_Q16_POSITION_BOUNDS_BYTES, gaussian_codebook_q16_page_bytes,
@@ -479,6 +479,7 @@ impl EncodedStream {
 #[derive(Clone, Debug)]
 pub struct GaussianCodebookQ16PageRansPreparedV1 {
     shape: PageShape,
+    entry_count: u32,
     reference_canonical: Vec<u8>,
     streams: Vec<Option<EncodedStream>>,
     scale_transform: TripletTransform,
@@ -583,17 +584,29 @@ impl GaussianCodebookQ16PageRansPreparedV1 {
     pub const fn sh_degree(&self) -> u8 {
         self.shape.sh_degree
     }
+
+    /// Authoritative SharedTable entry count bound to this Page.
+    #[must_use]
+    pub const fn entry_count(&self) -> u32 {
+        self.entry_count
+    }
 }
 
 /// Pre-encodes every non-position semantic stream once.
+///
+/// `entry_count` is the authoritative `Page.sharedTable` entry count. It must
+/// be zero for degree-zero Pages and in `1..=65536` otherwise.
 pub fn prepare_gaussian_codebook_q16_page_rans_v1(
     canonical_page: &[u8],
     splat_count: u32,
     sh_degree: u8,
+    entry_count: u32,
 ) -> Result<GaussianCodebookQ16PageRansPreparedV1, GaussianCodebookQ16PageRansError> {
     let shape = PageShape::plan(splat_count, sh_degree)?;
+    let sh_label_alphabet_size = sh_label_alphabet_size(sh_degree, entry_count)?;
     validate_canonical_page(canonical_page, shape)?;
     let absolute = absolute_streams(canonical_page, shape)?;
+    validate_sh_label_range(&absolute, sh_degree, sh_label_alphabet_size)?;
     let mut streams = vec![None; shape.stream_count];
     for index in 6..shape.stream_count {
         streams[index] = Some(encode_predictor_stream(&absolute[index])?);
@@ -606,7 +619,7 @@ pub fn prepare_gaussian_codebook_q16_page_rans_v1(
     let sh_label_transform = if sh_degree == 0 {
         ShLabelTransform::None
     } else {
-        select_sh_label_transform(&absolute, &mut streams, [17, 18])?
+        select_sh_label_transform(&absolute, &mut streams, [17, 18], sh_label_alphabet_size)?
     };
     if streams
         .iter()
@@ -620,6 +633,7 @@ pub fn prepare_gaussian_codebook_q16_page_rans_v1(
     }
     Ok(GaussianCodebookQ16PageRansPreparedV1 {
         shape,
+        entry_count,
         reference_canonical: canonical_page.to_vec(),
         streams,
         scale_transform,
@@ -640,26 +654,30 @@ pub fn encode_gaussian_codebook_q16_page_rans_v1(
     canonical_page: &[u8],
     splat_count: u32,
     sh_degree: u8,
+    entry_count: u32,
 ) -> Result<Vec<u8>, GaussianCodebookQ16PageRansError> {
-    prepare_gaussian_codebook_q16_page_rans_v1(canonical_page, splat_count, sh_degree)?
+    prepare_gaussian_codebook_q16_page_rans_v1(canonical_page, splat_count, sh_degree, entry_count)?
         .encode_candidate(canonical_page)
 }
 
 /// Restores one exact canonical `myth-codebook-q16-v1` Page.
 ///
-/// `splat_count` and `sh_degree` are authoritative manifest context. The
-/// decoder rejects disagreement in duplicated context, stream shape, model
-/// framing, canonical length, transform dependencies, or trailing bytes.
+/// `splat_count`, `sh_degree`, and `entry_count` are authoritative manifest
+/// context. The decoder rejects disagreement in duplicated context, label
+/// range, stream shape, model framing, canonical length, transform
+/// dependencies, or trailing bytes.
 #[allow(clippy::similar_names)]
 pub fn decode_gaussian_codebook_q16_page_rans_v1(
     resource: &[u8],
     splat_count: u32,
     sh_degree: u8,
+    entry_count: u32,
 ) -> Result<Vec<u8>, GaussianCodebookQ16PageRansError> {
     decode_gaussian_codebook_q16_page_rans_impl(
         resource,
         splat_count,
         sh_degree,
+        entry_count,
         &mut NoDecodeProfile,
     )
 }
@@ -676,6 +694,7 @@ pub fn decode_gaussian_codebook_q16_page_rans_profiled_v1(
     resource: &[u8],
     splat_count: u32,
     sh_degree: u8,
+    entry_count: u32,
 ) -> Result<(Vec<u8>, GaussianCodebookQ16PageRansDecodeProfileV1), GaussianCodebookQ16PageRansError>
 {
     let wall_clock_marker = Instant::now();
@@ -684,6 +703,7 @@ pub fn decode_gaussian_codebook_q16_page_rans_profiled_v1(
         resource,
         splat_count,
         sh_degree,
+        entry_count,
         &mut profiler,
     )?;
     profiler.profile.wall_clock = wall_clock_marker.elapsed();
@@ -699,10 +719,12 @@ fn decode_gaussian_codebook_q16_page_rans_impl<P: DecodeProfileSink>(
     resource: &[u8],
     splat_count: u32,
     sh_degree: u8,
+    entry_count: u32,
     profiler: &mut P,
 ) -> Result<Vec<u8>, GaussianCodebookQ16PageRansError> {
     let envelope_marker = profiler.begin();
     let shape = PageShape::plan(splat_count, sh_degree)?;
+    let sh_label_alphabet_size = sh_label_alphabet_size(sh_degree, entry_count)?;
     let lengths = shape.stream_lengths();
     let mut cursor = Cursor::new(resource);
     if cursor.take(8, "magic")? != GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_MAGIC_V1 {
@@ -898,7 +920,12 @@ fn decode_gaussian_codebook_q16_page_rans_impl<P: DecodeProfileSink>(
     );
     let move_to_front_marker = profiler.begin();
     if sh_degree != 0 {
-        inverse_sh_label_streams(&mut streams, [17, 18], sh_label_transform)?;
+        inverse_sh_label_streams(
+            &mut streams,
+            [17, 18],
+            sh_label_transform,
+            sh_label_alphabet_size,
+        )?;
     }
     profiler.finish(move_to_front_marker, DecodeProfileStage::MoveToFront);
     let materialization_marker = profiler.begin();
@@ -936,6 +963,59 @@ fn validate_canonical_page(canonical: &[u8], shape: PageShape) -> PageResult<()>
     }
     parse_gaussian_codebook_q16_page(canonical, shape.splat_count, shape.sh_degree)
         .map_err(|error| codebook("canonicalPage", &error))?;
+    Ok(())
+}
+
+fn sh_label_alphabet_size(sh_degree: u8, entry_count: u32) -> PageResult<usize> {
+    match (sh_degree, entry_count) {
+        (0, 0) => Ok(0),
+        (0, _) => Err(stream(
+            "entryCount",
+            "degree-zero Page must bind SharedTable entryCount 0",
+        )),
+        (1..=3, 1..=65_536) => usize::try_from(entry_count).map_err(|_| {
+            limit(
+                "entryCount",
+                "SharedTable entry count cannot be represented on this target",
+            )
+        }),
+        (1..=3, _) => Err(limit(
+            "entryCount",
+            "nonzero-SH Page SharedTable entryCount must be in 1..=65536",
+        )),
+        _ => Err(limit("shDegree", "SH degree must be in 0..=3")),
+    }
+}
+
+fn validate_sh_label_range(
+    streams: &[Vec<u8>],
+    sh_degree: u8,
+    alphabet_size: usize,
+) -> PageResult<()> {
+    if sh_degree == 0 {
+        return Ok(());
+    }
+    let low = streams
+        .get(17)
+        .ok_or_else(|| stream("shLabels", "low-byte SH-label stream is absent"))?;
+    let high = streams
+        .get(18)
+        .ok_or_else(|| stream("shLabels", "high-byte SH-label stream is absent"))?;
+    if low.len() != high.len() {
+        return Err(length(
+            "shLabels",
+            "SH-label streams have different lengths",
+        ));
+    }
+    for (&low, &high) in low.iter().zip(high) {
+        let label = u16::from(low) | u16::from(high) << 8;
+        if usize::from(label) >= alphabet_size {
+            return Err(stream(
+                "shLabels",
+                format!("SH label {label} is outside bound SharedTable entryCount {alphabet_size}"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1383,6 +1463,7 @@ fn transform_sh_labels(
     low: &[u8],
     high: &[u8],
     transform: ShLabelTransform,
+    alphabet_size: usize,
 ) -> PageResult<[Vec<u8>; 2]> {
     if low.len() != high.len() {
         return Err(length(
@@ -1393,7 +1474,7 @@ fn transform_sh_labels(
     if transform == ShLabelTransform::None {
         return Ok([low.to_vec(), high.to_vec()]);
     }
-    let mut state = MoveToFrontEncoderState::new(low.len())?;
+    let mut state = MoveToFrontEncoderState::new(low.len(), alphabet_size)?;
     let mut rank_low = Vec::with_capacity(low.len());
     let mut rank_high = Vec::with_capacity(low.len());
     for (&low, &high) in low.iter().zip(high) {
@@ -1409,10 +1490,8 @@ fn inverse_sh_label_streams(
     streams: &mut [Vec<u8>],
     indices: [usize; 2],
     transform: ShLabelTransform,
+    alphabet_size: usize,
 ) -> PageResult<()> {
-    if transform == ShLabelTransform::None {
-        return Ok(());
-    }
     let [low_index, high_index] = indices;
     if low_index == high_index || low_index >= streams.len() || high_index >= streams.len() {
         return Err(stream("shLabels", "SH-label stream indices are invalid"));
@@ -1430,12 +1509,23 @@ fn inverse_sh_label_streams(
             "SH-label streams have different lengths",
         ));
     }
-    let mut state = MoveToFrontDecoderState::new(low.len())?;
-    for (low, high) in low.iter_mut().zip(high) {
-        let rank = u16::from(*low) | u16::from(*high) << 8;
-        let symbol = state.decode(rank)?;
-        *low = symbol as u8;
-        *high = (symbol >> 8) as u8;
+    if transform == ShLabelTransform::MoveToFront {
+        let mut state = MoveToFrontDecoderState::new(low.len(), alphabet_size)?;
+        for (low, high) in low.iter_mut().zip(high.iter_mut()) {
+            let rank = u16::from(*low) | u16::from(*high) << 8;
+            let symbol = state.decode(rank)?;
+            *low = symbol as u8;
+            *high = (symbol >> 8) as u8;
+        }
+    }
+    for (&low, &high) in low.iter().zip(high.iter()) {
+        let label = u16::from(low) | u16::from(high) << 8;
+        if usize::from(label) >= alphabet_size {
+            return Err(stream(
+                "shLabels",
+                format!("SH label {label} is outside bound SharedTable entryCount {alphabet_size}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -1532,6 +1622,7 @@ fn select_sh_label_transform(
     absolute: &[Vec<u8>],
     encoded: &mut [Option<EncodedStream>],
     indices: [usize; 2],
+    alphabet_size: usize,
 ) -> PageResult<ShLabelTransform> {
     let low = absolute
         .get(indices[0])
@@ -1550,7 +1641,7 @@ fn select_sh_label_transform(
     ];
     let mut best_length: usize = best_streams.iter().map(EncodedStream::framed_length).sum();
     for transform in ShLabelTransform::ALL.into_iter().skip(1) {
-        let transformed = transform_sh_labels(low, high, transform)?;
+        let transformed = transform_sh_labels(low, high, transform, alphabet_size)?;
         let candidate = [
             encode_predictor_stream(&transformed[0])?,
             encode_predictor_stream(&transformed[1])?,
@@ -1755,9 +1846,15 @@ struct MoveToFrontEncoderState {
 }
 
 impl MoveToFrontEncoderState {
-    fn new(sequence_length: usize) -> PageResult<Self> {
+    fn new(sequence_length: usize, alphabet_size: usize) -> PageResult<Self> {
+        if !(1..=SH_LABEL_ALPHABET_SIZE).contains(&alphabet_size) {
+            return Err(limit(
+                "entryCount",
+                "move-to-front alphabet must be in 1..=65536",
+            ));
+        }
         let position_count = sequence_length
-            .checked_add(SH_LABEL_ALPHABET_SIZE)
+            .checked_add(alphabet_size)
             .ok_or_else(|| limit("shLabels", "move-to-front position count overflowed usize"))?;
         let first_symbol_position = sequence_length
             .checked_add(1)
@@ -1774,7 +1871,7 @@ impl MoveToFrontEncoderState {
         let tree = FenwickTree::from_values(active)?;
         let mut symbol_positions = Vec::new();
         symbol_positions
-            .try_reserve_exact(SH_LABEL_ALPHABET_SIZE)
+            .try_reserve_exact(alphabet_size)
             .map_err(|error| allocation("shLabels", &error))?;
         symbol_positions.extend(first_symbol_position..=position_count);
         Ok(Self {
@@ -1785,7 +1882,10 @@ impl MoveToFrontEncoderState {
     }
 
     fn encode(&mut self, symbol: u16) -> PageResult<u16> {
-        let position = self.symbol_positions[usize::from(symbol)];
+        let position = *self
+            .symbol_positions
+            .get(usize::from(symbol))
+            .ok_or_else(|| stream("shLabels", "SH label exceeds move-to-front alphabet"))?;
         let rank = u16::try_from(self.tree.prefix_sum(position - 1))
             .map_err(|_| stream("shLabels", "move-to-front rank exceeds u16"))?;
         self.move_symbol(symbol, position)?;
@@ -2056,9 +2156,15 @@ struct MoveToFrontDecoderState {
 }
 
 impl MoveToFrontDecoderState {
-    fn new(sequence_length: usize) -> PageResult<Self> {
+    fn new(sequence_length: usize, alphabet_size: usize) -> PageResult<Self> {
+        if !(1..=SH_LABEL_ALPHABET_SIZE).contains(&alphabet_size) {
+            return Err(limit(
+                "entryCount",
+                "move-to-front alphabet must be in 1..=65536",
+            ));
+        }
         let position_count = sequence_length
-            .checked_add(SH_LABEL_ALPHABET_SIZE)
+            .checked_add(alphabet_size)
             .ok_or_else(|| limit("shLabels", "move-to-front position count overflowed usize"))?;
         let first_symbol_position = sequence_length
             .checked_add(1)
@@ -2072,7 +2178,7 @@ impl MoveToFrontDecoderState {
             .try_reserve_exact(active_length)
             .map_err(|error| allocation("shLabels", &error))?;
         position_symbols.resize(active_length, EMPTY_MTF_SYMBOL);
-        for symbol in 0..SH_LABEL_ALPHABET_SIZE {
+        for symbol in 0..alphabet_size {
             position_symbols[first_symbol_position + symbol] = symbol as u32;
         }
         Ok(Self {
@@ -3098,14 +3204,18 @@ mod tests {
     #[test]
     fn native_page_roundtrips_all_degrees_deterministically() {
         for degree in 0..=3 {
+            let entry_count = if degree == 0 { 0 } else { 65_536 };
             let canonical = page(1_025, degree, 0, 0);
             let first =
-                encode_gaussian_codebook_q16_page_rans_v1(&canonical, 1_025, degree).unwrap();
+                encode_gaussian_codebook_q16_page_rans_v1(&canonical, 1_025, degree, entry_count)
+                    .unwrap();
             let second =
-                encode_gaussian_codebook_q16_page_rans_v1(&canonical, 1_025, degree).unwrap();
+                encode_gaussian_codebook_q16_page_rans_v1(&canonical, 1_025, degree, entry_count)
+                    .unwrap();
             assert_eq!(first, second, "degree {degree}");
             assert_eq!(
-                decode_gaussian_codebook_q16_page_rans_v1(&first, 1_025, degree).unwrap(),
+                decode_gaussian_codebook_q16_page_rans_v1(&first, 1_025, degree, entry_count,)
+                    .unwrap(),
                 canonical,
                 "degree {degree}"
             );
@@ -3148,11 +3258,18 @@ mod tests {
         const COUNT: u32 = 1_025;
         const DEGREE: u8 = 3;
         let canonical = page(COUNT as usize, DEGREE, 0, 0);
-        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, DEGREE).unwrap();
+        let encoded =
+            encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, DEGREE, 65_536).unwrap();
         let mut profile = CountingDecodeProfile::default();
         assert_eq!(
-            decode_gaussian_codebook_q16_page_rans_impl(&encoded, COUNT, DEGREE, &mut profile,)
-                .unwrap(),
+            decode_gaussian_codebook_q16_page_rans_impl(
+                &encoded,
+                COUNT,
+                DEGREE,
+                65_536,
+                &mut profile,
+            )
+            .unwrap(),
             canonical
         );
 
@@ -3172,10 +3289,13 @@ mod tests {
         const COUNT: u32 = 1_025;
         const DEGREE: u8 = 3;
         let canonical = page(COUNT as usize, DEGREE, 0, 0);
-        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, DEGREE).unwrap();
-        let regular = decode_gaussian_codebook_q16_page_rans_v1(&encoded, COUNT, DEGREE).unwrap();
+        let encoded =
+            encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, DEGREE, 65_536).unwrap();
+        let regular =
+            decode_gaussian_codebook_q16_page_rans_v1(&encoded, COUNT, DEGREE, 65_536).unwrap();
         let (profiled, profile) =
-            decode_gaussian_codebook_q16_page_rans_profiled_v1(&encoded, COUNT, DEGREE).unwrap();
+            decode_gaussian_codebook_q16_page_rans_profiled_v1(&encoded, COUNT, DEGREE, 65_536)
+                .unwrap();
         assert_eq!(profiled, regular);
         assert_eq!(profiled, canonical);
         assert_eq!(
@@ -3196,9 +3316,9 @@ mod tests {
         let mut hostile = encoded;
         hostile.push(0);
         let regular_error =
-            decode_gaussian_codebook_q16_page_rans_v1(&hostile, COUNT, DEGREE).unwrap_err();
+            decode_gaussian_codebook_q16_page_rans_v1(&hostile, COUNT, DEGREE, 65_536).unwrap_err();
         let profiled_error =
-            decode_gaussian_codebook_q16_page_rans_profiled_v1(&hostile, COUNT, DEGREE)
+            decode_gaussian_codebook_q16_page_rans_profiled_v1(&hostile, COUNT, DEGREE, 65_536)
                 .unwrap_err();
         assert_eq!(profiled_error, regular_error);
     }
@@ -3206,8 +3326,8 @@ mod tests {
     #[test]
     fn move_to_front_decoder_matches_encoder_across_hierarchy_boundaries() {
         const LENGTH: usize = 65_536;
-        let mut encoder = MoveToFrontEncoderState::new(LENGTH).unwrap();
-        let mut decoder = MoveToFrontDecoderState::new(LENGTH).unwrap();
+        let mut encoder = MoveToFrontEncoderState::new(LENGTH, SH_LABEL_ALPHABET_SIZE).unwrap();
+        let mut decoder = MoveToFrontDecoderState::new(LENGTH, SH_LABEL_ALPHABET_SIZE).unwrap();
         for index in 0..LENGTH {
             let symbol = (index as u16)
                 .wrapping_mul(25_173)
@@ -3215,6 +3335,81 @@ mod tests {
             let rank = encoder.encode(symbol).unwrap();
             assert_eq!(decoder.decode(rank).unwrap(), symbol, "index {index}");
         }
+    }
+
+    #[test]
+    fn bound_move_to_front_matches_full_alphabet_ranks() {
+        const LENGTH: usize = 4_096;
+        for alphabet_size in [1, 2, 255, 256, 257, 4_096, 65_536] {
+            let mut bounded = MoveToFrontEncoderState::new(LENGTH, alphabet_size).unwrap();
+            let mut full = MoveToFrontEncoderState::new(LENGTH, SH_LABEL_ALPHABET_SIZE).unwrap();
+            let mut decoder = MoveToFrontDecoderState::new(LENGTH, alphabet_size).unwrap();
+            for index in 0..LENGTH {
+                let symbol = ((index * 25_173 + index / 17) % alphabet_size) as u16;
+                let bounded_rank = bounded.encode(symbol).unwrap();
+                assert_eq!(
+                    bounded_rank,
+                    full.encode(symbol).unwrap(),
+                    "alphabet {alphabet_size}, index {index}"
+                );
+                assert_eq!(decoder.decode(bounded_rank).unwrap(), symbol);
+            }
+        }
+    }
+
+    #[test]
+    fn bound_move_to_front_rejects_symbols_and_ranks_outside_entry_count() {
+        for alphabet_size in [1, 2, 255, 256, 257, 4_096] {
+            let mut encoder = MoveToFrontEncoderState::new(8, alphabet_size).unwrap();
+            assert!(encoder.encode(alphabet_size as u16).is_err());
+            let mut decoder = MoveToFrontDecoderState::new(8, alphabet_size).unwrap();
+            assert!(decoder.decode(alphabet_size as u16).is_err());
+        }
+        assert!(MoveToFrontEncoderState::new(8, 0).is_err());
+        assert!(MoveToFrontDecoderState::new(8, 65_537).is_err());
+    }
+
+    #[test]
+    fn bound_move_to_front_storage_scales_with_entry_count() {
+        const LENGTH: usize = 1_024;
+        let small_encoder = MoveToFrontEncoderState::new(LENGTH, 257).unwrap();
+        let full_encoder = MoveToFrontEncoderState::new(LENGTH, SH_LABEL_ALPHABET_SIZE).unwrap();
+        assert_eq!(small_encoder.symbol_positions.len(), 257);
+        assert_eq!(full_encoder.symbol_positions.len(), SH_LABEL_ALPHABET_SIZE);
+        assert_eq!(small_encoder.tree.values.len(), LENGTH + 257 + 1);
+        assert_eq!(
+            full_encoder.tree.values.len(),
+            LENGTH + SH_LABEL_ALPHABET_SIZE + 1
+        );
+
+        let small_decoder = MoveToFrontDecoderState::new(LENGTH, 257).unwrap();
+        let full_decoder = MoveToFrontDecoderState::new(LENGTH, SH_LABEL_ALPHABET_SIZE).unwrap();
+        assert_eq!(small_decoder.position_symbols.len(), LENGTH + 257 + 1);
+        assert_eq!(
+            full_decoder.position_symbols.len(),
+            LENGTH + SH_LABEL_ALPHABET_SIZE + 1
+        );
+    }
+
+    #[test]
+    fn entry_count_binding_is_strict_for_all_sh_label_transforms() {
+        let degree_zero = page(257, 0, 0, 0);
+        assert!(encode_gaussian_codebook_q16_page_rans_v1(&degree_zero, 257, 0, 0).is_ok());
+        assert!(encode_gaussian_codebook_q16_page_rans_v1(&degree_zero, 257, 0, 1).is_err());
+
+        let canonical = page(257, 3, 0, 0);
+        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, 257, 3, 4_353).unwrap();
+        assert!(encode_gaussian_codebook_q16_page_rans_v1(&canonical, 257, 3, 4_352).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&encoded, 257, 3, 4_352).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&encoded, 257, 3, 0).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&encoded, 257, 3, 65_537).is_err());
+
+        let mut streams = vec![Vec::new(); 19];
+        streams[17] = vec![1];
+        streams[18] = vec![0];
+        assert!(
+            inverse_sh_label_streams(&mut streams, [17, 18], ShLabelTransform::None, 1).is_err()
+        );
     }
 
     #[test]
@@ -3385,14 +3580,16 @@ mod tests {
         const COUNT: u32 = 65_536;
         const ITERATIONS: usize = 32;
         let canonical = page(COUNT as usize, 3, 0, 0);
-        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, 3).unwrap();
+        let encoded =
+            encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, 3, 65_536).unwrap();
         assert_eq!(
-            decode_gaussian_codebook_q16_page_rans_v1(&encoded, COUNT, 3).unwrap(),
+            decode_gaussian_codebook_q16_page_rans_v1(&encoded, COUNT, 3, 65_536).unwrap(),
             canonical
         );
         let started = std::time::Instant::now();
         for _ in 0..ITERATIONS {
-            let decoded = decode_gaussian_codebook_q16_page_rans_v1(&encoded, COUNT, 3).unwrap();
+            let decoded =
+                decode_gaussian_codebook_q16_page_rans_v1(&encoded, COUNT, 3, 65_536).unwrap();
             std::hint::black_box(decoded);
         }
         let elapsed = started.elapsed();
@@ -3408,16 +3605,19 @@ mod tests {
         let reference = page(2_049, 3, 0, 0);
         let position_candidate = page(2_049, 3, 19, 0);
         let changed_appearance = page(2_049, 3, 19, 1);
-        let prepared = prepare_gaussian_codebook_q16_page_rans_v1(&reference, 2_049, 3).unwrap();
+        let prepared =
+            prepare_gaussian_codebook_q16_page_rans_v1(&reference, 2_049, 3, 65_536).unwrap();
         assert_eq!(prepared.splat_count(), 2_049);
         assert_eq!(prepared.sh_degree(), 3);
+        assert_eq!(prepared.entry_count(), 65_536);
         let candidate = prepared.encode_candidate(&position_candidate).unwrap();
         assert_eq!(
             candidate,
-            encode_gaussian_codebook_q16_page_rans_v1(&position_candidate, 2_049, 3).unwrap()
+            encode_gaussian_codebook_q16_page_rans_v1(&position_candidate, 2_049, 3, 65_536,)
+                .unwrap()
         );
         assert_eq!(
-            decode_gaussian_codebook_q16_page_rans_v1(&candidate, 2_049, 3).unwrap(),
+            decode_gaussian_codebook_q16_page_rans_v1(&candidate, 2_049, 3, 65_536).unwrap(),
             position_candidate
         );
         assert!(prepared.encode_candidate(&changed_appearance).is_err());
@@ -3426,7 +3626,8 @@ mod tests {
     #[test]
     fn native_page_rejects_hostile_headers_streams_and_framing() {
         let canonical = page(1_025, 3, 0, 0);
-        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, 1_025, 3).unwrap();
+        let encoded =
+            encode_gaussian_codebook_q16_page_rans_v1(&canonical, 1_025, 3, 65_536).unwrap();
         for length in [
             0,
             7,
@@ -3434,48 +3635,55 @@ mod tests {
             encoded.len() - 1,
         ] {
             assert!(
-                decode_gaussian_codebook_q16_page_rans_v1(&encoded[..length], 1_025, 3).is_err(),
+                decode_gaussian_codebook_q16_page_rans_v1(&encoded[..length], 1_025, 3, 65_536,)
+                    .is_err(),
                 "truncation at {length}"
             );
         }
         let mut hostile = encoded.clone();
         hostile.push(0);
-        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3, 65_536).is_err());
 
         for (offset, value) in [(8, 12), (10, 0), (11, u8::MAX), (15, u8::MAX)] {
             let mut hostile = encoded.clone();
             hostile[offset] = value;
             assert!(
-                decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err(),
+                decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3, 65_536).is_err(),
                 "hostile header byte {offset}"
             );
         }
         let mut hostile = encoded.clone();
         hostile[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3, 65_536).is_err());
         let mut hostile = encoded.clone();
         hostile[22..26].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3, 65_536).is_err());
         let mut hostile = encoded.clone();
         hostile[GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_HEADER_BYTES_V1] = u8::MAX;
-        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3, 65_536).is_err());
         let mut hostile = encoded.clone();
         hostile[GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_HEADER_BYTES_V1 + 1] = u8::MAX;
-        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3, 65_536).is_err());
         let mut hostile = encoded;
         let payload_length = GAUSSIAN_CODEBOOK_Q16_PAGE_RANS_HEADER_BYTES_V1 + 6;
         hostile[payload_length..payload_length + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&hostile, 1_025, 3, 65_536).is_err());
 
-        assert!(decode_gaussian_codebook_q16_page_rans_v1(&[], 0, 3).is_err());
-        assert!(decode_gaussian_codebook_q16_page_rans_v1(&[], 65_537, 3).is_err());
-        assert!(decode_gaussian_codebook_q16_page_rans_v1(&[], 1, 4).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&[], 0, 3, 65_536).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&[], 65_537, 3, 65_536).is_err());
+        assert!(decode_gaussian_codebook_q16_page_rans_v1(&[], 1, 4, 65_536).is_err());
     }
 
     #[test]
     fn promoted_lab_v13_envelope_has_a_fixed_golden_digest() {
         let canonical = page(257, 3, 0, 0);
-        let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, 257, 3).unwrap();
+        let encoded =
+            encode_gaussian_codebook_q16_page_rans_v1(&canonical, 257, 3, 65_536).unwrap();
+        let bound = encode_gaussian_codebook_q16_page_rans_v1(&canonical, 257, 3, 4_353).unwrap();
+        assert_eq!(
+            bound, encoded,
+            "entryCount binding must not change wire bytes"
+        );
         assert_eq!(&encoded[..8], b"MGSNPA13");
         assert_eq!(encoded[8], 13);
         assert_eq!(encoded[9], 3);

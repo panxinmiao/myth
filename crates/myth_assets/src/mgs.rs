@@ -724,8 +724,15 @@ enum MgsTransport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResourceDecodeContext {
     Generic,
-    CodebookPage { splat_count: u32, sh_degree: u8 },
-    CodebookTable { entry_count: u32, sh_degree: u8 },
+    CodebookPage {
+        splat_count: u32,
+        sh_degree: u8,
+        entry_count: u32,
+    },
+    CodebookTable {
+        entry_count: u32,
+        sh_degree: u8,
+    },
 }
 
 impl ResourceDecodeContext {
@@ -906,6 +913,7 @@ impl MgsTransport {
                 let ResourceDecodeContext::CodebookPage {
                     splat_count,
                     sh_degree,
+                    entry_count,
                 } = decode_context
                 else {
                     unreachable!("resource decode context was validated above");
@@ -915,6 +923,7 @@ impl MgsTransport {
                     resource.decoded_byte_length(),
                     splat_count,
                     sh_degree,
+                    entry_count,
                     id,
                 ) {
                     Ok(decoded) => decoded,
@@ -1100,15 +1109,21 @@ fn decode_codebook_q16_page_rans_v1(
     expected_length: u64,
     splat_count: u32,
     sh_degree: u8,
+    entry_count: u32,
     id: GaussianStreamResourceId,
 ) -> Result<Vec<u8>> {
-    let decoded = decode_gaussian_codebook_q16_page_rans_resource_v1(bytes, splat_count, sh_degree)
-        .map_err(|error| {
-            invalid_mgs(format!(
-                "resource {} Codebook-Q16 Page rANS envelope is invalid: {error}",
-                id.index()
-            ))
-        })?;
+    let decoded = decode_gaussian_codebook_q16_page_rans_resource_v1(
+        bytes,
+        splat_count,
+        sh_degree,
+        entry_count,
+    )
+    .map_err(|error| {
+        invalid_mgs(format!(
+            "resource {} Codebook-Q16 Page rANS envelope is invalid: {error}",
+            id.index()
+        ))
+    })?;
     let actual_length = u64::try_from(decoded.len()).map_err(|_| {
         invalid_mgs(format!(
             "resource {} decoded Codebook-Q16 Page length does not fit u64",
@@ -1780,19 +1795,33 @@ impl MgsSource {
                 id.index()
             )));
         }
+        let geometry_decode_context = match page.codec() {
+            GaussianStreamPageCodec::MythCodebookQ16V1 => {
+                let table = self
+                    .manifest
+                    .shared_table(page.shared_table())
+                    .ok_or_else(|| {
+                        invalid_mgs(format!(
+                            "page {} shared table {} is absent",
+                            id.index(),
+                            page.shared_table().index()
+                        ))
+                    })?;
+                ResourceDecodeContext::CodebookPage {
+                    splat_count: page.splat_count(),
+                    sh_degree: self.manifest.profile().sh_degree(),
+                    entry_count: table.entry_count(),
+                }
+            }
+            GaussianStreamPageCodec::MythPackedV1
+            | GaussianStreamPageCodec::MythBlockPositionQ16V1 => ResourceDecodeContext::Generic,
+        };
         let geometry = self
             .transport
             .read_resource(
                 &self.manifest,
                 page.geometry(),
-                if page.codec() == GaussianStreamPageCodec::MythCodebookQ16V1 {
-                    ResourceDecodeContext::CodebookPage {
-                        splat_count: page.splat_count(),
-                        sh_degree: self.manifest.profile().sh_degree(),
-                    }
-                } else {
-                    ResourceDecodeContext::Generic
-                },
+                geometry_decode_context,
                 &self.stats,
             )
             .await?;
@@ -3185,13 +3214,20 @@ mod wasm_tests {
         let canonical =
             encode_gaussian_codebook_q16_page(3, [-2.0, -3.0, -4.0], [2.0, 3.0, 4.0], &records)
                 .unwrap();
-        let encoded =
-            encode_gaussian_codebook_q16_page_rans_v1(&canonical, records.len() as u32, 3).unwrap();
+        let entry_count = 4_353;
+        let encoded = encode_gaussian_codebook_q16_page_rans_v1(
+            &canonical,
+            records.len() as u32,
+            3,
+            entry_count,
+        )
+        .unwrap();
         let decoded = decode_codebook_q16_page_rans_v1(
             &encoded,
             canonical.len() as u64,
             records.len() as u32,
             3,
+            entry_count,
             GaussianStreamResourceId::new(6),
         )
         .unwrap();
@@ -3325,12 +3361,16 @@ mod tests {
     fn codebook_q16_page_rans_runtime_restores_canonical_pages_exactly() {
         for degree in [0, 3] {
             let canonical = codebook_q16_page_fixture(degree);
-            let encoded = encode_gaussian_codebook_q16_page_rans_v1(&canonical, 5, degree).unwrap();
+            let entry_count = if degree == 0 { 0 } else { 36_005 };
+            let encoded =
+                encode_gaussian_codebook_q16_page_rans_v1(&canonical, 5, degree, entry_count)
+                    .unwrap();
             let decoded = decode_codebook_q16_page_rans_v1(
                 &encoded,
                 canonical.len() as u64,
                 5,
                 degree,
+                entry_count,
                 GaussianStreamResourceId::new(10),
             )
             .unwrap();
@@ -3341,6 +3381,7 @@ mod tests {
                     canonical.len() as u64,
                     4,
                     degree,
+                    entry_count,
                     GaussianStreamResourceId::new(10),
                 )
                 .is_err()
@@ -3351,10 +3392,24 @@ mod tests {
                     canonical.len() as u64 + 1,
                     5,
                     degree,
+                    entry_count,
                     GaussianStreamResourceId::new(10),
                 )
                 .is_err()
             );
+            if degree != 0 {
+                assert!(
+                    decode_codebook_q16_page_rans_v1(
+                        &encoded,
+                        canonical.len() as u64,
+                        5,
+                        degree,
+                        entry_count - 1,
+                        GaussianStreamResourceId::new(10),
+                    )
+                    .is_err()
+                );
+            }
         }
     }
 
@@ -3365,6 +3420,7 @@ mod tests {
         let page = ResourceDecodeContext::CodebookPage {
             splat_count: 64,
             sh_degree: 1,
+            entry_count: 2,
         };
         let table = ResourceDecodeContext::CodebookTable {
             entry_count: 2,
@@ -3727,26 +3783,35 @@ mod tests {
             })
             .collect::<Vec<_>>();
         decoded_resources.push(codebook_q16_table_fixture());
-        let mut resources = decoded_resources[..2]
-            .iter()
-            .map(|bytes| zstd::bulk::compress(bytes, 3).unwrap())
-            .collect::<Vec<_>>();
+        let mut resources = vec![
+            zstd::bulk::compress(&decoded_resources[0], 3).unwrap(),
+            encode_gaussian_codebook_q16_page_rans_v1(
+                &decoded_resources[1],
+                records[1].len() as u32,
+                1,
+                256,
+            )
+            .unwrap(),
+        ];
         resources.push(
             encode_gaussian_codebook_q16_table_rans_v1(&decoded_resources[2], 256, 1).unwrap(),
         );
-        let mut catalog = ["first.codebook-q16.zst", "second.codebook-q16.zst"]
-            .iter()
-            .zip(resources[..2].iter().zip(&decoded_resources[..2]))
-            .map(|(name, (stored, decoded))| {
-                GaussianStreamResource::zstd_frame_v1(
-                    *name,
-                    stored.len() as u64,
-                    digest(stored),
-                    decoded.len() as u64,
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
+        let mut catalog = vec![
+            GaussianStreamResource::zstd_frame_v1(
+                "first.codebook-q16.zst",
+                resources[0].len() as u64,
+                digest(&resources[0]),
+                decoded_resources[0].len() as u64,
+            )
+            .unwrap(),
+            GaussianStreamResource::codebook_q16_page_rans_v1(
+                "second.codebook-q16.rans",
+                resources[1].len() as u64,
+                digest(&resources[1]),
+                decoded_resources[1].len() as u64,
+            )
+            .unwrap(),
+        ];
         catalog.push(
             GaussianStreamResource::codebook_q16_table_rans_v1(
                 "table.codebook-q16.rans",
