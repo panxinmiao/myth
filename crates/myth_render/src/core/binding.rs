@@ -114,6 +114,15 @@ impl Bindings for Scene {
 /// Number of idle frames before a cached bind group is evicted.
 const BIND_GROUP_EVICTION_THRESHOLD: u64 = 10;
 
+/// Minimum number of frames between full bind-group cache scans.
+///
+/// `garbage_collect` is called after every rendered frame, but walking the
+/// complete cache at that cadence turns cache history into steady-state CPU
+/// work. A stale entry may therefore outlive its idle threshold by less than
+/// this interval, while resize and explicit reset paths still use `clear` for
+/// immediate release.
+const BIND_GROUP_GC_INTERVAL_FRAMES: u64 = 16;
+
 /// Process-unique token source for frame-owned prepared-bind-group stores.
 /// Relaxed ordering is sufficient: uniqueness, not synchronization, is the
 /// contract.
@@ -153,6 +162,9 @@ struct CachedBindGroup {
 pub struct GlobalBindGroupCache {
     cache: FxHashMap<BindGroupKey, CachedBindGroup>,
     current_frame: u64,
+    last_gc_frame: u64,
+    #[cfg(test)]
+    gc_scan_count: u64,
 }
 
 impl Default for GlobalBindGroupCache {
@@ -167,6 +179,9 @@ impl GlobalBindGroupCache {
         Self {
             cache: FxHashMap::default(),
             current_frame: 0,
+            last_gc_frame: 0,
+            #[cfg(test)]
+            gc_scan_count: 0,
         }
     }
 
@@ -238,16 +253,29 @@ impl GlobalBindGroupCache {
     /// now-stale texture views.
     pub fn clear(&mut self) {
         self.cache.clear();
+        // A cleared cache has no historical entries to inspect. Start a fresh
+        // interval so resources inserted after resize are not scanned again on
+        // the immediately following frame.
+        self.last_gc_frame = self.current_frame;
     }
 
     /// Evicts entries that have not been accessed for
     /// [`BIND_GROUP_EVICTION_THRESHOLD`] frames.
     ///
-    /// Should be called once at the **end** of each frame, after all
-    /// passes have executed.  This keeps the cache in sync with the
-    /// transient pool's own idle-eviction policy, preventing VRAM leaks
-    /// from orphaned bind groups.
+    /// Should be called once at the **end** of each frame, after all passes
+    /// have executed. The full cache is scanned at most once every
+    /// [`BIND_GROUP_GC_INTERVAL_FRAMES`] frames, so an idle entry can remain
+    /// alive for less than one additional scan interval. Explicit
+    /// [`clear`](Self::clear) remains immediate.
     pub fn garbage_collect(&mut self) {
+        if self.current_frame.saturating_sub(self.last_gc_frame) < BIND_GROUP_GC_INTERVAL_FRAMES {
+            return;
+        }
+        self.last_gc_frame = self.current_frame;
+        #[cfg(test)]
+        {
+            self.gc_scan_count = self.gc_scan_count.saturating_add(1);
+        }
         let threshold = self
             .current_frame
             .saturating_sub(BIND_GROUP_EVICTION_THRESHOLD);
@@ -261,6 +289,18 @@ impl GlobalBindGroupCache {
                 self.cache.len()
             );
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    const fn gc_scan_count(&self) -> u64 {
+        self.gc_scan_count
     }
 }
 
@@ -458,5 +498,73 @@ mod tests {
         assert_ne!(id, next);
         assert!(prepared.resolve(id).is_none());
         assert!(prepared.resolve(next).is_some());
+    }
+
+    #[test]
+    fn global_cache_scans_periodically_and_preserves_recent_entries() {
+        let wgpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+
+        let mut cache = GlobalBindGroupCache::new();
+        cache.begin_frame();
+        let idle_key = BindGroupKey::new(10).with_resource(1);
+        let active_key = BindGroupKey::new(11).with_resource(2);
+        cache.insert(
+            idle_key.clone(),
+            empty_bind_group(&wgpu.device, "Idle cached BindGroup"),
+        );
+        cache.insert(
+            active_key.clone(),
+            empty_bind_group(&wgpu.device, "Active cached BindGroup"),
+        );
+
+        // Even though the first entry becomes TTL-eligible before frame 16,
+        // calls inside the fixed interval must not walk or mutate the cache.
+        for _ in 2..BIND_GROUP_GC_INTERVAL_FRAMES {
+            cache.begin_frame();
+            assert!(cache.get(&active_key).is_some());
+            cache.garbage_collect();
+        }
+        assert_eq!(cache.current_frame(), BIND_GROUP_GC_INTERVAL_FRAMES - 1);
+        assert_eq!(cache.gc_scan_count(), 0);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains(&idle_key));
+
+        // The interval boundary performs one scan: the idle entry is removed,
+        // while the entry touched in this frame remains alive.
+        cache.begin_frame();
+        assert!(cache.get(&active_key).is_some());
+        cache.garbage_collect();
+        assert_eq!(cache.current_frame(), BIND_GROUP_GC_INTERVAL_FRAMES);
+        assert_eq!(cache.gc_scan_count(), 1);
+        assert!(!cache.contains(&idle_key));
+        assert!(cache.contains(&active_key));
+
+        // Stop touching the surviving entry. It remains until, but not beyond,
+        // the next scan boundary.
+        for _ in 1..BIND_GROUP_GC_INTERVAL_FRAMES {
+            cache.begin_frame();
+            cache.garbage_collect();
+        }
+        assert_eq!(cache.gc_scan_count(), 1);
+        assert!(cache.contains(&active_key));
+        cache.begin_frame();
+        cache.garbage_collect();
+        assert_eq!(cache.gc_scan_count(), 2);
+        assert!(!cache.contains(&active_key));
+
+        cache.insert(
+            BindGroupKey::new(12),
+            empty_bind_group(&wgpu.device, "Cleared cached BindGroup"),
+        );
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert_eq!(cache.len(), 0, "clear must remain immediate");
     }
 }
