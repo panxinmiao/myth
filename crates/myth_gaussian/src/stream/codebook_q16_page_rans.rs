@@ -937,6 +937,7 @@ fn decode_gaussian_codebook_q16_page_rans_impl<P: DecodeProfileSink>(
     Ok(canonical)
 }
 
+#[allow(clippy::inline_always)]
 #[inline(always)]
 fn take_profiled_payload<'a, P: DecodeProfileSink>(
     cursor: &mut Cursor<'a>,
@@ -2001,23 +2002,65 @@ impl MoveToFrontActivePositions {
         })
     }
 
+    #[cfg(test)]
     fn select(&self, order: u32) -> PageResult<usize> {
+        self.select_from(1, order)
+    }
+
+    fn select_from(&self, first_possible: usize, order: u32) -> PageResult<usize> {
         if order == 0 || order > self.total {
             return Err(stream(
                 "shLabels",
                 format!("move-to-front order {order} is outside 1..={}", self.total),
             ));
         }
+        if first_possible == 0 || first_possible > self.position_count {
+            return Err(stream(
+                "shLabels",
+                "move-to-front first possible position is outside its table",
+            ));
+        }
+
+        // Decoder construction and every successful move maintain an inactive
+        // prefix through `front`. The production caller supplies `front + 1`,
+        // so each hierarchy walk can skip count buckets that are known empty.
+        let first_word = first_possible / MTF_WORD_BITS;
+        let first_bit = first_possible % MTF_WORD_BITS;
+        debug_assert!(
+            first_bit == 0 || self.words[first_word] & ((1_u64 << first_bit) - 1) == 0,
+            "move-to-front inactive prefix contains an active position"
+        );
+        let first_block = first_word / MTF_WORDS_PER_BLOCK;
+        let first_superblock = first_block / MTF_BLOCKS_PER_SUPERBLOCK;
         let mut remaining = order;
-        let superblock = select_count_bucket(&self.superblock_counts, &mut remaining)
+        let superblock = first_superblock
+            + select_count_bucket(
+                self.superblock_counts
+                    .get(first_superblock..)
+                    .ok_or_else(|| {
+                        stream("shLabels", "move-to-front first superblock is absent")
+                    })?,
+                &mut remaining,
+            )
             .ok_or_else(|| stream("shLabels", "move-to-front superblock selection failed"))?;
-        let block_start = superblock * MTF_BLOCKS_PER_SUPERBLOCK;
-        let block_end = (block_start + MTF_BLOCKS_PER_SUPERBLOCK).min(self.block_counts.len());
+        let superblock_block_start = superblock * MTF_BLOCKS_PER_SUPERBLOCK;
+        let block_start = if superblock == first_superblock {
+            first_block
+        } else {
+            superblock_block_start
+        };
+        let block_end =
+            (superblock_block_start + MTF_BLOCKS_PER_SUPERBLOCK).min(self.block_counts.len());
         let block = block_start
             + select_count_bucket(&self.block_counts[block_start..block_end], &mut remaining)
                 .ok_or_else(|| stream("shLabels", "move-to-front block selection failed"))?;
-        let word_start = block * MTF_WORDS_PER_BLOCK;
-        let word_end = (word_start + MTF_WORDS_PER_BLOCK).min(self.words.len());
+        let block_word_start = block * MTF_WORDS_PER_BLOCK;
+        let word_start = if block == first_block {
+            first_word
+        } else {
+            block_word_start
+        };
+        let word_end = (block_word_start + MTF_WORDS_PER_BLOCK).min(self.words.len());
         let mut word_index = word_start;
         while word_index < word_end {
             let count = self.words[word_index].count_ones();
@@ -2037,6 +2080,7 @@ impl MoveToFrontActivePositions {
             .checked_mul(MTF_WORD_BITS)
             .and_then(|base| base.checked_add(bit))
             .ok_or_else(|| limit("shLabels", "move-to-front selected position overflowed"))?;
+        debug_assert!(position >= first_possible);
         if position == 0 || position > self.position_count {
             return Err(stream(
                 "shLabels",
@@ -2047,69 +2091,124 @@ impl MoveToFrontActivePositions {
     }
 
     fn move_position(&mut self, old_position: usize, new_position: usize) -> PageResult<()> {
-        self.update(old_position, false)?;
-        self.update(new_position, true)
-    }
-
-    fn update(&mut self, position: usize, insert: bool) -> PageResult<()> {
-        if position == 0 || position > self.position_count {
+        if old_position == 0
+            || old_position > self.position_count
+            || new_position == 0
+            || new_position > self.position_count
+        {
             return Err(stream("shLabels", "move-to-front update index is invalid"));
         }
-        let word_index = position / MTF_WORD_BITS;
-        let mask = 1_u64 << (position % MTF_WORD_BITS);
-        let word = self
-            .words
-            .get_mut(word_index)
-            .ok_or_else(|| stream("shLabels", "move-to-front update word is absent"))?;
-        let was_active = *word & mask != 0;
-        if was_active == insert {
+        if old_position == new_position {
             return Err(stream(
                 "shLabels",
-                if insert {
-                    "move-to-front inserted an active position"
-                } else {
-                    "move-to-front removed an inactive position"
-                },
+                "move-to-front positions must be distinct",
             ));
         }
-        if insert {
-            *word |= mask;
-        } else {
-            *word &= !mask;
+
+        let old_word_index = old_position / MTF_WORD_BITS;
+        let new_word_index = new_position / MTF_WORD_BITS;
+        let old_mask = 1_u64 << (old_position % MTF_WORD_BITS);
+        let new_mask = 1_u64 << (new_position % MTF_WORD_BITS);
+        let old_word = *self
+            .words
+            .get(old_word_index)
+            .ok_or_else(|| stream("shLabels", "move-to-front update word is absent"))?;
+        if old_word & old_mask == 0 {
+            return Err(stream(
+                "shLabels",
+                "move-to-front removed an inactive position",
+            ));
         }
-        let block = word_index / MTF_WORDS_PER_BLOCK;
-        let superblock = block / MTF_BLOCKS_PER_SUPERBLOCK;
-        let block_count = self
+        if old_word_index == new_word_index {
+            if old_word & new_mask != 0 {
+                return Err(stream(
+                    "shLabels",
+                    "move-to-front inserted an active position",
+                ));
+            }
+            let moved_word = (old_word & !old_mask) | new_mask;
+            debug_assert_eq!(moved_word.count_ones(), old_word.count_ones());
+            self.words[old_word_index] = moved_word;
+            return Ok(());
+        }
+
+        let new_word = *self
+            .words
+            .get(new_word_index)
+            .ok_or_else(|| stream("shLabels", "move-to-front update word is absent"))?;
+        if new_word & new_mask != 0 {
+            return Err(stream(
+                "shLabels",
+                "move-to-front inserted an active position",
+            ));
+        }
+
+        let old_block = old_word_index / MTF_WORDS_PER_BLOCK;
+        let new_block = new_word_index / MTF_WORDS_PER_BLOCK;
+        if old_block == new_block {
+            debug_assert_eq!(
+                old_word.count_ones() + new_word.count_ones(),
+                (old_word & !old_mask).count_ones() + (new_word | new_mask).count_ones()
+            );
+            self.words[old_word_index] = old_word & !old_mask;
+            self.words[new_word_index] = new_word | new_mask;
+            return Ok(());
+        }
+
+        let old_block_count = *self
             .block_counts
-            .get_mut(block)
+            .get(old_block)
             .ok_or_else(|| stream("shLabels", "move-to-front update block is absent"))?;
-        let superblock_count = self
-            .superblock_counts
-            .get_mut(superblock)
-            .ok_or_else(|| stream("shLabels", "move-to-front update superblock is absent"))?;
-        if insert {
-            *block_count = block_count
-                .checked_add(1)
-                .ok_or_else(|| limit("shLabels", "move-to-front block count overflowed"))?;
-            *superblock_count = superblock_count
-                .checked_add(1)
-                .ok_or_else(|| limit("shLabels", "move-to-front superblock count overflowed"))?;
-            self.total = self
-                .total
-                .checked_add(1)
-                .ok_or_else(|| limit("shLabels", "move-to-front total overflowed"))?;
-        } else {
-            *block_count = block_count
-                .checked_sub(1)
-                .ok_or_else(|| stream("shLabels", "move-to-front block count underflowed"))?;
-            *superblock_count = superblock_count
-                .checked_sub(1)
-                .ok_or_else(|| stream("shLabels", "move-to-front superblock count underflowed"))?;
-            self.total = self
-                .total
-                .checked_sub(1)
-                .ok_or_else(|| stream("shLabels", "move-to-front total underflowed"))?;
+        let new_block_count = *self
+            .block_counts
+            .get(new_block)
+            .ok_or_else(|| stream("shLabels", "move-to-front update block is absent"))?;
+        let next_old_block_count = old_block_count
+            .checked_sub(1)
+            .ok_or_else(|| stream("shLabels", "move-to-front block count underflowed"))?;
+        let next_new_block_count = new_block_count
+            .checked_add(1)
+            .ok_or_else(|| limit("shLabels", "move-to-front block count overflowed"))?;
+        debug_assert_eq!(
+            u32::from(next_old_block_count) + u32::from(next_new_block_count),
+            u32::from(old_block_count) + u32::from(new_block_count)
+        );
+
+        let old_superblock = old_block / MTF_BLOCKS_PER_SUPERBLOCK;
+        let new_superblock = new_block / MTF_BLOCKS_PER_SUPERBLOCK;
+        if old_superblock == new_superblock {
+            self.words[old_word_index] = old_word & !old_mask;
+            self.words[new_word_index] = new_word | new_mask;
+            self.block_counts[old_block] = next_old_block_count;
+            self.block_counts[new_block] = next_new_block_count;
+            return Ok(());
         }
+
+        let old_superblock_count = *self
+            .superblock_counts
+            .get(old_superblock)
+            .ok_or_else(|| stream("shLabels", "move-to-front update superblock is absent"))?;
+        let new_superblock_count = *self
+            .superblock_counts
+            .get(new_superblock)
+            .ok_or_else(|| stream("shLabels", "move-to-front update superblock is absent"))?;
+        let next_old_superblock_count = old_superblock_count
+            .checked_sub(1)
+            .ok_or_else(|| stream("shLabels", "move-to-front superblock count underflowed"))?;
+        let next_new_superblock_count = new_superblock_count
+            .checked_add(1)
+            .ok_or_else(|| limit("shLabels", "move-to-front superblock count overflowed"))?;
+        debug_assert_eq!(
+            u32::from(next_old_superblock_count) + u32::from(next_new_superblock_count),
+            u32::from(old_superblock_count) + u32::from(new_superblock_count)
+        );
+
+        self.words[old_word_index] = old_word & !old_mask;
+        self.words[new_word_index] = new_word | new_mask;
+        self.block_counts[old_block] = next_old_block_count;
+        self.block_counts[new_block] = next_new_block_count;
+        self.superblock_counts[old_superblock] = next_old_superblock_count;
+        self.superblock_counts[new_superblock] = next_new_superblock_count;
         Ok(())
     }
 }
@@ -2194,7 +2293,14 @@ impl MoveToFrontDecoderState {
     }
 
     fn decode(&mut self, rank: u16) -> PageResult<u16> {
-        let position = self.active.select(u32::from(rank) + 1)?;
+        let order = u32::from(rank)
+            .checked_add(1)
+            .ok_or_else(|| limit("shLabels", "move-to-front order overflowed u32"))?;
+        let first_possible = self
+            .front
+            .checked_add(1)
+            .ok_or_else(|| limit("shLabels", "move-to-front front position overflowed usize"))?;
+        let position = self.active.select_from(first_possible, order)?;
         let symbol = *self
             .position_symbols
             .get(position)
@@ -3419,7 +3525,8 @@ mod tests {
 
     #[test]
     fn move_to_front_hierarchy_matches_a_reference_ordered_set() {
-        const RESERVED_POSITIONS: usize = 4_096;
+        const RESERVED_POSITIONS: usize =
+            MTF_WORD_BITS * MTF_WORDS_PER_BLOCK * MTF_BLOCKS_PER_SUPERBLOCK + 256;
         const STEPS: usize = 512;
         let position_count = RESERVED_POSITIONS + SH_LABEL_ALPHABET_SIZE;
         let first_active = RESERVED_POSITIONS + 1;
@@ -3435,11 +3542,22 @@ mod tests {
             let order = (random as usize % reference.len()) + 1;
             let expected = reference[order - 1];
             assert_eq!(hierarchy.select(order as u32).unwrap(), expected);
+            assert_eq!(
+                hierarchy
+                    .select_from(front.checked_add(1).unwrap(), order as u32)
+                    .unwrap(),
+                expected,
+                "start-aware step {step}, order {order}"
+            );
 
             hierarchy.move_position(expected, front).unwrap();
             reference.remove(order - 1);
             reference.insert(0, front);
             front -= 1;
+            assert!((1..=front).all(|position| {
+                hierarchy.words[position / MTF_WORD_BITS] & (1_u64 << (position % MTF_WORD_BITS))
+                    == 0
+            }));
 
             for probe in [1, reference.len() / 2, reference.len()] {
                 assert_eq!(
@@ -3447,9 +3565,159 @@ mod tests {
                     reference[probe - 1],
                     "step {step}, order {probe}"
                 );
+                assert_eq!(
+                    hierarchy
+                        .select_from(front.checked_add(1).unwrap(), probe as u32)
+                        .unwrap(),
+                    reference[probe - 1],
+                    "start-aware step {step}, order {probe}"
+                );
             }
             assert_eq!(hierarchy.total as usize, SH_LABEL_ALPHABET_SIZE);
+            assert_move_to_front_hierarchy_consistent(&hierarchy);
         }
+        assert!(hierarchy.select_from(0, 1).is_err());
+        assert!(
+            hierarchy
+                .select_from(hierarchy.position_count + 1, 1)
+                .is_err()
+        );
+    }
+
+    fn assert_move_to_front_hierarchy_consistent(hierarchy: &MoveToFrontActivePositions) {
+        let expected_blocks = hierarchy
+            .words
+            .chunks(MTF_WORDS_PER_BLOCK)
+            .map(|words| {
+                u16::try_from(words.iter().map(|word| word.count_ones()).sum::<u32>()).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(hierarchy.block_counts, expected_blocks);
+
+        let expected_superblocks = expected_blocks
+            .chunks(MTF_BLOCKS_PER_SUPERBLOCK)
+            .map(|blocks| {
+                u16::try_from(blocks.iter().map(|&count| u32::from(count)).sum::<u32>()).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(hierarchy.superblock_counts, expected_superblocks);
+
+        let active_total = hierarchy
+            .words
+            .iter()
+            .map(|word| word.count_ones())
+            .sum::<u32>();
+        assert_eq!(hierarchy.total, active_total);
+        assert_eq!(
+            hierarchy
+                .superblock_counts
+                .iter()
+                .map(|&count| u32::from(count))
+                .sum::<u32>(),
+            active_total
+        );
+    }
+
+    #[test]
+    fn move_to_front_tiered_update_preserves_hierarchy_at_every_boundary() {
+        for (name, old_position, new_position, same_word, same_block, same_superblock) in [
+            ("same word", 100, 99, true, true, true),
+            ("cross word", 128, 127, false, true, true),
+            ("cross block", 1_024, 1_023, false, false, true),
+            ("cross superblock", 16_384, 16_383, false, false, false),
+        ] {
+            let mut hierarchy =
+                MoveToFrontActivePositions::new(old_position + 127, old_position).unwrap();
+            let old_word = old_position / MTF_WORD_BITS;
+            let new_word = new_position / MTF_WORD_BITS;
+            let old_block = old_word / MTF_WORDS_PER_BLOCK;
+            let new_block = new_word / MTF_WORDS_PER_BLOCK;
+            let old_superblock = old_block / MTF_BLOCKS_PER_SUPERBLOCK;
+            let new_superblock = new_block / MTF_BLOCKS_PER_SUPERBLOCK;
+            assert_eq!(old_word == new_word, same_word, "{name}");
+            assert_eq!(old_block == new_block, same_block, "{name}");
+            assert_eq!(old_superblock == new_superblock, same_superblock, "{name}");
+
+            let total = hierarchy.total;
+            let mut expected_blocks = hierarchy.block_counts.clone();
+            let mut expected_superblocks = hierarchy.superblock_counts.clone();
+            if old_block != new_block {
+                expected_blocks[old_block] -= 1;
+                expected_blocks[new_block] += 1;
+            }
+            if old_superblock != new_superblock {
+                expected_superblocks[old_superblock] -= 1;
+                expected_superblocks[new_superblock] += 1;
+            }
+
+            hierarchy.move_position(old_position, new_position).unwrap();
+
+            assert_eq!(
+                hierarchy.words[old_word] & (1_u64 << (old_position % MTF_WORD_BITS)),
+                0
+            );
+            assert_ne!(
+                hierarchy.words[new_word] & (1_u64 << (new_position % MTF_WORD_BITS)),
+                0
+            );
+            assert_eq!(hierarchy.block_counts, expected_blocks, "{name}");
+            assert_eq!(hierarchy.superblock_counts, expected_superblocks, "{name}");
+            assert_eq!(hierarchy.total, total, "{name}");
+            assert_eq!(hierarchy.select(1).unwrap(), new_position, "{name}");
+            assert_eq!(hierarchy.select(2).unwrap(), old_position + 1, "{name}");
+            assert_move_to_front_hierarchy_consistent(&hierarchy);
+        }
+    }
+
+    #[test]
+    fn move_to_front_tiered_update_fails_without_partial_mutation() {
+        fn snapshot(hierarchy: &MoveToFrontActivePositions) -> (Vec<u64>, Vec<u16>, Vec<u16>, u32) {
+            (
+                hierarchy.words.clone(),
+                hierarchy.block_counts.clone(),
+                hierarchy.superblock_counts.clone(),
+                hierarchy.total,
+            )
+        }
+
+        fn assert_rejected(
+            hierarchy: &mut MoveToFrontActivePositions,
+            old_position: usize,
+            new_position: usize,
+        ) {
+            let before = snapshot(hierarchy);
+            assert!(hierarchy.move_position(old_position, new_position).is_err());
+            assert_eq!(snapshot(hierarchy), before);
+        }
+
+        let mut invalid_positions = MoveToFrontActivePositions::new(1_100, 1_024).unwrap();
+        assert_rejected(&mut invalid_positions, 0, 1_023);
+        assert_rejected(&mut invalid_positions, 1_024, 0);
+        assert_rejected(&mut invalid_positions, 1_101, 1_023);
+        assert_rejected(&mut invalid_positions, 1_024, 1_101);
+        assert_rejected(&mut invalid_positions, 1_024, 1_024);
+        assert_rejected(&mut invalid_positions, 1_023, 1_022);
+        assert_rejected(&mut invalid_positions, 1_024, 1_025);
+
+        let mut missing_word = MoveToFrontActivePositions::new(1_100, 1_024).unwrap();
+        missing_word.words.pop();
+        assert_rejected(&mut missing_word, 1_100, 1_023);
+
+        let mut missing_block = MoveToFrontActivePositions::new(1_100, 1_024).unwrap();
+        missing_block.block_counts.pop();
+        assert_rejected(&mut missing_block, 1_100, 1_023);
+
+        let mut missing_superblock = MoveToFrontActivePositions::new(16_500, 16_384).unwrap();
+        missing_superblock.superblock_counts.clear();
+        assert_rejected(&mut missing_superblock, 16_384, 16_383);
+
+        let mut overflowing_block = MoveToFrontActivePositions::new(1_100, 1_024).unwrap();
+        overflowing_block.block_counts[0] = u16::MAX;
+        assert_rejected(&mut overflowing_block, 1_024, 1_023);
+
+        let mut overflowing_superblock = MoveToFrontActivePositions::new(16_500, 16_384).unwrap();
+        overflowing_superblock.superblock_counts[0] = u16::MAX;
+        assert_rejected(&mut overflowing_superblock, 16_384, 16_383);
     }
 
     #[test]
