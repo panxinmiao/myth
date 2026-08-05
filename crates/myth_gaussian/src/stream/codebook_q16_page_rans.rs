@@ -1517,14 +1517,19 @@ fn inverse_sh_label_streams(
             *low = symbol as u8;
             *high = (symbol >> 8) as u8;
         }
-    }
-    for (&low, &high) in low.iter().zip(high.iter()) {
-        let label = u16::from(low) | u16::from(high) << 8;
-        if usize::from(label) >= alphabet_size {
-            return Err(stream(
-                "shLabels",
-                format!("SH label {label} is outside bound SharedTable entryCount {alphabet_size}"),
-            ));
+    } else {
+        // MTF selection is intrinsically bounded by `alphabet_size`; raw label
+        // streams need the equivalent explicit manifest-context check.
+        for (&low, &high) in low.iter().zip(high.iter()) {
+            let label = u16::from(low) | u16::from(high) << 8;
+            if usize::from(label) >= alphabet_size {
+                return Err(stream(
+                    "shLabels",
+                    format!(
+                        "SH label {label} is outside bound SharedTable entryCount {alphabet_size}"
+                    ),
+                ));
+            }
         }
     }
     Ok(())
