@@ -10,9 +10,9 @@ use crate::gaussian_policy::{
 };
 #[cfg(feature = "3dgs-sog")]
 use crate::gaussian_stream::{
-    GaussianStreamCompatibilityPolicy, GaussianStreamLodDemand as StreamedSogLodDemand,
-    GaussianStreamManager, GaussianStreamSnapshot as StreamedSogSnapshot, run_chunk_job,
-    run_manifest_job,
+    GaussianStreamChunkDemand as StreamedSogChunkDemand, GaussianStreamCompatibilityPolicy,
+    GaussianStreamLodDemand as StreamedSogLodDemand, GaussianStreamManager,
+    GaussianStreamSnapshot as StreamedSogSnapshot, run_chunk_job, run_manifest_job,
 };
 #[cfg(feature = "3dgs")]
 use crate::io::OwnedAssetSource;
@@ -912,7 +912,21 @@ impl AssetServer {
         &self,
         token: MythGaussianStreamDemandToken,
     ) -> bool {
-        self.myth_gaussian_streams.validate_demand(token)
+        self.validate_myth_gaussian_stream_gpu_demands(std::slice::from_ref(&token))[0]
+    }
+
+    /// Validates an ordered batch of MGS demand tokens.
+    ///
+    /// Consecutive tokens for one source share the source-table and source
+    /// state read critical sections. The returned entries preserve input
+    /// order and have the same validity rules as the scalar query.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn validate_myth_gaussian_stream_gpu_demands(
+        &self,
+        tokens: &[MythGaussianStreamDemandToken],
+    ) -> Vec<bool> {
+        self.myth_gaussian_streams.validate_demands(tokens)
     }
 
     /// Returns the complete out-of-core Gaussian resource policy.
@@ -1119,6 +1133,22 @@ impl AssetServer {
         demands: &[StreamedSogLodDemand],
     ) -> bool {
         self.gaussian_streams.submit_demands(handle, epoch, demands)
+    }
+
+    /// Replaces one source's renderer demand with physical chunk aggregates.
+    /// This is equivalent to range demands after all ranges sharing a chunk
+    /// have been folded together, but keeps high-cardinality Region work out
+    /// of the locked stream-manager path.
+    #[cfg(feature = "3dgs-sog")]
+    #[must_use]
+    pub fn submit_streamed_sog_chunk_demands(
+        &self,
+        handle: GaussianAssetHandle,
+        epoch: u64,
+        demands: &[StreamedSogChunkDemand],
+    ) -> bool {
+        self.gaussian_streams
+            .submit_chunk_demands(handle, epoch, demands)
     }
 
     /// Begins one authoritative streamed-Gaussian demand epoch.

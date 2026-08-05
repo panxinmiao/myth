@@ -161,6 +161,16 @@ pub struct GaussianStreamLodDemand {
     pub priority: f32,
 }
 
+/// One renderer-aggregated physical chunk demand. The renderer may collapse
+/// thousands of visible leaf/LOD ranges onto the small set of chunks that the
+/// stream manager actually schedules.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaussianStreamChunkDemand {
+    pub chunk: StreamedSogChunkId,
+    pub references: u32,
+    pub priority: f32,
+}
+
 /// Immutable decoded leaf/environment payload exposed to the renderer.
 #[derive(Clone, Debug)]
 pub struct GaussianStreamPayloadSnapshot {
@@ -307,10 +317,25 @@ impl<'a> GaussianStreamPageSnapshot<'a> {
     }
 }
 
-#[derive(Debug, Default)]
+const MISSING_PAYLOAD_INDEX: u32 = u32::MAX;
+
+#[derive(Debug)]
 struct CacheSnapshot {
     payloads: Vec<GaussianStreamPayloadSnapshot>,
-    lookup: HashMap<GaussianStreamPayloadId, usize>,
+    environment_index: u32,
+    lod_levels: u32,
+    range_indices: Box<[u32]>,
+}
+
+impl Default for CacheSnapshot {
+    fn default() -> Self {
+        Self {
+            payloads: Vec::new(),
+            environment_index: MISSING_PAYLOAD_INDEX,
+            lod_levels: 0,
+            range_indices: Box::default(),
+        }
+    }
 }
 
 /// Read-only streamed source snapshot. The payload allocation changes only
@@ -368,7 +393,21 @@ impl GaussianStreamSnapshot {
     #[inline]
     #[must_use]
     pub fn payload_index(&self, id: GaussianStreamPayloadId) -> Option<usize> {
-        self.cache.lookup.get(&id).copied()
+        let index = match id {
+            GaussianStreamPayloadId::Environment => self.cache.environment_index,
+            GaussianStreamPayloadId::Range(range) => {
+                if range.lod_level() >= self.cache.lod_levels {
+                    return None;
+                }
+                let slot = range
+                    .leaf()
+                    .index()
+                    .checked_mul(self.cache.lod_levels)?
+                    .checked_add(range.lod_level())?;
+                *self.cache.range_indices.get(slot as usize)?
+            }
+        };
+        (index != MISSING_PAYLOAD_INDEX).then_some(index as usize)
     }
 
     #[inline]
@@ -633,12 +672,42 @@ impl SourceState {
             }
         }
         payloads.sort_by_key(GaussianStreamPayloadSnapshot::id);
-        let lookup = payloads
-            .iter()
-            .enumerate()
-            .map(|(index, payload)| (payload.id(), index))
-            .collect();
-        let snapshot = Arc::new(CacheSnapshot { payloads, lookup });
+        let manifest = self
+            .manifest
+            .as_ref()
+            .expect("ready Gaussian stream cache lost its manifest");
+        let range_slot_count = manifest
+            .leaves()
+            .len()
+            .checked_mul(manifest.lod_levels() as usize)
+            .expect("Gaussian stream range lookup exceeds usize");
+        let mut environment_index = MISSING_PAYLOAD_INDEX;
+        let mut range_indices = vec![MISSING_PAYLOAD_INDEX; range_slot_count].into_boxed_slice();
+        for (index, payload) in payloads.iter().enumerate() {
+            let index = u32::try_from(index).expect("Gaussian stream payload count exceeds u32");
+            match payload.id() {
+                GaussianStreamPayloadId::Environment => environment_index = index,
+                GaussianStreamPayloadId::Range(range) => {
+                    let slot = range
+                        .leaf()
+                        .index()
+                        .checked_mul(manifest.lod_levels())
+                        .and_then(|base| base.checked_add(range.lod_level()))
+                        .expect("Gaussian stream range lookup exceeds u32");
+                    let dense = range_indices
+                        .get_mut(slot as usize)
+                        .expect("Gaussian stream payload escaped its manifest");
+                    debug_assert_eq!(*dense, MISSING_PAYLOAD_INDEX);
+                    *dense = index;
+                }
+            }
+        }
+        let snapshot = Arc::new(CacheSnapshot {
+            payloads,
+            environment_index,
+            lod_levels: manifest.lod_levels(),
+            range_indices,
+        });
         self.cached_snapshot = Some(Arc::clone(&snapshot));
         snapshot
     }
@@ -660,6 +729,12 @@ struct ManagerState {
 
 pub(crate) struct GaussianStreamManager {
     state: Mutex<ManagerState>,
+    /// Last demand epoch whose authoritative reset completed. Repeated view
+    /// entry in one renderer frame can reject itself before taking the manager
+    /// mutex; the locked state remains the source of truth for new epochs.
+    published_demand_epoch: AtomicU64,
+    #[cfg(test)]
+    demand_epoch_lock_count: AtomicU64,
     tx: Sender<Completion>,
     rx: Receiver<Completion>,
 }
@@ -740,6 +815,9 @@ impl GaussianStreamManager {
                 sources: HashMap::new(),
                 active_requests: HashSet::new(),
             }),
+            published_demand_epoch: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            demand_epoch_lock_count: AtomicU64::new(0),
             tx,
             rx,
         }
@@ -917,6 +995,7 @@ impl GaussianStreamManager {
         let mut state = self.state.lock();
         if state.demand_epoch.is_none_or(|current| epoch > current) {
             begin_demand_epoch(&mut state, epoch);
+            self.published_demand_epoch.store(epoch, Ordering::Release);
         }
         if state.demand_epoch != Some(epoch) {
             return false;
@@ -966,13 +1045,75 @@ impl GaussianStreamManager {
         true
     }
 
+    pub(crate) fn submit_chunk_demands(
+        &self,
+        handle: GaussianAssetHandle,
+        epoch: u64,
+        demands: &[GaussianStreamChunkDemand],
+    ) -> bool {
+        let mut state = self.state.lock();
+        if state.demand_epoch.is_none_or(|current| epoch > current) {
+            begin_demand_epoch(&mut state, epoch);
+            self.published_demand_epoch.store(epoch, Ordering::Release);
+        }
+        if state.demand_epoch != Some(epoch) {
+            return false;
+        }
+        let now = state.update;
+        let Some(source) = state.sources.get_mut(&handle) else {
+            return false;
+        };
+        let Some(manifest) = source.manifest.as_ref().map(Arc::clone) else {
+            return false;
+        };
+        if source.demand_epoch != Some(epoch) {
+            for record in source.chunks.values_mut() {
+                record.references = 0;
+                record.priority = 0.0;
+            }
+            source.demand_epoch = Some(epoch);
+        }
+
+        for demand in demands {
+            if demand.references == 0 || manifest.chunk(demand.chunk).is_none() {
+                continue;
+            }
+            let Some(record) = source.chunks.get_mut(&ChunkKey::Data(demand.chunk)) else {
+                continue;
+            };
+            record.references = record.references.saturating_add(demand.references);
+            if demand.priority.is_finite() {
+                record.priority = record.priority.max(demand.priority);
+            }
+            record.last_demand_update = now;
+            match &mut record.status {
+                ChunkStatus::Absent => record.status = ChunkStatus::Queued,
+                ChunkStatus::Ready {
+                    last_used_update, ..
+                } => *last_used_update = now,
+                _ => {}
+            }
+        }
+        true
+    }
+
     /// Starts an authoritative renderer demand epoch, including an empty one.
     pub(crate) fn begin_demand_epoch(&self, epoch: u64) -> bool {
+        if epoch != u64::MAX && self.published_demand_epoch.load(Ordering::Acquire) == epoch {
+            return true;
+        }
+        #[cfg(test)]
+        self.demand_epoch_lock_count.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state.lock();
         if state.demand_epoch.is_some_and(|current| epoch <= current) {
-            return state.demand_epoch == Some(epoch);
+            let current = state.demand_epoch == Some(epoch);
+            if current {
+                self.published_demand_epoch.store(epoch, Ordering::Release);
+            }
+            return current;
         }
         begin_demand_epoch(&mut state, epoch);
+        self.published_demand_epoch.store(epoch, Ordering::Release);
         true
     }
 
@@ -994,7 +1135,9 @@ impl GaussianStreamManager {
 fn begin_demand_epoch(state: &mut ManagerState, epoch: u64) {
     state.demand_epoch = Some(epoch);
     for source in state.sources.values_mut() {
-        source.demand_epoch = None;
+        // This pass is authoritative for tracked sources. Sources inserted
+        // later retain `None` and take the submit-time initialization path.
+        source.demand_epoch = Some(epoch);
         for record in source.chunks.values_mut() {
             record.references = 0;
             record.priority = 0.0;
@@ -2089,6 +2232,45 @@ mod tests {
         assert_eq!(manager.policy(), configured);
     }
 
+    #[test]
+    fn repeated_demand_epoch_skips_the_manager_lock() {
+        let manager = GaussianStreamManager::new();
+        assert!(manager.begin_demand_epoch(17));
+        assert_eq!(manager.demand_epoch_lock_count.load(Ordering::Relaxed), 1);
+        assert!(manager.begin_demand_epoch(17));
+        assert!(manager.begin_demand_epoch(17));
+        assert_eq!(
+            manager.demand_epoch_lock_count.load(Ordering::Relaxed),
+            1,
+            "same-frame view entry must stop at the published atomic epoch"
+        );
+        assert!(!manager.begin_demand_epoch(16));
+        assert_eq!(
+            manager.demand_epoch_lock_count.load(Ordering::Relaxed),
+            2,
+            "a distinct stale epoch must still consult the locked authority"
+        );
+        assert!(manager.begin_demand_epoch(18));
+        assert_eq!(manager.demand_epoch_lock_count.load(Ordering::Relaxed), 3);
+
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let missing = storage.reserve();
+        assert!(!manager.submit_demands(missing, 19, &[]));
+        assert!(manager.begin_demand_epoch(19));
+        assert_eq!(
+            manager.demand_epoch_lock_count.load(Ordering::Relaxed),
+            3,
+            "range submission must publish an internally advanced epoch"
+        );
+        assert!(!manager.submit_chunk_demands(missing, 20, &[]));
+        assert!(manager.begin_demand_epoch(20));
+        assert_eq!(
+            manager.demand_epoch_lock_count.load(Ordering::Relaxed),
+            3,
+            "chunk submission must publish an internally advanced epoch"
+        );
+    }
+
     const SOG_FIXTURE: &[u8] =
         include_bytes!("../tests/fixtures/sog_v2/playcanvas_3_1_4_minimal.sog");
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -2339,6 +2521,32 @@ mod tests {
         assert_eq!(environment.asset().num_points(), 16);
     }
 
+    fn one_lod_manifest() -> StreamedSogManifest {
+        parse_streamed_sog_manifest(
+            br#"{
+                "version": 1,
+                "count": 2,
+                "counts": [2],
+                "lodLevels": 1,
+                "filenames": ["coarse/meta.json"],
+                "tree": {
+                    "bound": { "min": [0, 0, 0], "max": [2, 1, 1] },
+                    "children": [
+                        {
+                            "bound": { "min": [0, 0, 0], "max": [1, 1, 1] },
+                            "lods": { "0": { "file": 0, "offset": 0, "count": 1 } }
+                        },
+                        {
+                            "bound": { "min": [1, 0, 0], "max": [2, 1, 1] },
+                            "lods": { "0": { "file": 0, "offset": 1, "count": 1 } }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap()
+    }
+
     fn lifecycle_manifest() -> StreamedSogManifest {
         parse_streamed_sog_manifest(
             br#"{
@@ -2386,6 +2594,188 @@ mod tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn dense_payload_lookup_rejects_foreign_lod_before_slot_alias() {
+        let target_manifest = one_lod_manifest();
+        let target_second = target_manifest.leaves()[1].lod(0).unwrap().id();
+        let foreign_lod_one = lifecycle_manifest().leaves()[0].lod(1).unwrap().id();
+        let metadata = Arc::new(
+            GaussianAsset::new_streaming_metadata(
+                2,
+                0,
+                Vec3::ZERO,
+                Vec3::ONE,
+                GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+                GaussianAssetSettings::default(),
+            )
+            .unwrap(),
+        );
+        let snapshot = GaussianStreamSnapshot {
+            metadata,
+            cache_revision: 0,
+            manifest: Arc::new(target_manifest),
+            coarse_ready: true,
+            cache: Arc::new(CacheSnapshot {
+                payloads: Vec::new(),
+                environment_index: MISSING_PAYLOAD_INDEX,
+                lod_levels: 1,
+                range_indices: vec![0, 1].into_boxed_slice(),
+            }),
+            stats: GaussianStreamStats::default(),
+        };
+
+        assert_eq!(
+            snapshot.payload_index(GaussianStreamPayloadId::Range(target_second)),
+            Some(1)
+        );
+        assert_eq!(
+            snapshot.payload_index(GaussianStreamPayloadId::Range(foreign_lod_one)),
+            None,
+            "a foreign higher LOD must not alias the next leaf's dense slot"
+        );
+    }
+
+    #[test]
+    fn chunk_demands_match_range_aggregation_and_preserve_epoch_semantics() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let handle = storage.reserve();
+        let manager = GaussianStreamManager::new();
+        let manifest = one_lod_manifest();
+        let left = manifest.leaves()[0].lod(0).unwrap();
+        let right = manifest.leaves()[1].lod(0).unwrap();
+        assert_eq!(left.chunk(), right.chunk());
+        let foreign_chunk = lifecycle_manifest().chunks().last().unwrap().id();
+        assert!(manifest.chunk(foreign_chunk).is_none());
+
+        let source = String::from(r"C:\virtual\lod-meta.json");
+        let reader = AssetResourceResolver::unrestricted(AssetReaderVariant::new(&source).unwrap());
+        let manifest_job = manager.begin_source(
+            handle,
+            source,
+            reader,
+            "lod-meta.json".to_string(),
+            GaussianStreamCompatibilityPolicy::PlayCanvas,
+        );
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: manifest_job.identity,
+                generation: manifest_job.generation,
+                result: Ok(manifest),
+            })
+            .unwrap();
+        let bootstrap = manager.update();
+        assert_eq!(bootstrap.jobs.len(), 1);
+        finish_fake_chunk(&manager, &bootstrap.jobs[0]);
+        manager.update();
+
+        assert!(manager.begin_demand_epoch(1));
+        {
+            let state = manager.state.lock();
+            let source = &state.sources[&handle];
+            assert_eq!(source.demand_epoch, Some(1));
+            assert!(
+                source
+                    .chunks
+                    .values()
+                    .all(|record| record.references == 0 && record.priority == 0.0)
+            );
+        }
+        assert!(manager.submit_demands(
+            handle,
+            1,
+            &[GaussianStreamLodDemand {
+                range: left.id(),
+                references: 2,
+                priority: 0.4,
+            }],
+        ));
+        assert!(manager.submit_demands(
+            handle,
+            1,
+            &[GaussianStreamLodDemand {
+                range: right.id(),
+                references: 3,
+                priority: 0.8,
+            }],
+        ));
+        {
+            let state = manager.state.lock();
+            let record = &state.sources[&handle].chunks[&ChunkKey::Data(left.chunk())];
+            assert_eq!((record.references, record.priority), (5, 0.8));
+            assert!(matches!(
+                &record.status,
+                ChunkStatus::Ready {
+                    last_used_update,
+                    ..
+                } if *last_used_update == state.update
+            ));
+        }
+
+        manager.update();
+        assert!(manager.begin_demand_epoch(2));
+        {
+            let state = manager.state.lock();
+            let source = &state.sources[&handle];
+            assert_eq!(source.demand_epoch, Some(2));
+            assert!(
+                source
+                    .chunks
+                    .values()
+                    .all(|record| record.references == 0 && record.priority == 0.0)
+            );
+        }
+        assert!(manager.submit_chunk_demands(
+            handle,
+            2,
+            &[
+                GaussianStreamChunkDemand {
+                    chunk: left.chunk(),
+                    references: 5,
+                    priority: 0.8,
+                },
+                GaussianStreamChunkDemand {
+                    chunk: left.chunk(),
+                    references: 0,
+                    priority: 10.0,
+                },
+                GaussianStreamChunkDemand {
+                    chunk: foreign_chunk,
+                    references: 9,
+                    priority: 10.0,
+                },
+            ],
+        ));
+        {
+            let state = manager.state.lock();
+            let record = &state.sources[&handle].chunks[&ChunkKey::Data(left.chunk())];
+            assert_eq!(
+                (record.references, record.priority),
+                (5, 0.8),
+                "a new epoch replaces rather than accumulates physical chunk demand"
+            );
+            assert!(matches!(
+                &record.status,
+                ChunkStatus::Ready {
+                    last_used_update,
+                    ..
+                } if *last_used_update == state.update
+            ));
+        }
+
+        assert!(manager.begin_demand_epoch(3));
+        let state = manager.state.lock();
+        let source = &state.sources[&handle];
+        assert_eq!(source.demand_epoch, Some(3));
+        assert!(
+            source
+                .chunks
+                .values()
+                .all(|record| record.references == 0 && record.priority == 0.0)
+        );
     }
 
     fn fake_chunk_payload(job: &ChunkJob) -> Arc<ChunkPayload> {

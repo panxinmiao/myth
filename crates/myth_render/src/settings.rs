@@ -38,7 +38,7 @@
 #[cfg(feature = "3dgs")]
 use myth_scene::GaussianLodConstraint;
 #[cfg(feature = "3dgs")]
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 // Re-export AntiAliasingMode from myth_resources so downstream code can
 // reference it via `myth_render::settings::AntiAliasingMode`.
@@ -817,6 +817,95 @@ impl GaussianStreamingSourceStats {
     }
 }
 
+/// Deferred backing store for high-cardinality per-Region telemetry.
+#[cfg(feature = "3dgs")]
+#[allow(dead_code)]
+pub(crate) trait GaussianStreamingRegionStatsProvider: Send + Sync {
+    fn region_count(&self) -> usize;
+    fn materialize(&self) -> Vec<GaussianStreamingRegionStats>;
+}
+
+#[cfg(feature = "3dgs")]
+pub(crate) struct GaussianStreamingRegionStatsStorage {
+    region_count: usize,
+    materialized: OnceLock<Vec<GaussianStreamingRegionStats>>,
+    provider: Option<Arc<dyn GaussianStreamingRegionStatsProvider>>,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianStreamingRegionStatsStorage {
+    pub(crate) fn eager(regions: Vec<GaussianStreamingRegionStats>) -> Arc<Self> {
+        let region_count = regions.len();
+        Arc::new(Self {
+            region_count,
+            materialized: OnceLock::from(regions),
+            provider: None,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn lazy(provider: Arc<dyn GaussianStreamingRegionStatsProvider>) -> Arc<Self> {
+        Arc::new(Self {
+            region_count: provider.region_count(),
+            materialized: OnceLock::new(),
+            provider: Some(provider),
+        })
+    }
+
+    pub(crate) fn reusable_vec(
+        slot: &mut Arc<Self>,
+        required_capacity: usize,
+    ) -> Vec<GaussianStreamingRegionStats> {
+        let mut regions = Arc::try_unwrap(std::mem::take(slot))
+            .ok()
+            .and_then(|storage| storage.materialized.into_inner())
+            .unwrap_or_else(|| Vec::with_capacity(required_capacity));
+        regions.clear();
+        regions.reserve(required_capacity);
+        regions
+    }
+
+    fn regions(&self) -> &[GaussianStreamingRegionStats] {
+        self.materialized
+            .get_or_init(|| {
+                let regions = self
+                    .provider
+                    .as_ref()
+                    .expect("lazy Gaussian Region stats lost their provider")
+                    .materialize();
+                assert_eq!(
+                    regions.len(),
+                    self.region_count,
+                    "lazy Gaussian Region stats provider changed its declared length"
+                );
+                regions
+            })
+            .as_slice()
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.region_count == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_materialized_for_test(&self) -> bool {
+        self.materialized.get().is_some()
+    }
+}
+
+#[cfg(feature = "3dgs")]
+impl Default for GaussianStreamingRegionStatsStorage {
+    fn default() -> Self {
+        Self {
+            region_count: 0,
+            materialized: OnceLock::from(Vec::new()),
+            provider: None,
+        }
+    }
+}
+
+#[cfg(feature = "3dgs")]
+#[derive(Clone, Default)]
 /// Per-source and per-Region streaming presentation snapshot for the last
 /// successfully submitted Gaussian view.
 ///
@@ -824,15 +913,41 @@ impl GaussianStreamingSourceStats {
 /// the GPU queue accepts the frame, so abandoned or failed render-graph
 /// attempts never replace it. All readiness and residency values are
 /// CPU-known submission state and do not require a blocking GPU readback.
-#[cfg(feature = "3dgs")]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GaussianStreamingPresentationStats {
     pub(crate) submitted_frame: u64,
     pub(crate) scene_id: u32,
     pub(crate) camera_id: u128,
-    pub(crate) sources: Arc<[GaussianStreamingSourceStats]>,
-    pub(crate) regions: Arc<[GaussianStreamingRegionStats]>,
+    pub(crate) sources: Arc<Vec<GaussianStreamingSourceStats>>,
+    pub(crate) regions: Arc<GaussianStreamingRegionStatsStorage>,
 }
+
+#[cfg(feature = "3dgs")]
+impl std::fmt::Debug for GaussianStreamingPresentationStats {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GaussianStreamingPresentationStats")
+            .field("submitted_frame", &self.submitted_frame)
+            .field("scene_id", &self.scene_id)
+            .field("camera_id", &self.camera_id)
+            .field("sources", &self.sources)
+            .field("regions", &self.regions())
+            .finish()
+    }
+}
+
+#[cfg(feature = "3dgs")]
+impl PartialEq for GaussianStreamingPresentationStats {
+    fn eq(&self, other: &Self) -> bool {
+        self.submitted_frame == other.submitted_frame
+            && self.scene_id == other.scene_id
+            && self.camera_id == other.camera_id
+            && self.sources == other.sources
+            && self.regions() == other.regions()
+    }
+}
+
+#[cfg(feature = "3dgs")]
+impl Eq for GaussianStreamingPresentationStats {}
 
 #[cfg(feature = "3dgs")]
 impl GaussianStreamingPresentationStats {
@@ -867,9 +982,14 @@ impl GaussianStreamingPresentationStats {
     }
 
     /// Region-instance records, grouped into each source's contiguous range.
+    ///
+    /// High-cardinality streamed sources may keep these records in a compact
+    /// renderer-native form until this method is first called. That first
+    /// query can therefore allocate and normalize the Region array; source
+    /// aggregates and [`Self::is_empty`] remain allocation-free.
     #[must_use]
     pub fn regions(&self) -> &[GaussianStreamingRegionStats] {
-        &self.regions
+        self.regions.regions()
     }
 
     /// Returns `true` when the submitted view contains no streamed source or

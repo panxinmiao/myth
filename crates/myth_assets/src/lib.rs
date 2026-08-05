@@ -33,6 +33,7 @@ pub use gaussian_policy::{
 };
 #[cfg(feature = "3dgs-sog")]
 pub use gaussian_stream::{
+    GaussianStreamChunkDemand as StreamedSogChunkDemand,
     GaussianStreamLodDemand as StreamedSogLodDemand,
     GaussianStreamPageSnapshot as StreamedSogPageSnapshot,
     GaussianStreamPayloadId as StreamedSogPayloadId,

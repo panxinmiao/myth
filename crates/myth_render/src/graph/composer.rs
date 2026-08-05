@@ -3776,15 +3776,16 @@ impl<'a> FrameComposer<'a> {
             };
             #[cfg(feature = "3dgs")]
             if gaussian_residency_committed {
-                for target in &gaussian_mgs_target_commits {
-                    if self
-                        .ctx
-                        .assets
-                        .validate_myth_gaussian_stream_gpu_demand(target.token())
-                    {
-                        let _ = gaussian_workset_commit.commit_mgs_target(target);
-                    }
-                }
+                let mgs_target_tokens = gaussian_mgs_target_commits
+                    .iter()
+                    .map(MgsTargetCommit::token)
+                    .collect::<Vec<_>>();
+                let mgs_target_validity = self
+                    .ctx
+                    .assets
+                    .validate_myth_gaussian_stream_gpu_demands(&mgs_target_tokens);
+                gaussian_workset_commit
+                    .commit_mgs_targets(&gaussian_mgs_target_commits, &mgs_target_validity);
                 gaussian_workset_commit.commit_presentation(&gaussian_presentation_submission);
             }
             #[cfg(feature = "3dgs")]

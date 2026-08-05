@@ -414,6 +414,13 @@ struct MgsStatsCounters {
 }
 
 impl MgsStatsCounters {
+    fn resident_cache_bytes(&self) -> u64 {
+        self.decoded_cache_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.packed_metadata_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.full_response_cache_bytes.load(Ordering::Relaxed))
+    }
+
     fn snapshot(&self) -> MythGaussianStreamStats {
         let decoded_cache_bytes = self.decoded_cache_bytes.load(Ordering::Relaxed);
         let packed_metadata_bytes = self.packed_metadata_bytes.load(Ordering::Relaxed);
@@ -1674,23 +1681,39 @@ impl MgsSource {
         true
     }
 
-    fn validate_demand(&self, source_identity: u64, demand_id: u64) -> bool {
+    fn validate_demands(
+        &self,
+        source_identity: u64,
+        tokens: &[MythGaussianStreamDemandToken],
+        valid: &mut [bool],
+    ) {
+        debug_assert_eq!(tokens.len(), valid.len());
         let state = self.state.lock();
         if state.published_source_identity != Some(source_identity) {
-            return false;
+            return;
         }
-        let Some(demand) = state.live_demands.get(&demand_id) else {
-            return false;
-        };
-        self.manifest
-            .representation(demand.representation)
-            .is_some()
-            && demand.status.load(Ordering::Acquire)
-                == MythGaussianStreamDemandState::CpuReady as u8
-            && demand
-                .pages
-                .iter()
-                .all(|page| state.pages.contains_key(page))
+        for (token, valid) in tokens.iter().zip(valid.iter_mut()) {
+            let Some(demand) = state.live_demands.get(&token.demand_id) else {
+                continue;
+            };
+            *valid = demand.status.load(Ordering::Acquire)
+                == MythGaussianStreamDemandState::CpuReady as u8;
+            debug_assert!(
+                !*valid
+                    || (self
+                        .manifest
+                        .representation(demand.representation)
+                        .is_some()
+                        && demand.pages.iter().all(|page| {
+                            state.pages.contains_key(page)
+                                && state
+                                    .page_pin_counts
+                                    .get(page)
+                                    .is_some_and(|pins| *pins > 0)
+                        })),
+                "CPU-ready MGS demand lost its pinned Page closure"
+            );
+        }
     }
 
     fn take_pending_or_stop(&self) -> Option<u64> {
@@ -2482,6 +2505,10 @@ impl MgsSource {
                 .is_some_and(|count| *count != 0)
     }
 
+    fn resident_cache_bytes(&self) -> u64 {
+        self.stats.resident_cache_bytes()
+    }
+
     fn eviction_candidates(&self) -> (u64, Vec<(u64, MgsEvictionCandidate)>) {
         let (decoded_bytes, mut candidates) = {
             let state = self.state.lock();
@@ -2671,6 +2698,8 @@ pub(crate) struct MythGaussianStreamManager {
     policy: Arc<RwLock<MythGaussianStreamCachePolicy>>,
     access_clock: Arc<AtomicU64>,
     observed_storage_epoch: AtomicU64,
+    #[cfg(test)]
+    eviction_candidate_scans: AtomicU64,
 }
 
 impl Default for MythGaussianStreamManager {
@@ -2680,6 +2709,8 @@ impl Default for MythGaussianStreamManager {
             policy: Arc::new(RwLock::new(MythGaussianStreamCachePolicy::default())),
             access_clock: Arc::new(AtomicU64::new(0)),
             observed_storage_epoch: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            eviction_candidate_scans: AtomicU64::new(0),
         }
     }
 }
@@ -2802,12 +2833,34 @@ impl MythGaussianStreamManager {
         Ok((demand, start_worker.then_some(source)))
     }
 
+    pub(crate) fn validate_demands(&self, tokens: &[MythGaussianStreamDemandToken]) -> Vec<bool> {
+        let mut valid = vec![false; tokens.len()];
+        let sources = self.sources.read();
+        let mut start = 0;
+        while start < tokens.len() {
+            let token = tokens[start];
+            let mut end = start + 1;
+            while end < tokens.len()
+                && tokens[end].handle == token.handle
+                && tokens[end].source_identity == token.source_identity
+            {
+                end += 1;
+            }
+            if let Some(source) = sources.get(&token.handle) {
+                source.validate_demands(
+                    token.source_identity,
+                    &tokens[start..end],
+                    &mut valid[start..end],
+                );
+            }
+            start = end;
+        }
+        valid
+    }
+
+    #[cfg(test)]
     pub(crate) fn validate_demand(&self, token: MythGaussianStreamDemandToken) -> bool {
-        self.sources
-            .read()
-            .get(&token.handle)
-            .cloned()
-            .is_some_and(|source| source.validate_demand(token.source_identity, token.demand_id))
+        self.validate_demands(std::slice::from_ref(&token))[0]
     }
 
     pub(crate) async fn run_queued_demands(&self, source: Arc<MgsSource>) {
@@ -2843,6 +2896,20 @@ impl MythGaussianStreamManager {
     }
 
     fn enforce_cache_budget_to(&self, budget: u64) -> (u64, u64) {
+        // Residency mutations publish these authoritative per-source byte
+        // counters before their owning operation requests enforcement. Keep
+        // the overwhelmingly common budget-fit path allocation-free; the
+        // eviction path below revalidates bytes while collecting candidates.
+        let resident_bytes = self.sources.read().values().fold(0_u64, |total, source| {
+            total.saturating_add(source.resident_cache_bytes())
+        });
+        if resident_bytes <= budget {
+            return (0, 0);
+        }
+
+        #[cfg(test)]
+        self.eviction_candidate_scans
+            .fetch_add(1, Ordering::Relaxed);
         let sources = self.sources.read().values().cloned().collect::<Vec<_>>();
         let mut cache_bytes = 0_u64;
         let mut candidates = Vec::new();
@@ -4414,6 +4481,17 @@ mod tests {
             );
             assert!(assets.validate_myth_gaussian_stream_gpu_demand(loose_demand.token()));
             assert!(assets.validate_myth_gaussian_stream_gpu_demand(packed_demand.token()));
+            let mut stale = loose_demand.token();
+            stale.demand_id = u64::MAX;
+            assert_eq!(
+                assets.validate_myth_gaussian_stream_gpu_demands(&[
+                    loose_demand.token(),
+                    stale,
+                    packed_demand.token(),
+                ]),
+                vec![true, false, true],
+                "batched demand validation must preserve input order across sources"
+            );
             let loose_demanded = assets.myth_gaussian_stream_snapshot(loose_handle).unwrap();
             let packed_demanded = assets.myth_gaussian_stream_snapshot(packed_handle).unwrap();
             assert_eq!(loose_demanded.pages().len(), 2);
@@ -4835,6 +4913,38 @@ mod tests {
                     .source_identity(),
                 evicted_source_identity
             );
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_budget_skips_candidate_scan_when_residency_fits() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = Arc::new(MythGaussianStreamManager::default());
+            let source_path = loose.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, _) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            let handle = GaussianAssetHandle::default();
+            manager.insert(handle, Arc::clone(&source));
+
+            let resident_bytes = manager.snapshot(handle).unwrap().stats().cache_bytes;
+            assert_eq!(source.resident_cache_bytes(), resident_bytes);
+            assert_eq!(manager.eviction_candidate_scans.load(Ordering::Relaxed), 0);
+            assert_eq!(manager.enforce_cache_budget_to(resident_bytes), (0, 0));
+            assert_eq!(manager.eviction_candidate_scans.load(Ordering::Relaxed), 0);
+
+            assert_eq!(
+                manager.enforce_cache_budget_to(resident_bytes.saturating_sub(1)),
+                (0, 0)
+            );
+            assert_eq!(manager.eviction_candidate_scans.load(Ordering::Relaxed), 1);
         });
         fs::remove_dir_all(root).unwrap();
     }

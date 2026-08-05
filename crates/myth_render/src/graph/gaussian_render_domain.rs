@@ -266,6 +266,31 @@ struct ResidentSource<P> {
     version: u32,
     last_submitted_observation_seconds: f64,
     pages: FxHashMap<GaussianSourcePageKey, ResidentPage<P>>,
+    membership_revision: u64,
+    membership_snapshot: Option<(u64, Arc<[GaussianSourcePageKey]>)>,
+}
+
+impl<P> ResidentSource<P> {
+    fn invalidate_membership(&mut self) {
+        self.membership_revision = self
+            .membership_revision
+            .checked_add(1)
+            .expect("Gaussian source membership revision overflowed");
+    }
+
+    fn membership_snapshot(&mut self) -> Arc<[GaussianSourcePageKey]> {
+        if let Some((revision, snapshot)) = &self.membership_snapshot
+            && *revision == self.membership_revision
+        {
+            return Arc::clone(snapshot);
+        }
+
+        let mut pages = self.pages.keys().copied().collect::<Vec<_>>();
+        pages.sort_unstable();
+        let snapshot = Arc::<[GaussianSourcePageKey]>::from(pages);
+        self.membership_snapshot = Some((self.membership_revision, Arc::clone(&snapshot)));
+        snapshot
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -284,6 +309,12 @@ struct DomainState<P> {
     physical_buffers: FxHashMap<GaussianPhysicalBufferId, PhysicalBufferState>,
     resident_pages: u64,
     resident_bytes: u64,
+    /// Earliest exact TTL deadline among resident pages. A stale deadline is
+    /// safe (it merely causes one early rescan); it must never be later than a
+    /// resident page's true deadline.
+    next_page_expiry_seconds: Option<f64>,
+    #[cfg(test)]
+    page_expiry_scan_count: u64,
     telemetry: GaussianResidencyTelemetry,
 }
 
@@ -327,7 +358,9 @@ impl<P> DomainState<P> {
     }
 
     fn remove_page(&mut self, key: PageKey) -> Option<ResidentPage<P>> {
-        let page = self.sources.get_mut(&key.source)?.pages.remove(&key.page)?;
+        let source = self.sources.get_mut(&key.source)?;
+        let page = source.pages.remove(&key.page)?;
+        source.invalidate_membership();
         self.resident_pages = self.resident_pages.saturating_sub(1);
         Some(page)
     }
@@ -366,6 +399,9 @@ impl<P: Clone> GaussianRenderDomain<P> {
                 physical_buffers: FxHashMap::default(),
                 resident_pages: 0,
                 resident_bytes: 0,
+                next_page_expiry_seconds: Some(f64::INFINITY),
+                #[cfg(test)]
+                page_expiry_scan_count: 0,
                 telemetry: GaussianResidencyTelemetry::default(),
             })),
         }
@@ -401,7 +437,13 @@ impl<P: Clone> GaussianRenderDomain<P> {
     /// Changes the desired policy without mutating current residency. Any
     /// required eviction is applied at the next submitted transaction.
     pub(crate) fn set_policy(&self, policy: ResolvedGaussianResidencyPolicy) {
-        self.state.lock().policy = policy;
+        let mut state = self.state.lock();
+        if state.policy.unused_seconds_ttl != policy.unused_seconds_ttl {
+            // A shorter TTL may make an existing page immediately eligible.
+            // Force one exact scan at the next submitted transaction.
+            state.next_page_expiry_seconds = None;
+        }
+        state.policy = policy;
     }
 
     #[must_use]
@@ -429,6 +471,23 @@ impl<P: Clone> GaussianRenderDomain<P> {
                 .all(|page| entry.pages.contains_key(&page))
     }
 
+    /// Borrows the versioned, sorted membership snapshot for one exact source.
+    ///
+    /// The underlying key array is rebuilt only after the source's physical
+    /// membership changes. Warm-frame callers therefore pay one domain lock
+    /// and one `Arc` clone rather than collecting and sorting the source's Page
+    /// hash table again.
+    #[must_use]
+    pub(crate) fn source_resident_page_keys_snapshot(
+        &self,
+        source: GaussianAssetHandle,
+        identity: u64,
+    ) -> Option<Arc<[GaussianSourcePageKey]>> {
+        let mut state = self.state.lock();
+        let entry = state.sources.get_mut(&source)?;
+        (entry.identity == identity).then(|| entry.membership_snapshot())
+    }
+
     #[must_use]
     #[cfg(test)]
     pub(crate) fn resident_pages(&self) -> u64 {
@@ -449,12 +508,28 @@ impl<P: Clone> GaussianRenderDomain<P> {
 
     #[must_use]
     #[cfg(test)]
+    pub(crate) fn page_expiry_scan_count(&self) -> u64 {
+        self.state.lock().page_expiry_scan_count
+    }
+
+    #[must_use]
+    #[cfg(test)]
     pub(crate) fn source_version(&self, source: GaussianAssetHandle) -> Option<u32> {
         self.state
             .lock()
             .sources
             .get(&source)
             .map(|entry| entry.version)
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn source_membership_revision(&self, source: GaussianAssetHandle) -> Option<u64> {
+        self.state
+            .lock()
+            .sources
+            .get(&source)
+            .map(|entry| entry.membership_revision)
     }
 
     #[must_use]
@@ -480,6 +555,7 @@ struct WorkingSource<P> {
     reuse_committed: bool,
     pending_pages: FxHashMap<GaussianSourcePageKey, ResidentPage<P>>,
     touched_pages: FxHashSet<GaussianSourcePageKey>,
+    membership_snapshot: Option<Arc<[GaussianSourcePageKey]>>,
 }
 
 struct WorkingAttempt<P> {
@@ -551,6 +627,7 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
                 reuse_committed,
                 pending_pages: FxHashMap::default(),
                 touched_pages: FxHashSet::default(),
+                membership_snapshot: None,
             },
         );
         if reuse_committed {
@@ -588,6 +665,94 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
             .pages
             .get(&page)
             .map(|resident| resident.payload.clone())
+    }
+
+    /// Captures an exact, sorted Page-membership snapshot visible through this
+    /// attempt. A warm overlay with no pending publications reuses the
+    /// committed source's `Arc` directly; an upload rebuilds only that
+    /// attempt's union.
+    #[must_use]
+    pub(crate) fn source_resident_page_keys_snapshot(
+        &self,
+        source: GaussianAssetHandle,
+    ) -> Option<Arc<[GaussianSourcePageKey]>> {
+        let mut working = self.working.lock();
+        assert!(!working.closed, "Gaussian attempt is already closed");
+        let (reuse_committed, identity) = {
+            let observed = working.sources.get(&source)?;
+            (observed.reuse_committed, observed.identity)
+        };
+
+        if !reuse_committed {
+            let observed = working
+                .sources
+                .get_mut(&source)
+                .expect("observed Gaussian source disappeared");
+            if let Some(snapshot) = &observed.membership_snapshot {
+                return Some(Arc::clone(snapshot));
+            }
+            let mut pages = observed.pending_pages.keys().copied().collect::<Vec<_>>();
+            pages.sort_unstable();
+            let snapshot = Arc::<[GaussianSourcePageKey]>::from(pages);
+            observed.membership_snapshot = Some(Arc::clone(&snapshot));
+            return Some(snapshot);
+        }
+
+        // A reused attempt must still reject a committed-generation change,
+        // even if it populated its overlay cache before another attempt
+        // submitted. The resident source itself owns the versioned cache, so
+        // this takes no additional lock beyond the existing exactness check.
+        let committed_snapshot = {
+            let mut state = self.domain.state.lock();
+            if state.generation != working.base_generation {
+                return None;
+            }
+            let resident = state.sources.get_mut(&source)?;
+            if resident.identity != identity {
+                return None;
+            }
+            resident.membership_snapshot()
+        };
+
+        let observed = working
+            .sources
+            .get_mut(&source)
+            .expect("observed Gaussian source disappeared");
+        if let Some(snapshot) = &observed.membership_snapshot {
+            return Some(Arc::clone(snapshot));
+        }
+        if observed.pending_pages.is_empty() {
+            observed.membership_snapshot = Some(Arc::clone(&committed_snapshot));
+            return Some(committed_snapshot);
+        }
+
+        let mut pending = observed.pending_pages.keys().copied().collect::<Vec<_>>();
+        pending.sort_unstable();
+        let mut pages = Vec::with_capacity(committed_snapshot.len() + pending.len());
+        let mut committed_index = 0;
+        let mut pending_index = 0;
+        while committed_index < committed_snapshot.len() && pending_index < pending.len() {
+            match committed_snapshot[committed_index].cmp(&pending[pending_index]) {
+                std::cmp::Ordering::Less => {
+                    pages.push(committed_snapshot[committed_index]);
+                    committed_index += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    pages.push(committed_snapshot[committed_index]);
+                    committed_index += 1;
+                    pending_index += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    pages.push(pending[pending_index]);
+                    pending_index += 1;
+                }
+            }
+        }
+        pages.extend_from_slice(&committed_snapshot[committed_index..]);
+        pages.extend_from_slice(&pending[pending_index..]);
+        let snapshot = Arc::<[GaussianSourcePageKey]>::from(pages);
+        observed.membership_snapshot = Some(Arc::clone(&snapshot));
+        Some(snapshot)
     }
 
     /// Requests one page and reserves upload budget on a miss.
@@ -677,6 +842,70 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
         }
     }
 
+    /// Resolves a complete warm source batch transactionally.
+    ///
+    /// A miss has no side effects, allowing the caller to preserve the scalar
+    /// cold-path ordering and upload-budget decisions. When every Page is
+    /// already visible through this attempt, the batch records requests and
+    /// touches while holding each residency lock only once.
+    pub(crate) fn request_pages_if_all_resident(
+        &self,
+        source: GaussianAssetHandle,
+        pages: &[(GaussianSourcePageKey, u64)],
+    ) -> Option<Vec<P>> {
+        if pages.is_empty() {
+            return Some(Vec::new());
+        }
+
+        let mut working = self.working.lock();
+        assert!(!working.closed, "Gaussian attempt is already closed");
+        let (reuse_committed, identity) = {
+            let observed = working
+                .sources
+                .get(&source)
+                .expect("requested Gaussian source was not observed");
+            (observed.reuse_committed, observed.identity)
+        };
+        let state = self.domain.state.lock();
+        let committed = (reuse_committed && state.generation == working.base_generation)
+            .then(|| state.sources.get(&source))
+            .flatten()
+            .filter(|resident| resident.identity == identity);
+        let observed = working
+            .sources
+            .get(&source)
+            .expect("requested Gaussian source disappeared");
+        let mut payloads = Vec::with_capacity(pages.len());
+        for &(page, _) in pages {
+            let payload = observed
+                .pending_pages
+                .get(&page)
+                .map(|pending| pending.payload.clone())
+                .or_else(|| {
+                    committed
+                        .and_then(|resident| resident.pages.get(&page))
+                        .map(|resident| resident.payload.clone())
+                })?;
+            payloads.push(payload);
+        }
+        drop(state);
+
+        for &(page, upload_bytes) in pages {
+            working
+                .requests
+                .entry(PageKey { source, page })
+                .or_insert(upload_bytes);
+        }
+        let observed = working
+            .sources
+            .get_mut(&source)
+            .expect("requested Gaussian source disappeared");
+        for &(page, _) in pages {
+            observed.touched_pages.insert(page);
+        }
+        Some(payloads)
+    }
+
     /// Publishes a successfully created GPU payload into this attempt overlay.
     pub(crate) fn publish_page(
         &self,
@@ -722,6 +951,7 @@ impl<P: Clone> GaussianRenderAttemptView<P> {
                 last_submitted_use_seconds: 0.0,
             },
         );
+        observed.membership_snapshot = None;
         observed.touched_pages.insert(page);
         Ok(())
     }
@@ -818,16 +1048,6 @@ fn commit_attempt<P: Clone>(
     state.last_residency_sample_seconds = next_residency_sample_seconds;
 
     let frame = working.frame;
-    let touched: FxHashSet<PageKey> = working
-        .sources
-        .iter()
-        .flat_map(|(source, observed)| {
-            observed.touched_pages.iter().map(|page| PageKey {
-                source: *source,
-                page: *page,
-            })
-        })
-        .collect();
     let requested_pages = working.requests.len() as u64;
     let requested_bytes = working
         .requests
@@ -868,6 +1088,16 @@ fn commit_attempt<P: Clone>(
             resident.version = observed.version;
             resident.last_submitted_observation_seconds = now_seconds;
         } else {
+            let replacement_membership_revision = state
+                .sources
+                .get(source_handle)
+                .map(|resident| {
+                    resident
+                        .membership_revision
+                        .checked_add(1)
+                        .expect("Gaussian source membership revision overflowed")
+                })
+                .unwrap_or(0);
             if let Some(replaced) = state.sources.remove(source_handle) {
                 state.resident_pages = state
                     .resident_pages
@@ -881,6 +1111,8 @@ fn commit_attempt<P: Clone>(
                     version: observed.version,
                     last_submitted_observation_seconds: now_seconds,
                     pages: FxHashMap::default(),
+                    membership_revision: replacement_membership_revision,
+                    membership_snapshot: None,
                 },
             );
         }
@@ -890,15 +1122,15 @@ fn commit_attempt<P: Clone>(
             let mut page = page;
             page.last_submitted_use_seconds = now_seconds;
             state.retain_charges(&page.charges);
-            let replaced = state
+            let resident = state
                 .sources
                 .get_mut(source_handle)
-                .expect("committed Gaussian source disappeared")
-                .pages
-                .insert(page_id, page);
+                .expect("committed Gaussian source disappeared");
+            let replaced = resident.pages.insert(page_id, page);
             if let Some(replaced) = replaced {
                 removed_pages.push(replaced);
             } else {
+                resident.invalidate_membership();
                 state.resident_pages = state.resident_pages.saturating_add(1);
             }
         }
@@ -922,25 +1154,53 @@ fn commit_attempt<P: Clone>(
         .fold(0u64, u64::saturating_add);
 
     let ttl = state.policy.unused_seconds_ttl;
-    let expired: Vec<_> = state
-        .sources
-        .iter()
-        .flat_map(|(source, resident)| {
-            resident.pages.iter().filter_map(|(page_id, page)| {
-                let key = PageKey {
-                    source: *source,
-                    page: *page_id,
-                };
-                (!touched.contains(&key) && now_seconds - page.last_submitted_use_seconds > ttl)
-                    .then_some(key)
-            })
-        })
-        .collect();
-    for key in expired {
-        if let Some(page) = state.remove_page(key) {
-            evicted_pages = evicted_pages.saturating_add(1);
-            evicted_bytes = evicted_bytes.saturating_add(state.release_charges(&page.charges));
+    if uploaded_pages != 0 {
+        let uploaded_deadline = now_seconds + ttl;
+        if let Some(deadline) = state.next_page_expiry_seconds.as_mut() {
+            *deadline = deadline.min(uploaded_deadline);
         }
+    }
+    let should_scan_page_expiry = state
+        .next_page_expiry_seconds
+        .is_none_or(|deadline| now_seconds > deadline);
+    if should_scan_page_expiry {
+        #[cfg(test)]
+        {
+            state.page_expiry_scan_count = state.page_expiry_scan_count.saturating_add(1);
+        }
+        let expired: Vec<_> = state
+            .sources
+            .iter()
+            .flat_map(|(source, resident)| {
+                resident.pages.iter().filter_map(|(page_id, page)| {
+                    let key = PageKey {
+                        source: *source,
+                        page: *page_id,
+                    };
+                    // Touch publication above already stamps every Page used by
+                    // this submission. Treat all uses from the same renderer
+                    // frame as protected as well: one view submitted later in the
+                    // frame must not evict a Page used by an earlier view.
+                    (page.last_submitted_use_frame != frame
+                        && now_seconds - page.last_submitted_use_seconds > ttl)
+                        .then_some(key)
+                })
+            })
+            .collect();
+        for key in expired {
+            if let Some(page) = state.remove_page(key) {
+                evicted_pages = evicted_pages.saturating_add(1);
+                evicted_bytes = evicted_bytes.saturating_add(state.release_charges(&page.charges));
+            }
+        }
+        state.next_page_expiry_seconds = Some(
+            state
+                .sources
+                .values()
+                .flat_map(|source| source.pages.values())
+                .map(|page| page.last_submitted_use_seconds + ttl)
+                .fold(f64::INFINITY, f64::min),
+        );
     }
 
     if state.resident_bytes > state.policy.high_water_bytes {
@@ -953,7 +1213,7 @@ fn commit_attempt<P: Clone>(
                         source: *source,
                         page: *page_id,
                     };
-                    (!touched.contains(&key)).then_some((
+                    (page.last_submitted_use_frame != frame).then_some((
                         page.last_submitted_use_seconds,
                         page.last_submitted_use_frame,
                         source.data().as_ffi(),
@@ -1062,10 +1322,26 @@ mod tests {
         attempt
             .publish_page(source, page, "committed", &[charge(1, 40)])
             .unwrap();
+        #[cfg(feature = "3dgs-sog")]
+        {
+            let attempt_pages = attempt.source_resident_page_keys_snapshot(source).unwrap();
+            assert_eq!(attempt_pages.len(), 1);
+            assert!(attempt_pages.contains(&page));
+        }
         let committed = attempt.commit_submitted().unwrap();
         assert_eq!(
             (committed.resident_pages, committed.resident_bytes),
             (1, 40)
+        );
+        let committed_pages = domain
+            .source_resident_page_keys_snapshot(source, identity_a)
+            .unwrap();
+        assert_eq!(committed_pages.len(), 1);
+        assert!(committed_pages.contains(&page));
+        assert!(
+            domain
+                .source_resident_page_keys_snapshot(source, identity_a + 1)
+                .is_none()
         );
 
         let metadata = domain.begin_attempt(6, 6.0);
@@ -1092,6 +1368,340 @@ mod tests {
         assert_eq!(domain.source_version(source), Some(2));
         assert_eq!(domain.resident_payload(source, page), Some("committed"));
         assert_eq!(domain.telemetry().frame, 6);
+    }
+
+    #[test]
+    fn all_resident_page_batch_is_atomic_and_preserves_request_accounting() {
+        let domain = GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(
+            1_000, 800, 1_000, 8, 100.0,
+        ));
+        let source = handle(31);
+        let pages = [0_u32, 1, 2].map(|index| GaussianPageId::new(index).into());
+
+        let seed = domain.begin_attempt(1, 1.0);
+        seed.observe_source(source, 1, 41);
+        for (page, payload, id) in [(pages[0], 7_u32, 71_u64), (pages[1], 8, 72)] {
+            assert!(matches!(
+                seed.request_page(source, page, 10),
+                GaussianPageRequest::UploadAllowed { .. }
+            ));
+            seed.publish_page(source, page, payload, &[charge(id, 10)])
+                .unwrap();
+        }
+        seed.commit_submitted().unwrap();
+
+        let miss = domain.begin_attempt(2, 2.0);
+        miss.observe_source(source, 1, 41);
+        assert_eq!(
+            miss.request_pages_if_all_resident(source, &[(pages[0], 10), (pages[2], 10)]),
+            None,
+            "one miss must reject the complete warm batch"
+        );
+        let miss_stats = miss.commit_submitted().unwrap();
+        assert_eq!(miss_stats.requested_pages, 0);
+        assert_eq!(miss_stats.missing_pages, 0);
+
+        let warm = domain.begin_attempt(3, 3.0);
+        warm.observe_source(source, 1, 41);
+        assert_eq!(
+            warm.request_pages_if_all_resident(
+                source,
+                &[(pages[0], 10), (pages[1], 10), (pages[0], 10)]
+            ),
+            Some(vec![7, 8, 7])
+        );
+        let warm_stats = warm.commit_submitted().unwrap();
+        assert_eq!(warm_stats.requested_pages, 2);
+        assert_eq!(warm_stats.requested_bytes, 20);
+        assert_eq!(warm_stats.missing_pages, 0);
+        assert_eq!(warm_stats.uploaded_pages, 0);
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn resident_page_snapshot_is_sorted_exact_and_generation_scoped() {
+        let domain = GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(
+            10_000, 8_000, 10_000, 10, 100.0,
+        ));
+        let source = handle(9);
+        let pages = [1_u32, 2, 3, 4].map(|index| GaussianPageId::new(index).into());
+
+        let initial = domain.begin_attempt(1, 1.0);
+        initial.observe_source(source, 1, 11);
+        for (page, id) in [(pages[2], 3_u64), (pages[0], 1)] {
+            assert!(matches!(
+                initial.request_page(source, page, 10),
+                GaussianPageRequest::UploadAllowed { .. }
+            ));
+            initial
+                .publish_page(source, page, id, &[charge(id, 10)])
+                .unwrap();
+        }
+        initial.commit_submitted().unwrap();
+
+        let union = domain.begin_attempt(2, 2.0);
+        assert_eq!(
+            union.observe_source(source, 1, 11),
+            GaussianSourceObservation::Reused
+        );
+        assert!(matches!(
+            union.request_page(source, pages[1], 10),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        union
+            .publish_page(source, pages[1], 2, &[charge(2, 10)])
+            .unwrap();
+        assert_eq!(
+            union
+                .source_resident_page_keys_snapshot(source)
+                .unwrap()
+                .as_ref(),
+            &[pages[0], pages[1], pages[2]],
+            "attempt membership must be the sorted, deduplicated committed+pending union"
+        );
+        union.commit_submitted().unwrap();
+
+        let replacement = domain.begin_attempt(3, 3.0);
+        assert_eq!(
+            replacement.observe_source(source, 2, 22),
+            GaussianSourceObservation::Replacement
+        );
+        assert!(
+            replacement
+                .source_resident_page_keys_snapshot(source)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            replacement.request_page(source, pages[3], 10),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        replacement
+            .publish_page(source, pages[3], 4, &[charge(4, 10)])
+            .unwrap();
+        assert_eq!(
+            replacement
+                .source_resident_page_keys_snapshot(source)
+                .unwrap()
+                .as_ref(),
+            &[pages[3]]
+        );
+        replacement.commit_submitted().unwrap();
+
+        let stale = domain.begin_attempt(4, 4.0);
+        stale.observe_source(source, 2, 22);
+        let advancing = domain.begin_attempt(5, 5.0);
+        advancing.observe_source(source, 2, 22);
+        advancing.commit_submitted().unwrap();
+        assert!(
+            stale.source_resident_page_keys_snapshot(source).is_none(),
+            "an attempt may not mix membership from a newer committed generation"
+        );
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn committed_membership_arc_changes_only_with_exact_membership() {
+        let domain = GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(
+            10_000, 8_000, 10_000, 10, 2.0,
+        ));
+        let source = handle(49);
+        let pages = [0_u32, 1, 2].map(|index| GaussianPageId::new(index).into());
+
+        let seed = domain.begin_attempt(1, 1.0);
+        seed.observe_source(source, 1, 71);
+        for (page, id) in [(pages[2], 92_u64), (pages[0], 90)] {
+            assert!(matches!(
+                seed.request_page(source, page, 10),
+                GaussianPageRequest::UploadAllowed { .. }
+            ));
+            seed.publish_page(source, page, id, &[charge(id, 10)])
+                .unwrap();
+        }
+        seed.commit_submitted().unwrap();
+
+        let initial = domain
+            .source_resident_page_keys_snapshot(source, 71)
+            .unwrap();
+        let initial_again = domain
+            .source_resident_page_keys_snapshot(source, 71)
+            .unwrap();
+        assert_eq!(initial.as_ref(), &[pages[0], pages[2]]);
+        assert!(Arc::ptr_eq(&initial, &initial_again));
+        let initial_revision = domain.source_membership_revision(source).unwrap();
+
+        let touch = domain.begin_attempt(2, 1.25);
+        touch.observe_source(source, 2, 71);
+        assert_eq!(
+            touch.request_page(source, pages[0], 10),
+            GaussianPageRequest::Resident(90)
+        );
+        touch.commit_submitted().unwrap();
+        let after_touch = domain
+            .source_resident_page_keys_snapshot(source, 71)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&initial, &after_touch),
+            "touches and source-version observations do not change membership"
+        );
+        assert_eq!(
+            domain.source_membership_revision(source),
+            Some(initial_revision)
+        );
+
+        let upload = domain.begin_attempt(3, 1.5);
+        upload.observe_source(source, 2, 71);
+        assert!(matches!(
+            upload.request_page(source, pages[1], 10),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        upload
+            .publish_page(source, pages[1], 91, &[charge(91, 10)])
+            .unwrap();
+        upload.commit_submitted().unwrap();
+        let after_upload = domain
+            .source_resident_page_keys_snapshot(source, 71)
+            .unwrap();
+        assert_eq!(after_upload.as_ref(), &pages);
+        assert!(!Arc::ptr_eq(&initial, &after_upload));
+        let upload_revision = domain.source_membership_revision(source).unwrap();
+        assert!(upload_revision > initial_revision);
+
+        let replacement = domain.begin_attempt(4, 1.75);
+        assert_eq!(
+            replacement.observe_source(source, 3, 72),
+            GaussianSourceObservation::Replacement
+        );
+        assert!(matches!(
+            replacement.request_page(source, pages[1], 10),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        replacement
+            .publish_page(source, pages[1], 101, &[charge(101, 10)])
+            .unwrap();
+        replacement.commit_submitted().unwrap();
+        assert!(
+            domain
+                .source_resident_page_keys_snapshot(source, 71)
+                .is_none(),
+            "the old source identity must not expose a replacement's cache"
+        );
+        let after_replacement = domain
+            .source_resident_page_keys_snapshot(source, 72)
+            .unwrap();
+        assert_eq!(after_replacement.as_ref(), &[pages[1]]);
+        assert!(!Arc::ptr_eq(&after_upload, &after_replacement));
+        let replacement_revision = domain.source_membership_revision(source).unwrap();
+        assert!(replacement_revision > upload_revision);
+
+        let expire = domain.begin_attempt(5, 5.0);
+        expire.observe_source(source, 3, 72);
+        let telemetry = expire.commit_submitted().unwrap();
+        assert_eq!(telemetry.resident_pages, 0);
+        let after_evict = domain
+            .source_resident_page_keys_snapshot(source, 72)
+            .unwrap();
+        assert!(after_evict.is_empty());
+        assert!(!Arc::ptr_eq(&after_replacement, &after_evict));
+        assert!(
+            domain.source_membership_revision(source).unwrap() > replacement_revision,
+            "eviction must invalidate the exact source membership"
+        );
+        assert_eq!(
+            initial.as_ref(),
+            &[pages[0], pages[2]],
+            "previous Arc snapshots remain immutable after later mutations"
+        );
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn attempt_membership_arc_reuses_committed_storage_and_invalidates_on_publish() {
+        let domain = GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(
+            10_000, 8_000, 10_000, 10, 100.0,
+        ));
+        let source = handle(59);
+        let pages = [0_u32, 1, 2, 3].map(|index| GaussianPageId::new(index).into());
+
+        let seed = domain.begin_attempt(1, 1.0);
+        seed.observe_source(source, 1, 81);
+        for (page, id) in [(pages[2], 112_u64), (pages[0], 110)] {
+            assert!(matches!(
+                seed.request_page(source, page, 10),
+                GaussianPageRequest::UploadAllowed { .. }
+            ));
+            seed.publish_page(source, page, id, &[charge(id, 10)])
+                .unwrap();
+        }
+        seed.commit_submitted().unwrap();
+        let committed = domain
+            .source_resident_page_keys_snapshot(source, 81)
+            .unwrap();
+
+        let overlay = domain.begin_attempt(2, 2.0);
+        overlay.observe_source(source, 1, 81);
+        let warm = overlay.source_resident_page_keys_snapshot(source).unwrap();
+        assert!(
+            Arc::ptr_eq(&committed, &warm),
+            "an upload-free attempt should reuse the committed key allocation"
+        );
+        assert!(matches!(
+            overlay.request_page(source, pages[1], 10),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        let reserved_only = overlay.source_resident_page_keys_snapshot(source).unwrap();
+        assert!(
+            Arc::ptr_eq(&warm, &reserved_only),
+            "a reservation is not visible membership and must not invalidate the cache"
+        );
+        overlay
+            .publish_page(source, pages[1], 111, &[charge(111, 10)])
+            .unwrap();
+        let published = overlay.source_resident_page_keys_snapshot(source).unwrap();
+        let published_again = overlay.source_resident_page_keys_snapshot(source).unwrap();
+        assert_eq!(published.as_ref(), &[pages[0], pages[1], pages[2]]);
+        assert!(!Arc::ptr_eq(&warm, &published));
+        assert!(Arc::ptr_eq(&published, &published_again));
+
+        let advancing = domain.begin_attempt(3, 3.0);
+        advancing.observe_source(source, 1, 81);
+        advancing.commit_submitted().unwrap();
+        assert!(
+            overlay.source_resident_page_keys_snapshot(source).is_none(),
+            "a cached overlay must still reject a newer committed generation"
+        );
+        drop(overlay);
+
+        let replacement = domain.begin_attempt(4, 4.0);
+        replacement.observe_source(source, 2, 82);
+        let empty = replacement
+            .source_resident_page_keys_snapshot(source)
+            .unwrap();
+        let empty_again = replacement
+            .source_resident_page_keys_snapshot(source)
+            .unwrap();
+        assert!(empty.is_empty());
+        assert!(Arc::ptr_eq(&empty, &empty_again));
+        assert!(matches!(
+            replacement.request_page(source, pages[3], 10),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        replacement
+            .publish_page(source, pages[3], 113, &[charge(113, 10)])
+            .unwrap();
+        let replacement_pending = replacement
+            .source_resident_page_keys_snapshot(source)
+            .unwrap();
+        assert_eq!(replacement_pending.as_ref(), &[pages[3]]);
+        assert!(!Arc::ptr_eq(&empty, &replacement_pending));
+        assert_eq!(
+            domain
+                .source_resident_page_keys_snapshot(source, 81)
+                .unwrap()
+                .as_ref(),
+            committed.as_ref(),
+            "an unsubmitted replacement overlay cannot mutate committed membership"
+        );
     }
 
     #[test]
@@ -1158,5 +1768,106 @@ mod tests {
         let expired = fifth.commit_submitted().unwrap();
         assert_eq!((expired.resident_pages, expired.resident_bytes), (0, 0));
         assert_eq!((expired.evicted_pages, expired.evicted_bytes), (1, 90));
+    }
+
+    #[test]
+    fn page_ttl_scans_only_at_exact_deadlines_and_after_policy_changes() {
+        let domain = GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(
+            1_000, 800, 1_000, 10, 100.0,
+        ));
+        let source = handle(43);
+        let page = GaussianPageId::new(0).into();
+
+        let seed = domain.begin_attempt(1, 1.0);
+        seed.observe_source(source, 1, 53);
+        assert!(matches!(
+            seed.request_page(source, page, 10),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        seed.publish_page(source, page, 1_u32, &[charge(81, 10)])
+            .unwrap();
+        seed.commit_submitted().unwrap();
+        assert_eq!(domain.page_expiry_scan_count(), 0);
+
+        let exact_boundary = domain.begin_attempt(2, 101.0);
+        exact_boundary.observe_source(source, 1, 53);
+        exact_boundary.commit_submitted().unwrap();
+        assert_eq!(domain.page_expiry_scan_count(), 0);
+        assert_eq!(domain.resident_pages(), 1, "the TTL comparison is strict");
+
+        domain.set_policy(ResolvedGaussianResidencyPolicy::new(
+            1_000, 800, 1_000, 10, 1.0,
+        ));
+        let shortened = domain.begin_attempt(3, 101.1);
+        shortened.observe_source(source, 1, 53);
+        let expired = shortened.commit_submitted().unwrap();
+        assert_eq!(domain.page_expiry_scan_count(), 1);
+        assert_eq!(expired.resident_pages, 0);
+        assert_eq!(expired.evicted_pages, 1);
+
+        let empty = domain.begin_attempt(4, 500.0);
+        empty.observe_source(source, 1, 53);
+        empty.commit_submitted().unwrap();
+        assert_eq!(
+            domain.page_expiry_scan_count(),
+            1,
+            "an empty domain keeps an infinite next-expiry deadline"
+        );
+    }
+
+    #[test]
+    fn later_submission_cannot_evict_a_page_used_in_the_same_renderer_frame() {
+        let domain =
+            GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(100, 50, 10, 4, 0.0));
+        let source = handle(7);
+        let first_page = GaussianPageId::new(0).into();
+        let second_page = GaussianPageId::new(1).into();
+
+        let seed = domain.begin_attempt(8, 0.0);
+        seed.observe_source(source, 1, 77);
+        assert!(matches!(
+            seed.request_page(source, first_page, 60),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        seed.publish_page(source, first_page, 1, &[charge(1, 60)])
+            .unwrap();
+        seed.commit_submitted().unwrap();
+
+        // Touch a Page that was already resident before this renderer frame.
+        // Commit must publish that touch as a frame stamp before maintenance.
+        let first_view = domain.begin_attempt(9, 1.0);
+        first_view.observe_source(source, 1, 77);
+        assert_eq!(
+            first_view.request_page(source, first_page, 60),
+            GaussianPageRequest::Resident(1)
+        );
+        first_view.commit_submitted().unwrap();
+
+        // A second view may submit later with the same renderer-frame index.
+        // Its pressure/TTL maintenance must preserve the Page used by the
+        // first view even though it is absent from this attempt's touch set.
+        let second_view = domain.begin_attempt(9, 100.0);
+        second_view.observe_source(source, 1, 77);
+        assert!(matches!(
+            second_view.request_page(source, second_page, 60),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        second_view
+            .publish_page(source, second_page, 2, &[charge(2, 60)])
+            .unwrap();
+        let protected = second_view.commit_submitted().unwrap();
+        assert_eq!(protected.evicted_pages, 0);
+        assert_eq!(protected.resident_pages, 2);
+        assert!(protected.over_budget);
+        assert_eq!(domain.resident_payload(source, first_page), Some(1));
+        assert_eq!(domain.resident_payload(source, second_page), Some(2));
+
+        // Once the renderer frame advances, ordinary TTL/budget maintenance
+        // may reclaim both now-idle Pages.
+        let next_frame = domain.begin_attempt(10, 101.0);
+        next_frame.observe_source(source, 1, 77);
+        let reclaimed = next_frame.commit_submitted().unwrap();
+        assert_eq!(reclaimed.resident_pages, 0);
+        assert_eq!(reclaimed.evicted_pages, 2);
     }
 }
