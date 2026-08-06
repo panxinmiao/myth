@@ -440,6 +440,17 @@ impl AppHandler for GaussianRevealGallery {
         }
     }
 
+    fn on_lifecycle_changed(
+        &mut self,
+        _engine: &mut Engine,
+        _window: &dyn Window,
+        event: AppLifecycleEvent,
+    ) {
+        if event.current != AppLifecycleState::Active {
+            self.ui_pass.cancel_pointer_input();
+        }
+    }
+
     fn on_event(&mut self, engine: &mut Engine, window: &dyn Window, event: &dyn Any) -> bool {
         let Some(event) = event.downcast_ref::<WindowEvent>() else {
             return false;

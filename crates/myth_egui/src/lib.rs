@@ -1,5 +1,6 @@
 //! Myth-native egui integration.
 
+mod pointer_input;
 mod renderer;
 mod texture_registry;
 
@@ -9,6 +10,9 @@ use myth_render::graph::core::{
     context::{ExecuteContext, PrepareContext},
     node::PassNode,
     types::{RenderTargetOps, TextureNodeId},
+};
+use pointer_input::{
+    PointerContinuity, forwarded_button_position, pointer_moved_position, translate_mouse_button,
 };
 use texture_registry::TextureRegistry;
 #[cfg(target_arch = "wasm32")]
@@ -53,6 +57,7 @@ pub struct UiPass {
     textures_delta: PendingTexturesDelta,
     screen_descriptor: ScreenDescriptor,
     textures: TextureRegistry,
+    pointer_continuity: PointerContinuity,
 }
 
 impl UiPass {
@@ -75,14 +80,66 @@ impl UiPass {
                 pixels_per_point: window.scale_factor() as f32,
             },
             textures: TextureRegistry::default(),
+            pointer_continuity: PointerContinuity::default(),
         }
     }
 
     pub fn handle_input(&mut self, window: &Window, event: &WindowEvent) -> bool {
-        let response = self.state.on_window_event(window, event);
+        use winit::event::ElementState;
 
         if let WindowEvent::MouseInput {
-            state: winit::event::ElementState::Released,
+            state: ElementState::Released,
+            button,
+            ..
+        } = event
+            && let Some(button) = translate_mouse_button(*button)
+            && self.pointer_continuity.take_suppressed_release(button)
+        {
+            // The release was synthesized by `cancel_pointer_input`. Let the
+            // physical event reach Myth input without sending it to egui twice.
+            return false;
+        }
+
+        let event_start = self.state.egui_input().events.len();
+        let response = self.state.on_window_event(window, event);
+        let forwarded_events = &self.state.egui_input().events[event_start..];
+
+        match event {
+            WindowEvent::CursorMoved { .. } => {
+                if let Some(position) = pointer_moved_position(forwarded_events) {
+                    self.pointer_continuity.pointer_moved(position);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => self.pointer_continuity.pointer_left(),
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(button) = translate_mouse_button(*button) {
+                    let pressed = *state == ElementState::Pressed;
+                    let forwarded_at = forwarded_button_position(forwarded_events, button, pressed);
+                    let modifiers = self.state.egui_input().modifiers;
+                    let max_click_dist = self
+                        .egui_ctx
+                        .options(|options| options.input_options.max_click_dist);
+                    let recovered = self.pointer_continuity.finish_button_event(
+                        button,
+                        pressed,
+                        forwarded_at,
+                        modifiers,
+                        max_click_dist,
+                        &mut self.state.egui_input_mut().events,
+                    );
+                    if recovered {
+                        self.egui_ctx.request_repaint();
+                    }
+                }
+            }
+            WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
+                self.cancel_pointer_input();
+            }
+            _ => {}
+        }
+
+        if let WindowEvent::MouseInput {
+            state: ElementState::Released,
             ..
         } = event
         {
@@ -90,6 +147,26 @@ impl UiPass {
         }
 
         response.consumed
+    }
+
+    /// Ends all active egui pointer interactions and clears hover state.
+    ///
+    /// Window focus loss and occlusion call this automatically. Other
+    /// lifecycle integrations may call it before suspending input delivery;
+    /// repeated calls do not enqueue duplicate releases.
+    pub fn cancel_pointer_input(&mut self) {
+        let modifiers = self.state.egui_input().modifiers;
+        let max_click_dist = self
+            .egui_ctx
+            .options(|options| options.input_options.max_click_dist);
+        let queued = self.pointer_continuity.cancel(
+            modifiers,
+            max_click_dist,
+            &mut self.state.egui_input_mut().events,
+        );
+        if queued {
+            self.egui_ctx.request_repaint();
+        }
     }
 
     /// Returns a stable egui texture id for a Myth texture handle.

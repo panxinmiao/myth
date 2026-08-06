@@ -1328,6 +1328,7 @@ impl AppHandler for GaussianSplattingDemo {
         if event.current == AppLifecycleState::Active {
             return;
         }
+        self.ui_pass.cancel_pointer_input();
         self.cancel_visual_selection(engine, true);
         self.walk_target.cancel();
         self.clear_scene_click();
