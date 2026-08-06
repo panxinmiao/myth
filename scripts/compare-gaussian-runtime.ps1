@@ -2,11 +2,11 @@
 
 <#
 .SYNOPSIS
-    Runs a fail-closed SSOG renderer performance comparison.
+    Runs a fail-closed Gaussian renderer performance comparison.
 
 .DESCRIPTION
     This is a local, adapter-specific gate. It deliberately does not run in
-    ordinary CI because the SSOG corpus and a stable Vulkan GPU are external
+    ordinary CI because the Gaussian corpus and a stable Vulkan GPU are external
     inputs. The runner reuses the headless `gaussian_splatting` probe and pins:
 
       * release + --locked + an explicit Cargo feature set;
@@ -23,23 +23,24 @@
     TRACE load schemas v1/v2 keep `coarse_ready_ms`; v3 keeps
     `asset_ready_ms`. They are intentionally separate result columns.
 
-    The default gate compares warm-orbit CPU median, total GPU median,
-    Gaussian-pass GPU median, and candidate/selected splats. JSON, raw CSV,
-    logs, and a full SHA-256 asset manifest are written below
-    target/perf-results.
+    The default gate compares warm-orbit CPU median/p95, total GPU median/p95,
+    Gaussian-pass GPU median/p95, and candidate/selected splats. JSON, raw
+    CSV, logs, and a SHA-256 asset manifest are written below
+    target/perf-results. Single-file PLY/SOG/MGS assets hash only that package;
+    streamed directory assets hash the complete directory inventory.
 
 .EXAMPLE
-    pwsh scripts/compare-gaussian-ssog.ps1 -PlanOnly
+    pwsh scripts/compare-gaussian-runtime.ps1 -PlanOnly
 
 .EXAMPLE
-    pwsh scripts/compare-gaussian-ssog.ps1 `
+    pwsh scripts/compare-gaussian-runtime.ps1 `
       -AssetPath 'E:\3dgs\Hotel Old mill' `
       -CameraPath 'E:\3dgs\perf-cameras\hotel-old-mill.json' `
       -ExpectedAdapterName 'NVIDIA GeForce RTX 4090' `
       -BaselineRef d87fd8ba -CandidateRef HEAD -Blocks 4
 
 .EXAMPLE
-    pwsh scripts/compare-gaussian-ssog.ps1 `
+    pwsh scripts/compare-gaussian-runtime.ps1 `
       -AssetPath 'E:\3dgs\Hotel Old mill\lod-meta.json' `
       -CameraPath 'E:\3dgs\perf-cameras\hotel-old-mill.json' `
       -ExpectedAdapterName 'NVIDIA GeForce RTX 4090' `
@@ -82,9 +83,15 @@ param(
     [ValidateRange(0.0, 1000.0)]
     [double]$MaxCpuRegressionPercent = 10.0,
     [ValidateRange(0.0, 1000.0)]
+    [double]$MaxCpuP95RegressionPercent = 15.0,
+    [ValidateRange(0.0, 1000.0)]
     [double]$MaxGpuRegressionPercent = 10.0,
     [ValidateRange(0.0, 1000.0)]
+    [double]$MaxGpuP95RegressionPercent = 15.0,
+    [ValidateRange(0.0, 1000.0)]
     [double]$MaxGaussianGpuRegressionPercent = 10.0,
+    [ValidateRange(0.0, 1000.0)]
+    [double]$MaxGaussianGpuP95RegressionPercent = 15.0,
     [ValidateRange(0.0, 100.0)]
     [double]$MaxSelectedSplatDeltaPercent = 0.0,
     [ValidateRange(0.0, 100.0)]
@@ -260,7 +267,7 @@ function Get-SortedAssetInventory {
     foreach ($file in @(Get-ChildItem -LiteralPath $Root -Recurse -File)) {
         $relative = [IO.Path]::GetRelativePath($Root, $file.FullName).Replace('\', '/')
         if ($entries.ContainsKey($relative)) {
-            throw "SSOG asset contains a duplicate relative path '$relative'."
+            throw "Gaussian asset contains a duplicate relative path '$relative'."
         }
         $entries.Add($relative, $file)
     }
@@ -337,6 +344,14 @@ function Get-TraceInt64 {
 function Get-TraceDouble {
     param([Parameter(Mandatory)]$Trace, [Parameter(Mandatory)][string]$Name)
     return [double]::Parse((Get-TraceField $Trace $Name), $InvariantCulture)
+}
+
+function Get-OptionalTraceDouble {
+    param([Parameter(Mandatory)]$Trace, [Parameter(Mandatory)][string]$Name)
+    if (-not $Trace.Fields.ContainsKey($Name)) {
+        return $null
+    }
+    return [double]::Parse($Trace.Fields[$Name], $InvariantCulture)
 }
 
 function Get-SingleTrace {
@@ -442,6 +457,18 @@ function Convert-ProbeOutput {
 }
 
 function Assert-ParserSelfTest {
+    $singleFile = [IO.Path]::GetTempFileName()
+    try {
+        $singleIdentity = Get-AssetIdentity $singleFile
+        if ($singleIdentity.InventoryMode -ne 'single-file' -or
+            $singleIdentity.FileCount -ne 1 -or
+            $singleIdentity.ManifestPath -cne [IO.Path]::GetFullPath($singleFile)) {
+            throw 'Single-file Gaussian asset identity self-test failed.'
+        }
+        Assert-AssetInventoryUnchanged $singleIdentity
+    } finally {
+        Remove-Item -LiteralPath $singleFile -Force -ErrorAction SilentlyContinue
+    }
     foreach ($fixture in @(
         'GAUSSIAN_TRACE_LOAD version=1 source="E:\\3dgs\\Hotel Old mill\\lod-meta.json" coarse_ready_ms=1.25 initial_settle_ms=2 splats=3 instances=1 scene_extent=4 camera_mode=fixed camera_target_x=0 camera_target_y=1 camera_target_z=2 camera_radius=3 warmup_frames=4 trace_frames=5 gpu_sync_frames=1',
         'GAUSSIAN_TRACE_LOAD version=2 source="E:\\3dgs\\Hotel Old mill\\lod-meta.json" runtime_preset=balanced strategy=preserve-reference-density coarse_ready_ms=1.25 initial_settle_ms=2 splats=3 instances=1 scene_extent=4 camera_mode=fixed camera_target_x=0 camera_target_y=1 camera_target_z=2 camera_radius=3 warmup_frames=4 trace_frames=5 gpu_sync_frames=1',
@@ -528,8 +555,11 @@ GAUSSIAN_TRACE_FINAL version=2 camera_motion=orbit fine_settle_ms=1 colored_pixe
                 WarmCandidateSplatsPeak = 120
                 WarmSelectedSplatsPeak = 100
                 WarmCpuMedianMs = 10.0
+                WarmCpuP95Ms = 12.0
                 WarmGpuFrameMedianMs = 8.0
+                WarmGpuFrameP95Ms = 9.0
                 WarmGaussianGpuMedianMs = 6.0
+                WarmGaussianGpuP95Ms = 7.0
             })
         }
     }
@@ -576,21 +606,40 @@ function Get-CameraIdentity {
 
 function Get-AssetIdentity {
     param([Parameter(Mandatory)][string]$InputPath)
-    $manifestPath = if (Test-Path -LiteralPath $InputPath -PathType Container) {
-        Join-Path $InputPath 'lod-meta.json'
+    $sourcePath = [IO.Path]::GetFullPath($InputPath)
+    $inventoryMode = ''
+    if (Test-Path -LiteralPath $sourcePath -PathType Container) {
+        $root = $sourcePath
+        $manifestPath = Join-Path $root 'lod-meta.json'
+        $inventoryMode = 'recursive-directory'
+        if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+            throw "A Gaussian asset directory must contain lod-meta.json: $sourcePath"
+        }
+    } elseif (Test-Path -LiteralPath $sourcePath -PathType Leaf) {
+        $manifestPath = $sourcePath
+        $root = [IO.Path]::GetDirectoryName($manifestPath)
+        $inventoryMode = if ([IO.Path]::GetFileName($manifestPath).Equals(
+            'lod-meta.json',
+            [StringComparison]::OrdinalIgnoreCase
+        )) {
+            'recursive-directory'
+        } else {
+            'single-file'
+        }
     } else {
-        $InputPath
+        throw "Gaussian asset path does not exist: $sourcePath"
     }
-    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-        throw "SSOG asset must identify a directory containing lod-meta.json or the manifest itself: $InputPath"
+    $files = if ($inventoryMode -eq 'recursive-directory') {
+        @(Get-SortedAssetInventory $root)
+    } else {
+        $file = Get-Item -LiteralPath $manifestPath
+        @([pscustomobject]@{
+            RelativePath = $file.Name
+            File = $file
+        })
     }
-    if (-not [IO.Path]::GetFileName($manifestPath).Equals('lod-meta.json', [StringComparison]::OrdinalIgnoreCase)) {
-        throw "This gate accepts Streamed SOG lod-meta.json assets, got: $manifestPath"
-    }
-    $root = [IO.Path]::GetDirectoryName($manifestPath)
-    $files = @(Get-SortedAssetInventory $root)
     if ($files.Count -eq 0) {
-        throw "SSOG asset directory contains no files: $root"
+        throw "Gaussian asset inventory contains no files: $sourcePath"
     }
     $entries = [Collections.Generic.List[object]]::new()
     $identityText = [Text.StringBuilder]::new()
@@ -610,7 +659,9 @@ function Get-AssetIdentity {
             Append("`0").Append($hash).Append("`n")
     }
     return [pscustomobject][ordered]@{
-        Kind = 'myth.ssog-content-manifest.v1'
+        Kind = 'myth.gaussian-content-manifest.v1'
+        SourcePath = $sourcePath
+        InventoryMode = $inventoryMode
         Root = $root
         ManifestPath = $manifestPath
         ManifestSha256 = Get-FileSha256 $manifestPath
@@ -623,9 +674,23 @@ function Get-AssetIdentity {
 
 function Assert-AssetInventoryUnchanged {
     param([Parameter(Mandatory)]$Identity)
-    $files = @(Get-SortedAssetInventory $Identity.Root)
+    $files = if ($Identity.InventoryMode -eq 'recursive-directory') {
+        @(Get-SortedAssetInventory $Identity.Root)
+    } elseif ($Identity.InventoryMode -eq 'single-file') {
+        if (-not (Test-Path -LiteralPath $Identity.ManifestPath -PathType Leaf)) {
+            @()
+        } else {
+            $file = Get-Item -LiteralPath $Identity.ManifestPath
+            @([pscustomobject]@{
+                RelativePath = $file.Name
+                File = $file
+            })
+        }
+    } else {
+        throw "Unsupported Gaussian asset inventory mode '$($Identity.InventoryMode)'."
+    }
     if ($files.Count -ne $Identity.FileCount) {
-        throw "SSOG asset file count changed during the comparison."
+        throw "Gaussian asset file count changed during the comparison."
     }
     for ($index = 0; $index -lt $files.Count; $index++) {
         $expected = $Identity.Files[$index]
@@ -633,7 +698,7 @@ function Assert-AssetInventoryUnchanged {
         $actual = $files[$index].File
         if ($relative -cne $expected.Path -or $actual.Length -ne $expected.Bytes -or
             $actual.LastWriteTimeUtc.Ticks -ne $expected.LastWriteUtcTicks) {
-            throw "SSOG asset changed during the comparison at '$relative'."
+            throw "Gaussian asset changed during the comparison at '$relative'."
         }
     }
 }
@@ -900,6 +965,22 @@ function Assert-TraceIntegrity {
                 throw "$($phase.Fields.name) CPU trace field '$field' must be finite and positive."
             }
         }
+        if ($phase.Fields.ContainsKey('rdg_samples')) {
+            if ((Get-TraceInt64 $phase 'rdg_samples') -ne $TraceFrames) {
+                throw "$($phase.Fields.name) RDG trace does not cover every measured frame."
+            }
+            foreach ($field in @(
+                'rdg_extract_median_ms',
+                'rdg_prepare_median_ms',
+                'rdg_finalize_median_ms',
+                'rdg_record_median_ms',
+                'rdg_submit_median_ms'
+            )) {
+                if (-not (Test-FiniteNonNegative (Get-TraceDouble $phase $field))) {
+                    throw "$($phase.Fields.name) RDG trace field '$field' must be finite and non-negative."
+                }
+            }
+        }
     }
     foreach ($gpu in @($Parsed.ColdGpu, $Parsed.WarmGpu)) {
         $samples = Get-TraceInt64 $gpu 'samples'
@@ -1069,6 +1150,11 @@ function Invoke-ProbeProcess {
             WarmGpuFrameP95Ms = Get-TraceDouble $parsed.WarmGpu 'frame_p95_ms'
             WarmGaussianGpuMedianMs = Get-TraceDouble $parsed.WarmGpu 'gaussian_median_ms'
             WarmGaussianGpuP95Ms = Get-TraceDouble $parsed.WarmGpu 'gaussian_p95_ms'
+            WarmRdgExtractMedianMs = Get-OptionalTraceDouble $parsed.Warm 'rdg_extract_median_ms'
+            WarmRdgPrepareMedianMs = Get-OptionalTraceDouble $parsed.Warm 'rdg_prepare_median_ms'
+            WarmRdgFinalizeMedianMs = Get-OptionalTraceDouble $parsed.Warm 'rdg_finalize_median_ms'
+            WarmRdgRecordMedianMs = Get-OptionalTraceDouble $parsed.Warm 'rdg_record_median_ms'
+            WarmRdgSubmitMedianMs = Get-OptionalTraceDouble $parsed.Warm 'rdg_submit_median_ms'
             WarmCandidateSplatsPeak = Get-TraceInt64 $parsed.Warm 'workset_candidate_splats_peak'
             WarmSelectedSplatsPeak = Get-TraceInt64 $parsed.Warm 'workset_selected_splats_peak'
             WarmDroppedSplatsPeak = Get-TraceInt64 $parsed.Warm 'workset_dropped_splats_peak'
@@ -1120,7 +1206,14 @@ function Get-GateSummary {
                 throw "Block $block is not the expected $pattern order at position $position."
             }
             $row = $positionRows[0]
-            foreach ($metric in @('WarmCpuMedianMs', 'WarmGpuFrameMedianMs', 'WarmGaussianGpuMedianMs')) {
+            foreach ($metric in @(
+                'WarmCpuMedianMs',
+                'WarmCpuP95Ms',
+                'WarmGpuFrameMedianMs',
+                'WarmGpuFrameP95Ms',
+                'WarmGaussianGpuMedianMs',
+                'WarmGaussianGpuP95Ms'
+            )) {
                 if (-not (Test-FinitePositive ([double]$row.$metric))) {
                     throw "Block $block $($row.Role) metric '$metric' must be finite and positive."
                 }
@@ -1139,8 +1232,11 @@ function Get-GateSummary {
             Block = $block
             Pattern = $pattern
             CpuRatio = $candidate[0].WarmCpuMedianMs / $baseline[0].WarmCpuMedianMs
+            CpuP95Ratio = $candidate[0].WarmCpuP95Ms / $baseline[0].WarmCpuP95Ms
             GpuFrameRatio = $candidate[0].WarmGpuFrameMedianMs / $baseline[0].WarmGpuFrameMedianMs
+            GpuFrameP95Ratio = $candidate[0].WarmGpuFrameP95Ms / $baseline[0].WarmGpuFrameP95Ms
             GaussianGpuRatio = $candidate[0].WarmGaussianGpuMedianMs / $baseline[0].WarmGaussianGpuMedianMs
+            GaussianGpuP95Ratio = $candidate[0].WarmGaussianGpuP95Ms / $baseline[0].WarmGaussianGpuP95Ms
             SelectedSplatDeltaPercent = [Math]::Abs(
                 $candidate[0].WarmSelectedSplatsPeak - $baseline[0].WarmSelectedSplatsPeak
             ) * 100.0 / $baseline[0].WarmSelectedSplatsPeak
@@ -1150,8 +1246,11 @@ function Get-GateSummary {
         })
     }
     $cpuRatio = Get-GeometricMeanRatio ([double[]]@($paired | Select-Object -ExpandProperty CpuRatio))
+    $cpuP95Ratio = Get-GeometricMeanRatio ([double[]]@($paired | Select-Object -ExpandProperty CpuP95Ratio))
     $gpuRatio = Get-GeometricMeanRatio ([double[]]@($paired | Select-Object -ExpandProperty GpuFrameRatio))
+    $gpuP95Ratio = Get-GeometricMeanRatio ([double[]]@($paired | Select-Object -ExpandProperty GpuFrameP95Ratio))
     $gaussianRatio = Get-GeometricMeanRatio ([double[]]@($paired | Select-Object -ExpandProperty GaussianGpuRatio))
+    $gaussianP95Ratio = Get-GeometricMeanRatio ([double[]]@($paired | Select-Object -ExpandProperty GaussianGpuP95Ratio))
     $selectedDeltas = [double[]]@($paired | Select-Object -ExpandProperty SelectedSplatDeltaPercent)
     $selectedDeltaMaximum = ($selectedDeltas | Measure-Object -Maximum).Maximum
     $selectedDeltaMean = ($selectedDeltas | Measure-Object -Average).Average
@@ -1163,8 +1262,11 @@ function Get-GateSummary {
     $baselineCandidateSamples = [long[]]@($rowArray | Where-Object Role -eq 'baseline' | Select-Object -ExpandProperty WarmCandidateSplatsPeak)
     $candidateCandidateSamples = [long[]]@($rowArray | Where-Object Role -eq 'candidate' | Select-Object -ExpandProperty WarmCandidateSplatsPeak)
     $cpuRegression = ($cpuRatio - 1.0) * 100.0
+    $cpuP95Regression = ($cpuP95Ratio - 1.0) * 100.0
     $gpuRegression = ($gpuRatio - 1.0) * 100.0
+    $gpuP95Regression = ($gpuP95Ratio - 1.0) * 100.0
     $gaussianRegression = ($gaussianRatio - 1.0) * 100.0
+    $gaussianP95Regression = ($gaussianP95Ratio - 1.0) * 100.0
     $gateEpsilon = 1e-9
     $checks = [ordered]@{
         Cpu = [pscustomobject]@{
@@ -1173,17 +1275,35 @@ function Get-GateSummary {
             MaximumPercent = $MaxCpuRegressionPercent
             Passed = $cpuRegression -le ($MaxCpuRegressionPercent + $gateEpsilon)
         }
+        CpuP95 = [pscustomobject]@{
+            Ratio = $cpuP95Ratio
+            RegressionPercent = $cpuP95Regression
+            MaximumPercent = $MaxCpuP95RegressionPercent
+            Passed = $cpuP95Regression -le ($MaxCpuP95RegressionPercent + $gateEpsilon)
+        }
         GpuFrame = [pscustomobject]@{
             Ratio = $gpuRatio
             RegressionPercent = $gpuRegression
             MaximumPercent = $MaxGpuRegressionPercent
             Passed = $gpuRegression -le ($MaxGpuRegressionPercent + $gateEpsilon)
         }
+        GpuFrameP95 = [pscustomobject]@{
+            Ratio = $gpuP95Ratio
+            RegressionPercent = $gpuP95Regression
+            MaximumPercent = $MaxGpuP95RegressionPercent
+            Passed = $gpuP95Regression -le ($MaxGpuP95RegressionPercent + $gateEpsilon)
+        }
         GaussianGpu = [pscustomobject]@{
             Ratio = $gaussianRatio
             RegressionPercent = $gaussianRegression
             MaximumPercent = $MaxGaussianGpuRegressionPercent
             Passed = $gaussianRegression -le ($MaxGaussianGpuRegressionPercent + $gateEpsilon)
+        }
+        GaussianGpuP95 = [pscustomobject]@{
+            Ratio = $gaussianP95Ratio
+            RegressionPercent = $gaussianP95Regression
+            MaximumPercent = $MaxGaussianGpuP95RegressionPercent
+            Passed = $gaussianP95Regression -le ($MaxGaussianGpuP95RegressionPercent + $gateEpsilon)
         }
         SelectedSplats = [pscustomobject]@{
             BaselineMinimum = ($baselineSelectedSamples | Measure-Object -Minimum).Minimum
@@ -1222,7 +1342,7 @@ function Get-GateSummary {
 
 Assert-ParserSelfTest
 if ($ParserSelfTest) {
-    Write-Host 'SSOG trace parser self-test: PASS'
+    Write-Host 'Gaussian trace parser self-test: PASS'
     return
 }
 
@@ -1235,7 +1355,7 @@ $BuildConfigurationIdentity = Get-Sha256String (
 )
 
 $plan = [pscustomobject][ordered]@{
-    Runner = 'myth.gaussian-ssog-perf.v1'
+    Runner = 'myth.gaussian-runtime-perf.v1'
     Backend = 'vulkan'
     Baseline = if ($BaselineBinary) { $BaselineBinary } else { $BaselineRef }
     Candidate = if ($CandidateBinary) { $CandidateBinary } else { $CandidateRef }
@@ -1253,8 +1373,11 @@ $plan = [pscustomobject][ordered]@{
     BudgetStrategy = $BudgetStrategy
     CameraMotion = $CameraMotion
     MaxCpuRegressionPercent = $MaxCpuRegressionPercent
+    MaxCpuP95RegressionPercent = $MaxCpuP95RegressionPercent
     MaxGpuRegressionPercent = $MaxGpuRegressionPercent
+    MaxGpuP95RegressionPercent = $MaxGpuP95RegressionPercent
     MaxGaussianGpuRegressionPercent = $MaxGaussianGpuRegressionPercent
+    MaxGaussianGpuP95RegressionPercent = $MaxGaussianGpuP95RegressionPercent
     MaxSelectedSplatDeltaPercent = $MaxSelectedSplatDeltaPercent
     MaxCandidateSplatDeltaPercent = $MaxCandidateSplatDeltaPercent
     AssetPath = $AssetPath
@@ -1281,17 +1404,17 @@ $timestamp = [DateTimeOffset]::UtcNow.ToString('yyyyMMdd-HHmmss', $InvariantCult
 $ResultsRoot = if ($OutputDirectory) {
     Resolve-FullPath $OutputDirectory $RepoRoot
 } else {
-    Join-Path $RepoRoot "target/perf-results/gaussian-ssog-$timestamp"
+    Join-Path $RepoRoot "target/perf-results/gaussian-runtime-$timestamp"
 }
-$SnapshotRoot = Join-Path $RepoRoot 'target/perf-snapshots/gaussian-ssog'
-$BuildRoot = Join-Path $RepoRoot 'target/perf-targets/gaussian-ssog'
+$SnapshotRoot = Join-Path $RepoRoot 'target/perf-snapshots/gaussian-runtime'
+$BuildRoot = Join-Path $RepoRoot 'target/perf-targets/gaussian-runtime'
 $LogRoot = Join-Path $ResultsRoot 'logs'
 
-Write-Host 'Hashing the complete SSOG asset once...'
+Write-Host 'Hashing the complete Gaussian asset once...'
 $assetIdentity = Get-AssetIdentity $AssetPath
 if ($ExpectedAssetIdentity -and
     -not $assetIdentity.IdentitySha256.Equals($ExpectedAssetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "SSOG identity mismatch: expected $ExpectedAssetIdentity, observed $($assetIdentity.IdentitySha256)."
+    throw "Gaussian asset identity mismatch: expected $ExpectedAssetIdentity, observed $($assetIdentity.IdentitySha256)."
 }
 $cameraIdentity = Get-CameraIdentity $CameraPath
 
@@ -1331,7 +1454,7 @@ $hostIdentity = [pscustomobject][ordered]@{
     LogicalProcessorCount = [Environment]::ProcessorCount
 }
 $runManifest = [pscustomobject][ordered]@{
-    Schema = 'myth.gaussian-ssog-perf.v1'
+    Schema = 'myth.gaussian-runtime-perf.v1'
     StartedUtc = [DateTimeOffset]::UtcNow.ToString('O', $InvariantCulture)
     Plan = $plan
     Host = $hostIdentity
@@ -1357,7 +1480,7 @@ foreach ($block in 1..$Blocks) {
         $runIndex++
         Assert-AssetInventoryUnchanged $assetIdentity
         if ((Get-FileSha256 $assetIdentity.ManifestPath) -cne $assetIdentity.ManifestSha256) {
-            throw 'SSOG lod-meta.json changed during the comparison.'
+            throw 'Gaussian asset entry file changed during the comparison.'
         }
         if ((Get-FileSha256 $cameraIdentity.Path) -cne $cameraIdentity.Sha256) {
             throw 'Pinned camera file changed during the comparison.'
@@ -1371,16 +1494,16 @@ foreach ($block in 1..$Blocks) {
     }
 }
 Assert-AssetInventoryUnchanged $assetIdentity
-$finalAssetIdentity = Get-AssetIdentity $assetIdentity.ManifestPath
+$finalAssetIdentity = Get-AssetIdentity $assetIdentity.SourcePath
 if ($finalAssetIdentity.IdentitySha256 -cne $assetIdentity.IdentitySha256) {
-    throw "SSOG asset content identity changed during the comparison."
+    throw "Gaussian asset content identity changed during the comparison."
 }
 if ((Get-FileSha256 $cameraIdentity.Path) -cne $cameraIdentity.Sha256) {
     throw 'Pinned camera file changed during the comparison.'
 }
 $summary = Get-GateSummary $rows.ToArray()
 $summaryDocument = [pscustomobject][ordered]@{
-    Schema = 'myth.gaussian-ssog-perf-summary.v1'
+    Schema = 'myth.gaussian-runtime-perf-summary.v1'
     CompletedUtc = [DateTimeOffset]::UtcNow.ToString('O', $InvariantCulture)
     Verdict = $summary.Verdict
     AssetIdentity = $assetIdentity.IdentitySha256
@@ -1391,7 +1514,7 @@ $summaryDocument = [pscustomobject][ordered]@{
 $summaryPath = Join-Path $ResultsRoot 'summary.json'
 $summaryDocument | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $summaryPath -Encoding utf8
 $summaryDocument | ConvertTo-Json -Depth 20
-Write-Host "SSOG performance evidence: $ResultsRoot"
+Write-Host "Gaussian performance evidence: $ResultsRoot"
 if ($summary.Verdict -ne 'PASS') {
     exit 2
 }

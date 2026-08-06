@@ -28,8 +28,8 @@ jobs:
       - name: Clippy Gaussian SOG feature path
         run: cargo clippy --locked -p myth_assets --no-default-features --features 3dgs-sog,http --tests -- -D warnings
 
-      - name: Check SSOG performance trace parser
-        run: pwsh -NoProfile -File scripts/compare-gaussian-ssog.ps1 -ParserSelfTest
+      - name: Check Gaussian performance trace parser
+        run: pwsh -NoProfile -File scripts/compare-gaussian-runtime.ps1 -ParserSelfTest
 
       - name: Doc Check
         run: cargo doc --no-deps
