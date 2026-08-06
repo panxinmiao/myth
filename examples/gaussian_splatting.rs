@@ -11,20 +11,38 @@
 use myth::prelude::*;
 use myth_dev_utils::FpsCounter;
 
-#[path = "support/gaussian_camera_framing.rs"]
-mod gaussian_camera_framing;
 #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
 #[path = "support/gaussian_quality.rs"]
 mod gaussian_quality;
+#[allow(dead_code)]
+#[path = "support/gaussian_reveal_showcase.rs"]
+mod gaussian_reveal_showcase;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "support/gaussian_source_directory.rs"]
+mod gaussian_source_directory;
+#[path = "support/gaussian_streamed_framing.rs"]
+mod gaussian_streamed_framing;
 
-use gaussian_camera_framing::initial_gaussian_camera_offset;
+use gaussian_reveal_showcase::{
+    CameraFraming, CameraPlacement, ShowcaseFrame, camera_placement,
+    derive_resident_showcase_frame, showcase_zoom_speed,
+};
+use gaussian_streamed_framing::derive_myth_stream_showcase_frame;
+#[cfg(feature = "3dgs-sog")]
+use gaussian_streamed_framing::derive_streamed_showcase_frame;
 
 #[cfg(not(target_arch = "wasm32"))]
-use myth::assets::asset_source_for_log;
+use gaussian_source_directory::discover_gaussian_directory_manifest;
+#[cfg(not(target_arch = "wasm32"))]
+use myth::assets::{asset_diagnostic_for_log, asset_source_for_log};
+#[cfg(not(target_arch = "wasm32"))]
+use myth::gaussian::stream::GAUSSIAN_STREAM_FILE_SUFFIX;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read as _;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
@@ -95,13 +113,17 @@ struct GaussianSplattingDemo {
     external_cloud: Option<myth::GaussianAssetHandle>,
     external_cloud_framed: bool,
     external_load_error_reported: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    external_mgs_load_rx: Option<Receiver<Result<myth::GaussianAssetHandle, String>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn requested_gaussian_asset() -> Option<PathBuf> {
     let path = std::env::var_os("MYTH_GAUSSIAN_ASSET").map(PathBuf::from)?;
     Some(if path.is_dir() {
-        path.join("lod-meta.json")
+        discover_gaussian_directory_manifest(&path, false)
+            .unwrap_or_else(|error| panic!("invalid MYTH_GAUSSIAN_ASSET directory: {error}"))
+            .path
     } else {
         path
     })
@@ -126,7 +148,7 @@ fn is_myth_gaussian_stream_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("mgs"))
-        || filename.ends_with(".myth-gaussian-stream.json")
+        || filename.ends_with(GAUSSIAN_STREAM_FILE_SUFFIX)
 }
 
 #[cfg(all(feature = "3dgs-voxel", not(target_arch = "wasm32")))]
@@ -255,6 +277,63 @@ async fn load_requested_gaussian_asset_async(
         "unsupported MYTH_GAUSSIAN_ASSET '{}'; expected .mgs, .myth-gaussian-stream.json, .npz, .ply, .spz, .sog, lod-meta.json, or a Streamed SOG directory",
         path.display()
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn queue_interactive_mgs_source(
+    assets: AssetServer,
+    source: PathBuf,
+) -> Receiver<Result<myth::GaussianAssetHandle, String>> {
+    let (tx, rx) = channel();
+    tokio::spawn(async move {
+        let diagnostic_source = source.to_string_lossy().into_owned();
+        let result = assets
+            .load_myth_gaussian_stream_async(source)
+            .await
+            .map_err(|error| asset_diagnostic_for_log(&error.to_string(), &diagnostic_source));
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+fn finish_initial_gaussian_camera_placement(
+    source_label: &str,
+    frame: Result<ShowcaseFrame, String>,
+) -> Result<CameraPlacement, String> {
+    let frame = frame.map_err(|error| format!("{source_label} framing failed: {error}"))?;
+    camera_placement(frame, CameraFraming::default(), None)
+        .map_err(|error| format!("{source_label} camera placement failed: {error}"))
+}
+
+fn derive_initial_gaussian_camera_placement(
+    assets: &AssetServer,
+    handle: myth::GaussianAssetHandle,
+    asset: &myth::GaussianAsset,
+) -> Option<Result<CameraPlacement, String>> {
+    if let Some(snapshot) = assets.myth_gaussian_stream_snapshot(handle) {
+        return Some(finish_initial_gaussian_camera_placement(
+            "MGS",
+            derive_myth_stream_showcase_frame(asset, snapshot.manifest()),
+        ));
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    if let Some(snapshot) = assets.streamed_sog_snapshot(handle) {
+        return Some(finish_initial_gaussian_camera_placement(
+            "Streamed SOG",
+            derive_streamed_showcase_frame(asset, snapshot.manifest()),
+        ));
+    }
+
+    // Streaming metadata can become visible one update before its manager
+    // snapshot. That is pending bootstrap, not a terminal framing error.
+    if asset.is_streaming_metadata() {
+        return None;
+    }
+    Some(finish_initial_gaussian_camera_placement(
+        "resident Gaussian",
+        derive_resident_showcase_frame(asset),
+    ))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2863,6 +2942,53 @@ mod probe_tests {
     }
 }
 
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn initial_placement_uses_the_shared_default_metric_frame() {
+        let target = Vec3::new(4.0, -2.0, 7.0);
+        let placement = finish_initial_gaussian_camera_placement(
+            "resident Gaussian",
+            Ok(ShowcaseFrame {
+                target,
+                presentation_radius: 3.0,
+                focus_radius: 4.0,
+                root_cover_radius: 8.0,
+                reveal_end_radius: 8.5,
+            }),
+        )
+        .unwrap();
+        let framing = CameraFraming::default();
+
+        assert_eq!(placement.target, target);
+        assert!(placement.home.is_finite());
+        assert!(
+            (placement.home.distance(target)
+                - framing.distance_meters * framing.world_units_per_meter)
+                .abs()
+                <= 8.0 * f32::EPSILON * framing.distance_meters.max(1.0)
+        );
+        assert!(placement.near_plane > 0.0);
+        assert!(placement.far_plane > placement.near_plane);
+    }
+
+    #[test]
+    fn framing_error_keeps_transport_context_for_the_safe_camera_fallback() {
+        let error = finish_initial_gaussian_camera_placement(
+            "MGS",
+            Err("adaptive regions contain no splats".to_string()),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "MGS framing failed: adaptive regions contain no splats"
+        );
+    }
+}
+
 impl AppHandler for GaussianSplattingDemo {
     fn init(engine: &mut Engine, _window: &dyn Window) -> Self {
         let scene = engine.scene_manager.create_active();
@@ -2874,27 +3000,42 @@ impl AppHandler for GaussianSplattingDemo {
         // runtime path is useful for format and performance validation without
         // adding an egui layer to this example.
         #[cfg(not(target_arch = "wasm32"))]
-        let (asset_handle, external_cloud) = if let Some(path) = requested_asset.as_deref() {
-            let handle = load_requested_gaussian_asset(&engine.assets, path);
-            (handle, Some(handle))
-        } else {
-            let npz_path = format!("{ASSET_PATH}3dgs/point_cloud.npz");
-            (engine.assets.load_gaussian_npz(npz_path), None)
-        };
+        let (asset_handle, external_cloud, external_mgs_load_rx) =
+            if let Some(path) = requested_asset.as_deref() {
+                if is_myth_gaussian_stream_path(path) {
+                    (
+                        None,
+                        None,
+                        Some(queue_interactive_mgs_source(
+                            engine.assets.clone(),
+                            path.to_path_buf(),
+                        )),
+                    )
+                } else {
+                    let handle = load_requested_gaussian_asset(&engine.assets, path);
+                    (Some(handle), Some(handle), None)
+                }
+            } else {
+                let npz_path = format!("{ASSET_PATH}3dgs/point_cloud.npz");
+                (Some(engine.assets.load_gaussian_npz(npz_path)), None, None)
+            };
         #[cfg(target_arch = "wasm32")]
         let (asset_handle, external_cloud) = {
             let npz_path = format!("{}3dgs/point_cloud.npz", ASSET_PATH);
-            (engine.assets.load_gaussian_npz(npz_path), None)
+            (Some(engine.assets.load_gaussian_npz(npz_path)), None)
         };
-        let cloud_node = scene.add_gaussian_asset("gaussian_cloud", asset_handle);
-
-        if external_cloud.is_none() {
-            scene.edit_node(cloud_node).set_rotation_euler(
-                std::f32::consts::FRAC_PI_2,
-                0.0,
-                std::f32::consts::FRAC_PI_2,
-            );
-        }
+        let cloud_node = asset_handle.map(|handle| {
+            let cloud_node = scene.add_gaussian_asset("gaussian_cloud", handle);
+            if external_cloud.is_none() {
+                scene.edit_node(cloud_node).set_rotation_euler(
+                    std::f32::consts::FRAC_PI_2,
+                    0.0,
+                    std::f32::consts::FRAC_PI_2,
+                );
+            }
+            cloud_node
+        });
+        debug_assert_eq!(cloud_node.is_some(), asset_handle.is_some());
 
         // Camera — use the first camera from the training data as a starting view
         let camera_pos = Vec3::new(0.0, 2.0, 2.5);
@@ -2913,33 +3054,83 @@ impl AppHandler for GaussianSplattingDemo {
             external_cloud,
             external_cloud_framed: false,
             external_load_error_reported: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            external_mgs_load_rx,
         }
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
-        let external_frame = self.external_cloud.and_then(|handle| {
-            (!self.external_cloud_framed)
-                .then(|| engine.assets.gaussian_assets.get(handle))
-                .flatten()
-                .map(|asset| {
-                    let source_center = asset.center();
-                    let target = asset.source_to_render_local_point(source_center);
-                    let camera_position =
-                        target + initial_gaussian_camera_offset(asset.scene_extent());
-                    (camera_position, target)
-                })
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(completion) = self.external_mgs_load_rx.as_ref().map(Receiver::try_recv) {
+            match completion {
+                Ok(Ok(handle)) => {
+                    self.external_mgs_load_rx = None;
+                    if let Some(scene) = engine.scene_manager.active_scene_mut() {
+                        scene.add_gaussian_asset("gaussian_cloud", handle);
+                        self.external_cloud = Some(handle);
+                        self.external_cloud_framed = false;
+                        log::info!("Interactive MGS source installed");
+                    } else {
+                        engine.assets.gaussian_assets.remove(handle);
+                        log::error!("Interactive MGS source loaded without an active scene");
+                        self.external_load_error_reported = true;
+                    }
+                }
+                Ok(Err(error)) => {
+                    self.external_mgs_load_rx = None;
+                    log::error!("Gaussian MGS load failed: {error}");
+                    self.external_load_error_reported = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.external_mgs_load_rx = None;
+                    log::error!("Gaussian MGS load task ended without a result");
+                    self.external_load_error_reported = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        let external_placement = self.external_cloud.and_then(|handle| {
+            if self.external_cloud_framed {
+                return None;
+            }
+            let asset = engine.assets.gaussian_assets.get(handle)?;
+            derive_initial_gaussian_camera_placement(&engine.assets, handle, &asset)
         });
 
         if let Some(scene) = engine.scene_manager.active_scene_mut() {
-            if let Some((camera_position, target)) = external_frame
-                && let Some(camera_node) = scene.active_camera
-            {
-                scene
-                    .edit_node(camera_node)
-                    .set_position(camera_position.x, camera_position.y, camera_position.z)
-                    .look_at(target);
-                self.controls = OrbitControls::new(camera_position, target);
-                self.external_cloud_framed = true;
+            match external_placement {
+                Some(Ok(placement)) => {
+                    let applied = scene
+                        .edit_main_camera_bundle(|transform, camera| {
+                            transform.position = placement.home;
+                            transform.look_at(placement.target, Vec3::Y);
+                            camera.set_fov(placement.fov_radians);
+                            camera.set_near(placement.near_plane);
+                            camera.set_far(placement.far_plane);
+                        })
+                        .is_some();
+                    if applied {
+                        self.controls = OrbitControls::new(placement.home, placement.target);
+                        self.controls.enable_pan = true;
+                        self.controls.zoom_speed =
+                            showcase_zoom_speed(placement.min_distance, placement.max_distance);
+                        self.controls.min_distance = placement.min_distance;
+                        self.controls.max_distance = placement.max_distance;
+                    } else {
+                        log::warn!(
+                            "Gaussian camera framing could not find the active camera; keeping the safe initial view"
+                        );
+                    }
+                    self.external_cloud_framed = true;
+                }
+                Some(Err(error)) => {
+                    log::warn!(
+                        "Gaussian camera framing failed; keeping the safe initial view: {error}"
+                    );
+                    self.external_cloud_framed = true;
+                }
+                None => {}
             }
 
             let _ = scene.edit_main_camera_bundle(|transform, camera| {
@@ -2984,6 +3175,14 @@ fn main() -> myth::Result<()> {
     if probe_is_enabled() {
         return run_headless_probe();
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let interactive_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to create the Gaussian Splatting async runtime");
+    #[cfg(not(target_arch = "wasm32"))]
+    let _interactive_runtime_guard = interactive_runtime.enter();
 
     App::new()
         .with_title("Myth Engine — 3D Gaussian Splatting")

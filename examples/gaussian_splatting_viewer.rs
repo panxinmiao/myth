@@ -33,10 +33,22 @@ use winit::event::WindowEvent;
 #[cfg(target_arch = "wasm32")]
 use winit::platform::web::WindowExtWebSys;
 
-#[path = "support/gaussian_camera_framing.rs"]
-mod gaussian_camera_framing;
+#[allow(
+    dead_code,
+    reason = "the Viewer reuses camera framing from the broader Reveal showcase module"
+)]
+#[path = "support/gaussian_reveal_showcase.rs"]
+mod gaussian_reveal_showcase;
+#[path = "support/gaussian_streamed_framing.rs"]
+mod gaussian_streamed_framing;
 
-use gaussian_camera_framing::initial_gaussian_camera_offset;
+use gaussian_reveal_showcase::{
+    AuthoredCamera, CameraFraming, CameraFramingMode, CameraPlacement, ShowcaseFrame,
+    camera_placement, derive_resident_showcase_frame, showcase_zoom_speed,
+};
+use gaussian_streamed_framing::{
+    derive_myth_stream_showcase_frame, derive_streamed_showcase_frame,
+};
 
 const ASSET_PATH: &str = match option_env!("MYTH_ASSET_PATH") {
     Some(path) => path,
@@ -1013,12 +1025,223 @@ enum CameraProjectionSnapshot {
     Orthographic { vertical_half_size: f32 },
 }
 
+impl CameraProjectionSnapshot {
+    fn from_camera(camera: &Camera) -> Self {
+        match camera.projection_type() {
+            ProjectionType::Perspective => Self::Perspective {
+                vertical_fov_degrees: camera.fov().to_degrees(),
+            },
+            ProjectionType::Orthographic => Self::Orthographic {
+                vertical_half_size: camera.ortho_size(),
+            },
+        }
+    }
+
+    fn apply_to(self, camera: &mut Camera) {
+        match self {
+            Self::Perspective {
+                vertical_fov_degrees,
+            } => {
+                camera.set_projection_type(ProjectionType::Perspective);
+                camera.set_fov_degrees(vertical_fov_degrees);
+            }
+            Self::Orthographic { vertical_half_size } => {
+                camera.set_projection_type(ProjectionType::Orthographic);
+                camera.set_ortho_size(vertical_half_size);
+            }
+        }
+    }
+
+    const fn perspective_fov_radians(self) -> Option<f32> {
+        match self {
+            Self::Perspective {
+                vertical_fov_degrees,
+            } => Some(vertical_fov_degrees.to_radians()),
+            Self::Orthographic { .. } => None,
+        }
+    }
+
+    const fn supports_orbit_distance_zoom(self) -> bool {
+        matches!(self, Self::Perspective { .. })
+    }
+}
+
+fn apply_walk_projection(camera: &mut Camera) {
+    // First-person navigation always relies on a perspective projection. In
+    // particular, setting only `fov` leaves a Package-authored orthographic
+    // camera orthographic and makes Walk/Free Flight unusable.
+    camera.set_projection_type(ProjectionType::Perspective);
+    camera.set_fov(WALK_FOV);
+}
+
+fn has_orbit_interaction(
+    input: &myth::resources::Input,
+    orbit_distance_zoom_enabled: bool,
+) -> bool {
+    use myth::resources::MouseButton;
+
+    let mouse_delta = input.mouse_delta();
+    let dragging = mouse_delta.is_finite()
+        && mouse_delta.length_squared() > 0.0
+        && (input.get_mouse_button(MouseButton::Left)
+            || input.get_mouse_button(MouseButton::Right));
+    let scroll = input.scroll_delta().y;
+    dragging || (orbit_distance_zoom_enabled && scroll.is_finite() && scroll != 0.0)
+}
+
+fn update_orbit_camera(
+    scene: &mut Scene,
+    controls: &mut OrbitControls,
+    input: &myth::resources::Input,
+    dt: f32,
+    preserve_exact_pose_until_input: &mut bool,
+) -> bool {
+    if *preserve_exact_pose_until_input {
+        if !has_orbit_interaction(input, controls.enable_zoom) {
+            return false;
+        }
+        *preserve_exact_pose_until_input = false;
+    }
+
+    scene
+        .edit_main_camera_bundle(|transform, camera| {
+            controls.update(transform, input, camera.fov(), dt);
+        })
+        .is_some()
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CameraSnapshot {
     position: Vec3,
     rotation: Quat,
     projection: CameraProjectionSnapshot,
     focus: Vec3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerFramingSource {
+    Resident,
+    StreamedSog,
+    MythGaussianStream,
+    BoundsFallback,
+}
+
+impl ViewerFramingSource {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Resident => "robust resident samples",
+            Self::StreamedSog => "SSOG leaf metadata",
+            Self::MythGaussianStream => "MGS Region metadata",
+            Self::BoundsFallback => "bounds fallback",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ViewerAuthoredCamera {
+    snapshot: CameraSnapshot,
+    placement: AuthoredCamera,
+    source_label: &'static str,
+}
+
+impl ViewerAuthoredCamera {
+    fn from_snapshot(
+        snapshot: CameraSnapshot,
+        perspective_fallback: f32,
+        source_label: &'static str,
+    ) -> Self {
+        let fov_radians = match snapshot.projection {
+            CameraProjectionSnapshot::Perspective {
+                vertical_fov_degrees,
+            } => vertical_fov_degrees.to_radians(),
+            CameraProjectionSnapshot::Orthographic { .. } => perspective_fallback,
+        };
+        Self {
+            snapshot,
+            placement: AuthoredCamera {
+                home: snapshot.position,
+                target: snapshot.focus,
+                fov_radians,
+            },
+            source_label,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ViewerCameraUiAction {
+    #[default]
+    None,
+    Refit,
+    CaptureAuthored,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ViewerUiActions {
+    runtime_preset_changed: bool,
+    camera: ViewerCameraUiAction,
+}
+
+fn derive_viewer_showcase_frame(
+    assets: &AssetServer,
+    handle: GaussianAssetHandle,
+    asset: &GaussianAsset,
+) -> Result<(ShowcaseFrame, ViewerFramingSource), String> {
+    if let Some(snapshot) = assets.myth_gaussian_stream_snapshot(handle) {
+        return derive_myth_stream_showcase_frame(asset, snapshot.manifest())
+            .map(|frame| (frame, ViewerFramingSource::MythGaussianStream));
+    }
+    if let Some(snapshot) = assets.streamed_sog_snapshot(handle) {
+        return derive_streamed_showcase_frame(asset, snapshot.manifest())
+            .map(|frame| (frame, ViewerFramingSource::StreamedSog));
+    }
+    derive_resident_showcase_frame(asset).map(|frame| (frame, ViewerFramingSource::Resident))
+}
+
+fn bounds_fallback_showcase_frame(asset: &GaussianAsset) -> Result<ShowcaseFrame, String> {
+    let target = asset.source_to_render_local_point(asset.center());
+    let radius = asset.scene_extent().max(0.1);
+    if !target.is_finite() || !radius.is_finite() {
+        return Err("Gaussian bounds are not finite enough for camera framing".to_string());
+    }
+    Ok(ShowcaseFrame {
+        target,
+        presentation_radius: radius,
+        focus_radius: radius,
+        root_cover_radius: radius,
+        reveal_end_radius: radius,
+    })
+}
+
+fn transform_showcase_frame(
+    frame: ShowcaseFrame,
+    transform: Affine3A,
+) -> Result<ShowcaseFrame, String> {
+    let radius_scale = transform
+        .matrix3
+        .x_axis
+        .length()
+        .max(transform.matrix3.y_axis.length())
+        .max(transform.matrix3.z_axis.length());
+    let scale_radius = |radius: f32| radius * radius_scale;
+    let transformed = ShowcaseFrame {
+        target: transform.transform_point3(frame.target),
+        presentation_radius: scale_radius(frame.presentation_radius),
+        focus_radius: scale_radius(frame.focus_radius),
+        root_cover_radius: scale_radius(frame.root_cover_radius),
+        reveal_end_radius: scale_radius(frame.reveal_end_radius),
+    };
+    if !transformed.target.is_finite()
+        || !radius_scale.is_finite()
+        || radius_scale <= 0.0
+        || !transformed.presentation_radius.is_finite()
+        || !transformed.focus_radius.is_finite()
+        || !transformed.root_cover_radius.is_finite()
+        || !transformed.reveal_end_radius.is_finite()
+    {
+        return Err("package resourceToPackage transform cannot frame this asset".to_string());
+    }
+    Ok(transformed)
 }
 
 enum ViewerEvent {
@@ -1113,6 +1336,12 @@ struct GaussianSplattingDemo {
     deferred_cloud_releases: Vec<GaussianAssetHandle>,
     deferred_package_releases: Vec<GaussianPackageAsset>,
     package_feedback: Option<String>,
+    showcase_frame: Option<ShowcaseFrame>,
+    framing_source: Option<ViewerFramingSource>,
+    camera_framing: CameraFraming,
+    authored_camera: Option<ViewerAuthoredCamera>,
+    camera_framing_feedback: Option<String>,
+    preserve_exact_orbit_pose_until_input: bool,
     navigation_mode: NavigationMode,
     walk_interaction: WalkInteractionMode,
     walk_controls: Option<WalkControls>,
@@ -1142,6 +1371,7 @@ struct GaussianSplattingDemo {
     web_gpu_ready_gate: Option<WebGpuReadyGate>,
     #[cfg(target_arch = "wasm32")]
     web_walk_ready_observation: Option<VoxelCollisionHandle>,
+    orbit_projection: CameraProjectionSnapshot,
     orbit_fov: f32,
     walk_ready: bool,
     collision_transform_error: Option<String>,
@@ -1276,6 +1506,12 @@ impl AppHandler for GaussianSplattingDemo {
             deferred_cloud_releases: Vec::new(),
             deferred_package_releases: Vec::new(),
             package_feedback: None,
+            showcase_frame: None,
+            framing_source: None,
+            camera_framing: CameraFraming::default(),
+            authored_camera: None,
+            camera_framing_feedback: None,
+            preserve_exact_orbit_pose_until_input: false,
             navigation_mode: NavigationMode::Orbit,
             walk_interaction: WalkInteractionMode::PointAndGo,
             walk_controls: None,
@@ -1305,6 +1541,9 @@ impl AppHandler for GaussianSplattingDemo {
             web_gpu_ready_gate: None,
             #[cfg(target_arch = "wasm32")]
             web_walk_ready_observation: None,
+            orbit_projection: CameraProjectionSnapshot::Perspective {
+                vertical_fov_degrees: 45.0,
+            },
             orbit_fov: 45.0_f32.to_radians(),
             walk_ready: false,
             collision_transform_error: None,
@@ -1858,10 +2097,13 @@ impl AppHandler for GaussianSplattingDemo {
             }
             NavigationMode::Orbit => {
                 if !self.pick_spawn_active {
-                    let _ = scene.edit_main_camera_bundle(|transform, camera| {
-                        self.controls
-                            .update(transform, &engine.input, camera.fov(), frame.dt);
-                    });
+                    update_orbit_camera(
+                        scene,
+                        &mut self.controls,
+                        &engine.input,
+                        frame.dt,
+                        &mut self.preserve_exact_orbit_pose_until_input,
+                    );
                 }
             }
         }
@@ -1930,7 +2172,7 @@ impl AppHandler for GaussianSplattingDemo {
         self.ui_pass.begin_frame(winit_window);
         let egui_ctx = self.ui_pass.context().clone();
         self.handle_drag_and_drop(&egui_ctx, &engine.assets);
-        let preset_changed = self.render_ui(
+        let ui_actions = self.render_ui(
             &egui_ctx,
             &engine.assets,
             engine.renderer.settings(),
@@ -1942,7 +2184,38 @@ impl AppHandler for GaussianSplattingDemo {
             camera_snapshot,
         );
         self.ui_pass.end_frame(winit_window);
-        if preset_changed {
+        if ui_actions.camera != ViewerCameraUiAction::None
+            && let Some(scene) = engine.scene_manager.active_scene_mut()
+        {
+            match ui_actions.camera {
+                ViewerCameraUiAction::None => {}
+                ViewerCameraUiAction::Refit => match self.apply_camera_framing(scene) {
+                    Ok(()) => {
+                        self.camera_framing_feedback = Some(format!(
+                            "Applied {} framing.",
+                            self.camera_framing.mode.label()
+                        ));
+                    }
+                    Err(error) => {
+                        self.camera_framing_feedback =
+                            Some(format!("Camera refit failed: {error}"));
+                    }
+                },
+                ViewerCameraUiAction::CaptureAuthored => {
+                    match self.capture_authored_camera(scene) {
+                        Ok(()) => {
+                            self.camera_framing_feedback =
+                                Some("Captured the current camera as Authored.".to_string());
+                        }
+                        Err(error) => {
+                            self.camera_framing_feedback =
+                                Some(format!("Camera capture failed: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+        if ui_actions.runtime_preset_changed {
             engine.apply_gaussian_runtime_preset(self.runtime_preset);
             #[cfg(feature = "rdg_bench_support")]
             enable_viewer_gaussian_diagnostics(engine);
@@ -3137,19 +3410,48 @@ impl GaussianSplattingDemo {
         if cloud_changed {
             assets.gaussian_assets.remove(previous_cloud);
         }
-        let target = asset.source_to_render_local_point(asset.center());
-        let camera_position = target + initial_gaussian_camera_offset(asset.scene_extent());
-        if let Some(camera_node) = scene.active_camera {
-            scene
-                .edit_node(camera_node)
-                .set_position(camera_position.x, camera_position.y, camera_position.z)
-                .look_at(target);
-            self.controls = OrbitControls::new(camera_position, target);
-            let _ = scene.edit_main_camera_bundle(|_, camera| {
-                camera.set_projection_type(ProjectionType::Perspective);
-                camera.set_fov(self.orbit_fov);
-            });
+        self.authored_camera = None;
+        if self.camera_framing.mode == CameraFramingMode::Authored {
+            self.camera_framing.mode = CameraFramingMode::MetricHero;
         }
+        let (frame, framing_source, robust_warning) = match derive_viewer_showcase_frame(
+            assets, handle, asset,
+        ) {
+            Ok((frame, source)) => (Some(frame), Some(source), None),
+            Err(robust_error) => match bounds_fallback_showcase_frame(asset) {
+                Ok(frame) => (
+                    Some(frame),
+                    Some(ViewerFramingSource::BoundsFallback),
+                    Some(format!(
+                        "Robust camera framing was unavailable ({robust_error}); using asset bounds."
+                    )),
+                ),
+                Err(bounds_error) => (
+                    None,
+                    None,
+                    Some(format!(
+                        "Camera framing failed ({robust_error}; bounds fallback: {bounds_error})."
+                    )),
+                ),
+            },
+        };
+        self.showcase_frame = frame;
+        self.framing_source = framing_source;
+        self.camera_framing_feedback = robust_warning;
+        if let Err(error) = self.apply_camera_framing(scene) {
+            let detail = self.camera_framing_feedback.take().map_or_else(
+                || format!("Camera placement failed ({error})."),
+                |detail| format!("{detail} Camera placement failed ({error})."),
+            );
+            self.camera_framing_feedback = Some(format!("{detail} Retaining the current camera."));
+        }
+        if self.navigation_mode == NavigationMode::Walk && !cloud_changed {
+            let _ = scene.edit_main_camera_bundle(|_, camera| apply_walk_projection(camera));
+        }
+        let camera_pose = scene.main_camera_bundle().map(|(transform, _)| {
+            let position = transform.position;
+            (position, position + transform.rotation * Vec3::NEG_Z)
+        });
         self.current_cloud_name = Some(name);
 
         if cloud_changed {
@@ -3161,10 +3463,12 @@ impl GaussianSplattingDemo {
             // reapplying a pose expressed in the old asset's coordinates.
             self.navigation_invalidated = false;
             self.cancel_navigation_interaction();
-            if self.navigation_mode == NavigationMode::Walk {
+            if self.navigation_mode == NavigationMode::Walk
+                && let Some((camera_position, target)) = camera_pose
+            {
                 let walk = WalkControls::new_free_flight(camera_position, target);
                 let _ = scene.edit_main_camera_bundle(|transform, camera| {
-                    camera.set_fov(WALK_FOV);
+                    apply_walk_projection(camera);
                     walk.apply_camera(transform);
                 });
                 self.walk_controls = Some(walk);
@@ -3228,9 +3532,32 @@ impl GaussianSplattingDemo {
         let target =
             visual_to_package.transform_point3(asset.source_to_render_local_point(asset.center()));
         let scale = Vec3::from_array(package.document().content().resource_to_package().scale())
+            .abs()
             .max_element();
         let scaled_radius = asset.scene_extent() * scale;
-        let fallback_position = target + initial_gaussian_camera_offset(scaled_radius);
+        if let Some(frame) = self.showcase_frame {
+            match transform_showcase_frame(frame, visual_to_package) {
+                Ok(frame) => self.showcase_frame = Some(frame),
+                Err(error) => {
+                    self.showcase_frame =
+                        (target.is_finite() && scaled_radius.is_finite() && scaled_radius > 0.0)
+                            .then_some(ShowcaseFrame {
+                                target,
+                                presentation_radius: scaled_radius,
+                                focus_radius: scaled_radius,
+                                root_cover_radius: scaled_radius,
+                                reveal_end_radius: scaled_radius,
+                            });
+                    self.framing_source = self
+                        .showcase_frame
+                        .is_some()
+                        .then_some(ViewerFramingSource::BoundsFallback);
+                    self.camera_framing_feedback = Some(format!(
+                        "Package robust frame transform failed ({error}); using transformed bounds."
+                    ));
+                }
+            }
+        }
         let default_view = package.document().default_view_id().and_then(|id| {
             package
                 .document()
@@ -3239,9 +3566,20 @@ impl GaussianSplattingDemo {
                 .find(|view| view.id() == id)
         });
         if let Some(view) = default_view {
-            self.apply_package_view(scene, view);
+            self.install_package_authored_view(scene, view);
         } else {
-            self.frame_package_fallback(scene, fallback_position, target);
+            self.authored_camera = None;
+            if self.camera_framing.mode == CameraFramingMode::Authored {
+                self.camera_framing.mode = CameraFramingMode::MetricHero;
+            }
+            if let Err(error) = self.apply_camera_framing(scene) {
+                let detail = self.camera_framing_feedback.take().map_or_else(
+                    || format!("Package camera placement failed ({error})."),
+                    |detail| format!("{detail} Package camera placement failed ({error})."),
+                );
+                self.camera_framing_feedback =
+                    Some(format!("{detail} Retaining the current camera."));
+            }
         }
         if self.navigation_mode == NavigationMode::Walk
             && let Some((transform, _)) = scene.main_camera_bundle()
@@ -3249,6 +3587,7 @@ impl GaussianSplattingDemo {
             let position = transform.position;
             let target = position + transform.rotation * Vec3::NEG_Z;
             self.walk_controls = Some(WalkControls::new_free_flight(position, target));
+            let _ = scene.edit_main_camera_bundle(|_, camera| apply_walk_projection(camera));
             self.enter_point_and_go();
         }
 
@@ -3302,46 +3641,127 @@ impl GaussianSplattingDemo {
         self.active_package = Some(package);
     }
 
-    fn apply_package_view(&mut self, scene: &mut Scene, view: &GaussianPackageView) {
+    fn install_package_authored_view(&mut self, scene: &mut Scene, view: &GaussianPackageView) {
         let position = Vec3::from_array(view.position());
         let rotation = Quat::from_array(view.rotation());
         let focus = view
             .focus()
             .map_or(position + rotation * Vec3::NEG_Z, Vec3::from_array);
-        if let Some(camera_node) = scene.active_camera {
-            scene
-                .edit_node(camera_node)
-                .set_position_vec(position)
-                .set_rotation(rotation);
-            let _ = scene.edit_main_camera_bundle(|_, camera| match view.projection() {
-                GaussianPackageProjection::Perspective {
-                    vertical_fov_degrees,
-                } => {
-                    camera.set_projection_type(ProjectionType::Perspective);
-                    camera.set_fov_degrees(vertical_fov_degrees);
-                    self.orbit_fov = vertical_fov_degrees.to_radians();
-                }
-                GaussianPackageProjection::Orthographic { vertical_half_size } => {
-                    camera.set_projection_type(ProjectionType::Orthographic);
-                    camera.set_ortho_size(vertical_half_size);
-                }
-            });
-            self.controls = OrbitControls::new(position, focus);
+        let projection = match view.projection() {
+            GaussianPackageProjection::Perspective {
+                vertical_fov_degrees,
+            } => CameraProjectionSnapshot::Perspective {
+                vertical_fov_degrees,
+            },
+            GaussianPackageProjection::Orthographic { vertical_half_size } => {
+                CameraProjectionSnapshot::Orthographic { vertical_half_size }
+            }
+        };
+        self.authored_camera = Some(ViewerAuthoredCamera::from_snapshot(
+            CameraSnapshot {
+                position,
+                rotation,
+                projection,
+                focus,
+            },
+            self.orbit_fov,
+            "Package default view",
+        ));
+        self.camera_framing.mode = CameraFramingMode::Authored;
+        if let Err(error) = self.apply_camera_framing(scene) {
+            // Keep the package-authored camera exact even if malformed bounds
+            // prevent deriving Orbit limits around it.
+            self.remember_orbit_projection(projection);
+            self.preserve_exact_orbit_pose_until_input = true;
+            if let Some(camera_node) = scene.active_camera {
+                scene
+                    .edit_node(camera_node)
+                    .set_position_vec(position)
+                    .set_rotation(rotation);
+                let _ = scene.edit_main_camera_bundle(|_, camera| projection.apply_to(camera));
+                self.controls = OrbitControls::new(position, focus);
+                self.controls.enable_zoom = projection.supports_orbit_distance_zoom();
+            }
+            self.camera_framing_feedback = Some(format!(
+                "Package Authored view applied, but Orbit limits could not be derived: {error}"
+            ));
         }
     }
 
-    fn frame_package_fallback(&mut self, scene: &mut Scene, position: Vec3, target: Vec3) {
-        if let Some(camera_node) = scene.active_camera {
-            scene
-                .edit_node(camera_node)
-                .set_position_vec(position)
-                .look_at(target);
-            let _ = scene.edit_main_camera_bundle(|_, camera| {
-                camera.set_projection_type(ProjectionType::Perspective);
-                camera.set_fov(self.orbit_fov);
-            });
-            self.controls = OrbitControls::new(position, target);
+    fn apply_camera_placement(
+        &mut self,
+        scene: &mut Scene,
+        placement: CameraPlacement,
+        authored: Option<ViewerAuthoredCamera>,
+    ) {
+        let projection = authored.map_or(
+            CameraProjectionSnapshot::Perspective {
+                vertical_fov_degrees: placement.fov_radians.to_degrees(),
+            },
+            |authored| authored.snapshot.projection,
+        );
+        self.remember_orbit_projection(projection);
+        self.preserve_exact_orbit_pose_until_input = authored.is_some();
+        self.controls = OrbitControls::new(placement.home, placement.target);
+        self.controls.enable_zoom = projection.supports_orbit_distance_zoom();
+        self.controls.zoom_speed =
+            showcase_zoom_speed(placement.min_distance, placement.max_distance);
+        self.controls.min_distance = placement.min_distance;
+        self.controls.max_distance = placement.max_distance;
+        let _ = scene.edit_main_camera_bundle(|transform, camera| {
+            transform.position = placement.home;
+            camera.set_near(placement.near_plane);
+            camera.set_far(placement.far_plane);
+            if let Some(authored) = authored {
+                transform.rotation = authored.snapshot.rotation;
+                projection.apply_to(camera);
+            } else {
+                transform.look_at(placement.target, Vec3::Y);
+                projection.apply_to(camera);
+            }
+        });
+    }
+
+    fn remember_orbit_projection(&mut self, projection: CameraProjectionSnapshot) {
+        self.orbit_projection = projection;
+        if let Some(fov) = projection.perspective_fov_radians() {
+            self.orbit_fov = fov;
         }
+    }
+
+    fn remember_current_orbit_projection(&mut self, scene: &Scene) {
+        if let Some((_, camera)) = scene.main_camera_bundle() {
+            self.remember_orbit_projection(CameraProjectionSnapshot::from_camera(camera));
+        }
+    }
+
+    fn apply_camera_framing(&mut self, scene: &mut Scene) -> Result<(), String> {
+        let frame = self
+            .showcase_frame
+            .ok_or_else(|| "no Gaussian asset has a usable camera frame".to_string())?;
+        let authored = (self.camera_framing.mode == CameraFramingMode::Authored)
+            .then_some(self.authored_camera)
+            .flatten();
+        let placement = camera_placement(
+            frame,
+            self.camera_framing,
+            authored.map(|camera| camera.placement),
+        )?;
+        self.apply_camera_placement(scene, placement, authored);
+        Ok(())
+    }
+
+    fn capture_authored_camera(&mut self, scene: &mut Scene) -> Result<(), String> {
+        let snapshot = self
+            .camera_snapshot(scene)
+            .ok_or_else(|| "the Viewer has no active camera to capture".to_string())?;
+        self.authored_camera = Some(ViewerAuthoredCamera::from_snapshot(
+            snapshot,
+            self.orbit_fov,
+            "Viewer captured view",
+        ));
+        self.camera_framing.mode = CameraFramingMode::Authored;
+        self.apply_camera_framing(scene)
     }
 
     fn clear_active_package(
@@ -3443,14 +3863,8 @@ impl GaussianSplattingDemo {
         let mut walk = WalkControls::new(eye, target);
         let spawn = walk.spawn_near_voxel(query, spawn_origin, WALK_SPAWN_POLICY)?;
 
-        let mut orbit_fov = None;
-        let _ = scene.edit_main_camera_bundle(|_, camera| {
-            orbit_fov = Some(camera.fov());
-            camera.set_fov(WALK_FOV);
-        });
-        if let Some(fov) = orbit_fov {
-            self.orbit_fov = fov;
-        }
+        self.remember_current_orbit_projection(scene);
+        let _ = scene.edit_main_camera_bundle(|_, camera| apply_walk_projection(camera));
         let _ = scene.edit_main_camera_bundle(|transform, _| walk.apply_camera(transform));
 
         self.walk_controls = Some(walk);
@@ -3473,14 +3887,8 @@ impl GaussianSplattingDemo {
         let walk = WalkControls::new_free_flight(eye, target);
         let spawn = walk.eye_position();
 
-        let mut orbit_fov = None;
-        let _ = scene.edit_main_camera_bundle(|_, camera| {
-            orbit_fov = Some(camera.fov());
-            camera.set_fov(WALK_FOV);
-        });
-        if let Some(fov) = orbit_fov {
-            self.orbit_fov = fov;
-        }
+        self.remember_current_orbit_projection(scene);
+        let _ = scene.edit_main_camera_bundle(|_, camera| apply_walk_projection(camera));
         let _ = scene.edit_main_camera_bundle(|transform, _| walk.apply_camera(transform));
 
         self.walk_controls = Some(walk);
@@ -3546,8 +3954,9 @@ impl GaussianSplattingDemo {
         let position = camera.transform.position;
         let target = position + camera.transform.rotation * Vec3::NEG_Z;
         self.controls = OrbitControls::new(position, target);
-        let orbit_fov = self.orbit_fov;
-        let _ = scene.edit_main_camera_bundle(|_, camera| camera.set_fov(orbit_fov));
+        let orbit_projection = self.orbit_projection;
+        self.controls.enable_zoom = orbit_projection.supports_orbit_distance_zoom();
+        let _ = scene.edit_main_camera_bundle(|_, camera| orbit_projection.apply_to(camera));
     }
 
     fn begin_direct_hold(&mut self, window: &dyn Window) {
@@ -3907,14 +4316,7 @@ impl GaussianSplattingDemo {
         let rotation = transform.rotation;
         let focus_distance = (self.controls.target() - position).length().max(1.0);
         let focus = position + rotation * Vec3::NEG_Z * focus_distance;
-        let projection = match camera.projection_type() {
-            ProjectionType::Perspective => CameraProjectionSnapshot::Perspective {
-                vertical_fov_degrees: camera.fov().to_degrees(),
-            },
-            ProjectionType::Orthographic => CameraProjectionSnapshot::Orthographic {
-                vertical_half_size: camera.ortho_size(),
-            },
-        };
+        let projection = CameraProjectionSnapshot::from_camera(camera);
         Some(CameraSnapshot {
             position,
             rotation,
@@ -4010,8 +4412,10 @@ impl GaussianSplattingDemo {
         visible_workset_stats: Option<GaussianWorksetStats>,
         visible_recorder_health: Option<(u64, u64)>,
         camera_snapshot: Option<CameraSnapshot>,
-    ) -> bool {
+    ) -> ViewerUiActions {
         let previous_preset = self.runtime_preset;
+        let initial_camera_framing = self.camera_framing;
+        let mut camera_action = ViewerCameraUiAction::None;
         let residency = renderer_settings.gaussian_residency;
         let workset = renderer_settings.gaussian_workset;
         let lod = renderer_settings.gaussian_lod;
@@ -4023,6 +4427,8 @@ impl GaussianSplattingDemo {
             .active_package
             .as_ref()
             .is_some_and(|package| package.document().provenance().is_some());
+        let framing_controls_enabled =
+            self.showcase_frame.is_some() && self.navigation_mode == NavigationMode::Orbit;
         let available = ctx.content_rect().size();
         let panel_width = (available.x - 20.0).clamp(160.0, 390.0);
         let panel_height = (available.y - 20.0).max(120.0);
@@ -4079,6 +4485,100 @@ impl GaussianSplattingDemo {
                         "Frame time: collecting at least {FRAME_TIMING_MIN_SAMPLES} samples..."
                     ));
                 }
+                ui.collapsing("Camera framing", |ui| {
+                    if let Some(source) = self.framing_source {
+                        ui.weak(format!("Frame source: {}.", source.label()));
+                    } else {
+                        ui.weak("The active asset has no reusable camera frame.");
+                    }
+                    egui::ComboBox::from_label("Mode")
+                        .selected_text(self.camera_framing.mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in CameraFramingMode::ALL {
+                                if mode == CameraFramingMode::Authored
+                                    && self.authored_camera.is_none()
+                                {
+                                    ui.add_enabled_ui(false, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.camera_framing.mode,
+                                            mode,
+                                            mode.label(),
+                                        );
+                                    });
+                                } else {
+                                    ui.selectable_value(
+                                        &mut self.camera_framing.mode,
+                                        mode,
+                                        mode.label(),
+                                    );
+                                }
+                            }
+                        });
+                    match self.camera_framing.mode {
+                        CameraFramingMode::MetricHero => {
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.camera_framing.distance_meters,
+                                    5.0..=250.0,
+                                )
+                                .text("Distance")
+                                .suffix(" m"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.camera_framing.world_units_per_meter,
+                                    0.01..=100.0,
+                                )
+                                .logarithmic(true)
+                                .text("World units / m"),
+                            );
+                            ui.small(format!(
+                                "Resolved distance: {:.2} world units",
+                                self.camera_framing.distance_meters
+                                    * self.camera_framing.world_units_per_meter
+                            ));
+                        }
+                        CameraFramingMode::FitContent => {
+                            ui.small("Distance follows the robust content extent.");
+                        }
+                        CameraFramingMode::Authored => {
+                            ui.small(format!(
+                                "Exact rotation and projection from {}.",
+                                self.authored_camera
+                                    .map_or("the authored camera", |camera| camera.source_label)
+                            ));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                framing_controls_enabled,
+                                egui::Button::new("Refit camera"),
+                            )
+                            .clicked()
+                        {
+                            camera_action = ViewerCameraUiAction::Refit;
+                        }
+                        if ui
+                            .add_enabled(
+                                framing_controls_enabled && camera_snapshot.is_some(),
+                                egui::Button::new("Use current view as Authored"),
+                            )
+                            .clicked()
+                        {
+                            camera_action = ViewerCameraUiAction::CaptureAuthored;
+                        }
+                    });
+                    if self.navigation_mode != NavigationMode::Orbit {
+                        ui.weak("Return to Orbit before refitting or capturing a camera.");
+                    }
+                    ui.small(
+                        "Metric Hero matches the Gallery/LOD showcase; Fit Content follows the robust frame.",
+                    );
+                    if let Some(message) = &self.camera_framing_feedback {
+                        ui.label(message);
+                    }
+                });
                 if let Some(snapshot) = assets.myth_gaussian_stream_snapshot(self.active_cloud) {
                     let stats = snapshot.stats();
                     let telemetry = mgs_viewer_telemetry(
@@ -4450,7 +4950,18 @@ impl GaussianSplattingDemo {
                 ui.separator();
                 match self.navigation_mode {
                     NavigationMode::Orbit => {
-                        ui.label("Orbit: drag mouse; zoom with wheel / touchpad.");
+                        if camera_snapshot.is_some_and(|snapshot| {
+                            matches!(
+                                snapshot.projection,
+                                CameraProjectionSnapshot::Orthographic { .. }
+                            )
+                        }) {
+                            ui.label(
+                                "Orbit: drag to rotate or pan. Wheel zoom is disabled for orthographic views.",
+                            );
+                        } else {
+                            ui.label("Orbit: drag mouse; zoom with wheel / touchpad.");
+                        }
                         if self.pick_spawn_active {
                             ui.label("Click a collision surface to enter Walk there; Escape cancels.");
                         }
@@ -4509,7 +5020,16 @@ impl GaussianSplattingDemo {
                 }
             });
 
-        self.runtime_preset != previous_preset
+        if self.camera_framing != initial_camera_framing
+            && framing_controls_enabled
+            && camera_action == ViewerCameraUiAction::None
+        {
+            camera_action = ViewerCameraUiAction::Refit;
+        }
+        ViewerUiActions {
+            runtime_preset_changed: self.runtime_preset != previous_preset,
+            camera: camera_action,
+        }
     }
 
     fn render_loading_state(ui: &mut egui::Ui, label: &str, state: &LoadingState) {
@@ -5077,6 +5597,162 @@ fn execute_future<F: std::future::Future<Output = ()> + Send + 'static>(future: 
 #[cfg(target_arch = "wasm32")]
 fn execute_future<F: std::future::Future<Output = ()> + 'static>(future: F) {
     wasm_bindgen_futures::spawn_local(future);
+}
+
+#[cfg(test)]
+mod viewer_framing_tests {
+    use super::*;
+
+    #[test]
+    fn package_transform_moves_robust_target_and_uses_largest_axis_scale() {
+        let frame = ShowcaseFrame {
+            target: Vec3::new(1.0, 2.0, 3.0),
+            presentation_radius: 2.0,
+            focus_radius: 3.0,
+            root_cover_radius: 4.0,
+            reveal_end_radius: 5.0,
+        };
+        let transform = Affine3A::from_scale_rotation_translation(
+            Vec3::new(2.0, 3.0, 4.0),
+            Quat::from_rotation_y(0.7),
+            Vec3::new(10.0, 20.0, 30.0),
+        );
+
+        let transformed = transform_showcase_frame(frame, transform).unwrap();
+
+        assert_eq!(transformed.target, transform.transform_point3(frame.target));
+        assert_eq!(transformed.presentation_radius, 8.0);
+        assert_eq!(transformed.focus_radius, 12.0);
+        assert_eq!(transformed.root_cover_radius, 16.0);
+        assert_eq!(transformed.reveal_end_radius, 20.0);
+    }
+
+    #[test]
+    fn viewer_defaults_to_the_shared_metric_hero_framing() {
+        let framing = CameraFraming::default();
+
+        assert_eq!(framing.mode, CameraFramingMode::MetricHero);
+        assert_eq!(framing.distance_meters, 55.0);
+        assert_eq!(framing.world_units_per_meter, 1.0);
+    }
+
+    #[test]
+    fn orthographic_authored_camera_keeps_exact_projection_and_rotation() {
+        let snapshot = CameraSnapshot {
+            position: Vec3::new(2.0, 3.0, 4.0),
+            rotation: Quat::from_rotation_x(0.25),
+            projection: CameraProjectionSnapshot::Orthographic {
+                vertical_half_size: 7.5,
+            },
+            focus: Vec3::new(0.0, 1.0, 0.0),
+        };
+
+        let authored = ViewerAuthoredCamera::from_snapshot(snapshot, 0.8, "test");
+
+        assert_eq!(authored.snapshot.rotation, snapshot.rotation);
+        assert_eq!(authored.placement.home, snapshot.position);
+        assert_eq!(authored.placement.target, snapshot.focus);
+        assert_eq!(authored.placement.fov_radians, 0.8);
+        assert!(matches!(
+            authored.snapshot.projection,
+            CameraProjectionSnapshot::Orthographic {
+                vertical_half_size: 7.5
+            }
+        ));
+    }
+
+    #[test]
+    fn walk_uses_perspective_and_restores_exact_authored_orthographic_projection() {
+        let mut camera = Camera::new_orthographic(7.5, 16.0 / 9.0, 0.1, 1_000.0);
+        let orbit_projection = CameraProjectionSnapshot::from_camera(&camera);
+
+        apply_walk_projection(&mut camera);
+
+        assert!(matches!(
+            camera.projection_type(),
+            ProjectionType::Perspective
+        ));
+        assert!((camera.fov() - WALK_FOV).abs() <= f32::EPSILON);
+
+        orbit_projection.apply_to(&mut camera);
+
+        assert!(matches!(
+            camera.projection_type(),
+            ProjectionType::Orthographic
+        ));
+        assert!((camera.ortho_size() - 7.5).abs() <= f32::EPSILON);
+    }
+
+    #[test]
+    fn authored_roll_survives_idle_scene_updates_until_real_orbit_input() {
+        let mut scene = Scene::new();
+        let camera = scene.add_camera(Camera::new_perspective(45.0, 16.0 / 9.0, 0.1));
+        scene.active_camera = Some(camera);
+        let position = Vec3::new(0.0, 0.0, 5.0);
+        let authored_rotation = Quat::from_rotation_z(0.45);
+        scene
+            .edit_node(camera)
+            .set_position_vec(position)
+            .set_rotation(authored_rotation);
+        let mut controls = OrbitControls::new(position, Vec3::ZERO);
+        let mut preserve_exact_pose = true;
+        let mut input = myth::resources::Input::new();
+        input.inject_resize(1_280, 720);
+
+        assert!(!update_orbit_camera(
+            &mut scene,
+            &mut controls,
+            &input,
+            1.0 / 60.0,
+            &mut preserve_exact_pose,
+        ));
+        let idle_rotation = scene.node(camera).unwrap().transform.rotation;
+        assert!(idle_rotation.dot(authored_rotation).abs() > 1.0 - 1.0e-6);
+        assert!(preserve_exact_pose);
+
+        input.inject_scroll(0.0, 1.0);
+        assert!(update_orbit_camera(
+            &mut scene,
+            &mut controls,
+            &input,
+            1.0 / 60.0,
+            &mut preserve_exact_pose,
+        ));
+        let interacted_rotation = scene.node(camera).unwrap().transform.rotation;
+        assert!(interacted_rotation.dot(authored_rotation).abs() < 1.0 - 1.0e-3);
+        assert!(!preserve_exact_pose);
+    }
+
+    #[test]
+    fn orthographic_wheel_does_not_break_the_exact_authored_pose() {
+        let mut scene = Scene::new();
+        let camera = scene.add_camera(Camera::new_orthographic(7.5, 16.0 / 9.0, 0.1, 1_000.0));
+        scene.active_camera = Some(camera);
+        let position = Vec3::new(0.0, 0.0, 5.0);
+        let authored_rotation = Quat::from_rotation_z(0.45);
+        scene
+            .edit_node(camera)
+            .set_position_vec(position)
+            .set_rotation(authored_rotation);
+        let mut controls = OrbitControls::new(position, Vec3::ZERO);
+        controls.enable_zoom = false;
+        let mut preserve_exact_pose = true;
+        let mut input = myth::resources::Input::new();
+        input.inject_resize(1_280, 720);
+        input.inject_scroll(0.0, 1.0);
+
+        assert!(!update_orbit_camera(
+            &mut scene,
+            &mut controls,
+            &input,
+            1.0 / 60.0,
+            &mut preserve_exact_pose,
+        ));
+        let (transform, camera) = scene.main_camera_bundle().unwrap();
+        assert!(transform.rotation.dot(authored_rotation).abs() > 1.0 - 1.0e-6);
+        assert!((camera.ortho_size() - 7.5).abs() <= f32::EPSILON);
+        assert!(preserve_exact_pose);
+    }
 }
 
 #[myth::main]

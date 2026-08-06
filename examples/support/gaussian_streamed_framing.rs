@@ -1,6 +1,7 @@
 //! Robust framing derived from transport-native Gaussian stream metadata.
 
 use myth::GaussianAsset;
+#[cfg(feature = "3dgs-sog")]
 use myth::assets::loaders::streamed_sog::StreamedSogManifest;
 use myth::gaussian::stream::{GaussianRegionSelection, GaussianStream};
 use myth::prelude::Vec3;
@@ -180,6 +181,7 @@ fn derive_showcase_frame(
     })
 }
 
+#[cfg(feature = "3dgs-sog")]
 pub fn derive_streamed_showcase_frame(
     asset: &GaussianAsset,
     manifest: &StreamedSogManifest,
