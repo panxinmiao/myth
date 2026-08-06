@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Cursor;
 use std::num::NonZeroU32;
+use std::ops::Index;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -559,14 +560,144 @@ enum ChunkStatus {
 }
 
 struct ChunkRecord {
+    key: ChunkKey,
     descriptor: ChunkDescriptor,
     bootstrap: bool,
+    demand_epoch: Option<u64>,
     references: u32,
     priority: f32,
     last_demand_update: u64,
     attempts: u8,
     request_generation: u64,
     status: ChunkStatus,
+}
+
+impl ChunkRecord {
+    #[inline]
+    fn is_demanded(&self, epoch: Option<u64>) -> bool {
+        self.demand_epoch == epoch && self.references > 0
+    }
+}
+
+/// Manifest chunk ids are dense by contract. Keep the large data-chunk table
+/// dense as well so renderer demand never hashes a `ChunkId` merely to find
+/// the corresponding lifecycle record. The optional environment is the only
+/// non-manifest chunk and therefore remains a dedicated slot.
+#[derive(Default)]
+struct ChunkRecords {
+    environment: Option<ChunkRecord>,
+    data: Vec<ChunkRecord>,
+}
+
+impl ChunkRecords {
+    #[inline]
+    fn get(&self, key: ChunkKey) -> Option<&ChunkRecord> {
+        match key {
+            ChunkKey::Environment => self.environment.as_ref(),
+            ChunkKey::Data(chunk) => self.data.get(chunk.index() as usize),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: ChunkKey) -> Option<&mut ChunkRecord> {
+        match key {
+            ChunkKey::Environment => self.environment.as_mut(),
+            ChunkKey::Data(chunk) => self.data.get_mut(chunk.index() as usize),
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &ChunkRecord> {
+        self.environment.iter().chain(self.data.iter())
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut ChunkRecord> {
+        self.environment.iter_mut().chain(self.data.iter_mut())
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (ChunkKey, &ChunkRecord)> {
+        self.environment
+            .iter()
+            .map(|record| (record.key, record))
+            .chain(self.data.iter().map(|record| (record.key, record)))
+    }
+}
+
+impl Index<&ChunkKey> for ChunkRecords {
+    type Output = ChunkRecord;
+
+    fn index(&self, key: &ChunkKey) -> &Self::Output {
+        self.get(*key).expect("streamed chunk key is out of bounds")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChunkStatusCounts {
+    queued: u32,
+    retrying: u32,
+    loading: u32,
+    ready: u32,
+    failed: u32,
+    bootstrap_queued: u32,
+    bootstrap_ready: u32,
+}
+
+impl ChunkStatusCounts {
+    fn add(&mut self, status: &ChunkStatus, bootstrap: bool) {
+        let counter = match status {
+            ChunkStatus::Queued => {
+                if bootstrap {
+                    self.bootstrap_queued = self.bootstrap_queued.saturating_add(1);
+                }
+                &mut self.queued
+            }
+            ChunkStatus::RetryAt(_) => &mut self.retrying,
+            ChunkStatus::Loading { .. } => &mut self.loading,
+            ChunkStatus::Ready { .. } => {
+                if bootstrap {
+                    self.bootstrap_ready = self.bootstrap_ready.saturating_add(1);
+                }
+                &mut self.ready
+            }
+            ChunkStatus::Failed => &mut self.failed,
+            ChunkStatus::Absent => return,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    fn remove(&mut self, status: &ChunkStatus, bootstrap: bool) {
+        let counter = match status {
+            ChunkStatus::Queued => {
+                if bootstrap {
+                    debug_assert!(self.bootstrap_queued > 0);
+                    self.bootstrap_queued = self.bootstrap_queued.saturating_sub(1);
+                }
+                &mut self.queued
+            }
+            ChunkStatus::RetryAt(_) => &mut self.retrying,
+            ChunkStatus::Loading { .. } => &mut self.loading,
+            ChunkStatus::Ready { .. } => {
+                if bootstrap {
+                    debug_assert!(self.bootstrap_ready > 0);
+                    self.bootstrap_ready = self.bootstrap_ready.saturating_sub(1);
+                }
+                &mut self.ready
+            }
+            ChunkStatus::Failed => &mut self.failed,
+            ChunkStatus::Absent => return,
+        };
+        debug_assert!(*counter > 0);
+        *counter = counter.saturating_sub(1);
+    }
+}
+
+fn replace_chunk_status(
+    record: &mut ChunkRecord,
+    counts: &mut ChunkStatusCounts,
+    status: ChunkStatus,
+) -> ChunkStatus {
+    counts.remove(&record.status, record.bootstrap);
+    counts.add(&status, record.bootstrap);
+    std::mem::replace(&mut record.status, status)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -588,8 +719,15 @@ struct SourceState {
     metadata: Option<Arc<GaussianAsset>>,
     cache_revision: u64,
     profile: Option<GaussianStreamProfile>,
-    chunks: HashMap<ChunkKey, ChunkRecord>,
+    chunks: ChunkRecords,
     demand_epoch: Option<u64>,
+    demanded_chunks: u32,
+    demanded_queued_chunks: u32,
+    bootstrap_chunks: u32,
+    status_counts: ChunkStatusCounts,
+    /// Earliest retry/cancellation maintenance deadline for this source.
+    /// `None` means no lifecycle state needs a periodic chunk-table scan.
+    next_maintenance_update: Option<u64>,
     cache_bytes: u64,
     retries: u64,
     evictions: u64,
@@ -608,7 +746,15 @@ struct GaussianStreamProfile {
 
 impl SourceState {
     fn stats(&self) -> GaussianStreamStats {
-        let mut stats = GaussianStreamStats {
+        GaussianStreamStats {
+            requested: self.bootstrap_chunks.saturating_add(self.demanded_chunks),
+            queued: self
+                .status_counts
+                .queued
+                .saturating_add(self.status_counts.retrying),
+            loading: self.status_counts.loading,
+            ready: self.status_counts.ready,
+            failed: self.status_counts.failed,
             retries: self.retries,
             cache_bytes: self.cache_bytes,
             evictions: self.evictions,
@@ -621,29 +767,7 @@ impl SourceState {
             fetch_failures: self.telemetry.fetch_failures,
             decode_failures: self.telemetry.decode_failures,
             cancelled_requests: self.cancelled_requests,
-            ..GaussianStreamStats::default()
-        };
-        for record in self.chunks.values() {
-            if record.bootstrap || record.references > 0 {
-                stats.requested = stats.requested.saturating_add(1);
-            }
-            match record.status {
-                ChunkStatus::Queued | ChunkStatus::RetryAt(_) => {
-                    stats.queued = stats.queued.saturating_add(1);
-                }
-                ChunkStatus::Loading { .. } => {
-                    stats.loading = stats.loading.saturating_add(1);
-                }
-                ChunkStatus::Ready { .. } => {
-                    stats.ready = stats.ready.saturating_add(1);
-                }
-                ChunkStatus::Failed => {
-                    stats.failed = stats.failed.saturating_add(1);
-                }
-                ChunkStatus::Absent => {}
-            }
         }
-        stats
     }
 
     fn coarse_ready(&self) -> bool {
@@ -651,10 +775,18 @@ impl SourceState {
     }
 
     fn bootstrap_complete(&self) -> bool {
-        self.chunks
-            .values()
-            .filter(|record| record.bootstrap)
-            .all(|record| matches!(record.status, ChunkStatus::Ready { .. }))
+        self.status_counts.bootstrap_ready == self.bootstrap_chunks
+    }
+
+    fn clear_quiescent_maintenance_deadline(&mut self) {
+        if self.phase == SourcePhase::Ready
+            && self.status_counts.queued == 0
+            && self.status_counts.retrying == 0
+            && self.status_counts.loading == 0
+            && self.status_counts.failed == 0
+        {
+            self.next_maintenance_update = None;
+        }
     }
 
     fn invalidate_snapshot(&mut self) {
@@ -725,6 +857,10 @@ struct ManagerState {
     // bounded amount of that cancellation grace lets the current view make
     // progress without allowing stalled transports to grow without limit.
     active_requests: HashSet<(GaussianStreamSourceIdentity, u64)>,
+    #[cfg(test)]
+    maintenance_chunk_visits: u64,
+    #[cfg(test)]
+    scheduler_chunk_visits: u64,
 }
 
 pub(crate) struct GaussianStreamManager {
@@ -814,6 +950,10 @@ impl GaussianStreamManager {
                 storage_epoch: None,
                 sources: HashMap::new(),
                 active_requests: HashSet::new(),
+                #[cfg(test)]
+                maintenance_chunk_visits: 0,
+                #[cfg(test)]
+                scheduler_chunk_visits: 0,
             }),
             published_demand_epoch: AtomicU64::new(u64::MAX),
             #[cfg(test)]
@@ -850,8 +990,13 @@ impl GaussianStreamManager {
             metadata: None,
             cache_revision: 0,
             profile: None,
-            chunks: HashMap::new(),
+            chunks: ChunkRecords::default(),
             demand_epoch: None,
+            demanded_chunks: 0,
+            demanded_queued_chunks: 0,
+            bootstrap_chunks: 0,
+            status_counts: ChunkStatusCounts::default(),
+            next_maintenance_update: None,
             cache_bytes: 0,
             retries: 0,
             evictions: 0,
@@ -862,7 +1007,13 @@ impl GaussianStreamManager {
         };
         let mut state = self.state.lock();
         state.storage_epoch = None;
-        state.sources.insert(handle, state_source);
+        if let Some(mut previous) = state.sources.insert(handle, state_source) {
+            // A same-slot replacement owns a new immutable source identity.
+            // Stop the old generation immediately, but leave its bounded
+            // physical requests in `active_requests` until their completions
+            // drain and release transport capacity.
+            cancel_source_reads(&mut previous);
+        }
         ManifestJob {
             handle,
             identity,
@@ -949,8 +1100,9 @@ impl GaussianStreamManager {
         let mut evicted_bytes = 0_u64;
         for source in state.sources.values_mut() {
             let mut cache_changed = false;
+            let demand_epoch = source.demand_epoch;
             for record in source.chunks.values_mut() {
-                if record.bootstrap || record.references > 0 {
+                if record.bootstrap || record.is_demanded(demand_epoch) {
                     continue;
                 }
                 match &record.status {
@@ -959,7 +1111,11 @@ impl GaussianStreamManager {
                         cancelled = cancelled.saturating_add(1);
                         source.cancelled_requests = source.cancelled_requests.saturating_add(1);
                         record.request_generation = record.request_generation.saturating_add(1);
-                        record.status = ChunkStatus::Absent;
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::Absent,
+                        );
                         record.attempts = 0;
                     }
                     ChunkStatus::Ready { payload, .. } => {
@@ -967,12 +1123,20 @@ impl GaussianStreamManager {
                         evicted_bytes = evicted_bytes.saturating_add(bytes);
                         source.cache_bytes = source.cache_bytes.saturating_sub(bytes);
                         source.evictions = source.evictions.saturating_add(1);
-                        record.status = ChunkStatus::Absent;
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::Absent,
+                        );
                         record.attempts = 0;
                         cache_changed = true;
                     }
                     ChunkStatus::Queued | ChunkStatus::RetryAt(_) | ChunkStatus::Failed => {
-                        record.status = ChunkStatus::Absent;
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::Absent,
+                        );
                         record.attempts = 0;
                     }
                     ChunkStatus::Absent => {}
@@ -982,6 +1146,11 @@ impl GaussianStreamManager {
                 source.cache_revision = source.cache_revision.saturating_add(1);
                 source.invalidate_snapshot();
             }
+            source.next_maintenance_update = source
+                .chunks
+                .values()
+                .filter_map(chunk_maintenance_deadline)
+                .min();
         }
         (cancelled, evicted_bytes)
     }
@@ -993,7 +1162,10 @@ impl GaussianStreamManager {
         demands: &[GaussianStreamLodDemand],
     ) -> bool {
         let mut state = self.state.lock();
-        if state.demand_epoch.is_none_or(|current| epoch > current) {
+        if state
+            .demand_epoch
+            .is_none_or(|current| demand_epoch_is_newer(epoch, current))
+        {
             begin_demand_epoch(&mut state, epoch);
             self.published_demand_epoch.store(epoch, Ordering::Release);
         }
@@ -1008,11 +1180,9 @@ impl GaussianStreamManager {
             return false;
         };
         if source.demand_epoch != Some(epoch) {
-            for record in source.chunks.values_mut() {
-                record.references = 0;
-                record.priority = 0.0;
-            }
             source.demand_epoch = Some(epoch);
+            source.demanded_chunks = 0;
+            source.demanded_queued_chunks = 0;
         }
 
         for demand in demands {
@@ -1026,21 +1196,14 @@ impl GaussianStreamManager {
             else {
                 continue;
             };
-            let Some(record) = source.chunks.get_mut(&ChunkKey::Data(range.chunk())) else {
-                continue;
-            };
-            record.references = record.references.saturating_add(demand.references);
-            if demand.priority.is_finite() {
-                record.priority = record.priority.max(demand.priority);
-            }
-            record.last_demand_update = now;
-            match &mut record.status {
-                ChunkStatus::Absent => record.status = ChunkStatus::Queued,
-                ChunkStatus::Ready {
-                    last_used_update, ..
-                } => *last_used_update = now,
-                _ => {}
-            }
+            apply_chunk_demand(
+                source,
+                ChunkKey::Data(range.chunk()),
+                epoch,
+                demand.references,
+                demand.priority,
+                now,
+            );
         }
         true
     }
@@ -1052,7 +1215,10 @@ impl GaussianStreamManager {
         demands: &[GaussianStreamChunkDemand],
     ) -> bool {
         let mut state = self.state.lock();
-        if state.demand_epoch.is_none_or(|current| epoch > current) {
+        if state
+            .demand_epoch
+            .is_none_or(|current| demand_epoch_is_newer(epoch, current))
+        {
             begin_demand_epoch(&mut state, epoch);
             self.published_demand_epoch.store(epoch, Ordering::Release);
         }
@@ -1063,36 +1229,27 @@ impl GaussianStreamManager {
         let Some(source) = state.sources.get_mut(&handle) else {
             return false;
         };
-        let Some(manifest) = source.manifest.as_ref().map(Arc::clone) else {
+        if source.manifest.is_none() {
             return false;
-        };
+        }
         if source.demand_epoch != Some(epoch) {
-            for record in source.chunks.values_mut() {
-                record.references = 0;
-                record.priority = 0.0;
-            }
             source.demand_epoch = Some(epoch);
+            source.demanded_chunks = 0;
+            source.demanded_queued_chunks = 0;
         }
 
         for demand in demands {
-            if demand.references == 0 || manifest.chunk(demand.chunk).is_none() {
+            if demand.references == 0 {
                 continue;
             }
-            let Some(record) = source.chunks.get_mut(&ChunkKey::Data(demand.chunk)) else {
-                continue;
-            };
-            record.references = record.references.saturating_add(demand.references);
-            if demand.priority.is_finite() {
-                record.priority = record.priority.max(demand.priority);
-            }
-            record.last_demand_update = now;
-            match &mut record.status {
-                ChunkStatus::Absent => record.status = ChunkStatus::Queued,
-                ChunkStatus::Ready {
-                    last_used_update, ..
-                } => *last_used_update = now,
-                _ => {}
-            }
+            apply_chunk_demand(
+                source,
+                ChunkKey::Data(demand.chunk),
+                epoch,
+                demand.references,
+                demand.priority,
+                now,
+            );
         }
         true
     }
@@ -1105,12 +1262,14 @@ impl GaussianStreamManager {
         #[cfg(test)]
         self.demand_epoch_lock_count.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state.lock();
-        if state.demand_epoch.is_some_and(|current| epoch <= current) {
-            let current = state.demand_epoch == Some(epoch);
-            if current {
+        if let Some(current) = state.demand_epoch
+            && !demand_epoch_is_newer(epoch, current)
+        {
+            let is_current = epoch == current;
+            if is_current {
                 self.published_demand_epoch.store(epoch, Ordering::Release);
             }
-            return current;
+            return is_current;
         }
         begin_demand_epoch(&mut state, epoch);
         self.published_demand_epoch.store(epoch, Ordering::Release);
@@ -1133,15 +1292,99 @@ impl GaussianStreamManager {
 }
 
 fn begin_demand_epoch(state: &mut ManagerState, epoch: u64) {
+    let wrapped = state
+        .demand_epoch
+        .is_some_and(|current| epoch < current && demand_epoch_is_newer(epoch, current));
     state.demand_epoch = Some(epoch);
     for source in state.sources.values_mut() {
         // This pass is authoritative for tracked sources. Sources inserted
         // later retain `None` and take the submit-time initialization path.
         source.demand_epoch = Some(epoch);
-        for record in source.chunks.values_mut() {
-            record.references = 0;
-            record.priority = 0.0;
+        source.demanded_chunks = 0;
+        source.demanded_queued_chunks = 0;
+        if wrapped {
+            // Numeric epochs repeat after `u64::MAX`. Remove old tags exactly
+            // once at that boundary so a chunk last touched one full cycle ago
+            // cannot alias the new epoch. This path is unreachable in any
+            // practical session and keeps ordinary epochs O(source count).
+            for record in source.chunks.values_mut() {
+                record.demand_epoch = None;
+            }
         }
+    }
+}
+
+/// RFC-1982-style serial comparison for renderer frame epochs. Legitimate
+/// callers advance by a tiny delta; values more than half a cycle behind are
+/// stale. This preserves stale-view rejection across the `u64::MAX -> 0`
+/// boundary without making normal epochs scan chunk state.
+#[inline]
+fn demand_epoch_is_newer(candidate: u64, current: u64) -> bool {
+    let distance = candidate.wrapping_sub(current);
+    distance != 0 && distance < (1_u64 << 63)
+}
+
+fn apply_chunk_demand(
+    source: &mut SourceState,
+    key: ChunkKey,
+    epoch: u64,
+    references: u32,
+    priority: f32,
+    now: u64,
+) {
+    let Some(record) = source.chunks.get_mut(key) else {
+        return;
+    };
+    let first_demand = record.demand_epoch != Some(epoch);
+    if first_demand {
+        record.demand_epoch = Some(epoch);
+        record.references = 0;
+        record.priority = 0.0;
+        if !record.bootstrap {
+            source.demanded_chunks = source.demanded_chunks.saturating_add(1);
+        }
+    }
+    record.references = record.references.saturating_add(references);
+    if priority.is_finite() {
+        record.priority = record.priority.max(priority);
+    }
+    record.last_demand_update = now;
+    let mut became_queued = false;
+    match &mut record.status {
+        ChunkStatus::Absent => {
+            replace_chunk_status(record, &mut source.status_counts, ChunkStatus::Queued);
+            became_queued = true;
+        }
+        ChunkStatus::Ready {
+            last_used_update, ..
+        } => *last_used_update = now,
+        _ => {}
+    }
+    if !record.bootstrap
+        && (became_queued || (first_demand && matches!(record.status, ChunkStatus::Queued)))
+    {
+        source.demanded_queued_chunks = source.demanded_queued_chunks.saturating_add(1);
+    }
+    let maintenance = chunk_maintenance_deadline(record);
+    if let Some(deadline) = maintenance {
+        source.next_maintenance_update = Some(
+            source
+                .next_maintenance_update
+                .map_or(deadline, |current| current.min(deadline)),
+        );
+    }
+}
+
+fn chunk_maintenance_deadline(record: &ChunkRecord) -> Option<u64> {
+    let cooldown = (!record.bootstrap).then(|| {
+        record
+            .last_demand_update
+            .saturating_add(UNUSED_COOLDOWN_UPDATES)
+    });
+    match record.status {
+        ChunkStatus::RetryAt(retry_at) => Some(cooldown.map_or(retry_at, |at| at.min(retry_at))),
+        ChunkStatus::Queued | ChunkStatus::Loading { .. } | ChunkStatus::Failed => cooldown,
+        ChunkStatus::Absent | ChunkStatus::Ready { .. } => None,
     }
 }
 
@@ -1173,63 +1416,79 @@ fn install_manifest(
             ranges_by_chunk[range.chunk().index() as usize].push(range);
         }
     }
-    let bootstrap: HashSet<_> = manifest.bootstrap_chunks().collect();
-    let mut chunks = HashMap::with_capacity(manifest.chunks().len() + 1);
+    let mut bootstrap = vec![false; manifest.chunks().len()];
+    for chunk in manifest.bootstrap_chunks() {
+        bootstrap[chunk.index() as usize] = true;
+    }
+    let mut chunks = ChunkRecords {
+        environment: None,
+        data: Vec::with_capacity(manifest.chunks().len()),
+    };
     if let Some(environment) = manifest.environment() {
-        chunks.insert(
-            ChunkKey::Environment,
-            ChunkRecord {
-                descriptor: ChunkDescriptor {
-                    path: environment.to_owned(),
-                    source_kind: manifest
-                        .environment_kind()
-                        .expect("validated Streamed SOG environment is missing its source kind"),
-                    expected_count: None,
-                    lod_level: 0,
-                    stable_page_base: ENVIRONMENT_PAGE_NAMESPACE,
-                    ranges: Arc::<[StreamedSogRange]>::from([]),
-                },
-                bootstrap: true,
-                references: 0,
-                priority: f32::MAX,
-                last_demand_update: now,
-                attempts: 0,
-                request_generation: 0,
-                status: ChunkStatus::Queued,
+        chunks.environment = Some(ChunkRecord {
+            key: ChunkKey::Environment,
+            descriptor: ChunkDescriptor {
+                path: environment.to_owned(),
+                source_kind: manifest
+                    .environment_kind()
+                    .expect("validated Streamed SOG environment is missing its source kind"),
+                expected_count: None,
+                lod_level: 0,
+                stable_page_base: ENVIRONMENT_PAGE_NAMESPACE,
+                ranges: Arc::<[StreamedSogRange]>::from([]),
             },
-        );
+            bootstrap: true,
+            demand_epoch: None,
+            references: 0,
+            priority: f32::MAX,
+            last_demand_update: now,
+            attempts: 0,
+            request_generation: 0,
+            status: ChunkStatus::Queued,
+        });
     }
     for chunk in manifest.chunks() {
-        let is_bootstrap = bootstrap.contains(&chunk.id());
-        chunks.insert(
-            ChunkKey::Data(chunk.id()),
-            ChunkRecord {
-                descriptor: ChunkDescriptor {
-                    path: chunk.path().to_owned(),
-                    source_kind: StreamedSogEnvironmentKind::Unbundled,
-                    expected_count: Some(chunk.count()),
-                    lod_level: chunk.lod_level(),
-                    stable_page_base: stable_page_bases[chunk.id().index() as usize],
-                    ranges: ranges_by_chunk[chunk.id().index() as usize].clone().into(),
-                },
-                bootstrap: is_bootstrap,
-                references: 0,
-                priority: if is_bootstrap { f32::MAX } else { 0.0 },
-                last_demand_update: now,
-                attempts: 0,
-                request_generation: 0,
-                status: if is_bootstrap {
-                    ChunkStatus::Queued
-                } else {
-                    ChunkStatus::Absent
-                },
+        debug_assert_eq!(chunks.data.len(), chunk.id().index() as usize);
+        let is_bootstrap = bootstrap[chunk.id().index() as usize];
+        chunks.data.push(ChunkRecord {
+            key: ChunkKey::Data(chunk.id()),
+            descriptor: ChunkDescriptor {
+                path: chunk.path().to_owned(),
+                source_kind: StreamedSogEnvironmentKind::Unbundled,
+                expected_count: Some(chunk.count()),
+                lod_level: chunk.lod_level(),
+                stable_page_base: stable_page_bases[chunk.id().index() as usize],
+                ranges: ranges_by_chunk[chunk.id().index() as usize].clone().into(),
             },
-        );
+            bootstrap: is_bootstrap,
+            demand_epoch: None,
+            references: 0,
+            priority: if is_bootstrap { f32::MAX } else { 0.0 },
+            last_demand_update: now,
+            attempts: 0,
+            request_generation: 0,
+            status: if is_bootstrap {
+                ChunkStatus::Queued
+            } else {
+                ChunkStatus::Absent
+            },
+        });
+    }
+    let bootstrap_chunks = u32::try_from(chunks.values().filter(|record| record.bootstrap).count())
+        .map_err(|_| "Streamed SOG bootstrap chunk count exceeds u32".to_string())?;
+    let mut status_counts = ChunkStatusCounts::default();
+    for record in chunks.values() {
+        status_counts.add(&record.status, record.bootstrap);
     }
     source.manifest = Some(manifest);
     source.metadata = None;
     source.profile = None;
     source.chunks = chunks;
+    source.demanded_chunks = 0;
+    source.demanded_queued_chunks = 0;
+    source.bootstrap_chunks = bootstrap_chunks;
+    source.status_counts = status_counts;
+    source.next_maintenance_update = None;
     source.phase = SourcePhase::Bootstrapping;
     source.invalidate_snapshot();
     Ok(())
@@ -1286,7 +1545,7 @@ fn apply_completion(
             if source.identity != identity || source.generation != generation {
                 return;
             }
-            let Some(record) = source.chunks.get(&key) else {
+            let Some(record) = source.chunks.get(key) else {
                 return;
             };
             if !matches!(record.status, ChunkStatus::Loading { request_id: active, generation: active_generation, .. } if active == request_id && active_generation == request_generation)
@@ -1303,9 +1562,13 @@ fn apply_completion(
                     if let Err(message) = accept_chunk_profile(source, key, &payload) {
                         let record = source
                             .chunks
-                            .get_mut(&key)
+                            .get_mut(key)
                             .expect("validated streamed chunk vanished");
-                        record.status = ChunkStatus::Failed;
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::Failed,
+                        );
                         if record.bootstrap {
                             bootstrap_failure = Some(format!(
                                 "Streamed SOG bootstrap chunk '{}' is incompatible: {message}",
@@ -1315,19 +1578,19 @@ fn apply_completion(
                     } else {
                         source.cache_bytes =
                             source.cache_bytes.saturating_add(payload.resident_bytes);
-                        source
+                        let record = source
                             .chunks
-                            .get_mut(&key)
-                            .expect("validated streamed chunk vanished")
-                            .status = ChunkStatus::Ready {
-                            payload,
-                            last_used_update: now,
-                        };
-                        source
-                            .chunks
-                            .get_mut(&key)
-                            .expect("published streamed chunk vanished")
-                            .attempts = 0;
+                            .get_mut(key)
+                            .expect("validated streamed chunk vanished");
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::Ready {
+                                payload,
+                                last_used_update: now,
+                            },
+                        );
+                        record.attempts = 0;
                         source.cache_revision = source.cache_revision.saturating_add(1);
                         source.invalidate_snapshot();
                     }
@@ -1335,24 +1598,42 @@ fn apply_completion(
                 Err(failure) => {
                     let record = source
                         .chunks
-                        .get_mut(&key)
+                        .get_mut(key)
                         .expect("completed streamed chunk vanished");
                     let retries_used = record.attempts.saturating_sub(1);
                     if failure.retryable && retries_used < MAX_CHUNK_RETRIES {
                         let delay = RETRY_BACKOFF_UPDATES[retries_used as usize];
-                        record.status = ChunkStatus::RetryAt(now.saturating_add(delay));
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::RetryAt(now.saturating_add(delay)),
+                        );
                     } else if failure.retryable && !record.bootstrap {
                         record.attempts = 0;
-                        record.status =
-                            ChunkStatus::RetryAt(now.saturating_add(RETRY_RECOVERY_UPDATES));
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::RetryAt(now.saturating_add(RETRY_RECOVERY_UPDATES)),
+                        );
                     } else {
-                        record.status = ChunkStatus::Failed;
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::Failed,
+                        );
                         if record.bootstrap {
                             bootstrap_failure = Some(format!(
                                 "Streamed SOG bootstrap chunk '{}' failed: {}",
                                 record.descriptor.path, failure.message
                             ));
                         }
+                    }
+                    if let Some(deadline) = chunk_maintenance_deadline(record) {
+                        source.next_maintenance_update = Some(
+                            source
+                                .next_maintenance_update
+                                .map_or(deadline, |current| current.min(deadline)),
+                        );
                     }
                 }
             }
@@ -1374,6 +1655,7 @@ fn apply_completion(
                     }
                 }
             }
+            source.clear_quiescent_maintenance_deadline();
         }
     }
 }
@@ -1383,7 +1665,7 @@ fn transition_source_failed(source: &mut SourceState) {
     source.generation = source.generation.saturating_add(1);
     cancel_source_reads(source);
     for record in source.chunks.values_mut() {
-        record.status = ChunkStatus::Failed;
+        replace_chunk_status(record, &mut source.status_counts, ChunkStatus::Failed);
         record.attempts = 0;
         record.request_generation = record.request_generation.saturating_add(1);
     }
@@ -1391,6 +1673,8 @@ fn transition_source_failed(source: &mut SourceState) {
     source.metadata = None;
     source.profile = None;
     source.cache_revision = source.cache_revision.saturating_add(1);
+    source.demanded_queued_chunks = 0;
+    source.next_maintenance_update = None;
     source.invalidate_snapshot();
 }
 
@@ -1472,7 +1756,7 @@ fn build_streaming_metadata(source: &SourceState) -> std::result::Result<Gaussia
     let environment_points = if manifest.environment().is_some() {
         let record = source
             .chunks
-            .get(&ChunkKey::Environment)
+            .get(ChunkKey::Environment)
             .ok_or_else(|| "Streamed SOG manifest environment has no runtime chunk".to_string())?;
         let ChunkStatus::Ready { payload, .. } = &record.status else {
             return Err("Streamed SOG metadata built before its environment was ready".to_string());
@@ -1536,38 +1820,76 @@ fn settle_source(
 }
 
 fn maintain_sources(state: &mut ManagerState, now: u64) {
+    #[cfg(test)]
+    let mut chunk_visits = 0_u64;
     for source in state.sources.values_mut() {
+        if source
+            .next_maintenance_update
+            .is_none_or(|deadline| deadline > now)
+        {
+            continue;
+        }
+        source.next_maintenance_update = None;
+        let demand_epoch = source.demand_epoch;
         for record in source.chunks.values_mut() {
+            #[cfg(test)]
+            {
+                chunk_visits = chunk_visits.saturating_add(1);
+            }
             if let ChunkStatus::RetryAt(retry_at) = record.status
                 && now >= retry_at
             {
-                if record.bootstrap || record.references > 0 {
-                    record.status = ChunkStatus::Queued;
+                if record.bootstrap || record.is_demanded(demand_epoch) {
+                    replace_chunk_status(record, &mut source.status_counts, ChunkStatus::Queued);
+                    if !record.bootstrap {
+                        source.demanded_queued_chunks =
+                            source.demanded_queued_chunks.saturating_add(1);
+                    }
                 } else {
-                    record.status = ChunkStatus::Absent;
+                    replace_chunk_status(record, &mut source.status_counts, ChunkStatus::Absent);
                     record.attempts = 0;
                 }
             }
             let unused = !record.bootstrap
-                && record.references == 0
+                && !record.is_demanded(demand_epoch)
                 && now.saturating_sub(record.last_demand_update) >= UNUSED_COOLDOWN_UPDATES;
             if unused {
                 match &record.status {
                     ChunkStatus::Queued | ChunkStatus::RetryAt(_) | ChunkStatus::Failed => {
-                        record.status = ChunkStatus::Absent;
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::Absent,
+                        );
                         record.attempts = 0;
                     }
                     ChunkStatus::Loading { cancellation, .. } => {
                         cancellation.cancel();
                         source.cancelled_requests = source.cancelled_requests.saturating_add(1);
                         record.request_generation = record.request_generation.saturating_add(1);
-                        record.status = ChunkStatus::Absent;
+                        replace_chunk_status(
+                            record,
+                            &mut source.status_counts,
+                            ChunkStatus::Absent,
+                        );
                         record.attempts = 0;
                     }
                     _ => {}
                 }
             }
+            if let Some(deadline) = chunk_maintenance_deadline(record) {
+                source.next_maintenance_update = Some(
+                    source
+                        .next_maintenance_update
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+            }
         }
+    }
+    #[cfg(test)]
+    {
+        state.maintenance_chunk_visits =
+            state.maintenance_chunk_visits.saturating_add(chunk_visits);
     }
     evict_cache(state, now);
 }
@@ -1583,8 +1905,9 @@ fn evict_cache(state: &mut ManagerState, now: u64) {
             .sources
             .iter()
             .flat_map(|(handle, source)| {
+                let demand_epoch = source.demand_epoch;
                 source.chunks.iter().filter_map(move |(key, record)| {
-                    if record.bootstrap || record.references > 0 {
+                    if record.bootstrap || record.is_demanded(demand_epoch) {
                         return None;
                     }
                     let ChunkStatus::Ready {
@@ -1596,7 +1919,7 @@ fn evict_cache(state: &mut ManagerState, now: u64) {
                     if now.saturating_sub(last_used_update) < UNUSED_COOLDOWN_UPDATES {
                         return None;
                     }
-                    Some((*handle, source.identity, *key, last_used_update))
+                    Some((*handle, source.identity, key, last_used_update))
                 })
             })
             .min_by_key(|(_, identity, key, last_used)| (*last_used, *identity, *key));
@@ -1609,14 +1932,14 @@ fn evict_cache(state: &mut ManagerState, now: u64) {
             .expect("global cache candidate source vanished");
         let record = source
             .chunks
-            .get_mut(&key)
+            .get_mut(key)
             .expect("cache candidate vanished");
         let ChunkStatus::Ready { payload, .. } = &record.status else {
             unreachable!();
         };
         resident_bytes = resident_bytes.saturating_sub(payload.resident_bytes);
         source.cache_bytes = source.cache_bytes.saturating_sub(payload.resident_bytes);
-        record.status = ChunkStatus::Absent;
+        replace_chunk_status(record, &mut source.status_counts, ChunkStatus::Absent);
         record.attempts = 0;
         source.evictions = source.evictions.saturating_add(1);
         source.cache_revision = source.cache_revision.saturating_add(1);
@@ -1635,32 +1958,48 @@ struct Candidate {
 
 fn schedule_jobs(state: &mut ManagerState) -> Vec<ChunkJob> {
     let mut jobs = Vec::new();
+    #[cfg(test)]
+    let mut chunk_visits = 0_u64;
     let logical_request_limit = state.policy.max_concurrent_chunk_requests as usize;
     let physical_request_limit = logical_request_limit.saturating_mul(2);
     let mut logical_request_count = state
         .sources
         .values()
-        .flat_map(|source| source.chunks.values())
-        .filter(|record| matches!(record.status, ChunkStatus::Loading { .. }))
-        .count();
+        .map(|source| source.status_counts.loading as usize)
+        .sum::<usize>();
+    let mut queued_count = state
+        .sources
+        .values()
+        .map(|source| {
+            source
+                .status_counts
+                .bootstrap_queued
+                .saturating_add(source.demanded_queued_chunks) as usize
+        })
+        .sum::<usize>();
     while logical_request_count < logical_request_limit
         && state.active_requests.len() < physical_request_limit
+        && queued_count > 0
     {
         let mut best: Option<Candidate> = None;
         for (handle, source) in &state.sources {
             if source.phase == SourcePhase::Failed {
                 continue;
             }
-            for (key, record) in &source.chunks {
+            for (key, record) in source.chunks.iter() {
+                #[cfg(test)]
+                {
+                    chunk_visits = chunk_visits.saturating_add(1);
+                }
                 if !matches!(record.status, ChunkStatus::Queued)
-                    || (!record.bootstrap && record.references == 0)
+                    || (!record.bootstrap && !record.is_demanded(source.demand_epoch))
                 {
                     continue;
                 }
                 let candidate = Candidate {
                     handle: *handle,
                     identity: source.identity,
-                    key: *key,
+                    key,
                     bootstrap: record.bootstrap,
                     priority: record.priority,
                 };
@@ -1688,7 +2027,7 @@ fn schedule_jobs(state: &mut ManagerState) -> Vec<ChunkJob> {
             .expect("scheduled source vanished");
         let record = source
             .chunks
-            .get_mut(&candidate.key)
+            .get_mut(candidate.key)
             .expect("scheduled chunk vanished");
         if record.attempts > 0 {
             source.retries = source.retries.saturating_add(1);
@@ -1697,11 +2036,19 @@ fn schedule_jobs(state: &mut ManagerState) -> Vec<ChunkJob> {
         record.request_generation = record.request_generation.saturating_add(1);
         let request_generation = record.request_generation;
         let cancellation = AssetReadCancellation::default();
-        record.status = ChunkStatus::Loading {
-            request_id,
-            generation: request_generation,
-            cancellation: cancellation.clone(),
-        };
+        replace_chunk_status(
+            record,
+            &mut source.status_counts,
+            ChunkStatus::Loading {
+                request_id,
+                generation: request_generation,
+                cancellation: cancellation.clone(),
+            },
+        );
+        if !record.bootstrap {
+            source.demanded_queued_chunks = source.demanded_queued_chunks.saturating_sub(1);
+        }
+        queued_count = queued_count.saturating_sub(1);
         state.active_requests.insert((source.identity, request_id));
         logical_request_count += 1;
         jobs.push(ChunkJob {
@@ -1715,6 +2062,10 @@ fn schedule_jobs(state: &mut ManagerState) -> Vec<ChunkJob> {
             descriptor: record.descriptor.clone(),
             cancellation,
         });
+    }
+    #[cfg(test)]
+    {
+        state.scheduler_chunk_visits = state.scheduler_chunk_visits.saturating_add(chunk_visits);
     }
     jobs
 }
@@ -2271,6 +2622,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn demand_epoch_serial_order_survives_u64_wrap() {
+        let manager = GaussianStreamManager::new();
+        assert!(manager.begin_demand_epoch(u64::MAX - 1));
+        assert!(manager.begin_demand_epoch(u64::MAX));
+        assert!(manager.begin_demand_epoch(u64::MAX));
+        assert!(manager.begin_demand_epoch(0));
+        assert!(manager.begin_demand_epoch(1));
+        assert!(!manager.begin_demand_epoch(u64::MAX));
+        assert_eq!(manager.state.lock().demand_epoch, Some(1));
+    }
+
     const SOG_FIXTURE: &[u8] =
         include_bytes!("../tests/fixtures/sog_v2/playcanvas_3_1_4_minimal.sog");
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -2596,6 +2959,24 @@ mod tests {
         .unwrap()
     }
 
+    fn assert_incremental_chunk_state(source: &SourceState) {
+        let mut status_counts = ChunkStatusCounts::default();
+        let mut demanded_chunks = 0_u32;
+        let mut demanded_queued_chunks = 0_u32;
+        for record in source.chunks.values() {
+            status_counts.add(&record.status, record.bootstrap);
+            if !record.bootstrap && record.is_demanded(source.demand_epoch) {
+                demanded_chunks = demanded_chunks.saturating_add(1);
+                if matches!(record.status, ChunkStatus::Queued) {
+                    demanded_queued_chunks = demanded_queued_chunks.saturating_add(1);
+                }
+            }
+        }
+        assert_eq!(source.status_counts, status_counts);
+        assert_eq!(source.demanded_chunks, demanded_chunks);
+        assert_eq!(source.demanded_queued_chunks, demanded_queued_chunks);
+    }
+
     #[test]
     fn dense_payload_lookup_rejects_foreign_lod_before_slot_alias() {
         let target_manifest = one_lod_manifest();
@@ -2677,12 +3058,14 @@ mod tests {
             let state = manager.state.lock();
             let source = &state.sources[&handle];
             assert_eq!(source.demand_epoch, Some(1));
+            assert_incremental_chunk_state(source);
             assert!(
                 source
                     .chunks
                     .values()
-                    .all(|record| record.references == 0 && record.priority == 0.0)
+                    .all(|record| !record.is_demanded(source.demand_epoch))
             );
+            assert_eq!(source.demanded_chunks, 0);
         }
         assert!(manager.submit_demands(
             handle,
@@ -2704,7 +3087,9 @@ mod tests {
         ));
         {
             let state = manager.state.lock();
-            let record = &state.sources[&handle].chunks[&ChunkKey::Data(left.chunk())];
+            let source = &state.sources[&handle];
+            assert_incremental_chunk_state(source);
+            let record = &source.chunks[&ChunkKey::Data(left.chunk())];
             assert_eq!((record.references, record.priority), (5, 0.8));
             assert!(matches!(
                 &record.status,
@@ -2721,12 +3106,14 @@ mod tests {
             let state = manager.state.lock();
             let source = &state.sources[&handle];
             assert_eq!(source.demand_epoch, Some(2));
+            assert_incremental_chunk_state(source);
+            let record = &source.chunks[&ChunkKey::Data(left.chunk())];
+            assert_eq!((record.references, record.priority), (5, 0.8));
             assert!(
-                source
-                    .chunks
-                    .values()
-                    .all(|record| record.references == 0 && record.priority == 0.0)
+                !record.is_demanded(source.demand_epoch),
+                "advancing an epoch must invalidate prior demand without clearing every chunk"
             );
+            assert_eq!(source.demanded_chunks, 0);
         }
         assert!(manager.submit_chunk_demands(
             handle,
@@ -2751,7 +3138,9 @@ mod tests {
         ));
         {
             let state = manager.state.lock();
-            let record = &state.sources[&handle].chunks[&ChunkKey::Data(left.chunk())];
+            let source = &state.sources[&handle];
+            assert_incremental_chunk_state(source);
+            let record = &source.chunks[&ChunkKey::Data(left.chunk())];
             assert_eq!(
                 (record.references, record.priority),
                 (5, 0.8),
@@ -2770,15 +3159,232 @@ mod tests {
         let state = manager.state.lock();
         let source = &state.sources[&handle];
         assert_eq!(source.demand_epoch, Some(3));
-        assert!(
-            source
-                .chunks
-                .values()
-                .all(|record| record.references == 0 && record.priority == 0.0)
+        assert_incremental_chunk_state(source);
+        let record = &source.chunks[&ChunkKey::Data(left.chunk())];
+        assert_eq!((record.references, record.priority), (5, 0.8));
+        assert!(!record.is_demanded(source.demand_epoch));
+        assert_eq!(source.demanded_chunks, 0);
+    }
+
+    #[test]
+    fn steady_ready_updates_skip_chunk_lifecycle_and_scheduler_scans() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let handle = storage.reserve();
+        let manager = GaussianStreamManager::new();
+        let source = String::from(r"C:\virtual\lod-meta.json");
+        let reader = AssetResourceResolver::unrestricted(AssetReaderVariant::new(&source).unwrap());
+        let manifest_job = manager.begin_source(
+            handle,
+            source,
+            reader,
+            "lod-meta.json".to_string(),
+            GaussianStreamCompatibilityPolicy::PlayCanvas,
         );
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: manifest_job.identity,
+                generation: manifest_job.generation,
+                result: Ok(lifecycle_manifest()),
+            })
+            .unwrap();
+
+        loop {
+            let update = manager.update();
+            for job in &update.jobs {
+                finish_fake_chunk(&manager, job);
+            }
+            if !update.settlements.is_empty() {
+                break;
+            }
+        }
+        let (maintenance_visits, scheduler_visits) = {
+            let state = manager.state.lock();
+            (state.maintenance_chunk_visits, state.scheduler_chunk_visits)
+        };
+        for _ in 0..UNUSED_COOLDOWN_UPDATES + 8 {
+            let update = manager.update();
+            assert!(update.jobs.is_empty());
+        }
+        {
+            let state = manager.state.lock();
+            assert_eq!(state.maintenance_chunk_visits, maintenance_visits);
+            assert_eq!(state.scheduler_chunk_visits, scheduler_visits);
+            let source = &state.sources[&handle];
+            assert_incremental_chunk_state(source);
+            assert_eq!(source.next_maintenance_update, None);
+            assert_eq!(source.status_counts.loading, 0);
+            assert_eq!(source.status_counts.queued, 0);
+            assert_eq!(source.status_counts.retrying, 0);
+            assert_eq!(source.status_counts.ready, source.bootstrap_chunks);
+        }
+
+        let fine_range = manager.snapshot(handle).unwrap().manifest().leaves()[0]
+            .lod(0)
+            .unwrap()
+            .id();
+        assert!(manager.begin_demand_epoch(1));
+        assert!(manager.submit_demands(
+            handle,
+            1,
+            &[GaussianStreamLodDemand {
+                range: fine_range,
+                references: 1,
+                priority: 1.0,
+            }],
+        ));
+        let job = manager.update().jobs.into_iter().next().unwrap();
+        finish_fake_chunk(&manager, &job);
+        manager.update();
+        let (maintenance_visits, scheduler_visits) = {
+            let state = manager.state.lock();
+            let source = &state.sources[&handle];
+            assert_incremental_chunk_state(source);
+            assert_eq!(source.next_maintenance_update, None);
+            (state.maintenance_chunk_visits, state.scheduler_chunk_visits)
+        };
+        for _ in 0..UNUSED_COOLDOWN_UPDATES + 8 {
+            let update = manager.update();
+            assert!(update.jobs.is_empty());
+        }
+        let state = manager.state.lock();
+        assert_eq!(state.maintenance_chunk_visits, maintenance_visits);
+        assert_eq!(state.scheduler_chunk_visits, scheduler_visits);
+    }
+
+    #[test]
+    fn same_handle_replacement_cancels_old_reads_and_rejects_old_completions() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let handle = storage.reserve();
+        let manager = GaussianStreamManager::new();
+        let source = String::from(r"C:\virtual\lod-meta.json");
+        let reader = AssetResourceResolver::unrestricted(AssetReaderVariant::new(&source).unwrap());
+
+        let first = manager.begin_source(
+            handle,
+            source.clone(),
+            reader.clone(),
+            "lod-meta.json".to_string(),
+            GaussianStreamCompatibilityPolicy::PlayCanvas,
+        );
+        let second = manager.begin_source(
+            handle,
+            source.clone(),
+            reader.clone(),
+            "lod-meta.json".to_string(),
+            GaussianStreamCompatibilityPolicy::PlayCanvas,
+        );
+        assert!(first.cancellation.is_cancelled());
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: first.identity,
+                generation: first.generation,
+                result: Ok(one_lod_manifest()),
+            })
+            .unwrap();
+        assert!(manager.update().jobs.is_empty());
+        assert_eq!(
+            manager.state.lock().sources[&handle].identity,
+            second.identity
+        );
+
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: second.identity,
+                generation: second.generation,
+                result: Ok(lifecycle_manifest()),
+            })
+            .unwrap();
+        let old_jobs = manager.update().jobs;
+        assert_eq!(old_jobs.len(), 2);
+
+        let third = manager.begin_source(
+            handle,
+            source,
+            reader,
+            "lod-meta.json".to_string(),
+            GaussianStreamCompatibilityPolicy::PlayCanvas,
+        );
+        assert!(old_jobs.iter().all(|job| job.cancellation.is_cancelled()));
+        {
+            let state = manager.state.lock();
+            assert!(old_jobs.iter().all(|job| {
+                state
+                    .active_requests
+                    .contains(&(job.identity, job.request_id))
+            }));
+            let source = &state.sources[&handle];
+            assert_eq!(source.identity, third.identity);
+            assert_eq!(source.cache_bytes, 0);
+            assert_eq!(source.status_counts, ChunkStatusCounts::default());
+            assert_eq!(source.telemetry, ChunkLoadTelemetry::default());
+        }
+
+        for job in &old_jobs {
+            finish_fake_chunk_with_telemetry(
+                &manager,
+                job,
+                ChunkLoadTelemetry {
+                    successful_fetches: u64::MAX,
+                    fetched_encoded_bytes: u64::MAX,
+                    successful_decodes: u64::MAX,
+                    decoded_resident_bytes: u64::MAX,
+                    fetch_wall_time_ns: u64::MAX,
+                    decode_wall_time_ns: u64::MAX,
+                    fetch_failures: u64::MAX,
+                    decode_failures: u64::MAX,
+                },
+            );
+        }
+        let drained = manager.update();
+        assert!(drained.jobs.is_empty());
+        assert!(drained.settlements.is_empty());
+        {
+            let state = manager.state.lock();
+            assert!(old_jobs.iter().all(|job| {
+                !state
+                    .active_requests
+                    .contains(&(job.identity, job.request_id))
+            }));
+            let source = &state.sources[&handle];
+            assert_eq!(source.cache_bytes, 0);
+            assert_eq!(source.status_counts, ChunkStatusCounts::default());
+            assert_eq!(source.telemetry, ChunkLoadTelemetry::default());
+        }
+
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: third.identity,
+                generation: third.generation,
+                result: Ok(one_lod_manifest()),
+            })
+            .unwrap();
+        let new_job = manager.update().jobs.into_iter().next().unwrap();
+        assert_eq!(new_job.identity, third.identity);
+        finish_fake_chunk(&manager, &new_job);
+        let published = manager.update();
+        assert_eq!(published.settlements.len(), 1);
+        let snapshot = manager.snapshot(handle).unwrap();
+        assert_eq!(snapshot.stats().successful_fetches, 1);
+        assert_eq!(snapshot.stats().successful_decodes, 1);
+        assert_eq!(snapshot.stats().cache_bytes, 32);
     }
 
     fn fake_chunk_payload(job: &ChunkJob) -> Arc<ChunkPayload> {
+        fake_chunk_payload_with_settings(job, GaussianAssetSettings::default())
+    }
+
+    fn fake_chunk_payload_with_settings(
+        job: &ChunkJob,
+        settings: GaussianAssetSettings,
+    ) -> Arc<ChunkPayload> {
         let expected_count = job.descriptor.expected_count.unwrap();
         let count = usize::try_from(expected_count).unwrap();
         let asset = Arc::new(
@@ -2788,7 +3394,7 @@ mod tests {
                 Vec3::ZERO,
                 Vec3::ONE,
                 GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
-                GaussianAssetSettings::default(),
+                settings,
             )
             .unwrap(),
         );
@@ -2847,6 +3453,183 @@ mod tests {
 
     fn finish_fake_chunk(manager: &GaussianStreamManager, job: &ChunkJob) {
         finish_fake_chunk_with_telemetry(manager, job, fake_success_telemetry(job));
+    }
+
+    fn fail_fake_chunk(manager: &GaussianStreamManager, job: &ChunkJob, retryable: bool) {
+        manager
+            .sender()
+            .send(Completion::Chunk {
+                handle: job.handle,
+                identity: job.identity,
+                generation: job.generation,
+                request_id: job.request_id,
+                request_generation: job.request_generation,
+                key: job.key,
+                telemetry: ChunkLoadTelemetry::default(),
+                result: Err(ChunkFailure {
+                    message: "synthetic chunk failure".to_string(),
+                    retryable,
+                }),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn retry_and_terminal_failure_keep_incremental_counts_exact() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let handle = storage.reserve();
+        let manager = GaussianStreamManager::new();
+        let source = String::from(r"C:\virtual\lod-meta.json");
+        let reader = AssetResourceResolver::unrestricted(AssetReaderVariant::new(&source).unwrap());
+        let manifest_job = manager.begin_source(
+            handle,
+            source,
+            reader,
+            "lod-meta.json".to_string(),
+            GaussianStreamCompatibilityPolicy::PlayCanvas,
+        );
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: manifest_job.identity,
+                generation: manifest_job.generation,
+                result: Ok(one_lod_manifest()),
+            })
+            .unwrap();
+        let first = manager.update().jobs.into_iter().next().unwrap();
+        fail_fake_chunk(&manager, &first, true);
+        let retry_wait = manager.update();
+        assert!(retry_wait.jobs.is_empty());
+        assert!(retry_wait.settlements.is_empty());
+        let retry_at = {
+            let state = manager.state.lock();
+            let source = &state.sources[&handle];
+            assert_incremental_chunk_state(source);
+            assert_eq!(source.status_counts.retrying, 1);
+            assert_eq!(source.status_counts.loading, 0);
+            assert_eq!(source.status_counts.queued, 0);
+            match source.chunks[&first.key].status {
+                ChunkStatus::RetryAt(retry_at) => retry_at,
+                _ => panic!("retryable failure did not enter RetryAt"),
+            }
+        };
+
+        {
+            let mut state = manager.state.lock();
+            state.update = retry_at;
+            maintain_sources(&mut state, retry_at);
+            let source = &state.sources[&handle];
+            assert_incremental_chunk_state(source);
+            assert_eq!(source.status_counts.retrying, 0);
+            assert_eq!(source.status_counts.queued, 1);
+            assert_eq!(source.status_counts.bootstrap_queued, 1);
+        }
+        let replacement = manager.update().jobs.into_iter().next().unwrap();
+        fail_fake_chunk(&manager, &replacement, false);
+        let failed = manager.update();
+        assert_eq!(failed.settlements.len(), 1);
+        let state = manager.state.lock();
+        let source = &state.sources[&handle];
+        assert_incremental_chunk_state(source);
+        assert_eq!(source.phase, SourcePhase::Failed);
+        assert_eq!(source.status_counts.loading, 0);
+        assert_eq!(source.status_counts.queued, 0);
+        assert_eq!(source.status_counts.retrying, 0);
+        assert_eq!(source.status_counts.failed, 1);
+        assert_eq!(source.status_counts.bootstrap_ready, 0);
+        assert_eq!(source.demanded_queued_chunks, 0);
+        assert_eq!(source.next_maintenance_update, None);
+    }
+
+    #[test]
+    fn profile_rejection_and_memory_pressure_keep_incremental_counts_exact() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let handle = storage.reserve();
+        let manager = GaussianStreamManager::new();
+        let source = String::from(r"C:\virtual\lod-meta.json");
+        let reader = AssetResourceResolver::unrestricted(AssetReaderVariant::new(&source).unwrap());
+        let manifest_job = manager.begin_source(
+            handle,
+            source,
+            reader,
+            "lod-meta.json".to_string(),
+            GaussianStreamCompatibilityPolicy::PlayCanvas,
+        );
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: manifest_job.identity,
+                generation: manifest_job.generation,
+                result: Ok(lifecycle_manifest()),
+            })
+            .unwrap();
+        loop {
+            let update = manager.update();
+            for job in &update.jobs {
+                finish_fake_chunk(&manager, job);
+            }
+            if !update.settlements.is_empty() {
+                break;
+            }
+        }
+        let snapshot = manager.snapshot(handle).unwrap();
+        let fine_range = snapshot.manifest().leaves()[0].lod(0).unwrap().id();
+        let bootstrap_cache_bytes = snapshot.stats().cache_bytes;
+        assert!(manager.begin_demand_epoch(1));
+        assert!(manager.submit_demands(
+            handle,
+            1,
+            &[GaussianStreamLodDemand {
+                range: fine_range,
+                references: 1,
+                priority: 1.0,
+            }],
+        ));
+        let job = manager.update().jobs.into_iter().next().unwrap();
+        let incompatible = fake_chunk_payload_with_settings(
+            &job,
+            GaussianAssetSettings {
+                mip_splatting: true,
+                ..GaussianAssetSettings::default()
+            },
+        );
+        manager
+            .sender()
+            .send(Completion::Chunk {
+                handle: job.handle,
+                identity: job.identity,
+                generation: job.generation,
+                request_id: job.request_id,
+                request_generation: job.request_generation,
+                key: job.key,
+                telemetry: fake_success_telemetry(&job),
+                result: Ok(incompatible),
+            })
+            .unwrap();
+        manager.update();
+        {
+            let state = manager.state.lock();
+            let source = &state.sources[&handle];
+            assert_incremental_chunk_state(source);
+            assert_eq!(source.phase, SourcePhase::Ready);
+            assert_eq!(source.status_counts.failed, 1);
+            assert_eq!(source.status_counts.loading, 0);
+            assert_eq!(source.cache_bytes, bootstrap_cache_bytes);
+            assert!(source.next_maintenance_update.is_some());
+        }
+
+        assert!(manager.begin_demand_epoch(2));
+        assert_eq!(manager.handle_memory_pressure(), (0, 0));
+        let state = manager.state.lock();
+        let source = &state.sources[&handle];
+        assert_incremental_chunk_state(source);
+        assert_eq!(source.phase, SourcePhase::Ready);
+        assert_eq!(source.status_counts.failed, 0);
+        assert_eq!(source.status_counts.ready, source.bootstrap_chunks);
+        assert_eq!(source.cache_bytes, bootstrap_cache_bytes);
+        assert_eq!(source.next_maintenance_update, None);
     }
 
     #[test]

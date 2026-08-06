@@ -880,9 +880,10 @@ impl AssetServer {
     /// Creates one immutable RAII lease for an authored MGS Representation.
     ///
     /// The demand starts in a pending state and automatically joins the
-    /// source's single background worker. Clones share one identity and one set
-    /// of physical Page pins. Dropping the final clone releases those pins and
-    /// immediately reapplies the global MGS CPU cache budget.
+    /// source's single background worker. Clones share one identity, while the
+    /// source coalesces physical Page retention across demands for the same
+    /// Representation. Dropping the last retaining lease immediately reapplies
+    /// the global MGS CPU cache budget.
     #[cfg(feature = "3dgs")]
     pub fn request_myth_gaussian_stream_representation(
         &self,
@@ -912,7 +913,7 @@ impl AssetServer {
         &self,
         token: MythGaussianStreamDemandToken,
     ) -> bool {
-        self.validate_myth_gaussian_stream_gpu_demands(std::slice::from_ref(&token))[0]
+        self.myth_gaussian_streams.validate_demand(token)
     }
 
     /// Validates an ordered batch of MGS demand tokens.

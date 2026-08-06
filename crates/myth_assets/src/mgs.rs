@@ -4,7 +4,7 @@
 //! of adapting PlayCanvas Streamed SOG identifiers. Loose resources and packed
 //! byte ranges therefore expose the same region/representation/page lifecycle.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read as _};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -575,11 +575,11 @@ struct MythGaussianStreamRepresentationDemandInner {
 
 impl Drop for MythGaussianStreamRepresentationDemandInner {
     fn drop(&mut self) {
-        let released = self
+        let made_page_evictable = self
             .source
             .upgrade()
             .is_some_and(|source| source.release_demand(self.source_identity, self.demand_id));
-        if released && let Some(manager) = self.manager.upgrade() {
+        if made_page_evictable && let Some(manager) = self.manager.upgrade() {
             manager.enforce_cache_budget();
         }
     }
@@ -587,9 +587,10 @@ impl Drop for MythGaussianStreamRepresentationDemandInner {
 
 /// Cloneable RAII lease for one immutable MGS Representation closure.
 ///
-/// Clones share one demand identity and one set of Page pins. The final clone
-/// releases those pins immediately; pages then become eligible for cache
-/// budget eviction. Holding a token does not retain the demand.
+/// Clones share one demand identity. The source coalesces physical Page pins
+/// across every live demand for the same Representation, so dropping the final
+/// clone releases its logical lease in O(1) unless it was also the final lease
+/// for that Representation. Holding a token does not retain the demand.
 #[derive(Clone)]
 pub struct MythGaussianStreamRepresentationDemand {
     inner: Arc<MythGaussianStreamRepresentationDemandInner>,
@@ -1419,8 +1420,113 @@ struct GaussianCodebookQ16TableCatalogEntry {
 #[derive(Debug)]
 struct LiveMgsRepresentationDemand {
     representation: GaussianRepresentationId,
-    pages: Arc<[GaussianStreamPageId]>,
     status: Arc<AtomicU8>,
+    pending_prev: Option<u64>,
+    pending_next: Option<u64>,
+    queued: bool,
+}
+
+#[derive(Debug)]
+struct MgsDemandSlot {
+    generation: u32,
+    demand: Option<LiveMgsRepresentationDemand>,
+}
+
+/// Dense generational storage for live demands.
+///
+/// Renderer validation is a per-frame operation. Keeping the opaque demand
+/// identity as `(generation, slot)` makes that lookup O(1) without hashing,
+/// while generation bumps keep tokens from a released lease fail-closed when
+/// its slot is reused.
+#[derive(Debug, Default)]
+struct MgsDemandSlots {
+    slots: Vec<MgsDemandSlot>,
+    free: Vec<u32>,
+    live: usize,
+}
+
+impl MgsDemandSlots {
+    fn insert(&mut self, demand: LiveMgsRepresentationDemand) -> Result<u64> {
+        let (slot_index, generation) = if let Some(slot_index) = self.free.pop() {
+            let slot = &mut self.slots[slot_index as usize];
+            debug_assert!(slot.demand.is_none());
+            slot.generation = slot
+                .generation
+                .checked_add(1)
+                .expect("exhausted MGS demand slots must not be recycled");
+            slot.demand = Some(demand);
+            (slot_index, slot.generation)
+        } else {
+            let slot_index = u32::try_from(self.slots.len())
+                .map_err(|_| invalid_mgs("MGS live demand slot capacity exhausted"))?;
+            let generation = 1;
+            self.slots.push(MgsDemandSlot {
+                generation,
+                demand: Some(demand),
+            });
+            (slot_index, generation)
+        };
+        self.live = self
+            .live
+            .checked_add(1)
+            .expect("MGS live demand count overflowed usize");
+        Ok((u64::from(generation) << 32) | u64::from(slot_index))
+    }
+
+    fn get(&self, demand_id: u64) -> Option<&LiveMgsRepresentationDemand> {
+        let (slot_index, generation) = Self::decode(demand_id);
+        let slot = self.slots.get(slot_index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.demand.as_ref()
+    }
+
+    fn get_mut(&mut self, demand_id: u64) -> Option<&mut LiveMgsRepresentationDemand> {
+        let (slot_index, generation) = Self::decode(demand_id);
+        let slot = self.slots.get_mut(slot_index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.demand.as_mut()
+    }
+
+    fn remove(&mut self, demand_id: u64) -> Option<LiveMgsRepresentationDemand> {
+        let (slot_index, generation) = Self::decode(demand_id);
+        let slot = self.slots.get_mut(slot_index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let demand = slot.demand.take()?;
+        self.live = self
+            .live
+            .checked_sub(1)
+            .expect("MGS live demand count underflowed usize");
+        if slot.generation != u32::MAX {
+            self.free.push(
+                u32::try_from(slot_index).expect("MGS demand slot index must originate from u32"),
+            );
+        }
+        Some(demand)
+    }
+
+    fn len(&self) -> usize {
+        self.live
+    }
+
+    fn values(&self) -> impl Iterator<Item = &LiveMgsRepresentationDemand> {
+        self.slots.iter().filter_map(|slot| slot.demand.as_ref())
+    }
+
+    fn decode(demand_id: u64) -> (usize, u32) {
+        (demand_id as u32 as usize, (demand_id >> 32) as u32)
+    }
+}
+
+#[derive(Debug)]
+struct MgsRepresentationRuntimeSnapshot {
+    pages: Arc<[GaussianStreamPageId]>,
+    page_keys: Arc<[GaussianSourcePageKey]>,
 }
 
 #[derive(Debug)]
@@ -1430,19 +1536,23 @@ struct CachedMgsStructuralSnapshot {
     pages: Arc<[MythGaussianStreamPageSnapshot]>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct MgsSourceState {
-    demand_clock: u64,
     cache_revision: u64,
-    bootstrap_pages: HashSet<GaussianStreamPageId>,
-    live_demands: HashMap<u64, LiveMgsRepresentationDemand>,
-    page_pin_counts: HashMap<GaussianStreamPageId, usize>,
+    bootstrap_pages: Vec<bool>,
+    live_demands: MgsDemandSlots,
+    representation_pin_counts: Vec<u32>,
+    page_pin_counts: Vec<u32>,
+    queued_demands: u32,
+    cpu_ready_demands: u32,
+    failed_demands: u32,
     pages: HashMap<GaussianStreamPageId, CachedMgsPage>,
     resident_tables: HashMap<u64, ResidentMgsTable>,
     myth_tables: HashMap<GaussianSharedTableId, Weak<GaussianShTable>>,
     codebook_q16_tables: HashMap<GaussianSharedTableId, GaussianCodebookQ16TableCatalogEntry>,
     cache_bytes: u64,
-    pending: VecDeque<u64>,
+    pending_head: Option<u64>,
+    pending_tail: Option<u64>,
     in_flight: Option<u64>,
     worker_running: bool,
     published_source_identity: Option<u64>,
@@ -1450,6 +1560,30 @@ struct MgsSourceState {
 }
 
 impl MgsSourceState {
+    fn new(page_count: usize, representation_count: usize) -> Self {
+        Self {
+            cache_revision: 0,
+            bootstrap_pages: vec![false; page_count],
+            live_demands: MgsDemandSlots::default(),
+            representation_pin_counts: vec![0; representation_count],
+            page_pin_counts: vec![0; page_count],
+            queued_demands: 0,
+            cpu_ready_demands: 0,
+            failed_demands: 0,
+            pages: HashMap::new(),
+            resident_tables: HashMap::new(),
+            myth_tables: HashMap::new(),
+            codebook_q16_tables: HashMap::new(),
+            cache_bytes: 0,
+            pending_head: None,
+            pending_tail: None,
+            in_flight: None,
+            worker_running: false,
+            published_source_identity: None,
+            cached_structural_snapshot: None,
+        }
+    }
+
     fn invalidate_structural_snapshot(&mut self) {
         self.cache_revision = self.cache_revision.saturating_add(1);
         // Explicit invalidation remains correct after the public revision
@@ -1468,6 +1602,7 @@ pub(crate) struct MgsSource {
     manifest: Arc<GaussianStream>,
     transport: MgsTransport,
     always_resident: Arc<[GaussianRepresentationId]>,
+    representation_runtime: Arc<[MgsRepresentationRuntimeSnapshot]>,
     state: Mutex<MgsSourceState>,
     operation: AsyncMutex<()>,
     stats: Arc<MgsStatsCounters>,
@@ -1543,11 +1678,49 @@ impl MgsSource {
             })
             .collect::<Vec<_>>()
             .into();
+        let representation_runtime = manifest
+            .representations()
+            .iter()
+            .enumerate()
+            .map(|(representation_index, representation)| {
+                let mut pages = representation
+                    .spans()
+                    .iter()
+                    .map(|span_id| {
+                        manifest
+                            .span(*span_id)
+                            .map(myth_gaussian::stream::GaussianStreamSpan::page)
+                            .ok_or_else(|| {
+                                invalid_mgs(format!(
+                                    "Representation {representation_index} references absent Span {}",
+                                    span_id.index()
+                                ))
+                            })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                pages.sort_unstable();
+                pages.dedup();
+                let pages: Arc<[GaussianStreamPageId]> = pages.into();
+                let page_keys = pages
+                    .iter()
+                    .map(|page| {
+                        GaussianSourcePageKey::streamed(u64::from(page.index()))
+                            .expect("validated MGS Page identity must fit a streamed GPU key")
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+                Ok(MgsRepresentationRuntimeSnapshot { pages, page_keys })
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into();
+        let page_count = manifest.pages().len();
+        let representation_count = manifest.representations().len();
         Ok(Arc::new(Self {
             manifest: Arc::new(manifest),
             transport,
             always_resident,
-            state: Mutex::new(MgsSourceState::default()),
+            representation_runtime,
+            state: Mutex::new(MgsSourceState::new(page_count, representation_count)),
             operation: AsyncMutex::new(()),
             stats,
             access_clock,
@@ -1575,7 +1748,9 @@ impl MgsSource {
         )
         .map_err(|error| invalid_mgs(format!("MGS streaming metadata: {error}")))?;
         let mut state = self.state.lock();
-        state.bootstrap_pages = active_pages.into_iter().collect();
+        for page in active_pages {
+            state.bootstrap_pages[page.index() as usize] = true;
+        }
         state.published_source_identity = Some(metadata.source_identity());
         Ok(metadata)
     }
@@ -1586,24 +1761,17 @@ impl MgsSource {
         handle: GaussianAssetHandle,
         representation: GaussianRepresentationId,
     ) -> Result<(MythGaussianStreamRepresentationDemand, bool)> {
-        if self.manifest.representation(representation).is_none() {
-            return Err(invalid_mgs(format!(
-                "demand references absent Representation {}",
-                representation.index()
-            )));
-        }
-        let mut pages = self.selected_page_ids(&[representation])?;
-        pages.sort_unstable();
-        pages.dedup();
-        let pages: Arc<[GaussianStreamPageId]> = pages.into();
-        let page_keys: Arc<[GaussianSourcePageKey]> = pages
-            .iter()
-            .map(|page| {
-                GaussianSourcePageKey::streamed(u64::from(page.index()))
-                    .expect("validated MGS Page identity must fit a streamed GPU key")
-            })
-            .collect::<Vec<_>>()
-            .into();
+        let runtime = self
+            .representation_runtime
+            .get(representation.index() as usize)
+            .ok_or_else(|| {
+                invalid_mgs(format!(
+                    "demand references absent Representation {}",
+                    representation.index()
+                ))
+            })?;
+        let pages = Arc::clone(&runtime.pages);
+        let page_keys = Arc::clone(&runtime.page_keys);
         let status = Arc::new(AtomicU8::new(MythGaussianStreamDemandState::Pending as u8));
 
         let (source_identity, demand_id, start_worker) = {
@@ -1611,27 +1779,42 @@ impl MgsSource {
             let source_identity = state
                 .published_source_identity
                 .ok_or_else(|| invalid_mgs("MGS source has not been published"))?;
-            state.demand_clock = state
-                .demand_clock
+            let pending_prev = state.pending_tail;
+            let demand_id = state.live_demands.insert(LiveMgsRepresentationDemand {
+                representation,
+                status: Arc::clone(&status),
+                pending_prev,
+                pending_next: None,
+                queued: true,
+            })?;
+            let representation_pin_count =
+                &mut state.representation_pin_counts[representation.index() as usize];
+            let first_representation_pin = *representation_pin_count == 0;
+            *representation_pin_count = representation_pin_count
                 .checked_add(1)
-                .ok_or_else(|| invalid_mgs("MGS demand identity clock exhausted"))?;
-            let demand_id = state.demand_clock;
-            for page in pages.iter().copied() {
-                let pin_count = state.page_pin_counts.entry(page).or_default();
-                *pin_count = pin_count
-                    .checked_add(1)
-                    .expect("MGS Page demand pin count overflowed usize");
+                .expect("MGS Representation demand pin count overflowed u32");
+            if first_representation_pin {
+                for page in pages.iter().copied() {
+                    let pin_count = &mut state.page_pin_counts[page.index() as usize];
+                    *pin_count = pin_count
+                        .checked_add(1)
+                        .expect("MGS Page demand pin count overflowed u32");
+                }
             }
-            let replaced = state.live_demands.insert(
-                demand_id,
-                LiveMgsRepresentationDemand {
-                    representation,
-                    pages: Arc::clone(&pages),
-                    status: Arc::clone(&status),
-                },
-            );
-            debug_assert!(replaced.is_none());
-            state.pending.push_back(demand_id);
+            if let Some(previous_tail) = pending_prev {
+                state
+                    .live_demands
+                    .get_mut(previous_tail)
+                    .expect("MGS pending queue tail must remain live")
+                    .pending_next = Some(demand_id);
+            } else {
+                state.pending_head = Some(demand_id);
+            }
+            state.pending_tail = Some(demand_id);
+            state.queued_demands = state
+                .queued_demands
+                .checked_add(1)
+                .expect("MGS queued demand count overflowed u32");
             let start_worker = !std::mem::replace(&mut state.worker_running, true);
             (source_identity, demand_id, start_worker)
         };
@@ -1659,26 +1842,74 @@ impl MgsSource {
         if state.published_source_identity != Some(source_identity) {
             return false;
         }
-        let Some(demand) = state.live_demands.remove(&demand_id) else {
+        let Some(demand) = state.live_demands.remove(demand_id) else {
             return false;
         };
-        state.pending.retain(|pending| *pending != demand_id);
-        for page in demand.pages.iter() {
-            let remove = {
-                let pin_count = state
-                    .page_pin_counts
-                    .get_mut(page)
-                    .expect("live MGS demand Page must retain a pin count");
-                *pin_count = pin_count
+        if demand.queued {
+            if let Some(previous) = demand.pending_prev {
+                state
+                    .live_demands
+                    .get_mut(previous)
+                    .expect("queued MGS demand predecessor must remain live")
+                    .pending_next = demand.pending_next;
+            } else {
+                debug_assert_eq!(state.pending_head, Some(demand_id));
+                state.pending_head = demand.pending_next;
+            }
+            if let Some(next) = demand.pending_next {
+                state
+                    .live_demands
+                    .get_mut(next)
+                    .expect("queued MGS demand successor must remain live")
+                    .pending_prev = demand.pending_prev;
+            } else {
+                debug_assert_eq!(state.pending_tail, Some(demand_id));
+                state.pending_tail = demand.pending_prev;
+            }
+            state.queued_demands = state
+                .queued_demands
+                .checked_sub(1)
+                .expect("MGS queued demand count underflowed u32");
+        }
+        match MythGaussianStreamDemandState::from_u8(demand.status.load(Ordering::Acquire)) {
+            MythGaussianStreamDemandState::Pending => {}
+            MythGaussianStreamDemandState::CpuReady => {
+                state.cpu_ready_demands = state
+                    .cpu_ready_demands
                     .checked_sub(1)
-                    .expect("MGS Page demand pin count underflowed usize");
-                *pin_count == 0
-            };
-            if remove {
-                state.page_pin_counts.remove(page);
+                    .expect("MGS CPU-ready demand count underflowed u32");
+            }
+            MythGaussianStreamDemandState::Failed => {
+                state.failed_demands = state
+                    .failed_demands
+                    .checked_sub(1)
+                    .expect("MGS failed demand count underflowed u32");
             }
         }
-        true
+        let representation_pin_count =
+            &mut state.representation_pin_counts[demand.representation.index() as usize];
+        *representation_pin_count = representation_pin_count
+            .checked_sub(1)
+            .expect("MGS Representation demand pin count underflowed u32");
+        if *representation_pin_count != 0 {
+            return false;
+        }
+        let mut made_page_evictable = false;
+        let pages = &self.representation_runtime[demand.representation.index() as usize].pages;
+        for page in pages.iter().copied() {
+            let page_index = page.index() as usize;
+            let became_unpinned = {
+                let pin_count = &mut state.page_pin_counts[page_index];
+                *pin_count = pin_count
+                    .checked_sub(1)
+                    .expect("MGS Page demand pin count underflowed u32");
+                *pin_count == 0
+            };
+            made_page_evictable |= became_unpinned
+                && !state.bootstrap_pages[page_index]
+                && state.pages.contains_key(&page);
+        }
+        made_page_evictable
     }
 
     fn validate_demands(
@@ -1693,7 +1924,7 @@ impl MgsSource {
             return;
         }
         for (token, valid) in tokens.iter().zip(valid.iter_mut()) {
-            let Some(demand) = state.live_demands.get(&token.demand_id) else {
+            let Some(demand) = state.live_demands.get(token.demand_id) else {
                 continue;
             };
             *valid = demand.status.load(Ordering::Acquire)
@@ -1704,13 +1935,13 @@ impl MgsSource {
                         .manifest
                         .representation(demand.representation)
                         .is_some()
-                        && demand.pages.iter().all(|page| {
-                            state.pages.contains_key(page)
-                                && state
-                                    .page_pin_counts
-                                    .get(page)
-                                    .is_some_and(|pins| *pins > 0)
-                        })),
+                        && self.representation_runtime[demand.representation.index() as usize]
+                            .pages
+                            .iter()
+                            .all(|page| {
+                                state.pages.contains_key(page)
+                                    && state.page_pin_counts[page.index() as usize] > 0
+                            })),
                 "CPU-ready MGS demand lost its pinned Page closure"
             );
         }
@@ -1718,37 +1949,65 @@ impl MgsSource {
 
     fn take_pending_or_stop(&self) -> Option<u64> {
         let mut state = self.state.lock();
-        while let Some(demand_id) = state.pending.pop_front() {
-            if state.live_demands.contains_key(&demand_id) {
-                state.in_flight = Some(demand_id);
-                return Some(demand_id);
-            }
+        let Some(demand_id) = state.pending_head else {
+            state.in_flight = None;
+            state.worker_running = false;
+            return None;
+        };
+        let next = {
+            let demand = state
+                .live_demands
+                .get_mut(demand_id)
+                .expect("MGS pending queue head must remain live");
+            debug_assert!(demand.queued);
+            debug_assert!(demand.pending_prev.is_none());
+            demand.queued = false;
+            demand.pending_prev = None;
+            demand.pending_next.take()
+        };
+        state.pending_head = next;
+        if let Some(next) = next {
+            state
+                .live_demands
+                .get_mut(next)
+                .expect("MGS pending queue successor must remain live")
+                .pending_prev = None;
+        } else {
+            state.pending_tail = None;
         }
-        state.in_flight = None;
-        state.worker_running = false;
-        None
+        state.queued_demands = state
+            .queued_demands
+            .checked_sub(1)
+            .expect("MGS queued demand count underflowed u32");
+        state.in_flight = Some(demand_id);
+        Some(demand_id)
     }
 
     async fn activate_registered_demand(&self, demand_id: u64) -> Result<()> {
         let _operation = self.operation.lock().await;
         let pages = {
             let state = self.state.lock();
-            let Some(demand) = state.live_demands.get(&demand_id) else {
+            let Some(demand) = state.live_demands.get(demand_id) else {
                 return Ok(());
             };
-            Arc::clone(&demand.pages)
+            Arc::clone(&self.representation_runtime[demand.representation.index() as usize].pages)
         };
         for page_id in pages.iter().copied() {
-            if !self.state.lock().live_demands.contains_key(&demand_id) {
-                return Ok(());
-            }
             let tick = next_access_tick(&self.access_clock);
-            {
+            let needs_decode = {
                 let mut state = self.state.lock();
+                if state.live_demands.get(demand_id).is_none() {
+                    return Ok(());
+                }
                 if let Some(page) = state.pages.get_mut(&page_id) {
                     page.last_used = tick;
-                    continue;
+                    false
+                } else {
+                    true
                 }
+            };
+            if !needs_decode {
+                continue;
             }
             let decoded = self.decode_page(page_id).await?;
             self.insert_decoded_page(page_id, decoded);
@@ -1761,14 +2020,15 @@ impl MgsSource {
         if state.in_flight == Some(demand_id) {
             state.in_flight = None;
         }
-        let Some(demand) = state.live_demands.get(&demand_id) else {
+        let Some(demand) = state.live_demands.get(demand_id) else {
             return;
         };
-        let cpu_ready = succeeded
-            && demand
-                .pages
-                .iter()
-                .all(|page| state.pages.contains_key(page));
+        let pages = &self.representation_runtime[demand.representation.index() as usize].pages;
+        debug_assert!(
+            !succeeded || pages.iter().all(|page| state.pages.contains_key(page)),
+            "successful MGS demand activation must populate its complete Page closure"
+        );
+        let cpu_ready = succeeded;
         demand.status.store(
             if cpu_ready {
                 MythGaussianStreamDemandState::CpuReady
@@ -1777,6 +2037,17 @@ impl MgsSource {
             } as u8,
             Ordering::Release,
         );
+        if cpu_ready {
+            state.cpu_ready_demands = state
+                .cpu_ready_demands
+                .checked_add(1)
+                .expect("MGS CPU-ready demand count overflowed u32");
+        } else {
+            state.failed_demands = state
+                .failed_demands
+                .checked_add(1)
+                .expect("MGS failed demand count overflowed u32");
+        }
     }
 
     fn full_detail_representations(&self) -> Vec<GaussianRepresentationId> {
@@ -2498,10 +2769,15 @@ impl MgsSource {
     }
 
     fn page_is_protected(state: &MgsSourceState, id: GaussianStreamPageId) -> bool {
-        state.bootstrap_pages.contains(&id)
+        let page_index = id.index() as usize;
+        state
+            .bootstrap_pages
+            .get(page_index)
+            .copied()
+            .unwrap_or(false)
             || state
                 .page_pin_counts
-                .get(&id)
+                .get(page_index)
                 .is_some_and(|count| *count != 0)
     }
 
@@ -2616,32 +2892,13 @@ impl MgsSource {
             .expect("published MGS snapshot must retain its source identity");
         let live_demands =
             u32::try_from(state.live_demands.len()).expect("MGS live demand count exceeds u32");
-        let queued_demands =
-            u32::try_from(state.pending.len()).expect("MGS queued demand count exceeds u32");
         let in_flight_demands = u32::from(state.in_flight.is_some());
-        let mut cpu_ready_demands = 0_u32;
-        let mut failed_demands = 0_u32;
-        for demand in state.live_demands.values() {
-            match MythGaussianStreamDemandState::from_u8(demand.status.load(Ordering::Acquire)) {
-                MythGaussianStreamDemandState::Pending => {}
-                MythGaussianStreamDemandState::CpuReady => {
-                    cpu_ready_demands = cpu_ready_demands
-                        .checked_add(1)
-                        .expect("MGS CPU-ready demand count exceeds u32");
-                }
-                MythGaussianStreamDemandState::Failed => {
-                    failed_demands = failed_demands
-                        .checked_add(1)
-                        .expect("MGS failed demand count exceeds u32");
-                }
-            }
-        }
         let work = MythGaussianStreamWorkState {
             live: live_demands,
-            queued: queued_demands,
+            queued: state.queued_demands,
             in_flight: in_flight_demands,
-            cpu_ready: cpu_ready_demands,
-            failed: failed_demands,
+            cpu_ready: state.cpu_ready_demands,
+            failed: state.failed_demands,
         };
         if state
             .cached_structural_snapshot
@@ -2697,6 +2954,7 @@ pub(crate) struct MythGaussianStreamManager {
     sources: RwLock<HashMap<GaussianAssetHandle, Arc<MgsSource>>>,
     policy: Arc<RwLock<MythGaussianStreamCachePolicy>>,
     access_clock: Arc<AtomicU64>,
+    cache_budget_enforcement: Mutex<()>,
     observed_storage_epoch: AtomicU64,
     #[cfg(test)]
     eviction_candidate_scans: AtomicU64,
@@ -2708,6 +2966,7 @@ impl Default for MythGaussianStreamManager {
             sources: RwLock::new(HashMap::new()),
             policy: Arc::new(RwLock::new(MythGaussianStreamCachePolicy::default())),
             access_clock: Arc::new(AtomicU64::new(0)),
+            cache_budget_enforcement: Mutex::new(()),
             observed_storage_epoch: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             eviction_candidate_scans: AtomicU64::new(0),
@@ -2858,9 +3117,17 @@ impl MythGaussianStreamManager {
         valid
     }
 
-    #[cfg(test)]
     pub(crate) fn validate_demand(&self, token: MythGaussianStreamDemandToken) -> bool {
-        self.validate_demands(std::slice::from_ref(&token))[0]
+        let mut valid = false;
+        let sources = self.sources.read();
+        if let Some(source) = sources.get(&token.handle) {
+            source.validate_demands(
+                token.source_identity,
+                std::slice::from_ref(&token),
+                std::slice::from_mut(&mut valid),
+            );
+        }
+        valid
     }
 
     pub(crate) async fn run_queued_demands(&self, source: Arc<MgsSource>) {
@@ -2900,6 +3167,18 @@ impl MythGaussianStreamManager {
         // counters before their owning operation requests enforcement. Keep
         // the overwhelmingly common budget-fit path allocation-free; the
         // eviction path below revalidates bytes while collecting candidates.
+        let resident_bytes = self.sources.read().values().fold(0_u64, |total, source| {
+            total.saturating_add(source.resident_cache_bytes())
+        });
+        if resident_bytes <= budget {
+            return (0, 0);
+        }
+
+        // Multiple demand workers can finish concurrently. Serialize only the
+        // over-budget slow path so they cannot all evict from stale residency
+        // snapshots and overshoot the target. Recheck after acquiring the
+        // guard because another worker may already have restored the budget.
+        let _enforcement = self.cache_budget_enforcement.lock();
         let resident_bytes = self.sources.read().values().fold(0_u64, |total, source| {
             total.saturating_add(source.resident_cache_bytes())
         });
@@ -5050,6 +5329,8 @@ mod tests {
             assert_ne!(first.token(), second.token());
             assert_eq!(first.pages(), &[GaussianStreamPageId::new(1)]);
             assert_eq!(second.pages(), first.pages());
+            assert!(Arc::ptr_eq(&first.inner.pages, &second.inner.pages));
+            assert!(Arc::ptr_eq(&first.inner.page_keys, &second.inner.page_keys));
             assert_eq!(first.state(), MythGaussianStreamDemandState::Pending);
             assert!(!manager.validate_demand(first.token()));
 
@@ -5071,15 +5352,9 @@ mod tests {
             assert_eq!(ready.in_flight_demands(), 0);
             assert!(ready.is_settled());
             assert_eq!(ready.stats().decoded_pages, 2);
-            assert_eq!(
-                source
-                    .state
-                    .lock()
-                    .page_pin_counts
-                    .get(&GaussianStreamPageId::new(1))
-                    .copied(),
-                Some(2)
-            );
+            let state = source.state.lock();
+            assert_eq!(state.representation_pin_counts[1], 2);
+            assert_eq!(state.page_pin_counts[1], 1);
         });
         fs::remove_dir_all(root).unwrap();
     }
@@ -5111,50 +5386,27 @@ mod tests {
             assert!(second_worker.is_none());
             manager.run_queued_demands(worker_source.unwrap()).await;
             manager.set_policy(MythGaussianStreamCachePolicy::new(36));
-            assert_eq!(
-                source
-                    .state
-                    .lock()
-                    .page_pin_counts
-                    .get(&GaussianStreamPageId::new(1))
-                    .copied(),
-                Some(2)
-            );
+            assert_eq!(source.state.lock().page_pin_counts[1], 1);
             drop(first);
             assert_eq!(source.state.lock().live_demands.len(), 2);
             drop(first_clone);
-            assert!(
-                manager
-                    .snapshot(handle)
-                    .unwrap()
-                    .page(GaussianStreamPageId::new(1))
-                    .is_some()
-            );
-            assert_eq!(
-                source
-                    .state
-                    .lock()
-                    .page_pin_counts
-                    .get(&GaussianStreamPageId::new(1))
-                    .copied(),
-                Some(1)
-            );
+            let one_live = manager.snapshot(handle).unwrap();
+            assert_eq!(one_live.live_demands(), 1);
+            assert_eq!(one_live.cpu_ready_demands(), 1);
+            assert!(one_live.page(GaussianStreamPageId::new(1)).is_some());
+            assert_eq!(source.state.lock().page_pin_counts[1], 1);
 
             let token = second.token();
             drop(second);
             assert!(!manager.validate_demand(token));
             let released = manager.snapshot(handle).unwrap();
             assert_eq!(released.live_demands(), 0);
+            assert_eq!(released.cpu_ready_demands(), 0);
+            assert_eq!(released.failed_demands(), 0);
             assert!(released.page(GaussianStreamPageId::new(1)).is_none());
             assert_eq!(released.stats().decoded_cache_bytes, 36);
             assert_eq!(released.stats().evictions, 1);
-            assert!(
-                !source
-                    .state
-                    .lock()
-                    .page_pin_counts
-                    .contains_key(&GaussianStreamPageId::new(1))
-            );
+            assert_eq!(source.state.lock().page_pin_counts[1], 0);
         });
         fs::remove_dir_all(root).unwrap();
     }
@@ -5190,7 +5442,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_pending_demand_removes_queue_and_pins_before_worker_runs() {
+    fn dropping_a_pending_demand_updates_queue_and_pins_without_a_queue_scan() {
         let fixture = adaptive_fixture();
         let root = test_directory();
         let loose = write_loose(&root, &fixture);
@@ -5216,7 +5468,15 @@ mod tests {
             assert_eq!(dropped.queued_demands(), 0);
             assert!(dropped.is_settled());
             assert!(!manager.validate_demand(token));
-            assert!(source.state.lock().page_pin_counts.is_empty());
+            assert!(source.state.lock().pending_head.is_none());
+            assert!(
+                source
+                    .state
+                    .lock()
+                    .page_pin_counts
+                    .iter()
+                    .all(|pins| *pins == 0)
+            );
 
             manager.run_queued_demands(worker_source.unwrap()).await;
             let stopped = manager.snapshot(handle).unwrap();
@@ -5224,6 +5484,161 @@ mod tests {
             assert!(stopped.page(GaussianStreamPageId::new(1)).is_none());
         });
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recycled_demand_slot_rejects_the_previous_generation_token() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = Arc::new(MythGaussianStreamManager::default());
+            let source_path = loose.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, _) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            let handle = GaussianAssetHandle::default();
+            manager.insert(handle, source);
+
+            let (first, worker_source) = manager
+                .request_representation(handle, GaussianRepresentationId::new(1))
+                .unwrap();
+            let stale = first.token();
+            drop(first);
+            let (replacement, second_worker) = manager
+                .request_representation(handle, GaussianRepresentationId::new(1))
+                .unwrap();
+            let replacement_token = replacement.token();
+
+            assert!(second_worker.is_none());
+            assert_eq!(stale.demand_id as u32, replacement_token.demand_id as u32);
+            assert_ne!(stale.demand_id, replacement_token.demand_id);
+            assert!(!manager.validate_demand(stale));
+            assert!(!manager.validate_demand(replacement_token));
+
+            manager.run_queued_demands(worker_source.unwrap()).await;
+            assert!(!manager.validate_demand(stale));
+            assert!(manager.validate_demand(replacement_token));
+            let settled = manager.snapshot(handle).unwrap();
+            assert_eq!(settled.live_demands(), 1);
+            assert_eq!(settled.queued_demands(), 0);
+            assert_eq!(settled.cpu_ready_demands(), 1);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pending_queue_unlinks_head_and_middle_in_constant_time() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = Arc::new(MythGaussianStreamManager::default());
+            let source_path = loose.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, _) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            let handle = GaussianAssetHandle::default();
+            manager.insert(handle, Arc::clone(&source));
+
+            let (first, worker_source) = manager
+                .request_representation(handle, GaussianRepresentationId::new(1))
+                .unwrap();
+            let (middle, middle_worker) = manager
+                .request_representation(handle, GaussianRepresentationId::new(1))
+                .unwrap();
+            let (last, last_worker) = manager
+                .request_representation(handle, GaussianRepresentationId::new(1))
+                .unwrap();
+            assert!(middle_worker.is_none());
+            assert!(last_worker.is_none());
+            let first_token = first.token();
+            let middle_token = middle.token();
+            let last_token = last.token();
+
+            drop(middle);
+            {
+                let state = source.state.lock();
+                assert_eq!(state.queued_demands, 2);
+                assert_eq!(state.pending_head, Some(first_token.demand_id));
+                assert_eq!(state.pending_tail, Some(last_token.demand_id));
+                assert_eq!(
+                    state
+                        .live_demands
+                        .get(first_token.demand_id)
+                        .unwrap()
+                        .pending_next,
+                    Some(last_token.demand_id)
+                );
+                assert_eq!(
+                    state
+                        .live_demands
+                        .get(last_token.demand_id)
+                        .unwrap()
+                        .pending_prev,
+                    Some(first_token.demand_id)
+                );
+            }
+            drop(first);
+            {
+                let state = source.state.lock();
+                assert_eq!(state.queued_demands, 1);
+                assert_eq!(state.pending_head, Some(last_token.demand_id));
+                assert_eq!(state.pending_tail, Some(last_token.demand_id));
+            }
+            assert!(!manager.validate_demand(first_token));
+            assert!(!manager.validate_demand(middle_token));
+
+            manager.run_queued_demands(worker_source.unwrap()).await;
+            assert!(manager.validate_demand(last_token));
+            let settled = manager.snapshot(handle).unwrap();
+            assert_eq!(settled.live_demands(), 1);
+            assert_eq!(settled.queued_demands(), 0);
+            assert_eq!(settled.cpu_ready_demands(), 1);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn demand_slots_remain_bounded_under_long_churn_and_retire_at_generation_exhaustion() {
+        let status = Arc::new(AtomicU8::new(MythGaussianStreamDemandState::Pending as u8));
+        let new_demand = || LiveMgsRepresentationDemand {
+            representation: GaussianRepresentationId::new(0),
+            status: Arc::clone(&status),
+            pending_prev: None,
+            pending_next: None,
+            queued: false,
+        };
+        let mut slots = MgsDemandSlots::default();
+        let mut oldest = None;
+        for iteration in 0..100_000 {
+            let demand_id = slots.insert(new_demand()).unwrap();
+            oldest.get_or_insert(demand_id);
+            assert!(slots.get(demand_id).is_some());
+            assert!(slots.remove(demand_id).is_some());
+            assert_eq!(slots.len(), 0, "iteration {iteration}");
+        }
+        assert_eq!(slots.slots.len(), 1);
+        assert_eq!(slots.free, vec![0]);
+        assert!(slots.get(oldest.unwrap()).is_none());
+
+        slots.slots[0].generation = u32::MAX - 1;
+        let final_generation = slots.insert(new_demand()).unwrap();
+        assert_eq!((final_generation >> 32) as u32, u32::MAX);
+        assert!(slots.remove(final_generation).is_some());
+        assert!(slots.free.is_empty(), "exhausted slots must be retired");
+
+        let replacement = slots.insert(new_demand()).unwrap();
+        assert_eq!(replacement as u32, 1);
+        assert_eq!(slots.slots.len(), 2);
+        assert!(slots.get(final_generation).is_none());
+        assert!(slots.get(replacement).is_some());
     }
 
     #[test]
@@ -5256,16 +5671,9 @@ mod tests {
             let (old_pending, abandoned_worker) = manager
                 .request_representation(handle, GaussianRepresentationId::new(1))
                 .unwrap();
-            assert_eq!(old_source.state.lock().pending.len(), 1);
-            assert_eq!(
-                old_source
-                    .state
-                    .lock()
-                    .page_pin_counts
-                    .get(&GaussianStreamPageId::new(1))
-                    .copied(),
-                Some(2)
-            );
+            assert!(old_source.state.lock().pending_head.is_some());
+            assert_eq!(old_source.state.lock().queued_demands, 1);
+            assert_eq!(old_source.state.lock().page_pin_counts[1], 1);
 
             let (new_source, new_metadata) = manager
                 .open_and_bootstrap_constrained(
@@ -5283,18 +5691,11 @@ mod tests {
             manager.insert(handle, new_source);
             assert!(!manager.validate_demand(old_token));
             drop(old_pending);
-            assert!(old_source.state.lock().pending.is_empty());
+            assert_eq!(old_source.state.lock().queued_demands, 0);
             assert_eq!(old_source.state.lock().live_demands.len(), 1);
-            assert_eq!(
-                old_source
-                    .state
-                    .lock()
-                    .page_pin_counts
-                    .get(&GaussianStreamPageId::new(1))
-                    .copied(),
-                Some(1)
-            );
+            assert_eq!(old_source.state.lock().page_pin_counts[1], 1);
             manager.run_queued_demands(abandoned_worker.unwrap()).await;
+            assert!(old_source.state.lock().pending_head.is_none());
 
             let (new_demand, new_worker) = manager
                 .request_representation(handle, GaussianRepresentationId::new(1))
@@ -5340,6 +5741,10 @@ mod tests {
             assert!(!failed.has_pending_work());
             assert!(failed.is_settled());
             assert_eq!(failed.stats().hash_failures, 1);
+            drop(demand);
+            let released = manager.snapshot(handle).unwrap();
+            assert_eq!(released.live_demands(), 0);
+            assert_eq!(released.failed_demands(), 0);
         });
         fs::remove_dir_all(root).unwrap();
     }
