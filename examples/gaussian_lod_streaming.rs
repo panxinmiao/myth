@@ -31,6 +31,9 @@ use winit::event::WindowEvent;
 
 #[path = "support/gaussian_reveal_showcase.rs"]
 mod gaussian_reveal_showcase;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "support/gaussian_source_directory.rs"]
+mod gaussian_source_directory;
 #[path = "support/gaussian_streamed_framing.rs"]
 mod gaussian_streamed_framing;
 
@@ -45,13 +48,17 @@ use gaussian_reveal_showcase::{
     GRID_LAND_DURATION_SECONDS, HERO_CAMERA_DISTANCE_METERS, SHOWCASE_CAMERA_DIRECTION,
     compact_radius_progress, grid_delay_for_duration, grid_reveal_dimensions,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use gaussian_source_directory::{
+    GaussianDirectoryManifestKind, discover_gaussian_directory_manifest,
+};
 use gaussian_streamed_framing::{
     derive_myth_stream_showcase_frame, derive_streamed_showcase_frame,
 };
+use myth::gaussian::stream::GAUSSIAN_STREAM_FILE_SUFFIX;
 
 const AUTO_ORBIT_RADIANS_PER_SECOND: f32 = 0.055;
 const STREAM_STATS_REFRESH_SECONDS: f32 = 0.2;
-const MGS_LOOSE_FILE_SUFFIX: &str = ".myth-gaussian-stream.json";
 const SSOG_MANIFEST_FILENAME: &str = "lod-meta.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +133,7 @@ fn stream_source_kind(source: &str) -> Option<StreamSourceKind> {
     let packed_mgs = filename
         .rsplit_once('.')
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("mgs"));
-    if packed_mgs || filename.ends_with(MGS_LOOSE_FILE_SUFFIX) {
+    if packed_mgs || filename.ends_with(GAUSSIAN_STREAM_FILE_SUFFIX) {
         Some(StreamSourceKind::MythGaussianStream)
     } else if filename == SSOG_MANIFEST_FILENAME {
         Some(StreamSourceKind::StreamedSog)
@@ -139,9 +146,22 @@ fn stream_source_kind(source: &str) -> Option<StreamSourceKind> {
 fn normalize_native_source(
     requested: impl AsRef<Path>,
 ) -> Result<(PathBuf, StreamSourceKind), String> {
-    let mut path = requested.as_ref().to_path_buf();
+    let path = requested.as_ref().to_path_buf();
     if path.is_dir() {
-        path.push(SSOG_MANIFEST_FILENAME);
+        let manifest = discover_gaussian_directory_manifest(&path, true)?;
+        let kind = match manifest.kind {
+            GaussianDirectoryManifestKind::MythGaussianStream => {
+                StreamSourceKind::MythGaussianStream
+            }
+            GaussianDirectoryManifestKind::StreamedSog => StreamSourceKind::StreamedSog,
+            GaussianDirectoryManifestKind::ResidentSog => {
+                return Err(format!(
+                    "'{}' is a resident SOG directory; this example requires MGS or SSOG streaming",
+                    path.display()
+                ));
+            }
+        };
+        return Ok((manifest.path, kind));
     }
     let filename = path
         .file_name()
@@ -154,7 +174,7 @@ fn normalize_native_source(
         })?;
     let kind = stream_source_kind(filename).ok_or_else(|| {
         format!(
-            "'{}' is not a supported Gaussian stream; expected .mgs, .myth-gaussian-stream.json, an SSOG directory, or lod-meta.json",
+            "'{}' is not a supported Gaussian stream; expected .mgs, .myth-gaussian-stream.json, a loose MGS / SSOG directory, or lod-meta.json",
             path.display()
         )
     })?;
@@ -1766,7 +1786,7 @@ impl GaussianLodStreamingDemo {
                         if ui
                             .add_enabled(
                                 !source_busy,
-                                egui::Button::new("Open MGS / manifest…"),
+                                egui::Button::new("Open stream file…"),
                             )
                             .clicked()
                         {
@@ -1775,14 +1795,16 @@ impl GaussianLodStreamingDemo {
                         if ui
                             .add_enabled(
                                 !source_busy,
-                                egui::Button::new("Open SSOG folder…"),
+                                egui::Button::new("Open stream folder…"),
                             )
                             .clicked()
                         {
                             actions.source = SourceUiAction::OpenFolder;
                         }
                     });
-                    ui.small("A launch argument or MYTH_GAUSSIAN_ASSET remains optional.");
+                    ui.small(
+                        "Folders auto-detect one loose MGS or SSOG root manifest. A launch argument or MYTH_GAUSSIAN_ASSET remains optional.",
+                    );
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -2390,17 +2412,24 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn native_source_normalization_keeps_ssog_directory_compatibility() {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    fn native_source_normalization_discovers_loose_mgs_directories() {
+        let directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mgs-1.0-fc/loose");
         let (source, kind) = normalize_native_source(&directory).unwrap();
 
-        assert_eq!(kind, StreamSourceKind::StreamedSog);
-        assert_eq!(source, directory.join(SSOG_MANIFEST_FILENAME));
+        assert_eq!(kind, StreamSourceKind::MythGaussianStream);
+        assert_eq!(source, directory.join("scene.myth-gaussian-stream.json"));
         assert_eq!(
             normalize_native_source(directory.join("scene.mgs"))
                 .unwrap()
                 .1,
             StreamSourceKind::MythGaussianStream
+        );
+        assert_eq!(
+            normalize_native_source(directory.join(SSOG_MANIFEST_FILENAME))
+                .unwrap()
+                .1,
+            StreamSourceKind::StreamedSog
         );
     }
 

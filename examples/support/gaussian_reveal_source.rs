@@ -5,6 +5,11 @@ use std::io::Cursor;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::gaussian_source_directory::{
+    MGS_LOOSE_FILE_SUFFIX, discover_gaussian_directory_manifest,
+};
+
 use myth::prelude::AssetServer;
 use myth::{GaussianAssetHandle, SpzLoadOptions, SpzUntaggedSourceFrame};
 
@@ -141,18 +146,18 @@ pub fn source_filename(source: &str) -> &str {
 pub fn normalize_native_source(requested: impl AsRef<Path>) -> Result<PathBuf, String> {
     let path = requested.as_ref();
     if path.is_dir() {
-        let streamed = path.join("lod-meta.json");
-        if streamed.is_file() {
-            return Ok(streamed);
-        }
-        let resident = path.join("meta.json");
-        if resident.is_file() {
-            return Ok(resident);
-        }
-        return Err(format!(
-            "'{}' contains neither lod-meta.json nor meta.json",
-            path.display()
-        ));
+        return discover_gaussian_directory_manifest(path, true).map(|manifest| manifest.path);
+    }
+    let filename = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default();
+    let packed_mgs = path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mgs"));
+    if packed_mgs || filename.ends_with(MGS_LOOSE_FILE_SUFFIX) {
+        return Ok(path.to_path_buf());
     }
     GaussianFormat::from_path(path)
         .map(|_| path.to_path_buf())
@@ -184,5 +189,20 @@ mod tests {
         assert_eq!(GaussianFormat::from_name("scene/LOD-META.JSON"), None);
         assert_eq!(GaussianFormat::from_name("scene.json"), None);
         assert_eq!(GaussianFormat::from_name("ply"), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_normalization_accepts_packed_and_loose_mgs() {
+        let directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mgs-1.0-fc/loose");
+        assert_eq!(
+            normalize_native_source(&directory).unwrap(),
+            directory.join("scene.myth-gaussian-stream.json")
+        );
+        assert_eq!(
+            normalize_native_source(directory.join("scene.MGS")).unwrap(),
+            directory.join("scene.MGS")
+        );
     }
 }
