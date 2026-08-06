@@ -289,7 +289,7 @@ required-features = ["3dgs-npz", "3dgs-spz", "3dgs-sog", "3dgs-voxel"]
 
 [[example]]
 name = "gaussian_lod_streaming"
-required-features = ["3dgs-sog"]
+required-features = ["3dgs", "3dgs-sog"]
 
 [[example]]
 name = "gaussian_reveal_gallery"
