@@ -11,9 +11,13 @@
 use myth::prelude::*;
 use myth_dev_utils::FpsCounter;
 
+#[path = "support/gaussian_camera_framing.rs"]
+mod gaussian_camera_framing;
 #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
 #[path = "support/gaussian_quality.rs"]
 mod gaussian_quality;
+
+use gaussian_camera_framing::initial_gaussian_camera_offset;
 
 #[cfg(not(target_arch = "wasm32"))]
 use myth::assets::asset_source_for_log;
@@ -2920,8 +2924,8 @@ impl AppHandler for GaussianSplattingDemo {
                 .map(|asset| {
                     let source_center = asset.center();
                     let target = asset.source_to_render_local_point(source_center);
-                    let radius = asset.scene_extent().max(0.1);
-                    let camera_position = target + Vec3::new(0.0, radius * 0.15, radius * 2.8);
+                    let camera_position =
+                        target + initial_gaussian_camera_offset(asset.scene_extent());
                     (camera_position, target)
                 })
         });

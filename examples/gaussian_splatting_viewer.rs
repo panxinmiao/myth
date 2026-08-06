@@ -33,6 +33,11 @@ use winit::event::WindowEvent;
 #[cfg(target_arch = "wasm32")]
 use winit::platform::web::WindowExtWebSys;
 
+#[path = "support/gaussian_camera_framing.rs"]
+mod gaussian_camera_framing;
+
+use gaussian_camera_framing::initial_gaussian_camera_offset;
+
 const ASSET_PATH: &str = match option_env!("MYTH_ASSET_PATH") {
     Some(path) => path,
     None => "examples/assets/",
@@ -3132,8 +3137,7 @@ impl GaussianSplattingDemo {
             assets.gaussian_assets.remove(previous_cloud);
         }
         let target = asset.source_to_render_local_point(asset.center());
-        let radius = asset.scene_extent().max(0.1);
-        let camera_position = target + Vec3::new(0.0, radius * 0.15, radius * 2.8);
+        let camera_position = target + initial_gaussian_camera_offset(asset.scene_extent());
         if let Some(camera_node) = scene.active_camera {
             scene
                 .edit_node(camera_node)
@@ -3224,8 +3228,8 @@ impl GaussianSplattingDemo {
             visual_to_package.transform_point3(asset.source_to_render_local_point(asset.center()));
         let scale = Vec3::from_array(package.document().content().resource_to_package().scale())
             .max_element();
-        let radius = (asset.scene_extent() * scale).max(0.1);
-        let fallback_position = target + Vec3::new(0.0, radius * 0.15, radius * 2.8);
+        let scaled_radius = asset.scene_extent() * scale;
+        let fallback_position = target + initial_gaussian_camera_offset(scaled_radius);
         let default_view = package.document().default_view_id().and_then(|id| {
             package
                 .document()
