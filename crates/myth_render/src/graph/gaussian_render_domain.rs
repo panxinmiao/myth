@@ -1415,6 +1415,29 @@ mod tests {
         assert_eq!(warm_stats.requested_bytes, 20);
         assert_eq!(warm_stats.missing_pages, 0);
         assert_eq!(warm_stats.uploaded_pages, 0);
+
+        let union = domain.begin_attempt(4, 4.0);
+        union.observe_source(source, 1, 41);
+        assert!(matches!(
+            union.request_page(source, pages[2], 10),
+            GaussianPageRequest::UploadAllowed { .. }
+        ));
+        union
+            .publish_page(source, pages[2], 9, &[charge(73, 10)])
+            .unwrap();
+        assert_eq!(
+            union.request_pages_if_all_resident(
+                source,
+                &[(pages[0], 10), (pages[2], 10), (pages[0], 10)]
+            ),
+            Some(vec![7, 9, 7]),
+            "the warm batch must read one exact committed+pending union"
+        );
+        let union_stats = union.commit_submitted().unwrap();
+        assert_eq!(union_stats.requested_pages, 2);
+        assert_eq!(union_stats.requested_bytes, 20);
+        assert_eq!(union_stats.uploaded_pages, 1);
+        assert_eq!(union_stats.uploaded_bytes, 10);
     }
 
     #[cfg(feature = "3dgs-sog")]
