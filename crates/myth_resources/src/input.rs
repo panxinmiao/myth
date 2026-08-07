@@ -322,6 +322,19 @@ impl Input {
         self.release_all_inputs();
     }
 
+    /// Releases every held mouse button without changing keyboard, touch, or
+    /// focus state.
+    ///
+    /// An absolute cursor can leave a window and be released outside it
+    /// without the platform delivering a matching button event. Windowing
+    /// integrations use this narrower continuity boundary to prevent stuck
+    /// pointer gestures while preserving held movement keys. Repeated calls
+    /// are idempotent.
+    pub fn release_all_mouse_buttons(&mut self) {
+        self.just_pressed_mouse.clear();
+        self.just_released_mouse.extend(self.pressed_mouse.drain());
+    }
+
     /// Releases every held key, mouse button, and touch without changing focus.
     ///
     /// Platform capture APIs can end independently of window focus (for
@@ -330,9 +343,8 @@ impl Input {
     /// leaving movement or gesture state stuck.
     pub fn release_all_inputs(&mut self) {
         self.just_pressed_keys.clear();
-        self.just_pressed_mouse.clear();
         self.just_released_keys.extend(self.pressed_keys.drain());
-        self.just_released_mouse.extend(self.pressed_mouse.drain());
+        self.release_all_mouse_buttons();
         self.touches.clear();
         self.primary_touch_gesture = None;
         self.touch_tap = None;
@@ -344,6 +356,17 @@ impl Input {
 
     /// Injects a touch event (for mobile platforms)
     pub fn inject_touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32) {
+        // UI or another input layer may have consumed the corresponding Start
+        // while the terminal edge is still forwarded for continuity. Such an
+        // unknown End/Cancel owns no Myth gesture and must not release an
+        // unrelated physical mouse button through the touch compatibility
+        // path below.
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled)
+            && !self.touches.contains_key(&id)
+        {
+            return;
+        }
+
         let current_pos = Vec2::new(x, y);
         self.touch_mouse_changed_this_frame = true;
 
@@ -562,5 +585,71 @@ impl Input {
 impl Default for Input {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_continuity_boundary_preserves_keyboard_focus_and_motion() {
+        let mut input = Input::new();
+        input.inject_key(Key::W, ButtonState::Pressed);
+        input.inject_mouse_button(MouseButton::Left, ButtonState::Pressed);
+        input.inject_mouse_button(MouseButton::Right, ButtonState::Pressed);
+        input.inject_mouse_position(10.0, 20.0);
+        input.inject_mouse_position(16.0, 29.0);
+        input.inject_relative_mouse_motion(3.0, -4.0);
+        input.inject_scroll(1.0, 2.0);
+
+        let mouse_delta = input.mouse_delta();
+        let relative_delta = input.relative_mouse_delta();
+        let scroll_delta = input.scroll_delta();
+        input.release_all_mouse_buttons();
+
+        assert!(input.is_focused());
+        assert!(input.get_key(Key::W));
+        assert!(input.get_key_down(Key::W));
+        assert!(!input.get_key_up(Key::W));
+        for button in [MouseButton::Left, MouseButton::Right] {
+            assert!(!input.get_mouse_button(button));
+            assert!(!input.get_mouse_button_down(button));
+            assert!(input.get_mouse_button_up(button));
+        }
+        assert_eq!(input.mouse_delta(), mouse_delta);
+        assert_eq!(input.relative_mouse_delta(), relative_delta);
+        assert_eq!(input.scroll_delta(), scroll_delta);
+    }
+
+    #[test]
+    fn repeated_mouse_continuity_boundary_and_late_release_are_idempotent() {
+        let mut input = Input::new();
+        input.inject_mouse_button(MouseButton::Middle, ButtonState::Pressed);
+        input.release_all_mouse_buttons();
+        input.release_all_mouse_buttons();
+        input.inject_mouse_button(MouseButton::Middle, ButtonState::Released);
+
+        assert!(!input.get_mouse_button(MouseButton::Middle));
+        assert!(input.get_mouse_button_up(MouseButton::Middle));
+
+        input.start_frame();
+        input.release_all_mouse_buttons();
+        input.inject_mouse_button(MouseButton::Middle, ButtonState::Released);
+        assert!(!input.get_mouse_button_up(MouseButton::Middle));
+    }
+
+    #[test]
+    fn unknown_touch_terminal_does_not_release_a_physical_mouse_button() {
+        let mut input = Input::new();
+        input.inject_mouse_button(MouseButton::Right, ButtonState::Pressed);
+
+        input.inject_touch(99, TouchPhase::Ended, 12.0, 24.0);
+        input.inject_touch(100, TouchPhase::Cancelled, 12.0, 24.0);
+
+        assert!(input.get_mouse_button(MouseButton::Right));
+        assert!(!input.get_mouse_button_up(MouseButton::Right));
+        assert!(!input.touch_mouse_changed_this_frame());
+        assert!(input.touch_tap().is_none());
     }
 }

@@ -110,7 +110,13 @@ impl UiPass {
                     self.pointer_continuity.pointer_moved(position);
                 }
             }
-            WindowEvent::CursorLeft { .. } => self.pointer_continuity.pointer_left(),
+            WindowEvent::CursorLeft { .. } => {
+                // Winit does not guarantee that a release outside the native
+                // window (or browser canvas) is delivered back to this
+                // window. Treat leaving as an interaction-continuity boundary
+                // instead of leaving egui's drag state armed indefinitely.
+                self.cancel_pointer_input();
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(button) = translate_mouse_button(*button) {
                     let pressed = *state == ElementState::Pressed;

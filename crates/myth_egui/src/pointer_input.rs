@@ -34,12 +34,6 @@ impl PointerContinuity {
         self.pointer_in_window = true;
     }
 
-    /// The cursor leaving only ends hover. A drag remains active until a
-    /// release, focus loss, or lifecycle cancellation arrives.
-    pub(super) fn pointer_left(&mut self) {
-        self.pointer_in_window = false;
-    }
-
     /// Returns whether a physical release was already represented by a
     /// synthetic release during cancellation. Such an event must still reach
     /// Myth input, but must not be forwarded to egui a second time.
@@ -262,6 +256,14 @@ mod tests {
         interact_pos: Option<Pos2>,
     }
 
+    struct SelectionPass {
+        rect: egui::Rect,
+        primary_down: bool,
+        any_released: bool,
+        cursor_icon: egui::CursorIcon,
+        copied_text: Option<String>,
+    }
+
     fn run_button_pass(context: &egui::Context, events: Vec<Event>) -> ButtonPass {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -296,6 +298,90 @@ mod tests {
         observation.expect("egui ran the button pass")
     }
 
+    fn run_selectable_label_pass(context: &egui::Context, events: Vec<Event>) -> SelectionPass {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(420.0, 260.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut observation = None;
+        let output = context.run_ui(input, |root_ui| {
+            let response = egui::CentralPanel::default()
+                .show_inside(root_ui, |ui| {
+                    ui.add(
+                        egui::Label::new("Selectable diagnostics text with several words")
+                            .selectable(true),
+                    )
+                })
+                .inner;
+            observation = Some((
+                response.rect,
+                context.input(|input| input.pointer.primary_down()),
+                context.input(|input| input.pointer.any_released()),
+            ));
+        });
+        let (rect, primary_down, any_released) = observation.expect("egui ran the label pass");
+        SelectionPass {
+            rect,
+            primary_down,
+            any_released,
+            cursor_icon: output.platform_output.cursor_icon,
+            copied_text: output
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                }),
+        }
+    }
+
+    fn run_text_edit_pass(context: &egui::Context, events: Vec<Event>) -> SelectionPass {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(420.0, 260.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut observation = None;
+        let output = context.run_ui(input, |root_ui| {
+            let response = egui::CentralPanel::default()
+                .show_inside(root_ui, |ui| {
+                    let mut text = "Editable diagnostics text with several words".to_owned();
+                    ui.add_sized([300.0, 32.0], egui::TextEdit::singleline(&mut text))
+                })
+                .inner;
+            observation = Some((
+                response.rect,
+                context.input(|input| input.pointer.primary_down()),
+                context.input(|input| input.pointer.any_released()),
+            ));
+        });
+        let (rect, primary_down, any_released) = observation.expect("egui ran the text-edit pass");
+        SelectionPass {
+            rect,
+            primary_down,
+            any_released,
+            cursor_icon: output.platform_output.cursor_icon,
+            copied_text: output
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                }),
+        }
+    }
+
     fn pointer_release(events: &[Event], button: PointerButton, position: Pos2) -> bool {
         events.iter().any(|event| {
             matches!(
@@ -308,6 +394,55 @@ mod tests {
                 } if *pos == position && *event_button == button
             )
         })
+    }
+
+    fn assert_selection_drag_recovers_on_cursor_left(
+        run_pass: fn(&egui::Context, Vec<Event>) -> SelectionPass,
+    ) -> (egui::Context, SelectionPass) {
+        let context = egui::Context::default();
+        let initial = run_pass(&context, Vec::new());
+        let press_position = initial.rect.left_center() + egui::vec2(6.0, 0.0);
+        let drag_position = initial.rect.right_center() - egui::vec2(6.0, 0.0);
+        let mut continuity = PointerContinuity::default();
+        let mut recovery = Vec::new();
+
+        continuity.pointer_moved(press_position);
+        continuity.finish_button_event(
+            PointerButton::Primary,
+            true,
+            Some(press_position),
+            Modifiers::NONE,
+            TEST_MAX_CLICK_DIST,
+            &mut recovery,
+        );
+        let pressed = run_pass(
+            &context,
+            vec![
+                Event::PointerMoved(press_position),
+                Event::PointerButton {
+                    pos: press_position,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(pressed.primary_down);
+
+        continuity.pointer_moved(drag_position);
+        let dragging = run_pass(&context, vec![Event::PointerMoved(drag_position)]);
+        assert!(dragging.primary_down);
+
+        // This is the exact event order produced by UiPass: egui-winit's
+        // PointerGone first, followed by Myth's guarded release and final
+        // PointerGone. No physical release follows.
+        recovery.push(Event::PointerGone);
+        assert!(continuity.cancel(Modifiers::NONE, TEST_MAX_CLICK_DIST, &mut recovery,));
+        let released = run_pass(&context, recovery);
+        assert!(!released.primary_down);
+        assert!(released.any_released);
+
+        (context, released)
     }
 
     #[test]
@@ -338,7 +473,73 @@ mod tests {
     }
 
     #[test]
-    fn cursor_left_keeps_drag_active_until_release() {
+    fn normal_window_release_ends_a_real_label_selection_once() {
+        let context = egui::Context::default();
+        let initial = run_selectable_label_pass(&context, Vec::new());
+        let press_position = initial.rect.left_center() + egui::vec2(6.0, 0.0);
+        let drag_position = initial.rect.right_center() - egui::vec2(6.0, 0.0);
+        let mut continuity = PointerContinuity::default();
+        let mut recovered = Vec::new();
+
+        continuity.pointer_moved(press_position);
+        assert!(!continuity.finish_button_event(
+            PointerButton::Primary,
+            true,
+            Some(press_position),
+            Modifiers::NONE,
+            TEST_MAX_CLICK_DIST,
+            &mut recovered,
+        ));
+        let pressed = run_selectable_label_pass(
+            &context,
+            vec![
+                Event::PointerMoved(press_position),
+                Event::PointerButton {
+                    pos: press_position,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(pressed.primary_down);
+
+        continuity.pointer_moved(drag_position);
+        let dragging =
+            run_selectable_label_pass(&context, vec![Event::PointerMoved(drag_position)]);
+        assert!(dragging.primary_down);
+
+        // egui-winit already forwarded the in-window release, so Myth must
+        // neither recover nor suppress it.
+        assert!(!continuity.finish_button_event(
+            PointerButton::Primary,
+            false,
+            Some(drag_position),
+            Modifiers::NONE,
+            TEST_MAX_CLICK_DIST,
+            &mut recovered,
+        ));
+        assert!(recovered.is_empty());
+        let released = run_selectable_label_pass(
+            &context,
+            vec![Event::PointerButton {
+                pos: drag_position,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!released.primary_down);
+        assert!(released.any_released);
+        assert!(!continuity.take_suppressed_release(PointerButton::Primary));
+
+        let settled = run_selectable_label_pass(&context, Vec::new());
+        assert!(!settled.primary_down);
+        assert!(!settled.any_released);
+    }
+
+    #[test]
+    fn cursor_left_cancellation_recovers_a_missing_release() {
         let position = Pos2::new(21.0, 55.0);
         let mut continuity = PointerContinuity::default();
         let mut recovered = Vec::new();
@@ -352,22 +553,9 @@ mod tests {
             TEST_MAX_CLICK_DIST,
             &mut recovered,
         );
-        continuity.pointer_left();
-
-        assert!(recovered.is_empty());
-        assert_eq!(
-            continuity.pressed_buttons,
-            button_mask(PointerButton::Primary)
-        );
-
-        assert!(continuity.finish_button_event(
-            PointerButton::Primary,
-            false,
-            None,
-            Modifiers::SHIFT,
-            TEST_MAX_CLICK_DIST,
-            &mut recovered,
-        ));
+        // `egui-winit` queues this before Myth observes CursorLeft.
+        recovered.push(Event::PointerGone);
+        assert!(continuity.cancel(Modifiers::SHIFT, TEST_MAX_CLICK_DIST, &mut recovered,));
         assert!(pointer_release(
             &recovered,
             PointerButton::Primary,
@@ -375,6 +563,57 @@ mod tests {
         ));
         assert!(matches!(recovered.last(), Some(Event::PointerGone)));
         assert_eq!(continuity.pressed_buttons, 0);
+        assert!(continuity.take_suppressed_release(PointerButton::Primary));
+    }
+
+    #[test]
+    fn cursor_left_ends_selectable_label_drag_without_a_physical_release() {
+        let (context, released) =
+            assert_selection_drag_recovers_on_cursor_left(run_selectable_label_pass);
+        let selected_before_move = run_selectable_label_pass(&context, vec![Event::Copy])
+            .copied_text
+            .expect("the label drag created a selection");
+
+        let move_after_release = released.rect.left_center() + egui::vec2(12.0, 0.0);
+        let moved =
+            run_selectable_label_pass(&context, vec![Event::PointerMoved(move_after_release)]);
+        assert!(!moved.primary_down);
+        let idle = run_selectable_label_pass(&context, Vec::new());
+        assert!(!idle.primary_down);
+        let selected_after_move = run_selectable_label_pass(&context, vec![Event::Copy])
+            .copied_text
+            .expect("the settled label selection remains copyable");
+        assert_eq!(selected_after_move, selected_before_move);
+
+        // LabelSelectionState keeps an independent `is_dragging` flag. It is
+        // cleared by any_released; otherwise it forces the text cursor even
+        // over blank panel space on every subsequent frame.
+        let settled =
+            run_selectable_label_pass(&context, vec![Event::PointerMoved(Pos2::new(400.0, 240.0))]);
+        assert!(!settled.primary_down);
+        assert_ne!(settled.cursor_icon, egui::CursorIcon::Text);
+    }
+
+    #[test]
+    fn cursor_left_ends_text_edit_selection_without_a_physical_release() {
+        let (context, released) = assert_selection_drag_recovers_on_cursor_left(run_text_edit_pass);
+        let selected_before_move = run_text_edit_pass(&context, vec![Event::Copy])
+            .copied_text
+            .expect("the TextEdit drag created a selection");
+
+        let move_after_release = released.rect.left_center() + egui::vec2(12.0, 0.0);
+        let moved = run_text_edit_pass(&context, vec![Event::PointerMoved(move_after_release)]);
+        assert!(!moved.primary_down);
+        let idle = run_text_edit_pass(&context, Vec::new());
+        assert!(!idle.primary_down);
+        let selected_after_move = run_text_edit_pass(&context, vec![Event::Copy])
+            .copied_text
+            .expect("the settled TextEdit selection remains copyable");
+        assert_eq!(selected_after_move, selected_before_move);
+
+        let settled =
+            run_text_edit_pass(&context, vec![Event::PointerMoved(Pos2::new(400.0, 240.0))]);
+        assert!(!settled.primary_down);
     }
 
     #[test]
@@ -508,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn release_after_cursor_left_does_not_click_real_button() {
+    fn cursor_left_cancellation_does_not_click_real_button() {
         let context = egui::Context::default();
         let position = run_button_pass(&context, Vec::new()).rect.center();
         let max_click_dist = context.options(|options| options.input_options.max_click_dist);
@@ -539,25 +778,22 @@ mod tests {
         assert!(pressed.pointer.primary_down);
         assert!(!pressed.primary_clicked);
 
-        continuity.pointer_left();
-        let left = run_button_pass(&context, vec![Event::PointerGone]);
-        assert!(left.pointer.primary_down);
-        assert!(!left.primary_clicked);
-
-        assert!(continuity.finish_button_event(
-            PointerButton::Primary,
-            false,
-            None,
-            Modifiers::NONE,
-            max_click_dist,
-            &mut recovered,
-        ));
+        recovered.push(Event::PointerGone);
+        assert!(continuity.cancel(Modifiers::NONE, max_click_dist, &mut recovered,));
         let released = run_button_pass(&context, recovered);
         assert!(!released.primary_clicked);
         assert!(!released.pointer.primary_down);
         assert!(released.pointer.any_released);
         assert_eq!(released.pointer.interact_pos, Some(position));
         assert!(released.pointer.latest_pos.is_none());
+
+        // UiPass suppresses the eventual physical release after representing
+        // it synthetically, so it cannot produce a second click or release.
+        assert!(continuity.take_suppressed_release(PointerButton::Primary));
+        let settled = run_button_pass(&context, Vec::new());
+        assert!(!settled.primary_clicked);
+        assert!(!settled.pointer.primary_down);
+        assert!(!settled.pointer.any_released);
     }
 
     #[test]

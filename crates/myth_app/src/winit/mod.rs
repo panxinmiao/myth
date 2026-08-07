@@ -931,6 +931,11 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
             engine.notify_focus(*focused);
         }
 
+        // Pointer-continuity boundaries must run before user/UI dispatch:
+        // consumption can legitimately stop scene input, but must never keep
+        // a previously recorded mouse button held after the cursor leaves.
+        input_adapter::process_window_event_before_user_handler(&mut engine.input, &event);
+
         if let WindowEvent::Resized(physical_size) = &event {
             #[cfg(target_arch = "wasm32")]
             let (width, height) = configure_web_canvas(window, *physical_size);
@@ -942,7 +947,7 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         // Pass raw event to user via &dyn Any (platform-independent signature)
         let consumed = user_state.on_event(engine, window.as_ref(), &event);
 
-        if !consumed && engine.lifecycle_state() == AppLifecycleState::Active {
+        if engine.lifecycle_state() == AppLifecycleState::Active {
             #[cfg(target_arch = "wasm32")]
             let coordinate_scale = {
                 let window_size = window.inner_size();
@@ -954,7 +959,12 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
             };
             #[cfg(not(target_arch = "wasm32"))]
             let coordinate_scale = Vec2::ONE;
-            input_adapter::process_window_event(&mut engine.input, &event, coordinate_scale);
+            input_adapter::process_window_event_after_user_handler(
+                &mut engine.input,
+                &event,
+                coordinate_scale,
+                consumed,
+            );
         }
 
         match event {
