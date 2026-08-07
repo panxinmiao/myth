@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Myth MGS Host</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+    <header class="topbar">
+        <a class="brand" href="/" aria-label="Myth MGS Host home">
+            <span class="brand-mark">M</span>
+            <span><strong>Myth</strong><small>MGS Host · local prototype</small></span>
+        </a>
+        <div class="runtime-state" id="runtime-state">Checking runtime…</div>
+    </header>
+
+    <main id="management-view" class="layout hidden">
+        <section class="hero">
+            <div>
+                <p class="eyebrow">CONTENT-ADDRESSED GAUSSIAN DELIVERY</p>
+                <h1>Validate once.<br>Stream the exact bytes.</h1>
+                <p class="lede">Upload a packed MGS, validate its complete decode with the production Toolchain, then publish an immutable revision to the Myth WebGPU viewer.</p>
+            </div>
+            <form id="upload-form" class="upload-card">
+                <label>
+                    <span>Scene title</span>
+                    <input id="scene-title" name="title" maxlength="120" placeholder="Old Mill Hotel" required>
+                </label>
+                <label>
+                    <span>Packed MGS</span>
+                    <input id="mgs-file" name="file" type="file" accept=".mgs,application/octet-stream" required>
+                </label>
+                <button id="upload-button" type="submit">Stage revision</button>
+                <div id="upload-status" class="status" role="status" aria-live="polite">
+                    Files remain local. No public Scene points at a revision until you choose Publish.
+                </div>
+            </form>
+        </section>
+
+        <section class="library">
+            <div class="section-heading">
+                <div>
+                    <p class="eyebrow">LOCAL CATALOG</p>
+                    <h2>Scenes and revisions</h2>
+                </div>
+                <button id="refresh-button" class="secondary" type="button">Refresh</button>
+            </div>
+            <div id="scene-list" class="scene-list"></div>
+            <div id="empty-state" class="empty-state hidden">No scenes yet. Stage a packed MGS to create the first draft.</div>
+        </section>
+    </main>
+
+    <main id="public-view" class="public-view hidden">
+        <div class="public-heading">
+            <div>
+                <p class="eyebrow">PUBLISHED WITH MYTH</p>
+                <h1 id="public-title">Loading scene…</h1>
+            </div>
+            <a href="/" class="secondary link-button">Local catalog</a>
+        </div>
+        <div id="public-error" class="public-error hidden"></div>
+        <iframe id="public-frame" class="viewer-frame" title="Myth Gaussian scene" allow="fullscreen; xr-spatial-tracking"></iframe>
+    </main>
+
+    <dialog id="preview-dialog">
+        <div class="dialog-heading">
+            <div>
+                <p class="eyebrow">IMMUTABLE REVISION PREVIEW</p>
+                <h2 id="preview-title">Preview</h2>
+            </div>
+            <button id="preview-close" class="secondary" type="button">Close</button>
+        </div>
+        <iframe id="preview-frame" class="viewer-frame" title="MGS revision preview" allow="fullscreen; xr-spatial-tracking"></iframe>
+    </dialog>
+
+    <template id="scene-template">
+        <article class="scene-card">
+            <div class="scene-summary">
+                <div>
+                    <div class="scene-state"></div>
+                    <h3 class="scene-title"></h3>
+                    <code class="scene-slug"></code>
+                </div>
+                <div class="scene-actions"></div>
+            </div>
+            <div class="revision-list"></div>
+        </article>
+    </template>
+
+    <script type="module" src="/app.js"></script>
+</body>
+</html>

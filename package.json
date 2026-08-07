@@ -10,6 +10,10 @@
     "docs:check:source": "node scripts/check-doc-site.mjs --source-only",
     "docs:preview": "npm run docs:build && vitepress preview docs",
     "docs:serve": "vitepress preview docs",
+    "host:build": "npm run host:viewer",
+    "host:viewer": "cargo xtask build-gallery --release --only gaussian_splatting_viewer",
+    "host:dev": "node demo_apps/mgs_host/server.mjs",
+    "host:test": "node --test demo_apps/mgs_host/test/*.test.mjs",
     "site:build": "vitepress build docs && cargo xtask build-gallery --release",
     "site:preview": "npm run site:build && vitepress preview docs"
   },
