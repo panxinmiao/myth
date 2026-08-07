@@ -1184,10 +1184,9 @@ impl AppHandler for RealityRecompositionDemo {
             .as_any()
             .downcast_ref::<winit::window::Window>()
             .expect("the recomposition example requires the winit backend");
-        self.ui_pass.begin_frame(winit_window);
-        let context = self.ui_pass.context().clone();
-        self.render_ui(&context);
-        self.ui_pass.end_frame(winit_window);
+        let ui_frame = self.ui_pass.begin_frame(winit_window);
+        let ((), output) = ui_frame.run(|root_ui| self.render_ui(root_ui.ctx()));
+        self.ui_pass.end_frame(winit_window, output);
 
         if let Some(fps) = self.fps_counter.update() {
             window.set_title(&format!(

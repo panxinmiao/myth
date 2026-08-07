@@ -226,7 +226,7 @@ impl AppHandler for GpuDrivenForestDemo {
             .as_any()
             .downcast_ref::<winit::window::Window>()
             .expect("GPU-driven forest requires the winit backend");
-        self.ui_pass.begin_frame(winit_window);
+        let ui_frame = self.ui_pass.begin_frame(winit_window);
 
         let diagnostics = engine.renderer.latest_rdg_diagnostics();
         let capabilities = engine.renderer.gpu_driven_capabilities();
@@ -235,84 +235,86 @@ impl AppHandler for GpuDrivenForestDemo {
         let tier = capabilities.map(GpuDrivenCapabilities::tier);
         let previous_mode = self.mode;
         let previous_workload = self.workload;
-        let context = self.ui_pass.context().clone();
-        egui::Window::new("GPU-Driven Forest")
-            .anchor(egui::Align2::LEFT_TOP, egui::vec2(18.0, 18.0))
-            .resizable(false)
-            .show(&context, |ui| {
-                ui.heading(format!(
-                    "{TREE_COUNT} trees / {} render items",
-                    TREE_COUNT * 2 + 1
-                ));
-                ui.label(format!(
-                    "Window throughput: {:.1} FPS",
-                    self.fps_counter.current_fps
-                ));
-                ui.label(format!("GPU-driven capability tier: {tier:?}"));
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.mode, GpuDrivenMode::Off, "CPU Off");
-                    ui.selectable_value(&mut self.mode, GpuDrivenMode::Auto, "Auto");
-                    ui.add_enabled_ui(gpu_supported, |ui| {
-                        ui.selectable_value(
-                            &mut self.mode,
-                            GpuDrivenMode::Required,
-                            "GPU Required",
-                        );
-                    });
-                });
-                if !gpu_supported {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "This adapter cannot execute the GPU-driven baseline.",
-                    );
-                }
-                ui.separator();
-                ui.label("Rendering workload");
-                ui.selectable_value(
-                    &mut self.workload,
-                    ForestWorkload::HighFidelityCsm,
-                    ForestWorkload::HighFidelityCsm.label(),
-                );
-                ui.selectable_value(
-                    &mut self.workload,
-                    ForestWorkload::HighFidelityUnshadowed,
-                    ForestWorkload::HighFidelityUnshadowed.label(),
-                );
-                ui.selectable_value(
-                    &mut self.workload,
-                    ForestWorkload::BasicForwardUnshadowed,
-                    ForestWorkload::BasicForwardUnshadowed.label(),
-                );
-
-                if let Some(diagnostics) = diagnostics {
-                    let policy = diagnostics.gpu_driven_policy();
-                    ui.separator();
-                    ui.label(format!(
-                        "Retained: {} instances / {} bins / {} dirty",
-                        policy.retained_candidate_count(),
-                        policy.retained_bin_count(),
-                        policy.dirty_candidate_count(),
+        let (_, ui_output) = ui_frame.run(|root_ui| {
+            let context = root_ui.ctx();
+            egui::Window::new("GPU-Driven Forest")
+                .anchor(egui::Align2::LEFT_TOP, egui::vec2(18.0, 18.0))
+                .resizable(false)
+                .show(context, |ui| {
+                    ui.heading(format!(
+                        "{TREE_COUNT} trees / {} render items",
+                        TREE_COUNT * 2 + 1
                     ));
-                    for family in [
-                        RdgSceneSubmissionFamily::MainPrepass,
-                        RdgSceneSubmissionFamily::Shadow2D,
-                    ] {
-                        let state = diagnostics.scene_submission_family(family);
-                        ui.monospace(format!(
-                            "{family:?}: {:?} ({:?}) | live {:?}",
-                            state.selected_backend(),
-                            state.selection_reason(),
-                            state.live_backend(),
-                        ));
+                    ui.label(format!(
+                        "Window throughput: {:.1} FPS",
+                        self.fps_counter.current_fps
+                    ));
+                    ui.label(format!("GPU-driven tier: {tier:?}"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.mode, GpuDrivenMode::Off, "CPU Off");
+                        ui.selectable_value(&mut self.mode, GpuDrivenMode::Auto, "Auto");
+                        ui.add_enabled_ui(gpu_supported, |ui| {
+                            ui.selectable_value(
+                                &mut self.mode,
+                                GpuDrivenMode::Required,
+                                "GPU Required",
+                            );
+                        });
+                    });
+                    if !gpu_supported {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "This adapter cannot execute the GPU-driven baseline.",
+                        );
                     }
-                }
-                ui.separator();
-                ui.label("Off and Required are deterministic A/B endpoints.");
-                ui.label("Auto changes only after submitted-frame hysteresis.");
-                ui.label("Wait for the FPS window to settle after changing workload.");
-            });
-        self.ui_pass.end_frame(winit_window);
+                    ui.separator();
+                    ui.label("Rendering workload");
+                    ui.selectable_value(
+                        &mut self.workload,
+                        ForestWorkload::HighFidelityCsm,
+                        ForestWorkload::HighFidelityCsm.label(),
+                    );
+                    ui.selectable_value(
+                        &mut self.workload,
+                        ForestWorkload::HighFidelityUnshadowed,
+                        ForestWorkload::HighFidelityUnshadowed.label(),
+                    );
+                    ui.selectable_value(
+                        &mut self.workload,
+                        ForestWorkload::BasicForwardUnshadowed,
+                        ForestWorkload::BasicForwardUnshadowed.label(),
+                    );
+
+                    if let Some(diagnostics) = diagnostics {
+                        let policy = diagnostics.gpu_driven_policy();
+                        ui.separator();
+                        ui.label(format!(
+                            "Retained: {} instances / {} bins / {} dirty",
+                            policy.retained_candidate_count(),
+                            policy.retained_bin_count(),
+                            policy.dirty_candidate_count(),
+                        ));
+                        for family in [
+                            RdgSceneSubmissionFamily::MainPrepass,
+                            RdgSceneSubmissionFamily::Shadow2D,
+                        ] {
+                            let state = diagnostics.scene_submission_family(family);
+                            ui.monospace(format!(
+                                "{family:?}: {:?} ({:?}) | live {:?}",
+                                state.selected_backend(),
+                                state.selection_reason(),
+                                state.live_backend(),
+                            ));
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Off and Required are deterministic A/B endpoints.");
+                    ui.label("Auto changes only after submitted-frame hysteresis.");
+                    ui.label("Wait for the FPS window to settle after changing workload.");
+                });
+        });
+        self.ui_pass.end_frame(winit_window, ui_output);
 
         if self.mode != previous_mode || self.workload != previous_workload {
             let mut settings = engine.renderer.settings().clone();

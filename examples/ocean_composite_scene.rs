@@ -182,19 +182,19 @@ impl AppHandler for OceanCompositeSceneDemo {
             .as_any()
             .downcast_ref::<winit::window::Window>()
             .expect("Expected winit window backend");
-        self.ui_pass.begin_frame(winit_window);
-
-        let egui_ctx = self.ui_pass.context().clone();
-        egui::Window::new("Ocean Composite")
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 20.0))
-            .resizable(false)
-            .show(&egui_ctx, |ui| {
-                ui.label("Depth-aware ocean behind the scene");
-                ui.separator();
-                self.ocean.ui(ui);
-            });
-
-        self.ui_pass.end_frame(winit_window);
+        let ui_frame = self.ui_pass.begin_frame(winit_window);
+        let (_, ui_output) = ui_frame.run(|root_ui| {
+            let egui_ctx = root_ui.ctx();
+            egui::Window::new("Ocean Composite")
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 20.0))
+                .resizable(false)
+                .show(egui_ctx, |ui| {
+                    ui.label("Depth-aware ocean behind the scene");
+                    ui.separator();
+                    self.ocean.ui(ui);
+                });
+        });
+        self.ui_pass.end_frame(winit_window, ui_output);
 
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;

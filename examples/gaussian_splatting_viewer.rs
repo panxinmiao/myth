@@ -2169,21 +2169,23 @@ impl AppHandler for GaussianSplattingDemo {
             .as_any()
             .downcast_ref::<winit::window::Window>()
             .expect("Expected winit window backend");
-        self.ui_pass.begin_frame(winit_window);
-        let egui_ctx = self.ui_pass.context().clone();
-        self.handle_drag_and_drop(&egui_ctx, &engine.assets);
-        let ui_actions = self.render_ui(
-            &egui_ctx,
-            &engine.assets,
-            engine.renderer.settings(),
-            gaussian_gpu_stats.0,
-            gaussian_gpu_stats.1,
-            gaussian_presentation_stats.as_ref(),
-            visible_workset_stats,
-            visible_recorder_health,
-            camera_snapshot,
-        );
-        self.ui_pass.end_frame(winit_window);
+        let ui_frame = self.ui_pass.begin_frame(winit_window);
+        let (ui_actions, output) = ui_frame.run(|root_ui| {
+            let context = root_ui.ctx();
+            self.handle_drag_and_drop(context, &engine.assets);
+            self.render_ui(
+                context,
+                &engine.assets,
+                engine.renderer.settings(),
+                gaussian_gpu_stats.0,
+                gaussian_gpu_stats.1,
+                gaussian_presentation_stats.as_ref(),
+                visible_workset_stats,
+                visible_recorder_health,
+                camera_snapshot,
+            )
+        });
+        self.ui_pass.end_frame(winit_window, output);
         if ui_actions.camera != ViewerCameraUiAction::None
             && let Some(scene) = engine.scene_manager.active_scene_mut()
         {

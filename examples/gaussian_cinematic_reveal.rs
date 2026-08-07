@@ -642,9 +642,9 @@ impl AppHandler for GaussianCinematicReveal {
             .as_any()
             .downcast_ref::<winit::window::Window>()
             .expect("the Skatepark cinematic requires the winit backend");
-        self.ui_pass.begin_frame(winit_window);
-        self.render_ui(self.ui_pass.context());
-        self.ui_pass.end_frame(winit_window);
+        let ui_frame = self.ui_pass.begin_frame(winit_window);
+        let ((), output) = ui_frame.run(|root_ui| self.render_ui(root_ui.ctx()));
+        self.ui_pass.end_frame(winit_window, output);
     }
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {

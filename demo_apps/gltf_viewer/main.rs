@@ -606,11 +606,13 @@ impl AppHandler for GltfViewer {
                 .as_any()
                 .downcast_ref::<winit::window::Window>()
                 .expect("Expected winit window backend");
-            self.ui_pass.begin_frame(winit_window);
-            let egui_ctx = self.ui_pass.context().clone();
-            self.handle_drag_and_drop(&egui_ctx, engine.assets.clone());
-            self.render_ui(engine);
-            self.ui_pass.end_frame(winit_window);
+            let ui_frame = self.ui_pass.begin_frame(winit_window);
+            let ((), ui_output) = ui_frame.run(|root_ui| {
+                let egui_ctx = root_ui.ctx();
+                self.handle_drag_and_drop(egui_ctx, engine.assets.clone());
+                self.render_ui(egui_ctx, engine);
+            });
+            self.ui_pass.end_frame(winit_window, ui_output);
         }
     }
 
@@ -1052,19 +1054,17 @@ impl GltfViewer {
     // UI 渲染
     // ========================================================================
 
-    fn render_ui(&mut self, engine: &mut Engine) {
-        let egui_ctx = self.ui_pass.context().clone();
-
+    fn render_ui(&mut self, egui_ctx: &egui::Context, engine: &mut Engine) {
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
         };
 
         // 主控制面板
-        self.render_control_panel(&egui_ctx, scene, &engine.assets, &mut engine.renderer);
+        self.render_control_panel(egui_ctx, scene, &engine.assets, &mut engine.renderer);
 
         // Inspector 面板
         if self.show_inspector {
-            self.render_inspector(&egui_ctx, scene, &engine.assets);
+            self.render_inspector(egui_ctx, scene, &engine.assets);
         }
     }
 

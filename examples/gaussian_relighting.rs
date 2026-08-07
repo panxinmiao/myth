@@ -861,10 +861,9 @@ impl AppHandler for GaussianRelightingDemo {
             .as_any()
             .downcast_ref::<winit::window::Window>()
             .expect("the relighting example requires the winit backend");
-        self.ui_pass.begin_frame(winit_window);
-        let context = self.ui_pass.context().clone();
-        self.render_ui(&context);
-        self.ui_pass.end_frame(winit_window);
+        let ui_frame = self.ui_pass.begin_frame(winit_window);
+        let ((), output) = ui_frame.run(|root_ui| self.render_ui(root_ui.ctx()));
+        self.ui_pass.end_frame(winit_window, output);
 
         scene.edit_gaussian_relighting_settings(|settings| {
             settings.set_enabled(self.tuning.enabled && !self.tuning.debug_proxy);

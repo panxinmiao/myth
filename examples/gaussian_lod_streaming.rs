@@ -740,20 +740,22 @@ impl AppHandler for GaussianLodStreamingDemo {
             .as_any()
             .downcast_ref::<winit::window::Window>()
             .expect("the LOD showcase requires the winit backend");
-        self.ui_pass.begin_frame(winit_window);
-        let context = self.ui_pass.context().clone();
-        let actions = if self.ui_visibility.is_visible() {
-            self.render_ui(
-                &context,
-                stream_stats,
-                residency,
-                workset,
-                source_presentation,
-            )
-        } else {
-            UiActions::default()
-        };
-        self.ui_pass.end_frame(winit_window);
+        let ui_frame = self.ui_pass.begin_frame(winit_window);
+        let (actions, output) = ui_frame.run(|root_ui| {
+            let context = root_ui.ctx();
+            if self.ui_visibility.is_visible() {
+                self.render_ui(
+                    context,
+                    stream_stats,
+                    residency,
+                    workset,
+                    source_presentation,
+                )
+            } else {
+                UiActions::default()
+            }
+        });
+        self.ui_pass.end_frame(winit_window, output);
 
         let ui_profile_changed = actions.reveal_profile.is_some_and(|profile| {
             if profile == self.reveal_profile {

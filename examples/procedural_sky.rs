@@ -153,26 +153,29 @@ impl AppHandler for ProceduralSkyDemo {
             .as_any()
             .downcast_ref::<winit::window::Window>()
             .expect("Expected winit window backend");
-        self.ui_pass.begin_frame(winit_window);
-        let egui_ctx = self.ui_pass.context().clone();
-        egui::Window::new("Sky Controls")
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 20.0))
-            .resizable(false)
-            .show(&egui_ctx, |ui| {
-                ui.label("Procedural atmosphere and celestial motion");
-                ui.separator();
-                ui.checkbox(&mut self.cycle.auto_tick, "Auto animate");
-                ui.add(
-                    egui::Slider::new(&mut self.cycle.time_of_day, 0.0..=24.0).text("Solar time"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.cycle.time_speed, -2.0..=2.0)
-                        .text("Hours / second"),
-                );
-                ui.label(format!("Day count: {:.2}", self.cycle.day_count));
-                ui.label("Keyboard shortcuts remain available for quick tweaks.");
-            });
-        self.ui_pass.end_frame(winit_window);
+        let ui_frame = self.ui_pass.begin_frame(winit_window);
+        let (_, ui_output) = ui_frame.run(|root_ui| {
+            let egui_ctx = root_ui.ctx();
+            egui::Window::new("Sky Controls")
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 20.0))
+                .resizable(false)
+                .show(egui_ctx, |ui| {
+                    ui.label("Procedural atmosphere and celestial motion");
+                    ui.separator();
+                    ui.checkbox(&mut self.cycle.auto_tick, "Auto animate");
+                    ui.add(
+                        egui::Slider::new(&mut self.cycle.time_of_day, 0.0..=24.0)
+                            .text("Solar time"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.cycle.time_speed, -2.0..=2.0)
+                            .text("Hours / second"),
+                    );
+                    ui.label(format!("Day count: {:.2}", self.cycle.day_count));
+                    ui.label("Keyboard shortcuts remain available for quick tweaks.");
+                });
+        });
+        self.ui_pass.end_frame(winit_window, ui_output);
 
         self.cycle.time_of_day = self.cycle.time_of_day.rem_euclid(24.0);
         let assets = engine.assets.clone();

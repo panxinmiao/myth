@@ -48,6 +48,55 @@ impl PendingTexturesDelta {
     }
 }
 
+/// Input collected for one egui frame.
+///
+/// This token owns everything needed to run the UI, so it does not keep
+/// [`UiPass`] borrowed while application UI code is executing. Call [`Self::run`]
+/// exactly once, then return the resulting [`UiFrameOutput`] to
+/// [`UiPass::end_frame`].
+#[must_use = "an egui frame must be run and completed with UiPass::end_frame"]
+pub struct UiFrameInput {
+    egui_ctx: egui::Context,
+    raw_input: egui::RawInput,
+}
+
+impl UiFrameInput {
+    fn new(egui_ctx: egui::Context, raw_input: egui::RawInput) -> Self {
+        Self {
+            egui_ctx,
+            raw_input,
+        }
+    }
+
+    /// Runs application UI inside egui's complete pass lifecycle.
+    ///
+    /// egui may invoke `render_ui` more than once when a widget requests a
+    /// layout discard. The closure should therefore avoid non-idempotent side
+    /// effects. The first pass result is returned so a click observed in that
+    /// pass is not lost if a later layout-only pass has no input events.
+    pub fn run<R>(self, mut render_ui: impl FnMut(&mut egui::Ui) -> R) -> (R, UiFrameOutput) {
+        let Self {
+            egui_ctx,
+            raw_input,
+        } = self;
+        let mut first_result = None;
+        let full_output = egui_ctx.run_ui(raw_input, |root_ui| {
+            let result = render_ui(root_ui);
+            if first_result.is_none() {
+                first_result = Some(result);
+            }
+        });
+        let first_result = first_result.expect("egui must complete at least one UI pass");
+        (first_result, UiFrameOutput { full_output })
+    }
+}
+
+/// Completed egui frame waiting for Myth platform-output and render handling.
+#[must_use = "a completed egui frame must be passed to UiPass::end_frame"]
+pub struct UiFrameOutput {
+    full_output: egui::FullOutput,
+}
+
 /// Egui-based UI render pass integrated with Myth's render graph.
 pub struct UiPass {
     egui_ctx: egui::Context,
@@ -239,13 +288,18 @@ impl UiPass {
         self.renderer.register_native_texture(device, view, filter)
     }
 
-    pub fn begin_frame(&mut self, window: &Window) {
+    /// Collects pending platform input for one egui frame.
+    ///
+    /// Run the returned token before calling [`Self::end_frame`]. Keeping the
+    /// actual UI inside [`UiFrameInput::run`] is required for egui's built-in
+    /// plugin lifecycle, including selectable-label and drag-and-drop cleanup.
+    pub fn begin_frame(&mut self, window: &Window) -> UiFrameInput {
         let raw_input = self.state.take_egui_input(window);
         #[cfg(target_arch = "wasm32")]
         let mut raw_input = raw_input;
         #[cfg(target_arch = "wasm32")]
         self.synchronize_web_canvas_metrics(window, &mut raw_input);
-        self.egui_ctx.begin_pass(raw_input);
+        UiFrameInput::new(self.egui_ctx.clone(), raw_input)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -272,13 +326,14 @@ impl UiPass {
         }
     }
 
-    pub fn end_frame(&mut self, window: &Window) {
+    /// Applies platform and renderer output from a completed egui frame.
+    pub fn end_frame(&mut self, window: &Window, frame_output: UiFrameOutput) {
         let egui::FullOutput {
             shapes,
             textures_delta,
             platform_output,
             ..
-        } = self.egui_ctx.end_pass();
+        } = frame_output.full_output;
 
         self.state.handle_platform_output(window, platform_output);
         self.textures_delta.append(textures_delta);
@@ -393,7 +448,52 @@ impl<'a> PassNode<'a> for UiPassNode<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::PendingTexturesDelta;
+    use super::{PendingTexturesDelta, UiFrameInput};
+
+    #[derive(Default)]
+    struct PassLifecycleProbe {
+        begin_passes: usize,
+        end_passes: usize,
+    }
+
+    impl egui::Plugin for PassLifecycleProbe {
+        fn debug_name(&self) -> &'static str {
+            "UiFramePassLifecycleProbe"
+        }
+
+        fn on_begin_pass(&mut self, _ui: &mut egui::Ui) {
+            self.begin_passes += 1;
+        }
+
+        fn on_end_pass(&mut self, _ui: &mut egui::Ui) {
+            self.end_passes += 1;
+        }
+    }
+
+    #[test]
+    fn ui_frame_runs_plugin_lifecycle_and_preserves_first_pass_result() {
+        let context = egui::Context::default();
+        context.add_plugin(PassLifecycleProbe::default());
+        let mut rendered_passes = 0;
+
+        let (first_result, output) = UiFrameInput::new(context.clone(), egui::RawInput::default())
+            .run(|ui| {
+                rendered_passes += 1;
+                if rendered_passes == 1 {
+                    ui.ctx()
+                        .request_discard("exercise the multipass frame path");
+                }
+                rendered_passes
+            });
+
+        assert_eq!(first_result, 1);
+        assert_eq!(rendered_passes, 2);
+        assert_eq!(output.full_output.platform_output.num_completed_passes, 2);
+        let probe = context.plugin::<PassLifecycleProbe>();
+        let probe = probe.lock();
+        assert_eq!(probe.begin_passes, 2);
+        assert_eq!(probe.end_passes, 2);
+    }
 
     #[test]
     fn texture_deltas_survive_a_frame_that_skips_prepare() {

@@ -736,14 +736,16 @@ impl AppHandler for GaussianRevealGallery {
             .expect("the Reveal Gallery requires the winit backend");
         // Even while hidden, drain egui's queued winit input so clicks and
         // pointer releases cannot replay when the overlay is shown again.
-        self.ui_pass.begin_frame(winit_window);
-        let context = self.ui_pass.context().clone();
-        let actions = if self.ui_visibility.is_visible() {
-            self.render_ui(&context, ui_residency, ui_workset)
-        } else {
-            UiActions::default()
-        };
-        self.ui_pass.end_frame(winit_window);
+        let ui_frame = self.ui_pass.begin_frame(winit_window);
+        let (actions, output) = ui_frame.run(|root_ui| {
+            let context = root_ui.ctx();
+            if self.ui_visibility.is_visible() {
+                self.render_ui(context, ui_residency, ui_workset)
+            } else {
+                UiActions::default()
+            }
+        });
+        self.ui_pass.end_frame(winit_window, output);
 
         let profile_changed = actions.reveal_profile.is_some_and(|profile| {
             if profile == self.reveal_profile {

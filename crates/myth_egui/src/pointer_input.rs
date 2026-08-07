@@ -227,6 +227,7 @@ fn click_guard_position(position: Pos2, max_click_dist: f32) -> Pos2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UiFrameInput;
 
     const TEST_MAX_CLICK_DIST: f32 = 6.0;
 
@@ -263,15 +264,14 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut observation = None;
-        let _ = context.run_ui(input, |root_ui| {
+        let (observation, _output) = UiFrameInput::new(context.clone(), input).run(|root_ui| {
             let response = egui::CentralPanel::default()
                 .show_inside(root_ui, |ui| {
                     ui.add_sized([120.0, 40.0], egui::Button::new("Test button"))
                 })
                 .inner;
-            let pointer = context.input(|input| input.pointer.clone());
-            observation = Some(ButtonPass {
+            let pointer = root_ui.input(|input| input.pointer.clone());
+            ButtonPass {
                 rect: response.rect,
                 primary_clicked: response.clicked_by(PointerButton::Primary),
                 secondary_clicked: response.clicked_by(PointerButton::Secondary),
@@ -282,9 +282,9 @@ mod tests {
                     latest_pos: pointer.latest_pos(),
                     interact_pos: pointer.interact_pos(),
                 },
-            });
+            }
         });
-        observation.expect("egui ran the button pass")
+        observation
     }
 
     fn run_selectable_label_pass(context: &egui::Context, events: Vec<Event>) -> SelectionPass {
@@ -297,8 +297,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut observation = None;
-        let output = context.run_ui(input, |root_ui| {
+        let (observation, output) = UiFrameInput::new(context.clone(), input).run(|root_ui| {
             let response = egui::CentralPanel::default()
                 .show_inside(root_ui, |ui| {
                     ui.add(
@@ -307,19 +306,20 @@ mod tests {
                     )
                 })
                 .inner;
-            observation = Some((
+            (
                 response.rect,
-                context.input(|input| input.pointer.primary_down()),
-                context.input(|input| input.pointer.any_released()),
-            ));
+                root_ui.input(|input| input.pointer.primary_down()),
+                root_ui.input(|input| input.pointer.any_released()),
+            )
         });
-        let (rect, primary_down, any_released) = observation.expect("egui ran the label pass");
+        let (rect, primary_down, any_released) = observation;
         SelectionPass {
             rect,
             primary_down,
             any_released,
-            cursor_icon: output.platform_output.cursor_icon,
+            cursor_icon: output.full_output.platform_output.cursor_icon,
             copied_text: output
+                .full_output
                 .platform_output
                 .commands
                 .into_iter()
@@ -340,27 +340,27 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut observation = None;
-        let output = context.run_ui(input, |root_ui| {
+        let (observation, output) = UiFrameInput::new(context.clone(), input).run(|root_ui| {
             let response = egui::CentralPanel::default()
                 .show_inside(root_ui, |ui| {
                     let mut text = "Editable diagnostics text with several words".to_owned();
                     ui.add_sized([300.0, 32.0], egui::TextEdit::singleline(&mut text))
                 })
                 .inner;
-            observation = Some((
+            (
                 response.rect,
-                context.input(|input| input.pointer.primary_down()),
-                context.input(|input| input.pointer.any_released()),
-            ));
+                root_ui.input(|input| input.pointer.primary_down()),
+                root_ui.input(|input| input.pointer.any_released()),
+            )
         });
-        let (rect, primary_down, any_released) = observation.expect("egui ran the text-edit pass");
+        let (rect, primary_down, any_released) = observation;
         SelectionPass {
             rect,
             primary_down,
             any_released,
-            cursor_icon: output.platform_output.cursor_icon,
+            cursor_icon: output.full_output.platform_output.cursor_icon,
             copied_text: output
+                .full_output
                 .platform_output
                 .commands
                 .into_iter()

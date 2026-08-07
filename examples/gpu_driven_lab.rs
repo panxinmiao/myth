@@ -1380,26 +1380,24 @@ impl AppHandler for GpuDrivenLab {
                 .as_any()
                 .downcast_ref::<winit::window::Window>()
                 .expect("GPU-driven lab requires the winit window backend");
-            self.ui_pass
+            let ui_frame = self
+                .ui_pass
                 .as_mut()
                 .expect("interactive GPU-driven lab lost its UI pass")
                 .begin_frame(winit_window);
-            let egui_ctx = self
-                .ui_pass
-                .as_ref()
-                .expect("interactive GPU-driven lab lost its UI pass")
-                .context()
-                .clone();
-            let (ui_preset, ui_mode, actions) = self.draw_ui(
-                &egui_ctx,
-                diagnostics.as_ref(),
-                #[cfg(feature = "rdg_bench_support")]
-                gpu_timings,
-            );
+            let ((ui_preset, ui_mode, actions), ui_output) = ui_frame.run(|root_ui| {
+                let egui_ctx = root_ui.ctx();
+                self.draw_ui(
+                    egui_ctx,
+                    diagnostics.as_ref(),
+                    #[cfg(feature = "rdg_bench_support")]
+                    gpu_timings,
+                )
+            });
             self.ui_pass
                 .as_mut()
                 .expect("interactive GPU-driven lab lost its UI pass")
-                .end_frame(winit_window);
+                .end_frame(winit_window, ui_output);
 
             #[cfg(feature = "rdg_bench_support")]
             if let Some(enabled) = actions.gpu_timing_enabled {
