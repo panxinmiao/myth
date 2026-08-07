@@ -429,7 +429,7 @@ impl AssetServer {
 
     /// Generates a deterministic UUID v5 from the asset type, URI, and
     /// loading parameters to serve as a deduplication key.
-    fn generate_asset_uuid(type_tag: &str, uri: &str, params: &str) -> Uuid {
+    pub(crate) fn generate_asset_uuid(type_tag: &str, uri: &str, params: &str) -> Uuid {
         let signature = format!("{type_tag}|{uri}|{params}");
         Uuid::new_v5(&MYTH_ASSET_NAMESPACE, signature.as_bytes())
     }

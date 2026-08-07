@@ -368,6 +368,7 @@ impl<H: Key, T> AssetStorage<H, T> {
     /// Returns `(handle, is_new)`: when `is_new` is `true` the caller must
     /// spawn a background task to fill the slot; when `false` the resource
     /// is already loading or loaded and no new work is needed.
+    ///
     pub fn reserve_with_uuid(&self, uuid: Uuid) -> (H, bool) {
         let mut guard = self.inner.write();
         if let Some(&handle) = guard.lookup.get(&uuid) {
@@ -1068,6 +1069,75 @@ mod tests {
         storage.revalidate_selected_batched(&snapshots, &[0, 0], &mut current);
         assert_eq!(current, [true, true]);
         assert_eq!(Arc::strong_count(retained), owners_before);
+    }
+
+    #[test]
+    fn concurrent_uuid_reservations_share_one_loading_attempt() {
+        let storage = AssetStorage::<ImageHandle, u32>::new();
+        let uuid = Uuid::from_u128(0xfeed);
+        let barrier = std::sync::Barrier::new(3);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                storage.reserve_retrying_failed_with_uuid(uuid)
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                storage.reserve_retrying_failed_with_uuid(uuid)
+            });
+            barrier.wait();
+            (first.join().unwrap(), second.join().unwrap())
+        });
+
+        assert_eq!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+        assert!(first.1 || second.1);
+        assert!(storage.is_loading(first.0));
+    }
+
+    #[test]
+    fn failed_uuid_reservation_retries_with_a_stale_safe_handle() {
+        let storage = AssetStorage::<ImageHandle, u32>::new();
+        let uuid = Uuid::from_u128(0xcafe);
+        let (failed, is_new) = storage.reserve_retrying_failed_with_uuid(uuid);
+        assert!(is_new);
+        storage.mark_failed(failed, "first attempt".to_owned());
+        assert_eq!(storage.reserve_with_uuid(uuid), (failed, false));
+
+        let (retry, retry_is_new) = storage.reserve_retrying_failed_with_uuid(uuid);
+        assert!(retry_is_new);
+        assert_ne!(retry, failed);
+        assert_eq!(
+            storage.reserve_retrying_failed_with_uuid(uuid),
+            (retry, false)
+        );
+        assert_eq!(storage.get_error(failed).as_deref(), Some("first attempt"));
+        assert!(storage.is_loading(retry));
+
+        assert!(storage.insert_ready_if_loading(retry, 2_u32));
+        storage.mark_failed(failed, "late failure".to_owned());
+
+        assert_eq!(storage.get_handle_by_uuid(&uuid), Some(retry));
+        assert_eq!(storage.get_by_uuid(&uuid).as_deref().copied(), Some(2));
+        assert_eq!(storage.get_error(failed).as_deref(), Some("late failure"));
+    }
+
+    #[test]
+    fn stale_owner_cannot_publish_after_its_loading_handle_was_removed() {
+        let storage = AssetStorage::<ImageHandle, u32>::new();
+        let uuid = Uuid::from_u128(0xbeef);
+        let (stale, is_new) = storage.reserve_retrying_failed_with_uuid(uuid);
+        assert!(is_new);
+        assert!(storage.remove(stale).is_some());
+
+        let (current, current_is_new) = storage.reserve_retrying_failed_with_uuid(uuid);
+        assert!(current_is_new);
+        assert_ne!(current, stale);
+        assert!(!storage.insert_ready_if_loading(stale, 1_u32));
+        assert!(storage.is_loading(current));
+        assert!(storage.insert_ready_if_loading(current, 2_u32));
+        assert_eq!(storage.get_by_uuid(&uuid).as_deref().copied(), Some(2));
     }
 
     #[test]

@@ -54,6 +54,11 @@ use sha2::{Digest as _, Sha256};
 
 use crate::io::{AssetByteRange, AssetFullResponsePolicy, AssetReaderVariant};
 use crate::storage::AssetStorage;
+use crate::stream_retry::{
+    STREAM_TRANSPORT_RETRY_BASE_DELAY, STREAM_TRANSPORT_RETRY_LIMIT,
+    is_transient_stream_transport_error, stream_transport_recovery_delay,
+    stream_transport_retry_delay, wait_for_stream_transport_retry,
+};
 
 pub use myth_gaussian::stream::{
     GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
@@ -327,6 +332,9 @@ impl Default for MythGaussianStreamCachePolicy {
 /// cache. Decoded-page cache hits do not repeat either kind of work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MythGaussianStreamStats {
+    /// Extra source or demand attempts scheduled after transient transport
+    /// failures. The initial attempt is not included.
+    pub transient_retries: u64,
     /// Exact byte-range transport requests, including packed metadata.
     pub range_requests: u64,
     /// Wall-clock nanoseconds spent inside physical exact-range read attempts.
@@ -392,6 +400,7 @@ pub struct MythGaussianStreamStats {
 
 #[derive(Debug, Default)]
 struct MgsStatsCounters {
+    transient_retries: AtomicU64,
     range_requests: AtomicU64,
     range_fetch_wall_time_ns: AtomicU64,
     range_failures: AtomicU64,
@@ -414,6 +423,12 @@ struct MgsStatsCounters {
 }
 
 impl MgsStatsCounters {
+    fn reset_residency(&self) {
+        self.decoded_cache_bytes.store(0, Ordering::Relaxed);
+        self.packed_metadata_bytes.store(0, Ordering::Relaxed);
+        self.full_response_cache_bytes.store(0, Ordering::Relaxed);
+    }
+
     fn resident_cache_bytes(&self) -> u64 {
         self.decoded_cache_bytes
             .load(Ordering::Relaxed)
@@ -426,6 +441,7 @@ impl MgsStatsCounters {
         let packed_metadata_bytes = self.packed_metadata_bytes.load(Ordering::Relaxed);
         let full_response_cache_bytes = self.full_response_cache_bytes.load(Ordering::Relaxed);
         MythGaussianStreamStats {
+            transient_retries: self.transient_retries.load(Ordering::Relaxed),
             range_requests: self.range_requests.load(Ordering::Relaxed),
             range_fetch_wall_time_ns: self.range_fetch_wall_time_ns.load(Ordering::Relaxed),
             range_failures: self.range_failures.load(Ordering::Relaxed),
@@ -571,6 +587,7 @@ struct MythGaussianStreamRepresentationDemandInner {
     pages: Arc<[GaussianStreamPageId]>,
     page_keys: Arc<[GaussianSourcePageKey]>,
     state: Arc<AtomicU8>,
+    retry_not_before_ns: Arc<AtomicU64>,
 }
 
 impl Drop for MythGaussianStreamRepresentationDemandInner {
@@ -605,6 +622,7 @@ impl std::fmt::Debug for MythGaussianStreamRepresentationDemand {
             .field("representation", &self.inner.representation)
             .field("pages", &self.inner.pages)
             .field("state", &self.state())
+            .field("retryable_failure", &self.is_retryable_failure())
             .finish_non_exhaustive()
     }
 }
@@ -638,6 +656,34 @@ impl MythGaussianStreamRepresentationDemand {
     #[must_use]
     pub fn state(&self) -> MythGaussianStreamDemandState {
         MythGaussianStreamDemandState::from_u8(self.inner.state.load(Ordering::Acquire))
+    }
+
+    /// Returns whether this demand exhausted its bounded retry burst after a
+    /// transient transport failure.
+    ///
+    /// Integrity, format and codec failures are deterministic and return
+    /// `false`. A renderer may keep its current active Representation and use
+    /// [`Self::retry_ready`] to avoid retrying a transient failure every frame.
+    #[must_use]
+    pub fn is_retryable_failure(&self) -> bool {
+        self.state() == MythGaussianStreamDemandState::Failed
+            && self.inner.retry_not_before_ns.load(Ordering::Acquire) != 0
+    }
+
+    /// Returns whether the recovery cooldown for a transient failure elapsed.
+    ///
+    /// This is a lock-free failure-path query. It never returns `true` for a
+    /// pending, ready, deterministic-failure, or retired source generation.
+    #[must_use]
+    pub fn retry_ready(&self) -> bool {
+        if self.state() != MythGaussianStreamDemandState::Failed {
+            return false;
+        }
+        let retry_not_before_ns = self.inner.retry_not_before_ns.load(Ordering::Acquire);
+        retry_not_before_ns != 0
+            && self.inner.source.upgrade().is_some_and(|source| {
+                duration_ns(source.retry_clock_origin.elapsed()) >= retry_not_before_ns
+            })
     }
 
     /// Opaque identity used to validate renderer-side GPU work.
@@ -1421,6 +1467,7 @@ struct GaussianCodebookQ16TableCatalogEntry {
 struct LiveMgsRepresentationDemand {
     representation: GaussianRepresentationId,
     status: Arc<AtomicU8>,
+    retry_not_before_ns: Arc<AtomicU64>,
     pending_prev: Option<u64>,
     pending_next: Option<u64>,
     queued: bool,
@@ -1607,6 +1654,7 @@ pub(crate) struct MgsSource {
     operation: AsyncMutex<()>,
     stats: Arc<MgsStatsCounters>,
     access_clock: Arc<AtomicU64>,
+    retry_clock_origin: Instant,
     publication_pending: AtomicBool,
 }
 
@@ -1634,8 +1682,8 @@ impl MgsSource {
         expected_complete_length: Option<u64>,
         access_clock: Arc<AtomicU64>,
         policy: Arc<RwLock<MythGaussianStreamCachePolicy>>,
+        stats: Arc<MgsStatsCounters>,
     ) -> Result<Arc<Self>> {
-        let stats = Arc::new(MgsStatsCounters::default());
         let (manifest, transport) = if filename
             .rsplit_once('.')
             .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("mgs"))
@@ -1724,6 +1772,7 @@ impl MgsSource {
             operation: AsyncMutex::new(()),
             stats,
             access_clock,
+            retry_clock_origin: Instant::now(),
             publication_pending: AtomicBool::new(false),
         }))
     }
@@ -1773,6 +1822,7 @@ impl MgsSource {
         let pages = Arc::clone(&runtime.pages);
         let page_keys = Arc::clone(&runtime.page_keys);
         let status = Arc::new(AtomicU8::new(MythGaussianStreamDemandState::Pending as u8));
+        let retry_not_before_ns = Arc::new(AtomicU64::new(0));
 
         let (source_identity, demand_id, start_worker) = {
             let mut state = self.state.lock();
@@ -1783,6 +1833,7 @@ impl MgsSource {
             let demand_id = state.live_demands.insert(LiveMgsRepresentationDemand {
                 representation,
                 status: Arc::clone(&status),
+                retry_not_before_ns: Arc::clone(&retry_not_before_ns),
                 pending_prev,
                 pending_next: None,
                 queued: true,
@@ -1831,6 +1882,7 @@ impl MgsSource {
                     pages,
                     page_keys,
                     state: status,
+                    retry_not_before_ns,
                 }),
             },
             start_worker,
@@ -2015,7 +2067,44 @@ impl MgsSource {
         Ok(())
     }
 
-    fn finish_registered_demand(&self, demand_id: u64, succeeded: bool) {
+    fn demand_is_live(&self, demand_id: u64) -> bool {
+        self.state.lock().live_demands.get(demand_id).is_some()
+    }
+
+    async fn activate_registered_demand_with_retry(&self, demand_id: u64) -> (Result<()>, bool) {
+        let mut retries_used = 0_u8;
+        loop {
+            let result = self.activate_registered_demand(demand_id).await;
+            match result {
+                Ok(()) => return (Ok(()), false),
+                Err(error)
+                    if is_transient_stream_transport_error(&error)
+                        && retries_used < STREAM_TRANSPORT_RETRY_LIMIT =>
+                {
+                    if !self.demand_is_live(demand_id) {
+                        return (Ok(()), false);
+                    }
+                    let delay = stream_transport_retry_delay(
+                        STREAM_TRANSPORT_RETRY_BASE_DELAY,
+                        retries_used,
+                    )
+                    .expect("bounded MGS retry index must have a shared backoff factor");
+                    self.stats.transient_retries.fetch_add(1, Ordering::Relaxed);
+                    wait_for_stream_transport_retry(delay).await;
+                    if !self.demand_is_live(demand_id) {
+                        return (Ok(()), false);
+                    }
+                    retries_used += 1;
+                }
+                Err(error) => {
+                    let retryable_failure = is_transient_stream_transport_error(&error);
+                    return (Err(error), retryable_failure);
+                }
+            }
+        }
+    }
+
+    fn finish_registered_demand(&self, demand_id: u64, succeeded: bool, retryable_failure: bool) {
         let mut state = self.state.lock();
         if state.in_flight == Some(demand_id) {
             state.in_flight = None;
@@ -2029,6 +2118,14 @@ impl MgsSource {
             "successful MGS demand activation must populate its complete Page closure"
         );
         let cpu_ready = succeeded;
+        let retry_not_before_ns = retryable_failure.then(|| {
+            duration_ns(self.retry_clock_origin.elapsed()).saturating_add(duration_ns(
+                stream_transport_recovery_delay(STREAM_TRANSPORT_RETRY_BASE_DELAY),
+            ))
+        });
+        demand
+            .retry_not_before_ns
+            .store(retry_not_before_ns.unwrap_or(0), Ordering::Relaxed);
         demand.status.store(
             if cpu_ready {
                 MythGaussianStreamDemandState::CpuReady
@@ -2982,18 +3079,64 @@ impl MythGaussianStreamManager {
         expected_root_sha256: Option<&str>,
         expected_complete_length: Option<u64>,
     ) -> Result<(Arc<MgsSource>, GaussianAsset)> {
-        let source = MgsSource::open(
+        let stats = Arc::new(MgsStatsCounters::default());
+        self.open_and_bootstrap_constrained_with_stats(
             reader,
             filename,
             expected_root_sha256,
             expected_complete_length,
-            Arc::clone(&self.access_clock),
-            Arc::clone(&self.policy),
+            stats,
         )
-        .await?;
-        let bootstrap = source.bootstrap().await?;
-        self.enforce_cache_budget();
-        Ok((source, bootstrap))
+        .await
+    }
+
+    async fn open_and_bootstrap_constrained_with_stats(
+        &self,
+        reader: AssetReaderVariant,
+        filename: String,
+        expected_root_sha256: Option<&str>,
+        expected_complete_length: Option<u64>,
+        stats: Arc<MgsStatsCounters>,
+    ) -> Result<(Arc<MgsSource>, GaussianAsset)> {
+        let mut retries_used = 0_u8;
+        loop {
+            let result = async {
+                let source = MgsSource::open(
+                    reader.clone(),
+                    filename.clone(),
+                    expected_root_sha256,
+                    expected_complete_length,
+                    Arc::clone(&self.access_clock),
+                    Arc::clone(&self.policy),
+                    Arc::clone(&stats),
+                )
+                .await?;
+                let bootstrap = source.bootstrap().await?;
+                Ok((source, bootstrap))
+            }
+            .await;
+            match result {
+                Ok(ready) => {
+                    self.enforce_cache_budget();
+                    return Ok(ready);
+                }
+                Err(error)
+                    if is_transient_stream_transport_error(&error)
+                        && retries_used < STREAM_TRANSPORT_RETRY_LIMIT =>
+                {
+                    stats.reset_residency();
+                    let delay = stream_transport_retry_delay(
+                        STREAM_TRANSPORT_RETRY_BASE_DELAY,
+                        retries_used,
+                    )
+                    .expect("bounded MGS retry index must have a shared backoff factor");
+                    stats.transient_retries.fetch_add(1, Ordering::Relaxed);
+                    wait_for_stream_transport_retry(delay).await;
+                    retries_used += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -3132,10 +3275,18 @@ impl MythGaussianStreamManager {
 
     pub(crate) async fn run_queued_demands(&self, source: Arc<MgsSource>) {
         while let Some(demand_id) = source.take_pending_or_stop() {
-            let result = source.activate_registered_demand(demand_id).await;
-            source.finish_registered_demand(demand_id, result.is_ok());
+            let (result, retryable_failure) = source
+                .activate_registered_demand_with_retry(demand_id)
+                .await;
+            source.finish_registered_demand(demand_id, result.is_ok(), retryable_failure);
             if let Err(error) = result {
-                log::error!("Myth Gaussian Stream demand {demand_id} failed: {error}");
+                if retryable_failure {
+                    log::error!(
+                        "Myth Gaussian Stream demand {demand_id} exhausted its bounded transport retries: {error}"
+                    );
+                } else {
+                    log::error!("Myth Gaussian Stream demand {demand_id} failed: {error}");
+                }
             }
             self.enforce_cache_budget();
         }
@@ -4677,6 +4828,14 @@ mod tests {
         }
     }
 
+    fn unconstrained_loose_asset_uuid(identity_uri: &str) -> Uuid {
+        crate::AssetServer::generate_asset_uuid(
+            "MythGaussianStream",
+            identity_uri,
+            "\0transport=loose\0root=<unconstrained>\0length=<unconstrained>",
+        )
+    }
+
     #[test]
     fn loose_and_packed_retain_stable_metadata_and_physical_pages() {
         let fixture = adaptive_fixture();
@@ -5611,6 +5770,7 @@ mod tests {
         let new_demand = || LiveMgsRepresentationDemand {
             representation: GaussianRepresentationId::new(0),
             status: Arc::clone(&status),
+            retry_not_before_ns: Arc::new(AtomicU64::new(0)),
             pending_prev: None,
             pending_next: None,
             queued: false,
@@ -5741,10 +5901,115 @@ mod tests {
             assert!(!failed.has_pending_work());
             assert!(failed.is_settled());
             assert_eq!(failed.stats().hash_failures, 1);
+            assert_eq!(failed.stats().transient_retries, 0);
+            assert!(!demand.is_retryable_failure());
+            assert!(!demand.retry_ready());
             drop(demand);
             let released = manager.snapshot(handle).unwrap();
             assert_eq!(released.live_demands(), 0);
             assert_eq!(released.failed_demands(), 0);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn packed_page_demand_recovers_from_a_transient_range_failure() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let packed = write_packed(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let assets = crate::AssetServer::new();
+            let handle = assets
+                .load_myth_gaussian_stream_async(packed.to_string_lossy().into_owned())
+                .await
+                .unwrap();
+            let before = assets
+                .myth_gaussian_stream_snapshot(handle)
+                .unwrap()
+                .stats();
+            let container = fs::read(&packed).unwrap();
+            fs::remove_file(&packed).unwrap();
+
+            let demand = assets
+                .request_myth_gaussian_stream_representation(
+                    handle,
+                    GaussianRepresentationId::new(1),
+                )
+                .unwrap();
+            let mut failure_observed = false;
+            for _ in 0..1_000 {
+                let stats = assets
+                    .myth_gaussian_stream_snapshot(handle)
+                    .unwrap()
+                    .stats();
+                if stats.range_failures > before.range_failures {
+                    failure_observed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(failure_observed, "packed range failure was not observed");
+            fs::write(&packed, container).unwrap();
+            wait_for_demand(&demand);
+
+            assert_eq!(demand.state(), MythGaussianStreamDemandState::CpuReady);
+            let after = assets
+                .myth_gaussian_stream_snapshot(handle)
+                .unwrap()
+                .stats();
+            assert_eq!(after.transient_retries - before.transient_retries, 1);
+            assert_eq!(after.range_failures - before.range_failures, 1);
+            assert_eq!(after.range_requests - before.range_requests, 3);
+            assert_eq!(after.resource_failures - before.resource_failures, 1);
+            assert_eq!(after.resource_fetches - before.resource_fetches, 3);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persistent_transient_page_failure_has_bounded_retries_and_cooldown() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let assets = crate::AssetServer::new();
+            let handle = assets
+                .load_myth_gaussian_stream_async(loose.to_string_lossy().into_owned())
+                .await
+                .unwrap();
+            let before = assets
+                .myth_gaussian_stream_snapshot(handle)
+                .unwrap()
+                .stats();
+            fs::remove_file(root.join("adaptive.geometry.bin")).unwrap();
+
+            let demand = assets
+                .request_myth_gaussian_stream_representation(
+                    handle,
+                    GaussianRepresentationId::new(1),
+                )
+                .unwrap();
+            wait_for_demand(&demand);
+
+            assert_eq!(demand.state(), MythGaussianStreamDemandState::Failed);
+            assert!(demand.is_retryable_failure());
+            assert!(!demand.retry_ready());
+            let after = assets
+                .myth_gaussian_stream_snapshot(handle)
+                .unwrap()
+                .stats();
+            assert_eq!(
+                after.transient_retries - before.transient_retries,
+                u64::from(STREAM_TRANSPORT_RETRY_LIMIT)
+            );
+            assert_eq!(after.resource_failures - before.resource_failures, 3);
+            assert_eq!(after.resource_fetches - before.resource_fetches, 3);
+
+            std::thread::sleep(
+                stream_transport_recovery_delay(STREAM_TRANSPORT_RETRY_BASE_DELAY)
+                    + Duration::from_millis(10),
+            );
+            assert!(demand.retry_ready());
         });
         fs::remove_dir_all(root).unwrap();
     }
@@ -5770,7 +6035,7 @@ mod tests {
             assert_eq!(manager.prune_sources(&storage), 0);
             assert!(manager.snapshot(handle).is_some());
 
-            storage.insert_ready(handle, bootstrap);
+            assert!(storage.insert_ready_if_loading(handle, bootstrap));
             assert!(manager.complete_publication(handle, &storage));
             assert_eq!(manager.prune_sources(&storage), 0);
             assert!(storage.remove(handle).is_some());
@@ -5791,6 +6056,37 @@ mod tests {
             assert_eq!(manager.prune_sources(&storage), 0);
             assert!(!manager.complete_publication(discarded, &storage));
             assert!(manager.snapshot(discarded).is_none());
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn publication_completion_rejects_a_handle_removed_after_storage_commit() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let source_path = loose.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, bootstrap) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+            let handle = storage.reserve();
+
+            manager.insert_provisional(handle, source);
+            assert!(storage.insert_ready_if_loading(handle, bootstrap));
+            assert_eq!(manager.prune_sources(&storage), 0);
+            assert!(storage.remove(handle).is_some());
+            // Reproduce the problematic epoch observation while provisional.
+            assert_eq!(manager.prune_sources(&storage), 0);
+
+            assert!(!manager.complete_publication(handle, &storage));
+            assert!(manager.snapshot(handle).is_none());
+            assert_eq!(manager.prune_sources(&storage), 0);
         });
         fs::remove_dir_all(root).unwrap();
     }
@@ -5819,14 +6115,277 @@ mod tests {
         let root = test_directory();
         let loose = write_loose(&root, &fixture);
         fs::write(root.join("always.geometry.bin"), vec![0_u8; 24]).unwrap();
-        let error = crate::server::get_asset_runtime()
-            .block_on(async {
-                crate::AssetServer::new()
-                    .load_myth_gaussian_stream_async(loose.to_string_lossy().into_owned())
-                    .await
-            })
-            .unwrap_err();
-        assert!(error.to_string().contains("SHA-256 mismatch"));
+        let source = loose.to_string_lossy().into_owned();
+        let reader = AssetReaderVariant::new(&source).unwrap();
+        let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let stats = Arc::new(MgsStatsCounters::default());
+            let result = manager
+                .open_and_bootstrap_constrained_with_stats(
+                    reader,
+                    filename,
+                    None,
+                    None,
+                    Arc::clone(&stats),
+                )
+                .await;
+            let Err(error) = result else {
+                panic!("tampered bootstrap unexpectedly succeeded");
+            };
+            assert!(error.to_string().contains("SHA-256 mismatch"));
+            let stats = stats.snapshot();
+            assert_eq!(stats.transient_retries, 0);
+            assert_eq!(stats.resource_fetches, 1);
+            assert_eq!(stats.hash_failures, 1);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_bootstrap_allows_same_uri_retry_after_source_recovers() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        fs::write(root.join("always.geometry.bin"), vec![0_u8; 24]).unwrap();
+        let source = loose.to_string_lossy().into_owned();
+
+        crate::server::get_asset_runtime().block_on(async {
+            let assets = crate::AssetServer::new();
+            let first_error = assets
+                .load_myth_gaussian_stream_async(source.clone())
+                .await
+                .unwrap_err();
+            assert!(first_error.to_string().contains("SHA-256 mismatch"));
+
+            fs::write(root.join("always.geometry.bin"), &fixture.resources[0]).unwrap();
+            let retry = assets
+                .load_myth_gaussian_stream_async(source)
+                .await
+                .unwrap();
+
+            assert_eq!(assets.gaussian_assets.get(retry).unwrap().num_points(), 2);
+            assert!(assets.myth_gaussian_stream_snapshot(retry).is_some());
+            assert_eq!(assets.loading_progress().pending, 0);
+            assert_eq!(assets.loading_progress().completed, 2);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn aborted_bootstrap_owner_settles_and_same_identity_recovers() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        let source = loose.to_string_lossy().into_owned();
+        let owner_reader = AssetReaderVariant::new(&source).unwrap();
+        let manifest = fs::read(&loose).unwrap();
+        fs::remove_file(&loose).unwrap();
+        let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+        let identity_uri = "mgs-aborted-owner";
+        let uuid = unconstrained_loose_asset_uuid(identity_uri);
+
+        crate::server::get_asset_runtime().block_on(async {
+            let assets = crate::AssetServer::new();
+            let owner = tokio::spawn({
+                let assets = assets.clone();
+                async move {
+                    assets
+                        .load_myth_gaussian_stream_with_reader(
+                            identity_uri,
+                            "",
+                            owner_reader,
+                            filename,
+                            None,
+                            None,
+                        )
+                        .await
+                }
+            });
+            let handle = loop {
+                if let Some(handle) = assets.gaussian_assets.get_handle_by_uuid(&uuid)
+                    && assets.loading_progress().pending == 1
+                {
+                    break handle;
+                }
+                tokio::task::yield_now().await;
+            };
+
+            owner.abort();
+            let cancelled = owner.await.unwrap_err();
+            assert!(cancelled.is_cancelled());
+            assert_eq!(assets.loading_progress().pending, 0);
+            assert_eq!(assets.loading_progress().completed, 1);
+            assert!(
+                assets
+                    .gaussian_assets
+                    .get_error(handle)
+                    .unwrap()
+                    .contains("cancelled")
+            );
+
+            fs::write(&loose, manifest).unwrap();
+            let retry = assets
+                .load_myth_gaussian_stream_with_reader(
+                    identity_uri,
+                    "",
+                    AssetReaderVariant::new(&source).unwrap(),
+                    loose.file_name().unwrap().to_string_lossy().into_owned(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_ne!(retry, handle);
+            assert!(assets.gaussian_assets.get(retry).is_some());
+            assert_eq!(assets.loading_progress().pending, 0);
+            assert_eq!(assets.loading_progress().completed, 2);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn removed_bootstrap_handle_cancels_owner_and_waiter_without_stale_publication() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        let source = loose.to_string_lossy().into_owned();
+        let owner_reader = AssetReaderVariant::new(&source).unwrap();
+        let manifest = fs::read(&loose).unwrap();
+        fs::remove_file(&loose).unwrap();
+        let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+        let identity_uri = "mgs-removed-owner";
+        let uuid = unconstrained_loose_asset_uuid(identity_uri);
+
+        crate::server::get_asset_runtime().block_on(async {
+            let assets = crate::AssetServer::new();
+            let owner = tokio::spawn({
+                let assets = assets.clone();
+                async move {
+                    assets
+                        .load_myth_gaussian_stream_with_reader(
+                            identity_uri,
+                            "",
+                            owner_reader,
+                            filename,
+                            None,
+                            None,
+                        )
+                        .await
+                }
+            });
+            let handle = loop {
+                if let Some(handle) = assets.gaussian_assets.get_handle_by_uuid(&uuid)
+                    && assets.loading_progress().pending == 1
+                {
+                    break handle;
+                }
+                tokio::task::yield_now().await;
+            };
+            let waiter = tokio::spawn({
+                let assets = assets.clone();
+                async move { assets.wait_for_gaussian_asset(handle).await }
+            });
+
+            assert!(assets.gaussian_assets.remove(handle).is_some());
+            fs::write(&loose, manifest).unwrap();
+            let owner_result = tokio::time::timeout(Duration::from_secs(2), owner)
+                .await
+                .expect("stale MGS owner did not settle")
+                .unwrap();
+            let waiter_result = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("removed-handle waiter did not settle")
+                .unwrap();
+            let owner_error = owner_result.unwrap_err().to_string();
+            let waiter_error = waiter_result.unwrap_err().to_string();
+            assert!(owner_error.contains("cancelled"), "{owner_error}");
+            assert!(waiter_error.contains("cancelled"), "{waiter_error}");
+            assert!(assets.myth_gaussian_stream_snapshot(handle).is_none());
+            assert_eq!(assets.loading_progress().pending, 0);
+            assert_eq!(assets.loading_progress().completed, 1);
+
+            let retry = assets
+                .load_myth_gaussian_stream_with_reader(
+                    identity_uri,
+                    "",
+                    AssetReaderVariant::new(&source).unwrap(),
+                    loose.file_name().unwrap().to_string_lossy().into_owned(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_ne!(retry, handle);
+            assert!(assets.gaussian_assets.get(retry).is_some());
+            assert_eq!(assets.loading_progress().pending, 0);
+            assert_eq!(assets.loading_progress().completed, 2);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bootstrap_retries_a_transient_manifest_read_with_cumulative_stats() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        let source = loose.to_string_lossy().into_owned();
+        let reader = AssetReaderVariant::new(&source).unwrap();
+        let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+        let manifest = fs::read(&loose).unwrap();
+        fs::remove_file(&loose).unwrap();
+
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let stats = Arc::new(MgsStatsCounters::default());
+            let load = manager.open_and_bootstrap_constrained_with_stats(
+                reader,
+                filename,
+                None,
+                None,
+                Arc::clone(&stats),
+            );
+            let restore = async {
+                for _ in 0..1_000 {
+                    if stats.transient_retries.load(Ordering::Relaxed) == 1 {
+                        fs::write(&loose, manifest).unwrap();
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                panic!("bootstrap did not schedule its transient retry");
+            };
+            let (loaded, ()) = futures::join!(load, restore);
+            let (source, _) = loaded.unwrap();
+            let stats = source.stats.snapshot();
+            assert_eq!(stats.transient_retries, 1);
+            assert_eq!(stats.resource_fetches, 2);
+            assert_eq!(stats.resource_failures, 0);
+            assert_eq!(stats.decoded_pages, 1);
+            assert!(stats.decoded_cache_bytes > 0);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_bootstrap_requests_share_one_attempt() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        let source = loose.to_string_lossy().into_owned();
+
+        crate::server::get_asset_runtime().block_on(async {
+            let assets = crate::AssetServer::new();
+            let first = assets.load_myth_gaussian_stream_async(source.clone());
+            let second = assets.load_myth_gaussian_stream_async(source);
+            let (first, second) = futures::join!(first, second);
+            let first = first.unwrap();
+            let second = second.unwrap();
+
+            assert_eq!(first, second);
+            assert_eq!(assets.loading_progress().pending, 0);
+            assert_eq!(assets.loading_progress().completed, 1);
+        });
         fs::remove_dir_all(root).unwrap();
     }
 

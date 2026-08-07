@@ -42,12 +42,20 @@ use crate::loaders::streamed_sog::{
     parse_streamed_sog_manifest,
 };
 use crate::package::AssetResourceResolver;
+use crate::stream_retry::{
+    STREAM_TRANSPORT_RECOVERY_FACTOR, STREAM_TRANSPORT_RETRY_BACKOFF_FACTORS,
+    STREAM_TRANSPORT_RETRY_LIMIT, is_transient_stream_transport_error,
+};
 
 const MAX_CONFIGURED_CHUNK_REQUESTS: u32 = 32;
-const MAX_CHUNK_RETRIES: u8 = 2;
+const MAX_CHUNK_RETRIES: u8 = STREAM_TRANSPORT_RETRY_LIMIT;
 const UNUSED_COOLDOWN_UPDATES: u64 = 100;
-const RETRY_BACKOFF_UPDATES: [u64; MAX_CHUNK_RETRIES as usize] = [15, 60];
-const RETRY_RECOVERY_UPDATES: u64 = 300;
+const RETRY_BASE_UPDATES: u64 = 15;
+const RETRY_BACKOFF_UPDATES: [u64; MAX_CHUNK_RETRIES as usize] = [
+    RETRY_BASE_UPDATES * STREAM_TRANSPORT_RETRY_BACKOFF_FACTORS[0] as u64,
+    RETRY_BASE_UPDATES * STREAM_TRANSPORT_RETRY_BACKOFF_FACTORS[1] as u64,
+];
+const RETRY_RECOVERY_UPDATES: u64 = RETRY_BASE_UPDATES * STREAM_TRANSPORT_RECOVERY_FACTOR as u64;
 const ENVIRONMENT_PAGE_NAMESPACE: u64 = 1 << 62;
 
 static NEXT_STREAM_SOURCE_IDENTITY: AtomicU64 = AtomicU64::new(1);
@@ -2157,7 +2165,7 @@ async fn load_chunk(
             telemetry.fetch_failures = 1;
             return (
                 Err(ChunkFailure {
-                    retryable: is_retryable(&error),
+                    retryable: is_transient_stream_transport_error(&error),
                     message: error.to_string(),
                 }),
                 telemetry,
@@ -2221,18 +2229,6 @@ async fn load_chunk(
 
 fn duration_ns(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
-}
-
-fn is_retryable(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Asset(
-            AssetError::Io(_)
-                | AssetError::Network(_)
-                | AssetError::HttpResponse { .. }
-                | AssetError::TaskJoin(_)
-        )
-    )
 }
 
 enum FetchedSogChunk {
@@ -2744,11 +2740,17 @@ mod tests {
         assert!(first.is_complete() && second.is_complete());
         assert_eq!(
             first.page_keys().as_ref(),
-            first.pages().map(|page| page.key()).collect::<Vec<_>>()
+            first
+                .pages()
+                .map(GaussianStreamPageSnapshot::key)
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             second.page_keys().as_ref(),
-            second.pages().map(|page| page.key()).collect::<Vec<_>>()
+            second
+                .pages()
+                .map(GaussianStreamPageSnapshot::key)
+                .collect::<Vec<_>>()
         );
         assert_eq!((first.range_offset(), first.range_count()), (0, 8));
         assert_eq!((second.range_offset(), second.range_count()), (8, 8));

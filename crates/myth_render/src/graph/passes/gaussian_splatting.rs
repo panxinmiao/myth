@@ -2697,13 +2697,13 @@ struct MythStreamTargetUpdate {
 
 fn mgs_target_requires_request(
     active: Option<GaussianRepresentationId>,
-    current: Option<(GaussianRepresentationId, MythGaussianStreamDemandState)>,
+    current: Option<(GaussianRepresentationId, bool)>,
     desired: Option<GaussianRepresentationId>,
 ) -> bool {
     desired.is_some()
         && active != desired
-        && current.is_none_or(|(representation, state)| {
-            Some(representation) != desired || state == MythGaussianStreamDemandState::Failed
+        && current.is_none_or(|(representation, retry_ready)| {
+            Some(representation) != desired || retry_ready
         })
 }
 
@@ -2765,7 +2765,7 @@ fn update_myth_stream_targets(
                 region
                     .target
                     .as_ref()
-                    .map(|target| (target.representation, target.demand.state())),
+                    .map(|target| (target.representation, target.demand.retry_ready())),
                 update.target,
             ) {
                 continue;
@@ -14994,26 +14994,12 @@ mod tests {
         let desired = Some(GaussianRepresentationId::new(1));
         assert!(!mgs_target_requires_request(
             None,
-            Some((
-                GaussianRepresentationId::new(1),
-                MythGaussianStreamDemandState::Pending,
-            )),
-            desired,
-        ));
-        assert!(!mgs_target_requires_request(
-            None,
-            Some((
-                GaussianRepresentationId::new(1),
-                MythGaussianStreamDemandState::CpuReady,
-            )),
+            Some((GaussianRepresentationId::new(1), false)),
             desired,
         ));
         assert!(mgs_target_requires_request(
             None,
-            Some((
-                GaussianRepresentationId::new(1),
-                MythGaussianStreamDemandState::Failed,
-            )),
+            Some((GaussianRepresentationId::new(1), true)),
             desired,
         ));
 

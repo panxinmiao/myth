@@ -30,6 +30,11 @@ use sha2::{Digest as _, Sha256};
 use crate::AssetServer;
 use crate::io::{AssetReadCancellation, AssetReaderVariant, AssetSource, asset_source_for_log};
 use crate::server::GaussianAssetTransactionLease;
+use crate::stream_retry::{
+    STREAM_TRANSPORT_RETRY_BASE_DELAY, STREAM_TRANSPORT_RETRY_LIMIT,
+    is_transient_stream_transport_error, stream_transport_retry_delay,
+    wait_for_stream_transport_retry,
+};
 
 /// Loaded experience document and its visual Gaussian runtime asset.
 ///
@@ -341,6 +346,33 @@ fn verify_resource_bytes(uri: &str, resource: &CatalogResource, bytes: &[u8]) ->
     Ok(())
 }
 
+/// Retries only a package metadata read whose failure is transport-transient.
+/// Parsing and catalog/integrity validation remain outside this boundary, so
+/// immutable malformed input never consumes retry attempts.
+async fn read_package_metadata_with_retry<F, Fut>(mut read: F) -> Result<Vec<u8>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    let mut retries_used = 0;
+    loop {
+        match read().await {
+            Ok(bytes) => return Ok(bytes),
+            Err(error)
+                if is_transient_stream_transport_error(&error)
+                    && retries_used < STREAM_TRANSPORT_RETRY_LIMIT =>
+            {
+                let delay =
+                    stream_transport_retry_delay(STREAM_TRANSPORT_RETRY_BASE_DELAY, retries_used)
+                        .expect("the shared retry curve covers every admitted retry");
+                retries_used += 1;
+                wait_for_stream_transport_retry(delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) async fn load_gaussian_package_asset(
     assets: &AssetServer,
     source: impl AssetSource,
@@ -355,14 +387,14 @@ pub(crate) async fn load_gaussian_package_asset(
     let reader = AssetReaderVariant::new(&source)?;
     let maximum = u64::try_from(GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES)
         .expect("package document limit fits u64");
-    let bytes = reader
-        .read_bytes_limited(filename.as_ref(), maximum)
-        .await
-        .map_err(|error| {
-            Error::Asset(AssetError::Format(format!(
-                "Failed to read Gaussian package '{source_label}': {error}"
-            )))
-        })?;
+    let bytes =
+        read_package_metadata_with_retry(|| reader.read_bytes_limited(filename.as_ref(), maximum))
+            .await
+            .map_err(|error| {
+                Error::Asset(AssetError::Format(format!(
+                    "Failed to read Gaussian package '{source_label}': {error}"
+                )))
+            })?;
     let document = Arc::new(parse_gaussian_package(&bytes).map_err(|error| {
         Error::Asset(AssetError::Format(format!(
             "Failed to parse Gaussian package '{source_label}': {error}"
@@ -671,12 +703,13 @@ async fn load_package_myth_gaussian_stream(
         // enclosing package can prove that its declared dependency closure is
         // exact. The constrained MGS open below authenticates its own second
         // read as well, closing the filesystem/HTTP TOCTOU window.
-        let bytes = scoped_catalog
-            .read_bytes_limited(
+        let bytes = read_package_metadata_with_retry(|| {
+            scoped_catalog.read_bytes_limited(
                 filename,
                 myth_gaussian::stream::GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES as u64,
             )
-            .await?;
+        })
+        .await?;
         let stream =
             myth_gaussian::stream::parse_gaussian_stream_canonical(&bytes).map_err(|error| {
                 Error::Asset(AssetError::InvalidData(format!(
@@ -1115,6 +1148,71 @@ mod tests {
                 .to_string()
                 .contains("requires MGS schema 0.10")
         );
+    }
+
+    #[test]
+    fn package_metadata_retry_is_bounded_and_transport_only() {
+        let runtime = crate::server::get_asset_runtime();
+
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-metadata-retry-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let manifest_path = fixture.0.join("scene.myth-gaussian.json");
+        std::fs::write(&manifest_path, b"manifest").unwrap();
+        let reader =
+            AssetReaderVariant::new(&manifest_path.to_string_lossy().into_owned()).unwrap();
+        std::fs::remove_file(&manifest_path).unwrap();
+
+        let recovering_attempts = AtomicU64::new(0);
+        let recovered = runtime
+            .block_on(read_package_metadata_with_retry(|| {
+                let attempt = recovering_attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt == 1 {
+                    std::fs::write(&manifest_path, b"manifest").unwrap();
+                }
+                reader.read_bytes_limited("scene.myth-gaussian.json", 1024)
+            }))
+            .unwrap();
+        assert_eq!(recovered, b"manifest");
+        assert_eq!(recovering_attempts.load(Ordering::Relaxed), 2);
+
+        let exhausted_attempts = AtomicU64::new(0);
+        let exhausted = runtime
+            .block_on(read_package_metadata_with_retry(|| {
+                exhausted_attempts.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Err(Error::Asset(AssetError::Network(
+                    "still unavailable".to_owned(),
+                ))))
+            }))
+            .unwrap_err();
+        assert!(matches!(exhausted, Error::Asset(AssetError::Network(_))));
+        assert_eq!(
+            exhausted_attempts.load(Ordering::Relaxed),
+            u64::from(STREAM_TRANSPORT_RETRY_LIMIT) + 1
+        );
+
+        for error in [
+            AssetError::Cancelled,
+            AssetError::InvalidData("catalog digest mismatch".to_owned()),
+            AssetError::Format("malformed package".to_owned()),
+        ] {
+            let attempts = AtomicU64::new(0);
+            let result = runtime.block_on(read_package_metadata_with_retry(|| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Err(Error::Asset(match &error {
+                    AssetError::Cancelled => AssetError::Cancelled,
+                    AssetError::InvalidData(message) => AssetError::InvalidData(message.clone()),
+                    AssetError::Format(message) => AssetError::Format(message.clone()),
+                    _ => unreachable!("test admits only deterministic failures"),
+                })))
+            }));
+            assert!(result.is_err());
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[cfg(feature = "3dgs-voxel")]
