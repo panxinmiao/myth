@@ -87,29 +87,21 @@ impl UiPass {
     pub fn handle_input(&mut self, window: &Window, event: &WindowEvent) -> bool {
         use winit::event::ElementState;
 
-        if let WindowEvent::MouseInput {
-            state: ElementState::Released,
-            button,
-            ..
-        } = event
-            && let Some(button) = translate_mouse_button(*button)
-            && self.pointer_continuity.take_suppressed_release(button)
-        {
-            // The release was synthesized by `cancel_pointer_input`. Let the
-            // physical event reach Myth input without sending it to egui twice.
-            return false;
-        }
-
         let event_start = self.state.egui_input().events.len();
         let response = self.state.on_window_event(window, event);
         let forwarded_events = &self.state.egui_input().events[event_start..];
+        let pointer_gone_forwarded = forwarded_events
+            .iter()
+            .any(|event| matches!(event, egui::Event::PointerGone));
+
+        // Mouse motion and primary-touch emulation both arrive at egui as
+        // PointerMoved. Observe what egui-winit actually forwarded instead of
+        // tying continuity to one platform event variant.
+        if let Some(position) = pointer_moved_position(forwarded_events) {
+            self.pointer_continuity.pointer_moved(position);
+        }
 
         match event {
-            WindowEvent::CursorMoved { .. } => {
-                if let Some(position) = pointer_moved_position(forwarded_events) {
-                    self.pointer_continuity.pointer_moved(position);
-                }
-            }
             WindowEvent::CursorLeft { .. } => {
                 // Winit does not guarantee that a release outside the native
                 // window (or browser canvas) is delivered back to this
@@ -138,18 +130,50 @@ impl UiPass {
                     }
                 }
             }
+            WindowEvent::Touch(touch) => match touch.phase {
+                winit::event::TouchPhase::Started | winit::event::TouchPhase::Ended => {
+                    let pressed = touch.phase == winit::event::TouchPhase::Started;
+                    let button = egui::PointerButton::Primary;
+                    // Only the touch chosen by egui-winit to emulate the mouse
+                    // has a PointerButton event. Other simultaneous touches
+                    // must not alter primary-pointer continuity.
+                    if let Some(position) =
+                        forwarded_button_position(forwarded_events, button, pressed)
+                    {
+                        let modifiers = self.state.egui_input().modifiers;
+                        let max_click_dist = self
+                            .egui_ctx
+                            .options(|options| options.input_options.max_click_dist);
+                        let recovered = self.pointer_continuity.finish_button_event(
+                            button,
+                            pressed,
+                            Some(position),
+                            modifiers,
+                            max_click_dist,
+                            &mut self.state.egui_input_mut().events,
+                        );
+                        debug_assert!(!recovered, "a forwarded touch button needs no recovery");
+                    }
+                }
+                winit::event::TouchPhase::Cancelled => {
+                    // egui-winit emits PointerGone for a cancelled primary
+                    // touch, but no PointerButton release. Close the emulated
+                    // primary drag explicitly so egui widget-private drag
+                    // state (notably label text selection) cannot stay armed.
+                    if pointer_gone_forwarded {
+                        self.cancel_pointer_input();
+                    }
+                }
+                winit::event::TouchPhase::Moved => {}
+            },
             WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
                 self.cancel_pointer_input();
             }
             _ => {}
         }
 
-        if let WindowEvent::MouseInput {
-            state: ElementState::Released,
-            ..
-        } = event
-        {
-            return false;
+        if pointer_gone_forwarded {
+            self.pointer_continuity.pointer_gone();
         }
 
         response.consumed

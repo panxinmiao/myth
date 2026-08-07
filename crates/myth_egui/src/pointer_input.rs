@@ -25,7 +25,6 @@ pub(super) struct PointerContinuity {
     last_position: Option<Pos2>,
     pointer_in_window: bool,
     pressed_buttons: u8,
-    suppressed_releases: u8,
 }
 
 impl PointerContinuity {
@@ -34,14 +33,8 @@ impl PointerContinuity {
         self.pointer_in_window = true;
     }
 
-    /// Returns whether a physical release was already represented by a
-    /// synthetic release during cancellation. Such an event must still reach
-    /// Myth input, but must not be forwarded to egui a second time.
-    pub(super) fn take_suppressed_release(&mut self, button: PointerButton) -> bool {
-        let mask = button_mask(button);
-        let suppressed = self.suppressed_releases & mask != 0;
-        self.suppressed_releases &= !mask;
-        suppressed
+    pub(super) fn pointer_gone(&mut self) {
+        self.pointer_in_window = false;
     }
 
     /// Reconciles one winit mouse event with what `egui-winit` actually
@@ -60,7 +53,6 @@ impl PointerContinuity {
         if let Some(position) = forwarded_at {
             self.last_position = Some(position);
             self.pointer_in_window = true;
-            self.suppressed_releases &= !mask;
             if pressed {
                 self.pressed_buttons |= mask;
             } else {
@@ -101,7 +93,6 @@ impl PointerContinuity {
         self.pressed_buttons = 0;
         self.pointer_in_window = false;
 
-        let mut released_buttons = 0;
         if let Some(position) = self.last_position {
             if pressed_buttons != 0 {
                 events.push(Event::PointerMoved(click_guard_position(
@@ -115,7 +106,6 @@ impl PointerContinuity {
                     continue;
                 }
                 push_release(events, position, button, modifiers);
-                released_buttons |= mask;
             }
         } else {
             debug_assert_eq!(
@@ -124,8 +114,7 @@ impl PointerContinuity {
             );
         }
 
-        self.suppressed_releases |= released_buttons;
-        if released_buttons != 0 || was_in_window {
+        if pressed_buttons != 0 || was_in_window {
             events.push(Event::PointerGone);
             true
         } else {
@@ -510,7 +499,7 @@ mod tests {
         assert!(dragging.primary_down);
 
         // egui-winit already forwarded the in-window release, so Myth must
-        // neither recover nor suppress it.
+        // not synthesize another one.
         assert!(!continuity.finish_button_event(
             PointerButton::Primary,
             false,
@@ -531,7 +520,6 @@ mod tests {
         );
         assert!(!released.primary_down);
         assert!(released.any_released);
-        assert!(!continuity.take_suppressed_release(PointerButton::Primary));
 
         let settled = run_selectable_label_pass(&context, Vec::new());
         assert!(!settled.primary_down);
@@ -563,7 +551,6 @@ mod tests {
         ));
         assert!(matches!(recovered.last(), Some(Event::PointerGone)));
         assert_eq!(continuity.pressed_buttons, 0);
-        assert!(continuity.take_suppressed_release(PointerButton::Primary));
     }
 
     #[test]
@@ -616,6 +603,136 @@ mod tests {
         assert!(!settled.primary_down);
     }
 
+    fn assert_late_physical_release_keeps_selection_settled(
+        run_pass: fn(&egui::Context, Vec<Event>) -> SelectionPass,
+    ) {
+        let (context, released) = assert_selection_drag_recovers_on_cursor_left(run_pass);
+        let selected_after_cancel = run_pass(&context, vec![Event::Copy])
+            .copied_text
+            .expect("the cancelled drag selection remains copyable");
+
+        let duplicate = run_pass(
+            &context,
+            vec![Event::PointerButton {
+                pos: released.rect.center(),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!duplicate.primary_down);
+        assert!(duplicate.any_released);
+
+        let selected_after_duplicate = run_pass(&context, vec![Event::Copy])
+            .copied_text
+            .expect("the duplicate release preserves the settled selection");
+        assert_eq!(selected_after_duplicate, selected_after_cancel);
+        let settled = run_pass(&context, vec![Event::PointerMoved(Pos2::new(400.0, 240.0))]);
+        assert!(!settled.primary_down);
+        assert_ne!(settled.cursor_icon, egui::CursorIcon::Text);
+    }
+
+    #[test]
+    fn late_physical_release_keeps_label_selection_settled() {
+        assert_late_physical_release_keeps_selection_settled(run_selectable_label_pass);
+    }
+
+    #[test]
+    fn late_physical_release_keeps_text_edit_selection_settled() {
+        assert_late_physical_release_keeps_selection_settled(run_text_edit_pass);
+    }
+
+    fn assert_primary_touch_cancel_ends_selection(
+        run_pass: fn(&egui::Context, Vec<Event>) -> SelectionPass,
+    ) {
+        let context = egui::Context::default();
+        let initial = run_pass(&context, Vec::new());
+        let press_position = initial.rect.left_center() + egui::vec2(6.0, 0.0);
+        let drag_position = initial.rect.right_center() - egui::vec2(6.0, 0.0);
+        let device_id = egui::TouchDeviceId(7);
+        let touch_id = egui::TouchId(11);
+        let mut continuity = PointerContinuity::default();
+        let mut recovery = Vec::new();
+
+        // egui-winit turns its chosen primary touch into PointerMoved plus a
+        // primary PointerButton press in addition to the raw Touch event.
+        continuity.pointer_moved(press_position);
+        continuity.finish_button_event(
+            PointerButton::Primary,
+            true,
+            Some(press_position),
+            Modifiers::NONE,
+            TEST_MAX_CLICK_DIST,
+            &mut recovery,
+        );
+        let pressed = run_pass(
+            &context,
+            vec![
+                Event::Touch {
+                    device_id,
+                    id: touch_id,
+                    phase: egui::TouchPhase::Start,
+                    pos: press_position,
+                    force: None,
+                },
+                Event::PointerMoved(press_position),
+                Event::PointerButton {
+                    pos: press_position,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(pressed.primary_down);
+
+        continuity.pointer_moved(drag_position);
+        let dragging = run_pass(
+            &context,
+            vec![
+                Event::Touch {
+                    device_id,
+                    id: touch_id,
+                    phase: egui::TouchPhase::Move,
+                    pos: drag_position,
+                    force: None,
+                },
+                Event::PointerMoved(drag_position),
+            ],
+        );
+        assert!(dragging.primary_down);
+
+        // For TouchPhase::Cancelled, egui-winit emits Touch(Cancel) and
+        // PointerGone but omits the emulated PointerButton release. UiPass
+        // observes PointerGone and appends this guarded cancellation.
+        recovery.push(Event::Touch {
+            device_id,
+            id: touch_id,
+            phase: egui::TouchPhase::Cancel,
+            pos: drag_position,
+            force: None,
+        });
+        recovery.push(Event::PointerGone);
+        assert!(continuity.cancel(Modifiers::NONE, TEST_MAX_CLICK_DIST, &mut recovery));
+        let cancelled = run_pass(&context, recovery);
+        assert!(!cancelled.primary_down);
+        assert!(cancelled.any_released);
+
+        let settled = run_pass(&context, vec![Event::PointerMoved(Pos2::new(400.0, 240.0))]);
+        assert!(!settled.primary_down);
+        assert_ne!(settled.cursor_icon, egui::CursorIcon::Text);
+    }
+
+    #[test]
+    fn primary_touch_cancel_ends_label_selection() {
+        assert_primary_touch_cancel_ends_selection(run_selectable_label_pass);
+    }
+
+    #[test]
+    fn primary_touch_cancel_ends_text_edit_selection() {
+        assert_primary_touch_cancel_ends_selection(run_text_edit_pass);
+    }
+
     #[test]
     fn cancellation_releases_every_button_once() {
         let position = Pos2::new(8.0, 13.0);
@@ -658,12 +775,9 @@ mod tests {
 
         assert!(!continuity.cancel(Modifiers::CTRL, TEST_MAX_CLICK_DIST, &mut recovered));
         assert_eq!(recovered.len(), event_count);
-        assert!(continuity.take_suppressed_release(PointerButton::Primary));
-        assert!(!continuity.take_suppressed_release(PointerButton::Primary));
 
         // A new physical press can arrive without a late release on platforms
-        // that discard input while unfocused. It owns the button afresh and
-        // must clear cancellation's stale release suppression.
+        // that discard input while unfocused. It owns the button afresh.
         continuity.finish_button_event(
             PointerButton::Secondary,
             true,
@@ -672,7 +786,10 @@ mod tests {
             TEST_MAX_CLICK_DIST,
             &mut recovered,
         );
-        assert!(!continuity.take_suppressed_release(PointerButton::Secondary));
+        assert_ne!(
+            continuity.pressed_buttons & button_mask(PointerButton::Secondary),
+            0
+        );
     }
 
     #[test]
@@ -747,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_left_cancellation_does_not_click_real_button() {
+    fn cursor_left_cancellation_and_late_physical_release_do_not_click() {
         let context = egui::Context::default();
         let position = run_button_pass(&context, Vec::new()).rect.center();
         let max_click_dist = context.options(|options| options.input_options.max_click_dist);
@@ -787,9 +904,22 @@ mod tests {
         assert_eq!(released.pointer.interact_pos, Some(position));
         assert!(released.pointer.latest_pos.is_none());
 
-        // UiPass suppresses the eventual physical release after representing
-        // it synthetically, so it cannot produce a second click or release.
-        assert!(continuity.take_suppressed_release(PointerButton::Primary));
+        // A real terminal edge is never filtered. If it arrives after the
+        // guarded synthetic release, egui treats it as another non-clicking,
+        // idempotent release rather than resurrecting the interaction.
+        let duplicate = run_button_pass(
+            &context,
+            vec![Event::PointerButton {
+                pos: position,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!duplicate.primary_clicked);
+        assert!(!duplicate.pointer.primary_down);
+        assert!(duplicate.pointer.any_released);
+
         let settled = run_button_pass(&context, Vec::new());
         assert!(!settled.primary_clicked);
         assert!(!settled.pointer.primary_down);
