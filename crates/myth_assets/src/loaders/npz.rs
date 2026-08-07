@@ -30,8 +30,11 @@ use myth_gaussian::reference_math::{exp_f32_v1, sqrt_f32_v1, sqrt_f64_v1};
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
-    GaussianPageId, GaussianShTable, GaussianSourceBasis, MAX_SH_DEGREE, sh_words_per_record,
+    GaussianPageId, GaussianShTable, GaussianSourceBasis, sh_words_per_record,
 };
+
+const MAX_NPZ_SH_DEGREE: u32 = 3;
+const MAX_NPZ_SH_COEFFICIENTS: usize = 16;
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Maximum encoded NPZ source size accepted by the native loader.
@@ -1021,9 +1024,9 @@ fn load_gaussian_npz_source_with_limits<R: Read + Seek>(
         .checked_add(rest_channels / 3)
         .ok_or_else(|| invalid_data("NPZ SH coefficient count overflow"))?;
     let source_sh_degree = sh_degree_from_coeffs(source_coeff_count)?;
-    if source_sh_degree > MAX_SH_DEGREE {
+    if source_sh_degree > MAX_NPZ_SH_DEGREE {
         return Err(invalid_data(format!(
-            "NPZ SH degree {source_sh_degree} exceeds Myth's supported maximum degree {MAX_SH_DEGREE}"
+            "NPZ SH degree {source_sh_degree} exceeds the supported maximum degree {MAX_NPZ_SH_DEGREE}"
         )));
     }
     let settings = GaussianAssetSettings {
@@ -1393,9 +1396,9 @@ impl GaussianNpzSource {
         )
     }
 
-    fn decode_sh_record(&self, sh_index: usize) -> Result<[[f32; 3]; 16]> {
+    fn decode_sh_record(&self, sh_index: usize) -> Result<[[f32; 3]; MAX_NPZ_SH_COEFFICIENTS]> {
         let coefficient_count = self.info.sh_value_count() / 3;
-        let mut coefficients = [[0.0f32; 3]; 16];
+        let mut coefficients = [[0.0f32; 3]; MAX_NPZ_SH_COEFFICIENTS];
         coefficients[0] = [
             (f32::from(self.features_dc_raw[sh_index * 3])
                 - self.quantization.features_dc_zero_point as f32)
@@ -1524,7 +1527,7 @@ fn sh_degree_from_coeffs(coefficient_count: usize) -> Result<u32> {
 }
 
 fn pack_sh_coefficients(
-    coefficients: &[[f32; 3]; 16],
+    coefficients: &[[f32; 3]; MAX_NPZ_SH_COEFFICIENTS],
     coefficient_count: usize,
     packed: &mut Vec<u32>,
 ) {
@@ -1811,7 +1814,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_source_sh_degree_above_runtime_maximum() {
+    fn rejects_source_sh_degree_above_npz_contract() {
         let archive = npz_bytes(&[
             ("xyz.npy", npy_bytes("<f2", &[1, 3], &[0; 6])),
             ("opacity.npy", npy_bytes("|i1", &[1, 1], &[0])),

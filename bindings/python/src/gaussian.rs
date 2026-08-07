@@ -40,7 +40,7 @@ impl PyGaussianAsset {
         })
     }
 
-    /// Spherical-harmonics degree (0–3).
+    /// Spherical-harmonics degree (0–4).
     #[getter]
     fn sh_degree(&self) -> PyResult<u32> {
         with_engine(|engine| {

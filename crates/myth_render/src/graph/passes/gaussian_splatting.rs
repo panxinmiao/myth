@@ -141,6 +141,12 @@ static NEXT_GAUSSIAN_PICKER_ID: AtomicU64 = AtomicU64::new(1);
 const GS_PICK_READBACK_BYTES_PER_ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 const GS_PICK_READBACK_SIZE: u64 = GS_PICK_READBACK_BYTES_PER_ROW as u64;
 const MGS_INSTANCE_STATE_TTL_FRAMES: u64 = 600;
+const GAUSSIAN_SH4_CONSTANTS_WGSL: &str = include_str!(
+    "../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess_sh4_constants.wgsl"
+);
+const GAUSSIAN_SH4_EVALUATION_WGSL: &str = include_str!(
+    "../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess_sh4_evaluation.wgsl"
+);
 
 #[cfg(feature = "3dgs-sog")]
 const STREAMED_EVALUATION_INTERVAL_FRAMES: u64 = 10;
@@ -263,6 +269,7 @@ struct GaussianPreprocessPipelineKey {
     sort_config: GaussianSortConfig,
     source_kind: GaussianSourceKind,
     presentation_kind: GaussianPresentationKind,
+    degree_four: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -942,7 +949,7 @@ fn myth_stream_region_visibility(
     };
     for (region_index, region) in stream.regions().iter().enumerate() {
         if let GaussianRegionSelection::AlwaysResident { representation } = region.selection() {
-            // Residency is unconditional, but submission is not. Schema 0.10
+            // Residency is unconditional, but submission is not. Schema 0.11
             // gives even an always-resident Representation an exact support
             // bound, so keeping an off-screen bootstrap Page in preprocess and
             // sort would throw away that contract's runtime value.
@@ -2144,6 +2151,38 @@ enum GaussianPresentationKind {
     GridReveal = 2,
 }
 
+impl GaussianPresentationKind {
+    const ALL: [Self; 3] = [Self::None, Self::RadialReveal, Self::GridReveal];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+fn record_gaussian_preprocess_pipeline_demand(
+    sh_degree: u32,
+    source_kind: GaussianSourceKind,
+    presentation_kind: GaussianPresentationKind,
+    radial_reveal_demand: &mut [bool; 2],
+    grid_reveal_demand: &mut [bool; 2],
+    degree_four_demand: &mut [bool; 3],
+) {
+    if sh_degree == 4 {
+        debug_assert_eq!(source_kind, GaussianSourceKind::MythPackedV1);
+        degree_four_demand[presentation_kind.index()] = true;
+        return;
+    }
+    match presentation_kind {
+        GaussianPresentationKind::None => {}
+        GaussianPresentationKind::RadialReveal => {
+            radial_reveal_demand[source_kind.index()] = true;
+        }
+        GaussianPresentationKind::GridReveal => {
+            grid_reveal_demand[source_kind.index()] = true;
+        }
+    }
+}
+
 const GAUSSIAN_RADIAL_FLAG_DELAYED_DUAL_WAVE: u32 = 1 << 0;
 const GAUSSIAN_RADIAL_FLAG_SPHERICAL_DOTS: u32 = 1 << 1;
 const GAUSSIAN_RADIAL_FLAG_CLAMP_DOTS_TO_SOURCE: u32 = 1 << 2;
@@ -2254,6 +2293,7 @@ struct GaussianPreprocessPipelines {
     baseline: [ComputePipelineId; 2],
     radial_reveal: [Option<ComputePipelineId>; 2],
     grid_reveal: [Option<ComputePipelineId>; 2],
+    degree_four: [Option<ComputePipelineId>; 3],
 }
 
 impl GaussianPreprocessPipelines {
@@ -2261,7 +2301,17 @@ impl GaussianPreprocessPipelines {
         self,
         source_kind: GaussianSourceKind,
         presentation_kind: GaussianPresentationKind,
+        sh_degree: u32,
     ) -> ComputePipelineId {
+        if sh_degree == 4 {
+            assert_eq!(
+                source_kind,
+                GaussianSourceKind::MythPackedV1,
+                "degree-four Gaussians require the exact MythPacked preprocess path"
+            );
+            return self.degree_four[presentation_kind.index()]
+                .expect("GS degree-four preprocess pipeline was not prepared");
+        }
         let index = source_kind.index();
         match presentation_kind {
             GaussianPresentationKind::None => self.baseline[index],
@@ -6109,6 +6159,8 @@ struct GaussianComputeResources {
     radial_reveal_pipeline_keys: [Option<GaussianPreprocessPipelineKey>; 2],
     grid_reveal_pipelines: [Option<ComputePipelineId>; 2],
     grid_reveal_pipeline_keys: [Option<GaussianPreprocessPipelineKey>; 2],
+    degree_four_pipelines: [Option<ComputePipelineId>; 3],
+    degree_four_pipeline_keys: [Option<GaussianPreprocessPipelineKey>; 3],
     sort_pipelines: Option<GaussianSortPipelines>,
     sort_pipeline_key: Option<GaussianSortPipelineKey>,
     preprocess_layout_g1: Option<Tracked<wgpu::BindGroupLayout>>,
@@ -6647,6 +6699,8 @@ impl GaussianSplattingFeature {
                 radial_reveal_pipeline_keys: [None; 2],
                 grid_reveal_pipelines: [None; 2],
                 grid_reveal_pipeline_keys: [None; 2],
+                degree_four_pipelines: [None; 3],
+                degree_four_pipeline_keys: [None; 3],
                 sort_pipelines: None,
                 sort_pipeline_key: None,
                 preprocess_layout_g1: None,
@@ -9325,6 +9379,16 @@ impl GaussianSplattingFeature {
                 .grid_reveal_pipeline_keys
                 .iter()
                 .all(Option::is_none)
+            && self
+                .compute
+                .degree_four_pipelines
+                .iter()
+                .all(Option::is_none)
+            && self
+                .compute
+                .degree_four_pipeline_keys
+                .iter()
+                .all(Option::is_none)
             && self.compute.sort_pipelines.is_none()
             && self.compute.sort_pipeline_key.is_none()
             && self.compute.preprocess_layout_g1.is_none()
@@ -9497,6 +9561,7 @@ impl GaussianComputeResources {
         sort_config: GaussianSortConfig,
         radial_reveal_demand: [bool; 2],
         grid_reveal_demand: [bool; 2],
+        degree_four_demand: [bool; 3],
     ) -> (GaussianPreprocessPipelines, GaussianSortPipelines) {
         self.ensure_layouts(ctx.device);
         let (global_layout, global_layout_id, global_binding_wgsl) = {
@@ -9521,6 +9586,10 @@ impl GaussianComputeResources {
             "scene_lighting_structs",
             myth_resources::uniforms::scene_lighting_structs_wgsl(),
         );
+        // Keep the established SH0-3 shader source free of SH4 constants,
+        // coefficient loads and per-splat degree-four control flow.
+        preprocess_base_options.inject_code("sh4_constants", "");
+        preprocess_base_options.inject_code("sh4_evaluation", "");
         let preprocess_options = GaussianSourceKind::ALL.map(|source_kind| {
             let mut options = preprocess_base_options.clone();
             options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
@@ -9541,6 +9610,7 @@ impl GaussianComputeResources {
                 sort_config,
                 source_kind,
                 presentation_kind: GaussianPresentationKind::None,
+                degree_four: false,
             }
         });
         let preprocess_needs_rebuild = preprocess_keys.iter().enumerate().any(|(index, key)| {
@@ -9616,6 +9686,7 @@ impl GaussianComputeResources {
                 sort_config,
                 source_kind,
                 presentation_kind: GaussianPresentationKind::RadialReveal,
+                degree_four: false,
             }
         });
         let radial_reveal_needs_rebuild =
@@ -9690,6 +9761,7 @@ impl GaussianComputeResources {
                 sort_config,
                 source_kind,
                 presentation_kind: GaussianPresentationKind::GridReveal,
+                degree_four: false,
             }
         });
         let grid_reveal_needs_rebuild = grid_reveal_keys.iter().enumerate().any(|(index, key)| {
@@ -9743,6 +9815,87 @@ impl GaussianComputeResources {
             }
         }
 
+        // Degree four has an exact MythPacked/f16 wire path and a dedicated
+        // shader variant. It is compiled lazily only when a selected SH4 Page
+        // needs the corresponding presentation mode. The normal variants above
+        // retain their pre-SH4 constants, coefficient loads and control flow.
+        let degree_four_options = GaussianPresentationKind::ALL.map(|presentation_kind| {
+            let mut options = preprocess_base_options.clone();
+            options.add_define(
+                "GS_SOURCE_ENCODING",
+                &(GaussianSourceKind::MythPackedV1 as u32).to_string(),
+            );
+            options.add_define(
+                "GS_PRESENTATION_MODE",
+                &(presentation_kind as u32).to_string(),
+            );
+            options.inject_code("sh4_constants", GAUSSIAN_SH4_CONSTANTS_WGSL);
+            options.inject_code("sh4_evaluation", GAUSSIAN_SH4_EVALUATION_WGSL);
+            options
+        });
+        let degree_four_keys: [GaussianPreprocessPipelineKey; 3] =
+            std::array::from_fn(|index| GaussianPreprocessPipelineKey {
+                global_layout_id,
+                shader_identity: ctx.shader_manager.pipeline_shader_hash(
+                    ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                    &degree_four_options[index],
+                ),
+                sort_config,
+                source_kind: GaussianSourceKind::MythPackedV1,
+                presentation_kind: GaussianPresentationKind::ALL[index],
+                degree_four: true,
+            });
+        let degree_four_needs_rebuild = degree_four_keys.iter().enumerate().any(|(index, key)| {
+            degree_four_demand[index]
+                && (self.degree_four_pipelines[index].is_none()
+                    || self.degree_four_pipeline_keys[index] != Some(*key))
+        });
+        if degree_four_needs_rebuild {
+            let preprocess_layout =
+                ctx.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("GS SH4 Preprocess Pipeline Layout"),
+                        bind_group_layouts: &[
+                            Some(&global_layout),
+                            self.preprocess_layout_g1.as_deref(),
+                            self.preprocess_layout_g2.as_deref(),
+                            self.preprocess_layout_g3.as_deref(),
+                        ],
+                        immediate_size: 0,
+                    });
+            let labels = [
+                "GS MythPackedV1 SH4 Preprocess Pipeline",
+                "GS MythPackedV1 SH4 Radial Reveal Preprocess Pipeline",
+                "GS MythPackedV1 SH4 Grid Reveal Preprocess Pipeline",
+            ];
+            for index in 0..GaussianPresentationKind::ALL.len() {
+                let key = degree_four_keys[index];
+                if !degree_four_demand[index]
+                    || (self.degree_four_pipelines[index].is_some()
+                        && self.degree_four_pipeline_keys[index] == Some(key))
+                {
+                    continue;
+                }
+                let (preprocess_module, preprocess_shader_hash) =
+                    ctx.shader_manager.get_or_compile(
+                        ctx.device,
+                        ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                        &degree_four_options[index],
+                    );
+                let canonical_key = ComputePipelineKey::new(preprocess_shader_hash);
+                let pipeline = ctx.pipeline_cache.get_or_create_compute(
+                    ctx.device,
+                    preprocess_module,
+                    &preprocess_layout,
+                    &canonical_key,
+                    &wgpu::PipelineCompilationOptions::default(),
+                    labels[index],
+                );
+                self.degree_four_pipelines[index] = Some(pipeline);
+                self.degree_four_pipeline_keys[index] = Some(key);
+            }
+        }
+
         let sort_options = build_sort_shader_options();
         let sort_key = GaussianSortPipelineKey {
             shader_identity: ctx.shader_manager.pipeline_shader_hash(
@@ -9772,6 +9925,7 @@ impl GaussianComputeResources {
                 }),
                 radial_reveal: self.radial_reveal_pipelines,
                 grid_reveal: self.grid_reveal_pipelines,
+                degree_four: self.degree_four_pipelines,
             },
             self.sort_pipelines
                 .expect("GS sort pipelines missing after prepare"),
@@ -11065,20 +11219,20 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         let mut radial_reveal_demand = [false; 2];
         let mut grid_reveal_demand = [false; 2];
+        let mut degree_four_demand = [false; 3];
         for page in self.pages.iter() {
             if page.plan.source_count == 0 || page.plan.selected_count == 0 {
                 continue;
             }
             let instance = &self.instances[page.plan.instance_plan_index as usize];
-            match instance.plan.presentation.kind() {
-                GaussianPresentationKind::None => {}
-                GaussianPresentationKind::RadialReveal => {
-                    radial_reveal_demand[page.plan.source_kind.index()] = true;
-                }
-                GaussianPresentationKind::GridReveal => {
-                    grid_reveal_demand[page.plan.source_kind.index()] = true;
-                }
-            }
+            record_gaussian_preprocess_pipeline_demand(
+                instance.plan.sh_degree,
+                page.plan.source_kind,
+                instance.plan.presentation.kind(),
+                &mut radial_reveal_demand,
+                &mut grid_reveal_demand,
+                &mut degree_four_demand,
+            );
         }
         let (preprocess_pipelines, sort_pipelines) = self.resources.ensure_pipelines(
             ctx,
@@ -11086,6 +11240,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             self.sort_config,
             radial_reveal_demand,
             grid_reveal_demand,
+            degree_four_demand,
         );
         self.preprocess_pipelines = Some(preprocess_pipelines);
         self.sort_pipelines = Some(sort_pipelines);
@@ -11534,6 +11689,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         let pipeline_id = preprocess_pipeline_ids.select(
                             page_state.plan.source_kind,
                             instance.plan.presentation.kind(),
+                            instance.plan.sh_degree,
                         );
                         let pipeline = ctx.pipeline_cache.get_compute_pipeline(pipeline_id);
                         let preprocess_bg1 = ctx.resolve_prepared_bind_group(preprocess_bg1);
@@ -12469,6 +12625,69 @@ mod tests {
     }
 
     #[test]
+    fn gaussian_preprocess_keeps_sh4_out_of_the_sh0_through_sh3_shader() {
+        let base_shader =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
+        assert!(!base_shader.contains("const SH_C4 = array<f32, 9>"));
+        assert!(!base_shader.contains("if sh_degree > 3u"));
+        assert!(base_shader.contains("{{ sh4_constants }}"));
+        assert!(base_shader.contains("{{ sh4_evaluation }}"));
+        assert!(GAUSSIAN_SH4_CONSTANTS_WGSL.contains("const SH_C4 = array<f32, 9>"));
+        assert!(!GAUSSIAN_SH4_EVALUATION_WGSL.contains("if sh_degree > 3u"));
+        for coefficient in 16..=24 {
+            let lookup = format!("sh_coef(address, {coefficient}u)");
+            assert_eq!(
+                GAUSSIAN_SH4_EVALUATION_WGSL.matches(&lookup).count(),
+                1,
+                "degree-four coefficient {coefficient} must be evaluated exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn gaussian_preprocess_demand_keeps_sh4_out_of_unused_legacy_variants() {
+        let mut radial = [false; 2];
+        let mut grid = [false; 2];
+        let mut degree_four = [false; 3];
+
+        record_gaussian_preprocess_pipeline_demand(
+            4,
+            GaussianSourceKind::MythPackedV1,
+            GaussianPresentationKind::RadialReveal,
+            &mut radial,
+            &mut grid,
+            &mut degree_four,
+        );
+        assert_eq!(radial, [false; 2]);
+        assert_eq!(grid, [false; 2]);
+        assert_eq!(degree_four, [false, true, false]);
+
+        record_gaussian_preprocess_pipeline_demand(
+            4,
+            GaussianSourceKind::MythPackedV1,
+            GaussianPresentationKind::GridReveal,
+            &mut radial,
+            &mut grid,
+            &mut degree_four,
+        );
+        assert_eq!(radial, [false; 2]);
+        assert_eq!(grid, [false; 2]);
+        assert_eq!(degree_four, [false, true, true]);
+
+        record_gaussian_preprocess_pipeline_demand(
+            3,
+            GaussianSourceKind::CodebookQ16,
+            GaussianPresentationKind::RadialReveal,
+            &mut radial,
+            &mut grid,
+            &mut degree_four,
+        );
+        assert_eq!(radial, [false, true]);
+        assert_eq!(grid, [false; 2]);
+        assert_eq!(degree_four, [false, true, true]);
+    }
+
+    #[test]
     fn portable_gpu_sort_matches_stable_cpu_reference() {
         pollster::block_on(async {
             // More than 32 sort workgroups forces a two-level prefix scan.
@@ -12740,7 +12959,7 @@ mod tests {
     }
 
     #[test]
-    fn gaussian_reveal_preprocess_variants_compile_without_profile_variants() {
+    fn gaussian_preprocess_sh0_through_sh3_and_dedicated_sh4_variants_compile() {
         let gpu = pollster::block_on(SharedTestContext::new_headless(
             &RendererInitConfig::default(),
             &RendererSettings::default(),
@@ -12764,10 +12983,7 @@ mod tests {
             var<uniform> u_render_state: TestRenderState;
         ";
 
-        for presentation_kind in [
-            GaussianPresentationKind::RadialReveal,
-            GaussianPresentationKind::GridReveal,
-        ] {
+        for presentation_kind in GaussianPresentationKind::ALL {
             for source_kind in GaussianSourceKind::ALL {
                 let mut options = ShaderCompilationOptions::default();
                 options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
@@ -12778,9 +12994,30 @@ mod tests {
                 );
                 options.inject_code("binding_code", binding_code);
                 options.inject_code("scene_lighting_structs", "");
+                options.inject_code("sh4_constants", "");
+                options.inject_code("sh4_evaluation", "");
                 shaders.get_or_compile(&gpu.device, source, &options);
             }
         }
+
+        for presentation_kind in GaussianPresentationKind::ALL {
+            let mut options = ShaderCompilationOptions::default();
+            options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
+            options.add_define(
+                "GS_SOURCE_ENCODING",
+                &(GaussianSourceKind::MythPackedV1 as u32).to_string(),
+            );
+            options.add_define(
+                "GS_PRESENTATION_MODE",
+                &(presentation_kind as u32).to_string(),
+            );
+            options.inject_code("binding_code", binding_code);
+            options.inject_code("scene_lighting_structs", "");
+            options.inject_code("sh4_constants", GAUSSIAN_SH4_CONSTANTS_WGSL);
+            options.inject_code("sh4_evaluation", GAUSSIAN_SH4_EVALUATION_WGSL);
+            shaders.get_or_compile(&gpu.device, source, &options);
+        }
+
     }
 
     fn tiny_cloud() -> GaussianAsset {

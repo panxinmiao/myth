@@ -82,8 +82,9 @@ pub use gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
     GaussianCloud, GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianDataError,
     GaussianPackedV1Builder, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
-    GaussianPageEncoding, GaussianPageId, GaussianSHCoefficients, GaussianShTable,
-    GaussianSourceBasis, GaussianSplat, Splat2D,
+    GaussianPageEncoding, GaussianPageId, GaussianSH4Coefficients, GaussianSHCoefficients,
+    GaussianShTable, GaussianSourceBasis, GaussianSplat, MAX_EXPANDED_SH_WORDS_PER_RECORD,
+    SH4_EXPANDED_SH_TAIL_WORDS, Splat2D,
 };
 pub use geometry::{
     Attribute, BoundingBox, BoundingSphere, Geometry, IndexAttribute, IndexFormat, VertexFormat,

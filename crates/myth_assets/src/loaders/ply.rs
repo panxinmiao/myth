@@ -26,8 +26,12 @@ use myth_gaussian::reference_math::{exp_f32_v1, sigmoid_f32_v1, sqrt_f32_v1, sqr
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
-    GaussianPageId, GaussianShTable, GaussianSourceBasis, MAX_SH_DEGREE, sh_words_per_record,
+    GaussianPageId, GaussianShTable, GaussianSourceBasis, sh_words_per_record,
 };
+
+const MAX_PLY_SH_DEGREE: u32 = 3;
+const MAX_PLY_SH_COEFFICIENTS: usize = 16;
+const MAX_PLY_SH_WORDS_PER_RECORD: usize = 24;
 
 // ─── PLY Header Parsing ────────────────────────────────────────────────────
 
@@ -887,7 +891,7 @@ impl<R: Read + Seek> GaussianPlyPageReader<R> {
                 .map_err(invalid_gaussian_data)?,
             );
 
-            let mut sh_data = [0u32; 24];
+            let mut sh_data = [0u32; MAX_PLY_SH_WORDS_PER_RECORD];
             for (coefficient_index, coefficient) in vertex
                 .sh_coefficients
                 .iter()
@@ -1105,7 +1109,7 @@ struct RawPlyVertex {
     raw_quaternion_wxyz: [f32; 4],
     log_scale: [f32; 3],
     opacity_logit: f32,
-    sh_coefficients: [[f32; 3]; 16],
+    sh_coefficients: [[f32; 3]; MAX_PLY_SH_COEFFICIENTS],
 }
 
 struct DecodedPlyVertex {
@@ -1113,7 +1117,7 @@ struct DecodedPlyVertex {
     quaternion_wxyz: [f32; 4],
     scale: [f32; 3],
     opacity: f32,
-    sh_coefficients: [[f32; 3]; 16],
+    sh_coefficients: [[f32; 3]; MAX_PLY_SH_COEFFICIENTS],
 }
 
 fn decode_raw_ply_vertex(
@@ -1142,7 +1146,7 @@ fn decode_raw_ply_vertex(
         read_f32(vertex, offsets.rotation[3])?,
     ];
 
-    let mut sh_coefficients = [[0.0f32; 3]; 16];
+    let mut sh_coefficients = [[0.0f32; 3]; MAX_PLY_SH_COEFFICIENTS];
     sh_coefficients[0] = [
         read_f32(vertex, offsets.f_dc[0])?,
         read_f32(vertex, offsets.f_dc[1])?,
@@ -1228,9 +1232,9 @@ fn sh_degree_from_coeffs(n: usize) -> Result<u32> {
             "PLY SH degree exceeds the u32 runtime ABI".into(),
         ))
     })?;
-    if degree > MAX_SH_DEGREE {
+    if degree > MAX_PLY_SH_DEGREE {
         return Err(Error::Asset(AssetError::Format(format!(
-            "PLY SH degree {degree} exceeds maximum supported degree {MAX_SH_DEGREE}"
+            "PLY SH degree {degree} exceeds maximum supported degree {MAX_PLY_SH_DEGREE}"
         ))));
     }
     Ok(degree)
@@ -1662,9 +1666,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_sh_degree_above_three() {
-        let bytes = ply_header(0, 3 * (25 - 1));
-        assert!(load_gaussian_ply(Cursor::new(bytes)).is_err());
+    fn rejects_sh_degree_above_ply_contract() {
+        let degree_four = ply_header(0, 3 * (25 - 1));
+        let error = load_gaussian_ply(Cursor::new(degree_four)).unwrap_err();
+        assert!(error.to_string().contains("PLY SH degree 4"));
+        assert!(error.to_string().contains("supported degree 3"));
     }
 
     #[test]

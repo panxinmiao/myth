@@ -19,8 +19,8 @@ use crate::io::OwnedAssetSource;
 use crate::io::{AssetReaderVariant, AssetSource, asset_diagnostic_for_log, asset_source_for_log};
 #[cfg(feature = "3dgs")]
 use crate::mgs::{
-    GaussianRepresentationId, MythGaussianStreamDemandToken, MythGaussianStreamManager,
-    MythGaussianStreamRepresentationDemand, MythGaussianStreamSnapshot,
+    GaussianRepresentationId, MythGaussianStreamAdmissionSnapshot, MythGaussianStreamDemandToken,
+    MythGaussianStreamManager, MythGaussianStreamRepresentationDemand, MythGaussianStreamSnapshot,
 };
 #[cfg(feature = "3dgs-sog")]
 use crate::package::AssetResourceResolver;
@@ -877,6 +877,15 @@ impl AssetServer {
         self.myth_gaussian_streams.snapshot(handle)
     }
 
+    /// Returns a lock-free snapshot of cross-source MGS I/O and decode
+    /// admission. This is suitable for diagnostics and streaming overlays;
+    /// decoded cache residency remains available on each source snapshot.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn myth_gaussian_stream_admission_snapshot(&self) -> MythGaussianStreamAdmissionSnapshot {
+        self.myth_gaussian_streams.admission_snapshot()
+    }
+
     /// Creates one immutable RAII lease for an authored MGS Representation.
     ///
     /// The demand starts in a pending state and automatically joins the
@@ -948,7 +957,9 @@ impl AssetServer {
     /// Validates the complete policy before replacing both out-of-core
     /// Gaussian resource sub-policies.
     ///
-    /// MGS cache changes take effect immediately. Streamed SOG request
+    /// MGS cache and admission changes take effect immediately. Existing MGS
+    /// admission leases are not revoked; queued jobs which no longer fit a
+    /// tightened hard limit fail closed. Streamed SOG request
     /// concurrency changes apply to subsequent scheduling, and its cache
     /// budget is enforced by the next asset update. Tightening the packed-MGS
     /// complete-response policy immediately releases responses that are no
@@ -958,7 +969,6 @@ impl AssetServer {
         &self,
         policy: GaussianStreamingResourcePolicy,
     ) -> std::result::Result<(), GaussianStreamingResourcePolicyError> {
-        #[cfg(feature = "3dgs-sog")]
         policy.validate()?;
         self.myth_gaussian_streams.set_policy(policy.mgs.into());
         #[cfg(feature = "3dgs-sog")]

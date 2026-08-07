@@ -55,6 +55,7 @@ const SH_C3 = array<f32, 7>(
     1.445305721320277,
     -0.5900435899266435
 );
+{{ sh4_constants }}
 
 struct DecodedGaussian {
     opacity: f32,
@@ -357,6 +358,8 @@ fn evaluate_sh(dir: vec3<f32>, point_index: u32, sh_degree: u32) -> vec3<f32> {
                         + SH_C3[4] * x * (4.0 * zz - xx - yy) * sh_coef(address, 13u)
                         + SH_C3[5] * z * (xx - yy) * sh_coef(address, 14u)
                         + SH_C3[6] * x * (xx - 3.0 * yy) * sh_coef(address, 15u);
+
+                {{ sh4_evaluation }}
             }
         }
     }

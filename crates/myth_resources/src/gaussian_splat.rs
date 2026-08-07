@@ -151,14 +151,25 @@ pub struct GaussianSplat {
 
 /// Expanded CPU reference storage for spherical-harmonic coefficients.
 ///
-/// 16 RGB coefficients × 3 channels = 48 half-floats packed into 24 `u32`
-/// slots via `pack2x16float`.  Degree-0 is the base colour; higher degrees
-/// capture view-dependent colour.
+/// This retains the pre-SH4 24-word footprint used by degrees 0–3. Degree-4
+/// records store their 14 additional words in [`GaussianSH4Coefficients`], so
+/// lower-degree expanded/reference clouds do not pay a per-record SH4 cost.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GaussianSHCoefficients {
-    /// 24 packed `u32` values, each containing two `f16` channel values.
-    pub data: [u32; 24],
+    /// Packed `u32` values, each containing two `f16` channel values.
+    pub data: [u32; MAX_EXPANDED_SH_WORDS_PER_RECORD],
+}
+
+/// Degree-4-only tail of one expanded CPU reference SH record.
+///
+/// The first 24 words remain in [`GaussianSHCoefficients`]. This sidecar is
+/// present only when [`GaussianCloud::sh_degree`] is 4.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GaussianSH4Coefficients {
+    /// Packed words 24–37 of the complete degree-4 record.
+    pub data: [u32; SH4_EXPANDED_SH_TAIL_WORDS],
 }
 
 /// Intermediate 2D screen-space splat produced by the preprocessing
@@ -186,7 +197,34 @@ pub struct Splat2D {
 // ─── High-Level Asset ──────────────────────────────────────────────────────
 
 /// Maximum supported spherical-harmonic degree.
-pub const MAX_SH_DEGREE: u32 = 3;
+pub const MAX_SH_DEGREE: u32 = 4;
+
+/// Maximum number of RGB SH coefficients per channel in one runtime record.
+pub const MAX_SH_COEFFICIENTS: usize = (MAX_SH_DEGREE as usize + 1).pow(2);
+
+/// Maximum packed `u32` stride of one runtime SH record.
+pub const MAX_SH_WORDS_PER_RECORD: usize = (MAX_SH_COEFFICIENTS * 3).div_ceil(2);
+
+/// Expanded-reference words stored inline for every SH degree 0–3 record.
+pub const MAX_EXPANDED_SH_WORDS_PER_RECORD: usize = ((3_usize + 1).pow(2) * 3).div_ceil(2);
+
+/// Additional expanded-reference words allocated only for degree-4 records.
+pub const SH4_EXPANDED_SH_TAIL_WORDS: usize =
+    MAX_SH_WORDS_PER_RECORD - MAX_EXPANDED_SH_WORDS_PER_RECORD;
+
+const fn packed_builder_sh_scratch_words(sh_degree: u32) -> usize {
+    if sh_degree == MAX_SH_DEGREE {
+        MAX_SH_WORDS_PER_RECORD
+    } else {
+        MAX_EXPANDED_SH_WORDS_PER_RECORD
+    }
+}
+
+/// Maximum SH degree represented by the current Codebook-Q16 encoding.
+///
+/// This is a format-specific bound: SPZ uses [`GaussianPackedV1Page`] for SH4
+/// and does not change the existing SOG/MGS Codebook-Q16 contract.
+pub const MAX_CODEBOOK_Q16_SH_DEGREE: u32 = 3;
 
 /// Fully expanded CPU reference representation of a Gaussian asset.
 ///
@@ -200,7 +238,12 @@ pub struct GaussianCloud {
     pub gaussians: Vec<GaussianSplat>,
     /// SH coefficient table referenced by [`GaussianSplat::sh_idx`].
     pub sh_coefficients: Vec<GaussianSHCoefficients>,
-    /// Spherical-harmonic degree (0–3).
+    /// Degree-4 words 24–37, parallel to [`Self::sh_coefficients`].
+    ///
+    /// This vector is empty for SH0–3 and has exactly one entry per base SH
+    /// record for SH4.
+    pub sh4_coefficients: Vec<GaussianSH4Coefficients>,
+    /// Spherical-harmonic degree (0–4).
     pub sh_degree: u32,
     /// Number of Gaussian primitives.
     pub num_points: usize,
@@ -397,7 +440,7 @@ impl Default for GaussianAssetSettings {
 /// The six words contain position as three `f32` bit patterns, a normalized
 /// smallest-three quaternion, and four `f16` values for scale XYZ + opacity.
 /// Appearance is stored independently so degree-0 assets do not pay for a
-/// fixed degree-3 record.
+/// fixed maximum-degree record.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct GaussianPackedV1Splat {
@@ -682,6 +725,11 @@ impl GaussianCodebookQ16Tables {
         sh_degree: u32,
         palette_count: u32,
     ) -> Result<Self, GaussianDataError> {
+        if sh_degree > MAX_CODEBOOK_Q16_SH_DEGREE {
+            return Err(GaussianDataError::new(format!(
+                "Codebook-Q16 SH degree {sh_degree} exceeds encoding maximum {MAX_CODEBOOK_Q16_SH_DEGREE}"
+            )));
+        }
         if scale_codebook.len() != 256 || sh0_codebook.len() != 256 {
             return Err(GaussianDataError::new(
                 "Codebook-Q16 scale and SH0 codebooks must each contain 256 entries",
@@ -1014,7 +1062,8 @@ fn transcode_codebook_q16_page(
             position, quaternion, scale, opacity,
         )?);
 
-        let mut record = [0_u32; 24];
+        debug_assert!(degree <= 3, "Codebook-Q16 is limited to SH0-3");
+        let mut record = [0_u32; MAX_EXPANDED_SH_WORDS_PER_RECORD];
         write_sh_coefficient(
             &mut record,
             0,
@@ -1589,6 +1638,7 @@ impl GaussianAsset {
         }
         let mut gaussians = Vec::with_capacity(self.num_points);
         let mut sh_coefficients = Vec::new();
+        let mut degree_four_coefficients = Vec::new();
         let mut packed_sh_bases = HashMap::new();
 
         for page in self.pages.iter() {
@@ -1604,9 +1654,17 @@ impl GaussianAsset {
                             GaussianDataError::new("Expanded Gaussian SH table exceeds u32")
                         })?;
                         for record in table.words().chunks_exact(stride) {
-                            let mut data = [0u32; 24];
-                            data[..stride].copy_from_slice(record);
+                            let mut data = [0u32; MAX_EXPANDED_SH_WORDS_PER_RECORD];
+                            let base_words = stride.min(MAX_EXPANDED_SH_WORDS_PER_RECORD);
+                            data[..base_words].copy_from_slice(&record[..base_words]);
                             sh_coefficients.push(GaussianSHCoefficients { data });
+                            if stride > MAX_EXPANDED_SH_WORDS_PER_RECORD {
+                                let mut data = [0u32; SH4_EXPANDED_SH_TAIL_WORDS];
+                                data.copy_from_slice(
+                                    &record[MAX_EXPANDED_SH_WORDS_PER_RECORD..stride],
+                                );
+                                degree_four_coefficients.push(GaussianSH4Coefficients { data });
+                            }
                         }
                         packed_sh_bases.insert(identity, base);
                         base
@@ -1665,7 +1723,7 @@ impl GaussianAsset {
                             cov: packed_covariance,
                         });
 
-                        let mut data = [0u32; 24];
+                        let mut data = [0u32; MAX_EXPANDED_SH_WORDS_PER_RECORD];
                         write_sh_coefficient(
                             &mut data,
                             0,
@@ -1695,6 +1753,7 @@ impl GaussianAsset {
         Ok(GaussianCloud {
             gaussians,
             sh_coefficients,
+            sh4_coefficients: degree_four_coefficients,
             sh_degree: self.sh_degree,
             num_points: self.num_points,
             aabb_min: self.aabb_min,
@@ -1714,6 +1773,7 @@ fn pack_expanded_cloud_to_myth_packed_v1(
     let GaussianCloud {
         gaussians,
         sh_coefficients,
+        sh4_coefficients,
         sh_degree,
         num_points,
         source_basis,
@@ -1736,13 +1796,32 @@ fn pack_expanded_cloud_to_myth_packed_v1(
     };
     validate_asset_settings(settings)?;
     let sh_stride = sh_words_per_record(sh_degree)?;
+    match sh_degree {
+        0..=3 if !sh4_coefficients.is_empty() => {
+            return Err(GaussianDataError::new(
+                "Expanded SH0-3 clouds must not carry degree-4 sidecar records",
+            ));
+        }
+        4 if sh4_coefficients.len() != sh_coefficients.len() => {
+            return Err(GaussianDataError::new(format!(
+                "Expanded SH4 sidecar contains {} records; base table contains {}",
+                sh4_coefficients.len(),
+                sh_coefficients.len()
+            )));
+        }
+        _ => {}
+    }
     let sh_word_count = sh_coefficients
         .len()
         .checked_mul(sh_stride)
         .ok_or_else(|| GaussianDataError::new("Expanded SH table size overflowed usize"))?;
     let mut sh_words = Vec::with_capacity(sh_word_count);
-    for record in sh_coefficients {
-        sh_words.extend_from_slice(&record.data[..sh_stride]);
+    for (index, record) in sh_coefficients.into_iter().enumerate() {
+        let base_words = sh_stride.min(MAX_EXPANDED_SH_WORDS_PER_RECORD);
+        sh_words.extend_from_slice(&record.data[..base_words]);
+        if sh_degree == 4 {
+            sh_words.extend_from_slice(&sh4_coefficients[index].data);
+        }
     }
     let sh_table = Arc::new(GaussianShTable::new(sh_degree, sh_words)?);
 
@@ -1887,7 +1966,16 @@ impl GaussianPackedV1Builder {
         }
         let packed =
             GaussianPackedV1Splat::try_from_components(position, quaternion_wxyz, scale, opacity)?;
-        let mut sh_record = [0u32; 24];
+        if packed_builder_sh_scratch_words(self.sh_degree) == MAX_SH_WORDS_PER_RECORD {
+            let mut sh_record = [0u32; MAX_SH_WORDS_PER_RECORD];
+            for (coefficient, values) in sh_coefficients.iter().copied().enumerate() {
+                write_sh_coefficient(&mut sh_record, coefficient, values)?;
+            }
+            return self.append_packed_record(packed, &sh_record[..self.sh_words_per_record]);
+        }
+
+        debug_assert!(self.sh_words_per_record <= MAX_EXPANDED_SH_WORDS_PER_RECORD);
+        let mut sh_record = [0u32; MAX_EXPANDED_SH_WORDS_PER_RECORD];
         for (coefficient, values) in sh_coefficients.iter().copied().enumerate() {
             write_sh_coefficient(&mut sh_record, coefficient, values)?;
         }
@@ -2175,7 +2263,7 @@ fn codebook_rgb(codebook: &[f32], word: u32) -> [f32; 3] {
 }
 
 fn write_sh_coefficient(
-    data: &mut [u32; 24],
+    data: &mut [u32],
     coefficient: usize,
     values: [f32; 3],
 ) -> Result<(), GaussianDataError> {
@@ -2189,8 +2277,10 @@ fn write_sh_coefficient(
     }
     for (channel, value) in values.into_iter().enumerate() {
         let half_index = coefficient * 3 + channel;
-        data[half_index / 2] |=
-            u32::from(f16::from_f32(value).to_bits()) << ((half_index % 2) * 16);
+        let word = data.get_mut(half_index / 2).ok_or_else(|| {
+            GaussianDataError::new("Gaussian SH coefficient exceeds the destination record")
+        })?;
+        *word |= u32::from(f16::from_f32(value).to_bits()) << ((half_index % 2) * 16);
     }
     Ok(())
 }
@@ -2286,7 +2376,8 @@ mod runtime_asset_tests {
         assert_eq!(sh_words_per_record(1).unwrap(), 6);
         assert_eq!(sh_words_per_record(2).unwrap(), 14);
         assert_eq!(sh_words_per_record(3).unwrap(), 24);
-        assert!(sh_words_per_record(4).is_err());
+        assert_eq!(sh_words_per_record(4).unwrap(), 38);
+        assert!(sh_words_per_record(5).is_err());
     }
 
     #[test]
@@ -2417,7 +2508,10 @@ mod runtime_asset_tests {
         };
         let asset = GaussianCloud {
             gaussians: vec![splat; point_count],
-            sh_coefficients: vec![GaussianSHCoefficients { data: [0; 24] }],
+            sh_coefficients: vec![GaussianSHCoefficients {
+                data: [0; MAX_EXPANDED_SH_WORDS_PER_RECORD],
+            }],
+            sh4_coefficients: Vec::new(),
             sh_degree: 0,
             num_points: point_count,
             aabb_min: Vec3::ZERO,
@@ -2452,6 +2546,21 @@ mod runtime_asset_tests {
                 * (std::mem::size_of::<GaussianPackedV1Splat>() + std::mem::size_of::<u32>())
                 + 2 * std::mem::size_of::<u32>()
         );
+    }
+
+    #[test]
+    fn lower_degree_pack_scratch_remains_twenty_four_words() {
+        assert_eq!(MAX_EXPANDED_SH_WORDS_PER_RECORD, 24);
+        assert_eq!(MAX_SH_WORDS_PER_RECORD, 38);
+        assert_eq!(
+            std::mem::size_of::<[u32; MAX_EXPANDED_SH_WORDS_PER_RECORD]>(),
+            96
+        );
+        assert_eq!(std::mem::size_of::<[u32; MAX_SH_WORDS_PER_RECORD]>(), 152);
+        for degree in 0..=3 {
+            assert_eq!(packed_builder_sh_scratch_words(degree), 24);
+        }
+        assert_eq!(packed_builder_sh_scratch_words(4), 38);
     }
 
     #[test]
@@ -2505,6 +2614,62 @@ mod runtime_asset_tests {
         assert!(page.sh_indices().is_none());
         assert_eq!(page.sh_table().record_count(), 1);
         assert_eq!(page.sh_table().words_per_record(), 6);
+        let expanded = asset.expand_for_reference().unwrap();
+        assert_eq!(expanded.sh_coefficients.len(), 1);
+        assert!(expanded.sh4_coefficients.is_empty());
+    }
+
+    #[test]
+    fn degree_four_builder_preserves_the_complete_sh_record() {
+        let mut coefficients = [[0.0; 3]; MAX_SH_COEFFICIENTS];
+        coefficients[0] = [0.25, 0.5, 0.75];
+        coefficients[MAX_SH_COEFFICIENTS - 1] = [1.0, -2.0, 0.5];
+
+        let mut builder = GaussianPackedV1Builder::new(
+            MAX_SH_DEGREE,
+            GaussianSourceBasis::IDENTITY,
+            GaussianAssetSettings::default(),
+        )
+        .unwrap();
+        builder
+            .push_splat([0.0; 3], [1.0, 0.0, 0.0, 0.0], [1.0; 3], 1.0, &coefficients)
+            .unwrap();
+
+        let asset = builder.build().unwrap();
+        let GaussianPageEncoding::MythPackedV1(page) = asset.pages()[0].encoding() else {
+            unreachable!();
+        };
+        assert_eq!(page.sh_table().degree(), MAX_SH_DEGREE);
+        assert_eq!(
+            page.sh_table().words_per_record() as usize,
+            MAX_SH_WORDS_PER_RECORD
+        );
+
+        let expanded = asset.expand_for_reference().unwrap();
+        assert_eq!(
+            std::mem::size_of::<GaussianSHCoefficients>(),
+            24 * std::mem::size_of::<u32>(),
+            "SH0-3 expanded records retain their pre-SH4 footprint"
+        );
+        assert_eq!(expanded.sh4_coefficients.len(), 1);
+        let record = &expanded.sh4_coefficients[0].data;
+        let last_half = (MAX_SH_COEFFICIENTS - 1) * 3;
+        let sidecar_half = last_half - MAX_EXPANDED_SH_WORDS_PER_RECORD * 2;
+        assert_eq!(
+            [
+                unpack_f16_pair(record[sidecar_half / 2])[sidecar_half % 2],
+                unpack_f16_pair(record[(sidecar_half + 1) / 2])[(sidecar_half + 1) % 2],
+                unpack_f16_pair(record[(sidecar_half + 2) / 2])[(sidecar_half + 2) % 2],
+            ],
+            coefficients[MAX_SH_COEFFICIENTS - 1]
+        );
+
+        let repacked = expanded.try_pack_myth_packed_v1().unwrap();
+        let GaussianPageEncoding::MythPackedV1(repacked_page) = repacked.pages()[0].encoding()
+        else {
+            unreachable!();
+        };
+        assert_eq!(repacked_page.sh_table().words(), page.sh_table().words());
     }
 
     #[test]
@@ -2539,6 +2704,20 @@ mod runtime_asset_tests {
                 0,
             )
             .is_err()
+        );
+
+        assert!(
+            GaussianCodebookQ16Tables::new(
+                vec![0.0; 256],
+                vec![0.0; 256],
+                vec![0.0; 256],
+                Vec::new(),
+                4,
+                1,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("encoding maximum 3")
         );
 
         let mut square_overflow_scales = vec![0.0; 256];

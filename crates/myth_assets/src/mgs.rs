@@ -4,10 +4,10 @@
 //! of adapting PlayCanvas Streamed SOG identifiers. Loose resources and packed
 //! byte ranges therefore expose the same region/representation/page lifecycle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read as _};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use std::time::Instant;
 #[cfg(target_arch = "wasm32")]
 use web_time::Instant;
 
+use futures::channel::oneshot;
 use futures::lock::Mutex as AsyncMutex;
 use glam::Vec3;
 use myth_core::{AssetError, Error, Result};
@@ -282,6 +283,15 @@ pub(crate) struct MythGaussianStreamCachePolicy {
     /// and may temporarily exceed this value. Packed metadata is required to
     /// address the stream and is therefore not evictable.
     pub cpu_cache_budget_bytes: u64,
+    /// Maximum metadata or logical Resource reads active across all MGS
+    /// sources.
+    pub max_concurrent_resource_requests: u32,
+    /// Maximum Resource/Page decode stages active across all MGS sources.
+    pub max_concurrent_decodes: u32,
+    /// Hard limit for encoded bytes admitted by active Page jobs.
+    pub max_in_flight_stored_bytes: u64,
+    /// Hard limit for decoded Resource bytes admitted by active Page jobs.
+    pub max_in_flight_decoded_bytes: u64,
     /// Whether a packed MGS source may accept a bounded complete response when
     /// a server ignores an exact byte-range request.
     ///
@@ -292,10 +302,15 @@ pub(crate) struct MythGaussianStreamCachePolicy {
 }
 
 impl MythGaussianStreamCachePolicy {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     #[must_use]
     pub const fn new(cpu_cache_budget_bytes: u64) -> Self {
         Self {
             cpu_cache_budget_bytes,
+            max_concurrent_resource_requests: 1,
+            max_concurrent_decodes: 1,
+            max_in_flight_stored_bytes: u64::MAX,
+            max_in_flight_decoded_bytes: u64::MAX,
             packed_full_response_policy: AssetFullResponsePolicy::Reject,
         }
     }
@@ -315,12 +330,591 @@ impl Default for MythGaussianStreamCachePolicy {
     fn default() -> Self {
         #[cfg(target_arch = "wasm32")]
         {
-            Self::new(256 * 1024 * 1024)
+            Self {
+                cpu_cache_budget_bytes: 256 * 1024 * 1024,
+                max_concurrent_resource_requests: 4,
+                max_concurrent_decodes: 1,
+                max_in_flight_stored_bytes: 32 * 1024 * 1024,
+                max_in_flight_decoded_bytes: 64 * 1024 * 1024,
+                packed_full_response_policy: AssetFullResponsePolicy::Reject,
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            Self::new(512 * 1024 * 1024)
+            let processors =
+                std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+            Self {
+                cpu_cache_budget_bytes: 512 * 1024 * 1024,
+                max_concurrent_resource_requests: u32::try_from(
+                    processors.saturating_mul(2).clamp(4, 16),
+                )
+                .expect("bounded MGS Resource-request concurrency must fit u32"),
+                max_concurrent_decodes: u32::try_from(processors.saturating_sub(1).clamp(1, 8))
+                    .expect("bounded MGS decode concurrency must fit u32"),
+                max_in_flight_stored_bytes: 128 * 1024 * 1024,
+                max_in_flight_decoded_bytes: 256 * 1024 * 1024,
+                packed_full_response_policy: AssetFullResponsePolicy::Reject,
+            }
         }
+    }
+}
+
+/// Lock-free observation of cross-source MGS streaming admission.
+///
+/// These values cover background metadata/Resource I/O and Resource/Page
+/// decoding. Byte counters describe admitted Page Resource closures, not
+/// manifest metadata or decoded cache residency; residency is reported per source by
+/// [`MythGaussianStreamStats`]. Individual counters are lock-free and may
+/// straddle one concurrent admission transition; they are diagnostic rather
+/// than a synchronization contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MythGaussianStreamAdmissionSnapshot {
+    queued_jobs: u32,
+    active_resource_requests: u32,
+    active_decodes: u32,
+    in_flight_stored_bytes: u64,
+    in_flight_decoded_bytes: u64,
+    peak_active_resource_requests: u32,
+    peak_active_decodes: u32,
+    peak_in_flight_stored_bytes: u64,
+    peak_in_flight_decoded_bytes: u64,
+    waits: u64,
+    policy_rejections: u64,
+}
+
+impl MythGaussianStreamAdmissionSnapshot {
+    #[must_use]
+    pub const fn queued_jobs(self) -> u32 {
+        self.queued_jobs
+    }
+
+    #[must_use]
+    pub const fn active_resource_requests(self) -> u32 {
+        self.active_resource_requests
+    }
+
+    #[must_use]
+    pub const fn active_decodes(self) -> u32 {
+        self.active_decodes
+    }
+
+    #[must_use]
+    pub const fn in_flight_stored_bytes(self) -> u64 {
+        self.in_flight_stored_bytes
+    }
+
+    #[must_use]
+    pub const fn in_flight_decoded_bytes(self) -> u64 {
+        self.in_flight_decoded_bytes
+    }
+
+    #[must_use]
+    pub const fn peak_active_resource_requests(self) -> u32 {
+        self.peak_active_resource_requests
+    }
+
+    #[must_use]
+    pub const fn peak_active_decodes(self) -> u32 {
+        self.peak_active_decodes
+    }
+
+    #[must_use]
+    pub const fn peak_in_flight_stored_bytes(self) -> u64 {
+        self.peak_in_flight_stored_bytes
+    }
+
+    #[must_use]
+    pub const fn peak_in_flight_decoded_bytes(self) -> u64 {
+        self.peak_in_flight_decoded_bytes
+    }
+
+    /// Number of admission acquisitions which had to wait for another job.
+    #[must_use]
+    pub const fn waits(self) -> u64 {
+        self.waits
+    }
+
+    /// Jobs rejected because one declared Page footprint exceeded a hard
+    /// policy limit, including jobs invalidated by a policy reduction while
+    /// queued.
+    #[must_use]
+    pub const fn policy_rejections(self) -> u64 {
+        self.policy_rejections
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MgsAdmissionCharge {
+    resource_requests: u32,
+    decodes: u32,
+    stored_bytes: u64,
+    decoded_bytes: u64,
+}
+
+impl MgsAdmissionCharge {
+    const RESOURCE_REQUEST: Self = Self {
+        resource_requests: 1,
+        decodes: 0,
+        stored_bytes: 0,
+        decoded_bytes: 0,
+    };
+    const DECODE: Self = Self {
+        resource_requests: 0,
+        decodes: 1,
+        stored_bytes: 0,
+        decoded_bytes: 0,
+    };
+
+    const fn bytes(stored_bytes: u64, decoded_bytes: u64) -> Self {
+        Self {
+            resource_requests: 0,
+            decodes: 0,
+            stored_bytes,
+            decoded_bytes,
+        }
+    }
+
+    const fn class(self) -> MgsAdmissionClass {
+        if self.resource_requests != 0 {
+            MgsAdmissionClass::ResourceRequest
+        } else if self.decodes != 0 {
+            MgsAdmissionClass::Decode
+        } else {
+            MgsAdmissionClass::PageBytes
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MgsAdmissionClass {
+    PageBytes,
+    ResourceRequest,
+    Decode,
+}
+
+struct MgsAdmissionWaiter {
+    charge: MgsAdmissionCharge,
+    sender: oneshot::Sender<std::result::Result<MgsAdmissionLease, String>>,
+}
+
+struct MgsAdmissionState {
+    limits: MythGaussianStreamCachePolicy,
+    active: MgsAdmissionCharge,
+    waiters: VecDeque<MgsAdmissionWaiter>,
+}
+
+struct MgsAdmissionCounters {
+    queued_jobs: AtomicU32,
+    active_resource_requests: AtomicU32,
+    active_decodes: AtomicU32,
+    in_flight_stored_bytes: AtomicU64,
+    in_flight_decoded_bytes: AtomicU64,
+    peak_active_resource_requests: AtomicU32,
+    peak_active_decodes: AtomicU32,
+    peak_in_flight_stored_bytes: AtomicU64,
+    peak_in_flight_decoded_bytes: AtomicU64,
+    waits: AtomicU64,
+    policy_rejections: AtomicU64,
+}
+
+impl Default for MgsAdmissionCounters {
+    fn default() -> Self {
+        Self {
+            queued_jobs: AtomicU32::new(0),
+            active_resource_requests: AtomicU32::new(0),
+            active_decodes: AtomicU32::new(0),
+            in_flight_stored_bytes: AtomicU64::new(0),
+            in_flight_decoded_bytes: AtomicU64::new(0),
+            peak_active_resource_requests: AtomicU32::new(0),
+            peak_active_decodes: AtomicU32::new(0),
+            peak_in_flight_stored_bytes: AtomicU64::new(0),
+            peak_in_flight_decoded_bytes: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            policy_rejections: AtomicU64::new(0),
+        }
+    }
+}
+
+struct MgsStreamingAdmission {
+    state: Mutex<MgsAdmissionState>,
+    counters: MgsAdmissionCounters,
+}
+
+impl MgsStreamingAdmission {
+    fn new(limits: MythGaussianStreamCachePolicy) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(MgsAdmissionState {
+                limits,
+                active: MgsAdmissionCharge::default(),
+                waiters: VecDeque::new(),
+            }),
+            counters: MgsAdmissionCounters::default(),
+        })
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        charge: MgsAdmissionCharge,
+        description: &str,
+    ) -> Result<MgsAdmissionLease> {
+        let receiver = {
+            let mut state = self.state.lock();
+            Self::remove_cancelled_waiters(&mut state);
+            if let Some(message) = Self::limit_rejection(state.limits, charge, description) {
+                self.counters
+                    .policy_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(invalid_mgs(message));
+            }
+            let class = charge.class();
+            let same_class_queued = state
+                .waiters
+                .iter()
+                .any(|waiter| waiter.charge.class() == class);
+            if !same_class_queued && Self::fits_available(&state, charge) {
+                Self::add_charge(&mut state.active, charge);
+                self.publish_state(&state);
+                return Ok(MgsAdmissionLease {
+                    admission: Arc::clone(self),
+                    charge,
+                });
+            }
+            let (sender, receiver) = oneshot::channel();
+            state
+                .waiters
+                .push_back(MgsAdmissionWaiter { charge, sender });
+            self.counters.waits.fetch_add(1, Ordering::Relaxed);
+            self.publish_state(&state);
+            receiver
+        };
+        match receiver.await {
+            Ok(Ok(lease)) => Ok(lease),
+            Ok(Err(message)) => Err(invalid_mgs(message)),
+            Err(_) => Err(invalid_mgs(
+                "MGS streaming admission closed while work was queued",
+            )),
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn reconfigure(self: &Arc<Self>, limits: MythGaussianStreamCachePolicy) {
+        self.reconfigure_with(limits, || {});
+    }
+
+    fn reconfigure_with(
+        self: &Arc<Self>,
+        limits: MythGaussianStreamCachePolicy,
+        publish_policy: impl FnOnce(),
+    ) {
+        let (grants, rejections) = {
+            let mut state = self.state.lock();
+            state.limits = limits;
+            // Publish coupled transport/cache policy while admission is
+            // closed. A newly admitted worker can therefore never observe a
+            // transport policy from the previous admission generation.
+            publish_policy();
+            Self::remove_cancelled_waiters(&mut state);
+            let mut rejected = Vec::new();
+            let mut retained = VecDeque::with_capacity(state.waiters.len());
+            while let Some(waiter) = state.waiters.pop_front() {
+                if let Some(message) =
+                    Self::limit_rejection(limits, waiter.charge, "queued MGS job")
+                {
+                    rejected.push((waiter.sender, message));
+                } else {
+                    retained.push_back(waiter);
+                }
+            }
+            state.waiters = retained;
+            let grants = self.grant_waiters(&mut state);
+            self.publish_state(&state);
+            (grants, rejected)
+        };
+        if !rejections.is_empty() {
+            self.counters.policy_rejections.fetch_add(
+                u64::try_from(rejections.len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+        for (sender, message) in rejections {
+            let _ = sender.send(Err(message));
+        }
+        Self::deliver_grants(grants);
+    }
+
+    fn release(self: &Arc<Self>, charge: MgsAdmissionCharge) {
+        let grants = {
+            let mut state = self.state.lock();
+            Self::subtract_charge(&mut state.active, charge);
+            Self::remove_cancelled_waiters(&mut state);
+            let grants = self.grant_waiters(&mut state);
+            self.publish_state(&state);
+            grants
+        };
+        Self::deliver_grants(grants);
+    }
+
+    fn snapshot(&self) -> MythGaussianStreamAdmissionSnapshot {
+        MythGaussianStreamAdmissionSnapshot {
+            queued_jobs: self.counters.queued_jobs.load(Ordering::Relaxed),
+            active_resource_requests: self
+                .counters
+                .active_resource_requests
+                .load(Ordering::Relaxed),
+            active_decodes: self.counters.active_decodes.load(Ordering::Relaxed),
+            in_flight_stored_bytes: self.counters.in_flight_stored_bytes.load(Ordering::Relaxed),
+            in_flight_decoded_bytes: self
+                .counters
+                .in_flight_decoded_bytes
+                .load(Ordering::Relaxed),
+            peak_active_resource_requests: self
+                .counters
+                .peak_active_resource_requests
+                .load(Ordering::Relaxed),
+            peak_active_decodes: self.counters.peak_active_decodes.load(Ordering::Relaxed),
+            peak_in_flight_stored_bytes: self
+                .counters
+                .peak_in_flight_stored_bytes
+                .load(Ordering::Relaxed),
+            peak_in_flight_decoded_bytes: self
+                .counters
+                .peak_in_flight_decoded_bytes
+                .load(Ordering::Relaxed),
+            waits: self.counters.waits.load(Ordering::Relaxed),
+            policy_rejections: self.counters.policy_rejections.load(Ordering::Relaxed),
+        }
+    }
+
+    fn grant_waiters(
+        self: &Arc<Self>,
+        state: &mut MgsAdmissionState,
+    ) -> Vec<(
+        oneshot::Sender<std::result::Result<MgsAdmissionLease, String>>,
+        MgsAdmissionLease,
+    )> {
+        let mut grants = Vec::new();
+        loop {
+            // Admission classes use independent capacity dimensions. Preserve
+            // FIFO within each class so a large Page cannot starve behind a
+            // stream of small Pages, while allowing nested Resource/decode
+            // work to bypass a blocked Page-byte waiter and avoid deadlock.
+            let mut blocked_page_bytes = false;
+            let mut blocked_requests = false;
+            let mut blocked_decodes = false;
+            let mut grant_index = None;
+            for (index, waiter) in state.waiters.iter().enumerate() {
+                let blocked = match waiter.charge.class() {
+                    MgsAdmissionClass::PageBytes => &mut blocked_page_bytes,
+                    MgsAdmissionClass::ResourceRequest => &mut blocked_requests,
+                    MgsAdmissionClass::Decode => &mut blocked_decodes,
+                };
+                if *blocked {
+                    continue;
+                }
+                if Self::fits_available(state, waiter.charge) {
+                    grant_index = Some(index);
+                    break;
+                }
+                *blocked = true;
+            }
+            let Some(index) = grant_index else {
+                break;
+            };
+            let waiter = state
+                .waiters
+                .remove(index)
+                .expect("MGS admission waiter index must remain valid");
+            Self::add_charge(&mut state.active, waiter.charge);
+            grants.push((
+                waiter.sender,
+                MgsAdmissionLease {
+                    admission: Arc::clone(self),
+                    charge: waiter.charge,
+                },
+            ));
+        }
+        grants
+    }
+
+    fn deliver_grants(
+        grants: Vec<(
+            oneshot::Sender<std::result::Result<MgsAdmissionLease, String>>,
+            MgsAdmissionLease,
+        )>,
+    ) {
+        for (sender, lease) in grants {
+            let _ = sender.send(Ok(lease));
+        }
+    }
+
+    fn remove_cancelled_waiters(state: &mut MgsAdmissionState) {
+        state.waiters.retain(|waiter| !waiter.sender.is_canceled());
+    }
+
+    fn fits_available(state: &MgsAdmissionState, charge: MgsAdmissionCharge) -> bool {
+        state
+            .active
+            .resource_requests
+            .checked_add(charge.resource_requests)
+            .is_some_and(|value| value <= state.limits.max_concurrent_resource_requests)
+            && state
+                .active
+                .decodes
+                .checked_add(charge.decodes)
+                .is_some_and(|value| value <= state.limits.max_concurrent_decodes)
+            && state
+                .active
+                .stored_bytes
+                .checked_add(charge.stored_bytes)
+                .is_some_and(|value| value <= state.limits.max_in_flight_stored_bytes)
+            && state
+                .active
+                .decoded_bytes
+                .checked_add(charge.decoded_bytes)
+                .is_some_and(|value| value <= state.limits.max_in_flight_decoded_bytes)
+    }
+
+    fn limit_rejection(
+        limits: MythGaussianStreamCachePolicy,
+        charge: MgsAdmissionCharge,
+        description: &str,
+    ) -> Option<String> {
+        if charge.resource_requests > limits.max_concurrent_resource_requests {
+            return Some(format!(
+                "{description} requires {} concurrent Resource requests, exceeding MGS policy max_concurrent_resource_requests={}",
+                charge.resource_requests, limits.max_concurrent_resource_requests
+            ));
+        }
+        if charge.decodes > limits.max_concurrent_decodes {
+            return Some(format!(
+                "{description} requires {} concurrent decodes, exceeding MGS policy max_concurrent_decodes={}",
+                charge.decodes, limits.max_concurrent_decodes
+            ));
+        }
+        if charge.stored_bytes > limits.max_in_flight_stored_bytes {
+            return Some(format!(
+                "{description} declares {} stored bytes, exceeding MGS policy max_in_flight_stored_bytes={}; increase that policy limit",
+                charge.stored_bytes, limits.max_in_flight_stored_bytes
+            ));
+        }
+        if charge.decoded_bytes > limits.max_in_flight_decoded_bytes {
+            return Some(format!(
+                "{description} declares {} decoded bytes, exceeding MGS policy max_in_flight_decoded_bytes={}; increase that policy limit",
+                charge.decoded_bytes, limits.max_in_flight_decoded_bytes
+            ));
+        }
+        None
+    }
+
+    fn add_charge(active: &mut MgsAdmissionCharge, charge: MgsAdmissionCharge) {
+        active.resource_requests = active
+            .resource_requests
+            .checked_add(charge.resource_requests)
+            .expect("validated MGS Resource request charge overflowed u32");
+        active.decodes = active
+            .decodes
+            .checked_add(charge.decodes)
+            .expect("validated MGS decode charge overflowed u32");
+        active.stored_bytes = active
+            .stored_bytes
+            .checked_add(charge.stored_bytes)
+            .expect("validated MGS stored-byte charge overflowed u64");
+        active.decoded_bytes = active
+            .decoded_bytes
+            .checked_add(charge.decoded_bytes)
+            .expect("validated MGS decoded-byte charge overflowed u64");
+    }
+
+    fn subtract_charge(active: &mut MgsAdmissionCharge, charge: MgsAdmissionCharge) {
+        active.resource_requests = active
+            .resource_requests
+            .checked_sub(charge.resource_requests)
+            .expect("MGS Resource request admission underflowed u32");
+        active.decodes = active
+            .decodes
+            .checked_sub(charge.decodes)
+            .expect("MGS decode admission underflowed u32");
+        active.stored_bytes = active
+            .stored_bytes
+            .checked_sub(charge.stored_bytes)
+            .expect("MGS stored-byte admission underflowed u64");
+        active.decoded_bytes = active
+            .decoded_bytes
+            .checked_sub(charge.decoded_bytes)
+            .expect("MGS decoded-byte admission underflowed u64");
+    }
+
+    fn publish_state(&self, state: &MgsAdmissionState) {
+        let queued = u32::try_from(state.waiters.len()).unwrap_or(u32::MAX);
+        self.counters.queued_jobs.store(queued, Ordering::Relaxed);
+        self.counters
+            .active_resource_requests
+            .store(state.active.resource_requests, Ordering::Relaxed);
+        self.counters
+            .active_decodes
+            .store(state.active.decodes, Ordering::Relaxed);
+        self.counters
+            .in_flight_stored_bytes
+            .store(state.active.stored_bytes, Ordering::Relaxed);
+        self.counters
+            .in_flight_decoded_bytes
+            .store(state.active.decoded_bytes, Ordering::Relaxed);
+        update_atomic_peak(
+            &self.counters.peak_active_resource_requests,
+            state.active.resource_requests,
+        );
+        update_atomic_peak(&self.counters.peak_active_decodes, state.active.decodes);
+        update_atomic_peak(
+            &self.counters.peak_in_flight_stored_bytes,
+            state.active.stored_bytes,
+        );
+        update_atomic_peak(
+            &self.counters.peak_in_flight_decoded_bytes,
+            state.active.decoded_bytes,
+        );
+    }
+}
+
+struct MgsAdmissionLease {
+    admission: Arc<MgsStreamingAdmission>,
+    charge: MgsAdmissionCharge,
+}
+
+impl Drop for MgsAdmissionLease {
+    fn drop(&mut self) {
+        self.admission.release(self.charge);
+    }
+}
+
+fn update_atomic_peak<T>(peak: &T, value: T::Value)
+where
+    T: AtomicPeak,
+{
+    peak.update_peak(value);
+}
+
+trait AtomicPeak {
+    type Value;
+    fn update_peak(&self, value: Self::Value);
+}
+
+impl AtomicPeak for AtomicU32 {
+    type Value = u32;
+
+    fn update_peak(&self, value: Self::Value) {
+        let _ = self.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            (value > current).then_some(value)
+        });
+    }
+}
+
+impl AtomicPeak for AtomicU64 {
+    type Value = u64;
+
+    fn update_peak(&self, value: Self::Value) {
+        let _ = self.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            (value > current).then_some(value)
+        });
     }
 }
 
@@ -971,6 +1565,7 @@ impl MgsTransport {
         manifest: &GaussianStream,
         id: GaussianStreamResourceId,
         decode_context: ResourceDecodeContext,
+        admission: &Arc<MgsStreamingAdmission>,
         stats: &MgsStatsCounters,
     ) -> Result<Vec<u8>> {
         let resource = manifest
@@ -983,41 +1578,48 @@ impl MgsTransport {
             return Err(error);
         }
         stats.resource_fetches.fetch_add(1, Ordering::Relaxed);
-        let _fetch_time = MgsWallTimeObservation::begin(&stats.resource_fetch_wall_time_ns);
-        let bytes_result = match self {
-            Self::Loose { reader } => {
-                reader
-                    .read_bytes_limited(resource.uri(), resource.byte_length())
-                    .await
-            }
-            Self::Packed {
-                reader,
-                filename,
-                layout,
-                complete,
-                policy,
-                access_clock,
-                ..
-            } => {
-                let binding = layout.binding(id).ok_or_else(|| {
-                    invalid_mgs(format!(
-                        "packed binding for resource {} is absent",
-                        id.index()
-                    ))
-                })?;
-                read_packed_range(
+        let request_admission = admission
+            .acquire(MgsAdmissionCharge::RESOURCE_REQUEST, "MGS Resource read")
+            .await?;
+        let bytes_result = {
+            let _fetch_time = MgsWallTimeObservation::begin(&stats.resource_fetch_wall_time_ns);
+            match self {
+                Self::Loose { reader } => {
+                    reader
+                        .read_bytes_limited(resource.uri(), resource.byte_length())
+                        .await
+                }
+                Self::Packed {
                     reader,
                     filename,
-                    binding.range(),
-                    Some(layout.header().file_length()),
+                    layout,
                     complete,
                     policy,
                     access_clock,
-                    stats,
-                )
-                .await
+                    ..
+                } => {
+                    let binding = layout.binding(id).ok_or_else(|| {
+                        invalid_mgs(format!(
+                            "packed binding for resource {} is absent",
+                            id.index()
+                        ))
+                    })?;
+                    read_packed_range(
+                        reader,
+                        filename,
+                        binding.range(),
+                        Some(layout.header().file_length()),
+                        complete,
+                        policy,
+                        access_clock,
+                        PackedRangeRequestAdmission::AlreadyHeld,
+                        stats,
+                    )
+                    .await
+                }
             }
         };
+        drop(request_admission);
         let bytes = match bytes_result {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1025,6 +1627,13 @@ impl MgsTransport {
                 return Err(error);
             }
         };
+        let _decode_admission = admission
+            .acquire(
+                MgsAdmissionCharge::DECODE,
+                "MGS Resource verification/decode",
+            )
+            .await?;
+        let _verify_time = MgsWallTimeObservation::begin(&stats.resource_fetch_wall_time_ns);
         let actual_length = u64::try_from(bytes.len())
             .map_err(|_| invalid_mgs(format!("resource {} length does not fit u64", id.index())))?;
         if actual_length != resource.byte_length() {
@@ -1652,6 +2261,7 @@ pub(crate) struct MgsSource {
     representation_runtime: Arc<[MgsRepresentationRuntimeSnapshot]>,
     state: Mutex<MgsSourceState>,
     operation: AsyncMutex<()>,
+    admission: Arc<MgsStreamingAdmission>,
     stats: Arc<MgsStatsCounters>,
     access_clock: Arc<AtomicU64>,
     retry_clock_origin: Instant,
@@ -1682,6 +2292,7 @@ impl MgsSource {
         expected_complete_length: Option<u64>,
         access_clock: Arc<AtomicU64>,
         policy: Arc<RwLock<MythGaussianStreamCachePolicy>>,
+        admission: Arc<MgsStreamingAdmission>,
         stats: Arc<MgsStatsCounters>,
     ) -> Result<Arc<Self>> {
         let (manifest, transport) = if filename
@@ -1695,12 +2306,27 @@ impl MgsSource {
                 expected_complete_length,
                 Arc::clone(&policy),
                 Arc::clone(&access_clock),
+                Arc::clone(&admission),
                 &stats,
             )
             .await?
         } else if filename.ends_with(".myth-gaussian-stream.json") {
-            let bytes = reader
+            let request_admission = admission
+                .acquire(
+                    MgsAdmissionCharge::RESOURCE_REQUEST,
+                    "loose MGS manifest read",
+                )
+                .await?;
+            let bytes_result = reader
                 .read_bytes_limited(&filename, GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES as u64)
+                .await;
+            drop(request_admission);
+            let bytes = bytes_result?;
+            let _decode_admission = admission
+                .acquire(
+                    MgsAdmissionCharge::DECODE,
+                    "loose MGS manifest verification/parse",
+                )
                 .await?;
             validate_root_bytes(
                 &bytes,
@@ -1717,6 +2343,9 @@ impl MgsSource {
                 "unsupported MGS source '{filename}'; expected .myth-gaussian-stream.json or .mgs"
             )));
         };
+        let _metadata_index_admission = admission
+            .acquire(MgsAdmissionCharge::DECODE, "MGS runtime metadata indexing")
+            .await?;
         let always_resident = manifest
             .regions()
             .iter()
@@ -1770,6 +2399,7 @@ impl MgsSource {
             representation_runtime,
             state: Mutex::new(MgsSourceState::new(page_count, representation_count)),
             operation: AsyncMutex::new(()),
+            admission,
             stats,
             access_clock,
             retry_clock_origin: Instant::now(),
@@ -1780,6 +2410,10 @@ impl MgsSource {
     async fn bootstrap(&self) -> Result<GaussianAsset> {
         let _operation = self.operation.lock().await;
         self.ensure_representations(&self.always_resident).await?;
+        let _decode_admission = self
+            .admission
+            .acquire(MgsAdmissionCharge::DECODE, "MGS bootstrap validation")
+            .await?;
         let active_pages = self.selected_page_ids(&self.always_resident)?;
         let full_detail = self.full_detail_representations();
         let logical_points = self.selected_splat_count(&full_detail)?;
@@ -2230,6 +2864,9 @@ impl MgsSource {
     }
 
     async fn decode_page(&self, id: GaussianStreamPageId) -> Result<CachedMgsPage> {
+        let charge = self.page_admission_charge(id)?;
+        let description = format!("MGS Page {} Resource closure", id.index());
+        let _byte_admission = self.admission.acquire(charge, &description).await?;
         let resource_failures = self.stats.resource_failures.load(Ordering::Relaxed);
         let hash_failures = self.stats.hash_failures.load(Ordering::Relaxed);
         let decompression_failures = self.stats.decompression_failures.load(Ordering::Relaxed);
@@ -2242,6 +2879,57 @@ impl MgsSource {
             self.stats.decode_failures.fetch_add(1, Ordering::Relaxed);
         }
         result
+    }
+
+    fn page_admission_charge(&self, id: GaussianStreamPageId) -> Result<MgsAdmissionCharge> {
+        let page = self
+            .manifest
+            .page(id)
+            .ok_or_else(|| invalid_mgs(format!("page {} is absent", id.index())))?;
+        let table = self
+            .manifest
+            .shared_table(page.shared_table())
+            .ok_or_else(|| {
+                invalid_mgs(format!(
+                    "page {} shared table {} is absent",
+                    id.index(),
+                    page.shared_table().index()
+                ))
+            })?;
+        let mut resource_ids = vec![page.geometry(), table.coefficients()];
+        if let Some(indices) = page.sh_indices() {
+            resource_ids.push(indices);
+        }
+        resource_ids.sort_unstable();
+        resource_ids.dedup();
+
+        let mut stored_bytes = 0_u64;
+        let mut decoded_bytes = 0_u64;
+        for resource_id in resource_ids {
+            let resource = self.manifest.resource(resource_id).ok_or_else(|| {
+                invalid_mgs(format!(
+                    "page {} Resource {} is absent",
+                    id.index(),
+                    resource_id.index()
+                ))
+            })?;
+            // One source worker reads its Page Resources sequentially, so the
+            // maximum logical encoded input is the largest individual read.
+            // An opted-in packed complete response is separate transport-cache
+            // residency with its own bounded policy and cache accounting.
+            stored_bytes = stored_bytes.max(resource.byte_length());
+            // Decoded inputs may overlap while a Page resolves its shared
+            // table, so admit the complete declared closure conservatively.
+            decoded_bytes = decoded_bytes
+                .checked_add(resource.decoded_byte_length())
+                .ok_or_else(|| {
+                    invalid_mgs(format!(
+                        "page {} decoded Resource admission charge overflows u64",
+                        id.index()
+                    ))
+                })?;
+        }
+        Ok(MgsAdmissionCharge::bytes(stored_bytes, decoded_bytes))
     }
 
     async fn decode_page_inner(&self, id: GaussianStreamPageId) -> Result<CachedMgsPage> {
@@ -2288,6 +2976,7 @@ impl MgsSource {
                 &self.manifest,
                 page.geometry(),
                 geometry_decode_context,
+                &self.admission,
                 &self.stats,
             )
             .await?;
@@ -2310,6 +2999,11 @@ impl MgsSource {
                     .await?
             }
         };
+        let _decode_admission = self
+            .admission
+            .acquire(MgsAdmissionCharge::DECODE, "MGS runtime Page validation")
+            .await?;
+        let _decode_time = MgsWallTimeObservation::begin(&self.stats.page_decode_wall_time_ns);
         let physical_page =
             GaussianPage::new(GaussianPageId::new(0), 0, aabb_min, aabb_max, 0, encoding).map_err(
                 |error| invalid_mgs(format!("page {} runtime validation: {error}", id.index())),
@@ -2357,6 +3051,10 @@ impl MgsSource {
         Option<Arc<GaussianCodebookQ16Table>>,
     )> {
         let (splats, aabb_min, aabb_max) = {
+            let _decode_admission = self
+                .admission
+                .acquire(MgsAdmissionCharge::DECODE, "MGS Page materialization")
+                .await?;
             let _decode_time = MgsWallTimeObservation::begin(&self.stats.page_decode_wall_time_ns);
             let mut splats = Vec::new();
             splats.try_reserve_exact(splat_count).map_err(|error| {
@@ -2448,16 +3146,30 @@ impl MgsSource {
         };
 
         let sh_table = self.load_myth_table(page.shared_table()).await?;
-        let sh_indices = if let Some(resource) = page.sh_indices() {
-            let bytes = self
-                .transport
-                .read_resource(
-                    &self.manifest,
-                    resource,
-                    ResourceDecodeContext::Generic,
-                    &self.stats,
-                )
-                .await?;
+        let sh_index_bytes = match page.sh_indices() {
+            Some(resource) => Some(
+                self.transport
+                    .read_resource(
+                        &self.manifest,
+                        resource,
+                        ResourceDecodeContext::Generic,
+                        &self.admission,
+                        &self.stats,
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+        // All nested Resource I/O is complete before reacquiring decode
+        // capacity. This remains deadlock-free when max_concurrent_decodes=1
+        // while covering index conversion and the Packed page constructor's
+        // secondary validation.
+        let _decode_admission = self
+            .admission
+            .acquire(MgsAdmissionCharge::DECODE, "MGS Packed Page finalization")
+            .await?;
+        let _decode_time = MgsWallTimeObservation::begin(&self.stats.page_decode_wall_time_ns);
+        let sh_indices = if let Some(bytes) = sh_index_bytes {
             let expected = splat_count.checked_mul(4).ok_or_else(|| {
                 invalid_mgs(format!(
                     "page {} SH index length overflowed usize",
@@ -2525,6 +3237,10 @@ impl MgsSource {
         Option<Arc<GaussianCodebookQ16Table>>,
     )> {
         let table = self.load_codebook_q16_table(page.shared_table()).await?;
+        let _decode_admission = self
+            .admission
+            .acquire(MgsAdmissionCharge::DECODE, "MGS Page materialization")
+            .await?;
         let (positions, point_stream, aabb_min, aabb_max) = {
             let _decode_time = MgsWallTimeObservation::begin(&self.stats.page_decode_wall_time_ns);
             let encoded = parse_gaussian_codebook_q16_page(
@@ -2687,7 +3403,15 @@ impl MgsSource {
                 &self.manifest,
                 descriptor.coefficients(),
                 ResourceDecodeContext::Generic,
+                &self.admission,
                 &self.stats,
+            )
+            .await?;
+        let _decode_admission = self
+            .admission
+            .acquire(
+                MgsAdmissionCharge::DECODE,
+                "MGS shared-table materialization",
             )
             .await?;
         if !bytes.len().is_multiple_of(4) {
@@ -2757,7 +3481,15 @@ impl MgsSource {
                     entry_count: descriptor.entry_count(),
                     sh_degree: self.manifest.profile().sh_degree(),
                 },
+                &self.admission,
                 &self.stats,
+            )
+            .await?;
+        let _decode_admission = self
+            .admission
+            .acquire(
+                MgsAdmissionCharge::DECODE,
+                "MGS codebook-table materialization",
             )
             .await?;
         let degree = self.manifest.profile().sh_degree();
@@ -3050,6 +3782,7 @@ fn next_access_tick(clock: &AtomicU64) -> u64 {
 pub(crate) struct MythGaussianStreamManager {
     sources: RwLock<HashMap<GaussianAssetHandle, Arc<MgsSource>>>,
     policy: Arc<RwLock<MythGaussianStreamCachePolicy>>,
+    admission: Arc<MgsStreamingAdmission>,
     access_clock: Arc<AtomicU64>,
     cache_budget_enforcement: Mutex<()>,
     observed_storage_epoch: AtomicU64,
@@ -3059,9 +3792,11 @@ pub(crate) struct MythGaussianStreamManager {
 
 impl Default for MythGaussianStreamManager {
     fn default() -> Self {
+        let policy = MythGaussianStreamCachePolicy::default();
         Self {
             sources: RwLock::new(HashMap::new()),
-            policy: Arc::new(RwLock::new(MythGaussianStreamCachePolicy::default())),
+            policy: Arc::new(RwLock::new(policy)),
+            admission: MgsStreamingAdmission::new(policy),
             access_clock: Arc::new(AtomicU64::new(0)),
             cache_budget_enforcement: Mutex::new(()),
             observed_storage_epoch: AtomicU64::new(u64::MAX),
@@ -3108,6 +3843,7 @@ impl MythGaussianStreamManager {
                     expected_complete_length,
                     Arc::clone(&self.access_clock),
                     Arc::clone(&self.policy),
+                    Arc::clone(&self.admission),
                     Arc::clone(&stats),
                 )
                 .await?;
@@ -3297,8 +4033,13 @@ impl MythGaussianStreamManager {
         *self.policy.read()
     }
 
+    pub(crate) fn admission_snapshot(&self) -> MythGaussianStreamAdmissionSnapshot {
+        self.admission.snapshot()
+    }
+
     pub(crate) fn set_policy(&self, policy: MythGaussianStreamCachePolicy) {
-        *self.policy.write() = policy;
+        self.admission
+            .reconfigure_with(policy, || *self.policy.write() = policy);
         for source in self.sources.read().values() {
             source.enforce_transport_policy();
         }
@@ -3426,6 +4167,7 @@ async fn open_packed(
     expected_complete_length: Option<u64>,
     policy: Arc<RwLock<MythGaussianStreamCachePolicy>>,
     access_clock: Arc<AtomicU64>,
+    admission: Arc<MgsStreamingAdmission>,
     stats: &Arc<MgsStatsCounters>,
 ) -> Result<(GaussianStream, MgsTransport)> {
     validate_digest_constraint(expected_root_sha256)?;
@@ -3439,29 +4181,39 @@ async fn open_packed(
         &complete,
         &policy,
         &access_clock,
+        PackedRangeRequestAdmission::Acquire(&admission),
         stats,
     )
     .await?;
-    let header = parse_gaussian_stream_packed_header(&header_bytes)
-        .map_err(|error| invalid_mgs(format!("invalid packed MGS header: {error}")))?;
-    if let Some(expected) = expected_complete_length
-        && header.file_length() != expected
-    {
-        return Err(invalid_mgs(format!(
-            "packed MGS header declares {} bytes; constrained source declares {expected}",
-            header.file_length()
-        )));
-    }
-    let actual_length = complete
-        .lock()
-        .as_ref()
-        .map_or(header.file_length(), |cached| cached.bytes.len() as u64);
-    if actual_length != header.file_length() {
-        return Err(invalid_mgs(format!(
-            "packed MGS header declares {} bytes; transport reports {actual_length}",
-            header.file_length()
-        )));
-    }
+    let header = {
+        let _decode_admission = admission
+            .acquire(
+                MgsAdmissionCharge::DECODE,
+                "packed MGS header verification/parse",
+            )
+            .await?;
+        let header = parse_gaussian_stream_packed_header(&header_bytes)
+            .map_err(|error| invalid_mgs(format!("invalid packed MGS header: {error}")))?;
+        if let Some(expected) = expected_complete_length
+            && header.file_length() != expected
+        {
+            return Err(invalid_mgs(format!(
+                "packed MGS header declares {} bytes; constrained source declares {expected}",
+                header.file_length()
+            )));
+        }
+        let actual_length = complete
+            .lock()
+            .as_ref()
+            .map_or(header.file_length(), |cached| cached.bytes.len() as u64);
+        if actual_length != header.file_length() {
+            return Err(invalid_mgs(format!(
+                "packed MGS header declares {} bytes; transport reports {actual_length}",
+                header.file_length()
+            )));
+        }
+        header
+    };
     let manifest_bytes = read_packed_range(
         &reader,
         &filename,
@@ -3470,6 +4222,7 @@ async fn open_packed(
         &complete,
         &policy,
         &access_clock,
+        PackedRangeRequestAdmission::Acquire(&admission),
         stats,
     )
     .await?;
@@ -3481,9 +4234,16 @@ async fn open_packed(
         &complete,
         &policy,
         &access_clock,
+        PackedRangeRequestAdmission::Acquire(&admission),
         stats,
     )
     .await?;
+    let _decode_admission = admission
+        .acquire(
+            MgsAdmissionCharge::DECODE,
+            "packed MGS metadata verification/parse",
+        )
+        .await?;
     if let Some(expected) = expected_root_sha256 {
         let mut digest = Sha256::new();
         digest.update(&header_bytes);
@@ -3532,6 +4292,12 @@ async fn open_packed(
     ))
 }
 
+#[derive(Clone, Copy)]
+enum PackedRangeRequestAdmission<'a> {
+    Acquire(&'a Arc<MgsStreamingAdmission>),
+    AlreadyHeld,
+}
+
 async fn read_packed_range(
     reader: &AssetReaderVariant,
     filename: &str,
@@ -3540,8 +4306,24 @@ async fn read_packed_range(
     complete: &Mutex<Option<CachedPackedFullResponse>>,
     policy: &RwLock<MythGaussianStreamCachePolicy>,
     access_clock: &AtomicU64,
+    admission: PackedRangeRequestAdmission<'_>,
     stats: &MgsStatsCounters,
 ) -> Result<Vec<u8>> {
+    // Acquire before inspecting the complete-response cache: cache slicing is
+    // a logical read stage and can allocate the requested range. Resource
+    // callers retain their outer request lease and use `AlreadyHeld` so this
+    // path never double-counts or deadlocks at a concurrency limit of one.
+    let _request_admission = match admission {
+        PackedRangeRequestAdmission::Acquire(admission) => Some(
+            admission
+                .acquire(
+                    MgsAdmissionCharge::RESOURCE_REQUEST,
+                    "packed MGS range read",
+                )
+                .await?,
+        ),
+        PackedRangeRequestAdmission::AlreadyHeld => None,
+    };
     {
         let full_response_policy = policy.read().packed_full_response_policy;
         let mut complete = complete.lock();
@@ -3825,6 +4607,37 @@ mod wasm_tests {
         .unwrap();
         assert_eq!(decoded, canonical);
     }
+
+    #[wasm_bindgen_test]
+    async fn admission_queue_cancellation_is_wasm_safe() {
+        let mut policy = MythGaussianStreamCachePolicy::default();
+        policy.max_concurrent_resource_requests = 1;
+        let admission = MgsStreamingAdmission::new(policy);
+        let active = admission
+            .acquire(MgsAdmissionCharge::RESOURCE_REQUEST, "active WASM read")
+            .await
+            .unwrap();
+        let mut cancelled = Box::pin(
+            admission.acquire(MgsAdmissionCharge::RESOURCE_REQUEST, "cancelled WASM read"),
+        );
+        assert!(matches!(
+            futures::poll!(cancelled.as_mut()),
+            std::task::Poll::Pending
+        ));
+        drop(cancelled);
+        drop(active);
+        assert_eq!(admission.snapshot().queued_jobs(), 0);
+
+        let replacement = admission
+            .acquire(
+                MgsAdmissionCharge::RESOURCE_REQUEST,
+                "replacement WASM read",
+            )
+            .await
+            .unwrap();
+        assert_eq!(admission.snapshot().active_resource_requests(), 1);
+        drop(replacement);
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -3837,6 +4650,416 @@ mod tests {
     use myth_gaussian::stream::block_q16::{
         GaussianBlockPositionQ16Record, encode_gaussian_block_position_q16_page,
     };
+
+    fn admission_policy(
+        requests: u32,
+        decodes: u32,
+        stored_bytes: u64,
+        decoded_bytes: u64,
+    ) -> MythGaussianStreamCachePolicy {
+        MythGaussianStreamCachePolicy {
+            cpu_cache_budget_bytes: u64::MAX,
+            max_concurrent_resource_requests: requests,
+            max_concurrent_decodes: decodes,
+            max_in_flight_stored_bytes: stored_bytes,
+            max_in_flight_decoded_bytes: decoded_bytes,
+            packed_full_response_policy: AssetFullResponsePolicy::Reject,
+        }
+    }
+
+    #[test]
+    fn cross_source_admission_enforces_bytes_and_wakes_waiters() {
+        crate::server::get_asset_runtime().block_on(async {
+            let admission = MgsStreamingAdmission::new(admission_policy(2, 2, 100, 200));
+            let first = admission
+                .acquire(MgsAdmissionCharge::bytes(60, 120), "first Page")
+                .await
+                .unwrap();
+            let mut waiter =
+                Box::pin(admission.acquire(MgsAdmissionCharge::bytes(50, 90), "second Page"));
+            assert!(matches!(
+                futures::poll!(waiter.as_mut()),
+                std::task::Poll::Pending
+            ));
+            let blocked = admission.snapshot();
+            assert_eq!(blocked.queued_jobs(), 1);
+            assert_eq!(blocked.in_flight_stored_bytes(), 60);
+            assert_eq!(blocked.in_flight_decoded_bytes(), 120);
+            assert_eq!(blocked.waits(), 1);
+
+            drop(first);
+            let second = waiter.await.unwrap();
+            let admitted = admission.snapshot();
+            assert_eq!(admitted.queued_jobs(), 0);
+            assert_eq!(admitted.in_flight_stored_bytes(), 50);
+            assert_eq!(admitted.in_flight_decoded_bytes(), 90);
+            assert_eq!(admitted.peak_in_flight_stored_bytes(), 60);
+            assert_eq!(admitted.peak_in_flight_decoded_bytes(), 120);
+            drop(second);
+            assert_eq!(admission.snapshot().in_flight_decoded_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn tightening_admission_preserves_active_lease_and_rejects_oversized_waiter() {
+        crate::server::get_asset_runtime().block_on(async {
+            let admission = MgsStreamingAdmission::new(admission_policy(1, 1, 200, 200));
+            let active = admission
+                .acquire(MgsAdmissionCharge::bytes(150, 150), "active Page")
+                .await
+                .unwrap();
+            let mut waiter =
+                Box::pin(admission.acquire(MgsAdmissionCharge::bytes(100, 100), "queued Page"));
+            assert!(matches!(
+                futures::poll!(waiter.as_mut()),
+                std::task::Poll::Pending
+            ));
+            admission.reconfigure(admission_policy(1, 1, 80, 80));
+
+            let error = waiter
+                .await
+                .err()
+                .expect("tightened policy must reject the queued Page")
+                .to_string();
+            assert!(error.contains("max_in_flight_stored_bytes=80"));
+            let tightened = admission.snapshot();
+            assert_eq!(tightened.in_flight_stored_bytes(), 150);
+            assert_eq!(tightened.in_flight_decoded_bytes(), 150);
+            assert_eq!(tightened.policy_rejections(), 1);
+
+            drop(active);
+            let released = admission.snapshot();
+            assert_eq!(released.in_flight_stored_bytes(), 0);
+            assert_eq!(released.in_flight_decoded_bytes(), 0);
+            let error = admission
+                .acquire(MgsAdmissionCharge::bytes(1, 81), "oversized Page")
+                .await
+                .err()
+                .expect("oversized Page must fail closed")
+                .to_string();
+            assert!(error.contains("max_in_flight_decoded_bytes=80"));
+            assert_eq!(admission.snapshot().policy_rejections(), 2);
+        });
+    }
+
+    #[test]
+    fn admission_is_fifo_within_class_but_nested_classes_bypass_safely() {
+        crate::server::get_asset_runtime().block_on(async {
+            let admission = MgsStreamingAdmission::new(admission_policy(1, 1, 100, 100));
+            let active = admission
+                .acquire(MgsAdmissionCharge::bytes(70, 70), "active Page")
+                .await
+                .unwrap();
+            let mut large =
+                Box::pin(admission.acquire(MgsAdmissionCharge::bytes(90, 90), "large Page"));
+            assert!(matches!(
+                futures::poll!(large.as_mut()),
+                std::task::Poll::Pending
+            ));
+            let mut small =
+                Box::pin(admission.acquire(MgsAdmissionCharge::bytes(20, 20), "small Page"));
+            assert!(matches!(
+                futures::poll!(small.as_mut()),
+                std::task::Poll::Pending
+            ));
+
+            // Page-byte FIFO does not obstruct nested I/O or decode work,
+            // whose capacities are independent and required to release the
+            // active Page lease.
+            let request = admission
+                .acquire(MgsAdmissionCharge::RESOURCE_REQUEST, "nested read")
+                .await
+                .unwrap();
+            let decode = admission
+                .acquire(MgsAdmissionCharge::DECODE, "nested decode")
+                .await
+                .unwrap();
+            assert_eq!(admission.snapshot().active_resource_requests(), 1);
+            assert_eq!(admission.snapshot().active_decodes(), 1);
+            drop(request);
+            drop(decode);
+
+            drop(active);
+            let large = large.await.unwrap();
+            assert_eq!(admission.snapshot().in_flight_stored_bytes(), 90);
+            assert_eq!(admission.snapshot().queued_jobs(), 1);
+            assert!(matches!(
+                futures::poll!(small.as_mut()),
+                std::task::Poll::Pending
+            ));
+            drop(large);
+            let small = small.await.unwrap();
+            assert_eq!(admission.snapshot().in_flight_stored_bytes(), 20);
+            drop(small);
+        });
+    }
+
+    #[test]
+    fn cancelled_admission_waiter_never_consumes_capacity_or_blocks_its_class() {
+        crate::server::get_asset_runtime().block_on(async {
+            let admission = MgsStreamingAdmission::new(admission_policy(1, 1, 100, 100));
+            let active = admission
+                .acquire(MgsAdmissionCharge::RESOURCE_REQUEST, "active read")
+                .await
+                .unwrap();
+            let mut cancelled =
+                Box::pin(admission.acquire(MgsAdmissionCharge::RESOURCE_REQUEST, "cancelled read"));
+            assert!(matches!(
+                futures::poll!(cancelled.as_mut()),
+                std::task::Poll::Pending
+            ));
+            drop(cancelled);
+            drop(active);
+
+            assert_eq!(admission.snapshot().queued_jobs(), 0);
+            assert_eq!(admission.snapshot().active_resource_requests(), 0);
+            let replacement = admission
+                .acquire(MgsAdmissionCharge::RESOURCE_REQUEST, "replacement read")
+                .await
+                .unwrap();
+            assert_eq!(admission.snapshot().active_resource_requests(), 1);
+            drop(replacement);
+        });
+    }
+
+    #[test]
+    fn page_byte_charge_uses_max_stored_and_sum_decoded_resource_closure() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let source_path = loose.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, _) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+
+            let charge = source
+                .page_admission_charge(GaussianStreamPageId::new(1))
+                .unwrap();
+            // The source worker owns only one encoded Resource Vec at a time:
+            // 24-byte geometry then 8-byte SH table. Decoded inputs can
+            // overlap during Page materialization and therefore sum to 32.
+            assert_eq!(charge.stored_bytes, 24);
+            assert_eq!(charge.decoded_bytes, 32);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn packed_metadata_cache_hit_waits_for_global_request_admission() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let packed = write_packed(&root, &fixture);
+        let packed_bytes: Arc<[u8]> = fs::read(&packed).unwrap().into();
+        let packed_length = u64::try_from(packed_bytes.len()).unwrap();
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let source_path = packed.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = packed.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, _) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            let bounded = AssetFullResponsePolicy::AcceptBounded {
+                max_bytes: NonZeroU64::new(packed_length).unwrap(),
+            };
+            manager.set_policy(
+                admission_policy(1, 1, u64::MAX, u64::MAX)
+                    .with_packed_full_response_policy(bounded),
+            );
+            let MgsTransport::Packed {
+                reader,
+                filename,
+                layout,
+                complete,
+                policy,
+                access_clock,
+                ..
+            } = &source.transport
+            else {
+                panic!("fixture must open as packed MGS");
+            };
+            *complete.lock() = Some(CachedPackedFullResponse {
+                bytes: Arc::clone(&packed_bytes),
+                last_used: 0,
+            });
+
+            let blocker = manager
+                .admission
+                .acquire(MgsAdmissionCharge::RESOURCE_REQUEST, "blocking read")
+                .await
+                .unwrap();
+            let mut cached_read = Box::pin(read_packed_range(
+                reader,
+                filename,
+                0..GAUSSIAN_STREAM_PACKED_HEADER_BYTES as u64,
+                Some(layout.header().file_length()),
+                complete,
+                policy,
+                access_clock,
+                PackedRangeRequestAdmission::Acquire(&manager.admission),
+                &source.stats,
+            ));
+            assert!(matches!(
+                futures::poll!(cached_read.as_mut()),
+                std::task::Poll::Pending
+            ));
+            assert_eq!(manager.admission.snapshot().queued_jobs(), 1);
+
+            drop(blocker);
+            let header = cached_read.await.unwrap();
+            assert_eq!(header, packed_bytes[..GAUSSIAN_STREAM_PACKED_HEADER_BYTES]);
+            assert_eq!(manager.admission.snapshot().active_resource_requests(), 0);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn identity_resource_verification_waits_for_global_decode_admission() {
+        let fixture = adaptive_fixture();
+        let expected = fixture.resources[2].clone();
+        let root = test_directory();
+        let packed = write_packed(&root, &fixture);
+        let packed_bytes: Arc<[u8]> = fs::read(&packed).unwrap().into();
+        let packed_length = u64::try_from(packed_bytes.len()).unwrap();
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = MythGaussianStreamManager::default();
+            let source_path = packed.to_string_lossy().into_owned();
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = packed.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, _) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            let bounded = AssetFullResponsePolicy::AcceptBounded {
+                max_bytes: NonZeroU64::new(packed_length).unwrap(),
+            };
+            manager.set_policy(
+                admission_policy(1, 1, u64::MAX, u64::MAX)
+                    .with_packed_full_response_policy(bounded),
+            );
+            let MgsTransport::Packed { complete, .. } = &source.transport else {
+                panic!("fixture must open as packed MGS");
+            };
+            *complete.lock() = Some(CachedPackedFullResponse {
+                bytes: packed_bytes,
+                last_used: 0,
+            });
+
+            let blocker = manager
+                .admission
+                .acquire(MgsAdmissionCharge::DECODE, "blocking decode")
+                .await
+                .unwrap();
+            let mut resource = Box::pin(source.transport.read_resource(
+                &source.manifest,
+                GaussianStreamResourceId::new(2),
+                ResourceDecodeContext::Generic,
+                &manager.admission,
+                &source.stats,
+            ));
+            assert!(matches!(
+                futures::poll!(resource.as_mut()),
+                std::task::Poll::Pending
+            ));
+            let blocked = manager.admission.snapshot();
+            assert_eq!(blocked.active_resource_requests(), 0);
+            assert_eq!(blocked.active_decodes(), 1);
+            assert_eq!(blocked.queued_jobs(), 1);
+
+            drop(blocker);
+            assert_eq!(resource.await.unwrap(), expected);
+            assert_eq!(manager.admission.snapshot().active_decodes(), 0);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manager_serializes_two_source_page_jobs_under_one_global_byte_cap() {
+        let fixture = adaptive_fixture();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let manager = Arc::new(MythGaussianStreamManager::default());
+            manager.set_policy(admission_policy(2, 2, 24, 32));
+            let source_path = loose.to_string_lossy().into_owned();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (first_source, _) = manager
+                .open_and_bootstrap_constrained(
+                    AssetReaderVariant::new(&source_path).unwrap(),
+                    filename.clone(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let (second_source, _) = manager
+                .open_and_bootstrap_constrained(
+                    AssetReaderVariant::new(&source_path).unwrap(),
+                    filename,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let first_handle = GaussianAssetHandle::from(slotmap::KeyData::from_ffi(0x1_0000_0001));
+            let second_handle =
+                GaussianAssetHandle::from(slotmap::KeyData::from_ffi(0x1_0000_0002));
+            manager.insert(first_handle, first_source);
+            manager.insert(second_handle, second_source);
+
+            let blocker = manager
+                .admission
+                .acquire(MgsAdmissionCharge::bytes(24, 32), "blocking Page")
+                .await
+                .unwrap();
+            let (first_demand, first_worker) = manager
+                .request_representation(first_handle, GaussianRepresentationId::new(1))
+                .unwrap();
+            let (second_demand, second_worker) = manager
+                .request_representation(second_handle, GaussianRepresentationId::new(1))
+                .unwrap();
+            let mut first_job = Box::pin(
+                manager.run_queued_demands(first_worker.expect("first source needs a worker")),
+            );
+            let mut second_job = Box::pin(
+                manager.run_queued_demands(second_worker.expect("second source needs a worker")),
+            );
+            assert!(matches!(
+                futures::poll!(first_job.as_mut()),
+                std::task::Poll::Pending
+            ));
+            assert!(matches!(
+                futures::poll!(second_job.as_mut()),
+                std::task::Poll::Pending
+            ));
+            assert_eq!(manager.admission.snapshot().queued_jobs(), 2);
+
+            drop(blocker);
+            futures::future::join(first_job, second_job).await;
+            assert_eq!(
+                first_demand.state(),
+                MythGaussianStreamDemandState::CpuReady
+            );
+            assert_eq!(
+                second_demand.state(),
+                MythGaussianStreamDemandState::CpuReady
+            );
+            let settled = manager.admission.snapshot();
+            assert_eq!(settled.queued_jobs(), 0);
+            assert_eq!(settled.in_flight_stored_bytes(), 0);
+            assert_eq!(settled.in_flight_decoded_bytes(), 0);
+            assert_eq!(settled.peak_in_flight_stored_bytes(), 24);
+            assert_eq!(settled.peak_in_flight_decoded_bytes(), 32);
+            assert!(settled.waits() >= 2);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
     use myth_gaussian::stream::codebook_q16::{
         GaussianCodebookQ16Record, decode_gaussian_codebook_q16_position_component,
         encode_gaussian_codebook_q16_page, encode_gaussian_codebook_q16_table,

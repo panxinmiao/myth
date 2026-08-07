@@ -1,5 +1,5 @@
 use myth_gaussian::conformance::{
-    GaussianConformanceFile, verify_mgs_fc_codec_vector_v5, verify_mgs_support_reference_core_v1,
+    GaussianConformanceFile, verify_mgs_fc_codec_vector_v6, verify_mgs_support_reference_core_v1,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -11,7 +11,7 @@ const MANIFEST: &[u8] =
 const PACKED: &[u8] = include_bytes!("../../../tests/fixtures/mgs-1.0-fc/scene.mgs");
 const SUPPORT_REFERENCE: &[u8] =
     include_bytes!("../../../tests/fixtures/mgs-support-reference-v1.json");
-const LOOSE_FILES: [GaussianConformanceFile<'static>; 6] = [
+const LOOSE_FILES: [GaussianConformanceFile<'static>; 10] = [
     GaussianConformanceFile::new(
         "loose/resources/000-always-packed.bin",
         include_bytes!("../../../tests/fixtures/mgs-1.0-fc/loose/resources/000-always-packed.bin"),
@@ -44,28 +44,50 @@ const LOOSE_FILES: [GaussianConformanceFile<'static>; 6] = [
             "../../../tests/fixtures/mgs-1.0-fc/loose/resources/110-codebook-q16-table.rans"
         ),
     ),
+    GaussianConformanceFile::new(
+        "sh4/loose/scene.myth-gaussian-stream.json",
+        include_bytes!(
+            "../../../tests/fixtures/mgs-1.0-fc/sh4/loose/scene.myth-gaussian-stream.json"
+        ),
+    ),
+    GaussianConformanceFile::new(
+        "sh4/loose/resources/000-sh4-packed.bin",
+        include_bytes!("../../../tests/fixtures/mgs-1.0-fc/sh4/loose/resources/000-sh4-packed.bin"),
+    ),
+    GaussianConformanceFile::new(
+        "sh4/loose/resources/100-sh4-f16-table.bin",
+        include_bytes!(
+            "../../../tests/fixtures/mgs-1.0-fc/sh4/loose/resources/100-sh4-f16-table.bin"
+        ),
+    ),
+    GaussianConformanceFile::new(
+        "sh4/scene.mgs",
+        include_bytes!("../../../tests/fixtures/mgs-1.0-fc/sh4/scene.mgs"),
+    ),
 ];
 
-const INDEX_SHA256: &str = "e7e8e288c1cad8a4159ced006923b153bc3d8a3fe3da060af0bcdd05f24fef3e";
+const INDEX_SHA256: &str = "9b1a3418d1a7e9774dace997832856b74be477bf4651d3b1e20c8ccc160c8725";
 const SUPPORT_REFERENCE_SHA256: &str =
     "ac8791c5a8e4972d4aa6ae105aa4efe217ff6bb3c99f20bc0b65203df6197049";
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn fc_bytes_and_math_match_on_native_and_wasm() {
-    let fc = verify_mgs_fc_codec_vector_v5(INDEX, MANIFEST, PACKED, &LOOSE_FILES)
+    let fc = verify_mgs_fc_codec_vector_v6(INDEX, MANIFEST, PACKED, &LOOSE_FILES)
         .expect("the embedded FC structure/codec vector must validate");
     assert_eq!(fc.vector_sha256(), INDEX_SHA256);
     assert_eq!(fc.resource_count(), 6);
     assert_eq!(fc.page_count(), 3);
     assert_eq!(fc.physical_splat_count(), 67);
+    assert_eq!(fc.sh4_coefficient_count(), 25);
+    assert_eq!(fc.sh4_words_per_record(), 38);
     assert_eq!(
         fc.packed_container_sha256(),
-        "306754a7d74b8994e66421211bf7fd7392080ba2083c717d9dd89e71403ffdb8"
+        "94a7fca5863648fb9291c9a2e89c18f7a6bfd8f42f636b19a6f3c7fb08303f4f"
     );
     assert_eq!(
         fc.packed_index_sha256(),
-        "17341ec9b2183596f9cbc7ce24ed9135a95d460a966e76089df2bff5aff0936e"
+        "cf9d7954a83c0bae19e5af886e542964a3c1a4cd999c5a60efe173ae932970ce"
     );
 
     let support = verify_mgs_support_reference_core_v1(SUPPORT_REFERENCE)

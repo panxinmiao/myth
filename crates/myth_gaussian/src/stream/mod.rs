@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 pub const GAUSSIAN_STREAM_KIND: &str = "myth.gaussian-stream";
 /// Current experimental MGS schema generation emitted by writers.
 ///
-/// Schema 0.10 promotes the native Codebook-Q16 Page rANS ResourceEncoding.
-pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.10";
+/// Schema 0.11 adds exact degree-4 SH through MythPackedV1/myth-sh-f16-v1.
+pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.11";
 /// Recommended suffix while the stream schema remains experimental.
 pub const GAUSSIAN_STREAM_FILE_SUFFIX: &str = ".myth-gaussian-stream.json";
 /// Stable spelling profile for canonical Manifest binary32 values.
@@ -392,10 +392,10 @@ impl GaussianStreamProfile {
     }
 
     fn validate(&self, pointer: &str) -> Result<(), GaussianStreamError> {
-        if self.sh_degree > 3 {
+        if self.sh_degree > 4 {
             return invalid(
                 format!("{pointer}/shDegree"),
-                "spherical-harmonic degree must be in 0..=3",
+                "spherical-harmonic degree must be in 0..=4",
             );
         }
         let mut seen = [false; 3];
@@ -679,12 +679,31 @@ pub enum GaussianSharedTableCodec {
 /// values, tightly paired into little-endian `u32` words.
 #[must_use]
 pub const fn gaussian_sh_f16_v1_record_bytes(sh_degree: u8) -> Option<u64> {
-    if sh_degree > 3 {
+    if sh_degree > 4 {
         return None;
     }
     let coefficient_count = (sh_degree as u64 + 1) * (sh_degree as u64 + 1);
     let half_count = coefficient_count * 3;
     Some(half_count.div_ceil(2) * 4)
+}
+
+/// Maximum exact `myth-sh-f16-v1` entries that fit both the table-entry and
+/// decoded-byte limits for one SH degree.
+///
+/// Degree four uses a 152-byte record, so the 8 MiB decoded-table boundary is
+/// tighter than the generic 65,536-entry boundary and permits 55,188 records.
+#[must_use]
+pub const fn gaussian_sh_f16_v1_max_entries(sh_degree: u8) -> Option<u32> {
+    let Some(record_bytes) = gaussian_sh_f16_v1_record_bytes(sh_degree) else {
+        return None;
+    };
+    let decoded_limit = GAUSSIAN_STREAM_MAX_SHARED_TABLE_DECODED_BYTES / record_bytes;
+    let entry_limit = GAUSSIAN_STREAM_MAX_SHARED_TABLE_ENTRIES as u64;
+    Some(if decoded_limit < entry_limit {
+        decoded_limit as u32
+    } else {
+        GAUSSIAN_STREAM_MAX_SHARED_TABLE_ENTRIES
+    })
 }
 
 /// One shared appearance table referenced by multiple encoded pages.
@@ -1782,6 +1801,12 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
             }
             GaussianSharedTableCodec::MythCodebookQ16V1 => {
                 let degree = stream.profile.sh_degree;
+                if degree > 3 {
+                    return format_mismatch(
+                        format!("{pointer}/payload/codec"),
+                        "myth-codebook-q16-v1 SharedTables support SH degree 0..=3",
+                    );
+                }
                 if degree == 0 && table.entry_count != 0 {
                     return format_mismatch(
                         format!("{pointer}/entryCount"),
@@ -1866,6 +1891,12 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
                 )?
             }
             GaussianStreamPageCodec::MythCodebookQ16V1 => {
+                if stream.profile.sh_degree > 3 {
+                    return format_mismatch(
+                        format!("{pointer}/payload/codec"),
+                        "myth-codebook-q16-v1 Pages support SH degree 0..=3",
+                    );
+                }
                 codebook_q16::gaussian_codebook_q16_page_bytes(
                     page.splat_count,
                     stream.profile.sh_degree,
@@ -2920,14 +2951,16 @@ mod tests {
     }
 
     #[test]
-    fn schema_09_is_explicitly_unsupported() {
+    fn retired_schemas_are_explicitly_unsupported() {
         let canonical = shared_page_stream().to_json_pretty().unwrap();
-        let mut legacy: serde_json::Value = serde_json::from_str(&canonical).unwrap();
-        legacy["schemaVersion"] = serde_json::json!("0.9");
-        let error = parse_gaussian_stream(serde_json::to_vec(&legacy).unwrap().as_slice())
-            .expect_err("pre-1.0 schemas are not a compatibility contract");
-        assert_eq!(error.code(), GaussianStreamErrorCode::UnsupportedVersion);
-        assert_eq!(error.pointer(), "/schemaVersion");
+        for retired in ["0.10", "0.9"] {
+            let mut legacy: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+            legacy["schemaVersion"] = serde_json::json!(retired);
+            let error = parse_gaussian_stream(serde_json::to_vec(&legacy).unwrap().as_slice())
+                .expect_err("prerelease schemas are not a compatibility contract");
+            assert_eq!(error.code(), GaussianStreamErrorCode::UnsupportedVersion);
+            assert_eq!(error.pointer(), "/schemaVersion");
+        }
     }
 
     #[test]
@@ -2944,7 +2977,7 @@ mod tests {
                 .unwrap()
                 .as_slice(),
         )
-        .expect_err("schema 0.10 must require Representation bounds");
+        .expect_err("schema 0.11 must require Representation bounds");
         assert_eq!(error.code(), GaussianStreamErrorCode::InvalidJson);
 
         let mut outside = shared_page_stream();
@@ -3474,6 +3507,71 @@ mod tests {
             .expect_err("wire Resource URIs must not depend on Unicode normalization or folding");
         assert_eq!(error.code(), GaussianStreamErrorCode::UnsafeUri);
         assert_eq!(error.pointer(), "/resources/0/uri");
+    }
+
+    #[test]
+    fn mgs_wire_profile_supports_exact_sh4_without_extending_codebook_q16() {
+        let profile = GaussianStreamProfile::new(
+            4,
+            [1, -2, -3],
+            true,
+            0.3,
+            GaussianStreamAppearanceEncoding::Gamma22,
+        )
+        .unwrap();
+        assert_eq!(profile.sh_degree(), 4);
+        assert_eq!(gaussian_sh_f16_v1_record_bytes(3), Some(96));
+        assert_eq!(gaussian_sh_f16_v1_record_bytes(4), Some(152));
+        assert_eq!(gaussian_sh_f16_v1_max_entries(3), Some(65_536));
+        assert_eq!(gaussian_sh_f16_v1_max_entries(4), Some(55_188));
+        assert_eq!(gaussian_sh_f16_v1_max_entries(5), None);
+
+        let mut exact: serde_json::Value =
+            serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
+        exact["profile"]["shDegree"] = serde_json::json!(4);
+        exact["resources"][2]["byteLength"] = serde_json::json!(304);
+        let exact = parse_gaussian_stream(serde_json::to_vec(&exact).unwrap().as_slice())
+            .expect("degree-4 MGS must support exact myth-sh-f16-v1 appearance");
+        assert_eq!(exact.profile().sh_degree(), 4);
+        assert_eq!(
+            exact.pages()[0].codec(),
+            GaussianStreamPageCodec::MythPackedV1
+        );
+        assert_eq!(
+            exact.shared_tables()[0].codec(),
+            GaussianSharedTableCodec::MythShF16V1
+        );
+
+        let error = GaussianStreamProfile::new(
+            5,
+            [1, -2, -3],
+            true,
+            0.3,
+            GaussianStreamAppearanceEncoding::Gamma22,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), GaussianStreamErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/profile/shDegree");
+
+        let mut codebook: serde_json::Value =
+            serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
+        codebook["profile"]["shDegree"] = serde_json::json!(4);
+        codebook["resources"] = serde_json::json!([
+            {"uri":"pages/codebook.bin","byteLength":121,"sha256":digest('d')},
+            {"uri":"tables/codebook.bin","byteLength":3108,"sha256":digest('e')}
+        ]);
+        codebook["sharedTables"] = serde_json::json!([{
+            "entryCount":4,
+            "payload":{"codec":"myth-codebook-q16-v1","coefficients":1}
+        }]);
+        codebook["pages"] = serde_json::json!([{
+            "splatCount":4,
+            "payload":{"codec":"myth-codebook-q16-v1","geometry":0,"sharedTable":0}
+        }]);
+        let error = parse_gaussian_stream(serde_json::to_vec(&codebook).unwrap().as_slice())
+            .expect_err("degree-4 MGS must not enter the SH0-3 Codebook-Q16 path");
+        assert_eq!(error.code(), GaussianStreamErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/sharedTables/0/payload/codec");
     }
 
     #[test]

@@ -2079,6 +2079,22 @@ mod tests {
     }
 
     #[test]
+    fn sog_wire_contract_remains_bounded_to_sh3() {
+        let sh_n = format!(
+            r#", "shN": {{
+                "count": 1,
+                "bands": 4,
+                "codebook": [{}],
+                "files": ["shN_centroids.webp", "shN_labels.webp"]
+            }}"#,
+            zero_codebook()
+        );
+        let error = parse_gaussian_sog_meta(meta_json(1, false, Some(&sh_n)).as_bytes())
+            .expect_err("SOG v2 must not inherit the runtime's SPZ SH4 capability");
+        assert!(error.to_string().contains("outside 1..=3"));
+    }
+
+    #[test]
     fn legacy_null_codebook_entries_follow_playcanvas_zero_conversion() {
         let legacy_null = meta_json(1, false, None).replacen("0,0,0", "null,0,0", 1);
         let meta = parse_gaussian_sog_meta(legacy_null.as_bytes()).unwrap();

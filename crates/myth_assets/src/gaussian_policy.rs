@@ -17,9 +17,32 @@ use crate::mgs::MythGaussianStreamCachePolicy;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MgsResourcePolicy {
-    /// Soft budget for decoded physical pages, shared tables and permitted
-    /// packed complete-response residency across all active MGS sources.
+    /// Soft budget for decoded physical pages, shared tables, required packed
+    /// metadata and permitted packed complete-response residency across all
+    /// active MGS sources.
     pub cpu_cache_budget_bytes: u64,
+    /// Maximum number of MGS metadata or Resource read stages active across
+    /// all sources. A packed complete-response cache hit still counts as a
+    /// logical Resource read while its requested slice is copied.
+    ///
+    /// Valid values are in `1..=64`.
+    pub max_concurrent_resource_requests: u32,
+    /// Maximum number of MGS Resource or Page decode stages active across all
+    /// sources.
+    ///
+    /// Valid values are in `1..=64`.
+    pub max_concurrent_decodes: u32,
+    /// Hard limit for encoded Resource bytes admitted across all active MGS
+    /// Page jobs. A Page whose declared closure cannot fit fails with a policy
+    /// diagnostic instead of temporarily exceeding this limit. Explicitly
+    /// accepted packed complete responses are transport-cache residency and
+    /// remain governed by [`AssetFullResponsePolicy`] plus
+    /// [`Self::cpu_cache_budget_bytes`].
+    pub max_in_flight_stored_bytes: u64,
+    /// Hard limit for decoded Resource bytes admitted across all active MGS
+    /// Page jobs. A Page whose declared closure cannot fit fails with a policy
+    /// diagnostic instead of temporarily exceeding this limit.
+    pub max_in_flight_decoded_bytes: u64,
     /// Response policy used when a server ignores an exact packed-MGS byte
     /// range request and returns the complete object.
     pub packed_full_response_policy: AssetFullResponsePolicy,
@@ -48,6 +71,10 @@ impl From<MythGaussianStreamCachePolicy> for MgsResourcePolicy {
     fn from(policy: MythGaussianStreamCachePolicy) -> Self {
         Self {
             cpu_cache_budget_bytes: policy.cpu_cache_budget_bytes,
+            max_concurrent_resource_requests: policy.max_concurrent_resource_requests,
+            max_concurrent_decodes: policy.max_concurrent_decodes,
+            max_in_flight_stored_bytes: policy.max_in_flight_stored_bytes,
+            max_in_flight_decoded_bytes: policy.max_in_flight_decoded_bytes,
             packed_full_response_policy: policy.packed_full_response_policy,
         }
     }
@@ -57,6 +84,10 @@ impl From<MgsResourcePolicy> for MythGaussianStreamCachePolicy {
     fn from(policy: MgsResourcePolicy) -> Self {
         Self {
             cpu_cache_budget_bytes: policy.cpu_cache_budget_bytes,
+            max_concurrent_resource_requests: policy.max_concurrent_resource_requests,
+            max_concurrent_decodes: policy.max_concurrent_decodes,
+            max_in_flight_stored_bytes: policy.max_in_flight_stored_bytes,
+            max_in_flight_decoded_bytes: policy.max_in_flight_decoded_bytes,
             packed_full_response_policy: policy.packed_full_response_policy,
         }
     }
@@ -117,11 +148,38 @@ pub struct GaussianStreamingResourcePolicy {
     pub streamed_sog: StreamedSogResourcePolicy,
 }
 
-#[cfg(feature = "3dgs-sog")]
 impl GaussianStreamingResourcePolicy {
     pub(crate) fn validate(self) -> Result<(), GaussianStreamingResourcePolicyError> {
+        self.mgs
+            .validate()
+            .map_err(GaussianStreamingResourcePolicyError::new)?;
+        #[cfg(feature = "3dgs-sog")]
         GaussianStreamPolicyError::validate(self.streamed_sog.into())
             .map_err(GaussianStreamingResourcePolicyError::from)?;
+        Ok(())
+    }
+}
+
+impl MgsResourcePolicy {
+    fn validate(self) -> Result<(), String> {
+        if !(1..=64).contains(&self.max_concurrent_resource_requests) {
+            return Err(format!(
+                "MGS max_concurrent_resource_requests must be in 1..=64, got {}",
+                self.max_concurrent_resource_requests
+            ));
+        }
+        if !(1..=64).contains(&self.max_concurrent_decodes) {
+            return Err(format!(
+                "MGS max_concurrent_decodes must be in 1..=64, got {}",
+                self.max_concurrent_decodes
+            ));
+        }
+        if self.max_in_flight_stored_bytes == 0 {
+            return Err("MGS max_in_flight_stored_bytes must be non-zero".into());
+        }
+        if self.max_in_flight_decoded_bytes == 0 {
+            return Err("MGS max_in_flight_decoded_bytes must be non-zero".into());
+        }
         Ok(())
     }
 }
@@ -130,6 +188,12 @@ impl GaussianStreamingResourcePolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GaussianStreamingResourcePolicyError {
     message: String,
+}
+
+impl GaussianStreamingResourcePolicyError {
+    fn new(message: String) -> Self {
+        Self { message }
+    }
 }
 
 #[cfg(feature = "3dgs-sog")]
@@ -148,3 +212,62 @@ impl fmt::Display for GaussianStreamingResourcePolicyError {
 }
 
 impl Error for GaussianStreamingResourcePolicyError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mgs_admission_policy_is_nonzero_and_round_trips() {
+        let policy = MgsResourcePolicy::default();
+        assert!((1..=64).contains(&policy.max_concurrent_resource_requests));
+        assert!((1..=64).contains(&policy.max_concurrent_decodes));
+        assert!(policy.max_in_flight_stored_bytes > 0);
+        assert!(policy.max_in_flight_decoded_bytes > 0);
+        let maximum_standard_page_decoded_closure =
+            myth_gaussian::stream::GAUSSIAN_STREAM_MAX_SHARED_TABLE_DECODED_BYTES
+                + u64::from(myth_gaussian::stream::GAUSSIAN_STREAM_MAX_PAGE_SPLATS) * (24 + 4);
+        assert!(
+            policy.max_in_flight_stored_bytes
+                >= myth_gaussian::stream::GAUSSIAN_STREAM_MAX_SHARED_TABLE_DECODED_BYTES
+        );
+        assert!(policy.max_in_flight_decoded_bytes >= maximum_standard_page_decoded_closure);
+        assert_eq!(
+            MgsResourcePolicy::from(MythGaussianStreamCachePolicy::from(policy)),
+            policy
+        );
+    }
+
+    #[test]
+    fn invalid_mgs_admission_policy_is_rejected() {
+        let mut policy = GaussianStreamingResourcePolicy::default();
+        policy.mgs.max_concurrent_resource_requests = 0;
+        assert!(policy.validate().is_err());
+
+        let mut policy = GaussianStreamingResourcePolicy::default();
+        policy.mgs.max_concurrent_decodes = 65;
+        assert!(policy.validate().is_err());
+
+        let mut policy = GaussianStreamingResourcePolicy::default();
+        policy.mgs.max_in_flight_stored_bytes = 0;
+        assert!(policy.validate().is_err());
+
+        let mut policy = GaussianStreamingResourcePolicy::default();
+        policy.mgs.max_in_flight_decoded_bytes = 0;
+        assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn asset_server_rejects_invalid_mgs_policy_without_partial_update() {
+        let assets = crate::AssetServer::new();
+        let baseline = assets.gaussian_streaming_resource_policy();
+        let mut invalid = baseline;
+        invalid.mgs.max_concurrent_decodes = 0;
+        assert!(
+            assets
+                .set_gaussian_streaming_resource_policy(invalid)
+                .is_err()
+        );
+        assert_eq!(assets.gaussian_streaming_resource_policy(), baseline);
+    }
+}

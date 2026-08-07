@@ -14,10 +14,12 @@ use glam::Vec3;
 use half::f16;
 use myth_core::{AssetError, Error, Result};
 use myth_gaussian::reference_math::{exp_f32_v1, sqrt_f32_v1};
+#[cfg(test)]
+use myth_resources::gaussian_splat::MAX_SH_DEGREE;
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
-    GaussianPageId, GaussianShTable, GaussianSourceBasis, MAX_SH_DEGREE, sh_words_per_record,
+    GaussianPageId, GaussianShTable, GaussianSourceBasis, MAX_SH_COEFFICIENTS, sh_words_per_record,
 };
 
 const NGSP_MAGIC: u32 = 0x5053_474e;
@@ -33,6 +35,7 @@ const MAX_LOGGED_UNKNOWN_SPZ_EXTENSIONS: u32 = 4;
 const COORD_RUB: u32 = 4;
 const COORD_RDF: u32 = 6;
 const SPZ_MAX_SH_DEGREE: u32 = 4;
+const SPZ_SH0_THROUGH_SH3_MAX_COEFFICIENTS: usize = 16;
 const COLOR_SCALE: f32 = 0.15;
 const SQRT_1_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -124,11 +127,10 @@ pub struct SpzLoadOptions {
 
 /// Validated SPZ v4 metadata shared by compact source and semantic pages.
 ///
-/// SPZ can encode degree-4 spherical harmonics, while Myth currently consumes
-/// at most degree 3. [`Self::encoded_sh_degree`] reports the file-level value;
+/// SPZ v4 spherical harmonics are preserved through degree 4.
+/// [`Self::encoded_sh_degree`] reports the file-level value;
 /// [`Self::sh_degree`] and [`Self::sh_coefficient_count`] report the
-/// coordinate-converted, runtime-compatible semantic profile exposed by this
-/// loader.
+/// coordinate-converted runtime profile exposed by this loader.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GaussianSpzV4Info {
     splat_count: usize,
@@ -153,7 +155,7 @@ impl GaussianSpzV4Info {
         self.splat_count.div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS)
     }
 
-    /// SH degree encoded by the SPZ file, before Myth's degree-3 truncation.
+    /// SH degree encoded by the SPZ file.
     #[inline]
     #[must_use]
     pub const fn encoded_sh_degree(self) -> u32 {
@@ -212,8 +214,8 @@ impl GaussianSpzV4Info {
 ///
 /// Geometry is property-oriented: positions and activated scales are `f32`,
 /// quaternions are normalized `(w, x, y, z)` values, and opacity is already in
-/// `0..=1`. SH values are coordinate-converted, truncated to Myth's supported
-/// degree, and stored as one splat-major, coefficient-major RGB array.
+/// `0..=1`. SH values are coordinate-converted and stored as one splat-major,
+/// coefficient-major RGB array.
 #[derive(Debug)]
 pub struct GaussianSpzV4SemanticPage {
     profile: GaussianSpzV4Info,
@@ -581,7 +583,7 @@ impl CoordinateConverter {
                 x * z,
                 1.0,
                 x * z,
-                y,
+                1.0,
             ],
             family_rotation: FamilyRotation::None,
         })
@@ -627,10 +629,11 @@ impl CoordinateConverter {
         }
     }
 
-    fn convert_sh(&self, coefficients: &mut [[f32; 3]; 16], degree: u32) {
+    fn convert_sh<const N: usize>(&self, coefficients: &mut [[f32; 3]; N], degree: u32) {
         let rest_count = coeff_count_for_degree(degree)
             .saturating_sub(1)
-            .min(self.flip_sh.len());
+            .min(self.flip_sh.len())
+            .min(N.saturating_sub(1));
         if rest_count == 0 {
             return;
         }
@@ -788,24 +791,21 @@ impl GaussianSpzV4Source {
             scales.push(scale);
             opacities.push(opacity);
 
-            let mut sh = [[0.0f32; 3]; 16];
-            let color_base = source_index * 3;
-            sh[0] = [
-                decode_color(self.streams.colors[color_base]),
-                decode_color(self.streams.colors[color_base + 1]),
-                decode_color(self.streams.colors[color_base + 2]),
-            ];
-            let source_sh_base = source_index * self.source_sh_dim * 3;
-            for coefficient in 0..source_rest_to_copy {
-                let base = source_sh_base + coefficient * 3;
-                sh[coefficient + 1] = [
-                    unquantize_sh(self.streams.sh[base]),
-                    unquantize_sh(self.streams.sh[base + 1]),
-                    unquantize_sh(self.streams.sh[base + 2]),
-                ];
+            if self.info.sh_degree() == 4 {
+                self.append_semantic_sh::<MAX_SH_COEFFICIENTS>(
+                    source_index,
+                    coefficient_count,
+                    source_rest_to_copy,
+                    &mut sh_coefficients,
+                );
+            } else {
+                self.append_semantic_sh::<SPZ_SH0_THROUGH_SH3_MAX_COEFFICIENTS>(
+                    source_index,
+                    coefficient_count,
+                    source_rest_to_copy,
+                    &mut sh_coefficients,
+                );
             }
-            self.converter.convert_sh(&mut sh, self.info.sh_degree());
-            sh_coefficients.extend(sh.iter().take(coefficient_count).flatten().copied());
         }
 
         let first_source_ordinal = u64::try_from(page_start)
@@ -821,6 +821,34 @@ impl GaussianSpzV4Source {
             aabb_min,
             aabb_max,
         }))
+    }
+
+    fn append_semantic_sh<const N: usize>(
+        &self,
+        source_index: usize,
+        coefficient_count: usize,
+        source_rest_to_copy: usize,
+        output: &mut Vec<f32>,
+    ) {
+        debug_assert!(coefficient_count <= N);
+        let mut sh = [[0.0f32; 3]; N];
+        let color_base = source_index * 3;
+        sh[0] = [
+            decode_color(self.streams.colors[color_base]),
+            decode_color(self.streams.colors[color_base + 1]),
+            decode_color(self.streams.colors[color_base + 2]),
+        ];
+        let source_sh_base = source_index * self.source_sh_dim * 3;
+        for coefficient in 0..source_rest_to_copy {
+            let base = source_sh_base + coefficient * 3;
+            sh[coefficient + 1] = [
+                unquantize_sh(self.streams.sh[base]),
+                unquantize_sh(self.streams.sh[base + 1]),
+                unquantize_sh(self.streams.sh[base + 2]),
+            ];
+        }
+        self.converter.convert_sh(&mut sh, self.info.sh_degree());
+        output.extend(sh.iter().take(coefficient_count).flatten().copied());
     }
 
     /// Decodes and packs one indexed runtime page without building an asset.
@@ -980,8 +1008,7 @@ fn rotate_sh_minus_pi_half_about_x(band: usize, p: &mut [f32]) {
 ///
 /// The loader currently supports the v4 `NGSP` ZSTD-stream layout. Legacy
 /// gzip-based v1-v3 files are rejected with a clear format error. Official
-/// degree-4 files are accepted, with their highest SH band omitted because
-/// the current Myth renderer supports degrees 0 through 3.
+/// Spherical harmonics are preserved through SPZ v4's maximum degree 4.
 pub fn load_gaussian_spz<R: Read + Seek>(mut reader: R) -> Result<GaussianAsset> {
     load_gaussian_spz_v4_source(&mut reader)?.materialize()
 }
@@ -1059,13 +1086,6 @@ fn load_gaussian_spz_v4_source_with_limits<R: Read + Seek>(
         })
         .collect::<Result<Vec<_>>>()?;
     let streams = SpzAttributeStreams::from_decompressed(streams)?;
-    if layout.info.encoded_sh_degree() > MAX_SH_DEGREE {
-        log::warn!(
-            "SPZ SH degree {} exceeds Myth's runtime maximum {}; omitting the highest SH band",
-            layout.info.encoded_sh_degree(),
-            MAX_SH_DEGREE
-        );
-    }
     let source_sh_dim = sh_dim_for_degree(layout.header.sh_degree)?;
     Ok(GaussianSpzV4Source {
         info: layout.info,
@@ -1134,7 +1154,7 @@ fn parse_spz_v4_layout<R: Read + Seek>(
     let info = GaussianSpzV4Info {
         splat_count: header.num_points,
         encoded_sh_degree: header.sh_degree,
-        sh_degree: header.sh_degree.min(MAX_SH_DEGREE),
+        sh_degree: header.sh_degree,
         coordinate_declaration,
         settings,
     };
@@ -1771,11 +1791,78 @@ mod tests {
     }
 
     #[test]
+    fn sh0_through_sh3_semantic_decode_retains_the_sixteen_coefficient_scratch() {
+        assert_eq!(
+            std::mem::size_of::<[[f32; 3]; SPZ_SH0_THROUGH_SH3_MAX_COEFFICIENTS]>(),
+            192
+        );
+        assert_eq!(std::mem::size_of::<[[f32; 3]; MAX_SH_COEFFICIENTS]>(), 300);
+
+        let mut streams = base_streams([0; 3]);
+        streams.push((0..45).map(|value| 128 + value).collect());
+        let mut source =
+            load_gaussian_spz_v4_source(Cursor::new(make_spz_v4(1, 3, None, streams))).unwrap();
+        let semantic = source.next_semantic_page().unwrap().unwrap();
+        assert_eq!(semantic.sh_coefficients().len(), 16 * 3);
+    }
+
+    #[test]
     fn rub_to_rdf_flips_expected_axes() {
         let converter = CoordinateConverter::from_to(COORD_RUB, COORD_RDF).unwrap();
         assert_eq!(converter.flip_p, [1.0, -1.0, -1.0]);
         assert_eq!(converter.flip_q, [1.0, -1.0, -1.0]);
         assert_eq!(converter.flip_sh[0..3], [-1.0, -1.0, 1.0]);
+    }
+
+    #[test]
+    fn degree_four_axis_flip_table_matches_an_independent_polynomial_oracle() {
+        fn degree_four_basis([x, y, z]: [f64; 3]) -> [f64; 9] {
+            let xx = x * x;
+            let yy = y * y;
+            let zz = z * z;
+            let xy = x * y;
+            let yz = y * z;
+            let xz = x * z;
+            [
+                xy * (xx - yy),
+                yz * (3.0 * xx - yy),
+                xy * (7.0 * zz - 1.0),
+                yz * (7.0 * zz - 3.0),
+                zz * (35.0 * zz - 30.0) + 3.0,
+                xz * (7.0 * zz - 3.0),
+                (xx - yy) * (7.0 * zz - 1.0),
+                xz * (xx - 3.0 * yy),
+                xx * (xx - 3.0 * yy) - yy * (3.0 * xx - yy),
+            ]
+        }
+
+        let point = [0.23, -0.37, 0.71];
+        let reference = degree_four_basis(point);
+        assert!(reference.iter().all(|value| value.abs() > 1.0e-6));
+
+        // Coordinate-system ids 1..=8 enumerate every combination of X/Y/Z
+        // axis signs. The polynomial oracle above intentionally does not read
+        // or derive from `flip_sh`, so a self-consistent but incorrect table
+        // entry (such as the former coefficient-24 `y` factor) is observable.
+        for target in 1..=8 {
+            let converter = CoordinateConverter::from_to(1, target).unwrap();
+            let flipped = degree_four_basis([
+                point[0] * f64::from(converter.flip_p[0]),
+                point[1] * f64::from(converter.flip_p[1]),
+                point[2] * f64::from(converter.flip_p[2]),
+            ]);
+            for coefficient in 0..9 {
+                let expected =
+                    reference[coefficient] * f64::from(converter.flip_sh[15 + coefficient]);
+                assert!(
+                    (flipped[coefficient] - expected).abs() <= 1.0e-12,
+                    "l=4 coefficient {} has the wrong parity for axis flip {:?}: expected {expected}, got {}",
+                    coefficient + 16,
+                    converter.flip_p,
+                    flipped[coefficient]
+                );
+            }
+        }
     }
 
     #[test]
@@ -1793,7 +1880,7 @@ mod tests {
         assert_approx_eq(quaternion_xyzw[2], 0.0);
         assert_approx_eq(quaternion_xyzw[3], SQRT_1_2);
 
-        let mut sh = [[0.0; 3]; 16];
+        let mut sh = [[0.0; 3]; MAX_SH_COEFFICIENTS];
         sh[1][0] = 1.0;
         sh[2][0] = 2.0;
         sh[3][0] = 3.0;
@@ -1823,7 +1910,7 @@ mod tests {
                 assert_approx_eq(actual, expected);
             }
 
-            let mut expected_sh = [[0.0; 3]; 16];
+            let mut expected_sh = [[0.0; 3]; MAX_SH_COEFFICIENTS];
             for (coefficient, value) in expected_sh.iter_mut().zip(0..) {
                 coefficient[0] = value as f32 * 0.03125 - 0.2;
                 coefficient[1] = value as f32 * -0.015_625 + 0.1;
@@ -1900,7 +1987,7 @@ mod tests {
         assert_eq!(inspected.encoded_sh_degree(), 4);
         assert_eq!(inspected.encoded_sh_coefficient_count(), 25);
         assert_eq!(inspected.sh_degree(), MAX_SH_DEGREE);
-        assert_eq!(inspected.sh_coefficient_count(), 16);
+        assert_eq!(inspected.sh_coefficient_count(), MAX_SH_COEFFICIENTS);
         assert_eq!(
             inspected.coordinate_declaration(),
             SpzCoordinateDeclaration::Untagged
@@ -1927,8 +2014,14 @@ mod tests {
         assert_eq!(semantic.source_ordinal(0), Some(0));
         assert_eq!(semantic.source_ordinal(1), None);
         assert_eq!(semantic.len(), 1);
-        assert_eq!(semantic.sh_coefficients().len(), 16 * 3);
-        assert_eq!(semantic.splat_sh_coefficients(0).unwrap().len(), 16 * 3);
+        assert_eq!(semantic.sh_coefficients().len(), MAX_SH_COEFFICIENTS * 3);
+        let semantic_sh = semantic.splat_sh_coefficients(0).unwrap();
+        assert_eq!(semantic_sh.len(), MAX_SH_COEFFICIENTS * 3);
+        assert_eq!(
+            &semantic_sh[(MAX_SH_COEFFICIENTS - 1) * 3..],
+            &[69.0 / 128.0, 70.0 / 128.0, 71.0 / 128.0],
+            "the complete degree-4 band must survive SPZ decoding and coordinate conversion"
+        );
         let expected_positions = semantic.positions().to_vec();
         let expected_sh = semantic.sh_coefficients().to_vec();
 

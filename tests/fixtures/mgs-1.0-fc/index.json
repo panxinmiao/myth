@@ -1,7 +1,7 @@
 {
   "kind": "myth.mgs.conformance-index",
   "schemaVersion": "0.1",
-  "vectorId": "mgs-1.0-fc-codecs-v5",
+  "vectorId": "mgs-1.0-fc-codecs-sh4-v6",
   "scope": "structure-codec-resource-container",
   "files": [
     {
@@ -37,12 +37,32 @@
     {
       "path": "loose/scene.myth-gaussian-stream.json",
       "byteLength": 2766,
-      "sha256": "2002312612690bbb2144673499506619f6f705a538ebcc0b1341a85133f4771b"
+      "sha256": "f018802cf628425b840dd8b222bfd09496cea2e67e220ef1568cd65d6f648b63"
     },
     {
       "path": "scene.mgs",
       "byteLength": 8260,
-      "sha256": "306754a7d74b8994e66421211bf7fd7392080ba2083c717d9dd89e71403ffdb8"
+      "sha256": "94a7fca5863648fb9291c9a2e89c18f7a6bfd8f42f636b19a6f3c7fb08303f4f"
+    },
+    {
+      "path": "sh4/loose/resources/000-sh4-packed.bin",
+      "byteLength": 24,
+      "sha256": "ce5ac9d99aadb2df184836d9184aa056cf232b71679375ed1c2e9375ccdfcd1d"
+    },
+    {
+      "path": "sh4/loose/resources/100-sh4-f16-table.bin",
+      "byteLength": 152,
+      "sha256": "4ee0cbdcb83e28682277707bdea3f44a437e8f7d840e704bab765fe01c4016ba"
+    },
+    {
+      "path": "sh4/loose/scene.myth-gaussian-stream.json",
+      "byteLength": 1180,
+      "sha256": "2cf2c0914217248571522ca43ef5cc1b753167eab71ec3e619aace4aff1e029a"
+    },
+    {
+      "path": "sh4/scene.mgs",
+      "byteLength": 1560,
+      "sha256": "388ef8450cbbaf5dc4af96a7e6cdf7250a75c846c15eabfb14a2d55d55d880d3"
     }
   ],
   "coverage": {
@@ -446,7 +466,21 @@
   },
   "packed": {
     "byteLength": 8260,
-    "indexSha256": "17341ec9b2183596f9cbc7ce24ed9135a95d460a966e76089df2bff5aff0936e",
-    "containerSha256": "306754a7d74b8994e66421211bf7fd7392080ba2083c717d9dd89e71403ffdb8"
+    "indexSha256": "cf9d7954a83c0bae19e5af886e542964a3c1a4cd999c5a60efe173ae932970ce",
+    "containerSha256": "94a7fca5863648fb9291c9a2e89c18f7a6bfd8f42f636b19a6f3c7fb08303f4f"
+  },
+  "sh4Exact": {
+    "schemaVersion": "0.11",
+    "shDegree": 4,
+    "coefficientCount": 25,
+    "wordsPerRecord": 38,
+    "pageCodec": "myth-packed-v1",
+    "sharedTableCodec": "myth-sh-f16-v1",
+    "transports": [
+      "loose",
+      "packed"
+    ],
+    "packedByteLength": 1560,
+    "packedSha256": "388ef8450cbbaf5dc4af96a7e6cdf7250a75c846c15eabfb14a2d55d55d880d3"
   }
 }

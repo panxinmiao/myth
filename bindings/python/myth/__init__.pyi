@@ -1796,7 +1796,7 @@ class GaussianAsset:
 
     @property
     def sh_degree(self) -> int:
-        """Spherical-harmonics degree (0-3)."""
+        """Spherical-harmonics degree (0-4)."""
         ...
 
     @property
