@@ -1,3 +1,11 @@
+#![cfg_attr(
+    all(target_os = "windows", target_env = "msvc"),
+    allow(
+        linker_messages,
+        reason = "MSVC emits an unavoidable localized import-library progress message for proc-macro DLLs"
+    )
+)]
+
 //! Procedural macros for the Myth engine material system.
 //!
 //! Provides the [`myth_material`] attribute macro that transforms a clean,
