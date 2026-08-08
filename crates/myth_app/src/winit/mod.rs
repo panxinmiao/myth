@@ -221,6 +221,27 @@ impl WebOcclusionState {
     }
 }
 
+// A canvas may acquire its first non-zero layout while the asynchronous WebGPU
+// device/surface initialization is still pending (for example, when a dialog
+// containing the canvas is opened). Winit has already updated its cached
+// window size when it dispatches `Resized`, but the Engine is not available to
+// consume that event yet. Retain the latest render extent so initialization
+// cannot commit the stale 1x1 bootstrap surface.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+struct PendingWebResize(Option<(u32, u32)>);
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl PendingWebResize {
+    fn record(&mut self, extent: (u32, u32)) {
+        self.0 = Some(extent);
+    }
+
+    fn take_or_else(&mut self, fallback: impl FnOnce() -> (u32, u32)) -> (u32, u32) {
+        self.0.take().unwrap_or_else(fallback)
+    }
+}
+
 // ============================================================================
 // Window Trait Implementation for winit::Window
 // ============================================================================
@@ -456,6 +477,8 @@ struct AppRunner<H: AppHandler> {
     /// wake never makes an offscreen canvas render continuously.
     #[cfg(target_arch = "wasm32")]
     web_occlusion: WebOcclusionState,
+    #[cfg(target_arch = "wasm32")]
+    pending_web_resize: PendingWebResize,
     zero_dt_next_frame: bool,
     inactive_since: Option<Instant>,
     surface_recovery_retry_at: Option<Instant>,
@@ -526,6 +549,8 @@ impl<H: AppHandler> AppRunner<H> {
                 document: web_document_is_hidden(),
                 ..WebOcclusionState::default()
             },
+            #[cfg(target_arch = "wasm32")]
+            pending_web_resize: PendingWebResize::default(),
             zero_dt_next_frame: true,
             inactive_since: None,
             surface_recovery_retry_at: None,
@@ -892,6 +917,20 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         }
 
         #[cfg(target_arch = "wasm32")]
+        let is_web_resize = matches!(event, WindowEvent::Resized(_));
+
+        #[cfg(target_arch = "wasm32")]
+        if let WindowEvent::Resized(physical_size) = &event
+            && let Some(window) = &self.window
+        {
+            // Keep the HTML canvas backing store synchronized even before the
+            // asynchronous Engine exists. The same extent is applied to the
+            // WebGPU surface as soon as initialization completes.
+            self.pending_web_resize
+                .record(configure_web_canvas(window, *physical_size));
+        }
+
+        #[cfg(target_arch = "wasm32")]
         {
             if self.engine.is_none() {
                 let result = {
@@ -902,9 +941,10 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
                 };
 
                 if let Some((mut engine, user_state)) = result {
-                    if let Some(window) = &self.window {
-                        let size = window.inner_size();
-                        let (w, h) = configure_web_canvas(window, size);
+                    if !is_web_resize && let Some(window) = &self.window {
+                        let (w, h) = self
+                            .pending_web_resize
+                            .take_or_else(|| configure_web_canvas(window, window.inner_size()));
                         engine.resize(w, h);
                         log::trace!("Resized to {w}x{h} after init");
                     }
@@ -938,7 +978,9 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
 
         if let WindowEvent::Resized(physical_size) = &event {
             #[cfg(target_arch = "wasm32")]
-            let (width, height) = configure_web_canvas(window, *physical_size);
+            let (width, height) = self
+                .pending_web_resize
+                .take_or_else(|| configure_web_canvas(window, *physical_size));
             #[cfg(not(target_arch = "wasm32"))]
             let (width, height) = (physical_size.width, physical_size.height);
             engine.resize(width, height);
@@ -1022,5 +1064,20 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PendingWebResize;
+
+    #[test]
+    fn pending_web_resize_keeps_the_latest_extent_until_the_engine_is_ready() {
+        let mut pending = PendingWebResize::default();
+        pending.record((640, 360));
+        pending.record((1280, 720));
+
+        assert_eq!(pending.take_or_else(|| (1, 1)), (1280, 720));
+        assert_eq!(pending.take_or_else(|| (1920, 1080)), (1920, 1080));
     }
 }
