@@ -166,6 +166,10 @@ pub mod render {
     pub mod core {
         pub use myth_render::core::{BindingResource, Bindings, ResourceBuilder};
         pub use myth_render::core::{
+            FrameReadback, FrameReadbackColorSpace, FrameReadbackError, FrameReadbackPixelFormat,
+            FrameReadbackRequestId,
+        };
+        pub use myth_render::core::{
             GpuDrivenCapabilities, GpuDrivenTier, ResourceManager, WgpuContext,
         };
         pub use myth_render::core::{ReadbackError, ReadbackFrame, ReadbackStream};
@@ -273,6 +277,10 @@ pub mod prelude {
     pub use myth_egui::{UiPass, UiPassNode};
 
     // Renderer
+    pub use myth_render::core::{
+        FrameReadback, FrameReadbackColorSpace, FrameReadbackError, FrameReadbackPixelFormat,
+        FrameReadbackRequestId,
+    };
     pub use myth_render::graph::FrameComposer;
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::GaussianLodPolicy;
@@ -314,6 +322,10 @@ pub use myth_render::ClusteredShadingMode;
 pub use myth_render::GaussianLodPolicy;
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
 pub use myth_render::GaussianVisibleWorksetDiagnostics;
+pub use myth_render::core::{
+    FrameReadback, FrameReadbackColorSpace, FrameReadbackError, FrameReadbackPixelFormat,
+    FrameReadbackRequestId,
+};
 #[cfg(feature = "3dgs")]
 pub use myth_render::{
     GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,

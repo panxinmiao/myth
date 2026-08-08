@@ -181,6 +181,34 @@ impl PresentFeature {
             (node, output)
         })
     }
+
+    /// Appends a non-foldable final-LDR copy into an on-demand capture target.
+    ///
+    /// This deliberately remains a real fullscreen pass: unlike the ordinary
+    /// surface present, redirecting the upstream producer would stop the
+    /// original surface path from receiving the frame. Callers instantiate a
+    /// separate `PresentFeature` so both passes retain exclusive preparation
+    /// state for the graph lifetime.
+    pub(crate) fn add_capture_to_graph<'a>(
+        &'a mut self,
+        ctx: &mut GraphBuilderContext<'a, '_>,
+        source: TextureNodeId,
+        target: TextureNodeId,
+    ) -> TextureNodeId {
+        let surface_format = ctx.frame_config.surface_format;
+        ctx.graph.add_pass("Frame_Capture_Pass", |builder| {
+            builder.read_texture(source);
+            let output = builder.replace_texture(target, "Frame_Capture_Output");
+            let node = PresentPassNode {
+                feature: self,
+                surface_format,
+                source_tex: source,
+                output_tex: output,
+                transient_bg: None,
+            };
+            (node, output)
+        })
+    }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

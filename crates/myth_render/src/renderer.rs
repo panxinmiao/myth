@@ -43,7 +43,11 @@ use myth_scene::Scene;
 use myth_scene::background::BackgroundMode;
 use myth_scene::camera::RenderCamera;
 
-use crate::core::{GpuDrivenCapabilities, ResourceManager, WgpuContext};
+use crate::core::frame_readback::FrameReadbackQueue;
+use crate::core::{
+    FrameReadback, FrameReadbackError, FrameReadbackRequestId, GpuDrivenCapabilities,
+    ResourceManager, WgpuContext,
+};
 use crate::graph::extracted::SceneFeatures;
 use crate::graph::{FrameComposer, RenderFrame};
 use crate::pipeline::{
@@ -162,6 +166,7 @@ pub struct Renderer {
 /// Internal renderer state
 struct RendererState {
     wgpu_ctx: WgpuContext,
+    frame_readback: FrameReadbackQueue,
     resource_manager: ResourceManager,
     pipeline_cache: PipelineCache,
     shader_manager: ShaderManager,
@@ -205,6 +210,9 @@ struct RendererState {
     pub(crate) cas_pass: CasFeature,
     pub(crate) tone_map_pass: ToneMappingFeature,
     pub(crate) present_pass: PresentFeature,
+    /// Lazily materialized fullscreen resources for the one-shot final-LDR
+    /// capture branch. The empty feature itself owns no GPU allocation.
+    pub(crate) frame_capture_present_pass: PresentFeature,
     pub(crate) bloom_pass: BloomFeature,
     pub(crate) ssao_pass: SsaoFeature,
     pub(crate) hiz_pass: HiZFeature,
@@ -380,6 +388,7 @@ impl Renderer {
 
         self.context = Some(RendererState {
             wgpu_ctx,
+            frame_readback: FrameReadbackQueue::default(),
             resource_manager,
             pipeline_cache: PipelineCache::new(),
             shader_manager: ShaderManager::new(),
@@ -407,6 +416,7 @@ impl Renderer {
             cas_pass: CasFeature::new(),
             tone_map_pass: ToneMappingFeature::new(),
             present_pass: PresentFeature::new(),
+            frame_capture_present_pass: PresentFeature::new(),
             bloom_pass: BloomFeature::new(),
             ssao_pass: SsaoFeature::new(),
             hiz_pass: HiZFeature::new(),
@@ -690,6 +700,7 @@ impl Renderer {
         frame_attempt.enter_phase(RdgFramePhase::AwaitingRender);
         let ctx = ComposerContext {
             wgpu_ctx: &mut state.wgpu_ctx,
+            frame_readback: &mut state.frame_readback,
             resource_manager: &mut state.resource_manager,
             pipeline_cache: &mut state.pipeline_cache,
             shader_manager: &mut state.shader_manager,
@@ -727,6 +738,7 @@ impl Renderer {
             cas_pass: &mut state.cas_pass,
             tone_map_pass: &mut state.tone_map_pass,
             present_pass: &mut state.present_pass,
+            frame_capture_present_pass: &mut state.frame_capture_present_pass,
             bloom_pass: &mut state.bloom_pass,
             ssao_pass: &mut state.ssao_pass,
             hiz_pass: &mut state.hiz_pass,
@@ -1622,6 +1634,62 @@ impl Renderer {
         }
     }
 
+    /// Requests a copy of the next frame that reaches the GPU submission
+    /// queue. At most one request may be active at a time.
+    ///
+    /// Windowed frames are copied from an on-demand final-LDR target, avoiding
+    /// any dependency on swap-chain copy usages. No capture texture or
+    /// readback buffer exists while this facility is idle. Hooks that render
+    /// only after the final-LDR present boundary are outside the capture.
+    pub fn request_frame_readback(
+        &mut self,
+    ) -> std::result::Result<FrameReadbackRequestId, FrameReadbackError> {
+        let state = self
+            .context
+            .as_mut()
+            .ok_or(FrameReadbackError::NotInitialized)?;
+        let _ = state.wgpu_ctx.device.poll(wgpu::PollType::Poll);
+        let target_format = state
+            .wgpu_ctx
+            .config
+            .as_ref()
+            .map(|config| config.format)
+            .or_else(|| {
+                state
+                    .wgpu_ctx
+                    .headless_texture
+                    .as_ref()
+                    .map(wgpu::Texture::format)
+            });
+        if self.size.0 == 0
+            || self.size.1 == 0
+            || !target_format.is_some_and(crate::core::frame_readback::supports_rgba8_readback)
+        {
+            return Err(FrameReadbackError::UnsupportedTarget);
+        }
+        state.frame_readback.request()
+    }
+
+    /// Cancels an active one-shot frame readback.
+    pub fn cancel_frame_readback(&mut self, request: FrameReadbackRequestId) -> bool {
+        self.context
+            .as_mut()
+            .is_some_and(|state| state.frame_readback.cancel(request))
+    }
+
+    /// Polls one frame-readback request without blocking.
+    pub fn try_take_frame_readback(
+        &mut self,
+        request: FrameReadbackRequestId,
+    ) -> std::result::Result<Option<FrameReadback>, FrameReadbackError> {
+        let state = self
+            .context
+            .as_mut()
+            .ok_or(FrameReadbackError::NotInitialized)?;
+        let _ = state.wgpu_ctx.device.poll(wgpu::PollType::Poll);
+        state.frame_readback.try_take(request)
+    }
+
     /// Returns a reference to the headless render target texture, if present.
     #[must_use]
     pub fn headless_texture(&self) -> Option<&wgpu::Texture> {
@@ -1805,6 +1873,148 @@ mod tests {
         let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
         camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
         camera.extract_render_camera()
+    }
+
+    #[test]
+    fn one_shot_frame_readback_is_submission_bound_and_tightly_packed() {
+        let mut renderer =
+            Renderer::new(RendererInitConfig::default(), RendererSettings::default());
+        init_shared_headless_renderer(&mut renderer, 65, 3, None);
+        let request = renderer.request_frame_readback().unwrap();
+        assert_eq!(
+            renderer.request_frame_readback(),
+            Err(FrameReadbackError::Busy)
+        );
+
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+        let state = renderer.context.as_ref().unwrap();
+        let capture_pass = state
+            .graph_storage
+            .passes
+            .iter()
+            .find(|pass| pass.name == "Frame_Capture_Pass")
+            .expect("capture pass must be declared");
+        assert!(
+            !capture_pass.is_pure_forwarding,
+            "the capture consumer must never be folded into its source"
+        );
+        assert!(execution_contains_pass(state, "Frame_Capture_Pass"));
+        assert!(
+            execution_contains_pass(state, "Present_Pass"),
+            "the original present consumer must remain live beside capture"
+        );
+        renderer
+            .context
+            .as_ref()
+            .unwrap()
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let frame = renderer
+            .try_take_frame_readback(request)
+            .unwrap()
+            .expect("submitted frame readback must complete");
+        assert_eq!((frame.width, frame.height), (65, 3));
+        assert_eq!(
+            frame.pixel_format,
+            crate::core::FrameReadbackPixelFormat::Rgba8
+        );
+        assert_eq!(
+            frame.color_space,
+            crate::core::FrameReadbackColorSpace::Srgb
+        );
+        assert_eq!(frame.pixels.len(), 65 * 3 * 4);
+        let presented_pixels = renderer
+            .readback_pixels()
+            .expect("headless present target readback must succeed");
+        assert_eq!(
+            frame.pixels, presented_pixels,
+            "the non-foldable capture consumer and the original present consumer must receive the same final-LDR pixels"
+        );
+        assert_eq!(
+            renderer.try_take_frame_readback(request),
+            Err(FrameReadbackError::UnknownRequest)
+        );
+    }
+
+    #[test]
+    fn pending_frame_readback_can_be_cancelled_without_a_submission() {
+        let mut renderer = init_headless_renderer();
+        let request = renderer.request_frame_readback().unwrap();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+
+        drop(
+            renderer
+                .begin_frame(&mut scene, make_camera(), &assets, FrameTime::default())
+                .expect("frame composer must exist"),
+        );
+
+        assert_eq!(renderer.try_take_frame_readback(request), Ok(None));
+        assert!(renderer.cancel_frame_readback(request));
+        assert_eq!(
+            renderer.try_take_frame_readback(request),
+            Err(FrameReadbackError::UnknownRequest)
+        );
+
+        let next = renderer
+            .request_frame_readback()
+            .expect("cancelling an unsubmitted request must release the slot");
+        assert_ne!(next, request);
+        assert!(renderer.cancel_frame_readback(next));
+    }
+
+    #[test]
+    fn cancelling_a_submitted_mapping_immediately_admits_a_replacement() {
+        let mut renderer =
+            Renderer::new(RendererInitConfig::default(), RendererSettings::default());
+        init_shared_headless_renderer(&mut renderer, 65, 3, None);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+
+        let cancelled = renderer.request_frame_readback().unwrap();
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+        assert!(renderer.cancel_frame_readback(cancelled));
+        assert_eq!(
+            renderer.try_take_frame_readback(cancelled),
+            Err(FrameReadbackError::UnknownRequest)
+        );
+
+        let replacement = renderer
+            .request_frame_readback()
+            .expect("cancelling a pending map must release the logical slot immediately");
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 1);
+        renderer
+            .context
+            .as_ref()
+            .unwrap()
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let frame = renderer
+            .try_take_frame_readback(replacement)
+            .unwrap()
+            .expect("replacement readback must complete normally");
+        assert_eq!((frame.width, frame.height), (65, 3));
+
+        // A late callback from the cancelled mapping is detached from the
+        // active state machine and cannot overwrite or resurrect request A.
+        renderer
+            .context
+            .as_ref()
+            .unwrap()
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::Poll)
+            .unwrap();
+        assert_eq!(
+            renderer.try_take_frame_readback(cancelled),
+            Err(FrameReadbackError::UnknownRequest)
+        );
     }
 
     fn make_shadow_camera() -> RenderCamera {

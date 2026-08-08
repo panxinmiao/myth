@@ -13,12 +13,17 @@
 
 pub mod binding;
 pub mod context;
+pub mod frame_readback;
 pub mod gpu;
 pub mod readback;
 pub mod view;
 
 pub use binding::{Bindings, GlobalBindGroupCache, PreparedBindGroupId};
 pub use context::{GpuDrivenCapabilities, GpuDrivenTier, WgpuContext};
+pub use frame_readback::{
+    FrameReadback, FrameReadbackColorSpace, FrameReadbackError, FrameReadbackPixelFormat,
+    FrameReadbackRequestId,
+};
 pub use gpu::{BindGroupContext, BindingInterfaceId, ResourceManager};
 pub use readback::{ReadbackError, ReadbackFrame, ReadbackStream};
 pub use view::{RenderView, ViewTarget};

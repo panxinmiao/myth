@@ -131,6 +131,8 @@ use myth_scene::camera::RenderCamera;
 use myth_scene::light::LightKind;
 use smallvec::SmallVec;
 
+use crate::core::frame_readback::FrameReadbackQueue;
+
 fn present_then_reconfigure_if_needed<T>(
     output: T,
     reconfigure_after_present: bool,
@@ -145,6 +147,7 @@ fn present_then_reconfigure_if_needed<T>(
 
 pub struct ComposerContext<'a> {
     pub wgpu_ctx: &'a mut WgpuContext,
+    pub(crate) frame_readback: &'a mut FrameReadbackQueue,
     pub resource_manager: &'a mut ResourceManager,
     pub pipeline_cache: &'a mut PipelineCache,
     pub shader_manager: &'a mut ShaderManager,
@@ -186,6 +189,7 @@ pub struct ComposerContext<'a> {
     pub cas_pass: &'a mut CasFeature,
     pub tone_map_pass: &'a mut ToneMappingFeature,
     pub present_pass: &'a mut PresentFeature,
+    pub frame_capture_present_pass: &'a mut PresentFeature,
     pub bloom_pass: &'a mut BloomFeature,
     pub ssao_pass: &'a mut SsaoFeature,
     pub hiz_pass: &'a mut HiZFeature,
@@ -1444,8 +1448,31 @@ impl<'a> FrameComposer<'a> {
         // ━━━ 2b. Build Unified RDG ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
         // Declared before `graph` so every early-return path drops the graph
-        // (and invalidates its stored raw external-view pointer) before the
-        // physical view. The value is initialized only after acquisition.
+        // (and invalidates its stored raw external-view pointers) before the
+        // physical views.
+        let frame_capture_requested = self.ctx.frame_readback.has_pending();
+        let frame_capture_texture = frame_capture_requested.then(|| {
+            self.ctx
+                .wgpu_ctx
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("One-shot Final LDR Capture"),
+                    size: wgpu::Extent3d {
+                        width: self.frame_config.width,
+                        height: self.frame_config.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: view_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+        });
+        let frame_capture_view_tracked = frame_capture_texture
+            .as_ref()
+            .map(|texture| Tracked::with_id(texture.create_view(&Default::default()), 0));
         let surface_view_tracked;
         let mut graph = RenderGraph::from_started_renderer_attempt(
             self.ctx.graph_storage,
@@ -1540,6 +1567,17 @@ impl<'a> FrameComposer<'a> {
         );
 
         let surface_out = graph.import_late_external_texture("Surface_View", surface_desc);
+        let frame_capture_out = frame_capture_requested.then(|| {
+            graph.import_late_external_texture(
+                "Frame_Capture_View",
+                TextureDesc::new_2d(
+                    self.frame_config.width,
+                    self.frame_config.height,
+                    view_format,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                ),
+            )
+        });
 
         let mut graph_ctx = GraphBuilderContext::new(
             &mut graph,
@@ -2969,6 +3007,13 @@ impl<'a> FrameComposer<'a> {
                 // the common case (target already matches the surface format and
                 // size) the graph compiler folds this blit away, rewiring the
                 // last real pass to target the surface directly.
+                if let Some(capture_out) = frame_capture_out {
+                    self.ctx.frame_capture_present_pass.add_capture_to_graph(
+                        &mut graph_ctx,
+                        current_target,
+                        capture_out,
+                    );
+                }
                 current_surface =
                     self.ctx
                         .present_pass
@@ -3052,6 +3097,13 @@ impl<'a> FrameComposer<'a> {
                 // ── Present ────────────────────────────────────────────────
                 // Forward the rendered LDR image onto the swap-chain surface
                 // (folded away at compile time in the common case).
+                if let Some(capture_out) = frame_capture_out {
+                    self.ctx.frame_capture_present_pass.add_capture_to_graph(
+                        &mut graph_ctx,
+                        scene_color,
+                        capture_out,
+                    );
+                }
                 current_surface =
                     self.ctx
                         .present_pass
@@ -3256,6 +3308,12 @@ impl<'a> FrameComposer<'a> {
             }
 
             graph.bind_late_external_texture(surface_out, &surface_view_tracked);
+            if let Some(capture_out) = frame_capture_out {
+                graph.bind_late_external_texture(
+                    capture_out,
+                    frame_capture_view_tracked.as_ref().unwrap(),
+                );
+            }
             graph.materialize_transient_resources(
                 self.ctx.transient_pool,
                 &self.ctx.wgpu_ctx.device,
@@ -3729,6 +3787,17 @@ impl<'a> FrameComposer<'a> {
                     encoder.pop_debug_group();
                 }
             }
+            let frame_readback_recorded = frame_capture_texture.as_ref().is_some_and(|target| {
+                self.ctx.frame_readback.record_pending(
+                    &self.ctx.wgpu_ctx.device,
+                    &mut encoder,
+                    target,
+                    self.frame_config.width,
+                    self.frame_config.height,
+                    target.format(),
+                    view_format,
+                )
+            });
             #[cfg(feature = "rdg_bench_support")]
             if let Some(sample) = gpu_timing_sample.as_ref() {
                 sample.encode_resolve(&mut encoder);
@@ -3740,11 +3809,17 @@ impl<'a> FrameComposer<'a> {
             let Ok(submission_receipt) =
                 graph.submit_command_buffer(&self.ctx.wgpu_ctx.queue, encoder.finish())
             else {
+                if frame_readback_recorded {
+                    self.ctx.frame_readback.rollback_recorded();
+                }
                 rdg_diagnostics.mark_command_encoding_failed(
                     RdgCommandEncodingFailure::PersistentBufferWriteBatchIncomplete,
                 );
                 return;
             };
+            if frame_readback_recorded {
+                self.ctx.frame_readback.commit_recorded();
+            }
             // Queue acceptance is the transactional boundary for retained
             // world-transform and emitted morph history. Publish/commit both
             // immediately after submit, before diagnostics, timing, policy or

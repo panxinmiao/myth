@@ -32,7 +32,9 @@
 //! ```
 
 use myth_core::Error;
-use myth_render::core::{ReadbackFrame, ReadbackStream};
+use myth_render::core::{
+    FrameReadback, FrameReadbackError, FrameReadbackRequestId, ReadbackFrame, ReadbackStream,
+};
 use myth_render::graph::FrameComposer;
 use myth_render::renderer::FrameTime;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -407,6 +409,29 @@ impl Engine {
     /// `map_async` callbacks fire and frames become available.
     pub fn poll_device(&self) {
         self.renderer.poll_device();
+    }
+
+    /// Requests a readback of the next successfully submitted color frame.
+    ///
+    /// The path is single-shot and keeps no GPU allocation while idle. It is
+    /// available for both windowed and headless renderers without requiring a
+    /// copyable swap-chain. It captures Engine final LDR; surface-only overlay
+    /// hooks that run after that boundary are excluded.
+    pub fn request_frame_readback(&mut self) -> Result<FrameReadbackRequestId, FrameReadbackError> {
+        self.renderer.request_frame_readback()
+    }
+
+    /// Cancels an active one-shot frame readback.
+    pub fn cancel_frame_readback(&mut self, request: FrameReadbackRequestId) -> bool {
+        self.renderer.cancel_frame_readback(request)
+    }
+
+    /// Polls and consumes an on-demand frame readback without blocking.
+    pub fn try_take_frame_readback(
+        &mut self,
+        request: FrameReadbackRequestId,
+    ) -> Result<Option<FrameReadback>, FrameReadbackError> {
+        self.renderer.try_take_frame_readback(request)
     }
 
     /// Returns the total elapsed time in seconds since the engine started.
