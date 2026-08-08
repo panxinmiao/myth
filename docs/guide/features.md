@@ -6,7 +6,7 @@ Myth delivers modern rendering capabilities rivaling heavyweight commercial engi
 
 | Domain | Capabilities |
 | :--- | :--- |
-| **Core Architecture** | SSA-based declarative RenderGraph compiler, zero-allocation per-frame rebuild, automatic memory aliasing, dead-pass elimination |
+| **Core Architecture** | SSA-based declarative RenderGraph compiler, retained-capacity per-frame rebuild, automatic memory aliasing, dead-pass elimination |
 | **Cross-platform** | Windows / macOS / Linux / iOS / Android · WebGPU/WASM · Python bindings |
 | **Backend** | Built on wgpu — Vulkan / Metal / DX12 / WebGPU |
 | **Lighting** | Clustered forward lighting, Image-Based Lighting (IBL), Cascaded Shadow Maps (CSM), spot-light shadows |

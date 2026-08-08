@@ -59,7 +59,10 @@ function sidebarEn() {
         { text: 'GPU-Driven Clustered Lighting', link: '/advanced/clustered-shading' },
         { text: 'Post-Processing & Screen-Space FX', link: '/advanced/post-processing' },
         { text: 'Procedural Sky & Atmosphere', link: '/advanced/procedural-sky' },
-        { text: '3D Gaussian Splatting', link: '/advanced/3dgs-integration' },
+        { text: '3DGS Overview', link: '/advanced/3dgs-integration' },
+        { text: 'Gaussian Loading & Streaming', link: '/advanced/3dgs-streaming' },
+        { text: 'Gaussian Viewer & Navigation', link: '/advanced/3dgs-viewer-navigation' },
+        { text: 'Gaussian Relighting', link: '/advanced/3dgs-relighting' },
         { text: 'Custom Shaders & Post FX', link: '/advanced/custom-shader' },
         { text: 'Headless & Offscreen Rendering', link: '/advanced/headless-rendering' }
       ]
@@ -100,7 +103,10 @@ function sidebarZh() {
         { text: 'GPU-Driven 与聚类光照', link: '/zh/advanced/clustered-shading' },
         { text: '后处理与屏幕空间特效', link: '/zh/advanced/post-processing' },
         { text: '程序化天空与大气', link: '/zh/advanced/procedural-sky' },
-        { text: '3DGS 高斯溅射融合渲染', link: '/zh/advanced/3dgs-integration' },
+        { text: '3DGS 概览', link: '/zh/advanced/3dgs-integration' },
+        { text: 'Gaussian 加载与流式传输', link: '/zh/advanced/3dgs-streaming' },
+        { text: 'Gaussian Viewer 与导航', link: '/zh/advanced/3dgs-viewer-navigation' },
+        { text: 'Gaussian Relighting', link: '/zh/advanced/3dgs-relighting' },
         { text: '自定义 Shader 与后处理', link: '/zh/advanced/custom-shader' },
         { text: '离屏与无头渲染', link: '/zh/advanced/headless-rendering' }
       ]

@@ -27,24 +27,32 @@ let pass_out = graph.add_pass("Some_Pass", |builder| {
 
 ```
 
-## 2. 编译期优化：零开销、全自动
+## 2. 编译期优化与物理资源 Materialization
 
 图编译器的生命周期被严格划分为：**Setup (声明) -> Compilation (编译) -> Preparation (准备) -> Execution (执行)**。
 
-通过这种架构，引擎自动为你完成了极其复杂的底层优化：
+通过这种架构，引擎可以自动推导多项底层决策：
 
 ### 自动内存别名 (Memory Aliasing)
 
-在复杂的后处理管线中，逻辑上完全不同且不可变的资源，编译器会智能地将它们的分配重叠到完全相同的临时 GPU 纹理上。零显存浪费。
+在复杂的后处理管线中，descriptor 兼容且生命周期不重叠的不可变逻辑资源可以
+共享同一份瞬态 GPU allocation，从而降低 transient VRAM 峰值。外部资源、
+不兼容资源或同时存活的资源仍会保持独立。
 
 ### 死节点剔除 (Dead Pass Elimination, DPE)
 
 如果我们禁用了某些高级特效（例如 SSAO），其前置的依赖节点（如仅仅为了 SSAO 存在的 Normal Pre-pass）会变成零引用状态。编译器在编译期间会自动检测并将其标记为 Dead，自动绕过其物理内存分配和 GPU 命令录制。**全程零配置。**
 
-### 零分配的即时编译
+### 复用 Capacity 的逐帧编译
 
 Myth 选择了**每帧重建 (per-frame rebuild)** 图的策略。
-由于采用了 `FrameArena` 纯 bump 分配器和高度优化的数据结构，单帧编译总耗时在复杂场景下仅约 **1.6 微秒**（占 60fps 帧预算不到 0.01%），实现了真正的 $O(n)$ 线性扩展，免去了维护庞大拓扑缓存带来的潜在 Bug。
+`FrameArena` 保存 Pass payload，保留的 `Vec` 与 `BinaryHeap` capacity 则降低
+稳态帧的 allocator 流量。`compile_topology` 负责 DPE、基于 priority queue 的
+拓扑排序、demand 收集和生命周期分析；物理 pool 获取在之后的 materialization
+阶段完成。更大的帧仍可能扩容保留存储，而保守拓扑上界也包含
+$O(V \log V)$ 的 priority-queue 项。历史记录中，i9-9900K 上一个 19-Pass
+benchmark 约为 1.6 µs，但当时的精确代码 revision 没有保留；这个数字属于设计
+历史，而不是当前 release guarantee。
 
 ## 3. 动态拓扑可视化
 

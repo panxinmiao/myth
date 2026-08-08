@@ -9,7 +9,7 @@
 ```toml
 [dependencies]
 # 从 crates.io 获取稳定版本
-myth-engine = "0.2.0"
+myth-engine = "0.3.0"
 
 # 或从 GitHub 获取最新主分支
 # myth-engine = { git = "https://github.com/panxinmiao/myth", branch = "main" }

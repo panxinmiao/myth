@@ -32,54 +32,24 @@ flowchart TB
     M["Voxel collision companion"] --> N["CollisionQuery · WalkControls"]
 ```
 
-## 2. 资产与物理编码
+## 2. 资产与 Runtime Page
 
-`GaussianAsset` 保存点数、包围盒、SH degree、渲染设置和有序页面。它不是要求所有文件格式展开成同一种结构的“最大公分母”。
+`GaussianAsset` 保存点数、bounds、SH degree、渲染设置和有序 Page。它不是强迫所有 source 展开成同一种结构的“最大公分母”。
 
-- 作为源资产直接加载时，PLY、NPZ 和 SPZ 使用 `MythPackedV1`，按实际 SH degree
-  保存紧凑几何与外观数据。
-- 静态和流式 SOG 使用 `CodebookQ16`，保留量化属性、codebook 和 SH palette 的共享关系。
-- MGS `0.10` 使用严格、带 codec tag 的 Page payload，并要求每个 Representation
-  提供保守的完整有限支撑边界。运行时因此可以裁剪当前选中的 LOD，而不必保留
-  Region 各级边界的宽泛并集。`myth-packed-v1`
-  直接映射到 `MythPackedV1`；`myth-block-position-q16-v1` 由 Myth-native
-  LOD 逐 Page 选择，以 `myth-packed-v1` fallback，并解码到同一运行时布局；
-  `myth-codebook-q16-v1` Page 与 table payload 解码为 `CodebookQ16`。
-  Page codec、无损 Resource encoding 与 Loose/Packed transport 是彼此独立的
-  契约。`codebook-q16-page-rans-v1`（`CodebookQ16PageRansV1`）只能编码
-  Codebook-Q16 Page geometry；`codebook-q16-table-rans-v1`
-  （`CodebookQ16TableRansV1`）只能编码 `myth-codebook-q16-v1` SharedTable
-  所拥有的 coefficient Resource。Runtime 只根据已经验证的 owner context 选择
-  Native rANS decoder，并分别绑定 Page 的 `splatCount`/`shDegree` 或 SharedTable 的
-  `entryCount`/`shDegree`。任何 generic Resource 或错配 context 都会被拒绝。
-  Page-rANS 使用 current-only 的 `MGSNPA13` v13 envelope、固定 74-byte header 与
-  17 或 19 条依赖有序的 semantic stream。两种 Native encoding 都会在进入既有
-  parser 前精确恢复 canonical bytes，因此 runtime Page、table 与 GPU layout 不变。
-  Table-rANS v1 的 header byte 10 选择一套完整的整表 transform：`0` 是可逆
-  wrapping-byte RGB chain `[R, G-R, B-G]`，`1` 是 absolute `[R, G, B]`；byte 11
-  必须为 reserved zero。Authoring 会构造两套完整 framed stream catalog，在每套中
-  逐 plane 选择 predictor/raw/rANS14，再存储较短的整表结果；完全同大小时 RGB-chain
-  获胜。Runtime 会拒绝未知 selector，不保留单独的 legacy 路径。
-- MGS 仍是仅支持当前 Schema 的预发布格式。Runtime 只接受 `0.10`；Schema 0.9
-  及所有更早资产都会被拒绝，且不提供 migration 或 compatibility path。Schema
-  变化后必须用当前 toolchain 重新 cook 资产。
-- 展开的 `GaussianCloud` 是纯 CPU reference DTO，不会直接进入运行时页面模型。已有 covariance 数据必须显式调用 `GaussianCloud::try_pack_myth_packed_v1()`；该适配器会分解 covariance 并量化结果。新的程序化数据生产者应使用 `GaussianPackedV1Builder` 直接构造 `MythPackedV1`。
+- 直接加载 PLY、NPZ 与 SPZ 会生成紧凑的 `MythPackedV1` Runtime Page。SPZ v4 degree-4 资产会保留并渲染全部 25 个 SH 系数；其他源格式继续遵循各自声明的 SH 约束。
+- 静态和流式 SOG 使用 `CodebookQ16` Runtime Page，保留源数据中量化后的共享关系。
+- MGS 将经过验证的 Region 与 Representation 绑定到紧凑 Runtime Page。Representation bounds 允许 Runtime 在所选 LOD 上裁剪；resource decoder 则恢复既有 GPU 路径所需的 canonical Page/table 数据。
+- 展开的 `GaussianCloud` 是 CPU reference DTO。它只能通过显式 `GaussianCloud::try_pack_myth_packed_v1()` adapter 进入 Runtime model；新的程序化 producer 应优先使用 `GaussianPackedV1Builder`。
 
-正常加载路径不会先构造完整展开数据再重新压缩。`GaussianAsset::expand_for_reference()` 会显著增加 CPU 内存，只适合导出、调试或一致性验证。
+正常加载路径不会先展开完整 source 再重新压缩。`GaussianAsset::expand_for_reference()` 会显著增加 CPU 内存，适用于导出、调试和 conformance 工作，而不是渲染或逐帧路径。
 
-SOG v2 source semantics 由 PlayCanvas
-[格式规范](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/)
-定义。MGS Page/table 是 Myth 独立设计的 repack，不是 SOG wire 格式，也不
-代表 PlayCanvas 的认可或背书。SplatTransform 的
-[MIT 许可证](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE)
-不会授予转换后场景内容的使用权；资产许可始终是独立的 Package 与部署职责。
+MGS Page codec、resource encoding 与 Loose/Packed transport 是有意相互独立的格式契约。Runtime 只会在 manifest 与 owner context 通过验证后分发 decoder；其 byte layout 属于规范性 [MGS specification](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/specifications/mgs/1.0-fc)，而不是 Engine 架构指南。
 
-Schema 0.10 在既有 MGS-native SharedTable rANS 旁正式加入 MGS-native Page rANS。
-它们仍是针对不同 context 的专用 encoding，而不是为全部 MGS Resource 固定一种
-压缩器。未来仍可加入新 encoding，但必须保留独立 Page/Range 访问，并通过相同的
-Native/WASM 体积、decode 时间、峰值 memory 与确定性 authoring 门槛。
+MGS 仍是仅支持当前 Schema 的预发布格式。Runtime 会拒绝较早实验资产；Schema 变化时应使用匹配的 Toolchain 重新 cook，而不是依赖 legacy decoder 路径。
 
-页面是 CPU 资产和 GPU source residency 之间的传输单位，不是独立透明度层。满足设备限制的小型静态资产可以合并物理驻留单元，以保留低开销快速路径。
+SOG v2 source semantics 由 PlayCanvas [格式规范](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/)定义。MGS 是 Myth 的独立格式，不代表 PlayCanvas 的认可或背书。SplatTransform 的 [MIT 许可证](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE)不会授予转换后场景内容的使用权；资产许可始终是独立的 Package 与部署职责。
+
+Page 是 CPU 资产与 GPU source residency 之间的传输单位，不是独立透明度层。满足设备限制的小型静态资产可以合并物理驻留单元，以保留低开销快速路径。
 
 ## 3. Render World、驻留与逐视图工作集
 

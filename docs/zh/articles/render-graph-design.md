@@ -1,7 +1,7 @@
 ---
 title: 构建基于 SSA 的声明式渲染图
 description: Myth Engine 渲染图编译器的设计历程：从硬编码原型到黑板模式，再到基于 SSA 的声明式 RenderGraph。
-date: 2025-01-01
+date: 2026-04-01
 author: Myth Engine
 ---
 
@@ -475,7 +475,7 @@ flowchart TD
 <details>
 <summary><b>附录 A：RenderGraph 编译性能基准测试（完整版）</b></summary>
 
-所有 12 个基准测试均使用 **Criterion** 框架编写，在 Myth Engine 当前主分支上运行。测试环境为：Intel Core i9-9900K、32GB DDR5、Rust 1.92。
+所有 12 个基准测试均使用 **Criterion** 框架编写，在 Myth Engine 当前主分支上运行。测试环境为：Intel Core i9-9900K、32GB、Rust 1.92。
 
 ### 一、测试用例
 

@@ -26,24 +26,35 @@ let pass_out = graph.add_pass("Some_Pass", |builder| {
 });
 ```
 
-## 2. Compile-Time Optimization: Zero-Overhead, Fully Automatic
+## 2. Compile-Time Optimization and Materialization
 
 The compiler's lifecycle is strictly divided into: **Setup (declaration) → Compilation → Preparation → Execution**.
 
-Through this architecture, the engine performs extremely complex low-level optimizations for you automatically:
+Through this architecture, the engine can derive several low-level decisions automatically:
 
 ### Automatic Memory Aliasing
 
-In a complex post-processing pipeline, the compiler intelligently overlaps logically distinct, immutable resources onto the exact same transient GPU texture. Zero VRAM waste.
+In a complex post-processing pipeline, logically distinct immutable resources
+with compatible descriptors and non-overlapping lifetimes can share one
+transient GPU allocation. This reduces peak transient VRAM; external,
+incompatible, or simultaneously live resources remain separate.
 
 ### Dead Pass Elimination (DPE)
 
 If we disable certain advanced effects (e.g. SSAO), their upstream dependency nodes (such as a Normal Pre-pass that existed only for SSAO) become zero-referenced. During compilation the compiler detects this and marks them Dead, automatically bypassing their physical memory allocation and GPU command recording. **Zero configuration throughout.**
 
-### Zero-Allocation Just-in-Time Compilation
+### Capacity-Reusing Per-Frame Compilation
 
 Myth opts for a **per-frame rebuild** strategy.
-Thanks to a `FrameArena` pure bump allocator and highly optimized data structures, total per-frame compilation takes only about **1.6 microseconds** in complex scenes (less than 0.01% of a 60fps frame budget), achieving true $O(n)$ linear scaling and avoiding the latent bugs of maintaining a giant topology cache.
+`FrameArena` stores pass payloads, while retained `Vec` and `BinaryHeap`
+capacity reduces steady-state allocator traffic. `compile_topology` performs
+DPE, a priority-queue topological sort, demand collection, and lifetime
+analysis; physical pool acquisition happens later during materialization. A
+larger frame may still grow retained storage, and the conservative topology
+bound includes an $O(V \log V)$ priority-queue term. Historical measurements
+recorded about 1.6 µs for one 19-pass benchmark on an i9-9900K, but the exact
+tested revision was not retained; treat that number as design history, not a
+current release guarantee.
 
 ## 3. Dynamic Topology Visualization
 

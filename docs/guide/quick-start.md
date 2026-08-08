@@ -9,7 +9,7 @@ First, create a new Rust project and add the Myth engine dependency. In your `Ca
 ```toml
 [dependencies]
 # Stable release from crates.io
-myth-engine = "0.2.0"
+myth-engine = "0.3.0"
 
 # Or the latest from GitHub
 # myth-engine = { git = "https://github.com/panxinmiao/myth", branch = "main" }

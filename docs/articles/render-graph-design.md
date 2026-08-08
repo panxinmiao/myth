@@ -1,7 +1,7 @@
 ---
 title: Building an SSA-Based Declarative Render Graph
 description: The design journey of Myth Engine's render graph compiler — from hardcoded prototype to blackboard pattern to a strict SSA-based declarative RenderGraph.
-date: 2025-01-01
+date: 2026-04-01
 author: Myth Engine
 ---
 
@@ -493,7 +493,7 @@ This is the true power of a declarative SSA RenderGraph: hand the complexity ove
 <details>
 <summary><b>Appendix A: RenderGraph Compilation Performance Benchmarks (Full Version)</b></summary>
 
-All 12 benchmarks were written using the **Criterion** framework and run on the current main branch of Myth Engine. The testing environment was: Intel Core i9-9900K, 32GB DDR5, Rust 1.92.
+All 12 benchmarks were written using the **Criterion** framework and run on the current main branch of Myth Engine. The testing environment was: Intel Core i9-9900K, 32GB, Rust 1.92.
 
 ### I. Test Suites
 

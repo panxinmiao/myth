@@ -6,7 +6,7 @@ Myth 在保持**轻量级**的同时，提供了媲美重型商业引擎的现�
 
 | 领域 | 能力 |
 | :--- | :--- |
-| **核心架构** | 基于 SSA 的声明式 RenderGraph 编译器、每帧零分配重建、自动内存别名、死节点剔除 |
+| **核心架构** | 基于 SSA 的声明式 RenderGraph 编译器、复用已保留容量的每帧重建、自动内存别名、死节点剔除 |
 | **跨平台** | Windows / macOS / Linux / iOS / Android · WebGPU/WASM · Python 绑定 |
 | **后端** | 基于 wgpu，支持 Vulkan / Metal / DX12 / WebGPU |
 | **光照** | 聚类前向光照 (Clustered Forward)、IBL 基于图像的光照、CSM 级联阴影、聚光灯阴影 |

@@ -32,61 +32,22 @@ flowchart TB
     M["Voxel collision companion"] --> N["CollisionQuery · WalkControls"]
 ```
 
-## 2. Assets and Physical Encodings
+## 2. Assets and Runtime Pages
 
-`GaussianAsset` stores point count, bounds, SH degree, rendering settings, and ordered pages. It is not a lowest-common-denominator structure that forces every file format into the same expanded layout.
+`GaussianAsset` stores point count, bounds, SH degree, rendering settings, and ordered pages. It is not a lowest-common-denominator structure that forces every source into the same expanded layout.
 
-- When loaded directly as source assets, PLY, NPZ, and SPZ use
-  `MythPackedV1`, storing compact geometry and appearance data for the asset's
-  actual SH degree.
-- Static and streamed SOG use `CodebookQ16`, preserving the sharing relationships between quantized attributes, codebooks, and SH palettes.
-- MGS `0.10` uses strict codec-tagged Page payloads and requires conservative
-  finite-support bounds on every Representation. Those bounds let the runtime
-  cull the selected LOD instead of retaining a Region-wide union. `myth-packed-v1` maps
-  directly to `MythPackedV1`; `myth-block-position-q16-v1` is selected per
-  Myth-native LOD Page with `myth-packed-v1` fallback and decodes to that same
-  runtime layout; `myth-codebook-q16-v1` Page and table payloads decode to
-  `CodebookQ16`.
-  Page codec, lossless Resource encoding, and Loose/Packed transport are
-  independent contracts. `codebook-q16-page-rans-v1`
-  (`CodebookQ16PageRansV1`) may encode only Codebook-Q16 Page geometry, while
-  `codebook-q16-table-rans-v1` (`CodebookQ16TableRansV1`) may encode only the
-  coefficient Resource owned by a `myth-codebook-q16-v1` SharedTable. The
-  runtime selects either native rANS decoder only from that validated owning
-  context and binds reconstruction to the Page's `splatCount`/`shDegree` or
-  the SharedTable's `entryCount`/`shDegree`. Using either encoding with a
-  generic Resource or the other context is rejected. Page-rANS uses the
-  current-only `MGSNPA13` v13 envelope with a fixed 74-byte header and 17 or
-  19 dependency-ordered semantic streams. Both native encodings restore exact
-  canonical bytes before the existing parser runs, so runtime Page, table,
-  and GPU layouts do not change.
-  Table-rANS v1 header byte 10 selects one complete-table transform: `0` is the
-  reversible wrapping-byte RGB chain `[R, G-R, B-G]`, and `1` is absolute
-  `[R, G, B]`; byte 11 is reserved zero. Authoring constructs both complete
-  framed stream catalogs, performs predictor/raw/rANS14 selection per plane in
-  each, and stores the shorter whole-table result, with RGB-chain winning an
-  exact tie. Runtime rejects unknown selectors and has no separate legacy path.
-- MGS remains a pre-release current-schema-only format. The runtime accepts
-  only `0.10`. Schema 0.9 and every earlier asset are rejected, and there is no
-  migration or compatibility path; assets must be recooked with the current
-  toolchain when the schema changes.
-- Expanded `GaussianCloud` is a CPU-only reference DTO and never enters the runtime page model directly. `GaussianCloud::try_pack_myth_packed_v1()` is the explicit adapter for existing covariance data; it decomposes covariance and quantizes the result. New programmatic producers should build `MythPackedV1` directly with `GaussianPackedV1Builder`.
+- Direct PLY, NPZ, and SPZ loading produces compact `MythPackedV1` runtime pages. SPZ v4 degree-4 assets preserve and render all 25 SH coefficients; other source formats keep their own declared SH constraints.
+- Static and streamed SOG use `CodebookQ16` runtime pages, preserving the source's quantized sharing relationships.
+- MGS binds validated Regions and Representations to compact runtime pages. Representation bounds permit culling at the selected LOD, while the resource decoder reconstructs the canonical page/table data expected by the existing GPU path.
+- Expanded `GaussianCloud` is a CPU reference DTO. It enters the runtime model only through the explicit `GaussianCloud::try_pack_myth_packed_v1()` adapter; new programmatic producers should prefer `GaussianPackedV1Builder`.
 
-The normal loading path does not construct fully expanded data and then recompress it. `GaussianAsset::expand_for_reference()` substantially increases CPU memory use and is intended only for export, debugging, or conformance validation.
+The normal loading path does not expand an entire source and then recompress it. `GaussianAsset::expand_for_reference()` substantially increases CPU memory use and is intended for export, debugging, and conformance work rather than rendering or per-frame use.
 
-SOG v2 source semantics are defined by PlayCanvas's
-[format specification](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/).
-The MGS Page/table pair is Myth's independent repack, not a SOG wire format and
-not endorsed by PlayCanvas. SplatTransform's
-[MIT license](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE)
-does not license converted scene content; asset licensing remains an
-independent Package and deployment concern.
+MGS page codecs, resource encodings, and Loose/Packed transport are deliberately independent format contracts. The runtime dispatches them only after the manifest and owning context have been validated, but their byte layout belongs in the normative [MGS specification](https://panxinmiao.github.io/myth-gaussian-toolchain/specifications/mgs/1.0-fc), not in the Engine architecture guide.
 
-Schema 0.10 promotes MGS-native Page rANS beside the existing MGS-native
-SharedTable rANS encoding. They remain context-specific rather than selecting
-one compressor for every MGS Resource. Future encodings remain possible, but
-must preserve independent Page/Range access and pass the same Native/WASM size,
-decode-time, peak-memory, and deterministic-authoring gates.
+MGS remains a pre-release, current-schema-only format. The runtime rejects earlier experimental assets; recook them with the matching Toolchain when the schema changes rather than relying on a legacy decoder path.
+
+SOG v2 source semantics are defined by PlayCanvas's [format specification](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/). MGS is an independent Myth format and is not endorsed by PlayCanvas. SplatTransform's [MIT license](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE) does not license converted scene content; asset licensing remains an independent Package and deployment concern.
 
 A page is a transfer unit between the CPU asset and GPU source residency, not an independent transparency layer. Small static assets that fit device limits may merge physical residency units to preserve a low-overhead fast path.
 
