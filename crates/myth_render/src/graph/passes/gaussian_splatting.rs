@@ -554,6 +554,23 @@ fn view_workset_device_capacity_for_limits(
     _sort_config: GaussianSortConfig,
     configured_budget: u32,
 ) -> u32 {
+    view_workset_capacity_for_limits(limits, sort_config, configured_budget)
+}
+
+/// Maximum active-key count that the current Gaussian workset ABI can legally
+/// allocate and dispatch on a logical device, independent of runtime policy.
+fn view_workset_legal_capacity_for_limits(
+    limits: &wgpu::Limits,
+    sort_config: GaussianSortConfig,
+) -> u32 {
+    view_workset_capacity_for_limits(limits, sort_config, u32::MAX)
+}
+
+fn view_workset_capacity_for_limits(
+    limits: &wgpu::Limits,
+    sort_config: GaussianSortConfig,
+    upper_bound: u32,
+) -> u32 {
     let storage_limit = limits
         .max_buffer_size
         .min(limits.max_storage_buffer_binding_size);
@@ -562,9 +579,7 @@ fn view_workset_device_capacity_for_limits(
     let dispatch_limit = u64::from(limits.max_compute_workgroups_per_dimension)
         .saturating_mul(u64::from(GaussianSortConfig::keys_per_wg_u32()));
     let mut low = 0_u64;
-    let mut high = u64::from(configured_budget)
-        .min(splat_limit)
-        .min(dispatch_limit);
+    let mut high = u64::from(upper_bound).min(splat_limit).min(dispatch_limit);
 
     while low < high {
         let candidate = low + (high - low).div_ceil(2);
@@ -9909,6 +9924,16 @@ impl GaussianSplattingFeature {
         self.submitted_worksets.lock().stats
     }
 
+    /// Returns the policy-independent single-view workset ceiling for the
+    /// current logical device and portable Gaussian sorter ABI.
+    #[must_use]
+    pub(crate) fn workset_device_capacity_splats(device: &wgpu::Device) -> u32 {
+        view_workset_legal_capacity_for_limits(
+            &device.limits(),
+            GaussianSortConfig::for_device(device),
+        )
+    }
+
     #[must_use]
     pub(crate) fn presentation_stats(&self) -> GaussianStreamingPresentationStats {
         self.submitted_worksets.lock().presentation_stats.clone()
@@ -17634,6 +17659,38 @@ mod tests {
         assert_eq!(
             view_workset_device_capacity_for_limits(&limits, sort_config, 1),
             1
+        );
+    }
+
+    #[test]
+    fn workset_legal_capacity_is_independent_of_the_configured_budget() {
+        let sort_config = GaussianSortConfig;
+        let limits = wgpu::Limits {
+            max_buffer_size: u64::from(u32::MAX),
+            max_storage_buffer_binding_size: u64::from(u32::MAX),
+            max_compute_workgroups_per_dimension: 2,
+            ..wgpu::Limits::default()
+        };
+        let dispatch_capacity = 2 * sort_config.keys_per_wg_u32();
+
+        assert_eq!(
+            view_workset_legal_capacity_for_limits(&limits, sort_config),
+            dispatch_capacity,
+            "the policy-independent ceiling must retain the full legal dispatch range"
+        );
+        assert_eq!(
+            view_workset_device_capacity_for_limits(&limits, sort_config, 1),
+            1,
+            "the effective submitted capacity remains policy-clamped"
+        );
+        assert_eq!(
+            view_workset_device_capacity_for_limits(
+                &limits,
+                sort_config,
+                dispatch_capacity.saturating_add(1),
+            ),
+            dispatch_capacity,
+            "the effective capacity must still respect the device/legal ceiling"
         );
     }
 

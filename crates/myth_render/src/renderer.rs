@@ -857,6 +857,22 @@ impl Renderer {
             .map(|state| state.gaussian_splatting_pass.workset_stats())
     }
 
+    /// Returns the maximum legal active splats in one Gaussian view workset.
+    ///
+    /// This is a policy-independent capability of the current logical device
+    /// and the renderer's portable sort ABI. It is not clamped by
+    /// [`crate::settings::GaussianWorksetPolicy::max_active_splats`] and does
+    /// not depend on a scene or submitted frame. The value remains stable for
+    /// the lifetime of the initialized device; zero means that no non-empty
+    /// workset is legal. Returns `None` before renderer initialization.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn gaussian_workset_device_capacity_splats(&self) -> Option<u32> {
+        self.context.as_ref().map(|state| {
+            GaussianSplattingFeature::workset_device_capacity_splats(&state.wgpu_ctx.device)
+        })
+    }
+
     /// Returns normalized streaming presentation state for the last submitted
     /// Gaussian view.
     ///
@@ -1867,6 +1883,34 @@ mod tests {
             initial_capacity,
         );
         renderer
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_workset_device_capacity_is_initialized_and_policy_independent() {
+        let mut settings = RendererSettings::default();
+        settings.gaussian_workset.max_active_splats = 1;
+        let mut renderer = Renderer::new(RendererInitConfig::default(), settings);
+
+        assert_eq!(renderer.gaussian_workset_device_capacity_splats(), None);
+        init_shared_headless_renderer(&mut renderer, 1, 1, None);
+
+        let device_capacity = renderer
+            .gaussian_workset_device_capacity_splats()
+            .expect("initialized renderer must expose its Gaussian workset device capacity");
+        assert!(
+            device_capacity > renderer.settings().gaussian_workset.max_active_splats,
+            "a small configured workset budget must not truncate the device capability"
+        );
+
+        let mut updated = renderer.settings().clone();
+        updated.gaussian_workset.max_active_splats = 2;
+        renderer.update_settings(updated);
+        assert_eq!(
+            renderer.gaussian_workset_device_capacity_splats(),
+            Some(device_capacity),
+            "runtime policy updates must not change the immutable device capability"
+        );
     }
 
     fn make_camera() -> RenderCamera {

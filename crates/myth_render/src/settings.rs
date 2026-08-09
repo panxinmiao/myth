@@ -1248,7 +1248,12 @@ impl GaussianWorksetStats {
         self.visible_splats
     }
 
-    /// Aggregate safe device capacity of the worksets present in this view.
+    /// Aggregate effective capacity of the worksets present in this view.
+    ///
+    /// This is clamped by both the configured workset policy and device/legal
+    /// limits. Use
+    /// [`crate::renderer::Renderer::gaussian_workset_device_capacity_splats`]
+    /// for the policy-independent single-view device ceiling.
     #[must_use]
     pub const fn capacity_splats(self) -> u64 {
         self.capacity_splats
