@@ -506,6 +506,7 @@ pub struct GaussianRadialReveal {
     lift_height: f32,
     dot_scale: f32,
     dot_size: f32,
+    dot_keep_fraction: f32,
     oscillation: f32,
     dot_tint: Vec3,
     dot_tint_strength: f32,
@@ -522,6 +523,9 @@ impl GaussianRadialReveal {
     pub const DEFAULT_LIFT_HEIGHT: f32 = 0.25;
     pub const DEFAULT_DOT_SCALE: f32 = 0.03;
     pub const DEFAULT_DOT_SIZE: f32 = 0.005;
+    /// Fraction of source splats retained while the spherical-dot
+    /// presentation is fully coarse.
+    pub const DEFAULT_DOT_KEEP_FRACTION: f32 = 1.0;
     pub const DEFAULT_OSCILLATION: f32 = 0.1;
     pub const DEFAULT_DUAL_WAVE_DOT_TINT: Vec3 = Vec3::new(0.0, 1.0, 1.0);
     pub const DEFAULT_DUAL_WAVE_LIFT_TINT: Vec3 = Vec3::new(5.0, 0.0, 0.0);
@@ -544,6 +548,7 @@ impl GaussianRadialReveal {
             lift_height: Self::DEFAULT_LIFT_HEIGHT,
             dot_scale: Self::DEFAULT_DOT_SCALE,
             dot_size: Self::DEFAULT_DOT_SIZE,
+            dot_keep_fraction: Self::DEFAULT_DOT_KEEP_FRACTION,
             oscillation: Self::DEFAULT_OSCILLATION,
             dot_tint: Vec3::ONE,
             dot_tint_strength: 0.0,
@@ -856,6 +861,29 @@ impl GaussianRadialReveal {
     pub fn set_dot_size(&mut self, dot_size: f32) -> Result<(), GaussianRadialRevealError> {
         validate_non_negative("dot_size", dot_size)?;
         self.dot_size = dot_size;
+        Ok(())
+    }
+
+    /// Fraction of source splats retained during the fully spherical-dot
+    /// phase.
+    ///
+    /// Sampling is deterministic and presentation-only: it does not alter
+    /// streaming demand or the selected LOD workset. The restoring wave
+    /// releases the omitted splats as covariance returns to the source, so a
+    /// completed restore still displays the exact baseline population.
+    #[inline]
+    #[must_use]
+    pub const fn dot_keep_fraction(&self) -> f32 {
+        self.dot_keep_fraction
+    }
+
+    #[inline]
+    pub fn set_dot_keep_fraction(
+        &mut self,
+        dot_keep_fraction: f32,
+    ) -> Result<(), GaussianRadialRevealError> {
+        validate_unit("dot_keep_fraction", dot_keep_fraction)?;
+        self.dot_keep_fraction = dot_keep_fraction;
         Ok(())
     }
 
@@ -1567,6 +1595,10 @@ mod tests {
             GaussianRadialReveal::DEFAULT_BAND_WIDTH.to_bits()
         );
         assert_eq!(reveal.tint(), Vec3::ONE);
+        assert_eq!(
+            reveal.dot_keep_fraction().to_bits(),
+            GaussianRadialReveal::DEFAULT_DOT_KEEP_FRACTION.to_bits()
+        );
     }
 
     #[test]
@@ -1591,6 +1623,32 @@ mod tests {
         reveal.set_band_width(2.0).unwrap();
         assert_eq!(reveal.visual_band_width().to_bits(), 2.0_f32.to_bits());
         assert_eq!(reveal.shape_band_width().to_bits(), 2.0_f32.to_bits());
+    }
+
+    #[test]
+    fn radial_dot_keep_fraction_is_strict_and_atomic() {
+        let mut reveal = GaussianRadialReveal::new(Vec3::ZERO, 25.0).unwrap();
+
+        reveal.set_dot_keep_fraction(0.35).unwrap();
+        assert_eq!(reveal.dot_keep_fraction().to_bits(), 0.35_f32.to_bits());
+        assert_eq!(
+            reveal.set_dot_keep_fraction(f32::NAN),
+            Err(GaussianRadialRevealError::NonFinite("dot_keep_fraction"))
+        );
+        assert_eq!(
+            reveal.set_dot_keep_fraction(-f32::EPSILON),
+            Err(GaussianRadialRevealError::OutOfRange("dot_keep_fraction"))
+        );
+        assert_eq!(
+            reveal.set_dot_keep_fraction(1.0 + f32::EPSILON),
+            Err(GaussianRadialRevealError::OutOfRange("dot_keep_fraction"))
+        );
+        assert_eq!(reveal.dot_keep_fraction().to_bits(), 0.35_f32.to_bits());
+
+        reveal.set_dot_keep_fraction(0.0).unwrap();
+        assert_eq!(reveal.dot_keep_fraction().to_bits(), 0.0_f32.to_bits());
+        reveal.set_dot_keep_fraction(1.0).unwrap();
+        assert_eq!(reveal.dot_keep_fraction().to_bits(), 1.0_f32.to_bits());
     }
 
     #[test]

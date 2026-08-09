@@ -2930,6 +2930,7 @@ struct GaussianRadialRevealPlan {
     restore_radius: f32,
     band_width: f32,
     shape_band_width: f32,
+    dot_keep_fraction: f32,
     lift_height: f32,
     dot_parameter: f32,
     oscillation: f32,
@@ -7666,6 +7667,7 @@ fn gaussian_presentation_plan(
                 restore_radius,
                 band_width: reveal.visual_band_width(),
                 shape_band_width: reveal.shape_band_width(),
+                dot_keep_fraction: reveal.dot_keep_fraction(),
                 lift_height: reveal.lift_height(),
                 dot_parameter,
                 oscillation: reveal.oscillation(),
@@ -11590,7 +11592,7 @@ impl GaussianComputeResources {
                     reveal.oscillation,
                     reveal.band_width,
                 ],
-                [reveal.shape_band_width, 0.0, 0.0, 0.0],
+                [reveal.shape_band_width, reveal.dot_keep_fraction, 0.0, 0.0],
                 [
                     reveal.lift_tint_linear.x,
                     reveal.lift_tint_linear.y,
@@ -14402,6 +14404,10 @@ mod tests {
         assert_eq!(plan.dot_radius.to_bits(), 5.0_f32.to_bits());
         assert_eq!(plan.restore_radius.to_bits(), 0.0_f32.to_bits());
         assert_eq!(plan.dot_parameter.to_bits(), reveal.dot_scale().to_bits());
+        assert_eq!(
+            plan.dot_keep_fraction.to_bits(),
+            myth_scene::GaussianRadialReveal::DEFAULT_DOT_KEEP_FRACTION.to_bits()
+        );
         assert_eq!(plan.effect_phase.to_bits(), reveal.progress().to_bits());
         assert_eq!(plan.flags, 0);
         #[cfg(feature = "3dgs-sog")]
@@ -14418,6 +14424,7 @@ mod tests {
         reveal.set_progress(0.5).unwrap();
         reveal.set_visual_band_width(2.0).unwrap();
         reveal.set_shape_band_width(3.0).unwrap();
+        reveal.set_dot_keep_fraction(0.35).unwrap();
         let presentation = gaussian_presentation_plan(
             GaussianPresentation::new(GaussianReveal::Radial(reveal)),
             Mat4::IDENTITY,
@@ -14432,6 +14439,7 @@ mod tests {
         assert_eq!(plan.end_radius.to_bits(), 25.0_f32.to_bits());
         assert_eq!(plan.band_width.to_bits(), 2.0_f32.to_bits());
         assert_eq!(plan.shape_band_width.to_bits(), 3.0_f32.to_bits());
+        assert_eq!(plan.dot_keep_fraction.to_bits(), 0.35_f32.to_bits());
         assert_eq!(plan.dot_parameter.to_bits(), reveal.dot_size().to_bits());
         assert_eq!(plan.dot_tint_linear, reveal.dot_tint());
         assert_eq!(plan.lift_tint_linear, reveal.lift_tint());
@@ -14692,6 +14700,47 @@ mod tests {
             zero_branch.contains("return;"),
             "progress zero must unconditionally return before block timing"
         );
+    }
+
+    #[test]
+    fn spherical_dot_keep_is_stable_and_releases_the_full_restore_population() {
+        let shader =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
+        let identity_capture = shader
+            .find("let source_identity_position = source_position;")
+            .expect("source-position identity capture missing");
+        let position_animation = shader
+            .find("source_position += up")
+            .expect("radial position animation missing");
+        let keep_gate = shader
+            .find("if authored_keep < 1.0")
+            .expect("default-compatible keep guard missing");
+        let gated_shader = &shader[keep_gate..];
+        let stable_hash = gated_shader
+            .find("reveal_dot_identity_hash(source_identity_position, index)")
+            .expect("stable position and physical-Page authored identity hash missing");
+
+        assert!(
+            identity_capture < position_animation && position_animation < keep_gate,
+            "sampling identity must be captured before animated position changes"
+        );
+        assert!(
+            gated_shader[..stable_hash].contains("radial_spherical_dots")
+                && gated_shader[..stable_hash].contains("radial_shape_phase < 1.0"),
+            "default keep and spherical shape guards must precede the identity hash"
+        );
+        let hash_call = &gated_shader[stable_hash
+            ..stable_hash + "reveal_dot_identity_hash(source_identity_position, index)".len()];
+        assert!(!hash_call.contains("ordinal") && !hash_call.contains("segment_index"));
+        assert!(
+            gated_shader.contains("+ (1.0 - authored_keep) * restore_release;"),
+            "the restoring wave must monotonically release the complete source population"
+        );
+        let effective_keep = |authored_keep: f32, restore_release: f32| {
+            authored_keep + (1.0 - authored_keep) * restore_release
+        };
+        assert_eq!(effective_keep(0.0, 1.0).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(effective_keep(0.35, 1.0).to_bits(), 1.0_f32.to_bits());
     }
 
     #[cfg(feature = "3dgs-sog")]
@@ -15271,6 +15320,7 @@ mod tests {
         reveal.set_progress(0.5).unwrap();
         reveal.set_visual_band_width(2.0).unwrap();
         reveal.set_shape_band_width(3.0).unwrap();
+        reveal.set_dot_keep_fraction(0.35).unwrap();
         plan.presentation = gaussian_presentation_plan(
             GaussianPresentation::new(GaussianReveal::Radial(reveal)),
             Mat4::IDENTITY,
@@ -15309,7 +15359,13 @@ mod tests {
         );
         assert_eq!(
             settings.reveal_band_widths.map(f32::to_bits),
-            [reveal.shape_band_width(), 0.0, 0.0, 0.0].map(f32::to_bits)
+            [
+                reveal.shape_band_width(),
+                reveal.dot_keep_fraction(),
+                0.0,
+                0.0,
+            ]
+            .map(f32::to_bits)
         );
         assert_eq!(
             settings.reveal_extra.map(f32::to_bits),

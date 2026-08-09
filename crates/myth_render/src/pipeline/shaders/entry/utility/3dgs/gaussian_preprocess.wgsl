@@ -105,8 +105,9 @@ struct RenderSettings {
     // Radial: lift height, dot parameter, oscillation, band width.
     // Grid: dot size, land duration, end radius, deterministic progress.
     reveal_shape: vec4<f32>,
-    // Radial: covariance/shape restoration width in x. The remaining lanes
-    // are reserved so visual and temporal styling can evolve independently.
+    // Radial: covariance/shape restoration width in x and spherical-dot keep
+    // fraction in y. The remaining lanes are reserved so visual and temporal
+    // styling can evolve independently.
     reveal_band_widths: vec4<f32>,
     reveal_extra: vec4<f32>,
     model_matrix: mat4x4<f32>,
@@ -419,6 +420,24 @@ fn reveal_hash(position: vec3<f32>) -> f32 {
     return fract((p.x + p.y) * p.z);
 }
 
+fn reveal_dot_identity_hash(position: vec3<f32>, physical_page_index: u32) -> f32 {
+    // Codebook pages may decode many splats to the same quantized center.
+    // Mix that stable content with the physical Page's authored source index
+    // (`source_start + segment_index`) so
+    // coincident splats do not enter or leave the presentation as one group.
+    // Neither input depends on frame order, workset permutation, or the
+    // physical address assigned when a Page is reloaded.
+    var hash = physical_page_index ^ bitcast<u32>(position.x);
+    hash = hash * 0x7feb352du + bitcast<u32>(position.y);
+    hash = hash * 0x846ca68bu + bitcast<u32>(position.z);
+    hash ^= hash >> 16u;
+    hash *= 0x7feb352du;
+    hash ^= hash >> 15u;
+    hash *= 0x846ca68bu;
+    hash ^= hash >> 16u;
+    return f32(hash >> 8u) * (1.0 / 16777216.0);
+}
+
 fn reserve_output_splat() -> u32 {
     // CPU page selection assigns at most `capacity` candidates to this
     // instance, and frustum culling can only reduce that count. A single
@@ -454,6 +473,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let focal = u_render_state.focal;
     let viewport = u_render_state.viewport;
     var source_position = decode_position(index);
+    let source_identity_position = source_position;
     var reveal_scale = 1.0;
     var reveal_opacity = 1.0;
     var reveal_tint_weight = 0.0;
@@ -615,6 +635,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             reveal_opacity = smoothstep(0.0, 0.12, dot_phase);
             dot_tint_weight = 1.0 - restore_phase;
             lift_tint_weight = lift_wave;
+        }
+
+        let authored_keep = render_settings.reveal_band_widths.y;
+        if authored_keep < 1.0
+            && radial_spherical_dots
+            && radial_shape_phase < 1.0 {
+            // Source position is a stable content identity across frames and
+            // the physical-Page authored index separates coincident centers.
+            // Releasing a nested prefix of that fixed hash population avoids
+            // temporal sparkle while restore converges to every source splat.
+            let restore_release = smoothstep(0.0, 1.0, radial_shape_phase);
+            let effective_keep = authored_keep
+                + (1.0 - authored_keep) * restore_release;
+            if reveal_dot_identity_hash(source_identity_position, index)
+                >= effective_keep {
+                return;
+            }
         }
 
         if !reveal_source_color {
