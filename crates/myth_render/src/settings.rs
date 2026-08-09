@@ -761,6 +761,7 @@ pub struct GaussianStreamingSourceStats {
     pub(crate) cpu_ready_region_instances: u32,
     pub(crate) gpu_resident_region_instances: u32,
     pub(crate) draw_submitted_region_instances: u32,
+    pub(crate) recovering_region_instances: u32,
     pub(crate) submitted_selected_splats: u64,
     pub(crate) first_draw_submitted_frame: Option<u64>,
     pub(crate) lod_settled: bool,
@@ -813,6 +814,23 @@ impl GaussianStreamingSourceStats {
     #[must_use]
     pub const fn draw_submitted_region_instances(self) -> u32 {
         self.draw_submitted_region_instances
+    }
+
+    /// Number of Region-instance tuples whose previously drawn active
+    /// representation is currently being recovered.
+    ///
+    /// This source aggregate is allocation-free to query. In particular, it
+    /// does not materialize the high-cardinality per-Region telemetry exposed
+    /// by [`GaussianStreamingPresentationStats::regions`].
+    #[must_use]
+    pub const fn recovering_region_instances(self) -> u32 {
+        self.recovering_region_instances
+    }
+
+    /// Whether any Region-instance tuple in this source is recovering.
+    #[must_use]
+    pub const fn is_recovering(self) -> bool {
+        self.recovering_region_instances != 0
     }
 
     /// Splats selected from this source in the successfully submitted frame,
@@ -1033,6 +1051,161 @@ impl GaussianStreamingPresentationStats {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.sources.is_empty() && self.regions.is_empty()
+    }
+}
+
+/// Confidence of a CPU-known radial view-coverage estimate.
+///
+/// Coverage is derived from authored Representation bounds in the last
+/// successfully submitted view. It never requires a GPU readback and does not
+/// claim that every submitted splat produced a visible pixel.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GaussianRadialViewCoverageConfidence {
+    /// A conservative fallback or a single broad bound supplied the estimate.
+    #[default]
+    Low,
+    /// Multiple submitted bounds contributed, with near/frustum clipping.
+    Conservative,
+    /// Multiple finite, front-facing submitted bounds supplied a stable view.
+    High,
+}
+
+/// Low-cardinality coverage for one submitted radial Gaussian instance.
+///
+/// Values use physical pixels and canonical Gaussian source units. The
+/// renderer aggregates only Region representations which contributed a
+/// non-empty draw at the successful queue-submission boundary; applications
+/// can convert physical pixels to CSS pixels with their canvas scale factor.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaussianRadialViewCoverage {
+    pub(crate) handle: myth_resources::GaussianAssetHandle,
+    pub(crate) source_identity: u64,
+    pub(crate) instance: myth_core::NodeHandle,
+    pub(crate) presentation_identity: u64,
+    pub(crate) end_radius: f32,
+    pub(crate) viewport: [u32; 2],
+    pub(crate) perspective: bool,
+    pub(crate) projected_area_physical_pixels: f32,
+    pub(crate) visible_radial_span: f32,
+    pub(crate) radial_pixels_per_source_unit: f32,
+    pub(crate) contributing_region_instances: u32,
+    pub(crate) confidence: GaussianRadialViewCoverageConfidence,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianRadialViewCoverage {
+    #[must_use]
+    pub const fn handle(self) -> myth_resources::GaussianAssetHandle {
+        self.handle
+    }
+
+    #[must_use]
+    pub const fn source_identity(self) -> u64 {
+        self.source_identity
+    }
+
+    #[must_use]
+    pub const fn instance(self) -> myth_core::NodeHandle {
+        self.instance
+    }
+
+    /// Stable identity of the radial style geometry (center, end radius, and
+    /// dual-wave mode), independent of animation progress.
+    #[must_use]
+    pub const fn presentation_identity(self) -> u64 {
+        self.presentation_identity
+    }
+
+    #[must_use]
+    pub const fn end_radius(self) -> f32 {
+        self.end_radius
+    }
+
+    /// Physical render-target viewport `[width, height]`.
+    #[must_use]
+    pub const fn viewport(self) -> [u32; 2] {
+        self.viewport
+    }
+
+    #[must_use]
+    pub const fn is_perspective(self) -> bool {
+        self.perspective
+    }
+
+    #[must_use]
+    pub const fn projected_area_physical_pixels(self) -> f32 {
+        self.projected_area_physical_pixels
+    }
+
+    #[must_use]
+    pub const fn visible_radial_span(self) -> f32 {
+        self.visible_radial_span
+    }
+
+    #[must_use]
+    pub const fn radial_pixels_per_source_unit(self) -> f32 {
+        self.radial_pixels_per_source_unit
+    }
+
+    #[must_use]
+    pub const fn contributing_region_instances(self) -> u32 {
+        self.contributing_region_instances
+    }
+
+    #[must_use]
+    pub const fn confidence(self) -> GaussianRadialViewCoverageConfidence {
+        self.confidence
+    }
+}
+
+/// Successfully submitted radial view-coverage snapshot.
+///
+/// The contained vector is low-cardinality (one item per visible radial scene
+/// instance), immutable, and cheap to clone. Per-Region telemetry remains in
+/// the renderer's compact submission representation and is never materialized
+/// by querying this snapshot.
+#[cfg(feature = "3dgs")]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GaussianRadialViewCoverageStats {
+    pub(crate) submitted_frame: u64,
+    pub(crate) scene_id: u32,
+    pub(crate) camera_id: u128,
+    pub(crate) camera_cut: bool,
+    pub(crate) views: Arc<Vec<GaussianRadialViewCoverage>>,
+}
+
+#[cfg(feature = "3dgs")]
+impl GaussianRadialViewCoverageStats {
+    #[must_use]
+    pub const fn submitted_frame(&self) -> u64 {
+        self.submitted_frame
+    }
+
+    #[must_use]
+    pub const fn scene_id(&self) -> u32 {
+        self.scene_id
+    }
+
+    #[must_use]
+    pub const fn camera_id(&self) -> u128 {
+        self.camera_id
+    }
+
+    #[must_use]
+    pub const fn camera_cut(&self) -> bool {
+        self.camera_cut
+    }
+
+    #[must_use]
+    pub fn views(&self) -> &[GaussianRadialViewCoverage] {
+        &self.views
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.views.is_empty()
     }
 }
 

@@ -32,7 +32,8 @@ pub use settings::{
 };
 #[cfg(feature = "3dgs")]
 pub use settings::{
-    GaussianBudgetStrategy, GaussianCompositingDomain, GaussianResidencyPolicy,
+    GaussianBudgetStrategy, GaussianCompositingDomain, GaussianRadialViewCoverage,
+    GaussianRadialViewCoverageConfidence, GaussianRadialViewCoverageStats, GaussianResidencyPolicy,
     GaussianResidencyStats, GaussianStreamingPresentationStats, GaussianStreamingRegionKey,
     GaussianStreamingRegionPhase, GaussianStreamingRegionStats, GaussianStreamingRepresentationKey,
     GaussianStreamingSourceKind, GaussianStreamingSourceStats, GaussianWorksetPolicy,

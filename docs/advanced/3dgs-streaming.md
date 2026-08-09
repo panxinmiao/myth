@@ -128,6 +128,11 @@ For authored-error Regions, `projected_error_hysteresis_ratio` adds a symmetric 
 ```rust
 let mut reveal = GaussianRadialReveal::new(center, end_radius)?;
 reveal.set_progress(progress)?;
+// The compatibility setter keeps both widths equal. Advanced applications
+// can style the visible wave without changing covariance-restoration timing.
+reveal.set_band_width(1.0)?;
+reveal.set_visual_band_width(1.5)?;
+reveal.set_shape_band_width(0.5)?;
 
 let instance = GaussianInstance::with_lod_constraint(
     cloud,
@@ -140,6 +145,10 @@ scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Progressive);
 ```
 
 Transport readiness and presentation readiness are deliberately different. `AssetServer::myth_gaussian_stream_snapshot()` describes immutable source/cache state and aggregate demand work. `Renderer::gaussian_streaming_presentation_stats()` describes what a submitted frame actually selected, including active, desired, and intermediate Representations, CPU/GPU readiness, first submitted draw, and the normalized transition phase.
+
+`GaussianRadialReveal` has independent visual and shape bands. The visual band controls the opacity, lift, tint, and dot fronts; the shape band controls covariance restoration. The original `set_band_width()` API remains compatible and sets both widths atomically. This lets an application keep a screen-visible highlight while bounding each splat's dot-to-source morph time.
+
+For delayed-dual-wave MGS presentation, `Renderer::gaussian_radial_view_coverage_stats()` returns a low-cardinality snapshot for the last successfully submitted view. Each instance aggregate is fenced by source, presentation, camera, submitted frame, physical viewport, and projection kind, and reports projected physical-pixel area, visible radial span, radial pixels per source unit, contributing Region count, and confidence. The estimate uses submitted non-empty draw evidence plus authored active-Representation bounds, accounts for perspective or orthographic projection, near-plane clipping, and non-uniform instance transforms, and requires neither a GPU readback nor public per-Region materialization. A consumer should retain a scene-relative fallback when confidence or spatial coverage is insufficient.
 
 A first submitted draw is a queue-submission boundary, not proof of GPU completion or visible pixels. This distinction lets applications present honest loading and refinement UI without blocking the renderer.
 
@@ -196,6 +205,7 @@ Useful read-only snapshots include:
   cross-source request, decode, and in-flight-byte pressure.
 - `AssetServer::streamed_sog_snapshot(handle)` for Streamed SOG fetch/decode/cache state.
 - `Renderer::gaussian_streaming_presentation_stats()` for submitted transition state.
+- `Renderer::gaussian_radial_view_coverage_stats()` for submitted delayed-dual-wave screen coverage without a GPU readback.
 
 MGS and Streamed SOG have independent CPU caches and eviction semantics. Their budget values are not shares of one physical cache.
 

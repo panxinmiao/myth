@@ -57,11 +57,13 @@ use crate::settings::GaussianStreamingRegionStatsProvider;
 #[cfg(feature = "rdg_bench_support")]
 use crate::settings::GaussianVisibleWorksetDiagnostics;
 use crate::settings::{
-    GaussianBudgetStrategy, GaussianCompositingDomain, GaussianLodPolicy, GaussianResidencyPolicy,
-    GaussianResidencyStats, GaussianStreamingPresentationStats, GaussianStreamingRegionKey,
-    GaussianStreamingRegionStats, GaussianStreamingRegionStatsStorage,
-    GaussianStreamingRepresentationKey, GaussianStreamingSourceKind, GaussianStreamingSourceStats,
-    GaussianWorksetPolicy, GaussianWorksetStats,
+    GaussianBudgetStrategy, GaussianCompositingDomain, GaussianLodPolicy,
+    GaussianRadialViewCoverage, GaussianRadialViewCoverageConfidence,
+    GaussianRadialViewCoverageStats, GaussianResidencyPolicy, GaussianResidencyStats,
+    GaussianStreamingPresentationStats, GaussianStreamingRegionKey, GaussianStreamingRegionStats,
+    GaussianStreamingRegionStatsStorage, GaussianStreamingRepresentationKey,
+    GaussianStreamingSourceKind, GaussianStreamingSourceStats, GaussianWorksetPolicy,
+    GaussianWorksetStats,
 };
 use crate::visual_picker::{
     VisualPickCoverage, VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickResult,
@@ -215,6 +217,7 @@ struct GpuRenderSettings {
     reveal_up_band_width: [f32; 4],
     reveal_tint_strength: [f32; 4],
     reveal_shape: [f32; 4],
+    reveal_band_widths: [f32; 4],
     reveal_extra: [f32; 4],
     model_matrix: [f32; 16],
     model_inv_matrix: [f32; 16],
@@ -896,6 +899,295 @@ fn myth_streamed_instance_view(
             orthographic_pixels_per_source_unit: orthographic_scale,
         },
     ))
+}
+
+const RADIAL_COVERAGE_MIN_PROJECTIVE_DEPTH: f32 = 0.001;
+const RADIAL_COVERAGE_EDGES: [(usize, usize); 12] = [
+    (0, 1),
+    (0, 2),
+    (1, 3),
+    (2, 3),
+    (4, 5),
+    (4, 6),
+    (5, 7),
+    (6, 7),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+];
+
+fn radial_presentation_identity(reveal: GaussianRadialRevealPlan) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for word in [
+        reveal.center_source.x.to_bits(),
+        reveal.center_source.y.to_bits(),
+        reveal.center_source.z.to_bits(),
+        reveal.end_radius.to_bits(),
+        u32::from((reveal.flags & GAUSSIAN_RADIAL_FLAG_DELAYED_DUAL_WAVE) != 0),
+    ] {
+        hash ^= u64::from(word);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn clip_view_depth_segment(
+    depth_a: f32,
+    depth_b: f32,
+    min_depth: f32,
+    max_depth: f32,
+) -> Option<(f32, f32)> {
+    if !depth_a.is_finite() || !depth_b.is_finite() {
+        return None;
+    }
+    let delta = depth_b - depth_a;
+    let mut start = 0.0_f32;
+    let mut end = 1.0_f32;
+    if delta.abs() <= f32::EPSILON {
+        return (depth_a >= min_depth && depth_a <= max_depth).then_some((start, end));
+    }
+    let near_t = (min_depth - depth_a) / delta;
+    if delta > 0.0 {
+        start = start.max(near_t);
+    } else {
+        end = end.min(near_t);
+    }
+    if max_depth.is_finite() {
+        let far_t = (max_depth - depth_a) / delta;
+        if delta > 0.0 {
+            end = end.min(far_t);
+        } else {
+            start = start.max(far_t);
+        }
+    }
+    if start > end || end < 0.0 || start > 1.0 {
+        return None;
+    }
+    start = start.max(0.0);
+    end = end.min(1.0);
+    (start <= end).then_some((start, end))
+}
+
+fn projected_source_direction_pixels(
+    source_to_view: Mat4,
+    source_point: Vec3,
+    source_direction: Vec3,
+    projection: Mat4,
+    viewport: UVec2,
+    perspective: bool,
+) -> Option<Vec2> {
+    let view_point = source_to_view.transform_point3(source_point);
+    let view_direction = source_to_view.transform_vector3(source_direction);
+    if !view_point.is_finite() || !view_direction.is_finite() {
+        return None;
+    }
+    let focal = Vec2::new(
+        viewport.x as f32 * projection.x_axis.x.abs() * 0.5,
+        viewport.y as f32 * projection.y_axis.y.abs() * 0.5,
+    );
+    let derivative = if perspective {
+        let depth = (-view_point.z).max(RADIAL_COVERAGE_MIN_PROJECTIVE_DEPTH);
+        let depth_derivative = -view_direction.z;
+        let depth_squared = depth * depth;
+        Vec2::new(
+            focal.x * (view_direction.x * depth - view_point.x * depth_derivative) / depth_squared,
+            focal.y * (view_direction.y * depth - view_point.y * depth_derivative) / depth_squared,
+        )
+    } else {
+        Vec2::new(focal.x * view_direction.x, focal.y * view_direction.y)
+    };
+    derivative.is_finite().then_some(derivative)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn radial_region_view_submission(
+    handle: GaussianAssetHandle,
+    source_identity: u64,
+    instance: NodeHandle,
+    presentation: GaussianPresentationPlan,
+    bounds: GaussianStreamBounds,
+    source_to_world: Mat4,
+    camera: &RenderCamera,
+    viewport: UVec2,
+    evidence_index: u32,
+) -> Option<GaussianRadialRegionViewSubmission> {
+    let GaussianPresentationPlan::RadialReveal(reveal) = presentation else {
+        return None;
+    };
+    if reveal.flags & GAUSSIAN_RADIAL_FLAG_DELAYED_DUAL_WAVE == 0
+        || !reveal.center_source.is_finite()
+        || !reveal.end_radius.is_finite()
+        || reveal.end_radius <= 0.0
+        || viewport.x == 0
+        || viewport.y == 0
+    {
+        return None;
+    }
+    let min = Vec3::from_array(bounds.min());
+    let max = Vec3::from_array(bounds.max());
+    let corners = [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+    ];
+    let source_to_view = camera.view_matrix * source_to_world;
+    if !source_to_view.is_finite() {
+        return None;
+    }
+    let projection = camera.unjittered_projection;
+    let perspective = projection.w_axis.w.abs() <= f32::EPSILON;
+    let min_depth = camera.near.max(RADIAL_COVERAGE_MIN_PROJECTIVE_DEPTH);
+    let max_depth = if perspective {
+        f32::INFINITY
+    } else {
+        camera.far.max(min_depth)
+    };
+    let mut clipped_source = [Vec3::ZERO; 32];
+    let mut clipped_count = 0_usize;
+    let mut near_or_far_clipped = false;
+    let mut append = |point: Vec3| {
+        if clipped_count < clipped_source.len() && point.is_finite() {
+            clipped_source[clipped_count] = point;
+            clipped_count += 1;
+        }
+    };
+    for corner in corners {
+        let depth = -source_to_view.transform_point3(corner).z;
+        if depth >= min_depth && depth <= max_depth {
+            append(corner);
+        } else {
+            near_or_far_clipped = true;
+        }
+    }
+    for (a, b) in RADIAL_COVERAGE_EDGES {
+        let source_a = corners[a];
+        let source_b = corners[b];
+        let depth_a = -source_to_view.transform_point3(source_a).z;
+        let depth_b = -source_to_view.transform_point3(source_b).z;
+        let Some((start, end)) = clip_view_depth_segment(depth_a, depth_b, min_depth, max_depth)
+        else {
+            continue;
+        };
+        if start > 0.0 || end < 1.0 {
+            near_or_far_clipped = true;
+        }
+        append(source_a.lerp(source_b, start));
+        append(source_a.lerp(source_b, end));
+    }
+    if clipped_count == 0 {
+        return None;
+    }
+
+    let mut raw_min = Vec2::splat(f32::INFINITY);
+    let mut raw_max = Vec2::splat(f32::NEG_INFINITY);
+    let mut visible_source_sum = Vec3::ZERO;
+    let mut visible_source_count = 0_u32;
+    let mut all_source_sum = Vec3::ZERO;
+    for source_point in clipped_source.iter().copied().take(clipped_count) {
+        let clip = projection * source_to_view.transform_point3(source_point).extend(1.0);
+        if !clip.is_finite() || clip.w.abs() <= f32::EPSILON {
+            continue;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !ndc.is_finite() {
+            continue;
+        }
+        let pixel = Vec2::new(
+            (ndc.x * 0.5 + 0.5) * viewport.x as f32,
+            (0.5 - ndc.y * 0.5) * viewport.y as f32,
+        );
+        raw_min = raw_min.min(pixel);
+        raw_max = raw_max.max(pixel);
+        all_source_sum += source_point;
+        if (-1.0..=1.0).contains(&ndc.x) && (-1.0..=1.0).contains(&ndc.y) {
+            visible_source_sum += source_point;
+            visible_source_count = visible_source_count.saturating_add(1);
+        }
+    }
+    if !raw_min.is_finite() || !raw_max.is_finite() {
+        return None;
+    }
+    let viewport_max = Vec2::new(viewport.x as f32, viewport.y as f32);
+    let rect_min = raw_min.clamp(Vec2::ZERO, viewport_max);
+    let rect_max = raw_max.clamp(Vec2::ZERO, viewport_max);
+    let rect_size = (rect_max - rect_min).max(Vec2::ZERO);
+    if !rect_size.is_finite() || rect_size.x <= 0.0 || rect_size.y <= 0.0 {
+        return None;
+    }
+    let side_clipped = raw_min != rect_min || raw_max != rect_max;
+    let representative = if visible_source_count != 0 {
+        visible_source_sum / visible_source_count as f32
+    } else {
+        all_source_sum / clipped_count as f32
+    };
+    if !representative.is_finite() {
+        return None;
+    }
+    let radial = (representative - reveal.center_source).normalize_or_zero();
+    let radial_pixels = projected_source_direction_pixels(
+        source_to_view,
+        representative,
+        radial,
+        projection,
+        viewport,
+        perspective,
+    )
+    .map_or(0.0, Vec2::length);
+    let mut jacobian_frobenius_squared = 0.0_f32;
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        let derivative = projected_source_direction_pixels(
+            source_to_view,
+            representative,
+            axis,
+            projection,
+            viewport,
+            perspective,
+        )?;
+        jacobian_frobenius_squared += derivative.length_squared();
+    }
+    let isotropic_pixels = (jacobian_frobenius_squared / 3.0).sqrt();
+    let radial_pixels_per_source_unit = radial_pixels.max(isotropic_pixels * 0.25);
+    if !radial_pixels_per_source_unit.is_finite() || radial_pixels_per_source_unit <= 0.0 {
+        return None;
+    }
+    let nearest = Vec3::new(
+        reveal.center_source.x.clamp(min.x, max.x),
+        reveal.center_source.y.clamp(min.y, max.y),
+        reveal.center_source.z.clamp(min.z, max.z),
+    );
+    let radial_min = (nearest - reveal.center_source).length();
+    let radial_max = corners.into_iter().fold(0.0_f32, |distance, corner| {
+        distance.max((corner - reveal.center_source).length())
+    });
+    if !radial_min.is_finite() || !radial_max.is_finite() || radial_max < radial_min {
+        return None;
+    }
+    Some(GaussianRadialRegionViewSubmission {
+        handle,
+        source_identity,
+        instance,
+        presentation_identity: radial_presentation_identity(reveal),
+        end_radius: reveal.end_radius,
+        viewport: viewport.to_array(),
+        perspective,
+        rect_min: rect_min.to_array(),
+        rect_max: rect_max.to_array(),
+        radial_min,
+        radial_max,
+        radial_pixels_per_source_unit,
+        confidence: if near_or_far_clipped || side_clipped || radial == Vec3::ZERO {
+            GaussianRadialViewCoverageConfidence::Conservative
+        } else {
+            GaussianRadialViewCoverageConfidence::High
+        },
+        evidence_index,
+    })
 }
 
 struct MythStreamRegionVisibility {
@@ -2634,8 +2926,10 @@ struct GaussianRadialRevealPlan {
     center_source: Vec3,
     up_source: Vec3,
     dot_radius: f32,
+    end_radius: f32,
     restore_radius: f32,
     band_width: f32,
+    shape_band_width: f32,
     lift_height: f32,
     dot_parameter: f32,
     oscillation: f32,
@@ -4050,6 +4344,27 @@ struct GaussianStreamingSourceSubmission {
     region_count: u32,
 }
 
+/// Frame-owned projected support for one potentially drawn radial Region.
+/// The successful submission boundary filters it through `evidence_index`
+/// before publishing the low-cardinality instance aggregate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GaussianRadialRegionViewSubmission {
+    handle: GaussianAssetHandle,
+    source_identity: u64,
+    instance: NodeHandle,
+    presentation_identity: u64,
+    end_radius: f32,
+    viewport: [u32; 2],
+    perspective: bool,
+    rect_min: [f32; 2],
+    rect_max: [f32; 2],
+    radial_min: f32,
+    radial_max: f32,
+    radial_pixels_per_source_unit: f32,
+    confidence: GaussianRadialViewCoverageConfidence,
+    evidence_index: u32,
+}
+
 #[cfg(feature = "3dgs-sog")]
 fn assign_presentation_source_region_ranges(
     sources: &mut [GaussianStreamingSourceSubmission],
@@ -4085,8 +4400,10 @@ pub(crate) struct GaussianPresentationSubmission {
     submitted_frame: u64,
     scene_id: u32,
     camera_id: u128,
+    camera_cut: bool,
     sources: Arc<[GaussianStreamingSourceSubmission]>,
     regions: Arc<[GaussianStreamingRegionSubmission]>,
+    radial_view_regions: Arc<[GaussianRadialRegionViewSubmission]>,
     #[cfg(feature = "3dgs-sog")]
     streamed_instances: Arc<[GaussianStreamedInstanceSubmission]>,
     #[cfg(feature = "3dgs-sog")]
@@ -4100,8 +4417,10 @@ impl GaussianPresentationSubmission {
             submitted_frame,
             scene_id,
             camera_id,
+            camera_cut: false,
             sources: Arc::default(),
             regions: Arc::default(),
+            radial_view_regions: Arc::default(),
             #[cfg(feature = "3dgs-sog")]
             streamed_instances: Arc::default(),
             #[cfg(feature = "3dgs-sog")]
@@ -4135,6 +4454,163 @@ impl GaussianPresentationSubmission {
             replay_index: 0,
             replay_region_index: 0,
         }
+    }
+}
+
+#[derive(Debug)]
+struct GaussianRadialViewCoverageAccumulator {
+    handle: GaussianAssetHandle,
+    source_identity: u64,
+    instance: NodeHandle,
+    presentation_identity: u64,
+    end_radius: f32,
+    viewport: [u32; 2],
+    perspective: bool,
+    rect_min: Vec2,
+    rect_max: Vec2,
+    summed_rect_area: f64,
+    radial_min: f32,
+    radial_max: f32,
+    weighted_log_pixels_per_source_unit: f64,
+    selected_splat_weight: f64,
+    contributing_region_instances: u32,
+    confidence: GaussianRadialViewCoverageConfidence,
+}
+
+impl GaussianRadialViewCoverageAccumulator {
+    fn matches(&self, region: GaussianRadialRegionViewSubmission) -> bool {
+        self.handle == region.handle
+            && self.source_identity == region.source_identity
+            && self.instance == region.instance
+            && self.presentation_identity == region.presentation_identity
+            && self.viewport == region.viewport
+            && self.perspective == region.perspective
+    }
+
+    fn observe(&mut self, region: GaussianRadialRegionViewSubmission, selected_splats: u64) {
+        let rect_min = Vec2::from_array(region.rect_min);
+        let rect_max = Vec2::from_array(region.rect_max);
+        let rect_size = (rect_max - rect_min).max(Vec2::ZERO);
+        let rect_area = f64::from(rect_size.x) * f64::from(rect_size.y);
+        let weight = selected_splats.max(1) as f64;
+        self.rect_min = self.rect_min.min(rect_min);
+        self.rect_max = self.rect_max.max(rect_max);
+        self.summed_rect_area += rect_area;
+        self.radial_min = self.radial_min.min(region.radial_min);
+        self.radial_max = self.radial_max.max(region.radial_max);
+        self.weighted_log_pixels_per_source_unit +=
+            f64::from(region.radial_pixels_per_source_unit).ln() * weight;
+        self.selected_splat_weight += weight;
+        self.contributing_region_instances = self.contributing_region_instances.saturating_add(1);
+        self.confidence = self.confidence.min(region.confidence);
+    }
+
+    fn finish(self) -> Option<GaussianRadialViewCoverage> {
+        let union_size = (self.rect_max - self.rect_min).max(Vec2::ZERO);
+        let viewport_area = f64::from(self.viewport[0]) * f64::from(self.viewport[1]);
+        let projected_area = self
+            .summed_rect_area
+            .min(f64::from(union_size.x) * f64::from(union_size.y))
+            .min(viewport_area);
+        let radial_span = self.radial_max - self.radial_min;
+        let radial_pixels_per_source_unit =
+            (self.weighted_log_pixels_per_source_unit / self.selected_splat_weight).exp();
+        if !projected_area.is_finite()
+            || projected_area <= 0.0
+            || !radial_span.is_finite()
+            || radial_span <= 0.0
+            || !radial_pixels_per_source_unit.is_finite()
+            || radial_pixels_per_source_unit <= 0.0
+        {
+            return None;
+        }
+        let confidence = if self.contributing_region_instances < 2 {
+            GaussianRadialViewCoverageConfidence::Low
+        } else {
+            self.confidence
+        };
+        Some(GaussianRadialViewCoverage {
+            handle: self.handle,
+            source_identity: self.source_identity,
+            instance: self.instance,
+            presentation_identity: self.presentation_identity,
+            end_radius: self.end_radius,
+            viewport: self.viewport,
+            perspective: self.perspective,
+            projected_area_physical_pixels: projected_area as f32,
+            visible_radial_span: radial_span,
+            radial_pixels_per_source_unit: radial_pixels_per_source_unit as f32,
+            contributing_region_instances: self.contributing_region_instances,
+            confidence,
+        })
+    }
+}
+
+fn radial_view_coverage_stats(
+    submission: &GaussianPresentationSubmission,
+    executed_selected_splats: &[u64],
+) -> GaussianRadialViewCoverageStats {
+    let mut accumulators: Vec<GaussianRadialViewCoverageAccumulator> = Vec::new();
+    for region in submission.radial_view_regions.iter().copied() {
+        let selected_splats = submission
+            .evidence
+            .precomputed_selected_splats
+            .get(region.evidence_index as usize)
+            .copied()
+            .unwrap_or_default()
+            .saturating_add(
+                executed_selected_splats
+                    .get(region.evidence_index as usize)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+        if selected_splats == 0 {
+            continue;
+        }
+        if let Some(accumulator) = accumulators
+            .iter_mut()
+            .find(|accumulator| accumulator.matches(region))
+        {
+            accumulator.observe(region, selected_splats);
+            continue;
+        }
+        let rect_min = Vec2::from_array(region.rect_min);
+        let rect_max = Vec2::from_array(region.rect_max);
+        let rect_size = (rect_max - rect_min).max(Vec2::ZERO);
+        let rect_area = f64::from(rect_size.x) * f64::from(rect_size.y);
+        let weight = selected_splats as f64;
+        accumulators.push(GaussianRadialViewCoverageAccumulator {
+            handle: region.handle,
+            source_identity: region.source_identity,
+            instance: region.instance,
+            presentation_identity: region.presentation_identity,
+            end_radius: region.end_radius,
+            viewport: region.viewport,
+            perspective: region.perspective,
+            rect_min,
+            rect_max,
+            summed_rect_area: rect_area,
+            radial_min: region.radial_min,
+            radial_max: region.radial_max,
+            weighted_log_pixels_per_source_unit: f64::from(region.radial_pixels_per_source_unit)
+                .ln()
+                * weight,
+            selected_splat_weight: weight,
+            contributing_region_instances: 1,
+            confidence: region.confidence,
+        });
+    }
+    GaussianRadialViewCoverageStats {
+        submitted_frame: submission.submitted_frame,
+        scene_id: submission.scene_id,
+        camera_id: submission.camera_id,
+        camera_cut: submission.camera_cut,
+        views: Arc::new(
+            accumulators
+                .into_iter()
+                .filter_map(GaussianRadialViewCoverageAccumulator::finish)
+                .collect(),
+        ),
     }
 }
 
@@ -4320,11 +4796,11 @@ impl GaussianPickSample {
         };
         if let Some(error) = self.inner.frame.preflight_error {
             slot.encoded = false;
-            self.publish(Err(error), Some(slot));
+            self.publish(Box::new(Err(error)), Some(slot));
             return;
         }
         if !slot.encoded {
-            self.publish(Ok(None), Some(slot));
+            self.publish(Box::new(Ok(None)), Some(slot));
             return;
         }
 
@@ -4376,7 +4852,7 @@ impl GaussianPickSample {
 
     fn publish(
         &self,
-        result: Result<Option<GaussianRawVisualHit>, VisualPickError>,
+        result: Box<Result<Option<GaussianRawVisualHit>, VisualPickError>>,
         slot: Option<GaussianPickReadbackSlot>,
     ) {
         let mut state = self.inner.state.lock();
@@ -4384,10 +4860,9 @@ impl GaussianPickSample {
             state.requests.get(&self.inner.request.id),
             Some(GaussianPickLifecycle::InFlight)
         ) {
-            state.requests.insert(
-                self.inner.request.id,
-                GaussianPickLifecycle::Ready(Box::new(result)),
-            );
+            state
+                .requests
+                .insert(self.inner.request.id, GaussianPickLifecycle::Ready(result));
         }
         if let Some(slot) = slot {
             state.available.push(slot);
@@ -4452,6 +4927,7 @@ fn resolve_gaussian_pick(
 struct GaussianSubmittedWorksetState {
     stats: GaussianWorksetStats,
     presentation_stats: GaussianStreamingPresentationStats,
+    radial_view_coverage_stats: GaussianRadialViewCoverageStats,
     presentation_timelines:
         FxHashMap<GaussianPresentationTimelineKey, GaussianPresentationTimelineState>,
     #[cfg(feature = "3dgs-sog")]
@@ -4514,6 +4990,7 @@ struct GaussianStreamingSourceAccumulator {
     cpu_ready_region_instances: u32,
     gpu_resident_region_instances: u32,
     draw_submitted_region_instances: u32,
+    recovering_region_instances: u32,
     submitted_selected_splats: u64,
     first_draw_submitted_frame: Option<u64>,
     lod_settled: bool,
@@ -4525,6 +5002,7 @@ impl Default for GaussianStreamingSourceAccumulator {
             cpu_ready_region_instances: 0,
             gpu_resident_region_instances: 0,
             draw_submitted_region_instances: 0,
+            recovering_region_instances: 0,
             submitted_selected_splats: 0,
             first_draw_submitted_frame: None,
             lod_settled: true,
@@ -5083,6 +5561,9 @@ fn commit_dense_mgs_regions(
             aggregate.draw_submitted_region_instances = aggregate
                 .draw_submitted_region_instances
                 .saturating_add(u32::from(draw_submitted));
+            aggregate.recovering_region_instances = aggregate
+                .recovering_region_instances
+                .saturating_add(u32::from(recovering));
             aggregate.submitted_selected_splats = aggregate
                 .submitted_selected_splats
                 .saturating_add(submitted_selected_splats);
@@ -5143,6 +5624,7 @@ fn build_streaming_source_stats(
             cpu_ready_region_instances: aggregate.cpu_ready_region_instances,
             gpu_resident_region_instances: aggregate.gpu_resident_region_instances,
             draw_submitted_region_instances: aggregate.draw_submitted_region_instances,
+            recovering_region_instances: aggregate.recovering_region_instances,
             submitted_selected_splats: aggregate.submitted_selected_splats,
             first_draw_submitted_frame: aggregate.first_draw_submitted_frame,
             lod_settled: source.region_count != 0 && aggregate.lod_settled,
@@ -5594,8 +6076,13 @@ impl GaussianWorksetCommitHandle {
             .collect::<Vec<_>>();
         let evidence = (submission.evidence.execution_region_count != 0)
             .then(|| submission.evidence.submitted_selected_splats.lock());
+        let radial_view_coverage_stats = radial_view_coverage_stats(
+            submission,
+            evidence.as_deref().map(Vec::as_slice).unwrap_or_default(),
+        );
         let mut logical = (!submission.regions.is_empty()).then(|| self.mgs_instances.lock());
         let mut state = self.state.lock();
+        state.radial_view_coverage_stats = radial_view_coverage_stats;
         #[cfg(feature = "3dgs-sog")]
         let can_replay_committed_presentation = state
             .streamed_presentation_replay
@@ -5895,6 +6382,9 @@ impl GaussianWorksetCommitHandle {
             source_accumulator.draw_submitted_region_instances = source_accumulator
                 .draw_submitted_region_instances
                 .saturating_add(u32::from(region_stats.draw_submitted));
+            source_accumulator.recovering_region_instances = source_accumulator
+                .recovering_region_instances
+                .saturating_add(u32::from(region_stats.recovering));
             source_accumulator.submitted_selected_splats = source_accumulator
                 .submitted_selected_splats
                 .saturating_add(region_stats.submitted_selected_splats);
@@ -5938,6 +6428,7 @@ impl GaussianWorksetCommitHandle {
                 cpu_ready_region_instances: aggregate.cpu_ready_region_instances,
                 gpu_resident_region_instances: aggregate.gpu_resident_region_instances,
                 draw_submitted_region_instances: aggregate.draw_submitted_region_instances,
+                recovering_region_instances: aggregate.recovering_region_instances,
                 submitted_selected_splats: aggregate.submitted_selected_splats,
                 first_draw_submitted_frame: aggregate.first_draw_submitted_frame,
                 lod_settled: source.region_count != 0 && aggregate.lod_settled,
@@ -7020,7 +7511,7 @@ impl GaussianVisualPicker {
                 coverage: VisualPickCoverage::GAUSSIAN,
             }));
         };
-        validate_gaussian_pick(raw, scene, assets)?;
+        validate_gaussian_pick(&raw, scene, assets)?;
         Ok(VisualPickStatus::Ready(VisualPickResult {
             hit: Some(raw.hit),
             coverage: VisualPickCoverage::GAUSSIAN,
@@ -7038,7 +7529,7 @@ fn unproject_pick_point(inverse_view_projection: Mat4, ndc: Vec2, depth: f32) ->
 }
 
 fn validate_gaussian_pick(
-    raw: GaussianRawVisualHit,
+    raw: &GaussianRawVisualHit,
     scene: &Scene,
     assets: &AssetServer,
 ) -> Result<(), VisualPickError> {
@@ -7171,8 +7662,10 @@ fn gaussian_presentation_plan(
                 center_source,
                 up_source,
                 dot_radius: reveal.radius(),
+                end_radius: reveal.end_radius(),
                 restore_radius,
-                band_width: reveal.band_width(),
+                band_width: reveal.visual_band_width(),
+                shape_band_width: reveal.shape_band_width(),
                 lift_height: reveal.lift_height(),
                 dot_parameter,
                 oscillation: reveal.oscillation(),
@@ -8057,6 +8550,7 @@ impl GaussianSplattingFeature {
         let mut presentation_source_indices = FxHashMap::default();
         let mut presentation_region_buckets: Vec<Vec<GaussianStreamingRegionSubmission>> =
             Vec::new();
+        let mut presentation_radial_view_regions = Vec::new();
         #[cfg(feature = "3dgs-sog")]
         let mut presentation_streamed_instances = Vec::new();
         #[cfg(feature = "3dgs-sog")]
@@ -8184,6 +8678,26 @@ impl GaussianSplattingFeature {
                         } else {
                             u32::MAX
                         };
+                        if visible
+                            && gpu_resident
+                            && let Some(bounds) = snapshot
+                                .manifest()
+                                .representation(*representation)
+                                .map(GaussianRepresentation::bounds)
+                            && let Some(coverage) = radial_region_view_submission(
+                                frame_asset.handle,
+                                snapshot.source_identity(),
+                                pending.node_handle,
+                                pending.presentation,
+                                bounds,
+                                pending.source_to_world,
+                                camera,
+                                viewport,
+                                evidence_index,
+                            )
+                        {
+                            presentation_radial_view_regions.push(coverage);
+                        }
                         append_myth_stream_reference_representation(
                             &snapshot,
                             *representation,
@@ -8326,6 +8840,27 @@ impl GaussianSplattingFeature {
                         } else {
                             u32::MAX
                         };
+
+                        if active_visible
+                            && let Some(active) = presented_active
+                            && let Some(bounds) = snapshot
+                                .manifest()
+                                .representation(active.representation)
+                                .map(GaussianRepresentation::bounds)
+                            && let Some(coverage) = radial_region_view_submission(
+                                frame_asset.handle,
+                                snapshot.source_identity(),
+                                pending.node_handle,
+                                pending.presentation,
+                                bounds,
+                                pending.source_to_world,
+                                camera,
+                                viewport,
+                                evidence_index,
+                            )
+                        {
+                            presentation_radial_view_regions.push(coverage);
+                        }
 
                         let reference_representation = active
                             .map(|active| active.representation)
@@ -9202,8 +9737,10 @@ impl GaussianSplattingFeature {
             submitted_frame: frame_epoch,
             scene_id: scene.scene_id,
             camera_id: camera.camera_id,
+            camera_cut: camera.camera_cut != 0,
             sources: presentation_sources.into(),
             regions: presentation_regions.into(),
+            radial_view_regions: presentation_radial_view_regions.into(),
             #[cfg(feature = "3dgs-sog")]
             streamed_instances: presentation_streamed_instances.into(),
             #[cfg(feature = "3dgs-sog")]
@@ -9937,6 +10474,14 @@ impl GaussianSplattingFeature {
     #[must_use]
     pub(crate) fn presentation_stats(&self) -> GaussianStreamingPresentationStats {
         self.submitted_worksets.lock().presentation_stats.clone()
+    }
+
+    #[must_use]
+    pub(crate) fn radial_view_coverage_stats(&self) -> GaussianRadialViewCoverageStats {
+        self.submitted_worksets
+            .lock()
+            .radial_view_coverage_stats
+            .clone()
     }
 
     #[cfg(feature = "rdg_bench_support")]
@@ -11012,11 +11557,12 @@ impl GaussianComputeResources {
             reveal_up_band_width,
             reveal_tint_strength,
             reveal_shape,
+            reveal_band_widths,
             reveal_extra,
         ) = match plan.presentation {
-            GaussianPresentationPlan::None => {
-                (0, 0.0, [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4])
-            }
+            GaussianPresentationPlan::None => (
+                0, 0.0, [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4],
+            ),
             GaussianPresentationPlan::RadialReveal(reveal) => (
                 reveal.flags,
                 reveal.effect_phase,
@@ -11044,6 +11590,7 @@ impl GaussianComputeResources {
                     reveal.oscillation,
                     reveal.band_width,
                 ],
+                [reveal.shape_band_width, 0.0, 0.0, 0.0],
                 [
                     reveal.lift_tint_linear.x,
                     reveal.lift_tint_linear.y,
@@ -11078,6 +11625,7 @@ impl GaussianComputeResources {
                     reveal.end_radius,
                     reveal.progress,
                 ],
+                [0.0; 4],
                 [
                     reveal.land_tint_linear.x,
                     reveal.land_tint_linear.y,
@@ -11103,6 +11651,7 @@ impl GaussianComputeResources {
             reveal_up_band_width,
             reveal_tint_strength,
             reveal_shape,
+            reveal_band_widths,
             reveal_extra,
             model_matrix: plan.source_to_world,
             model_inv_matrix: source_to_world.inverse().to_cols_array(),
@@ -13867,6 +14416,8 @@ mod tests {
         let mut reveal =
             myth_scene::GaussianRadialReveal::delayed_dual_wave(Vec3::ZERO, 25.0).unwrap();
         reveal.set_progress(0.5).unwrap();
+        reveal.set_visual_band_width(2.0).unwrap();
+        reveal.set_shape_band_width(3.0).unwrap();
         let presentation = gaussian_presentation_plan(
             GaussianPresentation::new(GaussianReveal::Radial(reveal)),
             Mat4::IDENTITY,
@@ -13878,6 +14429,9 @@ mod tests {
         assert_eq!(plan.dot_radius.to_bits(), 20.0_f32.to_bits());
         assert_eq!(plan.restore_radius.to_bits(), 5.0_f32.to_bits());
         assert_eq!(plan.effect_phase.to_bits(), 4.0_f32.to_bits());
+        assert_eq!(plan.end_radius.to_bits(), 25.0_f32.to_bits());
+        assert_eq!(plan.band_width.to_bits(), 2.0_f32.to_bits());
+        assert_eq!(plan.shape_band_width.to_bits(), 3.0_f32.to_bits());
         assert_eq!(plan.dot_parameter.to_bits(), reveal.dot_size().to_bits());
         assert_eq!(plan.dot_tint_linear, reveal.dot_tint());
         assert_eq!(plan.lift_tint_linear, reveal.lift_tint());
@@ -13888,6 +14442,94 @@ mod tests {
                 | GAUSSIAN_RADIAL_FLAG_CLAMP_DOTS_TO_SOURCE
                 | GAUSSIAN_RADIAL_FLAG_ADDITIVE_TINT
                 | GAUSSIAN_RADIAL_FLAG_RESTORE_ACTIVE
+        );
+    }
+
+    #[test]
+    fn radial_view_coverage_handles_projection_near_clip_and_nonuniform_transform() {
+        let mut reveal =
+            myth_scene::GaussianRadialReveal::delayed_dual_wave(Vec3::ZERO, 50.0).unwrap();
+        reveal.set_progress(6.0 / 7.0).unwrap();
+        let presentation = gaussian_presentation_plan(
+            GaussianPresentation::new(GaussianReveal::Radial(reveal)),
+            Mat4::IDENTITY,
+        );
+        let handle = GaussianAssetHandle::default();
+        let instance = NodeHandle::from(slotmap::KeyData::from_ffi(1));
+        let viewport = UVec2::new(1000, 1000);
+        let bounds_at = |depth: f32| {
+            GaussianStreamBounds::new([-1.0, -1.0, -depth - 1.0], [1.0, 1.0, -depth + 1.0]).unwrap()
+        };
+        let coverage = |camera: &RenderCamera, bounds, transform| {
+            radial_region_view_submission(
+                handle,
+                7,
+                instance,
+                presentation,
+                bounds,
+                transform,
+                camera,
+                viewport,
+                0,
+            )
+            .unwrap()
+        };
+
+        let mut perspective = myth_scene::Camera::new_perspective(45.0, 1.0, 0.1);
+        perspective.update_view_projection(&glam::Affine3A::IDENTITY);
+        let perspective = perspective.extract_render_camera();
+        let near = coverage(&perspective, bounds_at(10.0), Mat4::IDENTITY);
+        let far = coverage(&perspective, bounds_at(20.0), Mat4::IDENTITY);
+        assert!(
+            near.radial_pixels_per_source_unit > far.radial_pixels_per_source_unit * 1.7,
+            "perspective source scale must shrink with depth"
+        );
+        let stretched = coverage(
+            &perspective,
+            bounds_at(10.0),
+            Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
+        );
+        assert_ne!(
+            stretched.radial_pixels_per_source_unit.to_bits(),
+            near.radial_pixels_per_source_unit.to_bits(),
+            "the exact source-to-view Jacobian must include nonuniform node scale"
+        );
+
+        let mut orthographic = myth_scene::Camera::new_orthographic(10.0, 1.0, 0.1, 100.0);
+        orthographic.update_view_projection(&glam::Affine3A::IDENTITY);
+        let orthographic = orthographic.extract_render_camera();
+        let ortho_near = coverage(&orthographic, bounds_at(10.0), Mat4::IDENTITY);
+        let ortho_far = coverage(&orthographic, bounds_at(20.0), Mat4::IDENTITY);
+        assert!(
+            (ortho_near.radial_pixels_per_source_unit - ortho_far.radial_pixels_per_source_unit)
+                .abs()
+                <= f32::EPSILON,
+            "orthographic source scale must be independent of depth"
+        );
+
+        let crossing = coverage(
+            &perspective,
+            GaussianStreamBounds::new([-0.2, -0.2, -0.2], [0.2, 0.2, -0.05]).unwrap(),
+            Mat4::IDENTITY,
+        );
+        assert_eq!(
+            crossing.confidence,
+            GaussianRadialViewCoverageConfidence::Conservative
+        );
+        assert!(
+            radial_region_view_submission(
+                handle,
+                7,
+                instance,
+                presentation,
+                GaussianStreamBounds::new([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]).unwrap(),
+                Mat4::IDENTITY,
+                &perspective,
+                viewport,
+                0,
+            )
+            .is_none(),
+            "bounds wholly behind the camera must not publish coverage"
         );
     }
 
@@ -14329,6 +14971,7 @@ mod tests {
                 submitted_frame,
                 scene_id: key.scene_id,
                 camera_id: key.camera_id,
+                camera_cut: false,
                 sources: vec![GaussianStreamingSourceSubmission {
                     handle,
                     source_identity: key.source_identity,
@@ -14367,6 +15010,7 @@ mod tests {
                     streamed_region_index: u32::MAX,
                 }]
                 .into(),
+                radial_view_regions: Arc::default(),
                 #[cfg(feature = "3dgs-sog")]
                 streamed_instances: Arc::default(),
                 #[cfg(feature = "3dgs-sog")]
@@ -14411,6 +15055,8 @@ mod tests {
         assert_eq!(settled.sources()[0].cpu_ready_region_instances(), 1);
         assert_eq!(settled.sources()[0].gpu_resident_region_instances(), 1);
         assert_eq!(settled.sources()[0].draw_submitted_region_instances(), 1);
+        assert_eq!(settled.sources()[0].recovering_region_instances(), 0);
+        assert!(!settled.sources()[0].is_recovering());
         assert!(settled.sources()[0].lod_settled());
         assert_eq!(settled.sources()[0].first_draw_submitted_frame(), Some(211));
         assert_eq!(settled.regions()[0].active(), Some(fine));
@@ -14519,7 +15165,7 @@ mod tests {
 
     #[test]
     fn gaussian_render_settings_match_wgsl_uniform_alignment() {
-        assert_eq!(std::mem::size_of::<GpuRenderSettings>(), 256);
+        assert_eq!(std::mem::size_of::<GpuRenderSettings>(), 272);
         assert_eq!(
             std::mem::offset_of!(GpuRenderSettings, presentation_flags),
             40
@@ -14538,11 +15184,15 @@ mod tests {
             80
         );
         assert_eq!(std::mem::offset_of!(GpuRenderSettings, reveal_shape), 96);
-        assert_eq!(std::mem::offset_of!(GpuRenderSettings, reveal_extra), 112);
-        assert_eq!(std::mem::offset_of!(GpuRenderSettings, model_matrix), 128);
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, reveal_band_widths),
+            112
+        );
+        assert_eq!(std::mem::offset_of!(GpuRenderSettings, reveal_extra), 128);
+        assert_eq!(std::mem::offset_of!(GpuRenderSettings, model_matrix), 144);
         assert_eq!(
             std::mem::offset_of!(GpuRenderSettings, model_inv_matrix),
-            192
+            208
         );
     }
 
@@ -14608,6 +15258,10 @@ mod tests {
             [0.01, 0.6, 15.0, 0.4].map(f32::to_bits)
         );
         assert_eq!(
+            settings.reveal_band_widths.map(f32::to_bits),
+            [0.0_f32; 4].map(f32::to_bits)
+        );
+        assert_eq!(
             settings.reveal_extra.map(f32::to_bits),
             [12.0, 13.0, 14.0, 0.0].map(f32::to_bits)
         );
@@ -14615,6 +15269,8 @@ mod tests {
         let mut reveal =
             myth_scene::GaussianRadialReveal::delayed_dual_wave(Vec3::ZERO, 25.0).unwrap();
         reveal.set_progress(0.5).unwrap();
+        reveal.set_visual_band_width(2.0).unwrap();
+        reveal.set_shape_band_width(3.0).unwrap();
         plan.presentation = gaussian_presentation_plan(
             GaussianPresentation::new(GaussianReveal::Radial(reveal)),
             Mat4::IDENTITY,
@@ -14650,6 +15306,10 @@ mod tests {
                 reveal.band_width(),
             ]
             .map(f32::to_bits)
+        );
+        assert_eq!(
+            settings.reveal_band_widths.map(f32::to_bits),
+            [reveal.shape_band_width(), 0.0, 0.0, 0.0].map(f32::to_bits)
         );
         assert_eq!(
             settings.reveal_extra.map(f32::to_bits),
@@ -15328,8 +15988,10 @@ mod tests {
             submitted_frame: 1,
             scene_id: 3,
             camera_id: 5,
+            camera_cut: false,
             sources: Arc::default(),
             regions: Arc::default(),
+            radial_view_regions: Arc::default(),
             streamed_instances: Arc::default(),
             streamed_region_replays: vec![
                 cached_streamed_region_replay(
@@ -15511,8 +16173,10 @@ mod tests {
             submitted_frame: 1,
             scene_id: 3,
             camera_id: 5,
+            camera_cut: false,
             sources: sources.into(),
             regions: direct.into(),
+            radial_view_regions: Arc::default(),
             streamed_instances: Arc::default(),
             streamed_region_replays: replays.into(),
             evidence: Arc::new(GaussianPresentationAttemptEvidence::default()),
@@ -15591,6 +16255,90 @@ mod tests {
     }
 
     #[test]
+    fn radial_view_coverage_publishes_only_successful_drawn_low_cardinality_aggregates() {
+        let handle = GaussianAssetHandle::default();
+        let instance = NodeHandle::from(slotmap::KeyData::from_ffi(41));
+        let region = |evidence_index, rect_min, rect_max, radial_min, radial_max, scale| {
+            GaussianRadialRegionViewSubmission {
+                handle,
+                source_identity: 43,
+                instance,
+                presentation_identity: 47,
+                end_radius: 50.0,
+                viewport: [1000, 500],
+                perspective: true,
+                rect_min,
+                rect_max,
+                radial_min,
+                radial_max,
+                radial_pixels_per_source_unit: scale,
+                confidence: GaussianRadialViewCoverageConfidence::High,
+                evidence_index,
+            }
+        };
+        let submission = |frame, camera_cut, selected: &[u64]| GaussianPresentationSubmission {
+            submitted_frame: frame,
+            scene_id: 31,
+            camera_id: 37,
+            camera_cut,
+            sources: Arc::default(),
+            regions: Arc::default(),
+            radial_view_regions: vec![
+                region(0, [0.0, 0.0], [100.0, 100.0], 1.0, 2.0, 10.0),
+                region(1, [100.0, 0.0], [200.0, 100.0], 2.0, 4.0, 20.0),
+            ]
+            .into(),
+            #[cfg(feature = "3dgs-sog")]
+            streamed_instances: Arc::default(),
+            #[cfg(feature = "3dgs-sog")]
+            streamed_region_replays: Arc::default(),
+            evidence: mgs_presentation_test_evidence(selected),
+        };
+
+        let feature = GaussianSplattingFeature::new();
+        let unsubmitted = submission(10, false, &[5, 7]);
+        assert!(feature.radial_view_coverage_stats().is_empty());
+
+        let commit = feature.workset_commit_handle();
+        commit.commit_presentation(&submission(11, false, &[5, 0]));
+        let one = feature.radial_view_coverage_stats();
+        assert_eq!(one.submitted_frame(), 11);
+        assert_eq!(one.views().len(), 1);
+        assert_eq!(one.views()[0].contributing_region_instances(), 1);
+        assert_eq!(
+            one.views()[0].confidence(),
+            GaussianRadialViewCoverageConfidence::Low
+        );
+
+        commit.commit_presentation(&submission(12, true, &[5, 7]));
+        let two = feature.radial_view_coverage_stats();
+        assert_eq!(two.submitted_frame(), 12);
+        assert!(two.camera_cut());
+        assert_eq!(two.views().len(), 1);
+        let view = two.views()[0];
+        assert_eq!(view.handle(), handle);
+        assert_eq!(view.source_identity(), 43);
+        assert_eq!(view.instance(), instance);
+        assert_eq!(view.presentation_identity(), 47);
+        assert_eq!(view.viewport(), [1000, 500]);
+        assert_eq!(view.contributing_region_instances(), 2);
+        assert_eq!(view.visible_radial_span().to_bits(), 3.0_f32.to_bits());
+        assert_eq!(
+            view.projected_area_physical_pixels().to_bits(),
+            20_000.0_f32.to_bits()
+        );
+        assert_eq!(
+            view.confidence(),
+            GaussianRadialViewCoverageConfidence::High
+        );
+        assert!(
+            (10.0..20.0).contains(&view.radial_pixels_per_source_unit()),
+            "selected-splat-weighted geometric scale must remain between contributors"
+        );
+        drop(unsubmitted);
+    }
+
+    #[test]
     fn mgs_offscreen_fine_candidate_closes_on_visible_active_without_losing_history() {
         let visible = GaussianStreamBounds::new([-1.0, -1.0, -11.0], [1.0, 1.0, -9.0]).unwrap();
         let behind = GaussianStreamBounds::new([-1.0, -1.0, 9.0], [1.0, 1.0, 11.0]).unwrap();
@@ -15658,6 +16406,7 @@ mod tests {
             submitted_frame: frame,
             scene_id: key.scene_id,
             camera_id: key.camera_id,
+            camera_cut: false,
             sources: vec![GaussianStreamingSourceSubmission {
                 handle,
                 source_identity: key.source_identity,
@@ -15696,6 +16445,7 @@ mod tests {
                 streamed_region_index: u32::MAX,
             }]
             .into(),
+            radial_view_regions: Arc::default(),
             #[cfg(feature = "3dgs-sog")]
             streamed_instances: Arc::default(),
             #[cfg(feature = "3dgs-sog")]
@@ -15719,6 +16469,16 @@ mod tests {
 
         commit.commit_presentation(&submission(131, true));
         let recovery = feature.presentation_stats();
+        assert!(
+            !recovery.regions.is_materialized_for_test(),
+            "a source recovery query must not materialize per-Region telemetry"
+        );
+        assert_eq!(recovery.sources()[0].recovering_region_instances(), 1);
+        assert!(recovery.sources()[0].is_recovering());
+        assert!(
+            !recovery.regions.is_materialized_for_test(),
+            "the allocation-free recovery aggregate must preserve deferred Region telemetry"
+        );
         assert!(recovery.regions()[0].recovering());
         assert!(!recovery.regions()[0].lod_settled());
         assert!(!recovery.sources()[0].lod_settled());
@@ -15782,6 +16542,7 @@ mod tests {
                 submitted_frame: frame,
                 scene_id: key.scene_id,
                 camera_id: key.camera_id,
+                camera_cut: false,
                 sources: vec![GaussianStreamingSourceSubmission {
                     handle,
                     source_identity: key.source_identity,
@@ -15791,6 +16552,7 @@ mod tests {
                 }]
                 .into(),
                 regions: regions.into(),
+                radial_view_regions: Arc::default(),
                 #[cfg(feature = "3dgs-sog")]
                 streamed_instances: Arc::default(),
                 #[cfg(feature = "3dgs-sog")]
@@ -15927,6 +16689,7 @@ mod tests {
             submitted_frame: 83,
             scene_id: mgs_key.scene_id,
             camera_id: mgs_key.camera_id,
+            camera_cut: false,
             sources: vec![
                 GaussianStreamingSourceSubmission {
                     handle,
@@ -15945,6 +16708,7 @@ mod tests {
             ]
             .into(),
             regions: vec![direct].into(),
+            radial_view_regions: Arc::default(),
             streamed_instances: vec![GaussianStreamedInstanceSubmission {
                 key: ssog_key,
                 region_count: 2,
@@ -16022,6 +16786,7 @@ mod tests {
                 submitted_frame: frame,
                 scene_id: key.scene_id,
                 camera_id: key.camera_id,
+                camera_cut: false,
                 sources: vec![GaussianStreamingSourceSubmission {
                     handle,
                     source_identity: key.source_identity,
@@ -16050,6 +16815,7 @@ mod tests {
                     streamed_region_index: 1,
                 }]
                 .into(),
+                radial_view_regions: Arc::default(),
                 streamed_instances: vec![GaussianStreamedInstanceSubmission {
                     key,
                     region_count: 2,
@@ -16164,6 +16930,7 @@ mod tests {
                 submitted_frame: frame,
                 scene_id: key.scene_id,
                 camera_id: key.camera_id,
+                camera_cut: false,
                 sources: vec![GaussianStreamingSourceSubmission {
                     handle,
                     source_identity: key.source_identity,
@@ -16173,6 +16940,7 @@ mod tests {
                 }]
                 .into(),
                 regions: Arc::default(),
+                radial_view_regions: Arc::default(),
                 streamed_instances: vec![GaussianStreamedInstanceSubmission {
                     key,
                     region_count: 2,

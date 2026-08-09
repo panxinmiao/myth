@@ -128,6 +128,11 @@ Container 结构、resource encoding、验证和制作策略由 [Myth Gaussian](
 ```rust
 let mut reveal = GaussianRadialReveal::new(center, end_radius)?;
 reveal.set_progress(progress)?;
+// 兼容 setter 会同时设置两个宽度；高级应用可以只调整可见波带，
+// 而不改变 covariance 恢复时间。
+reveal.set_band_width(1.0)?;
+reveal.set_visual_band_width(1.5)?;
+reveal.set_shape_band_width(0.5)?;
 
 let instance = GaussianInstance::with_lod_constraint(
     cloud,
@@ -140,6 +145,10 @@ scene.set_gaussian_lod_constraint(node, GaussianLodConstraint::Progressive);
 ```
 
 Transport readiness 与 presentation readiness 被有意分离。`AssetServer::myth_gaussian_stream_snapshot()` 描述 immutable source/cache 状态和聚合 demand 工作；`Renderer::gaussian_streaming_presentation_stats()` 描述提交帧实际选择的内容，包括 active、desired 与中间 Representation、CPU/GPU readiness、首次提交绘制和规范化切换 phase。
+
+`GaussianRadialReveal` 将 visual band 与 shape band 分开。Visual band 控制 opacity、lift、tint 与 dot front；shape band 控制 covariance 恢复。原有 `set_band_width()` API 保持兼容，并原子地设置两个宽度。应用因此可以维持屏幕上清晰可见的高光，同时限制每个 splat 从 dot 恢复为 source shape 的时间。
+
+对于 delayed-dual-wave MGS presentation，`Renderer::gaussian_radial_view_coverage_stats()` 会返回最近一次成功提交视图的低基数 snapshot。每个 instance aggregate 都由 source、presentation、camera、submitted frame、物理 viewport 与 projection kind 约束，并报告投影物理像素面积、可见径向跨度、每 source unit 的径向像素数、贡献 Region 数与 confidence。估计基于非空 submitted draw 证据和 active Representation 的作者 bounds，覆盖透视/正交投影、near-plane clipping 与非均匀 instance transform；它既不需要 GPU readback，也不会物化公开的逐 Region telemetry。空间覆盖或 confidence 不足时，调用方应保留 scene-relative fallback。
 
 首次提交绘制是 queue-submission 边界，不代表 GPU 已执行完成或屏幕中必然存在可见像素。应用因此可以提供真实的加载和细化 UI，而不阻塞 renderer。
 
@@ -194,6 +203,7 @@ engine.apply_gaussian_runtime_preset(GaussianRuntimePreset::Balanced);
   source 的请求、decode 与在途 byte 压力。
 - `AssetServer::streamed_sog_snapshot(handle)`：Streamed SOG fetch/decode/cache 状态。
 - `Renderer::gaussian_streaming_presentation_stats()`：已提交的切换状态。
+- `Renderer::gaussian_radial_view_coverage_stats()`：无需 GPU readback 的已提交 delayed-dual-wave 屏幕 coverage。
 
 MGS 与 Streamed SOG 具有独立的 CPU cache 与淘汰语义；它们的预算值不是同一物理 cache 的份额。
 

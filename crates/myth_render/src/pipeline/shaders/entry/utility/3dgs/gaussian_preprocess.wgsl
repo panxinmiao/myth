@@ -105,6 +105,9 @@ struct RenderSettings {
     // Radial: lift height, dot parameter, oscillation, band width.
     // Grid: dot size, land duration, end radius, deterministic progress.
     reveal_shape: vec4<f32>,
+    // Radial: covariance/shape restoration width in x. The remaining lanes
+    // are reserved so visual and temporal styling can evolve independently.
+    reveal_band_widths: vec4<f32>,
     reveal_extra: vec4<f32>,
     model_matrix: mat4x4<f32>,
     model_inv_matrix: mat4x4<f32>,
@@ -467,7 +470,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let center = render_settings.reveal_center_radius.xyz;
         let dot_radius = render_settings.reveal_center_radius.w;
         let up = render_settings.reveal_up_band_width.xyz;
-        let band_width = render_settings.reveal_shape.w;
+        let visual_band_width = render_settings.reveal_shape.w;
+        let shape_band_width = render_settings.reveal_band_widths.x;
         let radial_delta = source_position - center;
         let radial_distance_squared = dot(radial_delta, radial_delta);
         let flags = render_settings.presentation_flags;
@@ -495,7 +499,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             return;
         }
         let dot_phase = clamp(
-            (dot_radius - radial_distance) / band_width,
+            (dot_radius - radial_distance) / visual_band_width,
             0.0,
             1.0,
         );
@@ -506,8 +510,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let restore_active = (flags & GS_RADIAL_RESTORE_ACTIVE) != 0u;
             let restore_radius = render_settings.reveal_up_band_width.w;
             let fully_restored = restore_active
-                && radial_distance <= restore_radius - 2.0 * band_width
-                && radial_distance <= dot_radius - band_width;
+                && radial_distance <= restore_radius - 2.0 * shape_band_width
+                && radial_distance <= dot_radius - visual_band_width;
             if fully_restored {
                 // This region is mathematically identical to the source:
                 // opacity/scale/shape are restored and both highlights are
@@ -526,24 +530,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // Match the reference's two-unit shape restoration when the
                     // authored band is one unit, while keeping that transition
                     // proportional for differently scaled scenes.
-                    let restore_width = 2.0 * band_width;
+                    let restore_width = 2.0 * shape_band_width;
                     restore_phase = smoothstep(
                         0.0,
                         1.0,
                         clamp((restore_radius - radial_distance) / restore_width, 0.0, 1.0),
                     );
                     let normalized_lift_distance =
-                        clamp(distance_to_restore / band_width, 0.0, 1.0);
+                        clamp(distance_to_restore / visual_band_width, 0.0, 1.0);
                     if normalized_lift_distance < 1.0 {
                         lift_wave = (1.0 - normalized_lift_distance)
                             * sin(PI * normalized_lift_distance);
                     }
                     // The lift highlight is deliberately asymmetric: it extends
                     // farther into the restored interior than ahead of the wave.
-                    if radial_distance >= restore_radius - 1.5 * band_width
-                        && radial_distance <= restore_radius + 0.5 * band_width {
+                    if radial_distance >= restore_radius - 1.5 * visual_band_width
+                        && radial_distance <= restore_radius + 0.5 * visual_band_width {
                         let normalized_tint_distance = clamp(
-                            distance_to_restore / (1.5 * band_width),
+                            distance_to_restore / (1.5 * visual_band_width),
                             0.0,
                             1.0,
                         );
@@ -556,7 +560,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let oscillation_amplitude = render_settings.reveal_shape.z;
                 if oscillation_amplitude > 0.0
                     && (!restore_active
-                        || radial_distance > restore_radius - 1.5 * band_width) {
+                        || radial_distance > restore_radius - 1.5 * visual_band_width) {
                     let random_phase = reveal_hash(source_position) * TAU;
                     oscillation = oscillation_amplitude
                         * sin(random_phase + render_settings.reveal_phase * 3.0);

@@ -62,7 +62,8 @@ use crate::settings::{
 };
 #[cfg(feature = "3dgs")]
 use crate::settings::{
-    GaussianResidencyStats, GaussianStreamingPresentationStats, GaussianWorksetStats,
+    GaussianRadialViewCoverageStats, GaussianResidencyStats, GaussianStreamingPresentationStats,
+    GaussianWorksetStats,
 };
 #[cfg(feature = "3dgs")]
 use crate::visual_picker::{
@@ -890,6 +891,17 @@ impl Renderer {
         self.context
             .as_ref()
             .map(|state| state.gaussian_splatting_pass.presentation_stats())
+    }
+
+    /// Returns low-cardinality radial coverage for the last successfully
+    /// submitted Gaussian view. Querying this snapshot never expands public
+    /// per-Region telemetry and never performs a GPU readback.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn gaussian_radial_view_coverage_stats(&self) -> Option<GaussianRadialViewCoverageStats> {
+        self.context
+            .as_ref()
+            .map(|state| state.gaussian_splatting_pass.radial_view_coverage_stats())
     }
 
     /// Queues an asynchronous visual pick against a subsequent submitted view.

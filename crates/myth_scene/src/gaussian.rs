@@ -502,6 +502,7 @@ pub struct GaussianRadialReveal {
     progress: f32,
     end_radius: f32,
     band_width: f32,
+    shape_band_width: f32,
     lift_height: f32,
     dot_scale: f32,
     dot_size: f32,
@@ -539,6 +540,7 @@ impl GaussianRadialReveal {
             progress: 0.0,
             end_radius,
             band_width: Self::DEFAULT_BAND_WIDTH,
+            shape_band_width: Self::DEFAULT_BAND_WIDTH,
             lift_height: Self::DEFAULT_LIFT_HEIGHT,
             dot_scale: Self::DEFAULT_DOT_SCALE,
             dot_size: Self::DEFAULT_DOT_SIZE,
@@ -766,10 +768,53 @@ impl GaussianRadialReveal {
         self.band_width
     }
 
+    /// Sets both the visual highlight width and covariance-restoration width.
+    ///
+    /// This preserves the original one-band contract. Applications which
+    /// deliberately decouple screen-visible styling from temporal shape
+    /// restoration can override either width afterwards with
+    /// [`Self::set_visual_band_width`] or [`Self::set_shape_band_width`].
     #[inline]
     pub fn set_band_width(&mut self, band_width: f32) -> Result<(), GaussianRadialRevealError> {
         validate_positive("band_width", band_width)?;
         self.band_width = band_width;
+        self.shape_band_width = band_width;
+        Ok(())
+    }
+
+    /// Source-local width used by the leading opacity, lift, and tint waves.
+    #[inline]
+    #[must_use]
+    pub const fn visual_band_width(&self) -> f32 {
+        self.band_width
+    }
+
+    /// Overrides only the source-local visual highlight width.
+    #[inline]
+    pub fn set_visual_band_width(
+        &mut self,
+        band_width: f32,
+    ) -> Result<(), GaussianRadialRevealError> {
+        validate_positive("visual_band_width", band_width)?;
+        self.band_width = band_width;
+        Ok(())
+    }
+
+    /// Source-local width used to restore Gaussian covariance and scale.
+    #[inline]
+    #[must_use]
+    pub const fn shape_band_width(&self) -> f32 {
+        self.shape_band_width
+    }
+
+    /// Overrides only the source-local covariance-restoration width.
+    #[inline]
+    pub fn set_shape_band_width(
+        &mut self,
+        band_width: f32,
+    ) -> Result<(), GaussianRadialRevealError> {
+        validate_positive("shape_band_width", band_width)?;
+        self.shape_band_width = band_width;
         Ok(())
     }
 
@@ -1522,6 +1567,30 @@ mod tests {
             GaussianRadialReveal::DEFAULT_BAND_WIDTH.to_bits()
         );
         assert_eq!(reveal.tint(), Vec3::ONE);
+    }
+
+    #[test]
+    fn radial_reveal_one_band_api_remains_compatible_with_split_widths() {
+        let mut reveal = GaussianRadialReveal::new(Vec3::ZERO, 25.0).unwrap();
+        reveal.set_band_width(3.0).unwrap();
+        assert_eq!(reveal.band_width().to_bits(), 3.0_f32.to_bits());
+        assert_eq!(reveal.visual_band_width().to_bits(), 3.0_f32.to_bits());
+        assert_eq!(reveal.shape_band_width().to_bits(), 3.0_f32.to_bits());
+
+        reveal.set_visual_band_width(1.5).unwrap();
+        reveal.set_shape_band_width(4.0).unwrap();
+        assert_eq!(reveal.band_width().to_bits(), 1.5_f32.to_bits());
+        assert_eq!(reveal.visual_band_width().to_bits(), 1.5_f32.to_bits());
+        assert_eq!(reveal.shape_band_width().to_bits(), 4.0_f32.to_bits());
+        assert_eq!(
+            reveal.set_shape_band_width(0.0),
+            Err(GaussianRadialRevealError::OutOfRange("shape_band_width"))
+        );
+        assert_eq!(reveal.shape_band_width().to_bits(), 4.0_f32.to_bits());
+
+        reveal.set_band_width(2.0).unwrap();
+        assert_eq!(reveal.visual_band_width().to_bits(), 2.0_f32.to_bits());
+        assert_eq!(reveal.shape_band_width().to_bits(), 2.0_f32.to_bits());
     }
 
     #[test]
