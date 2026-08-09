@@ -119,9 +119,11 @@ Container 结构、resource encoding、验证和制作策略由 [Myth Gaussian](
 
 每个 Gaussian scene instance 拥有自己的 presentation 与 LOD constraint。两个节点可以共享同一物理资产但选择不同逻辑层级；公共 Page 仍只解码、上传和驻留一次。
 
-- `Progressive` 是流式资产的默认值。新出现的内容从最粗作者层级开始，每次原子切换只细化一个已存储层级。
+- `Progressive` 是流式资产的默认值。如果相机期望的完整 closure 已在 CPU 解码并在 GPU 驻留，可以直接将其设为 active；否则冷启动会选择预计误差不超过 `progressive_bootstrap_max_error_pixels` 的最粗已制作层级，而不是无条件从最粗层级开始，随后再通过每次原子切换向 desired 层级细化一个已存储层级。
 - `Adaptive` 直接以相机当前最优层级为目标。
 - `CoarsestOnly` 将独立 selection 固定在最粗作者层级。
+
+对于包含 authored error 的 Region，`projected_error_hysteresis_ratio` 会在 `target_error_pixels` 两侧加入对称死区（默认 10%）。Renderer 会为每个 view、instance 与 Region 独立记住预算前的 camera+hysteresis 层级：只有超过上阈值才细化，只有低于下阈值才降级。随后 scene budget 会生成供 quota、transition 与 demand 使用的权威 desired 层级。因此更紧的预算仍可立即要求降级，而来自静态内容、always-resident Region 或其他实例的瞬时压力不会写入历史；压力移除后的下一次规划会立即恢复时间层级。Instance LOD constraint、LOD selection policy 或配置的 scene splat budget 发生变化时，旧历史会失效一次并执行无状态规划；active 与 target lease 仍可供正常原子切换使用。使用 distance fallback 的 Region 继续采用无状态距离分段选择。
 
 ```rust
 let mut reveal = GaussianRadialReveal::new(center, end_radius)?;
@@ -141,6 +143,8 @@ Transport readiness 与 presentation readiness 被有意分离。`AssetServer::m
 
 首次提交绘制是 queue-submission 边界，不代表 GPU 已执行完成或屏幕中必然存在可见像素。应用因此可以提供真实的加载和细化 UI，而不阻塞 renderer。
 
+Region 短暂离开视锥时会进入有界的 `visibility_grace_frames` 宽限期。在此期间，renderer 会保留该 Region 的 active 与 target lease，使相机快速转回时不必重新冷启动；但 Region 会立即停止绘制，也不会 touch 或刷新 GPU residency。显式隐藏或删除实例仍会立即释放 view 状态；宽限期只适用于临时的相机可见性变化。
+
 ## 配置预算与观察压力
 
 默认 Runtime 预算是起点，而不是资产上限：
@@ -151,6 +155,10 @@ Transport readiness 与 presentation readiness 被有意分离。`AssetServer::m
 | WASM | 2,000,000 | 192 MiB | 16 MiB | 128 MiB | 256 MiB |
 
 GPU 和 CPU cache 是软预算。可见 workset 或必要 bootstrap 可以为保证前进而暂时超出预算；最终逐视图 workset 仍受设备 storage-buffer 与 compute 限制。
+
+在 `PreserveReferenceDensity` 下，workset 会先在每个 Region 的 desired post-LOD population domain 中分配配额，再通过稳定、嵌套的 Page 内采样将配额映射到当前 active Representation。因此，一个 Region 的 active 切换不会移动其他 Region 的 reference interval，也不会重排其已选 source index。提高或降低 workset 上限只会扩展或收缩嵌套样本；更低预算应得到较低但时序稳定的密度，而不是整组样本重新洗牌造成的闪烁。
+
+Native 与 WASM 的默认值仍有意保持差异。WASM 较低的 workset、residency、upload 与 cache 预算可能使可见密度低于 Native，或使细化更晚完成，但两个目标遵循相同的稳定选择契约；浏览器预算较低本身不应再导致更剧烈的时序重排。
 
 MGS transport 与 decode 另有一组由所有活跃 MGS source 共享的硬准入上限：
 
@@ -174,7 +182,7 @@ engine.apply_gaussian_runtime_preset(GaussianRuntimePreset::Balanced);
 
 - `RendererSettings::gaussian_workset`：逐视图 splat 上限。
 - `RendererSettings::gaussian_residency`：持久化 GPU source 与逐帧 upload 预算。
-- `RendererSettings::gaussian_lod`：目标屏幕误差、fallback distance band、镜头后方 penalty 和场景 splat budget。
+- `RendererSettings::gaussian_lod`：目标屏幕误差、fallback distance band、镜头后方 penalty、场景 splat budget、Progressive 冷启动误差上限和可见性宽限期。
 - `AssetServer::set_gaussian_streaming_resource_policy()`：MGS 以及启用时的 Streamed SOG cache/transport 策略。
 
 常用只读 snapshot 包括：

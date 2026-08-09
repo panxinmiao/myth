@@ -119,9 +119,11 @@ Container structure, resource encodings, validation, and authoring policy are do
 
 Every Gaussian scene instance owns its presentation and LOD constraint. Two nodes can share one physical asset while selecting different logical levels; common pages are still decoded, uploaded, and resident only once.
 
-- `Progressive` is the default for a stream. Newly visible content starts at the coarsest authored tier and refines one stored tier per atomic transition.
+- `Progressive` is the default for a stream. If the complete camera-desired closure is already decoded on the CPU and resident on the GPU, it can become active directly. Otherwise a cold start uses the coarsest authored tier whose projected error does not exceed `progressive_bootstrap_max_error_pixels`, rather than unconditionally starting at the coarsest tier, and then refines one stored tier per atomic transition toward the desired tier.
 - `Adaptive` targets the camera-optimal tier directly.
 - `CoarsestOnly` pins the independently selected stream to its coarsest authored tier.
+
+For authored-error Regions, `projected_error_hysteresis_ratio` adds a symmetric dead band around `target_error_pixels` (10% by default). The renderer remembers the pre-budget camera+hysteresis tier independently for every view, instance, and Region: it refines only above the upper threshold and coarsens only below the lower threshold. Scene-budget enforcement then produces the authoritative desired tier for quota, transition, and demand. A tighter budget can therefore force immediate coarsening, while transient pressure from static content, always-resident Regions, or other instances never seeds history and disappears on the next plan after that pressure is removed. Changing the instance LOD constraint, LOD selection policy, or configured scene splat budget invalidates the old history for one stateless plan; active and target leases remain available for the normal atomic transition. Distance-fallback Regions retain their stateless distance-band selection.
 
 ```rust
 let mut reveal = GaussianRadialReveal::new(center, end_radius)?;
@@ -141,6 +143,8 @@ Transport readiness and presentation readiness are deliberately different. `Asse
 
 A first submitted draw is a queue-submission boundary, not proof of GPU completion or visible pixels. This distinction lets applications present honest loading and refinement UI without blocking the renderer.
 
+Brief frustum exits use a bounded `visibility_grace_frames` interval. During that interval the renderer retains the Region's active and target leases so a quick camera reversal need not restart cold bootstrap, but the Region stops drawing immediately and does not touch or refresh GPU residency. Explicitly hidden or removed instances still release their view state immediately; the grace applies only to temporary camera visibility changes.
+
 ## Configure budgets and inspect pressure
 
 Default runtime budgets are starting points rather than asset limits:
@@ -151,6 +155,10 @@ Default runtime budgets are starting points rather than asset limits:
 | WASM | 2,000,000 | 192 MiB | 16 MiB | 128 MiB | 256 MiB |
 
 The GPU and CPU-cache values are soft budgets. A visible workset or required bootstrap may temporarily exceed one to preserve forward progress; device storage-buffer and compute limits still cap the final per-view workset.
+
+Under `PreserveReferenceDensity`, the workset first assigns each Region a quota in its desired post-LOD population domain, then maps that quota onto the currently active Representation with stable nested page-local sampling. An active transition in one Region therefore does not move the reference intervals or reshuffle the selected source indices of other Regions. Increasing or decreasing a workset cap grows or shrinks nested samples; a lower budget should produce a lower but temporally stable density instead of full-sample shimmer.
+
+The Native and WASM defaults intentionally remain different. WASM's lower workset, residency, upload, and cache budgets can reduce visible density or delay refinement relative to Native, but both targets use the same stable-selection contract; the lower browser budget should not itself cause stronger temporal reshuffling.
 
 MGS transport and decode work has a separate hard admission gate shared by all
 active MGS sources:
@@ -176,7 +184,7 @@ Then override only what the application needs:
 
 - `RendererSettings::gaussian_workset`: per-view splat limit.
 - `RendererSettings::gaussian_residency`: persistent GPU-source and per-frame upload budgets.
-- `RendererSettings::gaussian_lod`: target screen-space error, fallback distance bands, behind-camera penalty, and scene splat budget.
+- `RendererSettings::gaussian_lod`: target screen-space error, fallback distance bands, behind-camera penalty, scene splat budget, progressive-bootstrap error ceiling, and visibility grace.
 - `AssetServer::set_gaussian_streaming_resource_policy()`: MGS and, when enabled, Streamed SOG cache/transport policy.
 
 Useful read-only snapshots include:

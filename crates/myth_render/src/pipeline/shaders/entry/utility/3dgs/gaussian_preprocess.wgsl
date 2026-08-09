@@ -114,7 +114,7 @@ struct PageDispatch {
     source_start: u32,
     source_count: u32,
     selected_count: u32,
-    _pad: u32,
+    sampling_stride: u32,
 };
 
 @group(1) @binding(0)
@@ -151,9 +151,16 @@ fn selected_source_index(ordinal: u32) -> u32 {
         return ordinal;
     }
 
-    // Exact inverse of the historical prefix predicate. In this branch
-    // selected_count < page_count <= 65,536, so the largest product is
-    // 65,535 * 65,536 and remains representable by u32.
+    if page_dispatch.sampling_stride != 0u {
+        // CPU chooses a stride coprime with page_count, so this is one
+        // permutation of the Page. Workset changes only extend or trim that
+        // permutation's prefix instead of replacing every selected splat.
+        // Both factors are at most 65,535, keeping the product in u32.
+        return (ordinal * page_dispatch.sampling_stride) % page_count;
+    }
+
+    // SSOG evidence accounting still consumes this exact inverse of its
+    // prefix predicate. MGS dispatches use the nested branch above.
     return ((ordinal + 1u) * page_count - 1u) / selected_count;
 }
 

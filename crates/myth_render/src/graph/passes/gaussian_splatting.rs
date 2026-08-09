@@ -237,7 +237,7 @@ struct GpuPageDispatch {
     source_start: u32,
     source_count: u32,
     selected_count: u32,
-    _pad: u32,
+    sampling_stride: u32,
 }
 
 const GPU_PAGE_DISPATCH_SIZE: u64 = std::mem::size_of::<GpuPageDispatch>() as u64;
@@ -592,6 +592,12 @@ fn valid_lod_policy(policy: GaussianLodPolicy) -> bool {
         && policy.fallback_lod_multiplier >= 1.2
         && policy.behind_penalty.is_finite()
         && policy.behind_penalty >= 1.0
+        && policy.projected_error_hysteresis_ratio.is_finite()
+        && policy.projected_error_hysteresis_ratio >= 0.0
+        && policy.projected_error_hysteresis_ratio < 1.0
+        && u64::from(policy.visibility_grace_frames) <= MGS_INSTANCE_STATE_TTL_FRAMES
+        && policy.progressive_bootstrap_max_error_pixels.is_finite()
+        && policy.progressive_bootstrap_max_error_pixels >= policy.target_error_pixels
 }
 
 fn myth_streaming_policy_from_lod(
@@ -1106,37 +1112,83 @@ fn append_myth_stream_reference_representation(
     representation: GaussianRepresentationId,
     active: bool,
     streaming_region_index: u32,
-    reference_offset: &mut u64,
+    reference_offset: u64,
+    reference_count: u64,
     output: &mut Vec<MythStreamedPagePlan>,
 ) {
+    if !active {
+        return;
+    }
     let descriptor = snapshot
         .manifest()
         .representation(representation)
         .expect("active MGS representation vanished from a validated manifest");
+    let representation_count = descriptor.splat_count();
+    let mut representation_offset = 0_u64;
     for span_id in descriptor.spans() {
         let span = snapshot
             .manifest()
             .span(*span_id)
             .expect("active MGS span vanished from a validated manifest");
-        if active {
-            let physical = snapshot
-                .page(span.page())
-                .expect("active MGS representation references a non-ready physical page");
-            output.push(MythStreamedPagePlan {
-                page_index: span.page().index(),
-                source_page_key: physical.key(),
-                point_count: u32::try_from(physical.page().point_count())
-                    .expect("MGS physical page exceeds the u32 runtime ABI"),
-                source_start: span.first_splat(),
-                source_count: span.splat_count(),
-                source_kind: gaussian_source_kind(physical.page()),
-                reference_offset: *reference_offset,
-                streaming_region_index,
-            });
-        }
-        *reference_offset = reference_offset
+        let physical = snapshot
+            .page(span.page())
+            .expect("active MGS representation references a non-ready physical page");
+        output.push(MythStreamedPagePlan {
+            page_index: span.page().index(),
+            source_page_key: physical.key(),
+            point_count: u32::try_from(physical.page().point_count())
+                .expect("MGS physical page exceeds the u32 runtime ABI"),
+            source_start: span.first_splat(),
+            source_count: span.splat_count(),
+            source_kind: gaussian_source_kind(physical.page()),
+            reference_offset,
+            reference_count,
+            representation_offset,
+            representation_count,
+            streaming_region_index,
+        });
+        representation_offset = representation_offset
             .checked_add(u64::from(span.splat_count()))
-            .expect("MGS reference-domain offset overflowed u64");
+            .expect("MGS representation-domain offset overflowed u64");
+    }
+    debug_assert_eq!(representation_offset, representation_count);
+}
+
+fn myth_stream_region_reference_count(
+    stream: &GaussianStream,
+    region: GaussianRegionId,
+    desired: Option<GaussianRepresentationId>,
+) -> u64 {
+    let selection = stream
+        .region(region)
+        .expect("MGS Region vanished from a validated manifest")
+        .selection();
+    match selection {
+        GaussianRegionSelection::AlwaysResident { representation } => stream
+            .representation(*representation)
+            .expect("always-resident MGS representation vanished")
+            .splat_count(),
+        GaussianRegionSelection::Adaptive { representations } => desired
+            .and_then(|representation| stream.representation(representation))
+            .map_or_else(
+                || {
+                    // A validated planner normally selects one desired tier for
+                    // every adaptive Region. Retain a deterministic, active-free
+                    // fallback for defensive snapshots instead of deriving the
+                    // quota from a transient active/target Representation.
+                    representations
+                        .iter()
+                        .map(|representation| {
+                            stream
+                                .representation(*representation)
+                                .expect("adaptive MGS representation vanished")
+                                .splat_count()
+                        })
+                        .max()
+                        .expect("validated adaptive MGS Region has no representations")
+                },
+                GaussianRepresentation::splat_count,
+            ),
     }
 }
 
@@ -1146,6 +1198,9 @@ fn myth_stream_progressive_representation(
     active: Option<GaussianRepresentationId>,
     active_gpu_resident: bool,
     desired: GaussianRepresentationId,
+    desired_closure_warm: bool,
+    reference_pixels_per_source_unit: f64,
+    bootstrap_max_error_pixels: f32,
 ) -> GaussianRepresentationId {
     let Some(region) = stream.region(region) else {
         return desired;
@@ -1159,20 +1214,70 @@ fn myth_stream_progressive_representation(
     else {
         return desired;
     };
+    let allowed = &representations[desired_slot..];
+    let smallest_allowed = allowed
+        .iter()
+        .copied()
+        .min_by_key(|representation| {
+            stream
+                .representation(*representation)
+                .map_or(u64::MAX, GaussianRepresentation::splat_count)
+        })
+        .unwrap_or(desired);
+    let bootstrap = || {
+        if desired_closure_warm {
+            // Re-establish the exact camera-selected closure through the
+            // normal demand/commit transaction. Its CPU and GPU resources are
+            // already complete for this source generation, so replaying the
+            // authored coarse ladder would only introduce a visual pop.
+            return desired;
+        }
+        let Some(desired_error) = stream
+            .representation(desired)
+            .and_then(GaussianRepresentation::geometric_error)
+        else {
+            return smallest_allowed;
+        };
+        let desired_projected_error = f64::from(desired_error) * reference_pixels_per_source_unit;
+        let error_ceiling = f64::from(bootstrap_max_error_pixels);
+        if !desired_projected_error.is_finite()
+            || desired_projected_error > error_ceiling
+            || !reference_pixels_per_source_unit.is_finite()
+            || reference_pixels_per_source_unit <= 0.0
+        {
+            // A scene-budget decision may itself exceed the presentation
+            // ceiling. Never select a tier finer than that budgeted desired
+            // Representation; request it directly instead.
+            return desired;
+        }
+        allowed
+            .iter()
+            .rev()
+            .copied()
+            .find(|representation| {
+                stream
+                    .representation(*representation)
+                    .and_then(GaussianRepresentation::geometric_error)
+                    .is_some_and(|error| {
+                        f64::from(error) * reference_pixels_per_source_unit <= error_ceiling
+                    })
+            })
+            .unwrap_or(desired)
+    };
     let Some(active) = active else {
-        return representations.last().copied().unwrap_or(desired);
+        return bootstrap();
     };
     if !active_gpu_resident {
-        // A previously fine active tier that was evicted is no longer useful
-        // coverage. Recover the smallest authored closure first instead of
-        // spending several upload-budget frames reconstructing the fine tier.
-        return representations.last().copied().unwrap_or(desired);
+        // Grace preserves logical state, not physical residency. Recover a
+        // warm desired closure directly, or use the same error-bounded cold
+        // bootstrap as a Region with no active Representation.
+        return bootstrap();
     }
     let Some(active_slot) = representations
         .iter()
         .position(|representation| *representation == active)
     else {
-        return representations.last().copied().unwrap_or(desired);
+        return smallest_allowed;
     };
     if desired_slot < active_slot {
         representations[active_slot - 1]
@@ -1182,6 +1287,117 @@ fn myth_stream_progressive_representation(
         // authored tier per atomic publication.
         desired
     }
+}
+
+fn myth_stream_hysteretic_desired(
+    stream: &GaussianStream,
+    region: GaussianRegionId,
+    camera_desired: GaussianRepresentationId,
+    previous_desired: Option<GaussianRepresentationId>,
+    pixels_per_source_unit: f64,
+    target_error_pixels: f32,
+    hysteresis_ratio: f32,
+) -> GaussianRepresentationId {
+    let Some(previous_desired) = previous_desired else {
+        return camera_desired;
+    };
+    if previous_desired == camera_desired
+        || hysteresis_ratio <= 0.0
+        || !hysteresis_ratio.is_finite()
+        || !pixels_per_source_unit.is_finite()
+        || pixels_per_source_unit <= 0.0
+        || !target_error_pixels.is_finite()
+        || target_error_pixels <= 0.0
+    {
+        return camera_desired;
+    }
+    let Some(region) = stream.region(region) else {
+        return camera_desired;
+    };
+    let GaussianRegionSelection::Adaptive { representations } = region.selection() else {
+        return camera_desired;
+    };
+    let Some(previous_slot) = representations
+        .iter()
+        .position(|representation| *representation == previous_desired)
+    else {
+        return camera_desired;
+    };
+    let Some(camera_slot) = representations
+        .iter()
+        .position(|representation| *representation == camera_desired)
+    else {
+        return camera_desired;
+    };
+    if previous_slot.abs_diff(camera_slot) != 1 {
+        // Policy, constraint, or scene-budget changes may legitimately move by
+        // more than one authored tier. Never let temporal history delay those
+        // decisive changes.
+        return camera_desired;
+    }
+    let coarser = representations[previous_slot.max(camera_slot)];
+    let Some(coarser_error) = stream
+        .representation(coarser)
+        .and_then(GaussianRepresentation::geometric_error)
+    else {
+        // Distance-fallback Regions have no stable projected-error boundary.
+        return camera_desired;
+    };
+    let projected_error = f64::from(coarser_error) * pixels_per_source_unit;
+    if !projected_error.is_finite() {
+        return camera_desired;
+    }
+    let target = f64::from(target_error_pixels);
+    let ratio = f64::from(hysteresis_ratio);
+    let coarsen_threshold = target * (1.0 - ratio);
+    let refine_threshold = target * (1.0 + ratio);
+    if previous_slot < camera_slot {
+        // The camera crossed toward a coarser tier. Keep the prior fine tier
+        // until the coarser tier is comfortably below the nominal threshold.
+        if projected_error <= coarsen_threshold {
+            camera_desired
+        } else {
+            previous_desired
+        }
+    } else {
+        // The camera crossed toward a finer tier. Keep the prior coarse tier
+        // until its projected error is clearly above the nominal threshold.
+        if projected_error >= refine_threshold {
+            camera_desired
+        } else {
+            previous_desired
+        }
+    }
+}
+
+fn myth_stream_next_budget_coarsening(
+    stream: &GaussianStream,
+    region: GaussianRegionId,
+    current: GaussianRepresentationId,
+) -> Option<(GaussianRepresentationId, u64, u64)> {
+    let region = stream.region(region).expect("budgeted MGS Region vanished");
+    let GaussianRegionSelection::Adaptive { representations } = region.selection() else {
+        return None;
+    };
+    let current_slot = representations
+        .iter()
+        .position(|representation| *representation == current)
+        .expect("budgeted MGS Representation does not belong to its Region");
+    let current_count = stream
+        .representation(current)
+        .expect("budgeted MGS Representation vanished")
+        .splat_count();
+    representations
+        .iter()
+        .copied()
+        .skip(current_slot + 1)
+        .find_map(|candidate| {
+            let candidate_count = stream
+                .representation(candidate)
+                .expect("coarser MGS Representation vanished")
+                .splat_count();
+            (candidate_count < current_count).then_some((candidate, current_count, candidate_count))
+        })
 }
 
 fn myth_stream_representation_page_keys(
@@ -1247,6 +1463,9 @@ fn append_myth_stream_residency_touches(
             source_count: 0,
             source_kind: gaussian_source_kind(physical.page()),
             reference_offset: 0,
+            reference_count: 0,
+            representation_offset: 0,
+            representation_count: 0,
             streaming_region_index: u32::MAX,
         });
     }
@@ -1259,12 +1478,14 @@ fn merge_myth_stream_segments(mut pages: Vec<MythStreamedPagePlan>) -> Vec<MythS
             left.source_page_key,
             left.source_start,
             left.reference_offset,
+            left.representation_offset,
             left.streaming_region_index,
         )
             .cmp(&(
                 right.source_page_key,
                 right.source_start,
                 right.reference_offset,
+                right.representation_offset,
                 right.streaming_region_index,
             ))
     });
@@ -1294,16 +1515,20 @@ fn merge_myth_stream_segments(mut pages: Vec<MythStreamedPagePlan>) -> Vec<MythS
                 let covered_prefix = previous_end - page.source_start;
                 page.source_start = previous_end;
                 page.source_count = page_end - previous_end;
-                page.reference_offset = page
-                    .reference_offset
+                page.representation_offset = page
+                    .representation_offset
                     .checked_add(u64::from(covered_prefix))
-                    .expect("trimmed MGS reference offset overflowed u64");
+                    .expect("trimmed MGS representation offset overflowed u64");
             }
-            let previous_reference_end = previous
-                .reference_offset
+            let previous_representation_end = previous
+                .representation_offset
                 .checked_add(u64::from(previous.source_count))
-                .expect("MGS reference segment end overflowed u64");
-            if page.source_start == previous_end && page.reference_offset == previous_reference_end
+                .expect("MGS representation segment end overflowed u64");
+            if page.source_start == previous_end
+                && page.reference_offset == previous.reference_offset
+                && page.reference_count == previous.reference_count
+                && page.representation_count == previous.representation_count
+                && page.representation_offset == previous_representation_end
             {
                 previous.source_count = previous
                     .source_count
@@ -2117,20 +2342,54 @@ fn page_active_splat_count(
     u32::try_from(end - start).expect("Gaussian page active count exceeds u32")
 }
 
+fn reference_interval_active_splat_count(
+    reference_offset: u64,
+    reference_count: u64,
+    total_reference_splats: u64,
+    active_capacity: u32,
+) -> u64 {
+    if total_reference_splats == 0 || active_capacity == 0 || reference_count == 0 {
+        return 0;
+    }
+    if u64::from(active_capacity) >= total_reference_splats {
+        return reference_count;
+    }
+    let capacity = u128::from(active_capacity);
+    let total = u128::from(total_reference_splats);
+    let start = u128::from(reference_offset) * capacity / total;
+    let end = u128::from(
+        reference_offset
+            .checked_add(reference_count)
+            .expect("Gaussian reference interval overflowed u64"),
+    ) * capacity
+        / total;
+    u64::try_from(end - start).expect("Gaussian reference quota exceeds u64")
+}
+
 fn page_workset_splat_counts(
     strategy: GaussianBudgetStrategy,
     reference_offset: u64,
+    reference_count: u64,
+    reference_source_offset: u64,
+    reference_source_count: u64,
     candidate_offset: u64,
     point_count: u32,
     reference_splats: u64,
     candidate_splats: u64,
     hard_capacity: u32,
 ) -> (u32, u32) {
-    let preserved = page_active_splat_count(
+    let group_quota = reference_interval_active_splat_count(
         reference_offset,
-        point_count,
+        reference_count,
         reference_splats,
         hard_capacity,
+    );
+    let source_quota = group_quota.min(reference_source_count);
+    let preserved = page_active_splat_count(
+        reference_source_offset,
+        point_count,
+        reference_source_count,
+        u32::try_from(source_quota).expect("Gaussian reference source quota exceeds u32"),
     );
     let selected = match strategy {
         GaussianBudgetStrategy::PreserveReferenceDensity => preserved,
@@ -2154,6 +2413,41 @@ const fn workset_hard_capacity(device_capacity: u64, scene_splat_budget: u64) ->
     }
 }
 
+const fn gcd_u32(mut left: u32, mut right: u32) -> u32 {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+fn nested_sampling_stride(page_count: u32) -> u32 {
+    if page_count <= 1 {
+        return 1;
+    }
+
+    // Start near the golden-ratio conjugate of the Page population. Walking
+    // to the next coprime value produces one deterministic permutation of the
+    // complete Page; every smaller workset is then a strict prefix of it.
+    let mut stride = u32::try_from(u64::from(page_count) * 40_503 / 65_536)
+        .expect("Gaussian nested sampling stride exceeds u32")
+        .clamp(1, page_count - 1);
+    while gcd_u32(stride, page_count) != 1 {
+        stride += 1;
+        if stride == page_count {
+            stride = 1;
+        }
+    }
+    stride
+}
+
+#[cfg(test)]
+fn nested_selected_source_index(ordinal: u32, page_count: u32) -> u32 {
+    assert!(ordinal < page_count);
+    ordinal * nested_sampling_stride(page_count) % page_count
+}
+
 #[cfg(all(test, feature = "3dgs-sog"))]
 fn compact_selected_source_index(ordinal: u32, page_count: u32, selected_count: u32) -> u32 {
     assert!(selected_count > 0 && selected_count <= page_count);
@@ -2171,14 +2465,16 @@ fn align_up(value: u64, alignment: u64) -> u64 {
 
 fn pack_page_dispatch_settings<I>(dispatches: I, stride: u64) -> Vec<u8>
 where
-    I: ExactSizeIterator<Item = (u32, u32, u32)>,
+    I: ExactSizeIterator<Item = (u32, u32, u32, u32)>,
 {
     let packed_size = stride
         .checked_mul(dispatches.len() as u64)
         .and_then(|size| usize::try_from(size).ok())
         .expect("Gaussian page dispatch settings exceed host capacity");
     let mut packed = vec![0u8; packed_size];
-    for (index, (source_start, source_count, selected_count)) in dispatches.enumerate() {
+    for (index, (source_start, source_count, selected_count, sampling_stride)) in
+        dispatches.enumerate()
+    {
         let offset = usize::try_from(stride)
             .expect("Gaussian page dispatch stride exceeds host capacity")
             .checked_mul(index)
@@ -2187,7 +2483,7 @@ where
             source_start,
             source_count,
             selected_count,
-            _pad: 0,
+            sampling_stride,
         };
         packed[offset..offset + std::mem::size_of::<GpuPageDispatch>()]
             .copy_from_slice(bytemuck::bytes_of(&settings));
@@ -2487,6 +2783,20 @@ struct GaussianPageDispatchPlan {
     selection_offset: u64,
     /// Stable offset in the post-LOD domain before Region visibility.
     reference_offset: u64,
+    /// Size of the logical quota group containing this dispatch.
+    ///
+    /// Static and SSOG dispatches use one Page as the group. MGS dispatches
+    /// use the camera-budgeted desired Region population, which is independent
+    /// of the transient active/target Representation used for presentation.
+    reference_count: u64,
+    /// Offset of this Page interval in the active source selected for the
+    /// quota group. For MGS this is the active Representation-local prefix.
+    reference_source_offset: u64,
+    /// Population of the active source selected for the quota group.
+    reference_source_count: u64,
+    /// Zero retains the legacy evenly spaced selector. MGS active tiers use a
+    /// coprime affine permutation so selection changes are nested prefixes.
+    sampling_stride: u32,
     selected_count: u32,
     /// Index into the submission-transactional streaming Region telemetry.
     /// Non-streamed pages and explicit residency-only touches use `u32::MAX`.
@@ -2721,8 +3031,10 @@ struct StreamedPagePlanBuilder {
 
 struct OrderedGaussianPlan {
     plan: GaussianInstancePlan,
-    /// Post-LOD logical population before source-level visibility rejection.
+    /// Post-LOD desired population before source-level visibility rejection.
     reference_count: u64,
+    /// View-global reference-domain prefix assigned by stable instance identity.
+    reference_offset: u64,
     distance_sq: f32,
     #[cfg(feature = "3dgs-sog")]
     streamed_pages: Option<Arc<[StreamedPagePlan]>>,
@@ -2739,11 +3051,44 @@ struct MythStreamedPagePlan {
     source_start: u32,
     source_count: u32,
     source_kind: GaussianSourceKind,
-    /// Stable instance-local offset before Region visibility rejection.
+    /// Stable instance-local Region offset before visibility rejection.
     reference_offset: u64,
+    /// Desired Region population, independent of active/target tier.
+    reference_count: u64,
+    /// Active Representation-local prefix for this physical interval.
+    representation_offset: u64,
+    /// Active Representation population used to distribute the Region quota.
+    representation_count: u64,
     /// Submission telemetry owner. Residency-only target touches use
     /// `u32::MAX` because they never establish draw evidence.
     streaming_region_index: u32,
+}
+
+fn stable_reference_instance_offsets(instances: &[(NodeHandle, u64)]) -> Vec<u64> {
+    let mut stable_order = (0..instances.len()).collect::<Vec<_>>();
+    stable_order.sort_unstable_by_key(|index| instances[*index].0);
+    let mut offsets = vec![0_u64; instances.len()];
+    let mut reference_offset = 0_u64;
+    for index in stable_order {
+        offsets[index] = reference_offset;
+        reference_offset = reference_offset
+            .checked_add(instances[index].1)
+            .expect("Gaussian stable reference instance prefix overflowed u64");
+    }
+    offsets
+}
+
+fn assign_stable_reference_instance_offsets(plans: &mut [OrderedGaussianPlan]) {
+    let instances = plans
+        .iter()
+        .map(|plan| (plan.plan.node_handle, plan.reference_count))
+        .collect::<Vec<_>>();
+    for (plan, offset) in plans
+        .iter_mut()
+        .zip(stable_reference_instance_offsets(&instances))
+    {
+        plan.reference_offset = offset;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2766,16 +3111,63 @@ struct MythStreamedLogicalRepresentation {
 struct MythStreamedLogicalRegionState {
     active: Option<MythStreamedLogicalRepresentation>,
     target: Option<MythStreamedLogicalRepresentation>,
+    /// Last pre-budget camera+hysteresis choice for this view/instance Region.
+    /// This is planner history only; it neither owns a demand lease nor implies
+    /// that the Representation was selected by the scene budget or presented.
+    last_temporal_desired: Option<GaussianRepresentationId>,
+    /// Extract/planner-owned epoch of the latest visible active or planned
+    /// Representation. Unlike presentation evidence, this also covers a cold
+    /// target that is still decoding or uploading.
+    last_visible_epoch: Option<u64>,
     /// Queue-submission-owned presentation lifecycle. Keeping this beside the
     /// source-local dense Region state avoids a per-Region timeline hash in
     /// the steady MGS commit path.
     first_draw_submitted_frame: Option<u64>,
-    last_presented_epoch: u64,
+    last_presented_epoch: Option<u64>,
+}
+
+fn myth_stream_visibility_grace_retains(
+    has_active_or_target: bool,
+    last_visible_epoch: Option<u64>,
+    frame_epoch: u64,
+    visibility_grace_frames: u64,
+) -> bool {
+    visibility_grace_frames != 0
+        && has_active_or_target
+        && last_visible_epoch.is_some_and(|last_visible| {
+            frame_epoch.saturating_sub(last_visible) <= visibility_grace_frames
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MythStreamHysteresisIdentity {
+    lod_constraint: GaussianLodConstraint,
+    target_error_pixels: u32,
+    fallback_lod_base_distance: u32,
+    fallback_lod_multiplier: u32,
+    behind_penalty: u32,
+    projected_error_hysteresis_ratio: u32,
+    scene_splat_budget: u64,
+}
+
+impl MythStreamHysteresisIdentity {
+    fn new(lod_constraint: GaussianLodConstraint, policy: GaussianLodPolicy) -> Self {
+        Self {
+            lod_constraint,
+            target_error_pixels: policy.target_error_pixels.to_bits(),
+            fallback_lod_base_distance: policy.fallback_lod_base_distance.to_bits(),
+            fallback_lod_multiplier: policy.fallback_lod_multiplier.to_bits(),
+            behind_penalty: policy.behind_penalty.to_bits(),
+            projected_error_hysteresis_ratio: policy.projected_error_hysteresis_ratio.to_bits(),
+            scene_splat_budget: policy.scene_splat_budget,
+        }
+    }
 }
 
 struct MythStreamedGaussianInstanceState {
     incarnation: u64,
     regions: Vec<MythStreamedLogicalRegionState>,
+    hysteresis_identity: MythStreamHysteresisIdentity,
     last_seen_epoch: u64,
 }
 
@@ -2791,7 +3183,12 @@ fn observe_myth_stream_instance(
     key: MythStreamedGaussianInstanceKey,
     region_count: usize,
     frame_epoch: u64,
-) -> (u64, Vec<Option<GaussianRepresentationId>>) {
+    hysteresis_identity: MythStreamHysteresisIdentity,
+) -> (
+    u64,
+    Vec<Option<GaussianRepresentationId>>,
+    Vec<Option<GaussianRepresentationId>>,
+) {
     let mut logical = logical.lock();
     let reset = logical
         .instances
@@ -2808,6 +3205,7 @@ fn observe_myth_stream_instance(
             MythStreamedGaussianInstanceState {
                 incarnation,
                 regions: vec![MythStreamedLogicalRegionState::default(); region_count],
+                hysteresis_identity,
                 last_seen_epoch: frame_epoch,
             },
         )
@@ -2819,17 +3217,54 @@ fn observe_myth_stream_instance(
         .get_mut(&key)
         .expect("observed MGS logical instance vanished");
     instance.last_seen_epoch = frame_epoch;
+    if instance.hysteresis_identity != hysteresis_identity {
+        // Selection policy/constraint changes must get one stateless plan.
+        // Keep active/target leases intact so the normal transaction can move
+        // from the currently presented tier without replaying cold bootstrap.
+        for region in &mut instance.regions {
+            region.last_temporal_desired = None;
+        }
+        instance.hysteresis_identity = hysteresis_identity;
+    }
     let active = instance
         .regions
         .iter()
         .map(|region| region.active.as_ref().map(|active| active.representation))
+        .collect();
+    let last_temporal_desired = instance
+        .regions
+        .iter()
+        .map(|region| region.last_temporal_desired)
         .collect();
     let incarnation = instance.incarnation;
     drop(logical);
     // Demand leases may re-enter Asset source/cache state on Drop. Never run
     // that path while the renderer's logical instance mutex is held.
     drop(retired);
-    (incarnation, active)
+    (incarnation, active, last_temporal_desired)
+}
+
+fn record_myth_stream_temporal_desired(
+    logical: &Arc<Mutex<MythStreamedLogicalState>>,
+    key: MythStreamedGaussianInstanceKey,
+    incarnation: u64,
+    hysteresis_identity: MythStreamHysteresisIdentity,
+    desired: &[Option<GaussianRepresentationId>],
+) -> bool {
+    let mut logical = logical.lock();
+    let Some(instance) = logical.instances.get_mut(&key) else {
+        return false;
+    };
+    if instance.incarnation != incarnation
+        || instance.hysteresis_identity != hysteresis_identity
+        || instance.regions.len() != desired.len()
+    {
+        return false;
+    }
+    for (region, desired) in instance.regions.iter_mut().zip(desired) {
+        region.last_temporal_desired = *desired;
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -2837,6 +3272,7 @@ struct MythStreamTargetUpdate {
     region: GaussianRegionId,
     target: Option<GaussianRepresentationId>,
     clear_active: bool,
+    visible_epoch: Option<u64>,
 }
 
 fn mgs_target_requires_request(
@@ -2893,6 +3329,9 @@ fn update_myth_stream_targets(
                 ));
                 continue;
             };
+            if let Some(visible_epoch) = update.visible_epoch {
+                region.last_visible_epoch = Some(visible_epoch);
+            }
             if update.clear_active {
                 retired.extend(region.active.take());
                 retired.extend(region.target.take());
@@ -3034,10 +3473,13 @@ struct EvaluatedMythStreamedInstance {
     snapshot: MythGaussianStreamSnapshot,
     resident_page_keys: Arc<[GaussianSourcePageKey]>,
     incarnation: u64,
+    hysteresis_identity: MythStreamHysteresisIdentity,
     active: Vec<Option<GaussianRepresentationId>>,
+    temporal_desired: Vec<Option<GaussianRepresentationId>>,
     desired: Vec<Option<GaussianRepresentationId>>,
     transition: Vec<Option<GaussianRepresentationId>>,
     reference_distances: Vec<f32>,
+    reference_pixels_per_source_unit: Vec<f64>,
     active_visibility: Vec<bool>,
     planned_visibility: Vec<bool>,
     logical_regions: Vec<MythStreamedLogicalRegionState>,
@@ -4525,10 +4967,12 @@ fn commit_dense_mgs_regions(
                 unreachable!("validated MGS presentation Region changed identity");
             };
             let committed = &mut instance.regions[region_index as usize];
-            if submission
-                .submitted_frame
-                .saturating_sub(committed.last_presented_epoch)
-                > MGS_INSTANCE_STATE_TTL_FRAMES
+            if committed
+                .last_presented_epoch
+                .is_some_and(|last_presented| {
+                    submission.submitted_frame.saturating_sub(last_presented)
+                        > MGS_INSTANCE_STATE_TTL_FRAMES
+                })
             {
                 committed.first_draw_submitted_frame = None;
             }
@@ -4545,7 +4989,7 @@ fn commit_dense_mgs_regions(
             if draw_submitted && committed.first_draw_submitted_frame.is_none() {
                 committed.first_draw_submitted_frame = Some(submission.submitted_frame);
             }
-            committed.last_presented_epoch = submission.submitted_frame;
+            committed.last_presented_epoch = Some(submission.submitted_frame);
             let first_draw_submitted_frame = committed.first_draw_submitted_frame;
 
             let resident_page_keys = source_resident_page_keys
@@ -6766,6 +7210,7 @@ pub struct GaussianSplattingFeature {
     #[cfg(feature = "rdg_bench_support")]
     visible_readback: Option<GaussianVisibleReadbackRecorder>,
     mgs_streaming_policy: MythGaussianStreamingPolicy,
+    lod_policy: GaussianLodPolicy,
     mgs_instances: Arc<Mutex<MythStreamedLogicalState>>,
     #[cfg(feature = "3dgs-sog")]
     streaming_policy: GaussianStreamingPolicy,
@@ -6840,6 +7285,7 @@ impl GaussianSplattingFeature {
             visible_readback: None,
             mgs_streaming_policy: myth_streaming_policy_from_lod(GaussianLodPolicy::default())
                 .expect("default Gaussian LOD policy must be valid"),
+            lod_policy: GaussianLodPolicy::default(),
             mgs_instances: Arc::new(Mutex::new(MythStreamedLogicalState::default())),
             #[cfg(feature = "3dgs-sog")]
             streaming_policy: streaming_policy_from_lod(GaussianLodPolicy::default())
@@ -7167,6 +7613,7 @@ impl GaussianSplattingFeature {
                     node_model_signature: matrix_signature(model_matrix),
                 },
                 reference_count: u64::from(num_points),
+                reference_offset: 0,
                 distance_sq,
                 #[cfg(feature = "3dgs-sog")]
                 streamed_pages: None,
@@ -7266,28 +7713,54 @@ impl GaussianSplattingFeature {
             let region_count = snapshot.manifest().regions().len();
             let mut desired = vec![None; region_count];
             let mut reference_distances = vec![f32::INFINITY; region_count];
+            let mut reference_pixels_per_source_unit = vec![0.0; region_count];
             for selection in plan.selections() {
                 if let Some(representation) = selection.reference_budgeted() {
                     let region_index = selection.region().index() as usize;
                     desired[region_index] = Some(representation);
                     reference_distances[region_index] = selection.reference_world_distance();
+                    reference_pixels_per_source_unit[region_index] =
+                        selection.reference_pixels_per_source_unit();
                 }
             }
-            let (incarnation, active) = observe_myth_stream_instance(
+            let hysteresis_identity =
+                MythStreamHysteresisIdentity::new(pending.lod_constraint, self.lod_policy);
+            let (incarnation, active, previous_desired) = observe_myth_stream_instance(
                 &self.mgs_instances,
                 pending.key,
                 snapshot.manifest().regions().len(),
                 frame_epoch,
+                hysteresis_identity,
             );
+            if !matches!(pending.lod_constraint, GaussianLodConstraint::CoarsestOnly) {
+                for (region_index, camera_desired) in desired.iter_mut().enumerate() {
+                    let Some(selected) = *camera_desired else {
+                        continue;
+                    };
+                    *camera_desired = Some(myth_stream_hysteretic_desired(
+                        snapshot.manifest(),
+                        GaussianRegionId::new(region_index as u32),
+                        selected,
+                        previous_desired.get(region_index).copied().flatten(),
+                        reference_pixels_per_source_unit[region_index],
+                        self.lod_policy.target_error_pixels,
+                        self.lod_policy.projected_error_hysteresis_ratio,
+                    ));
+                }
+            }
+            let temporal_desired = desired.clone();
             evaluated_mgs.push(EvaluatedMythStreamedInstance {
                 pending,
                 snapshot,
                 resident_page_keys,
                 incarnation,
+                hysteresis_identity,
                 active,
+                temporal_desired,
                 transition: Vec::new(),
                 desired,
                 reference_distances,
+                reference_pixels_per_source_unit,
                 active_visibility: Vec::new(),
                 planned_visibility: Vec::new(),
                 logical_regions: Vec::new(),
@@ -7346,50 +7819,15 @@ impl GaussianSplattingFeature {
                     let Some(current) = evaluated.desired[region_index] else {
                         continue;
                     };
-                    let GaussianRegionSelection::Adaptive { representations } = evaluated
-                        .snapshot
-                        .manifest()
-                        .region(*region_id)
-                        .expect("budgeted MGS Region vanished")
-                        .selection()
+                    let Some((next, current_count, next_count)) =
+                        myth_stream_next_budget_coarsening(
+                            evaluated.snapshot.manifest(),
+                            *region_id,
+                            current,
+                        )
                     else {
                         continue;
                     };
-                    let Some(current_slot) = representations
-                        .iter()
-                        .position(|representation| *representation == current)
-                    else {
-                        continue;
-                    };
-                    let current_count = evaluated
-                        .snapshot
-                        .manifest()
-                        .representation(current)
-                        .expect("budgeted MGS representation vanished")
-                        .splat_count();
-                    let Some(next) =
-                        representations
-                            .iter()
-                            .copied()
-                            .skip(current_slot + 1)
-                            .find(|candidate| {
-                                evaluated
-                                    .snapshot
-                                    .manifest()
-                                    .representation(*candidate)
-                                    .expect("coarser MGS representation vanished")
-                                    .splat_count()
-                                    < current_count
-                            })
-                    else {
-                        continue;
-                    };
-                    let next_count = evaluated
-                        .snapshot
-                        .manifest()
-                        .representation(next)
-                        .expect("coarser MGS representation vanished")
-                        .splat_count();
                     evaluated.desired[region_index] = Some(next);
                     adaptive_occupancy =
                         adaptive_occupancy.saturating_sub(current_count - next_count);
@@ -7402,6 +7840,22 @@ impl GaussianSplattingFeature {
                     break;
                 }
             }
+        }
+
+        // Persist the pre-budget camera+hysteresis choice. Dynamic pressure
+        // from static content, always-resident Regions, or other instances may
+        // coarsen the final desired tier above, but must not seed temporal
+        // history after that pressure disappears. The final post-budget
+        // `desired` remains authoritative for quota, transition, and demand.
+        for evaluated in &evaluated_mgs {
+            let recorded = record_myth_stream_temporal_desired(
+                &self.mgs_instances,
+                evaluated.pending.key,
+                evaluated.incarnation,
+                evaluated.hysteresis_identity,
+                &evaluated.temporal_desired,
+            );
+            debug_assert!(recorded);
         }
 
         // Progressive startup is evaluated per Region-instance. A missing
@@ -7425,6 +7879,15 @@ impl GaussianSplattingFeature {
                                 })
                         })
                 });
+                let desired_closure_warm =
+                    myth_stream_representation_page_keys(&evaluated.snapshot, desired).is_some_and(
+                        |keys| {
+                            keys.is_empty()
+                                || keys.iter().all(|key| {
+                                    evaluated.resident_page_keys.binary_search(key).is_ok()
+                                })
+                        },
+                    );
                 let transition = match evaluated.pending.lod_constraint {
                     GaussianLodConstraint::Progressive => myth_stream_progressive_representation(
                         evaluated.snapshot.manifest(),
@@ -7432,6 +7895,9 @@ impl GaussianSplattingFeature {
                         active,
                         active_gpu_resident,
                         desired,
+                        desired_closure_warm,
+                        evaluated.reference_pixels_per_source_unit[region_index],
+                        self.lod_policy.progressive_bootstrap_max_error_pixels,
                     ),
                     GaussianLodConstraint::Adaptive | GaussianLodConstraint::CoarsestOnly => {
                         desired
@@ -7459,6 +7925,16 @@ impl GaussianSplattingFeature {
             evaluated.active_visibility = visibility.active;
             evaluated.planned_visibility = visibility.planned;
 
+            let visibility_grace_frames = u64::from(self.lod_policy.visibility_grace_frames);
+            let grace_regions = (visibility_grace_frames != 0).then(|| {
+                self.mgs_instances
+                    .lock()
+                    .instances
+                    .get(&evaluated.pending.key)
+                    .filter(|instance| instance.incarnation == evaluated.incarnation)
+                    .map(|instance| instance.regions.clone())
+                    .unwrap_or_default()
+            });
             let mut target_updates = Vec::new();
             for region_index in 0..evaluated.snapshot.manifest().regions().len() {
                 let region_id = GaussianRegionId::new(region_index as u32);
@@ -7480,10 +7956,28 @@ impl GaussianSplattingFeature {
                     && evaluated.active_visibility[region_index];
                 let planned_visible = evaluated.planned_visibility[region_index];
                 if !active_visible && !planned_visible {
+                    let retain_warm_state = grace_regions
+                        .as_ref()
+                        .and_then(|regions| regions.get(region_index))
+                        .is_some_and(|state| {
+                            myth_stream_visibility_grace_retains(
+                                state.active.is_some() || state.target.is_some(),
+                                state.last_visible_epoch,
+                                frame_epoch,
+                                visibility_grace_frames,
+                            )
+                        });
+                    if retain_warm_state {
+                        // Drawing still stops because both visibility roles
+                        // are false. Keeping the leases lets a frustum-edge
+                        // Region reuse its resident active tier on re-entry.
+                        continue;
+                    }
                     target_updates.push(MythStreamTargetUpdate {
                         region: region_id,
                         target: None,
                         clear_active: true,
+                        visible_epoch: None,
                     });
                     continue;
                 }
@@ -7491,6 +7985,7 @@ impl GaussianSplattingFeature {
                     region: region_id,
                     target: evaluated.transition[region_index],
                     clear_active: false,
+                    visible_epoch: Some(frame_epoch),
                 });
             }
             let (logical_regions, errors) = update_myth_stream_targets(
@@ -7525,10 +8020,13 @@ impl GaussianSplattingFeature {
                 snapshot,
                 resident_page_keys,
                 incarnation,
+                hysteresis_identity: _,
                 active: _,
+                temporal_desired: _,
                 desired,
                 transition: _,
                 reference_distances: _,
+                reference_pixels_per_source_unit: _,
                 active_visibility,
                 planned_visibility,
                 logical_regions,
@@ -7555,6 +8053,16 @@ impl GaussianSplattingFeature {
             let mut reference_count = 0_u64;
             for (region_index, region) in snapshot.manifest().regions().iter().enumerate() {
                 let region_id = GaussianRegionId::new(region_index as u32);
+                let desired_representation = desired[region_index];
+                let region_reference_offset = reference_count;
+                let region_reference_count = myth_stream_region_reference_count(
+                    snapshot.manifest(),
+                    region_id,
+                    desired_representation,
+                );
+                reference_count = reference_count
+                    .checked_add(region_reference_count)
+                    .expect("MGS canonical reference-domain offset overflowed u64");
                 match region.selection() {
                     GaussianRegionSelection::AlwaysResident { representation } => {
                         let visible = active_visibility
@@ -7631,7 +8139,8 @@ impl GaussianSplattingFeature {
                             *representation,
                             visible && gpu_resident,
                             evidence_index,
-                            &mut reference_count,
+                            region_reference_offset,
+                            region_reference_count,
                             &mut pages,
                         );
                         if visible && !gpu_resident {
@@ -7668,7 +8177,6 @@ impl GaussianSplattingFeature {
                             .copied()
                             .unwrap_or(false);
                         let demanded = active_visible || planned_visible;
-                        let desired_representation = desired[region_index];
                         let active_page_keys = active.and_then(|active| {
                             (active.demand.state() == MythGaussianStreamDemandState::CpuReady)
                                 .then(|| myth_stream_demand_page_keys(&snapshot, &active.demand))
@@ -7779,7 +8287,8 @@ impl GaussianSplattingFeature {
                                 reference_representation,
                                 active_visible && active_gpu_resident,
                                 evidence_index,
-                                &mut reference_count,
+                                region_reference_offset,
+                                region_reference_count,
                                 &mut pages,
                             );
                         }
@@ -7868,6 +8377,7 @@ impl GaussianSplattingFeature {
                     node_model_signature: matrix_signature(pending.model_matrix),
                 },
                 reference_count,
+                reference_offset: 0,
                 distance_sq: pending.distance_sq,
                 #[cfg(feature = "3dgs-sog")]
                 streamed_pages: None,
@@ -8233,6 +8743,7 @@ impl GaussianSplattingFeature {
                                 node_model_signature: matrix_signature(pending.model_matrix),
                             },
                             reference_count: u64::from(cached.num_points),
+                            reference_offset: 0,
                             distance_sq: pending.distance_sq,
                             streamed_pages: Some(Arc::clone(&cached.pages)),
                             streamed_evidence_base: evidence_base,
@@ -8577,6 +9088,7 @@ impl GaussianSplattingFeature {
                             node_model_signature: matrix_signature(pending.model_matrix),
                         },
                         reference_count: u64::from(num_points),
+                        reference_offset: 0,
                         distance_sq: pending.distance_sq,
                         streamed_pages: Some(Arc::clone(&cached.pages)),
                         streamed_evidence_base: evidence_base,
@@ -8651,6 +9163,10 @@ impl GaussianSplattingFeature {
             )),
         };
 
+        // Camera distance remains useful for upload priority, but it must not
+        // define the sampling domain: two instances crossing in depth would
+        // otherwise exchange their quota rounding and sampled source prefix.
+        assign_stable_reference_instance_offsets(&mut ordered_plans);
         ordered_plans.sort_by(|left, right| {
             left.distance_sq
                 .partial_cmp(&right.distance_sq)
@@ -8740,7 +9256,11 @@ impl GaussianSplattingFeature {
                     }
                 }
         });
-        debug_assert!(candidate_count <= reference_count);
+        // Candidate population may temporarily exceed the desired reference
+        // population while an active fine Representation remains visible
+        // until its coarser target commits atomically. Page quotas below bind
+        // either population to the same hard capacity without feeding that
+        // transient active count back into the stable reference domain.
         let device_capacity = u64::from(view_workset_device_capacity(
             device,
             sort_config,
@@ -8823,14 +9343,10 @@ impl GaussianSplattingFeature {
         let workset_index = 0;
         let instance_plan_start = 0;
         let workset_page_start = 0;
-        let mut reference_instance_offset = 0_u64;
         for ordered in ordered_plans {
             #[cfg(feature = "3dgs-sog")]
             let streamed_evidence_base = ordered.streamed_evidence_base;
-            let instance_reference_offset = reference_instance_offset;
-            reference_instance_offset = reference_instance_offset
-                .checked_add(ordered.reference_count)
-                .expect("Gaussian reference instance prefix overflowed u64");
+            let instance_reference_offset = ordered.reference_offset;
             let mut plan = ordered.plan;
             plan.workset_index = workset_index;
             let instance_plan_index =
@@ -8859,6 +9375,10 @@ impl GaussianSplattingFeature {
                         reference_offset: instance_reference_offset
                             .checked_add(page.reference_offset)
                             .expect("MGS global reference offset overflowed u64"),
+                        reference_count: page.reference_count,
+                        reference_source_offset: page.representation_offset,
+                        reference_source_count: page.representation_count,
+                        sampling_stride: nested_sampling_stride(page.source_count),
                         selected_count: page.source_count,
                         streaming_region_index: page.streaming_region_index,
                     });
@@ -8896,6 +9416,10 @@ impl GaussianSplattingFeature {
                         reference_offset: instance_reference_offset
                             .checked_add(selection_offset)
                             .expect("streamed global reference offset overflowed u64"),
+                        reference_count: u64::from(page.source_count),
+                        reference_source_offset: 0,
+                        reference_source_count: u64::from(page.source_count),
+                        sampling_stride: 0,
                         // Reassigned across the complete view workset below.
                         selected_count: page.source_count,
                         // SSOG draw ownership is physical-Page based. Region
@@ -8944,6 +9468,10 @@ impl GaussianSplattingFeature {
                     source_count: plan.num_points,
                     selection_offset: 0,
                     reference_offset: instance_reference_offset,
+                    reference_count: u64::from(plan.num_points),
+                    reference_source_offset: 0,
+                    reference_source_count: u64::from(plan.num_points),
+                    sampling_stride: 0,
                     selected_count: plan.num_points,
                     streaming_region_index: u32::MAX,
                 });
@@ -8971,6 +9499,10 @@ impl GaussianSplattingFeature {
                         reference_offset: instance_reference_offset
                             .checked_add(page.point_offset())
                             .expect("static global reference offset overflowed u64"),
+                        reference_count: u64::from(point_count),
+                        reference_source_offset: 0,
+                        reference_source_count: u64::from(point_count),
+                        sampling_stride: 0,
                         selected_count: point_count,
                         streaming_region_index: u32::MAX,
                     });
@@ -9007,8 +9539,6 @@ impl GaussianSplattingFeature {
                 - plan.page_plan_start;
             plans.push(plan);
         }
-        debug_assert_eq!(reference_instance_offset, reference_count);
-
         let instance_plan_end = plans.len();
         let mut instance_offset = 0_u64;
         let mut preserve_selected_total = 0_u64;
@@ -9024,6 +9554,9 @@ impl GaussianSplattingFeature {
                 let (preserve_selected, selected) = page_workset_splat_counts(
                     self.workset_policy.budget_strategy,
                     page.reference_offset,
+                    page.reference_count,
+                    page.reference_source_offset,
+                    page.reference_source_count,
                     candidate_offset,
                     page.source_count,
                     reference_count,
@@ -9285,6 +9818,7 @@ impl GaussianSplattingFeature {
     pub(crate) fn set_lod_policy(&mut self, policy: GaussianLodPolicy) {
         if let Some(mgs_policy) = myth_streaming_policy_from_lod(policy) {
             self.mgs_streaming_policy = mgs_policy;
+            self.lod_policy = policy;
             #[cfg(feature = "3dgs-sog")]
             {
                 let policy = streaming_policy_from_lod(policy)
@@ -9304,7 +9838,7 @@ impl GaussianSplattingFeature {
             self.lod_policy_warning_emitted = false;
         } else if !self.lod_policy_warning_emitted {
             log::warn!(
-                "Ignoring invalid Gaussian LOD policy: target error and fallback base distance must be positive, fallback LOD multiplier at least 1.2, and behind penalty at least one"
+                "Ignoring invalid Gaussian LOD policy: target error and fallback base distance must be positive, fallback LOD multiplier at least 1.2, behind penalty at least one, bootstrap error finite and no smaller than target error, and visibility grace bounded by the MGS state TTL"
             );
             self.lod_policy_warning_emitted = true;
         }
@@ -11426,6 +11960,7 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                     page.plan.source_start,
                     page.plan.source_count,
                     page.plan.selected_count,
+                    page.plan.sampling_stride,
                 )
             }),
             self.page_dispatch_stride,
@@ -12240,6 +12775,22 @@ mod tests {
         coarse_bounds: GaussianStreamBounds,
         region_bounds: GaussianStreamBounds,
     ) -> GaussianStream {
+        mgs_visibility_test_stream_with_errors(
+            fine_bounds,
+            coarse_bounds,
+            region_bounds,
+            Some(0.0),
+            Some(1.0),
+        )
+    }
+
+    fn mgs_visibility_test_stream_with_errors(
+        fine_bounds: GaussianStreamBounds,
+        coarse_bounds: GaussianStreamBounds,
+        region_bounds: GaussianStreamBounds,
+        fine_error: Option<f32>,
+        coarse_error: Option<f32>,
+    ) -> GaussianStream {
         let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
         let profile = GaussianStreamProfile::new(
             0,
@@ -12280,14 +12831,14 @@ mod tests {
         let representations = vec![
             GaussianRepresentation::new(
                 0,
-                Some(0.0),
+                fine_error,
                 fine_bounds,
                 4,
                 vec![GaussianStreamSpanId::new(0)],
             ),
             GaussianRepresentation::new(
                 1,
-                Some(1.0),
+                coarse_error,
                 coarse_bounds,
                 2,
                 vec![GaussianStreamSpanId::new(1)],
@@ -12566,6 +13117,13 @@ mod tests {
             fine,
             coarse,
         }
+    }
+
+    fn mgs_test_hysteresis_identity() -> MythStreamHysteresisIdentity {
+        MythStreamHysteresisIdentity::new(
+            GaussianLodConstraint::Adaptive,
+            GaussianLodPolicy::default(),
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -13601,6 +14159,9 @@ mod tests {
                 active[0],
                 true,
                 fine,
+                false,
+                8.0,
+                16.0,
             );
             assert_eq!(
                 next, intermediate,
@@ -13638,6 +14199,9 @@ mod tests {
                 transition[0],
                 true,
                 desired[0].unwrap(),
+                false,
+                8.0,
+                16.0,
             );
             assert_eq!(Some(next), transition[0]);
         }
@@ -13935,6 +14499,9 @@ mod tests {
             let (page_preserved, page_selected) = page_workset_splat_counts(
                 GaussianBudgetStrategy::PreserveReferenceDensity,
                 reference_offset,
+                u64::from(count),
+                0,
+                u64::from(count),
                 candidate_offset,
                 count,
                 reference_splats,
@@ -13944,6 +14511,9 @@ mod tests {
             let (_, page_filled) = page_workset_splat_counts(
                 GaussianBudgetStrategy::FillVisible,
                 reference_offset,
+                u64::from(count),
+                0,
+                u64::from(count),
                 candidate_offset,
                 count,
                 reference_splats,
@@ -13971,6 +14541,9 @@ mod tests {
             let (page_preserved, page_filled) = page_workset_splat_counts(
                 GaussianBudgetStrategy::FillVisible,
                 reference_offset,
+                20,
+                0,
+                20,
                 candidate_offset,
                 20,
                 200,
@@ -13983,6 +14556,171 @@ mod tests {
         }
         assert_eq!(preserved, 16);
         assert_eq!(filled, 40);
+    }
+
+    #[test]
+    fn mgs_reference_quota_isolated_from_active_tier_transitions() {
+        let selected = |reference_offset,
+                        reference_count,
+                        source_offset,
+                        source_count,
+                        page_count,
+                        candidate_count| {
+            page_workset_splat_counts(
+                GaussianBudgetStrategy::PreserveReferenceDensity,
+                reference_offset,
+                reference_count,
+                source_offset,
+                source_count,
+                0,
+                page_count,
+                200,
+                candidate_count,
+                100,
+            )
+            .1
+        };
+        let region_a_identity = |candidate_count| {
+            [(0_u64, 40_u32), (40, 60)]
+                .into_iter()
+                .enumerate()
+                .flat_map(|(page, (source_offset, page_count))| {
+                    let count = selected(0, 100, source_offset, 100, page_count, candidate_count);
+                    (0..count)
+                        .map(move |ordinal| {
+                            (page, nested_selected_source_index(ordinal, page_count))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let coarse_candidates = 101;
+        let middle_candidates = 125;
+        let fine_candidates = 200;
+        let baseline = region_a_identity(fine_candidates);
+        assert_eq!(baseline.len(), 50);
+        assert_eq!(region_a_identity(coarse_candidates), baseline);
+        assert_eq!(region_a_identity(middle_candidates), baseline);
+        assert_eq!(region_a_identity(fine_candidates), baseline);
+
+        let region_b_selected = |active_count, candidate_count| {
+            selected(
+                100,
+                100,
+                0,
+                u64::from(active_count),
+                active_count,
+                candidate_count,
+            )
+        };
+        assert_eq!(region_b_selected(1, coarse_candidates), 1);
+        assert_eq!(region_b_selected(25, middle_candidates), 25);
+        assert_eq!(region_b_selected(100, fine_candidates), 50);
+    }
+
+    #[test]
+    fn mgs_group_quota_maps_exactly_across_pages_and_small_active_tiers() {
+        let selected = |source_offset, page_count, source_count| {
+            page_workset_splat_counts(
+                GaussianBudgetStrategy::PreserveReferenceDensity,
+                0,
+                100,
+                source_offset,
+                source_count,
+                0,
+                page_count,
+                100,
+                source_count,
+                63,
+            )
+            .1
+        };
+        assert_eq!(selected(0, 30, 80) + selected(30, 50, 80), 63);
+        assert_eq!(selected(0, 17, 40) + selected(17, 23, 40), 40);
+    }
+
+    #[test]
+    fn finer_active_candidate_can_exceed_desired_reference_without_exceeding_capacity() {
+        let reference_splats = 100;
+        let candidate_splats = 200;
+        let hard_capacity = 50;
+        let mut preserved = 0_u64;
+        let mut filled = 0_u64;
+
+        for (source_offset, candidate_offset) in [(0_u64, 0_u64), (100, 100)] {
+            let (page_preserved, page_selected) = page_workset_splat_counts(
+                GaussianBudgetStrategy::PreserveReferenceDensity,
+                0,
+                reference_splats,
+                source_offset,
+                candidate_splats,
+                candidate_offset,
+                100,
+                reference_splats,
+                candidate_splats,
+                hard_capacity,
+            );
+            let (_, page_filled) = page_workset_splat_counts(
+                GaussianBudgetStrategy::FillVisible,
+                0,
+                reference_splats,
+                source_offset,
+                candidate_splats,
+                candidate_offset,
+                100,
+                reference_splats,
+                candidate_splats,
+                hard_capacity,
+            );
+            preserved += u64::from(page_preserved);
+            filled += u64::from(page_filled);
+            assert_eq!(page_selected, page_preserved);
+        }
+
+        assert_eq!(preserved, u64::from(hard_capacity));
+        assert_eq!(filled, u64::from(hard_capacity));
+    }
+
+    #[test]
+    fn desired_reference_weights_fill_mixed_lod_budget_without_transition_bias() {
+        let a = page_workset_splat_counts(
+            GaussianBudgetStrategy::PreserveReferenceDensity,
+            0,
+            100,
+            0,
+            100,
+            0,
+            100,
+            101,
+            101,
+            100,
+        )
+        .1;
+        let b = page_workset_splat_counts(
+            GaussianBudgetStrategy::PreserveReferenceDensity,
+            100,
+            1,
+            0,
+            1,
+            100,
+            1,
+            101,
+            101,
+            100,
+        )
+        .1;
+        assert_eq!((a, b, a + b), (99, 1, 100));
+    }
+
+    #[test]
+    fn stable_instance_reference_order_is_independent_of_camera_priority() {
+        let first = NodeHandle::from(slotmap::KeyData::from_ffi(1));
+        let second = NodeHandle::from(slotmap::KeyData::from_ffi(2));
+        let forward = stable_reference_instance_offsets(&[(first, 40), (second, 60)]);
+        let reversed = stable_reference_instance_offsets(&[(second, 60), (first, 40)]);
+        assert_eq!(forward, [0, 40]);
+        assert_eq!(reversed, [40, 0]);
     }
 
     #[test]
@@ -14037,6 +14775,34 @@ mod tests {
         assert_eq!(stats.selected_splats(), 0);
         assert_eq!(stats.capacity_splats(), 64);
         assert_eq!(stats.dropped_splats(), 0);
+    }
+
+    #[test]
+    fn nested_page_sampling_changes_only_by_prefix_delta() {
+        for page_count in [2_u32, 3, 7, 64, 257, 65_536] {
+            let order = (0..page_count)
+                .map(|ordinal| nested_selected_source_index(ordinal, page_count))
+                .collect::<Vec<_>>();
+            let mut unique = order.clone();
+            unique.sort_unstable();
+            assert_eq!(unique, (0..page_count).collect::<Vec<_>>());
+
+            for selected_count in [1, page_count / 4, page_count / 2, page_count - 1]
+                .into_iter()
+                .filter(|count| *count > 0 && *count < page_count)
+            {
+                let before = order[..selected_count as usize]
+                    .iter()
+                    .copied()
+                    .collect::<FxHashSet<_>>();
+                let after = order[..selected_count as usize + 1]
+                    .iter()
+                    .copied()
+                    .collect::<FxHashSet<_>>();
+                assert!(before.is_subset(&after));
+                assert_eq!(after.len() - before.len(), 1);
+            }
+        }
     }
 
     #[cfg(feature = "3dgs-sog")]
@@ -14626,6 +15392,7 @@ mod tests {
             MythStreamedGaussianInstanceState {
                 incarnation: 47,
                 regions: vec![MythStreamedLogicalRegionState::default(); 2],
+                hysteresis_identity: mgs_test_hysteresis_identity(),
                 last_seen_epoch: 0,
             },
         );
@@ -14747,6 +15514,7 @@ mod tests {
             MythStreamedGaussianInstanceState {
                 incarnation: 79,
                 regions: vec![MythStreamedLogicalRegionState::default()],
+                hysteresis_identity: mgs_test_hysteresis_identity(),
                 last_seen_epoch: 0,
             },
         );
@@ -15284,15 +16052,18 @@ mod tests {
     }
 
     #[test]
-    fn mgs_segment_merge_preserves_non_contiguous_reference_offsets() {
-        let page = |source_start, reference_offset| MythStreamedPagePlan {
+    fn mgs_segment_merge_preserves_non_contiguous_representation_offsets() {
+        let page = |source_start, representation_offset| MythStreamedPagePlan {
             page_index: 0,
             source_page_key: GaussianSourcePageKey::from(GaussianPageId::new(3)),
             point_count: 64,
             source_start,
             source_count: 10,
             source_kind: GaussianSourceKind::MythPackedV1,
-            reference_offset,
+            reference_offset: 0,
+            reference_count: 64,
+            representation_offset,
+            representation_count: 64,
             streaming_region_index: u32::MAX,
         };
 
@@ -15306,7 +16077,7 @@ mod tests {
         let exact_overlap = merge_myth_stream_segments(vec![page(0, 20), page(0, 0)]);
         assert_eq!(exact_overlap.len(), 1);
         assert_eq!(exact_overlap[0].source_count, 10);
-        assert_eq!(exact_overlap[0].reference_offset, 0);
+        assert_eq!(exact_overlap[0].representation_offset, 0);
 
         let partial_overlap = merge_myth_stream_segments(vec![page(0, 0), page(5, 20)]);
         assert_eq!(partial_overlap.len(), 2);
@@ -15314,7 +16085,155 @@ mod tests {
         assert_eq!(partial_overlap[0].source_count, 10);
         assert_eq!(partial_overlap[1].source_start, 10);
         assert_eq!(partial_overlap[1].source_count, 5);
-        assert_eq!(partial_overlap[1].reference_offset, 25);
+        assert_eq!(partial_overlap[1].representation_offset, 25);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mgs_hysteresis_history_survives_an_unchanged_selection_contract() {
+        let fixture = mgs_commit_test_fixture();
+        let feature = GaussianSplattingFeature::new();
+        let key = mgs_commit_test_key(&fixture, 8, 1);
+        let identity = mgs_test_hysteresis_identity();
+        let desired = [
+            Some(GaussianRepresentationId::new(0)),
+            Some(GaussianRepresentationId::new(1)),
+        ];
+
+        let (incarnation, _, initial) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1, identity);
+        assert_eq!(initial, [None, None]);
+        assert!(record_myth_stream_temporal_desired(
+            &feature.mgs_instances,
+            key,
+            incarnation,
+            identity,
+            &desired,
+        ));
+        let (same_incarnation, _, retained) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 2, identity);
+        assert_eq!(same_incarnation, incarnation);
+        assert_eq!(retained, desired);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mgs_hysteresis_history_resets_on_constraint_change_without_dropping_active() {
+        let fixture = mgs_commit_test_fixture();
+        let feature = GaussianSplattingFeature::new();
+        let key = mgs_commit_test_key(&fixture, 9, 1);
+        let policy = GaussianLodPolicy::default();
+        let coarsest =
+            MythStreamHysteresisIdentity::new(GaussianLodConstraint::CoarsestOnly, policy);
+        let adaptive = MythStreamHysteresisIdentity::new(GaussianLodConstraint::Adaptive, policy);
+        let coarse = GaussianRepresentationId::new(2);
+
+        let (incarnation, _, _) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1, coarsest);
+        assert!(record_myth_stream_temporal_desired(
+            &feature.mgs_instances,
+            key,
+            incarnation,
+            coarsest,
+            &[None, Some(coarse)],
+        ));
+        feature
+            .mgs_instances
+            .lock()
+            .instances
+            .get_mut(&key)
+            .expect("constraint-history test instance must remain observed")
+            .regions[1]
+            .active = Some(mgs_test_logical_representation(1, coarse, &fixture.coarse));
+
+        let (same_incarnation, active, history) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 2, adaptive);
+        assert_eq!(same_incarnation, incarnation);
+        assert_eq!(active, [None, Some(coarse)]);
+        assert_eq!(history, [None, None]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mgs_hysteresis_history_resets_on_target_or_preset_policy_change() {
+        let fixture = mgs_commit_test_fixture();
+        let feature = GaussianSplattingFeature::new();
+        let key = mgs_commit_test_key(&fixture, 10, 1);
+        let base_policy = GaussianLodPolicy::default();
+        let base = MythStreamHysteresisIdentity::new(GaussianLodConstraint::Adaptive, base_policy);
+        let coarse = Some(GaussianRepresentationId::new(2));
+        let (incarnation, _, _) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1, base);
+        assert!(record_myth_stream_temporal_desired(
+            &feature.mgs_instances,
+            key,
+            incarnation,
+            base,
+            &[None, coarse],
+        ));
+
+        let mut quality_policy = base_policy;
+        quality_policy.target_error_pixels *= 2.0 / 3.0;
+        quality_policy.fallback_lod_base_distance *= 1.5;
+        quality_policy.fallback_lod_multiplier *= 1.5;
+        let quality =
+            MythStreamHysteresisIdentity::new(GaussianLodConstraint::Adaptive, quality_policy);
+        let (_, _, after_preset) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 2, quality);
+        assert_eq!(after_preset, [None, None]);
+        assert!(record_myth_stream_temporal_desired(
+            &feature.mgs_instances,
+            key,
+            incarnation,
+            quality,
+            &[None, coarse],
+        ));
+
+        quality_policy.projected_error_hysteresis_ratio *= 2.0;
+        let changed_ratio =
+            MythStreamHysteresisIdentity::new(GaussianLodConstraint::Adaptive, quality_policy);
+        let (_, _, after_ratio) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 3, changed_ratio);
+        assert_eq!(after_ratio, [None, None]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mgs_hysteresis_history_resets_when_scene_budget_relaxes() {
+        let fixture = mgs_commit_test_fixture();
+        let feature = GaussianSplattingFeature::new();
+        let key = mgs_commit_test_key(&fixture, 10, 2);
+        let mut constrained_policy = GaussianLodPolicy::default();
+        constrained_policy.scene_splat_budget = 2;
+        let constrained =
+            MythStreamHysteresisIdentity::new(GaussianLodConstraint::Adaptive, constrained_policy);
+        let coarse = Some(GaussianRepresentationId::new(2));
+        let (incarnation, _, _) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1, constrained);
+        assert!(record_myth_stream_temporal_desired(
+            &feature.mgs_instances,
+            key,
+            incarnation,
+            constrained,
+            &[None, coarse],
+        ));
+
+        constrained_policy.scene_splat_budget = 0;
+        let relaxed =
+            MythStreamHysteresisIdentity::new(GaussianLodConstraint::Adaptive, constrained_policy);
+        let (_, _, history) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 2, relaxed);
+        assert_eq!(history, [None, None]);
+        assert!(
+            !record_myth_stream_temporal_desired(
+                &feature.mgs_instances,
+                key,
+                incarnation,
+                constrained,
+                &[None, coarse],
+            ),
+            "an old budget contract must not overwrite relaxed-policy history"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -15327,9 +16246,32 @@ mod tests {
         let camera_b = mgs_commit_test_key(&fixture, 12, 1);
 
         for key in [instance_a, instance_b, camera_b] {
-            let (_, active) = observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1);
+            let (_, active, _) = observe_myth_stream_instance(
+                &feature.mgs_instances,
+                key,
+                2,
+                1,
+                mgs_test_hysteresis_identity(),
+            );
             assert_eq!(active, vec![None, None]);
         }
+        let (instance_a_incarnation, _, _) = observe_myth_stream_instance(
+            &feature.mgs_instances,
+            instance_a,
+            2,
+            1,
+            mgs_test_hysteresis_identity(),
+        );
+        assert!(record_myth_stream_temporal_desired(
+            &feature.mgs_instances,
+            instance_a,
+            instance_a_incarnation,
+            mgs_test_hysteresis_identity(),
+            &[
+                Some(GaussianRepresentationId::new(0)),
+                Some(GaussianRepresentationId::new(1)),
+            ],
+        ));
         feature
             .mgs_instances
             .lock()
@@ -15343,13 +16285,39 @@ mod tests {
             &fixture.fine,
         ));
 
-        let (_, active_a) = observe_myth_stream_instance(&feature.mgs_instances, instance_a, 2, 2);
-        let (_, active_b) = observe_myth_stream_instance(&feature.mgs_instances, instance_b, 2, 2);
-        let (_, other_camera) =
-            observe_myth_stream_instance(&feature.mgs_instances, camera_b, 2, 2);
+        let (_, active_a, desired_a) = observe_myth_stream_instance(
+            &feature.mgs_instances,
+            instance_a,
+            2,
+            2,
+            mgs_test_hysteresis_identity(),
+        );
+        let (_, active_b, desired_b) = observe_myth_stream_instance(
+            &feature.mgs_instances,
+            instance_b,
+            2,
+            2,
+            mgs_test_hysteresis_identity(),
+        );
+        let (_, other_camera, other_camera_desired) = observe_myth_stream_instance(
+            &feature.mgs_instances,
+            camera_b,
+            2,
+            2,
+            mgs_test_hysteresis_identity(),
+        );
         assert_eq!(active_a, vec![None, Some(GaussianRepresentationId::new(1))]);
         assert_eq!(active_b, vec![None, None]);
         assert_eq!(other_camera, vec![None, None]);
+        assert_eq!(
+            desired_a,
+            vec![
+                Some(GaussianRepresentationId::new(0)),
+                Some(GaussianRepresentationId::new(1)),
+            ]
+        );
+        assert_eq!(desired_b, vec![None, None]);
+        assert_eq!(other_camera_desired, vec![None, None]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -15358,17 +16326,25 @@ mod tests {
         let fixture = mgs_commit_test_fixture();
         let feature = GaussianSplattingFeature::new();
         let key = mgs_commit_test_key(&fixture, 16, 7);
-        let (incarnation, _) = observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1);
+        let (incarnation, _, _) = observe_myth_stream_instance(
+            &feature.mgs_instances,
+            key,
+            2,
+            1,
+            mgs_test_hysteresis_identity(),
+        );
         let updates = [
             MythStreamTargetUpdate {
                 region: GaussianRegionId::new(0),
                 target: Some(GaussianRepresentationId::new(1)),
                 clear_active: false,
+                visible_epoch: Some(0),
             },
             MythStreamTargetUpdate {
                 region: GaussianRegionId::new(1),
                 target: Some(GaussianRepresentationId::new(2)),
                 clear_active: false,
+                visible_epoch: Some(0),
             },
         ];
         let (regions, errors) = update_myth_stream_targets(
@@ -15394,14 +16370,26 @@ mod tests {
             .iter()
             .map(|region| region.target.as_ref().map(|target| target.demand.token()))
             .collect::<Vec<_>>();
+        assert!(regions.iter().all(|region| {
+            myth_stream_visibility_grace_retains(
+                region.active.is_some() || region.target.is_some(),
+                region.last_visible_epoch,
+                24,
+                24,
+            )
+        }));
 
+        let refreshed_updates = updates.map(|mut update| {
+            update.visible_epoch = Some(2);
+            update
+        });
         let (reused, errors) = update_myth_stream_targets(
             &feature.mgs_instances,
             &fixture._assets,
             key,
             incarnation,
             2,
-            &updates,
+            &refreshed_updates,
         );
         assert!(errors.is_empty(), "unexpected reuse errors: {errors:?}");
         assert_eq!(
@@ -15411,6 +16399,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             tokens,
             "an unchanged live target must retain its existing demand"
+        );
+        assert!(
+            reused
+                .iter()
+                .all(|region| region.last_visible_epoch == Some(2)),
+            "visible planning must refresh grace even when no request changes"
         );
 
         let (cleared, errors) = update_myth_stream_targets(
@@ -15423,6 +16417,7 @@ mod tests {
                 region: GaussianRegionId::new(0),
                 target: None,
                 clear_active: true,
+                visible_epoch: None,
             }],
         );
         assert!(errors.is_empty(), "unexpected clear errors: {errors:?}");
@@ -15466,7 +16461,13 @@ mod tests {
         let feature = GaussianSplattingFeature::new();
         let commit_handle = feature.workset_commit_handle();
         let key = mgs_commit_test_key(&fixture, 21, 3);
-        let (incarnation, _) = observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1);
+        let (incarnation, _, _) = observe_myth_stream_instance(
+            &feature.mgs_instances,
+            key,
+            2,
+            1,
+            mgs_test_hysteresis_identity(),
+        );
         let generation = 41;
         feature
             .mgs_instances
@@ -15536,8 +16537,13 @@ mod tests {
         ));
         let stale_after_reset =
             mgs_test_target_commit(key, incarnation, 1, replacement_generation, &fixture.coarse);
-        let (replacement_incarnation, active) =
-            observe_myth_stream_instance(&feature.mgs_instances, key, 3, 2);
+        let (replacement_incarnation, active, _) = observe_myth_stream_instance(
+            &feature.mgs_instances,
+            key,
+            3,
+            2,
+            mgs_test_hysteresis_identity(),
+        );
         assert_ne!(replacement_incarnation, incarnation);
         assert_eq!(active, vec![None, None, None]);
         assert_eq!(
@@ -15553,7 +16559,13 @@ mod tests {
         let feature = GaussianSplattingFeature::new();
         let commit_handle = feature.workset_commit_handle();
         let key = mgs_commit_test_key(&fixture, 31, 4);
-        let (incarnation, _) = observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1);
+        let (incarnation, _, _) = observe_myth_stream_instance(
+            &feature.mgs_instances,
+            key,
+            2,
+            1,
+            mgs_test_hysteresis_identity(),
+        );
         {
             let mut logical = feature.mgs_instances.lock();
             let regions = &mut logical
@@ -15617,16 +16629,20 @@ mod tests {
 
     #[test]
     fn mgs_segment_merge_never_combines_telemetry_across_regions() {
-        let page = |source_start, reference_offset, streaming_region_index| MythStreamedPagePlan {
-            page_index: 0,
-            source_page_key: GaussianSourcePageKey::from(GaussianPageId::new(8)),
-            point_count: 64,
-            source_start,
-            source_count: 10,
-            source_kind: GaussianSourceKind::MythPackedV1,
-            reference_offset,
-            streaming_region_index,
-        };
+        let page =
+            |source_start, _old_reference_offset, streaming_region_index| MythStreamedPagePlan {
+                page_index: 0,
+                source_page_key: GaussianSourcePageKey::from(GaussianPageId::new(8)),
+                point_count: 64,
+                source_start,
+                source_count: 10,
+                source_kind: GaussianSourceKind::MythPackedV1,
+                reference_offset: 0,
+                reference_count: 64,
+                representation_offset: source_start.into(),
+                representation_count: 64,
+                streaming_region_index,
+            };
 
         let same_region = merge_myth_stream_segments(vec![page(0, 0, 3), page(10, 10, 3)]);
         assert_eq!(same_region.len(), 1);
@@ -15787,8 +16803,8 @@ mod tests {
 
     #[test]
     fn mgs_zero_quota_closure_survives_submitted_budget_and_ttl_maintenance() {
-        // These plans use the G04 host ABI. The two spans are one complete
-        // visible MGS active representation, and legal sampling assigns [0,4].
+        // The two spans are one complete visible MGS active representation.
+        // Keep one Region reference group as legal sampling assigns [0,4].
         let source = GaussianAssetHandle::from(slotmap::KeyData::from_ffi(71));
         for strategy in [
             GaussianBudgetStrategy::FillVisible,
@@ -15810,9 +16826,13 @@ mod tests {
                     source_start: 0,
                     source_count: count,
                     selection_offset: offset,
-                    reference_offset: offset,
+                    reference_offset: 0,
+                    reference_count: 8,
+                    reference_source_offset: offset,
+                    reference_source_count: 8,
+                    sampling_stride: nested_sampling_stride(count),
                     selected_count: page_workset_splat_counts(
-                        strategy, offset, offset, count, 8, 8, 4,
+                        strategy, 0, 8, offset, 8, offset, count, 8, 8, 4,
                     )
                     .1,
                     streaming_region_index: 0,
@@ -15879,7 +16899,244 @@ mod tests {
     }
 
     #[test]
-    fn mgs_progressive_selection_starts_coarse_and_coarsens_immediately() {
+    fn mgs_projected_error_hysteresis_blocks_jitter_but_crosses_the_dead_band() {
+        let bounds = GaussianStreamBounds::new([0.0; 3], [1.0; 3]).unwrap();
+        let stream = mgs_visibility_test_stream(bounds, bounds, bounds);
+        let region = GaussianRegionId::new(0);
+        let fine = GaussianRepresentationId::new(0);
+        let coarse = GaussianRepresentationId::new(1);
+        let target = 1.5;
+        let ratio = 0.1;
+
+        assert_eq!(
+            myth_stream_hysteretic_desired(
+                &stream,
+                region,
+                coarse,
+                Some(fine),
+                1.49,
+                target,
+                ratio,
+            ),
+            fine,
+            "a nominal fine-to-coarse crossing inside the dead band must retain fine"
+        );
+        assert_eq!(
+            myth_stream_hysteretic_desired(
+                &stream,
+                region,
+                coarse,
+                Some(fine),
+                1.34,
+                target,
+                ratio,
+            ),
+            coarse,
+            "a real fine-to-coarse crossing below the lower threshold must switch"
+        );
+        assert_eq!(
+            myth_stream_hysteretic_desired(
+                &stream,
+                region,
+                fine,
+                Some(coarse),
+                1.51,
+                target,
+                ratio,
+            ),
+            coarse,
+            "a nominal coarse-to-fine crossing inside the dead band must retain coarse"
+        );
+        assert_eq!(
+            myth_stream_hysteretic_desired(
+                &stream,
+                region,
+                fine,
+                Some(coarse),
+                1.66,
+                target,
+                ratio,
+            ),
+            fine,
+            "a real coarse-to-fine crossing above the upper threshold must switch"
+        );
+    }
+
+    #[test]
+    fn mgs_scene_budget_coarsening_overrides_hysteresis_immediately() {
+        let bounds = GaussianStreamBounds::new([0.0; 3], [1.0; 3]).unwrap();
+        let stream = mgs_visibility_test_stream(bounds, bounds, bounds);
+        let region = GaussianRegionId::new(0);
+        let fine = GaussianRepresentationId::new(0);
+        let coarse = GaussianRepresentationId::new(1);
+        let hysteretic =
+            myth_stream_hysteretic_desired(&stream, region, coarse, Some(fine), 1.49, 1.5, 0.1);
+        assert_eq!(hysteretic, fine);
+
+        let (budgeted, fine_count, coarse_count) =
+            myth_stream_next_budget_coarsening(&stream, region, hysteretic)
+                .expect("the test stream must provide a smaller coarse tier");
+        assert_eq!(budgeted, coarse);
+        assert_eq!((fine_count, coarse_count), (4, 2));
+        assert!(coarse_count < fine_count);
+    }
+
+    #[test]
+    fn mgs_other_instance_budget_pressure_does_not_seed_temporal_history() {
+        let bounds = GaussianStreamBounds::new([0.0; 3], [1.0; 3]).unwrap();
+        let stream = mgs_visibility_test_stream(bounds, bounds, bounds);
+        let region = GaussianRegionId::new(0);
+        let fine = GaussianRepresentationId::new(0);
+        let coarse = GaussianRepresentationId::new(1);
+        let assets = AssetServer::new();
+        let key = MythStreamedGaussianInstanceKey {
+            scene_id: 101,
+            camera_id: 103,
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(107)),
+            handle: assets.gaussian_assets.add(tiny_cloud()),
+            source_identity: 109,
+        };
+        let logical = Arc::new(Mutex::new(MythStreamedLogicalState::default()));
+        let mut policy = GaussianLodPolicy::default();
+        policy.scene_splat_budget = 6;
+        let identity = MythStreamHysteresisIdentity::new(GaussianLodConstraint::Adaptive, policy);
+        let apply_budget = |temporal, other_instance_occupancy: u64| {
+            let temporal_count = stream
+                .representation(temporal)
+                .expect("temporal test Representation must exist")
+                .splat_count();
+            if other_instance_occupancy.saturating_add(temporal_count) <= policy.scene_splat_budget
+            {
+                return temporal;
+            }
+            let (budgeted, current_count, next_count) =
+                myth_stream_next_budget_coarsening(&stream, region, temporal)
+                    .expect("dynamic pressure must have a smaller tier");
+            assert!(
+                other_instance_occupancy
+                    .saturating_add(current_count)
+                    .saturating_sub(current_count - next_count)
+                    <= policy.scene_splat_budget
+            );
+            budgeted
+        };
+
+        let (incarnation, _, first_history) =
+            observe_myth_stream_instance(&logical, key, 1, 1, identity);
+        let first_temporal = myth_stream_hysteretic_desired(
+            &stream,
+            region,
+            fine,
+            first_history[0],
+            1.51,
+            policy.target_error_pixels,
+            policy.projected_error_hysteresis_ratio,
+        );
+        assert_eq!(first_temporal, fine);
+        assert_eq!(apply_budget(first_temporal, 4), coarse);
+        assert!(record_myth_stream_temporal_desired(
+            &logical,
+            key,
+            incarnation,
+            identity,
+            &[Some(first_temporal)],
+        ));
+
+        let (_, _, continued_history) = observe_myth_stream_instance(&logical, key, 1, 2, identity);
+        let continued_temporal = myth_stream_hysteretic_desired(
+            &stream,
+            region,
+            fine,
+            continued_history[0],
+            1.51,
+            policy.target_error_pixels,
+            policy.projected_error_hysteresis_ratio,
+        );
+        assert_eq!(continued_temporal, fine);
+        assert_eq!(apply_budget(continued_temporal, 4), coarse);
+        assert!(record_myth_stream_temporal_desired(
+            &logical,
+            key,
+            incarnation,
+            identity,
+            &[Some(continued_temporal)],
+        ));
+
+        let (_, _, recovered_history) = observe_myth_stream_instance(&logical, key, 1, 3, identity);
+        let recovered_temporal = myth_stream_hysteretic_desired(
+            &stream,
+            region,
+            fine,
+            recovered_history[0],
+            1.51,
+            policy.target_error_pixels,
+            policy.projected_error_hysteresis_ratio,
+        );
+        assert_eq!(recovered_temporal, fine);
+        assert_eq!(
+            apply_budget(recovered_temporal, 0),
+            fine,
+            "removing the other instance's pressure must recover fine immediately"
+        );
+    }
+
+    #[test]
+    fn mgs_hysteresis_is_safe_for_orthographic_and_unknown_error_regions() {
+        let bounds = GaussianStreamBounds::new([0.0; 3], [1.0; 3]).unwrap();
+        let stream = mgs_visibility_test_stream(bounds, bounds, bounds);
+        let region = GaussianRegionId::new(0);
+        let fine = GaussianRepresentationId::new(0);
+        let coarse = GaussianRepresentationId::new(1);
+        let mut policy = MythGaussianStreamingPolicy::default();
+        policy.target_error_pixels = 1.5;
+        let plan = plan_myth_gaussian_stream_lods(
+            &stream,
+            MythGaussianStreamingView {
+                position: Vec3::new(0.5, 0.5, -2.0),
+                forward: Vec3::Z,
+                tan_half_vertical_fov: 1.0,
+                tan_half_horizontal_fov: 1.0,
+                viewport_height: 100,
+                uniform_scale: 1.0,
+                orthographic_pixels_per_source_unit: Some(1.49),
+            },
+            &[true],
+            0,
+            false,
+            policy,
+        )
+        .unwrap();
+        let selection = plan.selections()[0];
+        assert_eq!(selection.reference_budgeted(), Some(coarse));
+        assert_eq!(
+            myth_stream_hysteretic_desired(
+                &stream,
+                region,
+                coarse,
+                Some(fine),
+                selection.reference_pixels_per_source_unit(),
+                1.5,
+                0.1,
+            ),
+            fine,
+            "orthographic zoom uses the same finite projected-error dead band"
+        );
+
+        let fallback = mgs_visibility_test_stream_with_errors(bounds, bounds, bounds, None, None);
+        assert_eq!(
+            myth_stream_hysteretic_desired(&fallback, region, coarse, Some(fine), 1.49, 1.5, 0.1,),
+            coarse,
+            "unknown authored error must retain stateless distance-fallback selection"
+        );
+        assert_eq!(
+            myth_stream_hysteretic_desired(&stream, region, coarse, Some(fine), f64::NAN, 1.5, 0.1,),
+            coarse,
+            "an invalid projection scale must fail closed to camera selection"
+        );
+    }
+
+    #[test]
+    fn mgs_progressive_selection_bounds_cold_error_and_reuses_warm_desired() {
         let bounds = GaussianStreamBounds::new([0.0; 3], [1.0; 3]).unwrap();
         let stream = mgs_visibility_test_stream(bounds, bounds, bounds);
         let region = GaussianRegionId::new(0);
@@ -15887,21 +17144,143 @@ mod tests {
         let coarse = GaussianRepresentationId::new(1);
 
         assert_eq!(
-            myth_stream_progressive_representation(&stream, region, None, true, fine),
+            myth_stream_progressive_representation(
+                &stream, region, None, true, fine, false, 8.0, 16.0,
+            ),
             coarse
         );
         assert_eq!(
-            myth_stream_progressive_representation(&stream, region, Some(coarse), true, fine),
+            myth_stream_progressive_representation(
+                &stream,
+                region,
+                Some(coarse),
+                true,
+                fine,
+                false,
+                8.0,
+                16.0,
+            ),
             fine
         );
         assert_eq!(
-            myth_stream_progressive_representation(&stream, region, Some(fine), true, coarse),
+            myth_stream_progressive_representation(
+                &stream,
+                region,
+                Some(fine),
+                true,
+                coarse,
+                false,
+                8.0,
+                16.0,
+            ),
             coarse
         );
         assert_eq!(
-            myth_stream_progressive_representation(&stream, region, Some(fine), false, fine),
+            myth_stream_progressive_representation(
+                &stream,
+                region,
+                Some(fine),
+                false,
+                fine,
+                true,
+                20.0,
+                16.0,
+            ),
+            fine,
+            "evicted logical state must recover a warm desired closure directly"
+        );
+        assert_eq!(
+            myth_stream_progressive_representation(
+                &stream,
+                region,
+                Some(fine),
+                false,
+                fine,
+                false,
+                20.0,
+                16.0,
+            ),
+            fine,
+            "evicted logical state must still respect the cold error ceiling"
+        );
+        assert_eq!(
+            myth_stream_progressive_representation(
+                &stream,
+                region,
+                Some(fine),
+                false,
+                fine,
+                false,
+                8.0,
+                16.0,
+            ),
             coarse
         );
+        assert_eq!(
+            myth_stream_progressive_representation(
+                &stream, region, None, true, fine, false, 20.0, 16.0,
+            ),
+            fine,
+            "a visibly unacceptable coarse tier must be skipped"
+        );
+        assert_eq!(
+            myth_stream_progressive_representation(
+                &stream, region, None, true, fine, true, 20.0, 16.0,
+            ),
+            fine,
+            "a complete warm desired closure must not replay the coarse ladder"
+        );
+        assert_eq!(
+            myth_stream_progressive_representation(
+                &stream, region, None, true, coarse, false, 20.0, 16.0,
+            ),
+            coarse,
+            "the bootstrap ceiling must never override a budget-coarsened desired tier"
+        );
+    }
+
+    #[test]
+    fn mgs_visibility_grace_is_bounded_and_accepts_submission_epoch_zero() {
+        assert!(!myth_stream_visibility_grace_retains(true, Some(0), 1, 0,));
+        assert!(!myth_stream_visibility_grace_retains(false, Some(0), 1, 24,));
+        assert!(!myth_stream_visibility_grace_retains(true, None, 1, 24));
+        assert!(myth_stream_visibility_grace_retains(true, Some(0), 24, 24,));
+        assert!(!myth_stream_visibility_grace_retains(true, Some(0), 25, 24,));
+        assert!(myth_stream_visibility_grace_retains(
+            true,
+            Some(100),
+            90,
+            24,
+        ));
+    }
+
+    #[test]
+    fn mgs_temporal_lod_policy_rejects_unbounded_grace_and_invalid_ceiling() {
+        let mut policy = GaussianLodPolicy::default();
+        assert!(valid_lod_policy(policy));
+
+        policy.visibility_grace_frames = u32::try_from(MGS_INSTANCE_STATE_TTL_FRAMES + 1).unwrap();
+        assert!(!valid_lod_policy(policy));
+
+        policy = GaussianLodPolicy::default();
+        policy.projected_error_hysteresis_ratio = f32::NAN;
+        assert!(!valid_lod_policy(policy));
+
+        policy = GaussianLodPolicy::default();
+        policy.projected_error_hysteresis_ratio = -0.01;
+        assert!(!valid_lod_policy(policy));
+
+        policy = GaussianLodPolicy::default();
+        policy.projected_error_hysteresis_ratio = 1.0;
+        assert!(!valid_lod_policy(policy));
+
+        policy = GaussianLodPolicy::default();
+        policy.progressive_bootstrap_max_error_pixels = f32::NAN;
+        assert!(!valid_lod_policy(policy));
+
+        policy.progressive_bootstrap_max_error_pixels =
+            GaussianLodPolicy::default().target_error_pixels * 0.5;
+        assert!(!valid_lod_policy(policy));
     }
 
     #[test]
@@ -16114,6 +17493,10 @@ mod tests {
             source_count: 64,
             selection_offset: 0,
             reference_offset: 0,
+            reference_count: 64,
+            reference_source_offset: 0,
+            reference_source_count: 64,
+            sampling_stride: 0,
             selected_count,
             streaming_region_index: u32::MAX,
         };
@@ -16121,9 +17504,14 @@ mod tests {
 
         let stride = 256;
         let packed = pack_page_dispatch_settings(
-            plans
-                .iter()
-                .map(|page| (page.source_start, page.source_count, page.selected_count)),
+            plans.iter().map(|page| {
+                (
+                    page.source_start,
+                    page.source_count,
+                    page.selected_count,
+                    page.sampling_stride,
+                )
+            }),
             stride,
         );
         let first = bytemuck::from_bytes::<GpuPageDispatch>(
@@ -16216,6 +17604,10 @@ mod tests {
                 source_count: 1,
                 selection_offset: 0,
                 reference_offset: 0,
+                reference_count: 1,
+                reference_source_offset: 0,
+                reference_source_count: 1,
+                sampling_stride: 0,
                 selected_count: 1,
                 streaming_region_index: u32::MAX,
             }]);

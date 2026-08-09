@@ -61,6 +61,8 @@ Semantically compatible instances in the same view share a `GaussianViewWorkset`
 
 `RendererSettings::gaussian_workset` sets the per-view limit requested by the application; the final capacity is also constrained by actual device limits. The number of points the runtime can load and the number it can preprocess, sort, and draw in one frame are therefore separate concepts.
 
+`PreserveReferenceDensity` allocates workset quota in each Region's desired post-LOD population domain. The active Representation maps that Region-owned quota to its Pages with stable nested sampling, so an atomic active-level transition does not shift other Regions' reference intervals or source-index selections. Budget changes grow or shrink nested samples instead of generating unrelated samples each frame: constrained targets lose spatial density, not temporal identity. Native and WASM may retain different default capacities without changing this stability contract.
+
 Applications can inspect the latest successfully submitted state through these read-only snapshots:
 
 - `Renderer::gaussian_residency_stats()`: persistent source residency, misses, uploads, deferrals, and evictions.
@@ -116,19 +118,36 @@ tables, decoded Pages, and GPU residency by source/Page identity.
 The standard renderer plans both Streamed SOG and MGS from the camera and the
 effective scene/device splat budget. Their source transports and CPU caches are
 independent, but selected pages enter the same GPU residency and global
-workset. `GaussianLodConstraint::Progressive` is the instance default: a newly
-visible region starts at its coarsest authored Representation and refines one
-stored tier per atomic switch. `Adaptive` targets the camera-optimal tier
-directly, and `CoarsestOnly` pins an independently selected stream. Coarsening
-may converge in one switch, and a single-level MGS naturally performs only one
-transition.
+workset. `GaussianLodConstraint::Progressive` is the instance default. A fully
+CPU-decoded and GPU-resident desired closure can activate directly. A cold
+start instead selects the coarsest authored Representation whose projected
+error does not exceed `progressive_bootstrap_max_error_pixels`, rather than
+unconditionally starting at the coarsest tier, and refines one stored tier per
+atomic switch. `Adaptive` targets the camera-optimal tier directly, and
+`CoarsestOnly` pins an independently selected stream. Coarsening may converge
+in one switch, and a single-level MGS naturally performs only one transition.
 
 MGS logical selection is view/instance-owned. Two nodes that share one handle
 may independently use `Adaptive`, `Progressive`, or `CoarsestOnly`; two cameras
 may also hold different active levels. This independence does not duplicate
 physical data: overlapping Representation closures share the same decoded and
-GPU-resident Pages. Hidden or removed instances release their view leases,
-while stale inactive views are bounded by a runtime TTL.
+GPU-resident Pages. A Region that briefly exits the frustum retains its active
+and target leases for at most `visibility_grace_frames`, but immediately stops
+drawing and does not touch or refresh GPU residency. This bounded grace avoids
+restarting cold bootstrap after a quick camera reversal. Explicitly hidden or
+removed instances release their view state immediately, while other stale
+inactive views remain bounded by the runtime TTL.
+
+Authored-error LOD thresholds use per-view, per-instance, per-Region temporal
+hysteresis. The previous pre-budget camera+hysteresis Representation is retained
+while the coarser tier's projected error remains inside the configured dead
+band. The scene-wide budget pass separately produces the authoritative desired
+tier, so budget-driven coarsening takes effect immediately without seeding
+history. Removing pressure from other instances or fixed content therefore
+recovers the temporal tier on the next plan.
+Changing the instance constraint, selection-policy thresholds, or scene splat
+budget invalidates that history without discarding active/target leases.
+Unknown-error distance fallback remains stateless.
 
 ## 5. Hybrid Rendering
 

@@ -61,6 +61,8 @@ Page 是 CPU 资产与 GPU source residency 之间的传输单位，不是独立
 
 `RendererSettings::gaussian_workset` 设置应用希望使用的逐视图上限；最终容量还会与真实设备限制相交。因此，运行时可加载的资产点数与单帧可 preprocess、排序和绘制的点数是两个不同概念。
 
+`PreserveReferenceDensity` 会在每个 Region 的 desired post-LOD population domain 中分配 workset 配额。当前 active Representation 再通过稳定、嵌套的采样把该 Region 自己的配额映射到各个 Page，因此一次 active 层级的原子切换不会移动其他 Region 的 reference interval 或 source-index selection。预算变化只会扩展或收缩嵌套样本，而不会每帧生成无关样本：受限目标降低的是空间密度，而不是时序身份。Native 与 WASM 可以保留不同的默认容量，同时遵循相同的稳定性契约。
+
 应用可通过以下只读快照观察最近一次成功提交的状态：
 
 - `Renderer::gaussian_residency_stats()`：持久 source residency、miss、upload、defer 与 eviction。
@@ -109,16 +111,28 @@ closure 的 table、解码 Page 与 GPU residency 仍按 source/Page identity �
 标准 renderer 会结合相机和有效的 scene/device splat budget，为 Streamed SOG
 与 MGS 自动规划需求。两者的源 transport 和 CPU cache 相互独立，但选中页面会
 进入同一套 GPU residency 与全局 workset。实例默认使用
-`GaussianLodConstraint::Progressive`：新可见 Region 先显示最粗的已制作
-Representation，随后每次原子切换只向更细一级推进；`Adaptive` 会直接追踪相机
-最优层级，`CoarsestOnly` 会锁定具有独立 selection 的流。降级可一次收敛，只有
-单层的 MGS 自然只进行一次切换。
+`GaussianLodConstraint::Progressive`。如果 desired closure 已完整完成 CPU 解码并在
+GPU 驻留，可以直接将其设为 active；否则冷启动会选择预计误差不超过
+`progressive_bootstrap_max_error_pixels` 的最粗已制作 Representation，而不是无条件
+从最粗层级开始，随后每次原子切换只向 desired 细化一个已存储层级。`Adaptive`
+会直接追踪相机最优层级，`CoarsestOnly` 会锁定具有独立 selection 的流。降级可一次
+收敛，只有单层的 MGS 自然只进行一次切换。
 
 MGS 的逻辑 selection 已由 view/instance 持有。共享同一 handle 的两个节点可以分别
 使用 `Adaptive`、`Progressive` 或 `CoarsestOnly`，两个 camera 也可以持有不同的
 active 层级；这种独立性不会复制物理数据，重叠的 Representation closure 仍共享同一
-组解码与 GPU-resident Page。隐藏或删除的实例会立即释放当前 view lease，长期未使用
-view 的状态则受 runtime TTL 限制。
+组解码与 GPU-resident Page。Region 短暂离开视锥时会保留 active 与 target lease，
+但最多只保留 `visibility_grace_frames`，并会立即停止绘制且不 touch 或刷新 GPU
+residency。这个有界宽限期避免相机快速转回后重新冷启动。显式隐藏或删除的实例仍会
+立即释放 view 状态，其他长期未使用的 view 状态则受 runtime TTL 限制。
+
+包含 authored error 的 LOD 阈值使用按 view、instance 与 Region 隔离的时间迟滞。
+当较粗层级的预计误差仍位于配置死区内时，renderer 会保留上一帧预算前的
+camera+hysteresis Representation。全场景预算会另外生成权威 desired 层级，因此预算触发
+的降级会立即生效但不会写入历史；其他实例或固定内容的压力移除后，下一次规划即可恢复
+时间层级。Instance constraint、selection policy 阈值或 scene splat
+budget 变化时会使该历史失效，但不会丢弃 active/target lease。未知 error 的 distance
+fallback 仍保持无状态。
 
 ## 5. 混合渲染
 

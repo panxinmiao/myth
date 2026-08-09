@@ -395,6 +395,31 @@ pub struct GaussianLodPolicy {
     pub fallback_lod_multiplier: f32,
     /// Multiplier applied directly behind the camera; must be finite and at least one.
     pub behind_penalty: f32,
+    /// Fractional dead band around [`Self::target_error_pixels`] used when an
+    /// authored-error Region crosses an adjacent LOD boundary.
+    ///
+    /// Refinement requires the coarser tier to reach
+    /// `target_error_pixels * (1 + ratio)`, while coarsening requires it to
+    /// reach `target_error_pixels * (1 - ratio)`. This must be finite and in
+    /// `[0, 1)`; zero disables temporal LOD hysteresis. Distance-fallback
+    /// Regions are unaffected.
+    pub projected_error_hysteresis_ratio: f32,
+    /// Render-planning frame grace period before a streamed Region that leaves
+    /// the view releases its logical active and target Representations.
+    ///
+    /// Drawing stops immediately. Retaining the logical state for a bounded
+    /// interval lets a briefly occluded or frustum-edge Region reuse resident
+    /// data instead of replaying its progressive bootstrap. Zero restores
+    /// immediate release.
+    pub visibility_grace_frames: u32,
+    /// Maximum projected authored error accepted for the first visible tier
+    /// of a cold progressive Region, in pixels.
+    ///
+    /// A coarser tier above this ceiling is skipped. If no intermediate tier
+    /// satisfies the ceiling, the camera-selected Representation is requested
+    /// directly. Sources without authored geometric error retain their
+    /// smallest-closure bootstrap behaviour.
+    pub progressive_bootstrap_max_error_pixels: f32,
     /// Application cap for visible splats, including static Gaussian splats.
     ///
     /// Zero selects the renderer's device-derived workset budget. A non-zero
@@ -411,6 +436,11 @@ impl PartialEq for GaussianLodPolicy {
                 == other.fallback_lod_base_distance.to_bits()
             && self.fallback_lod_multiplier.to_bits() == other.fallback_lod_multiplier.to_bits()
             && self.behind_penalty.to_bits() == other.behind_penalty.to_bits()
+            && self.projected_error_hysteresis_ratio.to_bits()
+                == other.projected_error_hysteresis_ratio.to_bits()
+            && self.visibility_grace_frames == other.visibility_grace_frames
+            && self.progressive_bootstrap_max_error_pixels.to_bits()
+                == other.progressive_bootstrap_max_error_pixels.to_bits()
             && self.scene_splat_budget == other.scene_splat_budget
     }
 }
@@ -426,6 +456,9 @@ impl Default for GaussianLodPolicy {
             fallback_lod_base_distance: 5.0,
             fallback_lod_multiplier: 3.0,
             behind_penalty: 1.0,
+            projected_error_hysteresis_ratio: 0.1,
+            visibility_grace_frames: 24,
+            progressive_bootstrap_max_error_pixels: 16.0,
             scene_splat_budget: 0,
         }
     }

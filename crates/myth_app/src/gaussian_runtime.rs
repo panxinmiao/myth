@@ -56,6 +56,9 @@ impl GaussianRuntimePreset {
                 policies.lod.target_error_pixels *= 4.0 / 3.0;
                 policies.lod.fallback_lod_base_distance *= 0.75;
                 policies.lod.fallback_lod_multiplier *= 0.75;
+                policies.lod.visibility_grace_frames =
+                    policies.lod.visibility_grace_frames.div_ceil(2);
+                policies.lod.progressive_bootstrap_max_error_pixels *= 2.0;
                 policies.lod.scene_splat_budget = u64::from(policies.workset.max_active_splats);
                 policies.resources.mgs.cpu_cache_budget_bytes =
                     (policies.resources.mgs.cpu_cache_budget_bytes / 2).max(1);
@@ -85,6 +88,9 @@ impl GaussianRuntimePreset {
                 policies.lod.target_error_pixels *= 2.0 / 3.0;
                 policies.lod.fallback_lod_base_distance *= 1.5;
                 policies.lod.fallback_lod_multiplier *= 1.5;
+                policies.lod.visibility_grace_frames =
+                    policies.lod.visibility_grace_frames.saturating_mul(2);
+                policies.lod.progressive_bootstrap_max_error_pixels *= 0.5;
                 policies.resources.mgs.cpu_cache_budget_bytes = policies
                     .resources
                     .mgs
@@ -182,6 +188,12 @@ mod tests {
                 && balanced.lod.fallback_lod_base_distance < quality.lod.fallback_lod_base_distance
                 && performance.lod.fallback_lod_multiplier < balanced.lod.fallback_lod_multiplier
                 && balanced.lod.fallback_lod_multiplier < quality.lod.fallback_lod_multiplier
+                && performance.lod.visibility_grace_frames < balanced.lod.visibility_grace_frames
+                && balanced.lod.visibility_grace_frames < quality.lod.visibility_grace_frames
+                && performance.lod.progressive_bootstrap_max_error_pixels
+                    > balanced.lod.progressive_bootstrap_max_error_pixels
+                && balanced.lod.progressive_bootstrap_max_error_pixels
+                    > quality.lod.progressive_bootstrap_max_error_pixels
         );
         assert_eq!(
             performance.lod.scene_splat_budget,

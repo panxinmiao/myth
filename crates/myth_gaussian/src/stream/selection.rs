@@ -151,6 +151,16 @@ impl MythGaussianRegionLodSelection {
         }
     }
 
+    /// Pixels represented by one source-space unit in the complete reference
+    /// plan, including Regions rejected by source-level visibility.
+    ///
+    /// Runtime presentation uses this value to choose an acceptable cold
+    /// progressive tier before that Region has drawable visibility state.
+    #[must_use]
+    pub const fn reference_pixels_per_source_unit(self) -> f64 {
+        self.pixels_per_source_unit
+    }
+
     /// Projected error of the camera-optimal representation, or `None` when
     /// the Region uses distance fallback.
     #[must_use]
@@ -1294,6 +1304,7 @@ mod tests {
         assert_eq!(selection.reference_optimal_count(), 4);
         assert_eq!(selection.reference_budgeted_count(), 2);
         assert!(selection.reference_world_distance() > 0.0);
+        assert!(selection.reference_pixels_per_source_unit() > 0.0);
         assert_eq!(selection.reference_optimal_error_pixels(), Some(0.0));
         assert!(selection.reference_budgeted_error_pixels().is_some());
         assert_eq!(plan.reference_adaptive_splats(), 2);
