@@ -524,7 +524,7 @@ impl<P: Clone> GaussianRenderDomain<P> {
     }
 
     #[must_use]
-    #[cfg(test)]
+    #[cfg(all(test, feature = "3dgs-sog"))]
     pub(crate) fn source_membership_revision(&self, source: GaussianAssetHandle) -> Option<u64> {
         self.state
             .lock()

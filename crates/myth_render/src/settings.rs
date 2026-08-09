@@ -625,9 +625,10 @@ impl GaussianStreamingRegionStats {
         self.active
     }
 
-    /// Post-visibility desired result for this demanded Region. A visible
-    /// retained active tier is also desired when the camera-selected tier is
-    /// off-screen and therefore intentionally receives no request.
+    /// Actual post-budget, post-visibility Representation demanded for this
+    /// Region. The renderer retains the pre-budget camera/hysteresis candidate
+    /// separately, so visibility continuity can temporarily keep a visible
+    /// active tier without losing the finer candidate for a later frame.
     #[must_use]
     pub const fn desired(self) -> Option<GaussianStreamingRepresentationKey> {
         self.desired

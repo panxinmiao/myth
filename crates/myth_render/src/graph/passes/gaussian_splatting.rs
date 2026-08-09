@@ -1082,15 +1082,18 @@ fn reconcile_myth_stream_region_visibility(
                         frustum_margin,
                     )
                 });
-            // A hidden intermediate must not block a visible final tier. If
-            // the final tier is hidden too, settle on the retained visible one.
-            let retained = if desired_visible {
-                desired
-            } else {
-                active.expect("visible MGS active vanished")
-            };
-            desired_representations[region_index] = Some(retained);
-            transition[region_index] = Some(retained);
+            let reconciled = myth_stream_reconcile_visible_active(
+                active,
+                active_visible,
+                planned_visible,
+                desired,
+                desired_visible,
+                &mut desired_representations[region_index],
+                &mut transition[region_index],
+            );
+            debug_assert!(reconciled);
+            // The replacement target is known visible: either the final
+            // desired Representation or the already-visible active tier.
             visibility.planned[region_index] = true;
         }
     }
@@ -1105,6 +1108,38 @@ fn myth_stream_effective_representation_bounds(
     // during asynchronous transitions. The other role is used only before
     // the primary role has selected a Representation.
     primary.or(secondary)
+}
+
+fn myth_stream_reconcile_visible_active(
+    active: Option<GaussianRepresentationId>,
+    active_visible: bool,
+    planned_visible: bool,
+    final_desired: GaussianRepresentationId,
+    final_desired_visible: bool,
+    desired: &mut Option<GaussianRepresentationId>,
+    transition: &mut Option<GaussianRepresentationId>,
+) -> bool {
+    let Some(active) = active.filter(|_| active_visible && !planned_visible) else {
+        return false;
+    };
+    if final_desired_visible {
+        // Progressive authored tiers need not have nested support. If the
+        // intermediate target is off-screen but the final camera result is
+        // visible, skip directly to that result instead of false-settling on
+        // the current active tier forever.
+        *desired = Some(final_desired);
+        *transition = Some(final_desired);
+        return true;
+    }
+    // No demand is issued for an off-screen target. Publish the retained,
+    // visible active tier as the post-visibility desired result as well, so
+    // presentation telemetry and the reference domain cannot wait forever on
+    // work the planner deliberately suppressed. The pre-budget camera choice
+    // was recorded before visibility reconciliation and remains available for
+    // the next frame's hysteresis decision.
+    *desired = Some(active);
+    *transition = Some(active);
+    true
 }
 
 fn append_myth_stream_reference_representation(
@@ -7864,8 +7899,8 @@ impl GaussianSplattingFeature {
         // time. Adaptive may target the final camera result immediately.
         for evaluated in &mut evaluated_mgs {
             evaluated.transition = evaluated.desired.clone();
-            for (region_index, desired) in evaluated.desired.iter().copied().enumerate() {
-                let Some(desired) = desired else {
+            for region_index in 0..evaluated.desired.len() {
+                let Some(desired) = evaluated.desired[region_index] else {
                     continue;
                 };
                 let region_id = GaussianRegionId::new(region_index as u32);
@@ -14125,6 +14160,34 @@ mod tests {
         assert_eq!(reverse.active, [true]);
         assert_eq!(reverse.planned, [false]);
 
+        let mut desired = Some(fine);
+        let mut transition = Some(fine);
+        assert!(myth_stream_reconcile_visible_active(
+            Some(coarse),
+            reverse.active[0],
+            reverse.planned[0],
+            fine,
+            false,
+            &mut desired,
+            &mut transition,
+        ));
+        assert_eq!(desired, Some(coarse));
+        assert_eq!(transition, Some(coarse));
+
+        let mut visible_desired = Some(coarse);
+        let mut visible_transition = Some(coarse);
+        assert!(!myth_stream_reconcile_visible_active(
+            Some(fine),
+            coarsened.active[0],
+            coarsened.planned[0],
+            coarse,
+            true,
+            &mut visible_desired,
+            &mut visible_transition,
+        ));
+        assert_eq!(visible_desired, Some(coarse));
+        assert_eq!(visible_transition, Some(coarse));
+
         let unplanned = myth_stream_region_visibility(
             &stream,
             &coarse_active,
@@ -14205,6 +14268,133 @@ mod tests {
             );
             assert_eq!(Some(next), transition[0]);
         }
+    }
+
+    #[test]
+    fn mgs_direct_final_detail_transition_stays_unsettled_until_the_next_active_frame() {
+        let assets = AssetServer::new();
+        let handle = assets.gaussian_assets.add(tiny_cloud());
+        let key = MythStreamedGaussianInstanceKey {
+            scene_id: 181,
+            camera_id: 191,
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(193)),
+            handle,
+            source_identity: 197,
+        };
+        let feature = GaussianSplattingFeature::new();
+        feature.mgs_instances.lock().instances.insert(
+            key,
+            MythStreamedGaussianInstanceState {
+                incarnation: 199,
+                regions: vec![MythStreamedLogicalRegionState::default()],
+                hysteresis_identity: mgs_test_hysteresis_identity(),
+                last_seen_epoch: 0,
+            },
+        );
+        let fine = GaussianStreamingRepresentationKey::new(0, 0);
+        let coarse = GaussianStreamingRepresentationKey::new(2, 2);
+        let submission =
+            |submitted_frame,
+             active,
+             desired,
+             transition_target,
+             transition_cpu_ready,
+             desired_cpu_ready,
+             selected_splats| GaussianPresentationSubmission {
+                submitted_frame,
+                scene_id: key.scene_id,
+                camera_id: key.camera_id,
+                sources: vec![GaussianStreamingSourceSubmission {
+                    handle,
+                    source_identity: key.source_identity,
+                    kind: GaussianStreamingSourceKind::MythGaussianStream,
+                    region_start: 0,
+                    region_count: 1,
+                }]
+                .into(),
+                regions: vec![GaussianStreamingRegionSubmission {
+                    source_index: 0,
+                    timeline_key: GaussianPresentationTimelineKey {
+                        scene_id: key.scene_id,
+                        camera_id: key.camera_id,
+                        node_handle: key.node_handle,
+                        handle,
+                        source_identity: key.source_identity,
+                        incarnation: 199,
+                        region: GaussianStreamingRegionKey::Spatial(0),
+                    },
+                    lod_constraint: GaussianLodConstraint::Progressive,
+                    authored_representation_count: 3,
+                    active,
+                    desired,
+                    transition_target,
+                    transition_cpu_ready,
+                    transition_page_keys: Arc::default(),
+                    desired_cpu_ready,
+                    desired_uses_active_page_keys: active == desired,
+                    active_page_keys: Arc::default(),
+                    desired_page_keys: Arc::default(),
+                    recovering: false,
+                    evidence_index: 0,
+                    #[cfg(feature = "3dgs-sog")]
+                    streamed_instance_index: u32::MAX,
+                    #[cfg(feature = "3dgs-sog")]
+                    streamed_region_index: u32::MAX,
+                }]
+                .into(),
+                #[cfg(feature = "3dgs-sog")]
+                streamed_instances: Arc::default(),
+                #[cfg(feature = "3dgs-sog")]
+                streamed_region_replays: Arc::default(),
+                evidence: mgs_presentation_test_evidence(&[selected_splats]),
+            };
+
+        let commit = feature.workset_commit_handle();
+        commit.commit_presentation(&submission(
+            211,
+            Some(coarse),
+            Some(fine),
+            Some(fine),
+            false,
+            false,
+            1,
+        ));
+        let refining = feature.presentation_stats();
+        assert_eq!(refining.sources()[0].demanded_region_instances(), 1);
+        assert_eq!(refining.sources()[0].cpu_ready_region_instances(), 0);
+        assert_eq!(refining.sources()[0].gpu_resident_region_instances(), 0);
+        assert_eq!(refining.sources()[0].draw_submitted_region_instances(), 1);
+        assert!(!refining.sources()[0].lod_settled());
+        assert_eq!(refining.regions()[0].active(), Some(coarse));
+        assert_eq!(refining.regions()[0].desired(), Some(fine));
+        assert_eq!(refining.regions()[0].transition_target(), Some(fine));
+        assert_eq!(
+            refining.regions()[0].phase(),
+            crate::GaussianStreamingRegionPhase::Refining,
+        );
+
+        commit.commit_presentation(&submission(
+            223,
+            Some(fine),
+            Some(fine),
+            None,
+            false,
+            true,
+            4,
+        ));
+        let settled = feature.presentation_stats();
+        assert_eq!(settled.sources()[0].cpu_ready_region_instances(), 1);
+        assert_eq!(settled.sources()[0].gpu_resident_region_instances(), 1);
+        assert_eq!(settled.sources()[0].draw_submitted_region_instances(), 1);
+        assert!(settled.sources()[0].lod_settled());
+        assert_eq!(settled.sources()[0].first_draw_submitted_frame(), Some(211));
+        assert_eq!(settled.regions()[0].active(), Some(fine));
+        assert_eq!(settled.regions()[0].desired(), Some(fine));
+        assert_eq!(settled.regions()[0].transition_target(), None);
+        assert_eq!(
+            settled.regions()[0].phase(),
+            crate::GaussianStreamingRegionPhase::Settled,
+        );
     }
 
     #[test]
@@ -15373,6 +15563,140 @@ mod tests {
             .lock()
             .copy_from_slice(selected_splats);
         Arc::new(evidence)
+    }
+
+    #[test]
+    fn mgs_offscreen_fine_candidate_closes_on_visible_active_without_losing_history() {
+        let visible = GaussianStreamBounds::new([-1.0, -1.0, -11.0], [1.0, 1.0, -9.0]).unwrap();
+        let behind = GaussianStreamBounds::new([-1.0, -1.0, 9.0], [1.0, 1.0, 11.0]).unwrap();
+        let region = GaussianStreamBounds::new([-1.0, -1.0, -11.0], [1.0, 1.0, 11.0]).unwrap();
+        let stream = mgs_visibility_test_stream(behind, visible, region);
+        let fine = GaussianRepresentationId::new(0);
+        let coarse = GaussianRepresentationId::new(1);
+        let temporal_camera_desired = Some(fine);
+        let mut desired = temporal_camera_desired;
+        let mut transition = temporal_camera_desired;
+
+        assert!(myth_stream_reconcile_visible_active(
+            Some(coarse),
+            true,
+            false,
+            fine,
+            false,
+            &mut desired,
+            &mut transition,
+        ));
+        assert_eq!(desired, Some(coarse));
+        assert_eq!(transition, Some(coarse));
+        assert!(!mgs_target_requires_request(Some(coarse), None, transition,));
+        assert_eq!(
+            myth_stream_region_reference_count(&stream, GaussianRegionId::new(0), desired),
+            2,
+            "the reference domain must use the retained active tier, not the off-screen fine tier",
+        );
+
+        let mut next_desired = temporal_camera_desired;
+        let mut next_transition = temporal_camera_desired;
+        assert!(!myth_stream_reconcile_visible_active(
+            Some(coarse),
+            true,
+            true,
+            fine,
+            true,
+            &mut next_desired,
+            &mut next_transition,
+        ));
+        assert_eq!(next_desired, Some(fine));
+        assert_eq!(next_transition, Some(fine));
+
+        let assets = AssetServer::new();
+        let handle = assets.gaussian_assets.add(tiny_cloud());
+        let key = MythStreamedGaussianInstanceKey {
+            scene_id: 101,
+            camera_id: 103,
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(107)),
+            handle,
+            source_identity: 109,
+        };
+        let feature = GaussianSplattingFeature::new();
+        feature.mgs_instances.lock().instances.insert(
+            key,
+            MythStreamedGaussianInstanceState {
+                incarnation: 113,
+                regions: vec![MythStreamedLogicalRegionState::default()],
+                hysteresis_identity: mgs_test_hysteresis_identity(),
+                last_seen_epoch: 0,
+            },
+        );
+        let coarse_key = GaussianStreamingRepresentationKey::new(1, 1);
+        let submission = |frame: u64, recovering: bool| GaussianPresentationSubmission {
+            submitted_frame: frame,
+            scene_id: key.scene_id,
+            camera_id: key.camera_id,
+            sources: vec![GaussianStreamingSourceSubmission {
+                handle,
+                source_identity: key.source_identity,
+                kind: GaussianStreamingSourceKind::MythGaussianStream,
+                region_start: 0,
+                region_count: 1,
+            }]
+            .into(),
+            regions: vec![GaussianStreamingRegionSubmission {
+                source_index: 0,
+                timeline_key: GaussianPresentationTimelineKey {
+                    scene_id: key.scene_id,
+                    camera_id: key.camera_id,
+                    node_handle: key.node_handle,
+                    handle,
+                    source_identity: key.source_identity,
+                    incarnation: 113,
+                    region: GaussianStreamingRegionKey::Spatial(0),
+                },
+                lod_constraint: GaussianLodConstraint::Progressive,
+                authored_representation_count: 2,
+                active: (!recovering).then_some(coarse_key),
+                desired: Some(coarse_key),
+                transition_target: recovering.then_some(coarse_key),
+                transition_cpu_ready: recovering,
+                transition_page_keys: Arc::default(),
+                desired_cpu_ready: true,
+                desired_uses_active_page_keys: !recovering,
+                active_page_keys: Arc::default(),
+                desired_page_keys: Arc::default(),
+                recovering,
+                evidence_index: 0,
+                #[cfg(feature = "3dgs-sog")]
+                streamed_instance_index: u32::MAX,
+                #[cfg(feature = "3dgs-sog")]
+                streamed_region_index: u32::MAX,
+            }]
+            .into(),
+            #[cfg(feature = "3dgs-sog")]
+            streamed_instances: Arc::default(),
+            #[cfg(feature = "3dgs-sog")]
+            streamed_region_replays: Arc::default(),
+            evidence: mgs_presentation_test_evidence(&[u64::from(!recovering) * 2]),
+        };
+
+        let commit = feature.workset_commit_handle();
+        commit.commit_presentation(&submission(127, false));
+        let settled = feature.presentation_stats();
+        assert_eq!(settled.sources()[0].demanded_region_instances(), 1);
+        assert_eq!(settled.sources()[0].cpu_ready_region_instances(), 1);
+        assert_eq!(settled.sources()[0].gpu_resident_region_instances(), 1);
+        assert_eq!(settled.sources()[0].draw_submitted_region_instances(), 1);
+        assert!(settled.sources()[0].lod_settled());
+        assert_eq!(settled.regions()[0].desired(), Some(coarse_key));
+        assert_eq!(settled.regions()[0].transition_target(), None);
+        assert!(settled.regions()[0].desired_cpu_ready());
+        assert!(settled.regions()[0].desired_gpu_resident());
+        assert!(settled.regions()[0].lod_settled());
+
+        commit.commit_presentation(&submission(131, true));
+        let recovery = feature.presentation_stats();
+        assert!(recovery.regions()[0].recovering());
+        assert!(!recovery.regions()[0].lod_settled());
+        assert!(!recovery.sources()[0].lod_settled());
     }
 
     #[test]
