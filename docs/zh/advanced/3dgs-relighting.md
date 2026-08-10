@@ -72,6 +72,9 @@ cargo run --release --example gaussian_relighting --features 3dgs-sog,gltf -- <s
 
 ## 失败行为与当前范围
 
+- Gaussian Package 输入仅接受当前 schema `0.11`。顶层 `relighting` 字段必需但可为
+  `null`：`null` 表示不启用 authored Relighting；对象值则必须满足完整的强类型契约。
+  更早的 Package schema 必须重新打包，Runtime 不提供旧版 Reader 或推断式 fallback。
 - 代理缺失、仍在加载或为空时，Gaussian 画面保持不变。
 - 只有合格的不透明 Physical mesh 会写入 proxy target。
 - Relighting 设置当前面向一个 Scene/main view，不会自动推断多相机与 XR 策略。

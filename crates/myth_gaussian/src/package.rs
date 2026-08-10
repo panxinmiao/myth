@@ -19,18 +19,12 @@ use crate::stream::GAUSSIAN_STREAM_SCHEMA_VERSION;
 
 /// Identifies a Myth Gaussian package document.
 pub const GAUSSIAN_PACKAGE_KIND: &str = "myth.gaussian-package";
-/// Default experimental Package schema emitted without authored relighting.
+/// Exact experimental Package schema accepted and emitted by this crate.
 ///
-/// This remains the Toolchain-facing publication contract for existing and
-/// newly built Packages that do not opt into the schema `0.11` relighting
-/// extension. It can reference current MGS `0.11` loose and packed content.
-pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.10";
-/// Highest experimental Package schema accepted and emitted by this reader.
-///
-/// Schema `0.11` is emitted only while a Package carries a non-null authored
-/// relighting contract. Removing that contract returns canonical output to the
-/// default [`GAUSSIAN_PACKAGE_SCHEMA_VERSION`].
-pub const GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION: &str = "0.11";
+/// Package compatibility is current-only before the format is frozen. Schema
+/// `0.10` and every other earlier generation must be repackaged rather than
+/// routed through a runtime compatibility reader.
+pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.11";
 /// Recommended suffix while the package schema remains experimental.
 pub const GAUSSIAN_PACKAGE_FILE_SUFFIX: &str = ".myth-gaussian.json";
 /// Identifies the runtime-to-authoring camera-view handoff document.
@@ -730,7 +724,7 @@ impl GaussianPackageCompanionKind {
     }
 }
 
-/// Closed set of physical companion formats understood by schemas `0.10` and `0.11`.
+/// Closed set of physical companion formats understood by schema `0.11`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianPackageCompanionFormat {
     /// PlayCanvas voxel 1.1 JSON descriptor with a sibling binary resource.
@@ -1864,7 +1858,7 @@ pub struct GaussianPackage {
     content: GaussianPackageContent,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     companions: Vec<GaussianPackageCompanion>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Required nullable authored relighting state in schema `0.11`.
     relighting: Option<GaussianPackageRelighting>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<GaussianPackageAttachment>,
@@ -1932,9 +1926,8 @@ impl GaussianPackage {
         &self.companions
     }
 
-    /// Complete authored relighting state, if this Package explicitly declares
-    /// the schema `0.11` extension. Canonical schema `0.10` Packages return
-    /// `None`.
+    /// Complete authored relighting state, if this Package enables the
+    /// schema `0.11` contract. `None` is serialized as explicit JSON `null`.
     #[must_use]
     pub const fn relighting(&self) -> Option<&GaussianPackageRelighting> {
         self.relighting.as_ref()
@@ -1983,18 +1976,8 @@ impl GaussianPackage {
         relighting: Option<GaussianPackageRelighting>,
     ) -> Result<(), GaussianPackageError> {
         let old = std::mem::replace(&mut self.relighting, relighting);
-        let old_schema_version = std::mem::replace(
-            &mut self.schema_version,
-            if self.relighting.is_some() {
-                GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION
-            } else {
-                GAUSSIAN_PACKAGE_SCHEMA_VERSION
-            }
-            .to_string(),
-        );
         if let Err(error) = self.validate_and_canonicalize() {
             self.relighting = old;
-            self.schema_version = old_schema_version;
             return Err(error);
         }
         Ok(())
@@ -2091,34 +2074,16 @@ impl GaussianPackage {
                 ),
             ));
         }
-        match self.schema_version.as_str() {
-            GAUSSIAN_PACKAGE_SCHEMA_VERSION if self.relighting.is_none() => {}
-            GAUSSIAN_PACKAGE_SCHEMA_VERSION => {
-                return invalid(
-                    "/relighting",
-                    "Package schema 0.10 cannot declare authored relighting",
-                );
-            }
-            GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION => {}
-            _ => {
-                return Err(GaussianPackageError::new(
-                    GaussianPackageErrorCode::UnsupportedVersion,
-                    "/schemaVersion",
-                    format!(
-                        "unsupported schema version '{}'; expected default '{}' or maximum '{}'",
-                        self.schema_version,
-                        GAUSSIAN_PACKAGE_SCHEMA_VERSION,
-                        GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION
-                    ),
-                ));
-            }
+        if self.schema_version != GAUSSIAN_PACKAGE_SCHEMA_VERSION {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::UnsupportedVersion,
+                "/schemaVersion",
+                format!(
+                    "unsupported schema version '{}'; expected '{}'",
+                    self.schema_version, GAUSSIAN_PACKAGE_SCHEMA_VERSION
+                ),
+            ));
         }
-        self.schema_version = if self.relighting.is_some() {
-            GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION
-        } else {
-            GAUSSIAN_PACKAGE_SCHEMA_VERSION
-        }
-        .to_string();
         self.content.validate("/content")?;
         if self.resources.is_empty() {
             return invalid("/resources", "package must declare at least one resource");
@@ -2642,33 +2607,14 @@ struct PackageHeader {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawGaussianPackageV010 {
+struct RawGaussianPackage {
     kind: String,
     schema_version: String,
     resources: Vec<GaussianPackageResource>,
     content: GaussianPackageContent,
     #[serde(default)]
     companions: Vec<GaussianPackageCompanion>,
-    #[serde(default)]
-    attachments: Vec<GaussianPackageAttachment>,
-    #[serde(default)]
-    default_view: Option<String>,
-    #[serde(default)]
-    views: Vec<GaussianPackageView>,
-    #[serde(default)]
-    provenance: Option<GaussianPackageProvenance>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawGaussianPackageV011 {
-    kind: String,
-    schema_version: String,
-    resources: Vec<GaussianPackageResource>,
-    content: GaussianPackageContent,
-    #[serde(default)]
-    companions: Vec<GaussianPackageCompanion>,
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_required_nullable")]
     relighting: Option<GaussianPackageRelighting>,
     #[serde(default)]
     attachments: Vec<GaussianPackageAttachment>,
@@ -2709,51 +2655,29 @@ pub fn parse_gaussian_package(bytes: &[u8]) -> Result<GaussianPackage, GaussianP
             ),
         ));
     }
-    let mut package = match header.schema_version.as_str() {
-        GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION => {
-            let raw: RawGaussianPackageV011 =
-                serde_json::from_slice(bytes).map_err(|error| json_error(&error))?;
-            GaussianPackage {
-                kind: raw.kind,
-                schema_version: raw.schema_version,
-                resources: raw.resources,
-                content: raw.content,
-                companions: raw.companions,
-                relighting: raw.relighting,
-                attachments: raw.attachments,
-                default_view: raw.default_view,
-                views: raw.views,
-                provenance: raw.provenance,
-            }
-        }
-        GAUSSIAN_PACKAGE_SCHEMA_VERSION => {
-            let raw: RawGaussianPackageV010 =
-                serde_json::from_slice(bytes).map_err(|error| json_error(&error))?;
-            GaussianPackage {
-                kind: raw.kind,
-                schema_version: raw.schema_version,
-                resources: raw.resources,
-                content: raw.content,
-                companions: raw.companions,
-                relighting: None,
-                attachments: raw.attachments,
-                default_view: raw.default_view,
-                views: raw.views,
-                provenance: raw.provenance,
-            }
-        }
-        _ => {
-            return Err(GaussianPackageError::new(
-                GaussianPackageErrorCode::UnsupportedVersion,
-                "/schemaVersion",
-                format!(
-                    "unsupported schema version '{}'; expected default '{}' or maximum '{}'",
-                    header.schema_version,
-                    GAUSSIAN_PACKAGE_SCHEMA_VERSION,
-                    GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION
-                ),
-            ));
-        }
+    if header.schema_version != GAUSSIAN_PACKAGE_SCHEMA_VERSION {
+        return Err(GaussianPackageError::new(
+            GaussianPackageErrorCode::UnsupportedVersion,
+            "/schemaVersion",
+            format!(
+                "unsupported schema version '{}'; expected '{}'",
+                header.schema_version, GAUSSIAN_PACKAGE_SCHEMA_VERSION
+            ),
+        ));
+    }
+    let raw: RawGaussianPackage =
+        serde_json::from_slice(bytes).map_err(|error| json_error(&error))?;
+    let mut package = GaussianPackage {
+        kind: raw.kind,
+        schema_version: raw.schema_version,
+        resources: raw.resources,
+        content: raw.content,
+        companions: raw.companions,
+        relighting: raw.relighting,
+        attachments: raw.attachments,
+        default_view: raw.default_view,
+        views: raw.views,
+        provenance: raw.provenance,
     };
     package.validate_and_canonicalize()?;
     Ok(package)
@@ -3252,10 +3176,7 @@ mod tests {
         let mut package = relighting_package();
         assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
         package.set_relighting(Some(soft_relighting(true))).unwrap();
-        assert_eq!(
-            package.schema_version(),
-            GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION
-        );
+        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
 
         let json = package.to_json_pretty().unwrap();
         assert!(json.contains(r#""schemaVersion": "0.11""#));
@@ -3288,7 +3209,7 @@ mod tests {
     }
 
     #[test]
-    fn default_package_is_byte_stable_schema_v010_and_reopens_canonically() {
+    fn default_package_is_byte_stable_schema_v011_and_reopens_canonically() {
         let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
         let package = GaussianPackage::new(
             content,
@@ -3300,7 +3221,7 @@ mod tests {
             concat!(
                 "{{\n",
                 "  \"kind\": \"myth.gaussian-package\",\n",
-                "  \"schemaVersion\": \"0.10\",\n",
+                "  \"schemaVersion\": \"0.11\",\n",
                 "  \"resources\": [\n",
                 "    {{\n",
                 "      \"id\": \"visual\",\n",
@@ -3312,7 +3233,8 @@ mod tests {
                 "  \"content\": {{\n",
                 "    \"entry\": \"visual\",\n",
                 "    \"format\": \"ply\"\n",
-                "  }}\n",
+                "  }},\n",
+                "  \"relighting\": null\n",
                 "}}\n"
             ),
             digest('a')
@@ -3324,45 +3246,40 @@ mod tests {
         assert!(parsed.relighting().is_none());
         assert_eq!(parsed.to_json_pretty().unwrap(), canonical);
 
-        let mut current_with_relighting = relighting_package();
-        current_with_relighting
-            .set_relighting(Some(soft_relighting(false)))
-            .unwrap();
-        let forged_legacy = current_with_relighting
-            .to_json_pretty()
-            .unwrap()
-            .replace(r#""schemaVersion": "0.11""#, r#""schemaVersion": "0.10""#);
-        let error = parse_gaussian_package(forged_legacy.as_bytes()).unwrap_err();
-        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidJson);
-        assert!(error.message().contains("unknown field `relighting`"));
+        let retired = canonical.replace(r#""schemaVersion": "0.11""#, r#""schemaVersion": "0.10""#);
+        let error = parse_gaussian_package(retired.as_bytes()).unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
+        assert_eq!(error.pointer(), "/schemaVersion");
     }
 
     #[test]
-    fn missing_or_null_v011_relighting_is_inactive_and_canonicalizes_to_v010() {
+    fn v011_relighting_is_required_nullable_and_null_remains_explicit() {
         let mut package = relighting_package();
         package.set_relighting(Some(soft_relighting(true))).unwrap();
         let complete: serde_json::Value =
             serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
 
-        for replacement in [None, Some(serde_json::Value::Null)] {
-            let mut inactive = complete.clone();
-            match replacement {
-                None => {
-                    inactive.as_object_mut().unwrap().remove("relighting");
-                }
-                Some(value) => inactive["relighting"] = value,
-            }
-            let parsed = parse_gaussian_package(&serde_json::to_vec(&inactive).unwrap()).unwrap();
-            assert!(parsed.relighting().is_none());
-            assert_eq!(parsed.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-            let canonical = parsed.to_json_pretty().unwrap();
-            assert!(canonical.contains(r#""schemaVersion": "0.10""#));
-            assert!(!canonical.contains(r#""relighting""#));
-        }
+        let mut missing = complete.clone();
+        missing.as_object_mut().unwrap().remove("relighting");
+        let error = parse_gaussian_package(&serde_json::to_vec(&missing).unwrap()).unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidJson);
+        assert!(error.message().contains("missing field `relighting`"));
+
+        let mut inactive = complete;
+        inactive["relighting"] = serde_json::Value::Null;
+        let parsed = parse_gaussian_package(&serde_json::to_vec(&inactive).unwrap()).unwrap();
+        assert!(parsed.relighting().is_none());
+        assert_eq!(parsed.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
+        assert!(
+            parsed
+                .to_json_pretty()
+                .unwrap()
+                .contains(r#""relighting": null"#)
+        );
     }
 
     #[test]
-    fn relighting_set_and_clear_switches_schema_without_perturbing_base_bytes() {
+    fn relighting_set_and_clear_stays_v011_without_perturbing_base_bytes() {
         let mut package = relighting_package();
         let base = package.to_json_pretty().unwrap();
         assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
@@ -3370,10 +3287,7 @@ mod tests {
         package
             .set_relighting(Some(soft_relighting(false)))
             .unwrap();
-        assert_eq!(
-            package.schema_version(),
-            GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION
-        );
+        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
         assert!(
             package
                 .to_json_pretty()
@@ -3413,18 +3327,12 @@ mod tests {
             serde_json::from_value(invalid_relighting).unwrap();
         assert!(package.set_relighting(Some(invalid_relighting)).is_err());
         assert_eq!(package.relighting(), old_relighting.as_ref());
-        assert_eq!(
-            package.schema_version(),
-            GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION
-        );
+        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
 
         let error = package.set_companions(Vec::new()).unwrap_err();
         assert_eq!(error.code(), GaussianPackageErrorCode::MissingReference);
         assert_eq!(package.companions().len(), 1);
-        assert_eq!(
-            package.schema_version(),
-            GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION
-        );
+        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
         package.set_relighting(None).unwrap();
         package.set_companions(Vec::new()).unwrap();
         assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
@@ -3736,10 +3644,11 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.ends_with('\n'));
-        assert!(first.contains(r#""schemaVersion": "0.10""#));
-        let retired = first.replace(r#""schemaVersion": "0.10""#, r#""schemaVersion": "0.9""#);
+        assert!(first.contains(r#""schemaVersion": "0.11""#));
+        assert!(first.contains(r#""relighting": null"#));
+        let retired = first.replace(r#""schemaVersion": "0.11""#, r#""schemaVersion": "0.10""#);
         let error = parse_gaussian_package(retired.as_bytes())
-            .expect_err("only Package schemas 0.10 and 0.11 are supported");
+            .expect_err("only Package schema 0.11 is supported");
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
         assert_eq!(parsed.resources()[0].id(), "legal.attribution");
@@ -3816,7 +3725,7 @@ mod tests {
         )
         .unwrap();
         let current = package.to_json_pretty().unwrap();
-        assert!(current.contains(r#""schemaVersion": "0.10""#));
+        assert!(current.contains(r#""schemaVersion": "0.11""#));
         let legacy_field = current.replace(
             r#""spzFrame": "rub""#,
             r#""spzUntaggedSourceFrame": "official-rub""#,
@@ -3916,8 +3825,7 @@ mod tests {
 
     #[test]
     fn provenance_keys_are_current_role_typed_and_profiles_are_current_only() {
-        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.10");
-        assert_eq!(GAUSSIAN_PACKAGE_MAX_SCHEMA_VERSION, "0.11");
+        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.11");
         assert_eq!(
             GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE,
             "myth.gaussian-package-build-identity.v0.4"
@@ -4019,6 +3927,7 @@ mod tests {
     {{"id":"other","uri":"SCENE.PLY","byteLength":1,"sha256":"{}"}}
   ],
   "content": {{"entry":"visual","format":"ply"}},
+  "relighting": null,
   "defaultView": "missing",
   "views": [
     {{

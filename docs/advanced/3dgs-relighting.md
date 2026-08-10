@@ -72,6 +72,10 @@ The external example currently expects Draco to have been removed from the proxy
 
 ## Failure behavior and current scope
 
+- Gaussian Package input is current-only schema `0.11`. Its top-level `relighting` member is
+  required and nullable: `null` keeps authored relighting inactive, while an object must satisfy
+  the complete typed contract. Earlier Package schemas must be repackaged; the runtime has no
+  legacy reader or inferred fallback.
 - A missing, still-loading, or empty proxy leaves the Gaussian image unchanged.
 - Only eligible opaque Physical meshes contribute to the proxy target.
 - Relighting settings are currently scoped to one Scene/main view. Multi-camera and XR policies are not inferred automatically.
