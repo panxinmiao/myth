@@ -855,6 +855,20 @@ impl GltfLoader {
         rt.block_on(Self::load_async(source, assets))
     }
 
+    /// Synchronously loads a caller-authenticated in-memory GLB or glTF payload.
+    ///
+    /// This is the byte-backed counterpart to [`Self::load_sync`]. It uses the
+    /// same Engine-owned Tokio runtime so embedded image decoding may safely
+    /// cross `spawn_blocking` without reopening a filesystem path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_from_bytes_sync(
+        gltf_bytes: Vec<u8>,
+        assets: impl Into<Arc<AssetServer>>,
+    ) -> Result<Arc<Prefab>> {
+        let rt = get_global_runtime();
+        rt.block_on(Self::load_from_bytes(gltf_bytes, assets))
+    }
+
     /// Load asynchronously from a source URI (File path or HTTP URL)
     pub async fn load_async(
         source: impl AssetSource,
