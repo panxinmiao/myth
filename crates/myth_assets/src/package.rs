@@ -29,7 +29,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::AssetServer;
 use crate::io::{AssetReadCancellation, AssetReaderVariant, AssetSource, asset_source_for_log};
-use crate::server::GaussianAssetTransactionLease;
+use crate::server::{CommittedGaussianAssetLease, GaussianAssetTransactionLease};
 use crate::stream_retry::{
     STREAM_TRANSPORT_RETRY_BASE_DELAY, STREAM_TRANSPORT_RETRY_LIMIT,
     is_transient_stream_transport_error, stream_transport_retry_delay,
@@ -41,6 +41,14 @@ use crate::stream_retry::{
 /// Streamed content is considered loaded once its manifest and bootstrap
 /// representation have settled; finer pages remain governed by the normal
 /// out-of-core runtime.
+///
+/// This value is also the ownership token for anonymous package resources.
+/// Keep at least one clone alive for as long as a scene uses any handle
+/// returned by [`Self::visual`], [`Self::collision`], or
+/// [`Self::relighting_proxy`]. Before releasing the final clone, detach those
+/// handles from the scene and finish any render work that can still observe
+/// them. The final clone reclaims the package-owned resource closure; cached
+/// streaming visuals remain owned by the [`AssetServer`].
 #[derive(Clone, Debug)]
 pub struct GaussianPackageAsset {
     document: Arc<GaussianPackage>,
@@ -48,6 +56,52 @@ pub struct GaussianPackageAsset {
     collision: Option<GaussianPackageCollisionBinding>,
     relighting_proxy: Option<GaussianPackageRelightingBinding>,
     source: Arc<str>,
+    _lease: Arc<GaussianPackageAssetLease>,
+}
+
+/// Engine-owned lifetime receipt for every anonymous resource published by a
+/// loaded package.
+///
+/// The public bindings deliberately stay plain handles. Ownership instead
+/// follows the package value and is shared by all of its clones, preventing an
+/// early release by stale-request cleanup while another clone is still live.
+struct GaussianPackageAssetLease {
+    assets: AssetServer,
+    package_owned_visual: Option<GaussianAssetHandle>,
+    collision: Option<VoxelCollisionHandle>,
+    relighting_prefab: Option<PrefabHandle>,
+    #[cfg(feature = "gltf")]
+    relighting_assets: Option<crate::loaders::gltf::PackageGltfAssetReceipt>,
+}
+
+impl std::fmt::Debug for GaussianPackageAssetLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GaussianPackageAssetLease")
+            .field("package_owned_visual", &self.package_owned_visual)
+            .field("collision", &self.collision)
+            .field("relighting_prefab", &self.relighting_prefab)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for GaussianPackageAssetLease {
+    fn drop(&mut self) {
+        if let Some(handle) = self.relighting_prefab.take() {
+            self.assets.prefabs.remove(handle);
+        }
+        #[cfg(feature = "gltf")]
+        if let Some(receipt) = self.relighting_assets.take() {
+            receipt.release(&self.assets);
+        }
+        #[cfg(feature = "3dgs-voxel")]
+        if let Some(handle) = self.collision.take() {
+            self.assets.voxel_collisions.remove(handle);
+        }
+        if let Some(handle) = self.package_owned_visual.take() {
+            self.assets.gaussian_assets.remove(handle);
+        }
+    }
 }
 
 /// Loaded collision companion and its effective asset-local to package-local
@@ -127,6 +181,16 @@ impl GaussianPackageAsset {
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// Releases this package owner's claim on its runtime resources.
+    ///
+    /// Cloned package values share one ownership lease. Consequently this
+    /// consumes only the current clone; anonymous resources are reclaimed when
+    /// the final clone is released. Deterministically cached streaming visuals
+    /// remain owned by the [`AssetServer`] and are never removed by a package.
+    pub fn release(self) {
+        drop(self);
     }
 }
 
@@ -405,9 +469,26 @@ pub(crate) async fn load_gaussian_package_asset(
         .resource(document.content().entry())
         .expect("validated package content entry exists");
     let visual = load_package_visual(assets, &source_uri, &document, &resolver, entry).await?;
-    let (collision, relighting_proxy) =
-        load_package_companions(assets, &document, &resolver).await?;
-    let visual = visual.commit();
+    let companions = load_package_companions(assets, &document, &resolver).await?;
+    let CommittedGaussianAssetLease {
+        handle: visual,
+        package_owned,
+    } = visual.commit();
+    let PackageCompanionCommit {
+        collision,
+        relighting_proxy,
+        #[cfg(feature = "gltf")]
+        relighting_assets,
+    } = companions.commit();
+
+    let lease = Arc::new(GaussianPackageAssetLease {
+        assets: assets.clone(),
+        package_owned_visual: package_owned.then_some(visual),
+        collision: collision.map(GaussianPackageCollisionBinding::handle),
+        relighting_prefab: relighting_proxy.map(GaussianPackageRelightingBinding::handle),
+        #[cfg(feature = "gltf")]
+        relighting_assets,
+    });
 
     Ok(GaussianPackageAsset {
         document,
@@ -415,7 +496,72 @@ pub(crate) async fn load_gaussian_package_asset(
         collision,
         relighting_proxy,
         source: source_uri.into(),
+        _lease: lease,
     })
+}
+
+struct PackageCompanionCommit {
+    collision: Option<GaussianPackageCollisionBinding>,
+    relighting_proxy: Option<GaussianPackageRelightingBinding>,
+    #[cfg(feature = "gltf")]
+    relighting_assets: Option<crate::loaders::gltf::PackageGltfAssetReceipt>,
+}
+
+/// Attempt-scoped owner for package companions.
+///
+/// This guard lives across every companion await. Returning an error or
+/// cancelling the package future therefore rolls back all assets published by
+/// earlier companions. A successful package transfers the exact receipt into
+/// its clone-shared lifetime lease.
+struct PackageCompanionTransaction {
+    assets: AssetServer,
+    collision: Option<GaussianPackageCollisionBinding>,
+    relighting_proxy: Option<GaussianPackageRelightingBinding>,
+    #[cfg(feature = "gltf")]
+    relighting_assets: Option<crate::loaders::gltf::PackageGltfAssetReceipt>,
+    committed: bool,
+}
+
+impl PackageCompanionTransaction {
+    fn new(assets: &AssetServer) -> Self {
+        Self {
+            assets: assets.clone(),
+            collision: None,
+            relighting_proxy: None,
+            #[cfg(feature = "gltf")]
+            relighting_assets: None,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) -> PackageCompanionCommit {
+        self.committed = true;
+        PackageCompanionCommit {
+            collision: self.collision.take(),
+            relighting_proxy: self.relighting_proxy.take(),
+            #[cfg(feature = "gltf")]
+            relighting_assets: self.relighting_assets.take(),
+        }
+    }
+}
+
+impl Drop for PackageCompanionTransaction {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(binding) = self.relighting_proxy.take() {
+            self.assets.prefabs.remove(binding.handle());
+        }
+        #[cfg(feature = "gltf")]
+        if let Some(receipt) = self.relighting_assets.take() {
+            receipt.release(&self.assets);
+        }
+        #[cfg(feature = "3dgs-voxel")]
+        if let Some(binding) = self.collision.take() {
+            self.assets.voxel_collisions.remove(binding.handle());
+        }
+    }
 }
 
 #[cfg(any(feature = "3dgs-voxel", feature = "gltf"))]
@@ -423,18 +569,8 @@ async fn load_package_companions(
     assets: &AssetServer,
     package: &GaussianPackage,
     resolver: &AssetResourceResolver,
-) -> Result<(
-    Option<GaussianPackageCollisionBinding>,
-    Option<GaussianPackageRelightingBinding>,
-)> {
-    #[cfg(feature = "3dgs-voxel")]
-    let mut collision = None;
-    #[cfg(not(feature = "3dgs-voxel"))]
-    let collision = None;
-    #[cfg(feature = "gltf")]
-    let mut relighting_proxy = None;
-    #[cfg(not(feature = "gltf"))]
-    let relighting_proxy = None;
+) -> Result<PackageCompanionTransaction> {
+    let mut transaction = PackageCompanionTransaction::new(assets);
     for companion in package.companions() {
         match companion.kind() {
             GaussianPackageCompanionKind::Collision => {
@@ -443,24 +579,16 @@ async fn load_package_companions(
                     let resource = package
                         .resource(companion.resource())
                         .expect("validated companion resource exists");
-                    let asset =
-                        match load_package_voxel(resolver, resource, companion.format()).await {
-                            Ok(asset) => asset,
-                            Err(error) => {
-                                release_package_companions(assets, collision, relighting_proxy);
-                                return Err(error);
-                            }
-                        };
+                    let asset = load_package_voxel(resolver, resource, companion.format()).await?;
                     let resource_to_package =
                         playcanvas_voxel_to_package_transform(companion.resource_to_package())?;
-                    collision = Some(GaussianPackageCollisionBinding {
+                    transaction.collision = Some(GaussianPackageCollisionBinding {
                         handle: assets.voxel_collisions.add(asset),
                         resource_to_package,
                     });
                 }
                 #[cfg(not(feature = "3dgs-voxel"))]
                 {
-                    release_package_companions(assets, collision, relighting_proxy);
                     return Err(feature_not_enabled("3dgs-voxel"));
                 }
             }
@@ -482,27 +610,21 @@ async fn load_package_companions(
                         .await
                     }
                     .await;
-                    let prefab = match load {
-                        Ok(prefab) => prefab,
-                        Err(error) => {
-                            release_package_companions(assets, collision, relighting_proxy);
-                            return Err(error);
-                        }
-                    };
-                    relighting_proxy = Some(GaussianPackageRelightingBinding {
-                        handle: assets.prefabs.add(prefab),
+                    let load = load?;
+                    transaction.relighting_proxy = Some(GaussianPackageRelightingBinding {
+                        handle: assets.prefabs.add(load.prefab),
                         resource_to_package: companion.resource_to_package(),
                     });
+                    transaction.relighting_assets = Some(load.assets);
                 }
                 #[cfg(not(feature = "gltf"))]
                 {
-                    release_package_companions(assets, collision, relighting_proxy);
                     return Err(feature_not_enabled("gltf"));
                 }
             }
         }
     }
-    Ok((collision, relighting_proxy))
+    Ok(transaction)
 }
 
 #[cfg(not(any(feature = "3dgs-voxel", feature = "gltf")))]
@@ -510,12 +632,7 @@ fn load_package_companions(
     _assets: &AssetServer,
     package: &GaussianPackage,
     _resolver: &AssetResourceResolver,
-) -> std::future::Ready<
-    Result<(
-        Option<GaussianPackageCollisionBinding>,
-        Option<GaussianPackageRelightingBinding>,
-    )>,
-> {
+) -> std::future::Ready<Result<PackageCompanionTransaction>> {
     let result = match package
         .companions()
         .first()
@@ -523,7 +640,7 @@ fn load_package_companions(
     {
         Some(GaussianPackageCompanionKind::Collision) => Err(feature_not_enabled("3dgs-voxel")),
         Some(GaussianPackageCompanionKind::RelightingProxy) => Err(feature_not_enabled("gltf")),
-        None => Ok((None, None)),
+        None => Ok(PackageCompanionTransaction::new(_assets)),
     };
     std::future::ready(result)
 }
@@ -552,23 +669,6 @@ fn playcanvas_voxel_to_package_transform(
             "invalid effective voxel companion transform: {error}"
         )))
     })
-}
-
-#[cfg(any(feature = "3dgs-voxel", feature = "gltf"))]
-fn release_package_companions(
-    assets: &AssetServer,
-    collision: Option<GaussianPackageCollisionBinding>,
-    relighting_proxy: Option<GaussianPackageRelightingBinding>,
-) {
-    #[cfg(feature = "3dgs-voxel")]
-    if let Some(binding) = collision {
-        assets.voxel_collisions.remove(binding.handle());
-    }
-    #[cfg(not(feature = "3dgs-voxel"))]
-    let _ = collision;
-    if let Some(binding) = relighting_proxy {
-        assets.prefabs.remove(binding.handle());
-    }
 }
 
 #[cfg(feature = "3dgs-voxel")]
@@ -974,7 +1074,11 @@ fn feature_not_enabled(feature: &str) -> Error {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    #[cfg(all(feature = "3dgs-voxel", feature = "gltf"))]
+    use std::collections::HashSet;
     use std::fmt::Write as _;
+    #[cfg(all(feature = "3dgs-voxel", feature = "gltf"))]
+    use std::io::Write as _;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1022,6 +1126,135 @@ mod tests {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes
+    }
+
+    #[cfg(all(feature = "3dgs-voxel", feature = "gltf"))]
+    fn triangle_glb(with_late_material_failure: bool) -> Vec<u8> {
+        let mut binary = Vec::new();
+        for value in [-1.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        for index in [0_u16, 1, 2] {
+            binary.extend_from_slice(&index.to_le_bytes());
+        }
+        while !binary.len().is_multiple_of(4) {
+            binary.push(0);
+        }
+        let image_offset = binary.len();
+        let image =
+            include_bytes!("../../myth_render/assets/internal/blue_noise_single_64_rgba.png");
+        binary.extend_from_slice(image);
+        while !binary.len().is_multiple_of(4) {
+            binary.push(0);
+        }
+
+        let mut materials = vec![serde_json::json!({
+            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}
+        })];
+        if with_late_material_failure {
+            // The first material has already published its image, texture and
+            // material before this built-in extension returns an error.
+            materials.push(serde_json::json!({
+                "extensions": {"KHR_materials_clearcoat": 5}
+            }));
+        }
+        let mut root = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": binary.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 6, "target": 34963},
+                {"buffer": 0, "byteOffset": image_offset, "byteLength": image.len()}
+            ],
+            "accessors": [
+                {
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [-1.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0]
+                },
+                {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ],
+            "images": [{"bufferView": 2, "mimeType": "image/png"}],
+            "textures": [{"source": 0}],
+            "materials": materials,
+            "meshes": [{
+                "primitives": [{
+                    "attributes": {"POSITION": 0},
+                    "indices": 1,
+                    "material": 0
+                }]
+            }],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0
+        });
+        if with_late_material_failure {
+            root["extensionsUsed"] = serde_json::json!(["KHR_materials_clearcoat"]);
+        }
+
+        let mut json = serde_json::to_vec(&root).unwrap();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let total_len = 12 + 8 + json.len() + 8 + binary.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2_u32.to_le_bytes());
+        glb.extend_from_slice(&u32::try_from(total_len).unwrap().to_le_bytes());
+        glb.extend_from_slice(&u32::try_from(json.len()).unwrap().to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&u32::try_from(binary.len()).unwrap().to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+        glb.extend_from_slice(&binary);
+        glb
+    }
+
+    #[cfg(feature = "3dgs-voxel")]
+    const VOXEL_METADATA: &[u8] = br#"{
+        "version":"1.1",
+        "asset":{"generator":"SplatTransform"},
+        "gridBounds":{"min":[0,0,0],"max":[8,8,8]},
+        "sceneBounds":{"min":[0,0,0],"max":[8,8,8]},
+        "voxelResolution":1,
+        "leafSize":4,
+        "treeDepth":1,
+        "numInteriorNodes":1,
+        "numMixedLeaves":1,
+        "nodeCount":3,
+        "leafDataCount":2
+    }"#;
+
+    #[cfg(feature = "3dgs-voxel")]
+    fn voxel_binary() -> Vec<u8> {
+        [(0b0000_0011 << 24) | 1, 0, 0xff00_0000, 0, 1 << 25]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[cfg(all(feature = "3dgs-voxel", feature = "gltf"))]
+    fn voxel_archive() -> Vec<u8> {
+        let cursor = Cursor::new(Vec::new());
+        let mut archive = zip::ZipWriter::new(cursor);
+        archive
+            .start_file(
+                "fixture.voxel.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        archive.write_all(VOXEL_METADATA).unwrap();
+        archive
+            .start_file(
+                "fixture.voxel.bin",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        archive.write_all(&voxel_binary()).unwrap();
+        archive.finish().unwrap().into_inner()
     }
 
     #[cfg(feature = "3dgs-spz")]
@@ -1378,6 +1611,275 @@ mod tests {
         assert!(error.to_string().contains("SHA-256"));
     }
 
+    #[cfg(all(feature = "3dgs-voxel", feature = "gltf"))]
+    #[test]
+    fn failed_package_gltf_decode_rolls_back_its_complete_partial_asset_set() {
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-gltf-rollback-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let ply = one_splat_ply();
+        let voxel = voxel_archive();
+        let glb = triangle_glb(true);
+        std::fs::write(fixture.0.join("scene.ply"), &ply).unwrap();
+        std::fs::write(fixture.0.join("scene.voxel.zip"), &voxel).unwrap();
+        std::fs::write(fixture.0.join("proxy.glb"), &glb).unwrap();
+
+        let resources = vec![
+            GaussianPackageResource::new(
+                "visual.entry",
+                "scene.ply",
+                ply.len() as u64,
+                format!("{:x}", Sha256::digest(&ply)),
+            )
+            .unwrap(),
+            GaussianPackageResource::new(
+                "collision.main",
+                "scene.voxel.zip",
+                voxel.len() as u64,
+                format!("{:x}", Sha256::digest(&voxel)),
+            )
+            .unwrap(),
+            GaussianPackageResource::new(
+                "relighting.main",
+                "proxy.glb",
+                glb.len() as u64,
+                format!("{:x}", Sha256::digest(&glb)),
+            )
+            .unwrap(),
+        ];
+        let mut package = GaussianPackage::new(
+            GaussianPackageContent::new("visual.entry", GaussianContentFormat::Ply).unwrap(),
+            resources,
+        )
+        .unwrap();
+        package
+            .set_companions(vec![
+                GaussianPackageCompanion::collision(
+                    "collision.main",
+                    GaussianPackageCompanionFormat::PlayCanvasVoxelZip,
+                    GaussianPackageTransform::default(),
+                )
+                .unwrap(),
+                GaussianPackageCompanion::relighting_proxy(
+                    "relighting.main",
+                    GaussianPackageTransform::default(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        let package_path = fixture.0.join("scene.myth-gaussian.json");
+        std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
+
+        let assets = AssetServer::new();
+        let baseline = (
+            assets.gaussian_assets.slot_count(),
+            assets.voxel_collisions.slot_count(),
+            assets.prefabs.slot_count(),
+            assets.geometries.slot_count(),
+            assets.materials.slot_count(),
+            assets.textures.slot_count(),
+            assets.images.slot_count(),
+        );
+        let error = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Invalid clearcoat extension data")
+        );
+        assert_eq!(
+            (
+                assets.gaussian_assets.slot_count(),
+                assets.voxel_collisions.slot_count(),
+                assets.prefabs.slot_count(),
+                assets.geometries.slot_count(),
+                assets.materials.slot_count(),
+                assets.textures.slot_count(),
+                assets.images.slot_count(),
+            ),
+            baseline,
+            "a late material failure must roll back the visual and every glTF asset already added"
+        );
+    }
+
+    #[cfg(all(feature = "3dgs-voxel", feature = "gltf"))]
+    #[test]
+    fn package_clone_owns_real_visual_voxel_prefab_and_gltf_dependencies_until_final_release() {
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-owned-closure-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let ply = one_splat_ply();
+        let voxel = voxel_archive();
+        let glb = triangle_glb(false);
+        std::fs::write(fixture.0.join("scene.ply"), &ply).unwrap();
+        std::fs::write(fixture.0.join("scene.voxel.zip"), &voxel).unwrap();
+        std::fs::write(fixture.0.join("proxy.glb"), &glb).unwrap();
+
+        let resources = [
+            ("visual.entry", "scene.ply", ply.as_slice()),
+            ("collision.main", "scene.voxel.zip", voxel.as_slice()),
+            ("relighting.main", "proxy.glb", glb.as_slice()),
+        ]
+        .into_iter()
+        .map(|(id, uri, bytes)| {
+            GaussianPackageResource::new(
+                id,
+                uri,
+                bytes.len() as u64,
+                format!("{:x}", Sha256::digest(bytes)),
+            )
+            .unwrap()
+        })
+        .collect();
+        let mut package = GaussianPackage::new(
+            GaussianPackageContent::new("visual.entry", GaussianContentFormat::Ply).unwrap(),
+            resources,
+        )
+        .unwrap();
+        package
+            .set_companions(vec![
+                GaussianPackageCompanion::collision(
+                    "collision.main",
+                    GaussianPackageCompanionFormat::PlayCanvasVoxelZip,
+                    GaussianPackageTransform::default(),
+                )
+                .unwrap(),
+                GaussianPackageCompanion::relighting_proxy(
+                    "relighting.main",
+                    GaussianPackageTransform::default(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        let package_path = fixture.0.join("scene.myth-gaussian.json");
+        std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
+
+        let assets = AssetServer::new();
+        let default_textures = [
+            assets.default_white_texture,
+            assets.default_black_texture,
+            assets.default_normal_texture,
+        ];
+        let shared_material = assets
+            .materials
+            .add(myth_resources::Material::new_physical(glam::Vec4::ONE));
+        let loaded = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        let visual = loaded.visual();
+        let collision = loaded.collision().unwrap().handle();
+        let prefab = loaded.relighting_proxy().unwrap().handle();
+        let prefab_asset = assets.prefabs.get(prefab).unwrap();
+        let mut geometries = HashSet::new();
+        let mut materials = HashSet::new();
+        let mut textures = HashSet::new();
+        let mut images = HashSet::new();
+        for node in &prefab_asset.nodes {
+            let Some(mesh) = &node.mesh else {
+                continue;
+            };
+            geometries.insert(mesh.geometry);
+            materials.insert(mesh.material);
+            let material = assets.materials.get(mesh.material).unwrap();
+            if let Some(texture) = material
+                .as_physical()
+                .and_then(myth_resources::PhysicalMaterial::map)
+            {
+                textures.insert(texture);
+                images.insert(assets.textures.get(texture).unwrap().image);
+            }
+        }
+        assert!(!geometries.is_empty());
+        assert!(!materials.is_empty());
+        assert!(!textures.is_empty());
+        assert!(!images.is_empty());
+
+        let released_clone = loaded.clone();
+        let final_owner = loaded.clone();
+        drop(loaded);
+        released_clone.release();
+        assert!(assets.gaussian_assets.get(visual).is_some());
+        assert!(assets.voxel_collisions.get(collision).is_some());
+        assert!(assets.prefabs.get(prefab).is_some());
+        for handle in &geometries {
+            assert!(assets.geometries.get(*handle).is_some());
+        }
+        for handle in &materials {
+            assert!(assets.materials.get(*handle).is_some());
+        }
+        for handle in &textures {
+            assert!(assets.textures.get(*handle).is_some());
+        }
+        for handle in &images {
+            assert!(assets.images.get(*handle).is_some());
+        }
+
+        final_owner.release();
+        assert!(assets.gaussian_assets.get(visual).is_none());
+        assert!(assets.voxel_collisions.get(collision).is_none());
+        assert!(assets.prefabs.get(prefab).is_none());
+        for handle in geometries {
+            assert!(assets.geometries.get(handle).is_none());
+        }
+        for handle in materials {
+            assert!(assets.materials.get(handle).is_none());
+        }
+        for handle in textures {
+            assert!(assets.textures.get(handle).is_none());
+        }
+        for handle in images {
+            assert!(assets.images.get(handle).is_none());
+        }
+        for handle in default_textures {
+            assert!(
+                assets.textures.get(handle).is_some(),
+                "package release must not remove AssetServer defaults"
+            );
+        }
+        assert!(
+            assets.materials.get(shared_material).is_some(),
+            "the glTF receipt must not infer and remove a material owned outside the loader"
+        );
+    }
+
+    #[cfg(feature = "3dgs-voxel")]
+    #[test]
+    fn cancelling_a_companion_future_drops_its_attempt_scoped_assets() {
+        let assets = AssetServer::new();
+        let collision =
+            crate::loaders::voxel::decode_voxel_collision(VOXEL_METADATA, &voxel_binary()).unwrap();
+        let handle = assets.voxel_collisions.add(collision);
+        let future = async {
+            let mut transaction = PackageCompanionTransaction::new(&assets);
+            transaction.collision = Some(GaussianPackageCollisionBinding {
+                handle,
+                resource_to_package: GaussianPackageTransform::default(),
+            });
+            std::future::pending::<()>().await;
+            transaction
+        };
+        let mut future = Box::pin(future);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(future.as_mut(), &mut context).is_pending());
+        assert!(assets.voxel_collisions.get(handle).is_some());
+        drop(future);
+        assert!(assets.voxel_collisions.get(handle).is_none());
+    }
+
     #[cfg(feature = "3dgs-voxel")]
     #[test]
     fn failed_package_companion_does_not_remove_a_shared_stream_visual() {
@@ -1454,6 +1956,18 @@ mod tests {
                 .myth_gaussian_stream_snapshot(shared_visual)
                 .is_some(),
             "a failed package transaction detached the shared MGS runtime"
+        );
+
+        drop(loaded);
+        assert!(
+            assets.gaussian_assets.get(shared_visual).is_some(),
+            "dropping the final package owner must not remove a server-shared visual"
+        );
+        assert!(
+            assets
+                .myth_gaussian_stream_snapshot(shared_visual)
+                .is_some(),
+            "dropping the final package owner must not detach a server-shared runtime"
         );
     }
 

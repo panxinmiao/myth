@@ -287,6 +287,18 @@ pub(crate) struct GaussianAssetTransactionLease {
     committed: bool,
 }
 
+/// Result of committing one Gaussian visual into a compound package asset.
+///
+/// Anonymous static assets remain package-owned after the loading transaction,
+/// while deterministically cached streaming assets remain server-owned.  The
+/// package loader carries this distinction into its long-lived ownership
+/// receipt instead of making callers infer it from the content format.
+#[cfg(feature = "3dgs")]
+pub(crate) struct CommittedGaussianAssetLease {
+    pub(crate) handle: GaussianAssetHandle,
+    pub(crate) package_owned: bool,
+}
+
 #[cfg(feature = "3dgs")]
 impl GaussianAssetTransactionLease {
     fn new(
@@ -302,10 +314,14 @@ impl GaussianAssetTransactionLease {
         }
     }
 
-    /// Transfers the visual handle out of the loading transaction.
-    pub(crate) fn commit(mut self) -> GaussianAssetHandle {
+    /// Transfers the visual handle and its ownership class out of the loading
+    /// transaction.
+    pub(crate) fn commit(mut self) -> CommittedGaussianAssetLease {
         self.committed = true;
-        self.handle
+        CommittedGaussianAssetLease {
+            handle: self.handle,
+            package_owned: self.ownership == GaussianAssetLeaseOwnership::TransactionExclusive,
+        }
     }
 }
 

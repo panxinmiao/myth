@@ -380,6 +380,12 @@ impl<H: Key, T> AssetStorage<H, T> {
         (handle, true)
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)] // Used only by feature combinations with compound package rollback tests.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.inner.read().map.len()
+    }
+
     /// Pre-allocates a UUID-keyed handle while explicitly allowing a failed
     /// attempt to be retried under a fresh generational handle.
     ///

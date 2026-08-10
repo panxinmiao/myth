@@ -622,6 +622,8 @@ pub struct LoadContext<'a, 'b> {
     intermediate_textures: &'a [IntermediateTexture],
     created_images: &'a mut HashMap<usize, ImageHandle>,
     created_textures: &'a mut HashMap<TextureCacheKey, TextureHandle>,
+    created_extension_images: &'a mut Vec<ImageHandle>,
+    created_extension_textures: &'a mut Vec<TextureHandle>,
     _phantom: std::marker::PhantomData<&'b ()>,
 }
 
@@ -668,6 +670,18 @@ pub trait GltfExtensionParser {
 }
 
 impl LoadContext<'_, '_> {
+    fn add_extension_image(&mut self, image: Image) -> ImageHandle {
+        let handle = self.assets.images.add(image);
+        self.created_extension_images.push(handle);
+        handle
+    }
+
+    fn add_extension_texture(&mut self, texture: Texture) -> TextureHandle {
+        let handle = self.assets.textures.add(texture);
+        self.created_extension_textures.push(handle);
+        handle
+    }
+
     pub fn get_or_create_texture(
         &mut self,
         gltf_texture_index: usize,
@@ -749,25 +763,120 @@ pub struct GltfLoader {
     intermediate_textures: Vec<IntermediateTexture>,
     created_images: HashMap<usize, ImageHandle>,
     created_textures: HashMap<TextureCacheKey, TextureHandle>,
+    created_extension_images: Vec<ImageHandle>,
+    created_extension_textures: Vec<TextureHandle>,
+    created_geometries: Vec<GeometryHandle>,
     material_map: Vec<MaterialHandle>,
     default_material: Option<MaterialHandle>,
+    rollback_package_assets: bool,
     extensions: HashMap<String, Box<dyn GltfExtensionParser + Send>>,
 
     prefab_nodes: Vec<PrefabNode>,
     prefab_skeletons: Vec<PrefabSkeleton>,
 }
 
+/// Exact set of anonymous assets created while decoding one package glTF.
+///
+/// The receipt is intentionally opaque outside `myth_assets`: package
+/// ownership, rollback, and release must not be reconstructed by consumers
+/// from prefab nodes or material bindings.
+#[derive(Debug, Default)]
+#[cfg_attr(not(feature = "3dgs"), allow(dead_code))]
+pub(crate) struct PackageGltfAssetReceipt {
+    geometries: Vec<GeometryHandle>,
+    materials: Vec<MaterialHandle>,
+    images: Vec<ImageHandle>,
+    textures: Vec<TextureHandle>,
+}
+
+#[cfg(feature = "3dgs")]
+impl PackageGltfAssetReceipt {
+    pub(crate) fn release(self, assets: &AssetServer) {
+        for handle in self.geometries {
+            assets.geometries.remove(handle);
+        }
+        for handle in self.materials {
+            assets.materials.remove(handle);
+        }
+        for handle in self.textures {
+            assets.textures.remove(handle);
+        }
+        for handle in self.images {
+            assets.images.remove(handle);
+        }
+    }
+}
+
+#[cfg(feature = "3dgs")]
+pub(crate) struct PackageGltfLoad {
+    pub(crate) prefab: Arc<Prefab>,
+    pub(crate) assets: PackageGltfAssetReceipt,
+}
+
+struct GltfLoadProduct {
+    prefab: Arc<Prefab>,
+    #[cfg_attr(not(feature = "3dgs"), allow(dead_code))]
+    assets: PackageGltfAssetReceipt,
+}
+
+impl Drop for GltfLoader {
+    fn drop(&mut self) {
+        if !self.rollback_package_assets {
+            return;
+        }
+
+        // A package decode may be cancelled at any await point or fail after
+        // publishing an earlier material. Only handles created by this loader
+        // are recorded here, so rollback cannot remove server defaults or
+        // assets shared by another load.
+        for handle in self.created_geometries.drain(..) {
+            self.assets.geometries.remove(handle);
+        }
+        for handle in self
+            .material_map
+            .drain(..)
+            .chain(self.default_material.take())
+        {
+            self.assets.materials.remove(handle);
+        }
+        for handle in self
+            .created_textures
+            .drain()
+            .map(|(_, handle)| handle)
+            .chain(self.created_extension_textures.drain(..))
+        {
+            self.assets.textures.remove(handle);
+        }
+        for handle in self
+            .created_images
+            .drain()
+            .map(|(_, handle)| handle)
+            .chain(self.created_extension_images.drain(..))
+        {
+            self.assets.images.remove(handle);
+        }
+    }
+}
+
 impl GltfLoader {
     fn new_loader(assets: Arc<AssetServer>, reader: GltfResourceReader, gltf: &gltf::Gltf) -> Self {
+        #[cfg(feature = "3dgs")]
+        let rollback_package_assets = matches!(&reader, GltfResourceReader::Package(_));
+        #[cfg(not(feature = "3dgs"))]
+        let rollback_package_assets = false;
         let mut loader = Self {
             assets,
             reader,
             intermediate_textures: Vec::new(),
             created_images: HashMap::new(),
             created_textures: HashMap::new(),
+            created_extension_images: Vec::new(),
+            created_extension_textures: Vec::new(),
+            created_geometries: Vec::new(),
             material_map: Vec::new(),
             extensions: HashMap::new(),
             default_material: None,
+            rollback_package_assets,
             prefab_nodes: Vec::with_capacity(gltf.nodes().count()),
             prefab_skeletons: Vec::new(),
         };
@@ -821,7 +930,11 @@ impl GltfLoader {
         self.extensions.insert(ext.name().to_string(), ext);
     }
 
-    async fn load_inner(mut self, gltf: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<Arc<Prefab>> {
+    async fn load_inner(
+        mut self,
+        gltf: &gltf::Gltf,
+        buffers: &[Vec<u8>],
+    ) -> Result<GltfLoadProduct> {
         // Pre-process: decompress all EXT_meshopt_compression buffer views and
         // reconstruct logical buffers that both geometry and animation pipelines
         // can consume transparently.
@@ -833,7 +946,29 @@ impl GltfLoader {
         self.load_textures_async(gltf, &logical_buffers).await?;
         self.load_materials(gltf)?;
         let prefab = self.build_prefab(gltf, &logical_buffers);
-        Ok(Arc::new(prefab))
+        let assets = self.take_created_assets();
+        Ok(GltfLoadProduct {
+            prefab: Arc::new(prefab),
+            assets,
+        })
+    }
+
+    fn take_created_assets(&mut self) -> PackageGltfAssetReceipt {
+        self.rollback_package_assets = false;
+        let mut materials = std::mem::take(&mut self.material_map);
+        materials.extend(self.default_material.take());
+        PackageGltfAssetReceipt {
+            geometries: std::mem::take(&mut self.created_geometries),
+            materials,
+            images: std::mem::take(&mut self.created_images)
+                .into_values()
+                .chain(std::mem::take(&mut self.created_extension_images))
+                .collect(),
+            textures: std::mem::take(&mut self.created_textures)
+                .into_values()
+                .chain(std::mem::take(&mut self.created_extension_textures))
+                .collect(),
+        }
     }
 
     /// Synchronous load entry point (backwards compatible) - Native only
@@ -897,7 +1032,10 @@ impl GltfLoader {
         let loader = Self::new_loader(assets.into(), reader, &gltf);
 
         // 4. Execute common loading pipeline
-        loader.load_inner(&gltf, &buffers).await
+        loader
+            .load_inner(&gltf, &buffers)
+            .await
+            .map(|load| load.prefab)
     }
 
     /// Load from in-memory bytes (GLB or JSON)
@@ -921,7 +1059,10 @@ impl GltfLoader {
         let loader = Self::new_loader(assets.into(), reader, &gltf);
 
         // 5. Execute common loading pipeline
-        loader.load_inner(&gltf, &buffers).await
+        loader
+            .load_inner(&gltf, &buffers)
+            .await
+            .map(|load| load.prefab)
     }
 
     #[cfg(feature = "3dgs")]
@@ -929,12 +1070,18 @@ impl GltfLoader {
         gltf_bytes: Vec<u8>,
         reader: crate::package::AssetResourceResolver,
         assets: Arc<AssetServer>,
-    ) -> Result<Arc<Prefab>> {
+    ) -> Result<PackageGltfLoad> {
         let gltf = Self::parse_gltf_bytes(&gltf_bytes)?;
         let reader = GltfResourceReader::Package(reader);
         let buffers = Self::load_buffers_async(&gltf, &reader).await?;
         let loader = Self::new_loader(assets, reader, &gltf);
-        loader.load_inner(&gltf, &buffers).await
+        loader
+            .load_inner(&gltf, &buffers)
+            .await
+            .map(|load| PackageGltfLoad {
+                prefab: load.prefab,
+                assets: load.assets,
+            })
     }
 
     fn parse_gltf_bytes(bytes: &[u8]) -> Result<gltf::Gltf> {
@@ -1383,6 +1530,8 @@ impl GltfLoader {
                     intermediate_textures: &self.intermediate_textures,
                     created_images: &mut self.created_images,
                     created_textures: &mut self.created_textures,
+                    created_extension_images: &mut self.created_extension_images,
+                    created_extension_textures: &mut self.created_extension_textures,
                     _phantom: std::marker::PhantomData,
                 };
                 handler.on_load_material(&mut ctx, &material, &mat, &Value::Null)?;
@@ -1395,6 +1544,8 @@ impl GltfLoader {
                     intermediate_textures: &self.intermediate_textures,
                     created_images: &mut self.created_images,
                     created_textures: &mut self.created_textures,
+                    created_extension_images: &mut self.created_extension_images,
+                    created_extension_textures: &mut self.created_extension_textures,
                     _phantom: std::marker::PhantomData,
                 };
 
@@ -1735,12 +1886,12 @@ impl GltfLoader {
         let mut geometry = Geometry::new();
 
         let Some(pos_accessor) = primitive.get(&gltf::Semantic::Positions) else {
-            return self.assets.geometries.add(geometry);
+            return self.add_created_geometry(geometry);
         };
 
         let vertex_count = pos_accessor.count();
         if vertex_count == 0 {
-            return self.assets.geometries.add(geometry);
+            return self.add_created_geometry(geometry);
         }
 
         let quantized_positions = is_quantized(&pos_accessor);
@@ -1814,7 +1965,13 @@ impl GltfLoader {
             geometry.compute_bounding_volume();
         }
 
-        self.assets.geometries.add(geometry)
+        self.add_created_geometry(geometry)
+    }
+
+    fn add_created_geometry(&mut self, geometry: Geometry) -> GeometryHandle {
+        let handle = self.assets.geometries.add(geometry);
+        self.created_geometries.push(handle);
+        handle
     }
 
     /// Loads normal, tangent, UV, and color attributes for a primitive.
@@ -2288,7 +2445,7 @@ impl GltfExtensionParser for KhrMaterialsPbrSpecularGlossiness {
                 PixelFormat::Rgba8Unorm,
                 Some(specular_data),
             );
-            let specular_img_handle = ctx.assets.images.add(specular_image);
+            let specular_img_handle = ctx.add_extension_image(specular_image);
             let mut specular_texture = Texture::new_2d(Some("sg_specular"), specular_img_handle);
             specular_texture.color_space = ColorSpace::Srgb;
 
@@ -2300,12 +2457,12 @@ impl GltfExtensionParser for KhrMaterialsPbrSpecularGlossiness {
                 PixelFormat::Rgba8Unorm,
                 Some(roughness_data),
             );
-            let roughness_img_handle = ctx.assets.images.add(roughness_image);
+            let roughness_img_handle = ctx.add_extension_image(roughness_image);
             let mut roughness_texture = Texture::new_2d(Some("sg_roughness"), roughness_img_handle);
             roughness_texture.color_space = ColorSpace::Linear;
 
-            let specular_handle = ctx.assets.textures.add(specular_texture);
-            let roughness_handle = ctx.assets.textures.add(roughness_texture);
+            let specular_handle = ctx.add_extension_texture(specular_texture);
+            let roughness_handle = ctx.add_extension_texture(roughness_texture);
 
             let mut uv_channel = sg_tex_info.tex_coord();
 
