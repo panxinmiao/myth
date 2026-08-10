@@ -19,6 +19,8 @@ pub mod mgs;
 #[cfg(feature = "3dgs")]
 pub mod package;
 pub mod prefab;
+#[cfg(all(feature = "3dgs", feature = "gltf"))]
+pub mod relighting_proxy;
 pub mod resolve;
 pub mod scene_ext;
 pub mod server;
@@ -75,6 +77,12 @@ pub use package::{
     GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,
 };
 pub use prefab::{Prefab, PrefabNode, PrefabSkeleton, SharedPrefab};
+#[cfg(all(feature = "3dgs", feature = "gltf"))]
+pub use relighting_proxy::{
+    GAUSSIAN_RELIGHTING_PROXY_MAX_SOURCE_BYTES, GaussianRelightingProxyVerificationError,
+    GaussianRelightingProxyVerificationErrorCode, GaussianRelightingProxyVerificationPlan,
+    GaussianRelightingProxyVerificationProfile, GaussianRelightingProxyVerificationReceipt,
+};
 pub use resolve::{ResolveGeometry, ResolveMaterial};
 pub use scene_ext::SceneExt;
 pub use storage::{

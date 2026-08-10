@@ -298,6 +298,16 @@ impl PhysicalMaterial {
         self.features.read().contains(feature)
     }
 
+    /// Returns the complete current Physical feature set.
+    ///
+    /// Admission validators use this exact snapshot instead of enumerating
+    /// today's forbidden bits, so a future feature cannot silently broaden a
+    /// previously neutral material profile.
+    #[must_use]
+    pub fn features(&self) -> PhysicalFeatures {
+        *self.features.read()
+    }
+
     /// Updates a feature while the caller holds `self.publication.write()`.
     ///
     /// Keeping this primitive lock-free at the publication layer lets

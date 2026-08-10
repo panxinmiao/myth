@@ -133,6 +133,9 @@ impl GaussianPackageCollisionBinding {
 pub struct GaussianPackageRelightingBinding {
     handle: PrefabHandle,
     resource_to_package: GaussianPackageTransform,
+    #[cfg(feature = "gltf")]
+    verification_receipt:
+        Option<crate::relighting_proxy::GaussianRelightingProxyVerificationReceipt>,
 }
 
 impl GaussianPackageRelightingBinding {
@@ -144,6 +147,18 @@ impl GaussianPackageRelightingBinding {
     #[must_use]
     pub const fn resource_to_package(self) -> GaussianPackageTransform {
         self.resource_to_package
+    }
+
+    /// Admission-time proof for an authored `relighting` object.
+    ///
+    /// A proxy attached to a Package whose `relighting` field is explicit
+    /// JSON `null` is still loadable, but returns `None` and remains inactive.
+    #[cfg(feature = "gltf")]
+    #[must_use]
+    pub const fn verification_receipt(
+        self,
+    ) -> Option<crate::relighting_proxy::GaussianRelightingProxyVerificationReceipt> {
+        self.verification_receipt
     }
 }
 
@@ -601,21 +616,53 @@ async fn load_package_companions(
                     let load = async {
                         let scoped = resolver.scoped_to_resource(resource.uri())?;
                         let filename = resource.uri().rsplit('/').next().unwrap_or(resource.uri());
-                        let bytes = scoped.read_bytes(filename).await?;
-                        crate::loaders::GltfLoader::load_with_package_resolver(
+                        let bytes = if package.relighting().is_some() {
+                            scoped
+                                .read_bytes_limited(
+                                    filename,
+                                    crate::relighting_proxy::GAUSSIAN_RELIGHTING_PROXY_MAX_SOURCE_BYTES,
+                                )
+                                .await?
+                        } else {
+                            scoped.read_bytes(filename).await?
+                        };
+                        let verification_plan = package
+                            .relighting()
+                            .is_some()
+                            .then(|| {
+                                crate::relighting_proxy::GaussianRelightingProxyVerificationPlan::from_glb_bytes(
+                                    &bytes,
+                                )
+                            })
+                            .transpose()
+                            .map_err(relighting_proxy_verification_error)?;
+                        let load = crate::loaders::GltfLoader::load_with_package_resolver(
                             bytes,
                             scoped,
                             Arc::new(assets.clone()),
                         )
-                        .await
+                        .await?;
+                        Ok::<_, Error>((load, verification_plan))
                     }
                     .await;
-                    let load = load?;
+                    let (load, verification_plan) = load?;
+                    let crate::loaders::gltf::PackageGltfLoad {
+                        prefab,
+                        assets: relighting_assets,
+                    } = load;
+                    // Transfer decoded ownership before any fallible post-decode
+                    // verification. Transaction rollback then reclaims the full
+                    // geometry/material/image/texture closure on every error.
+                    transaction.relighting_assets = Some(relighting_assets);
+                    let verification_receipt = verification_plan
+                        .map(|plan| plan.verify_decoded(&prefab, assets))
+                        .transpose()
+                        .map_err(relighting_proxy_verification_error)?;
                     transaction.relighting_proxy = Some(GaussianPackageRelightingBinding {
-                        handle: assets.prefabs.add(load.prefab),
+                        handle: assets.prefabs.add(prefab),
                         resource_to_package: companion.resource_to_package(),
+                        verification_receipt,
                     });
-                    transaction.relighting_assets = Some(load.assets);
                 }
                 #[cfg(not(feature = "gltf"))]
                 {
@@ -625,6 +672,18 @@ async fn load_package_companions(
         }
     }
     Ok(transaction)
+}
+
+#[cfg(feature = "gltf")]
+fn relighting_proxy_verification_error(
+    error: crate::relighting_proxy::GaussianRelightingProxyVerificationError,
+) -> Error {
+    Error::Asset(AssetError::InvalidData(format!(
+        "relighting proxy failed {} at {}: {}",
+        error.code().as_str(),
+        error.pointer(),
+        error.message()
+    )))
 }
 
 #[cfg(not(any(feature = "3dgs-voxel", feature = "gltf")))]
@@ -1086,6 +1145,13 @@ mod tests {
     use myth_gaussian::package::{
         GaussianPackageCompanion, GaussianPackageCompanionFormat, GaussianPackageTransform,
     };
+    #[cfg(all(feature = "gltf", not(feature = "3dgs-voxel")))]
+    use myth_gaussian::package::{GaussianPackageCompanion, GaussianPackageTransform};
+    #[cfg(feature = "gltf")]
+    use myth_gaussian::package::{
+        GaussianPackageCompositingDomain, GaussianPackageRelighting,
+        GaussianPackageRelightingAmbient, GaussianPackageRelightingComposite,
+    };
     use myth_gaussian::package::{GaussianPackageContent, GaussianPackageResource};
     #[cfg(feature = "3dgs-voxel")]
     use myth_gaussian::stream::{
@@ -1204,6 +1270,70 @@ mod tests {
         glb.extend_from_slice(b"glTF");
         glb.extend_from_slice(&2_u32.to_le_bytes());
         glb.extend_from_slice(&u32::try_from(total_len).unwrap().to_le_bytes());
+        glb.extend_from_slice(&u32::try_from(json.len()).unwrap().to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&u32::try_from(binary.len()).unwrap().to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+        glb.extend_from_slice(&binary);
+        glb
+    }
+
+    #[cfg(feature = "gltf")]
+    fn neutral_triangle_glb(roughness: f32) -> Vec<u8> {
+        let mut binary = Vec::new();
+        for value in [
+            0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, // POSITION
+            0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, // NORMAL
+        ] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        let root = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": binary.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36, "target": 34962}
+            ],
+            "accessors": [
+                {
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0]
+                },
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"}
+            ],
+            "materials": [{
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.5, 0.5, 0.5, 1.0],
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": roughness
+                },
+                "emissiveFactor": [0.0, 0.0, 0.0],
+                "alphaMode": "OPAQUE",
+                "doubleSided": false
+            }],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1},
+                "material": 0,
+                "mode": 4
+            }]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0
+        });
+        let mut json = serde_json::to_vec(&root).unwrap();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len() + 8 + binary.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2_u32.to_le_bytes());
+        glb.extend_from_slice(&u32::try_from(total).unwrap().to_le_bytes());
         glb.extend_from_slice(&u32::try_from(json.len()).unwrap().to_le_bytes());
         glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
         glb.extend_from_slice(&json);
@@ -1609,6 +1739,169 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("SHA-256"));
+    }
+
+    #[cfg(feature = "gltf")]
+    fn disabled_relighting_contract() -> GaussianPackageRelighting {
+        GaussianPackageRelighting::neutral_proxy_modulation_v1(
+            false,
+            GaussianPackageCompositingDomain::ReferenceEncoded,
+            GaussianPackageRelightingComposite::new(1.0, 1.0, 1.0, 1.0).unwrap(),
+            GaussianPackageRelightingAmbient::new([0.0, 0.0, 0.0], 0.0).unwrap(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "gltf")]
+    #[test]
+    fn package_relighting_object_requires_receipt_even_when_disabled_but_null_does_not() {
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-relighting-receipt-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let ply = one_splat_ply();
+        let glb = neutral_triangle_glb(1.0);
+        std::fs::write(fixture.0.join("scene.ply"), &ply).unwrap();
+        std::fs::write(fixture.0.join("proxy.glb"), &glb).unwrap();
+        let resources = [
+            ("visual.entry", "scene.ply", ply.as_slice()),
+            ("relighting.main", "proxy.glb", glb.as_slice()),
+        ]
+        .into_iter()
+        .map(|(id, uri, bytes)| {
+            GaussianPackageResource::new(
+                id,
+                uri,
+                bytes.len() as u64,
+                format!("{:x}", Sha256::digest(bytes)),
+            )
+            .unwrap()
+        })
+        .collect();
+        let mut package = GaussianPackage::new(
+            GaussianPackageContent::new("visual.entry", GaussianContentFormat::Ply).unwrap(),
+            resources,
+        )
+        .unwrap();
+        package
+            .set_companions(vec![
+                GaussianPackageCompanion::relighting_proxy(
+                    "relighting.main",
+                    GaussianPackageTransform::default(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        package
+            .set_relighting(Some(disabled_relighting_contract()))
+            .unwrap();
+        let package_path = fixture.0.join("scene.myth-gaussian.json");
+        std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
+
+        let assets = AssetServer::new();
+        let loaded = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        let receipt = loaded
+            .relighting_proxy()
+            .unwrap()
+            .verification_receipt()
+            .expect("an authored object must be admitted even when disabled");
+        assert_eq!(receipt.reachable_primitive_instance_count(), 1);
+        assert_eq!(receipt.verified_vertex_count(), 3);
+        loaded.release();
+
+        package.set_relighting(None).unwrap();
+        std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
+        let loaded = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            loaded.relighting_proxy().unwrap().verification_receipt(),
+            None,
+            "explicit null must not silently certify the companion"
+        );
+    }
+
+    #[cfg(feature = "gltf")]
+    #[test]
+    fn invalid_authored_proxy_rolls_back_visual_before_generic_gltf_decode() {
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-relighting-rollback-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let ply = one_splat_ply();
+        let glb = neutral_triangle_glb(0.5);
+        std::fs::write(fixture.0.join("scene.ply"), &ply).unwrap();
+        std::fs::write(fixture.0.join("proxy.glb"), &glb).unwrap();
+        let resources = [
+            ("visual.entry", "scene.ply", ply.as_slice()),
+            ("relighting.main", "proxy.glb", glb.as_slice()),
+        ]
+        .into_iter()
+        .map(|(id, uri, bytes)| {
+            GaussianPackageResource::new(
+                id,
+                uri,
+                bytes.len() as u64,
+                format!("{:x}", Sha256::digest(bytes)),
+            )
+            .unwrap()
+        })
+        .collect();
+        let mut package = GaussianPackage::new(
+            GaussianPackageContent::new("visual.entry", GaussianContentFormat::Ply).unwrap(),
+            resources,
+        )
+        .unwrap();
+        package
+            .set_companions(vec![
+                GaussianPackageCompanion::relighting_proxy(
+                    "relighting.main",
+                    GaussianPackageTransform::default(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        package
+            .set_relighting(Some(disabled_relighting_contract()))
+            .unwrap();
+        let package_path = fixture.0.join("scene.myth-gaussian.json");
+        std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
+
+        let assets = AssetServer::new();
+        let baseline = (
+            assets.gaussian_assets.slot_count(),
+            assets.prefabs.slot_count(),
+            assets.geometries.slot_count(),
+            assets.materials.slot_count(),
+        );
+        let error = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid-material"));
+        assert_eq!(
+            (
+                assets.gaussian_assets.slot_count(),
+                assets.prefabs.slot_count(),
+                assets.geometries.slot_count(),
+                assets.materials.slot_count(),
+            ),
+            baseline
+        );
     }
 
     #[cfg(all(feature = "3dgs-voxel", feature = "gltf"))]

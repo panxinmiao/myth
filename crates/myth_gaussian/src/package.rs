@@ -65,6 +65,7 @@ const MAX_URI_BYTES: usize = 4_096;
 const MAX_LABEL_BYTES: usize = 256;
 const QUATERNION_UNIT_TOLERANCE: f32 = 1.0e-3;
 const RELIGHTING_DIRECTION_UNIT_TOLERANCE: f64 = 1.0e-3;
+const RELIGHTING_DIRECTION_CANONICAL_UNIT_TOLERANCE: f64 = f32::EPSILON as f64;
 
 /// Stable category for a package parse or validation failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1191,6 +1192,19 @@ impl GaussianPackageRelighting {
         };
         value.validate_and_canonicalize("/relighting")?;
         Ok(value)
+    }
+
+    /// Revalidates a deserialized authored contract and returns its canonical
+    /// representation.
+    ///
+    /// Serde deliberately performs only structural decoding. Authoring tools
+    /// which accept this DTO outside a complete [`GaussianPackage`] must call
+    /// this method before retaining or publishing the value so finite ranges,
+    /// energy requirements, and direction normalization stay identical to the
+    /// Package parser.
+    pub fn into_validated(mut self) -> Result<Self, GaussianPackageError> {
+        self.validate_and_canonicalize("/relighting")?;
+        Ok(self)
     }
 
     /// Authored transfer-model identifier.
@@ -2940,6 +2954,9 @@ fn validate_and_normalize_relighting_direction(
             "direction must be non-zero and normalized within 0.999..=1.001",
         );
     }
+    if (length - 1.0).abs() <= RELIGHTING_DIRECTION_CANONICAL_UNIT_TOLERANCE {
+        return Ok(direction.map(canonicalize_zero));
+    }
     Ok(direction.map(|component| canonicalize_zero((f64::from(component) / length) as f32)))
 }
 
@@ -3539,6 +3556,24 @@ mod tests {
             GaussianPackageRelightingKeyLight::directional([1.0; 3], 1.0, [0.0, 1.000_5, 0.0])
                 .unwrap();
         assert_vector_close(&canonical.direction_to_light_package(), &[0.0, 1.0, 0.0]);
+
+        let authored = [
+            f32::from_bits(0x3ed1_05e2),
+            f32::from_bits(0x3f51_05f3),
+            f32::from_bits(0x3ed1_05e2),
+        ];
+        let canonical = validate_and_normalize_relighting_direction(authored, "/test").unwrap();
+        assert_eq!(
+            canonical.map(f32::to_bits),
+            [0x3ed1_05e0, 0x3f51_05f1, 0x3ed1_05e0]
+        );
+        assert_eq!(
+            validate_and_normalize_relighting_direction(canonical, "/test")
+                .unwrap()
+                .map(f32::to_bits),
+            canonical.map(f32::to_bits),
+            "canonical f32 direction must be bitwise idempotent"
+        );
         for rejected in [[0.0, 0.0, 0.0], [0.0, 1.002, 0.0], [f32::NAN, 0.0, 1.0]] {
             let error = gaussian_package_direction_to_light_rotation(rejected).unwrap_err();
             assert_eq!(

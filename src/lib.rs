@@ -240,6 +240,12 @@ pub mod prelude {
         AssetFullResponsePolicy, AssetServer, GeometryHandle, ImageHandle, MaterialHandle,
         PrefabHandle, TextureHandle,
     };
+    #[cfg(all(feature = "3dgs", feature = "gltf"))]
+    pub use myth_assets::{
+        GAUSSIAN_RELIGHTING_PROXY_MAX_SOURCE_BYTES, GaussianRelightingProxyVerificationError,
+        GaussianRelightingProxyVerificationErrorCode, GaussianRelightingProxyVerificationPlan,
+        GaussianRelightingProxyVerificationProfile, GaussianRelightingProxyVerificationReceipt,
+    };
     #[cfg(feature = "3dgs")]
     pub use myth_assets::{
         GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,
@@ -442,6 +448,12 @@ pub use myth_assets::{
     ResolveMaterial, SceneExt,
 };
 pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
+#[cfg(all(feature = "3dgs", feature = "gltf"))]
+pub use myth_assets::{
+    GAUSSIAN_RELIGHTING_PROXY_MAX_SOURCE_BYTES, GaussianRelightingProxyVerificationError,
+    GaussianRelightingProxyVerificationErrorCode, GaussianRelightingProxyVerificationPlan,
+    GaussianRelightingProxyVerificationProfile, GaussianRelightingProxyVerificationReceipt,
+};
 #[cfg(feature = "3dgs")]
 pub use myth_assets::{
     GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,

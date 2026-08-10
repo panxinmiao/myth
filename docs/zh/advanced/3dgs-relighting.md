@@ -70,6 +70,30 @@ cargo run --release --example gaussian_relighting --features 3dgs-sog,gltf -- <s
 
 外部示例当前要求代理在加载前已移除 Draco。这是示例输入约束，而不是 Gaussian Relighting 契约。
 
+## Authored Package 准入
+
+Authored Package 的非空 `relighting` 对象选择封闭的
+`neutral-proxy-modulation-v1` profile。Runtime 会先对唯一 `relighting-proxy` GLB
+执行有界 source 验证，再把 bytes 交给 generic glTF loader，随后复核 decoded Prefab。
+每个 reachable primitive instance 都必须形成 indexed 或 non-indexed triangle closure，
+只包含有限的 FLOAT VEC3 `POSITION`/`NORMAL`，normal 长度位于 `[0.98,1.02]`，并显式
+引用一个 opaque、single-sided Physical material。材质在线性空间中必须精确为
+`[0.5,0.5,0.5,1]`、metallic `0`、roughness `1`、emissive `0`（容差 `1e-5`），且无
+texture 或 extension payload。Static forest、transform、allocation、accessor 与 transport
+预算都会在 decode 前检查。
+
+准入成功后，Package binding 会公开强类型
+`GaussianRelightingProxyVerificationReceipt`，记录 primitive instance 与 verified vertex
+数量。Receipt 是准入时事实，并不承诺之后可变的 asset storage 从未被修改。即使
+`enabled=false`，非空 authored 对象仍必须完成验证，但禁用时不会应用 authored
+composite、ambient 或 key light。显式 `relighting:null` 仍可加载 proxy 以供查看，但没有
+receipt，并保持 inactive。
+
+`keyLight.directionToLightPackage` 是 package-space 的单位 surface-to-light vector。
+规范化使用 `f64` 计算长度：外层 `[0.999,1.001]` shell 内才接受；如果长度与 1 的差不
+超过 `f32::EPSILON`，除把 `-0` 改成 `+0` 外保留原 bits；其它值只在 `f64` 中归一化一次
+再舍入到 `f32`。因此 canonical Package round trip 在 bit 层面幂等。
+
 ## 失败行为与当前范围
 
 - Gaussian Package 输入仅接受当前 schema `0.11`。顶层 `relighting` 字段必需但可为

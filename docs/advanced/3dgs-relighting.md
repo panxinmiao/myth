@@ -70,6 +70,35 @@ cargo run --release --example gaussian_relighting --features 3dgs-sog,gltf -- <s
 
 The external example currently expects Draco to have been removed from the proxy before loading. That is an example input constraint, not a Gaussian relighting contract.
 
+## Authored Package admission
+
+An authored Package `relighting` object selects the closed
+`neutral-proxy-modulation-v1` profile. Its unique `relighting-proxy` GLB is
+bounded and validated before the generic glTF loader sees the bytes, then the
+decoded Prefab is checked again. Every reachable primitive instance must be an
+indexed or non-indexed triangle closure with finite FLOAT VEC3
+`POSITION`/`NORMAL`, normal length in `[0.98,1.02]`, no other vertex semantics,
+and one explicit opaque single-sided Physical material. The material is exactly
+linear `[0.5,0.5,0.5,1]`, metallic `0`, roughness `1`, emissive `0` within
+`1e-5`, with no textures or extension payloads. Static forest, transform,
+allocation, accessor, and transport limits are enforced before decode.
+
+Successful admission exposes a typed
+`GaussianRelightingProxyVerificationReceipt` on the Package binding. The
+receipt counts primitive instances and verified vertices; it is an
+admission-time fact, not a promise that subsequently mutable asset storage was
+never edited. A non-null object is verified even when `enabled=false`, but no
+authored composite, ambient, or key light is applied while disabled. Explicit
+`relighting:null` may still load the proxy for inspection, returns no receipt,
+and remains inactive.
+
+`keyLight.directionToLightPackage` is a package-space unit surface-to-light
+vector. Canonicalization computes length in `f64`; values inside the outer
+`[0.999,1.001]` shell are accepted. Values already within `f32::EPSILON` of
+unit length keep their bits except `-0` becomes `+0`; all others are normalized
+once in `f64` and rounded to `f32`. This makes canonical Package round trips
+bitwise idempotent.
+
 ## Failure behavior and current scope
 
 - Gaussian Package input is current-only schema `0.11`. Its top-level `relighting` member is
