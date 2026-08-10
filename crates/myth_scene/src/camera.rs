@@ -240,13 +240,14 @@ pub struct Camera {
     pub(crate) frustum: Frustum,
     pub(crate) jitter: Vec2,
     view_state_initialized: bool,
+    next_view_update_is_continuous: bool,
     pending_camera_cut: bool,
 }
 
 const CAMERA_CUT_POSITION_THRESHOLD_SQ: f32 = 4.0;
 const CAMERA_CUT_FORWARD_DOT_THRESHOLD: f32 = 0.8;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ProjectionType {
     Perspective,
     Orthographic,
@@ -330,6 +331,16 @@ impl Camera {
         self.update_projection_matrix();
     }
 
+    /// Animates the field of view in degrees without marking a camera cut.
+    ///
+    /// This preserves temporal history for a continuous camera trajectory.
+    /// Call [`Self::mark_camera_cut`] separately when the change is
+    /// discontinuous.
+    pub fn set_fov_degrees_continuous(&mut self, fov_degrees: f32) {
+        self.fov = fov_degrees.to_radians();
+        self.update_projection_matrix();
+    }
+
     /// Sets the aspect ratio and updates the projection matrix.
     pub fn set_aspect(&mut self, aspect: f32) {
         self.aspect = aspect;
@@ -355,6 +366,16 @@ impl Camera {
     pub fn set_ortho_size(&mut self, ortho_size: f32) {
         self.ortho_size = ortho_size;
         self.mark_camera_cut();
+        self.update_projection_matrix();
+    }
+
+    /// Animates the orthographic half-height without marking a camera cut.
+    ///
+    /// This is the orthographic counterpart to
+    /// [`Self::set_fov_degrees_continuous`]. Call [`Self::mark_camera_cut`]
+    /// separately when the change is discontinuous.
+    pub fn set_ortho_size_continuous(&mut self, ortho_size: f32) {
+        self.ortho_size = ortho_size;
         self.update_projection_matrix();
     }
 
@@ -384,6 +405,7 @@ impl Camera {
             frustum: Frustum::default(),
             jitter: Vec2::ZERO,
             view_state_initialized: false,
+            next_view_update_is_continuous: false,
             pending_camera_cut: false,
         };
 
@@ -417,6 +439,7 @@ impl Camera {
             frustum: Frustum::default(),
             jitter: Vec2::ZERO,
             view_state_initialized: false,
+            next_view_update_is_continuous: false,
             pending_camera_cut: false,
         };
 
@@ -438,6 +461,18 @@ impl Camera {
 
     pub fn mark_camera_cut(&mut self) {
         self.pending_camera_cut = true;
+    }
+
+    /// Treats the next world-pose update as part of a continuous trajectory.
+    ///
+    /// The camera normally detects large translations and rotations as cuts
+    /// so temporal render state cannot smear across a teleport. Animation
+    /// systems that deliberately sample a continuous path may call this once
+    /// before the corresponding [`Self::update_view_projection`] update. The
+    /// exemption is consumed by that update and never clears an explicit cut
+    /// already requested through [`Self::mark_camera_cut`].
+    pub fn mark_next_view_update_continuous(&mut self) {
+        self.next_view_update_is_continuous = true;
     }
 
     /// Returns `true` when the current AA mode is TAA.
@@ -533,7 +568,8 @@ impl Camera {
     }
 
     pub fn update_view_projection(&mut self, world_transform: &Affine3A) {
-        if self.view_state_initialized {
+        let continuous = std::mem::take(&mut self.next_view_update_is_continuous);
+        if self.view_state_initialized && !continuous {
             let prev_world = Mat4::from(self.world_matrix);
             let curr_world = Mat4::from(*world_transform);
             let position_delta_sq =
@@ -886,5 +922,60 @@ mod tests {
                 .screen_ray(Vec2::new(f32::NAN, 0.0), viewport)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn continuous_projection_animation_preserves_temporal_history() {
+        let mut perspective = Camera::new_perspective(60.0, 1.0, 0.1);
+        perspective.set_fov_degrees_continuous(48.0);
+        assert!((perspective.fov().to_degrees() - 48.0).abs() < f32::EPSILON);
+        assert_eq!(perspective.extract_render_camera().camera_cut, 0);
+
+        perspective.set_fov_degrees(42.0);
+        assert!((perspective.fov().to_degrees() - 42.0).abs() < f32::EPSILON);
+        assert_eq!(perspective.extract_render_camera().camera_cut, 0);
+
+        let mut orthographic = Camera::new_orthographic(2.0, 1.0, 0.1, 100.0);
+        orthographic.set_ortho_size_continuous(1.25);
+        assert!((orthographic.ortho_size() - 1.25).abs() < f32::EPSILON);
+        assert_eq!(orthographic.extract_render_camera().camera_cut, 0);
+
+        orthographic.set_ortho_size(0.75);
+        assert_eq!(orthographic.extract_render_camera().camera_cut, 1);
+    }
+
+    #[test]
+    fn continuous_pose_exemption_is_explicit_one_shot_and_does_not_clear_a_cut() {
+        let mut camera = Camera::new_perspective(60.0, 1.0, 0.1);
+        camera.update_view_projection(&Affine3A::IDENTITY);
+        assert_eq!(camera.extract_render_camera().camera_cut, 0);
+
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(3.0, 0.0, 0.0)));
+        assert_eq!(camera.extract_render_camera().camera_cut, 1);
+
+        camera.mark_next_view_update_continuous();
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(6.0, 0.0, 0.0)));
+        assert_eq!(camera.extract_render_camera().camera_cut, 0);
+
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(9.0, 0.0, 0.0)));
+        assert_eq!(camera.extract_render_camera().camera_cut, 1);
+
+        camera.mark_camera_cut();
+        camera.mark_next_view_update_continuous();
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(12.0, 0.0, 0.0)));
+        assert_eq!(camera.extract_render_camera().camera_cut, 1);
+    }
+
+    #[test]
+    fn projection_only_animation_does_not_suppress_the_next_pose_cut() {
+        let mut camera = Camera::new_perspective(60.0, 1.0, 0.1);
+        camera.update_view_projection(&Affine3A::IDENTITY);
+        assert_eq!(camera.extract_render_camera().camera_cut, 0);
+
+        camera.set_fov_degrees_continuous(48.0);
+        assert_eq!(camera.extract_render_camera().camera_cut, 0);
+
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(3.0, 0.0, 0.0)));
+        assert_eq!(camera.extract_render_camera().camera_cut, 1);
     }
 }
