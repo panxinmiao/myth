@@ -4742,23 +4742,35 @@ impl<'a> RenderGraph<'a> {
 
     #[cfg(debug_assertions)]
     fn debug_print_topology_changes(&mut self) {
-        let current_names: Vec<&'static str> = self
-            .storage
-            .execution_queue
-            .iter()
-            .map(|&idx| self.storage.passes[idx].name)
-            .collect();
+        let topology_unchanged = self.storage.execution_queue.len()
+            == self.storage.prev_execution_names.len()
+            && self
+                .storage
+                .execution_queue
+                .iter()
+                .zip(&self.storage.prev_execution_names)
+                .all(|(&pass_idx, &previous_name)| {
+                    self.storage.passes[pass_idx].name == previous_name
+                });
+        if topology_unchanged {
+            return;
+        }
 
-        if current_names != self.storage.prev_execution_names {
-            if log::log_enabled!(log::Level::Info) {
-                log::info!(
-                    "🌈 RDG Topology Changed! New Execution Order ({} passes): {current_names:?}",
-                    current_names.len()
-                );
-                let dump = self.dump_mermaid();
-                log::info!("\n🌈 RDG Compact Topology Mermaid Dump:\n{dump}");
-            }
-            self.storage.prev_execution_names = current_names;
+        let execution_queue = &self.storage.execution_queue;
+        let passes = &self.storage.passes;
+        self.storage.prev_execution_names.clear();
+        self.storage
+            .prev_execution_names
+            .extend(execution_queue.iter().map(|&idx| passes[idx].name));
+
+        if log::log_enabled!(log::Level::Info) {
+            log::info!(
+                "🌈 RDG Topology Changed! New Execution Order ({} passes): {:?}",
+                self.storage.prev_execution_names.len(),
+                self.storage.prev_execution_names
+            );
+            let dump = self.dump_mermaid();
+            log::info!("\n🌈 RDG Compact Topology Mermaid Dump:\n{dump}");
         }
     }
 
