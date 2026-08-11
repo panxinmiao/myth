@@ -71,7 +71,9 @@ pub use mgs::{
 };
 pub use myth_scene::{GeometryQuery, GeometrySnapshot};
 #[cfg(feature = "3dgs")]
-pub use package::{GaussianPackageAsset, GaussianPackageCollisionBinding};
+pub use package::{
+    GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageMediaBinding,
+};
 pub use prefab::{Prefab, PrefabNode, PrefabSkeleton, SharedPrefab};
 pub use resolve::{ResolveGeometry, ResolveMaterial};
 pub use scene_ext::SceneExt;

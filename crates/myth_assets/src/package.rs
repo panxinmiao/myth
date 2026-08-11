@@ -20,8 +20,8 @@ use myth_gaussian::package::GaussianPackageCompanionFormat;
 use myth_gaussian::package::GaussianStreamedSogCompatibility;
 use myth_gaussian::package::{
     GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, GaussianContentFormat, GaussianPackage,
-    GaussianPackageCompanionKind, GaussianPackageResource, GaussianPackageTransform,
-    GaussianSpzFrame, parse_gaussian_package,
+    GaussianPackageCompanionKind, GaussianPackageMedia, GaussianPackageResource,
+    GaussianPackageTransform, GaussianPackageView, GaussianSpzFrame, parse_gaussian_package,
 };
 use myth_resources::gaussian_splat::GaussianAsset;
 use myth_resources::{GaussianAssetHandle, VoxelCollisionHandle};
@@ -103,6 +103,41 @@ pub struct GaussianPackageCollisionBinding {
     resource_to_package: GaussianPackageTransform,
 }
 
+/// Lazy runtime binding from one validated guide-media descriptor to its
+/// immutable Package catalog member.
+///
+/// Constructing or iterating this value performs no resource read and no image
+/// decode. A browser shell can combine [`Self::uri`] with the Package source
+/// URL and load only the images that enter its presentation window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GaussianPackageMediaBinding<'a> {
+    media: &'a GaussianPackageMedia,
+    resource: &'a GaussianPackageResource,
+}
+
+impl<'a> GaussianPackageMediaBinding<'a> {
+    #[must_use]
+    pub const fn media(self) -> &'a GaussianPackageMedia {
+        self.media
+    }
+
+    /// Validated package-local relative URI.
+    #[must_use]
+    pub fn uri(self) -> &'a str {
+        self.resource.uri()
+    }
+
+    #[must_use]
+    pub const fn byte_length(self) -> u64 {
+        self.resource.byte_length()
+    }
+
+    #[must_use]
+    pub fn sha256(self) -> &'a str {
+        self.resource.sha256()
+    }
+}
+
 impl GaussianPackageCollisionBinding {
     #[must_use]
     pub const fn handle(self) -> VoxelCollisionHandle {
@@ -135,6 +170,43 @@ impl GaussianPackageAsset {
     #[must_use]
     pub const fn collision(&self) -> Option<GaussianPackageCollisionBinding> {
         self.collision
+    }
+
+    /// Resolves one guide-media id to its authenticated catalog descriptor
+    /// without reading the image resource.
+    #[must_use]
+    pub fn media_binding(&self, id: &str) -> Option<GaussianPackageMediaBinding<'_>> {
+        let media = self.document.media_by_id(id)?;
+        let resource = self
+            .document
+            .resource(media.resource())
+            .expect("validated Package media resource exists");
+        Some(GaussianPackageMediaBinding { media, resource })
+    }
+
+    /// Canonical id-ordered lazy guide-media bindings.
+    #[must_use]
+    pub fn media_bindings(
+        &self,
+    ) -> impl ExactSizeIterator<Item = GaussianPackageMediaBinding<'_>> + '_ {
+        self.document.media().iter().map(|media| {
+            let resource = self
+                .document
+                .resource(media.resource())
+                .expect("validated Package media resource exists");
+            GaussianPackageMediaBinding { media, resource }
+        })
+    }
+
+    /// Explicit public View order resolved against the canonical View table.
+    /// This does not infer or append the Package default View.
+    #[must_use]
+    pub fn listed_views(&self) -> impl ExactSizeIterator<Item = &GaussianPackageView> + '_ {
+        self.document.listed_view_ids().iter().map(|id| {
+            self.document
+                .view(id)
+                .expect("validated listed View exists")
+        })
     }
 
     /// Original package path or URL.
@@ -977,7 +1049,10 @@ mod tests {
     use myth_gaussian::package::{
         GaussianPackageCompanion, GaussianPackageCompanionFormat, GaussianPackageTransform,
     };
-    use myth_gaussian::package::{GaussianPackageContent, GaussianPackageResource};
+    use myth_gaussian::package::{
+        GaussianPackageContent, GaussianPackageMedia, GaussianPackageProjection,
+        GaussianPackageResource, GaussianPackageView,
+    };
     #[cfg(feature = "3dgs-voxel")]
     use myth_gaussian::stream::{
         GaussianRegion, GaussianRepresentation, GaussianRepresentationId, GaussianSharedTable,
@@ -1187,6 +1262,94 @@ mod tests {
                 .to_string()
                 .contains("requires MGS schema 0.11")
         );
+    }
+
+    #[test]
+    fn runtime_exposes_resolved_guide_bindings_without_fetching_media() {
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-guide-runtime-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        std::fs::create_dir_all(&fixture.0).unwrap();
+
+        let visual_bytes = one_splat_ply();
+        std::fs::write(fixture.0.join("scene.ply"), &visual_bytes).unwrap();
+        let absent_media_bytes = b"authenticated but deliberately not fetched";
+        let resources = vec![
+            GaussianPackageResource::new(
+                "visual",
+                "scene.ply",
+                visual_bytes.len() as u64,
+                format!("{:x}", Sha256::digest(&visual_bytes)),
+            )
+            .unwrap(),
+            GaussianPackageResource::new(
+                "media.hero",
+                "media/hero.webp",
+                absent_media_bytes.len() as u64,
+                format!("{:x}", Sha256::digest(absent_media_bytes)),
+            )
+            .unwrap(),
+        ];
+        let mut package = GaussianPackage::new(
+            GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap(),
+            resources,
+        )
+        .unwrap();
+        let mut hero = GaussianPackageView::new(
+            "hero",
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, 0.0, 1.0],
+            GaussianPackageProjection::perspective(50.0).unwrap(),
+        )
+        .unwrap();
+        hero.set_thumbnail(Some("view.hero.thumbnail".into()))
+            .unwrap();
+        package
+            .set_scene_guide(
+                vec![
+                    GaussianPackageMedia::image_webp("view.hero.thumbnail", 512, 288, "media.hero")
+                        .unwrap(),
+                ],
+                Some("hero".into()),
+                vec!["hero".into()],
+                vec![hero],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        let package_path = fixture.0.join("scene.myth-gaussian.json");
+        std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
+
+        // No media directory or WebP file exists. Package loading must still
+        // succeed because guide imagery is exposed lazily rather than joined
+        // to the renderable visual bootstrap.
+        let assets = AssetServer::new();
+        let loaded = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        let binding = loaded.media_binding("view.hero.thumbnail").unwrap();
+        assert_eq!(binding.media().width(), 512);
+        assert_eq!(binding.media().height(), 288);
+        assert_eq!(binding.uri(), "media/hero.webp");
+        assert_eq!(binding.byte_length(), absent_media_bytes.len() as u64);
+        assert_eq!(
+            binding.sha256(),
+            format!("{:x}", Sha256::digest(absent_media_bytes))
+        );
+        assert_eq!(loaded.media_bindings().count(), 1);
+        assert_eq!(
+            loaded
+                .listed_views()
+                .map(GaussianPackageView::id)
+                .collect::<Vec<_>>(),
+            ["hero"]
+        );
+        assert!(loaded.media_binding("missing").is_none());
     }
 
     #[test]

@@ -46,12 +46,38 @@ The file extension is only one part of the choice. Decide first whether the comp
 | Resident source | `.ply`, `.npz`, `.spz`, `.sog`, `meta.json` | Loads the complete CPU source, then uploads GPU pages under a residency budget | Objects, compact scenes, interchange, and comparison |
 | Streamed SOG compatibility | `lod-meta.json` | Bootstraps a coarse view and fetches complete SOG chunks as the camera moves | Existing PlayCanvas/SuperSplat deployments |
 | Native MGS | `.mgs`, `.myth-gaussian-stream.json` | Selects Regions and Representations, fetches only required resources, and refines atomically | New Myth applications and large spatial scenes |
-| Gaussian Package | `.myth-gaussian.json` | Resolves an MGS visual together with authored views, companions, provenance, and legal metadata | Deployable experiences rather than a visual alone |
+| Gaussian Package | `.myth-gaussian.json` | Resolves an MGS visual together with an ordered scene guide, companions, provenance, and legal metadata | Deployable experiences rather than a visual alone |
 | Voxel companion | `.voxel.json` + `.voxel.bin`, `.voxel.zip` | Provides collision queries independently of visual streaming | First Person navigation and Point-and-Go |
 
 MGS is the native choice for new streaming pipelines. Streamed SOG remains a supported compatibility path and enters the same GPU residency, preprocess, sort, and composite stages after its chunks have been decoded.
 
 The current MGS contract is pre-release and current-schema-only. The runtime intentionally rejects older experimental assets; recook them with the matching Toolchain instead of relying on a legacy decoder path.
+
+## Portable Package scene guides
+
+Gaussian Package `0.13` keeps MGS content at `0.11` and adds one strict,
+portable scene-guide contract. `listedViews` is the explicit public View order;
+it may be empty or name only a subset of the canonical id-ordered `views`, and
+the default View is never inserted implicitly. A View can reference one static
+WebP thumbnail. Package-space Markers reference an existing View and contain
+only bounded plain-text paragraph/list/link blocks or Package-owned image
+blocks. Tours retain an explicit ordered sequence of View and Marker stops.
+Unknown fields, duplicate ids, missing references, orphan media, non-HTTPS
+links, and media aliases are rejected.
+
+Portable media descriptors carry `image/webp`, decoded dimensions, and a
+resource-catalog id. A Package admits at most 512 images and 16 MiB of encoded
+guide media; generic images are limited to 2 MiB, 2048 pixels on either side,
+and 4,194,304 decoded pixels. View thumbnails are exactly 512 by 288 and at
+most 256 KiB. The Package resource catalog is bounded at 1024 members.
+
+`GaussianPackageAsset::media_bindings()` exposes each descriptor together with
+its validated relative URI, length, and SHA-256 without fetching image bytes.
+This lets shells lazy-load only visible thumbnails while the Gaussian visual
+bootstraps independently. `listed_views()` resolves the explicit presentation
+order. Camera handoffs are current-only schema `0.2`: active Views retain their
+thumbnail references, while a newly captured View cannot inherit a thumbnail
+because a camera capture is not a media upload.
 
 ## Minimal loading example
 

@@ -46,12 +46,32 @@ myth-engine = {
 | 常驻源资产 | `.ply`、`.npz`、`.spz`、`.sog`、`meta.json` | 加载完整 CPU source，再在 residency budget 内上传 GPU Page | 物体、小型场景、交换格式与对比测试 |
 | Streamed SOG 兼容 | `lod-meta.json` | 先建立粗层级画面，再随相机获取完整 SOG chunk | 已有 PlayCanvas/SuperSplat 部署 |
 | 原生 MGS | `.mgs`、`.myth-gaussian-stream.json` | 选择 Region 与 Representation，只获取需要的资源并原子细化 | 新的 Myth 应用与大型空间场景 |
-| Gaussian Package | `.myth-gaussian.json` | 将 MGS 画面与作者视角、companion、provenance 和法律元数据一同解析 | 可部署的完整体验，而不只是视觉资产 |
+| Gaussian Package | `.myth-gaussian.json` | 将 MGS 画面与有序场景导览、companion、provenance 和法律元数据一同解析 | 可部署的完整体验，而不只是视觉资产 |
 | Voxel companion | `.voxel.json` + `.voxel.bin`、`.voxel.zip` | 独立于视觉流式过程提供碰撞查询 | First Person 与 Point-and-Go |
 
 对于新的流式发布管线，MGS 是原生选择。Streamed SOG 继续作为兼容路径；chunk 解码后，它与 MGS 共用 GPU residency、preprocess、排序和合成阶段。
 
 当前 MGS 契约仍处于预发布阶段，并且只支持当前 Schema。Runtime 会有意拒绝较早的实验产物；应使用匹配的 Toolchain 重新 cook，而不是依赖遗留 decoder 路径。
+
+## 可移植的 Package 场景导览
+
+Gaussian Package `0.13` 继续使用 MGS `0.11`，并新增一套严格、可移植的场景导览契约。
+`listedViews` 是公开 View 的显式顺序；它可以为空，也可以只包含按 id canonical 排列的
+`views` 的一个子集，Runtime 绝不会自动把默认 View 插入其中。View 可以引用一张静态
+WebP 缩略图。Package 空间中的 Marker 引用已有 View，内容只允许有界的纯文本段落、
+列表、链接或 Package 自有图片 block。Tour 保留由 View 与 Marker stop 组成的显式顺序。
+未知字段、重复 id、缺失引用、孤立 media、非 HTTPS 链接和 media 别名都会被拒绝。
+
+可移植 media descriptor 记录 `image/webp`、解码尺寸与 resource catalog id。每个 Package
+最多包含 512 张图片和 16 MiB 编码后的导览图片；普通图片最大 2 MiB，单边不超过
+2048 像素，解码像素总数不超过 4,194,304。View 缩略图必须恰好为 512×288，且最大
+256 KiB。Package resource catalog 最多包含 1024 个成员。
+
+`GaussianPackageAsset::media_bindings()` 返回 descriptor 及其已验证的相对 URI、长度与
+SHA-256，但不会读取图片字节，因此 Shell 可以只延迟加载当前可见的缩略图，Gaussian
+画面则独立完成 bootstrap。`listed_views()` 用于解析显式展示顺序。相机 handoff 采用
+current-only schema `0.2`：active View 保留 thumbnail 引用；新捕获的 View 不得继承
+thumbnail，因为相机捕获并不等于上传了 media。
 
 ## 最小加载示例
 

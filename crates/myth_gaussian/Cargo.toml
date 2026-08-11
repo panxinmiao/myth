@@ -23,6 +23,7 @@ libm = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+url = { workspace = true }
 zmij = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

@@ -14,6 +14,7 @@ use std::str::FromStr;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use crate::stream::GAUSSIAN_STREAM_SCHEMA_VERSION;
 
@@ -22,26 +23,27 @@ pub const GAUSSIAN_PACKAGE_KIND: &str = "myth.gaussian-package";
 /// Exact experimental Package schema accepted and emitted by this crate.
 ///
 /// Package compatibility is current-only before the format is frozen. Schema
-/// `0.11` and every other earlier generation must be repackaged rather than
+/// `0.12` and every other earlier generation must be repackaged rather than
 /// routed through a runtime compatibility reader.
-pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.12";
+pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.13";
 /// Recommended suffix while the package schema remains experimental.
 pub const GAUSSIAN_PACKAGE_FILE_SUFFIX: &str = ".myth-gaussian.json";
 /// Identifies the runtime-to-authoring camera-view handoff document.
 pub const GAUSSIAN_PACKAGE_VIEW_HANDOFF_KIND: &str = "myth.gaussian-package-view-handoff";
 /// Exact camera-view handoff generation supported by this crate.
-pub const GAUSSIAN_PACKAGE_VIEW_HANDOFF_SCHEMA_VERSION: &str = "0.1";
+pub const GAUSSIAN_PACKAGE_VIEW_HANDOFF_SCHEMA_VERSION: &str = "0.2";
 /// Recommended suffix for a camera-view handoff document.
 pub const GAUSSIAN_PACKAGE_VIEW_HANDOFF_FILE_SUFFIX: &str = ".myth-gaussian-view.json";
 /// Domain profile of the resolved visual build key.
 pub const GAUSSIAN_VISUAL_BUILD_KEY_PROFILE: &str = "myth.gaussian-visual-build-identity.v0.4";
 /// Domain profile of the resolved Package publication key.
-pub const GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE: &str = "myth.gaussian-package-build-identity.v0.4";
-const GAUSSIAN_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.4";
+pub const GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE: &str = "myth.gaussian-package-build-identity.v0.5";
+const GAUSSIAN_VISUAL_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.4";
+const GAUSSIAN_PACKAGE_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.5";
 const GAUSSIAN_VISUAL_BUILD_IDENTITY_KIND: &str = "myth.gaussian-visual-build-identity";
 const GAUSSIAN_PACKAGE_BUILD_IDENTITY_KIND: &str = "myth.gaussian-package-build-identity";
 const GAUSSIAN_VISUAL_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-visual-build-identity.v0.4\0";
-const GAUSSIAN_PACKAGE_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-package-build-identity.v0.4\0";
+const GAUSSIAN_PACKAGE_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-package-build-identity.v0.5\0";
 /// Maximum accepted package document size on every supported target.
 pub const GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum accepted camera-view handoff size on every supported target.
@@ -53,9 +55,35 @@ pub const GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 pub const GAUSSIAN_PACKAGE_VIEW_HANDOFF_MAX_DOCUMENT_BYTES: usize =
     GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES;
 /// Maximum number of package resources on every supported target.
-pub const GAUSSIAN_PACKAGE_MAX_RESOURCES: usize = 16_384;
+pub const GAUSSIAN_PACKAGE_MAX_RESOURCES: usize = 1_024;
 /// Maximum number of authored views on every supported target.
 pub const GAUSSIAN_PACKAGE_MAX_VIEWS: usize = 256;
+/// Maximum number of portable static WebP media descriptors.
+pub const GAUSSIAN_PACKAGE_MAX_MEDIA: usize = 512;
+/// Maximum aggregate encoded bytes referenced by portable media descriptors.
+pub const GAUSSIAN_PACKAGE_MAX_MEDIA_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum encoded bytes for one generic portable image.
+pub const GAUSSIAN_PACKAGE_MAX_MEDIA_ITEM_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum width or height for one generic portable image.
+pub const GAUSSIAN_PACKAGE_MAX_MEDIA_DIMENSION: u32 = 2_048;
+/// Maximum decoded pixels for one generic portable image.
+pub const GAUSSIAN_PACKAGE_MAX_MEDIA_PIXELS: u64 = 4_194_304;
+/// Exact width required of a View thumbnail.
+pub const GAUSSIAN_PACKAGE_THUMBNAIL_WIDTH: u32 = 512;
+/// Exact height required of a View thumbnail.
+pub const GAUSSIAN_PACKAGE_THUMBNAIL_HEIGHT: u32 = 288;
+/// Maximum encoded bytes for one View thumbnail.
+pub const GAUSSIAN_PACKAGE_MAX_THUMBNAIL_BYTES: u64 = 256 * 1024;
+/// Maximum number of package-space explanatory markers.
+pub const GAUSSIAN_PACKAGE_MAX_MARKERS: usize = 512;
+/// Maximum number of structured content blocks on one marker.
+pub const GAUSSIAN_PACKAGE_MAX_MARKER_BLOCKS: usize = 64;
+/// Maximum number of plain-text items in one marker list block.
+pub const GAUSSIAN_PACKAGE_MAX_MARKER_LIST_ITEMS: usize = 64;
+/// Maximum number of tours in one Package.
+pub const GAUSSIAN_PACKAGE_MAX_TOURS: usize = 64;
+/// Maximum number of ordered stops in one tour.
+pub const GAUSSIAN_PACKAGE_MAX_TOUR_STOPS: usize = 1_024;
 /// Maximum number of typed runtime companions on every supported target.
 pub const GAUSSIAN_PACKAGE_MAX_COMPANIONS: usize = 1;
 /// Maximum number of legal or attribution attachments on every supported target.
@@ -63,6 +91,9 @@ pub const GAUSSIAN_PACKAGE_MAX_ATTACHMENTS: usize = 256;
 const MAX_ID_BYTES: usize = 128;
 const MAX_URI_BYTES: usize = 4_096;
 const MAX_LABEL_BYTES: usize = 256;
+const MAX_MARKER_TEXT_BYTES: usize = 4_096;
+const MAX_MARKER_ALT_TEXT_BYTES: usize = 1_024;
+const MAX_MARKER_LINK_HREF_BYTES: usize = 4_096;
 const QUATERNION_UNIT_TOLERANCE: f32 = 1.0e-3;
 
 /// Stable category for a package parse or validation failure.
@@ -719,7 +750,7 @@ impl GaussianPackageCompanionKind {
     }
 }
 
-/// Closed set of physical companion formats understood by schema `0.12`.
+/// Closed set of physical companion formats understood by schema `0.13`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianPackageCompanionFormat {
     /// PlayCanvas voxel 1.1 JSON descriptor with a sibling binary resource.
@@ -899,6 +930,104 @@ impl GaussianPackageAttachment {
     }
 }
 
+/// Closed media type admitted for portable Package guide imagery.
+///
+/// Image bytes remain immutable resources in the Package closure. The schema
+/// records decoded dimensions so a runtime can reserve layout without eagerly
+/// fetching or decoding the image; publishers must independently inspect the
+/// exact resource bytes before authoring this descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GaussianPackageMediaType {
+    #[serde(rename = "image/webp")]
+    ImageWebp,
+}
+
+impl GaussianPackageMediaType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ImageWebp => "image/webp",
+        }
+    }
+}
+
+/// One portable static-image descriptor bound to an immutable resource.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GaussianPackageMedia {
+    id: String,
+    media_type: GaussianPackageMediaType,
+    width: u32,
+    height: u32,
+    resource: String,
+}
+
+impl GaussianPackageMedia {
+    /// Creates a validated static WebP descriptor.
+    pub fn image_webp(
+        id: impl Into<String>,
+        width: u32,
+        height: u32,
+        resource: impl Into<String>,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self {
+            id: id.into(),
+            media_type: GaussianPackageMediaType::ImageWebp,
+            width,
+            height,
+            resource: resource.into(),
+        };
+        value.validate("/media/0")?;
+        Ok(value)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub const fn media_type(&self) -> GaussianPackageMediaType {
+        self.media_type
+    }
+
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub fn resource(&self) -> &str {
+        &self.resource
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+        validate_id(&self.id, &format!("{pointer}/id"))?;
+        validate_id(&self.resource, &format!("{pointer}/resource"))?;
+        if self.width == 0
+            || self.height == 0
+            || self.width > GAUSSIAN_PACKAGE_MAX_MEDIA_DIMENSION
+            || self.height > GAUSSIAN_PACKAGE_MAX_MEDIA_DIMENSION
+            || u64::from(self.width) * u64::from(self.height) > GAUSSIAN_PACKAGE_MAX_MEDIA_PIXELS
+        {
+            return invalid(
+                format!("{pointer}/width"),
+                format!(
+                    "image dimensions must be positive, at most \
+                     {GAUSSIAN_PACKAGE_MAX_MEDIA_DIMENSION} on either side, and at most \
+                     {GAUSSIAN_PACKAGE_MAX_MEDIA_PIXELS} decoded pixels"
+                ),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Projection stored in an authored package view.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
@@ -969,6 +1098,8 @@ pub struct GaussianPackageView {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thumbnail: Option<String>,
     position: [f32; 3],
     rotation: [f32; 4],
     projection: GaussianPackageProjection,
@@ -986,6 +1117,7 @@ impl GaussianPackageView {
         let value = Self {
             id: id.into(),
             label: None,
+            thumbnail: None,
             position,
             rotation,
             projection,
@@ -1003,6 +1135,12 @@ impl GaussianPackageView {
     #[must_use]
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    /// Portable media id used by the public View filmstrip, if authored.
+    #[must_use]
+    pub fn thumbnail_id(&self) -> Option<&str> {
+        self.thumbnail.as_deref()
     }
 
     #[must_use]
@@ -1031,6 +1169,15 @@ impl GaussianPackageView {
         Ok(())
     }
 
+    /// Replaces the optional portable thumbnail-media reference.
+    pub fn set_thumbnail(&mut self, thumbnail: Option<String>) -> Result<(), GaussianPackageError> {
+        if let Some(thumbnail) = thumbnail.as_deref() {
+            validate_id(thumbnail, "/views/0/thumbnail")?;
+        }
+        self.thumbnail = thumbnail;
+        Ok(())
+    }
+
     pub fn set_focus(&mut self, focus: Option<[f32; 3]>) -> Result<(), GaussianPackageError> {
         if let Some(focus) = focus {
             validate_view_focus(self.position, self.rotation, focus, "/views/0/focus")?;
@@ -1042,6 +1189,9 @@ impl GaussianPackageView {
     fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
         validate_id(&self.id, &format!("{pointer}/id"))?;
         validate_optional_label(self.label.as_deref(), &format!("{pointer}/label"))?;
+        if let Some(thumbnail) = self.thumbnail.as_deref() {
+            validate_id(thumbnail, &format!("{pointer}/thumbnail"))?;
+        }
         validate_finite_vector(&self.position, &format!("{pointer}/position"))?;
         validate_unit_quaternion(self.rotation, &format!("{pointer}/rotation"))?;
         self.projection.validate(&format!("{pointer}/projection"))?;
@@ -1052,6 +1202,290 @@ impl GaussianPackageView {
                 focus,
                 &format!("{pointer}/focus"),
             )?;
+        }
+        Ok(())
+    }
+}
+
+/// Presentation style of one marker list block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GaussianPackageMarkerListStyle {
+    #[serde(rename = "unordered")]
+    Unordered,
+    #[serde(rename = "ordered")]
+    Ordered,
+}
+
+/// One bounded, renderer-independent block of explanatory marker content.
+///
+/// Text is always plain text. The closed shape deliberately has no raw HTML,
+/// script, iframe, SVG, remote image URL, or arbitrary embed variant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum GaussianPackageMarkerContent {
+    #[serde(rename = "paragraph")]
+    Paragraph { text: String },
+    #[serde(rename = "list")]
+    List {
+        style: GaussianPackageMarkerListStyle,
+        items: Vec<String>,
+    },
+    #[serde(rename = "link")]
+    Link { label: String, href: String },
+    #[serde(rename = "image")]
+    Image { media: String, alt: String },
+}
+
+impl GaussianPackageMarkerContent {
+    pub fn paragraph(text: impl Into<String>) -> Result<Self, GaussianPackageError> {
+        let value = Self::Paragraph { text: text.into() };
+        value.validate("/markers/0/content/0")?;
+        Ok(value)
+    }
+
+    pub fn list(
+        style: GaussianPackageMarkerListStyle,
+        items: Vec<String>,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self::List { style, items };
+        value.validate("/markers/0/content/0")?;
+        Ok(value)
+    }
+
+    pub fn link(
+        label: impl Into<String>,
+        href: impl Into<String>,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self::Link {
+            label: label.into(),
+            href: href.into(),
+        };
+        value.validate("/markers/0/content/0")?;
+        Ok(value)
+    }
+
+    pub fn image(
+        media: impl Into<String>,
+        alt: impl Into<String>,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self::Image {
+            media: media.into(),
+            alt: alt.into(),
+        };
+        value.validate("/markers/0/content/0")?;
+        Ok(value)
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+        match self {
+            Self::Paragraph { text } => {
+                validate_text(text, &format!("{pointer}/text"), MAX_MARKER_TEXT_BYTES)
+            }
+            Self::List { items, .. } => {
+                if items.is_empty() || items.len() > GAUSSIAN_PACKAGE_MAX_MARKER_LIST_ITEMS {
+                    return Err(GaussianPackageError::new(
+                        GaussianPackageErrorCode::LimitExceeded,
+                        format!("{pointer}/items"),
+                        format!(
+                            "marker list must contain 1..={GAUSSIAN_PACKAGE_MAX_MARKER_LIST_ITEMS} items"
+                        ),
+                    ));
+                }
+                for (index, item) in items.iter().enumerate() {
+                    validate_text(
+                        item,
+                        &format!("{pointer}/items/{index}"),
+                        MAX_MARKER_TEXT_BYTES,
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Link { label, href } => {
+                validate_text(label, &format!("{pointer}/label"), MAX_MARKER_TEXT_BYTES)?;
+                validate_https_href(href, &format!("{pointer}/href"))
+            }
+            Self::Image { media, alt } => {
+                validate_id(media, &format!("{pointer}/media"))?;
+                validate_text(alt, &format!("{pointer}/alt"), MAX_MARKER_ALT_TEXT_BYTES)
+            }
+        }
+    }
+}
+
+/// One Package-space annotation whose reveal camera references an authored
+/// View rather than duplicating camera state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GaussianPackageMarker {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    anchor: [f32; 3],
+    view: String,
+    content: Vec<GaussianPackageMarkerContent>,
+}
+
+impl GaussianPackageMarker {
+    pub fn new(
+        id: impl Into<String>,
+        anchor: [f32; 3],
+        view: impl Into<String>,
+        content: Vec<GaussianPackageMarkerContent>,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self {
+            id: id.into(),
+            label: None,
+            anchor,
+            view: view.into(),
+            content,
+        };
+        value.validate("/markers/0")?;
+        Ok(value)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    #[must_use]
+    pub const fn anchor(&self) -> [f32; 3] {
+        self.anchor
+    }
+
+    #[must_use]
+    pub fn view_id(&self) -> &str {
+        &self.view
+    }
+
+    #[must_use]
+    pub fn content(&self) -> &[GaussianPackageMarkerContent] {
+        &self.content
+    }
+
+    pub fn set_label(&mut self, label: Option<String>) -> Result<(), GaussianPackageError> {
+        validate_optional_label(label.as_deref(), "/markers/0/label")?;
+        self.label = label;
+        Ok(())
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+        validate_id(&self.id, &format!("{pointer}/id"))?;
+        validate_optional_label(self.label.as_deref(), &format!("{pointer}/label"))?;
+        validate_finite_vector(&self.anchor, &format!("{pointer}/anchor"))?;
+        validate_id(&self.view, &format!("{pointer}/view"))?;
+        if self.content.is_empty() || self.content.len() > GAUSSIAN_PACKAGE_MAX_MARKER_BLOCKS {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                format!("{pointer}/content"),
+                format!(
+                    "marker content must contain 1..={GAUSSIAN_PACKAGE_MAX_MARKER_BLOCKS} blocks"
+                ),
+            ));
+        }
+        for (index, block) in self.content.iter().enumerate() {
+            block.validate(&format!("{pointer}/content/{index}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// One ordered Tour stop. Repeated targets are legal so a narrative can
+/// intentionally revisit a composition or annotation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum GaussianPackageTourStop {
+    #[serde(rename = "view")]
+    View { view: String },
+    #[serde(rename = "marker")]
+    Marker { marker: String },
+}
+
+impl GaussianPackageTourStop {
+    pub fn view(view: impl Into<String>) -> Result<Self, GaussianPackageError> {
+        let value = Self::View { view: view.into() };
+        value.validate("/tours/0/stops/0")?;
+        Ok(value)
+    }
+
+    pub fn marker(marker: impl Into<String>) -> Result<Self, GaussianPackageError> {
+        let value = Self::Marker {
+            marker: marker.into(),
+        };
+        value.validate("/tours/0/stops/0")?;
+        Ok(value)
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+        match self {
+            Self::View { view } => validate_id(view, &format!("{pointer}/view")),
+            Self::Marker { marker } => validate_id(marker, &format!("{pointer}/marker")),
+        }
+    }
+}
+
+/// One named ordered guided traversal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GaussianPackageTour {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    stops: Vec<GaussianPackageTourStop>,
+}
+
+impl GaussianPackageTour {
+    pub fn new(
+        id: impl Into<String>,
+        stops: Vec<GaussianPackageTourStop>,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self {
+            id: id.into(),
+            label: None,
+            stops,
+        };
+        value.validate("/tours/0")?;
+        Ok(value)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    #[must_use]
+    pub fn stops(&self) -> &[GaussianPackageTourStop] {
+        &self.stops
+    }
+
+    pub fn set_label(&mut self, label: Option<String>) -> Result<(), GaussianPackageError> {
+        validate_optional_label(label.as_deref(), "/tours/0/label")?;
+        self.label = label;
+        Ok(())
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+        validate_id(&self.id, &format!("{pointer}/id"))?;
+        validate_optional_label(self.label.as_deref(), &format!("{pointer}/label"))?;
+        if self.stops.is_empty() || self.stops.len() > GAUSSIAN_PACKAGE_MAX_TOUR_STOPS {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                format!("{pointer}/stops"),
+                format!("tour must contain 1..={GAUSSIAN_PACKAGE_MAX_TOUR_STOPS} ordered stops"),
+            ));
+        }
+        for (index, stop) in self.stops.iter().enumerate() {
+            stop.validate(&format!("{pointer}/stops/{index}"))?;
         }
         Ok(())
     }
@@ -1210,7 +1644,7 @@ impl GaussianVisualBuildKey {
             recipe_sha256 = self.recipe_sha256,
             source_catalog_sha256 = self.source_catalog_sha256,
             visual_identity_kind = GAUSSIAN_VISUAL_BUILD_IDENTITY_KIND,
-            schema_version = GAUSSIAN_BUILD_IDENTITY_SCHEMA_VERSION,
+            schema_version = GAUSSIAN_VISUAL_BUILD_IDENTITY_SCHEMA_VERSION,
         );
         build_key_sha256(GAUSSIAN_VISUAL_BUILD_KEY_DOMAIN, canonical.as_bytes())
     }
@@ -1328,7 +1762,7 @@ impl GaussianPackageBuildKey {
             publisher_provenance_sha256 = self.publisher_provenance_sha256,
             visual_build_key_sha256 = self.visual_build_key_sha256,
             package_identity_kind = GAUSSIAN_PACKAGE_BUILD_IDENTITY_KIND,
-            schema_version = GAUSSIAN_BUILD_IDENTITY_SCHEMA_VERSION,
+            schema_version = GAUSSIAN_PACKAGE_BUILD_IDENTITY_SCHEMA_VERSION,
         );
         build_key_sha256(GAUSSIAN_PACKAGE_BUILD_KEY_DOMAIN, canonical.as_bytes())
     }
@@ -1434,10 +1868,14 @@ pub struct GaussianPackage {
     companions: Vec<GaussianPackageCompanion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<GaussianPackageAttachment>,
+    media: Vec<GaussianPackageMedia>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_view: Option<String>,
+    listed_views: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     views: Vec<GaussianPackageView>,
+    markers: Vec<GaussianPackageMarker>,
+    tours: Vec<GaussianPackageTour>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provenance: Option<GaussianPackageProvenance>,
 }
@@ -1455,8 +1893,12 @@ impl GaussianPackage {
             content,
             companions: Vec::new(),
             attachments: Vec::new(),
+            media: Vec::new(),
             default_view: None,
+            listed_views: Vec::new(),
             views: Vec::new(),
+            markers: Vec::new(),
+            tours: Vec::new(),
             provenance: None,
         };
         value.validate_and_canonicalize()?;
@@ -1503,14 +1945,72 @@ impl GaussianPackage {
         &self.attachments
     }
 
+    /// Canonical id-ordered portable media descriptors.
+    #[must_use]
+    pub fn media(&self) -> &[GaussianPackageMedia] {
+        &self.media
+    }
+
+    /// Finds one portable media descriptor by id.
+    #[must_use]
+    pub fn media_by_id(&self, id: &str) -> Option<&GaussianPackageMedia> {
+        self.media
+            .binary_search_by(|media| media.id.as_str().cmp(id))
+            .ok()
+            .map(|index| &self.media[index])
+    }
+
     #[must_use]
     pub fn default_view_id(&self) -> Option<&str> {
         self.default_view.as_deref()
     }
 
+    /// Explicit public-filmstrip order. This is a unique subset of `views`
+    /// and is never inferred from canonical id order or `defaultView`.
+    #[must_use]
+    pub fn listed_view_ids(&self) -> &[String] {
+        &self.listed_views
+    }
+
     #[must_use]
     pub fn views(&self) -> &[GaussianPackageView] {
         &self.views
+    }
+
+    #[must_use]
+    pub fn view(&self, id: &str) -> Option<&GaussianPackageView> {
+        self.views
+            .binary_search_by(|view| view.id.as_str().cmp(id))
+            .ok()
+            .map(|index| &self.views[index])
+    }
+
+    /// Canonical id-ordered Package-space annotations.
+    #[must_use]
+    pub fn markers(&self) -> &[GaussianPackageMarker] {
+        &self.markers
+    }
+
+    #[must_use]
+    pub fn marker(&self, id: &str) -> Option<&GaussianPackageMarker> {
+        self.markers
+            .binary_search_by(|marker| marker.id.as_str().cmp(id))
+            .ok()
+            .map(|index| &self.markers[index])
+    }
+
+    /// Canonical id-ordered tours; each Tour retains its authored stop order.
+    #[must_use]
+    pub fn tours(&self) -> &[GaussianPackageTour] {
+        &self.tours
+    }
+
+    #[must_use]
+    pub fn tour(&self, id: &str) -> Option<&GaussianPackageTour> {
+        self.tours
+            .binary_search_by(|tour| tour.id.as_str().cmp(id))
+            .ok()
+            .map(|index| &self.tours[index])
     }
 
     #[must_use]
@@ -1544,17 +2044,65 @@ impl GaussianPackage {
         Ok(())
     }
 
-    /// Replaces all view hints transactionally.
+    /// Replaces all view hints transactionally and explicitly lists every
+    /// supplied View in the caller's order.
+    ///
+    /// Use [`Self::set_scene_guide`] when a subset should be unlisted or when
+    /// thumbnails, markers, and tours must change in one valid transaction.
     pub fn set_views(
         &mut self,
         default_view: Option<String>,
         views: Vec<GaussianPackageView>,
     ) -> Result<(), GaussianPackageError> {
+        let listed_views = views.iter().map(|view| view.id.clone()).collect();
+        self.set_views_with_order(default_view, listed_views, views)
+    }
+
+    /// Replaces all view hints and their explicit public order transactionally.
+    pub fn set_views_with_order(
+        &mut self,
+        default_view: Option<String>,
+        listed_views: Vec<String>,
+        views: Vec<GaussianPackageView>,
+    ) -> Result<(), GaussianPackageError> {
         let old_default = std::mem::replace(&mut self.default_view, default_view);
+        let old_listed = std::mem::replace(&mut self.listed_views, listed_views);
         let old_views = std::mem::replace(&mut self.views, views);
         if let Err(error) = self.validate_and_canonicalize() {
             self.default_view = old_default;
+            self.listed_views = old_listed;
             self.views = old_views;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Replaces the complete portable scene guide as one cross-reference-safe
+    /// transaction. Empty media, order, View, Marker, and Tour collections are
+    /// all legal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_scene_guide(
+        &mut self,
+        media: Vec<GaussianPackageMedia>,
+        default_view: Option<String>,
+        listed_views: Vec<String>,
+        views: Vec<GaussianPackageView>,
+        markers: Vec<GaussianPackageMarker>,
+        tours: Vec<GaussianPackageTour>,
+    ) -> Result<(), GaussianPackageError> {
+        let old_media = std::mem::replace(&mut self.media, media);
+        let old_default = std::mem::replace(&mut self.default_view, default_view);
+        let old_listed = std::mem::replace(&mut self.listed_views, listed_views);
+        let old_views = std::mem::replace(&mut self.views, views);
+        let old_markers = std::mem::replace(&mut self.markers, markers);
+        let old_tours = std::mem::replace(&mut self.tours, tours);
+        if let Err(error) = self.validate_and_canonicalize() {
+            self.media = old_media;
+            self.default_view = old_default;
+            self.listed_views = old_listed;
+            self.views = old_views;
+            self.markers = old_markers;
+            self.tours = old_tours;
             return Err(error);
         }
         Ok(())
@@ -1567,15 +2115,20 @@ impl GaussianPackage {
         make_default: bool,
     ) -> Result<(), GaussianPackageError> {
         let mut views = self.views.clone();
+        let existed = views.iter().any(|candidate| candidate.id == view.id);
         views.retain(|candidate| candidate.id != view.id);
         let view_id = view.id.clone();
         views.push(view);
+        let mut listed_views = self.listed_views.clone();
+        if !existed {
+            listed_views.push(view_id.clone());
+        }
         let default_view = if make_default || self.default_view.is_none() {
             Some(view_id)
         } else {
             self.default_view.clone()
         };
-        self.set_views(default_view, views)
+        self.set_views_with_order(default_view, listed_views, views)
     }
 
     /// Replaces deterministic producer metadata.
@@ -1608,6 +2161,17 @@ impl GaussianPackage {
             )
         })?;
         json.push('\n');
+        if json.len() > GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                "/",
+                format!(
+                    "package document has {} bytes; maximum is {}",
+                    json.len(),
+                    GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES
+                ),
+            ));
+        }
         Ok(json)
     }
 
@@ -1788,6 +2352,95 @@ impl GaussianPackage {
             }
         }
 
+        if self.media.len() > GAUSSIAN_PACKAGE_MAX_MEDIA {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                "/media",
+                format!(
+                    "package declares {} media descriptors; maximum is {}",
+                    self.media.len(),
+                    GAUSSIAN_PACKAGE_MAX_MEDIA
+                ),
+            ));
+        }
+        let mut media_ids = HashMap::with_capacity(self.media.len());
+        let mut media_resources = HashSet::with_capacity(self.media.len());
+        let mut media_bytes = 0_u64;
+        for (index, media) in self.media.iter().enumerate() {
+            let pointer = format!("/media/{index}");
+            media.validate(&pointer)?;
+            if media_ids.insert(media.id.as_str(), index).is_some() {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::DuplicateId,
+                    format!("{pointer}/id"),
+                    format!("media id '{}' is declared more than once", media.id),
+                ));
+            }
+            if !media_resources.insert(media.resource.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::DuplicateId,
+                    format!("{pointer}/resource"),
+                    format!(
+                        "resource '{}' is bound by more than one media descriptor",
+                        media.resource
+                    ),
+                ));
+            }
+            let resource_index = ids.get(media.resource.as_str()).copied().ok_or_else(|| {
+                GaussianPackageError::new(
+                    GaussianPackageErrorCode::MissingReference,
+                    format!("{pointer}/resource"),
+                    format!(
+                        "media resource '{}' is not declared in resources",
+                        media.resource
+                    ),
+                )
+            })?;
+            let resource = &self.resources[resource_index];
+            if media.media_type != GaussianPackageMediaType::ImageWebp
+                || !extension_is(&resource.uri, "webp")
+            {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::FormatMismatch,
+                    format!("{pointer}/mediaType"),
+                    format!(
+                        "media type '{}' is inconsistent with resource URI '{}'",
+                        media.media_type.as_str(),
+                        resource.uri
+                    ),
+                ));
+            }
+            if resource.byte_length > GAUSSIAN_PACKAGE_MAX_MEDIA_ITEM_BYTES {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::LimitExceeded,
+                    format!("{pointer}/resource"),
+                    format!(
+                        "media resource '{}' has {} encoded bytes; maximum is {}",
+                        media.resource, resource.byte_length, GAUSSIAN_PACKAGE_MAX_MEDIA_ITEM_BYTES
+                    ),
+                ));
+            }
+            media_bytes = media_bytes
+                .checked_add(resource.byte_length)
+                .ok_or_else(|| {
+                    GaussianPackageError::new(
+                        GaussianPackageErrorCode::LimitExceeded,
+                        "/media",
+                        "aggregate encoded media byte length overflows u64",
+                    )
+                })?;
+            if media_bytes > GAUSSIAN_PACKAGE_MAX_MEDIA_BYTES {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::LimitExceeded,
+                    "/media",
+                    format!(
+                        "portable media references {media_bytes} encoded bytes; maximum is \
+                         {GAUSSIAN_PACKAGE_MAX_MEDIA_BYTES}"
+                    ),
+                ));
+            }
+        }
+
         if self.views.len() > GAUSSIAN_PACKAGE_MAX_VIEWS {
             return Err(GaussianPackageError::new(
                 GaussianPackageErrorCode::LimitExceeded,
@@ -1800,6 +2453,7 @@ impl GaussianPackage {
             ));
         }
         let mut view_ids = HashSet::with_capacity(self.views.len());
+        let mut used_media = HashSet::with_capacity(self.media.len());
         for (index, view) in self.views.iter().enumerate() {
             let pointer = format!("/views/{index}");
             view.validate(&pointer)?;
@@ -1808,6 +2462,66 @@ impl GaussianPackage {
                     GaussianPackageErrorCode::DuplicateId,
                     format!("{pointer}/id"),
                     format!("view id '{}' is declared more than once", view.id),
+                ));
+            }
+            if let Some(thumbnail) = view.thumbnail.as_deref() {
+                let media_index = media_ids.get(thumbnail).copied().ok_or_else(|| {
+                    GaussianPackageError::new(
+                        GaussianPackageErrorCode::MissingReference,
+                        format!("{pointer}/thumbnail"),
+                        format!("thumbnail media '{thumbnail}' is not declared in media"),
+                    )
+                })?;
+                let media = &self.media[media_index];
+                let resource_index = ids
+                    .get(media.resource.as_str())
+                    .copied()
+                    .expect("validated media resource exists");
+                let resource = &self.resources[resource_index];
+                if media.width != GAUSSIAN_PACKAGE_THUMBNAIL_WIDTH
+                    || media.height != GAUSSIAN_PACKAGE_THUMBNAIL_HEIGHT
+                    || resource.byte_length > GAUSSIAN_PACKAGE_MAX_THUMBNAIL_BYTES
+                {
+                    return Err(GaussianPackageError::new(
+                        GaussianPackageErrorCode::FormatMismatch,
+                        format!("{pointer}/thumbnail"),
+                        format!(
+                            "View thumbnail media must be exactly \
+                             {GAUSSIAN_PACKAGE_THUMBNAIL_WIDTH}x{GAUSSIAN_PACKAGE_THUMBNAIL_HEIGHT} \
+                             and at most {GAUSSIAN_PACKAGE_MAX_THUMBNAIL_BYTES} encoded bytes"
+                        ),
+                    ));
+                }
+                used_media.insert(thumbnail);
+            }
+        }
+        if self.listed_views.len() > GAUSSIAN_PACKAGE_MAX_VIEWS {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                "/listedViews",
+                format!(
+                    "package lists {} Views; maximum is {}",
+                    self.listed_views.len(),
+                    GAUSSIAN_PACKAGE_MAX_VIEWS
+                ),
+            ));
+        }
+        let mut listed_view_ids = HashSet::with_capacity(self.listed_views.len());
+        for (index, listed_view) in self.listed_views.iter().enumerate() {
+            let pointer = format!("/listedViews/{index}");
+            validate_id(listed_view, &pointer)?;
+            if !listed_view_ids.insert(listed_view.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::DuplicateId,
+                    pointer,
+                    format!("View '{listed_view}' is listed more than once"),
+                ));
+            }
+            if !view_ids.contains(listed_view.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::MissingReference,
+                    format!("/listedViews/{index}"),
+                    format!("listed View '{listed_view}' is not declared in views"),
                 ));
             }
         }
@@ -1834,6 +2548,107 @@ impl GaussianPackage {
                 ));
             }
         }
+
+        if self.markers.len() > GAUSSIAN_PACKAGE_MAX_MARKERS {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                "/markers",
+                format!(
+                    "package declares {} markers; maximum is {}",
+                    self.markers.len(),
+                    GAUSSIAN_PACKAGE_MAX_MARKERS
+                ),
+            ));
+        }
+        let mut marker_ids = HashSet::with_capacity(self.markers.len());
+        for (index, marker) in self.markers.iter().enumerate() {
+            let pointer = format!("/markers/{index}");
+            marker.validate(&pointer)?;
+            if !marker_ids.insert(marker.id.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::DuplicateId,
+                    format!("{pointer}/id"),
+                    format!("marker id '{}' is declared more than once", marker.id),
+                ));
+            }
+            if !view_ids.contains(marker.view.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::MissingReference,
+                    format!("{pointer}/view"),
+                    format!("marker View '{}' is not declared in views", marker.view),
+                ));
+            }
+            for (block_index, block) in marker.content.iter().enumerate() {
+                if let GaussianPackageMarkerContent::Image { media, .. } = block {
+                    if !media_ids.contains_key(media.as_str()) {
+                        return Err(GaussianPackageError::new(
+                            GaussianPackageErrorCode::MissingReference,
+                            format!("{pointer}/content/{block_index}/media"),
+                            format!("marker image media '{media}' is not declared in media"),
+                        ));
+                    }
+                    used_media.insert(media.as_str());
+                }
+            }
+        }
+
+        for (index, media) in self.media.iter().enumerate() {
+            if !used_media.contains(media.id.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::MissingReference,
+                    format!("/media/{index}/id"),
+                    format!(
+                        "media '{}' must be referenced by a View thumbnail or Marker image",
+                        media.id
+                    ),
+                ));
+            }
+        }
+
+        if self.tours.len() > GAUSSIAN_PACKAGE_MAX_TOURS {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                "/tours",
+                format!(
+                    "package declares {} tours; maximum is {}",
+                    self.tours.len(),
+                    GAUSSIAN_PACKAGE_MAX_TOURS
+                ),
+            ));
+        }
+        let mut tour_ids = HashSet::with_capacity(self.tours.len());
+        for (index, tour) in self.tours.iter().enumerate() {
+            let pointer = format!("/tours/{index}");
+            tour.validate(&pointer)?;
+            if !tour_ids.insert(tour.id.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::DuplicateId,
+                    format!("{pointer}/id"),
+                    format!("tour id '{}' is declared more than once", tour.id),
+                ));
+            }
+            for (stop_index, stop) in tour.stops.iter().enumerate() {
+                match stop {
+                    GaussianPackageTourStop::View { view } if !view_ids.contains(view.as_str()) => {
+                        return Err(GaussianPackageError::new(
+                            GaussianPackageErrorCode::MissingReference,
+                            format!("{pointer}/stops/{stop_index}/view"),
+                            format!("Tour View '{view}' is not declared in views"),
+                        ));
+                    }
+                    GaussianPackageTourStop::Marker { marker }
+                        if !marker_ids.contains(marker.as_str()) =>
+                    {
+                        return Err(GaussianPackageError::new(
+                            GaussianPackageErrorCode::MissingReference,
+                            format!("{pointer}/stops/{stop_index}/marker"),
+                            format!("Tour Marker '{marker}' is not declared in markers"),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Some(provenance) = self.provenance.as_mut() {
             provenance.validate_and_canonicalize("/provenance")?;
         }
@@ -1852,7 +2667,13 @@ impl GaussianPackage {
                 .cmp(right.kind.as_str())
                 .then_with(|| left.resource.cmp(&right.resource))
         });
+        self.media
+            .sort_unstable_by(|left, right| left.id.cmp(&right.id));
         self.views
+            .sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        self.markers
+            .sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        self.tours
             .sort_unstable_by(|left, right| left.id.cmp(&right.id));
         Ok(())
     }
@@ -1860,13 +2681,15 @@ impl GaussianPackage {
 
 /// Strict, renderer-independent camera-view handoff for offline authoring.
 ///
-/// The active Package views are carried verbatim so an authoring tool can
-/// temporarily substitute them in an identity projection of the selected
-/// Build Recipe and verify its non-view binding against
-/// `packageRecipeSha256`. The Package build key identifies the runtime Package
-/// that produced the capture; the handoff is not a signature or a hostile-input
-/// trust anchor. This document never contains a Build Recipe and grants no
-/// authority to mutate one in place.
+/// The active Package default, explicit listed order, and canonical View values
+/// are carried so an authoring tool can temporarily substitute them in an
+/// identity projection of the selected Build Recipe and verify its non-view
+/// binding against `packageRecipeSha256`. Thumbnail ids in active Views remain
+/// recipe-bound references; the handoff does not manufacture a media catalog.
+/// The Package build key identifies the runtime Package that produced the
+/// capture; the handoff is not a signature or a hostile-input trust anchor.
+/// This document never contains a Build Recipe and grants no authority to
+/// mutate one in place.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GaussianPackageViewHandoff {
@@ -1875,6 +2698,7 @@ pub struct GaussianPackageViewHandoff {
     package_recipe_sha256: String,
     package_build_key_sha256: String,
     active_default_view: Option<String>,
+    active_listed_views: Vec<String>,
     active_views: Vec<GaussianPackageView>,
     captured_view: GaussianPackageView,
 }
@@ -1886,6 +2710,7 @@ impl GaussianPackageViewHandoff {
         package_recipe_sha256: impl Into<String>,
         package_build_key_sha256: impl Into<String>,
         active_default_view: Option<String>,
+        active_listed_views: Vec<String>,
         active_views: Vec<GaussianPackageView>,
         captured_view: GaussianPackageView,
     ) -> Result<Self, GaussianPackageError> {
@@ -1895,6 +2720,7 @@ impl GaussianPackageViewHandoff {
             package_recipe_sha256: package_recipe_sha256.into(),
             package_build_key_sha256: package_build_key_sha256.into(),
             active_default_view,
+            active_listed_views,
             active_views,
             captured_view,
         };
@@ -1922,6 +2748,7 @@ impl GaussianPackageViewHandoff {
                 .to_owned(),
             provenance.package_build_key().sha256().to_owned(),
             package.default_view_id().map(ToOwned::to_owned),
+            package.listed_view_ids().to_vec(),
             package.views().to_vec(),
             captured_view,
         )
@@ -1950,6 +2777,12 @@ impl GaussianPackageViewHandoff {
     #[must_use]
     pub fn active_default_view_id(&self) -> Option<&str> {
         self.active_default_view.as_deref()
+    }
+
+    /// Explicit public View order from the active Package.
+    #[must_use]
+    pub fn active_listed_view_ids(&self) -> &[String] {
+        &self.active_listed_views
     }
 
     #[must_use]
@@ -2055,7 +2888,44 @@ impl GaussianPackageViewHandoff {
                 ));
             }
         }
+        if self.active_listed_views.len() > GAUSSIAN_PACKAGE_MAX_VIEWS {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                "/activeListedViews",
+                format!(
+                    "active Package lists {} Views; maximum is {}",
+                    self.active_listed_views.len(),
+                    GAUSSIAN_PACKAGE_MAX_VIEWS
+                ),
+            ));
+        }
+        let mut listed_view_ids = HashSet::with_capacity(self.active_listed_views.len());
+        for (index, listed_view) in self.active_listed_views.iter().enumerate() {
+            let pointer = format!("/activeListedViews/{index}");
+            validate_id(listed_view, &pointer)?;
+            if !listed_view_ids.insert(listed_view.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::DuplicateId,
+                    pointer,
+                    format!("active Package View '{listed_view}' is listed more than once"),
+                ));
+            }
+            if !view_ids.contains(listed_view.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::MissingReference,
+                    format!("/activeListedViews/{index}"),
+                    format!("active listed View '{listed_view}' is not declared in activeViews"),
+                ));
+            }
+        }
         self.captured_view.validate("/capturedView")?;
+        if self.captured_view.thumbnail.is_some() {
+            return invalid(
+                "/capturedView/thumbnail",
+                "capturedView must not inherit a thumbnail from the replaced View; a camera \
+                 capture is not an uploaded media artifact",
+            );
+        }
         self.active_views
             .sort_unstable_by(|left, right| left.id().cmp(right.id()));
         Ok(())
@@ -2070,6 +2940,7 @@ struct RawGaussianPackageViewHandoff {
     package_recipe_sha256: String,
     package_build_key_sha256: String,
     active_default_view: Option<String>,
+    active_listed_views: Vec<String>,
     active_views: Vec<GaussianPackageView>,
     captured_view: GaussianPackageView,
 }
@@ -2112,6 +2983,7 @@ pub fn parse_gaussian_package_view_handoff(
         package_recipe_sha256: raw.package_recipe_sha256,
         package_build_key_sha256: raw.package_build_key_sha256,
         active_default_view: raw.active_default_view,
+        active_listed_views: raw.active_listed_views,
         active_views: raw.active_views,
         captured_view: raw.captured_view,
     };
@@ -2153,10 +3025,14 @@ struct RawGaussianPackage {
     companions: Vec<GaussianPackageCompanion>,
     #[serde(default)]
     attachments: Vec<GaussianPackageAttachment>,
+    media: Vec<GaussianPackageMedia>,
     #[serde(default)]
     default_view: Option<String>,
+    listed_views: Vec<String>,
     #[serde(default)]
     views: Vec<GaussianPackageView>,
+    markers: Vec<GaussianPackageMarker>,
+    tours: Vec<GaussianPackageTour>,
     #[serde(default)]
     provenance: Option<GaussianPackageProvenance>,
 }
@@ -2209,8 +3085,12 @@ pub fn parse_gaussian_package(bytes: &[u8]) -> Result<GaussianPackage, GaussianP
         content: raw.content,
         companions: raw.companions,
         attachments: raw.attachments,
+        media: raw.media,
         default_view: raw.default_view,
+        listed_views: raw.listed_views,
         views: raw.views,
+        markers: raw.markers,
+        tours: raw.tours,
         provenance: raw.provenance,
     };
     package.validate_and_canonicalize()?;
@@ -2401,6 +3281,39 @@ fn validate_relative_uri(uri: &str, pointer: &str) -> Result<(), GaussianPackage
     Ok(())
 }
 
+fn validate_https_href(href: &str, pointer: &str) -> Result<(), GaussianPackageError> {
+    let unsafe_href = || {
+        GaussianPackageError::new(
+            GaussianPackageErrorCode::UnsafeUri,
+            pointer,
+            format!(
+                "link href must be an absolute HTTPS URL of 1..={MAX_MARKER_LINK_HREF_BYTES} \
+                 bytes without credentials or unsafe characters"
+            ),
+        )
+    };
+    if href.is_empty()
+        || href.len() > MAX_MARKER_LINK_HREF_BYTES
+        || href.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '<' | '>' | '"')
+        })
+    {
+        return Err(unsafe_href());
+    }
+    let parsed = Url::parse(href).map_err(|_| unsafe_href())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.cannot_be_a_base()
+    {
+        return Err(unsafe_href());
+    }
+    Ok(())
+}
+
 fn is_reserved_device_component(component: &str) -> bool {
     let stem = component
         .split('.')
@@ -2525,8 +3438,110 @@ mod tests {
         std::iter::repeat_n(byte, 64).collect()
     }
 
+    fn basic_package_with_resources(resources: Vec<GaussianPackageResource>) -> GaussianPackage {
+        GaussianPackage::new(
+            GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap(),
+            resources,
+        )
+        .unwrap()
+    }
+
+    fn guide_package() -> GaussianPackage {
+        let resources = vec![
+            GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+            GaussianPackageResource::new(
+                "media.hero",
+                "guide/hero.webp",
+                GAUSSIAN_PACKAGE_MAX_THUMBNAIL_BYTES,
+                digest('b'),
+            )
+            .unwrap(),
+            GaussianPackageResource::new(
+                "media.marker",
+                "guide/marker.webp",
+                GAUSSIAN_PACKAGE_MAX_MEDIA_ITEM_BYTES,
+                digest('c'),
+            )
+            .unwrap(),
+        ];
+        let mut package = basic_package_with_resources(resources);
+        let mut hero = GaussianPackageView::new(
+            "hero",
+            [0.0, 1.0, 3.0],
+            [0.0, 0.0, 0.0, 1.0],
+            GaussianPackageProjection::perspective(48.0).unwrap(),
+        )
+        .unwrap();
+        hero.set_thumbnail(Some("view.hero.thumbnail".into()))
+            .unwrap();
+        let detail = GaussianPackageView::new(
+            "detail",
+            [1.0, 1.0, 2.0],
+            [0.0, 0.0, 0.0, 1.0],
+            GaussianPackageProjection::perspective(55.0).unwrap(),
+        )
+        .unwrap();
+        let hidden = GaussianPackageView::new(
+            "marker-door",
+            [2.0, 1.0, 2.0],
+            [0.0, 0.0, 0.0, 1.0],
+            GaussianPackageProjection::perspective(50.0).unwrap(),
+        )
+        .unwrap();
+        let marker = GaussianPackageMarker::new(
+            "door",
+            [2.0, 0.5, 0.0],
+            "marker-door",
+            vec![
+                GaussianPackageMarkerContent::paragraph("A plain-text introduction.").unwrap(),
+                GaussianPackageMarkerContent::list(
+                    GaussianPackageMarkerListStyle::Ordered,
+                    vec!["First".into(), "Second".into()],
+                )
+                .unwrap(),
+                GaussianPackageMarkerContent::link(
+                    "Documentation",
+                    "https://example.com/guide?section=door#details",
+                )
+                .unwrap(),
+                GaussianPackageMarkerContent::image("marker.photo", "Carved wooden door").unwrap(),
+            ],
+        )
+        .unwrap();
+        let tour = GaussianPackageTour::new(
+            "intro",
+            vec![
+                GaussianPackageTourStop::view("hero").unwrap(),
+                GaussianPackageTourStop::marker("door").unwrap(),
+                GaussianPackageTourStop::view("detail").unwrap(),
+            ],
+        )
+        .unwrap();
+        package
+            .set_scene_guide(
+                vec![
+                    GaussianPackageMedia::image_webp(
+                        "view.hero.thumbnail",
+                        GAUSSIAN_PACKAGE_THUMBNAIL_WIDTH,
+                        GAUSSIAN_PACKAGE_THUMBNAIL_HEIGHT,
+                        "media.hero",
+                    )
+                    .unwrap(),
+                    GaussianPackageMedia::image_webp("marker.photo", 2_048, 2_048, "media.marker")
+                        .unwrap(),
+                ],
+                Some("hero".into()),
+                vec!["detail".into(), "hero".into()],
+                vec![hidden, hero, detail],
+                vec![marker],
+                vec![tour],
+            )
+            .unwrap();
+        package
+    }
+
     #[test]
-    fn default_package_is_byte_stable_schema_v012_and_reopens_canonically() {
+    fn default_package_is_byte_stable_schema_v013_and_reopens_canonically() {
         let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
         let package = GaussianPackage::new(
             content,
@@ -2538,7 +3553,7 @@ mod tests {
             concat!(
                 "{{\n",
                 "  \"kind\": \"myth.gaussian-package\",\n",
-                "  \"schemaVersion\": \"0.12\",\n",
+                "  \"schemaVersion\": \"0.13\",\n",
                 "  \"resources\": [\n",
                 "    {{\n",
                 "      \"id\": \"visual\",\n",
@@ -2550,7 +3565,11 @@ mod tests {
                 "  \"content\": {{\n",
                 "    \"entry\": \"visual\",\n",
                 "    \"format\": \"ply\"\n",
-                "  }}\n",
+                "  }},\n",
+                "  \"media\": [],\n",
+                "  \"listedViews\": [],\n",
+                "  \"markers\": [],\n",
+                "  \"tours\": []\n",
                 "}}\n"
             ),
             digest('a')
@@ -2561,7 +3580,7 @@ mod tests {
         assert_eq!(parsed.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
         assert_eq!(parsed.to_json_pretty().unwrap(), canonical);
 
-        let retired = canonical.replace(r#""schemaVersion": "0.12""#, r#""schemaVersion": "0.11""#);
+        let retired = canonical.replace(r#""schemaVersion": "0.13""#, r#""schemaVersion": "0.12""#);
         let error = parse_gaussian_package(retired.as_bytes()).unwrap_err();
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
@@ -2638,7 +3657,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             package_build_key.sha256(),
-            "56feeb7b6a6dda61e81a143abdac01df1239bc6059ea161cd00279a70a040266"
+            "ce96ff9b755f542462f3f54993fb5ff169b8aa2286fce01f6aad4ccad4cfe37b"
         );
         let provenance =
             GaussianPackageProvenance::new(visual_build_key.clone(), package_build_key.clone())
@@ -2651,10 +3670,10 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.ends_with('\n'));
-        assert!(first.contains(r#""schemaVersion": "0.12""#));
-        let retired = first.replace(r#""schemaVersion": "0.12""#, r#""schemaVersion": "0.11""#);
+        assert!(first.contains(r#""schemaVersion": "0.13""#));
+        let retired = first.replace(r#""schemaVersion": "0.13""#, r#""schemaVersion": "0.12""#);
         let error = parse_gaussian_package(retired.as_bytes())
-            .expect_err("only Package schema 0.12 is supported");
+            .expect_err("only Package schema 0.13 is supported");
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
         assert_eq!(parsed.resources()[0].id(), "legal.attribution");
@@ -2690,6 +3709,424 @@ mod tests {
                 .and_then(GaussianPackageDecoderOptions::streamed_sog_compatibility),
             Some(GaussianStreamedSogCompatibility::PlayCanvasCompat)
         );
+    }
+
+    #[test]
+    fn portable_scene_guide_round_trips_with_explicit_narrative_order() {
+        let package = guide_package();
+        assert_eq!(
+            package
+                .media()
+                .iter()
+                .map(GaussianPackageMedia::id)
+                .collect::<Vec<_>>(),
+            ["marker.photo", "view.hero.thumbnail"]
+        );
+        assert_eq!(
+            package
+                .views()
+                .iter()
+                .map(GaussianPackageView::id)
+                .collect::<Vec<_>>(),
+            ["detail", "hero", "marker-door"]
+        );
+        assert_eq!(package.listed_view_ids(), ["detail", "hero"]);
+        assert_eq!(package.default_view_id(), Some("hero"));
+        assert_eq!(package.view("marker-door").unwrap().thumbnail_id(), None);
+        assert_eq!(
+            package.view("hero").unwrap().thumbnail_id(),
+            Some("view.hero.thumbnail")
+        );
+        assert_eq!(package.marker("door").unwrap().view_id(), "marker-door");
+        assert_eq!(package.tour("intro").unwrap().stops().len(), 3);
+
+        let canonical = package.to_json_pretty().unwrap();
+        let parsed = parse_gaussian_package(canonical.as_bytes()).unwrap();
+        assert_eq!(parsed, package);
+        assert_eq!(parsed.to_json_pretty().unwrap(), canonical);
+        assert!(canonical.contains(r#""mediaType": "image/webp""#));
+        assert!(canonical.contains(r#""listedViews": ["#));
+        assert!(canonical.contains(r#""type": "paragraph""#));
+        assert!(canonical.contains(r#""type": "marker""#));
+
+        for required in ["media", "listedViews", "markers", "tours"] {
+            let mut missing_required: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+            missing_required.as_object_mut().unwrap().remove(required);
+            assert_eq!(
+                parse_gaussian_package(&serde_json::to_vec(&missing_required).unwrap())
+                    .unwrap_err()
+                    .code(),
+                GaussianPackageErrorCode::InvalidJson,
+                "{required} must remain required in Package 0.13"
+            );
+        }
+
+        let mut unknown_nested: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        unknown_nested["media"][0]["futureField"] = serde_json::json!(true);
+        assert_eq!(
+            parse_gaussian_package(&serde_json::to_vec(&unknown_nested).unwrap())
+                .unwrap_err()
+                .code(),
+            GaussianPackageErrorCode::InvalidJson
+        );
+
+        let mut raw_html: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        raw_html["markers"][0]["content"][0] =
+            serde_json::json!({"type":"html","html":"<script>alert(1)</script>"});
+        assert_eq!(
+            parse_gaussian_package(&serde_json::to_vec(&raw_html).unwrap())
+                .unwrap_err()
+                .code(),
+            GaussianPackageErrorCode::InvalidJson
+        );
+    }
+
+    #[test]
+    fn portable_media_references_and_quotas_fail_closed_transactionally() {
+        assert_eq!(GAUSSIAN_PACKAGE_MAX_RESOURCES, 1_024);
+        let mut too_many_resources =
+            vec![GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap()];
+        for index in 0..GAUSSIAN_PACKAGE_MAX_RESOURCES {
+            too_many_resources.push(
+                GaussianPackageResource::new(
+                    format!("extra-{index}"),
+                    format!("extra/{index}.bin"),
+                    1,
+                    digest('b'),
+                )
+                .unwrap(),
+            );
+        }
+        let error = GaussianPackage::new(
+            GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap(),
+            too_many_resources,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::LimitExceeded);
+        assert_eq!(error.pointer(), "/resources");
+
+        let mut package = basic_package_with_resources(vec![
+            GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+            GaussianPackageResource::new("media.one", "guide/one.webp", 1, digest('b')).unwrap(),
+        ]);
+        let orphan = GaussianPackageMedia::image_webp("orphan", 1, 1, "media.one").unwrap();
+        let error = package
+            .set_scene_guide(vec![orphan], None, vec![], vec![], vec![], vec![])
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::MissingReference);
+        assert_eq!(error.pointer(), "/media/0/id");
+        assert!(package.media().is_empty());
+
+        let mut missing_thumbnail = GaussianPackageView::new(
+            "hero",
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            GaussianPackageProjection::perspective(50.0).unwrap(),
+        )
+        .unwrap();
+        missing_thumbnail
+            .set_thumbnail(Some("missing.thumbnail".into()))
+            .unwrap();
+        let error = package
+            .set_scene_guide(
+                vec![],
+                Some("hero".into()),
+                vec![],
+                vec![missing_thumbnail],
+                vec![],
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::MissingReference);
+        assert_eq!(error.pointer(), "/views/0/thumbnail");
+
+        let mut alias_package = basic_package_with_resources(vec![
+            GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+            GaussianPackageResource::new(
+                "media.shared",
+                "guide/shared.webp",
+                GAUSSIAN_PACKAGE_MAX_THUMBNAIL_BYTES,
+                digest('b'),
+            )
+            .unwrap(),
+        ]);
+        let error = alias_package
+            .set_scene_guide(
+                vec![
+                    GaussianPackageMedia::image_webp("first", 512, 288, "media.shared").unwrap(),
+                    GaussianPackageMedia::image_webp("second", 512, 288, "media.shared").unwrap(),
+                ],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::DuplicateId);
+        assert_eq!(error.pointer(), "/media/1/resource");
+
+        let descriptor = GaussianPackageMedia::image_webp("item", 1, 1, "media.shared").unwrap();
+        let error = alias_package
+            .set_scene_guide(
+                vec![descriptor; GAUSSIAN_PACKAGE_MAX_MEDIA + 1],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::LimitExceeded);
+        assert_eq!(error.pointer(), "/media");
+
+        let mut oversized_generic = basic_package_with_resources(vec![
+            GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+            GaussianPackageResource::new(
+                "media.large",
+                "guide/large.webp",
+                GAUSSIAN_PACKAGE_MAX_MEDIA_ITEM_BYTES + 1,
+                digest('b'),
+            )
+            .unwrap(),
+        ]);
+        let error = oversized_generic
+            .set_scene_guide(
+                vec![
+                    GaussianPackageMedia::image_webp("large", 2_048, 2_048, "media.large").unwrap(),
+                ],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::LimitExceeded);
+        assert_eq!(error.pointer(), "/media/0/resource");
+
+        let mut wrong_extension = basic_package_with_resources(vec![
+            GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+            GaussianPackageResource::new("media.png", "guide/image.png", 1, digest('b')).unwrap(),
+        ]);
+        let error = wrong_extension
+            .set_scene_guide(
+                vec![GaussianPackageMedia::image_webp("image", 1, 1, "media.png").unwrap()],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/media/0/mediaType");
+
+        let mut oversized_thumbnail = basic_package_with_resources(vec![
+            GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+            GaussianPackageResource::new(
+                "media.hero",
+                "guide/hero.webp",
+                GAUSSIAN_PACKAGE_MAX_THUMBNAIL_BYTES + 1,
+                digest('b'),
+            )
+            .unwrap(),
+        ]);
+        let mut hero = GaussianPackageView::new(
+            "hero",
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            GaussianPackageProjection::perspective(50.0).unwrap(),
+        )
+        .unwrap();
+        hero.set_thumbnail(Some("hero.thumbnail".into())).unwrap();
+        let error = oversized_thumbnail
+            .set_scene_guide(
+                vec![
+                    GaussianPackageMedia::image_webp("hero.thumbnail", 512, 288, "media.hero")
+                        .unwrap(),
+                ],
+                Some("hero".into()),
+                vec!["hero".into()],
+                vec![hero],
+                vec![],
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/views/0/thumbnail");
+
+        assert!(
+            GaussianPackageMedia::image_webp(
+                "maximum",
+                GAUSSIAN_PACKAGE_MAX_MEDIA_DIMENSION,
+                GAUSSIAN_PACKAGE_MAX_MEDIA_DIMENSION,
+                "media.one",
+            )
+            .is_ok()
+        );
+        assert!(
+            GaussianPackageMedia::image_webp(
+                "too-wide",
+                GAUSSIAN_PACKAGE_MAX_MEDIA_DIMENSION + 1,
+                1,
+                "media.one",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn aggregate_media_limit_counts_each_one_to_one_catalog_member() {
+        let mut resources =
+            vec![GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap()];
+        let mut media = Vec::new();
+        let mut markers = Vec::new();
+        for index in 0..9 {
+            let resource_id = format!("media.item-{index}");
+            resources.push(
+                GaussianPackageResource::new(
+                    resource_id.clone(),
+                    format!("guide/item-{index}.webp"),
+                    GAUSSIAN_PACKAGE_MAX_MEDIA_ITEM_BYTES,
+                    digest(char::from(b'0' + index as u8)),
+                )
+                .unwrap(),
+            );
+            let media_id = format!("item-{index}");
+            media.push(
+                GaussianPackageMedia::image_webp(media_id.clone(), 2_048, 1_024, resource_id)
+                    .unwrap(),
+            );
+            markers.push(
+                GaussianPackageMarker::new(
+                    format!("marker-{index}"),
+                    [index as f32, 0.0, 0.0],
+                    "hero",
+                    vec![
+                        GaussianPackageMarkerContent::image(media_id, format!("Image {index}"))
+                            .unwrap(),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        let mut package = basic_package_with_resources(resources);
+        let hero = GaussianPackageView::new(
+            "hero",
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            GaussianPackageProjection::perspective(50.0).unwrap(),
+        )
+        .unwrap();
+        package
+            .set_scene_guide(
+                media[..8].to_vec(),
+                Some("hero".into()),
+                vec![],
+                vec![hero.clone()],
+                markers[..8].to_vec(),
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(package.media().len(), 8);
+        let error = package
+            .set_scene_guide(
+                media,
+                Some("hero".into()),
+                vec![],
+                vec![hero],
+                markers,
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::LimitExceeded);
+        assert_eq!(error.pointer(), "/media");
+        assert_eq!(package.media().len(), 8);
+    }
+
+    #[test]
+    fn marker_content_and_ordering_enforce_bounded_safe_shapes() {
+        assert!(GaussianPackageMarkerContent::paragraph("x".repeat(MAX_MARKER_TEXT_BYTES)).is_ok());
+        assert!(
+            GaussianPackageMarkerContent::paragraph("x".repeat(MAX_MARKER_TEXT_BYTES + 1)).is_err()
+        );
+        assert!(
+            GaussianPackageMarkerContent::image("photo", "x".repeat(MAX_MARKER_ALT_TEXT_BYTES))
+                .is_ok()
+        );
+        assert!(GaussianPackageMarkerContent::image("photo", "").is_err());
+        assert_eq!(
+            GaussianPackageMarkerContent::link("HTTP", "http://example.com")
+                .unwrap_err()
+                .code(),
+            GaussianPackageErrorCode::UnsafeUri
+        );
+        assert!(GaussianPackageMarkerContent::link("HTTPS", "https://example.com/path").is_ok());
+        assert!(
+            GaussianPackageMarkerContent::link("Credentials", "https://user@example.com").is_err()
+        );
+        let prefix = "https://example.com/";
+        assert!(
+            GaussianPackageMarkerContent::link(
+                "Maximum URL",
+                format!(
+                    "{prefix}{}",
+                    "a".repeat(MAX_MARKER_LINK_HREF_BYTES - prefix.len())
+                ),
+            )
+            .is_ok()
+        );
+        assert!(
+            GaussianPackageMarkerContent::link(
+                "Oversized URL",
+                format!(
+                    "{prefix}{}",
+                    "a".repeat(MAX_MARKER_LINK_HREF_BYTES + 1 - prefix.len())
+                ),
+            )
+            .is_err()
+        );
+
+        let mut package = basic_package_with_resources(vec![
+            GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+        ]);
+        let hero = GaussianPackageView::new(
+            "hero",
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            GaussianPackageProjection::perspective(50.0).unwrap(),
+        )
+        .unwrap();
+        let error = package
+            .set_views_with_order(
+                Some("hero".into()),
+                vec!["hero".into(), "hero".into()],
+                vec![hero.clone()],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::DuplicateId);
+        assert!(package.views().is_empty());
+
+        let missing_view_marker = GaussianPackageMarker::new(
+            "missing-view",
+            [0.0, 0.0, 0.0],
+            "other",
+            vec![GaussianPackageMarkerContent::paragraph("Text").unwrap()],
+        )
+        .unwrap();
+        let error = package
+            .set_scene_guide(
+                vec![],
+                Some("hero".into()),
+                vec![],
+                vec![hero],
+                vec![missing_view_marker],
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::MissingReference);
+        assert_eq!(error.pointer(), "/markers/0/view");
     }
 
     #[test]
@@ -2731,7 +4168,7 @@ mod tests {
         )
         .unwrap();
         let current = package.to_json_pretty().unwrap();
-        assert!(current.contains(r#""schemaVersion": "0.12""#));
+        assert!(current.contains(r#""schemaVersion": "0.13""#));
         let legacy_field = current.replace(
             r#""spzFrame": "rub""#,
             r#""spzUntaggedSourceFrame": "official-rub""#,
@@ -2758,13 +4195,15 @@ mod tests {
 
     #[test]
     fn camera_view_handoff_is_canonical_and_strictly_current_only() {
-        let hero = GaussianPackageView::new(
+        let mut hero = GaussianPackageView::new(
             "hero",
             [0.0, 1.0, 3.0],
             [0.0, 0.0, 0.0, 1.0],
             GaussianPackageProjection::perspective(48.0).unwrap(),
         )
         .unwrap();
+        hero.set_thumbnail(Some("view.hero.thumbnail".into()))
+            .unwrap();
         let detail = GaussianPackageView::new(
             "detail",
             [1.0, 1.0, 2.0],
@@ -2784,6 +4223,7 @@ mod tests {
             digest('a'),
             digest('b'),
             Some("hero".to_string()),
+            vec!["hero".into(), "detail".into()],
             vec![hero, detail],
             captured,
         )
@@ -2794,7 +4234,49 @@ mod tests {
         assert_eq!(parsed.to_json_pretty().unwrap(), first);
         assert_eq!(parsed.active_views()[0].id(), "detail");
         assert_eq!(parsed.active_views()[1].id(), "hero");
+        assert_eq!(parsed.active_listed_view_ids(), ["hero", "detail"]);
+        assert_eq!(
+            parsed.active_views()[1].thumbnail_id(),
+            Some("view.hero.thumbnail")
+        );
+        assert_eq!(parsed.captured_view().thumbnail_id(), None);
         assert!(first.ends_with('\n'));
+
+        let mut invalid_capture = parsed.captured_view().clone();
+        invalid_capture
+            .set_thumbnail(Some("view.hero.thumbnail".into()))
+            .unwrap();
+        let error = GaussianPackageViewHandoff::new(
+            digest('a'),
+            digest('b'),
+            Some("hero".into()),
+            parsed.active_listed_view_ids().to_vec(),
+            parsed.active_views().to_vec(),
+            invalid_capture,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/capturedView/thumbnail");
+
+        let mut missing_listed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        missing_listed
+            .as_object_mut()
+            .unwrap()
+            .remove("activeListedViews");
+        assert_eq!(
+            parse_gaussian_package_view_handoff(&serde_json::to_vec(&missing_listed).unwrap())
+                .unwrap_err()
+                .code(),
+            GaussianPackageErrorCode::InvalidJson
+        );
+
+        let mut dangling_listed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        dangling_listed["activeListedViews"] = serde_json::json!(["missing"]);
+        let error =
+            parse_gaussian_package_view_handoff(&serde_json::to_vec(&dangling_listed).unwrap())
+                .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::MissingReference);
+        assert_eq!(error.pointer(), "/activeListedViews/0");
 
         let mut unknown: serde_json::Value = serde_json::from_str(&first).unwrap();
         unknown["futureField"] = serde_json::json!(true);
@@ -2820,7 +4302,46 @@ mod tests {
             GaussianPackageErrorCode::InvalidJson
         );
 
-        let future = first.replace(r#""schemaVersion": "0.1""#, r#""schemaVersion": "1.0""#);
+        let mut package = guide_package();
+        let visual_key =
+            GaussianVisualBuildKey::new(digest('c'), digest('d'), digest('e')).unwrap();
+        let package_key = GaussianPackageBuildKey::new(
+            digest('a'),
+            visual_key.sha256(),
+            digest('f'),
+            digest('1'),
+        )
+        .unwrap();
+        package
+            .set_provenance(Some(
+                GaussianPackageProvenance::new(visual_key, package_key).unwrap(),
+            ))
+            .unwrap();
+        let replacement = GaussianPackageView::new(
+            "hero",
+            [9.0, 8.0, 7.0],
+            [0.0, 0.0, 0.0, 1.0],
+            GaussianPackageProjection::perspective(60.0).unwrap(),
+        )
+        .unwrap();
+        let from_package = GaussianPackageViewHandoff::from_package(&package, replacement).unwrap();
+        assert_eq!(from_package.active_listed_view_ids(), ["detail", "hero"]);
+        assert_eq!(
+            from_package
+                .active_views()
+                .iter()
+                .find(|view| view.id() == "hero")
+                .unwrap()
+                .thumbnail_id(),
+            Some("view.hero.thumbnail")
+        );
+        assert_eq!(from_package.captured_view().thumbnail_id(), None);
+        let reopened =
+            parse_gaussian_package_view_handoff(from_package.to_json_pretty().unwrap().as_bytes())
+                .unwrap();
+        assert_eq!(reopened, from_package);
+
+        let future = first.replace(r#""schemaVersion": "0.2""#, r#""schemaVersion": "1.0""#);
         assert_eq!(
             parse_gaussian_package_view_handoff(future.as_bytes())
                 .unwrap_err()
@@ -2831,10 +4352,10 @@ mod tests {
 
     #[test]
     fn provenance_keys_are_current_role_typed_and_profiles_are_current_only() {
-        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.12");
+        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.13");
         assert_eq!(
             GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE,
-            "myth.gaussian-package-build-identity.v0.4"
+            "myth.gaussian-package-build-identity.v0.5"
         );
         assert_eq!(
             GAUSSIAN_VISUAL_BUILD_KEY_PROFILE,
@@ -2875,7 +4396,7 @@ mod tests {
         let mut old_package_profile: serde_json::Value =
             serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
         old_package_profile["provenance"]["packageBuildKey"]["profile"] =
-            serde_json::json!("myth.gaussian-package-build-identity.v0.3");
+            serde_json::json!("myth.gaussian-package-build-identity.v0.4");
         let error = parse_gaussian_package(
             serde_json::to_string(&old_package_profile)
                 .unwrap()
@@ -2927,13 +4448,15 @@ mod tests {
         let invalid = format!(
             r#"{{
   "kind": "myth.gaussian-package",
-  "schemaVersion": "0.12",
+  "schemaVersion": "0.13",
   "resources": [
     {{"id":"visual","uri":"scene.ply","byteLength":1,"sha256":"{}"}},
     {{"id":"other","uri":"SCENE.PLY","byteLength":1,"sha256":"{}"}}
   ],
   "content": {{"entry":"visual","format":"ply"}},
+  "media": [],
   "defaultView": "missing",
+  "listedViews": [],
   "views": [
     {{
       "id":"hero",
@@ -2941,7 +4464,9 @@ mod tests {
       "rotation":[0,0,0,2],
       "projection":{{"type":"perspective","verticalFovDegrees":50}}
     }}
-  ]
+  ],
+  "markers": [],
+  "tours": []
 }}"#,
             digest('a'),
             digest('b')
@@ -2953,7 +4478,7 @@ mod tests {
         let duplicate = br#"{
           "kind":"myth.gaussian-package",
           "kind":"myth.gaussian-package",
-          "schemaVersion":"0.12"
+          "schemaVersion":"0.13"
         }"#;
         let duplicate_error = parse_gaussian_package(duplicate).unwrap_err();
         assert_eq!(

@@ -243,8 +243,8 @@ pub mod prelude {
     };
     #[cfg(feature = "3dgs")]
     pub use myth_assets::{
-        GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianRegionId,
-        GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
+        GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageMediaBinding,
+        GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
         GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsResourcePolicy,
         MythGaussianStreamDemandState, MythGaussianStreamDemandToken,
         MythGaussianStreamPageSnapshot, MythGaussianStreamRepresentationDemand,
@@ -360,8 +360,14 @@ pub use myth_scene::{
 pub use myth_gaussian::package::{
     GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE, GAUSSIAN_PACKAGE_FILE_SUFFIX, GAUSSIAN_PACKAGE_KIND,
     GAUSSIAN_PACKAGE_MAX_ATTACHMENTS, GAUSSIAN_PACKAGE_MAX_COMPANIONS,
-    GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, GAUSSIAN_PACKAGE_MAX_RESOURCES,
-    GAUSSIAN_PACKAGE_MAX_VIEWS, GAUSSIAN_PACKAGE_SCHEMA_VERSION,
+    GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, GAUSSIAN_PACKAGE_MAX_MARKER_BLOCKS,
+    GAUSSIAN_PACKAGE_MAX_MARKER_LIST_ITEMS, GAUSSIAN_PACKAGE_MAX_MARKERS,
+    GAUSSIAN_PACKAGE_MAX_MEDIA, GAUSSIAN_PACKAGE_MAX_MEDIA_BYTES,
+    GAUSSIAN_PACKAGE_MAX_MEDIA_DIMENSION, GAUSSIAN_PACKAGE_MAX_MEDIA_ITEM_BYTES,
+    GAUSSIAN_PACKAGE_MAX_MEDIA_PIXELS, GAUSSIAN_PACKAGE_MAX_RESOURCES,
+    GAUSSIAN_PACKAGE_MAX_THUMBNAIL_BYTES, GAUSSIAN_PACKAGE_MAX_TOUR_STOPS,
+    GAUSSIAN_PACKAGE_MAX_TOURS, GAUSSIAN_PACKAGE_MAX_VIEWS, GAUSSIAN_PACKAGE_SCHEMA_VERSION,
+    GAUSSIAN_PACKAGE_THUMBNAIL_HEIGHT, GAUSSIAN_PACKAGE_THUMBNAIL_WIDTH,
     GAUSSIAN_PACKAGE_VIEW_HANDOFF_FILE_SUFFIX, GAUSSIAN_PACKAGE_VIEW_HANDOFF_KIND,
     GAUSSIAN_PACKAGE_VIEW_HANDOFF_MAX_DOCUMENT_BYTES, GAUSSIAN_PACKAGE_VIEW_HANDOFF_SCHEMA_VERSION,
     GAUSSIAN_VISUAL_BUILD_KEY_PROFILE, GaussianContentFormat, GaussianPackage,
@@ -369,10 +375,12 @@ pub use myth_gaussian::package::{
     GaussianPackageCompanion, GaussianPackageCompanionFormat, GaussianPackageCompanionKind,
     GaussianPackageContent, GaussianPackageDecoderOptions, GaussianPackageDigest,
     GaussianPackageDigestAlgorithm, GaussianPackageError, GaussianPackageErrorCode,
-    GaussianPackageProjection, GaussianPackageProvenance, GaussianPackageResource,
-    GaussianPackageTransform, GaussianPackageView, GaussianPackageViewHandoff, GaussianSpzFrame,
-    GaussianStreamedSogCompatibility, GaussianVisualBuildKey, parse_gaussian_package,
-    parse_gaussian_package_view_handoff,
+    GaussianPackageMarker, GaussianPackageMarkerContent, GaussianPackageMarkerListStyle,
+    GaussianPackageMedia, GaussianPackageMediaType, GaussianPackageProjection,
+    GaussianPackageProvenance, GaussianPackageResource, GaussianPackageTour,
+    GaussianPackageTourStop, GaussianPackageTransform, GaussianPackageView,
+    GaussianPackageViewHandoff, GaussianSpzFrame, GaussianStreamedSogCompatibility,
+    GaussianVisualBuildKey, parse_gaussian_package, parse_gaussian_package_view_handoff,
 };
 #[cfg(feature = "3dgs")]
 pub use myth_resources::gaussian_splat::{
@@ -442,8 +450,8 @@ pub use myth_assets::{
 pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
 #[cfg(feature = "3dgs")]
 pub use myth_assets::{
-    GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianRegionId,
-    GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
+    GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageMediaBinding,
+    GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
     GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsResourcePolicy,
     MythGaussianStreamDemandState, MythGaussianStreamDemandToken, MythGaussianStreamPageSnapshot,
     MythGaussianStreamRepresentationDemand, MythGaussianStreamSnapshot, MythGaussianStreamStats,

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Gaussian Package is now current-only schema `0.13`, with explicit listed
+  View order, static-WebP media descriptors and thumbnails, Package-space
+  structured Markers, ordered Tours, strict cross-reference/media quotas, and
+  lazy runtime media bindings. Camera-view handoffs move to schema `0.2`, the
+  Package build identity moves to `v0.5`, and MGS remains `0.11`.
+
 ## v0.3.0
 
 2026-07-31
