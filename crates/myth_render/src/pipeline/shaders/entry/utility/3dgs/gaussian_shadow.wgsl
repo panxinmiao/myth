@@ -1,6 +1,6 @@
 // Portable Gaussian shadow caster raster.
 //
-// Each shadow view owns its projected/sorted Splat2D workset; main-camera
+// Each shadow view owns its compact projected Splat2D workset; main-camera
 // splats are camera-dependent and must never be reused here. The companion
 // preprocess uses the native-surface sidecar ABI so every cast-enabled splat
 // carries its local alpha cutoff even when the instance remains radiance-only
@@ -41,8 +41,6 @@ struct VertexOutput {
 @group(0) @binding(0)
 var<storage, read> splats: array<Splat2D>;
 @group(0) @binding(1)
-var<storage, read> sort_indices: array<u32>;
-@group(0) @binding(2)
 var<storage, read> surface_attributes: array<GaussianSurfaceAttributes>;
 
 @vertex
@@ -50,9 +48,8 @@ fn vs_main(
     @builtin(vertex_index) vertex_idx: u32,
     @builtin(instance_index) instance_idx: u32,
 ) -> VertexOutput {
-    let sorted_idx = sort_indices[instance_idx];
-    let splat = splats[sorted_idx];
-    let surface = surface_attributes[sorted_idx];
+    let splat = splats[instance_idx];
+    let surface = surface_attributes[instance_idx];
     let axis_0 = unpack2x16float(splat.v_0);
     let axis_1 = unpack2x16float(splat.v_1);
     let color_ba = unpack2x16float(splat.color_1);

@@ -9305,6 +9305,19 @@ struct GaussianViewWorksetBuffers {
     draw_indirect_init: GpuDrawIndirect,
 }
 
+/// Compact order-independent output for one physical Gaussian shadow view.
+///
+/// Unlike a main-camera workset, an alpha-cut depth caster does not need radix
+/// keys or a permutation. The preprocess shader atomically allocates directly
+/// from `draw_indirect.instance_count` and writes matching splat/sidecar slots.
+#[derive(Clone, Copy)]
+struct GaussianShadowWorksetBuffers {
+    splat_buf: BufferNodeId,
+    surface_buf: BufferNodeId,
+    draw_indirect_buf: BufferNodeId,
+    draw_indirect_init: GpuDrawIndirect,
+}
+
 #[derive(Clone, Copy)]
 struct GaussianViewWorksetComputeState {
     buffers: GaussianViewWorksetBuffers,
@@ -9331,15 +9344,13 @@ struct PageComputeState {
 #[derive(Clone, Copy)]
 struct GaussianShadowWorksetComputeState {
     plan: GaussianShadowViewWorksetPlan,
-    buffers: GaussianViewWorksetBuffers,
+    buffers: GaussianShadowWorksetBuffers,
     view_dynamic_offset: u32,
     /// True only when every active page in this view-local caster closure is
     /// available after the frame residency producer has prepared. A partial
     /// upload must never project a partial shadow caster.
     source_closure_ready: bool,
     preprocess_bg2: Option<PreparedBindGroupId>,
-    sort_bg_a_to_b: Option<PreparedBindGroupId>,
-    sort_bg_b_to_a: Option<PreparedBindGroupId>,
 }
 
 /// Orders residency requests without changing the instance-contiguous page
@@ -9525,7 +9536,6 @@ pub(crate) struct GaussianShadowProjectionViewOutput {
     pub(crate) raster_projection: RasterProjectionView,
     pub(crate) attachment_resolution: u32,
     pub(crate) splats: BufferNodeId,
-    pub(crate) sort_indices: BufferNodeId,
     pub(crate) surface_attributes: BufferNodeId,
     pub(crate) draw_indirect: BufferNodeId,
 }
@@ -9579,9 +9589,6 @@ struct GaussianShadowProjectionResources {
     preprocess_layout_g1: Option<Tracked<wgpu::BindGroupLayout>>,
     preprocess_layout_g2: Option<Tracked<wgpu::BindGroupLayout>>,
     preprocess_layout_g3: Option<Tracked<wgpu::BindGroupLayout>>,
-    sort_layout: Option<Tracked<wgpu::BindGroupLayout>>,
-    sort_pipelines: Option<GaussianSortPipelines>,
-    sort_pipeline_key: Option<GaussianSortPipelineKey>,
 }
 
 struct GaussianRenderResources {
@@ -13458,11 +13465,7 @@ impl GaussianShadowProjectionResources {
             Tracked::new(
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("GS Shadow Projection G2"),
-                    entries: &[
-                        storage_buffer(0, cs, false),
-                        storage_buffer(1, cs, false),
-                        storage_buffer(2, cs, false),
-                    ],
+                    entries: &[storage_buffer(0, cs, false)],
                 }),
             )
         });
@@ -13474,21 +13477,6 @@ impl GaussianShadowProjectionResources {
                 }),
             )
         });
-        self.sort_layout.get_or_insert_with(|| {
-            Tracked::new(
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("GS Shadow Sort"),
-                    entries: &[
-                        storage_buffer(0, cs, true),
-                        storage_buffer(1, cs, false),
-                        storage_buffer(2, cs, true),
-                        storage_buffer(3, cs, false),
-                        storage_buffer(4, cs, true),
-                        storage_buffer(5, cs, false),
-                    ],
-                }),
-            )
-        });
     }
 
     fn ensure_pipelines(
@@ -13496,7 +13484,7 @@ impl GaussianShadowProjectionResources {
         ctx: &mut PrepareContext<'_>,
         sort_config: GaussianSortConfig,
         demands: &[GaussianShadowPreprocessDemand],
-    ) -> (Vec<GaussianShadowPreprocessPipeline>, GaussianSortPipelines) {
+    ) -> Vec<GaussianShadowPreprocessPipeline> {
         self.ensure_layouts(ctx.device);
         let pipeline_layout = ctx
             .device
@@ -13515,6 +13503,7 @@ impl GaussianShadowProjectionResources {
             let mut options = ShaderCompilationOptions::default();
             options.add_define("GS_NATIVE_SURFACE", "1");
             options.add_define("GS_STANDARD_Z", "1");
+            options.add_define("GS_SHADOW_UNSORTED", "1");
             options.add_define(
                 "GS_SORT_KEYS_PER_WG",
                 &sort_config.keys_per_wg_u32().to_string(),
@@ -13573,29 +13562,7 @@ impl GaussianShadowProjectionResources {
             selected.push(compiled);
         }
 
-        let sort_options = build_sort_shader_options();
-        let sort_key = GaussianSortPipelineKey {
-            shader_identity: ctx.shader_manager.pipeline_shader_hash(
-                ShaderSource::File("entry/utility/3dgs/gs_radix_sort"),
-                &sort_options,
-            ),
-        };
-        if self.sort_pipelines.is_none() || self.sort_pipeline_key != Some(sort_key) {
-            self.sort_pipelines = Some(create_sort_pipelines(
-                ctx.device,
-                ctx.shader_manager,
-                ctx.pipeline_cache,
-                self.sort_layout
-                    .as_deref()
-                    .expect("GS shadow sort layout missing"),
-            ));
-            self.sort_pipeline_key = Some(sort_key);
-        }
-        (
-            selected,
-            self.sort_pipelines
-                .expect("GS shadow sort pipelines missing after prepare"),
-        )
+        selected
     }
 }
 
@@ -15354,8 +15321,6 @@ impl GaussianSplattingFeature {
             for (workset_index, &plan) in snapshot.shadow_worksets.iter().enumerate() {
                 let upload_count = usize::try_from(plan.workset.active_capacity.max(1))
                     .expect("Gaussian shadow splat count exceeds usize");
-                let key_bytes =
-                    (plan.workset.sort_layout.key_capacity * std::mem::size_of::<u32>()) as u64;
                 let splat_buf = builder.create_buffer(
                     "GS_Shadow_Splats",
                     BufferDesc::new(
@@ -15370,79 +15335,20 @@ impl GaussianSplattingFeature {
                         wgpu::BufferUsages::STORAGE,
                     ),
                 );
-                let sort_infos_buf = builder.create_buffer(
-                    "GS_Shadow_Sort_Infos",
-                    BufferDesc::new(
-                        std::mem::size_of::<GpuSortInfos>() as u64,
-                        wgpu::BufferUsages::STORAGE
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::COPY_SRC,
-                    ),
-                );
-                let sort_dispatch_buf = builder.create_buffer(
-                    "GS_Shadow_Sort_Dispatch",
-                    BufferDesc::new(
-                        std::mem::size_of::<[u32; 3]>() as u64,
-                        wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::COPY_SRC
-                            | wgpu::BufferUsages::INDIRECT,
-                    ),
-                );
-                let sort_internal_buf = builder.create_buffer(
-                    "GS_Shadow_Sort_Internal",
-                    BufferDesc::new(
-                        (plan.workset.sort_layout.internal_buffer_words
-                            * std::mem::size_of::<u32>()) as u64,
-                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    ),
-                );
-                let sort_depths_a_buf = builder.create_buffer(
-                    "GS_Shadow_Sort_Depths_A",
-                    BufferDesc::new(key_bytes, wgpu::BufferUsages::STORAGE),
-                );
-                let sort_depths_b_buf = builder.create_buffer(
-                    "GS_Shadow_Sort_Depths_B",
-                    BufferDesc::new(key_bytes, wgpu::BufferUsages::STORAGE),
-                );
-                let sort_indices_a_buf = builder.create_buffer(
-                    "GS_Shadow_Sort_Indices_A",
-                    BufferDesc::new(key_bytes, wgpu::BufferUsages::STORAGE),
-                );
-                let sort_indices_b_buf = builder.create_buffer(
-                    "GS_Shadow_Sort_Indices_B",
-                    BufferDesc::new(key_bytes, wgpu::BufferUsages::STORAGE),
-                );
                 let draw_indirect_buf = builder.create_buffer(
                     "GS_Shadow_Draw_Indirect",
                     BufferDesc::new(
                         std::mem::size_of::<GpuDrawIndirect>() as u64,
-                        wgpu::BufferUsages::INDIRECT
+                        wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::INDIRECT
                             | wgpu::BufferUsages::COPY_DST
                             | wgpu::BufferUsages::COPY_SRC,
                     ),
                 );
-                let buffers = GaussianViewWorksetBuffers {
+                let buffers = GaussianShadowWorksetBuffers {
                     splat_buf,
-                    surface_buf: Some(surface_buf),
-                    sort_infos_buf,
-                    sort_dispatch_buf,
-                    sort_internal_buf,
-                    sort_depths_a_buf,
-                    sort_depths_b_buf,
-                    sort_indices_a_buf,
-                    sort_indices_b_buf,
+                    surface_buf,
                     draw_indirect_buf,
-                    sort_layout: plan.workset.sort_layout,
-                    sort_infos_init: GpuSortInfos {
-                        keys_size: 0,
-                        max_workgroups: u32::try_from(plan.workset.sort_layout.max_workgroups)
-                            .expect("Gaussian shadow sort workgroup count exceeds u32"),
-                        scan_levels: u32::try_from(plan.workset.sort_layout.scan_level_count)
-                            .expect("Gaussian shadow sort scan level count exceeds u32"),
-                        dispatch_x: 0,
-                        dispatch_y: 1,
-                        dispatch_z: 1,
-                    },
                     draw_indirect_init: GpuDrawIndirect {
                         vertex_count: SPLAT_VERTEX_COUNT,
                         instance_count: 0,
@@ -15461,8 +15367,6 @@ impl GaussianSplattingFeature {
                         .expect("Gaussian shadow view dynamic offset exceeds u32"),
                     source_closure_ready: false,
                     preprocess_bg2: None,
-                    sort_bg_a_to_b: None,
-                    sort_bg_b_to_a: None,
                 });
             }
             let instance_states = snapshot
@@ -15510,7 +15414,6 @@ impl GaussianSplattingFeature {
                     sort_config: snapshot.sort_config,
                     pipeline_demands,
                     pipelines: pipeline_slots,
-                    sort_pipelines: None,
                     worksets,
                     instances,
                     pages,
@@ -15547,10 +15450,7 @@ impl GaussianSplattingFeature {
                     raster_projection: view.raster_projection,
                     attachment_resolution: view.attachment_resolution,
                     splats: buffers.splat_buf,
-                    sort_indices: buffers.sort_indices_a_buf,
-                    surface_attributes: buffers
-                        .surface_buf
-                        .expect("Gaussian shadow workset missing surface sidecar"),
+                    surface_attributes: buffers.surface_buf,
                     draw_indirect: buffers.draw_indirect_buf,
                 });
             }
@@ -16273,96 +16173,6 @@ fn gpu_gaussian_shadow_view(plan: GaussianShadowProjectionViewPlan) -> GpuGaussi
     }
 }
 
-fn encode_gaussian_sort(
-    ctx: &ExecuteContext,
-    encoder: &mut wgpu::CommandEncoder,
-    buffers: GaussianViewWorksetBuffers,
-    sort_pipelines: GaussianSortPipelines,
-    sort_bg_a_to_b_id: PreparedBindGroupId,
-    sort_bg_b_to_a_id: PreparedBindGroupId,
-) {
-    encoder.copy_buffer_to_buffer(
-        ctx.get_buffer(buffers.sort_infos_buf),
-        SORT_DISPATCH_INDIRECT_OFFSET,
-        ctx.get_buffer(buffers.sort_dispatch_buf),
-        0,
-        std::mem::size_of::<[u32; 3]>() as u64,
-    );
-    let sort_bg_a_to_b = ctx.resolve_prepared_bind_group(sort_bg_a_to_b_id);
-    let sort_bg_b_to_a = ctx.resolve_prepared_bind_group(sort_bg_b_to_a_id);
-    let sort_dispatch = ctx.get_buffer(buffers.sort_dispatch_buf);
-    let sort_internal = ctx.get_buffer(buffers.sort_internal_buf);
-    let histogram_bytes = u64::try_from(
-        buffers
-            .sort_layout
-            .histogram_words
-            .checked_mul(std::mem::size_of::<u32>())
-            .expect("Gaussian sort histogram byte size overflow"),
-    )
-    .expect("Gaussian sort histogram byte size exceeds u64");
-
-    for (pass_index, radix_pass) in sort_pipelines.radix_passes.iter().enumerate() {
-        let sort_bg = if pass_index % 2 == 0 {
-            sort_bg_a_to_b
-        } else {
-            sort_bg_b_to_a
-        };
-        encoder.clear_buffer(sort_internal, 0, Some(histogram_bytes));
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("GS Shadow Sort Histogram"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(
-                ctx.pipeline_cache
-                    .get_compute_pipeline(radix_pass.histogram),
-            );
-            cpass.set_bind_group(0, sort_bg, &[]);
-            cpass.dispatch_workgroups_indirect(sort_dispatch, 0);
-        }
-        for level in 0..buffers.sort_layout.scan_level_count {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("GS Shadow Sort Prefix Scan"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(
-                ctx.pipeline_cache
-                    .get_compute_pipeline(sort_pipelines.prefix_scan[level]),
-            );
-            cpass.set_bind_group(0, sort_bg_a_to_b, &[]);
-            cpass.dispatch_workgroups(buffers.sort_layout.scan_workgroups[level], 1, 1);
-        }
-        for level in (0..buffers.sort_layout.scan_level_count.saturating_sub(1)).rev() {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("GS Shadow Sort Prefix Add"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(
-                ctx.pipeline_cache
-                    .get_compute_pipeline(sort_pipelines.prefix_add[level]),
-            );
-            cpass.set_bind_group(0, sort_bg_a_to_b, &[]);
-            cpass.dispatch_workgroups(buffers.sort_layout.scan_workgroups[level], 1, 1);
-        }
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("GS Shadow Sort Scatter"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(ctx.pipeline_cache.get_compute_pipeline(radix_pass.scatter));
-            cpass.set_bind_group(0, sort_bg, &[]);
-            cpass.dispatch_workgroups_indirect(sort_dispatch, 0);
-        }
-    }
-    encoder.copy_buffer_to_buffer(
-        ctx.get_buffer(buffers.sort_infos_buf),
-        0,
-        ctx.get_buffer(buffers.draw_indirect_buf),
-        4,
-        4,
-    );
-}
-
 struct GaussianShadowProjectionPassNode<'a> {
     resources_owner: FrameOwnerId<Arc<Mutex<GaussianShadowProjectionResources>>>,
     #[cfg(test)]
@@ -16373,7 +16183,6 @@ struct GaussianShadowProjectionPassNode<'a> {
     sort_config: GaussianSortConfig,
     pipeline_demands: &'a [GaussianShadowPreprocessDemand],
     pipelines: &'a mut [Option<GaussianShadowPreprocessPipeline>],
-    sort_pipelines: Option<GaussianSortPipelines>,
     worksets: &'a mut [GaussianShadowWorksetComputeState],
     instances: &'a mut [GaussianInstanceComputeState],
     pages: &'a mut [PageComputeState],
@@ -16389,10 +16198,10 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
         #[cfg(test)]
         let prepared_dispatches =
             Arc::clone(ctx.resolve_owned_shared_state(self.prepared_dispatches_owner));
-        let (pipelines, sort_pipelines, layouts) = {
+        let (pipelines, layouts) = {
             let resources = Arc::clone(ctx.resolve_owned_shared_state(self.resources_owner));
             let mut resources = resources.lock();
-            let (pipelines, sort_pipelines) =
+            let pipelines =
                 resources.ensure_pipelines(ctx, self.sort_config, self.pipeline_demands);
             let layouts = (
                 resources
@@ -16411,19 +16220,14 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
                     .preprocess_layout_g3
                     .clone()
                     .expect("GS shadow preprocess G3 missing"),
-                resources
-                    .sort_layout
-                    .clone()
-                    .expect("GS shadow sort layout missing"),
             );
-            (pipelines, sort_pipelines, layouts)
+            (pipelines, layouts)
         };
         assert_eq!(self.pipelines.len(), pipelines.len());
         for (slot, pipeline) in self.pipelines.iter_mut().zip(pipelines) {
             *slot = Some(pipeline);
         }
-        self.sort_pipelines = Some(sort_pipelines);
-        let (layout_g0, layout_g1, layout_g2, layout_g3, sort_layout) = layouts;
+        let (layout_g0, layout_g1, layout_g2, layout_g3) = layouts;
 
         let packed_views = pack_gaussian_shadow_views(
             self.worksets.iter().map(|workset| {
@@ -16471,40 +16275,13 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
 
         for workset in self.worksets.iter_mut() {
             ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(workset.buffers.sort_infos_buf),
-                0,
-                bytemuck::bytes_of(&workset.buffers.sort_infos_init),
-            );
-            ctx.queue_writes.write_buffer(
                 ctx.views.get_buffer(workset.buffers.draw_indirect_buf),
                 0,
                 bytemuck::bytes_of(&workset.buffers.draw_indirect_init),
             );
             workset.preprocess_bg2 = Some(
                 ctx.build_bind_group(&layout_g2, Some("GS Shadow Preprocess BG2"))
-                    .bind_buffer(0, workset.buffers.sort_infos_buf)
-                    .bind_buffer(1, workset.buffers.sort_depths_a_buf)
-                    .bind_buffer(2, workset.buffers.sort_indices_a_buf)
-                    .build(),
-            );
-            workset.sort_bg_a_to_b = Some(
-                ctx.build_bind_group(&sort_layout, Some("GS Shadow Sort BG A to B"))
-                    .bind_buffer(0, workset.buffers.sort_infos_buf)
-                    .bind_buffer(1, workset.buffers.sort_internal_buf)
-                    .bind_buffer(2, workset.buffers.sort_depths_a_buf)
-                    .bind_buffer(3, workset.buffers.sort_depths_b_buf)
-                    .bind_buffer(4, workset.buffers.sort_indices_a_buf)
-                    .bind_buffer(5, workset.buffers.sort_indices_b_buf)
-                    .build(),
-            );
-            workset.sort_bg_b_to_a = Some(
-                ctx.build_bind_group(&sort_layout, Some("GS Shadow Sort BG B to A"))
-                    .bind_buffer(0, workset.buffers.sort_infos_buf)
-                    .bind_buffer(1, workset.buffers.sort_internal_buf)
-                    .bind_buffer(2, workset.buffers.sort_depths_b_buf)
-                    .bind_buffer(3, workset.buffers.sort_depths_a_buf)
-                    .bind_buffer(4, workset.buffers.sort_indices_b_buf)
-                    .bind_buffer(5, workset.buffers.sort_indices_a_buf)
+                    .bind_buffer(0, workset.buffers.draw_indirect_buf)
                     .build(),
             );
         }
@@ -16567,13 +16344,7 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
                     wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE)
                         .expect("Gaussian shadow dispatch binding must be non-zero"),
                 )
-                .bind_buffer(
-                    4,
-                    workset
-                        .buffers
-                        .surface_buf
-                        .expect("Gaussian shadow surface sidecar missing"),
-                )
+                .bind_buffer(4, workset.buffers.surface_buf)
                 .build();
             page_state.preprocess_bg1 = Some(bind_group);
         }
@@ -16598,9 +16369,6 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
             self.view_bind_group
                 .expect("GS shadow view bind group missing"),
         );
-        let sort_pipelines = self
-            .sort_pipelines
-            .expect("GS shadow sort pipelines missing");
         for workset in self.worksets.iter() {
             if !workset.source_closure_ready {
                 continue;
@@ -16668,18 +16436,6 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
                     }
                 }
             }
-            encode_gaussian_sort(
-                ctx,
-                encoder,
-                workset.buffers,
-                sort_pipelines,
-                workset
-                    .sort_bg_a_to_b
-                    .expect("GS shadow sort A-to-B BG missing"),
-                workset
-                    .sort_bg_b_to_a
-                    .expect("GS shadow sort B-to-A BG missing"),
-            );
         }
     }
 }
@@ -19959,7 +19715,7 @@ mod tests {
     }
 
     #[test]
-    fn gaussian_shadow_standard_z_actual_compute_pipelines_compile() {
+    fn gaussian_shadow_unsorted_standard_z_actual_compute_pipelines_compile() {
         let gpu = pollster::block_on(SharedTestContext::new_headless(
             &RendererInitConfig::default(),
             &RendererSettings::default(),
@@ -19987,6 +19743,7 @@ mod tests {
             let mut options = ShaderCompilationOptions::default();
             options.add_define("GS_NATIVE_SURFACE", "1");
             options.add_define("GS_STANDARD_Z", "1");
+            options.add_define("GS_SHADOW_UNSORTED", "1");
             options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
             options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
             options.add_define(
@@ -20020,6 +19777,8 @@ mod tests {
 
         let source =
             include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
+        assert!(source.contains("{$ if GS_SHADOW_UNSORTED $}"));
+        assert!(source.contains("atomicAdd(&draw_indirect.instance_count, 1u)"));
         assert!(source.contains("{$ if GS_STANDARD_Z $}"));
         assert!(source.contains("if is_orthographic"));
         assert!(source.contains("if raw_center_depth > 1.0"));
@@ -25987,13 +25746,20 @@ mod tests {
             let output_view = outputs.views[0];
             graph.add_pass("GS_Shadow_Test_Root", |builder| {
                 builder.read_buffer(output_view.splats);
-                builder.read_buffer(output_view.sort_indices);
                 builder.read_buffer(output_view.surface_attributes);
                 builder.read_buffer(output_view.draw_indirect);
                 builder.mark_side_effect();
                 (TestRootNode, ())
             });
             graph.compile_topology();
+            assert!(
+                graph
+                    .storage
+                    .resources
+                    .iter()
+                    .all(|resource| !resource.name.starts_with("GS_Shadow_Sort_")),
+                "order-independent shadow projection must not allocate radix-sort resources"
+            );
 
             let live = graph
                 .storage

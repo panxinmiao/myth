@@ -1073,13 +1073,6 @@ mod performance_probe {
         "GS_Shadow_Views",
         "GS_Shadow_Splats",
         "GS_Shadow_Surface_Attributes",
-        "GS_Shadow_Sort_Infos",
-        "GS_Shadow_Sort_Dispatch",
-        "GS_Shadow_Sort_Internal",
-        "GS_Shadow_Sort_Depths_A",
-        "GS_Shadow_Sort_Depths_B",
-        "GS_Shadow_Sort_Indices_A",
-        "GS_Shadow_Sort_Indices_B",
         "GS_Shadow_Draw_Indirect",
         "GS_Shadow_Instance_Settings",
     ];
@@ -2465,6 +2458,13 @@ mod performance_probe {
             native.extend(MESH_SHADOW_RESOURCES);
             native.extend(GAUSSIAN_SHADOW_OUTPUT_RESOURCES);
             assert!(validate_resource_contract(LightingMode::GaussianToMesh, &native).is_ok());
+
+            let mut retired_sort_resource = native;
+            retired_sort_resource.push("GS_Shadow_Sort_Indices_A");
+            assert!(
+                validate_resource_contract(LightingMode::GaussianToMesh, &retired_sort_resource)
+                    .is_err()
+            );
         }
 
         #[test]

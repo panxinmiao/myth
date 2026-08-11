@@ -1,6 +1,6 @@
 //! Portable Gaussian shadow-caster raster stage.
 //!
-//! Shadow-view preprocessing produces one independently sorted Gaussian
+//! Shadow-view preprocessing produces one independently compacted Gaussian
 //! workset per physical shadow-map layer. This stage appends those worksets to
 //! the mesh shadow atlases in-place through RDG SSA aliases. Both directional /
 //! spot shadows and point-light cube faces are ordinary `Depth32Float` 2D
@@ -88,7 +88,6 @@ impl GaussianShadowRasterResources {
                 entries: &[
                     binding_layout::storage_buffer(0, wgpu::ShaderStages::VERTEX, true),
                     binding_layout::storage_buffer(1, wgpu::ShaderStages::VERTEX, true),
-                    binding_layout::storage_buffer(2, wgpu::ShaderStages::VERTEX, true),
                 ],
             },
         ));
@@ -205,7 +204,6 @@ fn add_family_to_graph<'a>(
     Some(ctx.graph.add_pass(pass_name, |builder| {
         for state in states.iter() {
             builder.read_buffer(state.view.splats);
-            builder.read_buffer(state.view.sort_indices);
             builder.read_buffer(state.view.surface_attributes);
             builder.read_buffer(state.view.draw_indirect);
         }
@@ -289,8 +287,7 @@ impl<'a> PassNode<'a> for GaussianShadowRasterPassNode<'a> {
             state.bind_group = Some(
                 ctx.build_bind_group(&layout, Some("GS Shadow Raster BG"))
                     .bind_buffer(0, state.view.splats)
-                    .bind_buffer(1, state.view.sort_indices)
-                    .bind_buffer(2, state.view.surface_attributes)
+                    .bind_buffer(1, state.view.surface_attributes)
                     .build(),
             );
         }
@@ -374,7 +371,6 @@ mod tests {
     #[derive(Clone, Copy)]
     struct TestProjectionBuffers {
         splats: BufferNodeId,
-        sort_indices: BufferNodeId,
         surface_attributes: BufferNodeId,
         draw_indirect: BufferNodeId,
     }
@@ -426,7 +422,6 @@ mod tests {
             },
             attachment_resolution: 64,
             splats: buffers.splats,
-            sort_indices: buffers.sort_indices,
             surface_attributes: buffers.surface_attributes,
             draw_indirect: buffers.draw_indirect,
         }
@@ -443,10 +438,6 @@ mod tests {
                     splats: builder.create_buffer(
                         "GS_Shadow_Splats",
                         BufferDesc::new(32, wgpu::BufferUsages::STORAGE),
-                    ),
-                    sort_indices: builder.create_buffer(
-                        "GS_Shadow_Sort_Indices",
-                        BufferDesc::new(4, wgpu::BufferUsages::STORAGE),
                     ),
                     surface_attributes: builder.create_buffer(
                         "GS_Shadow_Surface",
@@ -592,7 +583,7 @@ mod tests {
             .iter()
             .position(|pass| pass.name == "GS_Shadow_Cube_Raster")
             .expect("cube raster pass missing");
-        assert_eq!(graph.storage.pass_reads(cube_node_index).len(), 1 + 6 * 4);
+        assert_eq!(graph.storage.pass_reads(cube_node_index).len(), 1 + 6 * 3);
     }
 
     #[test]
@@ -734,7 +725,6 @@ mod tests {
             0x3c00_0000,
             0,
         ];
-        let sort_words = [0_u32];
         let surface_words = [0_u32, 0, 0.01_f32.to_bits(), 1];
         let indirect_words = [4_u32, 1, 0, 0];
         let storage = |label, words: &[u32]| {
@@ -746,7 +736,6 @@ mod tests {
                 })
         };
         let splats = storage("GS Shadow Test Splats", &splat_words);
-        let sort_indices = storage("GS Shadow Test Sort", &sort_words);
         let surfaces = storage("GS Shadow Test Surface", &surface_words);
         let indirect = gpu
             .device
@@ -765,10 +754,6 @@ mod tests {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: sort_indices.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
                     resource: surfaces.as_entire_binding(),
                 },
             ],
@@ -826,6 +811,272 @@ mod tests {
             .expect("GS shadow test GPU poll failed");
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             panic!("GS shadow production pipeline failed validation: {error}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn unsorted_alpha_cut_shadow_is_order_independent_and_composes_with_mesh_depth() {
+        use wgpu::util::DeviceExt;
+
+        use crate::settings::{RendererInitConfig, RendererSettings};
+        use crate::test_support::SharedTestContext;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct TestSplat2D {
+            pos: [f32; 2],
+            axis_0: u32,
+            axis_1: u32,
+            depth: f32,
+            color_0: u32,
+            color_1: u32,
+            pad: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct TestSurface {
+            normal_oct: u32,
+            material_id: u32,
+            alpha_cutoff: f32,
+            flags: u32,
+        }
+
+        const HALF_0_01: u32 = 0x211f;
+        const HALF_0_1: u32 = 0x2e66;
+        const HALF_1_0: u32 = 0x3c00;
+        const COPY_BYTES_PER_ROW: u32 = 256;
+
+        let splat = |depth: f32, opacity_half: u32| TestSplat2D {
+            pos: [0.0; 2],
+            axis_0: HALF_0_1,
+            axis_1: HALF_0_1 << 16,
+            depth,
+            color_0: 0,
+            color_1: opacity_half << 16,
+            pad: 0,
+        };
+        let surface = |alpha_cutoff: f32| TestSurface {
+            normal_oct: 0,
+            material_id: 0,
+            alpha_cutoff,
+            flags: 1,
+        };
+
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut shaders = ShaderManager::new();
+        let mut pipelines = PipelineCache::new();
+        let mut resources = GaussianShadowRasterResources::default();
+        let pipeline_id =
+            resources.ensure_pipeline_with_interfaces(&gpu.device, &mut shaders, &mut pipelines);
+        let pipeline = pipelines.get_render_pipeline(pipeline_id);
+        let layout = resources.layout();
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let render_depth = |label: &str,
+                            splats_data: &[TestSplat2D],
+                            surfaces_data: &[TestSurface],
+                            mesh_depth: f32| {
+            assert_eq!(splats_data.len(), surfaces_data.len());
+            let splats = gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("GS Unsorted Shadow Test Splats"),
+                    contents: bytemuck::cast_slice(splats_data),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            let surfaces = gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("GS Unsorted Shadow Test Surfaces"),
+                    contents: bytemuck::cast_slice(surfaces_data),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            let indirect_words = [
+                4_u32,
+                u32::try_from(splats_data.len()).expect("test splat count exceeds u32"),
+                0,
+                0,
+            ];
+            let indirect = gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("GS Unsorted Shadow Test Indirect"),
+                    contents: bytemuck::cast_slice(&indirect_words),
+                    usage: wgpu::BufferUsages::INDIRECT,
+                });
+            let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("GS Unsorted Shadow Test BG"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: splats.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: surfaces.as_entire_binding(),
+                    },
+                ],
+            });
+            let depth = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("GS Unsorted Shadow Test Depth"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SHADOW_DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+            let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("GS Unsorted Shadow Test Readback"),
+                size: u64::from(COPY_BYTES_PER_ROW),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+            {
+                // This first pass represents the mesh caster's existing atlas
+                // value. The Gaussian pass below must append with Load.
+                let _mesh_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("GS Unsorted Shadow Test Mesh Predepth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(mesh_depth),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("GS Unsorted Shadow Test Raster"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.draw_indirect(&indirect, 0);
+            }
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &depth,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(COPY_BYTES_PER_ROW),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            gpu.queue.submit([encoder.finish()]);
+
+            let slice = readback.slice(..);
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                sender.send(result).ok();
+            });
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("GS unsorted shadow GPU poll failed");
+            receiver
+                .recv()
+                .expect("GS unsorted shadow readback callback dropped")
+                .expect("GS unsorted shadow readback mapping failed");
+            let mapped = slice.get_mapped_range();
+            let result = f32::from_le_bytes(
+                mapped[..4]
+                    .try_into()
+                    .expect("one Depth32Float texel must contain four bytes"),
+            );
+            drop(mapped);
+            readback.unmap();
+            result
+        };
+
+        let visible = surface(0.01);
+        let near = splat(0.25, HALF_1_0);
+        let far = splat(0.75, HALF_1_0);
+        for (label, splats) in [
+            ("near then far", [near, far]),
+            ("far then near", [far, near]),
+        ] {
+            let actual = render_depth(label, &splats, &[visible, visible], 1.0);
+            assert!((actual - 0.25).abs() <= 1e-6, "{label}: {actual}");
+        }
+
+        let discarded_near = splat(0.20, HALF_0_01);
+        let passing_far = splat(0.60, HALF_1_0);
+        let discard_surface = surface(0.5);
+        for (label, splats, surfaces) in [
+            (
+                "discarded near then passing far",
+                [discarded_near, passing_far],
+                [discard_surface, visible],
+            ),
+            (
+                "passing far then discarded near",
+                [passing_far, discarded_near],
+                [visible, discard_surface],
+            ),
+        ] {
+            let actual = render_depth(label, &splats, &surfaces, 1.0);
+            assert!((actual - 0.60).abs() <= 1e-6, "{label}: {actual}");
+        }
+
+        let mesh_wins = render_depth("mesh wins", &[splat(0.70, HALF_1_0)], &[visible], 0.40);
+        assert!((mesh_wins - 0.40).abs() <= 1e-6, "mesh wins: {mesh_wins}");
+        let gaussian_wins =
+            render_depth("Gaussian wins", &[splat(0.20, HALF_1_0)], &[visible], 0.40);
+        assert!(
+            (gaussian_wins - 0.20).abs() <= 1e-6,
+            "Gaussian wins: {gaussian_wins}"
+        );
+
+        if let Some(error) = pollster::block_on(error_scope.pop()) {
+            panic!("GS unsorted shadow depth contract failed validation: {error}");
         }
     }
 }

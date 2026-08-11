@@ -89,6 +89,17 @@ struct GaussianSurfaceAttributes {
 };
 {$ endif $}
 
+{$ if GS_SHADOW_UNSORTED $}
+// Depth-tested alpha-cut shadow casting is order independent. Reuse the
+// indirect argument's instance counter as the compact-output allocator so a
+// shadow view needs neither key/index buffers nor a radix-sort dispatch.
+struct DrawIndirect {
+    vertex_count: u32,
+    instance_count: atomic<u32>,
+    first_vertex: u32,
+    first_instance: u32,
+};
+{$ else $}
 struct SortInfos {
     keys_size: atomic<u32>,
     max_workgroups: u32,
@@ -97,6 +108,7 @@ struct SortInfos {
     dispatch_y: u32,
     dispatch_z: u32,
 };
+{$ endif $}
 
 struct RenderSettings {
     gaussian_scaling: f32,
@@ -151,11 +163,15 @@ var<storage, read_write> surface_attributes: array<GaussianSurfaceAttributes>;
 {$ endif $}
 
 @group(2) @binding(0)
+{$ if GS_SHADOW_UNSORTED $}
+var<storage, read_write> draw_indirect: DrawIndirect;
+{$ else $}
 var<storage, read_write> sort_infos: SortInfos;
 @group(2) @binding(1)
 var<storage, read_write> sort_depths: array<u32>;
 @group(2) @binding(2)
 var<storage, read_write> sort_indices: array<u32>;
+{$ endif $}
 
 @group(3) @binding(0)
 var<uniform> render_settings: RenderSettings;
@@ -503,6 +519,12 @@ fn reveal_dot_identity_hash(position: vec3<f32>, physical_page_index: u32) -> f3
 }
 
 fn reserve_output_splat() -> u32 {
+    {$ if GS_SHADOW_UNSORTED $}
+    // The CPU-selected candidate count is bounded by workset capacity and
+    // projection only removes candidates. Completion of this compute pass is
+    // the storage-to-indirect synchronization point for the following draw.
+    return atomicAdd(&draw_indirect.instance_count, 1u);
+    {$ else $}
     // CPU page selection assigns at most `capacity` candidates to this
     // instance, and frustum culling can only reduce that count. A single
     // atomic add is therefore sufficient. Do not turn this into a CAS retry
@@ -512,6 +534,7 @@ fn reserve_output_splat() -> u32 {
         atomicAdd(&sort_infos.dispatch_x, 1u);
     }
     return output_index;
+    {$ endif $}
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -1223,6 +1246,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     surface_attributes[store_index] = surface;
     {$ endif $}
+    {$ if GS_SHADOW_UNSORTED $}
+    // Shadow raster pulls the compact splat and sidecar directly with
+    // instance_index. Depth32Float + LessEqual and the local alpha cut make
+    // the result independent of submission order.
+    {$ else $}
     {$ if GS_STANDARD_Z $}
     // Standard-Z shadow views sort their clamped [0, 1] raster depth. CSM
     // orthographic volumes may include valid points behind the constructed
@@ -1238,4 +1266,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     sort_depths[store_index] = bitcast<u32>(linear_view_depth);
     {$ endif $}
     sort_indices[store_index] = store_index;
+    {$ endif $}
 }
