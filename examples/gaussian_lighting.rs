@@ -1032,6 +1032,11 @@ mod performance_probe {
     const HEIGHT: u32 = 128;
     const ENV_CUBE_SIZE: u32 = 16;
     const EXPECTED_PMREM_MAX_MIP: u32 = 4;
+    const DIRECTIONAL_SHADOW_MAP_SIZE: u32 = 1024;
+    const DIRECTIONAL_SHADOW_CASCADE_COUNT: u32 = 3;
+    const SPOT_SHADOW_MAP_SIZE: u32 = 1024;
+    const POINT_SHADOW_MAP_SIZE: u32 = 512;
+    const EXPECTED_SHADOW_VIEW_COUNT: u32 = DIRECTIONAL_SHADOW_CASCADE_COUNT + 1 + 6;
     const COLD_FRAMES: usize = 15;
     const WARM_FRAMES: usize = 120;
     const MAX_WARMUP_FRAMES: usize = 240;
@@ -1232,6 +1237,14 @@ mod performance_probe {
             "camera_position_bits": Vec3::new(5.2, 3.35, 6.8).to_array().map(f32::to_bits),
             "camera_vertical_fov_bits": 48.0_f32.to_bits(),
             "camera_near_bits": 0.05_f32.to_bits(),
+            "directional_shadow_map_size": DIRECTIONAL_SHADOW_MAP_SIZE,
+            "directional_shadow_cascade_count": DIRECTIONAL_SHADOW_CASCADE_COUNT,
+            "spot_shadow_map_size": SPOT_SHADOW_MAP_SIZE,
+            "point_shadow_map_size": POINT_SHADOW_MAP_SIZE,
+            "shadow_view_count": EXPECTED_SHADOW_VIEW_COUNT,
+            "gaussian_shadow_alpha_cutoff_bits": GaussianNativeSurfaceSettings::max_density_plane()
+                .alpha_cutoff()
+                .to_bits(),
         });
         sha256_hex(
             &serde_json::to_vec(&contract)
@@ -1390,8 +1403,8 @@ mod performance_probe {
             Light::new_directional(Vec3::new(1.0, 0.86, 0.70), DIRECTIONAL_INTENSITY);
         directional.cast_shadows = false;
         if let Some(shadow) = directional.shadow.as_mut() {
-            shadow.map_size = 1024;
-            shadow.cascade_count = 3;
+            shadow.map_size = DIRECTIONAL_SHADOW_MAP_SIZE;
+            shadow.cascade_count = DIRECTIONAL_SHADOW_CASCADE_COUNT;
             shadow.max_shadow_distance = 24.0;
             shadow.normal_bias = 0.012;
         }
@@ -1405,7 +1418,7 @@ mod performance_probe {
             Light::new_spot(Vec3::new(0.22, 0.58, 1.0), SPOT_INTENSITY, 12.0, 0.28, 0.55);
         spot.cast_shadows = false;
         if let Some(shadow) = spot.shadow.as_mut() {
-            shadow.map_size = 1024;
+            shadow.map_size = SPOT_SHADOW_MAP_SIZE;
             shadow.normal_bias = 0.01;
         }
         let spot_light = scene.add_light(spot);
@@ -1417,7 +1430,7 @@ mod performance_probe {
         let mut point = Light::new_point(Vec3::new(1.0, 0.20, 0.055), POINT_INTENSITY, 8.0);
         point.cast_shadows = false;
         if let Some(shadow) = point.shadow.as_mut() {
-            shadow.map_size = 512;
+            shadow.map_size = POINT_SHADOW_MAP_SIZE;
             shadow.normal_bias = 0.01;
         }
         let point_light = scene.add_light(point);
