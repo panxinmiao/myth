@@ -1660,6 +1660,13 @@ impl<'a> FrameComposer<'a> {
         #[cfg(feature = "3dgs")]
         let gaussian_workset_commit = self.ctx.gaussian_splatting_pass.workset_commit_handle();
         #[cfg(feature = "3dgs")]
+        self.ctx
+            .gaussian_splatting_pass
+            .begin_shadow_projection_cache_frame(
+                self.ctx.persistent_buffer_registry,
+                self.ctx.resource_manager.frame_index(),
+            );
+        #[cfg(feature = "3dgs")]
         let gaussian_pick_sample = is_high_fidelity
             .then(|| {
                 self.ctx.gaussian_splatting_pass.begin_visual_pick_sample(
@@ -1724,12 +1731,16 @@ impl<'a> FrameComposer<'a> {
                 has_gpu_work.then(|| {
                     GaussianSplattingFeature::stage_snapshot(
                         &mut graph_ctx,
+                        self.ctx.shader_manager,
                         extract,
                         attempt.view(),
                         GlobalStateKey::new(
                             self.ctx.render_state.id,
                             self.ctx.extracted_scene.scene_id,
                         ),
+                        self.ctx
+                            .gaussian_splatting_pass
+                            .shadow_projection_cache_enabled(),
                     )
                 })
             } else {
@@ -1749,8 +1760,35 @@ impl<'a> FrameComposer<'a> {
                 .and_then(|(snapshot, ready)| {
                     self.ctx
                         .gaussian_splatting_pass
-                        .add_shadow_projection_to_graph(&mut graph_ctx, snapshot, ready)
+                        .add_shadow_projection_to_graph(
+                            &mut graph_ctx,
+                            snapshot,
+                            ready,
+                            self.ctx.persistent_buffer_registry,
+                            self.ctx.resource_manager.frame_index(),
+                        )
                 });
+        #[cfg(all(
+            feature = "3dgs",
+            feature = "rdg_bench_support",
+            not(target_arch = "wasm32")
+        ))]
+        let gaussian_shadow_atlas_readback = gaussian_shadow_projection
+            .filter(|projection| !projection.views.is_empty())
+            .and_then(|_| {
+                self.ctx
+                    .gaussian_shadow_raster_pass
+                    .begin_atlas_readback_sample(self.ctx.frame_time.frame_count)
+            });
+        #[cfg(feature = "3dgs")]
+        self.ctx
+            .gaussian_splatting_pass
+            .finish_shadow_projection_cache_frame(self.ctx.persistent_buffer_registry);
+        #[cfg(feature = "3dgs")]
+        let gaussian_shadow_cache_publication = self
+            .ctx
+            .gaussian_splatting_pass
+            .shadow_projection_cache_publication_handle();
         #[cfg(feature = "3dgs")]
         let gaussian_has_worksets = gaussian_snapshot
             .is_some_and(super::passes::gaussian_splatting::GaussianSnapshot::has_worksets);
@@ -2439,6 +2477,28 @@ impl<'a> FrameComposer<'a> {
             let ssgi_pmrem = env_dependency_pmrem;
 
             let mut diagnostic_shadow_submissions = None;
+            let shadow_atlas_extra_usage = {
+                #[cfg(all(
+                    feature = "3dgs",
+                    feature = "rdg_bench_support",
+                    not(target_arch = "wasm32")
+                ))]
+                {
+                    if gaussian_shadow_atlas_readback.is_some() {
+                        wgpu::TextureUsages::COPY_SRC
+                    } else {
+                        wgpu::TextureUsages::empty()
+                    }
+                }
+                #[cfg(not(all(
+                    feature = "3dgs",
+                    feature = "rdg_bench_support",
+                    not(target_arch = "wasm32")
+                )))]
+                {
+                    wgpu::TextureUsages::empty()
+                }
+            };
             let shadow_output = if let Some(snapshot) = shadow_snapshot {
                 let shadow_submissions = if selected_families
                     .intersects(GpuDrivenFamilyMask::SHADOW_2D | GpuDrivenFamilyMask::SHADOW_CUBE)
@@ -2489,9 +2549,12 @@ impl<'a> FrameComposer<'a> {
                 };
                 diagnostic_shadow_submissions = Some(shadow_submissions);
                 graph_ctx.with_group("Shadow", |c| {
-                    self.ctx
-                        .shadow_pass
-                        .add_to_graph(c, snapshot, Some(shadow_submissions))
+                    self.ctx.shadow_pass.add_to_graph(
+                        c,
+                        snapshot,
+                        Some(shadow_submissions),
+                        shadow_atlas_extra_usage,
+                    )
                 })
             } else {
                 crate::graph::passes::shadow::ShadowOutput {
@@ -2505,6 +2568,8 @@ impl<'a> FrameComposer<'a> {
                     c,
                     gaussian_shadow_projection,
                     shadow_output,
+                    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+                    gaussian_shadow_atlas_readback.as_ref(),
                 )
             });
 
@@ -3936,6 +4001,14 @@ impl<'a> FrameComposer<'a> {
             if let Some(sample) = gaussian_pick_sample {
                 sample.map_after_submit();
             }
+            #[cfg(all(
+                feature = "3dgs",
+                feature = "rdg_bench_support",
+                not(target_arch = "wasm32")
+            ))]
+            if let Some(sample) = gaussian_shadow_atlas_readback.as_ref() {
+                sample.map_after_submit();
+            }
             #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
             if let Some(sample) = gaussian_visible_sample.as_ref() {
                 sample.map_after_submit();
@@ -3965,6 +4038,11 @@ impl<'a> FrameComposer<'a> {
                 rdg_diagnostics.mark_post_submit_publication_failed(
                     RdgPostSubmitPublicationFailure::PersistentBufferStateDrift,
                 );
+            }
+            #[cfg(feature = "3dgs")]
+            if persistent_buffers_published.is_ok() {
+                gaussian_shadow_cache_publication
+                    .observe_submitted(self.ctx.persistent_buffer_registry);
             }
             if let Some(batch) = mipmap_batch {
                 let committed = graph.commit_submitted_mipmap_batch(batch);

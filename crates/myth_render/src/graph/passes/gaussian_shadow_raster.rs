@@ -8,9 +8,19 @@
 
 use smallvec::SmallVec;
 
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+use std::fmt;
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+use std::sync::Arc;
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+use parking_lot::Mutex;
+
 use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::{Tracked, binding_layout};
 use crate::graph::composer::GraphBuilderContext;
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+use crate::graph::core::graph::FrameOwnerId;
 use crate::graph::core::{ExecuteContext, PassNode, PrepareContext, TextureNodeId};
 use crate::graph::passes::gaussian_splatting::{
     GaussianShadowProjectionOutputs, GaussianShadowProjectionViewOutput,
@@ -22,6 +32,425 @@ use crate::pipeline::{
 };
 
 const SHADOW_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Opaque identity for one opt-in native Gaussian shadow-atlas readback.
+///
+/// This benchmark seam is deliberately native-only. The production renderer
+/// owns no recorder, staging Buffer, or atlas `COPY_SRC` usage until a caller
+/// explicitly requests a sample.
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GaussianShadowAtlasReadbackRequestId(u64);
+
+/// One tightly packed `Depth32Float` shadow atlas.
+///
+/// Layers are stored in increasing array-layer order, followed by rows from
+/// top to bottom. Every texel contributes exactly four bytes; WebGPU's
+/// transfer-row padding has already been removed.
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GaussianShadowAtlasDepthReadback {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub depth_bytes: Vec<u8>,
+}
+
+/// Submission-bound readback of the final mesh + Gaussian shadow atlases.
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GaussianShadowAtlasReadback {
+    pub submitted_frame: u64,
+    pub shadow_2d: Option<GaussianShadowAtlasDepthReadback>,
+    pub shadow_cube: Option<GaussianShadowAtlasDepthReadback>,
+}
+
+/// Failure to start or finish a native Gaussian shadow-atlas readback.
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GaussianShadowAtlasReadbackError {
+    NotInitialized,
+    Busy,
+    UnknownRequest,
+    MapFailed(String),
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+impl fmt::Display for GaussianShadowAtlasReadbackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInitialized => write!(f, "renderer is not initialized"),
+            Self::Busy => write!(f, "a Gaussian shadow-atlas readback is already pending"),
+            Self::UnknownRequest => {
+                write!(f, "Gaussian shadow-atlas readback request is not active")
+            }
+            Self::MapFailed(message) => {
+                write!(
+                    f,
+                    "Gaussian shadow-atlas readback mapping failed: {message}"
+                )
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+impl std::error::Error for GaussianShadowAtlasReadbackError {}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[derive(Clone, Copy, Debug)]
+struct GaussianShadowAtlasCopyLayout {
+    offset: u64,
+    width: u32,
+    height: u32,
+    layers: u32,
+    unpadded_bytes_per_row: u32,
+    padded_bytes_per_row: u32,
+    buffer_size: u64,
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+impl GaussianShadowAtlasCopyLayout {
+    fn new(desc: crate::graph::core::TextureDesc, offset: u64) -> Option<Self> {
+        if desc.format != SHADOW_DEPTH_FORMAT
+            || desc.dimension != wgpu::TextureDimension::D2
+            || desc.sample_count != 1
+            || desc.size.width == 0
+            || desc.size.height == 0
+            || desc.size.depth_or_array_layers == 0
+        {
+            return None;
+        }
+        let unpadded_bytes_per_row = desc.size.width.checked_mul(4)?;
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row
+            .checked_add(alignment - 1)?
+            .checked_div(alignment)?
+            .checked_mul(alignment)?;
+        let rows =
+            u64::from(desc.size.height).checked_mul(u64::from(desc.size.depth_or_array_layers))?;
+        let buffer_size = u64::from(padded_bytes_per_row).checked_mul(rows)?;
+        let _ = usize::try_from(buffer_size).ok()?;
+        Some(Self {
+            offset,
+            width: desc.size.width,
+            height: desc.size.height,
+            layers: desc.size.depth_or_array_layers,
+            unpadded_bytes_per_row,
+            padded_bytes_per_row,
+            buffer_size,
+        })
+    }
+
+    fn logical_size(self) -> Option<usize> {
+        usize::try_from(self.unpadded_bytes_per_row)
+            .ok()?
+            .checked_mul(usize::try_from(self.height).ok()?)?
+            .checked_mul(usize::try_from(self.layers).ok()?)
+    }
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[derive(Clone, Copy, Debug)]
+struct GaussianShadowAtlasCopyLayouts {
+    shadow_2d: Option<GaussianShadowAtlasCopyLayout>,
+    shadow_cube: Option<GaussianShadowAtlasCopyLayout>,
+    buffer_size: u64,
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+impl GaussianShadowAtlasCopyLayouts {
+    fn new(
+        shadow_2d: Option<crate::graph::core::TextureDesc>,
+        shadow_cube: Option<crate::graph::core::TextureDesc>,
+    ) -> Option<Self> {
+        let shadow_2d = shadow_2d.and_then(|desc| GaussianShadowAtlasCopyLayout::new(desc, 0));
+        let d2_size = shadow_2d.map_or(0, |layout| layout.buffer_size);
+        let shadow_cube =
+            shadow_cube.and_then(|desc| GaussianShadowAtlasCopyLayout::new(desc, d2_size));
+        let buffer_size =
+            d2_size.checked_add(shadow_cube.map_or(0, |layout| layout.buffer_size))?;
+        (buffer_size != 0).then_some(Self {
+            shadow_2d,
+            shadow_cube,
+            buffer_size,
+        })
+    }
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+struct GaussianShadowAtlasReadbackTransfer {
+    buffer: wgpu::Buffer,
+    layouts: GaussianShadowAtlasCopyLayouts,
+    encoded: bool,
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+enum GaussianShadowAtlasReadbackState {
+    Idle,
+    Pending(GaussianShadowAtlasReadbackRequestId),
+    InGraph(GaussianShadowAtlasReadbackRequestId),
+    Mapping(GaussianShadowAtlasReadbackRequestId),
+    Ready(
+        GaussianShadowAtlasReadbackRequestId,
+        Result<GaussianShadowAtlasReadback, GaussianShadowAtlasReadbackError>,
+    ),
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+struct GaussianShadowAtlasReadbackQueue {
+    next_id: u64,
+    state: Arc<Mutex<GaussianShadowAtlasReadbackState>>,
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+impl Default for GaussianShadowAtlasReadbackQueue {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            state: Arc::new(Mutex::new(GaussianShadowAtlasReadbackState::Idle)),
+        }
+    }
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+impl GaussianShadowAtlasReadbackQueue {
+    fn request(
+        &mut self,
+    ) -> Result<GaussianShadowAtlasReadbackRequestId, GaussianShadowAtlasReadbackError> {
+        let mut state = self.state.lock();
+        if !matches!(*state, GaussianShadowAtlasReadbackState::Idle) {
+            return Err(GaussianShadowAtlasReadbackError::Busy);
+        }
+        let id = GaussianShadowAtlasReadbackRequestId(self.next_id);
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        *state = GaussianShadowAtlasReadbackState::Pending(id);
+        Ok(id)
+    }
+
+    fn begin_sample(&self, submitted_frame: u64) -> Option<GaussianShadowAtlasReadbackSample> {
+        let mut state = self.state.lock();
+        let GaussianShadowAtlasReadbackState::Pending(id) = *state else {
+            return None;
+        };
+        *state = GaussianShadowAtlasReadbackState::InGraph(id);
+        drop(state);
+        Some(GaussianShadowAtlasReadbackSample {
+            inner: Arc::new(GaussianShadowAtlasReadbackSampleInner {
+                state: Arc::clone(&self.state),
+                id,
+                submitted_frame,
+                transfer: Mutex::new(None),
+            }),
+        })
+    }
+
+    fn try_take(
+        &self,
+        request: GaussianShadowAtlasReadbackRequestId,
+    ) -> Result<Option<GaussianShadowAtlasReadback>, GaussianShadowAtlasReadbackError> {
+        let mut state = self.state.lock();
+        let matches_active = match &*state {
+            GaussianShadowAtlasReadbackState::Pending(id)
+            | GaussianShadowAtlasReadbackState::InGraph(id)
+            | GaussianShadowAtlasReadbackState::Mapping(id) => *id == request,
+            GaussianShadowAtlasReadbackState::Ready(id, _) => *id == request,
+            GaussianShadowAtlasReadbackState::Idle => false,
+        };
+        if !matches_active {
+            return Err(GaussianShadowAtlasReadbackError::UnknownRequest);
+        }
+        if !matches!(*state, GaussianShadowAtlasReadbackState::Ready(_, _)) {
+            return Ok(None);
+        }
+        let GaussianShadowAtlasReadbackState::Ready(_, result) =
+            std::mem::replace(&mut *state, GaussianShadowAtlasReadbackState::Idle)
+        else {
+            unreachable!();
+        };
+        result.map(Some)
+    }
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+struct GaussianShadowAtlasReadbackSampleInner {
+    state: Arc<Mutex<GaussianShadowAtlasReadbackState>>,
+    id: GaussianShadowAtlasReadbackRequestId,
+    submitted_frame: u64,
+    transfer: Mutex<Option<GaussianShadowAtlasReadbackTransfer>>,
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+impl Drop for GaussianShadowAtlasReadbackSampleInner {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        if matches!(
+            *state,
+            GaussianShadowAtlasReadbackState::InGraph(id) if id == self.id
+        ) {
+            *state = GaussianShadowAtlasReadbackState::Pending(self.id);
+        }
+    }
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub(crate) struct GaussianShadowAtlasReadbackSample {
+    inner: Arc<GaussianShadowAtlasReadbackSampleInner>,
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+impl GaussianShadowAtlasReadbackSample {
+    fn prepare(&self, device: &wgpu::Device, layouts: GaussianShadowAtlasCopyLayouts) {
+        let mut transfer = self.inner.transfer.lock();
+        assert!(
+            transfer.is_none(),
+            "Gaussian shadow-atlas readback was prepared twice"
+        );
+        *transfer = Some(GaussianShadowAtlasReadbackTransfer {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Gaussian Shadow Atlas Readback"),
+                size: layouts.buffer_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            layouts,
+            encoded: false,
+        });
+    }
+
+    fn encode(
+        &self,
+        ctx: &ExecuteContext,
+        encoder: &mut wgpu::CommandEncoder,
+        shadow_2d: Option<TextureNodeId>,
+        shadow_cube: Option<TextureNodeId>,
+    ) {
+        let mut transfer = self.inner.transfer.lock();
+        let transfer = transfer
+            .as_mut()
+            .expect("Gaussian shadow-atlas readback missing after prepare");
+        for (atlas, layout) in [
+            (shadow_2d, transfer.layouts.shadow_2d),
+            (shadow_cube, transfer.layouts.shadow_cube),
+        ] {
+            let (Some(atlas), Some(layout)) = (atlas, layout) else {
+                continue;
+            };
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: ctx.get_texture(atlas),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &transfer.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: layout.offset,
+                        bytes_per_row: Some(layout.padded_bytes_per_row),
+                        rows_per_image: Some(layout.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: layout.width,
+                    height: layout.height,
+                    depth_or_array_layers: layout.layers,
+                },
+            );
+        }
+        transfer.encoded = true;
+    }
+
+    pub(crate) fn map_after_submit(&self) {
+        let Some(transfer) = self.inner.transfer.lock().take() else {
+            self.restore_pending_after_unencoded_submission();
+            return;
+        };
+        if !transfer.encoded {
+            self.restore_pending_after_unencoded_submission();
+            return;
+        }
+        {
+            let mut state = self.inner.state.lock();
+            if !matches!(
+                *state,
+                GaussianShadowAtlasReadbackState::InGraph(id) if id == self.inner.id
+            ) {
+                return;
+            }
+            *state = GaussianShadowAtlasReadbackState::Mapping(self.inner.id);
+        }
+        let state = Arc::clone(&self.inner.state);
+        let id = self.inner.id;
+        let submitted_frame = self.inner.submitted_frame;
+        let readback = transfer.buffer.clone();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let result = result
+                .map_err(|error| GaussianShadowAtlasReadbackError::MapFailed(error.to_string()))
+                .map(|()| extract_shadow_atlas_readback(&transfer, submitted_frame));
+            if result.is_ok() {
+                transfer.buffer.unmap();
+            }
+            let mut state = state.lock();
+            if matches!(*state, GaussianShadowAtlasReadbackState::Mapping(active) if active == id) {
+                *state = GaussianShadowAtlasReadbackState::Ready(id, result);
+            }
+        });
+    }
+
+    fn restore_pending_after_unencoded_submission(&self) {
+        let mut state = self.inner.state.lock();
+        if matches!(
+            *state,
+            GaussianShadowAtlasReadbackState::InGraph(id) if id == self.inner.id
+        ) {
+            *state = GaussianShadowAtlasReadbackState::Pending(self.inner.id);
+        }
+    }
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+fn extract_shadow_atlas_readback(
+    transfer: &GaussianShadowAtlasReadbackTransfer,
+    submitted_frame: u64,
+) -> GaussianShadowAtlasReadback {
+    let mapped = transfer.buffer.slice(..).get_mapped_range();
+    let extract = |layout: GaussianShadowAtlasCopyLayout| {
+        let mut depth_bytes = Vec::with_capacity(
+            layout
+                .logical_size()
+                .expect("validated Gaussian shadow-atlas dimensions fit usize"),
+        );
+        for layer in 0..layout.layers {
+            let layer_offset = u64::from(layer)
+                * u64::from(layout.height)
+                * u64::from(layout.padded_bytes_per_row);
+            for row in 0..layout.height {
+                let start = layout.offset
+                    + layer_offset
+                    + u64::from(row) * u64::from(layout.padded_bytes_per_row);
+                let start = usize::try_from(start)
+                    .expect("validated Gaussian shadow-atlas offset fits usize");
+                let end = start + layout.unpadded_bytes_per_row as usize;
+                depth_bytes.extend_from_slice(&mapped[start..end]);
+            }
+        }
+        GaussianShadowAtlasDepthReadback {
+            width: layout.width,
+            height: layout.height,
+            layers: layout.layers,
+            depth_bytes,
+        }
+    };
+    let output = GaussianShadowAtlasReadback {
+        submitted_frame,
+        shadow_2d: transfer.layouts.shadow_2d.map(extract),
+        shadow_cube: transfer.layouts.shadow_cube.map(extract),
+    };
+    drop(mapped);
+    output
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GaussianShadowRasterPipelineKey {
@@ -126,12 +555,44 @@ impl GaussianShadowRasterResources {
 pub struct GaussianShadowRasterFeature {
     d2: GaussianShadowRasterResources,
     cube: GaussianShadowRasterResources,
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    atlas_readback: Option<GaussianShadowAtlasReadbackQueue>,
 }
 
 impl GaussianShadowRasterFeature {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    pub(crate) fn request_atlas_readback(
+        &mut self,
+    ) -> Result<GaussianShadowAtlasReadbackRequestId, GaussianShadowAtlasReadbackError> {
+        self.atlas_readback
+            .get_or_insert_with(GaussianShadowAtlasReadbackQueue::default)
+            .request()
+    }
+
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    pub(crate) fn try_take_atlas_readback(
+        &self,
+        request: GaussianShadowAtlasReadbackRequestId,
+    ) -> Result<Option<GaussianShadowAtlasReadback>, GaussianShadowAtlasReadbackError> {
+        self.atlas_readback.as_ref().map_or_else(
+            || Err(GaussianShadowAtlasReadbackError::UnknownRequest),
+            |queue| queue.try_take(request),
+        )
+    }
+
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    pub(crate) fn begin_atlas_readback_sample(
+        &self,
+        submitted_frame: u64,
+    ) -> Option<GaussianShadowAtlasReadbackSample> {
+        self.atlas_readback
+            .as_ref()
+            .and_then(|queue| queue.begin_sample(submitted_frame))
     }
 
     /// Register zero, one, or two in-place atlas raster passes.
@@ -145,6 +606,9 @@ impl GaussianShadowRasterFeature {
         ctx: &mut GraphBuilderContext<'a, '_>,
         projection: Option<GaussianShadowProjectionOutputs<'a>>,
         shadows: ShadowOutput,
+        #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))] readback: Option<
+            &GaussianShadowAtlasReadbackSample,
+        >,
     ) -> ShadowOutput {
         let Some(projection) = projection else {
             return shadows;
@@ -157,11 +621,87 @@ impl GaussianShadowRasterFeature {
             shadow_2d,
             shadow_cube,
         } = shadows;
-        let Self { d2, cube } = self;
-        ShadowOutput {
+        let Self {
+            d2,
+            cube,
+            #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+                atlas_readback: _,
+        } = self;
+        let shadows = ShadowOutput {
             shadow_2d: add_family_to_graph(d2, ctx, projection.views, shadow_2d, false),
             shadow_cube: add_family_to_graph(cube, ctx, projection.views, shadow_cube, true),
+        };
+        #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+        if let Some(readback) = readback {
+            add_atlas_readback_to_graph(ctx, &shadows, readback);
         }
+        shadows
+    }
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+fn add_atlas_readback_to_graph<'a>(
+    ctx: &mut GraphBuilderContext<'a, '_>,
+    shadows: &ShadowOutput,
+    sample: &GaussianShadowAtlasReadbackSample,
+) {
+    let shadow_2d_desc = shadows.shadow_2d.map(|atlas| ctx.graph.texture_desc(atlas));
+    let shadow_cube_desc = shadows
+        .shadow_cube
+        .map(|atlas| ctx.graph.texture_desc(atlas));
+    for desc in [shadow_2d_desc, shadow_cube_desc].into_iter().flatten() {
+        assert!(
+            desc.usage.contains(wgpu::TextureUsages::COPY_SRC),
+            "requested Gaussian shadow-atlas readback is missing COPY_SRC usage"
+        );
+    }
+    let Some(layouts) = GaussianShadowAtlasCopyLayouts::new(shadow_2d_desc, shadow_cube_desc)
+    else {
+        return;
+    };
+    let sample = ctx.graph.stage_owned_shared_state(sample.clone());
+    ctx.graph.add_pass("GS_Shadow_Atlas_Readback", |builder| {
+        if let Some(atlas) = shadows.shadow_2d {
+            builder.read_texture(atlas);
+        }
+        if let Some(atlas) = shadows.shadow_cube {
+            builder.read_texture(atlas);
+        }
+        builder.mark_side_effect();
+        (
+            GaussianShadowAtlasReadbackPassNode {
+                sample,
+                shadow_2d: shadows.shadow_2d,
+                shadow_cube: shadows.shadow_cube,
+                layouts,
+            },
+            (),
+        )
+    });
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+struct GaussianShadowAtlasReadbackPassNode {
+    sample: FrameOwnerId<GaussianShadowAtlasReadbackSample>,
+    shadow_2d: Option<TextureNodeId>,
+    shadow_cube: Option<TextureNodeId>,
+    layouts: GaussianShadowAtlasCopyLayouts,
+}
+
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+impl PassNode<'_> for GaussianShadowAtlasReadbackPassNode {
+    fn prepare(&mut self, ctx: &mut PrepareContext<'_>) {
+        ctx.resolve_owned_shared_state(self.sample)
+            .prepare(ctx.device, self.layouts);
+    }
+
+    fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        ctx.resolve_owned_shared_state(self.sample).encode(
+            ctx,
+            encoder,
+            self.shadow_2d,
+            self.shadow_cube,
+        );
     }
 }
 
@@ -399,6 +939,57 @@ mod tests {
         )
     }
 
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    #[test]
+    fn shadow_atlas_readback_is_lazy_and_retries_abandoned_or_unencoded_attempts() {
+        let feature = GaussianShadowRasterFeature::new();
+        assert!(
+            feature.atlas_readback.is_none(),
+            "idle production features must not allocate a benchmark recorder"
+        );
+
+        let mut queue = GaussianShadowAtlasReadbackQueue::default();
+        let request = queue.request().expect("first request must succeed");
+        assert_eq!(queue.request(), Err(GaussianShadowAtlasReadbackError::Busy));
+
+        let abandoned = queue.begin_sample(10).expect("pending sample missing");
+        drop(abandoned);
+        assert_eq!(queue.try_take(request), Ok(None));
+
+        let dpe_empty = queue
+            .begin_sample(11)
+            .expect("abandoned sample did not return to pending");
+        dpe_empty.map_after_submit();
+        drop(dpe_empty);
+        assert_eq!(queue.try_take(request), Ok(None));
+        assert!(
+            queue.begin_sample(12).is_some(),
+            "an unencoded submitted attempt must retry instead of publishing stale bytes"
+        );
+    }
+
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    #[test]
+    fn shadow_atlas_copy_layout_combines_dynamic_layers_without_logical_padding() {
+        let mut d2 = shadow_texture_desc(3);
+        d2.size.width = 65;
+        d2.size.height = 7;
+        let mut cube = shadow_texture_desc(12);
+        cube.size.width = 33;
+        cube.size.height = 5;
+        let layouts = GaussianShadowAtlasCopyLayouts::new(Some(d2), Some(cube)).unwrap();
+        let d2 = layouts.shadow_2d.unwrap();
+        let cube = layouts.shadow_cube.unwrap();
+        assert_eq!(d2.unpadded_bytes_per_row, 260);
+        assert_eq!(d2.padded_bytes_per_row, 512);
+        assert_eq!(d2.logical_size(), Some(65 * 7 * 3 * 4));
+        assert_eq!(cube.offset, d2.buffer_size);
+        assert_eq!(cube.unpadded_bytes_per_row, 132);
+        assert_eq!(cube.padded_bytes_per_row, 256);
+        assert_eq!(cube.logical_size(), Some(33 * 5 * 12 * 4));
+        assert_eq!(layouts.buffer_size, d2.buffer_size + cube.buffer_size);
+    }
+
     fn test_projection_view(
         buffers: TestProjectionBuffers,
         family_index: u32,
@@ -512,6 +1103,8 @@ mod tests {
                     shadow_2d: Some(d2_atlas),
                     shadow_cube: Some(cube_atlas),
                 },
+                #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+                None,
             )
         };
         graph.add_pass("Shadow_Consumer", |builder| {
@@ -612,6 +1205,8 @@ mod tests {
                         shadow_2d: Some(atlas),
                         shadow_cube: None,
                     },
+                    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+                    None,
                 )
             };
             assert_eq!(output.shadow_2d, Some(atlas));
@@ -669,6 +1264,8 @@ mod tests {
                     shadow_2d: None,
                     shadow_cube: None,
                 },
+                #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+                None,
             )
         };
         assert!(output.shadow_2d.is_none() && output.shadow_cube.is_none());

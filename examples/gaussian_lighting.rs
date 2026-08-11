@@ -1015,19 +1015,30 @@ mod performance_probe {
     use std::fs::{self, OpenOptions};
     use std::io::{BufWriter, Write};
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Map, Value, json};
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use myth::resources::{ImageDimension, PixelFormat};
+    use myth::resources::gaussian_splat::GaussianSurfaceAttributes;
+    use myth::resources::{ImageDimension, PixelFormat, Splat2D};
 
     const ENABLE_ENV: &str = "MYTH_GAUSSIAN_LIGHTING_PERF";
     const MODE_ENV: &str = "MYTH_GAUSSIAN_LIGHTING_PERF_MODE";
     const TRACE_ENV: &str = "MYTH_GAUSSIAN_LIGHTING_PERF_TRACE";
     const RUN_ENV: &str = "MYTH_GAUSSIAN_LIGHTING_PERF_RUN";
     const BUDGET_ENV: &str = "MYTH_GAUSSIAN_LIGHTING_PERF_BUDGET";
+    const P2_CASE_ENV: &str = "MYTH_GAUSSIAN_SHADOW_CACHE_PERF_CASE";
+    const SHADOW_CACHE_ENABLE_ENV: &str = "MYTH_GAUSSIAN_SHADOW_PROJECTION_CACHE";
+    const P2_PROTOCOL: &str = "p2-shadow-projection-cache-v1";
+    const P2_TELEMETRY_CONTRACT_SHA256: &str =
+        "AD10BBC3F04F499545896601C8B4D586AE74584A680EB1AD85B3C1ABF73D4115";
+    const P2_CACHE_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+    const P2_PAYLOAD_BYTES_PER_VIEW: u64 = 1_008_784;
+    const P2_DIRTY_FRAMES: usize = 60;
+    const P2_DEPTH_CHECKPOINTS: [usize; 6] = [1, 8, 16, 32, 48, 60];
+    const P2_DRAW_INDIRECT_ABI_BYTES: usize = 16;
     const WIDTH: u32 = 128;
     const HEIGHT: u32 = 128;
     const ENV_CUBE_SIZE: u32 = 16;
@@ -1080,6 +1091,74 @@ mod performance_probe {
         &["Shadow_VP_Buffer", "Shadow_2D_Array", "Shadow_Cube_Array"];
     const GAUSSIAN_SHADOW_OUTPUT_RESOURCES: &[&str] = &["Shadow_2D_With_GS", "Shadow_Cube_With_GS"];
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum P2CacheProbeCase {
+        OffStatic,
+        OnStatic,
+        OnSpotDirty,
+        OffFormal,
+        OnFormal,
+    }
+
+    impl P2CacheProbeCase {
+        const fn name(self) -> &'static str {
+            match self {
+                Self::OffStatic => "off-static",
+                Self::OnStatic => "on-static",
+                Self::OnSpotDirty => "on-spot-dirty",
+                Self::OffFormal => "off-formal",
+                Self::OnFormal => "on-formal",
+            }
+        }
+
+        const fn cache_enabled(self) -> bool {
+            !matches!(self, Self::OffStatic | Self::OffFormal)
+        }
+
+        const fn formal(self) -> bool {
+            matches!(self, Self::OffFormal | Self::OnFormal)
+        }
+
+        const fn captures_warm(self) -> bool {
+            self.formal() || matches!(self, Self::OffStatic | Self::OnStatic)
+        }
+
+        const fn captures_dirty(self) -> bool {
+            self.formal() || matches!(self, Self::OnSpotDirty)
+        }
+
+        const fn variant(self) -> &'static str {
+            if self.cache_enabled() {
+                "after"
+            } else {
+                "before"
+            }
+        }
+
+        const fn measured_phase(self) -> &'static str {
+            assert!(
+                !self.formal(),
+                "formal P2 cases contain both measured phases"
+            );
+            if matches!(self, Self::OnSpotDirty) {
+                "dirty"
+            } else {
+                "warm"
+            }
+        }
+
+        fn parse(value: &str) -> Option<Self> {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "off-static" => Some(Self::OffStatic),
+                "on-static" => Some(Self::OnStatic),
+                "on-spot-dirty" => Some(Self::OnSpotDirty),
+                "off-formal" => Some(Self::OffFormal),
+                "on-formal" => Some(Self::OnFormal),
+                _ => None,
+            }
+        }
+    }
+
     struct GpuSample {
         renderer_frame: u64,
         total_ns: u64,
@@ -1094,8 +1173,14 @@ mod performance_probe {
         requested_units: u64,
         requested_upload_bytes: u64,
         workset_count: u64,
+        reference_splats: u64,
         candidate_splats: u64,
+        preserve_selected_splats: u64,
+        refilled_splats: u64,
         selected_splats: u64,
+        capacity_splats: u64,
+        radix_sort_padding_splats: u64,
+        dropped_splats: u64,
         visible_splats: u64,
     }
 
@@ -1116,6 +1201,56 @@ mod performance_probe {
             "1" | "true" | "yes" | "on" => true,
             "" | "0" | "false" | "no" | "off" => false,
             _ => panic!("{ENABLE_ENV} must be a boolean; got {value:?}"),
+        }
+    }
+
+    fn p2_case_from_arguments(
+        arguments: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Option<P2CacheProbeCase> {
+        let mut arguments = arguments.into_iter();
+        while let Some(argument) = arguments.next() {
+            let argument = argument.as_ref();
+            if let Some(value) = argument.strip_prefix("--shadow-cache-case=") {
+                return Some(P2CacheProbeCase::parse(value).unwrap_or_else(|| {
+                    panic!(
+                        "--shadow-cache-case must be off-static, on-static, on-spot-dirty, off-formal, or on-formal; got {value:?}"
+                    )
+                }));
+            }
+            if argument == "--shadow-cache-case" {
+                let value = arguments
+                    .next()
+                    .unwrap_or_else(|| panic!("--shadow-cache-case requires a value"));
+                let value = value.as_ref();
+                return Some(P2CacheProbeCase::parse(value).unwrap_or_else(|| {
+                    panic!(
+                        "--shadow-cache-case must be off-static, on-static, on-spot-dirty, off-formal, or on-formal; got {value:?}"
+                    )
+                }));
+            }
+        }
+        None
+    }
+
+    pub(super) fn selected_p2_case() -> Option<P2CacheProbeCase> {
+        if let Some(value) = std::env::var_os(P2_CASE_ENV) {
+            let value = value.to_string_lossy();
+            return Some(P2CacheProbeCase::parse(&value).unwrap_or_else(|| {
+                panic!(
+                    "{P2_CASE_ENV} must be off-static, on-static, on-spot-dirty, off-formal, or on-formal; got {value:?}"
+                )
+            }));
+        }
+        p2_case_from_arguments(std::env::args())
+    }
+
+    fn configure_shadow_cache_for_probe(enabled: bool) {
+        // The headless performance path calls this before constructing Engine,
+        // wgpu, or any worker thread. Rust 2024 marks process-environment
+        // mutation unsafe because concurrent readers would race; that cannot
+        // happen at this pre-initialization seam.
+        unsafe {
+            std::env::set_var(SHADOW_CACHE_ENABLE_ENV, if enabled { "1" } else { "0" });
         }
     }
 
@@ -1245,6 +1380,128 @@ mod performance_probe {
         )
     }
 
+    fn p2_dirty_spot_position(index: usize) -> Vec3 {
+        assert!(
+            (1..=P2_DIRTY_FRAMES).contains(&index),
+            "P2 dirty spot index must be in 1..={P2_DIRTY_FRAMES}"
+        );
+        SPOT_HOME + Vec3::new(index as f32 / 256.0, 0.0, 0.0)
+    }
+
+    fn p2_dirty_spot_transform_bits(index: usize) -> Value {
+        let mut transform = Transform::new();
+        transform.set_position(p2_dirty_spot_position(index));
+        transform.look_at(LIGHT_TARGET, Vec3::Y);
+        transform.update_local_matrix();
+        json!({
+            "position": transform.position.to_array().map(f32::to_bits),
+            "rotation": transform.rotation.to_array().map(f32::to_bits),
+            "local_matrix": glam::Mat4::from(*transform.local_matrix())
+                .to_cols_array()
+                .map(f32::to_bits),
+        })
+    }
+
+    fn p2_fixture_config_sha256() -> String {
+        let dirty_spot_position_bits = (1..=P2_DIRTY_FRAMES)
+            .map(|index| p2_dirty_spot_position(index).to_array().map(f32::to_bits))
+            .collect::<Vec<_>>();
+        let dirty_spot_transform_bits = (1..=P2_DIRTY_FRAMES)
+            .map(p2_dirty_spot_transform_bits)
+            .collect::<Vec<_>>();
+        let fixture_splats =
+            TORUS_U_SEGMENTS * TORUS_V_SEGMENTS + CORE_SAMPLES + SATELLITE_SAMPLES * 2;
+        let calculated_payload_bytes = u64::from(fixture_splats)
+            * (std::mem::size_of::<Splat2D>() + std::mem::size_of::<GaussianSurfaceAttributes>())
+                as u64
+            + P2_DRAW_INDIRECT_ABI_BYTES as u64;
+        assert_eq!(
+            calculated_payload_bytes, P2_PAYLOAD_BYTES_PER_VIEW,
+            "P2 projected-output ABI changed without a protocol revision"
+        );
+        let contract = json!({
+            "version": 1,
+            "base_fixture_config_sha256": fixture_config_sha256(),
+            "protocol": P2_PROTOCOL,
+            "cache_budget_bytes": P2_CACHE_BUDGET_BYTES,
+            "payload_bytes_per_view": P2_PAYLOAD_BYTES_PER_VIEW,
+            "cold_frames": COLD_FRAMES,
+            "static_warm_frames": WARM_FRAMES,
+            "dirty_frames": P2_DIRTY_FRAMES,
+            "max_warmup_frames": MAX_WARMUP_FRAMES,
+            "required_settled_frames": REQUIRED_SETTLED_FRAMES,
+            "dirty_spot_position_bits": dirty_spot_position_bits,
+            "dirty_spot_transform_bits": dirty_spot_transform_bits,
+            "dirty_spot_look_at_bits": LIGHT_TARGET.to_array().map(f32::to_bits),
+            "depth_contract": {
+                "format": "Depth32Float",
+                "digest_domain": "myth-gaussian-shadow-logical-depth32-v1\\0",
+                "atlas_kind_encoding": "u64-le byte length + ASCII kind + u32-le width/height/layers + tightly-packed layer-major row-major bytes",
+                "checkpoint_indices": P2_DEPTH_CHECKPOINTS,
+                "d2_logical_layers": DIRECTIONAL_SHADOW_CASCADE_COUNT + 1,
+                "cube_logical_layers": 6,
+            },
+            "point_eviction_schedule": [
+                { "cast_shadows": false, "event": "point_removed" },
+                { "cast_shadows": false, "event": "point_removed_settled" },
+                { "cast_shadows": true, "event": "point_restored" },
+                { "cast_shadows": true, "event": "point_restored_settled" },
+            ],
+            "projected_output_abi_bytes": {
+                "splat_2d": std::mem::size_of::<Splat2D>(),
+                "surface_attributes": std::mem::size_of::<GaussianSurfaceAttributes>(),
+                "draw_indirect": P2_DRAW_INDIRECT_ABI_BYTES,
+                "per_view": calculated_payload_bytes,
+            },
+            "shadow_view_count": EXPECTED_SHADOW_VIEW_COUNT,
+            "directional_shadow_map_size": DIRECTIONAL_SHADOW_MAP_SIZE,
+            "directional_shadow_cascade_count": DIRECTIONAL_SHADOW_CASCADE_COUNT,
+            "spot_shadow_map_size": SPOT_SHADOW_MAP_SIZE,
+            "point_shadow_map_size": POINT_SHADOW_MAP_SIZE,
+        });
+        sha256_hex(
+            &serde_json::to_vec(&contract)
+                .expect("P2 fixture configuration must serialize deterministically"),
+        )
+    }
+
+    fn p2_case_config_sha256(case: P2CacheProbeCase, fixture_sha256: &str) -> String {
+        let contract = json!({
+            "version": 1,
+            "fixture_config_sha256": fixture_sha256,
+            "probe_case": case.name(),
+            "cache_enabled": case.cache_enabled(),
+            "warm_frames": if case.captures_warm() { WARM_FRAMES } else { 0 },
+            "dirty_frames": if case.captures_dirty() { P2_DIRTY_FRAMES } else { 0 },
+        });
+        sha256_hex(
+            &serde_json::to_vec(&contract)
+                .expect("P2 case configuration must serialize deterministically"),
+        )
+    }
+
+    fn p2_comparison_config_sha256(case: P2CacheProbeCase, fixture_sha256: &str) -> String {
+        let schedule = if case.formal() {
+            "static+spot-dirty"
+        } else if matches!(case, P2CacheProbeCase::OnSpotDirty) {
+            "spot-dirty"
+        } else {
+            "static"
+        };
+        let contract = json!({
+            "version": 1,
+            "fixture_config_sha256": fixture_sha256,
+            "mode": "6",
+            "schedule": schedule,
+            "warm_frames": if case.captures_warm() { WARM_FRAMES } else { 0 },
+            "dirty_frames": if case.captures_dirty() { P2_DIRTY_FRAMES } else { 0 },
+        });
+        sha256_hex(
+            &serde_json::to_vec(&contract)
+                .expect("P2 comparison configuration must serialize deterministically"),
+        )
+    }
+
     fn case_config_sha256(fixture_config_sha256: &str, mode: LightingMode) -> String {
         let state = LightingState::for_mode(mode);
         let contract = json!({
@@ -1328,7 +1585,15 @@ mod performance_probe {
         )
     }
 
-    fn setup(mode: LightingMode) -> myth::Result<Engine> {
+    struct PerformanceFixture {
+        engine: Engine,
+        nodes: LightingNodes,
+    }
+
+    fn setup_fixture(
+        mode: LightingMode,
+        shadow_projection_cache_enabled: bool,
+    ) -> myth::Result<PerformanceFixture> {
         let mut settings = RendererSettings {
             path: RenderPath::HighFidelity,
             vsync: false,
@@ -1336,6 +1601,16 @@ mod performance_probe {
         };
         settings.gaussian_workset.visible_stats_sample_interval = 1;
         let mut engine = Engine::new(RendererInitConfig::default(), settings);
+        if engine.renderer.gaussian_shadow_projection_cache_enabled()
+            != shadow_projection_cache_enabled
+        {
+            return Err(myth::errors::Error::General(format!(
+                "{SHADOW_CACHE_ENABLE_ENV} was not captured at Engine construction"
+            )));
+        }
+        engine
+            .renderer
+            .set_gaussian_shadow_projection_cache_enabled(shadow_projection_cache_enabled);
         pollster::block_on(engine.init_headless(WIDTH, HEIGHT, None))?;
         let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
 
@@ -1436,19 +1711,20 @@ mod performance_probe {
             .look_at(LIGHT_TARGET);
         scene.active_camera = Some(camera);
 
-        apply_lighting_mode(
-            scene,
-            mode,
-            LightingNodes {
-                gaussian,
-                floor,
-                occluder,
-                directional_light,
-                spot_light,
-                point_light,
-            },
-        );
-        Ok(engine)
+        let nodes = LightingNodes {
+            gaussian,
+            floor,
+            occluder,
+            directional_light,
+            spot_light,
+            point_light,
+        };
+        apply_lighting_mode(scene, mode, nodes);
+        Ok(PerformanceFixture { engine, nodes })
+    }
+
+    fn setup(mode: LightingMode) -> myth::Result<Engine> {
+        Ok(setup_fixture(mode, false)?.engine)
     }
 
     fn render_frame(engine: &mut Engine) -> myth::Result<u64> {
@@ -1504,7 +1780,11 @@ mod performance_probe {
         Ok(())
     }
 
-    fn telemetry(engine: &Engine, mode: LightingMode, renderer_frame: u64) -> myth::Result<Value> {
+    fn telemetry_with_resource_validator(
+        engine: &Engine,
+        renderer_frame: u64,
+        validate_resources: impl FnOnce(&[&str]) -> myth::Result<()>,
+    ) -> myth::Result<Value> {
         let residency = engine.renderer.gaussian_residency_stats().ok_or_else(|| {
             myth::errors::Error::General("Gaussian residency telemetry unavailable".into())
         })?;
@@ -1583,7 +1863,7 @@ mod performance_probe {
         let resource_names = engine.renderer.latest_rdg_resource_names().ok_or_else(|| {
             myth::errors::Error::General("latest RDG resource snapshot unavailable".into())
         })?;
-        validate_resource_contract(mode, &resource_names)?;
+        validate_resources(&resource_names)?;
         let mut resource_hasher = Sha256::new();
         resource_hasher.update(b"myth-rdg-resource-labels-v1\0");
         for name in &resource_names {
@@ -1638,6 +1918,291 @@ mod performance_probe {
         }))
     }
 
+    fn telemetry(engine: &Engine, mode: LightingMode, renderer_frame: u64) -> myth::Result<Value> {
+        telemetry_with_resource_validator(engine, renderer_frame, |resource_names| {
+            validate_resource_contract(mode, resource_names)
+        })
+    }
+
+    fn validate_p2_cache_stats(
+        case: P2CacheProbeCase,
+        phase: &str,
+        stats: &myth::renderer::GaussianShadowProjectionCacheStats,
+        renderer_frame: u64,
+    ) -> myth::Result<()> {
+        let fail = |reason: &str| {
+            myth::errors::Error::General(format!(
+                "P2 {} {phase} frame {renderer_frame} cache contract failed: {reason}",
+                case.name()
+            ))
+        };
+        if stats.submitted_frame != renderer_frame {
+            return Err(fail("submitted-frame identity mismatch"));
+        }
+        let expected_view_count = if matches!(phase, "point_removed" | "point_removed_settled") {
+            4
+        } else {
+            EXPECTED_SHADOW_VIEW_COUNT
+        };
+        if stats.view_count != expected_view_count
+            || stats.view_count != stats.eligible_views.saturating_add(stats.bypass_views)
+            || stats.lookup_views != stats.eligible_views
+            || stats.eligible_views != stats.hit_views.saturating_add(stats.miss_views)
+            || stats.rebuild_views != stats.miss_views
+            || stats.projected_views != stats.rebuild_views.saturating_add(stats.bypass_views)
+        {
+            return Err(fail("global view-accounting invariant mismatch"));
+        }
+        for family in 0..3 {
+            if stats.view_count_by_family[family]
+                != stats.eligible_views_by_family[family]
+                    .saturating_add(stats.bypass_views_by_family[family])
+                || stats.eligible_views_by_family[family]
+                    != stats.hit_views_by_family[family]
+                        .saturating_add(stats.miss_views_by_family[family])
+                || stats.rebuild_views_by_family[family] != stats.miss_views_by_family[family]
+            {
+                return Err(fail("family view-accounting invariant mismatch"));
+            }
+        }
+        if stats.view_count_by_family.into_iter().sum::<u32>() != stats.view_count
+            || stats.eligible_views_by_family.into_iter().sum::<u32>() != stats.eligible_views
+            || stats.bypass_views_by_family.into_iter().sum::<u32>() != stats.bypass_views
+            || stats.hit_views_by_family.into_iter().sum::<u32>() != stats.hit_views
+            || stats.miss_views_by_family.into_iter().sum::<u32>() != stats.miss_views
+            || stats.rebuild_views_by_family.into_iter().sum::<u32>() != stats.rebuild_views
+            || stats.published_views_by_family.into_iter().sum::<u32>() != stats.published_views
+        {
+            return Err(fail("family totals do not equal global counters"));
+        }
+        if stats.evicted_entries
+            != stats
+                .evicted_view_removed_entries
+                .saturating_add(stats.evicted_ttl_entries)
+                .saturating_add(stats.evicted_budget_entries)
+                .saturating_add(stats.evicted_rejected_entries)
+            || stats.evicted_payload_bytes
+                != stats
+                    .evicted_view_removed_payload_bytes
+                    .saturating_add(stats.evicted_ttl_payload_bytes)
+                    .saturating_add(stats.evicted_budget_payload_bytes)
+                    .saturating_add(stats.evicted_rejected_payload_bytes)
+        {
+            return Err(fail("eviction reason totals do not equal global counters"));
+        }
+        if stats.budget_bytes != P2_CACHE_BUDGET_BYTES
+            || stats.logical_bytes > stats.physical_bytes
+            || stats.physical_bytes > stats.budget_bytes
+        {
+            return Err(fail("logical/physical/budget byte invariant mismatch"));
+        }
+
+        if !case.cache_enabled() {
+            let expected_families = if expected_view_count == 4 {
+                [3, 1, 0]
+            } else {
+                [3, 1, 6]
+            };
+            if stats.enabled
+                || stats.eligible_views != 0
+                || stats.lookup_views != 0
+                || stats.hit_views != 0
+                || stats.miss_views != 0
+                || stats.rebuild_views != 0
+                || stats.bypass_views != expected_view_count
+                || stats.projected_views != expected_view_count
+                || stats.entry_count != 0
+                || stats.logical_bytes != 0
+                || stats.physical_bytes != 0
+                || stats.view_count_by_family != expected_families
+                || stats.bypass_views_by_family != expected_families
+            {
+                return Err(fail("cache-off baseline retained or used cache state"));
+            }
+            return Ok(());
+        }
+        if !stats.enabled || (phase != "point_removed" && stats.evicted_entries != 0) {
+            return Err(fail(
+                "measured cache-on phase is disabled or evicted an entry",
+            ));
+        }
+
+        match phase {
+            "warm" | "settle" => {
+                if stats.eligible_views != EXPECTED_SHADOW_VIEW_COUNT
+                    || stats.hit_views != EXPECTED_SHADOW_VIEW_COUNT
+                    || stats.miss_views != 0
+                    || stats.rebuild_views != 0
+                    || stats.bypass_views != 0
+                    || stats.projected_views != 0
+                    || stats.published_views != 0
+                    || stats.view_count_by_family != [3, 1, 6]
+                    || stats.hit_views_by_family != [3, 1, 6]
+                {
+                    return Err(fail("static phase is not a 10/10 all-hit frame"));
+                }
+            }
+            "dirty" => {
+                if stats.eligible_views != EXPECTED_SHADOW_VIEW_COUNT
+                    || stats.hit_views != 9
+                    || stats.miss_views != 1
+                    || stats.rebuild_views != 1
+                    || stats.bypass_views != 0
+                    || stats.projected_views != 1
+                    || stats.published_views != 1
+                    || stats.view_count_by_family != [3, 1, 6]
+                    || stats.hit_views_by_family != [3, 0, 6]
+                    || stats.miss_views_by_family != [0, 1, 0]
+                    || stats.rebuild_views_by_family != [0, 1, 0]
+                    || stats.published_views_by_family != [0, 1, 0]
+                {
+                    return Err(fail("dirty phase is not exclusively one spot rebuild"));
+                }
+            }
+            "point_removed" => {
+                if stats.view_count != 4
+                    || stats.view_count_by_family != [3, 1, 0]
+                    || stats.hit_views_by_family != [3, 1, 0]
+                    || stats.projected_views != 0
+                    || stats.evicted_entries != 6
+                    || stats.evicted_view_removed_entries != 6
+                    || stats.entry_count != 4
+                    || stats.logical_bytes != 4 * P2_PAYLOAD_BYTES_PER_VIEW
+                {
+                    return Err(fail("point removal did not retire exactly six cube faces"));
+                }
+            }
+            "point_removed_settled" => {
+                if stats.view_count != 4
+                    || stats.view_count_by_family != [3, 1, 0]
+                    || stats.hit_views != 4
+                    || stats.projected_views != 0
+                    || stats.entry_count != 4
+                {
+                    return Err(fail("point-removed state is not a four-view all-hit frame"));
+                }
+            }
+            "point_restored" => {
+                if stats.view_count != EXPECTED_SHADOW_VIEW_COUNT
+                    || stats.hit_views_by_family != [3, 1, 0]
+                    || stats.miss_views_by_family != [0, 0, 6]
+                    || stats.rebuild_views_by_family != [0, 0, 6]
+                    || stats.published_views_by_family != [0, 0, 6]
+                    || stats.entry_count != EXPECTED_SHADOW_VIEW_COUNT
+                {
+                    return Err(fail("point restore did not rebuild exactly six cube faces"));
+                }
+            }
+            "point_restored_settled" => {
+                if stats.hit_views != EXPECTED_SHADOW_VIEW_COUNT
+                    || stats.projected_views != 0
+                    || stats.entry_count != EXPECTED_SHADOW_VIEW_COUNT
+                {
+                    return Err(fail("restored point state is not a ten-view all-hit frame"));
+                }
+            }
+            "cold" => {}
+            _ => return Err(fail("unknown P2 telemetry phase")),
+        }
+        if matches!(
+            phase,
+            "warm" | "settle" | "dirty" | "point_restored" | "point_restored_settled"
+        ) && (stats.entry_count != EXPECTED_SHADOW_VIEW_COUNT
+            || stats.logical_bytes
+                != P2_PAYLOAD_BYTES_PER_VIEW * u64::from(EXPECTED_SHADOW_VIEW_COUNT))
+        {
+            return Err(fail("settled live-entry footprint drifted"));
+        }
+        Ok(())
+    }
+
+    fn p2_family_json(
+        stats: &myth::renderer::GaussianShadowProjectionCacheStats,
+        family: usize,
+    ) -> Value {
+        json!({
+            "views": stats.view_count_by_family[family],
+            "eligible": stats.eligible_views_by_family[family],
+            "hits": stats.hit_views_by_family[family],
+            "misses": stats.miss_views_by_family[family],
+            "rebuilds": stats.rebuild_views_by_family[family],
+            "bypasses": stats.bypass_views_by_family[family],
+            "published": stats.published_views_by_family[family],
+        })
+    }
+
+    fn p2_cache_stats_json(stats: &myth::renderer::GaussianShadowProjectionCacheStats) -> Value {
+        json!({
+            "submitted_frame": stats.submitted_frame,
+            "enabled": stats.enabled,
+            "view_count": stats.view_count,
+            "eligible_views": stats.eligible_views,
+            "bypass_views": stats.bypass_views,
+            "lookup_views": stats.lookup_views,
+            "hit_views": stats.hit_views,
+            "miss_views": stats.miss_views,
+            "rebuild_views": stats.rebuild_views,
+            "projected_views": stats.projected_views,
+            "published_views": stats.published_views,
+            "created_entries": stats.created_entries,
+            "replaced_entries": stats.replaced_entries,
+            "evicted_entries": stats.evicted_entries,
+            "evicted_payload_bytes": stats.evicted_payload_bytes,
+            "entry_count": stats.entry_count,
+            "logical_bytes": stats.logical_bytes,
+            "physical_bytes": stats.physical_bytes,
+            "budget_bytes": stats.budget_bytes,
+            "families": {
+                "directional": p2_family_json(stats, 0),
+                "spot": p2_family_json(stats, 1),
+                "point": p2_family_json(stats, 2),
+            },
+            "eviction_reasons": {
+                "view_removed": stats.evicted_view_removed_entries,
+                "budget": stats.evicted_budget_entries,
+                "source_stale": stats.evicted_ttl_entries,
+                "device_reset": 0,
+                "rejected": stats.evicted_rejected_entries,
+            },
+            "eviction_reason_payload_bytes": {
+                "view_removed": stats.evicted_view_removed_payload_bytes,
+                "ttl": stats.evicted_ttl_payload_bytes,
+                "budget": stats.evicted_budget_payload_bytes,
+                "rejected": stats.evicted_rejected_payload_bytes,
+            }
+        })
+    }
+
+    fn p2_telemetry(
+        engine: &Engine,
+        case: P2CacheProbeCase,
+        phase: &str,
+        renderer_frame: u64,
+    ) -> myth::Result<Value> {
+        let stats = engine
+            .renderer
+            .gaussian_shadow_projection_cache_stats()
+            .filter(|stats| stats.submitted_frame == renderer_frame)
+            .ok_or_else(|| {
+                myth::errors::Error::General(format!(
+                    "P2 renderer frame {renderer_frame} has no matching shadow projection cache stats"
+                ))
+            })?;
+        validate_p2_cache_stats(case, phase, &stats, renderer_frame)?;
+        let mut telemetry =
+            telemetry_with_resource_validator(engine, renderer_frame, |resource_names| {
+                validate_p2_resource_contract(&stats, resource_names)
+            })?;
+        telemetry
+            .as_object_mut()
+            .expect("P2 telemetry root must be an object")
+            .insert(
+                "shadow_projection_cache".into(),
+                p2_cache_stats_json(&stats),
+            );
+        Ok(telemetry)
+    }
+
     fn telemetry_u64(telemetry: &Value, section: &str, field: &str) -> myth::Result<u64> {
         telemetry[section][field].as_u64().ok_or_else(|| {
             myth::errors::Error::General(format!(
@@ -1685,8 +2250,22 @@ mod performance_probe {
                 "requested_upload_bytes",
             )?,
             workset_count: telemetry_u64(telemetry, "workset", "workset_count")?,
+            reference_splats: telemetry_u64(telemetry, "workset", "reference_splats")?,
             candidate_splats: telemetry_u64(telemetry, "workset", "candidate_splats")?,
+            preserve_selected_splats: telemetry_u64(
+                telemetry,
+                "workset",
+                "preserve_selected_splats",
+            )?,
+            refilled_splats: telemetry_u64(telemetry, "workset", "refilled_splats")?,
             selected_splats: telemetry_u64(telemetry, "workset", "selected_splats")?,
+            capacity_splats: telemetry_u64(telemetry, "workset", "capacity_splats")?,
+            radix_sort_padding_splats: telemetry_u64(
+                telemetry,
+                "workset",
+                "radix_sort_padding_splats",
+            )?,
+            dropped_splats: telemetry_u64(telemetry, "workset", "dropped_splats")?,
             visible_splats: telemetry_u64(telemetry, "workset", "visible_splats")?,
         };
         if signature.resident_units == 0
@@ -1694,8 +2273,11 @@ mod performance_probe {
             || signature.requested_units == 0
             || signature.requested_upload_bytes == 0
             || signature.workset_count == 0
+            || signature.reference_splats == 0
             || signature.candidate_splats == 0
+            || signature.preserve_selected_splats == 0
             || signature.selected_splats == 0
+            || signature.capacity_splats == 0
             || signature.visible_splats == 0
         {
             return Err(myth::errors::Error::General(format!(
@@ -1709,6 +2291,21 @@ mod performance_probe {
                 "settled Gaussian workset counters are inconsistent: {signature:?}"
             )));
         }
+        let expected_splats =
+            u64::from(TORUS_U_SEGMENTS * TORUS_V_SEGMENTS + CORE_SAMPLES + SATELLITE_SAMPLES * 2);
+        if signature.reference_splats != expected_splats
+            || signature.candidate_splats != expected_splats
+            || signature.preserve_selected_splats != expected_splats
+            || signature.selected_splats != expected_splats
+            || signature.visible_splats != expected_splats
+            || signature.refilled_splats != 0
+            || signature.radix_sort_padding_splats != 0
+            || signature.dropped_splats != 0
+        {
+            return Err(myth::errors::Error::General(format!(
+                "settled Gaussian workload drifted from the locked {expected_splats}-splat fixture: {signature:?}"
+            )));
+        }
         Ok(signature)
     }
 
@@ -1719,8 +2316,14 @@ mod performance_probe {
             "requested_units": signature.requested_units,
             "requested_upload_bytes": signature.requested_upload_bytes,
             "workset_count": signature.workset_count,
+            "reference_splats": signature.reference_splats,
             "candidate_splats": signature.candidate_splats,
+            "preserve_selected_splats": signature.preserve_selected_splats,
+            "refilled_splats": signature.refilled_splats,
             "selected_splats": signature.selected_splats,
+            "capacity_splats": signature.capacity_splats,
+            "radix_sort_padding_splats": signature.radix_sort_padding_splats,
+            "dropped_splats": signature.dropped_splats,
             "visible_splats": signature.visible_splats,
         })
     }
@@ -1860,6 +2463,84 @@ mod performance_probe {
         Ok(())
     }
 
+    fn count_resource(names: &[&str], expected: &str) -> usize {
+        names.iter().filter(|&&name| name == expected).count()
+    }
+
+    fn validate_p2_resource_contract(
+        stats: &myth::renderer::GaussianShadowProjectionCacheStats,
+        names: &[&str],
+    ) -> myth::Result<()> {
+        if names.iter().any(|name| {
+            name.to_ascii_lowercase().contains("proxy") || name.starts_with("GS_Shadow_Sort_")
+        }) {
+            return Err(myth::errors::Error::General(
+                "P2 RDG resources contain a proxy or retired shadow-sort label".into(),
+            ));
+        }
+        for required in BASE_GAUSSIAN_RESOURCES
+            .iter()
+            .chain(NATIVE_GAUSSIAN_RESOURCES)
+            .chain(["Shadow_VP_Buffer", "Shadow_2D_Array", "Shadow_2D_With_GS"].iter())
+        {
+            if !names.contains(required) {
+                return Err(myth::errors::Error::General(format!(
+                    "P2 RDG resources are missing {required}"
+                )));
+            }
+        }
+        for output in [
+            "GS_Shadow_Splats",
+            "GS_Shadow_Surface_Attributes",
+            "GS_Shadow_Draw_Indirect",
+        ] {
+            if count_resource(names, output) != stats.view_count as usize {
+                return Err(myth::errors::Error::General(format!(
+                    "P2 requires exactly {} live {output} resources",
+                    stats.view_count
+                )));
+            }
+        }
+        let point_views = stats.view_count_by_family[2];
+        for cube_resource in ["Shadow_Cube_Array", "Shadow_Cube_With_GS"] {
+            let expected = usize::from(point_views != 0);
+            if count_resource(names, cube_resource) != expected {
+                return Err(myth::errors::Error::General(format!(
+                    "P2 point-view count {point_views} requires {expected} {cube_resource} resource(s)"
+                )));
+            }
+        }
+
+        let projection_live = stats.projected_views != 0;
+        for resource in ["GS_Shadow_Page_Dispatch", "GS_Shadow_Views"] {
+            let expected = usize::from(projection_live);
+            if count_resource(names, resource) != expected {
+                return Err(myth::errors::Error::General(format!(
+                    "P2 projection-live={projection_live} requires {expected} {resource} resource(s)"
+                )));
+            }
+        }
+        let instance_settings = count_resource(names, "GS_Shadow_Instance_Settings");
+        if instance_settings != stats.projected_views as usize {
+            return Err(myth::errors::Error::General(format!(
+                "P2 projected_views={} requires exactly that many GS_Shadow_Instance_Settings resources, got {instance_settings}",
+                stats.projected_views
+            )));
+        }
+
+        for name in names.iter().filter(|name| name.starts_with("GS_")) {
+            let allowed = BASE_GAUSSIAN_RESOURCES.contains(name)
+                || NATIVE_GAUSSIAN_RESOURCES.contains(name)
+                || GAUSSIAN_SHADOW_RESOURCES.contains(name);
+            if !allowed {
+                return Err(myth::errors::Error::General(format!(
+                    "P2 declared an unapproved Gaussian RDG resource {name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_pass_contract(mode: LightingMode, passes: &[(String, u64)]) -> myth::Result<()> {
         if passes.iter().any(|(name, _)| {
             name.to_ascii_lowercase().contains("proxy")
@@ -1892,6 +2573,57 @@ mod performance_probe {
             return Err(myth::errors::Error::General(format!(
                 "mode {} exact Gaussian/shadow GPU pass contract failed: expected {expected:?}, got {actual:?}",
                 mode.key(),
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_p2_pass_contract(
+        projected_views: u64,
+        passes: &[(String, u64)],
+    ) -> myth::Result<()> {
+        const CACHE_HIT_PASSES: &[&str] = &[
+            "GS_Frame_Residency",
+            "GS_Compute",
+            "Shadow_VP_Upload",
+            "Shadow_2D_Pass",
+            "GS_Shadow_2D_Raster",
+            "Shadow_Cube_Pass",
+            "GS_Shadow_Cube_Raster",
+            "GS_Render",
+            "GS_Surface",
+            "GS_NativeDeferred",
+            "GS_Composite",
+        ];
+        if passes.iter().any(|(name, duration)| {
+            *duration == 0
+                || name.to_ascii_lowercase().contains("proxy")
+                || name.starts_with("GS_Shadow_Sort_")
+        }) {
+            return Err(myth::errors::Error::General(
+                "P2 GPU sample contains a zero-duration, proxy, or shadow-sort pass".into(),
+            ));
+        }
+        let actual = passes
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| {
+                name.starts_with("GS_")
+                    || matches!(
+                        *name,
+                        "Shadow_VP_Upload" | "Shadow_2D_Pass" | "Shadow_Cube_Pass"
+                    )
+            })
+            .collect::<Vec<_>>();
+        let expected = if projected_views == 0 {
+            CACHE_HIT_PASSES
+        } else {
+            expected_pass_contract(LightingMode::GaussianToMesh)
+        };
+        if actual != expected {
+            return Err(myth::errors::Error::General(format!(
+                "P2 exact pass topology failed: projected_views={}, expected {expected:?}, got {actual:?}",
+                projected_views
             )));
         }
         Ok(())
@@ -2095,6 +2827,650 @@ mod performance_probe {
         Ok(samples)
     }
 
+    fn collect_completed_p2_sample(
+        engine: &Engine,
+        case: P2CacheProbeCase,
+        phase: &str,
+        baseline_frame: Option<u64>,
+        submitted_frames: &[u64],
+        telemetry_by_frame: &BTreeMap<u64, Value>,
+        samples: &mut Vec<GpuSample>,
+    ) -> myth::Result<()> {
+        let Some(timings) = engine.renderer.latest_rdg_gpu_timings() else {
+            return Ok(());
+        };
+        if baseline_frame.is_some_and(|baseline| timings.renderer_frame() <= baseline)
+            || samples
+                .last()
+                .is_some_and(|sample| sample.renderer_frame == timings.renderer_frame())
+        {
+            return Ok(());
+        }
+        let expected_frame = submitted_frames
+            .get(samples.len())
+            .copied()
+            .ok_or_else(|| {
+                myth::errors::Error::General(format!(
+                    "P2 {phase} timing published unexpected frame {}",
+                    timings.renderer_frame()
+                ))
+            })?;
+        if timings.renderer_frame() != expected_frame || timings.sample_lag() > 2 {
+            return Err(myth::errors::Error::General(format!(
+                "P2 {phase} timing identity failed: expected={expected_frame}, received={}, lag={}",
+                timings.renderer_frame(),
+                timings.sample_lag()
+            )));
+        }
+        let observed_after_renderer_frame = engine
+            .renderer
+            .latest_rdg_diagnostics()
+            .and_then(|diagnostics| diagnostics.renderer_frame())
+            .ok_or_else(|| {
+                myth::errors::Error::General(format!(
+                    "P2 {phase} timing frame {expected_frame} has no observation diagnostics"
+                ))
+            })?;
+        if timings.renderer_frame().checked_add(timings.sample_lag())
+            != Some(observed_after_renderer_frame)
+        {
+            return Err(myth::errors::Error::General(format!(
+                "P2 {phase} observation identity mismatch: timing={}, lag={}, observed={observed_after_renderer_frame}",
+                timings.renderer_frame(),
+                timings.sample_lag()
+            )));
+        }
+        let telemetry = telemetry_by_frame
+            .get(&expected_frame)
+            .cloned()
+            .ok_or_else(|| {
+                myth::errors::Error::General(format!(
+                    "P2 {phase} timing frame {expected_frame} has no telemetry"
+                ))
+            })?;
+        let projected_views = telemetry["shadow_projection_cache"]["projected_views"]
+            .as_u64()
+            .ok_or_else(|| {
+                myth::errors::Error::General(
+                    "P2 cache projected_views telemetry is missing or not u64".into(),
+                )
+            })?;
+        let passes = timings
+            .passes()
+            .iter()
+            .map(|pass| (pass.name().to_owned(), pass.duration_ns().round() as u64))
+            .collect::<Vec<_>>();
+        validate_p2_pass_contract(projected_views, &passes)?;
+        let total_ns = timings.gpu_total_ns().round() as u64;
+        let record = json!({
+            "type": "gpu_sample",
+            "protocol": P2_PROTOCOL,
+            "run_id": "__STAMP_AFTER_CAPTURE__",
+            "variant": case.variant(),
+            "probe_case": case.name(),
+            "case": "6",
+            "phase": phase,
+            "renderer_frame": timings.renderer_frame(),
+            "observed_after_renderer_frame": observed_after_renderer_frame,
+            "sample_lag": timings.sample_lag(),
+            "gpu_total_ns": total_ns,
+            "passes": passes.iter().map(|(name, duration_ns)| json!({
+                "name": name,
+                "duration_ns": duration_ns,
+            })).collect::<Vec<_>>(),
+            "dropped_samples_cumulative": timings.dropped_samples(),
+            "map_errors_cumulative": timings.map_errors(),
+            "telemetry": telemetry,
+        });
+        samples.push(GpuSample {
+            renderer_frame: timings.renderer_frame(),
+            total_ns,
+            passes,
+            record,
+        });
+        Ok(())
+    }
+
+    fn capture_p2_gpu_phase(
+        engine: &mut Engine,
+        case: P2CacheProbeCase,
+        phase: &str,
+        frames: usize,
+        expected_settled: Option<SettledSignature>,
+        records: &mut Vec<Value>,
+        mut before_frame: impl FnMut(&mut Engine, usize) -> myth::Result<()>,
+    ) -> myth::Result<Vec<GpuSample>> {
+        let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
+        let baseline = engine.renderer.latest_rdg_gpu_timings();
+        let (baseline_frame, dropped_baseline, errors_baseline) =
+            baseline.map_or((None, 0, 0), |timings| {
+                (
+                    Some(timings.renderer_frame()),
+                    timings.dropped_samples(),
+                    timings.map_errors(),
+                )
+            });
+        if !engine.renderer.set_rdg_gpu_timing_sample_interval(1) {
+            return Err(myth::errors::Error::General(
+                "P2 renderer rejected GPU timing interval".into(),
+            ));
+        }
+
+        let mut submitted_frames = Vec::with_capacity(frames);
+        let mut telemetry_by_frame = BTreeMap::new();
+        let mut samples = Vec::with_capacity(frames);
+        for sample_index in 0..frames {
+            before_frame(engine, sample_index)?;
+            let submitted = render_frame(engine)?;
+            if let Some(previous) = submitted_frames.last()
+                && submitted != previous + 1
+            {
+                return Err(myth::errors::Error::General(format!(
+                    "P2 {phase} submissions were discontinuous: {previous} then {submitted}"
+                )));
+            }
+            submitted_frames.push(submitted);
+            drain_gpu(engine)?;
+            engine.poll_device();
+            let frame_telemetry = p2_telemetry(engine, case, phase, submitted)?;
+            if let Some(expected) = expected_settled {
+                let actual = settled_signature(&frame_telemetry)?;
+                if actual != expected {
+                    return Err(myth::errors::Error::General(format!(
+                        "P2 {phase} renderer frame {submitted} changed the settled signature: expected {expected:?}, got {actual:?}"
+                    )));
+                }
+            }
+            telemetry_by_frame.insert(submitted, frame_telemetry);
+            collect_completed_p2_sample(
+                engine,
+                case,
+                phase,
+                baseline_frame,
+                &submitted_frames,
+                &telemetry_by_frame,
+                &mut samples,
+            )?;
+        }
+
+        let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
+        render_frame(engine)?;
+        drain_gpu(engine)?;
+        engine.poll_device();
+        collect_completed_p2_sample(
+            engine,
+            case,
+            phase,
+            baseline_frame,
+            &submitted_frames,
+            &telemetry_by_frame,
+            &mut samples,
+        )?;
+
+        let final_timings = engine.renderer.latest_rdg_gpu_timings().ok_or_else(|| {
+            myth::errors::Error::General(format!("P2 {phase} completed without timestamp results"))
+        })?;
+        let dropped = final_timings
+            .dropped_samples()
+            .saturating_sub(dropped_baseline);
+        let errors = final_timings.map_errors().saturating_sub(errors_baseline);
+        if samples.len() != frames || dropped != 0 || errors != 0 {
+            return Err(myth::errors::Error::General(format!(
+                "P2 {phase} trace incomplete: expected {frames}, received {}, dropped={dropped}, errors={errors}",
+                samples.len()
+            )));
+        }
+        if samples
+            .windows(2)
+            .any(|pair| pair[1].renderer_frame != pair[0].renderer_frame + 1)
+        {
+            return Err(myth::errors::Error::General(format!(
+                "P2 {phase} timing frames were not contiguous"
+            )));
+        }
+        records.extend(samples.iter().map(|sample| sample.record.clone()));
+        Ok(samples)
+    }
+
+    fn p2_cache_telemetry_is_settled(case: P2CacheProbeCase, telemetry: &Value) -> bool {
+        let cache = &telemetry["shadow_projection_cache"];
+        if case.cache_enabled() {
+            cache["enabled"].as_bool() == Some(true)
+                && cache["view_count"].as_u64() == Some(u64::from(EXPECTED_SHADOW_VIEW_COUNT))
+                && cache["hit_views"].as_u64() == Some(u64::from(EXPECTED_SHADOW_VIEW_COUNT))
+                && cache["miss_views"].as_u64() == Some(0)
+                && cache["rebuild_views"].as_u64() == Some(0)
+                && cache["bypass_views"].as_u64() == Some(0)
+                && cache["projected_views"].as_u64() == Some(0)
+        } else {
+            cache["enabled"].as_bool() == Some(false)
+                && cache["view_count"].as_u64() == Some(u64::from(EXPECTED_SHADOW_VIEW_COUNT))
+                && cache["bypass_views"].as_u64() == Some(u64::from(EXPECTED_SHADOW_VIEW_COUNT))
+                && cache["projected_views"].as_u64() == Some(u64::from(EXPECTED_SHADOW_VIEW_COUNT))
+        }
+    }
+
+    fn settle_p2_warmup(
+        engine: &mut Engine,
+        case: P2CacheProbeCase,
+        records: &mut Vec<Value>,
+    ) -> myth::Result<(usize, SettledSignature)> {
+        let _ = engine.renderer.set_rdg_gpu_timing_sample_interval(0);
+        let mut consecutive_settled = 0;
+        let mut previous_signature = None;
+        let mut last_reason = None;
+        for warmup_frame in 1..=MAX_WARMUP_FRAMES {
+            let renderer_frame = render_frame(engine)?;
+            drain_gpu(engine)?;
+            engine.poll_device();
+            let telemetry = p2_telemetry(engine, case, "cold", renderer_frame)?;
+            let signature = settled_signature(&telemetry);
+            let cache_settled = p2_cache_telemetry_is_settled(case, &telemetry);
+            let settled = match signature {
+                Ok(signature) if cache_settled => {
+                    consecutive_settled = if previous_signature == Some(signature) {
+                        consecutive_settled + 1
+                    } else {
+                        1
+                    };
+                    previous_signature = Some(signature);
+                    last_reason = None;
+                    true
+                }
+                Ok(_) => {
+                    consecutive_settled = 0;
+                    previous_signature = None;
+                    last_reason = Some("projection cache is not at the locked steady state".into());
+                    false
+                }
+                Err(error) => {
+                    consecutive_settled = 0;
+                    previous_signature = None;
+                    last_reason = Some(error.to_string());
+                    false
+                }
+            };
+            records.push(json!({
+                "type": "warmup",
+                "protocol": P2_PROTOCOL,
+                "run_id": "__STAMP_AFTER_CAPTURE__",
+                "variant": case.variant(),
+                "probe_case": case.name(),
+                "case": "6",
+                "phase": "warmup",
+                "warmup_frame": warmup_frame,
+                "settled": settled,
+                "settle_reason": last_reason,
+                "consecutive_settled": consecutive_settled,
+                "settled_signature": previous_signature.map(signature_json),
+                "telemetry": telemetry,
+            }));
+            if consecutive_settled >= REQUIRED_SETTLED_FRAMES {
+                return Ok((
+                    warmup_frame,
+                    previous_signature.expect("P2 settled warmup must retain its signature"),
+                ));
+            }
+        }
+        Err(myth::errors::Error::General(format!(
+            "P2 {} did not settle within {MAX_WARMUP_FRAMES} frames; last reason={last_reason:?}",
+            case.name()
+        )))
+    }
+
+    fn capture_p2_cache_event(
+        engine: &mut Engine,
+        case: P2CacheProbeCase,
+        event: &str,
+        expected_settled: SettledSignature,
+        records: &mut Vec<Value>,
+    ) -> myth::Result<()> {
+        let renderer_frame = render_frame(engine)?;
+        drain_gpu(engine)?;
+        engine.poll_device();
+        let telemetry = p2_telemetry(engine, case, event, renderer_frame)?;
+        if settled_signature(&telemetry)? != expected_settled {
+            return Err(myth::errors::Error::General(format!(
+                "P2 cache event {event} changed the settled workload signature"
+            )));
+        }
+        records.push(json!({
+            "type": "cache_event",
+            "protocol": P2_PROTOCOL,
+            "run_id": "__STAMP_AFTER_CAPTURE__",
+            "variant": case.variant(),
+            "probe_case": case.name(),
+            "case": "6",
+            "event": event,
+            "renderer_frame": renderer_frame,
+            "telemetry": telemetry,
+        }));
+        Ok(())
+    }
+
+    fn capture_p2_point_eviction_sequence(
+        fixture: &mut PerformanceFixture,
+        case: P2CacheProbeCase,
+        expected_settled: SettledSignature,
+        records: &mut Vec<Value>,
+    ) -> myth::Result<()> {
+        debug_assert!(matches!(
+            case,
+            P2CacheProbeCase::OnStatic | P2CacheProbeCase::OnFormal
+        ));
+        let scene = fixture
+            .engine
+            .scene_manager
+            .active_scene_mut()
+            .expect("P2 fixture active scene disappeared before point eviction");
+        scene
+            .light_mut(fixture.nodes.point_light)
+            .expect("P2 point light disappeared")
+            .cast_shadows = false;
+        capture_p2_cache_event(
+            &mut fixture.engine,
+            case,
+            "point_removed",
+            expected_settled,
+            records,
+        )?;
+        capture_p2_cache_event(
+            &mut fixture.engine,
+            case,
+            "point_removed_settled",
+            expected_settled,
+            records,
+        )?;
+
+        fixture
+            .engine
+            .scene_manager
+            .active_scene_mut()
+            .expect("P2 fixture active scene disappeared before point restore")
+            .light_mut(fixture.nodes.point_light)
+            .expect("P2 point light disappeared")
+            .cast_shadows = true;
+        capture_p2_cache_event(
+            &mut fixture.engine,
+            case,
+            "point_restored",
+            expected_settled,
+            records,
+        )?;
+        capture_p2_cache_event(
+            &mut fixture.engine,
+            case,
+            "point_restored_settled",
+            expected_settled,
+            records,
+        )
+    }
+
+    fn capture_p2_unrecorded_cache_state(
+        engine: &mut Engine,
+        case: P2CacheProbeCase,
+        phase: &str,
+        expected_settled: SettledSignature,
+    ) -> myth::Result<()> {
+        let renderer_frame = render_frame(engine)?;
+        drain_gpu(engine)?;
+        engine.poll_device();
+        let telemetry = p2_telemetry(engine, case, phase, renderer_frame)?;
+        if settled_signature(&telemetry)? != expected_settled {
+            return Err(myth::errors::Error::General(format!(
+                "P2 unrecorded {phase} frame changed the settled workload signature"
+            )));
+        }
+        Ok(())
+    }
+
+    fn cycle_p2_point_shadows_without_events(
+        fixture: &mut PerformanceFixture,
+        case: P2CacheProbeCase,
+        expected_settled: SettledSignature,
+    ) -> myth::Result<()> {
+        debug_assert_eq!(case, P2CacheProbeCase::OffFormal);
+        fixture
+            .engine
+            .scene_manager
+            .active_scene_mut()
+            .expect("P2 fixture active scene disappeared before baseline point removal")
+            .light_mut(fixture.nodes.point_light)
+            .expect("P2 baseline point light disappeared")
+            .cast_shadows = false;
+        capture_p2_unrecorded_cache_state(
+            &mut fixture.engine,
+            case,
+            "point_removed",
+            expected_settled,
+        )?;
+        capture_p2_unrecorded_cache_state(
+            &mut fixture.engine,
+            case,
+            "point_removed_settled",
+            expected_settled,
+        )?;
+
+        fixture
+            .engine
+            .scene_manager
+            .active_scene_mut()
+            .expect("P2 fixture active scene disappeared before baseline point restore")
+            .light_mut(fixture.nodes.point_light)
+            .expect("P2 baseline point light disappeared")
+            .cast_shadows = true;
+        capture_p2_unrecorded_cache_state(
+            &mut fixture.engine,
+            case,
+            "point_restored",
+            expected_settled,
+        )?;
+        capture_p2_unrecorded_cache_state(
+            &mut fixture.engine,
+            case,
+            "point_restored_settled",
+            expected_settled,
+        )
+    }
+
+    fn restore_p2_spot_and_settle(
+        fixture: &mut PerformanceFixture,
+        case: P2CacheProbeCase,
+        expected_settled: SettledSignature,
+    ) -> myth::Result<()> {
+        fixture
+            .engine
+            .scene_manager
+            .active_scene_mut()
+            .ok_or_else(|| {
+                myth::errors::Error::General(
+                    "P2 fixture active scene disappeared before spot restore".into(),
+                )
+            })?
+            .edit_node(fixture.nodes.spot_light)
+            .set_position_vec(SPOT_HOME)
+            .look_at(LIGHT_TARGET);
+
+        let rebuilt_frame = render_frame(&mut fixture.engine)?;
+        drain_gpu(&fixture.engine)?;
+        fixture.engine.poll_device();
+        let rebuilt = p2_telemetry(&fixture.engine, case, "cold", rebuilt_frame)?;
+        if settled_signature(&rebuilt)? != expected_settled {
+            return Err(myth::errors::Error::General(
+                "P2 spot-restore rebuild changed the settled workload signature".into(),
+            ));
+        }
+
+        let settled_frame = render_frame(&mut fixture.engine)?;
+        drain_gpu(&fixture.engine)?;
+        fixture.engine.poll_device();
+        let settled = p2_telemetry(&fixture.engine, case, "settle", settled_frame)?;
+        if settled_signature(&settled)? != expected_settled {
+            return Err(myth::errors::Error::General(
+                "P2 spot-restore all-hit frame changed the settled workload signature".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn append_p2_shadow_atlas_digest(
+        hasher: &mut Sha256,
+        kind: &str,
+        atlas: &myth::renderer::GaussianShadowAtlasDepthReadback,
+        expected_width: u32,
+        expected_height: u32,
+        expected_layers: u32,
+    ) -> myth::Result<()> {
+        let expected_bytes = u64::from(expected_width)
+            .checked_mul(u64::from(expected_height))
+            .and_then(|bytes| bytes.checked_mul(u64::from(expected_layers)))
+            .and_then(|bytes| bytes.checked_mul(4))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| {
+                myth::errors::Error::General(
+                    "P2 logical shadow-atlas byte count overflowed usize".into(),
+                )
+            })?;
+        if atlas.width != expected_width
+            || atlas.height != expected_height
+            || atlas.layers != expected_layers
+            || atlas.depth_bytes.len() != expected_bytes
+        {
+            return Err(myth::errors::Error::General(format!(
+                "P2 {kind} readback shape drifted: expected {expected_width}x{expected_height}x{expected_layers}/{expected_bytes} bytes, got {}x{}x{}/{} bytes",
+                atlas.width,
+                atlas.height,
+                atlas.layers,
+                atlas.depth_bytes.len()
+            )));
+        }
+        let kind_bytes = kind.as_bytes();
+        hasher.update((kind_bytes.len() as u64).to_le_bytes());
+        hasher.update(kind_bytes);
+        hasher.update(atlas.width.to_le_bytes());
+        hasher.update(atlas.height.to_le_bytes());
+        hasher.update(atlas.layers.to_le_bytes());
+        hasher.update(&atlas.depth_bytes);
+        Ok(())
+    }
+
+    fn p2_shadow_atlas_digest(
+        readback: &myth::renderer::GaussianShadowAtlasReadback,
+    ) -> myth::Result<String> {
+        let shadow_2d = readback.shadow_2d.as_ref().ok_or_else(|| {
+            myth::errors::Error::General("P2 readback is missing the 2D shadow atlas".into())
+        })?;
+        let shadow_cube = readback.shadow_cube.as_ref().ok_or_else(|| {
+            myth::errors::Error::General("P2 readback is missing the cube shadow atlas".into())
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"myth-gaussian-shadow-logical-depth32-v1\0");
+        append_p2_shadow_atlas_digest(
+            &mut hasher,
+            "shadow_2d",
+            shadow_2d,
+            DIRECTIONAL_SHADOW_MAP_SIZE,
+            DIRECTIONAL_SHADOW_MAP_SIZE,
+            DIRECTIONAL_SHADOW_CASCADE_COUNT + 1,
+        )?;
+        append_p2_shadow_atlas_digest(
+            &mut hasher,
+            "shadow_cube",
+            shadow_cube,
+            POINT_SHADOW_MAP_SIZE,
+            POINT_SHADOW_MAP_SIZE,
+            6,
+        )?;
+        Ok(format!("{:X}", hasher.finalize()))
+    }
+
+    fn capture_p2_shadow_atlas_digest(
+        fixture: &mut PerformanceFixture,
+        case: P2CacheProbeCase,
+        phase: &str,
+        expected_settled: SettledSignature,
+    ) -> myth::Result<(u64, String)> {
+        let _ = fixture
+            .engine
+            .renderer
+            .set_rdg_gpu_timing_sample_interval(0);
+        let request = fixture
+            .engine
+            .renderer
+            .request_gaussian_shadow_atlas_readback()
+            .map_err(|error| {
+                myth::errors::Error::General(format!(
+                    "P2 {phase} shadow-atlas readback request failed: {error}"
+                ))
+            })?;
+        let renderer_frame = render_frame(&mut fixture.engine)?;
+        drain_gpu(&fixture.engine)?;
+        fixture.engine.poll_device();
+        let telemetry = p2_telemetry(&fixture.engine, case, phase, renderer_frame)?;
+        if settled_signature(&telemetry)? != expected_settled {
+            return Err(myth::errors::Error::General(format!(
+                "P2 {phase} depth frame changed the settled workload signature"
+            )));
+        }
+
+        let deadline = Instant::now() + GPU_DRAIN_TIMEOUT;
+        let readback = loop {
+            fixture.engine.poll_device();
+            match fixture
+                .engine
+                .renderer
+                .try_take_gaussian_shadow_atlas_readback(request)
+                .map_err(|error| {
+                    myth::errors::Error::General(format!(
+                        "P2 {phase} shadow-atlas readback failed: {error}"
+                    ))
+                })? {
+                Some(readback) => break readback,
+                None if Instant::now() < deadline => std::thread::yield_now(),
+                None => {
+                    return Err(myth::errors::Error::General(format!(
+                        "P2 {phase} shadow-atlas readback timed out"
+                    )));
+                }
+            }
+        };
+        if readback.submitted_frame != renderer_frame {
+            return Err(myth::errors::Error::General(format!(
+                "P2 {phase} shadow-atlas readback frame mismatch: expected {renderer_frame}, got {}",
+                readback.submitted_frame
+            )));
+        }
+        Ok((renderer_frame, p2_shadow_atlas_digest(&readback)?))
+    }
+
+    fn capture_p2_dirty_depth_checkpoints(
+        fixture: &mut PerformanceFixture,
+        case: P2CacheProbeCase,
+        expected_settled: SettledSignature,
+    ) -> myth::Result<Vec<Value>> {
+        let mut checkpoints = Vec::with_capacity(P2_DEPTH_CHECKPOINTS.len());
+        for index in P2_DEPTH_CHECKPOINTS {
+            fixture
+                .engine
+                .scene_manager
+                .active_scene_mut()
+                .ok_or_else(|| {
+                    myth::errors::Error::General("P2 dirty-depth active scene disappeared".into())
+                })?
+                .edit_node(fixture.nodes.spot_light)
+                .set_position_vec(p2_dirty_spot_position(index))
+                .look_at(LIGHT_TARGET);
+            let (renderer_frame, sha256) =
+                capture_p2_shadow_atlas_digest(fixture, case, "dirty", expected_settled)?;
+            checkpoints.push(json!({
+                "index": index,
+                "renderer_frame": renderer_frame,
+                "sha256": sha256,
+            }));
+        }
+        Ok(checkpoints)
+    }
+
     fn settle_warmup(
         engine: &mut Engine,
         mode: LightingMode,
@@ -2256,7 +3632,275 @@ mod performance_probe {
         })
     }
 
+    pub(super) fn run_p2(case: P2CacheProbeCase) -> myth::Result<()> {
+        configure_shadow_cache_for_probe(case.cache_enabled());
+        let output = trace_path();
+        let identity = trace_identity();
+        let fixture_config_sha256 = p2_fixture_config_sha256();
+        let case_config_sha256 = p2_case_config_sha256(case, &fixture_config_sha256);
+        let comparison_config_sha256 = p2_comparison_config_sha256(case, &fixture_config_sha256);
+        let mut fixture = setup_fixture(LightingMode::GaussianToMesh, case.cache_enabled())?;
+        let context = fixture.engine.renderer.wgpu_ctx().ok_or_else(|| {
+            myth::errors::Error::General("P2 performance probe has no wgpu context".into())
+        })?;
+        let adapter = context.adapter_info().cloned();
+        let environment = json!({
+            "adapter": adapter.as_ref().map(|info| json!({
+                "name": info.name,
+                "vendor": info.vendor,
+                "device": info.device,
+                "device_type": format!("{:?}", info.device_type),
+                "driver": info.driver,
+                "driver_info": info.driver_info,
+                "backend": format!("{:?}", info.backend),
+            })),
+            "device_features": format!("{:?}", context.device.features()),
+            "device_limits": format!("{:?}", context.device.limits()),
+            "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "width": WIDTH,
+            "height": HEIGHT,
+        });
+        let mut records = vec![json!({
+            "type": "manifest",
+            "protocol": P2_PROTOCOL,
+            "version": 1,
+            "run_id": identity.run_id,
+            "variant": case.variant(),
+            "probe_case": case.name(),
+            "case": "6",
+            "cold_frames": COLD_FRAMES,
+            "warm_frames": if case.captures_warm() { WARM_FRAMES } else { 0 },
+            "dirty_frames": if case.captures_dirty() { P2_DIRTY_FRAMES } else { 0 },
+            "max_warmup_frames": MAX_WARMUP_FRAMES,
+            "required_settled_frames": REQUIRED_SETTLED_FRAMES,
+            "serialized": true,
+            "percentile_method": "integer nearest-rank ceiling: sorted[ceil(p*N)-1]",
+            "sample_lag_max": 2,
+            "expected_shadow_view_count": EXPECTED_SHADOW_VIEW_COUNT,
+            "cache_budget_bytes": P2_CACHE_BUDGET_BYTES,
+            "payload_bytes_per_view": P2_PAYLOAD_BYTES_PER_VIEW,
+            "environment": environment,
+            "provenance": {
+                "budget_path": identity.budget_path.to_string_lossy(),
+                "budget_sha256": identity.budget_sha256,
+                "telemetry_contract_sha256": P2_TELEMETRY_CONTRACT_SHA256,
+                "candidate_source_scope": "root Cargo manifests, root/src, every Rust/WGSL/TOML source below crates and tests, and this example; sorted path+length+bytes domain hash",
+                "candidate_source_sha256": identity.candidate_source_sha256,
+                "candidate_source_file_count": identity.candidate_source_files.len(),
+                "candidate_source_files": identity.candidate_source_files,
+                "fixture_config_sha256": fixture_config_sha256,
+                "case_config_sha256": case_config_sha256,
+                "comparison_config_sha256": comparison_config_sha256,
+            },
+            "shadow_projection_cache_contract": {
+                "enable_env": SHADOW_CACHE_ENABLE_ENV,
+                "enabled": case.cache_enabled(),
+                "output_triples": ["GS_Shadow_Splats", "GS_Shadow_Surface_Attributes", "GS_Shadow_Draw_Indirect"],
+                "all_hit_forbids": ["GS_Shadow_Projection", "GS_Shadow_Page_Dispatch", "GS_Shadow_Views", "GS_Shadow_Instance_Settings"],
+                "dirty_schedule": if case.captures_dirty() { "SPOT_HOME + vec3(i/256,0,0), i=1..=60" } else { "static" },
+            },
+            "depth_correctness": {
+                "status": if case.formal() { "captured_untimed_after_performance" } else { "not_captured_by_timing_probe" },
+                "reason": "logical shadow-atlas readback is an untimed P2 correctness gate",
+            },
+        })];
+
+        if !fixture.engine.renderer.rdg_gpu_timings_supported() {
+            records.push(json!({
+                "type": "summary",
+                "protocol": P2_PROTOCOL,
+                "status": "timestamp_unsupported",
+                "variant": case.variant(),
+                "probe_case": case.name(),
+                "case": "6",
+            }));
+            stamp_run_id(&mut records, &identity.run_id);
+            write_jsonl(&output, &records)?;
+            return Err(myth::errors::Error::General(format!(
+                "P2 GPU timestamps are unsupported; trace recorded at {}",
+                output.display()
+            )));
+        }
+
+        let cold = capture_p2_gpu_phase(
+            &mut fixture.engine,
+            case,
+            "cold",
+            COLD_FRAMES,
+            None,
+            &mut records,
+            |_, _| Ok(()),
+        )?;
+        let (warmup_frames, stable_signature) =
+            settle_p2_warmup(&mut fixture.engine, case, &mut records)?;
+
+        let warm = if case.captures_warm() {
+            Some(capture_p2_gpu_phase(
+                &mut fixture.engine,
+                case,
+                "warm",
+                WARM_FRAMES,
+                Some(stable_signature),
+                &mut records,
+                |_, _| Ok(()),
+            )?)
+        } else {
+            None
+        };
+        let static_depth = if case.formal() {
+            Some(capture_p2_shadow_atlas_digest(
+                &mut fixture,
+                case,
+                "settle",
+                stable_signature,
+            )?)
+        } else {
+            None
+        };
+        let dirty = if case.captures_dirty() {
+            let spot_light = fixture.nodes.spot_light;
+            Some(capture_p2_gpu_phase(
+                &mut fixture.engine,
+                case,
+                "dirty",
+                P2_DIRTY_FRAMES,
+                Some(stable_signature),
+                &mut records,
+                move |engine, sample_index| {
+                    let scene = engine.scene_manager.active_scene_mut().ok_or_else(|| {
+                        myth::errors::Error::General(
+                            "P2 dirty fixture active scene disappeared".into(),
+                        )
+                    })?;
+                    scene
+                        .edit_node(spot_light)
+                        .set_position_vec(p2_dirty_spot_position(sample_index + 1))
+                        .look_at(LIGHT_TARGET);
+                    Ok(())
+                },
+            )?)
+        } else {
+            None
+        };
+        let dirty_depth = if case.formal() {
+            Some(capture_p2_dirty_depth_checkpoints(
+                &mut fixture,
+                case,
+                stable_signature,
+            )?)
+        } else {
+            None
+        };
+        if case.formal() {
+            restore_p2_spot_and_settle(&mut fixture, case, stable_signature)?;
+            if matches!(case, P2CacheProbeCase::OnFormal) {
+                capture_p2_point_eviction_sequence(
+                    &mut fixture,
+                    case,
+                    stable_signature,
+                    &mut records,
+                )?;
+            } else {
+                cycle_p2_point_shadows_without_events(&mut fixture, case, stable_signature)?;
+            }
+            let restored_depth =
+                capture_p2_shadow_atlas_digest(&mut fixture, case, "settle", stable_signature)?;
+            let (static_renderer_frame, static_sha256) =
+                static_depth.expect("formal P2 case must capture static depth");
+            let dirty = dirty_depth.expect("formal P2 case must capture dirty depth checkpoints");
+            if restored_depth.1 != static_sha256 {
+                return Err(myth::errors::Error::General(format!(
+                    "P2 {} restored shadow atlas differs from its static atlas: static={}, restored={}",
+                    case.name(),
+                    static_sha256,
+                    restored_depth.1
+                )));
+            }
+            records.push(json!({
+                "type": "depth_correctness",
+                "protocol": P2_PROTOCOL,
+                "run_id": "__STAMP_AFTER_CAPTURE__",
+                "variant": case.variant(),
+                "probe_case": case.name(),
+                "case": "6",
+                "contract": "logical-depth32-layers-v1",
+                "static_renderer_frame": static_renderer_frame,
+                "static_sha256": static_sha256,
+                "dirty": dirty,
+                "restored_renderer_frame": restored_depth.0,
+                "restored_sha256": restored_depth.1,
+            }));
+        } else if matches!(case, P2CacheProbeCase::OnStatic) {
+            capture_p2_point_eviction_sequence(&mut fixture, case, stable_signature, &mut records)?;
+        }
+
+        let cold_summary = summarize(&cold)?;
+        let warm_summary = warm
+            .as_ref()
+            .map(|samples| summarize(samples))
+            .transpose()?;
+        let dirty_summary = dirty
+            .as_ref()
+            .map(|samples| summarize(samples))
+            .transpose()?;
+        let measured_phase = if case.formal() {
+            "warm+dirty"
+        } else {
+            case.measured_phase()
+        };
+        let measured_summary = if case.formal() {
+            None
+        } else if case.captures_dirty() {
+            dirty_summary.clone()
+        } else {
+            warm_summary.clone()
+        };
+        let measured_p95_ns = measured_summary
+            .as_ref()
+            .and_then(|summary| summary["total_p95_ns"].as_u64())
+            .unwrap_or(0);
+        records.push(json!({
+            "type": "summary",
+            "protocol": P2_PROTOCOL,
+            "status": if case.formal() { "structural_and_depth_contract_passed" } else { "structural_contract_passed" },
+            "variant": case.variant(),
+            "probe_case": case.name(),
+            "case": "6",
+            "warmup_frames": warmup_frames,
+            "stable_signature": signature_json(stable_signature),
+            "cold": cold_summary,
+            "warm": warm_summary,
+            "dirty": dirty_summary,
+            "measured_phase": measured_phase,
+            "measured": measured_summary,
+            "dropped_samples": 0,
+            "map_errors": 0,
+            "cache_frame_contract_passed": true,
+            "pass_contract_passed": true,
+            "resource_contract_passed": true,
+            "relative_budget": "evaluated only by the frozen P2 multi-process aggregator",
+        }));
+        stamp_run_id(&mut records, &identity.run_id);
+        write_jsonl(&output, &records)?;
+        println!(
+            "GAUSSIAN_SHADOW_CACHE_P2 case={} variant={} cold_samples={} warmup_frames={} warm_samples={} dirty_samples={} measured_p95_ms={:.6} trace={}",
+            case.name(),
+            case.variant(),
+            cold.len(),
+            warmup_frames,
+            warm.as_ref().map_or(0, Vec::len),
+            dirty.as_ref().map_or(0, Vec::len),
+            measured_p95_ns as f64 / 1_000_000.0,
+            output.display(),
+        );
+        Ok(())
+    }
+
     pub(super) fn run() -> myth::Result<()> {
+        // M4/P1 traces predate the persistent projection cache and lock the
+        // original per-frame projection topology. Keep that opt-in probe
+        // reproducible; P2 owns the explicit cache-on/off cases below.
+        configure_shadow_cache_for_probe(false);
         let mode = selected_mode();
         let output = trace_path();
         let identity = trace_identity();
@@ -2404,6 +4048,78 @@ mod performance_probe {
             names.iter().map(|name| ((*name).to_owned(), 1)).collect()
         }
 
+        fn p2_stats(
+            enabled: bool,
+            dirty_spot: bool,
+        ) -> myth::renderer::GaussianShadowProjectionCacheStats {
+            if !enabled {
+                return myth::renderer::GaussianShadowProjectionCacheStats {
+                    submitted_frame: 17,
+                    enabled: false,
+                    view_count: 10,
+                    bypass_views: 10,
+                    projected_views: 10,
+                    budget_bytes: P2_CACHE_BUDGET_BYTES,
+                    view_count_by_family: [3, 1, 6],
+                    bypass_views_by_family: [3, 1, 6],
+                    ..Default::default()
+                };
+            }
+            let (hits, misses, published, replaced) = if dirty_spot {
+                ([3, 0, 6], [0, 1, 0], [0, 1, 0], 1)
+            } else {
+                ([3, 1, 6], [0, 0, 0], [0, 0, 0], 0)
+            };
+            let hit_views = hits.into_iter().sum();
+            let miss_views = misses.into_iter().sum();
+            myth::renderer::GaussianShadowProjectionCacheStats {
+                submitted_frame: 17,
+                enabled: true,
+                view_count: 10,
+                eligible_views: 10,
+                lookup_views: 10,
+                hit_views,
+                miss_views,
+                rebuild_views: miss_views,
+                projected_views: miss_views,
+                published_views: published.into_iter().sum(),
+                replaced_entries: replaced,
+                entry_count: 10,
+                logical_bytes: P2_PAYLOAD_BYTES_PER_VIEW * 10,
+                physical_bytes: P2_PAYLOAD_BYTES_PER_VIEW * 10,
+                budget_bytes: P2_CACHE_BUDGET_BYTES,
+                view_count_by_family: [3, 1, 6],
+                eligible_views_by_family: [3, 1, 6],
+                hit_views_by_family: hits,
+                miss_views_by_family: misses,
+                rebuild_views_by_family: misses,
+                published_views_by_family: published,
+                ..Default::default()
+            }
+        }
+
+        fn p2_resources(projection_views: usize) -> Vec<&'static str> {
+            let mut names = BASE_GAUSSIAN_RESOURCES.to_vec();
+            names.extend(NATIVE_GAUSSIAN_RESOURCES);
+            names.extend(MESH_SHADOW_RESOURCES);
+            names.extend(GAUSSIAN_SHADOW_OUTPUT_RESOURCES);
+            for _ in 0..EXPECTED_SHADOW_VIEW_COUNT {
+                names.extend([
+                    "GS_Shadow_Splats",
+                    "GS_Shadow_Surface_Attributes",
+                    "GS_Shadow_Draw_Indirect",
+                ]);
+            }
+            if projection_views != 0 {
+                names.extend(["GS_Shadow_Page_Dispatch", "GS_Shadow_Views"]);
+                names.extend(std::iter::repeat_n(
+                    "GS_Shadow_Instance_Settings",
+                    projection_views,
+                ));
+            }
+            names
+        }
+
         #[test]
         fn exact_pass_contract_locks_order_and_rejects_partial_native_or_shadow_leaks() {
             for mode in [
@@ -2510,11 +4226,168 @@ mod performance_probe {
             assert!(nearest_rank_percentile(&[], 95, 100).is_err());
             assert!(nearest_rank_percentile(&values, 101, 100).is_err());
         }
+
+        #[test]
+        fn p2_case_selection_and_dirty_schedule_are_exact() {
+            assert_eq!(
+                p2_case_from_arguments(["example", "--shadow-cache-case=off-static"]),
+                Some(P2CacheProbeCase::OffStatic)
+            );
+            assert_eq!(
+                p2_case_from_arguments(["example", "--shadow-cache-case", "on-static"]),
+                Some(P2CacheProbeCase::OnStatic)
+            );
+            assert_eq!(
+                p2_case_from_arguments(["example", "--shadow-cache-case=on-spot-dirty"]),
+                Some(P2CacheProbeCase::OnSpotDirty)
+            );
+            assert_eq!(
+                p2_case_from_arguments(["example", "--shadow-cache-case=off-formal"]),
+                Some(P2CacheProbeCase::OffFormal)
+            );
+            assert_eq!(
+                p2_case_from_arguments(["example", "--shadow-cache-case", "on-formal"]),
+                Some(P2CacheProbeCase::OnFormal)
+            );
+            assert_eq!(p2_case_from_arguments(["example"]), None);
+            assert!(
+                std::panic::catch_unwind(|| p2_case_from_arguments([
+                    "example",
+                    "--shadow-cache-case=typo"
+                ]))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| {
+                    p2_case_from_arguments(["example", "--shadow-cache-case"])
+                })
+                .is_err()
+            );
+
+            let positions = (1..=P2_DIRTY_FRAMES)
+                .map(p2_dirty_spot_position)
+                .collect::<Vec<_>>();
+            assert!(positions.windows(2).all(|pair| pair[0].x < pair[1].x));
+            assert!(positions.iter().all(|position| {
+                position.y.to_bits() == SPOT_HOME.y.to_bits()
+                    && position.z.to_bits() == SPOT_HOME.z.to_bits()
+            }));
+            assert_eq!(positions[0], SPOT_HOME + Vec3::X / 256.0);
+            assert_eq!(
+                positions[P2_DIRTY_FRAMES - 1],
+                SPOT_HOME + Vec3::X * (P2_DIRTY_FRAMES as f32 / 256.0)
+            );
+
+            let fixture = p2_fixture_config_sha256();
+            assert_eq!(
+                p2_comparison_config_sha256(P2CacheProbeCase::OffStatic, &fixture),
+                p2_comparison_config_sha256(P2CacheProbeCase::OnStatic, &fixture)
+            );
+            assert_ne!(
+                p2_comparison_config_sha256(P2CacheProbeCase::OnStatic, &fixture),
+                p2_comparison_config_sha256(P2CacheProbeCase::OnSpotDirty, &fixture)
+            );
+            assert_eq!(
+                p2_comparison_config_sha256(P2CacheProbeCase::OffFormal, &fixture),
+                p2_comparison_config_sha256(P2CacheProbeCase::OnFormal, &fixture)
+            );
+            assert_eq!(std::mem::size_of::<Splat2D>(), 32);
+            assert_eq!(std::mem::size_of::<GaussianSurfaceAttributes>(), 16);
+            assert_eq!(P2_DRAW_INDIRECT_ABI_BYTES, 16);
+            assert_eq!(P2_DEPTH_CHECKPOINTS, [1, 8, 16, 32, 48, 60]);
+            assert_eq!(
+                p2_dirty_spot_transform_bits(1)["position"],
+                json!(p2_dirty_spot_position(1).to_array().map(f32::to_bits))
+            );
+
+            let plane = myth::renderer::GaussianShadowAtlasDepthReadback {
+                width: 2,
+                height: 1,
+                layers: 1,
+                depth_bytes: (0_u8..8).collect(),
+            };
+            let mut hasher = Sha256::new();
+            assert!(append_p2_shadow_atlas_digest(&mut hasher, "test", &plane, 2, 1, 1).is_ok());
+            assert!(append_p2_shadow_atlas_digest(&mut hasher, "test", &plane, 1, 1, 1).is_err());
+        }
+
+        #[test]
+        fn p2_stats_pass_and_resource_contracts_distinguish_off_hit_and_dirty() {
+            let off = p2_stats(false, false);
+            assert!(validate_p2_cache_stats(P2CacheProbeCase::OffStatic, "warm", &off, 17).is_ok());
+            assert!(validate_p2_resource_contract(&off, &p2_resources(10)).is_ok());
+            assert!(validate_p2_resource_contract(&off, &p2_resources(1)).is_err());
+            let mut off_point_removed = off;
+            off_point_removed.view_count = 4;
+            off_point_removed.bypass_views = 4;
+            off_point_removed.projected_views = 4;
+            off_point_removed.view_count_by_family = [3, 1, 0];
+            off_point_removed.bypass_views_by_family = [3, 1, 0];
+            assert!(
+                validate_p2_cache_stats(
+                    P2CacheProbeCase::OffFormal,
+                    "point_removed",
+                    &off_point_removed,
+                    17,
+                )
+                .is_ok()
+            );
+            assert!(
+                validate_p2_pass_contract(
+                    10,
+                    &timed(expected_pass_contract(LightingMode::GaussianToMesh))
+                )
+                .is_ok()
+            );
+
+            let warm = p2_stats(true, false);
+            assert!(validate_p2_cache_stats(P2CacheProbeCase::OnStatic, "warm", &warm, 17).is_ok());
+            assert!(validate_p2_resource_contract(&warm, &p2_resources(0)).is_ok());
+            let all_hit = timed(&[
+                "GS_Frame_Residency",
+                "GS_Compute",
+                "Shadow_VP_Upload",
+                "Shadow_2D_Pass",
+                "GS_Shadow_2D_Raster",
+                "Shadow_Cube_Pass",
+                "GS_Shadow_Cube_Raster",
+                "GS_Render",
+                "GS_Surface",
+                "GS_NativeDeferred",
+                "GS_Composite",
+            ]);
+            assert!(validate_p2_pass_contract(0, &all_hit).is_ok());
+            assert!(
+                validate_p2_pass_contract(
+                    0,
+                    &timed(expected_pass_contract(LightingMode::GaussianToMesh))
+                )
+                .is_err()
+            );
+
+            let dirty = p2_stats(true, true);
+            assert!(
+                validate_p2_cache_stats(P2CacheProbeCase::OnSpotDirty, "dirty", &dirty, 17).is_ok()
+            );
+            assert!(validate_p2_resource_contract(&dirty, &p2_resources(1)).is_ok());
+            assert!(validate_p2_resource_contract(&dirty, &p2_resources(10)).is_err());
+            let mut wrong_family = dirty;
+            wrong_family.hit_views_by_family = [2, 1, 6];
+            assert!(
+                validate_p2_cache_stats(P2CacheProbeCase::OnSpotDirty, "dirty", &wrong_family, 17)
+                    .is_err()
+            );
+        }
     }
 }
 
 #[myth::main]
 fn main() -> myth::Result<()> {
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    if let Some(case) = performance_probe::selected_p2_case() {
+        return performance_probe::run_p2(case);
+    }
+
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     if performance_probe::is_enabled() {
         return performance_probe::run();

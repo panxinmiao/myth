@@ -33,6 +33,15 @@ use crate::graph::passes::{
     SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature, SsrFeature, SsssFeature,
     TaaFeature, ToneMappingFeature, TransmissionCopyFeature, TransparentFeature,
 };
+#[cfg(all(
+    feature = "3dgs",
+    feature = "rdg_bench_support",
+    not(target_arch = "wasm32")
+))]
+use crate::graph::passes::{
+    GaussianShadowAtlasReadback, GaussianShadowAtlasReadbackError,
+    GaussianShadowAtlasReadbackRequestId,
+};
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
 use crate::graph::render_world::RenderWorldFullRebuildReason;
@@ -49,6 +58,8 @@ use crate::core::{
     ResourceManager, WgpuContext,
 };
 use crate::graph::extracted::SceneFeatures;
+#[cfg(feature = "3dgs")]
+use crate::graph::passes::GaussianShadowProjectionCacheStats;
 use crate::graph::{FrameComposer, RenderFrame};
 use crate::pipeline::{
     ColorTargetKey, ComputePipelineId, ComputePipelineKey, DepthStencilKey, FullscreenPipelineKey,
@@ -69,6 +80,40 @@ use crate::settings::{
 use crate::visual_picker::{
     VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickStatus,
 };
+
+#[cfg(all(
+    feature = "3dgs",
+    feature = "rdg_bench_support",
+    not(target_arch = "wasm32")
+))]
+const GAUSSIAN_SHADOW_PROJECTION_CACHE_ENV: &str = "MYTH_GAUSSIAN_SHADOW_PROJECTION_CACHE";
+
+#[cfg(all(
+    feature = "3dgs",
+    feature = "rdg_bench_support",
+    not(target_arch = "wasm32")
+))]
+fn gaussian_shadow_projection_cache_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "on" | "1" | "true" | "enabled"
+        )
+    })
+}
+
+#[cfg(feature = "3dgs")]
+fn gaussian_shadow_projection_cache_enabled_from_environment() -> bool {
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    {
+        let value = std::env::var_os(GAUSSIAN_SHADOW_PROJECTION_CACHE_ENV);
+        gaussian_shadow_projection_cache_opt_in(value.as_deref())
+    }
+    #[cfg(not(all(feature = "rdg_bench_support", not(target_arch = "wasm32"))))]
+    {
+        false
+    }
+}
 
 #[inline]
 fn rdg_render_world_rebuild_reason(
@@ -161,6 +206,8 @@ pub struct Renderer {
     size: (u32, u32),
     init_config: RendererInitConfig,
     settings: RendererSettings,
+    #[cfg(feature = "3dgs")]
+    gaussian_shadow_projection_cache_enabled: bool,
     context: Option<RendererState>,
 }
 
@@ -285,6 +332,9 @@ impl Renderer {
         Self {
             init_config,
             settings,
+            #[cfg(feature = "3dgs")]
+            gaussian_shadow_projection_cache_enabled:
+                gaussian_shadow_projection_cache_enabled_from_environment(),
             context: None,
             size: (0, 0),
         }
@@ -387,6 +437,7 @@ impl Renderer {
             self.settings.gaussian_compositing_domain,
             self.settings.gaussian_workset,
             self.settings.gaussian_lod,
+            self.gaussian_shadow_projection_cache_enabled,
         );
         #[cfg(feature = "3dgs")]
         let gaussian_shadow_raster_pass = GaussianShadowRasterFeature::new();
@@ -864,6 +915,98 @@ impl Renderer {
         self.context
             .as_ref()
             .map(|state| state.gaussian_splatting_pass.workset_stats())
+    }
+
+    /// Returns native Gaussian shadow-projection cache telemetry for the last
+    /// submitted frame. `None` means the renderer is not initialized.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn gaussian_shadow_projection_cache_stats(
+        &self,
+    ) -> Option<GaussianShadowProjectionCacheStats> {
+        self.context.as_ref().map(|state| {
+            state
+                .gaussian_splatting_pass
+                .shadow_projection_cache_stats()
+        })
+    }
+
+    /// Enables or disables persistent native Gaussian shadow projections.
+    ///
+    /// The cache is disabled by default. Enabling it is an explicit
+    /// performance opt-in; the next eligible frame starts cold. Disabling it
+    /// retires every owned persistent buffer immediately through the render
+    /// graph registry, while the following frame drops any attempt-scoped
+    /// references retained by the previous graph.
+    #[cfg(feature = "3dgs")]
+    pub fn set_gaussian_shadow_projection_cache_enabled(&mut self, enabled: bool) {
+        self.gaussian_shadow_projection_cache_enabled = enabled;
+        if let Some(state) = self.context.as_mut() {
+            state
+                .gaussian_splatting_pass
+                .set_shadow_projection_cache_enabled(
+                    &mut state.persistent_buffer_registry,
+                    enabled,
+                );
+        }
+    }
+
+    /// Returns the configured native Gaussian shadow-projection cache state.
+    ///
+    /// This is available before GPU initialization and therefore reports the
+    /// same value that the next initialized Gaussian feature will receive.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub const fn gaussian_shadow_projection_cache_enabled(&self) -> bool {
+        self.gaussian_shadow_projection_cache_enabled
+    }
+
+    /// Requests one readback of the next submitted native Gaussian shadow
+    /// atlas pair. At most one request may be active at a time.
+    ///
+    /// The copy is appended after the final Gaussian 2D/cube raster aliases
+    /// and therefore includes mesh and Gaussian casters. The facility
+    /// creates no staging GPU allocation and leaves shadow textures without
+    /// `COPY_SRC` while no request is active. A submitted frame with no
+    /// Gaussian shadow views leaves the request pending for the next
+    /// qualifying frame.
+    #[cfg(all(
+        feature = "3dgs",
+        feature = "rdg_bench_support",
+        not(target_arch = "wasm32")
+    ))]
+    pub fn request_gaussian_shadow_atlas_readback(
+        &mut self,
+    ) -> std::result::Result<GaussianShadowAtlasReadbackRequestId, GaussianShadowAtlasReadbackError>
+    {
+        let state = self
+            .context
+            .as_mut()
+            .ok_or(GaussianShadowAtlasReadbackError::NotInitialized)?;
+        let _ = state.wgpu_ctx.device.poll(wgpu::PollType::Poll);
+        state.gaussian_shadow_raster_pass.request_atlas_readback()
+    }
+
+    /// Polls and consumes an on-demand Gaussian shadow-atlas readback without
+    /// blocking. Call [`Self::poll_device`] while waiting for GPU mapping.
+    #[cfg(all(
+        feature = "3dgs",
+        feature = "rdg_bench_support",
+        not(target_arch = "wasm32")
+    ))]
+    pub fn try_take_gaussian_shadow_atlas_readback(
+        &mut self,
+        request: GaussianShadowAtlasReadbackRequestId,
+    ) -> std::result::Result<Option<GaussianShadowAtlasReadback>, GaussianShadowAtlasReadbackError>
+    {
+        let state = self
+            .context
+            .as_mut()
+            .ok_or(GaussianShadowAtlasReadbackError::NotInitialized)?;
+        let _ = state.wgpu_ctx.device.poll(wgpu::PollType::Poll);
+        state
+            .gaussian_shadow_raster_pass
+            .try_take_atlas_readback(request)
     }
 
     /// Returns the maximum legal active splats in one Gaussian view workset.
@@ -1807,6 +1950,40 @@ mod tests {
     use myth_scene::camera::Camera;
     use myth_scene::skeleton::Skeleton;
     use myth_scene::{BindMode, Light, Scene};
+
+    #[cfg(all(
+        feature = "3dgs",
+        feature = "rdg_bench_support",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn gaussian_shadow_projection_cache_environment_is_strict_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(!gaussian_shadow_projection_cache_opt_in(None));
+        for value in ["on", "1", "true", "enabled", " TRUE ", "Enabled"] {
+            assert!(gaussian_shadow_projection_cache_opt_in(Some(OsStr::new(
+                value
+            ))));
+        }
+        for value in ["", "0", "false", "off", "disabled", "yes", "garbage"] {
+            assert!(!gaussian_shadow_projection_cache_opt_in(Some(OsStr::new(
+                value
+            ))));
+        }
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_shadow_projection_cache_public_toggle_is_available_before_init() {
+        let mut renderer =
+            Renderer::new(RendererInitConfig::default(), RendererSettings::default());
+        renderer.set_gaussian_shadow_projection_cache_enabled(false);
+        assert!(!renderer.gaussian_shadow_projection_cache_enabled());
+        renderer.set_gaussian_shadow_projection_cache_enabled(true);
+        assert!(renderer.gaussian_shadow_projection_cache_enabled());
+        assert!(renderer.context.is_none());
+    }
 
     struct DepthOnlyTestRoot;
 
@@ -3465,8 +3642,12 @@ mod tests {
 
     #[cfg(feature = "3dgs")]
     #[test]
-    fn gaussian_main_and_shadow_views_request_one_physical_page_in_production_prepare() {
+    fn gaussian_shadow_projection_transitions_from_transient_to_cached_production_work() {
         let mut renderer = init_headless_renderer();
+        renderer.set_gaussian_shadow_projection_cache_enabled(false);
+        assert!(!renderer.gaussian_shadow_projection_cache_enabled());
+        renderer.set_gaussian_shadow_projection_cache_enabled(true);
+        assert!(renderer.gaussian_shadow_projection_cache_enabled());
         let assets = AssetServer::new();
         let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
         let mut scene = Scene::new();
@@ -3498,6 +3679,17 @@ mod tests {
         let point = scene.add_light(point);
         scene.edit_node(point).set_position(2.0, 2.0, 2.0);
 
+        let mut spot = Light::new_spot(Vec3::ONE, 1.0, 20.0, 0.35, 0.7);
+        spot.cast_shadows = true;
+        if let Some(shadow) = spot.shadow.as_mut() {
+            shadow.map_size = 32;
+        }
+        let spot = scene.add_light(spot);
+        scene
+            .edit_node(spot)
+            .set_position(-2.0, 2.0, 2.0)
+            .look_at(Vec3::ZERO);
+
         let camera = make_camera();
         renderer
             .context
@@ -3524,7 +3716,7 @@ mod tests {
         assert!(graph_contains_pass(cold_state, "GS_Shadow_Projection"));
         assert!(
             execution_contains_pass(cold_state, "GS_Shadow_Projection"),
-            "cold static closure must upload and execute projection in one rooted frame"
+            "the upload frame must execute the conservative transient projection path"
         );
         assert!(
             cold_state
@@ -3560,8 +3752,14 @@ mod tests {
         assert!(graph_contains_pass(state, "GS_Shadow_Projection"));
         assert!(
             execution_contains_pass(state, "GS_Shadow_Projection"),
-            "the test seam must exercise production shadow prepare and execute"
+            "the first fully-resident frame must build persistent projection payloads"
         );
+        let cache_fill = renderer
+            .gaussian_shadow_projection_cache_stats()
+            .expect("Gaussian shadow cache stats missing");
+        assert_eq!(cache_fill.hit_views, 0);
+        assert_eq!(cache_fill.miss_views, cache_fill.eligible_views);
+        assert_eq!(cache_fill.projected_views, cache_fill.view_count);
         assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
         assert_eq!(
             warm_residency.requested_units(),
@@ -3582,6 +3780,245 @@ mod tests {
                 cold_workset.selected_splats(),
             ),
             "shadow projection must not enter main-camera workset telemetry"
+        );
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 2);
+        renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("cached Gaussian shadow frame failed");
+        let cached = renderer.context.as_ref().expect("renderer state missing");
+        assert!(
+            !graph_contains_pass(cached, "GS_Shadow_Projection"),
+            "an all-hit frame must not create a Gaussian projection pass"
+        );
+        assert!(
+            !execution_contains_pass(cached, "GS_Shadow_Projection"),
+            "an all-hit frame must execute raster directly from persistent imports"
+        );
+        assert_eq!(
+            cached
+                .gaussian_splatting_pass
+                .shadow_projection_prepared_dispatches_for_test(),
+            0,
+            "an all-hit frame must prepare zero projection dispatches"
+        );
+        let cache_hit = renderer
+            .gaussian_shadow_projection_cache_stats()
+            .expect("Gaussian shadow cache stats missing");
+        assert_eq!(cache_hit.hit_views, cache_hit.eligible_views);
+        assert_eq!(cache_hit.miss_views, 0);
+        assert_eq!(cache_hit.rebuild_views, 0);
+        assert_eq!(cache_hit.projected_views, 0);
+        assert_eq!(cache_hit.entry_count, cache_hit.view_count);
+
+        scene
+            .edit_node(spot)
+            .set_position(-2.5, 2.0, 2.0)
+            .look_at(Vec3::ZERO);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 3);
+        renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("dirty-spot Gaussian shadow frame failed");
+        let dirty = renderer.context.as_ref().expect("renderer state missing");
+        assert!(execution_contains_pass(dirty, "GS_Shadow_Projection"));
+        assert!(
+            dirty
+                .gaussian_splatting_pass
+                .shadow_projection_prepared_dispatches_for_test()
+                > 0,
+            "the dirty spot view must retain its compact producer closure"
+        );
+        let dirty_cache = renderer
+            .gaussian_shadow_projection_cache_stats()
+            .expect("Gaussian shadow cache stats missing");
+        assert_eq!(dirty_cache.miss_views_by_family, [0, 1, 0]);
+        assert_eq!(dirty_cache.rebuild_views_by_family, [0, 1, 0]);
+        assert_eq!(dirty_cache.miss_views, 1);
+        assert_eq!(dirty_cache.hit_views + 1, dirty_cache.eligible_views);
+        assert_eq!(dirty_cache.projected_views, 1);
+
+        renderer.set_gaussian_shadow_projection_cache_enabled(false);
+        assert!(!renderer.gaussian_shadow_projection_cache_enabled());
+        let retired = renderer
+            .gaussian_shadow_projection_cache_stats()
+            .expect("Gaussian shadow cache stats missing after disable");
+        assert!(!retired.enabled);
+        assert_eq!(retired.entry_count, 0);
+        assert_eq!(retired.logical_bytes, 0);
+        assert_eq!(retired.physical_bytes, 0);
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 4);
+        let disabled_state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(
+            disabled_state
+                .graph_storage
+                .persistent_buffer_materializations
+                .is_empty(),
+            "the first disabled graph must retain no cache materialization"
+        );
+        assert!(
+            disabled_state
+                .graph_storage
+                .persistent_buffer_commit_groups
+                .is_empty(),
+            "the first disabled graph must publish no cache resources"
+        );
+        let disabled = renderer
+            .gaussian_shadow_projection_cache_stats()
+            .expect("Gaussian shadow cache stats missing on disabled frame");
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.entry_count, 0);
+        assert_eq!(disabled.logical_bytes, 0);
+        assert_eq!(disabled.physical_bytes, 0);
+        assert_eq!(disabled.hit_views, 0);
+        assert_eq!(disabled.projected_views, disabled.view_count);
+
+        renderer.set_gaussian_shadow_projection_cache_enabled(true);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 5);
+        let reenabled = renderer
+            .gaussian_shadow_projection_cache_stats()
+            .expect("Gaussian shadow cache stats missing after re-enable");
+        assert!(reenabled.enabled);
+        assert_eq!(reenabled.hit_views, 0, "re-enabled cache must start cold");
+        assert_eq!(reenabled.miss_views, reenabled.eligible_views);
+        assert_eq!(reenabled.projected_views, reenabled.view_count);
+        assert_eq!(reenabled.entry_count, reenabled.eligible_views);
+    }
+
+    #[cfg(all(
+        feature = "3dgs",
+        feature = "rdg_bench_support",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn gaussian_shadow_atlas_readback_captures_cached_final_aliases_without_idle_overhead() {
+        let mut renderer = init_headless_renderer();
+        renderer.set_gaussian_shadow_projection_cache_enabled(true);
+        let assets = AssetServer::new();
+        let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
+        let mut scene = Scene::new();
+        let cloud_node = scene.add_gaussian_asset("shadow-readback", cloud);
+        assert!(scene.set_gaussian_cast_shadows(cloud_node, true));
+
+        let mut directional = Light::new_directional(Vec3::ONE, 1.0);
+        directional.cast_shadows = true;
+        if let Some(shadow) = directional.shadow.as_mut() {
+            shadow.map_size = 64;
+            shadow.cascade_count = 2;
+        }
+        let directional = scene.add_light(directional);
+        scene
+            .edit_node(directional)
+            .set_position(-2.0, 3.0, -2.0)
+            .look_at(Vec3::ZERO);
+
+        let mut point = Light::new_point(Vec3::ONE, 1.0, 20.0);
+        point.cast_shadows = true;
+        if let Some(shadow) = point.shadow.as_mut() {
+            shadow.map_size = 32;
+        }
+        let point = scene.add_light(point);
+        scene.edit_node(point).set_position(2.0, 2.0, 2.0);
+
+        renderer
+            .context
+            .as_mut()
+            .expect("renderer state missing")
+            .gaussian_splatting_pass
+            .force_shadow_projection_live_for_test(true);
+        let camera = make_camera();
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+        let idle_state = renderer.context.as_ref().expect("renderer state missing");
+        for name in ["Shadow_2D_Array", "Shadow_Cube_Array"] {
+            let desc = idle_state
+                .graph_storage
+                .resources
+                .iter()
+                .find(|resource| resource.name == name)
+                .map(|resource| resource.texture_desc())
+                .unwrap_or_else(|| panic!("idle {name} descriptor missing"));
+            assert!(
+                !desc.usage.contains(wgpu::TextureUsages::COPY_SRC),
+                "idle shadow atlas must not carry benchmark copy usage"
+            );
+        }
+
+        let request = renderer
+            .request_gaussian_shadow_atlas_readback()
+            .expect("shadow-atlas readback request failed");
+        assert_eq!(
+            renderer.request_gaussian_shadow_atlas_readback(),
+            Err(GaussianShadowAtlasReadbackError::Busy)
+        );
+        render_frame(&mut renderer, &mut scene, camera, &assets, 2);
+        let captured_state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(graph_contains_pass(
+            captured_state,
+            "GS_Shadow_Atlas_Readback"
+        ));
+        assert!(execution_contains_pass(
+            captured_state,
+            "GS_Shadow_Atlas_Readback"
+        ));
+        assert!(
+            !execution_contains_pass(captured_state, "GS_Shadow_Projection"),
+            "the actual readback must cover the static all-hit cache path"
+        );
+        for name in ["Shadow_2D_Array", "Shadow_Cube_Array"] {
+            let desc = captured_state
+                .graph_storage
+                .resources
+                .iter()
+                .find(|resource| resource.name == name)
+                .map(|resource| resource.texture_desc())
+                .unwrap_or_else(|| panic!("captured {name} descriptor missing"));
+            assert!(desc.usage.contains(wgpu::TextureUsages::COPY_SRC));
+        }
+        captured_state
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("Gaussian shadow-atlas readback poll failed");
+        let readback = renderer
+            .try_take_gaussian_shadow_atlas_readback(request)
+            .expect("Gaussian shadow-atlas readback failed")
+            .expect("submitted Gaussian shadow-atlas readback is not ready");
+        assert_eq!(readback.submitted_frame, 2);
+        let d2 = readback.shadow_2d.expect("2D shadow atlas missing");
+        assert_eq!((d2.width, d2.height, d2.layers), (64, 64, 2));
+        assert_eq!(d2.depth_bytes.len(), 64 * 64 * 2 * 4);
+        let cube = readback.shadow_cube.expect("cube shadow atlas missing");
+        assert_eq!((cube.width, cube.height, cube.layers), (32, 32, 6));
+        assert_eq!(cube.depth_bytes.len(), 32 * 32 * 6 * 4);
+        for (name, bytes) in [("2D", &d2.depth_bytes), ("cube", &cube.depth_bytes)] {
+            let depths = bytes.chunks_exact(4).map(|bytes| {
+                f32::from_le_bytes(bytes.try_into().expect("Depth32Float texel is four bytes"))
+            });
+            assert!(
+                depths
+                    .clone()
+                    .all(|depth| depth.is_finite() && (0.0..=1.0).contains(&depth)),
+                "{name} atlas contains an invalid depth"
+            );
+            assert!(
+                depths.into_iter().any(|depth| depth < 1.0),
+                "{name} atlas did not capture any caster depth"
+            );
+        }
+        assert_eq!(
+            renderer.try_take_gaussian_shadow_atlas_readback(request),
+            Err(GaussianShadowAtlasReadbackError::UnknownRequest)
         );
     }
 

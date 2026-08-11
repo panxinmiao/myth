@@ -22,6 +22,17 @@ pub mod visual_picker;
 pub(crate) mod test_support;
 
 pub use core::{GpuDrivenCapabilities, GpuDrivenTier};
+#[cfg(feature = "3dgs")]
+pub use graph::passes::GaussianShadowProjectionCacheStats;
+#[cfg(all(
+    feature = "3dgs",
+    feature = "rdg_bench_support",
+    not(target_arch = "wasm32")
+))]
+pub use graph::passes::{
+    GaussianShadowAtlasDepthReadback, GaussianShadowAtlasReadback,
+    GaussianShadowAtlasReadbackError, GaussianShadowAtlasReadbackRequestId,
+};
 pub use renderer::Renderer;
 #[cfg(feature = "3dgs")]
 pub use settings::GaussianLodPolicy;

@@ -47,8 +47,17 @@ pub use equirect_to_cube::EquirectToCubeFeature;
 pub use fxaa::FxaaFeature;
 #[cfg(feature = "3dgs")]
 pub use gaussian_shadow_raster::GaussianShadowRasterFeature;
+#[cfg(all(
+    feature = "3dgs",
+    feature = "rdg_bench_support",
+    not(target_arch = "wasm32")
+))]
+pub use gaussian_shadow_raster::{
+    GaussianShadowAtlasDepthReadback, GaussianShadowAtlasReadback,
+    GaussianShadowAtlasReadbackError, GaussianShadowAtlasReadbackRequestId,
+};
 #[cfg(feature = "3dgs")]
-pub use gaussian_splatting::GaussianSplattingFeature;
+pub use gaussian_splatting::{GaussianShadowProjectionCacheStats, GaussianSplattingFeature};
 pub use hiz_build::HiZFeature;
 pub use ibl_compute::{EnvironmentCacheFeature, IblComputeFeature};
 pub use mipmap::MipmapFeature;

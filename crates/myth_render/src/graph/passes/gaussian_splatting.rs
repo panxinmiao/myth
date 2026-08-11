@@ -25,17 +25,21 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use glam::{Mat4, UVec2, Vec2, Vec3, Vec3A, Vec4};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
+use slotmap::Key;
 
 use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::{CommonSampler, GlobalStateKey, Tracked};
 use crate::core::view::RasterProjectionView;
 use crate::graph::composer::GraphBuilderContext;
 use crate::graph::core::gaussian::{GaussianFrameAsset, GaussianFrameBatchId};
-use crate::graph::core::graph::FrameOwnerId;
+use crate::graph::core::graph::{
+    FrameOwnerId, PersistentBufferCommitGroupId, PersistentBufferWriteCoverage,
+};
 use crate::graph::core::{
-    BufferDesc, BufferNodeId, ClusteredScreenBindings, ExecuteContext, PassNode, PrepareContext,
-    RawBufferBinding, RdgQueueWrites, RenderTargetOps, TextureDesc, TextureNodeId,
-    build_screen_bind_group,
+    BufferDesc, BufferNodeId, ClusteredScreenBindings, ExecuteContext, PassNode,
+    PersistentBufferId, PersistentBufferPlan, PersistentBufferPlanRequest, PersistentBufferRef,
+    PersistentBufferRegistry, PersistentBufferSpec, PrepareContext, RawBufferBinding,
+    RdgQueueWrites, RenderTargetOps, TextureDesc, TextureNodeId, build_screen_bind_group,
 };
 use crate::graph::extracted::ExtractedScene;
 use crate::graph::frame::ShadowLightInstance;
@@ -134,6 +138,15 @@ const _: () = {
 };
 
 const SPLAT_VERTEX_COUNT: u32 = 4;
+/// Bump whenever the shadow projection producer changes without an ABI-size
+/// change. The epoch is part of every exact cache fingerprint, so stale
+/// projected payloads can never survive a producer semantic change.
+const GAUSSIAN_SHADOW_PROJECTION_CACHE_PRODUCER_EPOCH: u64 = 1;
+const GAUSSIAN_SHADOW_PROJECTION_CACHE_TTL_FRAMES: u64 = 120;
+const GAUSSIAN_SHADOW_PROJECTION_CACHE_HARD_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+const GAUSSIAN_SHADOW_SPLAT_SCHEMA_ID: u64 = 0x4753_5348_5350_4c54;
+const GAUSSIAN_SHADOW_SURFACE_SCHEMA_ID: u64 = 0x4753_5348_5355_5246;
+const GAUSSIAN_SHADOW_INDIRECT_SCHEMA_ID: u64 = 0x4753_5348_494e_4452;
 // Keep streamed region culling conservative with the low-pass footprint in
 // `gaussian_preprocess.wgsl`. The shader applies the kernel even when
 // mip-splatting opacity compensation is disabled.
@@ -452,6 +465,41 @@ struct GaussianShadowPreprocessDemand {
     source_kind: GaussianSourceKind,
     presentation_kind: GaussianPresentationKind,
     degree_four: bool,
+}
+
+fn gaussian_shadow_preprocess_options(
+    sort_config: GaussianSortConfig,
+    demand: GaussianShadowPreprocessDemand,
+) -> ShaderCompilationOptions {
+    let mut options = ShaderCompilationOptions::default();
+    options.add_define("GS_NATIVE_SURFACE", "1");
+    options.add_define("GS_STANDARD_Z", "1");
+    options.add_define("GS_SHADOW_UNSORTED", "1");
+    options.add_define(
+        "GS_SORT_KEYS_PER_WG",
+        &sort_config.keys_per_wg_u32().to_string(),
+    );
+    options.add_define(
+        "GS_SOURCE_ENCODING",
+        &(demand.source_kind as u32).to_string(),
+    );
+    options.add_define(
+        "GS_PRESENTATION_MODE",
+        &(demand.presentation_kind as u32).to_string(),
+    );
+    options.inject_code("binding_code", GAUSSIAN_SHADOW_BINDING_WGSL);
+    options.inject_code(
+        "scene_lighting_structs",
+        myth_resources::uniforms::scene_lighting_structs_wgsl(),
+    );
+    if demand.degree_four {
+        options.inject_code("sh4_constants", GAUSSIAN_SH4_CONSTANTS_WGSL);
+        options.inject_code("sh4_evaluation", GAUSSIAN_SH4_EVALUATION_WGSL);
+    } else {
+        options.inject_code("sh4_constants", "");
+        options.inject_code("sh4_evaluation", "");
+    }
+    options
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3625,6 +3673,904 @@ pub(crate) struct GaussianShadowWorksetStats {
     pub(crate) candidate_splats: u64,
     pub(crate) projected_splats: u64,
     pub(crate) capacity_rejected_views: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GaussianShadowProjectionCacheKey {
+    family: GaussianShadowFamilyKey,
+    family_view_ordinal: u32,
+}
+
+impl GaussianShadowProjectionCacheKey {
+    fn stable_order(self) -> (u32, u64, u32) {
+        let (kind, id) = match self.family {
+            GaussianShadowFamilyKey::Directional(id) => (0, id),
+            GaussianShadowFamilyKey::Spot(id) => (1, id),
+            GaussianShadowFamilyKey::Point(id) => (2, id),
+        };
+        (kind, id, self.family_view_ordinal)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GaussianShadowProjectionCacheCandidate<'a> {
+    key: GaussianShadowProjectionCacheKey,
+    fingerprint: &'a [u8],
+    logical_sizes: [u64; 3],
+}
+
+/// Last submitted native Gaussian shadow-projection cache telemetry.
+///
+/// The family arrays use directional, spot and point order. Core accounting
+/// invariants are `view_count == eligible_views + bypass_views`,
+/// `lookup_views == eligible_views == hit_views + miss_views`,
+/// `rebuild_views == miss_views`, and
+/// `projected_views == rebuild_views + bypass_views`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GaussianShadowProjectionCacheStats {
+    pub submitted_frame: u64,
+    pub enabled: bool,
+    pub view_count: u32,
+    pub eligible_views: u32,
+    pub lookup_views: u32,
+    pub hit_views: u32,
+    pub miss_views: u32,
+    pub rebuild_views: u32,
+    pub bypass_views: u32,
+    pub projected_views: u32,
+    pub published_views: u32,
+    pub created_entries: u32,
+    pub replaced_entries: u32,
+    pub evicted_entries: u32,
+    pub evicted_payload_bytes: u64,
+    pub evicted_view_removed_entries: u32,
+    pub evicted_view_removed_payload_bytes: u64,
+    pub evicted_ttl_entries: u32,
+    pub evicted_ttl_payload_bytes: u64,
+    pub evicted_budget_entries: u32,
+    pub evicted_budget_payload_bytes: u64,
+    pub evicted_rejected_entries: u32,
+    pub evicted_rejected_payload_bytes: u64,
+    pub entry_count: u32,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub budget_bytes: u64,
+    /// Directional, spot and point counters, in that order.
+    pub view_count_by_family: [u32; 3],
+    pub eligible_views_by_family: [u32; 3],
+    pub bypass_views_by_family: [u32; 3],
+    pub hit_views_by_family: [u32; 3],
+    pub miss_views_by_family: [u32; 3],
+    pub rebuild_views_by_family: [u32; 3],
+    pub published_views_by_family: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GaussianShadowProjectionCachePlanKind {
+    Hit,
+    Miss,
+    Rebuild,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianShadowProjectionPersistentPlan {
+    buffers: [PersistentBufferPlan; 3],
+    kind: GaussianShadowProjectionCachePlanKind,
+}
+
+struct GaussianShadowProjectionCacheEntry {
+    fingerprint: Vec<u8>,
+    buffers: [PersistentBufferId; 3],
+    revision: u64,
+    logical_sizes: [u64; 3],
+    last_used_frame: u64,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianShadowProjectionPendingPublication {
+    family: GaussianShadowFamilyKey,
+    buffers: [PersistentBufferRef; 3],
+}
+
+#[derive(Clone, Copy)]
+enum GaussianShadowProjectionCacheEvictionReason {
+    ViewRemoved,
+    Ttl,
+    Budget,
+    Rejected,
+}
+
+#[derive(Default)]
+struct GaussianShadowProjectionCachePublicationState {
+    pending: Vec<GaussianShadowProjectionPendingPublication>,
+    entries: Vec<[PersistentBufferId; 3]>,
+    attempt_stats: Option<GaussianShadowProjectionCacheStats>,
+    last_submitted: GaussianShadowProjectionCacheStats,
+}
+
+pub(crate) struct GaussianShadowProjectionCachePublicationHandle {
+    state: Arc<Mutex<GaussianShadowProjectionCachePublicationState>>,
+    expected_frame: u64,
+}
+
+impl GaussianShadowProjectionCachePublicationHandle {
+    pub(crate) fn observe_submitted(self, registry: &PersistentBufferRegistry) {
+        let mut state = self.state.lock();
+        let Some(attempt_stats) = state.attempt_stats.as_ref() else {
+            return;
+        };
+        if attempt_stats.submitted_frame != self.expected_frame {
+            log::warn!(
+                "stale Gaussian shadow projection cache publication handle: expected frame {}, current attempt {}",
+                self.expected_frame,
+                attempt_stats.submitted_frame
+            );
+            return;
+        }
+        let mut stats = state
+            .attempt_stats
+            .take()
+            .expect("validated Gaussian shadow cache attempt disappeared");
+        for pending in &state.pending {
+            if pending
+                .buffers
+                .iter()
+                .all(|&buffer| registry.is_published(buffer))
+            {
+                stats.published_views = stats.published_views.saturating_add(1);
+                let family_index = gaussian_shadow_cache_family_index(pending.family);
+                stats.published_views_by_family[family_index] =
+                    stats.published_views_by_family[family_index].saturating_add(1);
+            }
+        }
+        stats.physical_bytes = state.entries.iter().fold(0_u64, |total, buffers| {
+            total.saturating_add(buffers.iter().fold(0_u64, |entry_total, &id| {
+                entry_total.saturating_add(registry.physical_allocation_size(id).unwrap_or(0))
+            }))
+        });
+        state.last_submitted = stats;
+    }
+}
+
+struct GaussianShadowProjectionCache {
+    entries: FxHashMap<GaussianShadowProjectionCacheKey, GaussianShadowProjectionCacheEntry>,
+    next_revision: u64,
+    last_maintenance_frame: Option<u64>,
+    current_view_keys: FxHashSet<GaussianShadowProjectionCacheKey>,
+    publication: Arc<Mutex<GaussianShadowProjectionCachePublicationState>>,
+    enabled: bool,
+    planning_stats: GaussianShadowProjectionCacheStats,
+}
+
+impl Default for GaussianShadowProjectionCache {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            next_revision: 0,
+            last_maintenance_frame: None,
+            current_view_keys: FxHashSet::default(),
+            publication: Arc::new(Mutex::new(
+                GaussianShadowProjectionCachePublicationState::default(),
+            )),
+            enabled: false,
+            planning_stats: GaussianShadowProjectionCacheStats::default(),
+        }
+    }
+}
+
+impl GaussianShadowProjectionCache {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn set_enabled(&mut self, registry: &mut PersistentBufferRegistry, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        self.last_maintenance_frame = None;
+        self.current_view_keys.clear();
+
+        if enabled {
+            return;
+        }
+
+        // The public runtime toggle owns the cache records, so retiring them
+        // here invalidates every outstanding persistent plan before the next
+        // graph can import it. GraphStorage drops its last attempt-scoped
+        // materialization references at the next frame boundary.
+        let keys = self.entries.keys().copied().collect::<Vec<_>>();
+        for key in keys {
+            self.retire(registry, key);
+        }
+        let submitted_frame = self.stats().submitted_frame;
+        self.planning_stats = GaussianShadowProjectionCacheStats {
+            submitted_frame,
+            enabled: false,
+            budget_bytes: GAUSSIAN_SHADOW_PROJECTION_CACHE_HARD_BUDGET_BYTES,
+            ..GaussianShadowProjectionCacheStats::default()
+        };
+        let mut publication = self.publication.lock();
+        publication.pending.clear();
+        publication.entries.clear();
+        publication.attempt_stats = None;
+        publication.last_submitted = self.planning_stats;
+    }
+
+    fn begin_frame(&mut self, registry: &mut PersistentBufferRegistry, frame_index: u64) {
+        if self.last_maintenance_frame == Some(frame_index) {
+            self.refresh_byte_stats(registry);
+            return;
+        }
+        self.planning_stats = GaussianShadowProjectionCacheStats {
+            submitted_frame: frame_index,
+            enabled: self.enabled,
+            budget_bytes: GAUSSIAN_SHADOW_PROJECTION_CACHE_HARD_BUDGET_BYTES,
+            ..GaussianShadowProjectionCacheStats::default()
+        };
+        self.current_view_keys.clear();
+        {
+            let mut publication = self.publication.lock();
+            publication.pending.clear();
+            publication.entries.clear();
+            publication.attempt_stats = None;
+        }
+        self.last_maintenance_frame = Some(frame_index);
+
+        let expired = self
+            .entries
+            .iter()
+            .filter_map(|(&key, entry)| {
+                (frame_index.saturating_sub(entry.last_used_frame)
+                    > GAUSSIAN_SHADOW_PROJECTION_CACHE_TTL_FRAMES)
+                    .then_some(key)
+            })
+            .collect::<Vec<_>>();
+        for key in expired {
+            let bytes = self.retire(registry, key);
+            self.observe_eviction(GaussianShadowProjectionCacheEvictionReason::Ttl, bytes);
+        }
+        self.refresh_byte_stats(registry);
+    }
+
+    fn allocate_revision(&mut self) -> u64 {
+        self.next_revision = self
+            .next_revision
+            .checked_add(1)
+            .expect("Gaussian shadow projection cache revision exhausted");
+        self.next_revision
+    }
+
+    fn entry_charge(
+        entry: &GaussianShadowProjectionCacheEntry,
+        registry: &PersistentBufferRegistry,
+    ) -> u64 {
+        entry
+            .buffers
+            .iter()
+            .zip(entry.logical_sizes)
+            .fold(0_u64, |total, (&id, logical)| {
+                let predicted = gaussian_shadow_cache_predicted_allocation(logical);
+                total.saturating_add(
+                    registry
+                        .physical_allocation_size(id)
+                        .unwrap_or(predicted)
+                        .max(predicted),
+                )
+            })
+    }
+
+    fn retained_charge(&self, registry: &PersistentBufferRegistry) -> u64 {
+        self.entries.values().fold(0_u64, |total, entry| {
+            total.saturating_add(Self::entry_charge(entry, registry))
+        })
+    }
+
+    fn retire(
+        &mut self,
+        registry: &mut PersistentBufferRegistry,
+        key: GaussianShadowProjectionCacheKey,
+    ) -> u64 {
+        if let Some(entry) = self.entries.remove(&key) {
+            let bytes = entry.logical_sizes.into_iter().sum::<u64>();
+            for id in entry.buffers {
+                let removed = registry.remove_buffer(id);
+                debug_assert!(removed, "Gaussian shadow cache lost a persistent Buffer ID");
+            }
+            bytes
+        } else {
+            0
+        }
+    }
+
+    fn make_room(
+        &mut self,
+        registry: &mut PersistentBufferRegistry,
+        frame_index: u64,
+        key: GaussianShadowProjectionCacheKey,
+        logical_sizes: [u64; 3],
+    ) -> bool {
+        let old_charge = self
+            .entries
+            .get(&key)
+            .map_or(0, |entry| Self::entry_charge(entry, registry));
+        let new_charge = if let Some(entry) = self.entries.get(&key) {
+            entry
+                .buffers
+                .iter()
+                .zip(logical_sizes)
+                .fold(0_u64, |total, (&id, logical)| {
+                    let predicted = gaussian_shadow_cache_predicted_allocation(logical);
+                    total.saturating_add(
+                        registry
+                            .physical_allocation_size(id)
+                            .unwrap_or(predicted)
+                            .max(predicted),
+                    )
+                })
+        } else {
+            logical_sizes
+                .into_iter()
+                .map(gaussian_shadow_cache_predicted_allocation)
+                .sum()
+        };
+        if new_charge > GAUSSIAN_SHADOW_PROJECTION_CACHE_HARD_BUDGET_BYTES {
+            return false;
+        }
+
+        loop {
+            let projected = self
+                .retained_charge(registry)
+                .saturating_sub(old_charge)
+                .saturating_add(new_charge);
+            if projected <= GAUSSIAN_SHADOW_PROJECTION_CACHE_HARD_BUDGET_BYTES {
+                return true;
+            }
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(candidate_key, entry)| {
+                    **candidate_key != key && entry.last_used_frame != frame_index
+                })
+                .min_by_key(|(candidate_key, entry)| {
+                    (entry.last_used_frame, candidate_key.stable_order())
+                })
+                .map(|(&candidate_key, _)| candidate_key);
+            let Some(victim) = victim else {
+                return false;
+            };
+            let bytes = self.retire(registry, victim);
+            self.observe_eviction(GaussianShadowProjectionCacheEvictionReason::Budget, bytes);
+        }
+    }
+
+    fn plan(
+        &mut self,
+        registry: &mut PersistentBufferRegistry,
+        frame_index: u64,
+        candidate: GaussianShadowProjectionCacheCandidate<'_>,
+    ) -> Option<GaussianShadowProjectionPersistentPlan> {
+        if !self.enabled {
+            self.observe_bypass(candidate.key.family);
+            return None;
+        }
+        self.current_view_keys.insert(candidate.key);
+        if !self.make_room(
+            registry,
+            frame_index,
+            candidate.key,
+            candidate.logical_sizes,
+        ) {
+            let bytes = self.retire(registry, candidate.key);
+            if bytes != 0 {
+                self.observe_eviction(GaussianShadowProjectionCacheEvictionReason::Budget, bytes);
+            }
+            self.observe_bypass(candidate.key.family);
+            self.refresh_byte_stats(registry);
+            return None;
+        }
+
+        let existed = self.entries.contains_key(&candidate.key);
+        let dirty = self
+            .entries
+            .get(&candidate.key)
+            .is_some_and(|entry| entry.fingerprint.as_slice() != candidate.fingerprint);
+        if !existed {
+            let buffers = std::array::from_fn(|_| registry.create_buffer());
+            let revision = self.allocate_revision();
+            self.entries.insert(
+                candidate.key,
+                GaussianShadowProjectionCacheEntry {
+                    fingerprint: candidate.fingerprint.to_vec(),
+                    buffers,
+                    revision,
+                    logical_sizes: candidate.logical_sizes,
+                    last_used_frame: frame_index,
+                },
+            );
+            self.planning_stats.created_entries =
+                self.planning_stats.created_entries.saturating_add(1);
+        } else if dirty {
+            let revision = self.allocate_revision();
+            let entry = self
+                .entries
+                .get_mut(&candidate.key)
+                .expect("Gaussian shadow cache entry vanished during rebuild");
+            entry.fingerprint.clear();
+            entry.fingerprint.extend_from_slice(candidate.fingerprint);
+            entry.revision = revision;
+            entry.logical_sizes = candidate.logical_sizes;
+            entry.last_used_frame = frame_index;
+            self.planning_stats.replaced_entries =
+                self.planning_stats.replaced_entries.saturating_add(1);
+        } else {
+            let entry = self
+                .entries
+                .get_mut(&candidate.key)
+                .expect("Gaussian shadow cache entry vanished during hit planning");
+            entry.logical_sizes = candidate.logical_sizes;
+            entry.last_used_frame = frame_index;
+        }
+
+        let entry = self
+            .entries
+            .get(&candidate.key)
+            .expect("Gaussian shadow cache entry missing before persistent planning");
+        let specs = gaussian_shadow_projection_persistent_specs(entry.logical_sizes);
+        let requests: [PersistentBufferPlanRequest; 3] = std::array::from_fn(|index| {
+            PersistentBufferPlanRequest::new(entry.buffers[index], specs[index])
+        });
+        let plans = match registry.plan_coherent_batch(frame_index, entry.revision, &requests) {
+            Ok(plans) => plans,
+            Err(reason) => {
+                log::warn!(
+                    "Gaussian shadow projection cache plan for {:?} failed closed: {reason:?}",
+                    candidate.key
+                );
+                let bytes = self.retire(registry, candidate.key);
+                if bytes != 0 {
+                    self.observe_eviction(
+                        GaussianShadowProjectionCacheEvictionReason::Rejected,
+                        bytes,
+                    );
+                }
+                self.observe_bypass(candidate.key.family);
+                self.refresh_byte_stats(registry);
+                return None;
+            }
+        };
+        debug_assert_eq!(plans.len(), 3);
+        let buffers = [plans[0], plans[1], plans[2]];
+        self.planning_stats.eligible_views = self.planning_stats.eligible_views.saturating_add(1);
+        self.planning_stats.lookup_views = self.planning_stats.lookup_views.saturating_add(1);
+        let family_index = gaussian_shadow_cache_family_index(candidate.key.family);
+        self.planning_stats.eligible_views_by_family[family_index] =
+            self.planning_stats.eligible_views_by_family[family_index].saturating_add(1);
+        let kind = if buffers[0].valid {
+            GaussianShadowProjectionCachePlanKind::Hit
+        } else if dirty {
+            GaussianShadowProjectionCachePlanKind::Rebuild
+        } else {
+            GaussianShadowProjectionCachePlanKind::Miss
+        };
+        match kind {
+            GaussianShadowProjectionCachePlanKind::Hit => {
+                self.planning_stats.hit_views = self.planning_stats.hit_views.saturating_add(1);
+                self.planning_stats.hit_views_by_family[family_index] =
+                    self.planning_stats.hit_views_by_family[family_index].saturating_add(1);
+            }
+            GaussianShadowProjectionCachePlanKind::Miss
+            | GaussianShadowProjectionCachePlanKind::Rebuild => {
+                self.planning_stats.rebuild_views =
+                    self.planning_stats.rebuild_views.saturating_add(1);
+                self.planning_stats.miss_views = self.planning_stats.miss_views.saturating_add(1);
+                self.planning_stats.projected_views =
+                    self.planning_stats.projected_views.saturating_add(1);
+                self.planning_stats.miss_views_by_family[family_index] =
+                    self.planning_stats.miss_views_by_family[family_index].saturating_add(1);
+                self.planning_stats.rebuild_views_by_family[family_index] =
+                    self.planning_stats.rebuild_views_by_family[family_index].saturating_add(1);
+                self.publication
+                    .lock()
+                    .pending
+                    .push(GaussianShadowProjectionPendingPublication {
+                        family: candidate.key.family,
+                        buffers: [buffers[0].buffer, buffers[1].buffer, buffers[2].buffer],
+                    });
+            }
+        }
+        self.refresh_byte_stats(registry);
+        Some(GaussianShadowProjectionPersistentPlan { buffers, kind })
+    }
+
+    fn observe_bypass(&mut self, family: GaussianShadowFamilyKey) {
+        self.planning_stats.bypass_views = self.planning_stats.bypass_views.saturating_add(1);
+        self.planning_stats.projected_views = self.planning_stats.projected_views.saturating_add(1);
+        let family_index = gaussian_shadow_cache_family_index(family);
+        self.planning_stats.bypass_views_by_family[family_index] =
+            self.planning_stats.bypass_views_by_family[family_index].saturating_add(1);
+    }
+
+    fn observe_view(&mut self, key: GaussianShadowProjectionCacheKey) {
+        self.current_view_keys.insert(key);
+        self.planning_stats.view_count = self.planning_stats.view_count.saturating_add(1);
+        let family_index = gaussian_shadow_cache_family_index(key.family);
+        self.planning_stats.view_count_by_family[family_index] =
+            self.planning_stats.view_count_by_family[family_index].saturating_add(1);
+    }
+
+    fn observe_eviction(
+        &mut self,
+        reason: GaussianShadowProjectionCacheEvictionReason,
+        payload_bytes: u64,
+    ) {
+        self.planning_stats.evicted_entries = self.planning_stats.evicted_entries.saturating_add(1);
+        self.planning_stats.evicted_payload_bytes = self
+            .planning_stats
+            .evicted_payload_bytes
+            .saturating_add(payload_bytes);
+        let (entries, payload) = match reason {
+            GaussianShadowProjectionCacheEvictionReason::ViewRemoved => (
+                &mut self.planning_stats.evicted_view_removed_entries,
+                &mut self.planning_stats.evicted_view_removed_payload_bytes,
+            ),
+            GaussianShadowProjectionCacheEvictionReason::Ttl => (
+                &mut self.planning_stats.evicted_ttl_entries,
+                &mut self.planning_stats.evicted_ttl_payload_bytes,
+            ),
+            GaussianShadowProjectionCacheEvictionReason::Budget => (
+                &mut self.planning_stats.evicted_budget_entries,
+                &mut self.planning_stats.evicted_budget_payload_bytes,
+            ),
+            GaussianShadowProjectionCacheEvictionReason::Rejected => (
+                &mut self.planning_stats.evicted_rejected_entries,
+                &mut self.planning_stats.evicted_rejected_payload_bytes,
+            ),
+        };
+        *entries = entries.saturating_add(1);
+        *payload = payload.saturating_add(payload_bytes);
+    }
+
+    fn finish_frame(&mut self, registry: &mut PersistentBufferRegistry) {
+        let removed = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|key| !self.current_view_keys.contains(key))
+            .collect::<Vec<_>>();
+        for key in removed {
+            let bytes = self.retire(registry, key);
+            self.observe_eviction(
+                GaussianShadowProjectionCacheEvictionReason::ViewRemoved,
+                bytes,
+            );
+        }
+        self.refresh_byte_stats(registry);
+        self.publication.lock().attempt_stats = Some(self.planning_stats);
+    }
+
+    fn refresh_byte_stats(&mut self, registry: &PersistentBufferRegistry) {
+        self.planning_stats.entry_count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        self.planning_stats.logical_bytes = self.entries.values().fold(0_u64, |total, entry| {
+            total.saturating_add(entry.logical_sizes.into_iter().sum::<u64>())
+        });
+        self.planning_stats.physical_bytes = self.entries.values().fold(0_u64, |total, entry| {
+            total.saturating_add(entry.buffers.iter().fold(0_u64, |entry_total, &id| {
+                entry_total.saturating_add(registry.physical_allocation_size(id).unwrap_or(0))
+            }))
+        });
+        let mut publication = self.publication.lock();
+        publication.entries.clear();
+        publication
+            .entries
+            .extend(self.entries.values().map(|entry| entry.buffers));
+    }
+
+    fn stats(&self) -> GaussianShadowProjectionCacheStats {
+        self.publication.lock().last_submitted
+    }
+
+    #[cfg(test)]
+    fn planning_stats(&self) -> GaussianShadowProjectionCacheStats {
+        self.planning_stats
+    }
+
+    fn publication_handle(&self) -> GaussianShadowProjectionCachePublicationHandle {
+        GaussianShadowProjectionCachePublicationHandle {
+            state: Arc::clone(&self.publication),
+            expected_frame: self.planning_stats.submitted_frame,
+        }
+    }
+}
+
+const fn gaussian_shadow_cache_family_index(family: GaussianShadowFamilyKey) -> usize {
+    match family {
+        GaussianShadowFamilyKey::Directional(_) => 0,
+        GaussianShadowFamilyKey::Spot(_) => 1,
+        GaussianShadowFamilyKey::Point(_) => 2,
+    }
+}
+
+fn gaussian_shadow_cache_predicted_allocation(logical_size: u64) -> u64 {
+    BufferDesc::new(logical_size, wgpu::BufferUsages::empty()).physical_allocation_size()
+}
+
+fn gaussian_shadow_projection_persistent_specs(
+    logical_sizes: [u64; 3],
+) -> [PersistentBufferSpec; 3] {
+    [
+        PersistentBufferSpec::new(
+            BufferDesc::new(
+                logical_sizes[0],
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ),
+            GAUSSIAN_SHADOW_SPLAT_SCHEMA_ID,
+            std::mem::size_of::<Splat2D>() as u64,
+        ),
+        PersistentBufferSpec::new(
+            BufferDesc::new(
+                logical_sizes[1],
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ),
+            GAUSSIAN_SHADOW_SURFACE_SCHEMA_ID,
+            std::mem::size_of::<GaussianSurfaceAttributes>() as u64,
+        ),
+        PersistentBufferSpec::new(
+            BufferDesc::new(
+                logical_sizes[2],
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            ),
+            GAUSSIAN_SHADOW_INDIRECT_SCHEMA_ID,
+            std::mem::size_of::<GpuDrawIndirect>() as u64,
+        ),
+    ]
+}
+
+fn gaussian_shadow_cacheable_render_settings(settings: &GpuRenderSettings) -> bool {
+    let arrays_are_finite = [
+        settings.reveal_center_radius,
+        settings.reveal_up_band_width,
+        settings.reveal_tint_strength,
+        settings.reveal_shape,
+        settings.reveal_band_widths,
+        settings.reveal_extra,
+    ]
+    .into_iter()
+    .flatten()
+    .all(f32::is_finite);
+    let model = Mat4::from_cols_array(&settings.model_matrix);
+    let model_inverse = Mat4::from_cols_array(&settings.model_inv_matrix);
+    let model_determinant = model.determinant();
+    let inverse_determinant = model_inverse.determinant();
+    settings.gaussian_scaling.is_finite()
+        && settings.gaussian_scaling > 0.0
+        && settings.kernel_size.is_finite()
+        && settings.kernel_size >= 0.0
+        && settings.scene_extent.is_finite()
+        && settings.scene_extent > 0.0
+        && settings.reveal_phase.is_finite()
+        && settings.native_alpha_cutoff.is_finite()
+        && (0.0..=1.0).contains(&settings.native_alpha_cutoff)
+        && arrays_are_finite
+        && model.is_finite()
+        && model_inverse.is_finite()
+        && model_determinant.is_finite()
+        && inverse_determinant.is_finite()
+        && model_determinant.abs() > f32::EPSILON
+        && inverse_determinant.abs() > f32::EPSILON
+}
+
+fn gaussian_shadow_projection_cache_candidate_bytes(
+    shader_manager: &ShaderManager,
+    sort_config: GaussianSortConfig,
+    assets: &[GaussianFrameAsset],
+    shadow_families: &[GaussianShadowFamilyPlan],
+    shadow_views: &[GaussianShadowProjectionViewPlan],
+    shadow_plans: &[GaussianInstancePlan],
+    physical_pages: &[GaussianPhysicalPagePlan],
+    shadow_dispatches: &[GaussianPageViewDispatchPlan],
+    workset: GaussianShadowViewWorksetPlan,
+) -> Option<(GaussianShadowProjectionCacheKey, Vec<u8>, [u64; 3])> {
+    let view = *shadow_views.get(workset.projection_view_index as usize)?;
+    let family = *shadow_families.get(view.family_index as usize)?;
+    let raster = view.raster_projection;
+    let family_view_ordinal = workset
+        .projection_view_index
+        .checked_sub(family.view_start)?;
+    if family_view_ordinal >= family.view_count
+        || family.key != view.family_key
+        || family.target != view.target
+        || family.attachment_resolution != view.attachment_resolution
+        || family.view_count == 0
+        || view.attachment_resolution == 0
+        || !raster.standard_z
+        || raster.viewport_size.0 == 0
+        || raster.viewport_size.1 == 0
+        || !raster.view.is_finite()
+        || !raster.projection.is_finite()
+        || !raster.eye.is_finite()
+        || !raster.view.determinant().is_finite()
+        || !raster.projection.determinant().is_finite()
+        || raster.view.determinant().abs() <= f32::EPSILON
+        || raster.projection.determinant().abs() <= f32::EPSILON
+    {
+        return None;
+    }
+    let instance_start = workset.workset.instance_plan_start as usize;
+    let instance_end = instance_start.checked_add(workset.workset.instance_plan_count as usize)?;
+    let instances = shadow_plans.get(instance_start..instance_end)?;
+    if instances.is_empty()
+        || workset.workset.active_capacity == 0
+        || workset.workset.candidate_count != u64::from(workset.workset.active_capacity)
+        || workset.workset.reference_count != workset.workset.candidate_count
+        || workset.workset.preserve_capacity != workset.workset.active_capacity
+    {
+        return None;
+    }
+
+    let mut fingerprint = Vec::new();
+    let mut push_u32 = |value: u32| fingerprint.extend_from_slice(&value.to_le_bytes());
+    push_u32(match view.target {
+        GaussianShadowTarget::D2 => 0,
+        GaussianShadowTarget::Cube => 1,
+    });
+    push_u32(view.attachment_resolution);
+    push_u32(family.view_count);
+    drop(push_u32);
+    let (family_kind, family_id) = match view.family_key {
+        GaussianShadowFamilyKey::Directional(id) => (0_u32, id),
+        GaussianShadowFamilyKey::Spot(id) => (1_u32, id),
+        GaussianShadowFamilyKey::Point(id) => (2_u32, id),
+    };
+    fingerprint.extend_from_slice(&family_kind.to_le_bytes());
+    fingerprint.extend_from_slice(&family_id.to_le_bytes());
+    fingerprint.extend_from_slice(&GAUSSIAN_SHADOW_PROJECTION_CACHE_PRODUCER_EPOCH.to_le_bytes());
+    fingerprint.extend_from_slice(&GAUSSIAN_SHADOW_SPLAT_SCHEMA_ID.to_le_bytes());
+    fingerprint.extend_from_slice(&GAUSSIAN_SHADOW_SURFACE_SCHEMA_ID.to_le_bytes());
+    fingerprint.extend_from_slice(&GAUSSIAN_SHADOW_INDIRECT_SCHEMA_ID.to_le_bytes());
+    fingerprint.extend_from_slice(&(std::mem::size_of::<Splat2D>() as u64).to_le_bytes());
+    fingerprint.extend_from_slice(
+        &(std::mem::size_of::<GaussianSurfaceAttributes>() as u64).to_le_bytes(),
+    );
+    fingerprint.extend_from_slice(&(std::mem::size_of::<GpuDrawIndirect>() as u64).to_le_bytes());
+    fingerprint.extend_from_slice(bytemuck::bytes_of(&gpu_gaussian_shadow_view(view)));
+    fingerprint.extend_from_slice(bytemuck::cast_slice(&raster.view.to_cols_array()));
+    fingerprint.extend_from_slice(bytemuck::cast_slice(&raster.projection.to_cols_array()));
+    fingerprint.extend_from_slice(bytemuck::cast_slice(&raster.eye.to_array()));
+    fingerprint.extend_from_slice(&raster.viewport_size.0.to_le_bytes());
+    fingerprint.extend_from_slice(&raster.viewport_size.1.to_le_bytes());
+    fingerprint.push(u8::from(raster.standard_z));
+    fingerprint.extend_from_slice(&workset.workset.reference_count.to_le_bytes());
+    fingerprint.extend_from_slice(&workset.workset.candidate_count.to_le_bytes());
+    fingerprint.extend_from_slice(&workset.workset.device_capacity.to_le_bytes());
+    fingerprint.extend_from_slice(&workset.workset.preserve_capacity.to_le_bytes());
+    fingerprint.extend_from_slice(&workset.workset.active_capacity.to_le_bytes());
+    fingerprint.extend_from_slice(&workset.workset.instance_plan_count.to_le_bytes());
+
+    let mut closure_count = 0_u64;
+    for (instance_offset, plan) in instances.iter().enumerate() {
+        if !matches!(plan.presentation, GaussianPresentationPlan::None) {
+            return None;
+        }
+        let frame_asset = assets.get(plan.asset_index as usize)?;
+        if !gaussian_frame_asset_is_static(frame_asset) || !frame_asset.fully_resident {
+            return None;
+        }
+        let render_settings = GaussianComputeResources::render_settings(plan);
+        if !gaussian_shadow_cacheable_render_settings(&render_settings) {
+            return None;
+        }
+        let instance_index = instance_start.checked_add(instance_offset)?;
+        fingerprint.extend_from_slice(&(instance_index as u64).to_le_bytes());
+        fingerprint.extend_from_slice(&plan.node_handle.data().as_ffi().to_le_bytes());
+        fingerprint.extend_from_slice(bytemuck::bytes_of(&render_settings));
+        fingerprint.extend_from_slice(&frame_asset.handle.data().as_ffi().to_le_bytes());
+        fingerprint.extend_from_slice(&frame_asset.version.to_le_bytes());
+        fingerprint.extend_from_slice(&frame_asset.identity.to_le_bytes());
+        fingerprint.extend_from_slice(&frame_asset.residency_identity().to_le_bytes());
+        fingerprint.push(u8::from(frame_asset.batched));
+        fingerprint.push(u8::from(frame_asset.fully_resident));
+
+        let dispatch_start = plan.view_dispatch_start as usize;
+        let dispatch_end = dispatch_start.checked_add(plan.view_dispatch_count as usize)?;
+        let dispatches = shadow_dispatches.get(dispatch_start..dispatch_end)?;
+        if dispatches.is_empty() {
+            return None;
+        }
+        let mut expected_offset = 0_u64;
+        for dispatch in dispatches {
+            if dispatch.instance_plan_index as usize != instance_index
+                || dispatch.source_start != 0
+                || dispatch.selected_count != dispatch.source_count
+                || dispatch.sampling_stride != 0
+                || dispatch.streaming_region_index != u32::MAX
+                || dispatch.selection_offset != expected_offset
+                || dispatch.reference_offset != expected_offset
+                || dispatch.reference_source_offset != 0
+            {
+                return None;
+            }
+            let physical = physical_pages.get(dispatch.physical_page_index as usize)?;
+            if physical.asset_index != plan.asset_index
+                || physical.source_page_key.static_page_id().is_none()
+                || dispatch.source_count != physical.point_count
+                || dispatch.reference_count != u64::from(physical.point_count)
+                || dispatch.reference_source_count != u64::from(physical.point_count)
+            {
+                return None;
+            }
+
+            fingerprint.extend_from_slice(&dispatch.physical_page_index.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.instance_plan_index.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.source_start.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.source_count.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.selection_offset.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.reference_offset.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.reference_count.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.reference_source_offset.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.reference_source_count.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.sampling_stride.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.selected_count.to_le_bytes());
+            fingerprint.extend_from_slice(&dispatch.streaming_region_index.to_le_bytes());
+            fingerprint.extend_from_slice(&physical.asset_index.to_le_bytes());
+            fingerprint.extend_from_slice(&physical.frame_page_index.to_le_bytes());
+            fingerprint.extend_from_slice(&physical.mgs_page_index.to_le_bytes());
+            #[cfg(feature = "3dgs-sog")]
+            fingerprint.extend_from_slice(&physical.stream_payload_index.to_le_bytes());
+            fingerprint.extend_from_slice(&physical.source_page_key.bits().to_le_bytes());
+            fingerprint.push(u8::from(physical.batched));
+            fingerprint.extend_from_slice(&(physical.source_kind as u32).to_le_bytes());
+            fingerprint.extend_from_slice(&physical.point_count.to_le_bytes());
+            let demand = GaussianShadowPreprocessDemand {
+                source_kind: physical.source_kind,
+                presentation_kind: plan.presentation.kind(),
+                degree_four: plan.sh_degree == 4,
+            };
+            let producer_identity = shader_manager.pipeline_shader_hash(
+                ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                &gaussian_shadow_preprocess_options(sort_config, demand),
+            );
+            fingerprint.extend_from_slice(&producer_identity.to_le_bytes());
+
+            expected_offset = expected_offset.checked_add(u64::from(dispatch.source_count))?;
+        }
+        if expected_offset != u64::from(plan.num_points) {
+            return None;
+        }
+        closure_count = closure_count.checked_add(expected_offset)?;
+    }
+    if closure_count != workset.workset.candidate_count {
+        return None;
+    }
+
+    let upload_count = u64::from(workset.workset.active_capacity.max(1));
+    let logical_sizes = [
+        upload_count.checked_mul(std::mem::size_of::<Splat2D>() as u64)?,
+        upload_count.checked_mul(std::mem::size_of::<GaussianSurfaceAttributes>() as u64)?,
+        std::mem::size_of::<GpuDrawIndirect>() as u64,
+    ];
+    fingerprint.extend_from_slice(&logical_sizes[0].to_le_bytes());
+    fingerprint.extend_from_slice(&logical_sizes[1].to_le_bytes());
+    fingerprint.extend_from_slice(&logical_sizes[2].to_le_bytes());
+
+    Some((
+        GaussianShadowProjectionCacheKey {
+            family: view.family_key,
+            family_view_ordinal,
+        },
+        fingerprint,
+        logical_sizes,
+    ))
 }
 
 fn gaussian_shadow_projection_plan(
@@ -9251,6 +10197,7 @@ pub(crate) struct GaussianSnapshot<'a> {
     shadow_families: &'a [GaussianShadowFamilyPlan],
     shadow_views: &'a [GaussianShadowProjectionViewPlan],
     shadow_worksets: &'a [GaussianShadowViewWorksetPlan],
+    shadow_cache_candidates: &'a [Option<GaussianShadowProjectionCacheCandidate<'a>>],
     shadow_plans: &'a [GaussianInstancePlan],
     shadow_stats: GaussianShadowWorksetStats,
     physical_pages: &'a [GaussianPhysicalPagePlan],
@@ -9351,6 +10298,14 @@ struct GaussianShadowWorksetComputeState {
     /// upload must never project a partial shadow caster.
     source_closure_ready: bool,
     preprocess_bg2: Option<PreparedBindGroupId>,
+    cache_commit_group: Option<PersistentBufferCommitGroupId>,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianShadowWorksetGraphPlan {
+    buffers: Option<GaussianShadowWorksetBuffers>,
+    projection_required: bool,
+    cache_commit_group: Option<PersistentBufferCommitGroupId>,
 }
 
 /// Orders residency requests without changing the instance-contiguous page
@@ -10131,6 +11086,7 @@ struct GaussianCompositeResources {
 pub struct GaussianSplattingFeature {
     compute: GaussianComputeResources,
     shadow_projection: Arc<Mutex<GaussianShadowProjectionResources>>,
+    shadow_projection_cache: GaussianShadowProjectionCache,
     #[cfg(test)]
     force_shadow_projection_live_for_test: bool,
     #[cfg(test)]
@@ -10204,6 +11160,9 @@ impl GaussianSplattingFeature {
                 residency: GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::from(policy)),
             },
             shadow_projection: Arc::new(Mutex::new(GaussianShadowProjectionResources::default())),
+            // Persistent shadow projections are an explicit runtime opt-in.
+            // The transient producer remains the shipping default.
+            shadow_projection_cache: GaussianShadowProjectionCache::new(false),
             #[cfg(test)]
             force_shadow_projection_live_for_test: false,
             #[cfg(test)]
@@ -10281,16 +11240,58 @@ impl GaussianSplattingFeature {
     }
 
     #[must_use]
+    pub(crate) fn shadow_projection_cache_stats(&self) -> GaussianShadowProjectionCacheStats {
+        self.shadow_projection_cache.stats()
+    }
+
+    pub(crate) fn shadow_projection_cache_publication_handle(
+        &self,
+    ) -> GaussianShadowProjectionCachePublicationHandle {
+        self.shadow_projection_cache.publication_handle()
+    }
+
+    pub(crate) fn begin_shadow_projection_cache_frame(
+        &mut self,
+        registry: &mut PersistentBufferRegistry,
+        frame_index: u64,
+    ) {
+        self.shadow_projection_cache
+            .begin_frame(registry, frame_index);
+    }
+
+    pub(crate) fn finish_shadow_projection_cache_frame(
+        &mut self,
+        registry: &mut PersistentBufferRegistry,
+    ) {
+        self.shadow_projection_cache.finish_frame(registry);
+    }
+
+    #[must_use]
+    pub(crate) const fn shadow_projection_cache_enabled(&self) -> bool {
+        self.shadow_projection_cache.enabled()
+    }
+
+    pub(crate) fn set_shadow_projection_cache_enabled(
+        &mut self,
+        registry: &mut PersistentBufferRegistry,
+        enabled: bool,
+    ) {
+        self.shadow_projection_cache.set_enabled(registry, enabled);
+    }
+
+    #[must_use]
     pub(crate) fn with_policies(
         device: &wgpu::Device,
         residency: GaussianResidencyPolicy,
         compositing_domain: GaussianCompositingDomain,
         workset: GaussianWorksetPolicy,
         lod: GaussianLodPolicy,
+        shadow_projection_cache_enabled: bool,
     ) -> Self {
         let mut feature =
             Self::with_runtime_policies(device, residency, compositing_domain, workset);
         feature.set_lod_policy(lod);
+        feature.shadow_projection_cache.enabled = shadow_projection_cache_enabled;
         feature
     }
 
@@ -12999,10 +14000,46 @@ impl GaussianSplattingFeature {
 
     pub(crate) fn stage_snapshot<'a>(
         ctx: &mut GraphBuilderContext<'a, '_>,
+        shader_manager: &ShaderManager,
         extract: GaussianExtract,
         residency: GaussianRenderAttemptView<GaussianGpuPage>,
         global_state_key: GlobalStateKey,
+        shadow_projection_cache_enabled: bool,
     ) -> GaussianSnapshot<'a> {
+        let shadow_cache_candidate_bytes = extract
+            .shadow_worksets
+            .iter()
+            .copied()
+            .map(|workset| {
+                if !shadow_projection_cache_enabled {
+                    return None;
+                }
+                gaussian_shadow_projection_cache_candidate_bytes(
+                    shader_manager,
+                    extract.sort_config,
+                    &extract.assets,
+                    &extract.shadow_families,
+                    &extract.shadow_views,
+                    &extract.shadow_plans,
+                    &extract.physical_pages,
+                    &extract.view_dispatches[extract.main_view_dispatch_count as usize..],
+                    workset,
+                )
+            })
+            .collect::<Vec<_>>();
+        let shadow_cache_candidates = shadow_cache_candidate_bytes
+            .iter()
+            .map(|candidate| {
+                candidate.as_ref().map(|(key, fingerprint, logical_sizes)| {
+                    GaussianShadowProjectionCacheCandidate {
+                        key: *key,
+                        fingerprint: ctx.graph.alloc_slice(fingerprint),
+                        logical_sizes: *logical_sizes,
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        let shadow_cache_candidates = ctx.graph.alloc_slice(&shadow_cache_candidates);
         let batch = ctx
             .graph
             .stage_gaussian_frame_batch(extract.assets, residency)
@@ -13036,6 +14073,7 @@ impl GaussianSplattingFeature {
             shadow_families,
             shadow_views,
             shadow_worksets,
+            shadow_cache_candidates,
             shadow_plans,
             shadow_stats: extract.shadow_stats,
             physical_pages,
@@ -13500,34 +14538,7 @@ impl GaussianShadowProjectionResources {
             });
         let mut selected = Vec::with_capacity(demands.len());
         for demand in demands {
-            let mut options = ShaderCompilationOptions::default();
-            options.add_define("GS_NATIVE_SURFACE", "1");
-            options.add_define("GS_STANDARD_Z", "1");
-            options.add_define("GS_SHADOW_UNSORTED", "1");
-            options.add_define(
-                "GS_SORT_KEYS_PER_WG",
-                &sort_config.keys_per_wg_u32().to_string(),
-            );
-            options.add_define(
-                "GS_SOURCE_ENCODING",
-                &(demand.source_kind as u32).to_string(),
-            );
-            options.add_define(
-                "GS_PRESENTATION_MODE",
-                &(demand.presentation_kind as u32).to_string(),
-            );
-            options.inject_code("binding_code", GAUSSIAN_SHADOW_BINDING_WGSL);
-            options.inject_code(
-                "scene_lighting_structs",
-                myth_resources::uniforms::scene_lighting_structs_wgsl(),
-            );
-            if demand.degree_four {
-                options.inject_code("sh4_constants", GAUSSIAN_SH4_CONSTANTS_WGSL);
-                options.inject_code("sh4_evaluation", GAUSSIAN_SH4_EVALUATION_WGSL);
-            } else {
-                options.inject_code("sh4_constants", "");
-                options.inject_code("sh4_evaluation", "");
-            }
+            let options = gaussian_shadow_preprocess_options(sort_config, *demand);
             let source = ShaderSource::File("entry/utility/3dgs/gaussian_preprocess");
             let shader_identity = ctx.shader_manager.pipeline_shader_hash(source, &options);
             let key = GaussianShadowPreprocessPipelineKey {
@@ -15247,22 +16258,180 @@ impl GaussianSplattingFeature {
     }
 
     pub(crate) fn add_shadow_projection_to_graph<'a>(
-        &self,
+        &mut self,
         ctx: &mut GraphBuilderContext<'a, '_>,
         snapshot: GaussianSnapshot<'a>,
         residency_ready: GaussianFrameResidencyReady,
+        persistent_buffers: &mut PersistentBufferRegistry,
+        frame_index: u64,
     ) -> Option<GaussianShadowProjectionOutputs<'a>> {
+        self.shadow_projection_cache
+            .begin_frame(persistent_buffers, frame_index);
+        #[cfg(test)]
+        self.shadow_projection_prepared_dispatches_for_test
+            .store(0, Ordering::Release);
         if snapshot.shadow_worksets.is_empty() {
             return None;
         }
+        assert_eq!(
+            snapshot.shadow_cache_candidates.len(),
+            snapshot.shadow_worksets.len(),
+            "Gaussian shadow cache candidates lost workset alignment"
+        );
+        let mut graph_plans = Vec::with_capacity(snapshot.shadow_worksets.len());
+        for (workset_index, &workset) in snapshot.shadow_worksets.iter().enumerate() {
+            let view = snapshot.shadow_views[workset.projection_view_index as usize];
+            let family_plan = snapshot.shadow_families[view.family_index as usize];
+            let family_view_ordinal = workset
+                .projection_view_index
+                .checked_sub(family_plan.view_start)
+                .filter(|&ordinal| ordinal < family_plan.view_count)
+                .expect("Gaussian shadow workset escaped its family span");
+            let semantic_key = GaussianShadowProjectionCacheKey {
+                family: view.family_key,
+                family_view_ordinal,
+            };
+            self.shadow_projection_cache.observe_view(semantic_key);
+            let candidate = snapshot.shadow_cache_candidates[workset_index];
+            let Some(candidate) = candidate else {
+                self.shadow_projection_cache.observe_bypass(view.family_key);
+                graph_plans.push(GaussianShadowWorksetGraphPlan {
+                    buffers: None,
+                    projection_required: true,
+                    cache_commit_group: None,
+                });
+                continue;
+            };
+            debug_assert_eq!(candidate.key, semantic_key);
+            let Some(plan) =
+                self.shadow_projection_cache
+                    .plan(persistent_buffers, frame_index, candidate)
+            else {
+                graph_plans.push(GaussianShadowWorksetGraphPlan {
+                    buffers: None,
+                    projection_required: true,
+                    cache_commit_group: None,
+                });
+                continue;
+            };
+            let splat_buf = ctx
+                .graph
+                .import_persistent_buffer("GS_Shadow_Splats", plan.buffers[0]);
+            let surface_buf = ctx
+                .graph
+                .import_persistent_buffer("GS_Shadow_Surface_Attributes", plan.buffers[1]);
+            let draw_indirect_buf = ctx
+                .graph
+                .import_persistent_buffer("GS_Shadow_Draw_Indirect", plan.buffers[2]);
+            let buffers = GaussianShadowWorksetBuffers {
+                splat_buf,
+                surface_buf,
+                draw_indirect_buf,
+                draw_indirect_init: GpuDrawIndirect {
+                    vertex_count: SPLAT_VERTEX_COUNT,
+                    instance_count: 0,
+                    base_vertex: 0,
+                    base_instance: 0,
+                },
+            };
+            let cache_hit = plan.kind == GaussianShadowProjectionCachePlanKind::Hit;
+            let cache_commit_group = (!cache_hit).then(|| {
+                let members = [
+                    (
+                        plan.buffers[0]
+                            .commit
+                            .expect("Gaussian shadow cache miss lost splat commit"),
+                        splat_buf,
+                    ),
+                    (
+                        plan.buffers[1]
+                            .commit
+                            .expect("Gaussian shadow cache miss lost surface commit"),
+                        surface_buf,
+                    ),
+                    (
+                        plan.buffers[2]
+                            .commit
+                            .expect("Gaussian shadow cache miss lost indirect commit"),
+                        draw_indirect_buf,
+                    ),
+                ];
+                ctx.graph.register_persistent_buffer_commit_group(&members)
+            });
+            graph_plans.push(GaussianShadowWorksetGraphPlan {
+                buffers: Some(buffers),
+                projection_required: !cache_hit,
+                cache_commit_group,
+            });
+        }
         let shadow_dispatches =
             &snapshot.view_dispatches[snapshot.main_view_dispatch_count as usize..];
+
+        // Compact the producer closure to views that actually need projection.
+        // Cache hits retain only their imported buffers and therefore cannot
+        // create projection page/view/settings resources or a producer pass.
+        let mut projection_worksets = Vec::new();
+        let mut projection_instances = Vec::new();
+        let mut projection_dispatches = Vec::new();
+        let mut projection_original_indices = Vec::new();
+        for (original_workset_index, &original_workset) in
+            snapshot.shadow_worksets.iter().enumerate()
+        {
+            if !graph_plans[original_workset_index].projection_required {
+                continue;
+            }
+            let compact_workset_index = u32::try_from(projection_worksets.len())
+                .expect("Gaussian shadow projection workset count exceeds u32");
+            let original_instance_start = original_workset.workset.instance_plan_start as usize;
+            let original_instance_end = original_instance_start
+                .checked_add(original_workset.workset.instance_plan_count as usize)
+                .expect("Gaussian shadow projection instance span overflowed usize");
+            let mut compact_workset = original_workset;
+            compact_workset.workset.instance_plan_start = u32::try_from(projection_instances.len())
+                .expect("Gaussian shadow projection instance count exceeds u32");
+            compact_workset.workset.instance_plan_count = 0;
+            for &original_instance in
+                &snapshot.shadow_plans[original_instance_start..original_instance_end]
+            {
+                let compact_instance_index = u32::try_from(projection_instances.len())
+                    .expect("Gaussian shadow projection instance count exceeds u32");
+                let original_dispatch_start = original_instance.view_dispatch_start as usize;
+                let original_dispatch_end = original_dispatch_start
+                    .checked_add(original_instance.view_dispatch_count as usize)
+                    .expect("Gaussian shadow projection dispatch span overflowed usize");
+                let mut compact_instance = original_instance;
+                compact_instance.workset_index = compact_workset_index;
+                compact_instance.view_dispatch_start = u32::try_from(projection_dispatches.len())
+                    .expect("Gaussian shadow projection dispatch count exceeds u32");
+                compact_instance.view_dispatch_count = 0;
+                for &original_dispatch in
+                    &shadow_dispatches[original_dispatch_start..original_dispatch_end]
+                {
+                    let mut compact_dispatch = original_dispatch;
+                    compact_dispatch.instance_plan_index = compact_instance_index;
+                    projection_dispatches.push(compact_dispatch);
+                    compact_instance.view_dispatch_count = compact_instance
+                        .view_dispatch_count
+                        .checked_add(1)
+                        .expect("Gaussian shadow projection dispatch count exceeds u32");
+                }
+                projection_instances.push(compact_instance);
+                compact_workset.workset.instance_plan_count = compact_workset
+                    .workset
+                    .instance_plan_count
+                    .checked_add(1)
+                    .expect("Gaussian shadow projection instance count exceeds u32");
+            }
+            projection_worksets.push(compact_workset);
+            projection_original_indices.push(original_workset_index);
+        }
+
         let mut pipeline_demands = Vec::new();
-        for dispatch in shadow_dispatches {
+        for dispatch in &projection_dispatches {
             if dispatch.source_count == 0 || dispatch.selected_count == 0 {
                 continue;
             }
-            let instance = &snapshot.shadow_plans[dispatch.instance_plan_index as usize];
+            let instance = &projection_instances[dispatch.instance_plan_index as usize];
             let physical = &snapshot.physical_pages[dispatch.physical_page_index as usize];
             let demand = GaussianShadowPreprocessDemand {
                 source_kind: physical.source_kind,
@@ -15273,159 +16442,200 @@ impl GaussianSplattingFeature {
                 pipeline_demands.push(demand);
             }
         }
-        let pipeline_demands = ctx.graph.alloc_slice(&pipeline_demands);
-        let pipeline_slots = ctx
-            .graph
-            .alloc_slice_mut(&vec![None; pipeline_demands.len()]);
-        let resources = Arc::clone(&self.shadow_projection);
-        let resources_owner = ctx.graph.stage_owned_shared_state(resources);
-        #[cfg(test)]
-        let prepared_dispatches_owner = {
-            self.shadow_projection_prepared_dispatches_for_test
-                .store(0, Ordering::Release);
-            ctx.graph.stage_owned_shared_state(Arc::clone(
-                &self.shadow_projection_prepared_dispatches_for_test,
-            ))
-        };
-        let graph_buffers = ctx.graph.add_pass("GS_Shadow_Projection", |builder| {
-            builder.read_buffer(residency_ready.token);
+        let graph_buffers = if projection_worksets.is_empty() {
+            let graph_buffers = graph_plans
+                .iter()
+                .map(|plan| {
+                    debug_assert!(!plan.projection_required);
+                    plan.buffers
+                        .expect("Gaussian shadow cache hit lost persistent buffers")
+                })
+                .collect::<Vec<_>>();
+            ctx.graph.alloc_slice(&graph_buffers)
+        } else {
+            let projection_worksets = ctx.graph.alloc_slice(&projection_worksets);
+            let projection_instances = ctx.graph.alloc_slice(&projection_instances);
+            let projection_dispatches = ctx.graph.alloc_slice(&projection_dispatches);
+            let projection_original_indices = ctx.graph.alloc_slice(&projection_original_indices);
+            let pipeline_demands = ctx.graph.alloc_slice(&pipeline_demands);
+            let pipeline_slots = ctx
+                .graph
+                .alloc_slice_mut(&vec![None; pipeline_demands.len()]);
+            let resources = Arc::clone(&self.shadow_projection);
+            let resources_owner = ctx.graph.stage_owned_shared_state(resources);
             #[cfg(test)]
-            if self.force_shadow_projection_live_for_test {
-                builder.mark_side_effect();
-            }
-            let page_dispatch_size = snapshot
-                .page_dispatch_stride
-                .checked_mul(shadow_dispatches.len().max(1) as u64)
-                .expect("Gaussian shadow page dispatch buffer size overflowed u64");
-            let page_dispatch_buf = builder.create_buffer(
-                "GS_Shadow_Page_Dispatch",
-                BufferDesc::new(
-                    page_dispatch_size,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                ),
-            );
-            let view_uniform_size = snapshot
-                .shadow_view_stride
-                .checked_mul(snapshot.shadow_worksets.len().max(1) as u64)
-                .expect("Gaussian shadow view buffer size overflowed u64");
-            let view_uniform_buf = builder.create_buffer(
-                "GS_Shadow_Views",
-                BufferDesc::new(
-                    view_uniform_size,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                ),
-            );
+            let prepared_dispatches_owner = ctx.graph.stage_owned_shared_state(Arc::clone(
+                &self.shadow_projection_prepared_dispatches_for_test,
+            ));
+            ctx.graph.add_pass("GS_Shadow_Projection", |builder| {
+                builder.read_buffer(residency_ready.token);
+                #[cfg(test)]
+                if self.force_shadow_projection_live_for_test {
+                    builder.mark_side_effect();
+                }
+                let page_dispatch_size = snapshot
+                    .page_dispatch_stride
+                    .checked_mul(projection_dispatches.len().max(1) as u64)
+                    .expect("Gaussian shadow page dispatch buffer size overflowed u64");
+                let page_dispatch_buf = builder.create_buffer(
+                    "GS_Shadow_Page_Dispatch",
+                    BufferDesc::new(
+                        page_dispatch_size,
+                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    ),
+                );
+                let view_uniform_size = snapshot
+                    .shadow_view_stride
+                    .checked_mul(projection_worksets.len().max(1) as u64)
+                    .expect("Gaussian shadow view buffer size overflowed u64");
+                let view_uniform_buf = builder.create_buffer(
+                    "GS_Shadow_Views",
+                    BufferDesc::new(
+                        view_uniform_size,
+                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    ),
+                );
 
-            let mut graph_buffers = Vec::with_capacity(snapshot.shadow_worksets.len());
-            let mut workset_states = Vec::with_capacity(snapshot.shadow_worksets.len());
-            for (workset_index, &plan) in snapshot.shadow_worksets.iter().enumerate() {
-                let upload_count = usize::try_from(plan.workset.active_capacity.max(1))
-                    .expect("Gaussian shadow splat count exceeds usize");
-                let splat_buf = builder.create_buffer(
-                    "GS_Shadow_Splats",
-                    BufferDesc::new(
-                        (upload_count * std::mem::size_of::<Splat2D>()) as u64,
-                        wgpu::BufferUsages::STORAGE,
-                    ),
+                let mut graph_buffers = Vec::with_capacity(snapshot.shadow_worksets.len());
+                let mut projected_buffers = Vec::with_capacity(projection_worksets.len());
+                for (original_index, &original_workset) in
+                    snapshot.shadow_worksets.iter().enumerate()
+                {
+                    let graph_plan = graph_plans[original_index];
+                    let upload_count =
+                        usize::try_from(original_workset.workset.active_capacity.max(1))
+                            .expect("Gaussian shadow splat count exceeds usize");
+                    let buffers = graph_plan.buffers.unwrap_or_else(|| {
+                        let splat_buf = builder.create_buffer(
+                            "GS_Shadow_Splats",
+                            BufferDesc::new(
+                                (upload_count * std::mem::size_of::<Splat2D>()) as u64,
+                                wgpu::BufferUsages::STORAGE,
+                            ),
+                        );
+                        let surface_buf = builder.create_buffer(
+                            "GS_Shadow_Surface_Attributes",
+                            BufferDesc::new(
+                                (upload_count * std::mem::size_of::<GaussianSurfaceAttributes>())
+                                    as u64,
+                                wgpu::BufferUsages::STORAGE,
+                            ),
+                        );
+                        let draw_indirect_buf = builder.create_buffer(
+                            "GS_Shadow_Draw_Indirect",
+                            BufferDesc::new(
+                                std::mem::size_of::<GpuDrawIndirect>() as u64,
+                                wgpu::BufferUsages::STORAGE
+                                    | wgpu::BufferUsages::INDIRECT
+                                    | wgpu::BufferUsages::COPY_DST
+                                    | wgpu::BufferUsages::COPY_SRC,
+                            ),
+                        );
+                        GaussianShadowWorksetBuffers {
+                            splat_buf,
+                            surface_buf,
+                            draw_indirect_buf,
+                            draw_indirect_init: GpuDrawIndirect {
+                                vertex_count: SPLAT_VERTEX_COUNT,
+                                instance_count: 0,
+                                base_vertex: 0,
+                                base_instance: 0,
+                            },
+                        }
+                    });
+                    if graph_plan.projection_required {
+                        if graph_plan.cache_commit_group.is_some() {
+                            builder.write_buffer(buffers.splat_buf);
+                            builder.write_buffer(buffers.surface_buf);
+                            builder.write_buffer(buffers.draw_indirect_buf);
+                        }
+                        projected_buffers.push((buffers, graph_plan.cache_commit_group));
+                    }
+                    graph_buffers.push(buffers);
+                }
+                debug_assert_eq!(projected_buffers.len(), projection_worksets.len());
+                debug_assert!(
+                    projection_original_indices
+                        .iter()
+                        .all(|&index| graph_plans[index].projection_required)
                 );
-                let surface_buf = builder.create_buffer(
-                    "GS_Shadow_Surface_Attributes",
-                    BufferDesc::new(
-                        (upload_count * std::mem::size_of::<GaussianSurfaceAttributes>()) as u64,
-                        wgpu::BufferUsages::STORAGE,
-                    ),
-                );
-                let draw_indirect_buf = builder.create_buffer(
-                    "GS_Shadow_Draw_Indirect",
-                    BufferDesc::new(
-                        std::mem::size_of::<GpuDrawIndirect>() as u64,
-                        wgpu::BufferUsages::STORAGE
-                            | wgpu::BufferUsages::INDIRECT
-                            | wgpu::BufferUsages::COPY_DST
-                            | wgpu::BufferUsages::COPY_SRC,
-                    ),
-                );
-                let buffers = GaussianShadowWorksetBuffers {
-                    splat_buf,
-                    surface_buf,
-                    draw_indirect_buf,
-                    draw_indirect_init: GpuDrawIndirect {
-                        vertex_count: SPLAT_VERTEX_COUNT,
-                        instance_count: 0,
-                        base_vertex: 0,
-                        base_instance: 0,
-                    },
-                };
-                graph_buffers.push(buffers);
-                workset_states.push(GaussianShadowWorksetComputeState {
-                    plan,
-                    buffers,
-                    view_dynamic_offset: snapshot
-                        .shadow_view_stride
-                        .checked_mul(workset_index as u64)
-                        .and_then(|offset| u32::try_from(offset).ok())
-                        .expect("Gaussian shadow view dynamic offset exceeds u32"),
-                    source_closure_ready: false,
-                    preprocess_bg2: None,
-                });
-            }
-            let instance_states = snapshot
-                .shadow_plans
-                .iter()
-                .copied()
-                .map(|plan| GaussianInstanceComputeState {
-                    plan,
-                    render_settings_buf: builder.create_buffer(
-                        "GS_Shadow_Instance_Settings",
-                        BufferDesc::new(
-                            std::mem::size_of::<GpuRenderSettings>() as u64,
-                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                let workset_states = projection_worksets
+                    .iter()
+                    .copied()
+                    .zip(projected_buffers)
+                    .enumerate()
+                    .map(|(compact_index, (plan, (buffers, cache_commit_group)))| {
+                        GaussianShadowWorksetComputeState {
+                            plan,
+                            buffers,
+                            view_dynamic_offset: snapshot
+                                .shadow_view_stride
+                                .checked_mul(compact_index as u64)
+                                .and_then(|offset| u32::try_from(offset).ok())
+                                .expect("Gaussian shadow view dynamic offset exceeds u32"),
+                            source_closure_ready: false,
+                            preprocess_bg2: None,
+                            cache_commit_group,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let instance_states = projection_instances
+                    .iter()
+                    .copied()
+                    .map(|plan| GaussianInstanceComputeState {
+                        plan,
+                        render_settings_buf: builder.create_buffer(
+                            "GS_Shadow_Instance_Settings",
+                            BufferDesc::new(
+                                std::mem::size_of::<GpuRenderSettings>() as u64,
+                                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            ),
                         ),
-                    ),
-                    preprocess_bg3: None,
-                })
-                .collect::<Vec<_>>();
-            let page_states = shadow_dispatches
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(index, plan)| PageComputeState {
-                    plan,
-                    dispatch_dynamic_offset: snapshot
-                        .page_dispatch_stride
-                        .checked_mul(index as u64)
-                        .and_then(|offset| u32::try_from(offset).ok())
-                        .expect("Gaussian shadow page dynamic offset exceeds u32"),
-                    preprocess_bg1: None,
-                })
-                .collect::<Vec<_>>();
-            let graph_buffers = builder.graph.alloc_slice(&graph_buffers);
-            let worksets = builder.graph.alloc_slice_mut(&workset_states);
-            let instances = builder.graph.alloc_slice_mut(&instance_states);
-            let pages = builder.graph.alloc_slice_mut(&page_states);
-            (
-                GaussianShadowProjectionPassNode {
-                    resources_owner,
-                    #[cfg(test)]
-                    prepared_dispatches_owner,
-                    batch: snapshot.batch,
-                    physical_pages: snapshot.physical_pages,
-                    projection_views: snapshot.shadow_views,
-                    sort_config: snapshot.sort_config,
-                    pipeline_demands,
-                    pipelines: pipeline_slots,
-                    worksets,
-                    instances,
-                    pages,
-                    view_uniform_buf,
-                    view_uniform_stride: snapshot.shadow_view_stride,
-                    view_bind_group: None,
-                    page_dispatch_buf,
-                    page_dispatch_stride: snapshot.page_dispatch_stride,
-                },
-                graph_buffers,
-            )
-        });
+                        preprocess_bg3: None,
+                    })
+                    .collect::<Vec<_>>();
+                let page_states = projection_dispatches
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(index, plan)| PageComputeState {
+                        plan,
+                        dispatch_dynamic_offset: snapshot
+                            .page_dispatch_stride
+                            .checked_mul(index as u64)
+                            .and_then(|offset| u32::try_from(offset).ok())
+                            .expect("Gaussian shadow page dynamic offset exceeds u32"),
+                        preprocess_bg1: None,
+                    })
+                    .collect::<Vec<_>>();
+                let graph_buffers = builder.graph.alloc_slice(&graph_buffers);
+                let worksets = builder.graph.alloc_slice_mut(&workset_states);
+                let instances = builder.graph.alloc_slice_mut(&instance_states);
+                let pages = builder.graph.alloc_slice_mut(&page_states);
+                (
+                    GaussianShadowProjectionPassNode {
+                        resources_owner,
+                        #[cfg(test)]
+                        prepared_dispatches_owner,
+                        batch: snapshot.batch,
+                        physical_pages: snapshot.physical_pages,
+                        projection_views: snapshot.shadow_views,
+                        sort_config: snapshot.sort_config,
+                        pipeline_demands,
+                        pipelines: pipeline_slots,
+                        worksets,
+                        instances,
+                        pages,
+                        view_uniform_buf,
+                        view_uniform_stride: snapshot.shadow_view_stride,
+                        view_bind_group: None,
+                        page_dispatch_buf,
+                        page_dispatch_stride: snapshot.page_dispatch_stride,
+                    },
+                    graph_buffers,
+                )
+            })
+        };
 
         let mut family_outputs = Vec::new();
         let mut view_outputs = Vec::new();
@@ -16373,6 +17583,14 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
             if !workset.source_closure_ready {
                 continue;
             }
+            if workset.cache_commit_group.is_some() {
+                // Persistent publications promise a complete image. Clear the
+                // full retained allocations before compact append so capacity
+                // shrink/reuse cannot expose stale records after a later ABI
+                // or workload change.
+                encoder.clear_buffer(ctx.get_buffer(workset.buffers.splat_buf), 0, None);
+                encoder.clear_buffer(ctx.get_buffer(workset.buffers.surface_buf), 0, None);
+            }
             let preprocess_bg2 = ctx.resolve_prepared_bind_group(
                 workset
                     .preprocess_bg2
@@ -16435,6 +17653,12 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
                         );
                     }
                 }
+            }
+            if let Some(commit_group) = workset.cache_commit_group {
+                ctx.mark_persistent_buffer_commit_group_encoded_with_coverage(
+                    commit_group,
+                    PersistentBufferWriteCoverage::Full,
+                );
             }
         }
     }
@@ -17518,7 +18742,9 @@ mod tests {
     use super::*;
     use crate::HDR_TEXTURE_FORMAT;
     use crate::graph::core::graph::FrameConfig;
-    use crate::graph::core::{FrameArena, GraphStorage, RenderGraph};
+    use crate::graph::core::{
+        FrameArena, GraphStorage, PersistentBufferCommitRequest, RenderGraph,
+    };
     use crate::graph::extracted::ExtractedLight;
     use crate::settings::{RendererInitConfig, RendererSettings};
     use crate::test_support::SharedTestContext;
@@ -17593,6 +18819,666 @@ mod tests {
             source_to_world: Mat4::IDENTITY.to_cols_array(),
             node_model_signature: matrix_signature(Mat4::IDENTITY),
         }
+    }
+
+    fn gaussian_shadow_cache_test_candidate(
+        family_key: GaussianShadowFamilyKey,
+        fingerprint: &[u8],
+        splat_count: u32,
+    ) -> GaussianShadowProjectionCacheCandidate<'_> {
+        let count = u64::from(splat_count.max(1));
+        GaussianShadowProjectionCacheCandidate {
+            key: GaussianShadowProjectionCacheKey {
+                family: family_key,
+                family_view_ordinal: 0,
+            },
+            fingerprint,
+            logical_sizes: [
+                count * std::mem::size_of::<Splat2D>() as u64,
+                count * std::mem::size_of::<GaussianSurfaceAttributes>() as u64,
+                std::mem::size_of::<GpuDrawIndirect>() as u64,
+            ],
+        }
+    }
+
+    fn publish_gaussian_shadow_cache_plan(
+        registry: &mut PersistentBufferRegistry,
+        device: &wgpu::Device,
+        plan: GaussianShadowProjectionPersistentPlan,
+    ) {
+        let mut requests = Vec::new();
+        for member in plan.buffers {
+            let physical = registry
+                .materialize(device, member.buffer, Some("GS Shadow Cache Unit Test"))
+                .expect("cache member must materialize");
+            requests.push(PersistentBufferCommitRequest::new(
+                member.commit.expect("cold cache member must have a commit"),
+                physical.token,
+            ));
+        }
+        registry
+            .commit_batch(&requests)
+            .expect("complete cache family must publish atomically");
+    }
+
+    #[test]
+    fn gaussian_shadow_projection_cache_runtime_disable_retires_and_reenable_is_cold() {
+        let mut registry = PersistentBufferRegistry::new();
+        let mut cache = GaussianShadowProjectionCache::new(true);
+        let candidate = gaussian_shadow_cache_test_candidate(
+            GaussianShadowFamilyKey::Spot(7),
+            b"runtime-toggle-v1",
+            4,
+        );
+
+        cache.begin_frame(&mut registry, 1);
+        cache.observe_view(candidate.key);
+        let cold = cache
+            .plan(&mut registry, 1, candidate)
+            .expect("enabled cache must produce a persistent cold plan");
+        assert_eq!(cold.kind, GaussianShadowProjectionCachePlanKind::Miss);
+        assert_eq!(cache.planning_stats().entry_count, 1);
+
+        cache.set_enabled(&mut registry, false);
+        let disabled = cache.stats();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.entry_count, 0);
+        assert_eq!(disabled.logical_bytes, 0);
+        assert_eq!(disabled.physical_bytes, 0);
+        for member in cold.buffers {
+            assert!(
+                registry.validate_ref(member.buffer).is_err(),
+                "runtime disable must retire every persistent member through the registry"
+            );
+        }
+
+        cache.set_enabled(&mut registry, true);
+        cache.begin_frame(&mut registry, 2);
+        cache.observe_view(candidate.key);
+        let reenabled = cache
+            .plan(&mut registry, 2, candidate)
+            .expect("re-enabled cache must admit the candidate");
+        assert_eq!(
+            reenabled.kind,
+            GaussianShadowProjectionCachePlanKind::Miss,
+            "re-enabled cache must not reuse a retired publication"
+        );
+    }
+
+    #[test]
+    fn gaussian_shadow_projection_cache_is_transactional_dirty_and_budget_bounded() {
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut registry = PersistentBufferRegistry::new();
+        let mut cache = GaussianShadowProjectionCache::new(true);
+        let directional = gaussian_shadow_cache_test_candidate(
+            GaussianShadowFamilyKey::Directional(11),
+            b"directional-v1",
+            64,
+        );
+        let point = gaussian_shadow_cache_test_candidate(
+            GaussianShadowFamilyKey::Point(13),
+            b"point-v1",
+            64,
+        );
+
+        cache.begin_frame(&mut registry, 1);
+        cache.observe_view(directional.key);
+        cache.observe_view(point.key);
+        let directional_cold = cache.plan(&mut registry, 1, directional).unwrap();
+        let point_cold = cache.plan(&mut registry, 1, point).unwrap();
+        assert_eq!(
+            directional_cold.kind,
+            GaussianShadowProjectionCachePlanKind::Miss
+        );
+        assert_eq!(point_cold.kind, GaussianShadowProjectionCachePlanKind::Miss);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, directional_cold);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, point_cold);
+        cache.finish_frame(&mut registry);
+        let stale_frame_one_publication = cache.publication_handle();
+        cache.publication_handle().observe_submitted(&registry);
+        let cold = cache.stats();
+        assert_eq!(cold.eligible_views, 2);
+        assert_eq!(cold.lookup_views, 2);
+        assert_eq!(cold.hit_views, 0);
+        assert_eq!(cold.miss_views, 2);
+        assert_eq!(cold.rebuild_views, 2);
+        assert_eq!(cold.projected_views, 2);
+        assert_eq!(cold.published_views, 2);
+        assert_eq!(cold.created_entries, 2);
+        assert_eq!(cold.entry_count, 2);
+        assert!(cold.physical_bytes >= cold.logical_bytes);
+        assert!(cold.logical_bytes < cold.budget_bytes);
+
+        cache.begin_frame(&mut registry, 2);
+        cache.observe_view(directional.key);
+        cache.observe_view(point.key);
+        assert_eq!(
+            cache.plan(&mut registry, 2, directional).unwrap().kind,
+            GaussianShadowProjectionCachePlanKind::Hit
+        );
+        assert_eq!(
+            cache.plan(&mut registry, 2, point).unwrap().kind,
+            GaussianShadowProjectionCachePlanKind::Hit
+        );
+        cache.finish_frame(&mut registry);
+        let frame_two_publication = cache.publication_handle();
+        stale_frame_one_publication.observe_submitted(&registry);
+        assert_eq!(cache.stats(), cold, "stale token changed submitted stats");
+        frame_two_publication.observe_submitted(&registry);
+        let warm = cache.stats();
+        assert_eq!(warm.hit_views, 2);
+        assert_eq!(warm.miss_views, 0);
+        assert_eq!(warm.projected_views, 0);
+        assert_eq!(warm.eligible_views, warm.hit_views + warm.miss_views);
+        assert_eq!(warm.view_count, warm.eligible_views + warm.bypass_views);
+
+        let dirty_directional = gaussian_shadow_cache_test_candidate(
+            GaussianShadowFamilyKey::Directional(11),
+            b"directional-v2",
+            64,
+        );
+        cache.begin_frame(&mut registry, 3);
+        cache.observe_view(dirty_directional.key);
+        cache.observe_view(point.key);
+        assert_eq!(
+            cache
+                .plan(&mut registry, 3, dirty_directional)
+                .unwrap()
+                .kind,
+            GaussianShadowProjectionCachePlanKind::Rebuild
+        );
+        assert_eq!(
+            cache.plan(&mut registry, 3, point).unwrap().kind,
+            GaussianShadowProjectionCachePlanKind::Hit
+        );
+        cache.finish_frame(&mut registry);
+        let dirty = cache.planning_stats();
+        assert_eq!(dirty.hit_views, 1);
+        assert_eq!(dirty.miss_views, 1);
+        assert_eq!(dirty.rebuild_views, 1);
+        assert_eq!(dirty.replaced_entries, 1);
+        assert_eq!(cache.stats(), warm, "aborted planning leaked publicly");
+
+        // Do not publish frame 3. An abandoned rebuild must remain invalid
+        // and retry projection instead of becoming a false warm hit.
+        cache.begin_frame(&mut registry, 4);
+        cache.observe_view(dirty_directional.key);
+        assert_eq!(
+            cache
+                .plan(&mut registry, 4, dirty_directional)
+                .unwrap()
+                .kind,
+            GaussianShadowProjectionCachePlanKind::Miss
+        );
+        cache.finish_frame(&mut registry);
+        cache.publication_handle().observe_submitted(&registry);
+        let aborted = cache.stats();
+        assert_eq!(aborted.hit_views, 0);
+        assert_eq!(aborted.miss_views, 1);
+        assert_eq!(aborted.published_views, 0);
+
+        let oversized_sizes = [
+            GAUSSIAN_SHADOW_PROJECTION_CACHE_HARD_BUDGET_BYTES,
+            std::mem::size_of::<GaussianSurfaceAttributes>() as u64,
+            std::mem::size_of::<GpuDrawIndirect>() as u64,
+        ];
+        cache.begin_frame(&mut registry, 5);
+        cache.observe_view(GaussianShadowProjectionCacheKey {
+            family: GaussianShadowFamilyKey::Spot(17),
+            family_view_ordinal: 0,
+        });
+        assert!(
+            cache
+                .plan(
+                    &mut registry,
+                    5,
+                    GaussianShadowProjectionCacheCandidate {
+                        key: GaussianShadowProjectionCacheKey {
+                            family: GaussianShadowFamilyKey::Spot(17),
+                            family_view_ordinal: 0,
+                        },
+                        fingerprint: b"over-budget",
+                        logical_sizes: oversized_sizes,
+                    },
+                )
+                .is_none()
+        );
+        cache.finish_frame(&mut registry);
+        cache.publication_handle().observe_submitted(&registry);
+        let bypass = cache.stats();
+        assert_eq!(bypass.eligible_views, 0);
+        assert_eq!(bypass.bypass_views, 1);
+        assert_eq!(bypass.projected_views, 1);
+        assert_eq!(
+            bypass.view_count,
+            bypass.eligible_views + bypass.bypass_views
+        );
+        assert!(bypass.logical_bytes <= bypass.budget_bytes);
+
+        let mut disabled = GaussianShadowProjectionCache::new(false);
+        let mut disabled_registry = PersistentBufferRegistry::new();
+        disabled.begin_frame(&mut disabled_registry, 1);
+        disabled.observe_view(point.key);
+        assert!(disabled.plan(&mut disabled_registry, 1, point).is_none());
+        disabled.finish_frame(&mut disabled_registry);
+        disabled
+            .publication_handle()
+            .observe_submitted(&disabled_registry);
+        let disabled_stats = disabled.stats();
+        assert!(!disabled_stats.enabled);
+        assert_eq!(disabled_stats.bypass_views, 1);
+        assert_eq!(disabled_stats.projected_views, 1);
+        assert_eq!(disabled_stats.entry_count, 0);
+        assert_eq!(disabled_stats.logical_bytes, 0);
+        assert_eq!(disabled_stats.physical_bytes, 0);
+    }
+
+    #[test]
+    fn gaussian_shadow_projection_cache_growth_reserves_the_next_physical_bucket() {
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut registry = PersistentBufferRegistry::new();
+        let mut cache = GaussianShadowProjectionCache::new(true);
+        let key_a = GaussianShadowProjectionCacheKey {
+            family: GaussianShadowFamilyKey::Directional(101),
+            family_view_ordinal: 0,
+        };
+        let key_b = GaussianShadowProjectionCacheKey {
+            family: GaussianShadowFamilyKey::Spot(103),
+            family_view_ordinal: 0,
+        };
+        let candidate_a = GaussianShadowProjectionCacheCandidate {
+            key: key_a,
+            fingerprint: b"bucket-a-v1",
+            logical_sizes: [4 * 1024 * 1024, 256, 256],
+        };
+        let candidate_b = GaussianShadowProjectionCacheCandidate {
+            key: key_b,
+            fingerprint: b"bucket-b-v1",
+            logical_sizes: [8 * 1024 * 1024, 256, 256],
+        };
+
+        cache.begin_frame(&mut registry, 1);
+        cache.observe_view(key_a);
+        cache.observe_view(key_b);
+        let plan_a = cache.plan(&mut registry, 1, candidate_a).unwrap();
+        let plan_b = cache.plan(&mut registry, 1, candidate_b).unwrap();
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, plan_a);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, plan_b);
+        cache.finish_frame(&mut registry);
+        cache.publication_handle().observe_submitted(&registry);
+        assert!(cache.stats().physical_bytes < cache.stats().budget_bytes);
+
+        let grown_a = GaussianShadowProjectionCacheCandidate {
+            fingerprint: b"bucket-a-v2",
+            logical_sizes: [
+                4 * 1024 * 1024 + std::mem::size_of::<Splat2D>() as u64,
+                256,
+                256,
+            ],
+            ..candidate_a
+        };
+        cache.begin_frame(&mut registry, 2);
+        cache.observe_view(key_a);
+        let plan_a = cache.plan(&mut registry, 2, grown_a).unwrap();
+        assert_eq!(plan_a.kind, GaussianShadowProjectionCachePlanKind::Rebuild);
+        assert!(
+            !cache.entries.contains_key(&key_b),
+            "crossing 4MiB must reserve the 8MiB bucket and evict before allocation"
+        );
+        assert_eq!(cache.planning_stats().evicted_budget_entries, 1);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, plan_a);
+        cache.finish_frame(&mut registry);
+        cache.publication_handle().observe_submitted(&registry);
+        let grown = cache.stats();
+        assert!(grown.physical_bytes <= grown.budget_bytes);
+        assert_eq!(grown.entry_count, 1);
+    }
+
+    #[test]
+    fn gaussian_shadow_projection_cache_reconciles_removed_point_faces_immediately() {
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut registry = PersistentBufferRegistry::new();
+        let mut cache = GaussianShadowProjectionCache::new(true);
+        let mut candidates = Vec::new();
+        for ordinal in 0..2 {
+            let mut candidate = gaussian_shadow_cache_test_candidate(
+                GaussianShadowFamilyKey::Directional(201),
+                b"directional-static",
+                1,
+            );
+            candidate.key.family_view_ordinal = ordinal;
+            candidates.push(candidate);
+        }
+        for ordinal in 0..2 {
+            let mut candidate = gaussian_shadow_cache_test_candidate(
+                GaussianShadowFamilyKey::Spot(203),
+                b"spot-static",
+                1,
+            );
+            candidate.key.family_view_ordinal = ordinal;
+            candidates.push(candidate);
+        }
+        for ordinal in 0..6 {
+            let mut candidate = gaussian_shadow_cache_test_candidate(
+                GaussianShadowFamilyKey::Point(205),
+                b"point-static",
+                1,
+            );
+            candidate.key.family_view_ordinal = ordinal;
+            candidates.push(candidate);
+        }
+
+        cache.begin_frame(&mut registry, 1);
+        let mut cold_plans = Vec::new();
+        for &candidate in &candidates {
+            cache.observe_view(candidate.key);
+            cold_plans.push(cache.plan(&mut registry, 1, candidate).unwrap());
+        }
+        for plan in cold_plans {
+            publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, plan);
+        }
+        cache.finish_frame(&mut registry);
+        cache.publication_handle().observe_submitted(&registry);
+        assert_eq!(cache.stats().entry_count, 10);
+
+        cache.begin_frame(&mut registry, 2);
+        for &candidate in &candidates[..9] {
+            cache.observe_view(candidate.key);
+            assert_eq!(
+                cache.plan(&mut registry, 2, candidate).unwrap().kind,
+                GaussianShadowProjectionCachePlanKind::Hit
+            );
+        }
+        let temporarily_ineligible = candidates[9];
+        cache.observe_view(temporarily_ineligible.key);
+        cache.observe_bypass(temporarily_ineligible.key.family);
+        cache.finish_frame(&mut registry);
+        let ineligible = cache.planning_stats();
+        assert_eq!(ineligible.evicted_view_removed_entries, 0);
+        assert_eq!(ineligible.entry_count, 10);
+        cache.publication_handle().observe_submitted(&registry);
+
+        cache.begin_frame(&mut registry, 3);
+        for &candidate in &candidates[..4] {
+            cache.observe_view(candidate.key);
+            assert_eq!(
+                cache.plan(&mut registry, 3, candidate).unwrap().kind,
+                GaussianShadowProjectionCachePlanKind::Hit
+            );
+        }
+        cache.finish_frame(&mut registry);
+        let removed = cache.planning_stats();
+        assert_eq!(removed.evicted_view_removed_entries, 6);
+        assert_eq!(removed.entry_count, 4);
+        cache.publication_handle().observe_submitted(&registry);
+
+        cache.begin_frame(&mut registry, 4);
+        let mut hits = 0;
+        let mut misses = 0;
+        for &candidate in &candidates {
+            cache.observe_view(candidate.key);
+            match cache.plan(&mut registry, 4, candidate).unwrap().kind {
+                GaussianShadowProjectionCachePlanKind::Hit => hits += 1,
+                GaussianShadowProjectionCachePlanKind::Miss
+                | GaussianShadowProjectionCachePlanKind::Rebuild => misses += 1,
+            }
+        }
+        cache.finish_frame(&mut registry);
+        assert_eq!((hits, misses), (4, 6));
+        let restored = cache.planning_stats();
+        assert_eq!(restored.hit_views_by_family, [2, 2, 0]);
+        assert_eq!(restored.rebuild_views_by_family, [0, 0, 6]);
+    }
+
+    #[test]
+    fn gaussian_shadow_cache_fingerprint_ignores_atlas_layer_but_tracks_exact_inputs() {
+        let cloud = Arc::new(tiny_cloud());
+        assert_eq!(cloud.num_points(), 1);
+        let frame_asset = GaussianFrameAsset {
+            handle: GaussianAssetHandle::from(slotmap::KeyData::from_ffi(41)),
+            version: 7,
+            identity: 43,
+            batched: false,
+            fully_resident: true,
+            asset: Arc::clone(&cloud),
+            mgs: None,
+            #[cfg(feature = "3dgs-sog")]
+            stream: None,
+        };
+        let family = GaussianShadowFamilyPlan {
+            key: GaussianShadowFamilyKey::Directional(47),
+            target: GaussianShadowTarget::D2,
+            attachment_resolution: 256,
+            view_start: 0,
+            view_count: 1,
+        };
+        let view = GaussianShadowProjectionViewPlan {
+            family_index: 0,
+            family_key: family.key,
+            target: family.target,
+            view_layer_index: 0,
+            texture_layer_index: 3,
+            raster_projection: RasterProjectionView {
+                view: Mat4::IDENTITY,
+                projection: Mat4::IDENTITY,
+                eye: Vec3::ZERO,
+                viewport_size: (256, 256),
+                standard_z: true,
+            },
+            frustum: Frustum::default(),
+            attachment_resolution: 256,
+            workset_index: Some(0),
+        };
+        let plan = gaussian_shadow_test_instance_plan();
+        let physical = GaussianPhysicalPagePlan {
+            asset_index: 0,
+            frame_page_index: 0,
+            mgs_page_index: 0,
+            #[cfg(feature = "3dgs-sog")]
+            stream_payload_index: 0,
+            source_page_key: GaussianPageId::new(0).into(),
+            batched: false,
+            source_kind: GaussianSourceKind::MythPackedV1,
+            point_count: 1,
+        };
+        let dispatch = GaussianPageViewDispatchPlan {
+            physical_page_index: 0,
+            instance_plan_index: 0,
+            source_start: 0,
+            source_count: 1,
+            selection_offset: 0,
+            reference_offset: 0,
+            reference_count: 1,
+            reference_source_offset: 0,
+            reference_source_count: 1,
+            sampling_stride: 0,
+            selected_count: 1,
+            streaming_region_index: u32::MAX,
+        };
+        let workset = GaussianShadowViewWorksetPlan {
+            projection_view_index: 0,
+            workset: GaussianViewWorksetPlan {
+                reference_count: 1,
+                candidate_count: 1,
+                device_capacity: 1,
+                preserve_capacity: 1,
+                active_capacity: 1,
+                instance_plan_start: 0,
+                instance_plan_count: 1,
+                sort_layout: GaussianSortConfig.buffer_layout(1),
+            },
+        };
+        let mut shader_manager = ShaderManager::new();
+        let fingerprint = |shader_manager: &ShaderManager,
+                           asset: &GaussianFrameAsset,
+                           view: GaussianShadowProjectionViewPlan,
+                           plan: GaussianInstancePlan| {
+            gaussian_shadow_projection_cache_candidate_bytes(
+                shader_manager,
+                GaussianSortConfig,
+                std::slice::from_ref(asset),
+                std::slice::from_ref(&family),
+                std::slice::from_ref(&view),
+                std::slice::from_ref(&plan),
+                std::slice::from_ref(&physical),
+                std::slice::from_ref(&dispatch),
+                workset,
+            )
+        };
+        let baseline = fingerprint(&shader_manager, &frame_asset, view, plan).unwrap();
+        let remapped = fingerprint(
+            &shader_manager,
+            &frame_asset,
+            GaussianShadowProjectionViewPlan {
+                view_layer_index: 17,
+                texture_layer_index: 19,
+                ..view
+            },
+            plan,
+        )
+        .unwrap();
+        assert_eq!(baseline.0, remapped.0);
+        assert_eq!(baseline.1, remapped.1);
+
+        let moved_view = fingerprint(
+            &shader_manager,
+            &frame_asset,
+            GaussianShadowProjectionViewPlan {
+                raster_projection: RasterProjectionView {
+                    projection: Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
+                    ..view.raster_projection
+                },
+                ..view
+            },
+            plan,
+        )
+        .unwrap();
+        assert_ne!(baseline.1, moved_view.1);
+
+        shader_manager.register_template(
+            "entry/utility/3dgs/gaussian_preprocess",
+            "// runtime shadow producer override",
+        );
+        let overridden = fingerprint(&shader_manager, &frame_asset, view, plan).unwrap();
+        assert_eq!(baseline.0, overridden.0);
+        assert_eq!(baseline.2, overridden.2);
+        assert_ne!(baseline.1, overridden.1);
+
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut registry = PersistentBufferRegistry::new();
+        let mut cache = GaussianShadowProjectionCache::new(true);
+        let baseline_candidate = GaussianShadowProjectionCacheCandidate {
+            key: baseline.0,
+            fingerprint: &baseline.1,
+            logical_sizes: baseline.2,
+        };
+        cache.begin_frame(&mut registry, 1);
+        cache.observe_view(baseline.0);
+        let cold = cache.plan(&mut registry, 1, baseline_candidate).unwrap();
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, cold);
+        cache.finish_frame(&mut registry);
+        cache.publication_handle().observe_submitted(&registry);
+        cache.begin_frame(&mut registry, 2);
+        cache.observe_view(baseline.0);
+        assert_eq!(
+            cache
+                .plan(&mut registry, 2, baseline_candidate)
+                .unwrap()
+                .kind,
+            GaussianShadowProjectionCachePlanKind::Hit
+        );
+        cache.finish_frame(&mut registry);
+        cache.publication_handle().observe_submitted(&registry);
+        let override_candidate = GaussianShadowProjectionCacheCandidate {
+            key: overridden.0,
+            fingerprint: &overridden.1,
+            logical_sizes: overridden.2,
+        };
+        cache.begin_frame(&mut registry, 3);
+        cache.observe_view(overridden.0);
+        assert_eq!(
+            cache
+                .plan(&mut registry, 3, override_candidate)
+                .unwrap()
+                .kind,
+            GaussianShadowProjectionCachePlanKind::Rebuild,
+            "runtime producer override must invalidate a published warm entry"
+        );
+
+        let mut non_finite = plan;
+        non_finite.kernel_size = f32::NAN;
+        assert!(fingerprint(&shader_manager, &frame_asset, view, non_finite).is_none());
+        let mut invalid_extent = plan;
+        invalid_extent.scene_extent = 0.0;
+        assert!(fingerprint(&shader_manager, &frame_asset, view, invalid_extent).is_none());
+        let mut degenerate = plan;
+        degenerate.source_to_world = Mat4::from_scale(Vec3::ZERO).to_cols_array();
+        assert!(fingerprint(&shader_manager, &frame_asset, view, degenerate).is_none());
+        let mut invalid_settings = GaussianComputeResources::render_settings(&plan);
+        invalid_settings.native_alpha_cutoff = f32::INFINITY;
+        assert!(!gaussian_shadow_cacheable_render_settings(
+            &invalid_settings
+        ));
+
+        let versioned_asset = GaussianFrameAsset {
+            version: 8,
+            asset: cloud,
+            ..frame_asset
+        };
+        let versioned = fingerprint(&shader_manager, &versioned_asset, view, plan).unwrap();
+        assert_ne!(overridden.1, versioned.1);
+
+        let mut presented = plan;
+        presented.presentation = GaussianPresentationPlan::GridReveal(GaussianGridRevealPlan {
+            center_source: Vec3::ZERO,
+            effect_time: 0.0,
+            progress: 0.0,
+            block_count: 1,
+            block_size: 1.0,
+            delay: 0.0,
+            duration: 1.0,
+            dot_size: 1.0,
+            move_tint_linear: Vec3::ONE,
+            move_tint_intensity: 0.0,
+            land_tint_linear: Vec3::ONE,
+            land_duration: 0.0,
+            end_radius: 1.0,
+            swept_radius: 1.0,
+        });
+        assert!(fingerprint(&shader_manager, &versioned_asset, view, presented).is_none());
+        let nonresident_asset = GaussianFrameAsset {
+            fully_resident: false,
+            ..versioned_asset
+        };
+        assert!(fingerprint(&shader_manager, &nonresident_asset, view, plan).is_none());
     }
 
     #[cfg(feature = "3dgs-sog")]
@@ -25520,6 +27406,7 @@ mod tests {
                 shadow_families: arena.alloc_slice_copy(&[]),
                 shadow_views: arena.alloc_slice_copy(&[]),
                 shadow_worksets: arena.alloc_slice_copy(&[]),
+                shadow_cache_candidates: arena.alloc_slice_copy(&[]),
                 shadow_plans: arena.alloc_slice_copy(&[]),
                 shadow_stats: GaussianShadowWorksetStats::default(),
                 physical_pages,
@@ -25628,7 +27515,12 @@ mod tests {
     fn gaussian_shadow_projection_is_rootable_and_disabled_path_is_cold() {
         let sort_config = GaussianSortConfig;
         let shadow_plan = gaussian_shadow_test_instance_plan();
-        let feature = GaussianSplattingFeature::new();
+        let mut feature = GaussianSplattingFeature::new();
+        let mut persistent_buffers = PersistentBufferRegistry::new();
+        assert!(
+            !feature.shadow_projection_cache_enabled(),
+            "shipping Gaussian features must default to transient shadow projection"
+        );
 
         {
             let mut storage = GraphStorage::new();
@@ -25708,6 +27600,20 @@ mod tests {
                 shadow_families,
                 shadow_views,
                 shadow_worksets,
+                shadow_cache_candidates: arena.alloc_slice_copy(&[Some(
+                    GaussianShadowProjectionCacheCandidate {
+                        key: GaussianShadowProjectionCacheKey {
+                            family: GaussianShadowFamilyKey::Directional(31),
+                            family_view_ordinal: 0,
+                        },
+                        fingerprint: arena.alloc_slice_copy(b"topology-cache-v1"),
+                        logical_sizes: [
+                            std::mem::size_of::<Splat2D>() as u64,
+                            std::mem::size_of::<GaussianSurfaceAttributes>() as u64,
+                            std::mem::size_of::<GpuDrawIndirect>() as u64,
+                        ],
+                    },
+                )]),
                 shadow_plans,
                 shadow_stats: GaussianShadowWorksetStats {
                     family_count: 1,
@@ -25737,7 +27643,13 @@ mod tests {
                 let ready =
                     GaussianSplattingFeature::add_frame_residency_to_graph(&mut ctx, snapshot);
                 feature
-                    .add_shadow_projection_to_graph(&mut ctx, snapshot, ready)
+                    .add_shadow_projection_to_graph(
+                        &mut ctx,
+                        snapshot,
+                        ready,
+                        &mut persistent_buffers,
+                        1,
+                    )
                     .expect("one caster view must create typed projection outputs")
             };
             assert_eq!(outputs.families.len(), 1);
@@ -25760,6 +27672,30 @@ mod tests {
                     .all(|resource| !resource.name.starts_with("GS_Shadow_Sort_")),
                 "order-independent shadow projection must not allocate radix-sort resources"
             );
+            assert!(
+                !graph.has_persistent_buffer_commit_groups(),
+                "the default shipping graph must own no shadow-cache publication"
+            );
+            assert!(
+                graph.storage.persistent_buffer_materializations.is_empty(),
+                "the default shipping graph must materialize no shadow-cache buffers"
+            );
+            for name in [
+                "GS_Shadow_Splats",
+                "GS_Shadow_Surface_Attributes",
+                "GS_Shadow_Draw_Indirect",
+            ] {
+                assert_eq!(
+                    graph
+                        .storage
+                        .resources
+                        .iter()
+                        .filter(|resource| resource.name == name)
+                        .count(),
+                    1,
+                    "a cache miss must expose one standard-labelled '{name}' resource"
+                );
+            }
 
             let live = graph
                 .storage
@@ -25814,6 +27750,7 @@ mod tests {
                 shadow_families: arena.alloc_slice_copy(&[]),
                 shadow_views: arena.alloc_slice_copy(&[]),
                 shadow_worksets: arena.alloc_slice_copy(&[]),
+                shadow_cache_candidates: arena.alloc_slice_copy(&[]),
                 shadow_plans: arena.alloc_slice_copy(&[]),
                 shadow_stats: GaussianShadowWorksetStats::default(),
                 physical_pages: arena.alloc_slice_copy(&[]),
@@ -25837,7 +27774,13 @@ mod tests {
                     GaussianSplattingFeature::add_frame_residency_to_graph(&mut ctx, snapshot);
                 assert!(
                     feature
-                        .add_shadow_projection_to_graph(&mut ctx, snapshot, ready)
+                        .add_shadow_projection_to_graph(
+                            &mut ctx,
+                            snapshot,
+                            ready,
+                            &mut persistent_buffers,
+                            2,
+                        )
                         .is_none(),
                     "cast-off snapshot must not create a shadow projection producer"
                 );
@@ -25957,6 +27900,7 @@ mod tests {
             shadow_families: arena.alloc_slice_copy(&[]),
             shadow_views: arena.alloc_slice_copy(&[]),
             shadow_worksets: arena.alloc_slice_copy(&[]),
+            shadow_cache_candidates: arena.alloc_slice_copy(&[]),
             shadow_plans: arena.alloc_slice_copy(&[]),
             shadow_stats: GaussianShadowWorksetStats::default(),
             physical_pages,
@@ -26087,6 +28031,7 @@ mod tests {
             shadow_families: arena.alloc_slice_copy(&[]),
             shadow_views: arena.alloc_slice_copy(&[]),
             shadow_worksets: arena.alloc_slice_copy(&[]),
+            shadow_cache_candidates: arena.alloc_slice_copy(&[]),
             shadow_plans: arena.alloc_slice_copy(&[]),
             shadow_stats: GaussianShadowWorksetStats::default(),
             physical_pages,
@@ -26226,6 +28171,7 @@ mod tests {
                 shadow_families: arena.alloc_slice_copy(&[]),
                 shadow_views: arena.alloc_slice_copy(&[]),
                 shadow_worksets: arena.alloc_slice_copy(&[]),
+                shadow_cache_candidates: arena.alloc_slice_copy(&[]),
                 shadow_plans: arena.alloc_slice_copy(&[]),
                 shadow_stats: GaussianShadowWorksetStats::default(),
                 physical_pages,

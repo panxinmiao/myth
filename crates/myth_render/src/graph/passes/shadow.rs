@@ -221,6 +221,7 @@ impl ShadowFeature {
         ctx: &mut GraphBuilderContext<'a, '_>,
         snapshot: ShadowSnapshot<'a>,
         submissions: Option<ShadowSubmissions<'a>>,
+        extra_texture_usage: wgpu::TextureUsages,
     ) -> ShadowOutput {
         let mut output = ShadowOutput {
             shadow_2d: None,
@@ -304,7 +305,9 @@ impl ShadowFeature {
                 1,
                 wgpu::TextureDimension::D2,
                 wgpu::TextureFormat::Depth32Float,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | extra_texture_usage,
             );
 
             let shadow_2d_id = ctx.graph.add_pass("Shadow_2D_Pass", |builder| {
@@ -340,7 +343,9 @@ impl ShadowFeature {
                 1,
                 wgpu::TextureDimension::D2,
                 wgpu::TextureFormat::Depth32Float,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | extra_texture_usage,
             );
 
             let shadow_cube_id = ctx.graph.add_pass("Shadow_Cube_Pass", |builder| {
@@ -715,7 +720,7 @@ mod tests {
             let config = frame_config();
             let outputs = {
                 let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
-                feature.add_to_graph(&mut ctx, snapshot, None)
+                feature.add_to_graph(&mut ctx, snapshot, None, wgpu::TextureUsages::empty())
             };
 
             if !matches!(demand, RootDemand::None) {

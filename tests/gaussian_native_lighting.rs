@@ -185,6 +185,9 @@ impl Drop for CheckedInStreamedSogFixture {
 struct Capture {
     pixels: Vec<u8>,
     pass_names: Vec<&'static str>,
+    shadow_cache_view_count: u32,
+    shadow_cache_hit_views: u32,
+    shadow_cache_projected_views: u32,
 }
 
 #[derive(Debug)]
@@ -518,8 +521,18 @@ fn capture(engine: &mut Engine, label: &str) -> Capture {
         .renderer
         .latest_rdg_execution_pass_names()
         .unwrap_or_else(|| panic!("{label}: RDG execution queue names missing"));
+    let shadow_cache = engine
+        .renderer
+        .gaussian_shadow_projection_cache_stats()
+        .unwrap_or_else(|| panic!("{label}: Gaussian shadow cache telemetry missing"));
     eprintln!("{label}: live_passes={pass_names:?}");
-    Capture { pixels, pass_names }
+    Capture {
+        pixels,
+        pass_names,
+        shadow_cache_view_count: shadow_cache.view_count,
+        shadow_cache_hit_views: shadow_cache.hit_views,
+        shadow_cache_projected_views: shadow_cache.projected_views,
+    }
 }
 
 fn capture_one_frame(engine: &mut Engine, label: &str) -> Capture {
@@ -549,8 +562,18 @@ fn capture_one_frame(engine: &mut Engine, label: &str) -> Capture {
         .renderer
         .latest_rdg_execution_pass_names()
         .unwrap_or_else(|| panic!("{label}: RDG execution queue names missing"));
+    let shadow_cache = engine
+        .renderer
+        .gaussian_shadow_projection_cache_stats()
+        .unwrap_or_else(|| panic!("{label}: Gaussian shadow cache telemetry missing"));
     eprintln!("{label}: live_passes={pass_names:?}");
-    Capture { pixels, pass_names }
+    Capture {
+        pixels,
+        pass_names,
+        shadow_cache_view_count: shadow_cache.view_count,
+        shadow_cache_hit_views: shadow_cache.hit_views,
+        shadow_cache_projected_views: shadow_cache.projected_views,
+    }
 }
 
 fn capture_pre_tone_hdr(engine: &mut Engine, label: &str) -> HdrCapture {
@@ -1592,9 +1615,18 @@ fn assert_gaussian_to_mesh_shadow_pass_contract(
     let enabled = expected != ExpectedShadowPass::None;
     assert_eq!(
         has("GS_Shadow_Projection"),
-        enabled,
-        "{label}: Gaussian shadow projection liveness drifted: {:?}",
-        capture.pass_names
+        capture.shadow_cache_projected_views != 0,
+        "{label}: Gaussian shadow projection liveness disagrees with cache telemetry: passes={:?}, views={}, hits={}, projected={}",
+        capture.pass_names,
+        capture.shadow_cache_view_count,
+        capture.shadow_cache_hit_views,
+        capture.shadow_cache_projected_views,
+    );
+    assert_eq!(capture.shadow_cache_view_count != 0, enabled, "{label}");
+    assert_eq!(
+        capture.shadow_cache_hit_views + capture.shadow_cache_projected_views,
+        capture.shadow_cache_view_count,
+        "{label}: every Gaussian shadow view must be either a cache hit or projected"
     );
     assert_eq!(
         has("GS_Shadow_2D_Raster"),
@@ -1952,7 +1984,16 @@ fn off_main_frustum_native_gaussian_casts_directional_shadow_on_visible_mesh() {
         true,
         ExpectedShadowPass::D2,
     );
-    assert!(with_caster.pass_names.contains(&"GS_Shadow_Projection"));
+    assert_eq!(
+        with_caster.pass_names.contains(&"GS_Shadow_Projection"),
+        with_caster.shadow_cache_projected_views != 0,
+        "off-main cache telemetry must explain projection-pass liveness"
+    );
+    assert_eq!(
+        with_caster.shadow_cache_hit_views + with_caster.shadow_cache_projected_views,
+        with_caster.shadow_cache_view_count
+    );
+    assert_ne!(with_caster.shadow_cache_view_count, 0);
     assert!(with_caster.pass_names.contains(&"GS_Shadow_2D_Raster"));
     assert!(!with_caster.pass_names.contains(&"GS_Shadow_Cube_Raster"));
 
