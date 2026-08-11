@@ -1944,8 +1944,6 @@ mod tests {
     use myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
     use myth_resources::material::{PhysicalFeatures, PhysicalMaterial, UnlitMaterial};
     use myth_resources::texture::{Texture, TextureSource};
-    #[cfg(feature = "3dgs")]
-    use myth_scene::GaussianRelightingProxy;
     use myth_scene::background::BackgroundMode;
     use myth_scene::camera::Camera;
     use myth_scene::skeleton::Skeleton;
@@ -3407,94 +3405,6 @@ mod tests {
         assert!(!graph_contains_pass(state, "GS_Compute"));
         assert!(!graph_contains_pass(state, "GS_Render"));
         assert!(!graph_contains_pass(state, "GS_Composite"));
-    }
-
-    #[cfg(feature = "3dgs")]
-    #[test]
-    fn gaussian_mixed_native_and_radiance_view_globally_replaces_proxy_branch() {
-        let mut renderer = init_headless_renderer();
-        let assets = AssetServer::new();
-        let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
-        let mut scene = Scene::new();
-        let cloud_node = scene.add_gaussian_asset("relighting-contract", cloud);
-        let radiance_only_node = scene.add_gaussian_asset("radiance-only-peer", cloud);
-        let proxy = scene.spawn_box(
-            1.0,
-            1.0,
-            1.0,
-            PhysicalMaterial::new(Vec4::new(0.5, 0.5, 0.5, 1.0)),
-            &assets,
-        );
-        assert!(scene.set_gaussian_relighting_proxy(proxy, Some(GaussianRelightingProxy::new()),));
-        let mut directional = Light::new_directional(Vec3::ONE, 1.0);
-        directional.cast_shadows = true;
-        if let Some(shadow) = directional.shadow.as_mut() {
-            shadow.map_size = 64;
-            shadow.cascade_count = 1;
-        }
-        let directional = scene.add_light(directional);
-        scene
-            .edit_node(directional)
-            .set_position(-2.0, 3.0, -2.0)
-            .look_at(Vec3::ZERO);
-        let mut point = Light::new_point(Vec3::new(0.7, 0.8, 1.0), 0.5, 8.0);
-        point.cast_shadows = true;
-        if let Some(shadow) = point.shadow.as_mut() {
-            shadow.map_size = 32;
-        }
-        let point = scene.add_light(point);
-        scene.edit_node(point).set_position(2.0, 2.0, 2.0);
-        let spot = scene.add_light(Light::new_spot(
-            Vec3::new(1.0, 0.7, 0.5),
-            0.4,
-            8.0,
-            0.35,
-            0.7,
-        ));
-        scene
-            .edit_node(spot)
-            .set_position(-2.0, 2.0, 2.0)
-            .look_at(Vec3::ZERO);
-        let camera = make_camera();
-
-        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
-        let state = renderer.context.as_ref().expect("renderer state missing");
-        assert!(execution_contains_pass(state, "GS_Composite"));
-        assert!(!graph_contains_pass(state, "GS_Relighting_Proxy"));
-
-        scene.edit_gaussian_relighting_settings(|settings| settings.set_enabled(true));
-        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
-        let state = renderer.context.as_ref().expect("renderer state missing");
-        assert!(execution_contains_pass(state, "GS_Relighting_Proxy"));
-
-        assert!(scene.set_gaussian_native_surface(
-            cloud_node,
-            myth_scene::GaussianNativeSurfaceSettings::max_density_plane(),
-        ));
-        assert!(
-            !scene
-                .gaussian_native_surface(radiance_only_node)
-                .unwrap()
-                .is_enabled(),
-            "the gate must be exercised by a mixed native/radiance-only frame"
-        );
-        render_frame(&mut renderer, &mut scene, camera, &assets, 2);
-        let state = renderer.context.as_ref().expect("renderer state missing");
-        assert!(execution_contains_pass(state, "GS_NativeDeferred"));
-        assert!(!graph_contains_pass(state, "GS_Relighting_Proxy"));
-        assert!(execution_contains_pass(state, "Shadow_2D_Pass"));
-        assert!(execution_contains_pass(state, "Shadow_Cube_Pass"));
-
-        assert!(scene.set_gaussian_native_surface(
-            cloud_node,
-            myth_scene::GaussianNativeSurfaceSettings::DISABLED,
-        ));
-        scene.edit_gaussian_relighting_settings(|settings| settings.set_blend(0.0).unwrap());
-        render_frame(&mut renderer, &mut scene, camera, &assets, 3);
-        let state = renderer.context.as_ref().expect("renderer state missing");
-        assert!(!graph_contains_pass(state, "GS_Relighting_Proxy"));
-        assert!(!graph_contains_pass(state, "GS_NativeDeferred"));
-        assert!(execution_contains_pass(state, "GS_Composite"));
     }
 
     #[cfg(feature = "3dgs")]

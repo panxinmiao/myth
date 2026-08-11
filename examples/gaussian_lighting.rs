@@ -1,7 +1,7 @@
 //! [gallery]
 //! name = "3DGS Native Lighting"
 //! category = "Gaussian Splatting"
-//! description = "Proxy-free engine-native direct, ambient, and PMREM lighting with bidirectional mesh/Gaussian shadow modes on a procedural Gaussian sculpture."
+//! description = "Engine-native direct, ambient, and PMREM lighting with bidirectional mesh/Gaussian shadow modes on a procedural Gaussian sculpture."
 //! instructions = "Press 0-6 to select RadianceField, unlit, direct, IBL, direct+IBL+ambient, mesh-to-Gaussian, or Gaussian-to-mesh. Modes 4/5/6 lock the same light pose: 5 enables mesh cast + GS receive, while 6 enables GS cast + mesh receive. Press Space to pause motion and R to reset the camera."
 //! order = 545
 //! web = true
@@ -654,7 +654,7 @@ impl GaussianLightingDemo {
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(18.0, 18.0))
             .show(context, |ui| {
                 ui.heading("3DGS NATIVE LIGHTING");
-                ui.label("Proxy-free · engine lights · engine PMREM · engine shadows");
+                ui.label("Engine lights · engine PMREM · engine shadows");
                 ui.separator();
 
                 for mode in LightingMode::ALL {
@@ -2374,15 +2374,6 @@ mod performance_probe {
     }
 
     fn validate_resource_contract(mode: LightingMode, names: &[&str]) -> myth::Result<()> {
-        if names
-            .iter()
-            .any(|name| name.to_ascii_lowercase().contains("proxy"))
-        {
-            return Err(myth::errors::Error::General(format!(
-                "mode {} RDG resources contain a proxy label",
-                mode.key()
-            )));
-        }
         for required in BASE_GAUSSIAN_RESOURCES {
             if !names.contains(required) {
                 return Err(myth::errors::Error::General(format!(
@@ -2471,11 +2462,9 @@ mod performance_probe {
         stats: &myth::renderer::GaussianShadowProjectionCacheStats,
         names: &[&str],
     ) -> myth::Result<()> {
-        if names.iter().any(|name| {
-            name.to_ascii_lowercase().contains("proxy") || name.starts_with("GS_Shadow_Sort_")
-        }) {
+        if names.iter().any(|name| name.starts_with("GS_Shadow_Sort_")) {
             return Err(myth::errors::Error::General(
-                "P2 RDG resources contain a proxy or retired shadow-sort label".into(),
+                "P2 RDG resources contain a retired shadow-sort label".into(),
             ));
         }
         for required in BASE_GAUSSIAN_RESOURCES
@@ -2542,15 +2531,6 @@ mod performance_probe {
     }
 
     fn validate_pass_contract(mode: LightingMode, passes: &[(String, u64)]) -> myth::Result<()> {
-        if passes.iter().any(|(name, _)| {
-            name.to_ascii_lowercase().contains("proxy")
-                || name.to_ascii_lowercase().contains("relighting_proxy")
-        }) {
-            return Err(myth::errors::Error::General(format!(
-                "mode {} GPU sample contains a proxy pass",
-                mode.key()
-            )));
-        }
         if passes.iter().any(|(_, duration)| *duration == 0) {
             return Err(myth::errors::Error::General(format!(
                 "mode {} GPU sample contains a zero-duration pass",
@@ -2595,13 +2575,12 @@ mod performance_probe {
             "GS_NativeDeferred",
             "GS_Composite",
         ];
-        if passes.iter().any(|(name, duration)| {
-            *duration == 0
-                || name.to_ascii_lowercase().contains("proxy")
-                || name.starts_with("GS_Shadow_Sort_")
-        }) {
+        if passes
+            .iter()
+            .any(|(name, duration)| *duration == 0 || name.starts_with("GS_Shadow_Sort_"))
+        {
             return Err(myth::errors::Error::General(
-                "P2 GPU sample contains a zero-duration, proxy, or shadow-sort pass".into(),
+                "P2 GPU sample contains a zero-duration or shadow-sort pass".into(),
             ));
         }
         let actual = passes
@@ -4012,7 +3991,6 @@ mod performance_probe {
             "visible_splats_present": true,
             "nested_telemetry_frame_identity": true,
             "pass_contract_passed": true,
-            "proxy_absent": true,
             "absolute_total_p95_budget_ns": 100_000_000_u64,
             "absolute_pass_p95_budget_ns": 75_000_000_u64,
             "absolute_budget_passed": absolute_budget_passed,

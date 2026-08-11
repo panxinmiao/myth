@@ -98,11 +98,9 @@ use crate::graph::gpu_scene_submission::{
     GpuSceneSubmissionTarget, finalize_gpu_scene_multi_bin_family,
 };
 #[cfg(feature = "3dgs")]
-use crate::graph::passes::gaussian_relighting::add_gaussian_relighting_to_graph;
-#[cfg(feature = "3dgs")]
 use crate::graph::passes::gaussian_splatting::{
-    GaussianNativeLightingInput, GaussianPresentationSubmission, GaussianRelightingCompositeInput,
-    GaussianWorksetSubmission, MgsTargetCommit,
+    GaussianNativeLightingInput, GaussianPresentationSubmission, GaussianWorksetSubmission,
+    MgsTargetCommit,
 };
 use crate::graph::passes::gpu_scene::{
     GPU_SCENE_CULL_WORKGROUP_SIZE, GPU_SCENE_INDEXED_ARGUMENT_SIZE,
@@ -1789,30 +1787,6 @@ impl<'a> FrameComposer<'a> {
             .ctx
             .gaussian_splatting_pass
             .shadow_projection_cache_publication_handle();
-        #[cfg(feature = "3dgs")]
-        let gaussian_has_worksets = gaussian_snapshot
-            .is_some_and(super::passes::gaussian_splatting::GaussianSnapshot::has_worksets);
-        #[cfg(feature = "3dgs")]
-        // Native deferred owns one globally sorted Gaussian accumulation. If
-        // any visible instance opts in, the complete view uses that path and
-        // radiance-only peers contribute material-ID-zero foreground barriers;
-        // the legacy proxy branch must therefore be disabled for the view.
-        let gaussian_native_lighting =
-            gaussian_snapshot.is_some_and(|snapshot| snapshot.has_native_surface());
-        #[cfg(feature = "3dgs")]
-        if !gaussian_has_worksets || gaussian_native_lighting {
-            self.ctx
-                .render_lists
-                .prune_hidden_relighting_shadows(self.ctx.extracted_scene);
-        }
-        #[cfg(feature = "3dgs")]
-        let gaussian_relighting_settings = self.ctx.scene.gaussian_relighting_settings();
-        #[cfg(feature = "3dgs")]
-        let gaussian_relighting_enabled = gaussian_has_worksets
-            && !gaussian_native_lighting
-            && gaussian_relighting_settings.is_active()
-            && !self.ctx.render_lists.relighting_proxies.is_empty();
-
         let taa_snapshot = if taa_enabled {
             let settings = self
                 .ctx
@@ -2909,23 +2883,6 @@ impl<'a> FrameComposer<'a> {
                         if let Some(snapshot) = gaussian_snapshot {
                             // 7a. Gaussian Splatting
                             c.with_group("3D_Gaussian_Splatting", |c| {
-                                let relighting = gaussian_relighting_enabled.then(|| {
-                                    let texture = add_gaussian_relighting_to_graph(
-                                        c,
-                                        global_state_key,
-                                        gaussian_relighting_settings.texture_scale(),
-                                        shadow_output.shadow_2d,
-                                        shadow_output.shadow_cube,
-                                        env_dependency_pmrem,
-                                        scene_lighting,
-                                    );
-                                    GaussianRelightingCompositeInput::new(
-                                        texture,
-                                        gaussian_relighting_settings.blend(),
-                                        gaussian_relighting_settings.brightness(),
-                                        gaussian_relighting_settings.background(),
-                                    )
-                                });
                                 let gaussian_outputs =
                                     self.ctx.gaussian_splatting_pass.add_to_graph(
                                         c,
@@ -2936,7 +2893,6 @@ impl<'a> FrameComposer<'a> {
                                         active_color,
                                         opaque_out.active_depth,
                                         scene_depth,
-                                        relighting,
                                         GaussianNativeLightingInput::new(
                                             shadow_output.shadow_2d,
                                             shadow_output.shadow_cube,

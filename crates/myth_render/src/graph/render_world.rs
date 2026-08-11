@@ -170,10 +170,7 @@ impl ItemSynopsisContribution {
         ] {
             fingerprint = mix64(fingerprint, value);
         }
-        let shadow_caster = item.cast_shadows
-            && item
-                .material_classification
-                .participates_in_scene_shadow_domain();
+        let shadow_caster = item.cast_shadows;
         Self {
             opaque: u32::from(opaque),
             supported: u32::from(supported),
@@ -1115,15 +1112,7 @@ impl RenderWorldDomain {
     }
 
     fn shadow_caster_count(&self, records: &[ExtractedRenderItem]) -> usize {
-        let mesh_count = records
-            .iter()
-            .filter(|item| {
-                item.cast_shadows
-                    && item
-                        .material_classification
-                        .participates_in_scene_shadow_domain()
-            })
-            .count();
+        let mesh_count = records.iter().filter(|item| item.cast_shadows).count();
         #[cfg(feature = "3dgs")]
         {
             return mesh_count.saturating_add(
@@ -1936,11 +1925,7 @@ fn scene_rebuild_reason(reasons: SceneFullRebuildReasons) -> RenderWorldFullRebu
 }
 
 fn conservative_shadow_bounds(item: &ExtractedRenderItem) -> Option<BoundingBox> {
-    if !item.cast_shadows
-        || !item
-            .material_classification
-            .participates_in_scene_shadow_domain()
-    {
+    if !item.cast_shadows {
         return None;
     }
     sphere_conservative_bounds(item.world_aabb)

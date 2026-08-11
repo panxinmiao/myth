@@ -6,14 +6,13 @@ Myth 将 3D Gaussian Splatting（3DGS）作为与多边形 PBR 管线并列的�
 
 - [加载、流式传输与部署 Gaussian 资产](/zh/advanced/3dgs-streaming)
 - [使用 Viewer、相机构图、导航与拾取](/zh/advanced/3dgs-viewer-navigation)
-- [添加基于代理网格的 Relighting](/zh/advanced/3dgs-relighting)
 - [理解 Gaussian Runtime 架构](/zh/architecture/gaussian-runtime)
 
 MGS 制作、格式验证与规范性格式契约由独立的 [Myth Gaussian 文档](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)维护。Engine 文档只描述运行时行为和公共 API，不重复 MGS wire specification。
 
 ## 启用 Gaussian 渲染
 
-`3dgs` feature 启用核心数据模型、PLY 加载和渲染路径。多数应用可以从 `3dgs-full` 开始，它还包含全部受支持的源格式 adapter、voxel 碰撞 companion，以及代理工作流需要的 glTF/meshopt 能力：
+`3dgs` feature 启用核心数据模型、PLY 加载和渲染路径。多数应用可以从 `3dgs-full` 开始，它还包含全部受支持的 Gaussian 源格式 adapter 与 voxel 碰撞 companion。通用 glTF/meshopt 加载仍可通过独立的 `gltf-meshopt` feature 启用：
 
 ```toml
 myth-engine = {
@@ -28,7 +27,7 @@ myth-engine = {
 | Feature | 增加的能力 |
 | --- | --- |
 | `3dgs` | Gaussian 场景组件、PLY/MGS 加载与渲染 |
-| `3dgs-full` | NPZ、SPZ、SOG、voxel 碰撞与 glTF/meshopt 代理支持 |
+| `3dgs-full` | NPZ、SPZ、SOG 与 voxel 碰撞支持 |
 | `3dgs-npz` | NPZ 源资产 |
 | `3dgs-spz` | SPZ v4 源资产 |
 | `3dgs-sog` | 静态 SOG v2 与 Streamed SOG 兼容路径 |
@@ -92,7 +91,7 @@ let node = scene.add_gaussian_asset("city", cloud);
 Gaussian pass 读取不透明几何深度，并在 Bloom 与 Tone Mapping 前完成合成。`GaussianAppearanceEncoding` 记录拟合后源颜色的编码方式，`RendererSettings::gaussian_compositing_domain` 则选择逐视图的混合语义：
 
 - `ReferenceEncoded` 保留经典 3DGS 训练流程常见的编码域混合，再将完整 Gaussian layer 解析为线性预乘 HDR。
-- `LinearLight` 在 preprocess 时把 splat 转换到场景线性光域，适合强调 HDR 合成、雾效与 Relighting 的场景。
+- `LinearLight` 在 preprocess 时把 splat 转换到场景线性光域，适合强调 HDR 合成、雾效与原生 Gaussian 光照的场景。
 
 两种模式都保持一个全局排序的 Gaussian workset。Compositing domain 是 view contract，而不是按资产拆分排序的理由。
 
@@ -116,14 +115,12 @@ engine.apply_gaussian_runtime_preset(GaussianRuntimePreset::Balanced);
 - `ReferenceEncoded` 保留 Gaussian layer 内的训练式混合，但不等同于在任意 HDR 背景上执行精确的最终 display-referred gamma 混合。
 - Point-and-Go 使用直线 steering，不提供 navmesh pathfinding。
 - Visual picking 当前只报告 Gaussian coverage，不返回不透明 mesh hit。
-- Relighting 当前面向一个 Scene/main view；多相机、XR 与自动代理配对是独立的后续能力。
 - 当前浏览器 HTTP backend 面向主线程，尚不支持 Node.js 和 WebWorker 执行目标。
 
 ## 后续阅读
 
 - Runtime 加载、LOD、预算和 HTTP 部署 → [加载与 Gaussian 流式传输](/zh/advanced/3dgs-streaming)
 - Viewer 工作流、稳健构图、First Person 和拾取 → [Viewer 与导航](/zh/advanced/3dgs-viewer-navigation)
-- 使用代理网格为捕获场景增加光照 → [Gaussian Relighting](/zh/advanced/3dgs-relighting)
 - Runtime ownership 与逐帧执行模型 → [Gaussian Runtime 架构](/zh/architecture/gaussian-runtime)
 - 制作、验证和发布 MGS → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)
 - 在线交互示例 → [Gallery](https://panxinmiao.github.io/myth/gallery/)

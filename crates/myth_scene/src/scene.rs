@@ -21,8 +21,7 @@ use crate::environment::Environment;
 #[cfg(feature = "3dgs")]
 use crate::gaussian::{
     GaussianInstance, GaussianLodConstraint, GaussianNativeApproximateMaterial,
-    GaussianNativeSurfaceSettings, GaussianPresentation, GaussianRelightingProxy,
-    GaussianRelightingSettings,
+    GaussianNativeSurfaceSettings, GaussianPresentation,
 };
 use crate::light::Light;
 use crate::mutation::{
@@ -448,12 +447,6 @@ pub struct Scene {
     /// [`Scene::gaussian_instance`] and [`Scene::edit_gaussian_presentation`].
     /// Direct mutable access forces a conservative RenderWorld rebuild.
     pub gaussian_instances: SceneStorage<SparseSecondaryMap<NodeHandle, GaussianInstance>>,
-    #[cfg(feature = "3dgs")]
-    /// Mesh nodes that approximate Gaussian geometry for the optional
-    /// relighting pass. Kept private so every role change invalidates the
-    /// persistent render view through the tracked API.
-    gaussian_relighting_proxies: SparseSecondaryMap<NodeHandle, GaussianRelightingProxy>,
-
     // === Resource Pools (only truly shared resources) ===
     /// Low-level shared skeleton pool. Direct mutable access forces a
     /// conservative RenderWorld rebuild.
@@ -476,10 +469,6 @@ pub struct Scene {
     pub ssss: SsssSettings,
     /// Background rendering settings (mode + skybox uniform buffer)
     pub background: BackgroundSettings,
-    #[cfg(feature = "3dgs")]
-    /// Scene-wide Gaussian relighting controls. Kept private so toggling the
-    /// pass cannot bypass render-world invalidation.
-    gaussian_relighting: GaussianRelightingSettings,
     /// Currently active camera for rendering
     pub active_camera: Option<NodeHandle>,
 
@@ -530,8 +519,6 @@ impl Scene {
             split_primitive_tags: SceneStorage::new(SparseSecondaryMap::new(), id),
             #[cfg(feature = "3dgs")]
             gaussian_instances: SceneStorage::new(SparseSecondaryMap::new(), id),
-            #[cfg(feature = "3dgs")]
-            gaussian_relighting_proxies: SparseSecondaryMap::new(),
 
             // Resource pools (only truly shared resources)
             skeleton_pool: SceneStorage::new(SlotMap::with_key(), id),
@@ -544,8 +531,6 @@ impl Scene {
             ssr: SsrSettings::default(),
             ssss: SsssSettings::default(),
             background: BackgroundSettings::default(),
-            #[cfg(feature = "3dgs")]
-            gaussian_relighting: GaussianRelightingSettings::default(),
 
             active_camera: None,
 
@@ -789,9 +774,6 @@ impl Scene {
             self.gaussian_instances
                 .inner_mut_for(self.id)
                 .remove(node_handle);
-            #[cfg(feature = "3dgs")]
-            self.gaussian_relighting_proxies.remove(node_handle);
-
             self.nodes.inner_mut_for(self.id).remove(node_handle);
             self.record_render_mutation(
                 node_handle,
@@ -1409,128 +1391,6 @@ impl Scene {
     #[inline]
     pub fn has_gaussian_assets(&self) -> bool {
         !self.gaussian_instances.is_empty()
-    }
-
-    #[cfg(feature = "3dgs")]
-    /// Returns the scene-wide Gaussian relighting controls.
-    #[inline]
-    #[must_use]
-    pub const fn gaussian_relighting_settings(&self) -> GaussianRelightingSettings {
-        self.gaussian_relighting
-    }
-
-    #[cfg(feature = "3dgs")]
-    /// Replaces the scene-wide Gaussian relighting controls.
-    ///
-    /// Crossing the active boundary (`enabled && blend > 0`) can alter every
-    /// proxy's render and shadow role and therefore rebuilds the persistent
-    /// render view. Other numeric changes are consumed by graph construction
-    /// directly and remain cheap to animate.
-    pub fn set_gaussian_relighting_settings(
-        &mut self,
-        settings: GaussianRelightingSettings,
-    ) -> bool {
-        if self.gaussian_relighting == settings {
-            return false;
-        }
-        let render_roles_changed = self.gaussian_relighting.is_active() != settings.is_active();
-        self.gaussian_relighting = settings;
-        // Only crossing the active boundary changes proxy/shadow queue
-        // membership. The remaining controls are consumed directly while the
-        // graph is built, so animating them does not invalidate persistent
-        // scene extraction.
-        if render_roles_changed {
-            self.invalidate_render_mutation_authority();
-        }
-        true
-    }
-
-    #[cfg(feature = "3dgs")]
-    /// Edits Gaussian relighting controls and invalidates rendering only when
-    /// their value changes.
-    pub fn edit_gaussian_relighting_settings<R>(
-        &mut self,
-        edit: impl FnOnce(&mut GaussianRelightingSettings) -> R,
-    ) -> R {
-        let mut settings = self.gaussian_relighting;
-        let result = edit(&mut settings);
-        self.set_gaussian_relighting_settings(settings);
-        result
-    }
-
-    #[cfg(feature = "3dgs")]
-    /// Marks or unmarks one mesh node as a Gaussian relighting proxy.
-    ///
-    /// Returns `false` when the node does not exist or the requested role is
-    /// already installed. A marked non-mesh node remains harmless and begins
-    /// contributing if a mesh component is attached later.
-    pub fn set_gaussian_relighting_proxy(
-        &mut self,
-        handle: NodeHandle,
-        proxy: Option<GaussianRelightingProxy>,
-    ) -> bool {
-        if !self.nodes.contains_key(handle)
-            || self.gaussian_relighting_proxies.get(handle).copied() == proxy
-        {
-            return false;
-        }
-        match proxy {
-            Some(proxy) => {
-                self.gaussian_relighting_proxies.insert(handle, proxy);
-            }
-            None => {
-                self.gaussian_relighting_proxies.remove(handle);
-            }
-        }
-        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
-        true
-    }
-
-    #[cfg(feature = "3dgs")]
-    /// Returns the relighting proxy role attached to a node.
-    #[inline]
-    #[must_use]
-    pub fn gaussian_relighting_proxy(&self, handle: NodeHandle) -> Option<GaussianRelightingProxy> {
-        self.gaussian_relighting_proxies.get(handle).copied()
-    }
-
-    #[cfg(feature = "3dgs")]
-    /// Applies one relighting proxy role to every mesh in a subtree.
-    ///
-    /// This is intended for imported glTF companions. The subtree is updated
-    /// as one configuration transaction and returns the number of mesh nodes
-    /// whose role changed.
-    pub fn set_gaussian_relighting_proxy_subtree(
-        &mut self,
-        root: NodeHandle,
-        proxy: Option<GaussianRelightingProxy>,
-    ) -> usize {
-        if !self.nodes.contains_key(root) {
-            return 0;
-        }
-        let mut subtree = Vec::new();
-        self.collect_subtree(root, &mut subtree);
-        let mut changed = 0;
-        for handle in subtree {
-            if !self.meshes.contains_key(handle)
-                || self.gaussian_relighting_proxies.get(handle).copied() == proxy
-            {
-                continue;
-            }
-            match proxy {
-                Some(proxy) => {
-                    self.gaussian_relighting_proxies.insert(handle, proxy);
-                }
-                None => {
-                    self.gaussian_relighting_proxies.remove(handle);
-                }
-            }
-            changed += 1;
-        }
-        if changed != 0 {
-            self.invalidate_render_mutation_authority();
-        }
-        changed
     }
 
     /// Sets the Camera component for a node
@@ -2541,42 +2401,5 @@ mod tests {
                 .flags
                 .contains(SceneMutationFlags::RENDERABLE)
         );
-    }
-
-    #[cfg(feature = "3dgs")]
-    #[test]
-    fn relighting_proxy_role_and_global_settings_preserve_render_authority() {
-        let mut scene = Scene::new();
-        let geometry = GeometryHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
-        let material = MaterialHandle::from(KeyData::from_ffi(0x0000_0001_0000_0002));
-        let proxy_node = scene.add_mesh(Mesh::new(geometry, material));
-        let initial = scene.render_mutations().cursor;
-        assert!(scene.acknowledge_render_mutations(initial));
-
-        let proxy = crate::GaussianRelightingProxy::new();
-        assert!(scene.set_gaussian_relighting_proxy(proxy_node, Some(proxy)));
-        assert_eq!(scene.gaussian_relighting_proxy(proxy_node), Some(proxy));
-        let role_change = scene.render_mutations();
-        assert_eq!(role_change.entries.len(), 1);
-        assert!(
-            role_change.entries[0]
-                .flags
-                .contains(SceneMutationFlags::RENDERABLE)
-        );
-        let role_cursor = role_change.cursor;
-        assert!(scene.acknowledge_render_mutations(role_cursor));
-
-        scene.edit_gaussian_relighting_settings(|settings| settings.set_enabled(true));
-        assert!(scene.gaussian_relighting_settings().enabled());
-        let enabled = scene.render_mutations();
-        assert!(enabled.requires_full_rebuild);
-        assert!(scene.acknowledge_render_mutations(enabled.cursor));
-
-        scene.edit_gaussian_relighting_settings(|settings| settings.set_blend(0.0).unwrap());
-        assert!(!scene.gaussian_relighting_settings().is_active());
-        assert!(scene.render_mutations().requires_full_rebuild);
-
-        scene.remove_node(proxy_node);
-        assert!(scene.gaussian_relighting_proxy(proxy_node).is_none());
     }
 }

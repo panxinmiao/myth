@@ -147,5 +147,4 @@ Poll every request to completion or call `cancel_visual_pick` when abandoning it
 ## Related documentation
 
 - Asset loading, MGS LOD, and deployment → [Loading and Gaussian streaming](/advanced/3dgs-streaming)
-- Proxy lighting → [Gaussian relighting](/advanced/3dgs-relighting)
 - Package views and camera handoff → [Publish a Gaussian Package](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/publish-package)

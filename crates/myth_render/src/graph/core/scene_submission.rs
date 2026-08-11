@@ -92,8 +92,6 @@ pub(crate) struct DrawStreamId {
 pub(crate) enum SceneSubmissionKey {
     Opaque,
     Transparent,
-    #[cfg(feature = "3dgs")]
-    RelightingProxy,
     Prepass {
         needs_normal: bool,
         needs_feature_id: bool,
@@ -111,8 +109,6 @@ impl SceneSubmissionKey {
         match self {
             Self::Opaque => DrawPlanKey::Opaque,
             Self::Transparent => DrawPlanKey::Transparent,
-            #[cfg(feature = "3dgs")]
-            Self::RelightingProxy => DrawPlanKey::RelightingProxy,
             Self::Prepass {
                 needs_normal,
                 needs_feature_id,
@@ -138,8 +134,6 @@ impl From<DrawPlanKey> for SceneSubmissionKey {
         match key {
             DrawPlanKey::Opaque => Self::Opaque,
             DrawPlanKey::Transparent => Self::Transparent,
-            #[cfg(feature = "3dgs")]
-            DrawPlanKey::RelightingProxy => Self::RelightingProxy,
             DrawPlanKey::Prepass {
                 needs_normal,
                 needs_feature_id,

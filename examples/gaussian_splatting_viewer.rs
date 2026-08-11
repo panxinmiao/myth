@@ -3630,15 +3630,9 @@ impl GaussianSplattingDemo {
                 Some("Package has no collision companion; Free Flight remains available.".into());
         }
 
-        let relighting_note = if package.relighting_proxy().is_some() {
-            " Relighting proxy binding is validated and retained; this viewer does not instantiate it."
-        } else {
-            ""
-        };
         self.package_feedback = Some(format!(
-            "Loaded Myth Gaussian Package schema {}.{}",
-            package.document().schema_version(),
-            relighting_note
+            "Loaded Myth Gaussian Package schema {}.",
+            package.document().schema_version()
         ));
         self.active_package = Some(package);
     }
@@ -3790,13 +3784,6 @@ impl GaussianSplattingDemo {
         {
             assets.voxel_collisions.remove(binding.handle());
         }
-        let keep_proxy = replacement.and_then(GaussianPackageAsset::relighting_proxy);
-        if let Some(binding) = previous.relighting_proxy()
-            && keep_proxy.map(myth::GaussianPackageRelightingBinding::handle)
-                != Some(binding.handle())
-        {
-            assets.prefabs.remove(binding.handle());
-        }
         self.current_voxel_name = None;
         self.package_collision_to_world = None;
     }
@@ -3809,16 +3796,6 @@ impl GaussianSplattingDemo {
             && Some(binding.handle()) != self.voxel_collision
         {
             assets.voxel_collisions.remove(binding.handle());
-        }
-        if let Some(binding) = package.relighting_proxy()
-            && self
-                .active_package
-                .as_ref()
-                .and_then(GaussianPackageAsset::relighting_proxy)
-                .map(myth::GaussianPackageRelightingBinding::handle)
-                != Some(binding.handle())
-        {
-            assets.prefabs.remove(binding.handle());
         }
     }
 

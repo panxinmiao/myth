@@ -22,9 +22,9 @@ pub const GAUSSIAN_PACKAGE_KIND: &str = "myth.gaussian-package";
 /// Exact experimental Package schema accepted and emitted by this crate.
 ///
 /// Package compatibility is current-only before the format is frozen. Schema
-/// `0.10` and every other earlier generation must be repackaged rather than
+/// `0.11` and every other earlier generation must be repackaged rather than
 /// routed through a runtime compatibility reader.
-pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.11";
+pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.12";
 /// Recommended suffix while the package schema remains experimental.
 pub const GAUSSIAN_PACKAGE_FILE_SUFFIX: &str = ".myth-gaussian.json";
 /// Identifies the runtime-to-authoring camera-view handoff document.
@@ -57,15 +57,13 @@ pub const GAUSSIAN_PACKAGE_MAX_RESOURCES: usize = 16_384;
 /// Maximum number of authored views on every supported target.
 pub const GAUSSIAN_PACKAGE_MAX_VIEWS: usize = 256;
 /// Maximum number of typed runtime companions on every supported target.
-pub const GAUSSIAN_PACKAGE_MAX_COMPANIONS: usize = 2;
+pub const GAUSSIAN_PACKAGE_MAX_COMPANIONS: usize = 1;
 /// Maximum number of legal or attribution attachments on every supported target.
 pub const GAUSSIAN_PACKAGE_MAX_ATTACHMENTS: usize = 256;
 const MAX_ID_BYTES: usize = 128;
 const MAX_URI_BYTES: usize = 4_096;
 const MAX_LABEL_BYTES: usize = 256;
 const QUATERNION_UNIT_TOLERANCE: f32 = 1.0e-3;
-const RELIGHTING_DIRECTION_UNIT_TOLERANCE: f64 = 1.0e-3;
-const RELIGHTING_DIRECTION_CANONICAL_UNIT_TOLERANCE: f64 = f32::EPSILON as f64;
 
 /// Stable category for a package parse or validation failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -709,9 +707,6 @@ pub enum GaussianPackageCompanionKind {
     /// Sparse collision data consumed by navigation and character queries.
     #[serde(rename = "collision")]
     Collision,
-    /// Ordinary mesh geometry rendered as the Gaussian relighting proxy.
-    #[serde(rename = "relighting-proxy")]
-    RelightingProxy,
 }
 
 impl GaussianPackageCompanionKind {
@@ -720,12 +715,11 @@ impl GaussianPackageCompanionKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Collision => "collision",
-            Self::RelightingProxy => "relighting-proxy",
         }
     }
 }
 
-/// Closed set of physical companion formats understood by schema `0.11`.
+/// Closed set of physical companion formats understood by schema `0.12`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianPackageCompanionFormat {
     /// PlayCanvas voxel 1.1 JSON descriptor with a sibling binary resource.
@@ -734,9 +728,6 @@ pub enum GaussianPackageCompanionFormat {
     /// Self-contained PlayCanvas voxel 1.1 ZIP archive.
     #[serde(rename = "playcanvas-voxel-zip")]
     PlayCanvasVoxelZip,
-    /// glTF 2.0 JSON or GLB mesh asset.
-    #[serde(rename = "gltf-2.0")]
-    Gltf20,
 }
 
 impl GaussianPackageCompanionFormat {
@@ -746,7 +737,6 @@ impl GaussianPackageCompanionFormat {
         match self {
             Self::PlayCanvasVoxelJson => "playcanvas-voxel-json",
             Self::PlayCanvasVoxelZip => "playcanvas-voxel-zip",
-            Self::Gltf20 => "gltf-2.0",
         }
     }
 
@@ -755,7 +745,6 @@ impl GaussianPackageCompanionFormat {
         match self {
             Self::PlayCanvasVoxelJson => filename.to_ascii_lowercase().ends_with(".voxel.json"),
             Self::PlayCanvasVoxelZip => filename.to_ascii_lowercase().ends_with(".voxel.zip"),
-            Self::Gltf20 => extension_is(filename, "gltf") || extension_is(filename, "glb"),
         }
     }
 }
@@ -805,19 +794,6 @@ impl GaussianPackageCompanion {
         )
     }
 
-    /// Creates a glTF 2.0 relighting proxy companion.
-    pub fn relighting_proxy(
-        resource: impl Into<String>,
-        resource_to_package: GaussianPackageTransform,
-    ) -> Result<Self, GaussianPackageError> {
-        Self::new(
-            GaussianPackageCompanionKind::RelightingProxy,
-            GaussianPackageCompanionFormat::Gltf20,
-            resource,
-            resource_to_package,
-        )
-    }
-
     #[must_use]
     pub const fn kind(&self) -> GaussianPackageCompanionKind {
         self.kind
@@ -846,9 +822,6 @@ impl GaussianPackageCompanion {
                 GaussianPackageCompanionKind::Collision,
                 GaussianPackageCompanionFormat::PlayCanvasVoxelJson
                     | GaussianPackageCompanionFormat::PlayCanvasVoxelZip
-            ) | (
-                GaussianPackageCompanionKind::RelightingProxy,
-                GaussianPackageCompanionFormat::Gltf20
             )
         );
         if !compatible {
@@ -865,419 +838,6 @@ impl GaussianPackageCompanion {
         self.resource_to_package
             .validate(&format!("{pointer}/resourceToPackage"))
     }
-}
-
-/// Authored relighting transfer model carried by Package schema `0.11`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GaussianPackageRelightingModel {
-    /// A strictly neutral proxy whose linear PBR response modulates the
-    /// resolved Gaussian layer.
-    #[serde(rename = "neutral-proxy-modulation-v1")]
-    NeutralProxyModulationV1,
-}
-
-impl GaussianPackageRelightingModel {
-    /// Stable manifest spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NeutralProxyModulationV1 => "neutral-proxy-modulation-v1",
-        }
-    }
-}
-
-/// Gaussian alpha-accumulation domain explicitly selected by an authored
-/// relighting contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GaussianPackageCompositingDomain {
-    /// Preserve the classic encoded-domain Gaussian blend before resolving
-    /// the complete layer to linear HDR.
-    #[serde(rename = "reference-encoded")]
-    ReferenceEncoded,
-    /// Convert each Gaussian contribution to scene-linear light before
-    /// accumulation.
-    #[serde(rename = "linear-light")]
-    LinearLight,
-}
-
-impl GaussianPackageCompositingDomain {
-    /// Stable manifest spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ReferenceEncoded => "reference-encoded",
-            Self::LinearLight => "linear-light",
-        }
-    }
-}
-
-/// Composite controls applied after the Gaussian layer resolves to linear
-/// premultiplied HDR.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GaussianPackageRelightingComposite {
-    blend: f32,
-    brightness: f32,
-    background: f32,
-    texture_scale: f32,
-}
-
-impl GaussianPackageRelightingComposite {
-    /// Minimum authored Gaussian/proxy blend factor.
-    pub const MIN_BLEND: f32 = 0.0;
-    /// Maximum authored Gaussian/proxy blend factor.
-    pub const MAX_BLEND: f32 = 1.0;
-    /// Minimum authored brightness or background multiplier.
-    pub const MIN_MULTIPLIER: f32 = 0.0;
-    /// Maximum authored brightness or background multiplier.
-    pub const MAX_MULTIPLIER: f32 = 5.0;
-    /// Minimum proxy-sampling scale relative to the resolved Gaussian layer.
-    pub const MIN_TEXTURE_SCALE: f32 = 0.1;
-    /// Maximum proxy-sampling scale relative to the resolved Gaussian layer.
-    pub const MAX_TEXTURE_SCALE: f32 = 1.0;
-
-    /// Creates one complete authored composite contract.
-    pub fn new(
-        blend: f32,
-        brightness: f32,
-        background: f32,
-        texture_scale: f32,
-    ) -> Result<Self, GaussianPackageError> {
-        let value = Self {
-            blend,
-            brightness,
-            background,
-            texture_scale,
-        };
-        value.validate("/relighting/composite")?;
-        Ok(value)
-    }
-
-    /// Authored Gaussian/proxy blend factor.
-    #[must_use]
-    pub const fn blend(self) -> f32 {
-        self.blend
-    }
-
-    /// Linear Gaussian-layer brightness multiplier.
-    #[must_use]
-    pub const fn brightness(self) -> f32 {
-        self.brightness
-    }
-
-    /// Linear background multiplier used by the modulation transfer.
-    #[must_use]
-    pub const fn background(self) -> f32 {
-        self.background
-    }
-
-    /// Proxy-sampling scale relative to the resolved Gaussian layer.
-    #[must_use]
-    pub const fn texture_scale(self) -> f32 {
-        self.texture_scale
-    }
-
-    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
-        validate_finite_range(
-            self.blend,
-            Self::MIN_BLEND,
-            Self::MAX_BLEND,
-            &format!("{pointer}/blend"),
-        )?;
-        validate_finite_range(
-            self.brightness,
-            Self::MIN_MULTIPLIER,
-            Self::MAX_MULTIPLIER,
-            &format!("{pointer}/brightness"),
-        )?;
-        validate_finite_range(
-            self.background,
-            Self::MIN_MULTIPLIER,
-            Self::MAX_MULTIPLIER,
-            &format!("{pointer}/background"),
-        )?;
-        validate_finite_range(
-            self.texture_scale,
-            Self::MIN_TEXTURE_SCALE,
-            Self::MAX_TEXTURE_SCALE,
-            &format!("{pointer}/textureScale"),
-        )
-    }
-}
-
-/// Linear ambient irradiance authored for the neutral proxy.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GaussianPackageRelightingAmbient {
-    color_linear: [f32; 3],
-    intensity: f32,
-}
-
-impl GaussianPackageRelightingAmbient {
-    /// Minimum raw Engine linear ambient multiplier.
-    pub const MIN_INTENSITY: f32 = 0.0;
-    /// Maximum raw Engine linear ambient multiplier.
-    pub const MAX_INTENSITY: f32 = 2.0;
-
-    /// Creates one complete authored ambient-light contract.
-    pub fn new(color_linear: [f32; 3], intensity: f32) -> Result<Self, GaussianPackageError> {
-        let value = Self {
-            color_linear,
-            intensity,
-        };
-        value.validate("/relighting/ambient")?;
-        Ok(value)
-    }
-
-    /// Linear RGB tint whose components are each in `0..=1`.
-    #[must_use]
-    pub const fn color_linear(self) -> [f32; 3] {
-        self.color_linear
-    }
-
-    /// Raw Engine linear ambient multiplier; this is not a photometric unit.
-    #[must_use]
-    pub const fn intensity(self) -> f32 {
-        self.intensity
-    }
-
-    fn contributes_energy(&self) -> bool {
-        self.intensity > 0.0 && self.color_linear.iter().any(|component| *component > 0.0)
-    }
-
-    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
-        validate_linear_rgb(self.color_linear, &format!("{pointer}/colorLinear"))?;
-        validate_finite_range(
-            self.intensity,
-            Self::MIN_INTENSITY,
-            Self::MAX_INTENSITY,
-            &format!("{pointer}/intensity"),
-        )
-    }
-}
-
-/// Closed v1 light family. Local lights and camera-relative lights are not
-/// part of the authored Package contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GaussianPackageRelightingLightKind {
-    /// One unshadowed, package-space directional source.
-    #[serde(rename = "directional")]
-    Directional,
-}
-
-impl GaussianPackageRelightingLightKind {
-    /// Stable manifest spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Directional => "directional",
-        }
-    }
-}
-
-/// One unshadowed, package-space directional key light.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GaussianPackageRelightingKeyLight {
-    kind: GaussianPackageRelightingLightKind,
-    color_linear: [f32; 3],
-    intensity: f32,
-    direction_to_light_package: [f32; 3],
-}
-
-impl GaussianPackageRelightingKeyLight {
-    /// Minimum raw Engine linear key-light multiplier.
-    pub const MIN_INTENSITY: f32 = 0.0;
-    /// Maximum raw Engine linear key-light multiplier.
-    pub const MAX_INTENSITY: f32 = 8.0;
-
-    /// Creates one unshadowed directional key light. The direction points
-    /// from a package-local surface towards the light and is canonicalized to
-    /// unit length after strict validation.
-    pub fn directional(
-        color_linear: [f32; 3],
-        intensity: f32,
-        direction_to_light_package: [f32; 3],
-    ) -> Result<Self, GaussianPackageError> {
-        let mut value = Self {
-            kind: GaussianPackageRelightingLightKind::Directional,
-            color_linear,
-            intensity,
-            direction_to_light_package,
-        };
-        value.validate_and_canonicalize("/relighting/keyLight")?;
-        Ok(value)
-    }
-
-    /// Authored v1 light family.
-    #[must_use]
-    pub const fn kind(self) -> GaussianPackageRelightingLightKind {
-        self.kind
-    }
-
-    /// Linear RGB tint whose components are each in `0..=1`.
-    #[must_use]
-    pub const fn color_linear(self) -> [f32; 3] {
-        self.color_linear
-    }
-
-    /// Raw Engine linear key-light multiplier; this is not a photometric unit.
-    #[must_use]
-    pub const fn intensity(self) -> f32 {
-        self.intensity
-    }
-
-    /// Unit surface-to-light vector in the right-handed, `+Y`-up Package frame.
-    #[must_use]
-    pub const fn direction_to_light_package(self) -> [f32; 3] {
-        self.direction_to_light_package
-    }
-
-    /// Returns the deterministic `[x, y, z, w]` package-space rotation whose
-    /// local `+Z` axis points towards the authored light direction. Engine
-    /// light extraction consequently maps local `-Z` to light propagation.
-    pub fn package_rotation(self) -> Result<[f32; 4], GaussianPackageError> {
-        gaussian_package_direction_to_light_rotation(self.direction_to_light_package)
-    }
-
-    fn contributes_energy(&self) -> bool {
-        self.intensity > 0.0 && self.color_linear.iter().any(|component| *component > 0.0)
-    }
-
-    fn validate_and_canonicalize(&mut self, pointer: &str) -> Result<(), GaussianPackageError> {
-        validate_linear_rgb(self.color_linear, &format!("{pointer}/colorLinear"))?;
-        validate_finite_range(
-            self.intensity,
-            Self::MIN_INTENSITY,
-            Self::MAX_INTENSITY,
-            &format!("{pointer}/intensity"),
-        )?;
-        self.direction_to_light_package = validate_and_normalize_relighting_direction(
-            self.direction_to_light_package,
-            &format!("{pointer}/directionToLightPackage"),
-        )?;
-        Ok(())
-    }
-}
-
-/// A complete authored, package-local relighting contract.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GaussianPackageRelighting {
-    model: GaussianPackageRelightingModel,
-    enabled: bool,
-    gaussian_compositing_domain: GaussianPackageCompositingDomain,
-    composite: GaussianPackageRelightingComposite,
-    ambient: GaussianPackageRelightingAmbient,
-    #[serde(deserialize_with = "deserialize_required_nullable")]
-    key_light: Option<GaussianPackageRelightingKeyLight>,
-}
-
-impl GaussianPackageRelighting {
-    /// Creates a complete v1 neutral-proxy modulation contract.
-    pub fn neutral_proxy_modulation_v1(
-        enabled: bool,
-        gaussian_compositing_domain: GaussianPackageCompositingDomain,
-        composite: GaussianPackageRelightingComposite,
-        ambient: GaussianPackageRelightingAmbient,
-        key_light: Option<GaussianPackageRelightingKeyLight>,
-    ) -> Result<Self, GaussianPackageError> {
-        let mut value = Self {
-            model: GaussianPackageRelightingModel::NeutralProxyModulationV1,
-            enabled,
-            gaussian_compositing_domain,
-            composite,
-            ambient,
-            key_light,
-        };
-        value.validate_and_canonicalize("/relighting")?;
-        Ok(value)
-    }
-
-    /// Revalidates a deserialized authored contract and returns its canonical
-    /// representation.
-    ///
-    /// Serde deliberately performs only structural decoding. Authoring tools
-    /// which accept this DTO outside a complete [`GaussianPackage`] must call
-    /// this method before retaining or publishing the value so finite ranges,
-    /// energy requirements, and direction normalization stay identical to the
-    /// Package parser.
-    pub fn into_validated(mut self) -> Result<Self, GaussianPackageError> {
-        self.validate_and_canonicalize("/relighting")?;
-        Ok(self)
-    }
-
-    /// Authored transfer-model identifier.
-    #[must_use]
-    pub const fn model(&self) -> GaussianPackageRelightingModel {
-        self.model
-    }
-
-    /// Authored opt-in. Runtime readiness remains independent.
-    #[must_use]
-    pub const fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    /// Explicit Gaussian accumulation domain.
-    #[must_use]
-    pub const fn gaussian_compositing_domain(&self) -> GaussianPackageCompositingDomain {
-        self.gaussian_compositing_domain
-    }
-
-    /// Post-resolve transfer controls.
-    #[must_use]
-    pub const fn composite(&self) -> GaussianPackageRelightingComposite {
-        self.composite
-    }
-
-    /// Authored package-space ambient source.
-    #[must_use]
-    pub const fn ambient(&self) -> GaussianPackageRelightingAmbient {
-        self.ambient
-    }
-
-    /// Optional authored package-space key light; absence must be explicit JSON `null`.
-    #[must_use]
-    pub const fn key_light(&self) -> Option<GaussianPackageRelightingKeyLight> {
-        self.key_light
-    }
-
-    /// Whether this authored configuration requests the relighting render
-    /// domain. Resource readiness remains an independent runtime fact.
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.enabled && self.composite.blend > 0.0
-    }
-
-    fn validate_and_canonicalize(&mut self, pointer: &str) -> Result<(), GaussianPackageError> {
-        self.composite.validate(&format!("{pointer}/composite"))?;
-        self.ambient.validate(&format!("{pointer}/ambient"))?;
-        if let Some(key_light) = self.key_light.as_mut() {
-            key_light.validate_and_canonicalize(&format!("{pointer}/keyLight"))?;
-        }
-        if self.is_active()
-            && !self.ambient.contributes_energy()
-            && !self
-                .key_light
-                .as_ref()
-                .is_some_and(GaussianPackageRelightingKeyLight::contributes_energy)
-        {
-            return invalid(
-                pointer,
-                "active relighting requires non-zero authored ambient or key-light energy",
-            );
-        }
-        Ok(())
-    }
-}
-
-fn deserialize_required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
 }
 
 /// Non-runtime document role for one immutable package attachment.
@@ -1872,8 +1432,6 @@ pub struct GaussianPackage {
     content: GaussianPackageContent,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     companions: Vec<GaussianPackageCompanion>,
-    /// Required nullable authored relighting state in schema `0.11`.
-    relighting: Option<GaussianPackageRelighting>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<GaussianPackageAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1896,7 +1454,6 @@ impl GaussianPackage {
             resources,
             content,
             companions: Vec::new(),
-            relighting: None,
             attachments: Vec::new(),
             default_view: None,
             views: Vec::new(),
@@ -1940,13 +1497,6 @@ impl GaussianPackage {
         &self.companions
     }
 
-    /// Complete authored relighting state, if this Package enables the
-    /// schema `0.11` contract. `None` is serialized as explicit JSON `null`.
-    #[must_use]
-    pub const fn relighting(&self) -> Option<&GaussianPackageRelighting> {
-        self.relighting.as_ref()
-    }
-
     /// Legal and attribution attachments in canonical role/resource order.
     #[must_use]
     pub fn attachments(&self) -> &[GaussianPackageAttachment] {
@@ -1976,22 +1526,6 @@ impl GaussianPackage {
         let old = std::mem::replace(&mut self.companions, companions);
         if let Err(error) = self.validate_and_canonicalize() {
             self.companions = old;
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// Replaces authored relighting state transactionally.
-    ///
-    /// A non-empty contract requires one relighting-proxy companion in the
-    /// same current-schema Package, including when the contract is disabled.
-    pub fn set_relighting(
-        &mut self,
-        relighting: Option<GaussianPackageRelighting>,
-    ) -> Result<(), GaussianPackageError> {
-        let old = std::mem::replace(&mut self.relighting, relighting);
-        if let Err(error) = self.validate_and_canonicalize() {
-            self.relighting = old;
             return Err(error);
         }
         Ok(())
@@ -2212,17 +1746,6 @@ impl GaussianPackage {
                         companion.format.as_str(),
                         resource.uri
                     ),
-                ));
-            }
-        }
-
-        if let Some(relighting) = self.relighting.as_mut() {
-            relighting.validate_and_canonicalize("/relighting")?;
-            if !companion_kinds.contains(&GaussianPackageCompanionKind::RelightingProxy) {
-                return Err(GaussianPackageError::new(
-                    GaussianPackageErrorCode::MissingReference,
-                    "/relighting",
-                    "authored relighting requires one relighting-proxy companion in the same Package",
                 ));
             }
         }
@@ -2628,8 +2151,6 @@ struct RawGaussianPackage {
     content: GaussianPackageContent,
     #[serde(default)]
     companions: Vec<GaussianPackageCompanion>,
-    #[serde(deserialize_with = "deserialize_required_nullable")]
-    relighting: Option<GaussianPackageRelighting>,
     #[serde(default)]
     attachments: Vec<GaussianPackageAttachment>,
     #[serde(default)]
@@ -2687,7 +2208,6 @@ pub fn parse_gaussian_package(bytes: &[u8]) -> Result<GaussianPackage, GaussianP
         resources: raw.resources,
         content: raw.content,
         companions: raw.companions,
-        relighting: raw.relighting,
         attachments: raw.attachments,
         default_view: raw.default_view,
         views: raw.views,
@@ -2906,133 +2426,6 @@ fn validate_finite_vector<const N: usize>(
     }
 }
 
-fn validate_finite_range(
-    value: f32,
-    minimum: f32,
-    maximum: f32,
-    pointer: &str,
-) -> Result<(), GaussianPackageError> {
-    if !value.is_finite() {
-        return invalid(pointer, "value must be finite");
-    }
-    if !(minimum..=maximum).contains(&value) {
-        return invalid(
-            pointer,
-            format!("value must be in the inclusive range {minimum}..={maximum}"),
-        );
-    }
-    Ok(())
-}
-
-fn validate_linear_rgb(color_linear: [f32; 3], pointer: &str) -> Result<(), GaussianPackageError> {
-    validate_finite_vector(&color_linear, pointer)?;
-    if color_linear
-        .iter()
-        .any(|component| !(0.0..=1.0).contains(component))
-    {
-        return invalid(pointer, "linear RGB components must each be in 0..=1");
-    }
-    Ok(())
-}
-
-fn validate_and_normalize_relighting_direction(
-    direction: [f32; 3],
-    pointer: &str,
-) -> Result<[f32; 3], GaussianPackageError> {
-    validate_finite_vector(&direction, pointer)?;
-    let length_squared = direction
-        .iter()
-        .map(|component| f64::from(*component) * f64::from(*component))
-        .sum::<f64>();
-    let length = libm::sqrt(length_squared);
-    if !length.is_finite()
-        || !(1.0 - RELIGHTING_DIRECTION_UNIT_TOLERANCE..=1.0 + RELIGHTING_DIRECTION_UNIT_TOLERANCE)
-            .contains(&length)
-    {
-        return invalid(
-            pointer,
-            "direction must be non-zero and normalized within 0.999..=1.001",
-        );
-    }
-    if (length - 1.0).abs() <= RELIGHTING_DIRECTION_CANONICAL_UNIT_TOLERANCE {
-        return Ok(direction.map(canonicalize_zero));
-    }
-    Ok(direction.map(|component| canonicalize_zero((f64::from(component) / length) as f32)))
-}
-
-/// Returns the deterministic package-space `[x, y, z, w]` rotation whose
-/// local `+Z` axis points towards `direction_to_light_package`.
-///
-/// The authored vector points from a surface towards the light in the
-/// right-handed, `+Y`-up Package frame. It must be finite and normalized
-/// within `0.999..=1.001`. Exact antiparallel input uses a fixed `+Y` axis so
-/// the otherwise ambiguous 180-degree rotation is portable.
-pub fn gaussian_package_direction_to_light_rotation(
-    direction_to_light_package: [f32; 3],
-) -> Result<[f32; 4], GaussianPackageError> {
-    let direction = validate_and_normalize_relighting_direction(
-        direction_to_light_package,
-        "/relighting/keyLight/directionToLightPackage",
-    )?;
-    Ok(direction_to_light_rotation_canonical(direction))
-}
-
-fn direction_to_light_rotation_canonical(direction: [f32; 3]) -> [f32; 4] {
-    let length = libm::sqrt(
-        direction
-            .iter()
-            .map(|component| f64::from(*component) * f64::from(*component))
-            .sum::<f64>(),
-    );
-    debug_assert!(length.is_finite() && length > 0.0);
-    let x = f64::from(direction[0]) / length;
-    let y = f64::from(direction[1]) / length;
-    let z = f64::from(direction[2]) / length;
-
-    let mut rotation = if x == 0.0 && y == 0.0 {
-        if z < 0.0 {
-            [0.0, 1.0, 0.0, 0.0]
-        } else {
-            [0.0, 0.0, 0.0, 1.0]
-        }
-    } else {
-        // Shortest arc from +Z to the authored surface-to-light direction:
-        // normalize([cross(+Z, direction), 1 + dot(+Z, direction)]).
-        let mut quaternion = [-y, x, 0.0, 1.0 + z];
-        let quaternion_length = libm::sqrt(
-            quaternion
-                .iter()
-                .map(|component| component * component)
-                .sum::<f64>(),
-        );
-        debug_assert!(quaternion_length.is_finite() && quaternion_length > 0.0);
-        for component in &mut quaternion {
-            *component /= quaternion_length;
-        }
-        quaternion.map(|component| canonicalize_zero(component as f32))
-    };
-    canonicalize_quaternion_sign(&mut rotation);
-    rotation
-}
-
-fn canonicalize_zero(value: f32) -> f32 {
-    if value == 0.0 { 0.0 } else { value }
-}
-
-fn canonicalize_quaternion_sign(quaternion: &mut [f32; 4]) {
-    let should_negate = quaternion[3] < 0.0
-        || (quaternion[3] == 0.0
-            && quaternion[..3]
-                .iter()
-                .find(|component| **component != 0.0)
-                .is_some_and(|component| *component < 0.0));
-    if should_negate {
-        for component in quaternion {
-            *component = canonicalize_zero(-*component);
-        }
-    }
-}
-
 fn validate_unit_quaternion(
     quaternion: [f32; 4],
     pointer: &str,
@@ -3132,101 +2525,8 @@ mod tests {
         std::iter::repeat_n(byte, 64).collect()
     }
 
-    fn relighting_package() -> GaussianPackage {
-        let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
-        let mut package = GaussianPackage::new(
-            content,
-            vec![
-                GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
-                GaussianPackageResource::new(
-                    "proxy.relighting",
-                    "companions/proxy.glb",
-                    2,
-                    digest('b'),
-                )
-                .unwrap(),
-            ],
-        )
-        .unwrap();
-        package
-            .set_companions(vec![
-                GaussianPackageCompanion::relighting_proxy(
-                    "proxy.relighting",
-                    GaussianPackageTransform::default(),
-                )
-                .unwrap(),
-            ])
-            .unwrap();
-        package
-    }
-
-    fn soft_relighting(enabled: bool) -> GaussianPackageRelighting {
-        GaussianPackageRelighting::neutral_proxy_modulation_v1(
-            enabled,
-            GaussianPackageCompositingDomain::ReferenceEncoded,
-            GaussianPackageRelightingComposite::new(0.65, 2.0, 1.0, 0.5).unwrap(),
-            GaussianPackageRelightingAmbient::new([1.0; 3], 0.12).unwrap(),
-            Some(
-                GaussianPackageRelightingKeyLight::directional(
-                    [1.0, 0.956, 0.871],
-                    1.25,
-                    [0.408_248, 0.816_497, 0.408_248],
-                )
-                .unwrap(),
-            ),
-        )
-        .unwrap()
-    }
-
-    fn assert_vector_close(actual: &[f32], expected: &[f32]) {
-        assert_eq!(actual.len(), expected.len());
-        for (actual, expected) in actual.iter().zip(expected) {
-            assert!(
-                (*actual - *expected).abs() <= 1.0e-5,
-                "actual {actual:?} differs from expected {expected:?}"
-            );
-        }
-    }
-
     #[test]
-    fn authored_relighting_round_trips_as_complete_current_schema_state() {
-        let mut package = relighting_package();
-        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-        package.set_relighting(Some(soft_relighting(true))).unwrap();
-        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-
-        let json = package.to_json_pretty().unwrap();
-        assert!(json.contains(r#""schemaVersion": "0.11""#));
-        assert!(json.contains(r#""model": "neutral-proxy-modulation-v1""#));
-        assert!(json.contains(r#""gaussianCompositingDomain": "reference-encoded""#));
-        assert!(json.contains(r#""kind": "directional""#));
-        let parsed = parse_gaussian_package(json.as_bytes()).unwrap();
-        assert_eq!(parsed.to_json_pretty().unwrap(), json);
-
-        let relighting = parsed.relighting().unwrap();
-        assert_eq!(
-            relighting.model(),
-            GaussianPackageRelightingModel::NeutralProxyModulationV1
-        );
-        assert!(relighting.enabled());
-        assert!(relighting.is_active());
-        assert_vector_close(&[relighting.composite().blend()], &[0.65]);
-        assert_vector_close(&[relighting.composite().brightness()], &[2.0]);
-        assert_vector_close(&[relighting.composite().background()], &[1.0]);
-        assert_vector_close(&[relighting.composite().texture_scale()], &[0.5]);
-        assert_vector_close(&relighting.ambient().color_linear(), &[1.0; 3]);
-        assert_vector_close(&[relighting.ambient().intensity()], &[0.12]);
-        let key = relighting.key_light().unwrap();
-        assert_eq!(key.kind(), GaussianPackageRelightingLightKind::Directional);
-        assert_vector_close(&key.color_linear(), &[1.0, 0.956, 0.871]);
-        assert_vector_close(&[key.intensity()], &[1.25]);
-        let direction = key.direction_to_light_package();
-        let rotated = rotate_vector_by_quaternion([0.0, 0.0, 1.0], key.package_rotation().unwrap());
-        assert_vector_close(&rotated, &direction);
-    }
-
-    #[test]
-    fn default_package_is_byte_stable_schema_v011_and_reopens_canonically() {
+    fn default_package_is_byte_stable_schema_v012_and_reopens_canonically() {
         let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
         let package = GaussianPackage::new(
             content,
@@ -3238,7 +2538,7 @@ mod tests {
             concat!(
                 "{{\n",
                 "  \"kind\": \"myth.gaussian-package\",\n",
-                "  \"schemaVersion\": \"0.11\",\n",
+                "  \"schemaVersion\": \"0.12\",\n",
                 "  \"resources\": [\n",
                 "    {{\n",
                 "      \"id\": \"visual\",\n",
@@ -3250,8 +2550,7 @@ mod tests {
                 "  \"content\": {{\n",
                 "    \"entry\": \"visual\",\n",
                 "    \"format\": \"ply\"\n",
-                "  }},\n",
-                "  \"relighting\": null\n",
+                "  }}\n",
                 "}}\n"
             ),
             digest('a')
@@ -3260,340 +2559,18 @@ mod tests {
 
         let parsed = parse_gaussian_package(canonical.as_bytes()).unwrap();
         assert_eq!(parsed.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-        assert!(parsed.relighting().is_none());
         assert_eq!(parsed.to_json_pretty().unwrap(), canonical);
 
-        let retired = canonical.replace(r#""schemaVersion": "0.11""#, r#""schemaVersion": "0.10""#);
+        let retired = canonical.replace(r#""schemaVersion": "0.12""#, r#""schemaVersion": "0.11""#);
         let error = parse_gaussian_package(retired.as_bytes()).unwrap_err();
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
     }
 
     #[test]
-    fn v011_relighting_is_required_nullable_and_null_remains_explicit() {
-        let mut package = relighting_package();
-        package.set_relighting(Some(soft_relighting(true))).unwrap();
-        let complete: serde_json::Value =
-            serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
-
-        let mut missing = complete.clone();
-        missing.as_object_mut().unwrap().remove("relighting");
-        let error = parse_gaussian_package(&serde_json::to_vec(&missing).unwrap()).unwrap_err();
-        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidJson);
-        assert!(error.message().contains("missing field `relighting`"));
-
-        let mut inactive = complete;
-        inactive["relighting"] = serde_json::Value::Null;
-        let parsed = parse_gaussian_package(&serde_json::to_vec(&inactive).unwrap()).unwrap();
-        assert!(parsed.relighting().is_none());
-        assert_eq!(parsed.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-        assert!(
-            parsed
-                .to_json_pretty()
-                .unwrap()
-                .contains(r#""relighting": null"#)
-        );
-    }
-
-    #[test]
-    fn relighting_set_and_clear_stays_v011_without_perturbing_base_bytes() {
-        let mut package = relighting_package();
-        let base = package.to_json_pretty().unwrap();
-        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-
-        package
-            .set_relighting(Some(soft_relighting(false)))
-            .unwrap();
-        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-        assert!(
-            package
-                .to_json_pretty()
-                .unwrap()
-                .contains(r#""schemaVersion": "0.11""#)
-        );
-
-        package.set_relighting(None).unwrap();
-        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-        assert_eq!(package.to_json_pretty().unwrap(), base);
-    }
-
-    #[test]
-    fn relighting_requires_a_proxy_even_while_disabled() {
-        let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
-        let mut package = GaussianPackage::new(
-            content,
-            vec![GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap()],
-        )
-        .unwrap();
-        let error = package
-            .set_relighting(Some(soft_relighting(false)))
-            .unwrap_err();
-        assert_eq!(error.code(), GaussianPackageErrorCode::MissingReference);
-        assert_eq!(error.pointer(), "/relighting");
-        assert!(package.relighting().is_none());
-        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-
-        let mut package = relighting_package();
-        package
-            .set_relighting(Some(soft_relighting(false)))
-            .unwrap();
-        let old_relighting = package.relighting().cloned();
-        let mut invalid_relighting = serde_json::to_value(soft_relighting(true)).unwrap();
-        invalid_relighting["composite"]["blend"] = serde_json::json!(1.01);
-        let invalid_relighting: GaussianPackageRelighting =
-            serde_json::from_value(invalid_relighting).unwrap();
-        assert!(package.set_relighting(Some(invalid_relighting)).is_err());
-        assert_eq!(package.relighting(), old_relighting.as_ref());
-        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-
-        let error = package.set_companions(Vec::new()).unwrap_err();
-        assert_eq!(error.code(), GaussianPackageErrorCode::MissingReference);
-        assert_eq!(package.companions().len(), 1);
-        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-        package.set_relighting(None).unwrap();
-        package.set_companions(Vec::new()).unwrap();
-        assert_eq!(package.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn relighting_object_and_nested_fields_are_all_required() {
-        let mut package = relighting_package();
-        package.set_relighting(Some(soft_relighting(true))).unwrap();
-        let complete: serde_json::Value =
-            serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
-
-        for field in [
-            "model",
-            "enabled",
-            "gaussianCompositingDomain",
-            "composite",
-            "ambient",
-            "keyLight",
-        ] {
-            let mut missing = complete.clone();
-            missing["relighting"].as_object_mut().unwrap().remove(field);
-            assert_eq!(
-                parse_gaussian_package(&serde_json::to_vec(&missing).unwrap())
-                    .unwrap_err()
-                    .code(),
-                GaussianPackageErrorCode::InvalidJson,
-                "relighting.{field} must be required"
-            );
-        }
-        for field in ["blend", "brightness", "background", "textureScale"] {
-            let mut missing = complete.clone();
-            missing["relighting"]["composite"]
-                .as_object_mut()
-                .unwrap()
-                .remove(field);
-            assert_eq!(
-                parse_gaussian_package(&serde_json::to_vec(&missing).unwrap())
-                    .unwrap_err()
-                    .code(),
-                GaussianPackageErrorCode::InvalidJson,
-                "relighting.composite.{field} must be required"
-            );
-        }
-        for field in ["colorLinear", "intensity"] {
-            let mut missing = complete.clone();
-            missing["relighting"]["ambient"]
-                .as_object_mut()
-                .unwrap()
-                .remove(field);
-            assert_eq!(
-                parse_gaussian_package(&serde_json::to_vec(&missing).unwrap())
-                    .unwrap_err()
-                    .code(),
-                GaussianPackageErrorCode::InvalidJson,
-                "relighting.ambient.{field} must be required"
-            );
-        }
-        for field in [
-            "kind",
-            "colorLinear",
-            "intensity",
-            "directionToLightPackage",
-        ] {
-            let mut missing = complete.clone();
-            missing["relighting"]["keyLight"]
-                .as_object_mut()
-                .unwrap()
-                .remove(field);
-            assert_eq!(
-                parse_gaussian_package(&serde_json::to_vec(&missing).unwrap())
-                    .unwrap_err()
-                    .code(),
-                GaussianPackageErrorCode::InvalidJson,
-                "relighting.keyLight.{field} must be required"
-            );
-        }
-
-        let mut explicit_null = complete;
-        explicit_null["relighting"]["keyLight"] = serde_json::Value::Null;
-        assert!(
-            parse_gaussian_package(&serde_json::to_vec(&explicit_null).unwrap())
-                .unwrap()
-                .relighting()
-                .unwrap()
-                .key_light()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn relighting_ranges_and_active_energy_fail_closed() {
-        for (value, pointer) in [
-            (
-                GaussianPackageRelightingComposite::new(-0.01, 2.0, 1.0, 0.5),
-                "/relighting/composite/blend",
-            ),
-            (
-                GaussianPackageRelightingComposite::new(1.01, 2.0, 1.0, 0.5),
-                "/relighting/composite/blend",
-            ),
-            (
-                GaussianPackageRelightingComposite::new(0.5, 5.01, 1.0, 0.5),
-                "/relighting/composite/brightness",
-            ),
-            (
-                GaussianPackageRelightingComposite::new(0.5, 2.0, -0.01, 0.5),
-                "/relighting/composite/background",
-            ),
-            (
-                GaussianPackageRelightingComposite::new(0.5, 2.0, 1.0, 0.09),
-                "/relighting/composite/textureScale",
-            ),
-            (
-                GaussianPackageRelightingComposite::new(f32::NAN, 2.0, 1.0, 0.5),
-                "/relighting/composite/blend",
-            ),
-        ] {
-            assert_eq!(value.unwrap_err().pointer(), pointer);
-        }
-        assert!(GaussianPackageRelightingAmbient::new([1.01, 1.0, 1.0], 0.1).is_err());
-        assert!(GaussianPackageRelightingAmbient::new([1.0; 3], 2.01).is_err());
-        assert!(
-            GaussianPackageRelightingKeyLight::directional([1.0; 3], 8.01, [0.0, 1.0, 0.0])
-                .is_err()
-        );
-        assert!(
-            GaussianPackageRelightingKeyLight::directional(
-                [f32::NAN, 1.0, 1.0],
-                1.0,
-                [0.0, 1.0, 0.0],
-            )
-            .is_err()
-        );
-
-        let zero_ambient = GaussianPackageRelightingAmbient::new([0.0; 3], 0.0).unwrap();
-        let active = GaussianPackageRelighting::neutral_proxy_modulation_v1(
-            true,
-            GaussianPackageCompositingDomain::ReferenceEncoded,
-            GaussianPackageRelightingComposite::new(1.0, 2.0, 1.0, 0.5).unwrap(),
-            zero_ambient,
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(active.pointer(), "/relighting");
-        assert!(
-            GaussianPackageRelighting::neutral_proxy_modulation_v1(
-                false,
-                GaussianPackageCompositingDomain::ReferenceEncoded,
-                GaussianPackageRelightingComposite::new(1.0, 2.0, 1.0, 0.5).unwrap(),
-                zero_ambient,
-                None,
-            )
-            .is_ok()
-        );
-        assert!(
-            GaussianPackageRelighting::neutral_proxy_modulation_v1(
-                true,
-                GaussianPackageCompositingDomain::ReferenceEncoded,
-                GaussianPackageRelightingComposite::new(0.0, 2.0, 1.0, 0.5).unwrap(),
-                zero_ambient,
-                None,
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn direction_rotation_is_normalized_deterministic_and_has_fixed_antiparallel_axis() {
-        assert_vector_close(
-            &gaussian_package_direction_to_light_rotation([0.0, 0.0, 1.0]).unwrap(),
-            &[0.0, 0.0, 0.0, 1.0],
-        );
-        assert_vector_close(
-            &gaussian_package_direction_to_light_rotation([0.0, 0.0, -1.0]).unwrap(),
-            &[0.0, 1.0, 0.0, 0.0],
-        );
-        let positive_x = gaussian_package_direction_to_light_rotation([1.0, 0.0, 0.0]).unwrap();
-        assert_vector_close(
-            &positive_x,
-            &[
-                0.0,
-                std::f32::consts::FRAC_1_SQRT_2,
-                0.0,
-                std::f32::consts::FRAC_1_SQRT_2,
-            ],
-        );
-
-        let authored = [0.001, 0.0, -0.999_999_5];
-        let rotation = gaussian_package_direction_to_light_rotation(authored).unwrap();
-        assert_vector_close(
-            &gaussian_package_direction_to_light_rotation(authored).unwrap(),
-            &rotation,
-        );
-        let normalized = validate_and_normalize_relighting_direction(authored, "/test").unwrap();
-        assert_vector_close(
-            &rotate_vector_by_quaternion([0.0, 0.0, 1.0], rotation),
-            &normalized,
-        );
-        let propagation = rotate_vector_by_quaternion([0.0, 0.0, -1.0], rotation);
-        assert_vector_close(&propagation, &normalized.map(|component| -component));
-
-        let canonical =
-            GaussianPackageRelightingKeyLight::directional([1.0; 3], 1.0, [0.0, 1.000_5, 0.0])
-                .unwrap();
-        assert_vector_close(&canonical.direction_to_light_package(), &[0.0, 1.0, 0.0]);
-
-        let authored = [
-            f32::from_bits(0x3ed1_05e2),
-            f32::from_bits(0x3f51_05f3),
-            f32::from_bits(0x3ed1_05e2),
-        ];
-        let canonical = validate_and_normalize_relighting_direction(authored, "/test").unwrap();
-        assert_eq!(
-            canonical.map(f32::to_bits),
-            [0x3ed1_05e0, 0x3f51_05f1, 0x3ed1_05e0]
-        );
-        assert_eq!(
-            validate_and_normalize_relighting_direction(canonical, "/test")
-                .unwrap()
-                .map(f32::to_bits),
-            canonical.map(f32::to_bits),
-            "canonical f32 direction must be bitwise idempotent"
-        );
-        for rejected in [[0.0, 0.0, 0.0], [0.0, 1.002, 0.0], [f32::NAN, 0.0, 1.0]] {
-            let error = gaussian_package_direction_to_light_rotation(rejected).unwrap_err();
-            assert_eq!(
-                error.pointer(),
-                "/relighting/keyLight/directionToLightPackage"
-            );
-        }
-    }
-
-    #[test]
     fn valid_package_round_trips_to_one_canonical_byte_sequence() {
         let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
         let resources = vec![
-            GaussianPackageResource::new(
-                "proxy.relighting",
-                "companions/proxy.glb",
-                5,
-                digest('c'),
-            )
-            .unwrap(),
             GaussianPackageResource::new("legal.license", "legal/LICENSE.txt", 4, digest('e'))
                 .unwrap(),
             GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
@@ -3615,11 +2592,6 @@ mod tests {
         let mut package = GaussianPackage::new(content, resources).unwrap();
         package
             .set_companions(vec![
-                GaussianPackageCompanion::relighting_proxy(
-                    "proxy.relighting",
-                    GaussianPackageTransform::default(),
-                )
-                .unwrap(),
                 GaussianPackageCompanion::collision(
                     "nav.collision",
                     GaussianPackageCompanionFormat::PlayCanvasVoxelZip,
@@ -3679,11 +2651,10 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.ends_with('\n'));
-        assert!(first.contains(r#""schemaVersion": "0.11""#));
-        assert!(first.contains(r#""relighting": null"#));
-        let retired = first.replace(r#""schemaVersion": "0.11""#, r#""schemaVersion": "0.10""#);
+        assert!(first.contains(r#""schemaVersion": "0.12""#));
+        let retired = first.replace(r#""schemaVersion": "0.12""#, r#""schemaVersion": "0.11""#);
         let error = parse_gaussian_package(retired.as_bytes())
-            .expect_err("only Package schema 0.11 is supported");
+            .expect_err("only Package schema 0.12 is supported");
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
         assert_eq!(parsed.resources()[0].id(), "legal.attribution");
@@ -3760,7 +2731,7 @@ mod tests {
         )
         .unwrap();
         let current = package.to_json_pretty().unwrap();
-        assert!(current.contains(r#""schemaVersion": "0.11""#));
+        assert!(current.contains(r#""schemaVersion": "0.12""#));
         let legacy_field = current.replace(
             r#""spzFrame": "rub""#,
             r#""spzUntaggedSourceFrame": "official-rub""#,
@@ -3860,7 +2831,7 @@ mod tests {
 
     #[test]
     fn provenance_keys_are_current_role_typed_and_profiles_are_current_only() {
-        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.11");
+        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.12");
         assert_eq!(
             GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE,
             "myth.gaussian-package-build-identity.v0.4"
@@ -3956,13 +2927,12 @@ mod tests {
         let invalid = format!(
             r#"{{
   "kind": "myth.gaussian-package",
-  "schemaVersion": "0.11",
+  "schemaVersion": "0.12",
   "resources": [
     {{"id":"visual","uri":"scene.ply","byteLength":1,"sha256":"{}"}},
     {{"id":"other","uri":"SCENE.PLY","byteLength":1,"sha256":"{}"}}
   ],
   "content": {{"entry":"visual","format":"ply"}},
-  "relighting": null,
   "defaultView": "missing",
   "views": [
     {{
@@ -3983,7 +2953,7 @@ mod tests {
         let duplicate = br#"{
           "kind":"myth.gaussian-package",
           "kind":"myth.gaussian-package",
-          "schemaVersion":"0.11"
+          "schemaVersion":"0.12"
         }"#;
         let duplicate_error = parse_gaussian_package(duplicate).unwrap_err();
         assert_eq!(
@@ -4027,18 +2997,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), GaussianPackageErrorCode::MissingReference);
         assert!(package.attachments().is_empty());
-
-        let incompatible = GaussianPackageCompanion::new(
-            GaussianPackageCompanionKind::RelightingProxy,
-            GaussianPackageCompanionFormat::PlayCanvasVoxelJson,
-            "visual",
-            GaussianPackageTransform::default(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            incompatible.code(),
-            GaussianPackageErrorCode::FormatMismatch
-        );
 
         let missing_packed_digest = GaussianPackageContent::new(
             "visual",

@@ -301,10 +301,6 @@ name = "gaussian_cinematic_reveal"
 required-features = ["3dgs-sog"]
 
 [[example]]
-name = "gaussian_relighting"
-required-features = ["3dgs-sog", "gltf"]
-
-[[example]]
 name = "gaussian_recomposition"
 required-features = ["3dgs"]
 
@@ -349,7 +345,6 @@ gltf = ["myth_assets/gltf"]
     "3dgs-spz",
     "3dgs-sog",
     "3dgs-voxel",
-    "gltf-meshopt",
 ]
 rdg_inspector = ["myth_render/rdg_inspector"]
 rdg_bench_support = ["myth_render/rdg_bench_support", "myth_assets/3dgs-validation"]

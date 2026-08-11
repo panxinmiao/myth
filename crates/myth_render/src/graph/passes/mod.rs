@@ -8,8 +8,6 @@ pub mod draw;
 pub mod equirect_to_cube;
 pub mod fxaa;
 #[cfg(feature = "3dgs")]
-pub(crate) mod gaussian_relighting;
-#[cfg(feature = "3dgs")]
 pub mod gaussian_shadow_raster;
 #[cfg(feature = "3dgs")]
 pub mod gaussian_splatting;

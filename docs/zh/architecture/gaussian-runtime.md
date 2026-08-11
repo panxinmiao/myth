@@ -138,17 +138,11 @@ fallback 仍保持无状态。
 
 Gaussian pass 读取不透明几何阶段的深度缓冲，并在 Bloom、Tone Mapping 等后处理之前完成合成。传统网格和 Gaussian 因而共享相同的深度与最终色彩管线。
 
-资产的 `GaussianAppearanceEncoding::{Gamma22, Linear}` 只描述拟合颜色的来源编码；视图通过 `GaussianCompositingDomain` 独立选择混合语义。默认 `ReferenceEncoded` 把所有实例转换到 gamma-2.2 域，在一次全局排序中混合，再将完整 Gaussian 层解析为 linear premultiplied HDR。`LinearLight` 则在 preprocess 中逐 splat 转为 scene-linear，供 HDR、雾和 Relighting 使用。
+资产的 `GaussianAppearanceEncoding::{Gamma22, Linear}` 只描述拟合颜色的来源编码；视图通过 `GaussianCompositingDomain` 独立选择混合语义。默认 `ReferenceEncoded` 把所有实例转换到 gamma-2.2 域，在一次全局排序中混合，再将完整 Gaussian 层解析为 linear premultiplied HDR。`LinearLight` 则在 preprocess 中逐 splat 转为 scene-linear，供 HDR、雾和原生光照使用。
 
 混合域是逐视图契约，而不是逐资产 workset 分类。因此两种模式都保持一个工作集、一次点级全局排序和一次间接绘制；不会恢复按颜色空间拆分、丢失跨资产顺序的旧路径。`ReferenceEncoded` 的保证限定在 Gaussian 层内，任意 HDR 背景下的严格 display-referred 合成需要更晚的背景感知 resolve。
 
-## 6. Relighting 的独立代理边界
-
-Relighting companion 是普通 glTF/GLB 网格，而不是 Gaussian 页面编码。Scene 只记录哪些 mesh node 属于代理；这些节点由独立 RDG pass 使用标准 PhysicalMaterial、灯光、IBL 与阴影渲染为 screen-aligned linear HDR + coverage，再在 Gaussian 层解析到 linear premultiplied HDR 后进行调制。它不会改变 Gaussian 资产、页面驻留或全局排序身份。
-
-Relighting 关闭、强度为零或没有可绘制代理时，RDG 不创建代理 pass、render target 或 Relighting composite 变体。代理与 Gaussian 的 URI、变换和语义配对属于更高层的场景或资产包职责。
-
-## 7. Voxel 与 Walk 的独立边界
+## 6. Voxel 与 Walk 的独立边界
 
 Walk 碰撞不是另一种 Gaussian 页面编码。PlayCanvas/SplatTransform voxel 1.1 companion 被加载为独立的 `VoxelCollisionAsset`，保留压缩 sparse voxel octree，并通过 `CollisionQuery`、`CharacterCollisionQuery` 和 `WalkControls` 使用。
 
@@ -156,13 +150,12 @@ voxel 数据位于 PlayCanvas render frame。应用应按 `Gaussian node transfo
 
 这种分离使视觉资产、相机相关 Gaussian 工作集和导航碰撞拥有各自的生命周期，也允许应用替换控制器或碰撞来源，而不改变 Gaussian 资源模型。
 
-## 8. 扩展原则
+## 7. 扩展原则
 
 未来能力应建立在当前稳定边界上：
 
 - 新文件格式可以提供新的页面编码，而不必改变场景 API。
-- Relighting proxy 可以独立演进，而不改变流式身份模型。
-- 离线工具可以打包 voxel 与 Relighting companion，并在不改变运行时选择语义
+- 离线工具可以打包 voxel companion，并在不改变运行时选择语义
   的前提下增加新的 page codec；authoring provider 与质量策略属于独立的
   [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)。
 - 第二种神经表示应先作为真实实现接入，再判断哪些 residency、相机准备、时域状态和合成接口值得上升为通用抽象。

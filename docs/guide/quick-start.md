@@ -20,7 +20,7 @@ Myth is modular, and many heavyweight capabilities are hidden behind feature fla
 
 * `gltf`: Load glTF and GLB model assets
 * `3dgs`: Enable core 3D Gaussian Splatting, PLY, Myth Gaussian Stream, and Gaussian Package support
-* `3dgs-full`: Enable every 3DGS format, voxel collision, and glTF/meshopt proxy support
+* `3dgs-full`: Enable every 3DGS format and voxel collision support
 * `3dgs-npz`: Load compressed NPZ-format Gaussian point clouds
 * `3dgs-spz`: Load SPZ v4 Gaussian point clouds
 * `3dgs-sog`: Load static SOG v2 assets and streamed `lod-meta.json` scenes from PlayCanvas / SuperSplat

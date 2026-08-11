@@ -2244,11 +2244,7 @@ impl GpuScene {
         );
 
         for (item_index, item) in extracted_scene.render_items.iter().enumerate() {
-            if item.cast_shadows
-                && item
-                    .material_classification
-                    .participates_in_scene_shadow_domain()
-            {
+            if item.cast_shadows {
                 recipe.has_shadow_casters = true;
                 recipe.total_shadow_caster_count = recipe
                     .total_shadow_caster_count
@@ -5863,69 +5859,6 @@ mod tests {
             .unwrap()
             .projection;
         assert!(projection.covers_complete_shadow_domain);
-
-        #[cfg(feature = "3dgs")]
-        {
-            let mut ordinary = rigid_item(1, 1.0);
-            ordinary.cast_shadows = true;
-            let mut hidden_proxy = rigid_item(2, 2.0);
-            hidden_proxy.cast_shadows = true;
-            hidden_proxy.material_gpu_scene_compatible = false;
-            hidden_proxy.material_classification.insert(
-                MaterialClassification::GAUSSIAN_RELIGHTING_PROXY
-                    | MaterialClassification::PHYSICAL,
-            );
-
-            let mut inactive_scene = extracted_scene([ordinary.clone(), hidden_proxy.clone()]);
-            let inactive = GpuScene::new()
-                .preflight_multi_bin_scene(&mut inactive_scene, 16, 256)
-                .expect("hidden inactive proxy must not reject CompleteDomain")
-                .expect("ordinary opaque source must remain GPU eligible")
-                .projection;
-            assert_eq!(inactive.candidate_count, 1);
-            assert!(inactive.covers_complete_shadow_domain);
-
-            hidden_proxy
-                .material_classification
-                .insert(MaterialClassification::GAUSSIAN_RELIGHTING_ACTIVE);
-            let mut active_scene = extracted_scene([ordinary.clone(), hidden_proxy.clone()]);
-            let active = GpuScene::new()
-                .preflight_multi_bin_scene(&mut active_scene, 16, 256)
-                .expect("live relighting proxy must remain a CPU-direct supplemental domain")
-                .expect("ordinary opaque source must remain GPU eligible")
-                .projection;
-            assert_eq!(active.candidate_count, 1);
-            assert!(!active.covers_complete_shadow_domain);
-
-            hidden_proxy
-                .material_classification
-                .remove(MaterialClassification::PHYSICAL);
-            let mut ineligible_scene = extracted_scene([ordinary.clone(), hidden_proxy.clone()]);
-            let ineligible = GpuScene::new()
-                .preflight_multi_bin_scene(&mut ineligible_scene, 16, 256)
-                .expect("hidden ineligible proxy must not reject CompleteDomain")
-                .expect("ordinary opaque source must remain GPU eligible")
-                .projection;
-            assert_eq!(ineligible.candidate_count, 1);
-            assert!(ineligible.covers_complete_shadow_domain);
-
-            hidden_proxy
-                .material_classification
-                .remove(MaterialClassification::GAUSSIAN_RELIGHTING_ACTIVE);
-            hidden_proxy.material_classification.insert(
-                MaterialClassification::GAUSSIAN_RELIGHTING_VISIBLE_IN_MAIN
-                    | MaterialClassification::PHYSICAL,
-            );
-            hidden_proxy.material_gpu_scene_compatible = true;
-            let mut visible_scene = extracted_scene([ordinary, hidden_proxy]);
-            let visible = GpuScene::new()
-                .preflight_multi_bin_scene(&mut visible_scene, 16, 256)
-                .expect("inactive main-visible proxy uses ordinary GPU submission")
-                .expect("visible opaque sources must produce a GPU recipe")
-                .projection;
-            assert_eq!(visible.candidate_count, 2);
-            assert!(visible.covers_complete_shadow_domain);
-        }
     }
 
     #[test]

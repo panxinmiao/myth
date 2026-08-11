@@ -1,4 +1,4 @@
-//! Deterministic, proxy-free native Gaussian lighting integration coverage.
+//! Deterministic native Gaussian lighting integration coverage.
 //!
 //! Fixtures include procedural fully-resident MythPackedV1 pages built in
 //! memory, the checked-in MGS conformance stream, and a loose Streamed SOG
@@ -691,7 +691,6 @@ fn assert_pre_tone_probe_order(capture: &HdrCapture, label: &str, native: bool) 
     if native {
         assert!(position("GS_NativeDeferred") < composite, "{label}");
     }
-    assert!(!capture.pass_names.contains(&"GS_Relighting_Proxy"));
 }
 
 fn hdr_rgb_delta(left: &HdrCapture, right: &HdrCapture, label: &str) -> (f64, f32, usize) {
@@ -744,18 +743,6 @@ fn assert_pass_contract(capture: &Capture, label: &str, native: bool, shadow: Ex
         has("Shadow_Cube_Pass"),
         shadow == ExpectedShadowPass::Cube,
         "{label}: {:#?}",
-        capture.pass_names
-    );
-    assert!(
-        !has("GS_Relighting_Proxy"),
-        "{label}: proxy pass became live"
-    );
-    assert!(
-        !capture
-            .pass_names
-            .iter()
-            .any(|name| name.to_ascii_lowercase().contains("proxy")),
-        "{label}: an unexpected proxy-named pass became live: {:?}",
         capture.pass_names
     );
 }
@@ -1880,7 +1867,7 @@ fn run_gaussian_to_mesh_shadow_case(case: ShadowLightCase) {
 }
 
 #[test]
-fn gaussian_to_mesh_directional_spot_and_point_shadow_ab_is_proxy_free_and_darkens() {
+fn gaussian_to_mesh_directional_spot_and_point_shadow_ab_is_native_and_darkens() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -2752,10 +2739,10 @@ fn ambient_only_ab_and_combined_native_lighting_produce_distinct_pixels() {
     );
     assert_eq!(scene.environment.intensity.to_bits(), 0.0_f32.to_bits());
     assert_eq!(scene.environment.ambient, Vec3::ZERO);
-    let all_relighting_off = capture(&mut engine, "combined fixture relighting off");
+    let all_lighting_off = capture(&mut engine, "combined fixture lighting off");
     assert_pass_contract(
-        &all_relighting_off,
-        "combined fixture relighting off",
+        &all_lighting_off,
+        "combined fixture lighting off",
         true,
         ExpectedShadowPass::None,
     );
@@ -2789,7 +2776,7 @@ fn ambient_only_ab_and_combined_native_lighting_produce_distinct_pixels() {
         ExpectedShadowPass::None,
     );
     assert_finite_nonzero_delta(
-        &all_relighting_off.pixels,
+        &all_lighting_off.pixels,
         &ambient_only.pixels,
         "ambient-only strict A/B",
         64,

@@ -147,5 +147,4 @@ match engine.try_resolve_visual_pick(request)? {
 ## 相关文档
 
 - 资产加载、MGS LOD 与部署 → [加载与 Gaussian 流式传输](/zh/advanced/3dgs-streaming)
-- 代理光照 → [Gaussian Relighting](/zh/advanced/3dgs-relighting)
 - Package view 与相机 handoff → [发布 Gaussian Package](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/publish-package)

@@ -112,30 +112,6 @@ pub(crate) fn gather_live_pipeline_recipes(
                         .get_or_insert_with(|| extracted_scene.scene_defines.compute_hash()),
                 );
             }
-            #[cfg(feature = "3dgs")]
-            DrawPlanKey::RelightingProxy => {
-                let Some(gpu_world) = gpu_world else {
-                    continue;
-                };
-                gather_main_plan(
-                    store,
-                    meta.id,
-                    render_lists.relighting_proxies.as_slice(),
-                    MainPipelineKind::GaussianRelightingProxy,
-                    prepared_draws,
-                    geometry_frames,
-                    material_frames,
-                    object_interfaces,
-                    render_lists,
-                    extracted_scene,
-                    gpu_world,
-                    wgpu_ctx,
-                    shader_manager,
-                    camera,
-                    *scene_defines_hash
-                        .get_or_insert_with(|| extracted_scene.scene_defines.compute_hash()),
-                );
-            }
             DrawPlanKey::Prepass { .. } => {}
             DrawPlanKey::Shadow {
                 light_id,
@@ -335,15 +311,6 @@ pub(crate) fn finalize_live_draw_plans(
                     geometry_frames,
                 );
             }
-            #[cfg(feature = "3dgs")]
-            DrawPlanKey::RelightingProxy => finalize_main_plan(
-                store,
-                plan_index,
-                meta.id,
-                MainPipelineKind::GaussianRelightingProxy,
-                draw_plans,
-                geometry_frames,
-            ),
             DrawPlanKey::Prepass {
                 needs_normal,
                 needs_feature_id,
@@ -410,12 +377,6 @@ fn gather_main_plan(
             AlphaMode::Blend | AlphaMode::BlendMask
         ) || material_pipeline.use_transmission();
         if is_transparent != transparent_plan {
-            continue;
-        }
-        #[cfg(feature = "3dgs")]
-        if matches!(kind, MainPipelineKind::GaussianRelightingProxy)
-            && !resolved.material.is_physical()
-        {
             continue;
         }
         let shader_source = material_shader_source(material_pipeline);
@@ -555,16 +516,9 @@ fn coordinate_main_requests(
     let mut scene_defines_hash = None;
     for order_index in 0..store.main_request_count() {
         let request = store.main_request_at(order_index);
-        let (fast_key, kind, owner, result) = store.main_request(request);
+        let (fast_key, _kind, owner, result) = store.main_request(request);
         debug_assert!(result.is_none());
-        #[cfg(feature = "3dgs")]
-        let relighting_proxy = matches!(kind, MainPipelineKind::GaussianRelightingProxy);
-        #[cfg(not(feature = "3dgs"))]
-        let relighting_proxy = {
-            let _ = kind;
-            false
-        };
-        if !relighting_proxy && let Some(pipeline) = pipeline_cache.get_pipeline_fast(fast_key) {
+        if let Some(pipeline) = pipeline_cache.get_pipeline_fast(fast_key) {
             store.resolve_main_request(request, pipeline, false);
             continue;
         }
@@ -601,16 +555,10 @@ fn coordinate_main_requests(
             material_settings.alpha_mode,
             AlphaMode::Blend | AlphaMode::BlendMask
         ) || material_pipeline.use_transmission();
-        #[cfg(feature = "3dgs")]
-        if relighting_proxy && (!resolved.material.is_physical() || is_transparent) {
-            continue;
-        }
-        let use_clustered_shading = !relighting_proxy
-            && extracted_scene
-                .scene_variants
-                .contains(SceneFeatures::USE_CLUSTERED_SHADING);
-        let final_a2c_enable = !relighting_proxy
-            && matches!(material_settings.alpha_mode, AlphaMode::Mask)
+        let use_clustered_shading = extracted_scene
+            .scene_variants
+            .contains(SceneFeatures::USE_CLUSTERED_SHADING);
+        let final_a2c_enable = matches!(material_settings.alpha_mode, AlphaMode::Mask)
             && material_settings.alpha_to_coverage
             && wgpu_ctx.msaa_samples > 1;
         let mut flags = PipelineFlags::empty();
@@ -622,50 +570,36 @@ fn coordinate_main_requests(
         );
         if use_clustered_shading {
             options.add_define("USE_CLUSTERED_SHADING", "1");
-        } else if relighting_proxy {
-            options.defines_mut().remove("USE_CLUSTERED_SHADING");
-            options.defines_mut().remove("USE_SSAO");
-            options.defines_mut().remove("USE_SSGI");
-            options.defines_mut().remove("USE_SSR");
-            options.defines_mut().remove("USE_SSS");
-            options.defines_mut().remove("USE_SCREEN_SPACE_FEATURES");
-            // A diagnostic view affects the main scene presentation, not the
-            // lighting transfer sampled by Gaussian composite.
-            options.defines_mut().remove("DEBUG_VIEW_ALBEDO");
-            options.defines_mut().remove("DEBUG_VIEW_ROUGHNESS");
-            options.defines_mut().remove("DEBUG_VIEW_METALNESS");
         }
         if final_a2c_enable {
             options.add_define("ALPHA_TO_COVERAGE", "1");
             flags |= PipelineFlags::ALPHA_TO_COVERAGE;
         }
-        if relighting_proxy || wgpu_ctx.render_path.supports_post_processing() {
+        if wgpu_ctx.render_path.supports_post_processing() {
             options.add_define("HDR", "1");
         }
         let is_opaque = !is_transparent;
         if !is_opaque {
             options.add_define("IN_TRANSPARENT_PASS", "1");
         }
-        let has_specular_data_mrt = !relighting_proxy
-            && match wgpu_ctx.render_path {
-                RenderPath::HighFidelity => {
-                    is_opaque
-                        && extracted_scene
-                            .scene_variants
-                            .intersects(SceneFeatures::USE_SSS | SceneFeatures::USE_SSR)
-                }
-                RenderPath::BasicForward => false,
-            };
-        let has_material_data_mrt = !relighting_proxy
-            && match wgpu_ctx.render_path {
-                RenderPath::HighFidelity => {
-                    is_opaque
-                        && extracted_scene
-                            .scene_variants
-                            .intersects(SceneFeatures::USE_SSGI | SceneFeatures::USE_SSR)
-                }
-                RenderPath::BasicForward => false,
-            };
+        let has_specular_data_mrt = match wgpu_ctx.render_path {
+            RenderPath::HighFidelity => {
+                is_opaque
+                    && extracted_scene
+                        .scene_variants
+                        .intersects(SceneFeatures::USE_SSS | SceneFeatures::USE_SSR)
+            }
+            RenderPath::BasicForward => false,
+        };
+        let has_material_data_mrt = match wgpu_ctx.render_path {
+            RenderPath::HighFidelity => {
+                is_opaque
+                    && extracted_scene
+                        .scene_variants
+                        .intersects(SceneFeatures::USE_SSGI | SceneFeatures::USE_SSR)
+            }
+            RenderPath::BasicForward => false,
+        };
         if has_specular_data_mrt {
             options.add_define("HAS_MRT_SPECULAR_DATA", "1");
         }
@@ -679,12 +613,8 @@ fn coordinate_main_requests(
             fast_key.shader_source_identity
         );
         let shader_hash = shader_manager.pipeline_shader_hash(shader_source, &options);
-        let use_depth_pre = !relighting_proxy
-            && wgpu_ctx.msaa_samples == 1
-            && wgpu_ctx.render_path.requires_z_prepass();
-        let depth_write = if relighting_proxy {
-            true
-        } else if is_opaque && use_depth_pre {
+        let use_depth_pre = wgpu_ctx.msaa_samples == 1 && wgpu_ctx.render_path.requires_z_prepass();
+        let depth_write = if is_opaque && use_depth_pre {
             false
         } else {
             material_settings.depth_write
@@ -692,9 +622,7 @@ fn coordinate_main_requests(
         if depth_write {
             flags |= PipelineFlags::DEPTH_WRITE;
         }
-        let depth_compare = if relighting_proxy {
-            wgpu::CompareFunction::Greater
-        } else if material_settings.depth_test {
+        let depth_compare = if material_settings.depth_test {
             if is_opaque && use_depth_pre {
                 wgpu::CompareFunction::Equal
             } else {
@@ -703,20 +631,15 @@ fn coordinate_main_requests(
         } else {
             wgpu::CompareFunction::Always
         };
-        let color_format = if relighting_proxy {
-            HDR_TEXTURE_FORMAT
-        } else {
-            wgpu_ctx
-                .render_path
-                .main_color_format(wgpu_ctx.surface_view_format)
-        };
+        let color_format = wgpu_ctx
+            .render_path
+            .main_color_format(wgpu_ctx.surface_view_format);
         let mut color_targets = smallvec::smallvec![ColorTargetKey::from(wgpu::ColorTargetState {
             format: color_format,
-            blend: (!relighting_proxy
-                && matches!(
-                    material_settings.alpha_mode,
-                    AlphaMode::Blend | AlphaMode::BlendMask
-                ))
+            blend: matches!(
+                material_settings.alpha_mode,
+                AlphaMode::Blend | AlphaMode::BlendMask
+            )
             .then_some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
@@ -751,19 +674,14 @@ fn coordinate_main_requests(
             topology: resolved.geometry.topology,
             cull_mode: side_cull_mode(material_settings.side),
             depth_compare,
-            blend_state: (!relighting_proxy
-                && matches!(
-                    material_settings.alpha_mode,
-                    AlphaMode::Blend | AlphaMode::BlendMask
-                ))
+            blend_state: matches!(
+                material_settings.alpha_mode,
+                AlphaMode::Blend | AlphaMode::BlendMask
+            )
             .then(|| BlendStateKey::from(wgpu::BlendState::ALPHA_BLENDING)),
             color_targets,
             depth_format: wgpu_ctx.depth_format,
-            sample_count: if relighting_proxy {
-                1
-            } else {
-                wgpu_ctx.msaa_samples
-            },
+            sample_count: wgpu_ctx.msaa_samples,
             front_face: item_front_face(resolved.item),
             flags,
         };
@@ -781,7 +699,7 @@ fn coordinate_main_requests(
             gpu_world,
             screen_layout,
         );
-        store.resolve_main_request(request, pipeline, !relighting_proxy);
+        store.resolve_main_request(request, pipeline, true);
     }
 }
 

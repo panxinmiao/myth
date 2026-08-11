@@ -244,8 +244,8 @@ pub enum GaussianCompositingDomain {
     /// Convert each splat to scene-linear light before alpha accumulation.
     ///
     /// This is the physically coherent mode for HDR integration, fog and
-    /// relighting, but can differ from the appearance learned by classic 3DGS
-    /// assets trained directly against display-encoded images.
+    /// native lighting, but can differ from the appearance learned by classic
+    /// 3DGS assets trained directly against display-encoded images.
     LinearLight,
 }
 

@@ -1,8 +1,8 @@
 //! [gallery]
 //! name = "3DGS Reality Recomposition"
 //! category = "Gaussian Splatting"
-//! description = "A cinematic Gaussian reconstruction that flows into dynamic relighting, hybrid mesh occlusion, and click-driven reveal pulses."
-//! instructions = "R replay · Space pause · L relighting A/B · C cinematic camera · H HUD · Click a visible Gaussian surface after the intro."
+//! description = "A cinematic Gaussian reconstruction that flows into native lighting, hybrid mesh occlusion, and click-driven reveal pulses."
+//! instructions = "R replay · Space pause · L native-lighting A/B · C cinematic camera · H HUD · Click a visible Gaussian surface after the intro."
 //! order = 550
 //! features = ["3dgs"]
 //!
@@ -20,7 +20,6 @@ use myth::resources::{
     GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable,
     GaussianSourceBasis, Input, MouseButton,
 };
-use myth::scene::GaussianRelightingProxy;
 use myth_dev_utils::FpsCounter;
 use myth_egui::{UiPass, UiPassNode, egui};
 use winit::event::WindowEvent;
@@ -37,8 +36,8 @@ const SPHERE_SAMPLES: u32 = 8_000;
 const GATE_SEGMENTS: u32 = 36;
 
 const REVEAL_END_SECONDS: f32 = 5.5;
-const RELIGHT_START_SECONDS: f32 = 6.15;
-const RELIGHT_END_SECONDS: f32 = 9.65;
+const LIGHTING_START_SECONDS: f32 = 6.15;
+const LIGHTING_END_SECONDS: f32 = 9.65;
 const HYBRID_END_SECONDS: f32 = 13.65;
 const CINEMATIC_END_SECONDS: f32 = 16.65;
 const PULSE_DURATION_SECONDS: f32 = 3.5;
@@ -55,6 +54,34 @@ fn smoothstep01(value: f32) -> f32 {
 
 fn phase_progress(elapsed: f32, start: f32, end: f32) -> f32 {
     smoothstep01((elapsed - start) / (end - start))
+}
+
+fn native_surface_settings(strength: f32) -> GaussianNativeSurfaceSettings {
+    if strength <= 0.0 {
+        return GaussianNativeSurfaceSettings::DISABLED;
+    }
+    let mut settings = GaussianNativeSurfaceSettings::max_density_plane();
+    let material = settings.material_mut();
+    material
+        .set_roughness(0.42)
+        .expect("native Gaussian roughness is valid");
+    material
+        .set_metalness(0.06)
+        .expect("native Gaussian metalness is valid");
+    material
+        .set_baked_radiance_strength(1.0)
+        .expect("native Gaussian baked-radiance strength is valid");
+    material
+        .set_direct_strength(strength)
+        .expect("timeline native direct-light strength is valid");
+    material
+        .set_ibl_strength(strength * 0.55)
+        .expect("timeline native IBL strength is valid");
+    material
+        .set_ambient_strength(strength * 0.3)
+        .expect("timeline native ambient strength is valid");
+    material.set_receive_shadows(true);
+    settings
 }
 
 #[derive(Clone, Copy)]
@@ -271,90 +298,6 @@ fn build_gaussian_sculpture() -> GaussianAsset {
     .expect("the procedural Gaussian sculpture must be valid")
 }
 
-#[derive(Clone, Copy)]
-struct ProceduralProxyGeometries {
-    torus_large: GeometryHandle,
-    torus_medium: GeometryHandle,
-    torus_small: GeometryHandle,
-    sphere: GeometryHandle,
-}
-
-fn build_procedural_proxy_geometries(assets: &AssetServer) -> ProceduralProxyGeometries {
-    ProceduralProxyGeometries {
-        torus_large: assets
-            .geometries
-            .add(myth::create_torus(&myth::TorusOptions {
-                radius: 1.18,
-                tube: 0.28,
-                radial_segments: 40,
-                tubular_segments: 96,
-            })),
-        torus_medium: assets
-            .geometries
-            .add(myth::create_torus(&myth::TorusOptions {
-                radius: 0.86,
-                tube: 0.18,
-                radial_segments: 32,
-                tubular_segments: 80,
-            })),
-        torus_small: assets
-            .geometries
-            .add(myth::create_torus(&myth::TorusOptions {
-                radius: 0.66,
-                tube: 0.14,
-                radial_segments: 28,
-                tubular_segments: 72,
-            })),
-        sphere: assets
-            .geometries
-            .add(myth::create_sphere(&myth::SphereOptions {
-                radius: 1.0,
-                width_segments: 64,
-                height_segments: 32,
-            })),
-    }
-}
-
-fn install_procedural_proxy(
-    scene: &mut Scene,
-    geometries: ProceduralProxyGeometries,
-    material: MaterialHandle,
-) -> NodeHandle {
-    let proxy_root = scene.add_node(Node::new());
-    scene.set_name(proxy_root, "Reality Recomposition relighting proxy");
-    scene.add_mesh_to_parent(Mesh::new(geometries.torus_large, material), proxy_root);
-    let medium = scene.add_mesh_to_parent(Mesh::new(geometries.torus_medium, material), proxy_root);
-    scene
-        .edit_node(medium)
-        .set_position(0.0, 0.03, 0.0)
-        .set_rotation(Quat::from_rotation_x(PI * 0.5) * Quat::from_rotation_z(0.28));
-    let small = scene.add_mesh_to_parent(Mesh::new(geometries.torus_small, material), proxy_root);
-    scene
-        .edit_node(small)
-        .set_position(0.0, 0.02, 0.0)
-        .set_rotation(Quat::from_rotation_z(PI * 0.5) * Quat::from_rotation_x(-0.34));
-    let core = scene.add_mesh_to_parent(Mesh::new(geometries.sphere, material), proxy_root);
-    scene.edit_node(core).set_scale(0.42);
-    for (translation, radius) in [
-        (Vec3::new(1.46, 0.52, 0.02), 0.24),
-        (Vec3::new(-1.38, -0.34, 0.38), 0.29),
-        (Vec3::new(0.18, 1.34, -0.48), 0.22),
-    ] {
-        let satellite =
-            scene.add_mesh_to_parent(Mesh::new(geometries.sphere, material), proxy_root);
-        scene
-            .edit_node(satellite)
-            .set_position_vec(translation)
-            .set_scale(radius);
-    }
-    let tagged = scene.set_gaussian_relighting_proxy_subtree(
-        proxy_root,
-        Some(GaussianRelightingProxy::default()),
-    );
-    assert_eq!(tagged, 7, "every procedural proxy mesh must be tagged");
-    proxy_root
-}
-
 fn build_hybrid_stage(scene: &mut Scene, assets: &AssetServer) -> NodeHandle {
     let box_geometry = assets.geometries.add(Geometry::new_box(1.0, 1.0, 1.0));
     let floor_material = assets
@@ -440,8 +383,8 @@ impl ShowcasePhase {
         match self {
             Self::PrimingBaseline | Self::PrimingReveal { .. } => "PRIMING GPU PIPELINES",
             Self::Cinematic { elapsed } if elapsed < REVEAL_END_SECONDS => "RECONSTRUCTION",
-            Self::Cinematic { elapsed } if elapsed < RELIGHT_START_SECONDS => "ORIGINAL CAPTURE",
-            Self::Cinematic { elapsed } if elapsed < RELIGHT_END_SECONDS => "RELIGHTING",
+            Self::Cinematic { elapsed } if elapsed < LIGHTING_START_SECONDS => "ORIGINAL CAPTURE",
+            Self::Cinematic { elapsed } if elapsed < LIGHTING_END_SECONDS => "NATIVE LIGHTING",
             Self::Cinematic { elapsed } if elapsed < HYBRID_END_SECONDS => "HYBRID REALITY",
             Self::Cinematic { .. } => "HERO FRAME",
             Self::Complete => "INTERACTIVE",
@@ -505,7 +448,7 @@ struct RealityRecompositionDemo {
     reveal_center: Vec3,
     motion_time: f32,
     timeline_running: Toggle,
-    relighting_enabled: Toggle,
+    native_lighting_enabled: Toggle,
     cinematic_camera: Toggle,
     show_hud: bool,
     replay_requested: bool,
@@ -779,55 +722,32 @@ impl RealityRecompositionDemo {
     }
 
     fn update_lighting_and_gate(&mut self, scene: &mut Scene) {
-        let (blend, brightness, background, sun_intensity, point_intensity, gate_progress) =
-            match self.phase {
-                ShowcasePhase::PrimingBaseline | ShowcasePhase::PrimingReveal { .. } => {
-                    (0.05, 1.0, 1.0, 0.65, 0.8, 0.0)
-                }
-                ShowcasePhase::Cinematic { elapsed } if elapsed < REVEAL_END_SECONDS => {
-                    let reveal = smoothstep01(elapsed / REVEAL_END_SECONDS);
-                    (0.0, 1.0, 1.0, 0.65 + reveal * 0.55, 0.8 + reveal * 1.0, 0.0)
-                }
-                ShowcasePhase::Cinematic { elapsed } if elapsed < RELIGHT_START_SECONDS => {
-                    (0.0, 1.0, 1.0, 1.2, 1.8, 0.0)
-                }
-                ShowcasePhase::Cinematic { elapsed } => {
-                    let light_up =
-                        phase_progress(elapsed, RELIGHT_START_SECONDS, RELIGHT_END_SECONDS);
-                    let gate = phase_progress(elapsed, RELIGHT_END_SECONDS, HYBRID_END_SECONDS);
-                    (
-                        light_up * 0.9,
-                        1.0 + light_up,
-                        1.0 - light_up * 0.55,
-                        1.2 + light_up * 1.2,
-                        1.8 + light_up * 5.2,
-                        gate,
-                    )
-                }
-                ShowcasePhase::Complete | ShowcasePhase::Pulse { .. } => {
-                    (0.9, 2.0, 0.45, 2.4, 7.0, 1.0)
-                }
-            };
-        let effective_blend = if self.relighting_enabled.is_enabled() {
-            blend
+        let (lighting_strength, sun_intensity, point_intensity, gate_progress) = match self.phase {
+            ShowcasePhase::PrimingBaseline | ShowcasePhase::PrimingReveal { .. } => {
+                (0.05, 0.65, 0.8, 0.0)
+            }
+            ShowcasePhase::Cinematic { elapsed } if elapsed < REVEAL_END_SECONDS => {
+                let reveal = smoothstep01(elapsed / REVEAL_END_SECONDS);
+                (0.0, 0.65 + reveal * 0.55, 0.8 + reveal, 0.0)
+            }
+            ShowcasePhase::Cinematic { elapsed } if elapsed < LIGHTING_START_SECONDS => {
+                (0.0, 1.2, 1.8, 0.0)
+            }
+            ShowcasePhase::Cinematic { elapsed } => {
+                let light_up =
+                    phase_progress(elapsed, LIGHTING_START_SECONDS, LIGHTING_END_SECONDS);
+                let gate = phase_progress(elapsed, LIGHTING_END_SECONDS, HYBRID_END_SECONDS);
+                (light_up, 1.2 + light_up * 1.2, 1.8 + light_up * 5.2, gate)
+            }
+            ShowcasePhase::Complete | ShowcasePhase::Pulse { .. } => (1.0, 2.4, 7.0, 1.0),
+        };
+        let effective_strength = if self.native_lighting_enabled.is_enabled() {
+            lighting_strength
         } else {
             0.0
         };
-        scene.edit_gaussian_relighting_settings(|settings| {
-            settings.set_enabled(true);
-            settings
-                .set_blend(effective_blend)
-                .expect("timeline blend is constrained");
-            settings
-                .set_brightness(brightness)
-                .expect("timeline brightness is constrained");
-            settings
-                .set_background(background)
-                .expect("timeline background is constrained");
-            settings
-                .set_texture_scale(0.75)
-                .expect("timeline texture scale is constrained");
-        });
+        scene.set_gaussian_native_surface(self.cloud, native_surface_settings(effective_strength));
+        scene.set_gaussian_cast_shadows(self.cloud, effective_strength > 0.0);
         if let Some(sun) = scene.light_mut(self.directional_light) {
             sun.intensity = sun_intensity;
             sun.cast_shadows = true;
@@ -952,7 +872,7 @@ impl RealityRecompositionDemo {
             .show(context, |ui| {
                 ui.heading("REALITY RECOMPOSITION");
                 ui.label(
-                    egui::RichText::new("Gaussian reveal · proxy relighting · hybrid depth")
+                    egui::RichText::new("Gaussian reveal · native lighting · hybrid depth")
                         .color(egui::Color32::from_rgb(106, 215, 255)),
                 );
                 ui.add_space(5.0);
@@ -994,7 +914,7 @@ impl RealityRecompositionDemo {
                         self.timeline_running.toggle();
                     }
                 });
-                ui.small("L relighting A/B · C cinematic camera · H hide HUD");
+                ui.small("L native-lighting A/B · C cinematic camera · H hide HUD");
             });
     }
 }
@@ -1016,13 +936,6 @@ impl AppHandler for RealityRecompositionDemo {
         let gaussian = build_gaussian_sculpture();
         let splat_count = gaussian.num_points();
         let asset_handle = engine.assets.gaussian_assets.add(gaussian);
-        let proxy_geometries = build_procedural_proxy_geometries(&engine.assets);
-        let proxy_material = engine
-            .assets
-            .materials
-            .add(Material::from(PhysicalMaterial::new(Vec4::new(
-                0.5, 0.5, 0.5, 1.0,
-            ))));
         let environment = engine
             .assets
             .load_hdr_texture(format!("{ASSET_PATH}envs/blouberg_sunrise_2_1k.hdr"));
@@ -1042,24 +955,10 @@ impl AppHandler for RealityRecompositionDemo {
         scene.bloom.set_karis_average(true);
 
         let cloud = scene.add_gaussian_asset("recomposition_gaussian", asset_handle);
-        install_procedural_proxy(scene, proxy_geometries, proxy_material);
+        assert!(scene.set_gaussian_cast_shadows(cloud, true));
         let gate = build_hybrid_stage(scene, &engine.assets);
 
-        scene.edit_gaussian_relighting_settings(|settings| {
-            settings.set_enabled(true);
-            settings
-                .set_blend(0.05)
-                .expect("the priming blend is valid");
-            settings
-                .set_brightness(1.0)
-                .expect("the priming brightness is valid");
-            settings
-                .set_background(1.0)
-                .expect("the priming background is valid");
-            settings
-                .set_texture_scale(0.75)
-                .expect("the relighting texture scale is valid");
-        });
+        assert!(scene.set_gaussian_native_surface(cloud, native_surface_settings(0.05)));
 
         let mut sun = Light::new_directional(Vec3::new(1.0, 0.90, 0.76), 0.65);
         sun.cast_shadows = true;
@@ -1102,7 +1001,7 @@ impl AppHandler for RealityRecompositionDemo {
             reveal_center: Vec3::ZERO,
             motion_time: 0.0,
             timeline_running: Toggle::Enabled,
-            relighting_enabled: Toggle::Enabled,
+            native_lighting_enabled: Toggle::Enabled,
             cinematic_camera: Toggle::Enabled,
             show_hud: true,
             replay_requested: false,
@@ -1135,7 +1034,7 @@ impl AppHandler for RealityRecompositionDemo {
             self.timeline_running.toggle();
         }
         if engine.input.get_key_down(myth::resources::Key::L) {
-            self.relighting_enabled.toggle();
+            self.native_lighting_enabled.toggle();
         }
         if engine.input.get_key_down(myth::resources::Key::C) {
             self.cinematic_camera.toggle();

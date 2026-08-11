@@ -181,8 +181,6 @@ impl DrawPlanId {
 pub(crate) enum DrawPlanKey {
     Opaque,
     Transparent,
-    #[cfg(feature = "3dgs")]
-    RelightingProxy,
     Prepass {
         needs_normal: bool,
         needs_feature_id: bool,
@@ -821,8 +819,6 @@ impl DrawPlanStore {
             // Normalization above guarantees that Prepass cannot reach this
             // match. Every remaining family has one exact canonical key.
             DrawPlanKey::Transparent | DrawPlanKey::Shadow { .. } => topology_demanded(key),
-            #[cfg(feature = "3dgs")]
-            DrawPlanKey::RelightingProxy => topology_demanded(key),
             DrawPlanKey::Prepass { .. } => {
                 unreachable!("prepass dependency key was not normalized")
             }
@@ -1416,12 +1412,6 @@ pub struct RenderLists {
     pub opaque: Vec<RenderIntent>,
     /// Main-view transparent intents.
     pub transparent: Vec<RenderIntent>,
-    /// Opaque meshes used only by the Gaussian relighting proxy pass.
-    ///
-    /// This family is always CPU-direct. Proxy meshes enter the ordinary
-    /// Main/Prepass queues only when their scene component explicitly opts in.
-    #[cfg(feature = "3dgs")]
-    pub relighting_proxies: Vec<RenderIntent>,
     /// Deterministic pre-frustum representatives of opaque GPU bins. Each bin
     /// contributes at most one source to asset/topology capture; physical
     /// preparation still selects only representatives whose GPU submissions
@@ -1486,8 +1476,6 @@ impl RenderLists {
         Self {
             opaque: Vec::with_capacity(512),
             transparent: Vec::with_capacity(128),
-            #[cfg(feature = "3dgs")]
-            relighting_proxies: Vec::with_capacity(64),
             gpu_opaque_representatives: Vec::with_capacity(4),
             gpu_opaque_representative_stamps: Vec::with_capacity(4),
             gpu_opaque_representative_generation: 1,
@@ -1527,8 +1515,6 @@ impl RenderLists {
     pub(crate) fn begin_intent_collection(&mut self) {
         self.opaque.clear();
         self.transparent.clear();
-        #[cfg(feature = "3dgs")]
-        self.relighting_proxies.clear();
         self.shadow_queues.clear();
         self.frame_sources.clear();
         self.gpu_opaque_representatives.clear();
@@ -1709,22 +1695,6 @@ impl RenderLists {
         self.frame_sources.get(source.index()).copied()
     }
 
-    /// Remove hidden relighting-proxy casters when the proxy branch cannot
-    /// run, either because no Gaussian snapshot exists or native lighting owns
-    /// the layer. Main-visible proxies remain ordinary mesh casters.
-    #[cfg(feature = "3dgs")]
-    pub(crate) fn prune_hidden_relighting_shadows(&mut self, extracted_scene: &ExtractedScene) {
-        let frame_sources = &self.frame_sources;
-        for queue in self.shadow_queues.values_mut() {
-            queue.retain(|intent| {
-                frame_sources
-                    .get(intent.source.index())
-                    .and_then(|source| extracted_scene.render_items.get(source.index()))
-                    .is_some_and(|item| item.material_classification.visible_in_main())
-            });
-        }
-    }
-
     #[must_use]
     pub(crate) fn frame_source_count(&self) -> usize {
         self.frame_sources.len()
@@ -1779,13 +1749,6 @@ impl RenderLists {
         self.transparent.push(intent);
     }
 
-    /// Inserts an opaque Gaussian relighting proxy intent.
-    #[cfg(feature = "3dgs")]
-    #[inline]
-    pub fn insert_relighting_proxy(&mut self, intent: RenderIntent) {
-        self.relighting_proxies.push(intent);
-    }
-
     /// Visit the frame sources selected by one DPE-live draw-plan key.
     ///
     /// The caller owns deduplication scratch. Keeping that scratch in the
@@ -1805,12 +1768,6 @@ impl RenderLists {
             }
             DrawPlanKey::Transparent => {
                 for intent in &self.transparent {
-                    visit(intent.source);
-                }
-            }
-            #[cfg(feature = "3dgs")]
-            DrawPlanKey::RelightingProxy => {
-                for intent in &self.relighting_proxies {
                     visit(intent.source);
                 }
             }

@@ -107,10 +107,7 @@ fn collect_draw_intents_impl<const DENSE_GPU_COMPLEMENT: bool>(
         let is_transparent = item
             .material_classification
             .contains(MaterialClassification::TRANSPARENT);
-        let visible_in_main = item.material_classification.visible_in_main();
-        let enters_relighting = item.material_classification.enters_gaussian_relighting();
-
-        render_lists.use_transmission |= visible_in_main && use_transmission;
+        render_lists.use_transmission |= use_transmission;
 
         // A selected GPU Scene batch owns the complete pre-frustum opaque
         // domain. Do not repeat CPU visibility, source interning, or intent
@@ -120,9 +117,8 @@ fn collect_draw_intents_impl<const DENSE_GPU_COMPLEMENT: bool>(
         } else {
             gpu_owns_opaque
         };
-        let enters_main =
-            visible_in_main && !(gpu_owns_main && !is_transparent && !use_transmission);
-        if !enters_main && !enters_relighting {
+        let enters_main = !(gpu_owns_main && !is_transparent && !use_transmission);
+        if !enters_main {
             continue;
         }
 
@@ -140,15 +136,6 @@ fn collect_draw_intents_impl<const DENSE_GPU_COMPLEMENT: bool>(
             material_index: item.material_index,
             distance_sq: camera_pos.distance_squared(item_pos),
         };
-
-        #[cfg(feature = "3dgs")]
-        if enters_relighting {
-            render_lists.insert_relighting_proxy(intent);
-        }
-
-        if !enters_main {
-            continue;
-        }
 
         if is_transparent || use_transmission {
             render_lists.insert_transparent(intent);
@@ -202,12 +189,6 @@ fn collect_draw_intents_impl<const DENSE_GPU_COMPLEMENT: bool>(
                 ExtractedSourceId::from_index(source_index)
             };
             let item = &extracted_scene.render_items[extracted_source.index()];
-            if !item
-                .material_classification
-                .participates_in_scene_shadow_domain()
-            {
-                continue;
-            }
             if !item.cast_shadows {
                 continue;
             }

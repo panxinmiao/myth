@@ -58,7 +58,7 @@
 //! | `debug_view` | no | Render graph debug view targets |
 //! | `rdg_inspector` | no | Render graph inspector |
 //! | `3dgs` | no | Core 3D Gaussian Splatting support, including PLY loading |
-//! | `3dgs-full` | no | All 3DGS formats, voxel collision, and glTF/meshopt proxy support |
+//! | `3dgs-full` | no | All 3DGS formats and voxel collision support |
 //! | `3dgs-npz` | no | NPZ loader for 3D Gaussian Splatting (includes `3dgs`) |
 //! | `3dgs-spz` | no | SPZ v4 loader for 3D Gaussian Splatting (includes `3dgs`) |
 //! | `3dgs-sog` | no | Static and streamed PlayCanvas / SuperSplat SOG v2 support (includes `3dgs`) |
@@ -211,8 +211,7 @@ pub mod prelude {
         GaussianNativeSurfaceError, GaussianNativeSurfaceMode, GaussianNativeSurfaceSettings,
         GaussianPresentation, GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
         GaussianRadialRevealError, GaussianRadialRevealFinish, GaussianRadialRevealMode,
-        GaussianRadialTintBlend, GaussianRelightingError, GaussianRelightingProxy,
-        GaussianRelightingSettings, GaussianReveal,
+        GaussianRadialTintBlend, GaussianReveal,
     };
 
     // Resources
@@ -242,16 +241,10 @@ pub mod prelude {
         AssetFullResponsePolicy, AssetServer, GeometryHandle, ImageHandle, MaterialHandle,
         PrefabHandle, TextureHandle,
     };
-    #[cfg(all(feature = "3dgs", feature = "gltf"))]
-    pub use myth_assets::{
-        GAUSSIAN_RELIGHTING_PROXY_MAX_SOURCE_BYTES, GaussianRelightingProxyVerificationError,
-        GaussianRelightingProxyVerificationErrorCode, GaussianRelightingProxyVerificationPlan,
-        GaussianRelightingProxyVerificationProfile, GaussianRelightingProxyVerificationReceipt,
-    };
     #[cfg(feature = "3dgs")]
     pub use myth_assets::{
-        GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,
-        GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
+        GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianRegionId,
+        GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
         GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsResourcePolicy,
         MythGaussianStreamDemandState, MythGaussianStreamDemandToken,
         MythGaussianStreamPageSnapshot, MythGaussianStreamRepresentationDemand,
@@ -359,8 +352,7 @@ pub use myth_scene::{
     GaussianNativeSurfaceError, GaussianNativeSurfaceMode, GaussianNativeSurfaceSettings,
     GaussianPresentation, GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
     GaussianRadialRevealError, GaussianRadialRevealFinish, GaussianRadialRevealMode,
-    GaussianRadialTintBlend, GaussianRelightingError, GaussianRelightingProxy,
-    GaussianRelightingSettings, GaussianReveal,
+    GaussianRadialTintBlend, GaussianReveal,
 };
 
 // Resources
@@ -375,15 +367,11 @@ pub use myth_gaussian::package::{
     GAUSSIAN_VISUAL_BUILD_KEY_PROFILE, GaussianContentFormat, GaussianPackage,
     GaussianPackageAttachment, GaussianPackageAttachmentKind, GaussianPackageBuildKey,
     GaussianPackageCompanion, GaussianPackageCompanionFormat, GaussianPackageCompanionKind,
-    GaussianPackageCompositingDomain, GaussianPackageContent, GaussianPackageDecoderOptions,
-    GaussianPackageDigest, GaussianPackageDigestAlgorithm, GaussianPackageError,
-    GaussianPackageErrorCode, GaussianPackageProjection, GaussianPackageProvenance,
-    GaussianPackageRelighting, GaussianPackageRelightingAmbient,
-    GaussianPackageRelightingComposite, GaussianPackageRelightingKeyLight,
-    GaussianPackageRelightingLightKind, GaussianPackageRelightingModel, GaussianPackageResource,
+    GaussianPackageContent, GaussianPackageDecoderOptions, GaussianPackageDigest,
+    GaussianPackageDigestAlgorithm, GaussianPackageError, GaussianPackageErrorCode,
+    GaussianPackageProjection, GaussianPackageProvenance, GaussianPackageResource,
     GaussianPackageTransform, GaussianPackageView, GaussianPackageViewHandoff, GaussianSpzFrame,
-    GaussianStreamedSogCompatibility, GaussianVisualBuildKey,
-    gaussian_package_direction_to_light_rotation, parse_gaussian_package,
+    GaussianStreamedSogCompatibility, GaussianVisualBuildKey, parse_gaussian_package,
     parse_gaussian_package_view_handoff,
 };
 #[cfg(feature = "3dgs")]
@@ -452,16 +440,10 @@ pub use myth_assets::{
     ResolveMaterial, SceneExt,
 };
 pub use myth_assets::{AssetServer, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
-#[cfg(all(feature = "3dgs", feature = "gltf"))]
-pub use myth_assets::{
-    GAUSSIAN_RELIGHTING_PROXY_MAX_SOURCE_BYTES, GaussianRelightingProxyVerificationError,
-    GaussianRelightingProxyVerificationErrorCode, GaussianRelightingProxyVerificationPlan,
-    GaussianRelightingProxyVerificationProfile, GaussianRelightingProxyVerificationReceipt,
-};
 #[cfg(feature = "3dgs")]
 pub use myth_assets::{
-    GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageRelightingBinding,
-    GaussianRegionId, GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
+    GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianRegionId,
+    GaussianRepresentationId, GaussianStream, GaussianStreamPageId,
     GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError, MgsResourcePolicy,
     MythGaussianStreamDemandState, MythGaussianStreamDemandToken, MythGaussianStreamPageSnapshot,
     MythGaussianStreamRepresentationDemand, MythGaussianStreamSnapshot, MythGaussianStreamStats,

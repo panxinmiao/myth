@@ -75,8 +75,7 @@ pub use gaussian::{
     GaussianNativeSurfaceError, GaussianNativeSurfaceMode, GaussianNativeSurfaceSettings,
     GaussianPresentation, GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
     GaussianRadialRevealError, GaussianRadialRevealFinish, GaussianRadialRevealMode,
-    GaussianRadialTintBlend, GaussianRelightingError, GaussianRelightingProxy,
-    GaussianRelightingSettings, GaussianReveal,
+    GaussianRadialTintBlend, GaussianReveal,
 };
 pub use light::{DirectionalLight, Light, LightKind, PointLight, ShadowConfig, SpotLight};
 pub use mutation::{

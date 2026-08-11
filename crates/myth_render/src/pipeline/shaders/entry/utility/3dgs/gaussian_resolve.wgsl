@@ -1,5 +1,5 @@
 // Canonical one-time conversion of a premultiplied Gaussian accumulation.
-// Both proxy-free native lighting and the final composite include this helper
+// Both native lighting and the final composite include this helper
 // so ReferenceEncoded and LinearLight cannot drift into different resolves.
 
 const GS_COMPOSITING_REFERENCE_ENCODED: u32 = 0u;

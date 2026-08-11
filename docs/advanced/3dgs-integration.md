@@ -6,14 +6,13 @@ This page is the starting point for application developers. Continue with the ta
 
 - [Load, stream, and deploy Gaussian assets](/advanced/3dgs-streaming)
 - [Use the Viewer, camera framing, navigation, and picking](/advanced/3dgs-viewer-navigation)
-- [Add proxy-based relighting](/advanced/3dgs-relighting)
 - [Understand the runtime architecture](/architecture/gaussian-runtime)
 
 MGS authoring, format validation, and the normative format contract live in the independent [Myth Gaussian documentation](https://panxinmiao.github.io/myth-gaussian-toolchain/). The Engine documentation describes runtime behavior and public APIs; it does not duplicate the MGS wire specification.
 
 ## Enable Gaussian rendering
 
-The `3dgs` feature enables the core data model, PLY loading, and rendering path. Most applications can start with `3dgs-full`, which adds every supported source adapter, voxel collision companions, and the glTF/meshopt capabilities used by proxy workflows:
+The `3dgs` feature enables the core data model, PLY loading, and rendering path. Most applications can start with `3dgs-full`, which adds every supported Gaussian source adapter and voxel collision companions. General glTF/meshopt loading remains available independently through `gltf-meshopt`:
 
 ```toml
 myth-engine = {
@@ -28,7 +27,7 @@ Applications that need a smaller dependency surface can select formats individua
 | Feature | Adds |
 | --- | --- |
 | `3dgs` | Gaussian scene components, PLY loading, MGS loading, and rendering |
-| `3dgs-full` | NPZ, SPZ, SOG, voxel collision, and glTF/meshopt proxy support |
+| `3dgs-full` | NPZ, SPZ, SOG, and voxel collision support |
 | `3dgs-npz` | NPZ source assets |
 | `3dgs-spz` | SPZ v4 source assets |
 | `3dgs-sog` | Static SOG v2 and Streamed SOG compatibility |
@@ -92,7 +91,7 @@ For each view, compatible Gaussian instances contribute to one workset, one poin
 The Gaussian pass reads opaque depth and composites before Bloom and Tone Mapping. `GaussianAppearanceEncoding` records how fitted source colors are encoded, while `RendererSettings::gaussian_compositing_domain` chooses view-wide blending semantics:
 
 - `ReferenceEncoded` preserves the encoded-domain blend commonly learned by classic 3DGS training pipelines, then resolves the completed Gaussian layer to linear premultiplied HDR.
-- `LinearLight` converts splats to scene-linear light during preprocess and is the appropriate choice for HDR-centric composition, fog, and relighting.
+- `LinearLight` converts splats to scene-linear light during preprocess and is the appropriate choice for HDR-centric composition, fog, and native Gaussian lighting.
 
 Both modes retain one globally sorted Gaussian workset. The compositing domain is a view contract, not a reason to split ordering by asset.
 
@@ -116,14 +115,12 @@ When comparing formats, keep the camera, viewport, preset, budget strategy, and 
 - `ReferenceEncoded` preserves training-style blending inside the Gaussian layer, but is not an exact final display-referred gamma blend against every possible HDR background.
 - Point-and-Go uses straight-line steering and does not provide navmesh pathfinding.
 - Visual picking currently reports Gaussian coverage, not opaque mesh hits.
-- Relighting currently targets one Scene/main view; multi-camera, XR, and automatic proxy pairing are separate future capabilities.
 - The current browser HTTP backend targets the main thread. Node.js and WebWorker execution are not supported targets yet.
 
 ## Next steps
 
 - Runtime loading, LOD, budgets, and HTTP deployment → [Loading and Gaussian streaming](/advanced/3dgs-streaming)
 - Viewer workflows, robust framing, First Person, and picking → [Viewer and navigation](/advanced/3dgs-viewer-navigation)
-- Lighting a captured scene with a proxy mesh → [Gaussian relighting](/advanced/3dgs-relighting)
 - Runtime ownership and frame execution model → [Gaussian Runtime Architecture](/architecture/gaussian-runtime)
 - Authoring, validating, and publishing MGS → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/)
 - Interactive examples → [Gallery](https://panxinmiao.github.io/myth/gallery/)

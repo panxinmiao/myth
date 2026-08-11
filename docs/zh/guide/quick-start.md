@@ -20,7 +20,7 @@ Myth 采用模块化设计，许多重型能力默认隐藏在 Feature Flag 之�
 
 * `gltf`: 加载 glTF 和 GLB 格式的模型资产
 * `3dgs`: 启用核心 3D 高斯溅射渲染、PLY、Myth Gaussian Stream 与 Gaussian Package
-* `3dgs-full`: 启用全部 3DGS 格式、voxel 碰撞及 glTF/meshopt 代理几何能力
+* `3dgs-full`: 启用全部 3DGS 格式及 voxel 碰撞能力
 * `3dgs-npz`: 支持加载压缩的 NPZ 格式高斯点云
 * `3dgs-spz`: 支持加载 SPZ v4 格式高斯点云
 * `3dgs-sog`: 支持 PlayCanvas / SuperSplat 静态 SOG v2 与 `lod-meta.json` 流式场景

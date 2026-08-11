@@ -140,8 +140,6 @@ struct MaterialShaderIdentityKey {
 pub(crate) enum MainPipelineKind {
     Opaque,
     Transparent,
-    #[cfg(feature = "3dgs")]
-    GaussianRelightingProxy,
 }
 
 impl MainPipelineKind {
