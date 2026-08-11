@@ -141,7 +141,10 @@ const SPLAT_VERTEX_COUNT: u32 = 4;
 /// Bump whenever the shadow projection producer changes without an ABI-size
 /// change. The epoch is part of every exact cache fingerprint, so stale
 /// projected payloads can never survive a producer semantic change.
-const GAUSSIAN_SHADOW_PROJECTION_CACHE_PRODUCER_EPOCH: u64 = 1;
+// P3a changes the projected payload producer (single-pass scheduling plus the
+// depth-only WGSL specialization). Persistent P2 entries from epoch 1 must be
+// rebuilt even when a runtime template override preserves its option hash.
+const GAUSSIAN_SHADOW_PROJECTION_CACHE_PRODUCER_EPOCH: u64 = 2;
 const GAUSSIAN_SHADOW_PROJECTION_CACHE_TTL_FRAMES: u64 = 120;
 const GAUSSIAN_SHADOW_PROJECTION_CACHE_HARD_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 const GAUSSIAN_SHADOW_SPLAT_SCHEMA_ID: u64 = 0x4753_5348_5350_4c54;
@@ -451,7 +454,6 @@ struct GaussianShadowPreprocessPipelineKey {
     sort_config: GaussianSortConfig,
     source_kind: GaussianSourceKind,
     presentation_kind: GaussianPresentationKind,
-    degree_four: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,7 +466,6 @@ struct GaussianShadowPreprocessPipeline {
 struct GaussianShadowPreprocessDemand {
     source_kind: GaussianSourceKind,
     presentation_kind: GaussianPresentationKind,
-    degree_four: bool,
 }
 
 fn gaussian_shadow_preprocess_options(
@@ -488,17 +489,11 @@ fn gaussian_shadow_preprocess_options(
         &(demand.presentation_kind as u32).to_string(),
     );
     options.inject_code("binding_code", GAUSSIAN_SHADOW_BINDING_WGSL);
-    options.inject_code(
-        "scene_lighting_structs",
-        myth_resources::uniforms::scene_lighting_structs_wgsl(),
-    );
-    if demand.degree_four {
-        options.inject_code("sh4_constants", GAUSSIAN_SH4_CONSTANTS_WGSL);
-        options.inject_code("sh4_evaluation", GAUSSIAN_SH4_EVALUATION_WGSL);
-    } else {
-        options.inject_code("sh4_constants", "");
-        options.inject_code("sh4_evaluation", "");
-    }
+    // Shadow projection consumes geometry, opacity and the local alpha cut.
+    // It neither binds scene-lighting state nor evaluates any SH degree.
+    options.inject_code("scene_lighting_structs", "");
+    options.inject_code("sh4_constants", "");
+    options.inject_code("sh4_evaluation", "");
     options
 }
 
@@ -4534,7 +4529,6 @@ fn gaussian_shadow_projection_cache_candidate_bytes(
             let demand = GaussianShadowPreprocessDemand {
                 source_kind: physical.source_kind,
                 presentation_kind: plan.presentation.kind(),
-                degree_four: plan.sh_degree == 4,
             };
             let producer_identity = shader_manager.pipeline_shader_hash(
                 ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
@@ -11091,6 +11085,8 @@ pub struct GaussianSplattingFeature {
     force_shadow_projection_live_for_test: bool,
     #[cfg(test)]
     shadow_projection_prepared_dispatches_for_test: Arc<AtomicUsize>,
+    #[cfg(test)]
+    shadow_projection_compute_passes_for_test: Arc<AtomicUsize>,
     render: GaussianRenderResources,
     surface: GaussianSurfaceResources,
     native_deferred: GaussianNativeDeferredResources,
@@ -11167,6 +11163,8 @@ impl GaussianSplattingFeature {
             force_shadow_projection_live_for_test: false,
             #[cfg(test)]
             shadow_projection_prepared_dispatches_for_test: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            shadow_projection_compute_passes_for_test: Arc::new(AtomicUsize::new(0)),
             render: GaussianRenderResources {
                 pipeline: None,
                 pipeline_key: None,
@@ -11236,6 +11234,12 @@ impl GaussianSplattingFeature {
     #[cfg(test)]
     pub(crate) fn shadow_projection_prepared_dispatches_for_test(&self) -> usize {
         self.shadow_projection_prepared_dispatches_for_test
+            .load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shadow_projection_compute_passes_for_test(&self) -> usize {
+        self.shadow_projection_compute_passes_for_test
             .load(Ordering::Acquire)
     }
 
@@ -14546,7 +14550,6 @@ impl GaussianShadowProjectionResources {
                 sort_config,
                 source_kind: demand.source_kind,
                 presentation_kind: demand.presentation_kind,
-                degree_four: demand.degree_four,
             };
             if let Some(cached) = self
                 .preprocess_pipelines
@@ -16270,6 +16273,9 @@ impl GaussianSplattingFeature {
         #[cfg(test)]
         self.shadow_projection_prepared_dispatches_for_test
             .store(0, Ordering::Release);
+        #[cfg(test)]
+        self.shadow_projection_compute_passes_for_test
+            .store(0, Ordering::Release);
         if snapshot.shadow_worksets.is_empty() {
             return None;
         }
@@ -16436,7 +16442,6 @@ impl GaussianSplattingFeature {
             let demand = GaussianShadowPreprocessDemand {
                 source_kind: physical.source_kind,
                 presentation_kind: instance.presentation.kind(),
-                degree_four: instance.sh_degree == 4,
             };
             if !pipeline_demands.contains(&demand) {
                 pipeline_demands.push(demand);
@@ -16466,6 +16471,10 @@ impl GaussianSplattingFeature {
             #[cfg(test)]
             let prepared_dispatches_owner = ctx.graph.stage_owned_shared_state(Arc::clone(
                 &self.shadow_projection_prepared_dispatches_for_test,
+            ));
+            #[cfg(test)]
+            let compute_passes_owner = ctx.graph.stage_owned_shared_state(Arc::clone(
+                &self.shadow_projection_compute_passes_for_test,
             ));
             ctx.graph.add_pass("GS_Shadow_Projection", |builder| {
                 builder.read_buffer(residency_ready.token);
@@ -16617,6 +16626,8 @@ impl GaussianSplattingFeature {
                         resources_owner,
                         #[cfg(test)]
                         prepared_dispatches_owner,
+                        #[cfg(test)]
+                        compute_passes_owner,
                         batch: snapshot.batch,
                         physical_pages: snapshot.physical_pages,
                         projection_views: snapshot.shadow_views,
@@ -17383,10 +17394,20 @@ fn gpu_gaussian_shadow_view(plan: GaussianShadowProjectionViewPlan) -> GpuGaussi
     }
 }
 
+/// The projection producer deliberately encodes either zero or one compute
+/// pass, independent of the number of ready shadow views it contains.
+fn gaussian_shadow_projection_compute_pass_count(
+    readiness: impl IntoIterator<Item = bool>,
+) -> usize {
+    usize::from(readiness.into_iter().any(|ready| ready))
+}
+
 struct GaussianShadowProjectionPassNode<'a> {
     resources_owner: FrameOwnerId<Arc<Mutex<GaussianShadowProjectionResources>>>,
     #[cfg(test)]
     prepared_dispatches_owner: FrameOwnerId<Arc<AtomicUsize>>,
+    #[cfg(test)]
+    compute_passes_owner: FrameOwnerId<Arc<AtomicUsize>>,
     batch: GaussianFrameBatchId,
     physical_pages: &'a [GaussianPhysicalPagePlan],
     projection_views: &'a [GaussianShadowProjectionViewPlan],
@@ -17579,30 +17600,53 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
             self.view_bind_group
                 .expect("GS shadow view bind group missing"),
         );
+
+        // Persistent publications promise a complete image. Perform every
+        // retained-buffer clear before opening the family-wide compute pass;
+        // command encoders cannot clear a buffer while that pass is live.
+        let compute_pass_count = gaussian_shadow_projection_compute_pass_count(
+            self.worksets
+                .iter()
+                .map(|workset| workset.source_closure_ready),
+        );
+        #[cfg(test)]
+        let compute_passes_for_test = ctx.resolve_owned_shared_state(self.compute_passes_owner);
+        #[cfg(test)]
+        compute_passes_for_test.store(0, Ordering::Release);
         for workset in self.worksets.iter() {
             if !workset.source_closure_ready {
                 continue;
             }
             if workset.cache_commit_group.is_some() {
-                // Persistent publications promise a complete image. Clear the
-                // full retained allocations before compact append so capacity
-                // shrink/reuse cannot expose stale records after a later ABI
-                // or workload change.
+                // Clear the full retained allocations before compact append so
+                // capacity shrink/reuse cannot expose stale records after a
+                // later ABI or workload change.
                 encoder.clear_buffer(ctx.get_buffer(workset.buffers.splat_buf), 0, None);
                 encoder.clear_buffer(ctx.get_buffer(workset.buffers.surface_buf), 0, None);
             }
-            let preprocess_bg2 = ctx.resolve_prepared_bind_group(
-                workset
-                    .preprocess_bg2
-                    .expect("GS shadow preprocess BG2 missing"),
-            );
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("GS Standard-Z Shadow Preprocess"),
-                    timestamp_writes: None,
-                });
+        }
+
+        if compute_pass_count != 0 {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GS Standard-Z Shadow Preprocess"),
+                timestamp_writes: None,
+            });
+            #[cfg(test)]
+            compute_passes_for_test.fetch_add(1, Ordering::AcqRel);
+            for workset in self.worksets.iter() {
+                if !workset.source_closure_ready {
+                    continue;
+                }
                 cpass.set_bind_group(0, view_bind_group, &[workset.view_dynamic_offset]);
-                cpass.set_bind_group(2, preprocess_bg2, &[]);
+                cpass.set_bind_group(
+                    2,
+                    ctx.resolve_prepared_bind_group(
+                        workset
+                            .preprocess_bg2
+                            .expect("GS shadow preprocess BG2 missing"),
+                    ),
+                    &[],
+                );
                 let instance_start = workset.plan.workset.instance_plan_start as usize;
                 let instance_end =
                     instance_start + workset.plan.workset.instance_plan_count as usize;
@@ -17626,7 +17670,6 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
                         let demand = GaussianShadowPreprocessDemand {
                             source_kind: physical.source_kind,
                             presentation_kind: instance.plan.presentation.kind(),
-                            degree_four: instance.plan.sh_degree == 4,
                         };
                         let pipeline = self
                             .pipelines
@@ -17635,7 +17678,6 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
                             .find(|pipeline| {
                                 pipeline.key.source_kind == demand.source_kind
                                     && pipeline.key.presentation_kind == demand.presentation_kind
-                                    && pipeline.key.degree_four == demand.degree_four
                             })
                             .expect("GS shadow preprocess pipeline demand was not prepared");
                         cpass.set_pipeline(
@@ -17653,6 +17695,14 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
                         );
                     }
                 }
+            }
+        }
+
+        // A coherent cache group becomes publishable only after the shared
+        // compute pass has encoded the complete ready view closure.
+        for workset in self.worksets.iter() {
+            if !workset.source_closure_ready {
+                continue;
             }
             if let Some(commit_group) = workset.cache_commit_group {
                 ctx.mark_persistent_buffer_commit_group_encoded_with_coverage(
@@ -21601,7 +21651,26 @@ mod tests {
     }
 
     #[test]
+    fn gaussian_shadow_projection_batches_ready_views_into_one_compute_pass() {
+        assert_eq!(
+            gaussian_shadow_projection_compute_pass_count([false; 10]),
+            0
+        );
+        assert_eq!(gaussian_shadow_projection_compute_pass_count([true; 10]), 1);
+        assert_eq!(
+            gaussian_shadow_projection_compute_pass_count([
+                false, true, false, true, false, true, false, true, false, true,
+            ]),
+            1
+        );
+    }
+
+    #[test]
     fn gaussian_shadow_unsorted_standard_z_actual_compute_pipelines_compile() {
+        assert_eq!(
+            GAUSSIAN_SHADOW_PROJECTION_CACHE_PRODUCER_EPOCH, 2,
+            "P3a producer changes must invalidate epoch-1 shadow projections"
+        );
         let gpu = pollster::block_on(SharedTestContext::new_headless(
             &RendererInitConfig::default(),
             &RendererSettings::default(),
@@ -21625,41 +21694,118 @@ mod tests {
                 ],
                 immediate_size: 0,
             });
+
+        // Built-in ShaderSource::File identity is path-based; changing only
+        // its template text would not invalidate a retained P2 projection.
+        // Lock the current specialization's options delta against the prior
+        // SH0-3 producer, whose SH4 injections were already empty.
+        let baseline_demand = GaussianShadowPreprocessDemand {
+            source_kind: GaussianSourceKind::MythPackedV1,
+            presentation_kind: GaussianPresentationKind::None,
+        };
+        let new_options = gaussian_shadow_preprocess_options(GaussianSortConfig, baseline_demand);
+        let mut old_options = ShaderCompilationOptions::default();
+        old_options.add_define("GS_NATIVE_SURFACE", "1");
+        old_options.add_define("GS_STANDARD_Z", "1");
+        old_options.add_define("GS_SHADOW_UNSORTED", "1");
+        old_options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
+        old_options.add_define(
+            "GS_SOURCE_ENCODING",
+            &(baseline_demand.source_kind as u32).to_string(),
+        );
+        old_options.add_define(
+            "GS_PRESENTATION_MODE",
+            &(baseline_demand.presentation_kind as u32).to_string(),
+        );
+        old_options.inject_code("binding_code", GAUSSIAN_SHADOW_BINDING_WGSL);
+        old_options.inject_code(
+            "scene_lighting_structs",
+            myth_resources::uniforms::scene_lighting_structs_wgsl(),
+        );
+        old_options.inject_code("sh4_constants", "");
+        old_options.inject_code("sh4_evaluation", "");
+        let source = ShaderSource::File("entry/utility/3dgs/gaussian_preprocess");
+        assert_ne!(
+            shaders.pipeline_shader_hash(source, &old_options),
+            shaders.pipeline_shader_hash(source, &new_options),
+            "P3a shadow specialization must cold-rebuild retained P2 projections"
+        );
+
         for source_kind in GaussianSourceKind::ALL {
-            let mut options = ShaderCompilationOptions::default();
-            options.add_define("GS_NATIVE_SURFACE", "1");
-            options.add_define("GS_STANDARD_Z", "1");
-            options.add_define("GS_SHADOW_UNSORTED", "1");
-            options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
-            options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
-            options.add_define(
-                "GS_PRESENTATION_MODE",
-                &(GaussianPresentationKind::None as u32).to_string(),
-            );
-            options.inject_code("binding_code", GAUSSIAN_SHADOW_BINDING_WGSL);
-            options.inject_code("scene_lighting_structs", "");
-            options.inject_code("sh4_constants", "");
-            options.inject_code("sh4_evaluation", "");
-            let (module, _) = shaders.get_or_compile(
-                &gpu.device,
-                ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
-                &options,
-            );
-            let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let _pipeline = gpu
-                .device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("GS Shadow Actual Standard-Z Compute Pipeline"),
-                    layout: Some(&pipeline_layout),
-                    module,
-                    entry_point: Some("main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    cache: None,
-                });
-            if let Some(error) = pollster::block_on(error_scope.pop()) {
-                panic!("GS shadow source {source_kind:?} actual pipeline failed: {error}");
+            for presentation_kind in GaussianPresentationKind::ALL {
+                let demand = GaussianShadowPreprocessDemand {
+                    source_kind,
+                    presentation_kind,
+                };
+                let options = gaussian_shadow_preprocess_options(GaussianSortConfig, demand);
+                let generated = crate::pipeline::shader_gen::ShaderGenerator::generate_shader(
+                    "entry/utility/3dgs/gaussian_preprocess",
+                    &options,
+                );
+                for forbidden in [
+                    "fn evaluate_sh(",
+                    "fn inverse_covariance_from_quaternion_scale(",
+                    "let density_gradient_source =",
+                    "render_settings.native_material_index",
+                    "render_settings.max_sh_deg",
+                ] {
+                    assert!(
+                        !generated.contains(forbidden),
+                        "shadow source {source_kind:?}/{presentation_kind:?} retained unused '{forbidden}' work"
+                    );
+                }
+                assert!(
+                    generated
+                        .contains("let packed_color_1 = pack2x16float(vec2<f32>(0.0, opacity));")
+                );
+                assert!(generated.contains("render_settings.native_alpha_cutoff"));
+
+                let (module, _) = shaders.get_or_compile(
+                    &gpu.device,
+                    ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                    &options,
+                );
+                let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let _pipeline =
+                    gpu.device
+                        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("GS Shadow Actual Standard-Z Compute Pipeline"),
+                            layout: Some(&pipeline_layout),
+                            module,
+                            entry_point: Some("main"),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            cache: None,
+                        });
+                if let Some(error) = pollster::block_on(error_scope.pop()) {
+                    panic!(
+                        "GS shadow source {source_kind:?}/{presentation_kind:?} actual pipeline failed: {error}"
+                    );
+                }
             }
         }
+
+        let mut main_native_options = ShaderCompilationOptions::default();
+        main_native_options.add_define("GS_NATIVE_SURFACE", "1");
+        main_native_options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
+        main_native_options.add_define(
+            "GS_SOURCE_ENCODING",
+            &(GaussianSourceKind::MythPackedV1 as u32).to_string(),
+        );
+        main_native_options.add_define(
+            "GS_PRESENTATION_MODE",
+            &(GaussianPresentationKind::None as u32).to_string(),
+        );
+        main_native_options.inject_code("binding_code", GAUSSIAN_SHADOW_BINDING_WGSL);
+        main_native_options.inject_code("scene_lighting_structs", "");
+        main_native_options.inject_code("sh4_constants", "");
+        main_native_options.inject_code("sh4_evaluation", "");
+        let main_native = crate::pipeline::shader_gen::ShaderGenerator::generate_shader(
+            "entry/utility/3dgs/gaussian_preprocess",
+            &main_native_options,
+        );
+        assert!(main_native.contains("fn evaluate_sh("));
+        assert!(main_native.contains("fn inverse_covariance_from_quaternion_scale("));
+        assert!(main_native.contains("render_settings.native_material_index"));
 
         let source =
             include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");

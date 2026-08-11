@@ -3663,7 +3663,7 @@ mod tests {
         directional.cast_shadows = true;
         if let Some(shadow) = directional.shadow.as_mut() {
             shadow.map_size = 64;
-            shadow.cascade_count = 2;
+            shadow.cascade_count = 3;
         }
         let directional = scene.add_light(directional);
         scene
@@ -3754,9 +3754,17 @@ mod tests {
             execution_contains_pass(state, "GS_Shadow_Projection"),
             "the first fully-resident frame must build persistent projection payloads"
         );
+        assert_eq!(
+            state
+                .gaussian_splatting_pass
+                .shadow_projection_compute_passes_for_test(),
+            1,
+            "ten ready shadow views must encode one shared compute pass"
+        );
         let cache_fill = renderer
             .gaussian_shadow_projection_cache_stats()
             .expect("Gaussian shadow cache stats missing");
+        assert_eq!(cache_fill.view_count, 10);
         assert_eq!(cache_fill.hit_views, 0);
         assert_eq!(cache_fill.miss_views, cache_fill.eligible_views);
         assert_eq!(cache_fill.projected_views, cache_fill.view_count);
@@ -4081,6 +4089,13 @@ mod tests {
             0,
             "one missing source page must suppress every point-shadow face"
         );
+        assert_eq!(
+            first
+                .gaussian_splatting_pass
+                .shadow_projection_compute_passes_for_test(),
+            0,
+            "zero ready shadow views must encode no compute pass"
+        );
         let point_faces = first
             .graph_storage
             .resources
@@ -4115,6 +4130,13 @@ mod tests {
                 .shadow_projection_prepared_dispatches_for_test(),
             point_faces * 2,
             "every point-shadow face must become ready atomically with both source pages"
+        );
+        assert_eq!(
+            second
+                .gaussian_splatting_pass
+                .shadow_projection_compute_passes_for_test(),
+            1,
+            "six ready point faces must encode one shared compute pass"
         );
         assert!(execution_contains_pass(second, "GS_Shadow_Projection"));
         assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());

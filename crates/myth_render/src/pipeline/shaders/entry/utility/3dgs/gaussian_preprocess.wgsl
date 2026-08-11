@@ -37,6 +37,9 @@ const GS_MAX_FOOTPRINT_PIXELS: f32 = 1024.0;
 const PI: f32 = 3.14159265358979323846;
 const TAU: f32 = 6.28318530717958647692;
 
+{$ if GS_SHADOW_UNSORTED $}
+// The depth-only shadow specialization does not decode or evaluate SH.
+{$ else $}
 const SH_C0: f32 = 0.28209479177387814;
 const SH_C1: f32 = 0.4886025119029199;
 const SH_C2 = array<f32, 5>(
@@ -56,19 +59,27 @@ const SH_C3 = array<f32, 7>(
     -0.5900435899266435
 );
 {{ sh4_constants }}
+{$ endif $}
 
 struct DecodedGaussian {
     opacity: f32,
     covariance: array<f32, 6>,
     {$ if GS_NATIVE_SURFACE $}
+    {$ if GS_SHADOW_UNSORTED $}
+    // Shadow raster only consumes validity and alpha cutoff from the sidecar.
+    {$ else $}
     inverse_covariance: array<f32, 6>,
+    {$ endif $}
     {$ endif $}
 };
 
+{$ if GS_SHADOW_UNSORTED $}
+{$ else $}
 struct ShAddress {
     record_base: u32,
     codebook_stream_base: u32,
 };
+{$ endif $}
 
 struct Splat2D {
     pos: vec2<f32>,
@@ -240,6 +251,9 @@ fn covariance_from_quaternion_scale(q: array<f32, 4>, s: vec3<f32>) -> array<f32
 }
 
 {$ if GS_NATIVE_SURFACE $}
+{$ if GS_SHADOW_UNSORTED $}
+// Shadow sidecars carry no representative normal or material payload.
+{$ else $}
 fn inverse_covariance_from_quaternion_scale(
     q: array<f32, 4>,
     s: vec3<f32>,
@@ -274,6 +288,7 @@ fn oct_encode(normal: vec3<f32>) -> vec2<f32> {
     }
     return encoded.xy;
 }
+{$ endif $}
 {$ endif $}
 
 fn decode_packed_quaternion(word: u32) -> array<f32, 4> {
@@ -345,7 +360,10 @@ fn decode_gaussian(index: u32) -> DecodedGaussian {
             scale_z_opacity.y,
             covariance_from_quaternion_scale(q, scale),
             {$ if GS_NATIVE_SURFACE $}
+            {$ if GS_SHADOW_UNSORTED $}
+            {$ else $}
             inverse_covariance_from_quaternion_scale(q, scale),
+            {$ endif $}
             {$ endif $}
         );
     }
@@ -365,11 +383,16 @@ fn decode_gaussian(index: u32) -> DecodedGaussian {
         f32(rgba8_byte(sh0_word, 3u)) / 255.0,
         covariance_from_quaternion_scale(q, scale),
         {$ if GS_NATIVE_SURFACE $}
+        {$ if GS_SHADOW_UNSORTED $}
+        {$ else $}
         inverse_covariance_from_quaternion_scale(q, scale),
+        {$ endif $}
         {$ endif $}
     );
 }
 
+{$ if GS_SHADOW_UNSORTED $}
+{$ else $}
 fn codebook_rgb(word: u32, codebook_offset: u32) -> vec3<f32> {
     return vec3<f32>(
         bitcast<f32>(source_tables[codebook_offset + rgba8_byte(word, 0u)]),
@@ -456,6 +479,7 @@ fn evaluate_sh(dir: vec3<f32>, point_index: u32, sh_degree: u32) -> vec3<f32> {
     }
     return result + 0.5;
 }
+{$ endif $}
 
 fn safe_normalize(v: vec2<f32>) -> vec2<f32> {
     let len_sq = dot(v, v);
@@ -465,6 +489,8 @@ fn safe_normalize(v: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(1.0, 0.0);
 }
 
+{$ if GS_SHADOW_UNSORTED $}
+{$ else $}
 fn safe_normalize3(v: vec3<f32>) -> vec3<f32> {
     let len_sq = dot(v, v);
     if len_sq > 1e-12 {
@@ -472,6 +498,7 @@ fn safe_normalize3(v: vec3<f32>) -> vec3<f32> {
     }
     return vec3<f32>(0.0, 0.0, 1.0);
 }
+{$ endif $}
 
 fn finite_f32(value: f32) -> bool {
     // Naga does not expose isNan/isInf. NaN is unequal to itself, while both
@@ -1106,6 +1133,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    {$ if GS_SHADOW_UNSORTED $}
+    // The shadow raster reads only opacity from Splat2D's packed BA lane.
+    // Avoid SH/table traffic and every appearance-domain conversion here.
+    let packed_color_0 = 0u;
+    let packed_color_1 = pack2x16float(vec2<f32>(0.0, opacity));
+    let output_token = 0u;
+    {$ else $}
     let dir_world = safe_normalize3(world_pos.xyz - u_render_state.camera_position);
     let dir_source = safe_normalize3(
         (render_settings.model_inv_matrix * vec4<f32>(dir_world, 0.0)).xyz
@@ -1184,6 +1218,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     workset_color = min(workset_color, vec3<f32>(F16_MAX));
     let color = vec4<f32>(workset_color, opacity);
+    let packed_color_0 = pack2x16float(color.rg);
+    let packed_color_1 = pack2x16float(color.ba);
+    let output_token = render_settings.pick_token;
+    {$ endif $}
 
     let v = vec4<f32>(v1 / viewport, v2 / viewport);
     if !finite_vec4(v) {
@@ -1195,11 +1233,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         pack2x16float(v.xy),
         pack2x16float(v.zw),
         raster_depth,
-        pack2x16float(color.rg),
-        pack2x16float(color.ba),
-        render_settings.pick_token,
+        packed_color_0,
+        packed_color_1,
+        output_token,
     );
     {$ if GS_NATIVE_SURFACE $}
+    {$ if GS_SHADOW_UNSORTED $}
+    // The depth-only consumer needs only a valid record and the local alpha
+    // cutoff. Normal and material lanes are deliberately canonical zeroes.
+    surface_attributes[store_index] = GaussianSurfaceAttributes(
+        0u,
+        0u,
+        render_settings.native_alpha_cutoff,
+        1u,
+    );
+    {$ else $}
     // Every splat in a native workset participates in the surface depth
     // barrier. A radiance-only foreground therefore writes material zero and
     // prevents a native-lit surface behind it from leaking through.
@@ -1245,6 +1293,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
     surface_attributes[store_index] = surface;
+    {$ endif $}
     {$ endif $}
     {$ if GS_SHADOW_UNSORTED $}
     // Shadow raster pulls the compact splat and sidecar directly with
