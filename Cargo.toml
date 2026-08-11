@@ -312,6 +312,10 @@ required-features = ["3dgs"]
 name = "gaussian_lighting"
 required-features = ["winit", "http", "3dgs"]
 
+[[example]]
+name = "gaussian_lego_lighting"
+required-features = ["winit", "http", "3dgs-npz"]
+
 [features]
 default = ["winit", "gltf", "http", "advanced_noise"]
 deadlock_detection = [
