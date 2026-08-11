@@ -20,7 +20,8 @@ use crate::camera::Camera;
 use crate::environment::Environment;
 #[cfg(feature = "3dgs")]
 use crate::gaussian::{
-    GaussianInstance, GaussianLodConstraint, GaussianPresentation, GaussianRelightingProxy,
+    GaussianInstance, GaussianLodConstraint, GaussianNativeApproximateMaterial,
+    GaussianNativeSurfaceSettings, GaussianPresentation, GaussianRelightingProxy,
     GaussianRelightingSettings,
 };
 use crate::light::Light;
@@ -1218,6 +1219,130 @@ impl Scene {
     }
 
     #[cfg(feature = "3dgs")]
+    /// Sets whether an attached Gaussian instance casts shadows.
+    ///
+    /// Returns whether the value changed. A node without a Gaussian instance
+    /// is left untouched.
+    pub fn set_gaussian_cast_shadows(&mut self, handle: NodeHandle, cast_shadows: bool) -> bool {
+        let Some(instance) = self
+            .gaussian_instances
+            .inner_mut_for(self.id)
+            .get_mut(handle)
+        else {
+            return false;
+        };
+        if instance.cast_shadows == cast_shadows {
+            return false;
+        }
+        instance.cast_shadows = cast_shadows;
+        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+        true
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Gets whether an attached Gaussian instance casts shadows.
+    #[inline]
+    pub fn gaussian_cast_shadows(&self, handle: NodeHandle) -> Option<bool> {
+        self.gaussian_instances
+            .get(handle)
+            .map(|instance| instance.cast_shadows)
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Replaces the native raster surface settings of an attached Gaussian
+    /// instance. Returns whether the value changed.
+    pub fn set_gaussian_native_surface(
+        &mut self,
+        handle: NodeHandle,
+        settings: GaussianNativeSurfaceSettings,
+    ) -> bool {
+        let Some(instance) = self
+            .gaussian_instances
+            .inner_mut_for(self.id)
+            .get_mut(handle)
+        else {
+            return false;
+        };
+        if instance.native_surface == settings {
+            return false;
+        }
+        instance.native_surface = settings;
+        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+        true
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Gets the native raster surface settings of an attached Gaussian
+    /// instance.
+    #[inline]
+    pub fn gaussian_native_surface(
+        &self,
+        handle: NodeHandle,
+    ) -> Option<&GaussianNativeSurfaceSettings> {
+        self.gaussian_instances
+            .get(handle)
+            .map(|instance| &instance.native_surface)
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Edits native raster surface settings and records a renderable mutation
+    /// only when their value changes.
+    pub fn edit_gaussian_native_surface<R>(
+        &mut self,
+        handle: NodeHandle,
+        edit: impl FnOnce(&mut GaussianNativeSurfaceSettings) -> R,
+    ) -> Option<R> {
+        self.edit_gaussian_instance(handle, |instance| edit(&mut instance.native_surface))
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Replaces the approximate material used by native Gaussian lighting.
+    /// Returns whether the value changed.
+    pub fn set_gaussian_native_material(
+        &mut self,
+        handle: NodeHandle,
+        material: GaussianNativeApproximateMaterial,
+    ) -> bool {
+        let Some(instance) = self
+            .gaussian_instances
+            .inner_mut_for(self.id)
+            .get_mut(handle)
+        else {
+            return false;
+        };
+        if instance.native_surface.material() == &material {
+            return false;
+        }
+        instance.native_surface.set_material(material);
+        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+        true
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Gets the approximate material used by native Gaussian lighting.
+    #[inline]
+    pub fn gaussian_native_material(
+        &self,
+        handle: NodeHandle,
+    ) -> Option<&GaussianNativeApproximateMaterial> {
+        self.gaussian_native_surface(handle)
+            .map(GaussianNativeSurfaceSettings::material)
+    }
+
+    #[cfg(feature = "3dgs")]
+    /// Edits the approximate native material and records a renderable mutation
+    /// only when its value changes.
+    pub fn edit_gaussian_native_material<R>(
+        &mut self,
+        handle: NodeHandle,
+        edit: impl FnOnce(&mut GaussianNativeApproximateMaterial) -> R,
+    ) -> Option<R> {
+        self.edit_gaussian_instance(handle, |instance| {
+            edit(instance.native_surface.material_mut())
+        })
+    }
+
+    #[cfg(feature = "3dgs")]
     /// Sets the streamed LOD constraint for an attached Gaussian instance.
     ///
     /// Returns whether a value changed. Non-streamed assets retain the setting
@@ -2314,10 +2439,108 @@ mod tests {
             .unwrap();
         assert!(scene.render_mutations().entries.is_empty());
 
+        let native_surface = crate::GaussianNativeSurfaceSettings::max_density_plane();
+        assert!(scene.set_gaussian_native_surface(node, native_surface));
+        assert_eq!(scene.gaussian_native_surface(node), Some(&native_surface));
+        let native_cursor = scene.render_mutations().cursor;
+        assert!(scene.acknowledge_render_mutations(native_cursor));
+        assert!(!scene.set_gaussian_native_surface(node, native_surface));
+        assert!(scene.render_mutations().entries.is_empty());
+
+        assert_eq!(scene.gaussian_cast_shadows(node), Some(false));
+        assert!(scene.set_gaussian_cast_shadows(node, true));
+        assert_eq!(scene.gaussian_cast_shadows(node), Some(true));
+        let cast_cursor = scene.render_mutations().cursor;
+        let cast_mutations = scene.render_mutations();
+        assert_eq!(cast_mutations.entries.len(), 1);
+        assert!(
+            cast_mutations.entries[0]
+                .flags
+                .contains(SceneMutationFlags::RENDERABLE)
+        );
+        assert!(scene.acknowledge_render_mutations(cast_cursor));
+        assert!(!scene.set_gaussian_cast_shadows(node, true));
+        assert!(scene.render_mutations().entries.is_empty());
+
         scene.remove_node(node);
 
         assert!(scene.gaussian_asset(node).is_none());
         assert!(!scene.gaussian_instances.contains_key(node));
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn node_editor_shadow_flags_update_mesh_and_gaussian_together() {
+        let mut scene = Scene::new();
+        let geometry = GeometryHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
+        let material = MaterialHandle::from(KeyData::from_ffi(0x0000_0001_0000_0002));
+        let cloud = GaussianAssetHandle::from(KeyData::from_ffi(0x0000_0001_0000_0003));
+        let node = scene.add_mesh(Mesh::new(geometry, material));
+        scene.set_gaussian_asset(node, cloud);
+        let initial = scene.render_mutations().cursor;
+        assert!(scene.acknowledge_render_mutations(initial));
+
+        scene.edit_node(node).set_shadows(false, true);
+
+        assert!(!scene.meshes.get(node).unwrap().cast_shadows);
+        assert!(scene.meshes.get(node).unwrap().receive_shadows);
+        assert_eq!(scene.gaussian_cast_shadows(node), Some(false));
+        assert!(
+            scene
+                .gaussian_native_material(node)
+                .unwrap()
+                .receive_shadows()
+        );
+        let mutations = scene.render_mutations();
+        assert_eq!(mutations.entries.len(), 1);
+        assert!(
+            mutations.entries[0]
+                .flags
+                .contains(SceneMutationFlags::RENDERABLE)
+        );
+        assert!(scene.acknowledge_render_mutations(mutations.cursor));
+
+        scene.edit_node(node).set_cast_shadows(true);
+
+        assert!(scene.meshes.get(node).unwrap().cast_shadows);
+        assert!(scene.meshes.get(node).unwrap().receive_shadows);
+        assert_eq!(scene.gaussian_cast_shadows(node), Some(true));
+        assert!(
+            scene
+                .gaussian_native_material(node)
+                .unwrap()
+                .receive_shadows()
+        );
+        let mutations = scene.render_mutations();
+        assert_eq!(mutations.entries.len(), 1);
+        assert!(
+            mutations.entries[0]
+                .flags
+                .contains(SceneMutationFlags::RENDERABLE)
+        );
+        assert!(scene.acknowledge_render_mutations(mutations.cursor));
+
+        scene.edit_node(node).set_cast_shadows(true);
+        assert!(scene.render_mutations().entries.is_empty());
+
+        scene.edit_node(node).set_shadows(false, false);
+
+        assert!(!scene.meshes.get(node).unwrap().cast_shadows);
+        assert!(!scene.meshes.get(node).unwrap().receive_shadows);
+        assert_eq!(scene.gaussian_cast_shadows(node), Some(false));
+        assert!(
+            !scene
+                .gaussian_native_material(node)
+                .unwrap()
+                .receive_shadows()
+        );
+        let mutations = scene.render_mutations();
+        assert_eq!(mutations.entries.len(), 1);
+        assert!(
+            mutations.entries[0]
+                .flags
+                .contains(SceneMutationFlags::RENDERABLE)
+        );
     }
 
     #[cfg(feature = "3dgs")]

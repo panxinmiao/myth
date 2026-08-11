@@ -1,12 +1,14 @@
 //! RDG Gaussian Splatting Pass — 3D Gaussian Splatting Rendering
 //!
-//! Implements Myth's 3DGS path in three explicit stages:
+//! Implements Myth's 3DGS path in four explicit stages:
 //!
-//! 1. Preprocess — project 3D Gaussians to 2D screen-space splats, evaluate
+//! 1. Frame residency — union physical source pages across view-local
+//!    dispatches and publish each requested GPU page once.
+//! 2. Preprocess — project 3D Gaussians to 2D screen-space splats, evaluate
 //!    SH colour, cull invisible points, and emit linear view-depth keys.
-//! 2. Portable GPU radix sort — build per-workgroup histograms, scan them with
+//! 3. Portable GPU radix sort — build per-workgroup histograms, scan them with
 //!    a hierarchical Blelloch prefix sum, then stably scatter front-to-back.
-//! 3. Render — draw storage-buffer-pulled triangle strips into an isolated
+//! 4. Render — draw storage-buffer-pulled triangle strips into an isolated
 //!    accumulation target in the selected view compositing domain, then
 //!    resolve that layer into Myth's linear-HDR scene colour.
 //!
@@ -26,14 +28,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::{CommonSampler, GlobalStateKey, Tracked};
+use crate::core::view::RasterProjectionView;
 use crate::graph::composer::GraphBuilderContext;
 use crate::graph::core::gaussian::{GaussianFrameAsset, GaussianFrameBatchId};
 use crate::graph::core::graph::FrameOwnerId;
 use crate::graph::core::{
-    BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RawBufferBinding,
-    RdgQueueWrites, RenderTargetOps, TextureDesc, TextureNodeId,
+    BufferDesc, BufferNodeId, ClusteredScreenBindings, ExecuteContext, PassNode, PrepareContext,
+    RawBufferBinding, RdgQueueWrites, RenderTargetOps, TextureDesc, TextureNodeId,
+    build_screen_bind_group,
 };
 use crate::graph::extracted::ExtractedScene;
+use crate::graph::frame::ShadowLightInstance;
 use crate::graph::gaussian_render_domain::{
     GaussianGpuPage, GaussianPageRequest, GaussianPhysicalBufferCharge, GaussianPhysicalBufferId,
     GaussianRenderAttempt, GaussianRenderAttemptView, GaussianRenderDomain,
@@ -48,6 +53,7 @@ use crate::graph::gaussian_streaming::{
 use crate::graph::myth_gaussian_streaming::{
     MythGaussianStreamingPolicy, MythGaussianStreamingView, plan_myth_gaussian_stream_lods,
 };
+use crate::graph::passes::shadow::ShadowSnapshot;
 use crate::pipeline::{
     ColorTargetKey, ComputePipelineId, ComputePipelineKey, DepthStencilKey, FullscreenPipelineKey,
     MultisampleKey, PipelineCache, RenderPipelineId, ShaderCompilationOptions, ShaderManager,
@@ -84,7 +90,6 @@ use myth_gaussian::stream::{
     GaussianRegionId, GaussianRegionSelection, GaussianRepresentation, GaussianRepresentationId,
     GaussianStream, GaussianStreamBounds, GaussianStreamSpan,
 };
-use myth_resources::GaussianAssetHandle;
 #[cfg(test)]
 use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAssetSettings, GaussianShTable, GaussianSourceBasis,
@@ -92,12 +97,15 @@ use myth_resources::gaussian_splat::{
 use myth_resources::gaussian_splat::{
     GaussianAppearanceEncoding, GaussianAsset, GaussianCodebookQ16Page, GaussianPackedV1Page,
     GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId,
-    GaussianSourcePageKey, Splat2D,
+    GaussianSourcePageKey, GaussianSurfaceAttributes, Splat2D,
 };
+use myth_resources::{BoundingBox, GaussianAssetHandle};
+use myth_scene::camera::Frustum;
 use myth_scene::{
-    GaussianLodConstraint, GaussianPresentation, GaussianRadialDotShape,
-    GaussianRadialRevealFinish, GaussianRadialRevealMode, GaussianRadialTintBlend, GaussianReveal,
-    NodeHandle, RenderCamera, Scene, SceneHit, SceneHitDomain, SceneHitQuality, SceneHitSource,
+    GaussianLodConstraint, GaussianNativeSurfaceSettings, GaussianPresentation,
+    GaussianRadialDotShape, GaussianRadialRevealFinish, GaussianRadialRevealMode,
+    GaussianRadialTintBlend, GaussianReveal, LightKind, NodeHandle, RenderCamera, Scene, SceneHit,
+    SceneHitDomain, SceneHitQuality, SceneHitSource,
 };
 
 const PREPROCESS_WG_SIZE: u32 = 256;
@@ -137,7 +145,12 @@ const STREAMED_FRUSTUM_MAX_FOOTPRINT_PIXELS: f64 = 1024.0;
 const BATCHED_STATIC_PAGE_ID: GaussianPageId = GaussianPageId::new(u32::MAX);
 const SORT_DISPATCH_INDIRECT_OFFSET: u64 = std::mem::size_of::<[u32; 3]>() as u64;
 const GS_ACCUMULATION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const GS_INTEGRATED_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const GS_SURFACE_ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+const GS_SURFACE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const GS_PICK_ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
+const GPU_GAUSSIAN_NATIVE_MATERIAL_SIZE: u64 =
+    std::mem::size_of::<GpuGaussianNativeMaterial>() as u64;
 const GS_PICK_READBACK_SLOTS: usize = 4;
 static NEXT_GAUSSIAN_PICKER_ID: AtomicU64 = AtomicU64::new(1);
 const GS_PICK_READBACK_BYTES_PER_ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -174,6 +187,73 @@ struct GpuRelightingCompositeSettings {
     relighting: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuGaussianNativeMaterial {
+    pbr: [f32; 4],
+    lighting: [f32; 4],
+    flags: [u32; 4],
+}
+
+impl GpuGaussianNativeMaterial {
+    fn from_settings(settings: GaussianNativeSurfaceSettings) -> Self {
+        let material = settings.material();
+        Self {
+            pbr: [
+                material.roughness(),
+                material.metalness(),
+                material.baked_radiance_strength(),
+                material.direct_strength(),
+            ],
+            lighting: [
+                material.ibl_strength(),
+                material.ambient_strength(),
+                0.0,
+                0.0,
+            ],
+            flags: [u32::from(material.receive_shadows()), 0, 0, 0],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuGaussianNativeDeferredSettings {
+    flags: [u32; 4],
+}
+
+fn gaussian_native_material_capacity(limits: &wgpu::Limits) -> u32 {
+    let binding_bytes = limits
+        .max_buffer_size
+        .min(u64::from(limits.max_storage_buffer_binding_size));
+    u32::try_from(binding_bytes / GPU_GAUSSIAN_NATIVE_MATERIAL_SIZE).unwrap_or(u32::MAX)
+}
+
+/// Assign one dense one-based material slot, or deterministically downgrade an
+/// over-capacity instance to the radiance-only barrier path. Returning `true`
+/// reports that a requested native material was downgraded.
+fn assign_native_material_slot(
+    settings: &mut GaussianNativeSurfaceSettings,
+    material_index: &mut u32,
+    assigned_count: &mut u32,
+    capacity: u32,
+) -> bool {
+    if !settings.is_enabled() {
+        *material_index = 0;
+        return false;
+    }
+    if *assigned_count >= capacity {
+        settings.set_mode(myth_scene::GaussianNativeSurfaceMode::Disabled);
+        *material_index = 0;
+        return true;
+    }
+    *assigned_count = assigned_count
+        .checked_add(1)
+        .expect("Gaussian native material count overflowed u32");
+    *material_index = *assigned_count;
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GaussianRelightingCompositeInput {
     texture: TextureNodeId,
@@ -198,6 +278,46 @@ impl GaussianRelightingCompositeInput {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GaussianNativeLightingInput {
+    shadow_2d: Option<TextureNodeId>,
+    shadow_cube: Option<TextureNodeId>,
+    pmrem: Option<TextureNodeId>,
+    scene_lighting: ClusteredScreenBindings,
+}
+
+impl GaussianNativeLightingInput {
+    pub(crate) const fn new(
+        shadow_2d: Option<TextureNodeId>,
+        shadow_cube: Option<TextureNodeId>,
+        pmrem: Option<TextureNodeId>,
+        scene_lighting: ClusteredScreenBindings,
+    ) -> Self {
+        Self {
+            shadow_2d,
+            shadow_cube,
+            pmrem,
+            scene_lighting,
+        }
+    }
+
+    #[must_use]
+    const fn has_shadows(self) -> bool {
+        self.shadow_2d.is_some() || self.shadow_cube.is_some()
+    }
+
+    #[must_use]
+    const fn has_ibl(self) -> bool {
+        self.pmrem.is_some()
+    }
+
+    #[must_use]
+    const fn has_atmosphere(self) -> bool {
+        self.scene_lighting.atmosphere_transmittance.is_some()
+            && self.scene_lighting.atmosphere_bake_params.is_some()
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuRenderSettings {
@@ -219,6 +339,10 @@ struct GpuRenderSettings {
     reveal_shape: [f32; 4],
     reveal_band_widths: [f32; 4],
     reveal_extra: [f32; 4],
+    native_surface_flags: u32,
+    native_material_index: u32,
+    native_alpha_cutoff: f32,
+    _native_surface_pad: u32,
     model_matrix: [f32; 16],
     model_inv_matrix: [f32; 16],
 }
@@ -265,11 +389,66 @@ struct GpuDrawIndirect {
     base_instance: u32,
 }
 
+/// Minimal Group 0 ABI used by shadow-view Gaussian projection.
+///
+/// This deliberately contains only the five render-state fields consumed by
+/// `gaussian_preprocess.wgsl`. Keeping it independent from the scene-global
+/// bind group lets directional, spot, and cube faces use their exact view
+/// facts without manufacturing a complete lighting state.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuGaussianShadowView {
+    view_matrix: [f32; 16],
+    projection_matrix: [f32; 16],
+    camera_position: [f32; 4],
+    /// Signed projection focal followed by the physical family viewport.
+    focal_viewport: [f32; 4],
+}
+
+const GPU_GAUSSIAN_SHADOW_VIEW_SIZE: u64 = std::mem::size_of::<GpuGaussianShadowView>() as u64;
+
+const GAUSSIAN_SHADOW_BINDING_WGSL: &str = r#"
+struct GaussianShadowRenderState {
+    view_matrix: mat4x4<f32>,
+    projection_matrix: mat4x4<f32>,
+    camera_position: vec3<f32>,
+    _camera_pad: f32,
+    focal: vec2<f32>,
+    viewport: vec2<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_render_state: GaussianShadowRenderState;
+"#;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GaussianPreprocessPipelineKey {
     global_layout_id: u64,
     shader_identity: u64,
     sort_config: GaussianSortConfig,
+    source_kind: GaussianSourceKind,
+    presentation_kind: GaussianPresentationKind,
+    degree_four: bool,
+    native_surface: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianShadowPreprocessPipelineKey {
+    shader_identity: u64,
+    sort_config: GaussianSortConfig,
+    source_kind: GaussianSourceKind,
+    presentation_kind: GaussianPresentationKind,
+    degree_four: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianShadowPreprocessPipeline {
+    key: GaussianShadowPreprocessPipelineKey,
+    pipeline: ComputePipelineId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianShadowPreprocessDemand {
     source_kind: GaussianSourceKind,
     presentation_kind: GaussianPresentationKind,
     degree_four: bool,
@@ -285,6 +464,41 @@ struct GaussianRenderPipelineKey {
     shader_identity: u64,
     depth_format: wgpu::TextureFormat,
     msaa_samples: u32,
+    native_surface: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianSurfacePipelineKey {
+    shader_identity: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GaussianNativeDeferredPipelineKey {
+    global_layout_id: u64,
+    shader_identity: u64,
+    clustered: bool,
+    shadows: bool,
+    ibl: bool,
+    atmosphere: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianNativeDeferredFeatures {
+    clustered: bool,
+    shadows: bool,
+    ibl: bool,
+    atmosphere: bool,
+}
+
+impl From<GaussianNativeLightingInput> for GaussianNativeDeferredFeatures {
+    fn from(lighting: GaussianNativeLightingInput) -> Self {
+        Self {
+            clustered: lighting.scene_lighting.is_complete(),
+            shadows: lighting.has_shadows(),
+            ibl: lighting.has_ibl(),
+            atmosphere: lighting.has_atmosphere(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -755,7 +969,7 @@ fn gaussian_source_kind(page: &GaussianPage) -> GaussianSourceKind {
 #[inline]
 fn dispatch_source_asset<'a>(
     frame_asset: &'a GaussianFrameAsset,
-    plan: &GaussianPageDispatchPlan,
+    plan: &GaussianPhysicalPagePlan,
 ) -> &'a GaussianAsset {
     if frame_asset.mgs.is_some() {
         return frame_asset.mgs_page_asset(plan.mgs_page_index);
@@ -770,7 +984,7 @@ fn dispatch_source_asset<'a>(
 #[inline]
 fn dispatch_source_page<'a>(
     frame_asset: &'a GaussianFrameAsset,
-    plan: &GaussianPageDispatchPlan,
+    plan: &GaussianPhysicalPagePlan,
 ) -> &'a GaussianPage {
     if frame_asset.mgs.is_some() {
         return frame_asset.mgs_page(plan.mgs_page_index);
@@ -899,6 +1113,122 @@ fn myth_streamed_instance_view(
             orthographic_pixels_per_source_unit: orthographic_scale,
         },
     ))
+}
+
+fn myth_streamed_shadow_instance_view(
+    source_to_world: Mat4,
+    raster: RasterProjectionView,
+    attachment_resolution: u32,
+) -> Option<MythGaussianStreamingView> {
+    let determinant = source_to_world.determinant();
+    if !source_to_world.is_finite() || !determinant.is_finite() || determinant.abs() <= 1e-12 {
+        return None;
+    }
+    let world_to_source = source_to_world.inverse();
+    let camera_world = raster.view.inverse();
+    let world_forward = camera_world.transform_vector3(-Vec3::Z).normalize_or_zero();
+    let source_forward = world_to_source
+        .transform_vector3(world_forward)
+        .normalize_or_zero();
+    if source_forward == Vec3::ZERO {
+        return None;
+    }
+
+    let uniform_scale = source_to_world
+        .x_axis
+        .truncate()
+        .length()
+        .max(source_to_world.y_axis.truncate().length())
+        .max(source_to_world.z_axis.truncate().length());
+    let perspective = raster.projection.w_axis.w.abs() <= f32::EPSILON;
+    let (tan_half_horizontal_fov, tan_half_vertical_fov, orthographic_scale) = if perspective {
+        (
+            raster.projection.x_axis.x.abs().recip(),
+            raster.projection.y_axis.y.abs().recip(),
+            None,
+        )
+    } else {
+        (
+            0.414_213_57,
+            0.414_213_57,
+            Some(
+                attachment_resolution.max(1) as f32
+                    * raster.projection.y_axis.y.abs()
+                    * uniform_scale
+                    * 0.5,
+            ),
+        )
+    };
+    if !tan_half_horizontal_fov.is_finite()
+        || !tan_half_vertical_fov.is_finite()
+        || !uniform_scale.is_finite()
+        || tan_half_horizontal_fov <= 0.0
+        || tan_half_vertical_fov <= 0.0
+        || uniform_scale <= 0.0
+    {
+        return None;
+    }
+
+    Some(MythGaussianStreamingView {
+        position: world_to_source.transform_point3(raster.eye),
+        forward: source_forward,
+        tan_half_vertical_fov,
+        tan_half_horizontal_fov,
+        viewport_height: attachment_resolution.max(1),
+        uniform_scale,
+        orthographic_pixels_per_source_unit: orthographic_scale,
+    })
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn streamed_shadow_instance_view(
+    source_to_world: Mat4,
+    raster: RasterProjectionView,
+) -> Option<GaussianStreamingView> {
+    // The legacy SSOG distance policy is perspective-only. Directional
+    // orthographic families are handled by the caller with an authored-finest
+    // conservative selection, while this helper preserves the exact source
+    // transform and projection scale for spot/point families.
+    if raster.projection.w_axis.w.abs() > f32::EPSILON {
+        return None;
+    }
+    let determinant = source_to_world.determinant();
+    if !source_to_world.is_finite() || !determinant.is_finite() || determinant.abs() <= 1e-12 {
+        return None;
+    }
+    let world_to_source = source_to_world.inverse();
+    let camera_world = raster.view.inverse();
+    let world_forward = camera_world.transform_vector3(-Vec3::Z).normalize_or_zero();
+    let source_forward = world_to_source
+        .transform_vector3(world_forward)
+        .normalize_or_zero();
+    if source_forward == Vec3::ZERO {
+        return None;
+    }
+    let tan_half_horizontal_fov = raster.projection.x_axis.x.abs().recip();
+    let tan_half_vertical_fov = raster.projection.y_axis.y.abs().recip();
+    let uniform_scale = source_to_world
+        .x_axis
+        .truncate()
+        .length()
+        .max(source_to_world.y_axis.truncate().length())
+        .max(source_to_world.z_axis.truncate().length());
+    if !tan_half_horizontal_fov.is_finite()
+        || !tan_half_vertical_fov.is_finite()
+        || !uniform_scale.is_finite()
+        || tan_half_horizontal_fov <= 0.0
+        || tan_half_vertical_fov <= 0.0
+        || uniform_scale <= 0.0
+    {
+        return None;
+    }
+    Some(GaussianStreamingView {
+        position: world_to_source.transform_point3(raster.eye),
+        forward: source_forward,
+        tan_half_vertical_fov,
+        tan_half_horizontal_fov,
+        uniform_scale,
+    })
 }
 
 const RADIAL_COVERAGE_MIN_PROJECTIVE_DEPTH: f32 = 0.001;
@@ -1712,6 +2042,72 @@ fn myth_stream_hysteretic_desired(
     }
 }
 
+fn myth_stream_region_quality_rank(
+    stream: &GaussianStream,
+    region: GaussianRegionId,
+    representation: GaussianRepresentationId,
+) -> Option<(u32, usize)> {
+    let region = stream.region(region)?;
+    match region.selection() {
+        GaussianRegionSelection::AlwaysResident {
+            representation: authored,
+        } => {
+            if *authored != representation {
+                return None;
+            }
+            Some((stream.representation(representation)?.level(), 0))
+        }
+        GaussianRegionSelection::Adaptive { representations } => {
+            let authored_slot = representations
+                .iter()
+                .position(|authored| *authored == representation)?;
+            Some((
+                stream.representation(representation)?.level(),
+                authored_slot,
+            ))
+        }
+    }
+}
+
+fn merge_myth_stream_finest_desired(
+    stream: &GaussianStream,
+    reduced: &mut [Option<GaussianRepresentationId>],
+    candidate: &[Option<GaussianRepresentationId>],
+) {
+    assert_eq!(reduced.len(), stream.regions().len());
+    assert_eq!(candidate.len(), reduced.len());
+    for (region_index, (reduced, candidate)) in reduced.iter_mut().zip(candidate).enumerate() {
+        let Some(candidate) = *candidate else {
+            continue;
+        };
+        let region = GaussianRegionId::new(
+            u32::try_from(region_index).expect("MGS Region index exceeds u32"),
+        );
+        let candidate_rank = myth_stream_region_quality_rank(stream, region, candidate)
+            .expect("MGS domain selected a Representation outside its Region");
+        let replace = reduced.is_none_or(|current| {
+            let current_rank = myth_stream_region_quality_rank(stream, region, current)
+                .expect("MGS reduced target escaped its Region");
+            candidate_rank < current_rank
+        });
+        if replace {
+            *reduced = Some(candidate);
+        }
+    }
+}
+
+#[cfg(test)]
+fn reduce_myth_stream_finest_desired<'a>(
+    stream: &GaussianStream,
+    domains: impl IntoIterator<Item = &'a [Option<GaussianRepresentationId>]>,
+) -> Vec<Option<GaussianRepresentationId>> {
+    let mut reduced = vec![None; stream.regions().len()];
+    for domain in domains {
+        merge_myth_stream_finest_desired(stream, &mut reduced, domain);
+    }
+    reduced
+}
+
 fn myth_stream_next_budget_coarsening(
     stream: &GaussianStream,
     region: GaussianRegionId,
@@ -2074,6 +2470,20 @@ fn streamed_frustum_margin_profile(
     viewport: UVec2,
     kernel_size: f32,
 ) -> Option<StreamedFrustumMarginProfile> {
+    streamed_frustum_margin_profile_for_projection(
+        camera.unjittered_projection,
+        viewport,
+        kernel_size,
+        Vec3::from(camera.position),
+    )
+}
+
+fn streamed_frustum_margin_profile_for_projection(
+    projection: Mat4,
+    viewport: UVec2,
+    kernel_size: f32,
+    camera_position: Vec3,
+) -> Option<StreamedFrustumMarginProfile> {
     if !kernel_size.is_finite() || kernel_size < 0.0 || viewport.x == 0 || viewport.y == 0 {
         return None;
     }
@@ -2086,7 +2496,6 @@ fn streamed_frustum_margin_profile(
         STREAMED_FRUSTUM_MAX_FOOTPRINT_PIXELS.min(f64::from(viewport.x.min(viewport.y)));
     let pixel_margin = (2.0 * std::f64::consts::SQRT_2 * variance.sqrt()).min(max_footprint);
 
-    let projection = camera.unjittered_projection;
     let focal_x = f64::from(projection.x_axis.x.abs()) * f64::from(viewport.x) * 0.5;
     let focal_y = f64::from(projection.y_axis.y.abs()) * f64::from(viewport.y) * 0.5;
     let focal = focal_x.min(focal_y);
@@ -2095,7 +2504,7 @@ fn streamed_frustum_margin_profile(
     }
 
     if projection.w_axis.w.abs() <= f32::EPSILON {
-        let camera_position = Vec3::from(camera.position).to_array().map(f64::from);
+        let camera_position = camera_position.to_array().map(f64::from);
         let world_per_distance = pixel_margin / focal;
         (world_per_distance.is_finite() && world_per_distance >= 0.0).then_some(
             StreamedFrustumMarginProfile::Perspective {
@@ -2255,7 +2664,13 @@ fn streamed_evaluation_required(
     camera_up: Vec3,
     frame_epoch: u64,
 ) -> bool {
-    let Some(cache) = state.and_then(|state| state.evaluation.as_ref()) else {
+    let Some(cache) = state
+        .and_then(|state| state.evaluations.get(&StreamedViewDomain::Main))
+        .and_then(|evaluation| match evaluation {
+            StreamedDomainEvaluationCache::Main(cache) => Some(cache),
+            StreamedDomainEvaluationCache::Shadow(_) => None,
+        })
+    else {
         return true;
     };
     if cache.asset_version != asset_version
@@ -3060,12 +3475,11 @@ struct GaussianInstancePlan {
     workset_index: u32,
     asset_index: u32,
     node_handle: NodeHandle,
-    handle: GaussianAssetHandle,
     pick_token: u32,
     num_points: u32,
     active_capacity: u32,
-    page_plan_start: u32,
-    page_plan_count: u32,
+    view_dispatch_start: u32,
+    view_dispatch_count: u32,
     sh_degree: u32,
     mip_splatting: bool,
     kernel_size: f32,
@@ -3074,8 +3488,257 @@ struct GaussianInstancePlan {
     compositing_domain_flag: u32,
     presentation: GaussianPresentationPlan,
     lod_constraint: GaussianLodConstraint,
+    native_surface: GaussianNativeSurfaceSettings,
+    /// One-based renderer/frame-local material-table index. Zero is reserved
+    /// for pixels without a native Gaussian surface.
+    native_material_index: u32,
     source_to_world: [f32; 16],
     node_model_signature: [u32; 16],
+}
+
+/// Camera-independent identity and rendering facts for one visible static
+/// Gaussian instance.
+///
+/// Main-camera and shadow-view plans are derived independently from this
+/// source. In particular, shadow closure never inherits main sampling,
+/// capacity, residency, or camera ordering decisions.
+#[derive(Clone, Copy)]
+struct GaussianInstanceSourcePlan {
+    asset_index: u32,
+    asset_handle: GaussianAssetHandle,
+    asset_version: u32,
+    asset_identity: u64,
+    source_identity: u64,
+    node_handle: NodeHandle,
+    num_points: u32,
+    sh_degree: u32,
+    mip_splatting: bool,
+    kernel_size: f32,
+    scene_extent: f32,
+    appearance_encoding_flag: u32,
+    compositing_domain_flag: u32,
+    presentation: GaussianPresentationPlan,
+    lod_constraint: GaussianLodConstraint,
+    native_surface: GaussianNativeSurfaceSettings,
+    cast_shadows: bool,
+    shadow_bounds: Option<BoundingBox>,
+    source_to_world: [f32; 16],
+    node_model_signature: [u32; 16],
+}
+
+impl GaussianInstanceSourcePlan {
+    fn validate_frame_asset(self, frame_asset: &GaussianFrameAsset) {
+        assert_eq!(frame_asset.handle, self.asset_handle);
+        assert_eq!(frame_asset.version, self.asset_version);
+        assert_eq!(frame_asset.identity, self.asset_identity);
+        assert_eq!(frame_asset.residency_identity(), self.source_identity);
+    }
+
+    fn main_instance_plan(self) -> GaussianInstancePlan {
+        GaussianInstancePlan {
+            workset_index: 0,
+            asset_index: self.asset_index,
+            node_handle: self.node_handle,
+            pick_token: 0,
+            num_points: self.num_points,
+            active_capacity: 0,
+            view_dispatch_start: 0,
+            view_dispatch_count: 0,
+            sh_degree: self.sh_degree,
+            mip_splatting: self.mip_splatting,
+            kernel_size: self.kernel_size,
+            scene_extent: self.scene_extent,
+            appearance_encoding_flag: self.appearance_encoding_flag,
+            compositing_domain_flag: self.compositing_domain_flag,
+            presentation: self.presentation,
+            lod_constraint: self.lod_constraint,
+            native_surface: self.native_surface,
+            native_material_index: 0,
+            source_to_world: self.source_to_world,
+            node_model_signature: self.node_model_signature,
+        }
+    }
+
+    fn shadow_instance_plan(self, workset_index: u32) -> GaussianInstancePlan {
+        let mut plan = self.main_instance_plan();
+        plan.workset_index = workset_index;
+        plan.active_capacity = self.num_points;
+        let alpha_cutoff = self.native_surface.alpha_cutoff();
+        plan.native_surface = GaussianNativeSurfaceSettings::max_density_plane();
+        plan.native_surface
+            .set_alpha_cutoff(alpha_cutoff)
+            .expect("validated Gaussian shadow alpha cutoff became invalid");
+        plan
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GaussianShadowFamilyKey {
+    Directional(u64),
+    Spot(u64),
+    Point(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GaussianShadowTarget {
+    D2,
+    Cube,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianShadowFamilyPlan {
+    key: GaussianShadowFamilyKey,
+    target: GaussianShadowTarget,
+    attachment_resolution: u32,
+    view_start: u32,
+    view_count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianShadowProjectionViewPlan {
+    family_index: u32,
+    family_key: GaussianShadowFamilyKey,
+    target: GaussianShadowTarget,
+    view_layer_index: u32,
+    texture_layer_index: u32,
+    raster_projection: RasterProjectionView,
+    frustum: Frustum,
+    attachment_resolution: u32,
+    workset_index: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianShadowViewWorksetPlan {
+    projection_view_index: u32,
+    workset: GaussianViewWorksetPlan,
+}
+
+/// CPU planning evidence for the portable shadow-view projection stage.
+///
+/// These counters are intentionally separate from `GaussianWorksetStats` so
+/// adding shadow faces can never alter the public main-camera telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GaussianShadowWorksetStats {
+    pub(crate) family_count: u32,
+    pub(crate) view_count: u32,
+    pub(crate) workset_count: u32,
+    pub(crate) candidate_splats: u64,
+    pub(crate) projected_splats: u64,
+    pub(crate) capacity_rejected_views: u32,
+}
+
+fn gaussian_shadow_projection_plan(
+    scene: &ExtractedScene,
+    snapshot: Option<ShadowSnapshot<'_>>,
+) -> (
+    Vec<GaussianShadowFamilyPlan>,
+    Vec<GaussianShadowProjectionViewPlan>,
+) {
+    struct PendingFamily {
+        key: GaussianShadowFamilyKey,
+        target: GaussianShadowTarget,
+        attachment_resolution: u32,
+        views: Vec<(ShadowLightInstance, RasterProjectionView)>,
+    }
+
+    let Some(snapshot) = snapshot else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut families = Vec::<PendingFamily>::new();
+    let mut family_indices = FxHashMap::<GaussianShadowFamilyKey, usize>::default();
+    let d2 = snapshot.d2_lights.iter().copied().map(|view| {
+        (
+            view,
+            GaussianShadowTarget::D2,
+            snapshot.shadow_2d_resolution.max(1),
+        )
+    });
+    let cube = snapshot.cube_lights.iter().copied().map(|view| {
+        (
+            view,
+            GaussianShadowTarget::Cube,
+            snapshot.shadow_cube_resolution.max(1),
+        )
+    });
+    for (view, target, attachment_resolution) in d2.chain(cube) {
+        let Some(raster) = view
+            .raster_projection
+            .filter(|projection| projection.standard_z)
+        else {
+            // External combined-VP views cannot supply the exact covariance
+            // projection contract. Fail closed instead of casting through a
+            // main-camera or reverse-Z approximation.
+            continue;
+        };
+        let Some(light) = scene.lights.get(view.light_buffer_index) else {
+            continue;
+        };
+        if light.id != view.light_id || !light.cast_shadows {
+            continue;
+        }
+        let (key, expected_target) = match light.kind {
+            LightKind::Directional(_) => (
+                GaussianShadowFamilyKey::Directional(light.id),
+                GaussianShadowTarget::D2,
+            ),
+            LightKind::Spot(_) => (
+                GaussianShadowFamilyKey::Spot(light.id),
+                GaussianShadowTarget::D2,
+            ),
+            LightKind::Point(_) => (
+                GaussianShadowFamilyKey::Point(light.id),
+                GaussianShadowTarget::Cube,
+            ),
+        };
+        if target != expected_target || view.is_point != (target == GaussianShadowTarget::Cube) {
+            continue;
+        }
+        let family_index = *family_indices.entry(key).or_insert_with(|| {
+            let index = families.len();
+            families.push(PendingFamily {
+                key,
+                target,
+                attachment_resolution,
+                views: Vec::new(),
+            });
+            index
+        });
+        let family = &mut families[family_index];
+        debug_assert_eq!(family.target, target);
+        debug_assert_eq!(family.attachment_resolution, attachment_resolution);
+        family.views.push((view, raster));
+    }
+
+    let mut family_plans = Vec::with_capacity(families.len());
+    let mut view_plans = Vec::new();
+    for (family_index, family) in families.into_iter().enumerate() {
+        let view_start = u32::try_from(view_plans.len())
+            .expect("Gaussian shadow projection view count exceeds u32");
+        for (view, raster_projection) in family.views {
+            view_plans.push(GaussianShadowProjectionViewPlan {
+                family_index: u32::try_from(family_index)
+                    .expect("Gaussian shadow family count exceeds u32"),
+                family_key: family.key,
+                target: family.target,
+                view_layer_index: view.view_layer_index,
+                texture_layer_index: view.texture_layer_index,
+                raster_projection,
+                frustum: view.frustum,
+                attachment_resolution: family.attachment_resolution,
+                workset_index: None,
+            });
+        }
+        family_plans.push(GaussianShadowFamilyPlan {
+            key: family.key,
+            target: family.target,
+            attachment_resolution: family.attachment_resolution,
+            view_start,
+            view_count: u32::try_from(view_plans.len())
+                .expect("Gaussian shadow projection view count exceeds u32")
+                - view_start,
+        });
+    }
+    (family_plans, view_plans)
 }
 
 /// One camera-dependent projected-splat domain.
@@ -3096,12 +3759,8 @@ struct GaussianViewWorksetPlan {
     sort_layout: SortBufferLayout,
 }
 
-#[derive(Clone, Copy)]
-struct GaussianPageDispatchPlan {
-    /// Keep the complete visible MGS active closure even at zero draw quota.
-    /// This frame-local marker does not retain off-screen representations.
-    retain_active_closure: bool,
-    instance_plan_index: u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianPhysicalPagePlan {
     asset_index: u32,
     /// Frame-owner lookup. This is deliberately distinct from residency key.
     frame_page_index: u32,
@@ -3117,6 +3776,21 @@ struct GaussianPageDispatchPlan {
     source_kind: GaussianSourceKind,
     /// Full physical page size used to validate/reuse its resident GPU buffer.
     point_count: u32,
+}
+
+/// One view-local projection of a resident physical Gaussian page.
+///
+/// Multiple camera or shadow views may reference the same
+/// [`GaussianPhysicalPagePlan`]. All selection, sampling, and presentation
+/// evidence fields remain view-local so adding a view can never change another
+/// view's dispatch contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianPageViewDispatchPlan {
+    /// Keep this view's complete visible MGS active closure at zero draw quota.
+    /// Physical union deduplication must not discard that residency touch.
+    retain_active_closure: bool,
+    physical_page_index: u32,
+    instance_plan_index: u32,
     /// Page-local interval consumed by this dispatch. A zero count is a pure
     /// residency prefetch and is never executed.
     source_start: u32,
@@ -3148,6 +3822,401 @@ struct GaussianPageDispatchPlan {
     streaming_region_index: u32,
 }
 
+/// Stable first-seen union of physical pages plus the view-local dispatches
+/// that reference them.
+///
+/// The physical key intentionally uses the dense frame asset index and the
+/// source-owned residency key. Frame-owner lookup indices are validated as
+/// immutable metadata of that key, rather than participating in identity.
+#[derive(Default)]
+struct GaussianPagePlanUnion {
+    physical_pages: Vec<GaussianPhysicalPagePlan>,
+    physical_indices: FxHashMap<(u32, GaussianSourcePageKey), u32>,
+    view_dispatches: Vec<GaussianPageViewDispatchPlan>,
+}
+
+impl GaussianPagePlanUnion {
+    fn push(
+        &mut self,
+        physical: GaussianPhysicalPagePlan,
+        mut dispatch: GaussianPageViewDispatchPlan,
+    ) -> usize {
+        let key = (physical.asset_index, physical.source_page_key);
+        let physical_page_index = if let Some(&index) = self.physical_indices.get(&key) {
+            let existing = self.physical_pages[index as usize];
+            // Streamed frame-owner locators may differ while resolving the
+            // same manifest-stable residency key. The first locator becomes
+            // canonical for this frame; only GPU-payload invariants must agree.
+            assert_eq!(existing.batched, physical.batched);
+            assert_eq!(existing.source_kind, physical.source_kind);
+            assert_eq!(existing.point_count, physical.point_count);
+            index
+        } else {
+            let index = u32::try_from(self.physical_pages.len())
+                .expect("Gaussian physical page count exceeds u32");
+            self.physical_pages.push(physical);
+            self.physical_indices.insert(key, index);
+            index
+        };
+        dispatch.physical_page_index = physical_page_index;
+        let dispatch_index = self.view_dispatches.len();
+        self.view_dispatches.push(dispatch);
+        dispatch_index
+    }
+
+    fn into_parts(
+        self,
+    ) -> (
+        Vec<GaussianPhysicalPagePlan>,
+        Vec<GaussianPageViewDispatchPlan>,
+    ) {
+        (self.physical_pages, self.view_dispatches)
+    }
+}
+
+fn gaussian_frame_asset_is_static(asset: &GaussianFrameAsset) -> bool {
+    asset.mgs.is_none() && {
+        #[cfg(feature = "3dgs-sog")]
+        {
+            asset.stream.is_none()
+        }
+        #[cfg(not(feature = "3dgs-sog"))]
+        {
+            true
+        }
+    }
+}
+
+fn for_each_gaussian_static_source_page(
+    source: GaussianInstanceSourcePlan,
+    frame_asset: &GaussianFrameAsset,
+    mut visit: impl FnMut(GaussianPhysicalPagePlan, u64),
+) {
+    source.validate_frame_asset(frame_asset);
+    assert!(gaussian_frame_asset_is_static(frame_asset));
+    if frame_asset.batched {
+        visit(
+            GaussianPhysicalPagePlan {
+                asset_index: source.asset_index,
+                frame_page_index: 0,
+                mgs_page_index: 0,
+                #[cfg(feature = "3dgs-sog")]
+                stream_payload_index: 0,
+                source_page_key: BATCHED_STATIC_PAGE_ID.into(),
+                batched: true,
+                source_kind: GaussianSourceKind::MythPackedV1,
+                point_count: source.num_points,
+            },
+            0,
+        );
+        return;
+    }
+    for (page_index, page) in frame_asset.asset.pages().iter().enumerate() {
+        visit(
+            GaussianPhysicalPagePlan {
+                asset_index: source.asset_index,
+                frame_page_index: u32::try_from(page_index)
+                    .expect("Gaussian page index exceeds u32"),
+                mgs_page_index: 0,
+                #[cfg(feature = "3dgs-sog")]
+                stream_payload_index: 0,
+                source_page_key: page.id().into(),
+                batched: false,
+                source_kind: gaussian_source_kind(page),
+                point_count: u32::try_from(page.point_count())
+                    .expect("Gaussian static page point count exceeds u32"),
+            },
+            page.point_offset(),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_static_gaussian_shadow_worksets(
+    device: &wgpu::Device,
+    sort_config: GaussianSortConfig,
+    shadow_capacity: u32,
+    frame_assets: &[GaussianFrameAsset],
+    static_sources: &[GaussianInstanceSourcePlan],
+    mgs_sources: &[MythStreamShadowSourcePlan],
+    #[cfg(feature = "3dgs-sog")] ssog_sources: &[StreamedSogShadowSourcePlan],
+    page_plans: &mut GaussianPagePlanUnion,
+    shadow_families: &[GaussianShadowFamilyPlan],
+    shadow_views: &mut [GaussianShadowProjectionViewPlan],
+    main_view_dispatch_count: u32,
+) -> (
+    Vec<GaussianShadowViewWorksetPlan>,
+    Vec<GaussianInstancePlan>,
+    GaussianShadowWorksetStats,
+) {
+    let mut worksets = Vec::new();
+    let mut instances = Vec::new();
+    let mut stats = GaussianShadowWorksetStats::default();
+    let mut active_families = FxHashSet::default();
+
+    for (projection_view_index, view) in shadow_views.iter_mut().enumerate() {
+        let static_eligible = static_sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| {
+                source.cast_shadows
+                    && gaussian_frame_asset_is_static(&frame_assets[source.asset_index as usize])
+                    // Position-only asset bounds do not conservatively include
+                    // every projected covariance footprint. Keep source cull
+                    // fail-conservative until cooked support bounds exist;
+                    // preprocess performs the exact per-splat rejection.
+                    && source.shadow_bounds.is_some()
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let projection_view_index = u32::try_from(projection_view_index)
+            .expect("Gaussian shadow projection view count exceeds u32");
+        let mgs_eligible = mgs_sources
+            .iter()
+            .enumerate()
+            .filter_map(|(source_index, source)| {
+                source
+                    .view(projection_view_index)
+                    .map(|view| (source_index, view.num_points))
+            })
+            .collect::<Vec<_>>();
+        #[cfg(feature = "3dgs-sog")]
+        let ssog_eligible = ssog_sources
+            .iter()
+            .enumerate()
+            .filter_map(|(source_index, source)| {
+                source
+                    .view(projection_view_index)
+                    .map(|view| (source_index, view.num_points))
+            })
+            .collect::<Vec<_>>();
+        let static_candidate_count = static_eligible.iter().fold(0_u64, |total, &index| {
+            total.saturating_add(u64::from(static_sources[index].num_points))
+        });
+        let candidate_count = mgs_eligible
+            .iter()
+            .fold(static_candidate_count, |total, (_, num_points)| {
+                total.saturating_add(u64::from(*num_points))
+            });
+        #[cfg(feature = "3dgs-sog")]
+        let candidate_count = ssog_eligible
+            .iter()
+            .fold(candidate_count, |total, (_, num_points)| {
+                total.saturating_add(u64::from(*num_points))
+            });
+        if candidate_count == 0 {
+            continue;
+        }
+        stats.candidate_splats = stats.candidate_splats.saturating_add(candidate_count);
+        if candidate_count > u64::from(shadow_capacity) {
+            // Never silently sample a caster closure: partial source
+            // populations create temporally unstable holes. Static shadow
+            // capacity is the device's independent legal workset ceiling,
+            // not the configured main-camera workset budget.
+            stats.capacity_rejected_views = stats.capacity_rejected_views.saturating_add(1);
+            continue;
+        }
+
+        let workset_index =
+            u32::try_from(worksets.len()).expect("Gaussian shadow workset count exceeds u32");
+        let instance_plan_start = u32::try_from(instances.len())
+            .expect("Gaussian shadow instance plan count exceeds u32");
+        for source_index in static_eligible {
+            let source = static_sources[source_index];
+            let frame_asset = &frame_assets[source.asset_index as usize];
+            source.validate_frame_asset(frame_asset);
+            assert_eq!(
+                u32::try_from(frame_asset.asset.num_points())
+                    .expect("Gaussian static source point count exceeds u32"),
+                source.num_points
+            );
+            let shadow_instance_index = u32::try_from(instances.len())
+                .expect("Gaussian shadow instance plan count exceeds u32");
+            let shadow_dispatch_start = u32::try_from(page_plans.view_dispatches.len())
+                .expect("Gaussian view dispatch count exceeds u32")
+                .checked_sub(main_view_dispatch_count)
+                .expect("Gaussian shadow dispatch preceded main dispatch prefix");
+            for_each_gaussian_static_source_page(source, frame_asset, |physical, source_offset| {
+                let point_count = physical.point_count;
+                page_plans.push(
+                    physical,
+                    GaussianPageViewDispatchPlan {
+                        retain_active_closure: false,
+                        physical_page_index: u32::MAX,
+                        instance_plan_index: shadow_instance_index,
+                        source_start: 0,
+                        source_count: point_count,
+                        selection_offset: source_offset,
+                        reference_offset: source_offset,
+                        reference_count: u64::from(point_count),
+                        reference_source_offset: 0,
+                        reference_source_count: u64::from(point_count),
+                        sampling_stride: 0,
+                        selected_count: point_count,
+                        streaming_region_index: u32::MAX,
+                    },
+                );
+            });
+            let mut shadow_plan = source.shadow_instance_plan(workset_index);
+            shadow_plan.view_dispatch_start = shadow_dispatch_start;
+            shadow_plan.view_dispatch_count = u32::try_from(page_plans.view_dispatches.len())
+                .expect("Gaussian view dispatch count exceeds u32")
+                .checked_sub(main_view_dispatch_count)
+                .and_then(|end| end.checked_sub(shadow_dispatch_start))
+                .expect("Gaussian shadow dispatch range underflowed");
+            instances.push(shadow_plan);
+        }
+        for (source_index, num_points) in mgs_eligible {
+            let source = &mgs_sources[source_index];
+            let source_view = source
+                .view(projection_view_index)
+                .expect("eligible MGS shadow source view vanished");
+            debug_assert_eq!(source_view.num_points, num_points);
+            let frame_asset = &frame_assets[source.asset_index as usize];
+            assert!(frame_asset.mgs.is_some());
+            let shadow_instance_index = u32::try_from(instances.len())
+                .expect("Gaussian shadow instance plan count exceeds u32");
+            let shadow_dispatch_start = u32::try_from(page_plans.view_dispatches.len())
+                .expect("Gaussian view dispatch count exceeds u32")
+                .checked_sub(main_view_dispatch_count)
+                .expect("Gaussian shadow dispatch preceded main dispatch prefix");
+            for page in &source_view.pages {
+                page_plans.push(
+                    GaussianPhysicalPagePlan {
+                        asset_index: source.asset_index,
+                        frame_page_index: 0,
+                        mgs_page_index: page.page_index,
+                        #[cfg(feature = "3dgs-sog")]
+                        stream_payload_index: 0,
+                        source_page_key: page.source_page_key,
+                        batched: false,
+                        source_kind: page.source_kind,
+                        point_count: page.point_count,
+                    },
+                    GaussianPageViewDispatchPlan {
+                        retain_active_closure: page.source_count != 0,
+                        physical_page_index: u32::MAX,
+                        instance_plan_index: shadow_instance_index,
+                        source_start: page.source_start,
+                        source_count: page.source_count,
+                        selection_offset: page.reference_offset,
+                        reference_offset: page.reference_offset,
+                        reference_count: page.reference_count,
+                        reference_source_offset: page.representation_offset,
+                        reference_source_count: page.representation_count,
+                        sampling_stride: 0,
+                        selected_count: page.source_count,
+                        streaming_region_index: u32::MAX,
+                    },
+                );
+            }
+            let mut shadow_plan = source.instance_plan(frame_asset, workset_index, num_points);
+            shadow_plan.view_dispatch_start = shadow_dispatch_start;
+            shadow_plan.view_dispatch_count = u32::try_from(page_plans.view_dispatches.len())
+                .expect("Gaussian view dispatch count exceeds u32")
+                .checked_sub(main_view_dispatch_count)
+                .and_then(|end| end.checked_sub(shadow_dispatch_start))
+                .expect("Gaussian shadow dispatch range underflowed");
+            instances.push(shadow_plan);
+        }
+        #[cfg(feature = "3dgs-sog")]
+        for (source_index, num_points) in ssog_eligible {
+            let source = &ssog_sources[source_index];
+            let source_view = source
+                .view(projection_view_index)
+                .expect("eligible SSOG shadow source view vanished");
+            debug_assert_eq!(source_view.num_points, num_points);
+            let frame_asset = &frame_assets[source.asset_index as usize];
+            assert!(frame_asset.stream.is_some());
+            let shadow_instance_index = u32::try_from(instances.len())
+                .expect("Gaussian shadow instance plan count exceeds u32");
+            let shadow_dispatch_start = u32::try_from(page_plans.view_dispatches.len())
+                .expect("Gaussian view dispatch count exceeds u32")
+                .checked_sub(main_view_dispatch_count)
+                .expect("Gaussian shadow dispatch preceded main dispatch prefix");
+            let mut selection_offset = 0_u64;
+            for page in &source_view.pages {
+                page_plans.push(
+                    GaussianPhysicalPagePlan {
+                        asset_index: source.asset_index,
+                        frame_page_index: page.page_index,
+                        mgs_page_index: 0,
+                        stream_payload_index: page.payload_index,
+                        source_page_key: page.source_page_key,
+                        batched: false,
+                        source_kind: page.source_kind,
+                        point_count: page.point_count,
+                    },
+                    GaussianPageViewDispatchPlan {
+                        retain_active_closure: false,
+                        physical_page_index: u32::MAX,
+                        instance_plan_index: shadow_instance_index,
+                        source_start: page.source_start,
+                        source_count: page.source_count,
+                        selection_offset,
+                        reference_offset: selection_offset,
+                        reference_count: u64::from(page.source_count),
+                        reference_source_offset: 0,
+                        reference_source_count: u64::from(page.source_count),
+                        sampling_stride: 0,
+                        selected_count: page.source_count,
+                        streaming_region_index: u32::MAX,
+                    },
+                );
+                selection_offset = selection_offset
+                    .checked_add(u64::from(page.source_count))
+                    .expect("SSOG shadow selection offset overflowed u64");
+            }
+            debug_assert_eq!(selection_offset, u64::from(num_points));
+            let mut shadow_plan = source.instance_plan(frame_asset, workset_index, num_points);
+            shadow_plan.view_dispatch_start = shadow_dispatch_start;
+            shadow_plan.view_dispatch_count = u32::try_from(page_plans.view_dispatches.len())
+                .expect("Gaussian view dispatch count exceeds u32")
+                .checked_sub(main_view_dispatch_count)
+                .and_then(|end| end.checked_sub(shadow_dispatch_start))
+                .expect("Gaussian shadow dispatch range underflowed");
+            instances.push(shadow_plan);
+        }
+        let active_capacity =
+            u32::try_from(candidate_count).expect("Gaussian shadow view population exceeds u32");
+        let sort_layout = sort_config.buffer_layout(active_capacity as usize);
+        validate_sort_layout(device, sort_layout);
+        let workset = GaussianViewWorksetPlan {
+            reference_count: candidate_count,
+            candidate_count,
+            device_capacity: shadow_capacity,
+            preserve_capacity: active_capacity,
+            active_capacity,
+            instance_plan_start,
+            instance_plan_count: u32::try_from(instances.len())
+                .expect("Gaussian shadow instance plan count exceeds u32")
+                - instance_plan_start,
+            sort_layout,
+        };
+        view.workset_index = Some(workset_index);
+        worksets.push(GaussianShadowViewWorksetPlan {
+            projection_view_index,
+            workset,
+        });
+        active_families.insert(view.family_index);
+        stats.projected_splats = stats.projected_splats.saturating_add(candidate_count);
+    }
+
+    stats.family_count = u32::try_from(active_families.len())
+        .expect("Gaussian active shadow family count exceeds u32");
+    stats.view_count = u32::try_from(
+        shadow_views
+            .iter()
+            .filter(|view| view.workset_index.is_some())
+            .count(),
+    )
+    .expect("Gaussian active shadow view count exceeds u32");
+    stats.workset_count =
+        u32::try_from(worksets.len()).expect("Gaussian shadow workset count exceeds u32");
+    debug_assert!(shadow_families.len() >= active_families.len());
+    (worksets, instances, stats)
+}
+
 #[cfg(feature = "3dgs-sog")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct StreamedGaussianInstanceKey {
@@ -3170,8 +4239,25 @@ struct StreamedLeafState {
 struct StreamedGaussianInstanceState {
     leaves: Vec<StreamedLeafState>,
     last_seen_epoch: u64,
-    evaluation: Option<StreamedEvaluationCache>,
+    evaluations: FxHashMap<StreamedViewDomain, StreamedDomainEvaluationCache>,
     physical_plan: Option<CachedStreamedPhysicalPlan>,
+}
+
+/// Camera-dependent SSOG evaluation history. Domains never participate in
+/// logical leaf ownership: the main camera and every complete shadow-light
+/// family reduce into the one [`StreamedGaussianInstanceKey`] owner before an
+/// active/target transition is changed.
+#[cfg(feature = "3dgs-sog")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum StreamedViewDomain {
+    Main,
+    Shadow(GaussianShadowFamilyKey),
+}
+
+#[cfg(feature = "3dgs-sog")]
+enum StreamedDomainEvaluationCache {
+    Main(StreamedEvaluationCache),
+    Shadow(StreamedShadowFamilyEvaluationCache),
 }
 
 #[cfg(feature = "3dgs-sog")]
@@ -3199,6 +4285,72 @@ struct StreamedEvaluationCache {
     kernel_size_bits: u32,
     policy: GaussianStreamingPolicy,
     leaves: Vec<CachedStreamedLeafSelection>,
+}
+
+#[cfg(feature = "3dgs-sog")]
+#[derive(Debug)]
+struct StreamedShadowFamilyEvaluationCache {
+    frame_epoch: u64,
+    asset_version: u32,
+    model_signature: [u32; 16],
+    lod_constraint: GaussianLodConstraint,
+    presentation_bounds_signature: [u32; 6],
+    kernel_size_bits: u32,
+    view_signature: u64,
+    views: Vec<CachedStreamedShadowView>,
+    policy: GaussianStreamingPolicy,
+    leaves: Vec<CachedStreamedLeafSelection>,
+}
+
+#[cfg(feature = "3dgs-sog")]
+#[derive(Clone, Copy, Debug)]
+struct CachedStreamedShadowView {
+    eye: Vec3,
+    forward: Vec3,
+    up: Vec3,
+    projection_scale: Vec2,
+    orthographic: bool,
+}
+
+#[cfg(feature = "3dgs-sog")]
+struct StreamedShadowFamilyEvaluation {
+    key: GaussianShadowFamilyKey,
+    leaves: Vec<CachedStreamedLeafSelection>,
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn reduce_streamed_sog_owner_desired(
+    main: &[CachedStreamedLeafSelection],
+    shadow_families: &[StreamedShadowFamilyEvaluation],
+) -> (Vec<Option<StreamedSogRangeId>>, Vec<f32>) {
+    let mut desired = main
+        .iter()
+        .map(|selection| selection.visible.then_some(selection.desired).flatten())
+        .collect::<Vec<_>>();
+    let mut world_distance = main
+        .iter()
+        .map(|selection| {
+            selection
+                .visible
+                .then_some(selection.world_distance)
+                .unwrap_or(f32::INFINITY)
+        })
+        .collect::<Vec<_>>();
+    for family in shadow_families {
+        assert_eq!(family.leaves.len(), desired.len());
+        for (leaf_index, family_leaf) in family.leaves.iter().enumerate() {
+            let Some(family_desired) = family_leaf.desired else {
+                continue;
+            };
+            world_distance[leaf_index] = world_distance[leaf_index].min(family_leaf.world_distance);
+            if desired[leaf_index]
+                .is_none_or(|current| family_desired.lod_level() < current.lod_level())
+            {
+                desired[leaf_index] = Some(family_desired);
+            }
+        }
+    }
+    (desired, world_distance)
 }
 
 #[cfg(feature = "3dgs-sog")]
@@ -3322,6 +4474,9 @@ struct PendingStreamedInstance {
     presentation: GaussianPresentationPlan,
     presentation_bounds: GaussianStreamingPresentationBounds,
     lod_constraint: GaussianLodConstraint,
+    native_surface: GaussianNativeSurfaceSettings,
+    cast_shadows: bool,
+    shadow_bounds: Option<BoundingBox>,
     view: GaussianStreamingView,
     viewport: UVec2,
     kernel_size: f32,
@@ -3375,6 +4530,9 @@ struct StreamedPagePlanBuilder {
 }
 
 struct OrderedGaussianPlan {
+    /// Present only for the camera-independent static domain. Streamed plans
+    /// retain their existing view-specific page selections.
+    static_source: Option<GaussianInstanceSourcePlan>,
     plan: GaussianInstancePlan,
     /// Post-LOD desired population before source-level visibility rejection.
     reference_count: u64,
@@ -3407,6 +4565,135 @@ struct MythStreamedPagePlan {
     /// Submission telemetry owner. Residency-only target touches use
     /// `u32::MAX` because they never establish draw evidence.
     streaming_region_index: u32,
+}
+
+struct MythStreamShadowSourceViewPlan {
+    projection_view_index: u32,
+    pages: Vec<MythStreamedPagePlan>,
+    num_points: u32,
+}
+
+struct MythStreamShadowSourcePlan {
+    asset_index: u32,
+    node_handle: NodeHandle,
+    presentation: GaussianPresentationPlan,
+    lod_constraint: GaussianLodConstraint,
+    native_surface: GaussianNativeSurfaceSettings,
+    compositing_domain_flag: u32,
+    source_to_world: [f32; 16],
+    node_model_signature: [u32; 16],
+    views: Vec<MythStreamShadowSourceViewPlan>,
+}
+
+impl MythStreamShadowSourcePlan {
+    fn view(&self, projection_view_index: u32) -> Option<&MythStreamShadowSourceViewPlan> {
+        self.views
+            .binary_search_by_key(&projection_view_index, |view| view.projection_view_index)
+            .ok()
+            .map(|index| &self.views[index])
+    }
+
+    fn instance_plan(
+        &self,
+        frame_asset: &GaussianFrameAsset,
+        workset_index: u32,
+        num_points: u32,
+    ) -> GaussianInstancePlan {
+        let metadata = &frame_asset.asset;
+        let settings = metadata.settings();
+        let mut native_surface = GaussianNativeSurfaceSettings::max_density_plane();
+        native_surface
+            .set_alpha_cutoff(self.native_surface.alpha_cutoff())
+            .expect("validated MGS shadow alpha cutoff became invalid");
+        GaussianInstancePlan {
+            workset_index,
+            asset_index: self.asset_index,
+            node_handle: self.node_handle,
+            pick_token: 0,
+            num_points,
+            active_capacity: num_points,
+            view_dispatch_start: 0,
+            view_dispatch_count: 0,
+            sh_degree: metadata.sh_degree(),
+            mip_splatting: settings.mip_splatting,
+            kernel_size: settings.kernel_size,
+            scene_extent: metadata.scene_extent().max(1e-5),
+            appearance_encoding_flag: appearance_encoding_flag(settings.appearance_encoding),
+            compositing_domain_flag: self.compositing_domain_flag,
+            presentation: self.presentation,
+            lod_constraint: self.lod_constraint,
+            native_surface,
+            native_material_index: 0,
+            source_to_world: self.source_to_world,
+            node_model_signature: self.node_model_signature,
+        }
+    }
+}
+
+#[cfg(feature = "3dgs-sog")]
+struct StreamedSogShadowSourceViewPlan {
+    projection_view_index: u32,
+    pages: Vec<StreamedPagePlan>,
+    num_points: u32,
+}
+
+#[cfg(feature = "3dgs-sog")]
+struct StreamedSogShadowSourcePlan {
+    asset_index: u32,
+    node_handle: NodeHandle,
+    presentation: GaussianPresentationPlan,
+    lod_constraint: GaussianLodConstraint,
+    native_surface: GaussianNativeSurfaceSettings,
+    compositing_domain_flag: u32,
+    source_to_world: [f32; 16],
+    node_model_signature: [u32; 16],
+    views: Vec<StreamedSogShadowSourceViewPlan>,
+}
+
+#[cfg(feature = "3dgs-sog")]
+impl StreamedSogShadowSourcePlan {
+    fn view(&self, projection_view_index: u32) -> Option<&StreamedSogShadowSourceViewPlan> {
+        self.views
+            .binary_search_by_key(&projection_view_index, |view| view.projection_view_index)
+            .ok()
+            .map(|index| &self.views[index])
+    }
+
+    fn instance_plan(
+        &self,
+        frame_asset: &GaussianFrameAsset,
+        workset_index: u32,
+        num_points: u32,
+    ) -> GaussianInstancePlan {
+        let metadata = &frame_asset.asset;
+        let settings = metadata.settings();
+        let mut native_surface = GaussianNativeSurfaceSettings::max_density_plane();
+        native_surface
+            .set_alpha_cutoff(self.native_surface.alpha_cutoff())
+            .expect("validated SSOG shadow alpha cutoff became invalid");
+        GaussianInstancePlan {
+            workset_index,
+            asset_index: self.asset_index,
+            node_handle: self.node_handle,
+            pick_token: 0,
+            num_points,
+            active_capacity: num_points,
+            view_dispatch_start: 0,
+            view_dispatch_count: 0,
+            sh_degree: metadata.sh_degree(),
+            mip_splatting: settings.mip_splatting,
+            kernel_size: settings.kernel_size,
+            scene_extent: metadata.scene_extent().max(1e-5),
+            appearance_encoding_flag: appearance_encoding_flag(settings.appearance_encoding),
+            compositing_domain_flag: self.compositing_domain_flag,
+            presentation: self.presentation,
+            lod_constraint: self.lod_constraint,
+            native_surface,
+            native_material_index: 0,
+            source_to_world: self.source_to_world,
+            node_model_signature: self.node_model_signature,
+        }
+    }
 }
 
 fn stable_reference_instance_offsets(instances: &[(NodeHandle, u64)]) -> Vec<u64> {
@@ -3456,10 +4743,6 @@ struct MythStreamedLogicalRepresentation {
 struct MythStreamedLogicalRegionState {
     active: Option<MythStreamedLogicalRepresentation>,
     target: Option<MythStreamedLogicalRepresentation>,
-    /// Last pre-budget camera+hysteresis choice for this view/instance Region.
-    /// This is planner history only; it neither owns a demand lease nor implies
-    /// that the Representation was selected by the scene budget or presented.
-    last_temporal_desired: Option<GaussianRepresentationId>,
     /// Extract/planner-owned epoch of the latest visible active or planned
     /// Representation. Unlike presentation evidence, this also covers a cold
     /// target that is still decoding or uploading.
@@ -3469,6 +4752,22 @@ struct MythStreamedLogicalRegionState {
     /// the steady MGS commit path.
     first_draw_submitted_frame: Option<u64>,
     last_presented_epoch: Option<u64>,
+}
+
+/// Camera-dependent MGS selection history. This key never participates in
+/// logical active/target ownership: all domains reduce into the single
+/// [`MythStreamedGaussianInstanceKey`] owner before a demand lease is changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MythStreamViewDomain {
+    Main,
+    Shadow(GaussianShadowFamilyKey),
+}
+
+#[derive(Clone)]
+struct MythStreamViewDomainState {
+    hysteresis_identity: MythStreamHysteresisIdentity,
+    last_temporal_desired: Vec<Option<GaussianRepresentationId>>,
+    last_seen_epoch: u64,
 }
 
 fn myth_stream_visibility_grace_retains(
@@ -3512,7 +4811,7 @@ impl MythStreamHysteresisIdentity {
 struct MythStreamedGaussianInstanceState {
     incarnation: u64,
     regions: Vec<MythStreamedLogicalRegionState>,
-    hysteresis_identity: MythStreamHysteresisIdentity,
+    domains: FxHashMap<MythStreamViewDomain, MythStreamViewDomainState>,
     last_seen_epoch: u64,
 }
 
@@ -3526,6 +4825,28 @@ struct MythStreamedLogicalState {
 fn observe_myth_stream_instance(
     logical: &Arc<Mutex<MythStreamedLogicalState>>,
     key: MythStreamedGaussianInstanceKey,
+    region_count: usize,
+    frame_epoch: u64,
+    hysteresis_identity: MythStreamHysteresisIdentity,
+) -> (
+    u64,
+    Vec<Option<GaussianRepresentationId>>,
+    Vec<Option<GaussianRepresentationId>>,
+) {
+    observe_myth_stream_view_domain(
+        logical,
+        key,
+        MythStreamViewDomain::Main,
+        region_count,
+        frame_epoch,
+        hysteresis_identity,
+    )
+}
+
+fn observe_myth_stream_view_domain(
+    logical: &Arc<Mutex<MythStreamedLogicalState>>,
+    key: MythStreamedGaussianInstanceKey,
+    domain: MythStreamViewDomain,
     region_count: usize,
     frame_epoch: u64,
     hysteresis_identity: MythStreamHysteresisIdentity,
@@ -3550,7 +4871,7 @@ fn observe_myth_stream_instance(
             MythStreamedGaussianInstanceState {
                 incarnation,
                 regions: vec![MythStreamedLogicalRegionState::default(); region_count],
-                hysteresis_identity,
+                domains: FxHashMap::default(),
                 last_seen_epoch: frame_epoch,
             },
         )
@@ -3562,25 +4883,34 @@ fn observe_myth_stream_instance(
         .get_mut(&key)
         .expect("observed MGS logical instance vanished");
     instance.last_seen_epoch = frame_epoch;
-    if instance.hysteresis_identity != hysteresis_identity {
-        // Selection policy/constraint changes must get one stateless plan.
-        // Keep active/target leases intact so the normal transaction can move
-        // from the currently presented tier without replaying cold bootstrap.
-        for region in &mut instance.regions {
-            region.last_temporal_desired = None;
-        }
-        instance.hysteresis_identity = hysteresis_identity;
+    instance.domains.retain(|_, state| {
+        frame_epoch.saturating_sub(state.last_seen_epoch) <= MGS_INSTANCE_STATE_TTL_FRAMES
+    });
+    let domain_state =
+        instance
+            .domains
+            .entry(domain)
+            .or_insert_with(|| MythStreamViewDomainState {
+                hysteresis_identity,
+                last_temporal_desired: vec![None; region_count],
+                last_seen_epoch: frame_epoch,
+            });
+    if domain_state.hysteresis_identity != hysteresis_identity
+        || domain_state.last_temporal_desired.len() != region_count
+    {
+        // Selection policy/constraint changes reset only this view domain.
+        // Active/target leases remain owned by the camera instance and move
+        // through the normal reduced target transaction.
+        domain_state.last_temporal_desired = vec![None; region_count];
+        domain_state.hysteresis_identity = hysteresis_identity;
     }
+    domain_state.last_seen_epoch = frame_epoch;
     let active = instance
         .regions
         .iter()
         .map(|region| region.active.as_ref().map(|active| active.representation))
         .collect();
-    let last_temporal_desired = instance
-        .regions
-        .iter()
-        .map(|region| region.last_temporal_desired)
-        .collect();
+    let last_temporal_desired = domain_state.last_temporal_desired.clone();
     let incarnation = instance.incarnation;
     drop(logical);
     // Demand leases may re-enter Asset source/cache state on Drop. Never run
@@ -3596,19 +4926,40 @@ fn record_myth_stream_temporal_desired(
     hysteresis_identity: MythStreamHysteresisIdentity,
     desired: &[Option<GaussianRepresentationId>],
 ) -> bool {
+    record_myth_stream_view_domain_temporal_desired(
+        logical,
+        key,
+        MythStreamViewDomain::Main,
+        incarnation,
+        hysteresis_identity,
+        desired,
+    )
+}
+
+fn record_myth_stream_view_domain_temporal_desired(
+    logical: &Arc<Mutex<MythStreamedLogicalState>>,
+    key: MythStreamedGaussianInstanceKey,
+    domain: MythStreamViewDomain,
+    incarnation: u64,
+    hysteresis_identity: MythStreamHysteresisIdentity,
+    desired: &[Option<GaussianRepresentationId>],
+) -> bool {
     let mut logical = logical.lock();
     let Some(instance) = logical.instances.get_mut(&key) else {
         return false;
     };
-    if instance.incarnation != incarnation
-        || instance.hysteresis_identity != hysteresis_identity
-        || instance.regions.len() != desired.len()
+    if instance.incarnation != incarnation || instance.regions.len() != desired.len() {
+        return false;
+    }
+    let Some(domain_state) = instance.domains.get_mut(&domain) else {
+        return false;
+    };
+    if domain_state.hysteresis_identity != hysteresis_identity
+        || domain_state.last_temporal_desired.len() != desired.len()
     {
         return false;
     }
-    for (region, desired) in instance.regions.iter_mut().zip(desired) {
-        region.last_temporal_desired = *desired;
-    }
+    domain_state.last_temporal_desired.copy_from_slice(desired);
     true
 }
 
@@ -3809,8 +5160,17 @@ struct PendingMythStreamedInstance {
     presentation: GaussianPresentationPlan,
     presentation_bounds: GaussianStreamingPresentationBounds,
     lod_constraint: GaussianLodConstraint,
+    native_surface: GaussianNativeSurfaceSettings,
+    cast_shadows: bool,
+    shadow_bounds: Option<BoundingBox>,
     view: MythGaussianStreamingView,
     distance_sq: f32,
+}
+
+struct MythStreamShadowFamilyEvaluation {
+    key: GaussianShadowFamilyKey,
+    desired: Vec<Option<GaussianRepresentationId>>,
+    reference_pixels_per_source_unit: Vec<f64>,
 }
 
 struct EvaluatedMythStreamedInstance {
@@ -3827,7 +5187,832 @@ struct EvaluatedMythStreamedInstance {
     reference_pixels_per_source_unit: Vec<f64>,
     active_visibility: Vec<bool>,
     planned_visibility: Vec<bool>,
+    shadow_families: Vec<MythStreamShadowFamilyEvaluation>,
+    owner_planned_visibility: Vec<bool>,
     logical_regions: Vec<MythStreamedLogicalRegionState>,
+}
+
+fn myth_stream_shadow_aabb_intersects_view(
+    min: Vec3,
+    max: Vec3,
+    view: GaussianShadowProjectionViewPlan,
+    kernel_size: f32,
+) -> bool {
+    let Some((min, max)) = finite_streamed_aabb_for_frustum(min, max) else {
+        return true;
+    };
+    let Some(profile) = streamed_frustum_margin_profile_for_projection(
+        view.raster_projection.projection,
+        UVec2::splat(view.attachment_resolution.max(1)),
+        kernel_size,
+        view.raster_projection.eye,
+    ) else {
+        return true;
+    };
+    let Some(margin) = streamed_frustum_world_margin(profile, min, max) else {
+        return true;
+    };
+    let expanded_min = min - Vec3::splat(margin);
+    let expanded_max = max + Vec3::splat(margin);
+    let Some((expanded_min, expanded_max)) =
+        finite_streamed_aabb_for_frustum(expanded_min, expanded_max)
+    else {
+        return true;
+    };
+    view.frustum.intersects_box(expanded_min, expanded_max)
+}
+
+fn myth_stream_shadow_bounds_intersect_view(
+    bounds: GaussianStreamBounds,
+    source_to_world: Mat4,
+    presentation_bounds: GaussianStreamingPresentationBounds,
+    view: GaussianShadowProjectionViewPlan,
+    kernel_size: f32,
+) -> bool {
+    let source_min = Vec3::from_array(bounds.min());
+    let source_max = Vec3::from_array(bounds.max());
+    let baseline = transformed_streamed_aabb(source_min, source_max, source_to_world);
+    match presentation_bounds {
+        GaussianStreamingPresentationBounds::Baseline => {
+            myth_stream_shadow_aabb_intersects_view(baseline.0, baseline.1, view, kernel_size)
+        }
+        GaussianStreamingPresentationBounds::WorldExpansion(expansion) => {
+            myth_stream_shadow_aabb_intersects_view(
+                baseline.0 - expansion,
+                baseline.1 + expansion,
+                view,
+                kernel_size,
+            )
+        }
+        GaussianStreamingPresentationBounds::GridSweep {
+            center_source,
+            swept_radius_source,
+        } => {
+            myth_stream_shadow_aabb_intersects_view(baseline.0, baseline.1, view, kernel_size)
+                || grid_streamed_leaf_swept_world_bounds(
+                    source_min,
+                    source_max,
+                    source_to_world,
+                    center_source,
+                    swept_radius_source,
+                )
+                .is_some_and(|(min, max)| {
+                    myth_stream_shadow_aabb_intersects_view(min, max, view, kernel_size)
+                })
+        }
+    }
+}
+
+fn myth_stream_shadow_region_visible(
+    manifest: &GaussianStream,
+    region: GaussianRegionId,
+    source_to_world: Mat4,
+    presentation_bounds: GaussianStreamingPresentationBounds,
+    view: GaussianShadowProjectionViewPlan,
+) -> bool {
+    let Some(region) = manifest.region(region) else {
+        return false;
+    };
+    let kernel_size = manifest.profile().kernel_size();
+    let visible = |representation| {
+        manifest
+            .representation(representation)
+            .map(GaussianRepresentation::bounds)
+            .is_some_and(|bounds| {
+                myth_stream_shadow_bounds_intersect_view(
+                    bounds,
+                    source_to_world,
+                    presentation_bounds,
+                    view,
+                    kernel_size,
+                )
+            })
+    };
+    match region.selection() {
+        GaussianRegionSelection::AlwaysResident { representation } => visible(*representation),
+        GaussianRegionSelection::Adaptive { representations } => {
+            representations.iter().copied().any(visible)
+        }
+    }
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn streamed_sog_shadow_leaf_visible(
+    leaf: &StreamedSogLeaf,
+    source_to_world: Mat4,
+    presentation_bounds: GaussianStreamingPresentationBounds,
+    view: GaussianShadowProjectionViewPlan,
+    kernel_size: f32,
+) -> bool {
+    let source_min = Vec3::from(leaf.bounds().min());
+    let source_max = Vec3::from(leaf.bounds().max());
+    let baseline = transformed_streamed_aabb(source_min, source_max, source_to_world);
+    match presentation_bounds {
+        GaussianStreamingPresentationBounds::Baseline => {
+            myth_stream_shadow_aabb_intersects_view(baseline.0, baseline.1, view, kernel_size)
+        }
+        GaussianStreamingPresentationBounds::WorldExpansion(expansion) => {
+            myth_stream_shadow_aabb_intersects_view(
+                baseline.0 - expansion,
+                baseline.1 + expansion,
+                view,
+                kernel_size,
+            )
+        }
+        GaussianStreamingPresentationBounds::GridSweep {
+            center_source,
+            swept_radius_source,
+        } => {
+            myth_stream_shadow_aabb_intersects_view(baseline.0, baseline.1, view, kernel_size)
+                || grid_streamed_leaf_swept_world_bounds(
+                    source_min,
+                    source_max,
+                    source_to_world,
+                    center_source,
+                    swept_radius_source,
+                )
+                .is_some_and(|(min, max)| {
+                    myth_stream_shadow_aabb_intersects_view(min, max, view, kernel_size)
+                })
+        }
+    }
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn streamed_shadow_family_signature(
+    family: GaussianShadowFamilyPlan,
+    views: &[GaussianShadowProjectionViewPlan],
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut add = |word: u32| {
+        hash ^= u64::from(word);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    };
+    let (kind, light_id) = match family.key {
+        GaussianShadowFamilyKey::Directional(id) => (0_u32, id),
+        GaussianShadowFamilyKey::Spot(id) => (1_u32, id),
+        GaussianShadowFamilyKey::Point(id) => (2_u32, id),
+    };
+    add(kind);
+    add(light_id as u32);
+    add((light_id >> 32) as u32);
+    add(family.attachment_resolution);
+    for view in views {
+        add(view.view_layer_index);
+        add(view.texture_layer_index);
+        add(u32::from(
+            view.raster_projection.projection.w_axis.w.abs() > f32::EPSILON,
+        ));
+    }
+    hash
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn cached_streamed_shadow_view(
+    view: GaussianShadowProjectionViewPlan,
+) -> Option<CachedStreamedShadowView> {
+    let camera_to_world = view.raster_projection.view.inverse();
+    let forward = camera_to_world
+        .transform_vector3(-Vec3::Z)
+        .normalize_or_zero();
+    let up = camera_to_world
+        .transform_vector3(Vec3::Y)
+        .normalize_or_zero();
+    let projection_scale = Vec2::new(
+        view.raster_projection.projection.x_axis.x.abs(),
+        view.raster_projection.projection.y_axis.y.abs(),
+    );
+    (view.raster_projection.eye.is_finite()
+        && forward.is_finite()
+        && forward != Vec3::ZERO
+        && up.is_finite()
+        && up != Vec3::ZERO
+        && projection_scale.is_finite()
+        && projection_scale.cmpgt(Vec2::ZERO).all())
+    .then_some(CachedStreamedShadowView {
+        eye: view.raster_projection.eye,
+        forward,
+        up,
+        projection_scale,
+        orthographic: view.raster_projection.projection.w_axis.w.abs() > f32::EPSILON,
+    })
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn streamed_shadow_view_changed(
+    cached: CachedStreamedShadowView,
+    current: CachedStreamedShadowView,
+) -> bool {
+    let relative_change = |current: f32, previous: f32| {
+        (current - previous).abs() / previous.abs().max(f32::EPSILON)
+            > STREAMED_FOV_RELATIVE_THRESHOLD
+    };
+    cached.orthographic != current.orthographic
+        || cached.eye.distance(current.eye) > STREAMED_CAMERA_MOVE_THRESHOLD
+        || streamed_camera_orientation_changed(
+            cached.forward,
+            cached.up,
+            current.forward,
+            current.up,
+        )
+        || relative_change(current.projection_scale.x, cached.projection_scale.x)
+        || relative_change(current.projection_scale.y, cached.projection_scale.y)
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn streamed_shadow_evaluation_required(
+    state: &StreamedGaussianInstanceState,
+    pending: &PendingStreamedInstance,
+    family: GaussianShadowFamilyPlan,
+    family_views: &[GaussianShadowProjectionViewPlan],
+    asset_version: u32,
+    leaf_count: usize,
+    policy: GaussianStreamingPolicy,
+    frame_epoch: u64,
+) -> bool {
+    let Some(cache) = state
+        .evaluations
+        .get(&StreamedViewDomain::Shadow(family.key))
+        .and_then(|evaluation| match evaluation {
+            StreamedDomainEvaluationCache::Shadow(cache) => Some(cache),
+            StreamedDomainEvaluationCache::Main(_) => None,
+        })
+    else {
+        return true;
+    };
+    let current_views = family_views
+        .iter()
+        .copied()
+        .map(cached_streamed_shadow_view)
+        .collect::<Option<Vec<_>>>();
+    let Some(current_views) = current_views else {
+        return true;
+    };
+    let view_changed = cache.views.len() != current_views.len()
+        || cache
+            .views
+            .iter()
+            .zip(&current_views)
+            .any(|(&cached, &current)| streamed_shadow_view_changed(cached, current));
+    cache.asset_version != asset_version
+        || cache.model_signature != streamed_model_signature(pending.model_matrix)
+        || cache.lod_constraint != pending.lod_constraint
+        || cache.presentation_bounds_signature != pending.presentation_bounds.signature()
+        || cache.kernel_size_bits != pending.kernel_size.to_bits()
+        || cache.view_signature != streamed_shadow_family_signature(family, family_views)
+        || cache.policy != policy
+        || cache.leaves.len() != leaf_count
+        || view_changed
+        || frame_epoch.saturating_sub(cache.frame_epoch) >= STREAMED_EVALUATION_INTERVAL_FRAMES
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn plan_streamed_sog_shadow_family(
+    manifest: &StreamedSogManifest,
+    source_to_world: Mat4,
+    presentation_bounds: GaussianStreamingPresentationBounds,
+    lod_constraint: GaussianLodConstraint,
+    family_views: &[GaussianShadowProjectionViewPlan],
+    policy: GaussianStreamingPolicy,
+    kernel_size: f32,
+) -> Option<Vec<CachedStreamedLeafSelection>> {
+    let mut family_leaves = vec![
+        CachedStreamedLeafSelection {
+            visible: false,
+            desired: None,
+            world_distance: f32::INFINITY,
+        };
+        manifest.leaves().len()
+    ];
+    let mut valid_view_count = 0_u32;
+    for view in family_views {
+        let visible_leaves = manifest
+            .leaves()
+            .iter()
+            .map(|leaf| {
+                streamed_sog_shadow_leaf_visible(
+                    leaf,
+                    source_to_world,
+                    presentation_bounds,
+                    *view,
+                    kernel_size,
+                )
+            })
+            .collect::<Vec<_>>();
+        if !visible_leaves.iter().any(|visible| *visible) {
+            valid_view_count = valid_view_count.saturating_add(1);
+            continue;
+        }
+        let view_leaves = if let Some(streaming_view) =
+            streamed_shadow_instance_view(source_to_world, view.raster_projection)
+        {
+            let input = GaussianStreamingSceneInput {
+                manifest,
+                view: streaming_view,
+                visible_leaves: &visible_leaves,
+                coarsest_only: matches!(lod_constraint, GaussianLodConstraint::CoarsestOnly),
+            };
+            let mut shadow_policy = policy;
+            shadow_policy.splat_budget = 0;
+            let plan = plan_streamed_sog_scene_lods(&[input], 0, shadow_policy)
+                .ok()?
+                .into_instances()
+                .pop()
+                .expect("one SSOG shadow input must produce one plan");
+            plan.selections()
+                .iter()
+                .map(|selection| CachedStreamedLeafSelection {
+                    visible: selection.visible,
+                    desired: selection.budgeted_lod.and_then(|lod| {
+                        manifest.leaves()[selection.leaf.index() as usize]
+                            .lod(lod)
+                            .map(StreamedSogRange::id)
+                    }),
+                    world_distance: selection.world_distance,
+                })
+                .collect::<Vec<_>>()
+        } else if view.raster_projection.projection.w_axis.w.abs() > f32::EPSILON {
+            // The SSOG distance policy has no orthographic scale term. Choose
+            // an authored endpoint conservatively: finest for adaptive and
+            // coarsest for an explicitly pinned instance.
+            manifest
+                .leaves()
+                .iter()
+                .zip(visible_leaves.iter().copied())
+                .map(|(leaf, visible)| {
+                    let desired = visible.then(|| {
+                        if matches!(lod_constraint, GaussianLodConstraint::CoarsestOnly) {
+                            leaf.lods().iter().rev().flatten().next()
+                        } else {
+                            leaf.lods().iter().flatten().next()
+                        }
+                        .copied()
+                        .expect("validated SSOG leaf lost every authored LOD")
+                        .id()
+                    });
+                    CachedStreamedLeafSelection {
+                        visible,
+                        desired,
+                        world_distance: 0.0,
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            continue;
+        };
+        valid_view_count = valid_view_count.saturating_add(1);
+        for (family_leaf, view_leaf) in family_leaves.iter_mut().zip(view_leaves) {
+            let Some(view_desired) = view_leaf.desired else {
+                continue;
+            };
+            family_leaf.visible = true;
+            family_leaf.world_distance = family_leaf.world_distance.min(view_leaf.world_distance);
+            if family_leaf
+                .desired
+                .is_none_or(|current| view_desired.lod_level() < current.lod_level())
+            {
+                family_leaf.desired = Some(view_desired);
+            }
+        }
+    }
+    (valid_view_count != 0).then_some(family_leaves)
+}
+
+#[cfg(feature = "3dgs-sog")]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_streamed_sog_shadow_families(
+    state: &mut StreamedGaussianInstanceState,
+    pending: &PendingStreamedInstance,
+    snapshot: &StreamedSogSnapshot,
+    asset_version: u32,
+    shadow_families: &[GaussianShadowFamilyPlan],
+    shadow_views: &[GaussianShadowProjectionViewPlan],
+    policy: GaussianStreamingPolicy,
+    frame_epoch: u64,
+) -> Vec<StreamedShadowFamilyEvaluation> {
+    if !streamed_sog_shadow_caster_enabled(pending.cast_shadows, pending.shadow_bounds) {
+        return Vec::new();
+    }
+    let mut evaluations = Vec::new();
+    for family in shadow_families {
+        let view_start = family.view_start as usize;
+        let view_end = view_start + family.view_count as usize;
+        let Some(family_views) = shadow_views.get(view_start..view_end) else {
+            continue;
+        };
+        let domain = StreamedViewDomain::Shadow(family.key);
+        let required = streamed_shadow_evaluation_required(
+            state,
+            pending,
+            *family,
+            family_views,
+            asset_version,
+            snapshot.manifest().leaves().len(),
+            policy,
+            frame_epoch,
+        );
+        if required {
+            let Some(leaves) = plan_streamed_sog_shadow_family(
+                snapshot.manifest(),
+                pending.source_to_world,
+                pending.presentation_bounds,
+                pending.lod_constraint,
+                family_views,
+                policy,
+                pending.kernel_size,
+            ) else {
+                continue;
+            };
+            state.evaluations.insert(
+                domain,
+                StreamedDomainEvaluationCache::Shadow(StreamedShadowFamilyEvaluationCache {
+                    frame_epoch,
+                    asset_version,
+                    model_signature: streamed_model_signature(pending.model_matrix),
+                    lod_constraint: pending.lod_constraint,
+                    presentation_bounds_signature: pending.presentation_bounds.signature(),
+                    kernel_size_bits: pending.kernel_size.to_bits(),
+                    view_signature: streamed_shadow_family_signature(*family, family_views),
+                    views: family_views
+                        .iter()
+                        .copied()
+                        .map(|view| {
+                            cached_streamed_shadow_view(view)
+                                .expect("validated SSOG shadow view became non-finite")
+                        })
+                        .collect(),
+                    policy,
+                    leaves,
+                }),
+            );
+        }
+        let Some(leaves) = state
+            .evaluations
+            .get(&domain)
+            .and_then(|evaluation| match evaluation {
+                StreamedDomainEvaluationCache::Shadow(cache) => Some(cache.leaves.clone()),
+                StreamedDomainEvaluationCache::Main(_) => None,
+            })
+        else {
+            continue;
+        };
+        evaluations.push(StreamedShadowFamilyEvaluation {
+            key: family.key,
+            leaves,
+        });
+    }
+    evaluations
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn streamed_sog_shadow_caster_enabled(
+    cast_shadows: bool,
+    shadow_bounds: Option<BoundingBox>,
+) -> bool {
+    cast_shadows
+        && shadow_bounds
+            .is_some_and(|bounds| bounds.is_finite() && bounds.min.cmple(bounds.max).all())
+}
+
+#[cfg(feature = "3dgs-sog")]
+fn build_streamed_sog_shadow_source_plan(
+    pending: &PendingStreamedInstance,
+    snapshot: &StreamedSogSnapshot,
+    active: &[Option<StreamedSogRangeId>],
+    family_evaluations: &[StreamedShadowFamilyEvaluation],
+    shadow_views: &[GaussianShadowProjectionViewPlan],
+    compositing_domain: GaussianCompositingDomain,
+) -> Option<StreamedSogShadowSourcePlan> {
+    if !streamed_sog_shadow_caster_enabled(pending.cast_shadows, pending.shadow_bounds)
+        || family_evaluations.is_empty()
+    {
+        return None;
+    }
+    let active_families = family_evaluations
+        .iter()
+        .map(|family| family.key)
+        .collect::<FxHashSet<_>>();
+    let mut views = Vec::new();
+    for (projection_view_index, view) in shadow_views.iter().copied().enumerate() {
+        if !active_families.contains(&view.family_key) {
+            continue;
+        }
+        let family_evaluation = family_evaluations
+            .iter()
+            .find(|family| family.key == view.family_key)
+            .expect("active SSOG shadow family evaluation vanished");
+        let mut segments = Vec::new();
+        for (leaf_index, leaf) in snapshot.manifest().leaves().iter().enumerate() {
+            if family_evaluation.leaves[leaf_index].desired.is_none() {
+                continue;
+            }
+            let Some(range) = active.get(leaf_index).copied().flatten() else {
+                continue;
+            };
+            if !streamed_sog_shadow_leaf_visible(
+                leaf,
+                pending.source_to_world,
+                pending.presentation_bounds,
+                view,
+                pending.kernel_size,
+            ) {
+                continue;
+            }
+            // Environment is intentionally absent: only spatial leaf ranges
+            // are legal Gaussian shadow casters.
+            append_streamed_payload_segments(
+                snapshot,
+                StreamedSogPayloadId::Range(range),
+                u32::MAX,
+                &mut segments,
+            );
+        }
+        let pages = merge_streamed_active_segments(segments);
+        let num_points = u32::try_from(pages.iter().try_fold(0_u64, |total, page| {
+            total.checked_add(u64::from(page.source_count))
+        })?)
+        .ok()?;
+        if num_points == 0 {
+            continue;
+        }
+        views.push(StreamedSogShadowSourceViewPlan {
+            projection_view_index: u32::try_from(projection_view_index)
+                .expect("SSOG shadow projection view index exceeds u32"),
+            pages,
+            num_points,
+        });
+    }
+    (!views.is_empty()).then_some(StreamedSogShadowSourcePlan {
+        asset_index: pending.asset_index,
+        node_handle: pending.key.node_handle,
+        presentation: pending.presentation,
+        lod_constraint: pending.lod_constraint,
+        native_surface: pending.native_surface,
+        compositing_domain_flag: compositing_domain_flag(compositing_domain),
+        source_to_world: pending.source_to_world.to_cols_array(),
+        node_model_signature: matrix_signature(pending.model_matrix),
+        views,
+    })
+}
+
+fn plan_myth_stream_shadow_family(
+    manifest: &GaussianStream,
+    source_to_world: Mat4,
+    presentation_bounds: GaussianStreamingPresentationBounds,
+    lod_constraint: GaussianLodConstraint,
+    family: GaussianShadowFamilyPlan,
+    family_views: &[GaussianShadowProjectionViewPlan],
+    policy: MythGaussianStreamingPolicy,
+) -> Option<MythStreamShadowFamilyEvaluation> {
+    let region_count = manifest.regions().len();
+    let mut desired = vec![None; region_count];
+    let mut reference_pixels_per_source_unit = vec![0.0_f64; region_count];
+    let mut valid_view_count = 0_u32;
+    for view in family_views {
+        let Some(streaming_view) = myth_streamed_shadow_instance_view(
+            source_to_world,
+            view.raster_projection,
+            family.attachment_resolution,
+        ) else {
+            continue;
+        };
+        let mut family_policy = policy;
+        family_policy.splat_budget = 0;
+        let reference_visibility = (0..region_count)
+            .map(|region_index| {
+                myth_stream_shadow_region_visible(
+                    manifest,
+                    GaussianRegionId::new(region_index as u32),
+                    source_to_world,
+                    presentation_bounds,
+                    *view,
+                )
+            })
+            .collect::<Vec<_>>();
+        let Ok(plan) = plan_myth_gaussian_stream_lods(
+            manifest,
+            streaming_view,
+            &reference_visibility,
+            0,
+            matches!(lod_constraint, GaussianLodConstraint::CoarsestOnly),
+            family_policy,
+        ) else {
+            continue;
+        };
+        valid_view_count = valid_view_count.saturating_add(1);
+        let mut view_desired = vec![None; region_count];
+        for selection in plan.selections() {
+            let Some(representation) = selection.reference_budgeted() else {
+                continue;
+            };
+            let selected_visible = manifest
+                .representation(representation)
+                .map(GaussianRepresentation::bounds)
+                .is_some_and(|bounds| {
+                    myth_stream_shadow_bounds_intersect_view(
+                        bounds,
+                        source_to_world,
+                        presentation_bounds,
+                        *view,
+                        manifest.profile().kernel_size(),
+                    )
+                });
+            if !selected_visible {
+                continue;
+            }
+            let region_index = selection.region().index() as usize;
+            view_desired[region_index] = Some(representation);
+            reference_pixels_per_source_unit[region_index] = reference_pixels_per_source_unit
+                [region_index]
+                .max(selection.reference_pixels_per_source_unit());
+        }
+        merge_myth_stream_finest_desired(manifest, &mut desired, &view_desired);
+    }
+    (valid_view_count != 0).then_some(MythStreamShadowFamilyEvaluation {
+        key: family.key,
+        desired,
+        reference_pixels_per_source_unit,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_myth_stream_shadow_families(
+    logical: &Arc<Mutex<MythStreamedLogicalState>>,
+    pending: &PendingMythStreamedInstance,
+    snapshot: &MythGaussianStreamSnapshot,
+    incarnation: u64,
+    shadow_families: &[GaussianShadowFamilyPlan],
+    shadow_views: &[GaussianShadowProjectionViewPlan],
+    policy: MythGaussianStreamingPolicy,
+    lod_policy: GaussianLodPolicy,
+    frame_epoch: u64,
+) -> Vec<MythStreamShadowFamilyEvaluation> {
+    if !pending.cast_shadows || pending.shadow_bounds.is_none() {
+        return Vec::new();
+    }
+    let region_count = snapshot.manifest().regions().len();
+    let hysteresis_identity = MythStreamHysteresisIdentity::new(pending.lod_constraint, lod_policy);
+    let mut evaluations = Vec::new();
+    for family in shadow_families {
+        let view_start = family.view_start as usize;
+        let view_end = view_start + family.view_count as usize;
+        let Some(family_views) = shadow_views.get(view_start..view_end) else {
+            continue;
+        };
+        let Some(mut evaluation) = plan_myth_stream_shadow_family(
+            snapshot.manifest(),
+            pending.source_to_world,
+            pending.presentation_bounds,
+            pending.lod_constraint,
+            *family,
+            family_views,
+            policy,
+        ) else {
+            continue;
+        };
+        let domain = MythStreamViewDomain::Shadow(family.key);
+        let (observed_incarnation, _, previous_desired) = observe_myth_stream_view_domain(
+            logical,
+            pending.key,
+            domain,
+            region_count,
+            frame_epoch,
+            hysteresis_identity,
+        );
+        if observed_incarnation != incarnation {
+            continue;
+        }
+        if !matches!(pending.lod_constraint, GaussianLodConstraint::CoarsestOnly) {
+            for (region_index, camera_desired) in evaluation.desired.iter_mut().enumerate() {
+                let Some(selected) = *camera_desired else {
+                    continue;
+                };
+                *camera_desired = Some(myth_stream_hysteretic_desired(
+                    snapshot.manifest(),
+                    GaussianRegionId::new(region_index as u32),
+                    selected,
+                    previous_desired.get(region_index).copied().flatten(),
+                    evaluation.reference_pixels_per_source_unit[region_index],
+                    lod_policy.target_error_pixels,
+                    lod_policy.projected_error_hysteresis_ratio,
+                ));
+            }
+        }
+        let recorded = record_myth_stream_view_domain_temporal_desired(
+            logical,
+            pending.key,
+            domain,
+            incarnation,
+            hysteresis_identity,
+            &evaluation.desired,
+        );
+        debug_assert!(recorded);
+        evaluations.push(evaluation);
+    }
+    evaluations
+}
+
+fn build_myth_stream_shadow_source_plan(
+    pending: &PendingMythStreamedInstance,
+    snapshot: &MythGaussianStreamSnapshot,
+    logical_regions: &[MythStreamedLogicalRegionState],
+    family_evaluations: &[MythStreamShadowFamilyEvaluation],
+    shadow_views: &[GaussianShadowProjectionViewPlan],
+    compositing_domain: GaussianCompositingDomain,
+) -> Option<MythStreamShadowSourcePlan> {
+    if family_evaluations.is_empty() {
+        return None;
+    }
+    let active_families = family_evaluations
+        .iter()
+        .map(|family| family.key)
+        .collect::<FxHashSet<_>>();
+    let kernel_size = snapshot.manifest().profile().kernel_size();
+    let mut views = Vec::new();
+    for (projection_view_index, view) in shadow_views.iter().copied().enumerate() {
+        if !active_families.contains(&view.family_key) {
+            continue;
+        }
+        let mut pages = Vec::new();
+        let mut reference_offset = 0_u64;
+        for (region_index, region) in snapshot.manifest().regions().iter().enumerate() {
+            let representation = match region.selection() {
+                GaussianRegionSelection::AlwaysResident { representation } => {
+                    myth_stream_representation_page_keys(snapshot, *representation)
+                        .is_some()
+                        .then_some(*representation)
+                }
+                GaussianRegionSelection::Adaptive { .. } => logical_regions
+                    .get(region_index)
+                    .and_then(|region| region.active.as_ref())
+                    .filter(|active| {
+                        active.demand.state() == MythGaussianStreamDemandState::CpuReady
+                            && myth_stream_demand_page_keys(snapshot, &active.demand).is_some()
+                    })
+                    .map(|active| active.representation),
+            };
+            let Some(representation) = representation else {
+                continue;
+            };
+            let descriptor = snapshot
+                .manifest()
+                .representation(representation)
+                .expect("committed MGS shadow Representation vanished");
+            let representation_count = descriptor.splat_count();
+            let visible = myth_stream_shadow_bounds_intersect_view(
+                descriptor.bounds(),
+                pending.source_to_world,
+                pending.presentation_bounds,
+                view,
+                kernel_size,
+            );
+            append_myth_stream_reference_representation(
+                snapshot,
+                representation,
+                visible,
+                u32::MAX,
+                reference_offset,
+                representation_count,
+                &mut pages,
+            );
+            reference_offset = reference_offset
+                .checked_add(representation_count)
+                .expect("MGS shadow reference domain overflowed u64");
+        }
+        let pages = merge_myth_stream_segments(pages);
+        let num_points = u32::try_from(pages.iter().try_fold(0_u64, |total, page| {
+            total.checked_add(u64::from(page.source_count))
+        })?)
+        .ok()?;
+        if num_points == 0 {
+            continue;
+        }
+        views.push(MythStreamShadowSourceViewPlan {
+            projection_view_index: u32::try_from(projection_view_index)
+                .expect("MGS shadow projection view index exceeds u32"),
+            pages,
+            num_points,
+        });
+    }
+    (!views.is_empty()).then_some(MythStreamShadowSourcePlan {
+        asset_index: pending.asset_index,
+        node_handle: pending.node_handle,
+        presentation: pending.presentation,
+        lod_constraint: pending.lod_constraint,
+        native_surface: pending.native_surface,
+        compositing_domain_flag: compositing_domain_flag(compositing_domain),
+        source_to_world: pending.source_to_world.to_cols_array(),
+        node_model_signature: matrix_signature(pending.model_matrix),
+        views,
+    })
+}
+
+const fn gaussian_empty_main_domain_is_terminal(
+    main_empty: bool,
+    has_main_prefetch: bool,
+    has_shadow_sources: bool,
+) -> bool {
+    main_empty && !has_main_prefetch && !has_shadow_sources
 }
 
 /// Renderer-owned Region activation published only after the source demand is
@@ -6864,7 +9049,7 @@ const fn gaussian_warm_batch_preserves_request_accounting(
 
 fn gaussian_page_upload_request(
     frame_asset: &GaussianFrameAsset,
-    plan: &GaussianPageDispatchPlan,
+    plan: &GaussianPhysicalPagePlan,
     device_limits: &wgpu::Limits,
     table_binding_limit: u64,
     reusable_tables: &GaussianReusableTableRegistry,
@@ -6987,10 +9172,19 @@ pub(crate) struct GaussianExtract {
     assets: Vec<GaussianFrameAsset>,
     worksets: Vec<GaussianViewWorksetPlan>,
     plans: Vec<GaussianInstancePlan>,
-    page_plans: Vec<GaussianPageDispatchPlan>,
+    shadow_families: Vec<GaussianShadowFamilyPlan>,
+    shadow_views: Vec<GaussianShadowProjectionViewPlan>,
+    shadow_worksets: Vec<GaussianShadowViewWorksetPlan>,
+    shadow_plans: Vec<GaussianInstancePlan>,
+    shadow_stats: GaussianShadowWorksetStats,
+    physical_pages: Vec<GaussianPhysicalPagePlan>,
+    view_dispatches: Vec<GaussianPageViewDispatchPlan>,
+    main_view_dispatch_count: u32,
     compositing_domain: GaussianCompositingDomain,
+    native_material_capacity: u32,
     sort_config: GaussianSortConfig,
     page_dispatch_stride: u64,
+    shadow_view_stride: u64,
     residency_request_epoch: u64,
     workset_submission: GaussianWorksetSubmission,
     presentation_submission: GaussianPresentationSubmission,
@@ -7008,7 +9202,7 @@ impl GaussianExtract {
 
     #[must_use]
     pub(crate) const fn has_gpu_work(&self) -> bool {
-        !self.worksets.is_empty() || !self.page_plans.is_empty()
+        !self.worksets.is_empty() || !self.physical_pages.is_empty()
     }
 
     #[must_use]
@@ -7054,10 +9248,19 @@ pub(crate) struct GaussianSnapshot<'a> {
     batch: GaussianFrameBatchId,
     worksets: &'a [GaussianViewWorksetPlan],
     plans: &'a [GaussianInstancePlan],
-    page_plans: &'a [GaussianPageDispatchPlan],
+    shadow_families: &'a [GaussianShadowFamilyPlan],
+    shadow_views: &'a [GaussianShadowProjectionViewPlan],
+    shadow_worksets: &'a [GaussianShadowViewWorksetPlan],
+    shadow_plans: &'a [GaussianInstancePlan],
+    shadow_stats: GaussianShadowWorksetStats,
+    physical_pages: &'a [GaussianPhysicalPagePlan],
+    view_dispatches: &'a [GaussianPageViewDispatchPlan],
+    main_view_dispatch_count: u32,
     compositing_domain: GaussianCompositingDomain,
+    native_material_capacity: u32,
     sort_config: GaussianSortConfig,
     page_dispatch_stride: u64,
+    shadow_view_stride: u64,
     residency_request_epoch: u64,
     presentation_evidence: FrameOwnerId<Arc<GaussianPresentationAttemptEvidence>>,
     global_state_key: GlobalStateKey,
@@ -7076,11 +9279,19 @@ impl GaussianSnapshot<'_> {
     pub(crate) const fn batch_id(self) -> GaussianFrameBatchId {
         self.batch
     }
+
+    #[must_use]
+    pub(crate) fn has_native_surface(self) -> bool {
+        self.plans
+            .iter()
+            .any(|plan| plan.native_surface.is_enabled())
+    }
 }
 
 #[derive(Clone, Copy)]
 struct GaussianViewWorksetBuffers {
     splat_buf: BufferNodeId,
+    surface_buf: Option<BufferNodeId>,
     sort_infos_buf: BufferNodeId,
     sort_dispatch_buf: BufferNodeId,
     sort_internal_buf: BufferNodeId,
@@ -7112,9 +9323,23 @@ struct GaussianInstanceComputeState {
 
 #[derive(Clone, Copy)]
 struct PageComputeState {
-    plan: GaussianPageDispatchPlan,
+    plan: GaussianPageViewDispatchPlan,
     dispatch_dynamic_offset: u32,
     preprocess_bg1: Option<PreparedBindGroupId>,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianShadowWorksetComputeState {
+    plan: GaussianShadowViewWorksetPlan,
+    buffers: GaussianViewWorksetBuffers,
+    view_dynamic_offset: u32,
+    /// True only when every active page in this view-local caster closure is
+    /// available after the frame residency producer has prepared. A partial
+    /// upload must never project a partial shadow caster.
+    source_closure_ready: bool,
+    preprocess_bg2: Option<PreparedBindGroupId>,
+    sort_bg_a_to_b: Option<PreparedBindGroupId>,
+    sort_bg_b_to_a: Option<PreparedBindGroupId>,
 }
 
 /// Orders residency requests without changing the instance-contiguous page
@@ -7206,29 +9431,50 @@ fn gaussian_residency_request_order(
     ordered
 }
 
-fn gaussian_page_residency_request_order<'a>(
-    pages: impl IntoIterator<Item = &'a GaussianPageDispatchPlan>,
+/// Collapses the view-local request order into the frame's physical residency
+/// union without changing which request wins priority. The existing draw-first
+/// and source-round-robin ordering is computed before deduplication, so a page
+/// first seen as prefetch but later required by a draw retains draw priority.
+fn gaussian_physical_residency_request_order(
+    physical_pages: &[GaussianPhysicalPagePlan],
+    view_dispatches: &[GaussianPageViewDispatchPlan],
     source_count: usize,
     round_robin_epoch: u64,
 ) -> Vec<usize> {
-    gaussian_residency_request_order(
-        pages
-            .into_iter()
+    let dispatch_order = gaussian_residency_request_order(
+        view_dispatches
+            .iter()
             .enumerate()
-            .filter_map(|(page_index, plan)| {
-                if !plan.retain_active_closure
+            .filter_map(|(dispatch_index, dispatch)| {
+                if !dispatch.retain_active_closure
                     && !gaussian_page_requires_residency_request(
-                        plan.source_count,
-                        plan.selected_count,
+                        dispatch.source_count,
+                        dispatch.selected_count,
                     )
                 {
                     return None;
                 }
-                Some((page_index, plan.asset_index, plan.source_count == 0))
+                let physical = physical_pages
+                    .get(dispatch.physical_page_index as usize)
+                    .expect("Gaussian view dispatch references a missing physical page");
+                Some((
+                    dispatch_index,
+                    physical.asset_index,
+                    dispatch.source_count == 0,
+                ))
             }),
         source_count,
         round_robin_epoch,
-    )
+    );
+    let mut seen = FxHashSet::default();
+    dispatch_order
+        .into_iter()
+        .filter_map(|dispatch_index| {
+            let physical_page_index = view_dispatches[dispatch_index].physical_page_index as usize;
+            seen.insert(physical_page_index)
+                .then_some(physical_page_index)
+        })
+        .collect()
 }
 
 const fn gaussian_page_requires_residency_request(source_count: u32, selected_count: u32) -> bool {
@@ -7239,6 +9485,66 @@ const fn gaussian_page_requires_residency_request(source_count: u32, selected_co
 struct GaussianViewWorksetRenderState {
     buffers: GaussianViewWorksetBuffers,
     render_bg: Option<PreparedBindGroupId>,
+}
+
+#[derive(Clone, Copy)]
+struct GaussianViewWorksetSurfaceState {
+    buffers: GaussianViewWorksetBuffers,
+    surface_bg: Option<PreparedBindGroupId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GaussianNativeSurfaceOutputs {
+    pub(crate) integrated_normal: TextureNodeId,
+    pub(crate) depth: TextureNodeId,
+    pub(crate) material_id: TextureNodeId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GaussianSplattingOutputs {
+    pub(crate) color: TextureNodeId,
+    pub(crate) native_surface: Option<GaussianNativeSurfaceOutputs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GaussianShadowFamilyOutput {
+    pub(crate) key: GaussianShadowFamilyKey,
+    pub(crate) is_cube: bool,
+    pub(crate) attachment_resolution: u32,
+    pub(crate) view_start: u32,
+    pub(crate) view_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GaussianShadowProjectionViewOutput {
+    pub(crate) family_index: u32,
+    pub(crate) family_key: GaussianShadowFamilyKey,
+    pub(crate) is_cube: bool,
+    pub(crate) view_layer_index: u32,
+    pub(crate) texture_layer_index: u32,
+    pub(crate) raster_projection: RasterProjectionView,
+    pub(crate) attachment_resolution: u32,
+    pub(crate) splats: BufferNodeId,
+    pub(crate) sort_indices: BufferNodeId,
+    pub(crate) surface_attributes: BufferNodeId,
+    pub(crate) draw_indirect: BufferNodeId,
+}
+
+/// Typed per-family projection output consumed by the Gaussian atlas raster
+/// stage. Family/stat metadata remains attached for diagnostics and focused
+/// projection tests even though production rasterization only needs the
+/// per-view buffer handles.
+#[allow(dead_code, reason = "consumed by the M3 Gaussian shadow raster stage")]
+#[derive(Clone, Copy)]
+pub(crate) struct GaussianShadowProjectionOutputs<'a> {
+    pub(crate) families: &'a [GaussianShadowFamilyOutput],
+    pub(crate) views: &'a [GaussianShadowProjectionViewOutput],
+    pub(crate) stats: GaussianShadowWorksetStats,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GaussianFrameResidencyReady {
+    token: BufferNodeId,
 }
 
 #[derive(Clone, Copy)]
@@ -7259,16 +9565,44 @@ struct GaussianComputeResources {
     sort_pipelines: Option<GaussianSortPipelines>,
     sort_pipeline_key: Option<GaussianSortPipelineKey>,
     preprocess_layout_g1: Option<Tracked<wgpu::BindGroupLayout>>,
+    native_preprocess_layout_g1: Option<Tracked<wgpu::BindGroupLayout>>,
     preprocess_layout_g2: Option<Tracked<wgpu::BindGroupLayout>>,
     preprocess_layout_g3: Option<Tracked<wgpu::BindGroupLayout>>,
     sort_layout: Option<Tracked<wgpu::BindGroupLayout>>,
     residency: GaussianRenderDomain<GaussianGpuPage>,
 }
 
+#[derive(Default)]
+struct GaussianShadowProjectionResources {
+    preprocess_pipelines: Vec<GaussianShadowPreprocessPipeline>,
+    preprocess_layout_g0: Option<Tracked<wgpu::BindGroupLayout>>,
+    preprocess_layout_g1: Option<Tracked<wgpu::BindGroupLayout>>,
+    preprocess_layout_g2: Option<Tracked<wgpu::BindGroupLayout>>,
+    preprocess_layout_g3: Option<Tracked<wgpu::BindGroupLayout>>,
+    sort_layout: Option<Tracked<wgpu::BindGroupLayout>>,
+    sort_pipelines: Option<GaussianSortPipelines>,
+    sort_pipeline_key: Option<GaussianSortPipelineKey>,
+}
+
 struct GaussianRenderResources {
     pipeline: Option<RenderPipelineId>,
     pipeline_key: Option<GaussianRenderPipelineKey>,
     render_layout: Option<Tracked<wgpu::BindGroupLayout>>,
+    native_pipeline: Option<RenderPipelineId>,
+    native_pipeline_key: Option<GaussianRenderPipelineKey>,
+    native_render_layout: Option<Tracked<wgpu::BindGroupLayout>>,
+}
+
+struct GaussianSurfaceResources {
+    pipeline: Option<RenderPipelineId>,
+    pipeline_key: Option<GaussianSurfacePipelineKey>,
+    layout: Option<Tracked<wgpu::BindGroupLayout>>,
+}
+
+#[derive(Default)]
+struct GaussianNativeDeferredResources {
+    pipelines: FxHashMap<GaussianNativeDeferredPipelineKey, RenderPipelineId>,
+    layout: Option<Tracked<wgpu::BindGroupLayout>>,
 }
 
 struct GaussianPickResources {
@@ -7607,6 +9941,17 @@ const fn compositing_domain_flag(domain: GaussianCompositingDomain) -> u32 {
     }
 }
 
+const fn effective_composite_domain_flag(
+    domain: GaussianCompositingDomain,
+    native_lighting: bool,
+) -> u32 {
+    if native_lighting {
+        compositing_domain_flag(GaussianCompositingDomain::LinearLight)
+    } else {
+        compositing_domain_flag(domain)
+    }
+}
+
 fn gaussian_presentation_plan(
     presentation: GaussianPresentation,
     source_to_render_local: Mat4,
@@ -7733,6 +10078,40 @@ fn gaussian_streaming_presentation_bounds(
     }
 }
 
+fn gaussian_shadow_presentation_bounds(
+    asset: &GaussianAsset,
+    source_to_world: Mat4,
+    presentation: GaussianPresentationPlan,
+) -> Option<BoundingBox> {
+    let source_min = asset.aabb_min();
+    let source_max = asset.aabb_max();
+    let (mut min, mut max) = transformed_streamed_aabb(source_min, source_max, source_to_world);
+    match gaussian_streaming_presentation_bounds(presentation, source_to_world) {
+        GaussianStreamingPresentationBounds::Baseline => {}
+        GaussianStreamingPresentationBounds::WorldExpansion(expansion) => {
+            min -= expansion;
+            max += expansion;
+        }
+        GaussianStreamingPresentationBounds::GridSweep {
+            center_source,
+            swept_radius_source,
+        } => {
+            if let Some((swept_min, swept_max)) = grid_streamed_leaf_swept_world_bounds(
+                source_min,
+                source_max,
+                source_to_world,
+                center_source,
+                swept_radius_source,
+            ) {
+                min = min.min(swept_min);
+                max = max.max(swept_max);
+            }
+        }
+    }
+    let bounds = BoundingBox { min, max };
+    bounds.is_finite().then_some(bounds)
+}
+
 struct GaussianCompositeResources {
     pipeline: Option<RenderPipelineId>,
     pipeline_key: Option<GaussianCompositePipelineKey>,
@@ -7744,7 +10123,14 @@ struct GaussianCompositeResources {
 
 pub struct GaussianSplattingFeature {
     compute: GaussianComputeResources,
+    shadow_projection: Arc<Mutex<GaussianShadowProjectionResources>>,
+    #[cfg(test)]
+    force_shadow_projection_live_for_test: bool,
+    #[cfg(test)]
+    shadow_projection_prepared_dispatches_for_test: Arc<AtomicUsize>,
     render: GaussianRenderResources,
+    surface: GaussianSurfaceResources,
+    native_deferred: GaussianNativeDeferredResources,
     picker: GaussianVisualPicker,
     composite: GaussianCompositeResources,
     // Queue-submission transactional mailbox, not a parallel splat-work lock.
@@ -7752,6 +10138,7 @@ pub struct GaussianSplattingFeature {
     compositing_domain: GaussianCompositingDomain,
     workset_policy: GaussianWorksetPolicy,
     workset_policy_warning_emitted: bool,
+    native_material_limit_warning_emitted: bool,
     #[cfg(feature = "rdg_bench_support")]
     visible_readback: Option<GaussianVisibleReadbackRecorder>,
     mgs_streaming_policy: MythGaussianStreamingPolicy,
@@ -7803,16 +10190,31 @@ impl GaussianSplattingFeature {
                 sort_pipelines: None,
                 sort_pipeline_key: None,
                 preprocess_layout_g1: None,
+                native_preprocess_layout_g1: None,
                 preprocess_layout_g2: None,
                 preprocess_layout_g3: None,
                 sort_layout: None,
                 residency: GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::from(policy)),
             },
+            shadow_projection: Arc::new(Mutex::new(GaussianShadowProjectionResources::default())),
+            #[cfg(test)]
+            force_shadow_projection_live_for_test: false,
+            #[cfg(test)]
+            shadow_projection_prepared_dispatches_for_test: Arc::new(AtomicUsize::new(0)),
             render: GaussianRenderResources {
                 pipeline: None,
                 pipeline_key: None,
                 render_layout: None,
+                native_pipeline: None,
+                native_pipeline_key: None,
+                native_render_layout: None,
             },
+            surface: GaussianSurfaceResources {
+                pipeline: None,
+                pipeline_key: None,
+                layout: None,
+            },
+            native_deferred: GaussianNativeDeferredResources::default(),
             picker: GaussianVisualPicker::default(),
             composite: GaussianCompositeResources {
                 pipeline: None,
@@ -7826,6 +10228,7 @@ impl GaussianSplattingFeature {
             compositing_domain: GaussianCompositingDomain::default(),
             workset_policy: GaussianWorksetPolicy::default(),
             workset_policy_warning_emitted: false,
+            native_material_limit_warning_emitted: false,
             #[cfg(feature = "rdg_bench_support")]
             visible_readback: None,
             mgs_streaming_policy: myth_streaming_policy_from_lod(GaussianLodPolicy::default())
@@ -7854,6 +10257,20 @@ impl GaussianSplattingFeature {
         feature.set_compositing_domain(compositing_domain);
         feature.set_workset_policy(device, workset);
         feature
+    }
+
+    /// Test-only seam that roots the projection producer independently of the
+    /// atlas raster stage so focused tests can exercise its production
+    /// prepare/execute path in isolation.
+    #[cfg(test)]
+    pub(crate) fn force_shadow_projection_live_for_test(&mut self, force: bool) {
+        self.force_shadow_projection_live_for_test = force;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shadow_projection_prepared_dispatches_for_test(&self) -> usize {
+        self.shadow_projection_prepared_dispatches_for_test
+            .load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -7887,6 +10304,7 @@ impl GaussianSplattingFeature {
         residency: &GaussianRenderAttemptView<GaussianGpuPage>,
         frame_epoch: u64,
         pick_sample: Option<&GaussianPickSample>,
+        shadow_snapshot: Option<ShadowSnapshot<'_>>,
     ) -> Option<GaussianExtract> {
         #[cfg(not(feature = "3dgs-sog"))]
         let _ = residency;
@@ -7932,8 +10350,11 @@ impl GaussianSplattingFeature {
         let mut budget_scale_update = false;
 
         let sort_config = GaussianSortConfig::for_device(device);
+        let (shadow_families, mut shadow_views) =
+            gaussian_shadow_projection_plan(scene, shadow_snapshot);
         let mut frame_assets = Vec::new();
         let mut asset_indices = FxHashMap::default();
+        let mut static_sources = Vec::<GaussianInstanceSourcePlan>::new();
         let mut ordered_plans: Vec<OrderedGaussianPlan> = Vec::new();
         let mut pending_mgs = Vec::new();
         let mut static_candidate_count = 0_u64;
@@ -8077,6 +10498,14 @@ impl GaussianSplattingFeature {
                         source_to_world,
                     ),
                     lod_constraint: instance.lod_constraint,
+                    native_surface: instance.native_surface,
+                    cast_shadows: instance.cast_shadows,
+                    shadow_bounds: gaussian_shadow_presentation_bounds(
+                        &cloud,
+                        source_to_world,
+                        presentation,
+                    )
+                    .or(instance.world_aabb),
                     view,
                     distance_sq: Vec3::from(camera.position).distance_squared(world_center),
                 });
@@ -8112,6 +10541,14 @@ impl GaussianSplattingFeature {
                         source_to_world,
                     ),
                     lod_constraint: instance.lod_constraint,
+                    native_surface: instance.native_surface,
+                    cast_shadows: instance.cast_shadows,
+                    shadow_bounds: gaussian_shadow_presentation_bounds(
+                        &cloud,
+                        source_to_world,
+                        presentation,
+                    )
+                    .or(instance.world_aabb),
                     view,
                     viewport,
                     kernel_size: cloud.settings().kernel_size,
@@ -8133,30 +10570,39 @@ impl GaussianSplattingFeature {
             let distance_sq = camera.position.distance_squared(world_center);
             let appearance_encoding_flag = appearance_encoding_flag(settings.appearance_encoding);
             static_candidate_count = static_candidate_count.saturating_add(u64::from(num_points));
-
-            ordered_plans.push(OrderedGaussianPlan {
-                plan: GaussianInstancePlan {
-                    workset_index: 0,
-                    asset_index,
-                    node_handle: instance.node_handle,
-                    handle: asset_handle,
-                    pick_token: 0,
-                    num_points,
-                    // Assigned from the complete view workset.
-                    active_capacity: 0,
-                    page_plan_start: 0,
-                    page_plan_count: 0,
-                    sh_degree: cloud.sh_degree(),
-                    mip_splatting: settings.mip_splatting,
-                    kernel_size: settings.kernel_size,
-                    scene_extent: cloud.scene_extent().max(1e-5),
-                    appearance_encoding_flag,
-                    compositing_domain_flag: compositing_domain_flag(self.compositing_domain),
+            let frame_asset = &frame_assets[asset_index as usize];
+            let source = GaussianInstanceSourcePlan {
+                asset_index,
+                asset_handle: frame_asset.handle,
+                asset_version: frame_asset.version,
+                asset_identity: frame_asset.identity,
+                source_identity: frame_asset.residency_identity(),
+                node_handle: instance.node_handle,
+                num_points,
+                sh_degree: cloud.sh_degree(),
+                mip_splatting: settings.mip_splatting,
+                kernel_size: settings.kernel_size,
+                scene_extent: cloud.scene_extent().max(1e-5),
+                appearance_encoding_flag,
+                compositing_domain_flag: compositing_domain_flag(self.compositing_domain),
+                presentation,
+                lod_constraint: instance.lod_constraint,
+                native_surface: instance.native_surface,
+                cast_shadows: instance.cast_shadows,
+                shadow_bounds: gaussian_shadow_presentation_bounds(
+                    &cloud,
+                    source_to_world,
                     presentation,
-                    lod_constraint: instance.lod_constraint,
-                    source_to_world: source_to_world.to_cols_array(),
-                    node_model_signature: matrix_signature(model_matrix),
-                },
+                )
+                .or(instance.world_aabb),
+                source_to_world: source_to_world.to_cols_array(),
+                node_model_signature: matrix_signature(model_matrix),
+            };
+            source.validate_frame_asset(frame_asset);
+            static_sources.push(source);
+            ordered_plans.push(OrderedGaussianPlan {
+                static_source: Some(source),
+                plan: source.main_instance_plan(),
                 reference_count: u64::from(num_points),
                 reference_offset: 0,
                 distance_sq,
@@ -8308,6 +10754,8 @@ impl GaussianSplattingFeature {
                 reference_pixels_per_source_unit,
                 active_visibility: Vec::new(),
                 planned_visibility: Vec::new(),
+                shadow_families: Vec::new(),
+                owner_planned_visibility: Vec::new(),
                 logical_regions: Vec::new(),
             });
         }
@@ -8403,6 +10851,20 @@ impl GaussianSplattingFeature {
             debug_assert!(recorded);
         }
 
+        for evaluated in &mut evaluated_mgs {
+            evaluated.shadow_families = evaluate_myth_stream_shadow_families(
+                &self.mgs_instances,
+                &evaluated.pending,
+                &evaluated.snapshot,
+                evaluated.incarnation,
+                &shadow_families,
+                &shadow_views,
+                self.mgs_streaming_policy,
+                self.lod_policy,
+                frame_epoch,
+            );
+        }
+
         // Progressive startup is evaluated per Region-instance. A missing
         // active closure begins at the coarsest authored tier; once that tier
         // has been successfully published, refinement advances one tier at a
@@ -8470,6 +10932,90 @@ impl GaussianSplattingFeature {
             evaluated.active_visibility = visibility.active;
             evaluated.planned_visibility = visibility.planned;
 
+            let mut owner_desired = vec![None; evaluated.desired.len()];
+            let mut owner_pixels_per_source_unit = vec![0.0_f64; evaluated.desired.len()];
+            let main_current = evaluated
+                .desired
+                .iter()
+                .enumerate()
+                .map(|(region_index, desired)| {
+                    (evaluated.active_visibility[region_index]
+                        || evaluated.planned_visibility[region_index])
+                        .then_some(*desired)
+                        .flatten()
+                })
+                .collect::<Vec<_>>();
+            merge_myth_stream_finest_desired(
+                evaluated.snapshot.manifest(),
+                &mut owner_desired,
+                &main_current,
+            );
+            for (region_index, desired) in main_current.iter().enumerate() {
+                if desired.is_some() {
+                    owner_pixels_per_source_unit[region_index] =
+                        evaluated.reference_pixels_per_source_unit[region_index];
+                }
+            }
+            for family in &evaluated.shadow_families {
+                merge_myth_stream_finest_desired(
+                    evaluated.snapshot.manifest(),
+                    &mut owner_desired,
+                    &family.desired,
+                );
+                for (owner_pixels, family_pixels) in owner_pixels_per_source_unit
+                    .iter_mut()
+                    .zip(&family.reference_pixels_per_source_unit)
+                {
+                    *owner_pixels = owner_pixels.max(*family_pixels);
+                }
+            }
+            let mut owner_transition = owner_desired.clone();
+            for region_index in 0..owner_desired.len() {
+                let Some(desired) = owner_desired[region_index] else {
+                    continue;
+                };
+                let region_id = GaussianRegionId::new(region_index as u32);
+                let active = evaluated.active.get(region_index).copied().flatten();
+                let active_gpu_resident = active.is_some_and(|representation| {
+                    myth_stream_representation_page_keys(&evaluated.snapshot, representation)
+                        .is_some_and(|keys| {
+                            keys.is_empty()
+                                || keys.iter().all(|key| {
+                                    evaluated.resident_page_keys.binary_search(key).is_ok()
+                                })
+                        })
+                });
+                let desired_closure_warm =
+                    myth_stream_representation_page_keys(&evaluated.snapshot, desired).is_some_and(
+                        |keys| {
+                            keys.is_empty()
+                                || keys.iter().all(|key| {
+                                    evaluated.resident_page_keys.binary_search(key).is_ok()
+                                })
+                        },
+                    );
+                owner_transition[region_index] = Some(match evaluated.pending.lod_constraint {
+                    GaussianLodConstraint::Progressive => myth_stream_progressive_representation(
+                        evaluated.snapshot.manifest(),
+                        region_id,
+                        active,
+                        active_gpu_resident,
+                        desired,
+                        desired_closure_warm,
+                        owner_pixels_per_source_unit[region_index],
+                        self.lod_policy.progressive_bootstrap_max_error_pixels,
+                    ),
+                    GaussianLodConstraint::Adaptive | GaussianLodConstraint::CoarsestOnly => {
+                        desired
+                    }
+                    _ => desired,
+                });
+            }
+            evaluated.owner_planned_visibility = owner_transition
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>();
+
             let visibility_grace_frames = u64::from(self.lod_policy.visibility_grace_frames);
             let grace_regions = (visibility_grace_frames != 0).then(|| {
                 self.mgs_instances
@@ -8492,15 +11038,16 @@ impl GaussianSplattingFeature {
                 else {
                     continue;
                 };
-                let active_visible = evaluated
+                let main_active_visible = evaluated
                     .active
                     .get(region_index)
                     .copied()
                     .flatten()
                     .is_some()
                     && evaluated.active_visibility[region_index];
-                let planned_visible = evaluated.planned_visibility[region_index];
-                if !active_visible && !planned_visible {
+                let owner_visible = evaluated.owner_planned_visibility[region_index]
+                    || (main_active_visible && owner_transition[region_index].is_some());
+                if !owner_visible {
                     let retain_warm_state = grace_regions
                         .as_ref()
                         .and_then(|regions| regions.get(region_index))
@@ -8528,7 +11075,7 @@ impl GaussianSplattingFeature {
                 }
                 target_updates.push(MythStreamTargetUpdate {
                     region: region_id,
-                    target: evaluated.transition[region_index],
+                    target: owner_transition[region_index],
                     clear_active: false,
                     visible_epoch: Some(frame_epoch),
                 });
@@ -8548,6 +11095,9 @@ impl GaussianSplattingFeature {
         }
 
         let mut mgs_target_commits = Vec::new();
+        let mut mgs_shadow_sources = Vec::new();
+        #[cfg(feature = "3dgs-sog")]
+        let mut ssog_shadow_sources = Vec::new();
         let mut presentation_sources = Vec::new();
         let mut presentation_source_indices = FxHashMap::default();
         let mut presentation_region_buckets: Vec<Vec<GaussianStreamingRegionSubmission>> =
@@ -8575,8 +11125,20 @@ impl GaussianSplattingFeature {
                 reference_pixels_per_source_unit: _,
                 active_visibility,
                 planned_visibility,
+                shadow_families,
+                owner_planned_visibility,
                 logical_regions,
             } = evaluated;
+            if let Some(shadow_source) = build_myth_stream_shadow_source_plan(
+                &pending,
+                &snapshot,
+                &logical_regions,
+                &shadow_families,
+                &shadow_views,
+                self.compositing_domain,
+            ) {
+                mgs_shadow_sources.push(shadow_source);
+            }
             let frame_asset = &frame_assets[pending.asset_index as usize];
             let source_key = (frame_asset.handle, snapshot.source_identity());
             let source_index = if let Some(index) = presentation_source_indices.get(&source_key) {
@@ -8900,7 +11462,7 @@ impl GaussianSplattingFeature {
                             }
                         }
 
-                        if planned_visible
+                        if owner_planned_visibility[region_index]
                             && let Some(target) = target
                             && target.demand.state() == MythGaussianStreamDemandState::CpuReady
                             && let Some(page_keys) =
@@ -8940,16 +11502,16 @@ impl GaussianSplattingFeature {
             let metadata = &frame_asset.asset;
             let settings = metadata.settings();
             ordered_plans.push(OrderedGaussianPlan {
+                static_source: None,
                 plan: GaussianInstancePlan {
                     workset_index: 0,
                     asset_index: pending.asset_index,
                     node_handle: pending.node_handle,
-                    handle: frame_asset.handle,
                     pick_token: 0,
                     num_points,
                     active_capacity: 0,
-                    page_plan_start: 0,
-                    page_plan_count: 0,
+                    view_dispatch_start: 0,
+                    view_dispatch_count: 0,
                     sh_degree: metadata.sh_degree(),
                     mip_splatting: settings.mip_splatting,
                     kernel_size: settings.kernel_size,
@@ -8960,6 +11522,8 @@ impl GaussianSplattingFeature {
                     compositing_domain_flag: compositing_domain_flag(self.compositing_domain),
                     presentation: pending.presentation,
                     lod_constraint: pending.lod_constraint,
+                    native_surface: pending.native_surface,
+                    native_material_index: 0,
                     source_to_world: pending.source_to_world.to_cols_array(),
                     node_model_signature: matrix_signature(pending.model_matrix),
                 },
@@ -9119,28 +11683,36 @@ impl GaussianSplattingFeature {
                             self.streamed_instances
                                 .entry(pending.key)
                                 .or_default()
-                                .evaluation = Some(StreamedEvaluationCache {
-                                frame_epoch,
-                                asset_version: frame_asset.version,
-                                model_signature: streamed_model_signature(pending.model_matrix),
-                                lod_constraint: pending.lod_constraint,
-                                presentation_bounds_signature: pending
-                                    .presentation_bounds
-                                    .signature(),
-                                camera_position,
-                                camera_forward,
-                                camera_up,
-                                tan_half_vertical_fov: pending.view.tan_half_vertical_fov,
-                                tan_half_horizontal_fov: pending.view.tan_half_horizontal_fov,
-                                viewport: pending.viewport,
-                                kernel_size_bits: pending.kernel_size.to_bits(),
-                                // Store the application policy, not the
-                                // adaptive scale. Scale advances at the next
-                                // normal 10-frame evaluation instead of
-                                // forcing a new LOD transaction every frame.
-                                policy: self.streaming_policy,
-                                leaves,
-                            });
+                                .evaluations
+                                .insert(
+                                    StreamedViewDomain::Main,
+                                    StreamedDomainEvaluationCache::Main(StreamedEvaluationCache {
+                                        frame_epoch,
+                                        asset_version: frame_asset.version,
+                                        model_signature: streamed_model_signature(
+                                            pending.model_matrix,
+                                        ),
+                                        lod_constraint: pending.lod_constraint,
+                                        presentation_bounds_signature: pending
+                                            .presentation_bounds
+                                            .signature(),
+                                        camera_position,
+                                        camera_forward,
+                                        camera_up,
+                                        tan_half_vertical_fov: pending.view.tan_half_vertical_fov,
+                                        tan_half_horizontal_fov: pending
+                                            .view
+                                            .tan_half_horizontal_fov,
+                                        viewport: pending.viewport,
+                                        kernel_size_bits: pending.kernel_size.to_bits(),
+                                        // Store the application policy, not the
+                                        // adaptive scale. Scale advances at the next
+                                        // normal 10-frame evaluation instead of
+                                        // forcing a new LOD transaction every frame.
+                                        policy: self.streaming_policy,
+                                        leaves,
+                                    }),
+                                );
                         }
                         self.streamed_scenes.insert(
                             scene_evaluation_key,
@@ -9231,15 +11803,37 @@ impl GaussianSplattingFeature {
                 };
                 let state = self.streamed_instances.entry(pending.key).or_default();
                 state.last_seen_epoch = frame_epoch;
-                let Some(evaluation) = state.evaluation.as_ref() else {
+                let shadow_family_evaluations = evaluate_streamed_sog_shadow_families(
+                    state,
+                    &pending,
+                    &snapshot,
+                    frame_asset.version,
+                    &shadow_families,
+                    &shadow_views,
+                    self.streaming_policy,
+                    frame_epoch,
+                );
+                let Some((evaluation_frame_epoch, evaluation_leaves)) = state
+                    .evaluations
+                    .get(&StreamedViewDomain::Main)
+                    .and_then(|evaluation| match evaluation {
+                        StreamedDomainEvaluationCache::Main(cache) => {
+                            Some((cache.frame_epoch, cache.leaves.clone()))
+                        }
+                        StreamedDomainEvaluationCache::Shadow(_) => None,
+                    })
+                else {
                     continue;
                 };
-                let evaluation_frame_epoch = evaluation.frame_epoch;
                 if state.leaves.len() != snapshot.manifest().leaves().len() {
                     state.leaves =
                         vec![StreamedLeafState::default(); snapshot.manifest().leaves().len()];
                 }
-                debug_assert_eq!(evaluation.leaves.len(), state.leaves.len());
+                debug_assert_eq!(evaluation_leaves.len(), state.leaves.len());
+                let (owner_desired, owner_world_distance) = reduce_streamed_sog_owner_desired(
+                    &evaluation_leaves,
+                    &shadow_family_evaluations,
+                );
                 let streamed_instance_index = u32::try_from(presentation_streamed_instances.len())
                     .expect("SSOG presentation instance count exceeds u32");
                 presentation_streamed_instances.push(GaussianStreamedInstanceSubmission {
@@ -9261,6 +11855,7 @@ impl GaussianSplattingFeature {
                 let cached_plan = state
                     .physical_plan
                     .as_ref()
+                    .filter(|_| shadow_family_evaluations.is_empty())
                     .filter(|cached| {
                         cached_streamed_physical_plan_matches(
                             cached,
@@ -9304,16 +11899,16 @@ impl GaussianSplattingFeature {
                         let metadata = &frame_asset.asset;
                         let settings = metadata.settings();
                         ordered_plans.push(OrderedGaussianPlan {
+                            static_source: None,
                             plan: GaussianInstancePlan {
                                 workset_index: 0,
                                 asset_index: pending.asset_index,
                                 node_handle: pending.key.node_handle,
-                                handle: frame_asset.handle,
                                 pick_token: 0,
                                 num_points: cached.num_points,
                                 active_capacity: 0,
-                                page_plan_start: 0,
-                                page_plan_count: 0,
+                                view_dispatch_start: 0,
+                                view_dispatch_count: 0,
                                 sh_degree: metadata.sh_degree(),
                                 mip_splatting: settings.mip_splatting,
                                 kernel_size: settings.kernel_size,
@@ -9326,6 +11921,8 @@ impl GaussianSplattingFeature {
                                 ),
                                 presentation: pending.presentation,
                                 lod_constraint: pending.lod_constraint,
+                                native_surface: pending.native_surface,
+                                native_material_index: 0,
                                 source_to_world: pending.source_to_world.to_cols_array(),
                                 node_model_signature: matrix_signature(pending.model_matrix),
                             },
@@ -9391,13 +11988,10 @@ impl GaussianSplattingFeature {
 
                 for leaf_index in 0..state.leaves.len() {
                     let leaf = &snapshot.manifest().leaves()[leaf_index];
-                    let selection = evaluation.leaves[leaf_index];
-                    if !selection.visible {
+                    let main_selection = evaluation_leaves[leaf_index];
+                    let Some(desired) = owner_desired[leaf_index] else {
                         continue;
-                    }
-                    let desired = selection
-                        .desired
-                        .expect("visible streamed leaf must have a desired LOD");
+                    };
                     let leaf_state = &mut state.leaves[leaf_index];
                     update_streamed_leaf_state(
                         leaf_state,
@@ -9438,7 +12032,7 @@ impl GaussianSplattingFeature {
                     let logical_active = leaf_state.active;
                     let mut presented_active = None;
                     let mut recovering = false;
-                    let priority = (1.0 + selection.world_distance.max(0.0)).recip();
+                    let priority = (1.0 + owner_world_distance[leaf_index].max(0.0)).recip();
                     if let Some(active) = logical_active {
                         add_stream_chunk_demand(
                             &mut instance_chunk_demands,
@@ -9456,12 +12050,14 @@ impl GaussianSplattingFeature {
                             );
                         if resident_for_draw {
                             presented_active = Some(active);
-                            append_streamed_payload_segments(
-                                &snapshot,
-                                active_id,
-                                instance_evidence_index,
-                                &mut active_segments,
-                            );
+                            if main_selection.visible {
+                                append_streamed_payload_segments(
+                                    &snapshot,
+                                    active_id,
+                                    instance_evidence_index,
+                                    &mut active_segments,
+                                );
+                            }
                         } else {
                             recovering = true;
                             // Re-establish an evicted logical active atomically;
@@ -9500,20 +12096,21 @@ impl GaussianSplattingFeature {
                                 if fallback_resident {
                                     presented_active = Some(fallback);
                                 }
-                                append_streamed_payload_segments(
-                                    &snapshot,
-                                    fallback_id,
-                                    if fallback_resident {
-                                        instance_evidence_index
-                                    } else {
-                                        u32::MAX
-                                    },
-                                    if fallback_resident {
-                                        &mut active_segments
-                                    } else {
-                                        &mut target_segments
-                                    },
-                                );
+                                if fallback_resident && main_selection.visible {
+                                    append_streamed_payload_segments(
+                                        &snapshot,
+                                        fallback_id,
+                                        instance_evidence_index,
+                                        &mut active_segments,
+                                    );
+                                } else if !fallback_resident {
+                                    append_streamed_payload_segments(
+                                        &snapshot,
+                                        fallback_id,
+                                        u32::MAX,
+                                        &mut target_segments,
+                                    );
+                                }
                             }
                         }
                     }
@@ -9553,6 +12150,22 @@ impl GaussianSplattingFeature {
                         transition_target: transition.map(StreamedSogPayloadId::Range),
                         recovering,
                     });
+                }
+
+                let shadow_active = state
+                    .leaves
+                    .iter()
+                    .map(|leaf| leaf.active)
+                    .collect::<Vec<_>>();
+                if let Some(shadow_source) = build_streamed_sog_shadow_source_plan(
+                    &pending,
+                    &snapshot,
+                    &shadow_active,
+                    &shadow_family_evaluations,
+                    &shadow_views,
+                    self.compositing_domain,
+                ) {
+                    ssog_shadow_sources.push(shadow_source);
                 }
 
                 let mut streamed_pages = merge_streamed_active_segments(active_segments);
@@ -9642,23 +12255,32 @@ impl GaussianSplattingFeature {
                     pending.lod_constraint,
                     Some(snapshot.clone()),
                 ));
-                state.physical_plan = Some(cached.clone());
+                if shadow_family_evaluations.is_empty() {
+                    state.physical_plan = Some(cached.clone());
+                } else {
+                    // Shadow-family owner reduction is intentionally current-
+                    // frame only. Do not let a cache authored with a now-
+                    // vanished family pin its target into a later main-only
+                    // frame; the next no-shadow frame rebuilds once and then
+                    // resumes the regular main physical-plan cache.
+                    state.physical_plan = None;
+                }
 
                 if !cached.pages.is_empty() {
                     let metadata = &frame_asset.asset;
                     let settings = metadata.settings();
                     ordered_plans.push(OrderedGaussianPlan {
+                        static_source: None,
                         plan: GaussianInstancePlan {
                             workset_index: 0,
                             asset_index: pending.asset_index,
                             node_handle: pending.key.node_handle,
-                            handle: frame_asset.handle,
                             pick_token: 0,
                             num_points,
                             // Assigned from the complete view workset.
                             active_capacity: 0,
-                            page_plan_start: 0,
-                            page_plan_count: 0,
+                            view_dispatch_start: 0,
+                            view_dispatch_count: 0,
                             sh_degree: metadata.sh_degree(),
                             mip_splatting: settings.mip_splatting,
                             kernel_size: settings.kernel_size,
@@ -9671,6 +12293,8 @@ impl GaussianSplattingFeature {
                             ),
                             presentation: pending.presentation,
                             lod_constraint: pending.lod_constraint,
+                            native_surface: pending.native_surface,
+                            native_material_index: 0,
                             source_to_world: pending.source_to_world.to_cols_array(),
                             node_model_signature: matrix_signature(pending.model_matrix),
                         },
@@ -9761,7 +12385,40 @@ impl GaussianSplattingFeature {
                 .partial_cmp(&right.distance_sq)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        if ordered_plans.is_empty() {
+        let native_material_capacity = gaussian_native_material_capacity(&device.limits());
+        let mut assigned_native_materials = 0_u32;
+        let mut downgraded_native_materials = 0_u32;
+        for ordered in &mut ordered_plans {
+            if assign_native_material_slot(
+                &mut ordered.plan.native_surface,
+                &mut ordered.plan.native_material_index,
+                &mut assigned_native_materials,
+                native_material_capacity,
+            ) {
+                downgraded_native_materials = downgraded_native_materials.saturating_add(1);
+            }
+        }
+        if downgraded_native_materials != 0 && !self.native_material_limit_warning_emitted {
+            log::warn!(
+                "Gaussian native lighting downgraded {downgraded_native_materials} instance(s) to radiance-only because the device material-table limit is {native_material_capacity} records"
+            );
+            self.native_material_limit_warning_emitted = true;
+        }
+        let has_shadow_sources = !mgs_shadow_sources.is_empty() || {
+            #[cfg(feature = "3dgs-sog")]
+            {
+                !ssog_shadow_sources.is_empty()
+            }
+            #[cfg(not(feature = "3dgs-sog"))]
+            {
+                false
+            }
+        };
+        if gaussian_empty_main_domain_is_terminal(
+            ordered_plans.is_empty(),
+            false,
+            has_shadow_sources,
+        ) {
             if presentation_submission.sources.is_empty() {
                 return None;
             }
@@ -9774,13 +12431,26 @@ impl GaussianSplattingFeature {
                 assets: frame_assets,
                 worksets: Vec::new(),
                 plans: Vec::new(),
-                page_plans: Vec::new(),
+                shadow_families: Vec::new(),
+                shadow_views: Vec::new(),
+                shadow_worksets: Vec::new(),
+                shadow_plans: Vec::new(),
+                shadow_stats: GaussianShadowWorksetStats::default(),
+                physical_pages: Vec::new(),
+                view_dispatches: Vec::new(),
+                main_view_dispatch_count: 0,
                 compositing_domain: self.compositing_domain,
+                native_material_capacity,
                 sort_config,
                 page_dispatch_stride: align_up(
                     GPU_PAGE_DISPATCH_SIZE,
                     u64::from(device.limits().min_uniform_buffer_offset_alignment)
                         .max(GPU_PAGE_DISPATCH_SIZE),
+                ),
+                shadow_view_stride: align_up(
+                    GPU_GAUSSIAN_SHADOW_VIEW_SIZE,
+                    u64::from(device.limits().min_uniform_buffer_offset_alignment)
+                        .max(GPU_GAUSSIAN_SHADOW_VIEW_SIZE),
                 ),
                 residency_request_epoch: frame_epoch,
                 workset_submission: GaussianWorksetSubmission::reference_only(
@@ -9861,7 +12531,11 @@ impl GaussianSplattingFeature {
         // visibility rejects every candidate. With no explicit residency
         // prefetch, Composer recognizes the empty GPU payload and stages no
         // Gaussian pass; zero-dispatch closures continue below.
-        if candidate_count == 0 && !has_prefetch_pages {
+        if gaussian_empty_main_domain_is_terminal(
+            candidate_count == 0,
+            has_prefetch_pages,
+            has_shadow_sources,
+        ) {
             if reference_count == 0 {
                 return None;
             }
@@ -9869,13 +12543,26 @@ impl GaussianSplattingFeature {
                 assets: frame_assets,
                 worksets: Vec::new(),
                 plans: Vec::new(),
-                page_plans: Vec::new(),
+                shadow_families: Vec::new(),
+                shadow_views: Vec::new(),
+                shadow_worksets: Vec::new(),
+                shadow_plans: Vec::new(),
+                shadow_stats: GaussianShadowWorksetStats::default(),
+                physical_pages: Vec::new(),
+                view_dispatches: Vec::new(),
+                main_view_dispatch_count: 0,
                 compositing_domain: self.compositing_domain,
+                native_material_capacity,
                 sort_config,
                 page_dispatch_stride: align_up(
                     GPU_PAGE_DISPATCH_SIZE,
                     u64::from(device.limits().min_uniform_buffer_offset_alignment)
                         .max(GPU_PAGE_DISPATCH_SIZE),
+                ),
+                shadow_view_stride: align_up(
+                    GPU_GAUSSIAN_SHADOW_VIEW_SIZE,
+                    u64::from(device.limits().min_uniform_buffer_offset_alignment)
+                        .max(GPU_GAUSSIAN_SHADOW_VIEW_SIZE),
                 ),
                 residency_request_epoch: frame_epoch,
                 workset_submission: GaussianWorksetSubmission::reference_only(
@@ -9926,13 +12613,14 @@ impl GaussianSplattingFeature {
 
         let mut worksets = Vec::new();
         let mut plans = Vec::with_capacity(ordered_plans.len());
-        let mut page_plans = Vec::new();
+        let mut page_plans = GaussianPagePlanUnion::default();
         #[cfg(feature = "3dgs-sog")]
         let mut streamed_dispatch_evidence = Vec::new();
         let workset_index = 0;
         let instance_plan_start = 0;
-        let workset_page_start = 0;
+        let workset_dispatch_start = 0;
         for ordered in ordered_plans {
+            let static_source = ordered.static_source;
             #[cfg(feature = "3dgs-sog")]
             let streamed_evidence_base = ordered.streamed_evidence_base;
             let instance_reference_offset = ordered.reference_offset;
@@ -9940,45 +12628,50 @@ impl GaussianSplattingFeature {
             plan.workset_index = workset_index;
             let instance_plan_index =
                 u32::try_from(plans.len()).expect("Gaussian instance plan count exceeds u32");
-            plan.page_plan_start =
-                u32::try_from(page_plans.len()).expect("Gaussian page plan count exceeds u32");
+            plan.view_dispatch_start = u32::try_from(page_plans.view_dispatches.len())
+                .expect("Gaussian view dispatch count exceeds u32");
 
             if let Some(mgs_pages) = ordered.mgs_pages {
                 let mut selection_offset = 0_u64;
                 for page in mgs_pages {
-                    page_plans.push(GaussianPageDispatchPlan {
-                        retain_active_closure: true,
-                        instance_plan_index,
-                        asset_index: plan.asset_index,
-                        frame_page_index: 0,
-                        mgs_page_index: page.page_index,
-                        #[cfg(feature = "3dgs-sog")]
-                        stream_payload_index: 0,
-                        source_page_key: page.source_page_key,
-                        batched: false,
-                        source_kind: page.source_kind,
-                        point_count: page.point_count,
-                        source_start: page.source_start,
-                        source_count: page.source_count,
-                        selection_offset,
-                        reference_offset: instance_reference_offset
-                            .checked_add(page.reference_offset)
-                            .expect("MGS global reference offset overflowed u64"),
-                        reference_count: page.reference_count,
-                        reference_source_offset: page.representation_offset,
-                        reference_source_count: page.representation_count,
-                        sampling_stride: nested_sampling_stride(page.source_count),
-                        selected_count: page.source_count,
-                        streaming_region_index: page.streaming_region_index,
-                    });
+                    page_plans.push(
+                        GaussianPhysicalPagePlan {
+                            asset_index: plan.asset_index,
+                            frame_page_index: 0,
+                            mgs_page_index: page.page_index,
+                            #[cfg(feature = "3dgs-sog")]
+                            stream_payload_index: 0,
+                            source_page_key: page.source_page_key,
+                            batched: false,
+                            source_kind: page.source_kind,
+                            point_count: page.point_count,
+                        },
+                        GaussianPageViewDispatchPlan {
+                            retain_active_closure: page.source_count != 0,
+                            physical_page_index: u32::MAX,
+                            instance_plan_index,
+                            source_start: page.source_start,
+                            source_count: page.source_count,
+                            selection_offset,
+                            reference_offset: instance_reference_offset
+                                .checked_add(page.reference_offset)
+                                .expect("MGS global reference offset overflowed u64"),
+                            reference_count: page.reference_count,
+                            reference_source_offset: page.representation_offset,
+                            reference_source_count: page.representation_count,
+                            sampling_stride: nested_sampling_stride(page.source_count),
+                            selected_count: page.source_count,
+                            streaming_region_index: page.streaming_region_index,
+                        },
+                    );
                     selection_offset = selection_offset
                         .checked_add(u64::from(page.source_count))
                         .expect("MGS streamed selection offset overflowed u64");
                 }
                 debug_assert_eq!(selection_offset, u64::from(plan.num_points));
-                plan.page_plan_count = u32::try_from(page_plans.len())
-                    .expect("Gaussian page plan count exceeds u32")
-                    - plan.page_plan_start;
+                plan.view_dispatch_count = u32::try_from(page_plans.view_dispatches.len())
+                    .expect("Gaussian view dispatch count exceeds u32")
+                    - plan.view_dispatch_start;
                 plans.push(plan);
                 continue;
             }
@@ -9987,35 +12680,40 @@ impl GaussianSplattingFeature {
             if let Some(streamed_pages) = ordered.streamed_pages {
                 let mut selection_offset = 0_u64;
                 for page in streamed_pages.iter() {
-                    let dispatch_index = page_plans.len();
-                    page_plans.push(GaussianPageDispatchPlan {
-                        retain_active_closure: false,
-                        instance_plan_index,
-                        asset_index: plan.asset_index,
-                        frame_page_index: page.page_index,
-                        mgs_page_index: 0,
-                        stream_payload_index: page.payload_index,
-                        source_page_key: page.source_page_key,
-                        batched: false,
-                        source_kind: page.source_kind,
-                        point_count: page.point_count,
-                        source_start: page.source_start,
-                        source_count: page.source_count,
-                        selection_offset,
-                        reference_offset: instance_reference_offset
-                            .checked_add(selection_offset)
-                            .expect("streamed global reference offset overflowed u64"),
-                        reference_count: u64::from(page.source_count),
-                        reference_source_offset: 0,
-                        reference_source_count: u64::from(page.source_count),
-                        sampling_stride: 0,
-                        // Reassigned across the complete view workset below.
-                        selected_count: page.source_count,
-                        // SSOG draw ownership is physical-Page based. Region
-                        // evidence is attributed from `evidence_spans` once
-                        // budget sampling has assigned the dispatch count.
-                        streaming_region_index: u32::MAX,
-                    });
+                    let dispatch_index = page_plans.view_dispatches.len();
+                    page_plans.push(
+                        GaussianPhysicalPagePlan {
+                            asset_index: plan.asset_index,
+                            frame_page_index: page.page_index,
+                            mgs_page_index: 0,
+                            stream_payload_index: page.payload_index,
+                            source_page_key: page.source_page_key,
+                            batched: false,
+                            source_kind: page.source_kind,
+                            point_count: page.point_count,
+                        },
+                        GaussianPageViewDispatchPlan {
+                            retain_active_closure: false,
+                            physical_page_index: u32::MAX,
+                            instance_plan_index,
+                            source_start: page.source_start,
+                            source_count: page.source_count,
+                            selection_offset,
+                            reference_offset: instance_reference_offset
+                                .checked_add(selection_offset)
+                                .expect("streamed global reference offset overflowed u64"),
+                            reference_count: u64::from(page.source_count),
+                            reference_source_offset: 0,
+                            reference_source_count: u64::from(page.source_count),
+                            sampling_stride: 0,
+                            // Reassigned across the complete view workset below.
+                            selected_count: page.source_count,
+                            // SSOG draw ownership is physical-Page based. Region
+                            // evidence is attributed from `evidence_spans` once
+                            // budget sampling has assigned the dispatch count.
+                            streaming_region_index: u32::MAX,
+                        },
+                    );
                     if !page.evidence_spans.is_empty() {
                         streamed_dispatch_evidence.push((
                             dispatch_index,
@@ -10028,65 +12726,58 @@ impl GaussianSplattingFeature {
                         .expect("Gaussian streamed selection offset overflowed u64");
                 }
                 debug_assert_eq!(selection_offset, u64::from(plan.num_points));
-                plan.page_plan_count = u32::try_from(page_plans.len())
-                    .expect("Gaussian page plan count exceeds u32")
-                    - plan.page_plan_start;
+                plan.view_dispatch_count = u32::try_from(page_plans.view_dispatches.len())
+                    .expect("Gaussian view dispatch count exceeds u32")
+                    - plan.view_dispatch_start;
                 plans.push(plan);
                 continue;
             }
 
-            let asset = &frame_assets[plan.asset_index as usize].asset;
-            // A whole-asset dispatch is safe only when no global workset
-            // sampling is required. Sampled pages rely on the shader's
-            // <=65,536-point overflow bound, while a batched asset may be
-            // millions of points.
-            if frame_assets[plan.asset_index as usize].batched {
-                page_plans.push(GaussianPageDispatchPlan {
-                    retain_active_closure: false,
-                    instance_plan_index,
-                    asset_index: plan.asset_index,
-                    frame_page_index: 0,
-                    mgs_page_index: 0,
-                    #[cfg(feature = "3dgs-sog")]
-                    stream_payload_index: 0,
-                    source_page_key: BATCHED_STATIC_PAGE_ID.into(),
-                    batched: true,
-                    source_kind: GaussianSourceKind::MythPackedV1,
-                    point_count: plan.num_points,
-                    source_start: 0,
-                    source_count: plan.num_points,
-                    selection_offset: 0,
-                    reference_offset: instance_reference_offset,
-                    reference_count: u64::from(plan.num_points),
-                    reference_source_offset: 0,
-                    reference_source_count: u64::from(plan.num_points),
-                    sampling_stride: 0,
-                    selected_count: plan.num_points,
-                    streaming_region_index: u32::MAX,
-                });
-            } else {
-                let source_to_world = Mat4::from_cols_array(&plan.source_to_world);
-                let mut append_page = |page_index: usize, page: &GaussianPage| {
-                    let point_count = u32::try_from(page.point_count())
-                        .expect("Gaussian page point count exceeds u32");
-                    page_plans.push(GaussianPageDispatchPlan {
+            let source = static_source.expect("static main plan lost its source identity");
+            let frame_asset = &frame_assets[source.asset_index as usize];
+            let mut source_pages = Vec::new();
+            for_each_gaussian_static_source_page(source, frame_asset, |physical, source_offset| {
+                source_pages.push((physical, source_offset));
+            });
+            if !frame_asset.batched && !frame_asset.fully_resident {
+                let source_to_world = Mat4::from_cols_array(&source.source_to_world);
+                let mut source_pages_with_distance = source_pages
+                    .into_iter()
+                    .map(|page_plan| {
+                        let physical = &page_plan.0;
+                        let page = &frame_asset.asset.pages()[physical.frame_page_index as usize];
+                        let local = page.aabb_min() * 0.5 + page.aabb_max() * 0.5;
+                        let distance_sq = camera
+                            .position
+                            .distance_squared(Vec3A::from(source_to_world.transform_point3(local)));
+                        (page_plan, distance_sq)
+                    })
+                    .collect::<Vec<_>>();
+                source_pages_with_distance.sort_unstable_by(
+                    |((left, _), left_distance), ((right, _), right_distance)| {
+                        left_distance
+                            .total_cmp(right_distance)
+                            .then_with(|| left.frame_page_index.cmp(&right.frame_page_index))
+                    },
+                );
+                source_pages = source_pages_with_distance
+                    .into_iter()
+                    .map(|(page_plan, _)| page_plan)
+                    .collect();
+            }
+            for (physical, source_offset) in source_pages {
+                let point_count = physical.point_count;
+                page_plans.push(
+                    physical,
+                    GaussianPageViewDispatchPlan {
                         retain_active_closure: false,
+                        physical_page_index: u32::MAX,
                         instance_plan_index,
-                        asset_index: plan.asset_index,
-                        frame_page_index: u32::try_from(page_index)
-                            .expect("Gaussian page index exceeds u32"),
-                        mgs_page_index: 0,
-                        #[cfg(feature = "3dgs-sog")]
-                        stream_payload_index: 0,
-                        source_page_key: page.id().into(),
-                        batched: false,
-                        source_kind: gaussian_source_kind(page),
-                        point_count,
                         source_start: 0,
                         source_count: point_count,
-                        selection_offset: page.point_offset(),
+                        selection_offset: source_offset,
                         reference_offset: instance_reference_offset
-                            .checked_add(page.point_offset())
+                            .checked_add(source_offset)
                             .expect("static global reference offset overflowed u64"),
                         reference_count: u64::from(point_count),
                         reference_source_offset: 0,
@@ -10094,38 +12785,12 @@ impl GaussianSplattingFeature {
                         sampling_stride: 0,
                         selected_count: point_count,
                         streaming_region_index: u32::MAX,
-                    });
-                };
-                if frame_assets[plan.asset_index as usize].fully_resident {
-                    for (page_index, page) in asset.pages().iter().enumerate() {
-                        append_page(page_index, page);
-                    }
-                } else {
-                    let mut page_order: Vec<_> = asset
-                        .pages()
-                        .iter()
-                        .enumerate()
-                        .map(|(page_index, page)| {
-                            let local = page.aabb_min() * 0.5 + page.aabb_max() * 0.5;
-                            let distance = camera.position.distance_squared(Vec3A::from(
-                                source_to_world.transform_point3(local),
-                            ));
-                            (page_index, distance)
-                        })
-                        .collect();
-                    page_order.sort_unstable_by(|left, right| {
-                        left.1
-                            .total_cmp(&right.1)
-                            .then_with(|| left.0.cmp(&right.0))
-                    });
-                    for (page_index, _) in page_order {
-                        append_page(page_index, &asset.pages()[page_index]);
-                    }
-                }
+                    },
+                );
             }
-            plan.page_plan_count = u32::try_from(page_plans.len())
-                .expect("Gaussian page plan count exceeds u32")
-                - plan.page_plan_start;
+            plan.view_dispatch_count = u32::try_from(page_plans.view_dispatches.len())
+                .expect("Gaussian view dispatch count exceeds u32")
+                - plan.view_dispatch_start;
             plans.push(plan);
         }
         let instance_plan_end = plans.len();
@@ -10133,10 +12798,12 @@ impl GaussianSplattingFeature {
         let mut preserve_selected_total = 0_u64;
         let mut selected_total = 0_u64;
         for instance in &mut plans[instance_plan_start as usize..instance_plan_end] {
-            let page_start = instance.page_plan_start as usize;
-            let page_end = page_start + instance.page_plan_count as usize;
+            let page_start = instance.view_dispatch_start as usize;
+            let page_end = page_start + instance.view_dispatch_count as usize;
             let mut instance_selected = 0_u64;
-            for page in &mut page_plans[page_start..page_end] {
+            let physical_pages = &page_plans.physical_pages;
+            for page in &mut page_plans.view_dispatches[page_start..page_end] {
+                let physical = &physical_pages[page.physical_page_index as usize];
                 let candidate_offset = instance_offset
                     .checked_add(page.selection_offset)
                     .expect("Gaussian global selection offset overflowed u64");
@@ -10157,7 +12824,7 @@ impl GaussianSplattingFeature {
                     .expect("Gaussian preserved selection count overflowed u64");
                 page.selected_count = selected;
                 assert!(
-                    !page.batched || page.selected_count == page.source_count,
+                    !physical.batched || page.selected_count == page.source_count,
                     "a batched Gaussian dispatch must never enter the sampled-page shader path"
                 );
                 instance_selected = instance_selected
@@ -10184,7 +12851,7 @@ impl GaussianSplattingFeature {
             debug_assert_eq!(selected_total, preserve_selected_total);
         }
         debug_assert_eq!(
-            page_plans[workset_page_start..]
+            page_plans.view_dispatches[workset_dispatch_start..]
                 .iter()
                 .map(|page| u64::from(page.source_count))
                 .sum::<u64>(),
@@ -10195,7 +12862,7 @@ impl GaussianSplattingFeature {
         let presentation_submission = {
             let mut precomputed_selected_splats = vec![0_u64; presentation_evidence_count as usize];
             for (dispatch_index, evidence_base, spans) in streamed_dispatch_evidence {
-                let dispatch = &page_plans[dispatch_index];
+                let dispatch = &page_plans.view_dispatches[dispatch_index];
                 let attributed_selected_splats = attribute_streamed_dispatch_evidence(
                     dispatch.source_start,
                     dispatch.source_count,
@@ -10240,6 +12907,24 @@ impl GaussianSplattingFeature {
             });
         }
 
+        let main_view_dispatch_count = u32::try_from(page_plans.view_dispatches.len())
+            .expect("Gaussian main view dispatch count exceeds u32");
+        let shadow_capacity = view_workset_legal_capacity_for_limits(&device.limits(), sort_config);
+        let (shadow_worksets, shadow_plans, shadow_stats) = append_static_gaussian_shadow_worksets(
+            device,
+            sort_config,
+            shadow_capacity,
+            &frame_assets,
+            &static_sources,
+            &mgs_shadow_sources,
+            #[cfg(feature = "3dgs-sog")]
+            &ssog_shadow_sources,
+            &mut page_plans,
+            &shadow_families,
+            &mut shadow_views,
+            main_view_dispatch_count,
+        );
+
         let workset_submission = if worksets.is_empty() {
             GaussianWorksetSubmission::reference_only(
                 frame_epoch,
@@ -10267,17 +12952,31 @@ impl GaussianSplattingFeature {
                 workset_submission.stats,
             )
         });
+        let (physical_pages, view_dispatches) = page_plans.into_parts();
         Some(GaussianExtract {
             assets: frame_assets,
             worksets,
             plans,
-            page_plans,
+            shadow_families,
+            shadow_views,
+            shadow_worksets,
+            shadow_plans,
+            shadow_stats,
+            physical_pages,
+            view_dispatches,
+            main_view_dispatch_count,
             compositing_domain: self.compositing_domain,
+            native_material_capacity,
             sort_config,
             page_dispatch_stride: align_up(
                 GPU_PAGE_DISPATCH_SIZE,
                 u64::from(device.limits().min_uniform_buffer_offset_alignment)
                     .max(GPU_PAGE_DISPATCH_SIZE),
+            ),
+            shadow_view_stride: align_up(
+                GPU_GAUSSIAN_SHADOW_VIEW_SIZE,
+                u64::from(device.limits().min_uniform_buffer_offset_alignment)
+                    .max(GPU_GAUSSIAN_SHADOW_VIEW_SIZE),
             ),
             residency_request_epoch: frame_epoch,
             workset_submission,
@@ -10303,7 +13002,12 @@ impl GaussianSplattingFeature {
             .expect("non-empty Gaussian extract must own at least one asset");
         let worksets = ctx.graph.alloc_slice(&extract.worksets);
         let plans = ctx.graph.alloc_slice(&extract.plans);
-        let page_plans = ctx.graph.alloc_slice(&extract.page_plans);
+        let shadow_families = ctx.graph.alloc_slice(&extract.shadow_families);
+        let shadow_views = ctx.graph.alloc_slice(&extract.shadow_views);
+        let shadow_worksets = ctx.graph.alloc_slice(&extract.shadow_worksets);
+        let shadow_plans = ctx.graph.alloc_slice(&extract.shadow_plans);
+        let physical_pages = ctx.graph.alloc_slice(&extract.physical_pages);
+        let view_dispatches = ctx.graph.alloc_slice(&extract.view_dispatches);
         let presentation_evidence = ctx
             .graph
             .stage_owned_shared_state(Arc::clone(&extract.presentation_submission.evidence));
@@ -10322,10 +13026,19 @@ impl GaussianSplattingFeature {
             batch,
             worksets,
             plans,
-            page_plans,
+            shadow_families,
+            shadow_views,
+            shadow_worksets,
+            shadow_plans,
+            shadow_stats: extract.shadow_stats,
+            physical_pages,
+            view_dispatches,
+            main_view_dispatch_count: extract.main_view_dispatch_count,
             compositing_domain: extract.compositing_domain,
+            native_material_capacity: extract.native_material_capacity,
             sort_config: extract.sort_config,
             page_dispatch_stride: extract.page_dispatch_stride,
+            shadow_view_stride: extract.shadow_view_stride,
             residency_request_epoch: extract.residency_request_epoch,
             presentation_evidence,
             global_state_key,
@@ -10381,7 +13094,7 @@ impl GaussianSplattingFeature {
                 if capacity_changed {
                     self.streamed_scenes.clear();
                     for state in self.streamed_instances.values_mut() {
-                        state.evaluation = None;
+                        state.evaluations.clear();
                     }
                     self.submitted_worksets
                         .lock()
@@ -10416,7 +13129,7 @@ impl GaussianSplattingFeature {
                     self.streaming_policy = policy;
                     self.streamed_scenes.clear();
                     for state in self.streamed_instances.values_mut() {
-                        state.evaluation = None;
+                        state.evaluations.clear();
                     }
                     self.submitted_worksets
                         .lock()
@@ -10594,6 +13307,7 @@ impl GaussianSplattingFeature {
             && self.compute.sort_pipelines.is_none()
             && self.compute.sort_pipeline_key.is_none()
             && self.compute.preprocess_layout_g1.is_none()
+            && self.compute.native_preprocess_layout_g1.is_none()
             && self.compute.preprocess_layout_g2.is_none()
             && self.compute.preprocess_layout_g3.is_none()
             && self.compute.sort_layout.is_none()
@@ -10601,6 +13315,12 @@ impl GaussianSplattingFeature {
             && self.render.pipeline.is_none()
             && self.render.pipeline_key.is_none()
             && self.render.render_layout.is_none()
+            && self.render.native_pipeline.is_none()
+            && self.render.native_pipeline_key.is_none()
+            && self.render.native_render_layout.is_none()
+            && self.surface.pipeline.is_none()
+            && self.surface.pipeline_key.is_none()
+            && self.surface.layout.is_none()
             && self.picker.resources.pipeline.is_none()
             && self.picker.resources.pipeline_key.is_none()
             && self.picker.resources.layout.is_none()
@@ -10695,65 +13415,276 @@ impl GaussianSplattingFeature {
     }
 }
 
-impl GaussianComputeResources {
+impl GaussianShadowProjectionResources {
     fn ensure_layouts(&mut self, device: &wgpu::Device) {
         use crate::core::gpu::binding_layout::{buffer, storage_buffer, uniform_buffer};
 
-        if self.preprocess_layout_g1.is_some() {
-            return;
-        }
-
         let cs = wgpu::ShaderStages::COMPUTE;
-
-        self.preprocess_layout_g1 = Some(Tracked::new(device.create_bind_group_layout(
-            &wgpu::BindGroupLayoutDescriptor {
-                label: Some("GS Preprocess G1 (Packed Gaussians + SH + Packed Splats)"),
-                entries: &[
-                    storage_buffer(0, cs, true),
-                    storage_buffer(1, cs, true),
-                    storage_buffer(2, cs, false),
-                    buffer(
-                        3,
+        self.preprocess_layout_g0.get_or_insert_with(|| {
+            Tracked::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Shadow Projection G0"),
+                    entries: &[buffer(
+                        0,
                         cs,
                         wgpu::BufferBindingType::Uniform,
                         true,
-                        wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE),
-                    ),
-                ],
-            },
-        )));
+                        wgpu::BufferSize::new(GPU_GAUSSIAN_SHADOW_VIEW_SIZE),
+                    )],
+                }),
+            )
+        });
+        self.preprocess_layout_g1.get_or_insert_with(|| {
+            Tracked::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Shadow Projection G1"),
+                    entries: &[
+                        storage_buffer(0, cs, true),
+                        storage_buffer(1, cs, true),
+                        storage_buffer(2, cs, false),
+                        buffer(
+                            3,
+                            cs,
+                            wgpu::BufferBindingType::Uniform,
+                            true,
+                            wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE),
+                        ),
+                        storage_buffer(4, cs, false),
+                    ],
+                }),
+            )
+        });
+        self.preprocess_layout_g2.get_or_insert_with(|| {
+            Tracked::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Shadow Projection G2"),
+                    entries: &[
+                        storage_buffer(0, cs, false),
+                        storage_buffer(1, cs, false),
+                        storage_buffer(2, cs, false),
+                    ],
+                }),
+            )
+        });
+        self.preprocess_layout_g3.get_or_insert_with(|| {
+            Tracked::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Shadow Projection G3"),
+                    entries: &[uniform_buffer(0, cs)],
+                }),
+            )
+        });
+        self.sort_layout.get_or_insert_with(|| {
+            Tracked::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Shadow Sort"),
+                    entries: &[
+                        storage_buffer(0, cs, true),
+                        storage_buffer(1, cs, false),
+                        storage_buffer(2, cs, true),
+                        storage_buffer(3, cs, false),
+                        storage_buffer(4, cs, true),
+                        storage_buffer(5, cs, false),
+                    ],
+                }),
+            )
+        });
+    }
 
-        self.preprocess_layout_g2 = Some(Tracked::new(device.create_bind_group_layout(
-            &wgpu::BindGroupLayoutDescriptor {
-                label: Some("GS Preprocess G2 (Sort Front Buffers)"),
-                entries: &[
-                    storage_buffer(0, cs, false),
-                    storage_buffer(1, cs, false),
-                    storage_buffer(2, cs, false),
+    fn ensure_pipelines(
+        &mut self,
+        ctx: &mut PrepareContext<'_>,
+        sort_config: GaussianSortConfig,
+        demands: &[GaussianShadowPreprocessDemand],
+    ) -> (Vec<GaussianShadowPreprocessPipeline>, GaussianSortPipelines) {
+        self.ensure_layouts(ctx.device);
+        let pipeline_layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("GS Shadow Preprocess Pipeline Layout"),
+                bind_group_layouts: &[
+                    self.preprocess_layout_g0.as_deref(),
+                    self.preprocess_layout_g1.as_deref(),
+                    self.preprocess_layout_g2.as_deref(),
+                    self.preprocess_layout_g3.as_deref(),
                 ],
-            },
-        )));
+                immediate_size: 0,
+            });
+        let mut selected = Vec::with_capacity(demands.len());
+        for demand in demands {
+            let mut options = ShaderCompilationOptions::default();
+            options.add_define("GS_NATIVE_SURFACE", "1");
+            options.add_define("GS_STANDARD_Z", "1");
+            options.add_define(
+                "GS_SORT_KEYS_PER_WG",
+                &sort_config.keys_per_wg_u32().to_string(),
+            );
+            options.add_define(
+                "GS_SOURCE_ENCODING",
+                &(demand.source_kind as u32).to_string(),
+            );
+            options.add_define(
+                "GS_PRESENTATION_MODE",
+                &(demand.presentation_kind as u32).to_string(),
+            );
+            options.inject_code("binding_code", GAUSSIAN_SHADOW_BINDING_WGSL);
+            options.inject_code(
+                "scene_lighting_structs",
+                myth_resources::uniforms::scene_lighting_structs_wgsl(),
+            );
+            if demand.degree_four {
+                options.inject_code("sh4_constants", GAUSSIAN_SH4_CONSTANTS_WGSL);
+                options.inject_code("sh4_evaluation", GAUSSIAN_SH4_EVALUATION_WGSL);
+            } else {
+                options.inject_code("sh4_constants", "");
+                options.inject_code("sh4_evaluation", "");
+            }
+            let source = ShaderSource::File("entry/utility/3dgs/gaussian_preprocess");
+            let shader_identity = ctx.shader_manager.pipeline_shader_hash(source, &options);
+            let key = GaussianShadowPreprocessPipelineKey {
+                shader_identity,
+                sort_config,
+                source_kind: demand.source_kind,
+                presentation_kind: demand.presentation_kind,
+                degree_four: demand.degree_four,
+            };
+            if let Some(cached) = self
+                .preprocess_pipelines
+                .iter()
+                .copied()
+                .find(|pipeline| pipeline.key == key)
+            {
+                selected.push(cached);
+                continue;
+            }
+            let (module, shader_hash) = ctx
+                .shader_manager
+                .get_or_compile(ctx.device, source, &options);
+            let pipeline = ctx.pipeline_cache.get_or_create_compute(
+                ctx.device,
+                module,
+                &pipeline_layout,
+                &ComputePipelineKey::new(shader_hash),
+                &wgpu::PipelineCompilationOptions::default(),
+                "GS Standard-Z Shadow Preprocess Pipeline",
+            );
+            let compiled = GaussianShadowPreprocessPipeline { key, pipeline };
+            self.preprocess_pipelines.push(compiled);
+            selected.push(compiled);
+        }
 
-        self.preprocess_layout_g3 = Some(Tracked::new(device.create_bind_group_layout(
-            &wgpu::BindGroupLayoutDescriptor {
-                label: Some("GS Preprocess G3 (Render Settings)"),
-                entries: &[uniform_buffer(0, cs)],
-            },
-        )));
+        let sort_options = build_sort_shader_options();
+        let sort_key = GaussianSortPipelineKey {
+            shader_identity: ctx.shader_manager.pipeline_shader_hash(
+                ShaderSource::File("entry/utility/3dgs/gs_radix_sort"),
+                &sort_options,
+            ),
+        };
+        if self.sort_pipelines.is_none() || self.sort_pipeline_key != Some(sort_key) {
+            self.sort_pipelines = Some(create_sort_pipelines(
+                ctx.device,
+                ctx.shader_manager,
+                ctx.pipeline_cache,
+                self.sort_layout
+                    .as_deref()
+                    .expect("GS shadow sort layout missing"),
+            ));
+            self.sort_pipeline_key = Some(sort_key);
+        }
+        (
+            selected,
+            self.sort_pipelines
+                .expect("GS shadow sort pipelines missing after prepare"),
+        )
+    }
+}
 
-        self.sort_layout = Some(Tracked::new(device.create_bind_group_layout(
-            &wgpu::BindGroupLayoutDescriptor {
-                label: Some("GS Sort"),
-                entries: &[
-                    storage_buffer(0, cs, true),
-                    storage_buffer(1, cs, false),
-                    storage_buffer(2, cs, true),
-                    storage_buffer(3, cs, false),
-                    storage_buffer(4, cs, true),
-                    storage_buffer(5, cs, false),
-                ],
-            },
-        )));
+impl GaussianComputeResources {
+    fn ensure_layouts(&mut self, device: &wgpu::Device, native_surface: bool) {
+        use crate::core::gpu::binding_layout::{buffer, storage_buffer, uniform_buffer};
+
+        let cs = wgpu::ShaderStages::COMPUTE;
+
+        self.preprocess_layout_g1.get_or_insert_with(|| {
+            Tracked::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Preprocess G1 (Packed Gaussians + SH + Packed Splats)"),
+                    entries: &[
+                        storage_buffer(0, cs, true),
+                        storage_buffer(1, cs, true),
+                        storage_buffer(2, cs, false),
+                        buffer(
+                            3,
+                            cs,
+                            wgpu::BufferBindingType::Uniform,
+                            true,
+                            wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE),
+                        ),
+                    ],
+                }),
+            )
+        });
+
+        if native_surface {
+            self.native_preprocess_layout_g1.get_or_insert_with(|| {
+                Tracked::new(
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("GS Native Surface Preprocess G1"),
+                        entries: &[
+                            storage_buffer(0, cs, true),
+                            storage_buffer(1, cs, true),
+                            storage_buffer(2, cs, false),
+                            buffer(
+                                3,
+                                cs,
+                                wgpu::BufferBindingType::Uniform,
+                                true,
+                                wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE),
+                            ),
+                            storage_buffer(4, cs, false),
+                        ],
+                    }),
+                )
+            });
+        }
+
+        self.preprocess_layout_g2.get_or_insert_with(|| {
+            Tracked::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Preprocess G2 (Sort Front Buffers)"),
+                    entries: &[
+                        storage_buffer(0, cs, false),
+                        storage_buffer(1, cs, false),
+                        storage_buffer(2, cs, false),
+                    ],
+                }),
+            )
+        });
+
+        self.preprocess_layout_g3.get_or_insert_with(|| {
+            Tracked::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Preprocess G3 (Render Settings)"),
+                    entries: &[uniform_buffer(0, cs)],
+                }),
+            )
+        });
+
+        self.sort_layout.get_or_insert_with(|| {
+            Tracked::new(
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Sort"),
+                    entries: &[
+                        storage_buffer(0, cs, true),
+                        storage_buffer(1, cs, false),
+                        storage_buffer(2, cs, true),
+                        storage_buffer(3, cs, false),
+                        storage_buffer(4, cs, true),
+                        storage_buffer(5, cs, false),
+                    ],
+                }),
+            )
+        });
     }
 
     fn ensure_pipelines(
@@ -10764,8 +13695,18 @@ impl GaussianComputeResources {
         radial_reveal_demand: [bool; 2],
         grid_reveal_demand: [bool; 2],
         degree_four_demand: [bool; 3],
+        native_surface: bool,
     ) -> (GaussianPreprocessPipelines, GaussianSortPipelines) {
-        self.ensure_layouts(ctx.device);
+        self.ensure_layouts(ctx.device, native_surface);
+        let preprocess_layout_g1 = if native_surface {
+            self.native_preprocess_layout_g1
+                .clone()
+                .expect("GS native surface preprocess layout missing")
+        } else {
+            self.preprocess_layout_g1
+                .clone()
+                .expect("GS preprocess layout missing")
+        };
         let (global_layout, global_layout_id, global_binding_wgsl) = {
             let global = ctx
                 .global_states
@@ -10779,6 +13720,11 @@ impl GaussianComputeResources {
         };
 
         let mut preprocess_base_options = ShaderCompilationOptions::default();
+        if native_surface {
+            preprocess_base_options
+                .defines
+                .set("GS_NATIVE_SURFACE", "1");
+        }
         preprocess_base_options.add_define(
             "GS_SORT_KEYS_PER_WG",
             &GaussianSortConfig::keys_per_wg_u32().to_string(),
@@ -10813,6 +13759,7 @@ impl GaussianComputeResources {
                 source_kind,
                 presentation_kind: GaussianPresentationKind::None,
                 degree_four: false,
+                native_surface,
             }
         });
         let preprocess_needs_rebuild = preprocess_keys.iter().enumerate().any(|(index, key)| {
@@ -10826,7 +13773,7 @@ impl GaussianComputeResources {
                         label: Some("GS Preprocess Pipeline Layout"),
                         bind_group_layouts: &[
                             Some(&global_layout),
-                            self.preprocess_layout_g1.as_deref(),
+                            Some(&preprocess_layout_g1),
                             self.preprocess_layout_g2.as_deref(),
                             self.preprocess_layout_g3.as_deref(),
                         ],
@@ -10889,6 +13836,7 @@ impl GaussianComputeResources {
                 source_kind,
                 presentation_kind: GaussianPresentationKind::RadialReveal,
                 degree_four: false,
+                native_surface,
             }
         });
         let radial_reveal_needs_rebuild =
@@ -10904,7 +13852,7 @@ impl GaussianComputeResources {
                         label: Some("GS Radial Reveal Preprocess Pipeline Layout"),
                         bind_group_layouts: &[
                             Some(&global_layout),
-                            self.preprocess_layout_g1.as_deref(),
+                            Some(&preprocess_layout_g1),
                             self.preprocess_layout_g2.as_deref(),
                             self.preprocess_layout_g3.as_deref(),
                         ],
@@ -10964,6 +13912,7 @@ impl GaussianComputeResources {
                 source_kind,
                 presentation_kind: GaussianPresentationKind::GridReveal,
                 degree_four: false,
+                native_surface,
             }
         });
         let grid_reveal_needs_rebuild = grid_reveal_keys.iter().enumerate().any(|(index, key)| {
@@ -10978,7 +13927,7 @@ impl GaussianComputeResources {
                         label: Some("GS Grid Reveal Preprocess Pipeline Layout"),
                         bind_group_layouts: &[
                             Some(&global_layout),
-                            self.preprocess_layout_g1.as_deref(),
+                            Some(&preprocess_layout_g1),
                             self.preprocess_layout_g2.as_deref(),
                             self.preprocess_layout_g3.as_deref(),
                         ],
@@ -11046,6 +13995,7 @@ impl GaussianComputeResources {
                 source_kind: GaussianSourceKind::MythPackedV1,
                 presentation_kind: GaussianPresentationKind::ALL[index],
                 degree_four: true,
+                native_surface,
             });
         let degree_four_needs_rebuild = degree_four_keys.iter().enumerate().any(|(index, key)| {
             degree_four_demand[index]
@@ -11059,7 +14009,7 @@ impl GaussianComputeResources {
                         label: Some("GS SH4 Preprocess Pipeline Layout"),
                         bind_group_layouts: &[
                             Some(&global_layout),
-                            self.preprocess_layout_g1.as_deref(),
+                            Some(&preprocess_layout_g1),
                             self.preprocess_layout_g2.as_deref(),
                             self.preprocess_layout_g3.as_deref(),
                         ],
@@ -11655,6 +14605,10 @@ impl GaussianComputeResources {
             reveal_shape,
             reveal_band_widths,
             reveal_extra,
+            native_surface_flags: u32::from(plan.native_surface.is_enabled()),
+            native_material_index: plan.native_material_index,
+            native_alpha_cutoff: plan.native_surface.alpha_cutoff(),
+            _native_surface_pad: 0,
             model_matrix: plan.source_to_world,
             model_inv_matrix: source_to_world.inverse().to_cols_array(),
         }
@@ -11667,10 +14621,14 @@ impl GaussianRenderResources {
         ctx: &mut PrepareContext<'_>,
         depth_format: wgpu::TextureFormat,
         msaa_samples: u32,
+        native_surface: bool,
     ) -> RenderPipelineId {
         use crate::core::gpu::binding_layout::storage_buffer;
 
-        let shader_options = ShaderCompilationOptions::default();
+        let mut shader_options = ShaderCompilationOptions::default();
+        if native_surface {
+            shader_options.defines.set("GS_NATIVE_SURFACE", "1");
+        }
         let source = ShaderSource::File("entry/utility/3dgs/gaussian_render");
         let shader_identity = ctx
             .shader_manager
@@ -11679,25 +14637,44 @@ impl GaussianRenderResources {
             shader_identity,
             depth_format,
             msaa_samples,
+            native_surface,
         };
-        if self.pipeline_key == Some(key)
-            && let Some(pipeline) = self.pipeline
-        {
+        let cached = if native_surface {
+            (self.native_pipeline_key == Some(key)).then_some(self.native_pipeline)
+        } else {
+            (self.pipeline_key == Some(key)).then_some(self.pipeline)
+        }
+        .flatten();
+        if let Some(pipeline) = cached {
             return pipeline;
         }
 
-        let layout = self.render_layout.get_or_insert_with(|| {
-            Tracked::new(
-                ctx.device
-                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("GS Render"),
-                        entries: &[
-                            storage_buffer(0, wgpu::ShaderStages::VERTEX, true),
-                            storage_buffer(1, wgpu::ShaderStages::VERTEX, true),
-                        ],
-                    }),
-            )
-        });
+        let layout_slot = if native_surface {
+            &mut self.native_render_layout
+        } else {
+            &mut self.render_layout
+        };
+        let layout = layout_slot
+            .get_or_insert_with(|| {
+                let mut entries = vec![
+                    storage_buffer(0, wgpu::ShaderStages::VERTEX, true),
+                    storage_buffer(1, wgpu::ShaderStages::VERTEX, true),
+                ];
+                if native_surface {
+                    entries.push(storage_buffer(2, wgpu::ShaderStages::VERTEX, true));
+                }
+                Tracked::new(ctx.device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some(if native_surface {
+                            "GS Native Surface Render"
+                        } else {
+                            "GS Render"
+                        }),
+                        entries: &entries,
+                    },
+                ))
+            })
+            .clone();
         let (module, shader_hash) =
             ctx.shader_manager
                 .get_or_compile(ctx.device, source, &shader_options);
@@ -11705,28 +14682,37 @@ impl GaussianRenderResources {
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("GS Render Pipeline Layout"),
-                bind_group_layouts: &[Some(layout)],
+                bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
+        let front_to_back_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
         let target = ColorTargetKey::from(wgpu::ColorTargetState {
             format: GS_ACCUMULATION_FORMAT,
-            blend: Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            }),
+            blend: Some(front_to_back_blend),
             write_mask: wgpu::ColorWrites::ALL,
         });
+        let mut targets = smallvec::smallvec![target];
+        if native_surface {
+            targets.push(ColorTargetKey::from(wgpu::ColorTargetState {
+                format: GS_INTEGRATED_NORMAL_FORMAT,
+                blend: Some(front_to_back_blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            }));
+        }
         let mut canonical = FullscreenPipelineKey::fullscreen(
             shader_hash,
-            smallvec::smallvec![target],
+            targets,
             Some(DepthStencilKey::from(wgpu::DepthStencilState {
                 format: depth_format,
                 depth_write_enabled: Some(false),
@@ -11746,19 +14732,275 @@ impl GaussianRenderResources {
             module,
             &pipeline_layout,
             &canonical,
-            "GS Render Pipeline",
+            if native_surface {
+                "GS Native Surface Render Pipeline"
+            } else {
+                "GS Render Pipeline"
+            },
         );
         ctx.pipeline_cache
             .register_render_layouts(pipeline, smallvec::smallvec![layout.clone()]);
+        if native_surface {
+            self.native_pipeline = Some(pipeline);
+            self.native_pipeline_key = Some(key);
+        } else {
+            self.pipeline = Some(pipeline);
+            self.pipeline_key = Some(key);
+        }
+        pipeline
+    }
+
+    fn layout(&self, native_surface: bool) -> &Tracked<wgpu::BindGroupLayout> {
+        if native_surface {
+            self.native_render_layout
+                .as_ref()
+                .expect("GS native surface render layout missing after prepare")
+        } else {
+            self.render_layout
+                .as_ref()
+                .expect("GS render layout missing after prepare")
+        }
+    }
+}
+
+impl GaussianSurfaceResources {
+    fn ensure_pipeline(&mut self, ctx: &mut PrepareContext<'_>) -> RenderPipelineId {
+        use crate::core::gpu::binding_layout::{storage_buffer, texture_2d};
+
+        let shader_options = ShaderCompilationOptions::default();
+        let source = ShaderSource::File("entry/utility/3dgs/gaussian_surface");
+        let shader_identity = ctx
+            .shader_manager
+            .pipeline_shader_hash(source, &shader_options);
+        let key = GaussianSurfacePipelineKey { shader_identity };
+        if self.pipeline_key == Some(key)
+            && let Some(pipeline) = self.pipeline
+        {
+            return pipeline;
+        }
+
+        let layout = self
+            .layout
+            .get_or_insert_with(|| {
+                Tracked::new(ctx.device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some("GS Native Surface"),
+                        entries: &[
+                            storage_buffer(0, wgpu::ShaderStages::VERTEX, true),
+                            storage_buffer(1, wgpu::ShaderStages::VERTEX, true),
+                            storage_buffer(2, wgpu::ShaderStages::VERTEX, true),
+                            texture_2d(
+                                3,
+                                wgpu::ShaderStages::FRAGMENT,
+                                wgpu::TextureSampleType::Depth,
+                            ),
+                        ],
+                    },
+                ))
+            })
+            .clone();
+        let (module, shader_hash) =
+            ctx.shader_manager
+                .get_or_compile(ctx.device, source, &shader_options);
+        let pipeline_layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("GS Native Surface Pipeline Layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let target = ColorTargetKey::from(wgpu::ColorTargetState {
+            format: GS_SURFACE_ID_FORMAT,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+        let canonical = FullscreenPipelineKey::fullscreen(
+            shader_hash,
+            smallvec::smallvec![target],
+            Some(DepthStencilKey::from(wgpu::DepthStencilState {
+                format: GS_SURFACE_DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            })),
+        )
+        .with_topology(wgpu::PrimitiveTopology::TriangleStrip);
+        let pipeline = ctx.pipeline_cache.get_or_create_fullscreen(
+            ctx.device,
+            module,
+            &pipeline_layout,
+            &canonical,
+            "GS Native Surface Pipeline",
+        );
+        ctx.pipeline_cache
+            .register_render_layouts(pipeline, smallvec::smallvec![layout]);
         self.pipeline = Some(pipeline);
         self.pipeline_key = Some(key);
         pipeline
     }
 
     fn layout(&self) -> &Tracked<wgpu::BindGroupLayout> {
-        self.render_layout
+        self.layout
             .as_ref()
-            .expect("GS render layout missing after prepare")
+            .expect("GS native surface layout missing after prepare")
+    }
+}
+
+impl GaussianNativeDeferredResources {
+    fn ensure_pipeline(
+        &mut self,
+        ctx: &mut PrepareContext<'_>,
+        global_state_key: GlobalStateKey,
+        lighting: GaussianNativeLightingInput,
+    ) -> RenderPipelineId {
+        let (global_layout, global_layout_id, global_binding_wgsl) = {
+            let global = ctx
+                .global_states
+                .get(global_state_key)
+                .expect("GS native deferred requires a global render-state bind group");
+            (
+                global.layout.clone(),
+                global.layout_id,
+                global.binding_wgsl.clone(),
+            )
+        };
+        let features = GaussianNativeDeferredFeatures::from(lighting);
+        let screen_layout = if features.clustered {
+            ctx.system_textures.screen_layout_clustered.clone()
+        } else {
+            ctx.system_textures.screen_layout.clone()
+        };
+        self.ensure_pipeline_with_interfaces(
+            ctx.device,
+            ctx.shader_manager,
+            ctx.pipeline_cache,
+            &global_layout,
+            global_layout_id,
+            global_binding_wgsl.as_str(),
+            &screen_layout,
+            features,
+        )
+    }
+
+    /// Production pipeline factory shared by live RDG preparation and the
+    /// actual-layout matrix test. Keeping layout creation and shader defines in
+    /// this one path prevents a synthetic test from validating a different ABI.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_pipeline_with_interfaces(
+        &mut self,
+        device: &wgpu::Device,
+        shader_manager: &mut ShaderManager,
+        pipeline_cache: &mut PipelineCache,
+        global_layout: &wgpu::BindGroupLayout,
+        global_layout_id: u64,
+        global_binding_wgsl: &str,
+        screen_layout: &wgpu::BindGroupLayout,
+        features: GaussianNativeDeferredFeatures,
+    ) -> RenderPipelineId {
+        use crate::core::gpu::binding_layout::{
+            depth_texture_2d, storage_buffer, texture_2d, uniform_buffer,
+        };
+
+        let local_layout = self
+            .layout
+            .get_or_insert_with(|| {
+                let fragment = wgpu::ShaderStages::FRAGMENT;
+                Tracked::new(
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("GS Native Deferred Local"),
+                        entries: &[
+                            texture_2d(
+                                0,
+                                fragment,
+                                wgpu::TextureSampleType::Float { filterable: false },
+                            ),
+                            texture_2d(
+                                1,
+                                fragment,
+                                wgpu::TextureSampleType::Float { filterable: false },
+                            ),
+                            depth_texture_2d(2, fragment),
+                            texture_2d(3, fragment, wgpu::TextureSampleType::Uint),
+                            storage_buffer(4, fragment, true),
+                            uniform_buffer(5, fragment),
+                        ],
+                    }),
+                )
+            })
+            .clone();
+
+        let mut shader_options = ShaderCompilationOptions::default();
+        shader_options.inject_code("binding_code", global_binding_wgsl);
+        shader_options.inject_code(
+            "scene_lighting_structs",
+            myth_resources::uniforms::scene_lighting_structs_wgsl(),
+        );
+        shader_options.inject_code(
+            "clustered_lighting_structs",
+            myth_resources::uniforms::clustered_lighting_structs_wgsl(),
+        );
+        if features.clustered {
+            shader_options.add_define("USE_CLUSTERED_SHADING", "1");
+        }
+        if features.shadows {
+            shader_options.add_define("HAS_SHADOWS", "1");
+            shader_options.add_define("RECEIVE_SHADOWS", "1");
+        }
+        if features.ibl {
+            shader_options.add_define("USE_IBL", "1");
+        }
+        if features.atmosphere {
+            shader_options.add_define("USE_ATMOSPHERE_TRANSMITTANCE", "1");
+        }
+
+        let source = ShaderSource::File("entry/utility/3dgs/gaussian_native_deferred");
+        let shader_identity = shader_manager.pipeline_shader_hash(source, &shader_options);
+        let key = GaussianNativeDeferredPipelineKey {
+            global_layout_id,
+            shader_identity,
+            clustered: features.clustered,
+            shadows: features.shadows,
+            ibl: features.ibl,
+            atmosphere: features.atmosphere,
+        };
+        if let Some(&pipeline) = self.pipelines.get(&key) {
+            return pipeline;
+        }
+
+        let (module, shader_hash) = shader_manager.get_or_compile(device, source, &shader_options);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("GS Native Deferred Pipeline Layout"),
+            bind_group_layouts: &[
+                Some(global_layout),
+                Some(&local_layout),
+                None,
+                Some(screen_layout),
+            ],
+            immediate_size: 0,
+        });
+        let target = ColorTargetKey::from(wgpu::ColorTargetState {
+            format: GS_ACCUMULATION_FORMAT,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+        let canonical =
+            FullscreenPipelineKey::fullscreen(shader_hash, smallvec::smallvec![target], None);
+        let pipeline = pipeline_cache.get_or_create_fullscreen(
+            device,
+            module,
+            &pipeline_layout,
+            &canonical,
+            "GS Native Deferred Pipeline",
+        );
+        self.pipelines.insert(key, pipeline);
+        pipeline
+    }
+
+    fn layout(&self) -> &Tracked<wgpu::BindGroupLayout> {
+        self.layout
+            .as_ref()
+            .expect("GS native deferred local layout missing after prepare")
     }
 }
 
@@ -12006,37 +15248,369 @@ impl GaussianCompositeResources {
 }
 
 impl GaussianSplattingFeature {
+    pub(crate) fn add_frame_residency_to_graph<'a>(
+        ctx: &mut GraphBuilderContext<'a, '_>,
+        snapshot: GaussianSnapshot<'a>,
+    ) -> GaussianFrameResidencyReady {
+        let token = ctx.graph.add_pass("GS_Frame_Residency", |builder| {
+            if snapshot.worksets.is_empty() && snapshot.shadow_worksets.is_empty() {
+                // Preserve zero-dispatch prefetch while allowing abandoned
+                // projected graphs to DPE-cull the entire transaction.
+                builder.mark_side_effect();
+            }
+            let ready_token = builder.create_buffer(
+                "GS_Frame_Residency_Ready",
+                BufferDesc::new(
+                    std::mem::size_of::<u32>() as u64,
+                    wgpu::BufferUsages::COPY_DST,
+                ),
+            );
+            (
+                GaussianFrameResidencyPassNode {
+                    batch: snapshot.batch,
+                    physical_pages: snapshot.physical_pages,
+                    view_dispatches: snapshot.view_dispatches,
+                    residency_request_epoch: snapshot.residency_request_epoch,
+                    ready_token,
+                },
+                ready_token,
+            )
+        });
+        GaussianFrameResidencyReady { token }
+    }
+
+    pub(crate) fn add_shadow_projection_to_graph<'a>(
+        &self,
+        ctx: &mut GraphBuilderContext<'a, '_>,
+        snapshot: GaussianSnapshot<'a>,
+        residency_ready: GaussianFrameResidencyReady,
+    ) -> Option<GaussianShadowProjectionOutputs<'a>> {
+        if snapshot.shadow_worksets.is_empty() {
+            return None;
+        }
+        let shadow_dispatches =
+            &snapshot.view_dispatches[snapshot.main_view_dispatch_count as usize..];
+        let mut pipeline_demands = Vec::new();
+        for dispatch in shadow_dispatches {
+            if dispatch.source_count == 0 || dispatch.selected_count == 0 {
+                continue;
+            }
+            let instance = &snapshot.shadow_plans[dispatch.instance_plan_index as usize];
+            let physical = &snapshot.physical_pages[dispatch.physical_page_index as usize];
+            let demand = GaussianShadowPreprocessDemand {
+                source_kind: physical.source_kind,
+                presentation_kind: instance.presentation.kind(),
+                degree_four: instance.sh_degree == 4,
+            };
+            if !pipeline_demands.contains(&demand) {
+                pipeline_demands.push(demand);
+            }
+        }
+        let pipeline_demands = ctx.graph.alloc_slice(&pipeline_demands);
+        let pipeline_slots = ctx
+            .graph
+            .alloc_slice_mut(&vec![None; pipeline_demands.len()]);
+        let resources = Arc::clone(&self.shadow_projection);
+        let resources_owner = ctx.graph.stage_owned_shared_state(resources);
+        #[cfg(test)]
+        let prepared_dispatches_owner = {
+            self.shadow_projection_prepared_dispatches_for_test
+                .store(0, Ordering::Release);
+            ctx.graph.stage_owned_shared_state(Arc::clone(
+                &self.shadow_projection_prepared_dispatches_for_test,
+            ))
+        };
+        let graph_buffers = ctx.graph.add_pass("GS_Shadow_Projection", |builder| {
+            builder.read_buffer(residency_ready.token);
+            #[cfg(test)]
+            if self.force_shadow_projection_live_for_test {
+                builder.mark_side_effect();
+            }
+            let page_dispatch_size = snapshot
+                .page_dispatch_stride
+                .checked_mul(shadow_dispatches.len().max(1) as u64)
+                .expect("Gaussian shadow page dispatch buffer size overflowed u64");
+            let page_dispatch_buf = builder.create_buffer(
+                "GS_Shadow_Page_Dispatch",
+                BufferDesc::new(
+                    page_dispatch_size,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                ),
+            );
+            let view_uniform_size = snapshot
+                .shadow_view_stride
+                .checked_mul(snapshot.shadow_worksets.len().max(1) as u64)
+                .expect("Gaussian shadow view buffer size overflowed u64");
+            let view_uniform_buf = builder.create_buffer(
+                "GS_Shadow_Views",
+                BufferDesc::new(
+                    view_uniform_size,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                ),
+            );
+
+            let mut graph_buffers = Vec::with_capacity(snapshot.shadow_worksets.len());
+            let mut workset_states = Vec::with_capacity(snapshot.shadow_worksets.len());
+            for (workset_index, &plan) in snapshot.shadow_worksets.iter().enumerate() {
+                let upload_count = usize::try_from(plan.workset.active_capacity.max(1))
+                    .expect("Gaussian shadow splat count exceeds usize");
+                let key_bytes =
+                    (plan.workset.sort_layout.key_capacity * std::mem::size_of::<u32>()) as u64;
+                let splat_buf = builder.create_buffer(
+                    "GS_Shadow_Splats",
+                    BufferDesc::new(
+                        (upload_count * std::mem::size_of::<Splat2D>()) as u64,
+                        wgpu::BufferUsages::STORAGE,
+                    ),
+                );
+                let surface_buf = builder.create_buffer(
+                    "GS_Shadow_Surface_Attributes",
+                    BufferDesc::new(
+                        (upload_count * std::mem::size_of::<GaussianSurfaceAttributes>()) as u64,
+                        wgpu::BufferUsages::STORAGE,
+                    ),
+                );
+                let sort_infos_buf = builder.create_buffer(
+                    "GS_Shadow_Sort_Infos",
+                    BufferDesc::new(
+                        std::mem::size_of::<GpuSortInfos>() as u64,
+                        wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                    ),
+                );
+                let sort_dispatch_buf = builder.create_buffer(
+                    "GS_Shadow_Sort_Dispatch",
+                    BufferDesc::new(
+                        std::mem::size_of::<[u32; 3]>() as u64,
+                        wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC
+                            | wgpu::BufferUsages::INDIRECT,
+                    ),
+                );
+                let sort_internal_buf = builder.create_buffer(
+                    "GS_Shadow_Sort_Internal",
+                    BufferDesc::new(
+                        (plan.workset.sort_layout.internal_buffer_words
+                            * std::mem::size_of::<u32>()) as u64,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    ),
+                );
+                let sort_depths_a_buf = builder.create_buffer(
+                    "GS_Shadow_Sort_Depths_A",
+                    BufferDesc::new(key_bytes, wgpu::BufferUsages::STORAGE),
+                );
+                let sort_depths_b_buf = builder.create_buffer(
+                    "GS_Shadow_Sort_Depths_B",
+                    BufferDesc::new(key_bytes, wgpu::BufferUsages::STORAGE),
+                );
+                let sort_indices_a_buf = builder.create_buffer(
+                    "GS_Shadow_Sort_Indices_A",
+                    BufferDesc::new(key_bytes, wgpu::BufferUsages::STORAGE),
+                );
+                let sort_indices_b_buf = builder.create_buffer(
+                    "GS_Shadow_Sort_Indices_B",
+                    BufferDesc::new(key_bytes, wgpu::BufferUsages::STORAGE),
+                );
+                let draw_indirect_buf = builder.create_buffer(
+                    "GS_Shadow_Draw_Indirect",
+                    BufferDesc::new(
+                        std::mem::size_of::<GpuDrawIndirect>() as u64,
+                        wgpu::BufferUsages::INDIRECT
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                    ),
+                );
+                let buffers = GaussianViewWorksetBuffers {
+                    splat_buf,
+                    surface_buf: Some(surface_buf),
+                    sort_infos_buf,
+                    sort_dispatch_buf,
+                    sort_internal_buf,
+                    sort_depths_a_buf,
+                    sort_depths_b_buf,
+                    sort_indices_a_buf,
+                    sort_indices_b_buf,
+                    draw_indirect_buf,
+                    sort_layout: plan.workset.sort_layout,
+                    sort_infos_init: GpuSortInfos {
+                        keys_size: 0,
+                        max_workgroups: u32::try_from(plan.workset.sort_layout.max_workgroups)
+                            .expect("Gaussian shadow sort workgroup count exceeds u32"),
+                        scan_levels: u32::try_from(plan.workset.sort_layout.scan_level_count)
+                            .expect("Gaussian shadow sort scan level count exceeds u32"),
+                        dispatch_x: 0,
+                        dispatch_y: 1,
+                        dispatch_z: 1,
+                    },
+                    draw_indirect_init: GpuDrawIndirect {
+                        vertex_count: SPLAT_VERTEX_COUNT,
+                        instance_count: 0,
+                        base_vertex: 0,
+                        base_instance: 0,
+                    },
+                };
+                graph_buffers.push(buffers);
+                workset_states.push(GaussianShadowWorksetComputeState {
+                    plan,
+                    buffers,
+                    view_dynamic_offset: snapshot
+                        .shadow_view_stride
+                        .checked_mul(workset_index as u64)
+                        .and_then(|offset| u32::try_from(offset).ok())
+                        .expect("Gaussian shadow view dynamic offset exceeds u32"),
+                    source_closure_ready: false,
+                    preprocess_bg2: None,
+                    sort_bg_a_to_b: None,
+                    sort_bg_b_to_a: None,
+                });
+            }
+            let instance_states = snapshot
+                .shadow_plans
+                .iter()
+                .copied()
+                .map(|plan| GaussianInstanceComputeState {
+                    plan,
+                    render_settings_buf: builder.create_buffer(
+                        "GS_Shadow_Instance_Settings",
+                        BufferDesc::new(
+                            std::mem::size_of::<GpuRenderSettings>() as u64,
+                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        ),
+                    ),
+                    preprocess_bg3: None,
+                })
+                .collect::<Vec<_>>();
+            let page_states = shadow_dispatches
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, plan)| PageComputeState {
+                    plan,
+                    dispatch_dynamic_offset: snapshot
+                        .page_dispatch_stride
+                        .checked_mul(index as u64)
+                        .and_then(|offset| u32::try_from(offset).ok())
+                        .expect("Gaussian shadow page dynamic offset exceeds u32"),
+                    preprocess_bg1: None,
+                })
+                .collect::<Vec<_>>();
+            let graph_buffers = builder.graph.alloc_slice(&graph_buffers);
+            let worksets = builder.graph.alloc_slice_mut(&workset_states);
+            let instances = builder.graph.alloc_slice_mut(&instance_states);
+            let pages = builder.graph.alloc_slice_mut(&page_states);
+            (
+                GaussianShadowProjectionPassNode {
+                    resources_owner,
+                    #[cfg(test)]
+                    prepared_dispatches_owner,
+                    batch: snapshot.batch,
+                    physical_pages: snapshot.physical_pages,
+                    projection_views: snapshot.shadow_views,
+                    sort_config: snapshot.sort_config,
+                    pipeline_demands,
+                    pipelines: pipeline_slots,
+                    sort_pipelines: None,
+                    worksets,
+                    instances,
+                    pages,
+                    view_uniform_buf,
+                    view_uniform_stride: snapshot.shadow_view_stride,
+                    view_bind_group: None,
+                    page_dispatch_buf,
+                    page_dispatch_stride: snapshot.page_dispatch_stride,
+                },
+                graph_buffers,
+            )
+        });
+
+        let mut family_outputs = Vec::new();
+        let mut view_outputs = Vec::new();
+        for family in snapshot.shadow_families {
+            let view_start = u32::try_from(view_outputs.len())
+                .expect("Gaussian shadow output view count exceeds u32");
+            let family_output_index = u32::try_from(family_outputs.len())
+                .expect("Gaussian shadow output family count exceeds u32");
+            let start = family.view_start as usize;
+            let end = start + family.view_count as usize;
+            for view in &snapshot.shadow_views[start..end] {
+                let Some(workset_index) = view.workset_index else {
+                    continue;
+                };
+                let buffers = graph_buffers[workset_index as usize];
+                view_outputs.push(GaussianShadowProjectionViewOutput {
+                    family_index: family_output_index,
+                    family_key: view.family_key,
+                    is_cube: view.target == GaussianShadowTarget::Cube,
+                    view_layer_index: view.view_layer_index,
+                    texture_layer_index: view.texture_layer_index,
+                    raster_projection: view.raster_projection,
+                    attachment_resolution: view.attachment_resolution,
+                    splats: buffers.splat_buf,
+                    sort_indices: buffers.sort_indices_a_buf,
+                    surface_attributes: buffers
+                        .surface_buf
+                        .expect("Gaussian shadow workset missing surface sidecar"),
+                    draw_indirect: buffers.draw_indirect_buf,
+                });
+            }
+            let view_count = u32::try_from(view_outputs.len())
+                .expect("Gaussian shadow output view count exceeds u32")
+                - view_start;
+            if view_count != 0 {
+                family_outputs.push(GaussianShadowFamilyOutput {
+                    key: family.key,
+                    is_cube: family.target == GaussianShadowTarget::Cube,
+                    attachment_resolution: family.attachment_resolution,
+                    view_start,
+                    view_count,
+                });
+            }
+        }
+        Some(GaussianShadowProjectionOutputs {
+            families: ctx.graph.alloc_slice(&family_outputs),
+            views: ctx.graph.alloc_slice(&view_outputs),
+            stats: snapshot.shadow_stats,
+        })
+    }
+
     #[allow(clippy::similar_names)]
     pub(crate) fn add_to_graph<'a>(
         &'a mut self,
         ctx: &mut GraphBuilderContext<'a, '_>,
         snapshot: GaussianSnapshot<'a>,
+        residency_ready: GaussianFrameResidencyReady,
         active_color: TextureNodeId,
         active_depth: TextureNodeId,
         scene_depth: TextureNodeId,
         relighting: Option<GaussianRelightingCompositeInput>,
-    ) -> TextureNodeId {
+        native_lighting: GaussianNativeLightingInput,
+    ) -> GaussianSplattingOutputs {
+        let native_surface = snapshot.has_native_surface();
+        // Native lighting owns the resolved Gaussian layer. Silently dropping
+        // a proxy input here makes the feature safe even for non-Composer
+        // callers; Composer additionally avoids building the proxy pass.
+        let relighting = (!native_surface).then_some(relighting).flatten();
         let GaussianSplattingFeature {
             compute,
             render,
+            surface: surface_resources,
+            native_deferred,
             picker,
             composite,
             ..
         } = self;
 
+        let main_view_dispatches =
+            &snapshot.view_dispatches[..snapshot.main_view_dispatch_count as usize];
         let workset_buffers = ctx.graph.add_pass("GS_Compute", |builder| {
+            builder.read_buffer(residency_ready.token);
             builder.demand_global_state(snapshot.global_state_key);
-            if snapshot.worksets.is_empty() {
-                // Zero-dispatch MGS targets still mutate the transactional GPU
-                // residency domain, so the graph must retain this otherwise
-                // output-free prefetch pass.
-                builder.mark_side_effect();
-            }
             let mut graph_buffers = Vec::with_capacity(snapshot.worksets.len());
             let mut workset_states = Vec::with_capacity(snapshot.worksets.len());
             let page_dispatch_buffer_size = snapshot
                 .page_dispatch_stride
-                .checked_mul(snapshot.page_plans.len().max(1) as u64)
+                .checked_mul(main_view_dispatches.len().max(1) as u64)
                 .expect("Gaussian page dispatch buffer size overflowed u64");
             let page_dispatch_buf = builder.create_buffer(
                 "GS_Page_Dispatch",
@@ -12063,6 +15637,16 @@ impl GaussianSplattingFeature {
                         wgpu::BufferUsages::STORAGE,
                     ),
                 );
+                let surface_buf = native_surface.then(|| {
+                    builder.create_buffer(
+                        "GS_Surface_Attributes",
+                        BufferDesc::new(
+                            (upload_count * std::mem::size_of::<GaussianSurfaceAttributes>())
+                                as u64,
+                            wgpu::BufferUsages::STORAGE,
+                        ),
+                    )
+                });
                 let sort_infos_buf = builder.create_buffer(
                     "GS_Sort_Infos",
                     BufferDesc::new(
@@ -12116,6 +15700,7 @@ impl GaussianSplattingFeature {
                 );
                 let buffers = GaussianViewWorksetBuffers {
                     splat_buf,
+                    surface_buf,
                     sort_infos_buf,
                     sort_dispatch_buf,
                     sort_internal_buf,
@@ -12171,8 +15756,7 @@ impl GaussianSplattingFeature {
             let graph_buffers = builder.graph.alloc_slice(&graph_buffers);
             let workset_states = builder.graph.alloc_slice_mut(&workset_states);
             let instance_states = builder.graph.alloc_slice_mut(&instance_states);
-            let page_states: Vec<_> = snapshot
-                .page_plans
+            let page_states: Vec<_> = main_view_dispatches
                 .iter()
                 .copied()
                 .enumerate()
@@ -12191,9 +15775,9 @@ impl GaussianSplattingFeature {
                 GaussianComputePassNode {
                     resources: compute,
                     batch: snapshot.batch,
+                    physical_pages: snapshot.physical_pages,
                     global_state_key: snapshot.global_state_key,
                     sort_config: snapshot.sort_config,
-                    residency_request_epoch: snapshot.residency_request_epoch,
                     presentation_evidence: snapshot.presentation_evidence,
                     preprocess_pipelines: None,
                     sort_pipelines: None,
@@ -12202,6 +15786,7 @@ impl GaussianSplattingFeature {
                     pages: page_states,
                     page_dispatch_buf,
                     page_dispatch_stride: snapshot.page_dispatch_stride,
+                    native_surface,
                     #[cfg(feature = "rdg_bench_support")]
                     visible_sample: snapshot.visible_sample,
                 },
@@ -12210,7 +15795,10 @@ impl GaussianSplattingFeature {
         });
 
         if snapshot.worksets.is_empty() {
-            return active_color;
+            return GaussianSplattingOutputs {
+                color: active_color,
+                native_surface: None,
+            };
         }
 
         if let Some(pick) = snapshot.pick_sample {
@@ -12283,11 +15871,14 @@ impl GaussianSplattingFeature {
             });
         }
 
-        let gs_accumulation = ctx.graph.add_pass("GS_Render", |builder| {
+        let (gs_accumulation, integrated_normal) = ctx.graph.add_pass("GS_Render", |builder| {
             for &workset in workset_buffers {
                 builder.read_buffer(workset.splat_buf);
                 builder.read_buffer(workset.sort_indices_a_buf);
                 builder.read_buffer(workset.draw_indirect_buf);
+                if let Some(surface_buf) = workset.surface_buf {
+                    builder.read_buffer(surface_buf);
+                }
             }
             builder.read_texture(active_depth);
 
@@ -12318,6 +15909,38 @@ impl GaussianSplattingFeature {
             } else {
                 accumulation_resolved
             };
+            let integrated_normal_resolved = native_surface.then(|| {
+                builder.create_texture(
+                    "GS_Integrated_Normal",
+                    TextureDesc::new_2d(
+                        ctx.frame_config.width,
+                        ctx.frame_config.height,
+                        GS_INTEGRATED_NORMAL_FORMAT,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
+                    ),
+                )
+            });
+            let integrated_normal_target = integrated_normal_resolved.map(|resolved| {
+                if ctx.frame_config.msaa_samples > 1 {
+                    builder.create_texture(
+                        "GS_Integrated_Normal_MSAA",
+                        TextureDesc::new(
+                            ctx.frame_config.width,
+                            ctx.frame_config.height,
+                            1,
+                            1,
+                            ctx.frame_config.msaa_samples,
+                            wgpu::TextureDimension::D2,
+                            GS_INTEGRATED_NORMAL_FORMAT,
+                            wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        ),
+                    )
+                } else {
+                    resolved
+                }
+            });
             let render_states: Vec<_> = workset_buffers
                 .iter()
                 .copied()
@@ -12333,18 +15956,224 @@ impl GaussianSplattingFeature {
                     pipeline: None,
                     msaa_samples: ctx.frame_config.msaa_samples,
                     depth_format: ctx.frame_config.depth_format,
+                    native_surface,
                     worksets: render_states,
                     color_target: accumulation_target,
                     resolve_target: (ctx.frame_config.msaa_samples > 1)
                         .then_some(accumulation_resolved),
                     depth_target: active_depth,
+                    integrated_normal_target,
+                    integrated_normal_resolve_target: (ctx.frame_config.msaa_samples > 1)
+                        .then_some(integrated_normal_resolved)
+                        .flatten(),
                 },
-                accumulation_resolved,
+                (accumulation_resolved, integrated_normal_resolved),
             )
         });
 
-        ctx.graph.add_pass("GS_Composite", |builder| {
-            builder.read_texture(gs_accumulation);
+        let native_surface_outputs = if native_surface {
+            let integrated_normal =
+                integrated_normal.expect("native Gaussian surface missing integrated normal MRT");
+            let (material_id, depth) = ctx.graph.add_pass("GS_Surface", |builder| {
+                for &workset in workset_buffers {
+                    builder.read_buffer(workset.splat_buf);
+                    builder.read_buffer(workset.sort_indices_a_buf);
+                    builder.read_buffer(workset.draw_indirect_buf);
+                    builder.read_buffer(
+                        workset
+                            .surface_buf
+                            .expect("native Gaussian workset missing surface sidecar"),
+                    );
+                }
+                builder.read_texture(scene_depth);
+                let material_id = builder.create_texture(
+                    "GS_Surface_ID",
+                    TextureDesc::new_2d(
+                        ctx.frame_config.width,
+                        ctx.frame_config.height,
+                        GS_SURFACE_ID_FORMAT,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
+                    ),
+                );
+                let depth = builder.create_texture(
+                    "GS_Surface_Depth",
+                    TextureDesc::new_2d(
+                        ctx.frame_config.width,
+                        ctx.frame_config.height,
+                        GS_SURFACE_DEPTH_FORMAT,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
+                    ),
+                );
+                let worksets = workset_buffers
+                    .iter()
+                    .copied()
+                    .map(|buffers| GaussianViewWorksetSurfaceState {
+                        buffers,
+                        surface_bg: None,
+                    })
+                    .collect::<Vec<_>>();
+                let worksets = builder.graph.alloc_slice_mut(&worksets);
+                (
+                    GaussianSurfacePassNode {
+                        resources: surface_resources,
+                        pipeline: None,
+                        worksets,
+                        scene_depth,
+                        material_id,
+                        depth,
+                    },
+                    (material_id, depth),
+                )
+            });
+            Some(GaussianNativeSurfaceOutputs {
+                integrated_normal,
+                depth,
+                material_id,
+            })
+        } else {
+            None
+        };
+
+        let composite_accumulation = if let Some(surface) = native_surface_outputs {
+            let mut material_records = snapshot
+                .plans
+                .iter()
+                .filter(|plan| plan.native_surface.is_enabled())
+                .map(|plan| {
+                    (
+                        plan.native_material_index,
+                        GpuGaussianNativeMaterial::from_settings(plan.native_surface),
+                    )
+                })
+                .collect::<Vec<_>>();
+            material_records.sort_unstable_by_key(|(index, _)| *index);
+            for (offset, (index, _)) in material_records.iter().enumerate() {
+                assert_eq!(
+                    *index,
+                    u32::try_from(offset + 1).expect("Gaussian native material table exceeds u32"),
+                    "Gaussian native material table must be dense and one-based"
+                );
+            }
+            let material_count = u32::try_from(material_records.len())
+                .expect("Gaussian native material table exceeds u32");
+            assert!(
+                material_count <= snapshot.native_material_capacity,
+                "Gaussian native material table escaped its extraction-time device limit"
+            );
+            let material_records = material_records
+                .into_iter()
+                .map(|(_, material)| material)
+                .collect::<Vec<_>>();
+            let material_records = ctx.graph.alloc_slice(&material_records);
+            let material_buffer_size = u64::try_from(std::mem::size_of_val(material_records))
+                .expect("Gaussian native material buffer exceeds u64");
+            assert!(
+                material_buffer_size
+                    <= u64::from(snapshot.native_material_capacity)
+                        .saturating_mul(GPU_GAUSSIAN_NATIVE_MATERIAL_SIZE),
+                "Gaussian native material buffer escaped its extraction-time byte limit"
+            );
+
+            ctx.graph.add_pass("GS_NativeDeferred", |builder| {
+                builder.demand_global_state(snapshot.global_state_key);
+                builder.read_texture(gs_accumulation);
+                builder.read_texture(surface.integrated_normal);
+                builder.read_texture(surface.depth);
+                builder.read_texture(surface.material_id);
+                if let Some(shadow) = native_lighting.shadow_2d {
+                    builder.read_texture(shadow);
+                }
+                if let Some(shadow) = native_lighting.shadow_cube {
+                    builder.read_texture(shadow);
+                }
+                if let Some(pmrem) = native_lighting.pmrem {
+                    builder.read_texture(pmrem);
+                }
+                if let Some(buffer) = native_lighting.scene_lighting.light_metadata {
+                    builder.read_buffer(buffer);
+                }
+                if let Some(buffer) = native_lighting.scene_lighting.lights {
+                    builder.read_buffer(buffer);
+                }
+                if let Some(buffer) = native_lighting.scene_lighting.params {
+                    builder.read_buffer(buffer);
+                }
+                if let Some(buffer) = native_lighting.scene_lighting.records {
+                    builder.read_buffer(buffer);
+                }
+                if let Some(buffer) = native_lighting.scene_lighting.light_indices {
+                    builder.read_buffer(buffer);
+                }
+                if let Some(texture) = native_lighting.scene_lighting.atmosphere_transmittance {
+                    builder.read_texture(texture);
+                }
+                if let Some(buffer) = native_lighting.scene_lighting.atmosphere_bake_params {
+                    builder.read_buffer(buffer);
+                }
+
+                let material_buffer = builder.create_buffer(
+                    "GS_Native_Materials",
+                    BufferDesc::new(
+                        material_buffer_size,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    ),
+                );
+                let settings_buffer = builder.create_buffer(
+                    "GS_Native_Deferred_Settings",
+                    BufferDesc::new(
+                        std::mem::size_of::<GpuGaussianNativeDeferredSettings>() as u64,
+                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    ),
+                );
+                let output = builder.create_texture(
+                    "GS_Native_Lit",
+                    TextureDesc::new_2d(
+                        ctx.frame_config.width,
+                        ctx.frame_config.height,
+                        GS_ACCUMULATION_FORMAT,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
+                    ),
+                );
+                (
+                    GaussianNativeDeferredPassNode {
+                        resources: native_deferred,
+                        pipeline: None,
+                        global_state_key: snapshot.global_state_key,
+                        lighting: native_lighting,
+                        settings: GpuGaussianNativeDeferredSettings {
+                            flags: [
+                                compositing_domain_flag(snapshot.compositing_domain),
+                                material_count,
+                                0,
+                                0,
+                            ],
+                        },
+                        materials: material_records,
+                        radiance: gs_accumulation,
+                        integrated_normal: surface.integrated_normal,
+                        surface_depth: surface.depth,
+                        material_id: surface.material_id,
+                        material_buffer,
+                        settings_buffer,
+                        output,
+                        local_bind_group: None,
+                        screen_bind_group: None,
+                    },
+                    output,
+                )
+            })
+        } else {
+            gs_accumulation
+        };
+
+        let color = ctx.graph.add_pass("GS_Composite", |builder| {
+            builder.read_texture(composite_accumulation);
             if let Some(relighting) = relighting {
                 builder.read_texture(relighting.texture);
             }
@@ -12369,7 +16198,10 @@ impl GaussianSplattingFeature {
                     color_format: ctx.frame_config.hdr_format,
                     settings: GpuCompositeSettings {
                         flags: [
-                            compositing_domain_flag(snapshot.compositing_domain),
+                            effective_composite_domain_flag(
+                                snapshot.compositing_domain,
+                                native_surface,
+                            ),
                             0,
                             0,
                             0,
@@ -12391,7 +16223,7 @@ impl GaussianSplattingFeature {
                             ],
                         }
                     }),
-                    accumulation_tex: gs_accumulation,
+                    accumulation_tex: composite_accumulation,
                     relighting_tex: relighting.map(|relighting| relighting.texture),
                     composite_settings_buf: composite_settings,
                     color_target: color_out,
@@ -12399,58 +16231,469 @@ impl GaussianSplattingFeature {
                 },
                 color_out,
             )
-        })
+        });
+        GaussianSplattingOutputs {
+            color,
+            native_surface: native_surface_outputs,
+        }
     }
 }
 
-struct GaussianComputePassNode<'a> {
-    resources: &'a mut GaussianComputeResources,
-    batch: GaussianFrameBatchId,
-    global_state_key: GlobalStateKey,
-    sort_config: GaussianSortConfig,
-    residency_request_epoch: u64,
-    presentation_evidence: FrameOwnerId<Arc<GaussianPresentationAttemptEvidence>>,
-    preprocess_pipelines: Option<GaussianPreprocessPipelines>,
-    sort_pipelines: Option<GaussianSortPipelines>,
-    worksets: &'a mut [GaussianViewWorksetComputeState],
-    instances: &'a mut [GaussianInstanceComputeState],
-    pages: &'a mut [PageComputeState],
-    page_dispatch_buf: BufferNodeId,
-    page_dispatch_stride: u64,
-    #[cfg(feature = "rdg_bench_support")]
-    visible_sample: Option<FrameOwnerId<GaussianVisibleReadbackSample>>,
+fn pack_gaussian_shadow_views(
+    views: impl IntoIterator<Item = GpuGaussianShadowView>,
+    stride: u64,
+) -> Vec<u8> {
+    assert!(stride >= GPU_GAUSSIAN_SHADOW_VIEW_SIZE);
+    let views = views.into_iter().collect::<Vec<_>>();
+    let mut packed = vec![0_u8; stride as usize * views.len()];
+    for (index, view) in views.iter().enumerate() {
+        let start = index * stride as usize;
+        let end = start + GPU_GAUSSIAN_SHADOW_VIEW_SIZE as usize;
+        packed[start..end].copy_from_slice(bytemuck::bytes_of(view));
+    }
+    packed
 }
 
-impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
+fn gpu_gaussian_shadow_view(plan: GaussianShadowProjectionViewPlan) -> GpuGaussianShadowView {
+    debug_assert!(plan.raster_projection.standard_z);
+    let resolution = plan.attachment_resolution.max(1) as f32;
+    let projection = plan.raster_projection.projection;
+    GpuGaussianShadowView {
+        view_matrix: plan.raster_projection.view.to_cols_array(),
+        projection_matrix: projection.to_cols_array(),
+        camera_position: plan.raster_projection.eye.extend(0.0).to_array(),
+        // Keep the projection signs. Cube faces may flip p11; taking abs here
+        // mirrors anisotropic covariance footprints relative to mesh raster.
+        focal_viewport: [
+            projection.x_axis.x * resolution * 0.5,
+            projection.y_axis.y * resolution * 0.5,
+            resolution,
+            resolution,
+        ],
+    }
+}
+
+fn encode_gaussian_sort(
+    ctx: &ExecuteContext,
+    encoder: &mut wgpu::CommandEncoder,
+    buffers: GaussianViewWorksetBuffers,
+    sort_pipelines: GaussianSortPipelines,
+    sort_bg_a_to_b_id: PreparedBindGroupId,
+    sort_bg_b_to_a_id: PreparedBindGroupId,
+) {
+    encoder.copy_buffer_to_buffer(
+        ctx.get_buffer(buffers.sort_infos_buf),
+        SORT_DISPATCH_INDIRECT_OFFSET,
+        ctx.get_buffer(buffers.sort_dispatch_buf),
+        0,
+        std::mem::size_of::<[u32; 3]>() as u64,
+    );
+    let sort_bg_a_to_b = ctx.resolve_prepared_bind_group(sort_bg_a_to_b_id);
+    let sort_bg_b_to_a = ctx.resolve_prepared_bind_group(sort_bg_b_to_a_id);
+    let sort_dispatch = ctx.get_buffer(buffers.sort_dispatch_buf);
+    let sort_internal = ctx.get_buffer(buffers.sort_internal_buf);
+    let histogram_bytes = u64::try_from(
+        buffers
+            .sort_layout
+            .histogram_words
+            .checked_mul(std::mem::size_of::<u32>())
+            .expect("Gaussian sort histogram byte size overflow"),
+    )
+    .expect("Gaussian sort histogram byte size exceeds u64");
+
+    for (pass_index, radix_pass) in sort_pipelines.radix_passes.iter().enumerate() {
+        let sort_bg = if pass_index % 2 == 0 {
+            sort_bg_a_to_b
+        } else {
+            sort_bg_b_to_a
+        };
+        encoder.clear_buffer(sort_internal, 0, Some(histogram_bytes));
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GS Shadow Sort Histogram"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(
+                ctx.pipeline_cache
+                    .get_compute_pipeline(radix_pass.histogram),
+            );
+            cpass.set_bind_group(0, sort_bg, &[]);
+            cpass.dispatch_workgroups_indirect(sort_dispatch, 0);
+        }
+        for level in 0..buffers.sort_layout.scan_level_count {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GS Shadow Sort Prefix Scan"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(
+                ctx.pipeline_cache
+                    .get_compute_pipeline(sort_pipelines.prefix_scan[level]),
+            );
+            cpass.set_bind_group(0, sort_bg_a_to_b, &[]);
+            cpass.dispatch_workgroups(buffers.sort_layout.scan_workgroups[level], 1, 1);
+        }
+        for level in (0..buffers.sort_layout.scan_level_count.saturating_sub(1)).rev() {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GS Shadow Sort Prefix Add"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(
+                ctx.pipeline_cache
+                    .get_compute_pipeline(sort_pipelines.prefix_add[level]),
+            );
+            cpass.set_bind_group(0, sort_bg_a_to_b, &[]);
+            cpass.dispatch_workgroups(buffers.sort_layout.scan_workgroups[level], 1, 1);
+        }
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GS Shadow Sort Scatter"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(ctx.pipeline_cache.get_compute_pipeline(radix_pass.scatter));
+            cpass.set_bind_group(0, sort_bg, &[]);
+            cpass.dispatch_workgroups_indirect(sort_dispatch, 0);
+        }
+    }
+    encoder.copy_buffer_to_buffer(
+        ctx.get_buffer(buffers.sort_infos_buf),
+        0,
+        ctx.get_buffer(buffers.draw_indirect_buf),
+        4,
+        4,
+    );
+}
+
+struct GaussianShadowProjectionPassNode<'a> {
+    resources_owner: FrameOwnerId<Arc<Mutex<GaussianShadowProjectionResources>>>,
+    #[cfg(test)]
+    prepared_dispatches_owner: FrameOwnerId<Arc<AtomicUsize>>,
+    batch: GaussianFrameBatchId,
+    physical_pages: &'a [GaussianPhysicalPagePlan],
+    projection_views: &'a [GaussianShadowProjectionViewPlan],
+    sort_config: GaussianSortConfig,
+    pipeline_demands: &'a [GaussianShadowPreprocessDemand],
+    pipelines: &'a mut [Option<GaussianShadowPreprocessPipeline>],
+    sort_pipelines: Option<GaussianSortPipelines>,
+    worksets: &'a mut [GaussianShadowWorksetComputeState],
+    instances: &'a mut [GaussianInstanceComputeState],
+    pages: &'a mut [PageComputeState],
+    view_uniform_buf: BufferNodeId,
+    view_uniform_stride: u64,
+    view_bind_group: Option<PreparedBindGroupId>,
+    page_dispatch_buf: BufferNodeId,
+    page_dispatch_stride: u64,
+}
+
+impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
-        let mut radial_reveal_demand = [false; 2];
-        let mut grid_reveal_demand = [false; 2];
-        let mut degree_four_demand = [false; 3];
-        for page in self.pages.iter() {
-            if page.plan.source_count == 0 || page.plan.selected_count == 0 {
-                continue;
-            }
-            let instance = &self.instances[page.plan.instance_plan_index as usize];
-            record_gaussian_preprocess_pipeline_demand(
-                instance.plan.sh_degree,
-                page.plan.source_kind,
-                instance.plan.presentation.kind(),
-                &mut radial_reveal_demand,
-                &mut grid_reveal_demand,
-                &mut degree_four_demand,
+        #[cfg(test)]
+        let prepared_dispatches =
+            Arc::clone(ctx.resolve_owned_shared_state(self.prepared_dispatches_owner));
+        let (pipelines, sort_pipelines, layouts) = {
+            let resources = Arc::clone(ctx.resolve_owned_shared_state(self.resources_owner));
+            let mut resources = resources.lock();
+            let (pipelines, sort_pipelines) =
+                resources.ensure_pipelines(ctx, self.sort_config, self.pipeline_demands);
+            let layouts = (
+                resources
+                    .preprocess_layout_g0
+                    .clone()
+                    .expect("GS shadow preprocess G0 missing"),
+                resources
+                    .preprocess_layout_g1
+                    .clone()
+                    .expect("GS shadow preprocess G1 missing"),
+                resources
+                    .preprocess_layout_g2
+                    .clone()
+                    .expect("GS shadow preprocess G2 missing"),
+                resources
+                    .preprocess_layout_g3
+                    .clone()
+                    .expect("GS shadow preprocess G3 missing"),
+                resources
+                    .sort_layout
+                    .clone()
+                    .expect("GS shadow sort layout missing"),
+            );
+            (pipelines, sort_pipelines, layouts)
+        };
+        assert_eq!(self.pipelines.len(), pipelines.len());
+        for (slot, pipeline) in self.pipelines.iter_mut().zip(pipelines) {
+            *slot = Some(pipeline);
+        }
+        self.sort_pipelines = Some(sort_pipelines);
+        let (layout_g0, layout_g1, layout_g2, layout_g3, sort_layout) = layouts;
+
+        let packed_views = pack_gaussian_shadow_views(
+            self.worksets.iter().map(|workset| {
+                gpu_gaussian_shadow_view(
+                    self.projection_views[workset.plan.projection_view_index as usize],
+                )
+            }),
+            self.view_uniform_stride,
+        );
+        ctx.queue_writes.write_buffer(
+            ctx.views.get_buffer(self.view_uniform_buf),
+            0,
+            &packed_views,
+        );
+        self.view_bind_group = Some(
+            ctx.build_bind_group(&layout_g0, Some("GS Shadow Projection BG0"))
+                .bind_buffer_range(
+                    0,
+                    self.view_uniform_buf,
+                    0,
+                    wgpu::BufferSize::new(GPU_GAUSSIAN_SHADOW_VIEW_SIZE)
+                        .expect("Gaussian shadow view binding must be non-zero"),
+                )
+                .build(),
+        );
+
+        let packed_dispatches = pack_page_dispatch_settings(
+            self.pages.iter().map(|page| {
+                (
+                    page.plan.source_start,
+                    page.plan.source_count,
+                    page.plan.selected_count,
+                    page.plan.sampling_stride,
+                )
+            }),
+            self.page_dispatch_stride,
+        );
+        if !packed_dispatches.is_empty() {
+            ctx.queue_writes.write_buffer(
+                ctx.views.get_buffer(self.page_dispatch_buf),
+                0,
+                &packed_dispatches,
             );
         }
-        let (preprocess_pipelines, sort_pipelines) = self.resources.ensure_pipelines(
-            ctx,
-            self.global_state_key,
-            self.sort_config,
-            radial_reveal_demand,
-            grid_reveal_demand,
-            degree_four_demand,
-        );
-        self.preprocess_pipelines = Some(preprocess_pipelines);
-        self.sort_pipelines = Some(sort_pipelines);
 
+        for workset in self.worksets.iter_mut() {
+            ctx.queue_writes.write_buffer(
+                ctx.views.get_buffer(workset.buffers.sort_infos_buf),
+                0,
+                bytemuck::bytes_of(&workset.buffers.sort_infos_init),
+            );
+            ctx.queue_writes.write_buffer(
+                ctx.views.get_buffer(workset.buffers.draw_indirect_buf),
+                0,
+                bytemuck::bytes_of(&workset.buffers.draw_indirect_init),
+            );
+            workset.preprocess_bg2 = Some(
+                ctx.build_bind_group(&layout_g2, Some("GS Shadow Preprocess BG2"))
+                    .bind_buffer(0, workset.buffers.sort_infos_buf)
+                    .bind_buffer(1, workset.buffers.sort_depths_a_buf)
+                    .bind_buffer(2, workset.buffers.sort_indices_a_buf)
+                    .build(),
+            );
+            workset.sort_bg_a_to_b = Some(
+                ctx.build_bind_group(&sort_layout, Some("GS Shadow Sort BG A to B"))
+                    .bind_buffer(0, workset.buffers.sort_infos_buf)
+                    .bind_buffer(1, workset.buffers.sort_internal_buf)
+                    .bind_buffer(2, workset.buffers.sort_depths_a_buf)
+                    .bind_buffer(3, workset.buffers.sort_depths_b_buf)
+                    .bind_buffer(4, workset.buffers.sort_indices_a_buf)
+                    .bind_buffer(5, workset.buffers.sort_indices_b_buf)
+                    .build(),
+            );
+            workset.sort_bg_b_to_a = Some(
+                ctx.build_bind_group(&sort_layout, Some("GS Shadow Sort BG B to A"))
+                    .bind_buffer(0, workset.buffers.sort_infos_buf)
+                    .bind_buffer(1, workset.buffers.sort_internal_buf)
+                    .bind_buffer(2, workset.buffers.sort_depths_b_buf)
+                    .bind_buffer(3, workset.buffers.sort_depths_a_buf)
+                    .bind_buffer(4, workset.buffers.sort_indices_b_buf)
+                    .bind_buffer(5, workset.buffers.sort_indices_a_buf)
+                    .build(),
+            );
+        }
+        for instance in self.instances.iter_mut() {
+            let settings = GaussianComputeResources::render_settings(&instance.plan);
+            ctx.queue_writes.write_buffer(
+                ctx.views.get_buffer(instance.render_settings_buf),
+                0,
+                bytemuck::bytes_of(&settings),
+            );
+            instance.preprocess_bg3 = Some(
+                ctx.build_bind_group(&layout_g3, Some("GS Shadow Preprocess BG3"))
+                    .bind_buffer(0, instance.render_settings_buf)
+                    .build(),
+            );
+        }
+
+        let residency = ctx.gaussian_frames.residency(self.batch);
+        let frame_assets = ctx.gaussian_frames.assets(self.batch);
+        for workset in self.worksets.iter_mut() {
+            workset.source_closure_ready = true;
+        }
+        for page_state in self.pages.iter_mut() {
+            if page_state.plan.source_count == 0 || page_state.plan.selected_count == 0 {
+                continue;
+            }
+            let instance = &self.instances[page_state.plan.instance_plan_index as usize];
+            let physical = &self.physical_pages[page_state.plan.physical_page_index as usize];
+            assert_eq!(physical.asset_index, instance.plan.asset_index);
+            let frame_asset = &frame_assets[physical.asset_index as usize];
+            let Some(gpu_page) = residency.page(frame_asset.handle, physical.source_page_key)
+            else {
+                self.worksets[instance.plan.workset_index as usize].source_closure_ready = false;
+                continue;
+            };
+            let workset = &self.worksets[instance.plan.workset_index as usize];
+            let bind_group = ctx
+                .build_bind_group(&layout_g1, Some("GS Shadow Page Preprocess BG1"))
+                .bind_raw_buffer(
+                    0,
+                    RawBufferBinding::new(
+                        &gpu_page.source_points,
+                        gpu_page.source_points.id(),
+                        wgpu::BufferSize::new(gpu_page.source_points_size),
+                    ),
+                )
+                .bind_raw_buffer(
+                    1,
+                    RawBufferBinding::new(
+                        &gpu_page.source_tables,
+                        gpu_page.source_tables.id(),
+                        wgpu::BufferSize::new(gpu_page.source_tables_size),
+                    ),
+                )
+                .bind_buffer(2, workset.buffers.splat_buf)
+                .bind_buffer_range(
+                    3,
+                    self.page_dispatch_buf,
+                    0,
+                    wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE)
+                        .expect("Gaussian shadow dispatch binding must be non-zero"),
+                )
+                .bind_buffer(
+                    4,
+                    workset
+                        .buffers
+                        .surface_buf
+                        .expect("Gaussian shadow surface sidecar missing"),
+                )
+                .build();
+            page_state.preprocess_bg1 = Some(bind_group);
+        }
+        #[cfg(test)]
+        prepared_dispatches.store(
+            self.pages
+                .iter()
+                .filter(|page| {
+                    page.preprocess_bg1.is_some()
+                        && self.worksets[self.instances[page.plan.instance_plan_index as usize]
+                            .plan
+                            .workset_index as usize]
+                            .source_closure_ready
+                })
+                .count(),
+            Ordering::Release,
+        );
+    }
+
+    fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        let view_bind_group = ctx.resolve_prepared_bind_group(
+            self.view_bind_group
+                .expect("GS shadow view bind group missing"),
+        );
+        let sort_pipelines = self
+            .sort_pipelines
+            .expect("GS shadow sort pipelines missing");
+        for workset in self.worksets.iter() {
+            if !workset.source_closure_ready {
+                continue;
+            }
+            let preprocess_bg2 = ctx.resolve_prepared_bind_group(
+                workset
+                    .preprocess_bg2
+                    .expect("GS shadow preprocess BG2 missing"),
+            );
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("GS Standard-Z Shadow Preprocess"),
+                    timestamp_writes: None,
+                });
+                cpass.set_bind_group(0, view_bind_group, &[workset.view_dynamic_offset]);
+                cpass.set_bind_group(2, preprocess_bg2, &[]);
+                let instance_start = workset.plan.workset.instance_plan_start as usize;
+                let instance_end =
+                    instance_start + workset.plan.workset.instance_plan_count as usize;
+                for instance in &self.instances[instance_start..instance_end] {
+                    cpass.set_bind_group(
+                        3,
+                        ctx.resolve_prepared_bind_group(
+                            instance
+                                .preprocess_bg3
+                                .expect("GS shadow preprocess BG3 missing"),
+                        ),
+                        &[],
+                    );
+                    let page_start = instance.plan.view_dispatch_start as usize;
+                    let page_end = page_start + instance.plan.view_dispatch_count as usize;
+                    for page in &self.pages[page_start..page_end] {
+                        let Some(bg1) = page.preprocess_bg1 else {
+                            continue;
+                        };
+                        let physical = &self.physical_pages[page.plan.physical_page_index as usize];
+                        let demand = GaussianShadowPreprocessDemand {
+                            source_kind: physical.source_kind,
+                            presentation_kind: instance.plan.presentation.kind(),
+                            degree_four: instance.plan.sh_degree == 4,
+                        };
+                        let pipeline = self
+                            .pipelines
+                            .iter()
+                            .filter_map(|pipeline| *pipeline)
+                            .find(|pipeline| {
+                                pipeline.key.source_kind == demand.source_kind
+                                    && pipeline.key.presentation_kind == demand.presentation_kind
+                                    && pipeline.key.degree_four == demand.degree_four
+                            })
+                            .expect("GS shadow preprocess pipeline demand was not prepared");
+                        cpass.set_pipeline(
+                            ctx.pipeline_cache.get_compute_pipeline(pipeline.pipeline),
+                        );
+                        cpass.set_bind_group(
+                            1,
+                            ctx.resolve_prepared_bind_group(bg1),
+                            &[page.dispatch_dynamic_offset],
+                        );
+                        cpass.dispatch_workgroups(
+                            page.plan.selected_count.div_ceil(PREPROCESS_WG_SIZE),
+                            1,
+                            1,
+                        );
+                    }
+                }
+            }
+            encode_gaussian_sort(
+                ctx,
+                encoder,
+                workset.buffers,
+                sort_pipelines,
+                workset
+                    .sort_bg_a_to_b
+                    .expect("GS shadow sort A-to-B BG missing"),
+                workset
+                    .sort_bg_b_to_a
+                    .expect("GS shadow sort B-to-A BG missing"),
+            );
+        }
+    }
+}
+
+struct GaussianFrameResidencyPassNode<'a> {
+    batch: GaussianFrameBatchId,
+    physical_pages: &'a [GaussianPhysicalPagePlan],
+    view_dispatches: &'a [GaussianPageViewDispatchPlan],
+    residency_request_epoch: u64,
+    ready_token: BufferNodeId,
+}
+
+impl<'a> PassNode<'a> for GaussianFrameResidencyPassNode<'a> {
+    fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         let residency = ctx.gaussian_frames.residency(self.batch);
         let frame_assets = ctx.gaussian_frames.assets(self.batch);
         let device_limits = ctx.device.limits();
@@ -12463,10 +16706,9 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             );
         }
 
-        // Discover table groups first, then probe residency only for physical
-        // tables shared by multiple pages. The registry is dense by asset and
-        // sorted by native identity, avoiding frame-local table HashMaps while
-        // retaining logarithmic lookup for unusual multi-table assets.
+        // Discover table groups before requesting any page. This preserves the
+        // existing per-source accounting while resolving each physical page at
+        // most once for the complete frame view family.
         let mut reusable_tables = GaussianReusableTableRegistry::new(frame_assets.len());
         for (asset_index, frame_asset) in frame_assets.iter().enumerate() {
             if frame_asset.has_streamed_pages() || frame_asset.batched || frame_asset.fully_resident
@@ -12484,16 +16726,16 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 reusable_tables.observe(asset_index, identity, true);
             }
         }
-        for page_state in self.pages.iter() {
-            let frame_asset = &frame_assets[page_state.plan.asset_index as usize];
+        for physical in self.physical_pages {
+            let frame_asset = &frame_assets[physical.asset_index as usize];
             if !frame_asset.has_streamed_pages() {
                 continue;
             }
-            let source_page = dispatch_source_page(frame_asset, &page_state.plan);
+            let source_page = dispatch_source_page(frame_asset, physical);
             if let Some(identity) =
                 GaussianComputeResources::shared_table_identity(table_binding_limit, source_page)
             {
-                reusable_tables.observe(page_state.plan.asset_index, identity, true);
+                reusable_tables.observe(physical.asset_index, identity, true);
             }
         }
 
@@ -12529,27 +16771,26 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                 }
             }
         }
-        for page_state in self.pages.iter() {
-            let frame_asset = &frame_assets[page_state.plan.asset_index as usize];
+        for physical in self.physical_pages {
+            let frame_asset = &frame_assets[physical.asset_index as usize];
             if !frame_asset.has_streamed_pages() {
                 continue;
             }
-            let source_page = dispatch_source_page(frame_asset, &page_state.plan);
+            let source_page = dispatch_source_page(frame_asset, physical);
             let Some(identity) =
                 GaussianComputeResources::shared_table_identity(table_binding_limit, source_page)
             else {
                 continue;
             };
-            if !reusable_tables.should_probe(page_state.plan.asset_index, identity) {
+            if !reusable_tables.should_probe(physical.asset_index, identity) {
                 continue;
             }
-            let Some(gpu) = residency.page(frame_asset.handle, page_state.plan.source_page_key)
-            else {
+            let Some(gpu) = residency.page(frame_asset.handle, physical.source_page_key) else {
                 continue;
             };
             if gpu.shared_table_identity == Some(identity) {
                 reusable_tables.install(
-                    page_state.plan.asset_index,
+                    physical.asset_index,
                     identity,
                     ReusableGaussianTable {
                         identity,
@@ -12560,7 +16801,207 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             }
         }
 
-        let preprocess_layout_g1 = self.resources.preprocess_layout_g1.clone().unwrap();
+        let residency_request_order = gaussian_physical_residency_request_order(
+            self.physical_pages,
+            self.view_dispatches,
+            frame_assets.len(),
+            self.residency_request_epoch,
+        );
+        let mut request_indices_by_asset = (0..frame_assets.len())
+            .map(|_| Vec::new())
+            .collect::<Vec<Vec<usize>>>();
+        for &physical_page_index in &residency_request_order {
+            let physical = &self.physical_pages[physical_page_index];
+            request_indices_by_asset[physical.asset_index as usize].push(physical_page_index);
+        }
+        let mut warm_resident_pages = vec![None; self.physical_pages.len()];
+        for (asset_index, physical_page_indices) in request_indices_by_asset.iter().enumerate() {
+            if physical_page_indices.len() < 2 {
+                continue;
+            }
+            let frame_asset = &frame_assets[asset_index];
+            if !gaussian_warm_batch_preserves_request_accounting(
+                frame_asset.has_streamed_pages(),
+                frame_asset.fully_resident,
+            ) {
+                continue;
+            }
+            let mut requests = Vec::with_capacity(physical_page_indices.len());
+            let mut valid = true;
+            for &physical_page_index in physical_page_indices {
+                let physical = &self.physical_pages[physical_page_index];
+                match gaussian_page_upload_request(
+                    frame_asset,
+                    physical,
+                    &device_limits,
+                    table_binding_limit,
+                    &reusable_tables,
+                ) {
+                    Ok((_, upload_bytes)) => {
+                        requests.push((physical.source_page_key, upload_bytes));
+                    }
+                    Err(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let Some(pages) =
+                residency.request_pages_if_all_resident(frame_asset.handle, &requests)
+            else {
+                continue;
+            };
+            debug_assert_eq!(pages.len(), physical_page_indices.len());
+            for (&physical_page_index, page) in physical_page_indices.iter().zip(pages) {
+                warm_resident_pages[physical_page_index] = Some(page);
+            }
+        }
+
+        for physical_page_index in residency_request_order {
+            let physical = &self.physical_pages[physical_page_index];
+            let frame_asset = ctx.gaussian_frames.asset(self.batch, physical.asset_index);
+            let page_key = physical.source_page_key;
+            let gpu_page = if let Some(page) = warm_resident_pages[physical_page_index].take() {
+                page
+            } else {
+                let asset = dispatch_source_asset(frame_asset, physical);
+                let (reusable_table, upload_bytes) = match gaussian_page_upload_request(
+                    frame_asset,
+                    physical,
+                    &device_limits,
+                    table_binding_limit,
+                    &reusable_tables,
+                ) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        log::error!("Skipping Gaussian page upload: {error}");
+                        continue;
+                    }
+                };
+                match residency.request_page(frame_asset.handle, page_key, upload_bytes) {
+                    GaussianPageRequest::Resident(page) => page,
+                    GaussianPageRequest::UploadAllowed { .. } => {
+                        let page = if physical.batched {
+                            Ok(GaussianComputeResources::create_batched_gpu_page(
+                                ctx.device,
+                                &ctx.queue_writes,
+                                asset,
+                            ))
+                        } else {
+                            GaussianComputeResources::create_gpu_page(
+                                ctx.device,
+                                &device_limits,
+                                table_binding_limit,
+                                &ctx.queue_writes,
+                                dispatch_source_page(frame_asset, physical),
+                                reusable_table.as_ref(),
+                            )
+                        };
+                        let page = match page {
+                            Ok(page) => page,
+                            Err(error) => {
+                                log::error!("Skipping Gaussian page upload: {error}");
+                                continue;
+                            }
+                        };
+                        let charges = GaussianComputeResources::physical_charges(&page);
+                        residency
+                            .publish_page(frame_asset.handle, page_key, page.clone(), &charges)
+                            .expect("reserved Gaussian page upload failed publication");
+                        page
+                    }
+                    GaussianPageRequest::PendingUpload | GaussianPageRequest::Deferred => {
+                        continue;
+                    }
+                }
+            };
+            assert_eq!(gpu_page.source_kind, physical.source_kind);
+            assert_eq!(gpu_page.point_count, physical.point_count);
+            if let Some(identity) = gpu_page.shared_table_identity {
+                reusable_tables.install(
+                    physical.asset_index,
+                    identity,
+                    ReusableGaussianTable {
+                        identity,
+                        buffer: gpu_page.source_tables.clone(),
+                        size: gpu_page.source_tables_size,
+                    },
+                );
+            }
+        }
+
+        ctx.queue_writes.write_buffer(
+            ctx.views.get_buffer(self.ready_token),
+            0,
+            bytemuck::bytes_of(&1_u32),
+        );
+    }
+
+    fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+}
+
+struct GaussianComputePassNode<'a> {
+    resources: &'a mut GaussianComputeResources,
+    batch: GaussianFrameBatchId,
+    physical_pages: &'a [GaussianPhysicalPagePlan],
+    global_state_key: GlobalStateKey,
+    sort_config: GaussianSortConfig,
+    presentation_evidence: FrameOwnerId<Arc<GaussianPresentationAttemptEvidence>>,
+    preprocess_pipelines: Option<GaussianPreprocessPipelines>,
+    sort_pipelines: Option<GaussianSortPipelines>,
+    worksets: &'a mut [GaussianViewWorksetComputeState],
+    instances: &'a mut [GaussianInstanceComputeState],
+    pages: &'a mut [PageComputeState],
+    page_dispatch_buf: BufferNodeId,
+    page_dispatch_stride: u64,
+    native_surface: bool,
+    #[cfg(feature = "rdg_bench_support")]
+    visible_sample: Option<FrameOwnerId<GaussianVisibleReadbackSample>>,
+}
+
+impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
+    fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
+        let mut radial_reveal_demand = [false; 2];
+        let mut grid_reveal_demand = [false; 2];
+        let mut degree_four_demand = [false; 3];
+        for page in self.pages.iter() {
+            if page.plan.source_count == 0 || page.plan.selected_count == 0 {
+                continue;
+            }
+            let instance = &self.instances[page.plan.instance_plan_index as usize];
+            let physical = &self.physical_pages[page.plan.physical_page_index as usize];
+            record_gaussian_preprocess_pipeline_demand(
+                instance.plan.sh_degree,
+                physical.source_kind,
+                instance.plan.presentation.kind(),
+                &mut radial_reveal_demand,
+                &mut grid_reveal_demand,
+                &mut degree_four_demand,
+            );
+        }
+        let (preprocess_pipelines, sort_pipelines) = self.resources.ensure_pipelines(
+            ctx,
+            self.global_state_key,
+            self.sort_config,
+            radial_reveal_demand,
+            grid_reveal_demand,
+            degree_four_demand,
+            self.native_surface,
+        );
+        self.preprocess_pipelines = Some(preprocess_pipelines);
+        self.sort_pipelines = Some(sort_pipelines);
+
+        let preprocess_layout_g1 = if self.native_surface {
+            self.resources
+                .native_preprocess_layout_g1
+                .clone()
+                .expect("GS native surface preprocess layout missing")
+        } else {
+            self.resources.preprocess_layout_g1.clone().unwrap()
+        };
         let preprocess_layout_g2 = self.resources.preprocess_layout_g2.clone().unwrap();
         let preprocess_layout_g3 = self.resources.preprocess_layout_g3.clone().unwrap();
         let sort_layout = self.resources.sort_layout.clone().unwrap();
@@ -12641,195 +17082,64 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             );
         }
 
-        // Give every rendered page first claim on the per-attempt upload
-        // budget. Explicit zero-dispatch streamed targets follow in source
-        // round-robin order; capacity-dropped pages remain non-speculative.
-        let residency_request_order = gaussian_page_residency_request_order(
-            self.pages.iter().map(|page| &page.plan),
-            frame_assets.len(),
-            self.residency_request_epoch,
-        );
-        // A fully warm source can resolve all requested Pages with one
-        // attempt lock and one domain lock. The atomic batch itself has zero
-        // side effects on a miss, so it also serves as the exact membership
-        // probe; a separate snapshot would merely acquire both locks twice.
-        let mut request_indices_by_asset = (0..frame_assets.len())
-            .map(|_| Vec::new())
-            .collect::<Vec<Vec<usize>>>();
-        for &page_index in &residency_request_order {
-            request_indices_by_asset[self.pages[page_index].plan.asset_index as usize]
-                .push(page_index);
-        }
-        let mut warm_resident_pages = vec![None; self.pages.len()];
-        for (asset_index, page_indices) in request_indices_by_asset.iter().enumerate() {
-            if page_indices.len() < 2 {
+        let residency = ctx.gaussian_frames.residency(self.batch);
+        let frame_assets = ctx.gaussian_frames.assets(self.batch);
+        for page_state in self.pages.iter_mut() {
+            if page_state.plan.source_count == 0 || page_state.plan.selected_count == 0 {
                 continue;
             }
-            let frame_asset = &frame_assets[asset_index];
-            // A programmatically packed fully-resident static asset may share
-            // one SH table across several Pages. Its scalar path discovers
-            // that table after the first resident Page and therefore excludes
-            // the table bytes from later request records. The static discovery
-            // pass above intentionally skips fully-resident assets, so an
-            // eager whole-source byte calculation would count the table once
-            // per Page and change request/budget telemetry. Keep this uncommon
-            // already-resident case on the scalar path. Streamed sources and
-            // non-fully-resident static sources pre-discover reusable tables
-            // and preserve exact sequential accounting in the batch below.
-            if !gaussian_warm_batch_preserves_request_accounting(
-                frame_asset.has_streamed_pages(),
-                frame_asset.fully_resident,
-            ) {
-                continue;
-            }
-            let mut requests = Vec::with_capacity(page_indices.len());
-            let mut valid = true;
-            for &page_index in page_indices {
-                let plan = &self.pages[page_index].plan;
-                if let Ok((_, upload_bytes)) = gaussian_page_upload_request(
-                    frame_asset,
-                    plan,
-                    &device_limits,
-                    table_binding_limit,
-                    &reusable_tables,
-                ) {
-                    requests.push((plan.source_page_key, upload_bytes));
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-            if !valid {
-                continue;
-            }
-            let Some(pages) =
-                residency.request_pages_if_all_resident(frame_asset.handle, &requests)
+            let instance = &self.instances[page_state.plan.instance_plan_index as usize];
+            let physical = &self.physical_pages[page_state.plan.physical_page_index as usize];
+            assert_eq!(physical.asset_index, instance.plan.asset_index);
+            let frame_asset = &frame_assets[physical.asset_index as usize];
+            let Some(gpu_page) = residency.page(frame_asset.handle, physical.source_page_key)
             else {
                 continue;
             };
-            debug_assert_eq!(pages.len(), page_indices.len());
-            for (&page_index, page) in page_indices.iter().zip(pages) {
-                warm_resident_pages[page_index] = Some(page);
-            }
-        }
-        for page_index in residency_request_order {
-            let page_state = &mut self.pages[page_index];
-            let residency_prefetch = page_state.plan.source_count == 0;
-            let instance = &self.instances[page_state.plan.instance_plan_index as usize];
-            assert_eq!(page_state.plan.asset_index, instance.plan.asset_index);
-            let frame_asset = ctx
-                .gaussian_frames
-                .asset(self.batch, page_state.plan.asset_index);
-            let page_key = page_state.plan.source_page_key;
-            let gpu_page = if let Some(page) = warm_resident_pages[page_index].take() {
-                page
-            } else {
-                let asset = dispatch_source_asset(frame_asset, &page_state.plan);
-                let (reusable_table, upload_bytes) = match gaussian_page_upload_request(
-                    frame_asset,
-                    &page_state.plan,
-                    &device_limits,
-                    table_binding_limit,
-                    &reusable_tables,
-                ) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        log::error!("Skipping Gaussian page upload: {error}");
-                        continue;
-                    }
-                };
-                match residency.request_page(instance.plan.handle, page_key, upload_bytes) {
-                    GaussianPageRequest::Resident(page) => page,
-                    GaussianPageRequest::UploadAllowed { .. } => {
-                        let page = if page_state.plan.batched {
-                            Ok(GaussianComputeResources::create_batched_gpu_page(
-                                ctx.device,
-                                &ctx.queue_writes,
-                                asset,
-                            ))
-                        } else {
-                            GaussianComputeResources::create_gpu_page(
-                                ctx.device,
-                                &device_limits,
-                                table_binding_limit,
-                                &ctx.queue_writes,
-                                dispatch_source_page(frame_asset, &page_state.plan),
-                                reusable_table.as_ref(),
-                            )
-                        };
-                        let page = match page {
-                            Ok(page) => page,
-                            Err(error) => {
-                                log::error!("Skipping Gaussian page upload: {error}");
-                                continue;
-                            }
-                        };
-                        let charges = GaussianComputeResources::physical_charges(&page);
-                        residency
-                            .publish_page(instance.plan.handle, page_key, page.clone(), &charges)
-                            .expect("reserved Gaussian page upload failed publication");
-                        page
-                    }
-                    GaussianPageRequest::PendingUpload | GaussianPageRequest::Deferred => {
-                        continue;
-                    }
-                }
-            };
-            assert_eq!(gpu_page.source_kind, page_state.plan.source_kind);
-            assert_eq!(gpu_page.point_count, page_state.plan.point_count);
-            if let Some(identity) = gpu_page.shared_table_identity {
-                reusable_tables.install(
-                    page_state.plan.asset_index,
-                    identity,
-                    ReusableGaussianTable {
-                        identity,
-                        buffer: gpu_page.source_tables.clone(),
-                        size: gpu_page.source_tables_size,
-                    },
-                );
-            }
-            if residency_prefetch {
-                debug_assert_eq!(page_state.plan.selected_count, 0);
-                continue;
-            }
+            assert_eq!(gpu_page.source_kind, physical.source_kind);
+            assert_eq!(gpu_page.point_count, physical.point_count);
             let workset = &self.worksets[instance.plan.workset_index as usize];
             debug_assert!(
                 page_state
                     .plan
                     .source_start
                     .checked_add(page_state.plan.source_count)
-                    .is_some_and(|end| end <= page_state.plan.point_count)
+                    .is_some_and(|end| end <= physical.point_count)
             );
             let source_points_size = wgpu::BufferSize::new(gpu_page.source_points_size);
             let source_tables_size = wgpu::BufferSize::new(gpu_page.source_tables_size);
-            page_state.preprocess_bg1 = Some(
-                ctx.build_bind_group(&preprocess_layout_g1, Some("GS Page Preprocess BG1"))
-                    .bind_raw_buffer(
-                        0,
-                        RawBufferBinding::new(
-                            &gpu_page.source_points,
-                            gpu_page.source_points.id(),
-                            source_points_size,
-                        ),
-                    )
-                    .bind_raw_buffer(
-                        1,
-                        RawBufferBinding::new(
-                            &gpu_page.source_tables,
-                            gpu_page.source_tables.id(),
-                            source_tables_size,
-                        ),
-                    )
-                    .bind_buffer(2, workset.buffers.splat_buf)
-                    .bind_buffer_range(
-                        3,
-                        self.page_dispatch_buf,
-                        0,
-                        wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE)
-                            .expect("Gaussian page dispatch binding must be non-zero"),
-                    )
-                    .build(),
-            );
+            let preprocess_bg1 = ctx
+                .build_bind_group(&preprocess_layout_g1, Some("GS Page Preprocess BG1"))
+                .bind_raw_buffer(
+                    0,
+                    RawBufferBinding::new(
+                        &gpu_page.source_points,
+                        gpu_page.source_points.id(),
+                        source_points_size,
+                    ),
+                )
+                .bind_raw_buffer(
+                    1,
+                    RawBufferBinding::new(
+                        &gpu_page.source_tables,
+                        gpu_page.source_tables.id(),
+                        source_tables_size,
+                    ),
+                )
+                .bind_buffer(2, workset.buffers.splat_buf)
+                .bind_buffer_range(
+                    3,
+                    self.page_dispatch_buf,
+                    0,
+                    wgpu::BufferSize::new(GPU_PAGE_DISPATCH_SIZE)
+                        .expect("Gaussian page dispatch binding must be non-zero"),
+                );
+            let preprocess_bg1 = if let Some(surface_buf) = workset.buffers.surface_buf {
+                preprocess_bg1.bind_buffer(4, surface_buf)
+            } else {
+                preprocess_bg1
+            };
+            page_state.preprocess_bg1 = Some(preprocess_bg1.build());
         }
     }
 
@@ -12868,8 +17178,8 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         instance.preprocess_bg3.expect("GS preprocess BG3 missing"),
                     );
                     cpass.set_bind_group(3, preprocess_bg3, &[]);
-                    let page_start = instance.plan.page_plan_start as usize;
-                    let page_end = page_start + instance.plan.page_plan_count as usize;
+                    let page_start = instance.plan.view_dispatch_start as usize;
+                    let page_end = page_start + instance.plan.view_dispatch_count as usize;
                     for page_state in &self.pages[page_start..page_end] {
                         if page_state.plan.selected_count == 0 || page_state.plan.source_count == 0
                         {
@@ -12878,8 +17188,10 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
                         let Some(preprocess_bg1) = page_state.preprocess_bg1 else {
                             continue;
                         };
+                        let physical =
+                            &self.physical_pages[page_state.plan.physical_page_index as usize];
                         let pipeline_id = preprocess_pipeline_ids.select(
-                            page_state.plan.source_kind,
+                            physical.source_kind,
                             instance.plan.presentation.kind(),
                             instance.plan.sh_degree,
                         );
@@ -13119,10 +17431,13 @@ struct GaussianRenderPassNode<'a> {
     pipeline: Option<RenderPipelineId>,
     depth_format: wgpu::TextureFormat,
     msaa_samples: u32,
+    native_surface: bool,
     worksets: &'a mut [GaussianViewWorksetRenderState],
     color_target: TextureNodeId,
     resolve_target: Option<TextureNodeId>,
     depth_target: TextureNodeId,
+    integrated_normal_target: Option<TextureNodeId>,
+    integrated_normal_resolve_target: Option<TextureNodeId>,
 }
 
 impl<'a> PassNode<'a> for GaussianRenderPassNode<'a> {
@@ -13131,15 +17446,20 @@ impl<'a> PassNode<'a> for GaussianRenderPassNode<'a> {
             ctx,
             self.depth_format,
             self.msaa_samples,
+            self.native_surface,
         ));
-        let layout = self.resources.layout().clone();
+        let layout = self.resources.layout(self.native_surface).clone();
         for workset in self.worksets.iter_mut() {
-            workset.render_bg = Some(
-                ctx.build_bind_group(&layout, Some("GS Render BG"))
-                    .bind_buffer(0, workset.buffers.splat_buf)
-                    .bind_buffer(1, workset.buffers.sort_indices_a_buf)
-                    .build(),
-            );
+            let render_bg = ctx
+                .build_bind_group(&layout, Some("GS Render BG"))
+                .bind_buffer(0, workset.buffers.splat_buf)
+                .bind_buffer(1, workset.buffers.sort_indices_a_buf);
+            let render_bg = if let Some(surface_buf) = workset.buffers.surface_buf {
+                render_bg.bind_buffer(2, surface_buf)
+            } else {
+                render_bg
+            };
+            workset.render_bg = Some(render_bg.build());
         }
     }
 
@@ -13157,10 +17477,21 @@ impl<'a> PassNode<'a> for GaussianRenderPassNode<'a> {
             )
             .expect("GS color target missing");
         let depth_attachment = ctx.get_depth_stencil_attachment(self.depth_target, 0.0);
+        let mut color_attachments = vec![Some(color_attachment)];
+        if let Some(normal_target) = self.integrated_normal_target {
+            color_attachments.push(Some(
+                ctx.get_color_attachment(
+                    normal_target,
+                    RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
+                    self.integrated_normal_resolve_target,
+                )
+                .expect("GS integrated-normal target missing"),
+            ));
+        }
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("GS Render"),
-            color_attachments: &[Some(color_attachment)],
+            color_attachments: &color_attachments,
             depth_stencil_attachment: depth_attachment,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -13177,6 +17508,175 @@ impl<'a> PassNode<'a> for GaussianRenderPassNode<'a> {
             );
             rpass.draw_indirect(ctx.get_buffer(workset.buffers.draw_indirect_buf), 0);
         }
+    }
+}
+
+struct GaussianSurfacePassNode<'a> {
+    resources: &'a mut GaussianSurfaceResources,
+    pipeline: Option<RenderPipelineId>,
+    worksets: &'a mut [GaussianViewWorksetSurfaceState],
+    scene_depth: TextureNodeId,
+    material_id: TextureNodeId,
+    depth: TextureNodeId,
+}
+
+impl<'a> PassNode<'a> for GaussianSurfacePassNode<'a> {
+    fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
+        self.pipeline = Some(self.resources.ensure_pipeline(ctx));
+        let layout = self.resources.layout().clone();
+        for workset in self.worksets.iter_mut() {
+            workset.surface_bg = Some(
+                ctx.build_bind_group(&layout, Some("GS Native Surface BG"))
+                    .bind_buffer(0, workset.buffers.splat_buf)
+                    .bind_buffer(1, workset.buffers.sort_indices_a_buf)
+                    .bind_buffer(
+                        2,
+                        workset
+                            .buffers
+                            .surface_buf
+                            .expect("native Gaussian workset missing surface sidecar"),
+                    )
+                    .bind_texture(3, self.scene_depth)
+                    .build(),
+            );
+        }
+    }
+
+    fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        let pipeline = ctx.pipeline_cache.get_render_pipeline(
+            self.pipeline
+                .expect("GS native surface pipeline missing after prepare"),
+        );
+        let color_attachment = ctx
+            .get_color_attachment(
+                self.material_id,
+                RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
+                None,
+            )
+            .expect("GS native surface ID target missing");
+        let depth_attachment = ctx
+            .get_depth_stencil_attachment(self.depth, 0.0)
+            .expect("GS native surface depth target missing");
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("GS Native Surface"),
+            color_attachments: &[Some(color_attachment)],
+            depth_stencil_attachment: Some(depth_attachment),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        for workset in self.worksets.iter() {
+            pass.set_bind_group(
+                0,
+                ctx.resolve_prepared_bind_group(
+                    workset.surface_bg.expect("GS native surface BG missing"),
+                ),
+                &[],
+            );
+            pass.draw_indirect(ctx.get_buffer(workset.buffers.draw_indirect_buf), 0);
+        }
+    }
+}
+
+struct GaussianNativeDeferredPassNode<'a> {
+    resources: &'a mut GaussianNativeDeferredResources,
+    pipeline: Option<RenderPipelineId>,
+    global_state_key: GlobalStateKey,
+    lighting: GaussianNativeLightingInput,
+    settings: GpuGaussianNativeDeferredSettings,
+    materials: &'a [GpuGaussianNativeMaterial],
+    radiance: TextureNodeId,
+    integrated_normal: TextureNodeId,
+    surface_depth: TextureNodeId,
+    material_id: TextureNodeId,
+    material_buffer: BufferNodeId,
+    settings_buffer: BufferNodeId,
+    output: TextureNodeId,
+    local_bind_group: Option<PreparedBindGroupId>,
+    screen_bind_group: Option<PreparedBindGroupId>,
+}
+
+impl<'a> PassNode<'a> for GaussianNativeDeferredPassNode<'a> {
+    fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
+        self.pipeline = Some(self.resources.ensure_pipeline(
+            ctx,
+            self.global_state_key,
+            self.lighting,
+        ));
+        ctx.queue_writes.write_buffer(
+            ctx.views.get_buffer(self.material_buffer),
+            0,
+            bytemuck::cast_slice(self.materials),
+        );
+        ctx.queue_writes.write_buffer(
+            ctx.views.get_buffer(self.settings_buffer),
+            0,
+            bytemuck::bytes_of(&self.settings),
+        );
+        let layout = self.resources.layout().clone();
+        self.local_bind_group = Some(
+            ctx.build_bind_group(&layout, Some("GS Native Deferred Local BG"))
+                .bind_texture(0, self.radiance)
+                .bind_texture(1, self.integrated_normal)
+                .bind_texture(2, self.surface_depth)
+                .bind_texture(3, self.material_id)
+                .bind_buffer(4, self.material_buffer)
+                .bind_buffer(5, self.settings_buffer)
+                .build(),
+        );
+        self.screen_bind_group = Some(build_screen_bind_group(
+            ctx,
+            None,
+            None,
+            self.lighting.shadow_2d,
+            self.lighting.shadow_cube,
+            self.lighting.scene_lighting,
+        ));
+    }
+
+    fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        let pipeline = ctx.pipeline_cache.get_render_pipeline(
+            self.pipeline
+                .expect("GS native deferred pipeline missing after prepare"),
+        );
+        let global_bind_group = ctx
+            .global_bind_group
+            .expect("GS_NativeDeferred global Group 0 is missing; its demand was not finalized");
+        let color = ctx
+            .get_color_attachment(
+                self.output,
+                RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
+                None,
+            )
+            .expect("GS native deferred output missing");
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("GS Native Deferred"),
+            color_attachments: &[Some(color)],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, global_bind_group, &[]);
+        pass.set_bind_group(
+            1,
+            ctx.resolve_prepared_bind_group(
+                self.local_bind_group
+                    .expect("GS native deferred local bind group missing"),
+            ),
+            &[],
+        );
+        pass.set_bind_group(
+            3,
+            ctx.resolve_prepared_bind_group(
+                self.screen_bind_group
+                    .expect("GS native deferred screen bind group missing"),
+            ),
+            &[],
+        );
+        pass.draw(0..3, 0..1);
     }
 }
 
@@ -13263,6 +17763,7 @@ mod tests {
     use crate::HDR_TEXTURE_FORMAT;
     use crate::graph::core::graph::FrameConfig;
     use crate::graph::core::{FrameArena, GraphStorage, RenderGraph};
+    use crate::graph::extracted::ExtractedLight;
     use crate::settings::{RendererInitConfig, RendererSettings};
     use crate::test_support::SharedTestContext;
     use myth_gaussian::stream::{
@@ -13272,6 +17773,750 @@ mod tests {
         GaussianStreamProfile, GaussianStreamResource, GaussianStreamResourceId,
         GaussianStreamSpan, GaussianStreamSpanId,
     };
+    use myth_scene::{DirectionalLight, PointLight, SpotLight};
+
+    fn gaussian_shadow_test_light(id: u64, kind: LightKind) -> ExtractedLight {
+        ExtractedLight {
+            id,
+            color: Vec3::ONE,
+            intensity: 1.0,
+            flags: 0,
+            cast_shadows: true,
+            kind,
+            position: Vec3::ZERO,
+            direction: -Vec3::Z,
+            shadow: None,
+        }
+    }
+
+    fn gaussian_shadow_test_view(
+        light_id: u64,
+        light_buffer_index: usize,
+        view_layer_index: u32,
+        texture_layer_index: u32,
+        is_point: bool,
+    ) -> ShadowLightInstance {
+        ShadowLightInstance {
+            light_id,
+            view_layer_index,
+            texture_layer_index,
+            light_buffer_index,
+            light_view_projection: Mat4::IDENTITY,
+            raster_projection: Some(RasterProjectionView {
+                view: Mat4::IDENTITY,
+                projection: Mat4::IDENTITY,
+                eye: Vec3::ZERO,
+                viewport_size: (64, 64),
+                standard_z: true,
+            }),
+            frustum: Frustum::default(),
+            is_point,
+        }
+    }
+
+    fn gaussian_shadow_test_instance_plan() -> GaussianInstancePlan {
+        GaussianInstancePlan {
+            workset_index: 0,
+            asset_index: 0,
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
+            pick_token: 17,
+            num_points: 1,
+            active_capacity: 1,
+            view_dispatch_start: 0,
+            view_dispatch_count: 1,
+            sh_degree: 0,
+            mip_splatting: false,
+            kernel_size: 0.3,
+            scene_extent: 1.0,
+            appearance_encoding_flag: 1,
+            compositing_domain_flag: 1,
+            presentation: GaussianPresentationPlan::None,
+            lod_constraint: GaussianLodConstraint::Adaptive,
+            native_surface: GaussianNativeSurfaceSettings::default(),
+            native_material_index: 0,
+            source_to_world: Mat4::IDENTITY.to_cols_array(),
+            node_model_signature: matrix_signature(Mat4::IDENTITY),
+        }
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    fn streamed_sog_shadow_test_manifest() -> StreamedSogManifest {
+        myth_assets::loaders::parse_streamed_sog_manifest(
+            br#"{
+                "version": 1,
+                "count": 300,
+                "counts": [200, 80, 20],
+                "lodLevels": 3,
+                "filenames": ["0/meta.json", "1/meta.json", "2/meta.json"],
+                "tree": {
+                    "bound": { "min": [-1, -1, -1], "max": [1001, 1, 1] },
+                    "children": [
+                        {
+                            "bound": { "min": [-1, -1, -1], "max": [1, 1, 1] },
+                            "lods": {
+                                "0": { "file": 0, "offset": 0, "count": 100 },
+                                "1": { "file": 1, "offset": 0, "count": 40 },
+                                "2": { "file": 2, "offset": 0, "count": 10 }
+                            }
+                        },
+                        {
+                            "bound": { "min": [999, -1, -1], "max": [1001, 1, 1] },
+                            "lods": {
+                                "0": { "file": 0, "offset": 100, "count": 100 },
+                                "1": { "file": 1, "offset": 40, "count": 40 },
+                                "2": { "file": 2, "offset": 10, "count": 10 }
+                            }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .expect("SSOG shadow test manifest must validate")
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    fn streamed_sog_shadow_test_view(
+        family_index: u32,
+        family_key: GaussianShadowFamilyKey,
+        eye: Vec3,
+        target: Vec3,
+        texture_layer_index: u32,
+    ) -> GaussianShadowProjectionViewPlan {
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let projection = Mat4::perspective_rh(60.0_f32.to_radians(), 1.0, 0.1, 2000.0);
+        GaussianShadowProjectionViewPlan {
+            family_index,
+            family_key,
+            target: match family_key {
+                GaussianShadowFamilyKey::Point(_) => GaussianShadowTarget::Cube,
+                GaussianShadowFamilyKey::Directional(_) | GaussianShadowFamilyKey::Spot(_) => {
+                    GaussianShadowTarget::D2
+                }
+            },
+            view_layer_index: texture_layer_index,
+            texture_layer_index,
+            raster_projection: RasterProjectionView {
+                view,
+                projection,
+                eye,
+                viewport_size: (256, 256),
+                standard_z: true,
+            },
+            frustum: Frustum::from_matrix_shadow_caster(projection * view),
+            attachment_resolution: 256,
+            workset_index: None,
+        }
+    }
+
+    fn gaussian_shadow_test_source(
+        frame_asset: &GaussianFrameAsset,
+        node_ffi: u64,
+        cast_shadows: bool,
+    ) -> GaussianInstanceSourcePlan {
+        let settings = frame_asset.asset.settings();
+        GaussianInstanceSourcePlan {
+            asset_index: 0,
+            asset_handle: frame_asset.handle,
+            asset_version: frame_asset.version,
+            asset_identity: frame_asset.identity,
+            source_identity: frame_asset.residency_identity(),
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(node_ffi)),
+            num_points: u32::try_from(frame_asset.asset.num_points()).unwrap(),
+            sh_degree: frame_asset.asset.sh_degree(),
+            mip_splatting: settings.mip_splatting,
+            kernel_size: settings.kernel_size,
+            scene_extent: frame_asset.asset.scene_extent().max(1e-5),
+            appearance_encoding_flag: appearance_encoding_flag(settings.appearance_encoding),
+            compositing_domain_flag: compositing_domain_flag(
+                GaussianCompositingDomain::LinearLight,
+            ),
+            presentation: GaussianPresentationPlan::None,
+            lod_constraint: GaussianLodConstraint::Adaptive,
+            native_surface: GaussianNativeSurfaceSettings::default(),
+            cast_shadows,
+            shadow_bounds: cast_shadows.then_some(BoundingBox {
+                min: Vec3::splat(-1.0),
+                max: Vec3::splat(1.0),
+            }),
+            source_to_world: Mat4::IDENTITY.to_cols_array(),
+            node_model_signature: matrix_signature(Mat4::IDENTITY),
+        }
+    }
+
+    #[test]
+    fn gaussian_shadow_views_form_typed_light_families_and_fail_closed() {
+        let mut scene = ExtractedScene::default();
+        scene.lights = vec![
+            gaussian_shadow_test_light(10, LightKind::Directional(DirectionalLight {})),
+            gaussian_shadow_test_light(
+                20,
+                LightKind::Spot(SpotLight {
+                    range: 20.0,
+                    inner_cone: 0.25,
+                    outer_cone: 0.5,
+                }),
+            ),
+            gaussian_shadow_test_light(30, LightKind::Point(PointLight { range: 20.0 })),
+        ];
+        let mut d2 = vec![
+            gaussian_shadow_test_view(10, 0, 0, 0, false),
+            gaussian_shadow_test_view(10, 0, 1, 1, false),
+            gaussian_shadow_test_view(20, 1, 0, 2, false),
+        ];
+        let mut external = gaussian_shadow_test_view(10, 0, 2, 3, false);
+        external.raster_projection = None;
+        d2.push(external);
+        let cube = (0..6)
+            .map(|face| gaussian_shadow_test_view(30, 2, face, face, true))
+            .collect::<Vec<_>>();
+        let (families, views) = gaussian_shadow_projection_plan(
+            &scene,
+            Some(ShadowSnapshot {
+                d2_lights: &d2,
+                cube_lights: &cube,
+                shadow_2d_resolution: 256,
+                shadow_cube_resolution: 512,
+            }),
+        );
+        assert_eq!(families.len(), 3);
+        assert_eq!(views.len(), 9, "None projection must be skipped");
+        assert_eq!(families[0].key, GaussianShadowFamilyKey::Directional(10));
+        assert_eq!(families[0].view_count, 2);
+        assert_eq!(families[1].key, GaussianShadowFamilyKey::Spot(20));
+        assert_eq!(families[1].view_count, 1);
+        assert_eq!(families[2].key, GaussianShadowFamilyKey::Point(30));
+        assert_eq!(
+            families[2].view_count, 6,
+            "cube faces share one point family"
+        );
+        assert_eq!(families[0].attachment_resolution, 256);
+        assert_eq!(families[2].attachment_resolution, 512);
+        assert!(views.iter().all(|view| view.workset_index.is_none()));
+
+        let (external_families, external_views) = gaussian_shadow_projection_plan(
+            &scene,
+            Some(ShadowSnapshot {
+                d2_lights: &[external],
+                cube_lights: &[],
+                shadow_2d_resolution: 256,
+                shadow_cube_resolution: 1,
+            }),
+        );
+        assert!(external_families.is_empty());
+        assert!(
+            external_views.is_empty(),
+            "a family with no standard-Z RasterProjectionView must create zero work"
+        );
+
+        scene.lights[2].cast_shadows = false;
+        let (families, views) = gaussian_shadow_projection_plan(
+            &scene,
+            Some(ShadowSnapshot {
+                d2_lights: &[],
+                cube_lights: &cube,
+                shadow_2d_resolution: 1,
+                shadow_cube_resolution: 512,
+            }),
+        );
+        assert!(families.is_empty());
+        assert!(
+            views.is_empty(),
+            "cast_shadows=false must create no family work"
+        );
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn ssog_shadow_family_uses_finite_support_and_authored_finest_lod() {
+        let manifest = streamed_sog_shadow_test_manifest();
+        let key = GaussianShadowFamilyKey::Point(71);
+        let near = streamed_sog_shadow_test_view(0, key, Vec3::new(0.0, 0.0, 2.0), Vec3::ZERO, 0);
+        let far = streamed_sog_shadow_test_view(0, key, Vec3::new(0.0, 0.0, 100.0), Vec3::ZERO, 1);
+        let policy = GaussianStreamingPolicy::default();
+        let near_plan = plan_streamed_sog_shadow_family(
+            &manifest,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            GaussianLodConstraint::Adaptive,
+            &[near],
+            policy,
+            0.3,
+        )
+        .unwrap();
+        let far_plan = plan_streamed_sog_shadow_family(
+            &manifest,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            GaussianLodConstraint::Adaptive,
+            &[far],
+            policy,
+            0.3,
+        )
+        .unwrap();
+        let family_plan = plan_streamed_sog_shadow_family(
+            &manifest,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            GaussianLodConstraint::Adaptive,
+            &[near, far],
+            policy,
+            0.3,
+        )
+        .unwrap();
+
+        assert_eq!(near_plan[0].desired.unwrap().lod_level(), 0);
+        assert_eq!(far_plan[0].desired.unwrap().lod_level(), 2);
+        assert_eq!(family_plan[0].desired.unwrap().lod_level(), 0);
+        assert!(
+            family_plan[1].desired.is_none(),
+            "the distant leaf's finite-support bound is outside both family views"
+        );
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn ssog_point_faces_reduce_once_and_owner_uses_current_domains_only() {
+        let manifest = streamed_sog_shadow_test_manifest();
+        let key = GaussianShadowFamilyKey::Point(79);
+        let faces = (0..6)
+            .map(|face| {
+                streamed_sog_shadow_test_view(
+                    0,
+                    key,
+                    if face == 0 {
+                        Vec3::new(0.0, 0.0, 2.0)
+                    } else {
+                        Vec3::new(0.0, 0.0, 100.0)
+                    },
+                    Vec3::ZERO,
+                    face,
+                )
+            })
+            .collect::<Vec<_>>();
+        let point_leaves = plan_streamed_sog_shadow_family(
+            &manifest,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            GaussianLodConstraint::Adaptive,
+            &faces,
+            GaussianStreamingPolicy::default(),
+            0.3,
+        )
+        .unwrap();
+        let leaf = &manifest.leaves()[0];
+        let coarse = leaf.lod(2).unwrap().id();
+        let fine = leaf.lod(0).unwrap().id();
+        assert_eq!(point_leaves[0].desired, Some(fine));
+        let main = vec![
+            CachedStreamedLeafSelection {
+                visible: true,
+                desired: Some(coarse),
+                world_distance: 100.0,
+            },
+            CachedStreamedLeafSelection {
+                visible: false,
+                desired: None,
+                world_distance: 100.0,
+            },
+        ];
+        let point = [StreamedShadowFamilyEvaluation {
+            key,
+            leaves: point_leaves,
+        }];
+        let (with_point, _) = reduce_streamed_sog_owner_desired(&main, &point);
+        assert_eq!(with_point[0], Some(fine));
+        let mut owner_state = StreamedLeafState {
+            active: Some(coarse),
+            target: None,
+        };
+        update_streamed_leaf_state(
+            &mut owner_state,
+            leaf,
+            with_point[0].unwrap(),
+            false,
+            |_| false,
+        );
+        assert_eq!(owner_state.active, Some(coarse));
+        assert_eq!(owner_state.target, Some(fine));
+        let evidence = GaussianPresentationAttemptEvidence::with_region_count(1);
+        {
+            let mut submitted = evidence.submitted_selected_splats.lock();
+            for _ in 0..6 {
+                GaussianPresentationAttemptEvidence::record_draw(&mut submitted, u32::MAX, 100);
+            }
+            assert_eq!(submitted.as_slice(), [0]);
+        }
+        let (without_point, _) = reduce_streamed_sog_owner_desired(&main, &[]);
+        assert_eq!(
+            without_point[0],
+            Some(coarse),
+            "a vanished family must stop affecting the owner immediately even if its domain cache survives"
+        );
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn ssog_invalid_top_level_bounds_fail_closed_before_family_planning() {
+        let finite_bounds = BoundingBox {
+            min: Vec3::splat(-1.0),
+            max: Vec3::splat(1.0),
+        };
+        let nan_bounds = BoundingBox {
+            min: Vec3::splat(-1.0),
+            max: Vec3::new(1.0, f32::NAN, 1.0),
+        };
+        let infinite_bounds = BoundingBox {
+            min: Vec3::splat(-1.0),
+            max: Vec3::splat(f32::INFINITY),
+        };
+        let inverted_bounds = BoundingBox {
+            min: Vec3::splat(1.0),
+            max: Vec3::splat(-1.0),
+        };
+        assert!(!streamed_sog_shadow_caster_enabled(true, None));
+        assert!(!streamed_sog_shadow_caster_enabled(
+            false,
+            Some(finite_bounds)
+        ));
+        assert!(!streamed_sog_shadow_caster_enabled(true, Some(nan_bounds)));
+        assert!(!streamed_sog_shadow_caster_enabled(
+            true,
+            Some(infinite_bounds)
+        ));
+        assert!(!streamed_sog_shadow_caster_enabled(
+            true,
+            Some(inverted_bounds)
+        ));
+        assert!(streamed_sog_shadow_caster_enabled(
+            true,
+            Some(finite_bounds)
+        ));
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn ssog_shadow_family_hysteresis_tracks_meaningful_view_changes() {
+        let cached = CachedStreamedShadowView {
+            eye: Vec3::ZERO,
+            forward: -Vec3::Z,
+            up: Vec3::Y,
+            projection_scale: Vec2::ONE,
+            orthographic: false,
+        };
+        assert!(!streamed_shadow_view_changed(
+            cached,
+            CachedStreamedShadowView {
+                eye: Vec3::new(STREAMED_CAMERA_MOVE_THRESHOLD * 0.5, 0.0, 0.0),
+                projection_scale: Vec2::splat(1.0 + STREAMED_FOV_RELATIVE_THRESHOLD * 0.5,),
+                ..cached
+            }
+        ));
+        assert!(streamed_shadow_view_changed(
+            cached,
+            CachedStreamedShadowView {
+                eye: Vec3::new(STREAMED_CAMERA_MOVE_THRESHOLD * 2.0, 0.0, 0.0),
+                ..cached
+            }
+        ));
+        assert!(streamed_shadow_view_changed(
+            cached,
+            CachedStreamedShadowView {
+                projection_scale: Vec2::new(1.0 + STREAMED_FOV_RELATIVE_THRESHOLD * 2.0, 1.0,),
+                ..cached
+            }
+        ));
+        assert!(streamed_shadow_view_changed(
+            cached,
+            CachedStreamedShadowView {
+                orthographic: true,
+                ..cached
+            }
+        ));
+    }
+
+    #[test]
+    fn cold_static_shadow_views_share_one_physical_page_without_changing_main_telemetry() {
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let sort_config = GaussianSortConfig::for_device(&gpu.device);
+        let cloud = Arc::new(tiny_cloud());
+        let handle = GaussianAssetHandle::from(slotmap::KeyData::from_ffi(1));
+        let frame_assets = [GaussianFrameAsset {
+            handle,
+            version: 1,
+            identity: 11,
+            batched: false,
+            fully_resident: false,
+            asset: cloud,
+            mgs: None,
+            #[cfg(feature = "3dgs-sog")]
+            stream: None,
+        }];
+        let sources = [
+            gaussian_shadow_test_source(&frame_assets[0], 1, true),
+            gaussian_shadow_test_source(&frame_assets[0], 2, true),
+        ];
+        let main_worksets = [GaussianViewWorksetPlan {
+            reference_count: 2,
+            candidate_count: 2,
+            device_capacity: 1,
+            preserve_capacity: 1,
+            active_capacity: 1,
+            instance_plan_start: 0,
+            instance_plan_count: 2,
+            sort_layout: sort_config.buffer_layout(1),
+        }];
+        let main_submission = GaussianWorksetSubmission::from_worksets(
+            7,
+            13,
+            17,
+            &main_worksets,
+            #[cfg(feature = "3dgs-sog")]
+            1.0,
+            #[cfg(feature = "3dgs-sog")]
+            false,
+        );
+        let physical = GaussianPhysicalPagePlan {
+            asset_index: 0,
+            frame_page_index: 0,
+            mgs_page_index: 0,
+            #[cfg(feature = "3dgs-sog")]
+            stream_payload_index: 0,
+            source_page_key: GaussianPageId::new(0).into(),
+            batched: false,
+            source_kind: GaussianSourceKind::MythPackedV1,
+            point_count: 1,
+        };
+        let main_dispatch = GaussianPageViewDispatchPlan {
+            retain_active_closure: false,
+            physical_page_index: u32::MAX,
+            instance_plan_index: 0,
+            source_start: 0,
+            source_count: 1,
+            selection_offset: 0,
+            reference_offset: 0,
+            reference_count: 1,
+            reference_source_offset: 0,
+            reference_source_count: 1,
+            sampling_stride: 0,
+            selected_count: 1,
+            streaming_region_index: u32::MAX,
+        };
+        let mut page_plans = GaussianPagePlanUnion::default();
+        page_plans.push(physical, main_dispatch);
+        page_plans.push(
+            physical,
+            GaussianPageViewDispatchPlan {
+                instance_plan_index: 1,
+                selected_count: 0,
+                ..main_dispatch
+            },
+        );
+
+        let shadow_families = [
+            GaussianShadowFamilyPlan {
+                key: GaussianShadowFamilyKey::Directional(23),
+                target: GaussianShadowTarget::D2,
+                attachment_resolution: 256,
+                view_start: 0,
+                view_count: 1,
+            },
+            GaussianShadowFamilyPlan {
+                key: GaussianShadowFamilyKey::Point(29),
+                target: GaussianShadowTarget::Cube,
+                attachment_resolution: 128,
+                view_start: 1,
+                view_count: 6,
+            },
+        ];
+        let mut shadow_views = (0..7)
+            .map(|view_index| {
+                let point = view_index != 0;
+                GaussianShadowProjectionViewPlan {
+                    family_index: u32::from(point),
+                    family_key: if point {
+                        GaussianShadowFamilyKey::Point(29)
+                    } else {
+                        GaussianShadowFamilyKey::Directional(23)
+                    },
+                    target: if point {
+                        GaussianShadowTarget::Cube
+                    } else {
+                        GaussianShadowTarget::D2
+                    },
+                    view_layer_index: if point { view_index - 1 } else { 0 },
+                    texture_layer_index: if point { view_index - 1 } else { 0 },
+                    raster_projection: RasterProjectionView {
+                        view: Mat4::IDENTITY,
+                        projection: Mat4::IDENTITY,
+                        eye: Vec3::ZERO,
+                        viewport_size: (64, 64),
+                        standard_z: true,
+                    },
+                    frustum: Frustum::default(),
+                    attachment_resolution: if point { 128 } else { 256 },
+                    workset_index: None,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let (shadow_worksets, shadow_plans, shadow_stats) = append_static_gaussian_shadow_worksets(
+            &gpu.device,
+            sort_config,
+            64,
+            &frame_assets,
+            &sources,
+            &[],
+            #[cfg(feature = "3dgs-sog")]
+            &[],
+            &mut page_plans,
+            &shadow_families,
+            &mut shadow_views,
+            2,
+        );
+
+        assert_eq!(shadow_worksets.len(), 7);
+        assert!(
+            shadow_worksets
+                .iter()
+                .all(|workset| workset.workset.device_capacity == 64),
+            "shadow worksets must use their independent capacity, not the main configured cap"
+        );
+        assert_eq!(shadow_plans.len(), 14);
+        assert!(shadow_views.iter().all(|view| view.workset_index.is_some()));
+        assert_eq!(
+            shadow_stats,
+            GaussianShadowWorksetStats {
+                family_count: 2,
+                view_count: 7,
+                workset_count: 7,
+                candidate_splats: 14,
+                projected_splats: 14,
+                capacity_rejected_views: 0,
+            }
+        );
+        assert_eq!(page_plans.physical_pages, [physical]);
+        assert_eq!(page_plans.view_dispatches.len(), 16);
+        assert_eq!(
+            page_plans.view_dispatches[0],
+            GaussianPageViewDispatchPlan {
+                physical_page_index: 0,
+                ..main_dispatch
+            }
+        );
+        assert_eq!(page_plans.view_dispatches[1].selected_count, 0);
+        assert!(
+            page_plans.view_dispatches[2..]
+                .iter()
+                .all(|dispatch| dispatch.selected_count == 1),
+            "a main-cap-dropped peer must still cast its complete source in every shadow view"
+        );
+        assert!(
+            page_plans
+                .view_dispatches
+                .iter()
+                .all(|dispatch| dispatch.physical_page_index == 0),
+            "main, D2 and six cube faces must share one physical page"
+        );
+        assert_eq!(
+            gaussian_physical_residency_request_order(
+                &page_plans.physical_pages,
+                &page_plans.view_dispatches,
+                1,
+                0,
+            ),
+            [0],
+            "all view-local dispatches must issue one frame residency request"
+        );
+        let after = GaussianWorksetSubmission::from_worksets(
+            7,
+            13,
+            17,
+            &main_worksets,
+            #[cfg(feature = "3dgs-sog")]
+            1.0,
+            #[cfg(feature = "3dgs-sog")]
+            false,
+        );
+        assert_eq!(after.stats, main_submission.stats);
+
+        let mut rejected_pages = GaussianPagePlanUnion::default();
+        rejected_pages.push(physical, main_dispatch);
+        rejected_pages.push(
+            physical,
+            GaussianPageViewDispatchPlan {
+                instance_plan_index: 1,
+                selected_count: 0,
+                ..main_dispatch
+            },
+        );
+        let mut rejected_views = shadow_views
+            .iter()
+            .copied()
+            .map(|mut view| {
+                view.workset_index = None;
+                view
+            })
+            .collect::<Vec<_>>();
+        let (rejected_worksets, rejected_plans, rejected_stats) =
+            append_static_gaussian_shadow_worksets(
+                &gpu.device,
+                sort_config,
+                1,
+                &frame_assets,
+                &sources,
+                &[],
+                #[cfg(feature = "3dgs-sog")]
+                &[],
+                &mut rejected_pages,
+                &shadow_families,
+                &mut rejected_views,
+                2,
+            );
+        assert!(rejected_worksets.is_empty());
+        assert!(rejected_plans.is_empty());
+        assert_eq!(rejected_pages.view_dispatches.len(), 2);
+        assert_eq!(rejected_stats.capacity_rejected_views, 7);
+        assert_eq!(rejected_stats.candidate_splats, 14);
+        assert_eq!(rejected_stats.projected_splats, 0);
+
+        let mut cast_off_pages = GaussianPagePlanUnion::default();
+        cast_off_pages.push(physical, main_dispatch);
+        let mut cast_off_views = shadow_views
+            .iter()
+            .copied()
+            .map(|mut view| {
+                view.workset_index = None;
+                view
+            })
+            .collect::<Vec<_>>();
+        let cast_off_source = gaussian_shadow_test_source(&frame_assets[0], 3, false);
+        let (cast_off_worksets, cast_off_plans, cast_off_stats) =
+            append_static_gaussian_shadow_worksets(
+                &gpu.device,
+                sort_config,
+                64,
+                &frame_assets,
+                &[cast_off_source],
+                &[],
+                #[cfg(feature = "3dgs-sog")]
+                &[],
+                &mut cast_off_pages,
+                &shadow_families,
+                &mut cast_off_views,
+                1,
+            );
+        assert!(cast_off_worksets.is_empty());
+        assert!(cast_off_plans.is_empty());
+        assert_eq!(cast_off_pages.view_dispatches.len(), 1);
+        assert_eq!(cast_off_stats, GaussianShadowWorksetStats::default());
+    }
 
     #[test]
     fn codebook_q16_storage_buffer_limits_are_checked_before_gpu_creation() {
@@ -13483,6 +18728,143 @@ mod tests {
         .unwrap()
     }
 
+    fn mgs_reversed_identity_quality_test_stream(bounds: GaussianStreamBounds) -> GaussianStream {
+        let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
+        let profile = GaussianStreamProfile::new(
+            0,
+            [1, 2, 3],
+            false,
+            0.0,
+            GaussianStreamAppearanceEncoding::Gamma22,
+        )
+        .unwrap();
+        let resources = vec![
+            GaussianStreamResource::new("fine.geometry", 96, digest('a')).unwrap(),
+            GaussianStreamResource::new("fine.sh", 32, digest('b')).unwrap(),
+            GaussianStreamResource::new("coarse.geometry", 48, digest('c')).unwrap(),
+            GaussianStreamResource::new("coarse.sh", 16, digest('d')).unwrap(),
+        ];
+        let shared_tables = vec![
+            GaussianSharedTable::myth_sh_f16_v1(4, GaussianStreamResourceId::new(1)),
+            GaussianSharedTable::myth_sh_f16_v1(2, GaussianStreamResourceId::new(3)),
+        ];
+        let pages = vec![
+            GaussianStreamPage::myth_packed_v1_direct(
+                4,
+                GaussianStreamResourceId::new(0),
+                GaussianSharedTableId::new(0),
+                0,
+            ),
+            GaussianStreamPage::myth_packed_v1_direct(
+                2,
+                GaussianStreamResourceId::new(2),
+                GaussianSharedTableId::new(1),
+                0,
+            ),
+        ];
+        let spans = vec![
+            GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 4),
+            GaussianStreamSpan::new(GaussianStreamPageId::new(1), 0, 2),
+        ];
+        // Dense ID 0 is intentionally coarse and dense ID 1 fine. The
+        // authored Region order/level, never the storage ID, defines quality.
+        let representations = vec![
+            GaussianRepresentation::new(
+                1,
+                Some(1.0),
+                bounds,
+                2,
+                vec![GaussianStreamSpanId::new(1)],
+            ),
+            GaussianRepresentation::new(
+                0,
+                Some(0.0),
+                bounds,
+                4,
+                vec![GaussianStreamSpanId::new(0)],
+            ),
+        ];
+        let regions = vec![GaussianRegion::adaptive(
+            bounds,
+            vec![
+                GaussianRepresentationId::new(1),
+                GaussianRepresentationId::new(0),
+            ],
+        )];
+        GaussianStream::new(
+            profile,
+            bounds,
+            resources,
+            shared_tables,
+            pages,
+            spans,
+            representations,
+            regions,
+            GaussianSpatialIndex::new(
+                GaussianSpatialNodeId::new(0),
+                vec![GaussianSpatialNode::new(
+                    bounds,
+                    vec![GaussianRegionId::new(0)],
+                    Vec::new(),
+                )],
+            ),
+        )
+        .unwrap()
+    }
+
+    fn mgs_always_resident_visibility_test_stream(
+        representation_bounds: GaussianStreamBounds,
+        region_bounds: GaussianStreamBounds,
+    ) -> GaussianStream {
+        let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
+        let profile = GaussianStreamProfile::new(
+            0,
+            [1, 2, 3],
+            false,
+            0.0,
+            GaussianStreamAppearanceEncoding::Gamma22,
+        )
+        .unwrap();
+        let resources = vec![
+            GaussianStreamResource::new("resident.geometry", 96, digest('a')).unwrap(),
+            GaussianStreamResource::new("resident.sh", 32, digest('b')).unwrap(),
+        ];
+        let shared_tables = vec![GaussianSharedTable::myth_sh_f16_v1(
+            4,
+            GaussianStreamResourceId::new(1),
+        )];
+        let pages = vec![GaussianStreamPage::myth_packed_v1_direct(
+            4,
+            GaussianStreamResourceId::new(0),
+            GaussianSharedTableId::new(0),
+            0,
+        )];
+        let spans = vec![GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 4)];
+        let representations = vec![GaussianRepresentation::new(
+            0,
+            Some(0.0),
+            representation_bounds,
+            4,
+            vec![GaussianStreamSpanId::new(0)],
+        )];
+        let regions = vec![GaussianRegion::always_resident(
+            region_bounds,
+            GaussianRepresentationId::new(0),
+        )];
+        GaussianStream::new(
+            profile,
+            region_bounds,
+            resources,
+            shared_tables,
+            pages,
+            spans,
+            representations,
+            regions,
+            GaussianSpatialIndex::empty(),
+        )
+        .unwrap()
+    }
+
     fn mgs_three_level_visibility_test_stream(
         fine_bounds: GaussianStreamBounds,
         intermediate_bounds: GaussianStreamBounds,
@@ -13588,59 +18970,6 @@ mod tests {
         .unwrap()
     }
 
-    fn mgs_always_resident_visibility_test_stream(
-        representation_bounds: GaussianStreamBounds,
-        region_bounds: GaussianStreamBounds,
-    ) -> GaussianStream {
-        let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.0,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
-        let resources = vec![
-            GaussianStreamResource::new("resident.geometry", 96, digest('a')).unwrap(),
-            GaussianStreamResource::new("resident.sh", 32, digest('b')).unwrap(),
-        ];
-        let shared_tables = vec![GaussianSharedTable::myth_sh_f16_v1(
-            4,
-            GaussianStreamResourceId::new(1),
-        )];
-        let pages = vec![GaussianStreamPage::myth_packed_v1_direct(
-            4,
-            GaussianStreamResourceId::new(0),
-            GaussianSharedTableId::new(0),
-            0,
-        )];
-        let spans = vec![GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 4)];
-        let representations = vec![GaussianRepresentation::new(
-            0,
-            Some(0.0),
-            representation_bounds,
-            4,
-            vec![GaussianStreamSpanId::new(0)],
-        )];
-        let regions = vec![GaussianRegion::always_resident(
-            region_bounds,
-            GaussianRepresentationId::new(0),
-        )];
-        GaussianStream::new(
-            profile,
-            region_bounds,
-            resources,
-            shared_tables,
-            pages,
-            spans,
-            representations,
-            regions,
-            GaussianSpatialIndex::empty(),
-        )
-        .unwrap()
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     struct MgsCommitTestFixture {
         _assets: AssetServer,
@@ -13728,6 +19057,18 @@ mod tests {
             fine,
             coarse,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_mgs_test_demand(demand: &MythGaussianStreamRepresentationDemand) {
+        for _ in 0..500 {
+            if demand.state() != MythGaussianStreamDemandState::Pending {
+                assert_eq!(demand.state(), MythGaussianStreamDemandState::CpuReady);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("MGS test demand worker did not finish within five seconds");
     }
 
     fn mgs_test_hysteresis_identity() -> MythStreamHysteresisIdentity {
@@ -14276,6 +19617,763 @@ mod tests {
         let mut relighting = ShaderCompilationOptions::default();
         relighting.defines.set("GS_RELIGHTING", "1");
         shaders.get_or_compile(&gpu.device, source, &relighting);
+    }
+
+    #[test]
+    fn gaussian_native_material_abi_and_runtime_shadow_flags_are_exact() {
+        assert_eq!(std::mem::size_of::<GpuGaussianNativeMaterial>(), 48);
+        assert_eq!(std::mem::size_of::<GpuGaussianNativeDeferredSettings>(), 16);
+
+        let receives = GaussianNativeSurfaceSettings::max_density_plane();
+        let mut ignores = GaussianNativeSurfaceSettings::max_density_plane();
+        ignores.material_mut().set_receive_shadows(false);
+        ignores.material_mut().set_roughness(0.25).unwrap();
+        ignores.material_mut().set_metalness(0.75).unwrap();
+        ignores
+            .material_mut()
+            .set_baked_radiance_strength(0.5)
+            .unwrap();
+        ignores.material_mut().set_direct_strength(2.0).unwrap();
+        ignores.material_mut().set_ibl_strength(3.0).unwrap();
+        ignores.material_mut().set_ambient_strength(4.0).unwrap();
+
+        let records = [
+            GpuGaussianNativeMaterial::from_settings(receives),
+            GpuGaussianNativeMaterial::from_settings(ignores),
+        ];
+        assert_eq!(records[0].flags[0], 1);
+        assert_eq!(records[1].flags[0], 0);
+        assert_eq!(records[1].pbr, [0.25, 0.75, 0.5, 2.0]);
+        assert_eq!(records[1].lighting, [3.0, 4.0, 0.0, 0.0]);
+
+        let limits = wgpu::Limits {
+            max_buffer_size: GPU_GAUSSIAN_NATIVE_MATERIAL_SIZE * 3,
+            max_storage_buffer_binding_size: GPU_GAUSSIAN_NATIVE_MATERIAL_SIZE * 2,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(gaussian_native_material_capacity(&limits), 2);
+        let buffer_limited = wgpu::Limits {
+            max_buffer_size: GPU_GAUSSIAN_NATIVE_MATERIAL_SIZE,
+            max_storage_buffer_binding_size: GPU_GAUSSIAN_NATIVE_MATERIAL_SIZE * 4,
+            ..wgpu::Limits::default()
+        };
+        assert_eq!(gaussian_native_material_capacity(&buffer_limited), 1);
+
+        let mut assigned = 0;
+        let mut settings = [
+            GaussianNativeSurfaceSettings::max_density_plane(),
+            GaussianNativeSurfaceSettings::max_density_plane(),
+            GaussianNativeSurfaceSettings::max_density_plane(),
+        ];
+        let mut indices = [0; 3];
+        assert!(!assign_native_material_slot(
+            &mut settings[0],
+            &mut indices[0],
+            &mut assigned,
+            2,
+        ));
+        assert!(!assign_native_material_slot(
+            &mut settings[1],
+            &mut indices[1],
+            &mut assigned,
+            2,
+        ));
+        assert!(assign_native_material_slot(
+            &mut settings[2],
+            &mut indices[2],
+            &mut assigned,
+            2,
+        ));
+        assert_eq!(indices, [1, 2, 0]);
+        assert!(settings[0].is_enabled());
+        assert!(settings[1].is_enabled());
+        assert!(!settings[2].is_enabled());
+    }
+
+    #[test]
+    fn gaussian_native_color_domain_and_finite_fallback_contract_is_explicit() {
+        assert_eq!(
+            effective_composite_domain_flag(GaussianCompositingDomain::ReferenceEncoded, true,),
+            compositing_domain_flag(GaussianCompositingDomain::LinearLight),
+            "native output must never be gamma-resolved a second time"
+        );
+        assert_eq!(
+            effective_composite_domain_flag(GaussianCompositingDomain::ReferenceEncoded, false,),
+            compositing_domain_flag(GaussianCompositingDomain::ReferenceEncoded),
+        );
+
+        let composite = include_str!("../../pipeline/shaders/entry/utility/3dgs/gs_composite.wgsl");
+        let native =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_native_deferred.wgsl");
+        let canonical = "{$ include 'entry/utility/3dgs/gaussian_resolve' $}";
+        assert!(composite.contains(canonical));
+        assert!(native.contains(canonical));
+
+        let id_zero = native.find("if (material_id == 0u)").unwrap();
+        let id_count = native
+            .find("if (material_id > u_gaussian_native.flags.y)")
+            .unwrap();
+        let material_load = native
+            .find("st_gaussian_materials[material_id - 1u]")
+            .unwrap();
+        assert!(id_zero < material_load);
+        assert!(id_count < material_load);
+        assert!(native.contains("return vec4<f32>(0.0);"));
+        assert!(native.contains("if (!finite_vec3(final_rgb))"));
+        assert!(native.contains("resolved.a,"));
+
+        let punctual = include_str!("../../pipeline/shaders/modules/lighting/punctual.wgsl");
+        assert!(punctual.contains("receive_shadows: bool"));
+        assert!(punctual.contains("punctual_light.visible && receive_shadows"));
+
+        let mesh_physical = include_str!("../../pipeline/shaders/entry/main/physical.wgsl");
+        let physical_bsdf = include_str!("../../pipeline/shaders/modules/bsdf/physical.wgsl");
+        assert!(physical_bsdf.contains("fn rotate_ibl_direction_y"));
+        assert!(mesh_physical.contains("rotate_ibl_direction_y("));
+        assert!(native.contains("rotate_ibl_direction_y("));
+        assert!(
+            mesh_physical.contains("getIBLRadiance( ibl_rotated_view, normal"),
+            "mesh specular IBL must rotate only the view direction"
+        );
+        assert!(
+            native.contains("getIBLRadiance(ibl_view, normal, roughness)"),
+            "native specular IBL must follow the mesh rotation contract"
+        );
+        assert!(mesh_physical.contains("getIBLIrradiance( ibl_rotated_normal )"));
+        assert!(native.contains("getIBLIrradiance(ibl_normal)"));
+    }
+
+    #[test]
+    fn gaussian_native_surface_shader_variants_compile() {
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut shaders = crate::pipeline::ShaderManager::new();
+        let binding_code = r"
+            struct TestRenderState {
+                view_matrix: mat4x4<f32>,
+                projection_matrix: mat4x4<f32>,
+                camera_position: vec3<f32>,
+                _pad0: f32,
+                focal: vec2<f32>,
+                viewport: vec2<f32>,
+            };
+            @group(0) @binding(0)
+            var<uniform> u_render_state: TestRenderState;
+        ";
+        for source_kind in GaussianSourceKind::ALL {
+            let mut options = ShaderCompilationOptions::default();
+            options.defines.set("GS_NATIVE_SURFACE", "1");
+            options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
+            options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
+            options.add_define(
+                "GS_PRESENTATION_MODE",
+                &(GaussianPresentationKind::None as u32).to_string(),
+            );
+            options.inject_code("binding_code", binding_code);
+            options.inject_code("scene_lighting_structs", "");
+            options.inject_code("sh4_constants", "");
+            options.inject_code("sh4_evaluation", "");
+            shaders.get_or_compile(
+                &gpu.device,
+                ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                &options,
+            );
+        }
+
+        let render_source = ShaderSource::File("entry/utility/3dgs/gaussian_render");
+        shaders.get_or_compile(
+            &gpu.device,
+            render_source,
+            &ShaderCompilationOptions::default(),
+        );
+        let mut native_render = ShaderCompilationOptions::default();
+        native_render.defines.set("GS_NATIVE_SURFACE", "1");
+        let (native_render_module, _) =
+            shaders.get_or_compile(&gpu.device, render_source, &native_render);
+        let render_layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("GS Native Surface Test Render Layout"),
+                entries: &[
+                    test_storage_entry(0, true),
+                    test_storage_entry(1, true),
+                    test_storage_entry(2, true),
+                ]
+                .map(|mut entry| {
+                    entry.visibility = wgpu::ShaderStages::VERTEX;
+                    entry
+                }),
+            });
+        let render_pipeline_layout =
+            gpu.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("GS Native Surface Test Render Pipeline Layout"),
+                    bind_group_layouts: &[Some(&render_layout)],
+                    immediate_size: 0,
+                });
+        let front_to_back_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let render_targets = [
+            Some(wgpu::ColorTargetState {
+                format: GS_ACCUMULATION_FORMAT,
+                blend: Some(front_to_back_blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            Some(wgpu::ColorTargetState {
+                format: GS_INTEGRATED_NORMAL_FORMAT,
+                blend: Some(front_to_back_blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+        ];
+        let render_pipelines = [1, 4].map(|sample_count| {
+            gpu.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("GS Native Surface Test MRT Pipeline"),
+                    layout: Some(&render_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: native_render_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: native_render_module,
+                        entry_point: Some("fs_main"),
+                        targets: &render_targets,
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: GS_SURFACE_DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: sample_count,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                    cache: None,
+                })
+        });
+        let _ = render_pipelines;
+
+        let (surface_module, _) = shaders.get_or_compile(
+            &gpu.device,
+            ShaderSource::File("entry/utility/3dgs/gaussian_surface"),
+            &ShaderCompilationOptions::default(),
+        );
+        let surface_layout =
+            gpu.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("GS Native Surface Test Layout"),
+                    entries: &[
+                        test_storage_entry(0, true),
+                        test_storage_entry(1, true),
+                        test_storage_entry(2, true),
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                    ]
+                    .map(|mut entry| {
+                        if entry.binding < 3 {
+                            entry.visibility = wgpu::ShaderStages::VERTEX;
+                        }
+                        entry
+                    }),
+                });
+        let surface_pipeline_layout =
+            gpu.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("GS Native Surface Test Pipeline Layout"),
+                    bind_group_layouts: &[Some(&surface_layout)],
+                    immediate_size: 0,
+                });
+        let _surface_pipeline =
+            gpu.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("GS Native Surface Test Pipeline"),
+                    layout: Some(&surface_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: surface_module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: surface_module,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: GS_SURFACE_ID_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: GS_SURFACE_DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+
+        assert_eq!(shaders.module_count(), 5);
+    }
+
+    #[test]
+    fn gaussian_shadow_standard_z_actual_compute_pipelines_compile() {
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut shaders = crate::pipeline::ShaderManager::new();
+        let mut resources = GaussianShadowProjectionResources::default();
+        resources.ensure_layouts(&gpu.device);
+        let pipeline_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("GS Shadow Actual Compute Test Layout"),
+                bind_group_layouts: &[
+                    resources.preprocess_layout_g0.as_deref(),
+                    resources.preprocess_layout_g1.as_deref(),
+                    resources.preprocess_layout_g2.as_deref(),
+                    resources.preprocess_layout_g3.as_deref(),
+                ],
+                immediate_size: 0,
+            });
+        for source_kind in GaussianSourceKind::ALL {
+            let mut options = ShaderCompilationOptions::default();
+            options.add_define("GS_NATIVE_SURFACE", "1");
+            options.add_define("GS_STANDARD_Z", "1");
+            options.add_define("GS_SORT_KEYS_PER_WG", &SORT_KEYS_PER_WG.to_string());
+            options.add_define("GS_SOURCE_ENCODING", &(source_kind as u32).to_string());
+            options.add_define(
+                "GS_PRESENTATION_MODE",
+                &(GaussianPresentationKind::None as u32).to_string(),
+            );
+            options.inject_code("binding_code", GAUSSIAN_SHADOW_BINDING_WGSL);
+            options.inject_code("scene_lighting_structs", "");
+            options.inject_code("sh4_constants", "");
+            options.inject_code("sh4_evaluation", "");
+            let (module, _) = shaders.get_or_compile(
+                &gpu.device,
+                ShaderSource::File("entry/utility/3dgs/gaussian_preprocess"),
+                &options,
+            );
+            let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _pipeline = gpu
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("GS Shadow Actual Standard-Z Compute Pipeline"),
+                    layout: Some(&pipeline_layout),
+                    module,
+                    entry_point: Some("main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                });
+            if let Some(error) = pollster::block_on(error_scope.pop()) {
+                panic!("GS shadow source {source_kind:?} actual pipeline failed: {error}");
+            }
+        }
+
+        let source =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
+        assert!(source.contains("{$ if GS_STANDARD_Z $}"));
+        assert!(source.contains("if is_orthographic"));
+        assert!(source.contains("if raw_center_depth > 1.0"));
+        assert!(source.contains("bitcast<u32>(raster_depth)"));
+
+        let perspective_projection = Mat4::from_cols(
+            Vec4::new(2.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, -3.0, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, -1.0, -1.0),
+            Vec4::new(0.0, 0.0, -0.1, 0.0),
+        );
+        let view_plan = |projection| GaussianShadowProjectionViewPlan {
+            family_index: 0,
+            family_key: GaussianShadowFamilyKey::Point(7),
+            target: GaussianShadowTarget::Cube,
+            view_layer_index: 0,
+            texture_layer_index: 0,
+            raster_projection: RasterProjectionView {
+                view: Mat4::IDENTITY,
+                projection,
+                eye: Vec3::new(1.0, 2.0, 3.0),
+                viewport_size: (64, 64),
+                standard_z: true,
+            },
+            frustum: Frustum::default(),
+            attachment_resolution: 256,
+            workset_index: None,
+        };
+        let perspective = gpu_gaussian_shadow_view(view_plan(perspective_projection));
+        assert_eq!(perspective.focal_viewport, [256.0, -384.0, 256.0, 256.0]);
+
+        // Identity is an orthographic projection under the shader's m33
+        // contract. This center is behind the constructed eye in view-space
+        // terms (z >= 0) yet remains inside conventional NDC depth [0, 1].
+        let ortho_center = Vec4::new(0.0, 0.0, 0.5, 1.0);
+        let ortho_clip = Mat4::IDENTITY * ortho_center;
+        assert!(ortho_center.z >= 0.0);
+        assert!((0.0..=1.0).contains(&(ortho_clip.z / ortho_clip.w)));
+        let orthographic = gpu_gaussian_shadow_view(view_plan(Mat4::IDENTITY));
+        assert_eq!(orthographic.focal_viewport, [128.0, 128.0, 256.0, 256.0]);
+    }
+
+    #[test]
+    fn gaussian_native_deferred_actual_pipeline_matrix_compiles() {
+        use crate::core::gpu::binding_layout::{
+            depth_texture_2d, sampler, storage_buffer, texture, texture_2d, uniform_buffer,
+        };
+
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let global_binding_code = r"
+            struct TestRenderState {
+                view_projection_inverse: mat4x4<f32>,
+                view_matrix: mat4x4<f32>,
+                camera_position: vec3<f32>,
+                _pad0: f32,
+            };
+            struct TestEnvironment {
+                ambient_light: vec3<f32>,
+                directional_light_count: u32,
+                env_map_intensity: f32,
+                env_map_rotation: f32,
+                env_map_max_mip_level: f32,
+                _pad0: f32,
+            };
+            @group(0) @binding(0) var<uniform> u_render_state: TestRenderState;
+            @group(0) @binding(1) var<uniform> u_environment: TestEnvironment;
+            @group(0) @binding(2) var<storage, read> st_directional_lights: array<Struct_lights>;
+            @group(0) @binding(3) var t_pmrem_map: texture_cube<f32>;
+            @group(0) @binding(4) var s_pmrem_map: sampler;
+        ";
+        let global_layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("GS Native Deferred Test Global"),
+                entries: &[
+                    uniform_buffer(0, fragment),
+                    uniform_buffer(1, fragment),
+                    storage_buffer(2, fragment, true),
+                    texture(
+                        3,
+                        fragment,
+                        wgpu::TextureSampleType::Float { filterable: true },
+                        wgpu::TextureViewDimension::Cube,
+                        false,
+                    ),
+                    sampler(4, fragment, wgpu::SamplerBindingType::Filtering),
+                ],
+            });
+        let local_layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("GS Native Deferred Test Local"),
+                entries: &[
+                    texture_2d(
+                        0,
+                        fragment,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ),
+                    texture_2d(
+                        1,
+                        fragment,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ),
+                    depth_texture_2d(2, fragment),
+                    texture_2d(3, fragment, wgpu::TextureSampleType::Uint),
+                    storage_buffer(4, fragment, true),
+                    uniform_buffer(5, fragment),
+                ],
+            });
+        let mut shaders = crate::pipeline::ShaderManager::new();
+        let source = ShaderSource::File("entry/utility/3dgs/gaussian_native_deferred");
+        let mut variant_count = 0;
+
+        for clustered in [false, true] {
+            for shadows in [false, true] {
+                for ibl in [false, true] {
+                    for atmosphere in [false, true] {
+                        let mut options = ShaderCompilationOptions::default();
+                        options.inject_code("binding_code", global_binding_code);
+                        options.inject_code(
+                            "scene_lighting_structs",
+                            myth_resources::uniforms::scene_lighting_structs_wgsl(),
+                        );
+                        options.inject_code(
+                            "clustered_lighting_structs",
+                            myth_resources::uniforms::clustered_lighting_structs_wgsl(),
+                        );
+                        if clustered {
+                            options.add_define("USE_CLUSTERED_SHADING", "1");
+                        }
+                        if shadows {
+                            options.add_define("HAS_SHADOWS", "1");
+                            options.add_define("RECEIVE_SHADOWS", "1");
+                        }
+                        if ibl {
+                            options.add_define("USE_IBL", "1");
+                        }
+                        if atmosphere {
+                            options.add_define("USE_ATMOSPHERE_TRANSMITTANCE", "1");
+                        }
+
+                        let mut screen_entries = vec![
+                            sampler(1, fragment, wgpu::SamplerBindingType::Filtering),
+                            texture(
+                                3,
+                                fragment,
+                                wgpu::TextureSampleType::Depth,
+                                wgpu::TextureViewDimension::D2Array,
+                                false,
+                            ),
+                            texture(
+                                4,
+                                fragment,
+                                wgpu::TextureSampleType::Depth,
+                                wgpu::TextureViewDimension::CubeArray,
+                                false,
+                            ),
+                            sampler(5, fragment, wgpu::SamplerBindingType::Comparison),
+                            uniform_buffer(6, fragment),
+                            storage_buffer(7, fragment, true),
+                        ];
+                        if clustered {
+                            screen_entries.extend([
+                                uniform_buffer(8, fragment),
+                                storage_buffer(9, fragment, true),
+                                storage_buffer(10, fragment, true),
+                            ]);
+                        }
+                        if atmosphere {
+                            screen_entries.extend([
+                                texture_2d(
+                                    11,
+                                    fragment,
+                                    wgpu::TextureSampleType::Float { filterable: true },
+                                ),
+                                uniform_buffer(12, fragment),
+                            ]);
+                        }
+                        let screen_layout =
+                            gpu.device
+                                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                                    label: Some("GS Native Deferred Test Screen"),
+                                    entries: &screen_entries,
+                                });
+                        let error_scope =
+                            gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                        let (module, _) = shaders.get_or_compile(&gpu.device, source, &options);
+                        let pipeline_layout =
+                            gpu.device
+                                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                    label: Some("GS Native Deferred Test Pipeline Layout"),
+                                    bind_group_layouts: &[
+                                        Some(&global_layout),
+                                        Some(&local_layout),
+                                        None,
+                                        Some(&screen_layout),
+                                    ],
+                                    immediate_size: 0,
+                                });
+                        let _pipeline =
+                            gpu.device
+                                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                                    label: Some("GS Native Deferred Test Pipeline"),
+                                    layout: Some(&pipeline_layout),
+                                    vertex: wgpu::VertexState {
+                                        module,
+                                        entry_point: Some("vs_main"),
+                                        buffers: &[],
+                                        compilation_options:
+                                            wgpu::PipelineCompilationOptions::default(),
+                                    },
+                                    fragment: Some(wgpu::FragmentState {
+                                        module,
+                                        entry_point: Some("fs_main"),
+                                        targets: &[Some(wgpu::ColorTargetState {
+                                            format: GS_ACCUMULATION_FORMAT,
+                                            blend: None,
+                                            write_mask: wgpu::ColorWrites::ALL,
+                                        })],
+                                        compilation_options:
+                                            wgpu::PipelineCompilationOptions::default(),
+                                    }),
+                                    primitive: wgpu::PrimitiveState::default(),
+                                    depth_stencil: None,
+                                    multisample: wgpu::MultisampleState::default(),
+                                    multiview_mask: None,
+                                    cache: None,
+                                });
+                        if let Some(error) = pollster::block_on(error_scope.pop()) {
+                            panic!(
+                                "GS native deferred pipeline variant clustered={clustered} shadows={shadows} ibl={ibl} atmosphere={atmosphere} failed: {error}"
+                            );
+                        }
+                        variant_count += 1;
+                    }
+                }
+            }
+        }
+
+        assert_eq!(variant_count, 16);
+        assert_eq!(shaders.module_count(), 16);
+    }
+
+    #[test]
+    fn gaussian_native_deferred_production_factory_uses_real_screen_layout_matrix() {
+        use crate::core::gpu::SystemTextures;
+        use crate::core::gpu::binding_layout::{sampler, storage_buffer, texture, uniform_buffer};
+
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let system_textures = SystemTextures::new(&gpu.device, &gpu.queue);
+        let visibility =
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
+        let global_layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("GS Native Deferred Production Test Global"),
+                entries: &[
+                    uniform_buffer(0, visibility),
+                    uniform_buffer(1, visibility),
+                    storage_buffer(2, visibility, true),
+                    texture(
+                        3,
+                        wgpu::ShaderStages::FRAGMENT,
+                        wgpu::TextureSampleType::Float { filterable: true },
+                        wgpu::TextureViewDimension::Cube,
+                        false,
+                    ),
+                    sampler(
+                        4,
+                        wgpu::ShaderStages::FRAGMENT,
+                        wgpu::SamplerBindingType::Filtering,
+                    ),
+                ],
+            });
+        let global_binding_code = r"
+            struct TestRenderState {
+                view_projection_inverse: mat4x4<f32>,
+                view_matrix: mat4x4<f32>,
+                camera_position: vec3<f32>,
+                _pad0: f32,
+            };
+            struct TestEnvironment {
+                ambient_light: vec3<f32>,
+                directional_light_count: u32,
+                env_map_intensity: f32,
+                env_map_rotation: f32,
+                env_map_max_mip_level: f32,
+                _pad0: f32,
+            };
+            @group(0) @binding(0) var<uniform> u_render_state: TestRenderState;
+            @group(0) @binding(1) var<uniform> u_environment: TestEnvironment;
+            @group(0) @binding(2) var<storage, read> st_directional_lights: array<Struct_lights>;
+            @group(0) @binding(3) var t_pmrem_map: texture_cube<f32>;
+            @group(0) @binding(4) var s_pmrem_map: sampler;
+        ";
+        let mut resources = GaussianNativeDeferredResources::default();
+        let mut shaders = ShaderManager::new();
+        let mut pipelines = PipelineCache::new();
+
+        for clustered in [false, true] {
+            for shadows in [false, true] {
+                for ibl in [false, true] {
+                    for atmosphere in [false, true] {
+                        let features = GaussianNativeDeferredFeatures {
+                            clustered,
+                            shadows,
+                            ibl,
+                            atmosphere,
+                        };
+                        let screen_layout = if clustered {
+                            &system_textures.screen_layout_clustered
+                        } else {
+                            &system_textures.screen_layout
+                        };
+                        let error_scope =
+                            gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                        resources.ensure_pipeline_with_interfaces(
+                            &gpu.device,
+                            &mut shaders,
+                            &mut pipelines,
+                            &global_layout,
+                            0x4753_4e41_5449_5645,
+                            global_binding_code,
+                            screen_layout,
+                            features,
+                        );
+                        if let Some(error) = pollster::block_on(error_scope.pop()) {
+                            panic!(
+                                "production GS native deferred variant clustered={clustered} shadows={shadows} ibl={ibl} atmosphere={atmosphere} failed: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(resources.pipelines.len(), 16);
+        assert_eq!(shaders.module_count(), 16);
+        assert!(resources.layout.is_some());
     }
 
     #[test]
@@ -15003,7 +21101,7 @@ mod tests {
             MythStreamedGaussianInstanceState {
                 incarnation: 199,
                 regions: vec![MythStreamedLogicalRegionState::default()],
-                hysteresis_identity: mgs_test_hysteresis_identity(),
+                domains: FxHashMap::default(),
                 last_seen_epoch: 0,
             },
         );
@@ -15214,7 +21312,7 @@ mod tests {
 
     #[test]
     fn gaussian_render_settings_match_wgsl_uniform_alignment() {
-        assert_eq!(std::mem::size_of::<GpuRenderSettings>(), 272);
+        assert_eq!(std::mem::size_of::<GpuRenderSettings>(), 288);
         assert_eq!(
             std::mem::offset_of!(GpuRenderSettings, presentation_flags),
             40
@@ -15238,17 +21336,28 @@ mod tests {
             112
         );
         assert_eq!(std::mem::offset_of!(GpuRenderSettings, reveal_extra), 128);
-        assert_eq!(std::mem::offset_of!(GpuRenderSettings, model_matrix), 144);
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, native_surface_flags),
+            144
+        );
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, native_material_index),
+            148
+        );
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, native_alpha_cutoff),
+            152
+        );
+        assert_eq!(std::mem::offset_of!(GpuRenderSettings, model_matrix), 160);
         assert_eq!(
             std::mem::offset_of!(GpuRenderSettings, model_inv_matrix),
-            208
+            224
         );
+        assert_eq!(std::mem::size_of::<GaussianSurfaceAttributes>(), 16);
     }
 
     #[test]
     fn radial_header_reuse_does_not_change_grid_uniform_packing() {
-        let assets = AssetServer::new();
-        let asset_handle = assets.gaussian_assets.add(tiny_cloud());
         let presentation = GaussianPresentationPlan::GridReveal(GaussianGridRevealPlan {
             center_source: Vec3::new(1.0, 2.0, 3.0),
             effect_time: 4.0,
@@ -15269,12 +21378,11 @@ mod tests {
             workset_index: 0,
             asset_index: 0,
             node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
-            handle: asset_handle,
             pick_token: 0,
             num_points: 1,
             active_capacity: 1,
-            page_plan_start: 0,
-            page_plan_count: 1,
+            view_dispatch_start: 0,
+            view_dispatch_count: 1,
             sh_degree: 0,
             mip_splatting: false,
             kernel_size: 0.3,
@@ -15283,6 +21391,8 @@ mod tests {
             compositing_domain_flag: 1,
             presentation,
             lod_constraint: GaussianLodConstraint::Adaptive,
+            native_surface: GaussianNativeSurfaceSettings::default(),
+            native_material_index: 0,
             source_to_world: Mat4::IDENTITY.to_cols_array(),
             node_model_signature: matrix_signature(Mat4::IDENTITY),
         };
@@ -16453,7 +22563,7 @@ mod tests {
             MythStreamedGaussianInstanceState {
                 incarnation: 113,
                 regions: vec![MythStreamedLogicalRegionState::default()],
-                hysteresis_identity: mgs_test_hysteresis_identity(),
+                domains: FxHashMap::default(),
                 last_seen_epoch: 0,
             },
         );
@@ -16557,7 +22667,7 @@ mod tests {
             MythStreamedGaussianInstanceState {
                 incarnation: 47,
                 regions: vec![MythStreamedLogicalRegionState::default(); 2],
-                hysteresis_identity: mgs_test_hysteresis_identity(),
+                domains: FxHashMap::default(),
                 last_seen_epoch: 0,
             },
         );
@@ -16681,7 +22791,7 @@ mod tests {
             MythStreamedGaussianInstanceState {
                 incarnation: 79,
                 regions: vec![MythStreamedLogicalRegionState::default()],
-                hysteresis_identity: mgs_test_hysteresis_identity(),
+                domains: FxHashMap::default(),
                 last_seen_epoch: 0,
             },
         );
@@ -17287,6 +23397,630 @@ mod tests {
             observe_myth_stream_instance(&feature.mgs_instances, key, 2, 2, identity);
         assert_eq!(same_incarnation, incarnation);
         assert_eq!(retained, desired);
+    }
+
+    #[test]
+    fn mgs_family_and_owner_reducers_use_authored_quality_not_dense_ids() {
+        let bounds = GaussianStreamBounds::new([-1.0; 3], [1.0; 3]).unwrap();
+        let stream = mgs_reversed_identity_quality_test_stream(bounds);
+        let coarse = GaussianRepresentationId::new(0);
+        let fine = GaussianRepresentationId::new(1);
+        let coarse_view = [Some(coarse)];
+        let fine_view = [Some(fine)];
+
+        let family = reduce_myth_stream_finest_desired(
+            &stream,
+            [coarse_view.as_slice(), fine_view.as_slice()],
+        );
+        assert_eq!(family, [Some(fine)]);
+
+        let main = [Some(coarse)];
+        let other_family = [Some(coarse)];
+        let owner = reduce_myth_stream_finest_desired(
+            &stream,
+            [main.as_slice(), family.as_slice(), other_family.as_slice()],
+        );
+        assert_eq!(owner, [Some(fine)]);
+        assert!(
+            fine.index() > coarse.index(),
+            "the fixture must reverse dense ID quality"
+        );
+
+        let main_only = reduce_myth_stream_finest_desired(&stream, [main.as_slice()]);
+        assert_eq!(
+            main_only,
+            [Some(coarse)],
+            "a disappeared shadow family must stop affecting this frame's reducer immediately"
+        );
+    }
+
+    #[test]
+    fn mgs_shadow_family_views_reduce_to_the_authored_finest_lod() {
+        let bounds = GaussianStreamBounds::new([-1.0; 3], [1.0; 3]).unwrap();
+        let stream = mgs_visibility_test_stream(bounds, bounds, bounds);
+        let family = GaussianShadowFamilyPlan {
+            key: GaussianShadowFamilyKey::Directional(97),
+            target: GaussianShadowTarget::D2,
+            attachment_resolution: 100,
+            view_start: 0,
+            view_count: 2,
+        };
+        let view = |projection| GaussianShadowProjectionViewPlan {
+            family_index: 0,
+            family_key: family.key,
+            target: family.target,
+            view_layer_index: 0,
+            texture_layer_index: 0,
+            raster_projection: RasterProjectionView {
+                view: Mat4::IDENTITY,
+                projection,
+                eye: Vec3::ZERO,
+                viewport_size: (100, 100),
+                standard_z: true,
+            },
+            frustum: Frustum::default(),
+            attachment_resolution: family.attachment_resolution,
+            workset_index: None,
+        };
+        let coarse_view = view(Mat4::from_scale(Vec3::new(0.01, 0.01, 1.0)));
+        let fine_view = view(Mat4::IDENTITY);
+        let mut policy = MythGaussianStreamingPolicy::default();
+        policy.target_error_pixels = 1.5;
+
+        let coarse = plan_myth_stream_shadow_family(
+            &stream,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            GaussianLodConstraint::Adaptive,
+            family,
+            &[coarse_view],
+            policy,
+        )
+        .expect("coarse shadow family view must plan");
+        let fine = plan_myth_stream_shadow_family(
+            &stream,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            GaussianLodConstraint::Adaptive,
+            family,
+            &[fine_view],
+            policy,
+        )
+        .expect("fine shadow family view must plan");
+        assert_eq!(coarse.desired, [Some(GaussianRepresentationId::new(1))]);
+        assert_eq!(fine.desired, [Some(GaussianRepresentationId::new(0))]);
+
+        let reduced = plan_myth_stream_shadow_family(
+            &stream,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            GaussianLodConstraint::Adaptive,
+            family,
+            &[coarse_view, fine_view],
+            policy,
+        )
+        .expect("two-view shadow family must plan");
+        assert_eq!(
+            reduced.desired, fine.desired,
+            "the family must use authored quality rather than cascade order"
+        );
+        assert_eq!(
+            reduced.reference_pixels_per_source_unit, fine.reference_pixels_per_source_unit,
+            "family hysteresis must use the strictest view's projection scale"
+        );
+    }
+
+    #[test]
+    fn mgs_shadow_finite_support_touching_the_frustum_boundary_is_retained() {
+        let projection = Mat4::IDENTITY;
+        let view = GaussianShadowProjectionViewPlan {
+            family_index: 0,
+            family_key: GaussianShadowFamilyKey::Directional(101),
+            target: GaussianShadowTarget::D2,
+            view_layer_index: 0,
+            texture_layer_index: 0,
+            raster_projection: RasterProjectionView {
+                view: Mat4::IDENTITY,
+                projection,
+                eye: Vec3::ZERO,
+                viewport_size: (64, 64),
+                standard_z: true,
+            },
+            frustum: Frustum::from_matrix_shadow_caster(projection),
+            attachment_resolution: 64,
+            workset_index: None,
+        };
+        let touching = GaussianStreamBounds::new([0.999_9, -0.1, 0.0], [1.0, 0.1, 0.1])
+            .expect("touching finite-support bounds must be valid");
+        let outside = GaussianStreamBounds::new([1.5, -0.1, 0.0], [1.6, 0.1, 0.1])
+            .expect("outside finite-support bounds must be valid");
+        assert!(myth_stream_shadow_bounds_intersect_view(
+            touching,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            view,
+            0.0,
+        ));
+        assert!(!myth_stream_shadow_bounds_intersect_view(
+            outside,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            view,
+            0.0,
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mgs_shadow_family_domains_share_one_owner_but_keep_history_isolated() {
+        let fixture = mgs_commit_test_fixture();
+        let feature = GaussianSplattingFeature::new();
+        let key = mgs_commit_test_key(&fixture, 8, 2);
+        let identity = mgs_test_hysteresis_identity();
+        let main = [None, Some(GaussianRepresentationId::new(2))];
+        let directional = [None, Some(GaussianRepresentationId::new(1))];
+        let point = [None, Some(GaussianRepresentationId::new(2))];
+
+        let (incarnation, _, initial_main) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1, identity);
+        assert_eq!(initial_main, [None, None]);
+        assert!(record_myth_stream_temporal_desired(
+            &feature.mgs_instances,
+            key,
+            incarnation,
+            identity,
+            &main,
+        ));
+
+        let directional_domain =
+            MythStreamViewDomain::Shadow(GaussianShadowFamilyKey::Directional(101));
+        let point_domain = MythStreamViewDomain::Shadow(GaussianShadowFamilyKey::Point(103));
+        for (domain, desired) in [
+            (directional_domain, directional.as_slice()),
+            (point_domain, point.as_slice()),
+        ] {
+            let (same_incarnation, _, initial) = observe_myth_stream_view_domain(
+                &feature.mgs_instances,
+                key,
+                domain,
+                2,
+                1,
+                identity,
+            );
+            assert_eq!(same_incarnation, incarnation);
+            assert_eq!(initial, [None, None]);
+            assert!(record_myth_stream_view_domain_temporal_desired(
+                &feature.mgs_instances,
+                key,
+                domain,
+                incarnation,
+                identity,
+                desired,
+            ));
+        }
+
+        let (_, _, retained_main) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 2, identity);
+        let (_, _, retained_directional) = observe_myth_stream_view_domain(
+            &feature.mgs_instances,
+            key,
+            directional_domain,
+            2,
+            2,
+            identity,
+        );
+        let (_, _, retained_point) = observe_myth_stream_view_domain(
+            &feature.mgs_instances,
+            key,
+            point_domain,
+            2,
+            2,
+            identity,
+        );
+        assert_eq!(retained_main, main);
+        assert_eq!(retained_directional, directional);
+        assert_eq!(retained_point, point);
+        let logical = feature.mgs_instances.lock();
+        assert_eq!(logical.instances.len(), 1);
+        assert_eq!(logical.instances[&key].domains.len(), 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mgs_main_and_two_shadow_families_install_one_reduced_target() {
+        let fixture = mgs_commit_test_fixture();
+        let snapshot = fixture
+            ._assets
+            .myth_gaussian_stream_snapshot(fixture.handle)
+            .expect("MGS reducer fixture snapshot missing");
+        let feature = GaussianSplattingFeature::new();
+        let key = mgs_commit_test_key(&fixture, 8, 3);
+        let identity = mgs_test_hysteresis_identity();
+        let main = [None, Some(GaussianRepresentationId::new(2))];
+        let directional = [None, Some(GaussianRepresentationId::new(1))];
+        let point = [None, Some(GaussianRepresentationId::new(2))];
+        let (incarnation, _, _) =
+            observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1, identity);
+        for domain in [
+            MythStreamViewDomain::Shadow(GaussianShadowFamilyKey::Directional(107)),
+            MythStreamViewDomain::Shadow(GaussianShadowFamilyKey::Point(109)),
+        ] {
+            let _ = observe_myth_stream_view_domain(
+                &feature.mgs_instances,
+                key,
+                domain,
+                2,
+                1,
+                identity,
+            );
+        }
+
+        let reduced = reduce_myth_stream_finest_desired(
+            snapshot.manifest(),
+            [main.as_slice(), directional.as_slice(), point.as_slice()],
+        );
+        assert_eq!(reduced, [None, Some(GaussianRepresentationId::new(1))]);
+        let (regions, errors) = update_myth_stream_targets(
+            &feature.mgs_instances,
+            &fixture._assets,
+            key,
+            incarnation,
+            2,
+            &[MythStreamTargetUpdate {
+                region: GaussianRegionId::new(1),
+                target: reduced[1],
+                clear_active: false,
+                visible_epoch: Some(1),
+            }],
+        );
+        assert!(
+            errors.is_empty(),
+            "unexpected reduced target error: {errors:?}"
+        );
+        assert_eq!(
+            regions[1].target.as_ref().unwrap().representation,
+            reduced[1].unwrap()
+        );
+        assert_eq!(feature.mgs_instances.lock().generation_clock, 1);
+
+        // TTL-retained family history is not a current-frame demand. Omitting
+        // both families immediately returns the owner target to Main.
+        let main_only = reduce_myth_stream_finest_desired(snapshot.manifest(), [main.as_slice()]);
+        let (regions, errors) = update_myth_stream_targets(
+            &feature.mgs_instances,
+            &fixture._assets,
+            key,
+            incarnation,
+            2,
+            &[MythStreamTargetUpdate {
+                region: GaussianRegionId::new(1),
+                target: main_only[1],
+                clear_active: false,
+                visible_epoch: Some(2),
+            }],
+        );
+        assert!(
+            errors.is_empty(),
+            "unexpected Main fallback error: {errors:?}"
+        );
+        assert_eq!(
+            regions[1].target.as_ref().unwrap().representation,
+            GaussianRepresentationId::new(2)
+        );
+        let logical = feature.mgs_instances.lock();
+        assert_eq!(logical.generation_clock, 2);
+        assert_eq!(logical.instances[&key].domains.len(), 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mgs_committed_active_casts_all_point_faces_without_main_candidates_or_target_mixing() {
+        let fixture = mgs_commit_test_fixture();
+        wait_for_mgs_test_demand(&fixture.coarse);
+        wait_for_mgs_test_demand(&fixture.fine);
+        let snapshot = fixture
+            ._assets
+            .myth_gaussian_stream_snapshot(fixture.handle)
+            .expect("MGS shadow-source fixture snapshot missing");
+        let (asset, version, identity) = fixture
+            ._assets
+            .gaussian_assets
+            .get_entry_with_identity(fixture.handle)
+            .expect("MGS shadow-source fixture metadata missing");
+        let key = mgs_commit_test_key(&fixture, 41, 43);
+        let pending = PendingMythStreamedInstance {
+            key,
+            asset_index: 0,
+            node_handle: key.node_handle,
+            model_matrix: Mat4::IDENTITY,
+            source_to_world: Mat4::IDENTITY,
+            presentation: GaussianPresentationPlan::None,
+            presentation_bounds: GaussianStreamingPresentationBounds::Baseline,
+            lod_constraint: GaussianLodConstraint::Adaptive,
+            native_surface: GaussianNativeSurfaceSettings::default(),
+            cast_shadows: true,
+            shadow_bounds: Some(BoundingBox {
+                min: Vec3::splat(-4.0),
+                max: Vec3::splat(4.0),
+            }),
+            view: MythGaussianStreamingView {
+                position: Vec3::new(0.0, 0.0, 5.0),
+                forward: -Vec3::Z,
+                tan_half_vertical_fov: 1.0,
+                tan_half_horizontal_fov: 1.0,
+                viewport_height: 1,
+                uniform_scale: 1.0,
+                orthographic_pixels_per_source_unit: None,
+            },
+            distance_sq: 0.0,
+        };
+        let family_key = GaussianShadowFamilyKey::Point(47);
+        let family = GaussianShadowFamilyPlan {
+            key: family_key,
+            target: GaussianShadowTarget::Cube,
+            attachment_resolution: 64,
+            view_start: 0,
+            view_count: 6,
+        };
+        let mut shadow_views = (0..6)
+            .map(|face| GaussianShadowProjectionViewPlan {
+                family_index: 0,
+                family_key,
+                target: GaussianShadowTarget::Cube,
+                view_layer_index: face,
+                texture_layer_index: face,
+                raster_projection: RasterProjectionView {
+                    view: Mat4::IDENTITY,
+                    projection: Mat4::IDENTITY,
+                    eye: Vec3::ZERO,
+                    viewport_size: (64, 64),
+                    standard_z: true,
+                },
+                frustum: if face == 0 {
+                    Frustum::from_matrix_shadow_caster(Mat4::IDENTITY)
+                } else {
+                    Frustum::default()
+                },
+                attachment_resolution: 64,
+                workset_index: None,
+            })
+            .collect::<Vec<_>>();
+        let feature = GaussianSplattingFeature::new();
+        let (incarnation, _, _) = observe_myth_stream_instance(
+            &feature.mgs_instances,
+            key,
+            snapshot.manifest().regions().len(),
+            1,
+            mgs_test_hysteresis_identity(),
+        );
+        let evaluations = evaluate_myth_stream_shadow_families(
+            &feature.mgs_instances,
+            &pending,
+            &snapshot,
+            incarnation,
+            &[family],
+            &shadow_views,
+            MythGaussianStreamingPolicy::default(),
+            GaussianLodPolicy::default(),
+            1,
+        );
+        assert_eq!(evaluations.len(), 1);
+        assert_eq!(evaluations[0].key, family_key);
+        assert_eq!(
+            feature.mgs_instances.lock().instances[&key].domains.len(),
+            2,
+            "six point faces must create one family domain beside Main"
+        );
+        let target = evaluations[0].desired[1].expect("point family must select adaptive detail");
+        let (target_only, errors) = update_myth_stream_targets(
+            &feature.mgs_instances,
+            &fixture._assets,
+            key,
+            incarnation,
+            snapshot.manifest().regions().len(),
+            &[MythStreamTargetUpdate {
+                region: GaussianRegionId::new(1),
+                target: Some(target),
+                clear_active: false,
+                visible_epoch: Some(1),
+            }],
+        );
+        assert!(errors.is_empty(), "point-family target failed: {errors:?}");
+        assert_eq!(feature.mgs_instances.lock().generation_clock, 1);
+        assert_eq!(
+            target_only[1]
+                .target
+                .as_ref()
+                .map(|target| target.representation),
+            Some(target),
+            "six point faces must install one owner target"
+        );
+        let cold_source = build_myth_stream_shadow_source_plan(
+            &pending,
+            &snapshot,
+            &target_only,
+            &evaluations,
+            &shadow_views,
+            GaussianCompositingDomain::LinearLight,
+        )
+        .expect("always-resident MGS shadow source must remain available");
+        assert_eq!(cold_source.views.len(), 5);
+        assert!(cold_source.view(0).is_none());
+        assert!(cold_source.views.iter().all(|view| view.num_points == 1));
+        assert!(
+            cold_source
+                .views
+                .iter()
+                .flat_map(|view| &view.pages)
+                .all(|page| !fixture.fine.page_keys().contains(&page.source_page_key)),
+            "an uncommitted target closure must only be touched by residency"
+        );
+
+        let mut logical_regions = target_only;
+        logical_regions[1].active = Some(mgs_test_logical_representation(
+            2,
+            GaussianRepresentationId::new(2),
+            &fixture.coarse,
+        ));
+        let active_source = build_myth_stream_shadow_source_plan(
+            &pending,
+            &snapshot,
+            &logical_regions,
+            &evaluations,
+            &shadow_views,
+            GaussianCompositingDomain::LinearLight,
+        )
+        .expect("committed active MGS shadow source missing");
+        assert!(!gaussian_empty_main_domain_is_terminal(true, false, true));
+        assert!(gaussian_empty_main_domain_is_terminal(true, false, false));
+        assert_eq!(active_source.views.len(), 6);
+        assert_eq!(active_source.view(0).unwrap().num_points, 2);
+        assert_eq!(active_source.view(0).unwrap().pages.len(), 1);
+        assert_eq!(
+            active_source.view(0).unwrap().pages[0].source_page_key,
+            fixture.coarse.page_keys()[0],
+            "the tight face must request/project only its intersecting adaptive Region"
+        );
+        assert!(
+            active_source
+                .views
+                .iter()
+                .skip(1)
+                .all(|view| view.num_points == 3)
+        );
+        assert!(
+            active_source
+                .views
+                .iter()
+                .flat_map(|view| &view.pages)
+                .all(|page| !fixture.fine.page_keys().contains(&page.source_page_key)),
+            "a CPU-ready target must not mix with the committed active tier"
+        );
+
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let sort_config = GaussianSortConfig::for_device(&gpu.device);
+        let frame_assets = [GaussianFrameAsset {
+            handle: fixture.handle,
+            version,
+            identity,
+            batched: false,
+            fully_resident: false,
+            asset,
+            mgs: Some(snapshot),
+            #[cfg(feature = "3dgs-sog")]
+            stream: None,
+        }];
+        let main_submission = GaussianWorksetSubmission::reference_only(53, 59, 61, 0, 0);
+        let mut page_plans = GaussianPagePlanUnion::default();
+        let mgs_sources = [active_source];
+        let (worksets, plans, stats) = append_static_gaussian_shadow_worksets(
+            &gpu.device,
+            sort_config,
+            64,
+            &frame_assets,
+            &[],
+            &mgs_sources,
+            #[cfg(feature = "3dgs-sog")]
+            &[],
+            &mut page_plans,
+            &[family],
+            &mut shadow_views,
+            0,
+        );
+        assert_eq!(worksets.len(), 6);
+        assert_eq!(plans.len(), 6);
+        assert!(shadow_views.iter().all(|view| view.workset_index.is_some()));
+        assert_eq!(
+            stats,
+            GaussianShadowWorksetStats {
+                family_count: 1,
+                view_count: 6,
+                workset_count: 6,
+                candidate_splats: 17,
+                projected_splats: 17,
+                capacity_rejected_views: 0,
+            }
+        );
+        assert_eq!(
+            page_plans.physical_pages.len(),
+            2,
+            "point faces and the off-main domain must share one physical closure"
+        );
+        assert_eq!(page_plans.view_dispatches.len(), 11);
+        assert!(
+            page_plans
+                .view_dispatches
+                .iter()
+                .all(|dispatch| dispatch.selected_count != 0)
+        );
+        assert!(
+            page_plans
+                .physical_pages
+                .iter()
+                .all(|page| !fixture.fine.page_keys().contains(&page.source_page_key)),
+            "target residency must not become active shadow projection"
+        );
+        assert_eq!(
+            gaussian_physical_residency_request_order(
+                &page_plans.physical_pages,
+                &page_plans.view_dispatches,
+                frame_assets.len(),
+                0,
+            )
+            .len(),
+            2,
+            "six point faces must request each committed physical page once"
+        );
+        assert_eq!(
+            GaussianWorksetSubmission::reference_only(53, 59, 61, 0, 0).stats,
+            main_submission.stats,
+            "shadow-only planning must not enter main-camera telemetry"
+        );
+
+        let mut rejected_views = shadow_views
+            .iter()
+            .copied()
+            .map(|mut view| {
+                view.workset_index = None;
+                view
+            })
+            .collect::<Vec<_>>();
+        let mut rejected_pages = GaussianPagePlanUnion::default();
+        let (rejected_worksets, rejected_plans, rejected_stats) =
+            append_static_gaussian_shadow_worksets(
+                &gpu.device,
+                sort_config,
+                1,
+                &frame_assets,
+                &[],
+                &mgs_sources,
+                #[cfg(feature = "3dgs-sog")]
+                &[],
+                &mut rejected_pages,
+                &[family],
+                &mut rejected_views,
+                0,
+            );
+        assert!(rejected_worksets.is_empty());
+        assert!(rejected_plans.is_empty());
+        assert!(rejected_pages.physical_pages.is_empty());
+        assert!(rejected_pages.view_dispatches.is_empty());
+        assert_eq!(
+            rejected_stats,
+            GaussianShadowWorksetStats {
+                candidate_splats: 17,
+                capacity_rejected_views: 6,
+                ..GaussianShadowWorksetStats::default()
+            },
+            "an over-cap MGS closure must reject each complete shadow view before mutation"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -17977,41 +24711,54 @@ mod tests {
     #[test]
     fn mgs_zero_quota_closure_survives_submitted_budget_and_ttl_maintenance() {
         // The two spans are one complete visible MGS active representation.
-        // Keep one Region reference group as legal sampling assigns [0,4].
+        // Use the same physical/view union and quota function as the planner.
         let source = GaussianAssetHandle::from(slotmap::KeyData::from_ffi(71));
         for strategy in [
             GaussianBudgetStrategy::FillVisible,
             GaussianBudgetStrategy::PreserveReferenceDensity,
         ] {
-            let pages = [(0_u32, 0_u64, 1_u32), (1, 1, 7)].map(|(index, offset, count)| {
-                GaussianPageDispatchPlan {
-                    retain_active_closure: true,
-                    instance_plan_index: 0,
-                    asset_index: 0,
-                    frame_page_index: 0,
-                    mgs_page_index: index,
-                    #[cfg(feature = "3dgs-sog")]
-                    stream_payload_index: 0,
-                    source_page_key: GaussianPageId::new(index).into(),
-                    batched: false,
-                    source_kind: GaussianSourceKind::MythPackedV1,
-                    point_count: count,
-                    source_start: 0,
-                    source_count: count,
-                    selection_offset: offset,
-                    reference_offset: 0,
-                    reference_count: 8,
-                    reference_source_offset: offset,
-                    reference_source_count: 8,
-                    sampling_stride: nested_sampling_stride(count),
-                    selected_count: page_workset_splat_counts(
-                        strategy, 0, 8, offset, 8, offset, count, 8, 8, 4,
-                    )
-                    .1,
-                    streaming_region_index: 0,
-                }
-            });
-            assert_eq!(pages.map(|page| page.selected_count), [0, 4]);
+            let mut union = GaussianPagePlanUnion::default();
+            for (index, offset, count) in [(0_u32, 0_u64, 1_u32), (1, 1, 7)] {
+                union.push(
+                    GaussianPhysicalPagePlan {
+                        asset_index: 0,
+                        frame_page_index: 0,
+                        mgs_page_index: index,
+                        #[cfg(feature = "3dgs-sog")]
+                        stream_payload_index: 0,
+                        source_page_key: GaussianPageId::new(index).into(),
+                        batched: false,
+                        source_kind: GaussianSourceKind::MythPackedV1,
+                        point_count: count,
+                    },
+                    GaussianPageViewDispatchPlan {
+                        retain_active_closure: true,
+                        physical_page_index: u32::MAX,
+                        instance_plan_index: 0,
+                        source_start: 0,
+                        source_count: count,
+                        selection_offset: offset,
+                        reference_offset: 0,
+                        reference_count: 8,
+                        reference_source_offset: offset,
+                        reference_source_count: 8,
+                        sampling_stride: nested_sampling_stride(count),
+                        selected_count: page_workset_splat_counts(
+                            strategy, 0, 8, offset, 8, offset, count, 8, 8, 4,
+                        )
+                        .1,
+                        streaming_region_index: 0,
+                    },
+                );
+            }
+            let (physical_pages, view_dispatches) = union.into_parts();
+            assert_eq!(
+                view_dispatches
+                    .iter()
+                    .map(|dispatch| dispatch.selected_count)
+                    .collect::<Vec<_>>(),
+                [0, 4]
+            );
             for high_water in [100, 10] {
                 let domain = GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(
                     high_water,
@@ -18022,7 +24769,7 @@ mod tests {
                 ));
                 let seed = domain.begin_attempt(0, 0.0);
                 seed.observe_source(source, 1, 11);
-                for (index, page) in pages.iter().enumerate() {
+                for (index, page) in physical_pages.iter().enumerate() {
                     seed.request_page(source, page.source_page_key, 10);
                     seed.publish_page(
                         source,
@@ -18039,11 +24786,16 @@ mod tests {
                 for frame in 1..=8 {
                     let attempt = domain.begin_attempt(frame, frame as f64);
                     attempt.observe_source(source, 1, 11);
-                    // This is the SAME filtering entry used in prepare.
-                    let requests = gaussian_page_residency_request_order(&pages, 1, frame);
+                    // This is the SAME physical union entry used in prepare.
+                    let requests = gaussian_physical_residency_request_order(
+                        &physical_pages,
+                        &view_dispatches,
+                        1,
+                        frame,
+                    );
                     for index in requests {
                         assert!(matches!(
-                            attempt.request_page(source, pages[index].source_page_key, 10),
+                            attempt.request_page(source, physical_pages[index].source_page_key, 10),
                             GaussianPageRequest::Resident(_)
                         ));
                     }
@@ -18062,13 +24814,112 @@ mod tests {
                 // CPU demand. Normal TTL/budget reclamation must still work.
                 let hidden = domain.begin_attempt(9, 12.0);
                 hidden.observe_source(source, 1, 11);
-                let no_pages: [GaussianPageDispatchPlan; 0] = [];
-                for index in gaussian_page_residency_request_order(&no_pages, 1, 9) {
-                    hidden.request_page(source, pages[index].source_page_key, 10);
+                let no_dispatches: [GaussianPageViewDispatchPlan; 0] = [];
+                for index in
+                    gaussian_physical_residency_request_order(&physical_pages, &no_dispatches, 1, 9)
+                {
+                    hidden.request_page(source, physical_pages[index].source_page_key, 10);
                 }
                 assert_eq!(hidden.commit_submitted().unwrap().resident_pages, 0);
             }
         }
+    }
+
+    #[test]
+    fn physical_residency_union_preserves_draw_priority_before_deduplication() {
+        let physical = |asset_index, page_index| GaussianPhysicalPagePlan {
+            asset_index,
+            frame_page_index: page_index,
+            mgs_page_index: 0,
+            #[cfg(feature = "3dgs-sog")]
+            stream_payload_index: 0,
+            source_page_key: GaussianPageId::new(page_index).into(),
+            batched: false,
+            source_kind: GaussianSourceKind::MythPackedV1,
+            point_count: 64,
+        };
+        let dispatch =
+            |physical_page_index, source_count, selected_count| GaussianPageViewDispatchPlan {
+                retain_active_closure: false,
+                physical_page_index,
+                instance_plan_index: 0,
+                source_start: 0,
+                source_count,
+                selection_offset: 0,
+                reference_offset: 0,
+                reference_count: u64::from(source_count),
+                reference_source_offset: 0,
+                reference_source_count: u64::from(source_count),
+                sampling_stride: 0,
+                selected_count,
+                streaming_region_index: u32::MAX,
+            };
+        let physical_pages = [physical(0, 0), physical(0, 1)];
+        let view_dispatches = [
+            dispatch(0, 0, 0),
+            dispatch(1, 64, 64),
+            dispatch(0, 64, 32),
+            dispatch(1, 64, 16),
+        ];
+        assert_eq!(
+            gaussian_physical_residency_request_order(&physical_pages, &view_dispatches, 1, 0,),
+            [1, 0],
+            "draw order must be established before a prefetch alias is removed"
+        );
+
+        let capacity_dropped_plus_prefetch = [dispatch(0, 64, 0), dispatch(0, 0, 0)];
+        assert_eq!(
+            gaussian_physical_residency_request_order(
+                &physical_pages[..1],
+                &capacity_dropped_plus_prefetch,
+                1,
+                0,
+            ),
+            [0],
+            "an explicit residency touch must survive a capacity-dropped view dispatch"
+        );
+
+        let duplicate_draws = [dispatch(0, 64, 8), dispatch(0, 64, 24)];
+        assert_eq!(
+            gaussian_physical_residency_request_order(&physical_pages[..1], &duplicate_draws, 1, 0,),
+            [0],
+            "duplicate view dispatches must issue one physical residency request"
+        );
+
+        let family_pages = [
+            physical(0, 0),
+            physical(0, 1),
+            physical(0, 2),
+            physical(0, 3),
+        ];
+        let main_d2_cube_prefetch = [
+            dispatch(0, 64, 64),
+            dispatch(1, 0, 0),
+            dispatch(2, 64, 64),
+            dispatch(3, 64, 64),
+        ];
+        assert_eq!(
+            gaussian_physical_residency_request_order(&family_pages, &main_d2_cube_prefetch, 1, 0,),
+            [0, 2, 3, 1],
+            "stable dispatch order must preserve main draw, D2, cube, then prefetch"
+        );
+
+        let prefetch_upgraded_by_cube = [
+            dispatch(0, 64, 64),
+            dispatch(1, 0, 0),
+            dispatch(2, 64, 64),
+            dispatch(1, 64, 64),
+        ];
+        assert_eq!(
+            gaussian_physical_residency_request_order(
+                &family_pages[..3],
+                &prefetch_upgraded_by_cube,
+                1,
+                0,
+            ),
+            [0, 2, 1],
+            "a later cube draw must upgrade an earlier main-prefetch alias before dedupe"
+        );
     }
 
     #[test]
@@ -18682,9 +25533,7 @@ mod tests {
     #[test]
     fn shared_source_page_keeps_per_instance_selection_in_frame_dispatch() {
         let source_page_key = GaussianSourcePageKey::from(GaussianPageId::new(7));
-        let plan = |instance_plan_index, selected_count| GaussianPageDispatchPlan {
-            retain_active_closure: false,
-            instance_plan_index,
+        let physical = GaussianPhysicalPagePlan {
             asset_index: 0,
             frame_page_index: 7,
             mgs_page_index: 0,
@@ -18694,6 +25543,11 @@ mod tests {
             batched: false,
             source_kind: GaussianSourceKind::MythPackedV1,
             point_count: 64,
+        };
+        let dispatch = |instance_plan_index, selected_count| GaussianPageViewDispatchPlan {
+            retain_active_closure: false,
+            physical_page_index: u32::MAX,
+            instance_plan_index,
             source_start: 0,
             source_count: 64,
             selection_offset: 0,
@@ -18705,11 +25559,18 @@ mod tests {
             selected_count,
             streaming_region_index: u32::MAX,
         };
-        let plans = [plan(0, 11), plan(1, 37)];
+        let mut plans = GaussianPagePlanUnion::default();
+        plans.push(physical, dispatch(0, 11));
+        plans.push(physical, dispatch(1, 37));
+        let (physical_pages, view_dispatches) = plans.into_parts();
+        assert_eq!(physical_pages, [physical]);
+        assert_eq!(view_dispatches.len(), 2);
+        assert_eq!(view_dispatches[0].physical_page_index, 0);
+        assert_eq!(view_dispatches[1].physical_page_index, 0);
 
         let stride = 256;
         let packed = pack_page_dispatch_settings(
-            plans.iter().map(|page| {
+            view_dispatches.iter().map(|page| {
                 (
                     page.source_start,
                     page.source_count,
@@ -18727,23 +25588,93 @@ mod tests {
             &packed[second_offset..second_offset + std::mem::size_of::<GpuPageDispatch>()],
         );
         assert_eq!((first.selected_count, second.selected_count), (11, 37));
+
+        let mut asset_scoped = GaussianPagePlanUnion::default();
+        asset_scoped.push(physical, dispatch(0, 1));
+        asset_scoped.push(
+            GaussianPhysicalPagePlan {
+                asset_index: 1,
+                ..physical
+            },
+            dispatch(1, 1),
+        );
+        let (asset_scoped_physical, _) = asset_scoped.into_parts();
+        assert_eq!(
+            asset_scoped_physical.len(),
+            2,
+            "source page keys are scoped by their dense frame asset"
+        );
+    }
+
+    #[cfg(feature = "3dgs-sog")]
+    #[test]
+    fn streamed_payload_locators_alias_one_physical_residency_page() {
+        let physical = GaussianPhysicalPagePlan {
+            asset_index: 0,
+            frame_page_index: 3,
+            mgs_page_index: 0,
+            stream_payload_index: 7,
+            source_page_key: GaussianSourcePageKey::streamed(19).unwrap(),
+            batched: false,
+            source_kind: GaussianSourceKind::MythPackedV1,
+            point_count: 64,
+        };
+        let dispatch = GaussianPageViewDispatchPlan {
+            retain_active_closure: false,
+            physical_page_index: u32::MAX,
+            instance_plan_index: 0,
+            source_start: 0,
+            source_count: 64,
+            selection_offset: 0,
+            reference_offset: 0,
+            reference_count: 64,
+            reference_source_offset: 0,
+            reference_source_count: 64,
+            sampling_stride: 0,
+            selected_count: 64,
+            streaming_region_index: u32::MAX,
+        };
+        let mut union = GaussianPagePlanUnion::default();
+        union.push(physical, dispatch);
+        for face in 0..6 {
+            union.push(
+                GaussianPhysicalPagePlan {
+                    stream_payload_index: 11 + face,
+                    ..physical
+                },
+                GaussianPageViewDispatchPlan {
+                    instance_plan_index: 1 + face,
+                    ..dispatch
+                },
+            );
+        }
+        let (physical_pages, view_dispatches) = union.into_parts();
+        assert_eq!(physical_pages, [physical]);
+        assert_eq!(view_dispatches.len(), 7);
+        assert!(
+            view_dispatches
+                .iter()
+                .all(|dispatch| dispatch.physical_page_index == 0)
+        );
+        assert_eq!(
+            gaussian_physical_residency_request_order(&physical_pages, &view_dispatches, 1, 0,),
+            [0],
+            "main plus all six point faces must request/upload one SSOG physical page"
+        );
     }
 
     #[test]
-    fn gaussian_pass_nodes_form_three_stage_chain() {
-        let assets = AssetServer::new();
-        let asset_handle = assets.gaussian_assets.add(tiny_cloud());
+    fn gaussian_pass_nodes_form_frame_residency_chain() {
         let sort_config = GaussianSortConfig;
         let plan = GaussianInstancePlan {
             workset_index: 0,
             asset_index: 0,
             node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
-            handle: asset_handle,
             pick_token: 0,
             num_points: 1,
             active_capacity: 1,
-            page_plan_start: 0,
-            page_plan_count: 1,
+            view_dispatch_start: 0,
+            view_dispatch_count: 1,
             sh_degree: 0,
             mip_splatting: false,
             kernel_size: 0.3,
@@ -18752,12 +25683,14 @@ mod tests {
             compositing_domain_flag: 1,
             presentation: GaussianPresentationPlan::None,
             lod_constraint: GaussianLodConstraint::Adaptive,
+            native_surface: GaussianNativeSurfaceSettings::default(),
+            native_material_index: 0,
             source_to_world: Mat4::IDENTITY.to_cols_array(),
             node_model_signature: matrix_signature(Mat4::IDENTITY),
         };
         let mut feature = GaussianSplattingFeature::new();
 
-        let (splat_edge, accumulation_edge) = {
+        let (live_gaussian_passes, residency_edge, splat_edge, accumulation_edge) = {
             let mut storage = GraphStorage::new();
             let arena = FrameArena::new();
             let mut graph = RenderGraph::new(&mut storage, &arena);
@@ -18770,7 +25703,7 @@ mod tests {
                     HDR_TEXTURE_FORMAT,
                     wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 ),
-                true,
+                false,
             );
             let active_depth = graph.register_texture(
                 "GS_Test_Depth",
@@ -18793,9 +25726,7 @@ mod tests {
                 instance_plan_count: 1,
                 sort_layout: GaussianSortConfig::buffer_layout(1),
             }]);
-            let page_plans = arena.alloc_slice_copy(&[GaussianPageDispatchPlan {
-                retain_active_closure: false,
-                instance_plan_index: 0,
+            let physical_pages = arena.alloc_slice_copy(&[GaussianPhysicalPagePlan {
                 asset_index: 0,
                 frame_page_index: 0,
                 mgs_page_index: 0,
@@ -18805,6 +25736,11 @@ mod tests {
                 batched: false,
                 source_kind: GaussianSourceKind::MythPackedV1,
                 point_count: 1,
+            }]);
+            let view_dispatches = arena.alloc_slice_copy(&[GaussianPageViewDispatchPlan {
+                retain_active_closure: false,
+                physical_page_index: 0,
+                instance_plan_index: 0,
                 source_start: 0,
                 source_count: 1,
                 selection_offset: 0,
@@ -18822,10 +25758,19 @@ mod tests {
                 batch: GaussianFrameBatchId::from_index(0),
                 worksets,
                 plans,
-                page_plans,
+                shadow_families: arena.alloc_slice_copy(&[]),
+                shadow_views: arena.alloc_slice_copy(&[]),
+                shadow_worksets: arena.alloc_slice_copy(&[]),
+                shadow_plans: arena.alloc_slice_copy(&[]),
+                shadow_stats: GaussianShadowWorksetStats::default(),
+                physical_pages,
+                view_dispatches,
+                main_view_dispatch_count: 1,
                 compositing_domain: GaussianCompositingDomain::LinearLight,
+                native_material_capacity: u32::MAX,
                 sort_config,
                 page_dispatch_stride: 256,
+                shadow_view_stride: 256,
                 residency_request_epoch: 0,
                 presentation_evidence,
                 global_state_key: GlobalStateKey::new(1, 1),
@@ -18835,22 +25780,43 @@ mod tests {
             };
             let output = {
                 let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
+                let ready =
+                    GaussianSplattingFeature::add_frame_residency_to_graph(&mut ctx, snapshot);
                 feature.add_to_graph(
                     &mut ctx,
                     snapshot,
+                    ready,
                     active_color,
                     active_depth,
                     active_depth,
                     None,
+                    GaussianNativeLightingInput::default(),
                 )
             };
             graph.add_pass("GS_Test_Root", |builder| {
-                builder.read_texture(output);
+                builder.read_texture(output.color);
                 builder.mark_side_effect();
                 (TestRootNode, ())
             });
             graph.compile_topology();
 
+            let live_gaussian_passes = graph
+                .storage
+                .execution_queue
+                .iter()
+                .map(|&index| graph.storage.passes[index].name)
+                .filter(|name| name.starts_with("GS_"))
+                .filter(|&name| name != "GS_Test_Root")
+                .collect::<Vec<_>>();
+            assert!(
+                graph
+                    .storage
+                    .resources
+                    .iter()
+                    .all(|resource| !resource.name.starts_with("GS_Surface_")
+                        && resource.name != "GS_Integrated_Normal"),
+                "disabled native surfaces must create no sidecar or attachment resources"
+            );
             let edge = |resource_name: &str| {
                 let resource = graph
                     .storage
@@ -18870,9 +25836,25 @@ mod tests {
                     .collect::<Vec<_>>();
                 (producer, consumers)
             };
-            (edge("GS_Splats"), edge("GS_Accumulation"))
+            (
+                live_gaussian_passes,
+                edge("GS_Frame_Residency_Ready"),
+                edge("GS_Splats"),
+                edge("GS_Accumulation"),
+            )
         };
 
+        assert_eq!(
+            live_gaussian_passes,
+            [
+                "GS_Frame_Residency",
+                "GS_Compute",
+                "GS_Render",
+                "GS_Composite"
+            ]
+        );
+        assert_eq!(residency_edge.0, Some("GS_Frame_Residency"));
+        assert_eq!(residency_edge.1, ["GS_Compute"]);
         assert_eq!(splat_edge.0, Some("GS_Compute"));
         assert_eq!(splat_edge.1, ["GS_Render"]);
         assert_eq!(accumulation_edge.0, Some("GS_Render"));
@@ -18880,6 +25862,690 @@ mod tests {
         assert!(
             feature.cache_is_empty(),
             "graph construction must not initialize any physical Gaussian cache"
+        );
+    }
+
+    #[test]
+    fn gaussian_shadow_projection_is_rootable_and_disabled_path_is_cold() {
+        let sort_config = GaussianSortConfig;
+        let shadow_plan = gaussian_shadow_test_instance_plan();
+        let feature = GaussianSplattingFeature::new();
+
+        {
+            let mut storage = GraphStorage::new();
+            let arena = FrameArena::new();
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let config = frame_config();
+            let physical_pages = arena.alloc_slice_copy(&[GaussianPhysicalPagePlan {
+                asset_index: 0,
+                frame_page_index: 0,
+                mgs_page_index: 0,
+                #[cfg(feature = "3dgs-sog")]
+                stream_payload_index: 0,
+                source_page_key: GaussianPageId::new(0).into(),
+                batched: false,
+                source_kind: GaussianSourceKind::MythPackedV1,
+                point_count: 1,
+            }]);
+            let view_dispatches = arena.alloc_slice_copy(&[GaussianPageViewDispatchPlan {
+                retain_active_closure: false,
+                physical_page_index: 0,
+                instance_plan_index: 0,
+                source_start: 0,
+                source_count: 1,
+                selection_offset: 0,
+                reference_offset: 0,
+                reference_count: 1,
+                reference_source_offset: 0,
+                reference_source_count: 1,
+                sampling_stride: 0,
+                selected_count: 1,
+                streaming_region_index: u32::MAX,
+            }]);
+            let shadow_families = arena.alloc_slice_copy(&[GaussianShadowFamilyPlan {
+                key: GaussianShadowFamilyKey::Directional(31),
+                target: GaussianShadowTarget::D2,
+                attachment_resolution: 256,
+                view_start: 0,
+                view_count: 1,
+            }]);
+            let shadow_views = arena.alloc_slice_copy(&[GaussianShadowProjectionViewPlan {
+                family_index: 0,
+                family_key: GaussianShadowFamilyKey::Directional(31),
+                target: GaussianShadowTarget::D2,
+                view_layer_index: 3,
+                texture_layer_index: 5,
+                raster_projection: RasterProjectionView {
+                    view: Mat4::IDENTITY,
+                    projection: Mat4::IDENTITY,
+                    eye: Vec3::ZERO,
+                    viewport_size: (64, 64),
+                    standard_z: true,
+                },
+                frustum: Frustum::default(),
+                attachment_resolution: 256,
+                workset_index: Some(0),
+            }]);
+            let shadow_worksets = arena.alloc_slice_copy(&[GaussianShadowViewWorksetPlan {
+                projection_view_index: 0,
+                workset: GaussianViewWorksetPlan {
+                    reference_count: 1,
+                    candidate_count: 1,
+                    device_capacity: 1,
+                    preserve_capacity: 1,
+                    active_capacity: 1,
+                    instance_plan_start: 0,
+                    instance_plan_count: 1,
+                    sort_layout: sort_config.buffer_layout(1),
+                },
+            }]);
+            let shadow_plans = arena.alloc_slice_copy(&[shadow_plan]);
+            let presentation_evidence = graph
+                .stage_owned_shared_state(Arc::new(GaussianPresentationAttemptEvidence::default()));
+            let snapshot = GaussianSnapshot {
+                batch: GaussianFrameBatchId::from_index(0),
+                worksets: arena.alloc_slice_copy(&[]),
+                plans: arena.alloc_slice_copy(&[]),
+                shadow_families,
+                shadow_views,
+                shadow_worksets,
+                shadow_plans,
+                shadow_stats: GaussianShadowWorksetStats {
+                    family_count: 1,
+                    view_count: 1,
+                    workset_count: 1,
+                    candidate_splats: 1,
+                    projected_splats: 1,
+                    capacity_rejected_views: 0,
+                },
+                physical_pages,
+                view_dispatches,
+                main_view_dispatch_count: 0,
+                compositing_domain: GaussianCompositingDomain::LinearLight,
+                native_material_capacity: u32::MAX,
+                sort_config,
+                page_dispatch_stride: 256,
+                shadow_view_stride: 256,
+                residency_request_epoch: 0,
+                presentation_evidence,
+                global_state_key: GlobalStateKey::new(1, 1),
+                pick_sample: None,
+                #[cfg(feature = "rdg_bench_support")]
+                visible_sample: None,
+            };
+            let outputs = {
+                let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
+                let ready =
+                    GaussianSplattingFeature::add_frame_residency_to_graph(&mut ctx, snapshot);
+                feature
+                    .add_shadow_projection_to_graph(&mut ctx, snapshot, ready)
+                    .expect("one caster view must create typed projection outputs")
+            };
+            assert_eq!(outputs.families.len(), 1);
+            assert_eq!(outputs.views.len(), 1);
+            assert_eq!(outputs.stats.workset_count, 1);
+            let output_view = outputs.views[0];
+            graph.add_pass("GS_Shadow_Test_Root", |builder| {
+                builder.read_buffer(output_view.splats);
+                builder.read_buffer(output_view.sort_indices);
+                builder.read_buffer(output_view.surface_attributes);
+                builder.read_buffer(output_view.draw_indirect);
+                builder.mark_side_effect();
+                (TestRootNode, ())
+            });
+            graph.compile_topology();
+
+            let live = graph
+                .storage
+                .execution_queue
+                .iter()
+                .map(|&index| graph.storage.passes[index].name)
+                .filter(|name| name.starts_with("GS_"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                live,
+                [
+                    "GS_Frame_Residency",
+                    "GS_Shadow_Projection",
+                    "GS_Shadow_Test_Root"
+                ]
+            );
+            let ready = graph
+                .storage
+                .resources
+                .iter()
+                .enumerate()
+                .find(|(_, resource)| resource.name == "GS_Frame_Residency_Ready")
+                .expect("shadow projection residency token missing");
+            assert_eq!(
+                ready
+                    .1
+                    .producer
+                    .map(|index| graph.storage.passes[index].name),
+                Some("GS_Frame_Residency")
+            );
+            assert_eq!(
+                graph
+                    .storage
+                    .resource_consumers(ready.0)
+                    .map(|index| graph.storage.passes[index].name)
+                    .collect::<Vec<_>>(),
+                ["GS_Shadow_Projection"]
+            );
+        }
+
+        {
+            let mut storage = GraphStorage::new();
+            let arena = FrameArena::new();
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let config = frame_config();
+            let presentation_evidence = graph
+                .stage_owned_shared_state(Arc::new(GaussianPresentationAttemptEvidence::default()));
+            let snapshot = GaussianSnapshot {
+                batch: GaussianFrameBatchId::from_index(0),
+                worksets: arena.alloc_slice_copy(&[]),
+                plans: arena.alloc_slice_copy(&[]),
+                shadow_families: arena.alloc_slice_copy(&[]),
+                shadow_views: arena.alloc_slice_copy(&[]),
+                shadow_worksets: arena.alloc_slice_copy(&[]),
+                shadow_plans: arena.alloc_slice_copy(&[]),
+                shadow_stats: GaussianShadowWorksetStats::default(),
+                physical_pages: arena.alloc_slice_copy(&[]),
+                view_dispatches: arena.alloc_slice_copy(&[]),
+                main_view_dispatch_count: 0,
+                compositing_domain: GaussianCompositingDomain::LinearLight,
+                native_material_capacity: u32::MAX,
+                sort_config,
+                page_dispatch_stride: 256,
+                shadow_view_stride: 256,
+                residency_request_epoch: 0,
+                presentation_evidence,
+                global_state_key: GlobalStateKey::new(1, 1),
+                pick_sample: None,
+                #[cfg(feature = "rdg_bench_support")]
+                visible_sample: None,
+            };
+            {
+                let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
+                let ready =
+                    GaussianSplattingFeature::add_frame_residency_to_graph(&mut ctx, snapshot);
+                assert!(
+                    feature
+                        .add_shadow_projection_to_graph(&mut ctx, snapshot, ready)
+                        .is_none(),
+                    "cast-off snapshot must not create a shadow projection producer"
+                );
+            }
+            graph.compile_topology();
+            assert!(
+                graph
+                    .storage
+                    .passes
+                    .iter()
+                    .all(|pass| pass.name != "GS_Shadow_Projection")
+            );
+            assert!(
+                graph
+                    .storage
+                    .resources
+                    .iter()
+                    .all(|resource| !resource.name.starts_with("GS_Shadow_")),
+                "cast-off snapshots must create zero shadow buffers"
+            );
+        }
+    }
+
+    #[test]
+    fn abandoned_gaussian_projection_does_not_root_frame_residency() {
+        let sort_config = GaussianSortConfig;
+        let plan = GaussianInstancePlan {
+            workset_index: 0,
+            asset_index: 0,
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
+            pick_token: 0,
+            num_points: 1,
+            active_capacity: 1,
+            view_dispatch_start: 0,
+            view_dispatch_count: 1,
+            sh_degree: 0,
+            mip_splatting: false,
+            kernel_size: 0.3,
+            scene_extent: 1.0,
+            appearance_encoding_flag: 1,
+            compositing_domain_flag: 1,
+            presentation: GaussianPresentationPlan::None,
+            lod_constraint: GaussianLodConstraint::Adaptive,
+            native_surface: GaussianNativeSurfaceSettings::default(),
+            native_material_index: 0,
+            source_to_world: Mat4::IDENTITY.to_cols_array(),
+            node_model_signature: matrix_signature(Mat4::IDENTITY),
+        };
+        let mut feature = GaussianSplattingFeature::new();
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let config = frame_config();
+        let active_color = graph.register_texture(
+            "GS_Abandoned_Color",
+            TextureDesc::new_2d(
+                config.width,
+                config.height,
+                HDR_TEXTURE_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
+            false,
+        );
+        let active_depth = graph.register_texture(
+            "GS_Abandoned_Depth",
+            TextureDesc::new_2d(
+                config.width,
+                config.height,
+                config.depth_format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ),
+            true,
+        );
+        let plans = arena.alloc_slice_copy(&[plan]);
+        let worksets = arena.alloc_slice_copy(&[GaussianViewWorksetPlan {
+            reference_count: 1,
+            candidate_count: 1,
+            device_capacity: 1,
+            preserve_capacity: 1,
+            active_capacity: 1,
+            instance_plan_start: 0,
+            instance_plan_count: 1,
+            sort_layout: sort_config.buffer_layout(1),
+        }]);
+        let physical_pages = arena.alloc_slice_copy(&[GaussianPhysicalPagePlan {
+            asset_index: 0,
+            frame_page_index: 0,
+            mgs_page_index: 0,
+            #[cfg(feature = "3dgs-sog")]
+            stream_payload_index: 0,
+            source_page_key: GaussianPageId::new(0).into(),
+            batched: false,
+            source_kind: GaussianSourceKind::MythPackedV1,
+            point_count: 1,
+        }]);
+        let view_dispatches = arena.alloc_slice_copy(&[GaussianPageViewDispatchPlan {
+            retain_active_closure: false,
+            physical_page_index: 0,
+            instance_plan_index: 0,
+            source_start: 0,
+            source_count: 1,
+            selection_offset: 0,
+            reference_offset: 0,
+            reference_count: 1,
+            reference_source_offset: 0,
+            reference_source_count: 1,
+            sampling_stride: 0,
+            selected_count: 1,
+            streaming_region_index: u32::MAX,
+        }]);
+        let presentation_evidence = graph
+            .stage_owned_shared_state(Arc::new(GaussianPresentationAttemptEvidence::default()));
+        let snapshot = GaussianSnapshot {
+            batch: GaussianFrameBatchId::from_index(0),
+            worksets,
+            plans,
+            shadow_families: arena.alloc_slice_copy(&[]),
+            shadow_views: arena.alloc_slice_copy(&[]),
+            shadow_worksets: arena.alloc_slice_copy(&[]),
+            shadow_plans: arena.alloc_slice_copy(&[]),
+            shadow_stats: GaussianShadowWorksetStats::default(),
+            physical_pages,
+            view_dispatches,
+            main_view_dispatch_count: 1,
+            compositing_domain: GaussianCompositingDomain::LinearLight,
+            native_material_capacity: u32::MAX,
+            sort_config,
+            page_dispatch_stride: 256,
+            shadow_view_stride: 256,
+            residency_request_epoch: 0,
+            presentation_evidence,
+            global_state_key: GlobalStateKey::new(1, 1),
+            pick_sample: None,
+            #[cfg(feature = "rdg_bench_support")]
+            visible_sample: None,
+        };
+        {
+            let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
+            let ready = GaussianSplattingFeature::add_frame_residency_to_graph(&mut ctx, snapshot);
+            feature.add_to_graph(
+                &mut ctx,
+                snapshot,
+                ready,
+                active_color,
+                active_depth,
+                active_depth,
+                None,
+                GaussianNativeLightingInput::default(),
+            );
+        }
+        graph.compile_topology();
+        assert!(
+            graph
+                .storage
+                .execution_queue
+                .iter()
+                .all(|&index| !graph.storage.passes[index].name.starts_with("GS_")),
+            "an unrooted projected Gaussian graph must not retain residency uploads"
+        );
+    }
+
+    #[test]
+    fn prefetch_only_snapshot_keeps_only_frame_residency_live() {
+        let sort_config = GaussianSortConfig;
+        let plans = [GaussianInstancePlan {
+            workset_index: 0,
+            asset_index: 0,
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
+            pick_token: 0,
+            num_points: 0,
+            active_capacity: 0,
+            view_dispatch_start: 0,
+            view_dispatch_count: 1,
+            sh_degree: 0,
+            mip_splatting: false,
+            kernel_size: 0.3,
+            scene_extent: 1.0,
+            appearance_encoding_flag: 1,
+            compositing_domain_flag: 1,
+            presentation: GaussianPresentationPlan::None,
+            lod_constraint: GaussianLodConstraint::Adaptive,
+            native_surface: GaussianNativeSurfaceSettings::default(),
+            native_material_index: 0,
+            source_to_world: Mat4::IDENTITY.to_cols_array(),
+            node_model_signature: matrix_signature(Mat4::IDENTITY),
+        }];
+        let physical_pages = [GaussianPhysicalPagePlan {
+            asset_index: 0,
+            frame_page_index: 0,
+            mgs_page_index: 0,
+            #[cfg(feature = "3dgs-sog")]
+            stream_payload_index: 0,
+            source_page_key: GaussianPageId::new(0).into(),
+            batched: false,
+            source_kind: GaussianSourceKind::MythPackedV1,
+            point_count: 1,
+        }];
+        let view_dispatches = [GaussianPageViewDispatchPlan {
+            retain_active_closure: false,
+            physical_page_index: 0,
+            instance_plan_index: 0,
+            source_start: 0,
+            source_count: 0,
+            selection_offset: 0,
+            reference_offset: 0,
+            reference_count: 0,
+            reference_source_offset: 0,
+            reference_source_count: 0,
+            sampling_stride: 0,
+            selected_count: 0,
+            streaming_region_index: u32::MAX,
+        }];
+        let mut feature = GaussianSplattingFeature::new();
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let config = frame_config();
+        let active_color = graph.register_texture(
+            "GS_Prefetch_Color",
+            TextureDesc::new_2d(
+                config.width,
+                config.height,
+                HDR_TEXTURE_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
+            false,
+        );
+        let active_depth = graph.register_texture(
+            "GS_Prefetch_Depth",
+            TextureDesc::new_2d(
+                config.width,
+                config.height,
+                config.depth_format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ),
+            true,
+        );
+        let plans = arena.alloc_slice_copy(&plans);
+        let physical_pages = arena.alloc_slice_copy(&physical_pages);
+        let view_dispatches = arena.alloc_slice_copy(&view_dispatches);
+        let presentation_evidence = graph
+            .stage_owned_shared_state(Arc::new(GaussianPresentationAttemptEvidence::default()));
+        let snapshot = GaussianSnapshot {
+            batch: GaussianFrameBatchId::from_index(0),
+            worksets: arena.alloc_slice_copy(&[]),
+            plans,
+            shadow_families: arena.alloc_slice_copy(&[]),
+            shadow_views: arena.alloc_slice_copy(&[]),
+            shadow_worksets: arena.alloc_slice_copy(&[]),
+            shadow_plans: arena.alloc_slice_copy(&[]),
+            shadow_stats: GaussianShadowWorksetStats::default(),
+            physical_pages,
+            view_dispatches,
+            main_view_dispatch_count: 1,
+            compositing_domain: GaussianCompositingDomain::LinearLight,
+            native_material_capacity: u32::MAX,
+            sort_config,
+            page_dispatch_stride: 256,
+            shadow_view_stride: 256,
+            residency_request_epoch: 0,
+            presentation_evidence,
+            global_state_key: GlobalStateKey::new(1, 1),
+            pick_sample: None,
+            #[cfg(feature = "rdg_bench_support")]
+            visible_sample: None,
+        };
+        {
+            let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
+            let ready = GaussianSplattingFeature::add_frame_residency_to_graph(&mut ctx, snapshot);
+            feature.add_to_graph(
+                &mut ctx,
+                snapshot,
+                ready,
+                active_color,
+                active_depth,
+                active_depth,
+                None,
+                GaussianNativeLightingInput::default(),
+            );
+        }
+        graph.compile_topology();
+        let live_gaussian_passes = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&index| graph.storage.passes[index].name)
+            .filter(|name| name.starts_with("GS_"))
+            .collect::<Vec<_>>();
+        assert_eq!(live_gaussian_passes, ["GS_Frame_Residency"]);
+    }
+
+    #[test]
+    fn native_surface_outputs_form_portable_second_draw_graph() {
+        let sort_config = GaussianSortConfig;
+        let plan = GaussianInstancePlan {
+            workset_index: 0,
+            asset_index: 0,
+            node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
+            pick_token: 0,
+            num_points: 1,
+            active_capacity: 1,
+            view_dispatch_start: 0,
+            view_dispatch_count: 1,
+            sh_degree: 0,
+            mip_splatting: false,
+            kernel_size: 0.3,
+            scene_extent: 1.0,
+            appearance_encoding_flag: 1,
+            compositing_domain_flag: 1,
+            presentation: GaussianPresentationPlan::None,
+            lod_constraint: GaussianLodConstraint::Adaptive,
+            native_surface: GaussianNativeSurfaceSettings::max_density_plane(),
+            native_material_index: 1,
+            source_to_world: Mat4::IDENTITY.to_cols_array(),
+            node_model_signature: matrix_signature(Mat4::IDENTITY),
+        };
+        let mut feature = GaussianSplattingFeature::new();
+        {
+            let mut storage = GraphStorage::new();
+            let arena = FrameArena::new();
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let config = frame_config();
+            let active_color = graph.register_texture(
+                "GS_Native_Test_Color",
+                TextureDesc::new_2d(
+                    config.width,
+                    config.height,
+                    HDR_TEXTURE_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                ),
+                true,
+            );
+            let active_depth = graph.register_texture(
+                "GS_Native_Test_Depth",
+                TextureDesc::new_2d(
+                    config.width,
+                    config.height,
+                    config.depth_format,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                ),
+                true,
+            );
+            let plans = arena.alloc_slice_copy(&[plan]);
+            let worksets = arena.alloc_slice_copy(&[GaussianViewWorksetPlan {
+                reference_count: 1,
+                candidate_count: 1,
+                device_capacity: 1,
+                preserve_capacity: 1,
+                active_capacity: 1,
+                instance_plan_start: 0,
+                instance_plan_count: 1,
+                sort_layout: sort_config.buffer_layout(1),
+            }]);
+            let physical_pages = arena.alloc_slice_copy(&[GaussianPhysicalPagePlan {
+                asset_index: 0,
+                frame_page_index: 0,
+                mgs_page_index: 0,
+                #[cfg(feature = "3dgs-sog")]
+                stream_payload_index: 0,
+                source_page_key: GaussianPageId::new(0).into(),
+                batched: false,
+                source_kind: GaussianSourceKind::MythPackedV1,
+                point_count: 1,
+            }]);
+            let view_dispatches = arena.alloc_slice_copy(&[GaussianPageViewDispatchPlan {
+                retain_active_closure: false,
+                physical_page_index: 0,
+                instance_plan_index: 0,
+                source_start: 0,
+                source_count: 1,
+                selection_offset: 0,
+                reference_offset: 0,
+                reference_count: 1,
+                reference_source_offset: 0,
+                reference_source_count: 1,
+                sampling_stride: 0,
+                selected_count: 1,
+                streaming_region_index: u32::MAX,
+            }]);
+            let presentation_evidence = graph
+                .stage_owned_shared_state(Arc::new(GaussianPresentationAttemptEvidence::default()));
+            let snapshot = GaussianSnapshot {
+                batch: GaussianFrameBatchId::from_index(0),
+                worksets,
+                plans,
+                shadow_families: arena.alloc_slice_copy(&[]),
+                shadow_views: arena.alloc_slice_copy(&[]),
+                shadow_worksets: arena.alloc_slice_copy(&[]),
+                shadow_plans: arena.alloc_slice_copy(&[]),
+                shadow_stats: GaussianShadowWorksetStats::default(),
+                physical_pages,
+                view_dispatches,
+                main_view_dispatch_count: 1,
+                compositing_domain: GaussianCompositingDomain::LinearLight,
+                native_material_capacity: u32::MAX,
+                sort_config,
+                page_dispatch_stride: 256,
+                shadow_view_stride: 256,
+                residency_request_epoch: 0,
+                presentation_evidence,
+                global_state_key: GlobalStateKey::new(1, 1),
+                pick_sample: None,
+                #[cfg(feature = "rdg_bench_support")]
+                visible_sample: None,
+            };
+            let output = {
+                let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
+                let ready =
+                    GaussianSplattingFeature::add_frame_residency_to_graph(&mut ctx, snapshot);
+                feature.add_to_graph(
+                    &mut ctx,
+                    snapshot,
+                    ready,
+                    active_color,
+                    active_depth,
+                    active_depth,
+                    None,
+                    GaussianNativeLightingInput::default(),
+                )
+            };
+            let surface = output
+                .native_surface
+                .expect("enabled native Gaussian plan must return surface outputs");
+            graph.add_pass("GS_Native_Test_Root", |builder| {
+                builder.read_texture(output.color);
+                builder.read_texture(surface.integrated_normal);
+                builder.read_texture(surface.depth);
+                builder.read_texture(surface.material_id);
+                builder.mark_side_effect();
+                (TestRootNode, ())
+            });
+            graph.compile_topology();
+
+            let live_gaussian_passes = graph
+                .storage
+                .execution_queue
+                .iter()
+                .map(|&index| graph.storage.passes[index].name)
+                .filter(|name| name.starts_with("GS_"))
+                .filter(|&name| name != "GS_Native_Test_Root")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                live_gaussian_passes,
+                [
+                    "GS_Frame_Residency",
+                    "GS_Compute",
+                    "GS_Render",
+                    "GS_Surface",
+                    "GS_NativeDeferred",
+                    "GS_Composite",
+                ]
+            );
+            for resource_name in [
+                "GS_Surface_Attributes",
+                "GS_Integrated_Normal",
+                "GS_Surface_ID",
+                "GS_Surface_Depth",
+                "GS_Native_Materials",
+                "GS_Native_Deferred_Settings",
+                "GS_Native_Lit",
+            ] {
+                assert!(
+                    graph
+                        .storage
+                        .resources
+                        .iter()
+                        .any(|resource| resource.name == resource_name),
+                    "native Gaussian graph is missing {resource_name}"
+                );
+            }
+        }
+        assert!(
+            feature.cache_is_empty(),
+            "graph construction must not initialize physical native-surface caches"
         );
     }
 }

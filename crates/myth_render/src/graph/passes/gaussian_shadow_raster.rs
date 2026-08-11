@@ -1,0 +1,831 @@
+//! Portable Gaussian shadow-caster raster stage.
+//!
+//! Shadow-view preprocessing produces one independently sorted Gaussian
+//! workset per physical shadow-map layer. This stage appends those worksets to
+//! the mesh shadow atlases in-place through RDG SSA aliases. Both directional /
+//! spot shadows and point-light cube faces are ordinary `Depth32Float` 2D
+//! array layers; cube sampling is a property of the later consumer view.
+
+use smallvec::SmallVec;
+
+use crate::core::binding::PreparedBindGroupId;
+use crate::core::gpu::{Tracked, binding_layout};
+use crate::graph::composer::GraphBuilderContext;
+use crate::graph::core::{ExecuteContext, PassNode, PrepareContext, TextureNodeId};
+use crate::graph::passes::gaussian_splatting::{
+    GaussianShadowProjectionOutputs, GaussianShadowProjectionViewOutput,
+};
+use crate::graph::passes::shadow::ShadowOutput;
+use crate::pipeline::{
+    DepthStencilKey, FullscreenPipelineKey, PipelineCache, RenderPipelineId,
+    ShaderCompilationOptions, ShaderManager, ShaderSource,
+};
+
+const SHADOW_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GaussianShadowRasterPipelineKey {
+    shader_identity: u64,
+}
+
+#[derive(Default)]
+struct GaussianShadowRasterResources {
+    pipeline: Option<RenderPipelineId>,
+    pipeline_key: Option<GaussianShadowRasterPipelineKey>,
+    layout: Option<Tracked<wgpu::BindGroupLayout>>,
+}
+
+impl GaussianShadowRasterResources {
+    fn ensure_pipeline(&mut self, ctx: &mut PrepareContext<'_>) -> RenderPipelineId {
+        self.ensure_pipeline_with_interfaces(ctx.device, ctx.shader_manager, ctx.pipeline_cache)
+    }
+
+    /// Production pipeline factory shared with the actual-WGPU ABI test.
+    fn ensure_pipeline_with_interfaces(
+        &mut self,
+        device: &wgpu::Device,
+        shader_manager: &mut ShaderManager,
+        pipeline_cache: &mut PipelineCache,
+    ) -> RenderPipelineId {
+        let shader_options = ShaderCompilationOptions::default();
+        let source = ShaderSource::File("entry/utility/3dgs/gaussian_shadow");
+        let shader_identity = shader_manager.pipeline_shader_hash(source, &shader_options);
+        let key = GaussianShadowRasterPipelineKey { shader_identity };
+        if self.pipeline_key == Some(key)
+            && let Some(pipeline) = self.pipeline
+        {
+            return pipeline;
+        }
+
+        let (module, shader_hash) = shader_manager.get_or_compile(device, source, &shader_options);
+        let canonical = FullscreenPipelineKey::fullscreen(
+            shader_hash,
+            SmallVec::new(),
+            Some(DepthStencilKey::from(wgpu::DepthStencilState {
+                format: SHADOW_DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            })),
+        )
+        .with_topology(wgpu::PrimitiveTopology::TriangleStrip);
+
+        // D2 and cube nodes deliberately own independent mutable resource
+        // slots so both can coexist in one graph. If the second slot hits the
+        // shared pipeline cache, recover the layout that created that exact
+        // pipeline instead of manufacturing a merely equivalent layout.
+        if let Some(pipeline) = pipeline_cache.get_fullscreen_pipeline_id(&canonical) {
+            self.layout = Some(pipeline_cache.get_tracked_layout(pipeline, 0).clone());
+            self.pipeline = Some(pipeline);
+            self.pipeline_key = Some(key);
+            return pipeline;
+        }
+
+        let layout = Tracked::new(device.create_bind_group_layout(
+            &wgpu::BindGroupLayoutDescriptor {
+                label: Some("GS Shadow Raster"),
+                entries: &[
+                    binding_layout::storage_buffer(0, wgpu::ShaderStages::VERTEX, true),
+                    binding_layout::storage_buffer(1, wgpu::ShaderStages::VERTEX, true),
+                    binding_layout::storage_buffer(2, wgpu::ShaderStages::VERTEX, true),
+                ],
+            },
+        ));
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("GS Shadow Raster Pipeline Layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = pipeline_cache.get_or_create_fullscreen(
+            device,
+            module,
+            &pipeline_layout,
+            &canonical,
+            "GS Shadow Raster Pipeline",
+        );
+        pipeline_cache.register_render_layouts(pipeline, smallvec::smallvec![layout.clone()]);
+        self.layout = Some(layout);
+        self.pipeline = Some(pipeline);
+        self.pipeline_key = Some(key);
+        pipeline
+    }
+
+    fn layout(&self) -> &Tracked<wgpu::BindGroupLayout> {
+        self.layout
+            .as_ref()
+            .expect("GS shadow raster layout missing after prepare")
+    }
+}
+
+/// Appends Gaussian casters to the mesh-owned 2D and cube shadow atlases.
+///
+/// The two resource slots are intentionally independent: RDG retains mutable
+/// references to live pass nodes for the entire frame attempt, so sharing one
+/// mutable pipeline slot between the two nodes would violate Rust aliasing.
+#[derive(Default)]
+pub struct GaussianShadowRasterFeature {
+    d2: GaussianShadowRasterResources,
+    cube: GaussianShadowRasterResources,
+}
+
+impl GaussianShadowRasterFeature {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register zero, one, or two in-place atlas raster passes.
+    ///
+    /// A missing projection (native casting disabled), an empty projected
+    /// workset, or a missing mesh atlas is a cold path: no pass, bind group, or
+    /// GPU resource is registered for that family. Unmodified atlas IDs are
+    /// forwarded unchanged.
+    pub(crate) fn add_to_graph<'a>(
+        &'a mut self,
+        ctx: &mut GraphBuilderContext<'a, '_>,
+        projection: Option<GaussianShadowProjectionOutputs<'a>>,
+        shadows: ShadowOutput,
+    ) -> ShadowOutput {
+        let Some(projection) = projection else {
+            return shadows;
+        };
+        if projection.views.is_empty() {
+            return shadows;
+        }
+
+        let ShadowOutput {
+            shadow_2d,
+            shadow_cube,
+        } = shadows;
+        let Self { d2, cube } = self;
+        ShadowOutput {
+            shadow_2d: add_family_to_graph(d2, ctx, projection.views, shadow_2d, false),
+            shadow_cube: add_family_to_graph(cube, ctx, projection.views, shadow_cube, true),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GaussianShadowRasterViewState {
+    view: GaussianShadowProjectionViewOutput,
+    bind_group: Option<PreparedBindGroupId>,
+}
+
+fn add_family_to_graph<'a>(
+    resources: &'a mut GaussianShadowRasterResources,
+    ctx: &mut GraphBuilderContext<'a, '_>,
+    projection_views: &[GaussianShadowProjectionViewOutput],
+    atlas: Option<TextureNodeId>,
+    is_cube: bool,
+) -> Option<TextureNodeId> {
+    let atlas = atlas?;
+    let mut states = SmallVec::<[GaussianShadowRasterViewState; 16]>::new();
+    states.extend(
+        projection_views
+            .iter()
+            .copied()
+            .filter(|view| view.is_cube == is_cube)
+            .map(|view| GaussianShadowRasterViewState {
+                view,
+                bind_group: None,
+            }),
+    );
+    if states.is_empty() {
+        return Some(atlas);
+    }
+
+    validate_atlas_views(ctx, atlas, &states, is_cube);
+    let states = ctx.graph.alloc_slice_mut(&states);
+    let (pass_name, alias_name) = if is_cube {
+        ("GS_Shadow_Cube_Raster", "Shadow_Cube_With_GS")
+    } else {
+        ("GS_Shadow_2D_Raster", "Shadow_2D_With_GS")
+    };
+    Some(ctx.graph.add_pass(pass_name, |builder| {
+        for state in states.iter() {
+            builder.read_buffer(state.view.splats);
+            builder.read_buffer(state.view.sort_indices);
+            builder.read_buffer(state.view.surface_attributes);
+            builder.read_buffer(state.view.draw_indirect);
+        }
+        let atlas = builder.mutate_texture(atlas, alias_name);
+        (
+            GaussianShadowRasterPassNode {
+                resources,
+                pipeline: None,
+                views: states,
+                atlas,
+                is_cube,
+            },
+            atlas,
+        )
+    }))
+}
+
+fn validate_atlas_views(
+    ctx: &GraphBuilderContext<'_, '_>,
+    atlas: TextureNodeId,
+    views: &[GaussianShadowRasterViewState],
+    is_cube: bool,
+) {
+    let desc = ctx.graph.texture_desc(atlas);
+    assert_eq!(
+        desc.format, SHADOW_DEPTH_FORMAT,
+        "Gaussian shadow raster requires a Depth32Float atlas"
+    );
+    assert_eq!(
+        desc.dimension,
+        wgpu::TextureDimension::D2,
+        "Gaussian shadow raster requires a physical 2D-array atlas"
+    );
+    assert_eq!(
+        desc.sample_count, 1,
+        "Gaussian shadow raster does not support multisampled shadow atlases"
+    );
+    assert!(
+        desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+        "Gaussian shadow atlas is missing RENDER_ATTACHMENT usage"
+    );
+
+    for (index, state) in views.iter().enumerate() {
+        let view = state.view;
+        assert_eq!(view.is_cube, is_cube);
+        assert!(
+            view.texture_layer_index < desc.size.depth_or_array_layers,
+            "Gaussian shadow texture layer {} exceeds atlas layer count {}",
+            view.texture_layer_index,
+            desc.size.depth_or_array_layers
+        );
+        assert!(
+            view.attachment_resolution > 0
+                && view.attachment_resolution <= desc.size.width
+                && view.attachment_resolution <= desc.size.height,
+            "Gaussian shadow view resolution exceeds its atlas"
+        );
+        assert!(
+            views[..index]
+                .iter()
+                .all(|prior| prior.view.texture_layer_index != view.texture_layer_index),
+            "two Gaussian shadow worksets target texture layer {}",
+            view.texture_layer_index
+        );
+    }
+}
+
+struct GaussianShadowRasterPassNode<'a> {
+    resources: &'a mut GaussianShadowRasterResources,
+    pipeline: Option<RenderPipelineId>,
+    views: &'a mut [GaussianShadowRasterViewState],
+    atlas: TextureNodeId,
+    is_cube: bool,
+}
+
+impl<'a> PassNode<'a> for GaussianShadowRasterPassNode<'a> {
+    fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
+        self.pipeline = Some(self.resources.ensure_pipeline(ctx));
+        let layout = self.resources.layout().clone();
+        for state in self.views.iter_mut() {
+            state.bind_group = Some(
+                ctx.build_bind_group(&layout, Some("GS Shadow Raster BG"))
+                    .bind_buffer(0, state.view.splats)
+                    .bind_buffer(1, state.view.sort_indices)
+                    .bind_buffer(2, state.view.surface_attributes)
+                    .build(),
+            );
+        }
+    }
+
+    fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        let pipeline = ctx.pipeline_cache.get_render_pipeline(
+            self.pipeline
+                .expect("GS shadow raster pipeline missing after prepare"),
+        );
+        let texture = ctx.get_texture(self.atlas);
+        for state in self.views.iter() {
+            let layer_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some(if self.is_cube {
+                    "GS Shadow Cube Face"
+                } else {
+                    "GS Shadow 2D Layer"
+                }),
+                format: Some(SHADOW_DEPTH_FORMAT),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                base_array_layer: state.view.texture_layer_index,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if self.is_cube {
+                    "GS Shadow Cube Raster"
+                } else {
+                    "GS Shadow 2D Raster"
+                }),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &layer_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(
+                0,
+                ctx.resolve_prepared_bind_group(
+                    state
+                        .bind_group
+                        .expect("GS shadow raster bind group missing after prepare"),
+                ),
+                &[],
+            );
+            pass.draw_indirect(ctx.get_buffer(state.view.draw_indirect), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{Mat4, Vec3};
+
+    use crate::core::view::RasterProjectionView;
+    use crate::graph::core::graph::FrameConfig;
+    use crate::graph::core::{
+        BufferDesc, BufferNodeId, FrameArena, GraphStorage, RenderGraph, TextureDesc,
+    };
+    use crate::graph::passes::gaussian_splatting::{
+        GaussianShadowFamilyKey, GaussianShadowWorksetStats,
+    };
+
+    struct TestNode;
+
+    impl PassNode<'_> for TestNode {
+        fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestProjectionBuffers {
+        splats: BufferNodeId,
+        sort_indices: BufferNodeId,
+        surface_attributes: BufferNodeId,
+        draw_indirect: BufferNodeId,
+    }
+
+    fn frame_config() -> FrameConfig {
+        FrameConfig {
+            width: 64,
+            height: 64,
+            depth_format: SHADOW_DEPTH_FORMAT,
+            msaa_samples: 1,
+            surface_format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            hdr_format: crate::HDR_TEXTURE_FORMAT,
+        }
+    }
+
+    fn shadow_texture_desc(layers: u32) -> TextureDesc {
+        TextureDesc::new(
+            64,
+            64,
+            layers,
+            1,
+            1,
+            wgpu::TextureDimension::D2,
+            SHADOW_DEPTH_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+    }
+
+    fn test_projection_view(
+        buffers: TestProjectionBuffers,
+        family_index: u32,
+        family_key: GaussianShadowFamilyKey,
+        view_layer_index: u32,
+        texture_layer_index: u32,
+        is_cube: bool,
+    ) -> GaussianShadowProjectionViewOutput {
+        GaussianShadowProjectionViewOutput {
+            family_index,
+            family_key,
+            is_cube,
+            view_layer_index,
+            texture_layer_index,
+            raster_projection: RasterProjectionView {
+                view: Mat4::IDENTITY,
+                projection: Mat4::IDENTITY,
+                eye: Vec3::ZERO,
+                viewport_size: (64, 64),
+                standard_z: true,
+            },
+            attachment_resolution: 64,
+            splats: buffers.splats,
+            sort_indices: buffers.sort_indices,
+            surface_attributes: buffers.surface_attributes,
+            draw_indirect: buffers.draw_indirect,
+        }
+    }
+
+    fn add_projection_buffers(
+        graph: &mut RenderGraph<'_>,
+        count: usize,
+    ) -> Vec<TestProjectionBuffers> {
+        graph.add_pass("GS_Shadow_Projection", |builder| {
+            let mut outputs = Vec::with_capacity(count);
+            for _ in 0..count {
+                outputs.push(TestProjectionBuffers {
+                    splats: builder.create_buffer(
+                        "GS_Shadow_Splats",
+                        BufferDesc::new(32, wgpu::BufferUsages::STORAGE),
+                    ),
+                    sort_indices: builder.create_buffer(
+                        "GS_Shadow_Sort_Indices",
+                        BufferDesc::new(4, wgpu::BufferUsages::STORAGE),
+                    ),
+                    surface_attributes: builder.create_buffer(
+                        "GS_Shadow_Surface",
+                        BufferDesc::new(16, wgpu::BufferUsages::STORAGE),
+                    ),
+                    draw_indirect: builder.create_buffer(
+                        "GS_Shadow_Draw_Indirect",
+                        BufferDesc::new(16, wgpu::BufferUsages::INDIRECT),
+                    ),
+                });
+            }
+            (TestNode, outputs)
+        })
+    }
+
+    #[test]
+    fn raster_aliases_mesh_atlases_and_preserves_exact_point_face_layers() {
+        let mut feature = GaussianShadowRasterFeature::new();
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let d2_atlas = graph.add_pass("Shadow_2D_Pass", |builder| {
+            let texture = builder.create_texture("Shadow_2D_Array", shadow_texture_desc(2));
+            (TestNode, texture)
+        });
+        let cube_atlas = graph.add_pass("Shadow_Cube_Pass", |builder| {
+            let texture = builder.create_texture("Shadow_Cube_Array", shadow_texture_desc(6));
+            (TestNode, texture)
+        });
+        let buffers = add_projection_buffers(&mut graph, 8);
+        let mut views = vec![
+            test_projection_view(
+                buffers[0],
+                0,
+                GaussianShadowFamilyKey::Directional(10),
+                3,
+                0,
+                false,
+            ),
+            test_projection_view(
+                buffers[1],
+                1,
+                GaussianShadowFamilyKey::Spot(20),
+                0,
+                1,
+                false,
+            ),
+        ];
+        views.extend((0..6).map(|face| {
+            test_projection_view(
+                buffers[2 + face as usize],
+                2,
+                GaussianShadowFamilyKey::Point(30),
+                face,
+                face,
+                true,
+            )
+        }));
+        let views = graph.alloc_slice(&views);
+        let projection = GaussianShadowProjectionOutputs {
+            families: &[],
+            views,
+            stats: GaussianShadowWorksetStats::default(),
+        };
+        let outputs = {
+            let config = frame_config();
+            let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
+            feature.add_to_graph(
+                &mut ctx,
+                Some(projection),
+                ShadowOutput {
+                    shadow_2d: Some(d2_atlas),
+                    shadow_cube: Some(cube_atlas),
+                },
+            )
+        };
+        graph.add_pass("Shadow_Consumer", |builder| {
+            builder.read_texture(outputs.shadow_2d.expect("2D alias missing"));
+            builder.read_texture(outputs.shadow_cube.expect("cube alias missing"));
+            builder.mark_side_effect();
+            (TestNode, ())
+        });
+
+        graph.compile_topology();
+        let live = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&index| graph.storage.passes[index].name)
+            .collect::<Vec<_>>();
+        for expected in [
+            "Shadow_2D_Pass",
+            "Shadow_Cube_Pass",
+            "GS_Shadow_Projection",
+            "GS_Shadow_2D_Raster",
+            "GS_Shadow_Cube_Raster",
+            "Shadow_Consumer",
+        ] {
+            assert!(live.contains(&expected), "missing live pass {expected}");
+        }
+
+        let d2_root = &graph.storage.resources[d2_atlas.index() as usize];
+        let d2_alias_id = outputs.shadow_2d.expect("2D alias missing");
+        let d2_alias = &graph.storage.resources[d2_alias_id.index() as usize];
+        assert_eq!(d2_alias.alias_of, Some(d2_atlas.erase()));
+        assert_eq!(
+            d2_root
+                .producer
+                .map(|index| graph.storage.passes[index].name),
+            Some("Shadow_2D_Pass")
+        );
+        assert_eq!(
+            d2_alias
+                .producer
+                .map(|index| graph.storage.passes[index].name),
+            Some("GS_Shadow_2D_Raster")
+        );
+        assert_eq!(
+            graph
+                .storage
+                .resource_consumers(d2_atlas.index() as usize)
+                .map(|index| graph.storage.passes[index].name)
+                .collect::<Vec<_>>(),
+            ["GS_Shadow_2D_Raster"]
+        );
+        assert_eq!(
+            graph
+                .storage
+                .resource_consumers(d2_alias_id.index() as usize)
+                .map(|index| graph.storage.passes[index].name)
+                .collect::<Vec<_>>(),
+            ["Shadow_Consumer"]
+        );
+
+        let cube_alias_id = outputs.shadow_cube.expect("cube alias missing");
+        assert_eq!(
+            graph.storage.resources[cube_alias_id.index() as usize].alias_of,
+            Some(cube_atlas.erase())
+        );
+        let cube_node_index = graph
+            .storage
+            .passes
+            .iter()
+            .position(|pass| pass.name == "GS_Shadow_Cube_Raster")
+            .expect("cube raster pass missing");
+        assert_eq!(graph.storage.pass_reads(cube_node_index).len(), 1 + 6 * 4);
+    }
+
+    #[test]
+    fn disabled_or_target_empty_paths_register_no_raster_pass() {
+        for has_projection in [false, true] {
+            let mut feature = GaussianShadowRasterFeature::new();
+            let mut storage = GraphStorage::new();
+            let arena = FrameArena::new();
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let atlas = graph.add_pass("Shadow_2D_Pass", |builder| {
+                let texture = builder.create_texture("Shadow_2D_Array", shadow_texture_desc(1));
+                (TestNode, texture)
+            });
+            let empty = GaussianShadowProjectionOutputs {
+                families: &[],
+                views: &[],
+                stats: GaussianShadowWorksetStats::default(),
+            };
+            let output = {
+                let config = frame_config();
+                let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
+                feature.add_to_graph(
+                    &mut ctx,
+                    has_projection.then_some(empty),
+                    ShadowOutput {
+                        shadow_2d: Some(atlas),
+                        shadow_cube: None,
+                    },
+                )
+            };
+            assert_eq!(output.shadow_2d, Some(atlas));
+            assert!(
+                graph
+                    .storage
+                    .passes
+                    .iter()
+                    .all(|pass| !pass.name.starts_with("GS_Shadow_"))
+            );
+            graph.add_pass("Shadow_Consumer", |builder| {
+                builder.read_texture(output.shadow_2d.expect("atlas missing"));
+                builder.mark_side_effect();
+                (TestNode, ())
+            });
+            graph.compile_topology();
+            assert_eq!(
+                graph
+                    .storage
+                    .execution_queue
+                    .iter()
+                    .map(|&index| graph.storage.passes[index].name)
+                    .collect::<Vec<_>>(),
+                ["Shadow_2D_Pass", "Shadow_Consumer"]
+            );
+        }
+
+        // Projection work without a matching mesh-owned target cannot create
+        // a detached atlas or accidentally root the upstream producer.
+        let mut feature = GaussianShadowRasterFeature::new();
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let buffers = add_projection_buffers(&mut graph, 1);
+        let view = test_projection_view(
+            buffers[0],
+            0,
+            GaussianShadowFamilyKey::Point(30),
+            0,
+            0,
+            true,
+        );
+        let views = graph.alloc_slice(&[view]);
+        let output = {
+            let config = frame_config();
+            let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
+            feature.add_to_graph(
+                &mut ctx,
+                Some(GaussianShadowProjectionOutputs {
+                    families: &[],
+                    views,
+                    stats: GaussianShadowWorksetStats::default(),
+                }),
+                ShadowOutput {
+                    shadow_2d: None,
+                    shadow_cube: None,
+                },
+            )
+        };
+        assert!(output.shadow_2d.is_none() && output.shadow_cube.is_none());
+        assert!(
+            graph
+                .storage
+                .passes
+                .iter()
+                .all(|pass| !pass.name.ends_with("_Raster"))
+        );
+        graph.compile_topology();
+        assert!(graph.storage.execution_queue.is_empty());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn production_pipeline_bind_group_and_six_layer_draw_validate_on_wgpu() {
+        use wgpu::util::DeviceExt;
+
+        use crate::settings::{RendererInitConfig, RendererSettings};
+        use crate::test_support::SharedTestContext;
+
+        let gpu = pollster::block_on(SharedTestContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let mut shaders = ShaderManager::new();
+        let mut pipelines = PipelineCache::new();
+        let mut d2 = GaussianShadowRasterResources::default();
+        let mut cube = GaussianShadowRasterResources::default();
+        let d2_pipeline =
+            d2.ensure_pipeline_with_interfaces(&gpu.device, &mut shaders, &mut pipelines);
+        let cube_pipeline =
+            cube.ensure_pipeline_with_interfaces(&gpu.device, &mut shaders, &mut pipelines);
+        assert_eq!(d2_pipeline, cube_pipeline);
+        assert_eq!(d2.layout().id(), cube.layout().id());
+
+        // One visible splat exercises vertex pulling and the fragment alpha
+        // cutoff/discard path. Packed half values encode two 0.1 axes and an
+        // opacity of 1.0.
+        let splat_words = [
+            0_u32,
+            0,
+            0x0000_2e66,
+            0x2e66_0000,
+            0.5_f32.to_bits(),
+            0,
+            0x3c00_0000,
+            0,
+        ];
+        let sort_words = [0_u32];
+        let surface_words = [0_u32, 0, 0.01_f32.to_bits(), 1];
+        let indirect_words = [4_u32, 1, 0, 0];
+        let storage = |label, words: &[u32]| {
+            gpu.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents: bytemuck::cast_slice(words),
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
+        };
+        let splats = storage("GS Shadow Test Splats", &splat_words);
+        let sort_indices = storage("GS Shadow Test Sort", &sort_words);
+        let surfaces = storage("GS Shadow Test Surface", &surface_words);
+        let indirect = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("GS Shadow Test Indirect"),
+                contents: bytemuck::cast_slice(&indirect_words),
+                usage: wgpu::BufferUsages::INDIRECT,
+            });
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("GS Shadow Actual Test BG"),
+            layout: d2.layout(),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: splats.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: sort_indices.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: surfaces.as_entire_binding(),
+                },
+            ],
+        });
+        let atlas = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("GS Shadow Actual Test Atlas"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("GS Shadow Actual Test Encoder"),
+            });
+        for layer in 0..6 {
+            let view = atlas.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("GS Shadow Actual Test Layer"),
+                format: Some(SHADOW_DEPTH_FORMAT),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("GS Shadow Actual Test Pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipelines.get_render_pipeline(cube_pipeline));
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw_indirect(&indirect, 0);
+        }
+        gpu.queue.submit(Some(encoder.finish()));
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("GS shadow test GPU poll failed");
+        if let Some(error) = pollster::block_on(error_scope.pop()) {
+            panic!("GS shadow production pipeline failed validation: {error}");
+        }
+    }
+}

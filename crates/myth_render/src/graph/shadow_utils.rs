@@ -13,7 +13,7 @@
 
 use glam::{Mat4, Vec3};
 
-use crate::core::view::RenderView;
+use crate::core::view::{RasterProjectionView, RenderView};
 use myth_scene::camera::{Frustum, RenderCamera};
 use myth_scene::light::{PointLight, ShadowConfig, SpotLight};
 
@@ -117,6 +117,24 @@ pub fn build_cascade_vp(
     shadow_map_size: u32,
     caster_extension: f32,
 ) -> Mat4 {
+    let (view, projection, _) = build_cascade_projection(
+        light_direction,
+        frustum_corners,
+        shadow_map_size,
+        caster_extension,
+    );
+    projection * view
+}
+
+/// Returns the exact view/projection pair and world-space eye used for a CSM
+/// cascade. Keeping this decomposition is required by Gaussian covariance
+/// projection in the shadow view.
+fn build_cascade_projection(
+    light_direction: Vec3,
+    frustum_corners: &[Vec3; 8],
+    shadow_map_size: u32,
+    caster_extension: f32,
+) -> (Mat4, Mat4, Vec3) {
     let safe_dir = if light_direction.length_squared() > 1e-6 {
         light_direction.normalize()
     } else {
@@ -159,14 +177,15 @@ pub fn build_cascade_vp(
     // Transform back to world space after snapping
     let center_world_space = temp_view.inverse().transform_point3(center_light_space);
 
-    let light_view = Mat4::look_at_rh(center_world_space - safe_dir, center_world_space, up);
+    let eye = center_world_space - safe_dir;
+    let light_view = Mat4::look_at_rh(eye, center_world_space, up);
 
     let z_far = radius + 50.0; // View frustum extends beyond the bounding sphere to catch casters outside the frustum
     let z_near = -radius - caster_extension; // Extend near plane towards the light to include casters between the camera and light
 
     let proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, z_near, z_far);
 
-    proj * light_view
+    (light_view, proj, eye)
 }
 
 // ============================================================================
@@ -176,6 +195,11 @@ pub fn build_cascade_vp(
 /// Builds a perspective VP matrix for a spot light shadow.
 #[must_use]
 pub fn build_spot_vp(position: Vec3, direction: Vec3, spot: &SpotLight) -> Mat4 {
+    let (view, projection) = build_spot_projection(position, direction, spot);
+    projection * view
+}
+
+fn build_spot_projection(position: Vec3, direction: Vec3, spot: &SpotLight) -> (Mat4, Mat4) {
     let safe_dir = if direction.length_squared() > 1e-6 {
         direction.normalize()
     } else {
@@ -190,7 +214,7 @@ pub fn build_spot_vp(position: Vec3, direction: Vec3, spot: &SpotLight) -> Mat4 
     let fov = (spot.outer_cone * 2.0).clamp(0.1, std::f32::consts::PI - 0.01);
     let far = spot.range.max(1.0);
     let proj = Mat4::perspective_rh(fov, 1.0, 0.1, far);
-    proj * view
+    (view, proj)
 }
 
 // ============================================================================
@@ -273,12 +297,13 @@ pub fn append_directional_views(
         prev_split = slice_far;
 
         let corners = compute_frustum_corners_world(camera, slice_near, slice_far);
-        let vp = build_cascade_vp(
+        let (view, projection, eye) = build_cascade_projection(
             light_direction,
             &corners,
             shadow_cfg.map_size,
             caster_extension,
         );
+        let vp = projection * view;
 
         // Build culling frustum from the cascade VP.
         // Uses standard-Z extraction since the ortho projection uses standard depth [0, 1].
@@ -286,16 +311,25 @@ pub fn append_directional_views(
         // direction are never culled — only the XY bounds and far plane limit the set.
         let frustum = Frustum::from_matrix_shadow_caster(vp);
 
-        views.push(RenderView::new_shadow(
-            light_id,
-            base_layer + c as u32,
-            light_buffer_index,
-            "DirectionalShadow",
-            vp,
-            frustum,
-            (shadow_cfg.map_size, shadow_cfg.map_size),
-            Some(splits[c]),
-        ));
+        views.push(
+            RenderView::new_shadow(
+                light_id,
+                base_layer + c as u32,
+                light_buffer_index,
+                "DirectionalShadow",
+                vp,
+                frustum,
+                (shadow_cfg.map_size, shadow_cfg.map_size),
+                Some(splits[c]),
+            )
+            .with_raster_projection(RasterProjectionView {
+                view,
+                projection,
+                eye,
+                viewport_size: (shadow_cfg.map_size, shadow_cfg.map_size),
+                standard_z: true,
+            }),
+        );
     }
 
     splits
@@ -312,7 +346,8 @@ pub fn build_spot_view(
     shadow_cfg: &ShadowConfig,
     base_layer: u32,
 ) -> RenderView {
-    let vp = build_spot_vp(position, direction, spot);
+    let (view, projection) = build_spot_projection(position, direction, spot);
+    let vp = projection * view;
     let frustum = Frustum::from_matrix_standard_z(vp);
 
     RenderView::new_shadow(
@@ -325,6 +360,13 @@ pub fn build_spot_view(
         (shadow_cfg.map_size, shadow_cfg.map_size),
         None,
     )
+    .with_raster_projection(RasterProjectionView {
+        view,
+        projection,
+        eye: position,
+        viewport_size: (shadow_cfg.map_size, shadow_cfg.map_size),
+        standard_z: true,
+    })
 }
 
 // ============================================================================
@@ -349,21 +391,26 @@ const CUBE_FACE_DIRS: [(Vec3, Vec3); 6] = [
 ///
 /// Each matrix corresponds to one cube map face (+X, −X, +Y, −Y, +Z, −Z)
 /// with a 90° FOV and aspect ratio 1.0. The near plane is fixed at 0.1
-/// and the far plane equals the light's `range`.
+/// and the projection far plane is `max(range, 0.11)`, preserving a finite
+/// depth interval for very short authored ranges.
 #[must_use]
 pub fn build_point_vps(position: Vec3, range: f32) -> [Mat4; CUBE_FACES as usize] {
+    build_point_projections(position, range).map(|(view, projection)| projection * view)
+}
+
+fn build_point_projections(position: Vec3, range: f32) -> [(Mat4, Mat4); CUBE_FACES as usize] {
     let near = 0.1f32;
     let far = range.max(near + 0.01);
     let mut proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, near, far);
 
     proj.y_axis.y *= -1.0; // Flip Y for cube maps to match texture coordinate conventions
 
-    let mut vps = [Mat4::IDENTITY; CUBE_FACES as usize];
+    let mut projections = [(Mat4::IDENTITY, Mat4::IDENTITY); CUBE_FACES as usize];
     for (i, (dir, up)) in CUBE_FACE_DIRS.iter().enumerate() {
         let view = Mat4::look_at_rh(position, position + *dir, *up);
-        vps[i] = proj * view;
+        projections[i] = (view, proj);
     }
-    vps
+    projections
 }
 
 /// Builds 6 [`RenderView`]s for a point light's omnidirectional shadow.
@@ -412,19 +459,140 @@ pub fn append_point_views(
     base_layer: u32,
     views: &mut Vec<RenderView>,
 ) {
-    let vps = build_point_vps(position, point.range);
+    let projections = build_point_projections(position, point.range);
     views.reserve(CUBE_FACES as usize);
-    for (face, vp) in vps.iter().enumerate() {
-        let frustum = Frustum::from_matrix_standard_z(*vp);
-        views.push(RenderView::new_shadow(
-            light_id,
-            base_layer + face as u32,
-            light_buffer_index,
-            "PointShadow",
-            *vp,
-            frustum,
-            (shadow_cfg.map_size, shadow_cfg.map_size),
-            None,
+    for (face, (view, projection)) in projections.into_iter().enumerate() {
+        let vp = projection * view;
+        let frustum = Frustum::from_matrix_standard_z(vp);
+        views.push(
+            RenderView::new_shadow(
+                light_id,
+                base_layer + face as u32,
+                light_buffer_index,
+                "PointShadow",
+                vp,
+                frustum,
+                (shadow_cfg.map_size, shadow_cfg.map_size),
+                None,
+            )
+            .with_raster_projection(RasterProjectionView {
+                view,
+                projection,
+                eye: position,
+                viewport_size: (shadow_cfg.map_size, shadow_cfg.map_size),
+                standard_z: true,
+            }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_view_builders_preserve_exact_projection_facts() {
+        let shadow = ShadowConfig {
+            map_size: 256,
+            ..ShadowConfig::default()
+        };
+        let spot = SpotLight {
+            range: 25.0,
+            inner_cone: 0.3,
+            outer_cone: 0.6,
+        };
+        let spot_eye = Vec3::new(3.0, 4.0, 5.0);
+        let spot_view = build_spot_view(
+            7,
+            0,
+            spot_eye,
+            Vec3::new(-0.2, -1.0, -0.3),
+            &spot,
+            &shadow,
+            0,
+        );
+        let spot_projection = spot_view
+            .raster_projection
+            .expect("engine-built spot shadow view must retain projection facts");
+        assert!(
+            spot_projection
+                .view_projection()
+                .abs_diff_eq(spot_view.view_projection, 1.0e-5)
+        );
+        assert!(spot_projection.eye.abs_diff_eq(spot_eye, 1.0e-6));
+        assert_eq!(spot_projection.viewport_size, (256, 256));
+        assert!(spot_projection.standard_z);
+
+        let point_eye = Vec3::new(-2.0, 1.0, 6.0);
+        let point_views =
+            build_point_views(9, 1, point_eye, &PointLight { range: 30.0 }, &shadow, 4);
+        assert_eq!(point_views.len(), CUBE_FACES as usize);
+        for view in point_views {
+            let projection = view
+                .raster_projection
+                .expect("engine-built point shadow view must retain projection facts");
+            assert!(
+                projection
+                    .view_projection()
+                    .abs_diff_eq(view.view_projection, 1.0e-5)
+            );
+            assert!(projection.eye.abs_diff_eq(point_eye, 1.0e-6));
+            assert!(projection.standard_z);
+        }
+
+        let corners = [
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, -2.0),
+            Vec3::new(-2.0, 2.0, -2.0),
+            Vec3::new(-4.0, -4.0, -10.0),
+            Vec3::new(4.0, -4.0, -10.0),
+            Vec3::new(4.0, 4.0, -10.0),
+            Vec3::new(-4.0, 4.0, -10.0),
+        ];
+        let (view, projection, eye) =
+            build_cascade_projection(Vec3::new(-0.4, -1.0, -0.2), &corners, 256, 50.0);
+        assert!((projection * view).abs_diff_eq(
+            build_cascade_vp(Vec3::new(-0.4, -1.0, -0.2), &corners, 256, 50.0),
+            1.0e-5,
         ));
+        assert!(eye.is_finite());
+    }
+
+    #[test]
+    fn point_shadow_projection_and_receiver_share_the_safe_far_contract() {
+        const NEAR: f32 = 0.1;
+        const MIN_DEPTH_SPAN: f32 = 0.01;
+        const SHADOW_RECEIVER_SOURCE: &str =
+            include_str!("../pipeline/shaders/modules/lighting/shadow.wgsl");
+
+        assert!(SHADOW_RECEIVER_SOURCE.contains("let near = 0.1;"));
+        assert!(SHADOW_RECEIVER_SOURCE.contains("let shadow_far = max(light_range, near + 0.01);"));
+        assert!(
+            SHADOW_RECEIVER_SOURCE.contains("if (planar_z >= light_range || planar_z <= EPSILON)")
+        );
+        assert!(SHADOW_RECEIVER_SOURCE.contains("planar_z * (shadow_far - near)"));
+
+        for range in [0.05_f32, 0.10, 0.105, 0.11, 25.0] {
+            let safe_far = range.max(NEAR + MIN_DEPTH_SPAN);
+            assert_eq!(safe_far.to_bits(), range.max(0.11).to_bits());
+            let (_, projection) = build_point_projections(Vec3::ZERO, range)[0];
+            let projected_near = projection.project_point3(Vec3::new(0.0, 0.0, -NEAR)).z;
+            let projected_far = projection.project_point3(Vec3::new(0.0, 0.0, -safe_far)).z;
+            assert!(projected_near.is_finite());
+            assert!(projected_far.is_finite());
+            assert!(projected_near.abs() <= 1.0e-5, "range={range}");
+            assert!((projected_far - 1.0).abs() <= 1.0e-5, "range={range}");
+
+            let planar_z = range * 0.5;
+            let receiver_depth = (safe_far * (planar_z - NEAR)) / (planar_z * (safe_far - NEAR));
+            let projected_depth = projection.project_point3(Vec3::new(0.0, 0.0, -planar_z)).z;
+            assert!(receiver_depth.is_finite(), "range={range}");
+            assert!(projected_depth.is_finite(), "range={range}");
+            assert!(
+                (receiver_depth - projected_depth).abs() <= 1.0e-5,
+                "range={range}, receiver={receiver_depth}, projection={projected_depth}"
+            );
+        }
     }
 }

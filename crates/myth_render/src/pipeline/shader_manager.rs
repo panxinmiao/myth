@@ -88,6 +88,76 @@ fn shader_loader(name: &str) -> Result<Option<String>, Error> {
     Ok(None)
 }
 
+#[cfg(test)]
+mod embedded_shader_tests {
+    use std::collections::BTreeSet;
+
+    use super::ShaderAssets;
+
+    const GAUSSIAN_TEMPLATE_ROOTS: &[&str] = &[
+        "entry/utility/3dgs/gaussian_preprocess",
+        "entry/utility/3dgs/gaussian_preprocess_sh4_constants",
+        "entry/utility/3dgs/gaussian_preprocess_sh4_evaluation",
+        "entry/utility/3dgs/gs_radix_sort",
+        "entry/utility/3dgs/gaussian_render",
+        "entry/utility/3dgs/gaussian_surface",
+        "entry/utility/3dgs/gaussian_native_deferred",
+        "entry/utility/3dgs/gaussian_resolve",
+        "entry/utility/3dgs/gaussian_shadow",
+        "entry/utility/3dgs/gaussian_pick",
+        "entry/utility/3dgs/gs_composite",
+    ];
+
+    fn literal_includes(source: &str) -> Vec<String> {
+        source
+            .lines()
+            .filter_map(|line| {
+                let (_, after_include) = line.split_once("include")?;
+                let quote = match (after_include.find('\''), after_include.find('"')) {
+                    (Some(single), Some(double)) if single < double => ('\'', single),
+                    (Some(_), Some(double)) => ('"', double),
+                    (Some(single), None) => ('\'', single),
+                    (None, Some(double)) => ('"', double),
+                    (None, None) => return None,
+                };
+                let quoted = &after_include[quote.1 + 1..];
+                let end = quoted.find(quote.0)?;
+                Some(quoted[..end].to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gaussian_template_family_and_literal_include_closure_are_available() {
+        let mut pending = GAUSSIAN_TEMPLATE_ROOTS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        let mut visited = BTreeSet::new();
+
+        while let Some(name) = pending.pop() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+
+            let filename = format!("{name}.wgsl");
+            let asset = ShaderAssets::get(&filename)
+                .unwrap_or_else(|| panic!("embedded shader template is missing: {filename}"));
+            let source = std::str::from_utf8(asset.data.as_ref()).unwrap_or_else(|error| {
+                panic!("shader template is not UTF-8: {filename}: {error}")
+            });
+            pending.extend(literal_includes(source));
+        }
+
+        for root in GAUSSIAN_TEMPLATE_ROOTS {
+            assert!(
+                visited.contains(*root),
+                "Gaussian template root was not checked: {root}"
+            );
+        }
+    }
+}
+
 fn next_location(allocator: &LocationAllocator) -> u32 {
     allocator.next()
 }

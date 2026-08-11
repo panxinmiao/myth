@@ -26,7 +26,7 @@ use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::gpu::Tracked;
-use crate::core::{RenderView, ResourceManager};
+use crate::core::{RasterProjectionView, RenderView, ResourceManager};
 use crate::pipeline::RenderPipelineId;
 use crate::renderer::FrameTime;
 use crate::settings::{ClusteredShadingMode, GpuDrivenMode, RenderPath};
@@ -1389,6 +1389,10 @@ pub struct ShadowLightInstance {
     pub texture_layer_index: u32,
     pub light_buffer_index: usize,
     pub light_view_projection: Mat4,
+    /// Exact decomposed shadow projection. Engine-generated shadow views
+    /// always provide this; `None` is retained only for compatibility with
+    /// externally constructed combined-VP views.
+    pub raster_projection: Option<RasterProjectionView>,
     /// Exact CPU culling volume captured from the active RenderView. GPU
     /// Shadow culling consumes the same six planes as the CpuDirect oracle.
     pub frustum: Frustum,
@@ -1705,14 +1709,11 @@ impl RenderLists {
         self.frame_sources.get(source.index()).copied()
     }
 
-    /// Remove hidden relighting-proxy casters when Gaussian extraction did
-    /// not produce a renderable snapshot. Main-visible proxies remain
-    /// ordinary mesh casters.
+    /// Remove hidden relighting-proxy casters when the proxy branch cannot
+    /// run, either because no Gaussian snapshot exists or native lighting owns
+    /// the layer. Main-visible proxies remain ordinary mesh casters.
     #[cfg(feature = "3dgs")]
-    pub(crate) fn prune_hidden_relighting_shadows_without_gaussian(
-        &mut self,
-        extracted_scene: &ExtractedScene,
-    ) {
+    pub(crate) fn prune_hidden_relighting_shadows(&mut self, extracted_scene: &ExtractedScene) {
         let frame_sources = &self.frame_sources;
         for queue in self.shadow_queues.values_mut() {
             queue.retain(|intent| {

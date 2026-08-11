@@ -63,6 +63,8 @@ use crate::graph::core::GraphStorage;
 use crate::graph::core::RdgDetailPhase;
 #[cfg(feature = "3dgs")]
 use crate::graph::core::gaussian::GaussianFrameResolver;
+#[cfg(feature = "3dgs")]
+use crate::graph::core::graph::FrameOwnerResolver;
 use crate::graph::core::graph::{
     FrameConfig, PersistentBufferGraphMaterializationFailure, PersistentBufferUploadPreparer,
 };
@@ -96,13 +98,11 @@ use crate::graph::gpu_scene_submission::{
     GpuSceneSubmissionTarget, finalize_gpu_scene_multi_bin_family,
 };
 #[cfg(feature = "3dgs")]
-use crate::graph::passes::GaussianSplattingFeature;
-#[cfg(feature = "3dgs")]
 use crate::graph::passes::gaussian_relighting::add_gaussian_relighting_to_graph;
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::gaussian_splatting::{
-    GaussianPresentationSubmission, GaussianRelightingCompositeInput, GaussianWorksetSubmission,
-    MgsTargetCommit,
+    GaussianNativeLightingInput, GaussianPresentationSubmission, GaussianRelightingCompositeInput,
+    GaussianWorksetSubmission, MgsTargetCommit,
 };
 use crate::graph::passes::gpu_scene::{
     GPU_SCENE_CULL_WORKGROUP_SIZE, GPU_SCENE_INDEXED_ARGUMENT_SIZE,
@@ -120,6 +120,8 @@ use crate::graph::passes::{
     SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature, SsrFeature, SsssFeature,
     TaaFeature, ToneMappingFeature, TransmissionCopyFeature, TransparentFeature,
 };
+#[cfg(feature = "3dgs")]
+use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
 use crate::pipeline::{PipelineCache, ShaderCompilationOptions, ShaderManager, ShaderSource};
 use crate::renderer::FrameTime;
 use crate::settings::{GpuDrivenMode, RendererSettings};
@@ -217,6 +219,8 @@ pub struct ComposerContext<'a> {
     #[cfg(feature = "3dgs")]
     // Gaussian Splatting
     pub gaussian_splatting_pass: &'a mut GaussianSplattingFeature,
+    #[cfg(feature = "3dgs")]
+    pub gaussian_shadow_raster_pass: &'a mut GaussianShadowRasterFeature,
 
     // Debug view (compile-time gated)
     #[cfg(feature = "debug_view")]
@@ -1640,6 +1644,19 @@ impl<'a> FrameComposer<'a> {
             )
         });
 
+        // Shadow classification is pure CPU work. Capture it once before
+        // Gaussian planning so native Gaussian caster families can consume
+        // the exact same per-layer view identities and projection facts as
+        // the mesh shadow graph. The snapshot remains arena-owned and is
+        // handed to the ordinary ShadowFeature later without reclassification.
+        let shadow_snapshot = self.ctx.extracted_scene.has_shadow_casters().then(|| {
+            self.ctx.shadow_pass.extract(
+                self.ctx.render_lists,
+                self.ctx.extracted_scene,
+                self.ctx.frame_arena,
+            )
+        });
+
         #[cfg(feature = "3dgs")]
         let gaussian_workset_commit = self.ctx.gaussian_splatting_pass.workset_commit_handle();
         #[cfg(feature = "3dgs")]
@@ -1693,6 +1710,7 @@ impl<'a> FrameComposer<'a> {
                 &attempt.view(),
                 self.ctx.resource_manager.frame_index(),
                 gaussian_pick_sample.as_ref(),
+                shadow_snapshot,
             );
             if let Some(extract) = extract {
                 let has_gpu_work = extract.has_gpu_work();
@@ -1721,18 +1739,39 @@ impl<'a> FrameComposer<'a> {
             None
         };
         #[cfg(feature = "3dgs")]
+        let gaussian_residency_ready = gaussian_snapshot.map(|snapshot| {
+            GaussianSplattingFeature::add_frame_residency_to_graph(&mut graph_ctx, snapshot)
+        });
+        #[cfg(feature = "3dgs")]
+        let gaussian_shadow_projection =
+            gaussian_snapshot
+                .zip(gaussian_residency_ready)
+                .and_then(|(snapshot, ready)| {
+                    self.ctx
+                        .gaussian_splatting_pass
+                        .add_shadow_projection_to_graph(&mut graph_ctx, snapshot, ready)
+                });
+        #[cfg(feature = "3dgs")]
         let gaussian_has_worksets = gaussian_snapshot
             .is_some_and(super::passes::gaussian_splatting::GaussianSnapshot::has_worksets);
         #[cfg(feature = "3dgs")]
-        if !gaussian_has_worksets {
+        // Native deferred owns one globally sorted Gaussian accumulation. If
+        // any visible instance opts in, the complete view uses that path and
+        // radiance-only peers contribute material-ID-zero foreground barriers;
+        // the legacy proxy branch must therefore be disabled for the view.
+        let gaussian_native_lighting =
+            gaussian_snapshot.is_some_and(|snapshot| snapshot.has_native_surface());
+        #[cfg(feature = "3dgs")]
+        if !gaussian_has_worksets || gaussian_native_lighting {
             self.ctx
                 .render_lists
-                .prune_hidden_relighting_shadows_without_gaussian(self.ctx.extracted_scene);
+                .prune_hidden_relighting_shadows(self.ctx.extracted_scene);
         }
         #[cfg(feature = "3dgs")]
         let gaussian_relighting_settings = self.ctx.scene.gaussian_relighting_settings();
         #[cfg(feature = "3dgs")]
         let gaussian_relighting_enabled = gaussian_has_worksets
+            && !gaussian_native_lighting
             && gaussian_relighting_settings.is_active()
             && !self.ctx.render_lists.relighting_proxies.is_empty();
 
@@ -2400,12 +2439,7 @@ impl<'a> FrameComposer<'a> {
             let ssgi_pmrem = env_dependency_pmrem;
 
             let mut diagnostic_shadow_submissions = None;
-            let shadow_output = if self.ctx.extracted_scene.has_shadow_casters() {
-                let snapshot = self.ctx.shadow_pass.extract(
-                    self.ctx.render_lists,
-                    self.ctx.extracted_scene,
-                    self.ctx.frame_arena,
-                );
+            let shadow_output = if let Some(snapshot) = shadow_snapshot {
                 let shadow_submissions = if selected_families
                     .intersects(GpuDrivenFamilyMask::SHADOW_2D | GpuDrivenFamilyMask::SHADOW_CUBE)
                 {
@@ -2465,6 +2499,14 @@ impl<'a> FrameComposer<'a> {
                     shadow_cube: None,
                 }
             };
+            #[cfg(feature = "3dgs")]
+            let shadow_output = graph_ctx.with_group("Gaussian_Shadow_Raster", |c| {
+                self.ctx.gaussian_shadow_raster_pass.add_to_graph(
+                    c,
+                    gaussian_shadow_projection,
+                    shadow_output,
+                )
+            });
 
             // ── 2d. Wire Scene Rendering Passes (explicit data-flow) ──────
             //
@@ -2819,14 +2861,28 @@ impl<'a> FrameComposer<'a> {
                                         gaussian_relighting_settings.background(),
                                     )
                                 });
-                                active_color = self.ctx.gaussian_splatting_pass.add_to_graph(
-                                    c,
-                                    snapshot,
-                                    active_color,
-                                    opaque_out.active_depth,
-                                    scene_depth,
-                                    relighting,
-                                );
+                                let gaussian_outputs =
+                                    self.ctx.gaussian_splatting_pass.add_to_graph(
+                                        c,
+                                        snapshot,
+                                        gaussian_residency_ready.expect(
+                                            "staged Gaussian snapshot missing residency producer",
+                                        ),
+                                        active_color,
+                                        opaque_out.active_depth,
+                                        scene_depth,
+                                        relighting,
+                                        GaussianNativeLightingInput::new(
+                                            shadow_output.shadow_2d,
+                                            shadow_output.shadow_cube,
+                                            env_dependency_pmrem,
+                                            scene_lighting,
+                                        ),
+                                    );
+                                active_color = gaussian_outputs.color;
+                                // Retain the typed surface outputs for debug
+                                // and future native shadow-caster consumers.
+                                let _native_surface = gaussian_outputs.native_surface;
                             });
                         }
 
@@ -3582,6 +3638,8 @@ impl<'a> FrameComposer<'a> {
 
             {
                 let finalized_global_state_key = graph.finalized_global_state_key();
+                #[cfg(feature = "3dgs")]
+                let frame_owner_attempt = graph.storage.resource_attempt();
                 let mut prepare_ctx = PrepareContext {
                     views: ViewResolver {
                         resource_attempt: graph.storage.resource_attempt(),
@@ -3626,6 +3684,11 @@ impl<'a> FrameComposer<'a> {
                     #[cfg(feature = "3dgs")]
                     gaussian_frames: GaussianFrameResolver::new(
                         &graph.storage.gaussian_frame_batches,
+                    ),
+                    #[cfg(feature = "3dgs")]
+                    frame_owners: FrameOwnerResolver::new(
+                        frame_owner_attempt,
+                        &graph.storage.frame_drop_owners,
                     ),
                     global_states: GlobalStateResolver::new(
                         &self.ctx.resource_manager.bind_groups,

@@ -229,6 +229,7 @@ winit = { workspace = true }
 criterion = { workspace = true, features = ["html_reports"] }
 tokio = { workspace = true, features = ["fs", "rt-multi-thread", "macros"] }
 wgpu = { workspace = true }
+zip = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = { workspace = true }
@@ -306,6 +307,10 @@ required-features = ["3dgs-sog", "gltf"]
 [[example]]
 name = "gaussian_recomposition"
 required-features = ["3dgs"]
+
+[[example]]
+name = "gaussian_lighting"
+required-features = ["winit", "http", "3dgs"]
 
 [features]
 default = ["winit", "gltf", "http", "advanced_noise"]

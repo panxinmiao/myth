@@ -786,6 +786,14 @@ pub(crate) struct FrameOwnerResolver<'a> {
 
 #[cfg(feature = "3dgs")]
 impl<'a> FrameOwnerResolver<'a> {
+    #[inline]
+    pub(crate) const fn new(
+        attempt: GraphAttemptId,
+        owners: &'a [Box<dyn Any + Send + Sync>],
+    ) -> Self {
+        Self { attempt, owners }
+    }
+
     #[track_caller]
     pub(crate) fn resolve<T>(&self, id: FrameOwnerId<T>) -> &'a T
     where
@@ -837,7 +845,7 @@ pub struct GraphStorage {
     ///
     /// The boxes keep their payload addresses stable if this retained outer
     /// vector grows. Every payload is released at the graph attempt boundary.
-    frame_drop_owners: Vec<Box<dyn Any + Send + Sync>>,
+    pub(crate) frame_drop_owners: Vec<Box<dyn Any + Send + Sync>>,
     /// All pass records for the current frame.
     pub passes: Vec<PassRecord>,
     /// All resource records for the current frame.

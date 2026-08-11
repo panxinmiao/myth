@@ -283,7 +283,7 @@ fn fs_main(
         return pack_fragment_output(vec4<f32>(vec3<f32>(metalness_factor), 1.0));
     $$ endif
 
-    evaluate_punctual_lights(geometry, material, &reflected_light, varyings.position);
+    evaluate_punctual_lights(geometry, material, &reflected_light, varyings.position, true);
 
     // Indirect Diffuse Light
     let ambient_color = u_environment.ambient_light.rgb;
@@ -298,13 +298,9 @@ fn fs_main(
 
     $$ if USE_IBL is defined
 
-        let s = sin(u_environment.env_map_rotation);
-        let c = cos(u_environment.env_map_rotation);
-
-        let ibl_rotated_view = vec3<f32>(
-            view.x * c - view.z * s,
-            view.y,
-            view.x * s + view.z * c
+        let ibl_rotated_view = rotate_ibl_direction_y(
+            view,
+            u_environment.env_map_rotation,
         );
 
         $$ if USE_ANISOTROPY is defined
@@ -318,10 +314,9 @@ fn fs_main(
             clearcoat_ibl_radiance += getIBLRadiance( ibl_rotated_view, clearcoat_normal, material.clearcoat_roughness );
         $$ endif
 
-        let ibl_rotated_normal = vec3<f32>(
-            normal.x * c - normal.z * s,
-            normal.y,
-            normal.x * s + normal.z * c
+        let ibl_rotated_normal = rotate_ibl_direction_y(
+            normal,
+            u_environment.env_map_rotation,
         );
         let ibl_irradiance = getIBLIrradiance( ibl_rotated_normal );
         RE_IndirectSpecular(ibl_radiance, ibl_irradiance, clearcoat_ibl_radiance, geometry, material, &reflected_light);

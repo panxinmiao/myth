@@ -172,8 +172,9 @@ pub struct GaussianSH4Coefficients {
     pub data: [u32; SH4_EXPANDED_SH_TAIL_WORDS],
 }
 
-/// Intermediate 2D screen-space splat produced by the preprocessing
-/// compute shader.  Consumed by the rendering vertex shader.
+/// Intermediate projected-workset splat produced by the preprocessing compute
+/// shader and consumed by the corresponding main-view or shadow-view raster
+/// pass.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Splat2D {
@@ -183,7 +184,8 @@ pub struct Splat2D {
     pub v0: u32,
     /// Scaled eigenvector 1 (2 × f16 packed).
     pub v1: u32,
-    /// Reverse-Z NDC depth at the splat centre.
+    /// Projected-workset NDC depth at the splat centre: reverse-Z for a main
+    /// camera workset and standard-Z for a shadow workset.
     pub depth: f32,
     /// RGBA colour channels 0–1 (2 × f16 packed).
     pub color_rg: u32,
@@ -192,6 +194,32 @@ pub struct Splat2D {
 
     /// Padding to match the 32-byte GPU storage layout.
     pub padding: u32,
+}
+
+/// Native-or-shadow attributes associated with one projected [`Splat2D`].
+///
+/// This fixed 16-byte sidecar exists only when a projected workset needs
+/// native-surface data or shadow-caster coverage. Keeping it separate preserves
+/// `Splat2D::_pad` as the stable visual-picking token and leaves the default
+/// radiance-only main-view path unchanged.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GaussianSurfaceAttributes {
+    /// Octahedral world-space normal packed with `pack2x16snorm`.
+    pub normal_oct: u32,
+    /// Renderer-assigned frame-local index into the native material table.
+    pub material_id: u32,
+    /// Representative-surface alpha cutoff.
+    pub alpha_cutoff: f32,
+    /// Bit zero marks a valid representative-surface or shadow-coverage record.
+    pub flags: u32,
+}
+
+impl GaussianSurfaceAttributes {
+    /// Record participates in representative-surface depth or shadow coverage.
+    pub const VALID: u32 = 1 << 0;
+    /// Record carries a native-lighting normal and material-table index.
+    pub const NATIVE_SHADE: u32 = 1 << 1;
 }
 
 // ─── High-Level Asset ──────────────────────────────────────────────────────

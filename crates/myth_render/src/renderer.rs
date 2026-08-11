@@ -25,8 +25,6 @@ use crate::graph::gpu_scene_capacity::GpuSceneCapacityLedger;
 use crate::graph::gpu_scene_submission::GpuSceneRenderFeature;
 #[cfg(feature = "debug_view")]
 use crate::graph::passes::DebugViewFeature;
-#[cfg(feature = "3dgs")]
-use crate::graph::passes::GaussianSplattingFeature;
 use crate::graph::passes::gpu_scene::GpuSceneCullFeature;
 use crate::graph::passes::{
     AtmosphereFeature, BloomFeature, CasFeature, ClusteredLightingFeature, EnvironmentCacheFeature,
@@ -35,6 +33,8 @@ use crate::graph::passes::{
     SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature, SsrFeature, SsssFeature,
     TaaFeature, ToneMappingFeature, TransmissionCopyFeature, TransparentFeature,
 };
+#[cfg(feature = "3dgs")]
+use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
 use crate::graph::render_world::RenderWorldFullRebuildReason;
 use myth_assets::AssetServer;
 use myth_core::Result;
@@ -242,6 +242,8 @@ struct RendererState {
     #[cfg(feature = "3dgs")]
     // Gaussian Splatting
     pub(crate) gaussian_splatting_pass: GaussianSplattingFeature,
+    #[cfg(feature = "3dgs")]
+    pub(crate) gaussian_shadow_raster_pass: GaussianShadowRasterFeature,
 
     // Debug view (compile-time gated)
     #[cfg(feature = "debug_view")]
@@ -386,6 +388,8 @@ impl Renderer {
             self.settings.gaussian_workset,
             self.settings.gaussian_lod,
         );
+        #[cfg(feature = "3dgs")]
+        let gaussian_shadow_raster_pass = GaussianShadowRasterFeature::new();
 
         self.context = Some(RendererState {
             wgpu_ctx,
@@ -443,6 +447,8 @@ impl Renderer {
 
             #[cfg(feature = "3dgs")]
             gaussian_splatting_pass,
+            #[cfg(feature = "3dgs")]
+            gaussian_shadow_raster_pass,
 
             #[cfg(feature = "debug_view")]
             debug_view_pass: DebugViewFeature::new(),
@@ -765,6 +771,8 @@ impl Renderer {
 
             #[cfg(feature = "3dgs")]
             gaussian_splatting_pass: &mut state.gaussian_splatting_pass,
+            #[cfg(feature = "3dgs")]
+            gaussian_shadow_raster_pass: &mut state.gaussian_shadow_raster_pass,
 
             #[cfg(feature = "debug_view")]
             debug_view_pass: &mut state.debug_view_pass,
@@ -1247,6 +1255,47 @@ impl Renderer {
         self.context
             .as_ref()
             .and_then(|state| state.rdg_diagnostics.latest())
+    }
+
+    /// Returns the pass names from the latest compiled RDG execution queue.
+    ///
+    /// This benchmark-only diagnostic exposes the demand-pruned queue rather
+    /// than every pass that was declared while building the graph. It is
+    /// intended for deterministic probes which must prove that a feature's
+    /// production passes were live without enabling the interactive RDG
+    /// inspector. The returned names remain valid for the lifetime of the
+    /// process because pass labels are static strings.
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub fn latest_rdg_execution_pass_names(&self) -> Option<Vec<&'static str>> {
+        self.context.as_ref().map(|state| {
+            state
+                .graph_storage
+                .execution_queue
+                .iter()
+                .map(|&pass_index| state.graph_storage.passes[pass_index].name)
+                .collect()
+        })
+    }
+
+    /// Returns every logical resource label declared by the latest RDG graph.
+    ///
+    /// This benchmark-only snapshot complements
+    /// [`Self::latest_rdg_execution_pass_names`]. Deterministic probes use it
+    /// to prove that a disabled feature did not even declare its transient
+    /// resources, which a pass-only topology check cannot establish. Labels
+    /// are static and the returned order is the graph's declaration order.
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub fn latest_rdg_resource_names(&self) -> Option<Vec<&'static str>> {
+        self.context.as_ref().map(|state| {
+            state
+                .graph_storage
+                .resources
+                .iter()
+                .map(|resource| resource.name)
+                .collect()
+        })
     }
 
     /// Returns the latest asynchronously completed RDG GPU timestamp sample.
@@ -2306,6 +2355,40 @@ mod tests {
     }
 
     #[cfg(feature = "3dgs")]
+    fn two_page_unbatchable_gaussian_asset() -> GaussianAsset {
+        let make_page = |page_index: u32, point_offset: u64, x: f32| {
+            let splat = GaussianPackedV1Splat::try_from_components(
+                [x, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [1.0; 3],
+                1.0,
+            )
+            .unwrap();
+            // Distinct table owners deliberately keep the two CPU pages out
+            // of the indexed PackedV1 batching fast path.
+            let table = std::sync::Arc::new(GaussianShTable::new(0, vec![0; 2]).unwrap());
+            let encoding = GaussianPageEncoding::MythPackedV1(
+                GaussianPackedV1Page::new(vec![splat], table, None).unwrap(),
+            );
+            GaussianPage::new(
+                GaussianPageId::new(page_index),
+                point_offset,
+                Vec3::splat(-1.0),
+                Vec3::splat(1.0),
+                0,
+                encoding,
+            )
+            .unwrap()
+        };
+        GaussianAsset::new(
+            vec![make_page(0, 0, -0.25), make_page(1, 1, 0.25)],
+            GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+            GaussianAssetSettings::default(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "3dgs")]
     fn tiny_codebook_q16_gaussian_asset() -> GaussianAsset {
         let tables = std::sync::Arc::new(
             GaussianCodebookQ16Tables::new(
@@ -3113,6 +3196,7 @@ mod tests {
             &attempt.view(),
             0,
             None,
+            None,
         );
 
         let extract = extract.expect("the visible loaded cloud must be extracted");
@@ -3150,12 +3234,13 @@ mod tests {
 
     #[cfg(feature = "3dgs")]
     #[test]
-    fn gaussian_relighting_is_a_live_graph_branch_only_while_enabled() {
+    fn gaussian_mixed_native_and_radiance_view_globally_replaces_proxy_branch() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
         let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
         let mut scene = Scene::new();
-        scene.add_gaussian_asset("relighting-contract", cloud);
+        let cloud_node = scene.add_gaussian_asset("relighting-contract", cloud);
+        let radiance_only_node = scene.add_gaussian_asset("radiance-only-peer", cloud);
         let proxy = scene.spawn_box(
             1.0,
             1.0,
@@ -3164,6 +3249,35 @@ mod tests {
             &assets,
         );
         assert!(scene.set_gaussian_relighting_proxy(proxy, Some(GaussianRelightingProxy::new()),));
+        let mut directional = Light::new_directional(Vec3::ONE, 1.0);
+        directional.cast_shadows = true;
+        if let Some(shadow) = directional.shadow.as_mut() {
+            shadow.map_size = 64;
+            shadow.cascade_count = 1;
+        }
+        let directional = scene.add_light(directional);
+        scene
+            .edit_node(directional)
+            .set_position(-2.0, 3.0, -2.0)
+            .look_at(Vec3::ZERO);
+        let mut point = Light::new_point(Vec3::new(0.7, 0.8, 1.0), 0.5, 8.0);
+        point.cast_shadows = true;
+        if let Some(shadow) = point.shadow.as_mut() {
+            shadow.map_size = 32;
+        }
+        let point = scene.add_light(point);
+        scene.edit_node(point).set_position(2.0, 2.0, 2.0);
+        let spot = scene.add_light(Light::new_spot(
+            Vec3::new(1.0, 0.7, 0.5),
+            0.4,
+            8.0,
+            0.35,
+            0.7,
+        ));
+        scene
+            .edit_node(spot)
+            .set_position(-2.0, 2.0, 2.0)
+            .look_at(Vec3::ZERO);
         let camera = make_camera();
 
         render_frame(&mut renderer, &mut scene, camera, &assets, 0);
@@ -3176,10 +3290,33 @@ mod tests {
         let state = renderer.context.as_ref().expect("renderer state missing");
         assert!(execution_contains_pass(state, "GS_Relighting_Proxy"));
 
-        scene.edit_gaussian_relighting_settings(|settings| settings.set_blend(0.0).unwrap());
+        assert!(scene.set_gaussian_native_surface(
+            cloud_node,
+            myth_scene::GaussianNativeSurfaceSettings::max_density_plane(),
+        ));
+        assert!(
+            !scene
+                .gaussian_native_surface(radiance_only_node)
+                .unwrap()
+                .is_enabled(),
+            "the gate must be exercised by a mixed native/radiance-only frame"
+        );
         render_frame(&mut renderer, &mut scene, camera, &assets, 2);
         let state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(execution_contains_pass(state, "GS_NativeDeferred"));
         assert!(!graph_contains_pass(state, "GS_Relighting_Proxy"));
+        assert!(execution_contains_pass(state, "Shadow_2D_Pass"));
+        assert!(execution_contains_pass(state, "Shadow_Cube_Pass"));
+
+        assert!(scene.set_gaussian_native_surface(
+            cloud_node,
+            myth_scene::GaussianNativeSurfaceSettings::DISABLED,
+        ));
+        scene.edit_gaussian_relighting_settings(|settings| settings.set_blend(0.0).unwrap());
+        render_frame(&mut renderer, &mut scene, camera, &assets, 3);
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(!graph_contains_pass(state, "GS_Relighting_Proxy"));
+        assert!(!graph_contains_pass(state, "GS_NativeDeferred"));
         assert!(execution_contains_pass(state, "GS_Composite"));
     }
 
@@ -3324,6 +3461,226 @@ mod tests {
                 .static_cache_is_initialized(),
             "residency eviction must not discard cross-cloud static pipelines"
         );
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_main_and_shadow_views_request_one_physical_page_in_production_prepare() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
+        let mut scene = Scene::new();
+        let cloud_node = scene.add_gaussian_asset("shared-shadow-residency", cloud);
+        let cap_dropped_peer = scene.add_gaussian_asset("shadow-outside-main-cap", cloud);
+        assert!(scene.set_gaussian_cast_shadows(cloud_node, true));
+        assert!(scene.set_gaussian_cast_shadows(cap_dropped_peer, true));
+        let mut settings = renderer.settings().clone();
+        settings.gaussian_workset.max_active_splats = 1;
+        renderer.update_settings(settings);
+
+        let mut directional = Light::new_directional(Vec3::ONE, 1.0);
+        directional.cast_shadows = true;
+        if let Some(shadow) = directional.shadow.as_mut() {
+            shadow.map_size = 64;
+            shadow.cascade_count = 2;
+        }
+        let directional = scene.add_light(directional);
+        scene
+            .edit_node(directional)
+            .set_position(-2.0, 3.0, -2.0)
+            .look_at(Vec3::ZERO);
+
+        let mut point = Light::new_point(Vec3::ONE, 1.0, 20.0);
+        point.cast_shadows = true;
+        if let Some(shadow) = point.shadow.as_mut() {
+            shadow.map_size = 32;
+        }
+        let point = scene.add_light(point);
+        scene.edit_node(point).set_position(2.0, 2.0, 2.0);
+
+        let camera = make_camera();
+        renderer
+            .context
+            .as_mut()
+            .expect("renderer state missing")
+            .gaussian_splatting_pass
+            .force_shadow_projection_live_for_test(true);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("cold rooted Gaussian shadow projection GPU work failed");
+        let cold_residency = renderer.gaussian_residency_stats().unwrap();
+        let cold_workset = renderer.gaussian_workset_stats().unwrap();
+        assert_eq!(cold_residency.requested_units(), 1);
+        assert_eq!(cold_residency.uploaded_units(), 1);
+        assert_eq!(cold_workset.candidate_splats(), 2);
+        assert_eq!(cold_workset.selected_splats(), 1);
+        let cold_state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(graph_contains_pass(cold_state, "GS_Shadow_Projection"));
+        assert!(
+            execution_contains_pass(cold_state, "GS_Shadow_Projection"),
+            "cold static closure must upload and execute projection in one rooted frame"
+        );
+        assert!(
+            cold_state
+                .gaussian_splatting_pass
+                .shadow_projection_prepared_dispatches_for_test()
+                > 0,
+            "the cold-frame upload must be visible to production shadow prepare"
+        );
+        assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+        renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("rooted Gaussian shadow projection GPU work failed");
+        let warm_residency = renderer.gaussian_residency_stats().unwrap();
+        let warm_workset = renderer.gaussian_workset_stats().unwrap();
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        let shadow_view_buffers = state
+            .graph_storage
+            .resources
+            .iter()
+            .filter(|resource| resource.name == "GS_Shadow_Splats")
+            .count();
+        assert!(
+            shadow_view_buffers >= 2,
+            "the production graph must reference the page from multiple shadow views"
+        );
+        assert!(graph_contains_pass(state, "GS_Shadow_Projection"));
+        assert!(
+            execution_contains_pass(state, "GS_Shadow_Projection"),
+            "the test seam must exercise production shadow prepare and execute"
+        );
+        assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
+        assert_eq!(
+            warm_residency.requested_units(),
+            1,
+            "main and every shadow view must collapse to one physical residency request"
+        );
+        assert_eq!(warm_residency.uploaded_units(), 0);
+        assert_eq!(warm_residency.cache_miss_units(), 0);
+        assert_eq!(
+            (
+                warm_workset.workset_count(),
+                warm_workset.candidate_splats(),
+                warm_workset.selected_splats(),
+            ),
+            (
+                cold_workset.workset_count(),
+                cold_workset.candidate_splats(),
+                cold_workset.selected_splats(),
+            ),
+            "shadow projection must not enter main-camera workset telemetry"
+        );
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_shadow_projection_waits_for_the_complete_cold_page_closure() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let cloud = assets
+            .gaussian_assets
+            .add(two_page_unbatchable_gaussian_asset());
+        let mut scene = Scene::new();
+        let cloud_node = scene.add_gaussian_asset("atomic-shadow-closure", cloud);
+        assert!(scene.set_gaussian_cast_shadows(cloud_node, true));
+
+        let mut settings = renderer.settings().clone();
+        settings.gaussian_workset.max_active_splats = 2;
+        // The residency domain permits one oversized unit to make progress,
+        // but must defer the second unit after spending this attempt's budget.
+        settings.gaussian_residency.upload_budget_bytes_per_frame = 1;
+        renderer.update_settings(settings);
+
+        let mut point = Light::new_point(Vec3::ONE, 1.0, 20.0);
+        point.cast_shadows = true;
+        if let Some(shadow) = point.shadow.as_mut() {
+            shadow.map_size = 32;
+        }
+        let point = scene.add_light(point);
+        scene.edit_node(point).set_position(0.0, 0.0, 0.0);
+
+        renderer
+            .context
+            .as_mut()
+            .expect("renderer state missing")
+            .gaussian_splatting_pass
+            .force_shadow_projection_live_for_test(true);
+        let camera = make_camera();
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("partial-closure Gaussian shadow frame failed");
+        let first = renderer.context.as_ref().expect("renderer state missing");
+        assert_eq!(
+            renderer
+                .gaussian_residency_stats()
+                .unwrap()
+                .uploaded_units(),
+            1
+        );
+        assert_eq!(
+            first
+                .gaussian_splatting_pass
+                .shadow_projection_prepared_dispatches_for_test(),
+            0,
+            "one missing source page must suppress every point-shadow face"
+        );
+        let point_faces = first
+            .graph_storage
+            .resources
+            .iter()
+            .filter(|resource| resource.name == "GS_Shadow_Splats")
+            .count();
+        assert!(
+            point_faces >= 2,
+            "the atomic-closure test must cover at least two point-shadow faces"
+        );
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+        renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("complete-closure Gaussian shadow frame failed");
+        let second = renderer.context.as_ref().expect("renderer state missing");
+        assert_eq!(
+            renderer
+                .gaussian_residency_stats()
+                .unwrap()
+                .uploaded_units(),
+            1
+        );
+        assert_eq!(
+            second
+                .gaussian_splatting_pass
+                .shadow_projection_prepared_dispatches_for_test(),
+            point_faces * 2,
+            "every point-shadow face must become ready atomically with both source pages"
+        );
+        assert!(execution_contains_pass(second, "GS_Shadow_Projection"));
+        assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
     }
 
     #[cfg(feature = "3dgs")]

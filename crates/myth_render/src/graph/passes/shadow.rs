@@ -83,8 +83,12 @@ pub struct ShadowOutput {
 pub(crate) struct ShadowSnapshot<'a> {
     pub(crate) d2_lights: &'a [ShadowLightInstance],
     pub(crate) cube_lights: &'a [ShadowLightInstance],
-    shadow_2d_resolution: u32,
-    shadow_cube_resolution: u32,
+    /// Physical extent of every layer in the allocated 2D-array family.
+    /// This is the maximum authored view resolution because the mesh pass
+    /// renders full layers without a per-view viewport.
+    pub(crate) shadow_2d_resolution: u32,
+    /// Physical extent of every layer in the allocated cube-array family.
+    pub(crate) shadow_cube_resolution: u32,
 }
 
 /// Optional backend-neutral submission set supplied by the GPU Scene
@@ -190,6 +194,7 @@ impl ShadowFeature {
                 texture_layer_index,
                 light_buffer_index: view.light_buffer_index,
                 light_view_projection: view.view_projection,
+                raster_projection: view.raster_projection,
                 frustum: view.frustum,
                 is_point,
             });
@@ -675,6 +680,7 @@ mod tests {
                 15.0,
                 matrix_seed + 3.0,
             ]),
+            raster_projection: None,
             frustum: Frustum::default(),
             is_point,
         }

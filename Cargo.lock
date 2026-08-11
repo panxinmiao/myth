@@ -1975,6 +1975,7 @@ dependencies = [
  "web-sys",
  "wgpu",
  "winit",
+ "zip",
 ]
 
 [[package]]

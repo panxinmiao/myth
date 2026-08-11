@@ -26,7 +26,7 @@ pub use frame_readback::{
 };
 pub use gpu::{BindGroupContext, BindingInterfaceId, ResourceManager};
 pub use readback::{ReadbackError, ReadbackFrame, ReadbackStream};
-pub use view::{RenderView, ViewTarget};
+pub use view::{RasterProjectionView, RenderView, ViewTarget};
 
 // Re-export core resource types from myth_resources.
 pub use myth_resources::{BindingResource, ResourceBuilder};

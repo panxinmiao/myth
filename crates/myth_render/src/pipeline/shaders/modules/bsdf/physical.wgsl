@@ -198,6 +198,16 @@ fn EnvironmentBRDF(normal: vec3f, view_dir: vec3f, specular_color: vec3f, specul
 
 $$ if USE_IBL is defined
 
+fn rotate_ibl_direction_y(direction: vec3<f32>, rotation: f32) -> vec3<f32> {
+    let s = sin(rotation);
+    let c = cos(rotation);
+    return vec3<f32>(
+        direction.x * c - direction.z * s,
+        direction.y,
+        direction.x * s + direction.z * c,
+    );
+}
+
 fn getIBLIrradiance( normal: vec3<f32> ) -> vec3<f32> {
     let envMapColor_srgb = textureSampleLevel( t_pmrem_map, s_pmrem_map, vec3<f32>( -normal.x, normal.yz), u_environment.env_map_max_mip_level );
     return envMapColor_srgb.rgb * u_environment.env_map_intensity * PI;

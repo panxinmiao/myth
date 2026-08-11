@@ -203,7 +203,7 @@ fn fs_main(
 
     let material = build_phong_material(diffuse_color.rgb, u_material.specular.rgb, u_material.shininess, specular_strength);
 
-    evaluate_punctual_lights(geometry, material, &reflected_light, varyings.position);
+    evaluate_punctual_lights(geometry, material, &reflected_light, varyings.position, true);
 
     // Indirect Diffuse Light
     let ambient_color = u_environment.ambient_light.rgb;

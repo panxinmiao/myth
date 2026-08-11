@@ -83,7 +83,14 @@ fn sample_point_shadow(
     }
 
     let near = 0.1;
-    let ref_depth = (light_range * (planar_z - near)) / (planar_z * (light_range - near));
+    // Cube rasterization clamps its projection far plane to near + 0.01 for
+    // very short-range lights. Keep attenuation/early-out on the authored
+    // light range, but reconstruct comparison depth with the exact same safe
+    // projection far plane so the denominator stays positive and receiver
+    // depth matches the written cube map.
+    let shadow_far = max(light_range, near + 0.01);
+    let ref_depth = (shadow_far * (planar_z - near))
+        / (planar_z * (shadow_far - near));
     let biased_depth = saturate(ref_depth - bias);
 
     return textureSampleCompareLevel(

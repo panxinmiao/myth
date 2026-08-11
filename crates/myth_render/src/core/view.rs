@@ -31,7 +31,7 @@
 
 use std::borrow::Cow;
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 
 use myth_scene::camera::Frustum;
 
@@ -48,6 +48,38 @@ pub enum ViewTarget {
     /// - For spot lights: `layer_index` = 0.
     /// - For point lights (future): `layer_index` = cubemap face (0..5).
     ShadowLight { light_id: u64, layer_index: u32 },
+}
+
+/// Decomposed raster-camera facts for a projected view.
+///
+/// Gaussian covariance projection cannot recover the view matrix, projection
+/// matrix, or eye position from a combined VP matrix without losing the exact
+/// projection contract. Shadow views therefore retain these facts explicitly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RasterProjectionView {
+    /// World-to-view transform.
+    pub view: Mat4,
+    /// View-to-clip transform.
+    pub projection: Mat4,
+    /// Projection origin in world space.
+    pub eye: Vec3,
+    /// Authored projection extent in pixels.
+    ///
+    /// A shadow array can allocate every layer at the family's maximum
+    /// resolution. Raster work that targets that array must use the family
+    /// attachment extent retained by `ShadowSnapshot`, while this value records
+    /// the resolution used to construct/snap the individual view projection.
+    pub viewport_size: (u32, u32),
+    /// `true` for conventional near=0/far=1 depth, `false` for reverse-Z.
+    pub standard_z: bool,
+}
+
+impl RasterProjectionView {
+    #[inline]
+    #[must_use]
+    pub fn view_projection(self) -> Mat4 {
+        self.projection * self.view
+    }
 }
 
 /// A unified rendering viewpoint.
@@ -80,6 +112,12 @@ pub struct RenderView {
     /// Index into the GPU light storage buffer.
     /// Only meaningful for shadow views.
     pub light_buffer_index: usize,
+
+    /// Exact decomposed projection facts when this view is used for raster
+    /// projection outside the ordinary mesh vertex path. Main-camera Gaussian
+    /// planning already owns a [`myth_scene::camera::RenderCamera`], so this is
+    /// currently populated for engine-built shadow views only.
+    pub raster_projection: Option<RasterProjectionView>,
 }
 
 impl RenderView {
@@ -96,6 +134,7 @@ impl RenderView {
             viewport_size: size,
             csm_split: None,
             light_buffer_index: 0,
+            raster_projection: None,
         }
     }
 
@@ -122,7 +161,25 @@ impl RenderView {
             viewport_size: size,
             csm_split,
             light_buffer_index,
+            raster_projection: None,
         }
+    }
+
+    /// Attach the exact decomposed projection used to build this view.
+    ///
+    /// The combined VP must match the existing view because mesh and Gaussian
+    /// shadow casters share one culling/raster contract.
+    #[must_use]
+    pub fn with_raster_projection(mut self, projection: RasterProjectionView) -> Self {
+        debug_assert!(
+            projection
+                .view_projection()
+                .abs_diff_eq(self.view_projection, 1.0e-4),
+            "decomposed raster projection drifted from RenderView VP"
+        );
+        debug_assert_eq!(projection.viewport_size, self.viewport_size);
+        self.raster_projection = Some(projection);
+        self
     }
 
     /// Returns `true` if this is a shadow view.

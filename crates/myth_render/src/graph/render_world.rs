@@ -10,6 +10,8 @@ use bitflags::bitflags;
 use myth_assets::storage::AssetEntry;
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
 use myth_resources::BoundingBox;
+#[cfg(feature = "3dgs")]
+use myth_resources::gaussian_splat::GaussianAsset;
 use myth_resources::material::Material;
 #[cfg(feature = "3dgs")]
 use myth_scene::{GaussianInstance, Scene};
@@ -243,7 +245,11 @@ struct RenderWorldDomain {
     geometry_asset_epoch: u64,
     material_asset_epoch: u64,
     #[cfg(feature = "3dgs")]
+    gaussian_asset_epoch: u64,
+    #[cfg(feature = "3dgs")]
     gaussian_instances: Vec<ExtractedGaussianInstance>,
+    #[cfg(feature = "3dgs")]
+    gaussian_shadow_union_dirty: bool,
     node_to_source: FxHashMap<NodeHandle, ExtractedSourceId>,
     contributions: Vec<ItemSynopsisContribution>,
     geometry_ref_counts: FxHashMap<GeometryHandle, u32>,
@@ -280,7 +286,11 @@ impl RenderWorldDomain {
             geometry_asset_epoch: 0,
             material_asset_epoch: 0,
             #[cfg(feature = "3dgs")]
+            gaussian_asset_epoch: 0,
+            #[cfg(feature = "3dgs")]
             gaussian_instances: Vec::new(),
+            #[cfg(feature = "3dgs")]
+            gaussian_shadow_union_dirty: false,
             node_to_source: FxHashMap::default(),
             contributions: Vec::new(),
             geometry_ref_counts: FxHashMap::default(),
@@ -312,6 +322,8 @@ impl RenderWorldDomain {
         }
         let geometry_epoch = assets.geometries.global_version();
         let material_epoch = assets.materials.global_version();
+        #[cfg(feature = "3dgs")]
+        let gaussian_epoch = assets.gaussian_assets.global_version();
         if self.has_unresolved_assets
             && (geometry_epoch != self.geometry_asset_epoch
                 || material_epoch != self.material_asset_epoch)
@@ -397,6 +409,20 @@ impl RenderWorldDomain {
             }
         }
         drop(material_guard);
+
+        #[cfg(feature = "3dgs")]
+        if gaussian_epoch != self.gaussian_asset_epoch {
+            let gaussian_guard = assets.gaussian_assets.read_lock();
+            for instance in &self.gaussian_instances {
+                let current = gaussian_guard.get_loaded(instance.asset_handle);
+                let current_stamp = current.map_or((0, 0), |entry| (entry.version, entry.identity));
+                if current_stamp != (instance.asset_version, instance.asset_identity) {
+                    self.asset_authority_drifted = true;
+                    return;
+                }
+            }
+            self.gaussian_asset_epoch = gaussian_epoch;
+        }
 
         // Materials can mutate behind a stable storage entry, so their
         // interior versions are deliberately polled once per referenced
@@ -491,7 +517,9 @@ impl RenderWorldDomain {
     }
 
     #[cfg(feature = "3dgs")]
-    fn rebuild_gaussian_instances(&mut self, scene: &Scene) {
+    fn rebuild_gaussian_instances(&mut self, scene: &Scene, assets: &AssetServer) {
+        let gaussian_guard = assets.gaussian_assets.read_lock();
+        let gaussian_asset_epoch = assets.gaussian_assets.global_version();
         self.gaussian_instances.clear();
         self.gaussian_instances
             .reserve(scene.gaussian_instances.len());
@@ -501,19 +529,28 @@ impl RenderWorldDomain {
                     .gaussian_instances
                     .iter()
                     .filter_map(|(node_handle, &instance)| {
-                        gaussian_instance(scene, node_handle, instance)
+                        gaussian_instance(
+                            scene,
+                            node_handle,
+                            instance,
+                            gaussian_guard.get_loaded(instance.asset),
+                        )
                     }),
             );
         self.gaussian_instances
             .sort_unstable_by_key(|instance| node_order(instance.node_handle));
+        self.gaussian_asset_epoch = gaussian_asset_epoch;
     }
 
     #[cfg(feature = "3dgs")]
     fn update_gaussian_instances(
         &mut self,
         scene: &Scene,
+        assets: &AssetServer,
         changed_nodes: &[(NodeHandle, SceneMutationFlags)],
     ) {
+        let gaussian_guard = assets.gaussian_assets.read_lock();
+        let gaussian_asset_epoch = assets.gaussian_assets.global_version();
         for &(node_handle, flags) in changed_nodes {
             if !flags.intersects(SceneMutationFlags::TRANSFORM | SceneMutationFlags::RENDERABLE) {
                 continue;
@@ -528,7 +565,21 @@ impl RenderWorldDomain {
                 .gaussian_instances
                 .get(node_handle)
                 .copied()
-                .and_then(|instance| gaussian_instance(scene, node_handle, instance));
+                .and_then(|instance| {
+                    gaussian_instance(
+                        scene,
+                        node_handle,
+                        instance,
+                        gaussian_guard.get_loaded(instance.asset),
+                    )
+                });
+            let old_shadow_bounds = index
+                .ok()
+                .and_then(|index| self.gaussian_instances.get(index))
+                .and_then(conservative_gaussian_shadow_bounds);
+            let new_shadow_bounds = next.as_ref().and_then(conservative_gaussian_shadow_bounds);
+            self.gaussian_shadow_union_dirty |=
+                !shadow_bounds_eq(old_shadow_bounds, new_shadow_bounds);
             match (index, next) {
                 (Ok(index), Some(next)) => self.gaussian_instances[index] = next,
                 (Ok(index), None) => {
@@ -538,6 +589,7 @@ impl RenderWorldDomain {
                 (Err(_), None) => {}
             }
         }
+        self.gaussian_asset_epoch = gaussian_asset_epoch;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -596,15 +648,8 @@ impl RenderWorldDomain {
         self.last_stats.items_removed =
             u32::try_from(previous_item_count.saturating_sub(retained_item_count))
                 .unwrap_or(u32::MAX);
-        self.last_stats.shadow_casters_examined = records
-            .iter()
-            .filter(|record| {
-                record.cast_shadows
-                    && record
-                        .material_classification
-                        .participates_in_scene_shadow_domain()
-            })
-            .count()
+        self.last_stats.shadow_casters_examined = self
+            .shadow_caster_count(records)
             .try_into()
             .unwrap_or(u32::MAX);
         self.last_stats.shadow_union_rebuilt = true;
@@ -667,8 +712,16 @@ impl RenderWorldDomain {
                 stamp.gpu_facts_valid = false;
             }
         }
-        let (shadow_union_rebuilt, shadow_casters_examined) =
-            self.update_shadow_union(records, changed_nodes);
+        let shadow_union_update = self.update_shadow_union(records, changed_nodes);
+        #[cfg(feature = "3dgs")]
+        let (shadow_union_rebuilt, shadow_casters_examined) = if self.gaussian_shadow_union_dirty {
+            self.rebuild_shadow_union(records);
+            (true, self.shadow_caster_count(records))
+        } else {
+            shadow_union_update
+        };
+        #[cfg(not(feature = "3dgs"))]
+        let (shadow_union_rebuilt, shadow_casters_examined) = shadow_union_update;
         self.last_stats.item_count = u32::try_from(records.len()).unwrap_or(u32::MAX);
         self.last_stats.items_examined = u32::try_from(items_examined).unwrap_or(u32::MAX);
         self.last_stats.items_updated = u32::try_from(changed_nodes.len()).unwrap_or(u32::MAX);
@@ -986,6 +1039,17 @@ impl RenderWorldDomain {
                 self.expand_shadow_union(record.node_handle, bounds);
             }
         }
+        #[cfg(feature = "3dgs")]
+        for index in 0..self.gaussian_instances.len() {
+            let instance = self.gaussian_instances[index];
+            if let Some(bounds) = conservative_gaussian_shadow_bounds(&instance) {
+                self.expand_shadow_union(instance.node_handle, bounds);
+            }
+        }
+        #[cfg(feature = "3dgs")]
+        {
+            self.gaussian_shadow_union_dirty = false;
+        }
     }
 
     fn update_shadow_union(
@@ -1044,21 +1108,33 @@ impl RenderWorldDomain {
 
         if rebuild {
             self.rebuild_shadow_union(records);
-            (
-                true,
-                records
-                    .iter()
-                    .filter(|item| {
-                        item.cast_shadows
-                            && item
-                                .material_classification
-                                .participates_in_scene_shadow_domain()
-                    })
-                    .count(),
-            )
+            (true, self.shadow_caster_count(records))
         } else {
             (false, examined)
         }
+    }
+
+    fn shadow_caster_count(&self, records: &[ExtractedRenderItem]) -> usize {
+        let mesh_count = records
+            .iter()
+            .filter(|item| {
+                item.cast_shadows
+                    && item
+                        .material_classification
+                        .participates_in_scene_shadow_domain()
+            })
+            .count();
+        #[cfg(feature = "3dgs")]
+        {
+            return mesh_count.saturating_add(
+                self.gaussian_instances
+                    .iter()
+                    .filter(|instance| conservative_gaussian_shadow_bounds(instance).is_some())
+                    .count(),
+            );
+        }
+        #[cfg(not(feature = "3dgs"))]
+        mesh_count
     }
 
     fn expand_shadow_union(&mut self, node: NodeHandle, bounds: BoundingBox) {
@@ -1396,8 +1472,8 @@ impl PersistentRenderWorld {
 
     #[cfg(feature = "3dgs")]
     #[inline]
-    pub(crate) fn rebuild_gaussian_instances(&mut self, scene: &Scene) {
-        self.active.rebuild_gaussian_instances(scene);
+    pub(crate) fn rebuild_gaussian_instances(&mut self, scene: &Scene, assets: &AssetServer) {
+        self.active.rebuild_gaussian_instances(scene, assets);
     }
 
     #[cfg(feature = "3dgs")]
@@ -1405,9 +1481,11 @@ impl PersistentRenderWorld {
     pub(crate) fn update_gaussian_instances(
         &mut self,
         scene: &Scene,
+        assets: &AssetServer,
         changed_nodes: &[(NodeHandle, SceneMutationFlags)],
     ) {
-        self.active.update_gaussian_instances(scene, changed_nodes);
+        self.active
+            .update_gaussian_instances(scene, assets, changed_nodes);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1722,16 +1800,67 @@ fn gaussian_instance(
     scene: &Scene,
     node_handle: NodeHandle,
     instance: GaussianInstance,
+    asset: Option<&AssetEntry<GaussianAsset>>,
 ) -> Option<ExtractedGaussianInstance> {
     let node = scene.nodes.get(node_handle)?;
+    let world_matrix = glam::Mat4::from(*node.world_matrix());
+    let (asset_version, asset_identity, world_aabb) = asset.map_or((0, 0, None), |asset| {
+        let source_to_world =
+            world_matrix * glam::Mat4::from(asset.source_to_render_local_transform());
+        (
+            asset.version,
+            asset.identity,
+            transform_bounds(
+                BoundingBox {
+                    min: asset.aabb_min(),
+                    max: asset.aabb_max(),
+                },
+                source_to_world,
+            ),
+        )
+    });
     Some(ExtractedGaussianInstance {
         node_handle,
         asset_handle: instance.asset,
+        asset_version,
+        asset_identity,
         presentation: instance.presentation,
         lod_constraint: instance.lod_constraint,
+        native_surface: instance.native_surface,
+        cast_shadows: instance.cast_shadows,
         visible: node.visible,
-        world_matrix: glam::Mat4::from(*node.world_matrix()),
+        world_matrix,
+        world_aabb,
     })
+}
+
+#[cfg(feature = "3dgs")]
+fn transform_bounds(bounds: BoundingBox, transform: glam::Mat4) -> Option<BoundingBox> {
+    if !bounds.is_finite() || !bounds.min.cmple(bounds.max).all() || !transform.is_finite() {
+        return None;
+    }
+    let corners = [
+        glam::Vec3::new(bounds.min.x, bounds.min.y, bounds.min.z),
+        glam::Vec3::new(bounds.min.x, bounds.min.y, bounds.max.z),
+        glam::Vec3::new(bounds.min.x, bounds.max.y, bounds.min.z),
+        glam::Vec3::new(bounds.min.x, bounds.max.y, bounds.max.z),
+        glam::Vec3::new(bounds.max.x, bounds.min.y, bounds.min.z),
+        glam::Vec3::new(bounds.max.x, bounds.min.y, bounds.max.z),
+        glam::Vec3::new(bounds.max.x, bounds.max.y, bounds.min.z),
+        glam::Vec3::new(bounds.max.x, bounds.max.y, bounds.max.z),
+    ];
+    let mut min = glam::Vec3::splat(f32::INFINITY);
+    let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+    for corner in corners {
+        let point = transform.transform_point3(corner);
+        min = min.min(point);
+        max = max.max(point);
+    }
+    let transformed = BoundingBox { min, max };
+    transformed
+        .is_finite()
+        .then_some(transformed)
+        .filter(|bounds| bounds.min.cmple(bounds.max).all())
 }
 
 fn add_contribution(
@@ -1811,16 +1940,122 @@ fn conservative_shadow_bounds(item: &ExtractedRenderItem) -> Option<BoundingBox>
         || !item
             .material_classification
             .participates_in_scene_shadow_domain()
-        || !item.world_aabb.is_finite()
     {
         return None;
     }
-    let center = item.world_aabb.center();
-    let radius = item.world_aabb.size().length() * 0.5;
-    Some(BoundingBox {
+    sphere_conservative_bounds(item.world_aabb)
+}
+
+#[cfg(feature = "3dgs")]
+fn conservative_gaussian_shadow_bounds(
+    instance: &ExtractedGaussianInstance,
+) -> Option<BoundingBox> {
+    if !instance.visible || !instance.cast_shadows {
+        return None;
+    }
+    let bounds = gaussian_presentation_shadow_bounds(
+        instance.world_aabb?,
+        instance.presentation,
+        instance.world_matrix,
+    )?;
+    sphere_conservative_bounds(bounds)
+}
+
+/// Expands top-level Gaussian centre bounds by the displacement envelope of
+/// the public presentation contract. Per-splat covariance footprint support
+/// remains a separate native-shadow limitation; this deliberately does not
+/// guess an arbitrary scene-scale inflation.
+#[cfg(feature = "3dgs")]
+fn gaussian_presentation_shadow_bounds(
+    baseline: BoundingBox,
+    presentation: myth_scene::GaussianPresentation,
+    world_matrix: glam::Mat4,
+) -> Option<BoundingBox> {
+    if !baseline.is_finite() || !baseline.min.cmple(baseline.max).all() || !world_matrix.is_finite()
+    {
+        return None;
+    }
+
+    let expanded = match presentation.reveal {
+        myth_scene::GaussianReveal::None => baseline,
+        myth_scene::GaussianReveal::Radial(reveal) => {
+            if reveal.finish() == myth_scene::GaussianRadialRevealFinish::RestoreBaseline
+                && reveal.progress() >= 1.0
+            {
+                return Some(baseline);
+            }
+            let displacement = reveal.lift_height() + reveal.oscillation();
+            if !displacement.is_finite() {
+                return None;
+            }
+            let extent = (world_matrix.transform_vector3(glam::Vec3::Y) * displacement).abs();
+            BoundingBox {
+                min: baseline.min - extent,
+                max: baseline.max + extent,
+            }
+        }
+        myth_scene::GaussianReveal::Grid(reveal) => {
+            if reveal.progress() >= 1.0 {
+                return Some(baseline);
+            }
+            let radius = reveal.swept_radius();
+            if !radius.is_finite() || radius < 0.0 {
+                return None;
+            }
+            let center = world_matrix.transform_point3(reveal.center());
+            let row_norms = glam::Vec3::new(
+                glam::Vec3::new(
+                    world_matrix.x_axis.x,
+                    world_matrix.y_axis.x,
+                    world_matrix.z_axis.x,
+                )
+                .length(),
+                glam::Vec3::new(
+                    world_matrix.x_axis.y,
+                    world_matrix.y_axis.y,
+                    world_matrix.z_axis.y,
+                )
+                .length(),
+                glam::Vec3::new(
+                    world_matrix.x_axis.z,
+                    world_matrix.y_axis.z,
+                    world_matrix.z_axis.z,
+                )
+                .length(),
+            );
+            let extent = row_norms * radius;
+            if !center.is_finite() || !extent.is_finite() {
+                return None;
+            }
+            baseline.union(&BoundingBox {
+                min: center - extent,
+                max: center + extent,
+            })
+        }
+    };
+    expanded
+        .is_finite()
+        .then_some(expanded)
+        .filter(|bounds| bounds.min.cmple(bounds.max).all())
+}
+
+fn sphere_conservative_bounds(bounds: BoundingBox) -> Option<BoundingBox> {
+    if !bounds.is_finite() || !bounds.min.cmple(bounds.max).all() {
+        return None;
+    }
+    let center = bounds.center();
+    let radius = bounds.size().length() * 0.5;
+    if !center.is_finite() || !radius.is_finite() {
+        return None;
+    }
+    let conservative = BoundingBox {
         min: center - glam::Vec3::splat(radius),
         max: center + glam::Vec3::splat(radius),
-    })
+    };
+    conservative
+        .is_finite()
+        .then_some(conservative)
+        .filter(|bounds| bounds.min.cmple(bounds.max).all())
 }
 
 fn shadow_bounds_eq(a: Option<BoundingBox>, b: Option<BoundingBox>) -> bool {
@@ -1834,12 +2069,18 @@ fn shadow_bounds_eq(a: Option<BoundingBox>, b: Option<BoundingBox>) -> bool {
 #[cfg(test)]
 mod tests {
     use glam::{Mat4, Vec3};
+    #[cfg(feature = "3dgs")]
+    use myth_assets::GaussianAssetHandle;
     use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
     use myth_resources::BoundingBox;
     use myth_resources::material::Material;
     use myth_scene::NodeHandle;
+    #[cfg(feature = "3dgs")]
+    use myth_scene::{GaussianGridReveal, GaussianPresentation, GaussianReveal, Scene};
     use slotmap::KeyData;
 
+    #[cfg(feature = "3dgs")]
+    use super::gaussian_presentation_shadow_bounds;
     use super::{
         DORMANT_RENDER_WORLD_TTL_SECONDS, PersistentRenderWorld, RenderWorldChangeFlags,
         RenderWorldConsumerCursor, RenderWorldDomain, RenderWorldFullRebuildReason,
@@ -1882,6 +2123,69 @@ mod tests {
                 max: Vec3::splat(0.5),
             },
         }
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_cast_shadows_propagates_through_render_world_extraction() {
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let asset = GaussianAssetHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
+        let node = scene.add_gaussian_asset("caster", asset);
+        let mut domain = RenderWorldDomain::new();
+
+        domain.rebuild_gaussian_instances(&scene, &assets);
+        assert_eq!(domain.gaussian_instances.len(), 1);
+        assert!(!domain.gaussian_instances[0].cast_shadows);
+
+        assert!(scene.set_gaussian_cast_shadows(node, true));
+        domain.update_gaussian_instances(
+            &scene,
+            &assets,
+            &[(node, myth_scene::SceneMutationFlags::RENDERABLE)],
+        );
+
+        assert!(domain.gaussian_instances[0].cast_shadows);
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn grid_presentation_uses_world_linear_row_norms_for_swept_bounds() {
+        let mut reveal = GaussianGridReveal::new(Vec3::new(1.0, -2.0, 0.5), 2.0).unwrap();
+        reveal.set_block_size(0.75).unwrap();
+        let presentation = GaussianPresentation::new(GaussianReveal::Grid(reveal));
+        let world_matrix = Mat4::from_cols(
+            glam::Vec4::new(2.0, 0.5, 0.25, 0.0),
+            glam::Vec4::new(1.0, 3.0, 0.75, 0.0),
+            glam::Vec4::new(0.5, 0.25, 4.0, 0.0),
+            glam::Vec4::new(7.0, -3.0, 2.0, 1.0),
+        );
+        let center = world_matrix.transform_point3(reveal.center());
+        let baseline = BoundingBox {
+            min: center,
+            max: center,
+        };
+
+        let bounds = gaussian_presentation_shadow_bounds(baseline, presentation, world_matrix)
+            .expect("finite nonuniform/sheared presentation bounds");
+        let radius = reveal.swept_radius();
+        let expected_extent = Vec3::new(
+            Vec3::new(2.0, 1.0, 0.5).length(),
+            Vec3::new(0.5, 3.0, 0.25).length(),
+            Vec3::new(0.25, 0.75, 4.0).length(),
+        ) * radius;
+        assert!(
+            (bounds.min - (center - expected_extent))
+                .abs()
+                .max_element()
+                < 1e-5
+        );
+        assert!(
+            (bounds.max - (center + expected_extent))
+                .abs()
+                .max_element()
+                < 1e-5
+        );
     }
 
     #[test]

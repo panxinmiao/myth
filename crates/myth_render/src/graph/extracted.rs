@@ -355,10 +355,19 @@ impl ExtractedRenderItem {
 pub(crate) struct ExtractedGaussianInstance {
     pub(crate) node_handle: NodeHandle,
     pub(crate) asset_handle: GaussianAssetHandle,
+    pub(crate) asset_version: u32,
+    pub(crate) asset_identity: u64,
     pub(crate) presentation: myth_scene::GaussianPresentation,
     pub(crate) lod_constraint: myth_scene::GaussianLodConstraint,
+    pub(crate) native_surface: myth_scene::GaussianNativeSurfaceSettings,
+    pub(crate) cast_shadows: bool,
     pub(crate) visible: bool,
     pub(crate) world_matrix: Mat4,
+    /// Finite top-level asset bounds transformed from source space into world
+    /// space. `None` means the asset is unresolved or its transform is not
+    /// finite. Presentation-specific runtime expansion is intentionally not
+    /// represented by this top-level authority.
+    pub(crate) world_aabb: Option<BoundingBox>,
 }
 
 #[derive(Clone)]
@@ -802,7 +811,7 @@ impl ExtractedScene {
                 self.render_items
                     .sort_unstable_by_key(|item| node_order(item.node_handle));
                 #[cfg(feature = "3dgs")]
-                self.render_world.rebuild_gaussian_instances(scene);
+                self.render_world.rebuild_gaussian_instances(scene, assets);
                 self.render_world.commit_full_rebuild(
                     &self.render_items,
                     scene_id,
@@ -987,7 +996,7 @@ impl ExtractedScene {
                     self.render_items
                         .sort_unstable_by_key(|item| node_order(item.node_handle));
                     #[cfg(feature = "3dgs")]
-                    self.render_world.rebuild_gaussian_instances(scene);
+                    self.render_world.rebuild_gaussian_instances(scene, assets);
                     self.render_world
                         .note_full_rebuild_reason(RenderWorldFullRebuildReason::TopologyChanged);
                     self.render_world.commit_full_rebuild(
@@ -1008,8 +1017,11 @@ impl ExtractedScene {
                     self.gpu_driven_synopsis = self.render_world.synopsis();
                 } else {
                     #[cfg(feature = "3dgs")]
-                    self.render_world
-                        .update_gaussian_instances(scene, &self.render_world_ordered_changes);
+                    self.render_world.update_gaussian_instances(
+                        scene,
+                        assets,
+                        &self.render_world_ordered_changes,
+                    );
                     self.render_world.commit_transform_updates(
                         &self.render_items,
                         &self.render_world_changed_sources,
@@ -1246,7 +1258,18 @@ impl ExtractedScene {
 
     #[must_use]
     pub fn has_shadow_casters(&self) -> bool {
-        self.scene_variants.contains(SceneFeatures::HAS_SHADOWS)
+        if self.scene_variants.contains(SceneFeatures::HAS_SHADOWS) {
+            return true;
+        }
+        #[cfg(feature = "3dgs")]
+        {
+            return self
+                .gaussian_instances()
+                .iter()
+                .any(|instance| instance.visible && instance.cast_shadows);
+        }
+        #[cfg(not(feature = "3dgs"))]
+        false
     }
 
     #[inline]
@@ -1917,12 +1940,23 @@ mod tests {
     };
     use glam::{Affine3A, Vec3, Vec4};
     use myth_assets::AssetServer;
+    #[cfg(feature = "3dgs")]
+    use myth_resources::BoundingBox;
+    #[cfg(feature = "3dgs")]
+    use myth_resources::gaussian_splat::{
+        GaussianAsset, GaussianAssetSettings, GaussianSourceBasis,
+    };
     use myth_resources::geometry::Geometry;
     use myth_resources::material::Material;
     use myth_resources::mesh::Mesh;
     use myth_scene::Scene;
     use myth_scene::camera::{Camera, RenderCamera};
     use myth_scene::light::{DirectionalLight, LightKind, PointLight, SpotLight};
+    #[cfg(feature = "3dgs")]
+    use myth_scene::{
+        GaussianGridReveal, GaussianPresentation, GaussianRadialReveal, GaussianRadialRevealFinish,
+        GaussianReveal,
+    };
 
     use crate::graph::extracted::ExtractedLight;
     use crate::graph::render_world::RenderWorldConsumerCursor;
@@ -2064,6 +2098,44 @@ mod tests {
         let mut scene = Scene::new();
         let node = scene.add_mesh(Mesh::new(geometry, material));
         (assets, scene, node)
+    }
+
+    #[cfg(feature = "3dgs")]
+    fn loaded_gaussian_fixture(
+        min: Vec3,
+        max: Vec3,
+    ) -> (AssetServer, Scene, myth_scene::NodeHandle) {
+        let assets = AssetServer::new();
+        let cloud = assets.gaussian_assets.add(
+            GaussianAsset::new_streaming_metadata(
+                1,
+                0,
+                min,
+                max,
+                GaussianSourceBasis::IDENTITY,
+                GaussianAssetSettings::default(),
+            )
+            .unwrap(),
+        );
+        let mut scene = Scene::new();
+        let node = scene.add_gaussian_asset("caster", cloud);
+        (assets, scene, node)
+    }
+
+    #[cfg(feature = "3dgs")]
+    fn sphere_conservative_test_bounds(bounds: BoundingBox) -> BoundingBox {
+        let center = bounds.center();
+        let radius = bounds.size().length() * 0.5;
+        BoundingBox {
+            min: center - Vec3::splat(radius),
+            max: center + Vec3::splat(radius),
+        }
+    }
+
+    #[cfg(feature = "3dgs")]
+    fn assert_bounds_near(actual: BoundingBox, expected: BoundingBox) {
+        assert!((actual.min - expected.min).abs().max_element() < 1e-5);
+        assert!((actual.max - expected.max).abs().max_element() < 1e-5);
     }
 
     #[test]
@@ -2387,6 +2459,197 @@ mod tests {
         assert_eq!(restored.items_reused, 1);
         assert_eq!(restored.resident_domain_count, 2);
         assert_eq!(extracted.render_items[0].prev_world_matrix.w_axis.x, 2.0);
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_only_caster_contributes_finite_conservative_shadow_bounds() {
+        let assets = AssetServer::new();
+        let cloud = assets.gaussian_assets.add(
+            GaussianAsset::new_streaming_metadata(
+                1,
+                0,
+                Vec3::new(-1.0, -2.0, -3.0),
+                Vec3::new(1.0, 2.0, 3.0),
+                GaussianSourceBasis::IDENTITY,
+                GaussianAssetSettings::default(),
+            )
+            .unwrap(),
+        );
+        let mut scene = Scene::new();
+        let node = scene.add_gaussian_asset("caster", cloud);
+        scene
+            .edit_node(node)
+            .set_position(10.0, 1.0, -4.0)
+            .set_cast_shadows(true);
+        let mut extracted = ExtractedScene::new();
+
+        extract(&mut extracted, &mut scene, &assets);
+
+        assert!(extracted.has_shadow_casters());
+        let bounds = extracted
+            .shadow_caster_bounds_union()
+            .expect("visible Gaussian caster must extend the shadow union");
+        let radius = 14.0_f32.sqrt();
+        let center = Vec3::new(10.0, 1.0, -4.0);
+        assert!(
+            (bounds.min - (center - Vec3::splat(radius)))
+                .abs()
+                .max_element()
+                < 1e-5
+        );
+        assert!(
+            (bounds.max - (center + Vec3::splat(radius)))
+                .abs()
+                .max_element()
+                < 1e-5
+        );
+
+        scene.edit_node(node).set_scale(f32::NAN);
+        extract(&mut extracted, &mut scene, &assets);
+        assert!(extracted.has_shadow_casters());
+        assert!(extracted.shadow_caster_bounds_union().is_none());
+
+        scene.edit_node(node).set_scale(1.0).set_visible(false);
+        extract(&mut extracted, &mut scene, &assets);
+        assert!(!extracted.has_shadow_casters());
+        assert!(extracted.shadow_caster_bounds_union().is_none());
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn radial_presentation_expands_caster_bounds_until_baseline_restore() {
+        let (assets, mut scene, node) =
+            loaded_gaussian_fixture(Vec3::new(-1.0, -2.0, -3.0), Vec3::new(1.0, 2.0, 3.0));
+        let translation = Vec3::new(4.0, -1.0, 2.0);
+        let mut reveal = GaussianRadialReveal::new(Vec3::ZERO, 10.0).unwrap();
+        reveal.set_progress(0.5).unwrap();
+        reveal.set_lift_height(2.0).unwrap();
+        reveal.set_oscillation(0.5).unwrap();
+        scene
+            .edit_node(node)
+            .set_position(translation.x, translation.y, translation.z)
+            .set_cast_shadows(true);
+        assert!(scene.set_gaussian_presentation(
+            node,
+            GaussianPresentation::new(GaussianReveal::Radial(reveal)),
+        ));
+        let mut extracted = ExtractedScene::new();
+
+        extract(&mut extracted, &mut scene, &assets);
+
+        let active_aabb = BoundingBox {
+            min: translation + Vec3::new(-1.0, -4.5, -3.0),
+            max: translation + Vec3::new(1.0, 4.5, 3.0),
+        };
+        assert_bounds_near(
+            extracted.shadow_caster_bounds_union().unwrap(),
+            sphere_conservative_test_bounds(active_aabb),
+        );
+
+        reveal.set_finish(GaussianRadialRevealFinish::RestoreBaseline);
+        reveal.set_progress(1.0).unwrap();
+        assert!(scene.set_gaussian_presentation(
+            node,
+            GaussianPresentation::new(GaussianReveal::Radial(reveal)),
+        ));
+        let restored = extract(&mut extracted, &mut scene, &assets);
+
+        assert!(restored.shadow_union_rebuilt);
+        let baseline = BoundingBox {
+            min: translation + Vec3::new(-1.0, -2.0, -3.0),
+            max: translation + Vec3::new(1.0, 2.0, 3.0),
+        };
+        assert_bounds_near(
+            extracted.shadow_caster_bounds_union().unwrap(),
+            sphere_conservative_test_bounds(baseline),
+        );
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn grid_presentation_unions_swept_volume_and_restores_baseline_at_completion() {
+        let (assets, mut scene, node) =
+            loaded_gaussian_fixture(Vec3::splat(-0.5), Vec3::splat(0.5));
+        let translation = Vec3::new(2.0, 3.0, -4.0);
+        let mut reveal = GaussianGridReveal::new(Vec3::new(3.0, -1.0, 0.5), 2.0).unwrap();
+        reveal.set_block_size(0.5).unwrap();
+        reveal.set_progress(0.25).unwrap();
+        scene
+            .edit_node(node)
+            .set_position(translation.x, translation.y, translation.z)
+            .set_cast_shadows(true);
+        assert!(scene.set_gaussian_presentation(
+            node,
+            GaussianPresentation::new(GaussianReveal::Grid(reveal)),
+        ));
+        let mut extracted = ExtractedScene::new();
+
+        extract(&mut extracted, &mut scene, &assets);
+
+        let baseline = BoundingBox {
+            min: translation - Vec3::splat(0.5),
+            max: translation + Vec3::splat(0.5),
+        };
+        let center = translation + reveal.center();
+        let extent = Vec3::splat(reveal.swept_radius());
+        let active_aabb = baseline.union(&BoundingBox {
+            min: center - extent,
+            max: center + extent,
+        });
+        assert_bounds_near(
+            extracted.shadow_caster_bounds_union().unwrap(),
+            sphere_conservative_test_bounds(active_aabb),
+        );
+
+        reveal.set_progress(1.0).unwrap();
+        assert!(scene.set_gaussian_presentation(
+            node,
+            GaussianPresentation::new(GaussianReveal::Grid(reveal)),
+        ));
+        let restored = extract(&mut extracted, &mut scene, &assets);
+
+        assert!(restored.shadow_union_rebuilt);
+        assert_bounds_near(
+            extracted.shadow_caster_bounds_union().unwrap(),
+            sphere_conservative_test_bounds(baseline),
+        );
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_caster_bounds_follow_cast_and_visibility_mutations() {
+        let (assets, mut scene, node) =
+            loaded_gaussian_fixture(Vec3::splat(-1.0), Vec3::splat(1.0));
+        let mut extracted = ExtractedScene::new();
+
+        extract(&mut extracted, &mut scene, &assets);
+        assert!(!extracted.has_shadow_casters());
+        assert!(extracted.shadow_caster_bounds_union().is_none());
+
+        assert!(scene.set_gaussian_cast_shadows(node, true));
+        let enabled = extract(&mut extracted, &mut scene, &assets);
+        assert!(enabled.shadow_union_rebuilt);
+        assert!(extracted.has_shadow_casters());
+        assert!(extracted.shadow_caster_bounds_union().is_some());
+
+        scene.edit_node(node).set_visible(false);
+        let hidden = extract(&mut extracted, &mut scene, &assets);
+        assert!(hidden.shadow_union_rebuilt);
+        assert!(!extracted.has_shadow_casters());
+        assert!(extracted.shadow_caster_bounds_union().is_none());
+
+        scene.edit_node(node).set_visible(true);
+        let shown = extract(&mut extracted, &mut scene, &assets);
+        assert!(shown.shadow_union_rebuilt);
+        assert!(extracted.has_shadow_casters());
+        assert!(extracted.shadow_caster_bounds_union().is_some());
+
+        assert!(scene.set_gaussian_cast_shadows(node, false));
+        let disabled = extract(&mut extracted, &mut scene, &assets);
+        assert!(disabled.shadow_union_rebuilt);
+        assert!(!extracted.has_shadow_casters());
+        assert!(extracted.shadow_caster_bounds_union().is_none());
     }
 
     #[cfg(feature = "3dgs")]

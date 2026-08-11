@@ -113,12 +113,13 @@ fn get_light_info( light: Struct_lights, geometry: GeometricContext ) -> Inciden
 
 fn evaluate_light_visibility(
     light: Struct_lights,
-    geometry: GeometricContext
+    geometry: GeometricContext,
+    receive_shadows: bool,
 ) -> IncidentLight {
     var punctual_light = get_light_info(light, geometry);
 
     $$ if HAS_SHADOWS and RECEIVE_SHADOWS
-    if (punctual_light.visible) {
+    if (punctual_light.visible && receive_shadows) {
         let shadow_pos = geometry.position + geometry.normal * light.shadow_normal_bias;
         var shadow = 1.0;
 
@@ -173,7 +174,8 @@ fn evaluate_punctual_lights(
     geometry: GeometricContext,
     material: SurfaceContext,
     reflected_light: ptr<function, ReflectedLight>,
-    frag_coord: vec4<f32>
+    frag_coord: vec4<f32>,
+    receive_shadows: bool,
 ) {
     $$ if USE_CLUSTERED_SHADING is defined
     let grid_x = max(u_clustered_lighting.screen_dimensions.z, 1u);
@@ -204,7 +206,7 @@ fn evaluate_punctual_lights(
     let cluster = st_cluster_records[cluster_index];
 
     for (var light_index = 0u; light_index < directional_light_count; light_index ++ ) {
-        let punctual_light = evaluate_light_visibility(st_directional_lights[light_index], geometry);
+        let punctual_light = evaluate_light_visibility(st_directional_lights[light_index], geometry, receive_shadows);
         if (punctual_light.visible) {
             RE_Direct( punctual_light, geometry, material, reflected_light );
         }
@@ -216,21 +218,21 @@ fn evaluate_punctual_lights(
             continue;
         }
 
-        let punctual_light = evaluate_light_visibility(st_local_lights[light_index], geometry);
+        let punctual_light = evaluate_light_visibility(st_local_lights[light_index], geometry, receive_shadows);
         if (punctual_light.visible) {
             RE_Direct( punctual_light, geometry, material, reflected_light );
         }
     }
     $$ else
     for (var i = 0u; i < u_environment.directional_light_count; i ++ ) {
-        let punctual_light = evaluate_light_visibility(st_directional_lights[i], geometry);
+        let punctual_light = evaluate_light_visibility(st_directional_lights[i], geometry, receive_shadows);
         if (punctual_light.visible) {
             RE_Direct( punctual_light, geometry, material, reflected_light );
         }
     }
 
     for (var i = 0u; i < u_local_light_buffer_metadata.total_light_count; i ++ ) {
-        let punctual_light = evaluate_light_visibility(st_local_lights[i], geometry);
+        let punctual_light = evaluate_light_visibility(st_local_lights[i], geometry, receive_shadows);
         if (punctual_light.visible) {
             RE_Direct( punctual_light, geometry, material, reflected_light );
         }

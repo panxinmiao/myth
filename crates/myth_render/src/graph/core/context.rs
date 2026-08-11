@@ -407,6 +407,10 @@ pub struct PrepareContext<'a> {
     /// attempt. Available only to live Gaussian preparation.
     #[cfg(feature = "3dgs")]
     pub(crate) gaussian_frames: GaussianFrameResolver<'a>,
+    /// Drop-aware graph-attempt owners addressed by Copy IDs. Prepare-time
+    /// access uses the same attempt/index/type validation as execute.
+    #[cfg(feature = "3dgs")]
+    pub(crate) frame_owners: FrameOwnerResolver<'a>,
     /// Immutable lookup capability for scene-level global binding state.
     /// Snapshots carry only a lightweight key; live feature nodes resolve the
     /// physical layout and WGSL interface through this capability on L1 miss.
@@ -427,6 +431,15 @@ pub struct PrepareContext<'a> {
 }
 
 impl PrepareContext<'_> {
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub(crate) fn resolve_owned_shared_state<T>(&self, id: FrameOwnerId<T>) -> &T
+    where
+        T: std::any::Any + Send + Sync,
+    {
+        self.frame_owners.resolve(id)
+    }
+
     /// Create and fill the exact graph-attempt staging Buffer for one atomic
     /// persistent-Buffer commit group.
     ///

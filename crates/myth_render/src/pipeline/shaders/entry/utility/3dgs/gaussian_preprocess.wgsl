@@ -60,6 +60,9 @@ const SH_C3 = array<f32, 7>(
 struct DecodedGaussian {
     opacity: f32,
     covariance: array<f32, 6>,
+    {$ if GS_NATIVE_SURFACE $}
+    inverse_covariance: array<f32, 6>,
+    {$ endif $}
 };
 
 struct ShAddress {
@@ -76,6 +79,15 @@ struct Splat2D {
     color_1: u32,
     _pad: u32,
 };
+
+{$ if GS_NATIVE_SURFACE $}
+struct GaussianSurfaceAttributes {
+    normal_oct: u32,
+    material_id: u32,
+    alpha_cutoff: f32,
+    flags: u32,
+};
+{$ endif $}
 
 struct SortInfos {
     keys_size: atomic<u32>,
@@ -110,6 +122,10 @@ struct RenderSettings {
     // styling can evolve independently.
     reveal_band_widths: vec4<f32>,
     reveal_extra: vec4<f32>,
+    native_surface_flags: u32,
+    native_material_index: u32,
+    native_alpha_cutoff: f32,
+    _native_surface_pad: u32,
     model_matrix: mat4x4<f32>,
     model_inv_matrix: mat4x4<f32>,
 };
@@ -129,6 +145,10 @@ var<storage, read> source_tables: array<u32>;
 var<storage, read_write> points: array<Splat2D>;
 @group(1) @binding(3)
 var<uniform> page_dispatch: PageDispatch;
+{$ if GS_NATIVE_SURFACE $}
+@group(1) @binding(4)
+var<storage, read_write> surface_attributes: array<GaussianSurfaceAttributes>;
+{$ endif $}
 
 @group(2) @binding(0)
 var<storage, read_write> sort_infos: SortInfos;
@@ -203,6 +223,43 @@ fn covariance_from_quaternion_scale(q: array<f32, 4>, s: vec3<f32>) -> array<f32
     );
 }
 
+{$ if GS_NATIVE_SURFACE $}
+fn inverse_covariance_from_quaternion_scale(
+    q: array<f32, 4>,
+    s: vec3<f32>,
+) -> array<f32, 6> {
+    // Sigma = R diag(s^2) R^T, hence Sigma^-1 can reuse the covariance
+    // construction with reciprocal scales. The clamp keeps collapsed authored
+    // axes finite; the density-gradient fallback handles remaining ambiguity.
+    let inverse_scale = vec3<f32>(1.0) / max(abs(s), vec3<f32>(1e-6));
+    return covariance_from_quaternion_scale(q, inverse_scale);
+}
+
+fn symmetric_matrix_vector(matrix: array<f32, 6>, value: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        matrix[0] * value.x + matrix[1] * value.y + matrix[2] * value.z,
+        matrix[1] * value.x + matrix[3] * value.y + matrix[4] * value.z,
+        matrix[2] * value.x + matrix[4] * value.y + matrix[5] * value.z,
+    );
+}
+
+fn oct_encode(normal: vec3<f32>) -> vec2<f32> {
+    var encoded = normal / max(abs(normal.x) + abs(normal.y) + abs(normal.z), 1e-12);
+    if encoded.z < 0.0 {
+        let sign_not_zero = select(
+            vec2<f32>(-1.0),
+            vec2<f32>(1.0),
+            encoded.xy >= vec2<f32>(0.0),
+        );
+        encoded = vec3<f32>(
+            (vec2<f32>(1.0) - abs(encoded.yx)) * sign_not_zero,
+            encoded.z,
+        );
+    }
+    return encoded.xy;
+}
+{$ endif $}
+
 fn decode_packed_quaternion(word: u32) -> array<f32, 4> {
     let omitted = word >> 30u;
     let a = (f32(word & 0x3ffu) / 1023.0 * 2.0 - 1.0) * INV_SQRT_2;
@@ -271,6 +328,9 @@ fn decode_gaussian(index: u32) -> DecodedGaussian {
         return DecodedGaussian(
             scale_z_opacity.y,
             covariance_from_quaternion_scale(q, scale),
+            {$ if GS_NATIVE_SURFACE $}
+            inverse_covariance_from_quaternion_scale(q, scale),
+            {$ endif $}
         );
     }
 
@@ -284,9 +344,13 @@ fn decode_gaussian(index: u32) -> DecodedGaussian {
         bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 1u)]),
         bitcast<f32>(source_tables[scale_codebook + rgba8_byte(scale_word, 2u)]),
     );
+    let q = decode_codebook_q16_quaternion(quaternion_word);
     return DecodedGaussian(
         f32(rgba8_byte(sh0_word, 3u)) / 255.0,
-        covariance_from_quaternion_scale(decode_codebook_q16_quaternion(quaternion_word), scale),
+        covariance_from_quaternion_scale(q, scale),
+        {$ if GS_NATIVE_SURFACE $}
+        inverse_covariance_from_quaternion_scale(q, scale),
+        {$ endif $}
     );
 }
 
@@ -760,13 +824,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let world_pos = render_settings.model_matrix * vec4<f32>(source_position, 1.0);
     let camspace = u_render_state.view_matrix * world_pos;
     let pos2d = u_render_state.projection_matrix * camspace;
+    let is_orthographic = abs(u_render_state.projection_matrix[3][3]) > 0.5;
+    var behind_projection = camspace.z >= 0.0;
+    {$ if GS_STANDARD_Z $}
+    // A directional CSM orthographic volume may deliberately extend behind
+    // its constructed eye to include off-frustum casters.
+    if is_orthographic {
+        behind_projection = false;
+    }
+    {$ endif $}
 
     // A Gaussian whose center is between the camera and the near plane can
-    // still cover visible pixels. Reject only centers behind the camera (and
-    // the singular camera plane), then clamp the raster depth independently.
+    // still cover visible pixels. Perspective projections reject centers
+    // behind the eye (and the singular camera plane), then clamp raster depth
+    // independently. Orthographic CSM volumes may legally extend behind their
+    // constructed eye, so their standard-Z clip range is the sole depth gate.
     // Viewport culling must wait until the projected footprint is known.
     if !finite_vec4(world_pos) || !finite_vec4(camspace) || !finite_vec4(pos2d)
-        || camspace.z >= 0.0 || pos2d.w <= 0.0 {
+        || pos2d.w <= 0.0 || behind_projection {
         return;
     }
     let center_ndc = pos2d.xy / pos2d.w;
@@ -777,14 +852,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         || !finite_f32(linear_view_depth) {
         return;
     }
-    // Perspective uses an infinite reverse-Z projection, so every finite
-    // center in front of the camera has positive depth. Orthographic cameras
-    // retain a finite far plane; reject centers beyond it instead of clamping
-    // them onto depth zero. Values above one are intentionally retained so a
+    {$ if GS_STANDARD_Z $}
+    // Shadow projections use conventional near=0/far=1 depth. A center before
+    // the near plane can still have a footprint crossing into the frustum, so
+    // retain it and clamp only its raster depth above. A center beyond the far
+    // plane cannot contribute and must not be clamped to the clear value 1:
+    // doing so would create false far-plane occluders in a LessEqual atlas.
+    if raw_center_depth > 1.0 {
+        return;
+    }
+    {$ else $}
+    // Main-view perspective uses infinite reverse-Z, so every finite center
+    // in front of the camera has positive depth. Orthographic cameras retain
+    // a finite far plane; reject centers beyond it instead of clamping them
+    // onto depth zero. Values above one are intentionally retained so a
     // near-plane-crossing footprint can still contribute visible pixels.
     if raw_center_depth < 0.0 {
         return;
     }
+    {$ endif $}
 
     let source = decode_gaussian(index);
     var opacity = source.opacity * reveal_opacity;
@@ -878,7 +964,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
 
-    let is_orthographic = abs(u_render_state.projection_matrix[3][3]) > 0.5;
     var J: mat3x3<f32>;
     if is_orthographic {
         // Orthographic rays are parallel, so screen-space scale is independent
@@ -1091,9 +1176,66 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         pack2x16float(color.ba),
         render_settings.pick_token,
     );
+    {$ if GS_NATIVE_SURFACE $}
+    // Every splat in a native workset participates in the surface depth
+    // barrier. A radiance-only foreground therefore writes material zero and
+    // prevents a native-lit surface behind it from leaking through.
+    var surface = GaussianSurfaceAttributes(
+        0u,
+        0u,
+        render_settings.native_alpha_cutoff,
+        1u,
+    );
+    if render_settings.native_surface_flags != 0u {
+        let camera_source = (
+            render_settings.model_inv_matrix
+                * vec4<f32>(u_render_state.camera_position, 1.0)
+        ).xyz;
+        // Representative max-density-plane normal: inverse-covariance density
+        // gradient Sigma^-1 (mu - camera_origin), not a covariance eigenaxis.
+        let density_gradient_source = symmetric_matrix_vector(
+            source.inverse_covariance,
+            source_position - camera_source,
+        );
+        let normal_matrix = transpose(mat3x3<f32>(
+            render_settings.model_inv_matrix[0].xyz,
+            render_settings.model_inv_matrix[1].xyz,
+            render_settings.model_inv_matrix[2].xyz,
+        ));
+        var normal_world = normal_matrix * density_gradient_source;
+        let stable_fallback = safe_normalize3(
+            u_render_state.camera_position - world_pos.xyz
+        );
+        if !finite_vec3(normal_world) || dot(normal_world, normal_world) <= 1e-12 {
+            normal_world = stable_fallback;
+        } else {
+            normal_world = safe_normalize3(normal_world);
+            if dot(normal_world, stable_fallback) < 0.0 {
+                normal_world = -normal_world;
+            }
+        }
+        surface = GaussianSurfaceAttributes(
+            pack2x16snorm(oct_encode(normal_world)),
+            render_settings.native_material_index,
+            render_settings.native_alpha_cutoff,
+            1u | 2u,
+        );
+    }
+    surface_attributes[store_index] = surface;
+    {$ endif $}
+    {$ if GS_STANDARD_Z $}
+    // Standard-Z shadow views sort their clamped [0, 1] raster depth. CSM
+    // orthographic volumes may include valid points behind the constructed
+    // eye, for which -camspace.z is negative and cannot be radix-sorted by its
+    // raw f32 bits. Depth order is not required by the depth-only raster, but
+    // retaining a deterministic near-to-far permutation preserves the shared
+    // workset/index contract.
+    sort_depths[store_index] = bitcast<u32>(raster_depth);
+    {$ else $}
     // Positive f32 bit patterns preserve numeric order, so ascending radix
     // order over linear view depth remains front-to-back even when multiple
     // centers clamp to the near-plane raster depth.
     sort_depths[store_index] = bitcast<u32>(linear_view_depth);
+    {$ endif $}
     sort_indices[store_index] = store_index;
 }

@@ -10,6 +10,8 @@ pub mod fxaa;
 #[cfg(feature = "3dgs")]
 pub(crate) mod gaussian_relighting;
 #[cfg(feature = "3dgs")]
+pub mod gaussian_shadow_raster;
+#[cfg(feature = "3dgs")]
 pub mod gaussian_splatting;
 pub(crate) mod gpu_scene;
 pub mod hiz_build;
@@ -43,6 +45,8 @@ pub use clustered_lighting::{
 pub use debug_view::DebugViewFeature;
 pub use equirect_to_cube::EquirectToCubeFeature;
 pub use fxaa::FxaaFeature;
+#[cfg(feature = "3dgs")]
+pub use gaussian_shadow_raster::GaussianShadowRasterFeature;
 #[cfg(feature = "3dgs")]
 pub use gaussian_splatting::GaussianSplattingFeature;
 pub use hiz_build::HiZFeature;

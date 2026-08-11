@@ -182,6 +182,356 @@ fn validate_relighting_range(
     }
 }
 
+/// Selects how one Gaussian instance exposes a native raster surface.
+///
+/// Native surface extraction is opt-in so the established radiance-only 3DGS
+/// path keeps its exact resource and shader footprint by default.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GaussianNativeSurfaceMode {
+    /// Do not allocate or render native surface attributes for this instance.
+    #[default]
+    Disabled,
+    /// Reconstruct a representative surface normal from the Gaussian's
+    /// inverse-covariance density gradient and apply a deterministic fallback
+    /// when that gradient is not well defined.
+    MaxDensityPlane,
+}
+
+/// Approximate material controls used when a Gaussian instance participates in
+/// the engine's native lighting pass.
+///
+/// The trained Gaussian color remains the base contribution; these controls do
+/// not claim to recover a physically separated albedo from ordinary 3DGS data.
+/// After the source layer is resolved once to linear premultiplied radiance,
+/// native lighting follows `resolved * baked_radiance_strength + coverage *
+/// (direct + ambient + IBL)`. The three lighting terms use the straight
+/// resolved radiance as an approximate base color and apply their independent
+/// strengths before the single coverage multiplication. Output alpha is never
+/// changed by this material.
+///
+/// The default baked strength of one preserves the trained-radiance residual.
+/// Enabling a native surface with the other default strengths therefore adds
+/// engine lighting on top of that residual rather than replacing it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaussianNativeApproximateMaterial {
+    roughness: f32,
+    metalness: f32,
+    baked_radiance_strength: f32,
+    direct_strength: f32,
+    ibl_strength: f32,
+    ambient_strength: f32,
+    receive_shadows: bool,
+}
+
+impl GaussianNativeApproximateMaterial {
+    /// Upper bound for the independent lighting contribution multipliers.
+    pub const MAX_STRENGTH: f32 = 16.0;
+
+    /// Neutral dielectric defaults that preserve the trained radiance while
+    /// allowing direct, image-based, and ambient lighting to be enabled.
+    pub const DEFAULT: Self = Self {
+        roughness: 0.5,
+        metalness: 0.0,
+        baked_radiance_strength: 1.0,
+        direct_strength: 1.0,
+        ibl_strength: 1.0,
+        ambient_strength: 1.0,
+        receive_shadows: true,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn roughness(&self) -> f32 {
+        self.roughness
+    }
+
+    pub fn set_roughness(
+        &mut self,
+        roughness: f32,
+    ) -> Result<(), GaussianNativeApproximateMaterialError> {
+        validate_native_material_range("roughness", roughness, 0.0, 1.0)?;
+        self.roughness = roughness;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn metalness(&self) -> f32 {
+        self.metalness
+    }
+
+    pub fn set_metalness(
+        &mut self,
+        metalness: f32,
+    ) -> Result<(), GaussianNativeApproximateMaterialError> {
+        validate_native_material_range("metalness", metalness, 0.0, 1.0)?;
+        self.metalness = metalness;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn baked_radiance_strength(&self) -> f32 {
+        self.baked_radiance_strength
+    }
+
+    pub fn set_baked_radiance_strength(
+        &mut self,
+        strength: f32,
+    ) -> Result<(), GaussianNativeApproximateMaterialError> {
+        validate_native_material_strength("baked_radiance_strength", strength)?;
+        self.baked_radiance_strength = strength;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn direct_strength(&self) -> f32 {
+        self.direct_strength
+    }
+
+    pub fn set_direct_strength(
+        &mut self,
+        strength: f32,
+    ) -> Result<(), GaussianNativeApproximateMaterialError> {
+        validate_native_material_strength("direct_strength", strength)?;
+        self.direct_strength = strength;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn ibl_strength(&self) -> f32 {
+        self.ibl_strength
+    }
+
+    pub fn set_ibl_strength(
+        &mut self,
+        strength: f32,
+    ) -> Result<(), GaussianNativeApproximateMaterialError> {
+        validate_native_material_strength("ibl_strength", strength)?;
+        self.ibl_strength = strength;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn ambient_strength(&self) -> f32 {
+        self.ambient_strength
+    }
+
+    pub fn set_ambient_strength(
+        &mut self,
+        strength: f32,
+    ) -> Result<(), GaussianNativeApproximateMaterialError> {
+        validate_native_material_strength("ambient_strength", strength)?;
+        self.ambient_strength = strength;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn receive_shadows(&self) -> bool {
+        self.receive_shadows
+    }
+
+    #[inline]
+    pub const fn set_receive_shadows(&mut self, receive_shadows: bool) {
+        self.receive_shadows = receive_shadows;
+    }
+}
+
+impl Default for GaussianNativeApproximateMaterial {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Why an approximate native Gaussian material parameter was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaussianNativeApproximateMaterialError {
+    NonFinite(&'static str),
+    OutOfRange(&'static str),
+}
+
+impl fmt::Display for GaussianNativeApproximateMaterialError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFinite(parameter) => {
+                write!(
+                    formatter,
+                    "Gaussian native material {parameter} must be finite"
+                )
+            }
+            Self::OutOfRange(parameter) => write!(
+                formatter,
+                "Gaussian native material {parameter} is outside its supported range"
+            ),
+        }
+    }
+}
+
+impl Error for GaussianNativeApproximateMaterialError {}
+
+fn validate_native_material_range(
+    parameter: &'static str,
+    value: f32,
+    minimum: f32,
+    maximum: f32,
+) -> Result<(), GaussianNativeApproximateMaterialError> {
+    if !value.is_finite() {
+        Err(GaussianNativeApproximateMaterialError::NonFinite(parameter))
+    } else if !(minimum..=maximum).contains(&value) {
+        Err(GaussianNativeApproximateMaterialError::OutOfRange(
+            parameter,
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_native_material_strength(
+    parameter: &'static str,
+    value: f32,
+) -> Result<(), GaussianNativeApproximateMaterialError> {
+    validate_native_material_range(
+        parameter,
+        value,
+        0.0,
+        GaussianNativeApproximateMaterial::MAX_STRENGTH,
+    )
+}
+
+/// Per-instance controls for the portable native Gaussian surface path.
+///
+/// Native lighting is selected globally for a rendered Gaussian view: if any
+/// visible instance enables a native surface, the native deferred pass owns
+/// the complete sorted Gaussian layer and the legacy lighting-proxy branch is
+/// not built. Radiance-only instances in that mixed view remain unlit and act
+/// as material-ID-zero foreground barriers, so a native instance behind them
+/// cannot leak through.
+///
+/// The renderer bounds the per-view material table by both WebGPU buffer-size
+/// limits. In the exceptional case that a view requests more native materials
+/// than the device can bind, nearer instances retain deterministic priority
+/// and excess instances safely fall back to the same radiance-only barrier
+/// behavior.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaussianNativeSurfaceSettings {
+    mode: GaussianNativeSurfaceMode,
+    alpha_cutoff: f32,
+    material: GaussianNativeApproximateMaterial,
+}
+
+impl GaussianNativeSurfaceSettings {
+    /// Disabled settings used by the radiance-only default path.
+    pub const DISABLED: Self = Self {
+        mode: GaussianNativeSurfaceMode::Disabled,
+        alpha_cutoff: Self::DEFAULT_ALPHA_CUTOFF,
+        material: GaussianNativeApproximateMaterial::DEFAULT,
+    };
+
+    /// Default per-splat local alpha cutoff. This matches visual picking and
+    /// avoids treating the low-opacity support tail as an opaque surface. The
+    /// portable raster path applies a `1 / 255` numerical floor to smaller
+    /// values. This is not the cumulative iso-opacity threshold used by
+    /// NVIDIA's renderer.
+    pub const DEFAULT_ALPHA_CUTOFF: f32 = 0.3;
+
+    /// Creates an enabled maximum-density-plane surface.
+    #[inline]
+    #[must_use]
+    pub const fn max_density_plane() -> Self {
+        Self {
+            mode: GaussianNativeSurfaceMode::MaxDensityPlane,
+            alpha_cutoff: Self::DEFAULT_ALPHA_CUTOFF,
+            material: GaussianNativeApproximateMaterial::DEFAULT,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn mode(&self) -> GaussianNativeSurfaceMode {
+        self.mode
+    }
+
+    #[inline]
+    pub const fn set_mode(&mut self, mode: GaussianNativeSurfaceMode) {
+        self.mode = mode;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self.mode, GaussianNativeSurfaceMode::Disabled)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn alpha_cutoff(&self) -> f32 {
+        self.alpha_cutoff
+    }
+
+    pub fn set_alpha_cutoff(
+        &mut self,
+        alpha_cutoff: f32,
+    ) -> Result<(), GaussianNativeSurfaceError> {
+        if !alpha_cutoff.is_finite() {
+            return Err(GaussianNativeSurfaceError::NonFiniteAlphaCutoff);
+        }
+        if !(0.0..=1.0).contains(&alpha_cutoff) {
+            return Err(GaussianNativeSurfaceError::AlphaCutoffOutOfRange);
+        }
+        self.alpha_cutoff = alpha_cutoff;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn material(&self) -> &GaussianNativeApproximateMaterial {
+        &self.material
+    }
+
+    #[inline]
+    pub fn set_material(&mut self, material: GaussianNativeApproximateMaterial) {
+        self.material = material;
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn material_mut(&mut self) -> &mut GaussianNativeApproximateMaterial {
+        &mut self.material
+    }
+}
+
+impl Default for GaussianNativeSurfaceSettings {
+    fn default() -> Self {
+        Self::DISABLED
+    }
+}
+
+/// Why a native Gaussian surface setting was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaussianNativeSurfaceError {
+    NonFiniteAlphaCutoff,
+    AlphaCutoffOutOfRange,
+}
+
+impl fmt::Display for GaussianNativeSurfaceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFiniteAlphaCutoff => {
+                formatter.write_str("Gaussian native surface alpha cutoff must be finite")
+            }
+            Self::AlphaCutoffOutOfRange => formatter
+                .write_str("Gaussian native surface alpha cutoff must be in the range 0..=1"),
+        }
+    }
+}
+
+impl Error for GaussianNativeSurfaceError {}
+
 /// A Gaussian asset together with its per-scene-instance presentation state.
 ///
 /// Presentation belongs to the scene instance rather than the asset: the same
@@ -191,6 +541,13 @@ pub struct GaussianInstance {
     pub asset: GaussianAssetHandle,
     pub presentation: GaussianPresentation,
     pub lod_constraint: GaussianLodConstraint,
+    pub native_surface: GaussianNativeSurfaceSettings,
+    /// Whether this Gaussian instance participates as a shadow caster.
+    ///
+    /// Casting is opt-in. Enabled instances are projected into the engine's
+    /// directional, spot, and point shadow atlases by the native Gaussian
+    /// shadow path.
+    pub cast_shadows: bool,
 }
 
 impl GaussianInstance {
@@ -203,6 +560,8 @@ impl GaussianInstance {
                 reveal: GaussianReveal::None,
             },
             lod_constraint: GaussianLodConstraint::Progressive,
+            native_surface: GaussianNativeSurfaceSettings::DISABLED,
+            cast_shadows: false,
         }
     }
 
@@ -216,6 +575,8 @@ impl GaussianInstance {
             asset,
             presentation,
             lod_constraint: GaussianLodConstraint::Progressive,
+            native_surface: GaussianNativeSurfaceSettings::DISABLED,
+            cast_shadows: false,
         }
     }
 
@@ -230,6 +591,8 @@ impl GaussianInstance {
             asset,
             presentation,
             lod_constraint,
+            native_surface: GaussianNativeSurfaceSettings::DISABLED,
+            cast_shadows: false,
         }
     }
 }
@@ -1550,6 +1913,57 @@ mod tests {
         assert_eq!(
             GaussianLodConstraint::default(),
             GaussianLodConstraint::Progressive
+        );
+        assert!(!GaussianInstance::new(asset).native_surface.is_enabled());
+        assert!(!GaussianInstance::new(asset).cast_shadows);
+    }
+
+    #[test]
+    fn native_surface_is_opt_in_and_rejects_invalid_alpha_without_mutation() {
+        let mut settings = GaussianNativeSurfaceSettings::max_density_plane();
+        assert!(settings.is_enabled());
+        assert_eq!(settings.mode(), GaussianNativeSurfaceMode::MaxDensityPlane);
+        assert_eq!(settings.alpha_cutoff().to_bits(), 0.3_f32.to_bits());
+
+        settings.set_alpha_cutoff(0.6).unwrap();
+        assert_eq!(
+            settings.set_alpha_cutoff(f32::NAN),
+            Err(GaussianNativeSurfaceError::NonFiniteAlphaCutoff)
+        );
+        assert_eq!(
+            settings.set_alpha_cutoff(1.01),
+            Err(GaussianNativeSurfaceError::AlphaCutoffOutOfRange)
+        );
+        assert_eq!(settings.alpha_cutoff().to_bits(), 0.6_f32.to_bits());
+    }
+
+    #[test]
+    fn native_approximate_material_validates_finite_public_contract() {
+        let mut material = GaussianNativeApproximateMaterial::default();
+        assert_eq!(material.roughness().to_bits(), 0.5_f32.to_bits());
+        assert_eq!(
+            material.baked_radiance_strength().to_bits(),
+            1.0_f32.to_bits()
+        );
+        assert!(material.receive_shadows());
+
+        material.set_metalness(0.75).unwrap();
+        material.set_direct_strength(2.0).unwrap();
+        material.set_receive_shadows(false);
+        assert_eq!(material.metalness().to_bits(), 0.75_f32.to_bits());
+        assert_eq!(material.direct_strength().to_bits(), 2.0_f32.to_bits());
+        assert!(!material.receive_shadows());
+        assert_eq!(
+            material.set_roughness(f32::NAN),
+            Err(GaussianNativeApproximateMaterialError::NonFinite(
+                "roughness"
+            ))
+        );
+        assert_eq!(
+            material.set_ibl_strength(GaussianNativeApproximateMaterial::MAX_STRENGTH + 1.0),
+            Err(GaussianNativeApproximateMaterialError::OutOfRange(
+                "ibl_strength"
+            ))
         );
     }
 

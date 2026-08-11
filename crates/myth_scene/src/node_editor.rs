@@ -22,6 +22,9 @@ use glam::{Quat, Vec3};
 use crate::scene::Scene;
 use myth_core::NodeHandle;
 
+#[cfg(feature = "3dgs")]
+use crate::{GaussianNativeApproximateMaterial, GaussianNativeSurfaceSettings};
+
 /// Temporary mutable borrow of a scene node for chainable operations.
 pub struct NodeEditor<'a> {
     scene: &'a mut Scene,
@@ -128,27 +131,67 @@ impl<'a> NodeEditor<'a> {
         self
     }
 
-    /// Sets the mesh cast_shadows flag (no-op if node has no mesh).
+    /// Sets mesh and Gaussian cast-shadows state. Each attachment is updated
+    /// independently, so this remains a no-op for absent components.
     #[inline]
     pub fn set_cast_shadows(self, cast: bool) -> Self {
         self.scene
             .set_mesh_shadow_flags_tracked(self.handle, Some(cast), None);
+        #[cfg(feature = "3dgs")]
+        let _ = self.scene.set_gaussian_cast_shadows(self.handle, cast);
         self
     }
 
-    /// Sets the mesh receive_shadows flag (no-op if node has no mesh).
+    /// Sets mesh and native Gaussian receive-shadows state. Each attachment is
+    /// updated independently, so this remains a no-op for absent components.
     #[inline]
     pub fn set_receive_shadows(self, receive: bool) -> Self {
         self.scene
             .set_mesh_shadow_flags_tracked(self.handle, None, Some(receive));
+        #[cfg(feature = "3dgs")]
+        let _ = self
+            .scene
+            .edit_gaussian_native_material(self.handle, |material| {
+                material.set_receive_shadows(receive);
+            });
         self
     }
 
-    /// Convenience: enable/disable both cast and receive shadows.
+    /// Convenience: enable/disable mesh and native Gaussian cast/receive
+    /// shadows together. Each attachment is updated independently.
     #[inline]
     pub fn set_shadows(self, cast: bool, receive: bool) -> Self {
         self.scene
             .set_mesh_shadow_flags_tracked(self.handle, Some(cast), Some(receive));
+        #[cfg(feature = "3dgs")]
+        {
+            let _ = self.scene.set_gaussian_cast_shadows(self.handle, cast);
+            let _ = self
+                .scene
+                .edit_gaussian_native_material(self.handle, |material| {
+                    material.set_receive_shadows(receive);
+                });
+        }
+        self
+    }
+
+    /// Replaces native Gaussian surface settings (no-op if the node has no
+    /// Gaussian instance).
+    #[cfg(feature = "3dgs")]
+    #[inline]
+    pub fn set_gaussian_native_surface(self, settings: GaussianNativeSurfaceSettings) -> Self {
+        self.scene
+            .set_gaussian_native_surface(self.handle, settings);
+        self
+    }
+
+    /// Replaces the approximate native Gaussian material (no-op if the node
+    /// has no Gaussian instance).
+    #[cfg(feature = "3dgs")]
+    #[inline]
+    pub fn set_gaussian_native_material(self, material: GaussianNativeApproximateMaterial) -> Self {
+        self.scene
+            .set_gaussian_native_material(self.handle, material);
         self
     }
 }
