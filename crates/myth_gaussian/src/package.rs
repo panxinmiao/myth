@@ -23,9 +23,9 @@ pub const GAUSSIAN_PACKAGE_KIND: &str = "myth.gaussian-package";
 /// Exact experimental Package schema accepted and emitted by this crate.
 ///
 /// Package compatibility is current-only before the format is frozen. Schema
-/// `0.12` and every other earlier generation must be repackaged rather than
+/// `0.13` and every other earlier generation must be repackaged rather than
 /// routed through a runtime compatibility reader.
-pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.13";
+pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.14";
 /// Recommended suffix while the package schema remains experimental.
 pub const GAUSSIAN_PACKAGE_FILE_SUFFIX: &str = ".myth-gaussian.json";
 /// Identifies the runtime-to-authoring camera-view handoff document.
@@ -37,13 +37,13 @@ pub const GAUSSIAN_PACKAGE_VIEW_HANDOFF_FILE_SUFFIX: &str = ".myth-gaussian-view
 /// Domain profile of the resolved visual build key.
 pub const GAUSSIAN_VISUAL_BUILD_KEY_PROFILE: &str = "myth.gaussian-visual-build-identity.v0.4";
 /// Domain profile of the resolved Package publication key.
-pub const GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE: &str = "myth.gaussian-package-build-identity.v0.5";
+pub const GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE: &str = "myth.gaussian-package-build-identity.v0.6";
 const GAUSSIAN_VISUAL_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.4";
-const GAUSSIAN_PACKAGE_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.5";
+const GAUSSIAN_PACKAGE_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.6";
 const GAUSSIAN_VISUAL_BUILD_IDENTITY_KIND: &str = "myth.gaussian-visual-build-identity";
 const GAUSSIAN_PACKAGE_BUILD_IDENTITY_KIND: &str = "myth.gaussian-package-build-identity";
 const GAUSSIAN_VISUAL_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-visual-build-identity.v0.4\0";
-const GAUSSIAN_PACKAGE_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-package-build-identity.v0.5\0";
+const GAUSSIAN_PACKAGE_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-package-build-identity.v0.6\0";
 /// Maximum accepted package document size on every supported target.
 pub const GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum accepted camera-view handoff size on every supported target.
@@ -84,6 +84,10 @@ pub const GAUSSIAN_PACKAGE_MAX_MARKER_LIST_ITEMS: usize = 64;
 pub const GAUSSIAN_PACKAGE_MAX_TOURS: usize = 64;
 /// Maximum number of ordered stops in one tour.
 pub const GAUSSIAN_PACKAGE_MAX_TOUR_STOPS: usize = 1_024;
+/// Minimum authored dwell time for one Tour stop.
+pub const GAUSSIAN_PACKAGE_MIN_TOUR_DWELL_MILLISECONDS: u32 = 1_000;
+/// Maximum authored dwell time for one Tour stop.
+pub const GAUSSIAN_PACKAGE_MAX_TOUR_DWELL_MILLISECONDS: u32 = 60_000;
 /// Maximum number of typed runtime companions on every supported target.
 pub const GAUSSIAN_PACKAGE_MAX_COMPANIONS: usize = 1;
 /// Maximum number of legal or attribution attachments on every supported target.
@@ -750,7 +754,7 @@ impl GaussianPackageCompanionKind {
     }
 }
 
-/// Closed set of physical companion formats understood by schema `0.13`.
+/// Closed set of physical companion formats understood by schema `0.14`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianPackageCompanionFormat {
     /// PlayCanvas voxel 1.1 JSON descriptor with a sibling binary resource.
@@ -1395,38 +1399,158 @@ impl GaussianPackageMarker {
     }
 }
 
+/// Closed repeat policy for one authored Tour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GaussianPackageTourRepeat {
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "loop")]
+    Loop,
+}
+
+impl GaussianPackageTourRepeat {
+    /// Stable Package spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Loop => "loop",
+        }
+    }
+}
+
+/// Closed camera-settlement policy for one authored Tour stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GaussianPackageTourTransition {
+    #[serde(rename = "smooth")]
+    Smooth,
+    #[serde(rename = "instant")]
+    Instant,
+}
+
+impl GaussianPackageTourTransition {
+    /// Stable Package spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smooth => "smooth",
+            Self::Instant => "instant",
+        }
+    }
+}
+
 /// One ordered Tour stop. Repeated targets are legal so a narrative can
-/// intentionally revisit a composition or annotation.
+/// intentionally revisit a composition or annotation. Pacing and transition
+/// intent are required on every stop rather than inferred by a Viewer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum GaussianPackageTourStop {
     #[serde(rename = "view")]
-    View { view: String },
+    View {
+        view: String,
+        #[serde(rename = "dwellMilliseconds")]
+        dwell_milliseconds: u32,
+        transition: GaussianPackageTourTransition,
+    },
     #[serde(rename = "marker")]
-    Marker { marker: String },
+    Marker {
+        marker: String,
+        #[serde(rename = "dwellMilliseconds")]
+        dwell_milliseconds: u32,
+        transition: GaussianPackageTourTransition,
+    },
 }
 
 impl GaussianPackageTourStop {
-    pub fn view(view: impl Into<String>) -> Result<Self, GaussianPackageError> {
-        let value = Self::View { view: view.into() };
-        value.validate("/tours/0/stops/0")?;
-        Ok(value)
-    }
-
-    pub fn marker(marker: impl Into<String>) -> Result<Self, GaussianPackageError> {
-        let value = Self::Marker {
-            marker: marker.into(),
+    pub fn view(
+        view: impl Into<String>,
+        dwell_milliseconds: u32,
+        transition: GaussianPackageTourTransition,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self::View {
+            view: view.into(),
+            dwell_milliseconds,
+            transition,
         };
         value.validate("/tours/0/stops/0")?;
         Ok(value)
     }
 
-    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+    pub fn marker(
+        marker: impl Into<String>,
+        dwell_milliseconds: u32,
+        transition: GaussianPackageTourTransition,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self::Marker {
+            marker: marker.into(),
+            dwell_milliseconds,
+            transition,
+        };
+        value.validate("/tours/0/stops/0")?;
+        Ok(value)
+    }
+
+    /// Authored time spent at this settled stop before automatic advancement.
+    #[must_use]
+    pub const fn dwell_milliseconds(&self) -> u32 {
         match self {
-            Self::View { view } => validate_id(view, &format!("{pointer}/view")),
-            Self::Marker { marker } => validate_id(marker, &format!("{pointer}/marker")),
+            Self::View {
+                dwell_milliseconds, ..
+            }
+            | Self::Marker {
+                dwell_milliseconds, ..
+            } => *dwell_milliseconds,
         }
     }
+
+    /// Authored camera-settlement policy for entering this stop.
+    #[must_use]
+    pub const fn transition(&self) -> GaussianPackageTourTransition {
+        match self {
+            Self::View { transition, .. } | Self::Marker { transition, .. } => *transition,
+        }
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+        match self {
+            Self::View {
+                view,
+                dwell_milliseconds,
+                ..
+            } => {
+                validate_id(view, &format!("{pointer}/view"))?;
+                validate_tour_dwell_milliseconds(*dwell_milliseconds, pointer)
+            }
+            Self::Marker {
+                marker,
+                dwell_milliseconds,
+                ..
+            } => {
+                validate_id(marker, &format!("{pointer}/marker"))?;
+                validate_tour_dwell_milliseconds(*dwell_milliseconds, pointer)
+            }
+        }
+    }
+}
+
+fn validate_tour_dwell_milliseconds(
+    dwell_milliseconds: u32,
+    pointer: &str,
+) -> Result<(), GaussianPackageError> {
+    if !(GAUSSIAN_PACKAGE_MIN_TOUR_DWELL_MILLISECONDS
+        ..=GAUSSIAN_PACKAGE_MAX_TOUR_DWELL_MILLISECONDS)
+        .contains(&dwell_milliseconds)
+    {
+        return invalid(
+            format!("{pointer}/dwellMilliseconds"),
+            format!(
+                "Tour stop dwellMilliseconds must be in \
+                 {GAUSSIAN_PACKAGE_MIN_TOUR_DWELL_MILLISECONDS}..=\
+                 {GAUSSIAN_PACKAGE_MAX_TOUR_DWELL_MILLISECONDS}"
+            ),
+        );
+    }
+    Ok(())
 }
 
 /// One named ordered guided traversal.
@@ -1436,17 +1560,20 @@ pub struct GaussianPackageTour {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    repeat: GaussianPackageTourRepeat,
     stops: Vec<GaussianPackageTourStop>,
 }
 
 impl GaussianPackageTour {
     pub fn new(
         id: impl Into<String>,
+        repeat: GaussianPackageTourRepeat,
         stops: Vec<GaussianPackageTourStop>,
     ) -> Result<Self, GaussianPackageError> {
         let value = Self {
             id: id.into(),
             label: None,
+            repeat,
             stops,
         };
         value.validate("/tours/0")?;
@@ -1461,6 +1588,12 @@ impl GaussianPackageTour {
     #[must_use]
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    /// Authored terminal repeat policy.
+    #[must_use]
+    pub const fn repeat(&self) -> GaussianPackageTourRepeat {
+        self.repeat
     }
 
     #[must_use]
@@ -2629,14 +2762,16 @@ impl GaussianPackage {
             }
             for (stop_index, stop) in tour.stops.iter().enumerate() {
                 match stop {
-                    GaussianPackageTourStop::View { view } if !view_ids.contains(view.as_str()) => {
+                    GaussianPackageTourStop::View { view, .. }
+                        if !view_ids.contains(view.as_str()) =>
+                    {
                         return Err(GaussianPackageError::new(
                             GaussianPackageErrorCode::MissingReference,
                             format!("{pointer}/stops/{stop_index}/view"),
                             format!("Tour View '{view}' is not declared in views"),
                         ));
                     }
-                    GaussianPackageTourStop::Marker { marker }
+                    GaussianPackageTourStop::Marker { marker, .. }
                         if !marker_ids.contains(marker.as_str()) =>
                     {
                         return Err(GaussianPackageError::new(
@@ -3510,10 +3645,22 @@ mod tests {
         .unwrap();
         let tour = GaussianPackageTour::new(
             "intro",
+            GaussianPackageTourRepeat::Loop,
             vec![
-                GaussianPackageTourStop::view("hero").unwrap(),
-                GaussianPackageTourStop::marker("door").unwrap(),
-                GaussianPackageTourStop::view("detail").unwrap(),
+                GaussianPackageTourStop::view("hero", 3_000, GaussianPackageTourTransition::Smooth)
+                    .unwrap(),
+                GaussianPackageTourStop::marker(
+                    "door",
+                    8_000,
+                    GaussianPackageTourTransition::Instant,
+                )
+                .unwrap(),
+                GaussianPackageTourStop::view(
+                    "detail",
+                    5_000,
+                    GaussianPackageTourTransition::Smooth,
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -3541,7 +3688,7 @@ mod tests {
     }
 
     #[test]
-    fn default_package_is_byte_stable_schema_v013_and_reopens_canonically() {
+    fn default_package_is_byte_stable_schema_v014_and_reopens_canonically() {
         let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
         let package = GaussianPackage::new(
             content,
@@ -3553,7 +3700,7 @@ mod tests {
             concat!(
                 "{{\n",
                 "  \"kind\": \"myth.gaussian-package\",\n",
-                "  \"schemaVersion\": \"0.13\",\n",
+                "  \"schemaVersion\": \"0.14\",\n",
                 "  \"resources\": [\n",
                 "    {{\n",
                 "      \"id\": \"visual\",\n",
@@ -3580,7 +3727,7 @@ mod tests {
         assert_eq!(parsed.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
         assert_eq!(parsed.to_json_pretty().unwrap(), canonical);
 
-        let retired = canonical.replace(r#""schemaVersion": "0.13""#, r#""schemaVersion": "0.12""#);
+        let retired = canonical.replace(r#""schemaVersion": "0.14""#, r#""schemaVersion": "0.13""#);
         let error = parse_gaussian_package(retired.as_bytes()).unwrap_err();
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
@@ -3657,7 +3804,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             package_build_key.sha256(),
-            "ce96ff9b755f542462f3f54993fb5ff169b8aa2286fce01f6aad4ccad4cfe37b"
+            "714a58e539a76b6b0fcfa770c8b13e12094c190e1daad5bb03d239eb0d0f912c"
         );
         let provenance =
             GaussianPackageProvenance::new(visual_build_key.clone(), package_build_key.clone())
@@ -3670,10 +3817,10 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.ends_with('\n'));
-        assert!(first.contains(r#""schemaVersion": "0.13""#));
-        let retired = first.replace(r#""schemaVersion": "0.13""#, r#""schemaVersion": "0.12""#);
+        assert!(first.contains(r#""schemaVersion": "0.14""#));
+        let retired = first.replace(r#""schemaVersion": "0.14""#, r#""schemaVersion": "0.13""#);
         let error = parse_gaussian_package(retired.as_bytes())
-            .expect_err("only Package schema 0.13 is supported");
+            .expect_err("only Package schema 0.14 is supported");
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
         assert_eq!(parsed.resources()[0].id(), "legal.attribution");
@@ -3738,7 +3885,14 @@ mod tests {
             Some("view.hero.thumbnail")
         );
         assert_eq!(package.marker("door").unwrap().view_id(), "marker-door");
-        assert_eq!(package.tour("intro").unwrap().stops().len(), 3);
+        let tour = package.tour("intro").unwrap();
+        assert_eq!(tour.repeat(), GaussianPackageTourRepeat::Loop);
+        assert_eq!(tour.stops().len(), 3);
+        assert_eq!(tour.stops()[0].dwell_milliseconds(), 3_000);
+        assert_eq!(
+            tour.stops()[1].transition(),
+            GaussianPackageTourTransition::Instant
+        );
 
         let canonical = package.to_json_pretty().unwrap();
         let parsed = parse_gaussian_package(canonical.as_bytes()).unwrap();
@@ -3748,6 +3902,45 @@ mod tests {
         assert!(canonical.contains(r#""listedViews": ["#));
         assert!(canonical.contains(r#""type": "paragraph""#));
         assert!(canonical.contains(r#""type": "marker""#));
+        assert!(canonical.contains(r#""repeat": "loop""#));
+        assert!(canonical.contains(r#""dwellMilliseconds": 8000"#));
+        assert!(canonical.contains(r#""transition": "instant""#));
+        assert!(canonical.contains(concat!(
+            "        {\n",
+            "          \"type\": \"view\",\n",
+            "          \"view\": \"hero\",\n",
+            "          \"dwellMilliseconds\": 3000,\n",
+            "          \"transition\": \"smooth\"\n",
+            "        }"
+        )));
+        let canonical_value: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(
+            canonical_value["tours"][0],
+            serde_json::json!({
+                "id": "intro",
+                "repeat": "loop",
+                "stops": [
+                    {
+                        "type": "view",
+                        "view": "hero",
+                        "dwellMilliseconds": 3_000,
+                        "transition": "smooth"
+                    },
+                    {
+                        "type": "marker",
+                        "marker": "door",
+                        "dwellMilliseconds": 8_000,
+                        "transition": "instant"
+                    },
+                    {
+                        "type": "view",
+                        "view": "detail",
+                        "dwellMilliseconds": 5_000,
+                        "transition": "smooth"
+                    }
+                ]
+            })
+        );
 
         for required in ["media", "listedViews", "markers", "tours"] {
             let mut missing_required: serde_json::Value = serde_json::from_str(&canonical).unwrap();
@@ -3757,7 +3950,7 @@ mod tests {
                     .unwrap_err()
                     .code(),
                 GaussianPackageErrorCode::InvalidJson,
-                "{required} must remain required in Package 0.13"
+                "{required} must remain required in Package 0.14"
             );
         }
 
@@ -3779,6 +3972,156 @@ mod tests {
                 .code(),
             GaussianPackageErrorCode::InvalidJson
         );
+    }
+
+    #[test]
+    fn tour_pacing_is_required_bounded_closed_and_repeatable() {
+        assert_eq!(GAUSSIAN_PACKAGE_MIN_TOUR_DWELL_MILLISECONDS, 1_000);
+        assert_eq!(GAUSSIAN_PACKAGE_MAX_TOUR_DWELL_MILLISECONDS, 60_000);
+        assert_eq!(GaussianPackageTourRepeat::None.as_str(), "none");
+        assert_eq!(GaussianPackageTourRepeat::Loop.as_str(), "loop");
+        assert_eq!(GaussianPackageTourTransition::Smooth.as_str(), "smooth");
+        assert_eq!(GaussianPackageTourTransition::Instant.as_str(), "instant");
+
+        for dwell_milliseconds in [
+            GAUSSIAN_PACKAGE_MIN_TOUR_DWELL_MILLISECONDS,
+            GAUSSIAN_PACKAGE_MAX_TOUR_DWELL_MILLISECONDS,
+        ] {
+            assert!(
+                GaussianPackageTourStop::view(
+                    "hero",
+                    dwell_milliseconds,
+                    GaussianPackageTourTransition::Smooth,
+                )
+                .is_ok()
+            );
+        }
+        for dwell_milliseconds in [
+            GAUSSIAN_PACKAGE_MIN_TOUR_DWELL_MILLISECONDS - 1,
+            GAUSSIAN_PACKAGE_MAX_TOUR_DWELL_MILLISECONDS + 1,
+        ] {
+            let error = GaussianPackageTourStop::marker(
+                "door",
+                dwell_milliseconds,
+                GaussianPackageTourTransition::Instant,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+            assert_eq!(error.pointer(), "/tours/0/stops/0/dwellMilliseconds");
+        }
+
+        let repeated = GaussianPackageTour::new(
+            "repeatable",
+            GaussianPackageTourRepeat::None,
+            vec![
+                GaussianPackageTourStop::view(
+                    "hero",
+                    1_000,
+                    GaussianPackageTourTransition::Instant,
+                )
+                .unwrap(),
+                GaussianPackageTourStop::view(
+                    "hero",
+                    60_000,
+                    GaussianPackageTourTransition::Smooth,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(repeated.stops().len(), 2);
+        let mut repeated_package = guide_package();
+        let media = repeated_package.media().to_vec();
+        let default_view = repeated_package.default_view_id().map(ToOwned::to_owned);
+        let listed_views = repeated_package.listed_view_ids().to_vec();
+        let views = repeated_package.views().to_vec();
+        let markers = repeated_package.markers().to_vec();
+        repeated_package
+            .set_scene_guide(
+                media,
+                default_view,
+                listed_views,
+                views,
+                markers,
+                vec![repeated],
+            )
+            .unwrap();
+        assert_eq!(repeated_package.tours()[0].stops().len(), 2);
+
+        let canonical = guide_package().to_json_pretty().unwrap();
+        let canonical_value: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        for field in ["repeat", "stops"] {
+            let mut missing = canonical_value.clone();
+            missing["tours"][0].as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                parse_gaussian_package(&serde_json::to_vec(&missing).unwrap())
+                    .unwrap_err()
+                    .code(),
+                GaussianPackageErrorCode::InvalidJson,
+                "Tour {field} must be required"
+            );
+        }
+        for field in ["dwellMilliseconds", "transition"] {
+            let mut missing = canonical_value.clone();
+            missing["tours"][0]["stops"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert_eq!(
+                parse_gaussian_package(&serde_json::to_vec(&missing).unwrap())
+                    .unwrap_err()
+                    .code(),
+                GaussianPackageErrorCode::InvalidJson,
+                "Tour stop {field} must be required"
+            );
+        }
+
+        for invalid_repeat in ["once", "forever", ""] {
+            let mut invalid = canonical_value.clone();
+            invalid["tours"][0]["repeat"] = serde_json::json!(invalid_repeat);
+            assert_eq!(
+                parse_gaussian_package(&serde_json::to_vec(&invalid).unwrap())
+                    .unwrap_err()
+                    .code(),
+                GaussianPackageErrorCode::InvalidJson
+            );
+        }
+        for invalid_transition in ["cut", "default", ""] {
+            let mut invalid = canonical_value.clone();
+            invalid["tours"][0]["stops"][0]["transition"] = serde_json::json!(invalid_transition);
+            assert_eq!(
+                parse_gaussian_package(&serde_json::to_vec(&invalid).unwrap())
+                    .unwrap_err()
+                    .code(),
+                GaussianPackageErrorCode::InvalidJson
+            );
+        }
+        for invalid_dwell in [serde_json::json!(999), serde_json::json!(60_001)] {
+            let mut invalid = canonical_value.clone();
+            invalid["tours"][0]["stops"][0]["dwellMilliseconds"] = invalid_dwell;
+            let error = parse_gaussian_package(&serde_json::to_vec(&invalid).unwrap()).unwrap_err();
+            assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+            assert_eq!(error.pointer(), "/tours/0/stops/0/dwellMilliseconds");
+        }
+        for non_integer_dwell in [
+            serde_json::json!(-1_000),
+            serde_json::json!(1_000.5),
+            serde_json::json!("1000"),
+        ] {
+            let mut invalid = canonical_value.clone();
+            invalid["tours"][0]["stops"][0]["dwellMilliseconds"] = non_integer_dwell;
+            assert_eq!(
+                parse_gaussian_package(&serde_json::to_vec(&invalid).unwrap())
+                    .unwrap_err()
+                    .code(),
+                GaussianPackageErrorCode::InvalidJson
+            );
+        }
+
+        let retired = canonical.replace(r#""schemaVersion": "0.14""#, r#""schemaVersion": "0.13""#);
+        let error = parse_gaussian_package(retired.as_bytes()).unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
+        assert_eq!(error.pointer(), "/schemaVersion");
     }
 
     #[test]
@@ -4168,7 +4511,7 @@ mod tests {
         )
         .unwrap();
         let current = package.to_json_pretty().unwrap();
-        assert!(current.contains(r#""schemaVersion": "0.13""#));
+        assert!(current.contains(r#""schemaVersion": "0.14""#));
         let legacy_field = current.replace(
             r#""spzFrame": "rub""#,
             r#""spzUntaggedSourceFrame": "official-rub""#,
@@ -4231,6 +4574,7 @@ mod tests {
 
         let first = handoff.to_json_pretty().unwrap();
         let parsed = parse_gaussian_package_view_handoff(first.as_bytes()).unwrap();
+        assert_eq!(GAUSSIAN_PACKAGE_VIEW_HANDOFF_SCHEMA_VERSION, "0.2");
         assert_eq!(parsed.to_json_pretty().unwrap(), first);
         assert_eq!(parsed.active_views()[0].id(), "detail");
         assert_eq!(parsed.active_views()[1].id(), "hero");
@@ -4325,6 +4669,10 @@ mod tests {
         )
         .unwrap();
         let from_package = GaussianPackageViewHandoff::from_package(&package, replacement).unwrap();
+        assert_eq!(
+            from_package.package_build_key_sha256(),
+            package.provenance().unwrap().package_build_key().sha256()
+        );
         assert_eq!(from_package.active_listed_view_ids(), ["detail", "hero"]);
         assert_eq!(
             from_package
@@ -4352,10 +4700,10 @@ mod tests {
 
     #[test]
     fn provenance_keys_are_current_role_typed_and_profiles_are_current_only() {
-        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.13");
+        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.14");
         assert_eq!(
             GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE,
-            "myth.gaussian-package-build-identity.v0.5"
+            "myth.gaussian-package-build-identity.v0.6"
         );
         assert_eq!(
             GAUSSIAN_VISUAL_BUILD_KEY_PROFILE,
@@ -4396,7 +4744,7 @@ mod tests {
         let mut old_package_profile: serde_json::Value =
             serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
         old_package_profile["provenance"]["packageBuildKey"]["profile"] =
-            serde_json::json!("myth.gaussian-package-build-identity.v0.4");
+            serde_json::json!("myth.gaussian-package-build-identity.v0.5");
         let error = parse_gaussian_package(
             serde_json::to_string(&old_package_profile)
                 .unwrap()
@@ -4448,7 +4796,7 @@ mod tests {
         let invalid = format!(
             r#"{{
   "kind": "myth.gaussian-package",
-  "schemaVersion": "0.13",
+  "schemaVersion": "0.14",
   "resources": [
     {{"id":"visual","uri":"scene.ply","byteLength":1,"sha256":"{}"}},
     {{"id":"other","uri":"SCENE.PLY","byteLength":1,"sha256":"{}"}}
@@ -4478,7 +4826,7 @@ mod tests {
         let duplicate = br#"{
           "kind":"myth.gaussian-package",
           "kind":"myth.gaussian-package",
-          "schemaVersion":"0.13"
+          "schemaVersion":"0.14"
         }"#;
         let duplicate_error = parse_gaussian_package(duplicate).unwrap_err();
         assert_eq!(

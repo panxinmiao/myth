@@ -365,8 +365,9 @@ pub use myth_gaussian::package::{
     GAUSSIAN_PACKAGE_MAX_MEDIA, GAUSSIAN_PACKAGE_MAX_MEDIA_BYTES,
     GAUSSIAN_PACKAGE_MAX_MEDIA_DIMENSION, GAUSSIAN_PACKAGE_MAX_MEDIA_ITEM_BYTES,
     GAUSSIAN_PACKAGE_MAX_MEDIA_PIXELS, GAUSSIAN_PACKAGE_MAX_RESOURCES,
-    GAUSSIAN_PACKAGE_MAX_THUMBNAIL_BYTES, GAUSSIAN_PACKAGE_MAX_TOUR_STOPS,
-    GAUSSIAN_PACKAGE_MAX_TOURS, GAUSSIAN_PACKAGE_MAX_VIEWS, GAUSSIAN_PACKAGE_SCHEMA_VERSION,
+    GAUSSIAN_PACKAGE_MAX_THUMBNAIL_BYTES, GAUSSIAN_PACKAGE_MAX_TOUR_DWELL_MILLISECONDS,
+    GAUSSIAN_PACKAGE_MAX_TOUR_STOPS, GAUSSIAN_PACKAGE_MAX_TOURS, GAUSSIAN_PACKAGE_MAX_VIEWS,
+    GAUSSIAN_PACKAGE_MIN_TOUR_DWELL_MILLISECONDS, GAUSSIAN_PACKAGE_SCHEMA_VERSION,
     GAUSSIAN_PACKAGE_THUMBNAIL_HEIGHT, GAUSSIAN_PACKAGE_THUMBNAIL_WIDTH,
     GAUSSIAN_PACKAGE_VIEW_HANDOFF_FILE_SUFFIX, GAUSSIAN_PACKAGE_VIEW_HANDOFF_KIND,
     GAUSSIAN_PACKAGE_VIEW_HANDOFF_MAX_DOCUMENT_BYTES, GAUSSIAN_PACKAGE_VIEW_HANDOFF_SCHEMA_VERSION,
@@ -378,9 +379,10 @@ pub use myth_gaussian::package::{
     GaussianPackageMarker, GaussianPackageMarkerContent, GaussianPackageMarkerListStyle,
     GaussianPackageMedia, GaussianPackageMediaType, GaussianPackageProjection,
     GaussianPackageProvenance, GaussianPackageResource, GaussianPackageTour,
-    GaussianPackageTourStop, GaussianPackageTransform, GaussianPackageView,
-    GaussianPackageViewHandoff, GaussianSpzFrame, GaussianStreamedSogCompatibility,
-    GaussianVisualBuildKey, parse_gaussian_package, parse_gaussian_package_view_handoff,
+    GaussianPackageTourRepeat, GaussianPackageTourStop, GaussianPackageTourTransition,
+    GaussianPackageTransform, GaussianPackageView, GaussianPackageViewHandoff, GaussianSpzFrame,
+    GaussianStreamedSogCompatibility, GaussianVisualBuildKey, parse_gaussian_package,
+    parse_gaussian_package_view_handoff,
 };
 #[cfg(feature = "3dgs")]
 pub use myth_resources::gaussian_splat::{

@@ -55,13 +55,20 @@ The current MGS contract is pre-release and current-schema-only. The runtime int
 
 ## Portable Package scene guides
 
-Gaussian Package `0.13` keeps MGS content at `0.11` and adds one strict,
+Gaussian Package `0.14` keeps MGS content at `0.11` and defines one strict,
 portable scene-guide contract. `listedViews` is the explicit public View order;
 it may be empty or name only a subset of the canonical id-ordered `views`, and
 the default View is never inserted implicitly. A View can reference one static
 WebP thumbnail. Package-space Markers reference an existing View and contain
 only bounded plain-text paragraph/list/link blocks or Package-owned image
 blocks. Tours retain an explicit ordered sequence of View and Marker stops.
+Every Tour requires a closed `none` or `loop` repeat policy. Every stop requires
+an integer `dwellMilliseconds` in `1000..=60000` and a closed `smooth` or
+`instant` transition; repeats preserve their authored order. These are portable
+playback inputs, not permission to start playback without an explicit user Play
+action. Package publication identities use the independent `v0.6` domain, so
+0.13 Packages and v0.5 Package build keys must be repackaged rather than
+reinterpreted.
 Unknown fields, duplicate ids, missing references, orphan media, non-HTTPS
 links, and media aliases are rejected.
 
@@ -75,7 +82,9 @@ most 256 KiB. The Package resource catalog is bounded at 1024 members.
 its validated relative URI, length, and SHA-256 without fetching image bytes.
 This lets shells lazy-load only visible thumbnails while the Gaussian visual
 bootstraps independently. `listed_views()` resolves the explicit presentation
-order. Camera handoffs are current-only schema `0.2`: active Views retain their
+order. Camera handoffs remain current-only schema `0.2`: they carry only active
+View state plus opaque Package recipe/build digests, so the Package identity
+domain change does not alter their shape. Active Views retain their
 thumbnail references, while a newly captured View cannot inherit a thumbnail
 because a camera capture is not a media upload.
 

@@ -55,11 +55,17 @@ myth-engine = {
 
 ## 可移植的 Package 场景导览
 
-Gaussian Package `0.13` 继续使用 MGS `0.11`，并新增一套严格、可移植的场景导览契约。
+Gaussian Package `0.14` 继续使用 MGS `0.11`，并定义一套严格、可移植的场景导览契约。
 `listedViews` 是公开 View 的显式顺序；它可以为空，也可以只包含按 id canonical 排列的
 `views` 的一个子集，Runtime 绝不会自动把默认 View 插入其中。View 可以引用一张静态
 WebP 缩略图。Package 空间中的 Marker 引用已有 View，内容只允许有界的纯文本段落、
-列表、链接或 Package 自有图片 block。Tour 保留由 View 与 Marker stop 组成的显式顺序。
+列表、链接或 Package 自有图片 block。Tour 保留由 View 与 Marker stop 组成的显式顺序；
+每个 Tour 必须声明封闭的 `none` 或 `loop` repeat 策略，每个 stop 必须声明
+`1000..=60000` 范围内的整数 `dwellMilliseconds`，以及封闭的 `smooth` 或
+`instant` transition。重复 stop 仍严格保留创作顺序。这些字段是可移植的播放输入，
+不授权 Runtime 绕过用户显式 Play 自动开始播放。Package 发布 identity 使用独立的
+`v0.6` domain，因此 0.13 Package 与 v0.5 Package build key 必须重新 Package，不能
+被静默重解释。
 未知字段、重复 id、缺失引用、孤立 media、非 HTTPS 链接和 media 别名都会被拒绝。
 
 可移植 media descriptor 记录 `image/webp`、解码尺寸与 resource catalog id。每个 Package
@@ -69,8 +75,10 @@ WebP 缩略图。Package 空间中的 Marker 引用已有 View，内容只允许
 
 `GaussianPackageAsset::media_bindings()` 返回 descriptor 及其已验证的相对 URI、长度与
 SHA-256，但不会读取图片字节，因此 Shell 可以只延迟加载当前可见的缩略图，Gaussian
-画面则独立完成 bootstrap。`listed_views()` 用于解析显式展示顺序。相机 handoff 采用
-current-only schema `0.2`：active View 保留 thumbnail 引用；新捕获的 View 不得继承
+画面则独立完成 bootstrap。`listed_views()` 用于解析显式展示顺序。相机 handoff 仍采用
+current-only schema `0.2`：它只携带 active View 状态以及不透明的 Package recipe/build
+digest，因此 Package identity domain 的变化不会改变其 wire shape。active View 保留
+thumbnail 引用；新捕获的 View 不得继承
 thumbnail，因为相机捕获并不等于上传了 media。
 
 ## 最小加载示例
