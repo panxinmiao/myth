@@ -2,11 +2,256 @@
 
 ## Unreleased
 
-- Gaussian Package is now current-only schema `0.13`, with explicit listed
-  View order, static-WebP media descriptors and thumbnails, Package-space
-  structured Markers, ordered Tours, strict cross-reference/media quotas, and
-  lazy runtime media bindings. Camera-view handoffs move to schema `0.2`, the
-  Package build identity moves to `v0.5`, and MGS remains `0.11`.
+This section covers changes since v0.3.0. The 3D Gaussian Splatting APIs remain
+experimental. The MGS and Gaussian Package formats remain pre-release, and
+their readers support only the current schemas. MGS 1.0 has not been released.
+
+### Major Changes
+
+- Reworked the RenderGraph frontend around demand-driven preparation and a
+  renderer-owned persistent Render World.
+  - Feature pipelines, asset textures, draw plans, scene buffers, and global
+    state are materialized only after Dead Pass Elimination proves that they
+    are needed.
+  - Frame attempts now publish persistent state transactionally, with explicit
+    abandonment/rollback behavior, retained-capacity controls, benchmark-only
+    GPU timings, and attempt-scoped diagnostics.
+  - A Scene mutation journal lets unchanged frames reuse previously derived
+    render authority. It tracks topology, transform, mesh/skin/morph, and
+    Gaussian-instance changes incrementally; materials use asset epochs and
+    snapshots, while cameras and lights remain per-frame extracted. Transform
+    settlement is now linear in the affected scene work.
+
+- Added experimental, opt-in GPU-driven mesh submission through
+  `GpuDrivenMode::{Off, Auto, Required}`. `Off` remains the default; `Auto`
+  selects direct CPU submission or persistent GPU Scene culling and indirect
+  submission for each main/prepass and shadow family. `Required` returns a
+  typed diagnostic instead of falling back when any requested family is
+  unsupported.
+
+- Rebuilt the experimental Gaussian renderer around compact, paged
+  `GaussianAsset` data.
+  - Resident PLY, NPZ, SPZ, and PlayCanvas/SuperSplat SOG v2 assets now enter
+    encoding-aware runtime pages instead of an expanded render-time cloud.
+    Persistent GPU source residency, upload budgets, per-view global worksets,
+    a single global splat sort per view, and read-only residency/workset
+    snapshots are shared across resident and streamed sources.
+  - Added true out-of-core Streamed SOG compatibility and the pre-release MGS
+    runtime (schema `0.11`, the current candidate for a future MGS 1.0). MGS
+    supports Loose resources and Packed `.mgs` HTTP Range transport,
+    integrity-verified indexes and resource byte ranges, and bounded
+    request/decode caches.
+  - LOD state is tracked independently per view and per instance.
+    `GaussianLodConstraint::{Progressive, Adaptive, CoarsestOnly}` uses authored
+    screen-space error, hysteresis, scene/device budgets, visibility grace, and
+    complete CPU/GPU readiness to switch representations atomically without
+    partial-level holes.
+  - Added `GaussianRuntimePreset::{Performance, Balanced, Quality}` together
+    with transport, cache, residency, workset, LOD, and presentation telemetry.
+    `GaussianBudgetStrategy::{PreserveReferenceDensity, FillVisible}` chooses
+    between preserving stable authored sampling density and filling available
+    visible capacity, with region-level source culling and telemetry for each
+    stage of workset construction. Static PLY/NPZ/SPZ/SOG sources remain fully
+    CPU-resident; out-of-core behavior is specific to Streamed SOG and MGS.
+
+- Added experimental, opt-in native Gaussian lighting and shadowing.
+  - The portable WGSL path reuses Myth's directional, point, and spot lights,
+    ambient lighting, clustered-light records, PMREM environment lighting,
+    atmosphere transmittance, and existing 2D/cube shadow atlases.
+  - Meshes can cast shadows onto native-lit Gaussian surfaces, and Gaussian
+    instances can cast into directional cascades, spot maps, and point-light
+    cube faces for mesh receivers. Static, MGS, and Streamed SOG sources share
+    the same transactional residency mechanism for main-view and shadow demand.
+  - The established radiance-only path remains the default and allocates no
+    native-lighting attachments. Native surface extraction and Gaussian shadow
+    casting must each be enabled per instance; the separate renderer
+    shadow-projection cache is also disabled by default and requires explicit
+    opt-in.
+  - This first native surface model approximates normals and material response from
+    fitted radiance. Gaussian shadows use opaque alpha-cut depth; colored,
+    transmissive, and continuous-density shadows are not yet supported.
+
+- Added pre-release Gaussian Package schema `0.13` for portable scene guides.
+  Packages can bind a visual asset and collision companion while defining
+  ordered Views and Tours, Package-space structured Markers, and WebP
+  thumbnails/media. Parsing and loading enforce strict URI, digest,
+  cross-reference, and media quotas, while runtime media bindings stay lazy.
+  Camera-view handoffs use schema `0.2`, Package build identity uses `v0.5`,
+  and the embedded MGS contract remains schema `0.11`. `GaussianPackageAsset`
+  clones share ownership of anonymous visual/collision resources; releasing
+  the final owner releases those resources, while cached streamed visuals
+  remain AssetServer-owned and failed or cancelled loads roll back
+  transactionally.
+
+### Breaking Changes / Upgrade Notes
+
+- Normalized the Scene API around mutation-aware read and edit boundaries.
+  Read accessors such as `get_node`, `get_name`, `get_mesh`, `get_camera`, and
+  `get_light` are now `node`, `name`, `mesh`, `camera`, and `light`;
+  `get_global_transform` and `get_bbox_of_node` are now `world_transform` and
+  `subtree_world_bounds`. `world_transform` now returns `Option` instead of
+  fabricating an identity for a missing node; use `*_mut` only as a
+  conservative escape hatch.
+- Replaced the old `SceneNode` fluent wrapper with `NodeEditor`, returned by
+  `Scene::edit_node(handle)`. The former mutable bundle queries now have exact
+  read/edit paths: use `main_camera_bundle` / `camera_bundle` with
+  `edit_main_camera_bundle` / `edit_camera_bundle`, `light_bundle` with
+  `edit_light_bundle`, and `mesh` plus `edit_node_transform` for the old
+  `query_mesh_bundle` use case.
+- Replaced the render-time `GaussianCloudHandle` model with
+  `GaussianAssetHandle` and `GaussianInstance`. AssetServer Gaussian loaders
+  now return `GaussianAssetHandle`; use `add_gaussian_asset`,
+  `set_gaussian_asset`, `gaussian_asset`, and `has_gaussian_assets` in place of
+  the former `*_gaussian_cloud` methods. `GaussianCloud` remains only as a CPU
+  reference/export DTO; adapt legacy covariance data explicitly with
+  `GaussianCloud::try_pack_myth_packed_v1()` or use
+  `GaussianPackedV1Builder` for new producers. Rust Gaussian producers must
+  also replace `GaussianCloud::color_space` with `appearance_encoding` and use
+  `GaussianAppearanceEncoding` instead of the texture-oriented `ColorSpace`.
+- Updated the Python 3DGS surface in the same way: `GaussianCloud`,
+  `add_gaussian_cloud`, and `color_space` are now `GaussianAsset`,
+  `add_gaussian_asset`, and `appearance_encoding`; the former `"srgb"` value is
+  now `"gamma22"`, while `"linear"` is unchanged. Python also gains resident
+  SPZ v4 and bundled SOG v2 loaders, but does not yet expose the complete async
+  MGS or Gaussian Package loading surface.
+- Renamed the former `gaussian-npz` and `gaussian-spz` features to
+  `3dgs-npz` and `3dgs-spz`; see Feature Flags below for the complete namespace.
+- Untagged SPZ v4 assets now default to the official RUB convention. Content
+  known to come from a SplatTransform raw-RDF workflow must explicitly select
+  `SpzUntaggedSourceFrame::SplatTransformRawRdf`; valid file metadata always
+  takes precedence and malformed or contradictory declarations fail loading.
+- `UiPass::begin_frame` now returns `UiFrameInput`. Run UI code through
+  `UiFrameInput::run`, then pass its `UiFrameOutput` to
+  `UiPass::end_frame(window, output)` so egui's complete plugin lifecycle runs.
+- Custom `RenderableMaterialTrait` implementations must store a stable,
+  per-instance `MaterialPublicationGate`, return it from `publication_gate()`,
+  and hold its write side for rendering-relevant mutations. Fields generated
+  by `#[myth_material]` are now private; replace direct access with
+  `uniforms()` / `uniforms_mut()`, `settings()` / `settings_mut()`, generated
+  texture accessors, and `auto_sync_texture_to_uniforms()` /
+  `set_auto_sync_texture_to_uniforms()`.
+- The public winit `process_window_event` adapter now takes a third
+  `coordinate_scale: Vec2` argument and no longer handles resize lifecycle
+  events. Custom integrations should handle resize separately and forward
+  locked-cursor relative motion through the new `process_device_event`.
+- Low-level custom RenderGraph nodes must use `PrepareContext::queue_writes`
+  instead of its former raw `queue`; execute-time graph contexts no longer
+  expose a queue that can submit or present outside the Composer transaction.
+  The raw `ResourceManager::prepare_mesh` compatibility entry point was also
+  removed in favor of graph-planned, deferred scene preparation.
+- Removed the unused BRDF LUT runtime path, including `BrdfLutFeature`, the
+  ResourceManager BRDF APIs, the `entry/utility/brdf_lut` shader, and generated
+  `t_brdf_lut` / `s_brdf_lut` bindings. Built-in physical materials continue
+  to use the analytic `DFGApprox` path.
+- MGS and Gaussian Package readers intentionally accept only their current
+  pre-release schemas (`0.11` and `0.13`). Recook older experimental assets
+  with the matching Myth Gaussian Toolchain; no legacy migration reader is
+  provided.
+- `AssetStorage::global_version()` now returns `u64` instead of `u32`; update
+  explicit type annotations that store this mutation epoch.
+
+### Feature Flags
+
+- `3dgs` enables the core paged Gaussian runtime, PLY, MGS, and Package paths.
+- `3dgs-npz` and `3dgs-spz` add the corresponding resident source formats;
+  `3dgs-sog` adds bundled and Streamed SOG; `3dgs-voxel` adds PlayCanvas and
+  SplatTransform voxel collision; `3dgs-full` enables the complete set.
+- `deadlock_detection` now opts the workspace crates into the development
+  deadlock detector; it is no longer enabled implicitly.
+- `rdg_bench_support` enables benchmark-only RenderGraph/Gaussian diagnostics
+  and validation readbacks without adding them to shipping builds.
+
+### Refactored / Changed
+
+- Separated source appearance encoding from view compositing.
+  `GaussianAppearanceEncoding::{Gamma22, Linear}` describes fitted asset
+  values, while `GaussianCompositingDomain::{ReferenceEncoded, LinearLight}`
+  controls the view. Mixed sources still retain a single global workset, sort,
+  and draw so cross-instance transparency ordering is preserved.
+- Made Gaussian source coordinate bases explicit asset metadata and moved
+  format conversion out of hard-coded shader transforms. SPZ v4 degree-4
+  assets now preserve and render all 25 SH coefficients; lower-degree assets
+  retain their compact fast path.
+- Hardened asset transport with bounded and cancellable reads, strict HTTP
+  Range/full-response contracts, signed-query handling, secret-redacted
+  diagnostics, and explicit web URL/security validation.
+- Optimized MGS page and table rANS decoding, incremental streaming
+  planning, warm residency updates, global bind-group cache collection, and
+  Gaussian shadow projection. Shadow views no longer perform a redundant radix
+  sort, and projection dispatches are batched where supported.
+
+### Added
+
+- Added `Camera::screen_ray` and `Scene::raycast` for scene-authoritative CPU
+  picking of CPU-readable static triangle meshes, including exact or
+  bounds-only results and explicit limitation flags. Gaussian content has a
+  separate bounded, asynchronous submitted-frame visual picker through
+  `Renderer::request_visual_pick` / `try_resolve_visual_pick`.
+- Added compressed voxel collision companions, capsule/sphere queries,
+  `WalkControls`, straight-line Point-and-Go steering (not pathfinding), Free
+  Flight, and collision/no-clip transitions. The expanded Gaussian Viewer
+  combines robust outlier-resistant framing, Orbit/First Person navigation,
+  visual selection, and optional voxel walking.
+- Added scene-authoritative Gaussian LOD, grid, and radial reveal
+  presentations. Radial reveals expose independent visual/shape bands,
+  bounded dot budgets, and submitted-view coverage telemetry for coordinating
+  staged presentation effects.
+- Added platform-independent `Active` / `Occluded` / `Suspended` application
+  lifecycle events, continuity generations, surface suspend/resume/recovery,
+  input release, stale-pick invalidation, and memory-pressure cache trimming.
+- Added an on-demand one-shot final-LDR frame readback for both windowed and
+  headless rendering. Requests can be cancelled and polled without blocking;
+  no capture texture or readback buffer exists while the feature is idle.
+- Added continuous camera update APIs for animated perspective FOV,
+  orthographic size, and pose changes that should preserve temporal history;
+  explicit camera cuts still take precedence.
+- Added native `GltfLoader::load_from_bytes_sync` for caller-authenticated
+  in-memory GLB/glTF payloads without reopening a filesystem path.
+
+### Fixed
+
+- Fixed a Streamed SOG regression affecting large regions that multiplied
+  physical page dispatches by logical region ownership. Physical pages are
+  merged once while region data remains presentation evidence, restoring the
+  dense and lazy warm-source streaming paths without changing selected splats.
+- Fixed recovery from transient MGS/Streamed SOG transport and worker failures
+  by adding bounded retries, while integrity, range, codec, and cancellation
+  failures remain terminal. Active representations are retained through
+  recovery, and progressive LOD visibility and atomic-transition reporting no
+  longer produce partial or stale presentation state.
+- Fixed consumed, interrupted, focus-lost, cursor-leave, and late physical
+  pointer-release boundaries across scene input and egui, preventing stuck
+  buttons, drags, selections, and duplicate release events.
+- Fixed egui multipass/plugin lifecycle handling, including hidden overlay
+  frames, selectable-label cleanup, and drag-and-drop cleanup.
+- Fixed Web canvas resize events that arrived while asynchronous WebGPU startup
+  was still pending, and strengthened document/canvas visibility wake-up and
+  surface recovery behavior.
+- Fixed SOG palette-label padding canonicalization and hardened Codebook-Q16
+  runtime bounds and malformed-data rejection.
+- Fixed transient RenderGraph identity aliasing, retained SSSS preparation
+  state, inactive environment-resource retirement, and repeated allocation of
+  topology-diagnostic storage.
+
+### Engineering & DX (Developer Experience)
+
+- Added English and Chinese guides for the Gaussian runtime architecture,
+  hybrid rendering, MGS/Streamed SOG deployment, Viewer navigation, and
+  resource budgeting.
+- Added conformance vectors for the current pre-release MGS schema, plus
+  fixed-view quality, density, codec, streaming, shadow, and GPU-driven
+  regression harnesses.
+- Added `gpu_driven_forest`, `gpu_driven_lab`, `gaussian_lod_streaming`,
+  `gaussian_reveal_gallery`, `gaussian_cinematic_reveal`,
+  `gaussian_recomposition`, `gaussian_lighting`, and
+  `gaussian_lego_lighting` reference examples.
+- Added `demo_apps/mgs_host` as a loopback-by-default local publishing/viewer
+  prototype with validation, content-addressed storage, atomic catalog
+  publication, and ETag/HEAD/Range/CORS handling. It is a single-user
+  development prototype, not a production hosting service.
+- Isolated Gallery WebAssembly bundles per example to prevent generated
+  `wasm-bindgen` snippet collisions, and suppressed localized MSVC linker noise
+  in build diagnostics.
 
 ## v0.3.0
 
@@ -46,7 +291,7 @@ v0.3.0 establishes a stable baseline for the work completed since v0.2.0. The op
 - Introduced Experimental 3D Gaussian Splatting (3DGS) as a first-class rendering primitive behind the `3dgs` feature flag.
   - GPU Sorting: Radix-sort passes order visible splats for alpha compositing without a CPU-side sort.
   - Scene Graph & Post-Processing Integration: Gaussian clouds participate in the render state, scene graph, and High-Fidelity frame composition.
-  - Asset Support: Load `.ply`, compressed `.npz` (via `3dgs-npz`), and SPZ v4 `NGSP` files (via `3dgs-spz`) through the async asset server.
+  - Asset Support: Load `.ply`, compressed `.npz` (via `gaussian-npz`), and SPZ v4 `NGSP` files (via `gaussian-spz`) through the async asset server.
 
 ### Breaking Changes / Upgrade Notes
 - `AppHandler::compose_frame` was replaced by `AppHandler::render(&mut self, &mut Engine, &dyn Window)`. The default implementation calls `Engine::render_active_scene`; custom frame-graph users should call `Engine::compose_frame`, inject their passes, and finish with `FrameComposer::render`.
@@ -66,8 +311,6 @@ v0.3.0 establishes a stable baseline for the work completed since v0.2.0. The op
 - Existing opt-in flags such as `debug_view`, `rdg_inspector`, and `gltf-meshopt` remain opt-in.
 
 ### Refactored / Changed
-- Unified the 3DGS feature namespace: `3dgs` remains the minimal PLY/runtime feature, format and collision features are now named `3dgs-npz`, `3dgs-spz`, `3dgs-sog`, and `3dgs-voxel`, and `3dgs-full` enables the complete set. The former `gaussian-*` feature names were removed.
-- Removed the unused BRDF LUT runtime path, including `BrdfLutFeature`, the ResourceManager BRDF APIs, the `entry/utility/brdf_lut` shader, and the generated `t_brdf_lut` / `s_brdf_lut` global bindings. Built-in physical materials already use the analytic `DFGApprox` path; downstream custom shaders that referenced these undocumented generated bindings must provide their own LUT binding if needed.
 - Split egui support into a dedicated `myth_egui` crate with a Myth-native renderer and optional `myth/egui` facade, removing the examples' dependency on `egui-wgpu`.
   - Added stable Myth texture registration for egui via `UiPass::texture_id` / `UiPass::register_texture`, allowing `TextureHandle` values to be shown directly in egui while the backend keeps the GPU view and sampler synchronized.
 
