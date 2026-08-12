@@ -23,9 +23,9 @@ pub const GAUSSIAN_PACKAGE_KIND: &str = "myth.gaussian-package";
 /// Exact experimental Package schema accepted and emitted by this crate.
 ///
 /// Package compatibility is current-only before the format is frozen. Schema
-/// `0.13` and every other earlier generation must be repackaged rather than
+/// `0.14` and every other earlier generation must be repackaged rather than
 /// routed through a runtime compatibility reader.
-pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.14";
+pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.15";
 /// Recommended suffix while the package schema remains experimental.
 pub const GAUSSIAN_PACKAGE_FILE_SUFFIX: &str = ".myth-gaussian.json";
 /// Identifies the runtime-to-authoring camera-view handoff document.
@@ -37,15 +37,21 @@ pub const GAUSSIAN_PACKAGE_VIEW_HANDOFF_FILE_SUFFIX: &str = ".myth-gaussian-view
 /// Domain profile of the resolved visual build key.
 pub const GAUSSIAN_VISUAL_BUILD_KEY_PROFILE: &str = "myth.gaussian-visual-build-identity.v0.4";
 /// Domain profile of the resolved Package publication key.
-pub const GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE: &str = "myth.gaussian-package-build-identity.v0.6";
+pub const GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE: &str = "myth.gaussian-package-build-identity.v0.7";
 const GAUSSIAN_VISUAL_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.4";
-const GAUSSIAN_PACKAGE_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.6";
+const GAUSSIAN_PACKAGE_BUILD_IDENTITY_SCHEMA_VERSION: &str = "0.7";
 const GAUSSIAN_VISUAL_BUILD_IDENTITY_KIND: &str = "myth.gaussian-visual-build-identity";
 const GAUSSIAN_PACKAGE_BUILD_IDENTITY_KIND: &str = "myth.gaussian-package-build-identity";
 const GAUSSIAN_VISUAL_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-visual-build-identity.v0.4\0";
-const GAUSSIAN_PACKAGE_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-package-build-identity.v0.6\0";
+const GAUSSIAN_PACKAGE_BUILD_KEY_DOMAIN: &[u8] = b"myth.gaussian-package-build-identity.v0.7\0";
 /// Maximum accepted package document size on every supported target.
 pub const GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+/// Exact authored-locale grammar shared by portable Package consumers.
+pub const GAUSSIAN_PORTABLE_LOCALE_PROFILE: &str = "myth.portable-locale-v1";
+/// Maximum encoded length of one portable authored-locale tag.
+pub const GAUSSIAN_PORTABLE_LOCALE_MAX_BYTES: usize = 35;
+/// Maximum number of locales in one Package, including the authored default.
+pub const GAUSSIAN_PACKAGE_MAX_LOCALES: usize = 16;
 /// Maximum accepted camera-view handoff size on every supported target.
 ///
 /// A handoff contains only Package view state, one captured view, and two
@@ -185,6 +191,74 @@ impl fmt::Display for GaussianPackageError {
 }
 
 impl Error for GaussianPackageError {}
+
+/// Canonical authored-content locale in the `myth.portable-locale-v1` grammar.
+///
+/// The grammar is intentionally smaller than general BCP 47 so every native
+/// and browser consumer can validate and resolve the same byte sequence
+/// without platform locale services or alias rewriting.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GaussianPortableLocale(String);
+
+impl GaussianPortableLocale {
+    /// Parses one already-canonical portable locale tag.
+    pub fn parse(value: impl Into<String>) -> Result<Self, GaussianPackageError> {
+        let value = value.into();
+        validate_portable_locale(&value, "/locale")?;
+        Ok(Self(value))
+    }
+
+    /// Exact canonical tag spelling.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Deterministic resolution candidates from exact tag through parents.
+    ///
+    /// The authored default is Package-specific and is therefore appended by
+    /// [`GaussianPackage::resolve_localization`], not by this method.
+    #[must_use]
+    pub fn fallback_chain(&self) -> Vec<Self> {
+        portable_locale_fallback_chain(&self.0)
+            .into_iter()
+            .map(Self)
+            .collect()
+    }
+}
+
+impl fmt::Display for GaussianPortableLocale {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for GaussianPortableLocale {
+    type Err = GaussianPackageError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl Serialize for GaussianPortableLocale {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for GaussianPortableLocale {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(value).map_err(de::Error::custom)
+    }
+}
 
 /// Physical family selected explicitly for the primary visual content.
 ///
@@ -754,7 +828,7 @@ impl GaussianPackageCompanionKind {
     }
 }
 
-/// Closed set of physical companion formats understood by schema `0.14`.
+/// Closed set of physical companion formats understood by schema `0.15`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianPackageCompanionFormat {
     /// PlayCanvas voxel 1.1 JSON descriptor with a sibling binary resource.
@@ -1624,6 +1698,274 @@ impl GaussianPackageTour {
     }
 }
 
+/// Complete localized overlay for one language-neutral authored View.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GaussianPackageLocalizedView {
+    id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    label: Option<String>,
+}
+
+impl GaussianPackageLocalizedView {
+    pub fn new(id: impl Into<String>, label: Option<String>) -> Result<Self, GaussianPackageError> {
+        let value = Self {
+            id: id.into(),
+            label,
+        };
+        value.validate("/localizations/0/views/0")?;
+        Ok(value)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+        validate_id(&self.id, &format!("{pointer}/id"))?;
+        validate_optional_label(self.label.as_deref(), &format!("{pointer}/label"))
+    }
+}
+
+/// Complete localized label and content replacement for one Marker.
+///
+/// Anchor and reveal-View state remain authoritative on the base Marker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GaussianPackageLocalizedMarker {
+    id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    label: Option<String>,
+    content: Vec<GaussianPackageMarkerContent>,
+}
+
+impl GaussianPackageLocalizedMarker {
+    pub fn new(
+        id: impl Into<String>,
+        label: Option<String>,
+        content: Vec<GaussianPackageMarkerContent>,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self {
+            id: id.into(),
+            label,
+            content,
+        };
+        value.validate("/localizations/0/markers/0")?;
+        Ok(value)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    #[must_use]
+    pub fn content(&self) -> &[GaussianPackageMarkerContent] {
+        &self.content
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+        validate_id(&self.id, &format!("{pointer}/id"))?;
+        validate_optional_label(self.label.as_deref(), &format!("{pointer}/label"))?;
+        if self.content.is_empty() || self.content.len() > GAUSSIAN_PACKAGE_MAX_MARKER_BLOCKS {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                format!("{pointer}/content"),
+                format!(
+                    "localized marker content must contain 1..={GAUSSIAN_PACKAGE_MAX_MARKER_BLOCKS} blocks"
+                ),
+            ));
+        }
+        for (index, block) in self.content.iter().enumerate() {
+            block.validate(&format!("{pointer}/content/{index}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Complete localized overlay for one language-neutral authored Tour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GaussianPackageLocalizedTour {
+    id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    label: Option<String>,
+}
+
+impl GaussianPackageLocalizedTour {
+    pub fn new(id: impl Into<String>, label: Option<String>) -> Result<Self, GaussianPackageError> {
+        let value = Self {
+            id: id.into(),
+            label,
+        };
+        value.validate("/localizations/0/tours/0")?;
+        Ok(value)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
+        validate_id(&self.id, &format!("{pointer}/id"))?;
+        validate_optional_label(self.label.as_deref(), &format!("{pointer}/label"))
+    }
+}
+
+/// One complete non-default localized Guide overlay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GaussianPackageLocalization {
+    locale: GaussianPortableLocale,
+    views: Vec<GaussianPackageLocalizedView>,
+    markers: Vec<GaussianPackageLocalizedMarker>,
+    tours: Vec<GaussianPackageLocalizedTour>,
+}
+
+impl GaussianPackageLocalization {
+    pub fn new(
+        locale: GaussianPortableLocale,
+        views: Vec<GaussianPackageLocalizedView>,
+        markers: Vec<GaussianPackageLocalizedMarker>,
+        tours: Vec<GaussianPackageLocalizedTour>,
+    ) -> Result<Self, GaussianPackageError> {
+        let mut value = Self {
+            locale,
+            views,
+            markers,
+            tours,
+        };
+        value.validate_and_canonicalize("/localizations/0")?;
+        Ok(value)
+    }
+
+    #[must_use]
+    pub const fn locale(&self) -> &GaussianPortableLocale {
+        &self.locale
+    }
+
+    #[must_use]
+    pub fn views(&self) -> &[GaussianPackageLocalizedView] {
+        &self.views
+    }
+
+    #[must_use]
+    pub fn markers(&self) -> &[GaussianPackageLocalizedMarker] {
+        &self.markers
+    }
+
+    #[must_use]
+    pub fn tours(&self) -> &[GaussianPackageLocalizedTour] {
+        &self.tours
+    }
+
+    fn validate_and_canonicalize(&mut self, pointer: &str) -> Result<(), GaussianPackageError> {
+        validate_portable_locale(self.locale.as_str(), &format!("{pointer}/locale"))?;
+        validate_localized_ids(
+            &mut self.views,
+            GAUSSIAN_PACKAGE_MAX_VIEWS,
+            &format!("{pointer}/views"),
+            |value| value.id(),
+            |value, item_pointer| value.validate(item_pointer),
+        )?;
+        validate_localized_ids(
+            &mut self.markers,
+            GAUSSIAN_PACKAGE_MAX_MARKERS,
+            &format!("{pointer}/markers"),
+            |value| value.id(),
+            |value, item_pointer| value.validate(item_pointer),
+        )?;
+        validate_localized_ids(
+            &mut self.tours,
+            GAUSSIAN_PACKAGE_MAX_TOURS,
+            &format!("{pointer}/tours"),
+            |value| value.id(),
+            |value, item_pointer| value.validate(item_pointer),
+        )?;
+        Ok(())
+    }
+}
+
+/// One resolved localized View paired with its language-neutral camera state.
+#[derive(Clone, Copy, Debug)]
+pub struct GaussianPackageResolvedView<'a> {
+    view: &'a GaussianPackageView,
+    label: Option<&'a str>,
+}
+
+impl<'a> GaussianPackageResolvedView<'a> {
+    #[must_use]
+    pub const fn view(self) -> &'a GaussianPackageView {
+        self.view
+    }
+
+    #[must_use]
+    pub const fn label(self) -> Option<&'a str> {
+        self.label
+    }
+}
+
+/// One resolved localized Marker paired with its language-neutral placement.
+#[derive(Clone, Copy, Debug)]
+pub struct GaussianPackageResolvedMarker<'a> {
+    marker: &'a GaussianPackageMarker,
+    label: Option<&'a str>,
+    content: &'a [GaussianPackageMarkerContent],
+}
+
+impl<'a> GaussianPackageResolvedMarker<'a> {
+    #[must_use]
+    pub const fn marker(self) -> &'a GaussianPackageMarker {
+        self.marker
+    }
+
+    #[must_use]
+    pub const fn label(self) -> Option<&'a str> {
+        self.label
+    }
+
+    #[must_use]
+    pub const fn content(self) -> &'a [GaussianPackageMarkerContent] {
+        self.content
+    }
+}
+
+/// One resolved localized Tour label paired with its language-neutral stops.
+#[derive(Clone, Copy, Debug)]
+pub struct GaussianPackageResolvedTour<'a> {
+    tour: &'a GaussianPackageTour,
+    label: Option<&'a str>,
+}
+
+impl<'a> GaussianPackageResolvedTour<'a> {
+    #[must_use]
+    pub const fn tour(self) -> &'a GaussianPackageTour {
+        self.tour
+    }
+
+    #[must_use]
+    pub const fn label(self) -> Option<&'a str> {
+        self.label
+    }
+}
+
 /// Cryptographic algorithm accepted for deterministic build provenance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianPackageDigestAlgorithm {
@@ -2002,6 +2344,7 @@ pub struct GaussianPackage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<GaussianPackageAttachment>,
     media: Vec<GaussianPackageMedia>,
+    default_locale: GaussianPortableLocale,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_view: Option<String>,
     listed_views: Vec<String>,
@@ -2009,8 +2352,114 @@ pub struct GaussianPackage {
     views: Vec<GaussianPackageView>,
     markers: Vec<GaussianPackageMarker>,
     tours: Vec<GaussianPackageTour>,
+    localizations: Vec<GaussianPackageLocalization>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provenance: Option<GaussianPackageProvenance>,
+}
+
+/// One Package Guide resolved to exactly one authored locale.
+///
+/// Resolved values borrow their Package, retain language-neutral structure,
+/// and never perform per-field fallback within a declared localization.
+#[derive(Clone, Debug)]
+pub struct GaussianPackageResolvedLocalization<'a> {
+    package: &'a GaussianPackage,
+    requested_locale: GaussianPortableLocale,
+    resolved_locale: &'a GaussianPortableLocale,
+    localization: Option<&'a GaussianPackageLocalization>,
+}
+
+impl<'a> GaussianPackageResolvedLocalization<'a> {
+    #[must_use]
+    pub const fn requested_locale(&self) -> &GaussianPortableLocale {
+        &self.requested_locale
+    }
+
+    #[must_use]
+    pub const fn resolved_locale(&self) -> &'a GaussianPortableLocale {
+        self.resolved_locale
+    }
+
+    #[must_use]
+    pub const fn is_default_locale(&self) -> bool {
+        self.localization.is_none()
+    }
+
+    #[must_use]
+    pub fn view(&self, id: &str) -> Option<GaussianPackageResolvedView<'a>> {
+        let view = self.package.view(id)?;
+        let label = self.localization.map_or_else(
+            || view.label(),
+            |localization| {
+                localization.views[localization
+                    .views
+                    .binary_search_by(|candidate| candidate.id.as_str().cmp(id))
+                    .expect("validated localization contains every View")]
+                .label()
+            },
+        );
+        Some(GaussianPackageResolvedView { view, label })
+    }
+
+    #[must_use]
+    pub fn marker(&self, id: &str) -> Option<GaussianPackageResolvedMarker<'a>> {
+        let marker = self.package.marker(id)?;
+        let (label, content) = self.localization.map_or_else(
+            || (marker.label(), marker.content()),
+            |localization| {
+                let localized = &localization.markers[localization
+                    .markers
+                    .binary_search_by(|candidate| candidate.id.as_str().cmp(id))
+                    .expect("validated localization contains every Marker")];
+                (localized.label(), localized.content())
+            },
+        );
+        Some(GaussianPackageResolvedMarker {
+            marker,
+            label,
+            content,
+        })
+    }
+
+    #[must_use]
+    pub fn tour(&self, id: &str) -> Option<GaussianPackageResolvedTour<'a>> {
+        let tour = self.package.tour(id)?;
+        let label = self.localization.map_or_else(
+            || tour.label(),
+            |localization| {
+                localization.tours[localization
+                    .tours
+                    .binary_search_by(|candidate| candidate.id.as_str().cmp(id))
+                    .expect("validated localization contains every Tour")]
+                .label()
+            },
+        );
+        Some(GaussianPackageResolvedTour { tour, label })
+    }
+
+    /// Canonical id-ordered resolved Views.
+    pub fn views(&self) -> impl ExactSizeIterator<Item = GaussianPackageResolvedView<'a>> + '_ {
+        self.package.views.iter().map(|view| {
+            self.view(view.id())
+                .expect("iterated validated Package View resolves")
+        })
+    }
+
+    /// Canonical id-ordered resolved Markers.
+    pub fn markers(&self) -> impl ExactSizeIterator<Item = GaussianPackageResolvedMarker<'a>> + '_ {
+        self.package.markers.iter().map(|marker| {
+            self.marker(marker.id())
+                .expect("iterated validated Package Marker resolves")
+        })
+    }
+
+    /// Canonical id-ordered resolved Tours.
+    pub fn tours(&self) -> impl ExactSizeIterator<Item = GaussianPackageResolvedTour<'a>> + '_ {
+        self.package.tours.iter().map(|tour| {
+            self.tour(tour.id())
+                .expect("iterated validated Package Tour resolves")
+        })
+    }
 }
 
 impl GaussianPackage {
@@ -2027,11 +2476,13 @@ impl GaussianPackage {
             companions: Vec::new(),
             attachments: Vec::new(),
             media: Vec::new(),
+            default_locale: GaussianPortableLocale("und".to_string()),
             default_view: None,
             listed_views: Vec::new(),
             views: Vec::new(),
             markers: Vec::new(),
             tours: Vec::new(),
+            localizations: Vec::new(),
             provenance: None,
         };
         value.validate_and_canonicalize()?;
@@ -2091,6 +2542,72 @@ impl GaussianPackage {
             .binary_search_by(|media| media.id.as_str().cmp(id))
             .ok()
             .map(|index| &self.media[index])
+    }
+
+    /// Authored locale of the complete base `views`, `markers`, and `tours`.
+    #[must_use]
+    pub const fn default_locale(&self) -> &GaussianPortableLocale {
+        &self.default_locale
+    }
+
+    /// Canonical locale-ordered complete non-default Guide overlays.
+    #[must_use]
+    pub fn localizations(&self) -> &[GaussianPackageLocalization] {
+        &self.localizations
+    }
+
+    /// Finds one exact non-default authored localization.
+    #[must_use]
+    pub fn localization(
+        &self,
+        locale: &GaussianPortableLocale,
+    ) -> Option<&GaussianPackageLocalization> {
+        self.localizations
+            .binary_search_by(|candidate| candidate.locale.cmp(locale))
+            .ok()
+            .map(|index| &self.localizations[index])
+    }
+
+    /// Resolves one canonical requested locale using portable-locale-v1
+    /// exact/variant/region/script fallback followed by the authored default.
+    #[must_use]
+    pub fn resolve_localization(
+        &self,
+        requested_locale: &GaussianPortableLocale,
+    ) -> GaussianPackageResolvedLocalization<'_> {
+        for candidate in requested_locale.fallback_chain() {
+            if candidate == self.default_locale {
+                return GaussianPackageResolvedLocalization {
+                    package: self,
+                    requested_locale: requested_locale.clone(),
+                    resolved_locale: &self.default_locale,
+                    localization: None,
+                };
+            }
+            if let Some(localization) = self.localization(&candidate) {
+                return GaussianPackageResolvedLocalization {
+                    package: self,
+                    requested_locale: requested_locale.clone(),
+                    resolved_locale: &localization.locale,
+                    localization: Some(localization),
+                };
+            }
+        }
+        GaussianPackageResolvedLocalization {
+            package: self,
+            requested_locale: requested_locale.clone(),
+            resolved_locale: &self.default_locale,
+            localization: None,
+        }
+    }
+
+    /// Parses and resolves one canonical requested authored-locale tag.
+    pub fn resolve_localization_tag(
+        &self,
+        requested_locale: &str,
+    ) -> Result<GaussianPackageResolvedLocalization<'_>, GaussianPackageError> {
+        let requested_locale = GaussianPortableLocale::parse(requested_locale)?;
+        Ok(self.resolve_localization(&requested_locale))
     }
 
     #[must_use]
@@ -2205,6 +2722,59 @@ impl GaussianPackage {
             self.default_view = old_default;
             self.listed_views = old_listed;
             self.views = old_views;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Replaces the authored default locale and every complete non-default
+    /// Guide overlay transactionally.
+    pub fn set_localizations(
+        &mut self,
+        default_locale: GaussianPortableLocale,
+        localizations: Vec<GaussianPackageLocalization>,
+    ) -> Result<(), GaussianPackageError> {
+        let old_default_locale = std::mem::replace(&mut self.default_locale, default_locale);
+        let old_localizations = std::mem::replace(&mut self.localizations, localizations);
+        if let Err(error) = self.validate_and_canonicalize() {
+            self.default_locale = old_default_locale;
+            self.localizations = old_localizations;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Replaces the complete default Guide and all localized overlays as one
+    /// cross-reference-safe transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_localized_scene_guide(
+        &mut self,
+        media: Vec<GaussianPackageMedia>,
+        default_view: Option<String>,
+        listed_views: Vec<String>,
+        views: Vec<GaussianPackageView>,
+        markers: Vec<GaussianPackageMarker>,
+        tours: Vec<GaussianPackageTour>,
+        default_locale: GaussianPortableLocale,
+        localizations: Vec<GaussianPackageLocalization>,
+    ) -> Result<(), GaussianPackageError> {
+        let old_media = std::mem::replace(&mut self.media, media);
+        let old_default = std::mem::replace(&mut self.default_view, default_view);
+        let old_listed = std::mem::replace(&mut self.listed_views, listed_views);
+        let old_views = std::mem::replace(&mut self.views, views);
+        let old_markers = std::mem::replace(&mut self.markers, markers);
+        let old_tours = std::mem::replace(&mut self.tours, tours);
+        let old_default_locale = std::mem::replace(&mut self.default_locale, default_locale);
+        let old_localizations = std::mem::replace(&mut self.localizations, localizations);
+        if let Err(error) = self.validate_and_canonicalize() {
+            self.media = old_media;
+            self.default_view = old_default;
+            self.listed_views = old_listed;
+            self.views = old_views;
+            self.markers = old_markers;
+            self.tours = old_tours;
+            self.default_locale = old_default_locale;
+            self.localizations = old_localizations;
             return Err(error);
         }
         Ok(())
@@ -2725,19 +3295,6 @@ impl GaussianPackage {
             }
         }
 
-        for (index, media) in self.media.iter().enumerate() {
-            if !used_media.contains(media.id.as_str()) {
-                return Err(GaussianPackageError::new(
-                    GaussianPackageErrorCode::MissingReference,
-                    format!("/media/{index}/id"),
-                    format!(
-                        "media '{}' must be referenced by a View thumbnail or Marker image",
-                        media.id
-                    ),
-                ));
-            }
-        }
-
         if self.tours.len() > GAUSSIAN_PACKAGE_MAX_TOURS {
             return Err(GaussianPackageError::new(
                 GaussianPackageErrorCode::LimitExceeded,
@@ -2784,6 +3341,95 @@ impl GaussianPackage {
                 }
             }
         }
+
+        validate_portable_locale(self.default_locale.as_str(), "/defaultLocale")?;
+        let locale_count = self.localizations.len().checked_add(1).ok_or_else(|| {
+            GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                "/localizations",
+                "Package locale count overflows usize",
+            )
+        })?;
+        if locale_count > GAUSSIAN_PACKAGE_MAX_LOCALES {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::LimitExceeded,
+                "/localizations",
+                format!(
+                    "package declares {locale_count} locales including the default; maximum is {GAUSSIAN_PACKAGE_MAX_LOCALES}"
+                ),
+            ));
+        }
+        let mut locale_tags = HashSet::with_capacity(locale_count);
+        locale_tags.insert(self.default_locale.as_str().to_owned());
+        for (localization_index, localization) in self.localizations.iter_mut().enumerate() {
+            let pointer = format!("/localizations/{localization_index}");
+            localization.validate_and_canonicalize(&pointer)?;
+            if !locale_tags.insert(localization.locale.as_str().to_owned()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::DuplicateId,
+                    format!("{pointer}/locale"),
+                    format!(
+                        "locale '{}' duplicates the default or another localization",
+                        localization.locale
+                    ),
+                ));
+            }
+            validate_complete_localization_ids(
+                &localization.views,
+                &view_ids,
+                self.views.len(),
+                &format!("{pointer}/views"),
+                |value| value.id(),
+                "View",
+            )?;
+            validate_complete_localization_ids(
+                &localization.markers,
+                &marker_ids,
+                self.markers.len(),
+                &format!("{pointer}/markers"),
+                |value| value.id(),
+                "Marker",
+            )?;
+            validate_complete_localization_ids(
+                &localization.tours,
+                &tour_ids,
+                self.tours.len(),
+                &format!("{pointer}/tours"),
+                |value| value.id(),
+                "Tour",
+            )?;
+            for (marker_index, marker) in localization.markers.iter().enumerate() {
+                for (block_index, block) in marker.content.iter().enumerate() {
+                    if let GaussianPackageMarkerContent::Image { media, .. } = block {
+                        if !media_ids.contains_key(media.as_str()) {
+                            return Err(GaussianPackageError::new(
+                                GaussianPackageErrorCode::MissingReference,
+                                format!(
+                                    "{pointer}/markers/{marker_index}/content/{block_index}/media"
+                                ),
+                                format!(
+                                    "localized marker image media '{media}' is not declared in media"
+                                ),
+                            ));
+                        }
+                        used_media.insert(media.as_str());
+                    }
+                }
+            }
+        }
+
+        for (index, media) in self.media.iter().enumerate() {
+            if !used_media.contains(media.id.as_str()) {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::MissingReference,
+                    format!("/media/{index}/id"),
+                    format!(
+                        "media '{}' must be referenced by a View thumbnail or default/localized Marker image",
+                        media.id
+                    ),
+                ));
+            }
+        }
         if let Some(provenance) = self.provenance.as_mut() {
             provenance.validate_and_canonicalize("/provenance")?;
         }
@@ -2810,6 +3456,8 @@ impl GaussianPackage {
             .sort_unstable_by(|left, right| left.id.cmp(&right.id));
         self.tours
             .sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        self.localizations
+            .sort_unstable_by(|left, right| left.locale.cmp(&right.locale));
         Ok(())
     }
 }
@@ -3161,6 +3809,7 @@ struct RawGaussianPackage {
     #[serde(default)]
     attachments: Vec<GaussianPackageAttachment>,
     media: Vec<GaussianPackageMedia>,
+    default_locale: GaussianPortableLocale,
     #[serde(default)]
     default_view: Option<String>,
     listed_views: Vec<String>,
@@ -3168,6 +3817,7 @@ struct RawGaussianPackage {
     views: Vec<GaussianPackageView>,
     markers: Vec<GaussianPackageMarker>,
     tours: Vec<GaussianPackageTour>,
+    localizations: Vec<GaussianPackageLocalization>,
     #[serde(default)]
     provenance: Option<GaussianPackageProvenance>,
 }
@@ -3221,11 +3871,13 @@ pub fn parse_gaussian_package(bytes: &[u8]) -> Result<GaussianPackage, GaussianP
         companions: raw.companions,
         attachments: raw.attachments,
         media: raw.media,
+        default_locale: raw.default_locale,
         default_view: raw.default_view,
         listed_views: raw.listed_views,
         views: raw.views,
         markers: raw.markers,
         tours: raw.tours,
+        localizations: raw.localizations,
         provenance: raw.provenance,
     };
     package.validate_and_canonicalize()?;
@@ -3548,6 +4200,189 @@ fn rotate_vector_by_quaternion(vector: [f32; 3], quaternion: [f32; 4]) -> [f32; 
     ]
 }
 
+fn validate_portable_locale(value: &str, pointer: &str) -> Result<(), GaussianPackageError> {
+    if value.is_empty()
+        || value.len() > GAUSSIAN_PORTABLE_LOCALE_MAX_BYTES
+        || !value.is_ascii()
+        || value.contains('_')
+    {
+        return invalid(
+            pointer,
+            format!(
+                "locale must be canonical {GAUSSIAN_PORTABLE_LOCALE_PROFILE} ASCII in 1..={GAUSSIAN_PORTABLE_LOCALE_MAX_BYTES} bytes"
+            ),
+        );
+    }
+    if matches!(
+        value,
+        "art-lojban" | "cel-gaulish" | "zh-guoyu" | "zh-hakka" | "zh-xiang"
+    ) {
+        return invalid(pointer, "grandfathered locale aliases are not portable");
+    }
+
+    let subtags = value.split('-').collect::<Vec<_>>();
+    if subtags.iter().any(|subtag| subtag.is_empty()) {
+        return invalid(pointer, "locale must not contain an empty subtag");
+    }
+    let language = subtags[0].as_bytes();
+    if !matches!(language.len(), 2 | 3) || !language.iter().all(u8::is_ascii_lowercase) {
+        return invalid(
+            pointer,
+            "locale language must be two or three lower-case ASCII letters",
+        );
+    }
+
+    let mut index = 1;
+    if subtags.get(index).is_some_and(|subtag| {
+        let bytes = subtag.as_bytes();
+        bytes.len() == 4
+            && bytes[0].is_ascii_uppercase()
+            && bytes[1..].iter().all(u8::is_ascii_lowercase)
+    }) {
+        index += 1;
+    }
+    if subtags.get(index).is_some_and(|subtag| {
+        let bytes = subtag.as_bytes();
+        (bytes.len() == 2 && bytes.iter().all(u8::is_ascii_uppercase))
+            || (bytes.len() == 3 && bytes.iter().all(u8::is_ascii_digit))
+    }) {
+        index += 1;
+    }
+    let mut variants = HashSet::with_capacity(subtags.len().saturating_sub(index));
+    for variant in &subtags[index..] {
+        let bytes = variant.as_bytes();
+        let valid = ((5..=8).contains(&bytes.len())
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()))
+            || (bytes.len() == 4
+                && bytes[0].is_ascii_digit()
+                && bytes[1..]
+                    .iter()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()));
+        if !valid {
+            return invalid(
+                pointer,
+                "locale contains a non-canonical script, region, variant, extension, or private-use subtag",
+            );
+        }
+        if !variants.insert(*variant) {
+            return invalid(pointer, "locale variant subtags must be unique");
+        }
+    }
+    Ok(())
+}
+
+fn portable_locale_fallback_chain(value: &str) -> Vec<String> {
+    let subtags = value.split('-').collect::<Vec<_>>();
+    let has_script = subtags.get(1).is_some_and(|subtag| {
+        let bytes = subtag.as_bytes();
+        bytes.len() == 4 && bytes[0].is_ascii_uppercase()
+    });
+    let region_index = 1 + usize::from(has_script);
+    let has_region = subtags.get(region_index).is_some_and(|subtag| {
+        let bytes = subtag.as_bytes();
+        (bytes.len() == 2 && bytes.iter().all(u8::is_ascii_uppercase))
+            || (bytes.len() == 3 && bytes.iter().all(u8::is_ascii_digit))
+    });
+    let structural_len = 1 + usize::from(has_script) + usize::from(has_region);
+    let mut chain = Vec::with_capacity(subtags.len());
+
+    for end in (structural_len..=subtags.len()).rev() {
+        chain.push(subtags[..end].join("-"));
+    }
+    if has_region {
+        let without_region = if has_script {
+            subtags[..2].join("-")
+        } else {
+            subtags[0].to_string()
+        };
+        if chain.last() != Some(&without_region) {
+            chain.push(without_region);
+        }
+    }
+    if has_script && chain.last().is_none_or(|tag| tag != subtags[0]) {
+        chain.push(subtags[0].to_string());
+    }
+    chain
+}
+
+fn deserialize_required_nullable<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
+fn validate_localized_ids<T, I, V>(
+    values: &mut Vec<T>,
+    maximum: usize,
+    pointer: &str,
+    id: I,
+    validate: V,
+) -> Result<(), GaussianPackageError>
+where
+    I: for<'a> Fn(&'a T) -> &'a str,
+    V: Fn(&T, &str) -> Result<(), GaussianPackageError>,
+{
+    if values.len() > maximum {
+        return Err(GaussianPackageError::new(
+            GaussianPackageErrorCode::LimitExceeded,
+            pointer,
+            format!(
+                "localized Guide declares {} entries; maximum is {maximum}",
+                values.len()
+            ),
+        ));
+    }
+    for (index, value) in values.iter().enumerate() {
+        validate(value, &format!("{pointer}/{index}"))?;
+    }
+    values.sort_unstable_by(|left, right| id(left).cmp(id(right)));
+    for (index, pair) in values.windows(2).enumerate() {
+        if id(&pair[0]) == id(&pair[1]) {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::DuplicateId,
+                format!("{pointer}/{}/id", index + 1),
+                format!("localized id '{}' is declared more than once", id(&pair[1])),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_complete_localization_ids<T, I>(
+    values: &[T],
+    base_ids: &HashSet<&str>,
+    expected_len: usize,
+    pointer: &str,
+    id: I,
+    entity_name: &str,
+) -> Result<(), GaussianPackageError>
+where
+    I: for<'a> Fn(&'a T) -> &'a str,
+{
+    if values.len() != expected_len {
+        return invalid(
+            pointer,
+            format!("localization must contain exactly all {expected_len} base {entity_name} ids"),
+        );
+    }
+    for (index, value) in values.iter().enumerate() {
+        let localized_id = id(value);
+        if !base_ids.contains(localized_id) {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::MissingReference,
+                format!("{pointer}/{index}/id"),
+                format!(
+                    "localized {entity_name} id '{localized_id}' is not declared in the base Guide"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_optional_label(label: Option<&str>, pointer: &str) -> Result<(), GaussianPackageError> {
     if let Some(label) = label {
         validate_text(label, pointer, MAX_LABEL_BYTES)?;
@@ -3687,8 +4522,324 @@ mod tests {
         package
     }
 
+    fn guide_localization(
+        locale: &str,
+        marker_content: Vec<GaussianPackageMarkerContent>,
+    ) -> GaussianPackageLocalization {
+        GaussianPackageLocalization::new(
+            GaussianPortableLocale::parse(locale).unwrap(),
+            vec![
+                GaussianPackageLocalizedView::new("marker-door", None).unwrap(),
+                GaussianPackageLocalizedView::new("hero", Some("入口".into())).unwrap(),
+                GaussianPackageLocalizedView::new("detail", Some("细节".into())).unwrap(),
+            ],
+            vec![
+                GaussianPackageLocalizedMarker::new("door", Some("木门".into()), marker_content)
+                    .unwrap(),
+            ],
+            vec![GaussianPackageLocalizedTour::new("intro", None).unwrap()],
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn default_package_is_byte_stable_schema_v014_and_reopens_canonically() {
+    fn portable_locale_v1_vectors_and_fallback_are_exact() {
+        assert_eq!(GAUSSIAN_PORTABLE_LOCALE_PROFILE, "myth.portable-locale-v1");
+        assert_eq!(GAUSSIAN_PORTABLE_LOCALE_MAX_BYTES, 35);
+        for valid in [
+            "en",
+            "und",
+            "zh-Hans-CN",
+            "sr-Latn-RS",
+            "es-419",
+            "de-CH-1901",
+            "sl-rozaj-biske-1994",
+            "aa-Latn-US-abcdefgh-ijklmnop-qrstuv",
+        ] {
+            assert_eq!(
+                GaussianPortableLocale::parse(valid).unwrap().as_str(),
+                valid
+            );
+        }
+        for invalid_tag in [
+            "",
+            "e",
+            "engl",
+            "EN",
+            "en_us",
+            "en-us",
+            "en-latn",
+            "en-LATN",
+            "en-u-ca-gregory",
+            "en-US-x-private",
+            "en-US-abcde-abcde",
+            "art-lojban",
+            "cel-gaulish",
+            "zh-guoyu",
+            "zh-hakka",
+            "zh-xiang",
+            "aa-Latn-US-abcdefgh-ijklmnop-qrstuvw",
+        ] {
+            assert!(
+                GaussianPortableLocale::parse(invalid_tag).is_err(),
+                "{invalid_tag} must be rejected"
+            );
+        }
+
+        let requested = GaussianPortableLocale::parse("zh-Hant-TW-variant1-1abc").unwrap();
+        assert_eq!(
+            requested
+                .fallback_chain()
+                .iter()
+                .map(GaussianPortableLocale::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "zh-Hant-TW-variant1-1abc",
+                "zh-Hant-TW-variant1",
+                "zh-Hant-TW",
+                "zh-Hant",
+                "zh"
+            ]
+        );
+        assert_eq!(
+            GaussianPortableLocale::parse("es-419")
+                .unwrap()
+                .fallback_chain()
+                .iter()
+                .map(GaussianPortableLocale::as_str)
+                .collect::<Vec<_>>(),
+            ["es-419", "es"]
+        );
+    }
+
+    #[test]
+    fn localized_guide_is_complete_strict_and_resolves_without_structural_fallback() {
+        let mut package = guide_package();
+        let localization = guide_localization(
+            "zh-Hans",
+            vec![GaussianPackageMarkerContent::paragraph("雕刻细节。").unwrap()],
+        );
+        package
+            .set_localizations(
+                GaussianPortableLocale::parse("en-US").unwrap(),
+                vec![localization],
+            )
+            .unwrap();
+
+        let resolved = package
+            .resolve_localization_tag("zh-Hans-CN-variant1")
+            .unwrap();
+        assert_eq!(resolved.requested_locale().as_str(), "zh-Hans-CN-variant1");
+        assert_eq!(resolved.resolved_locale().as_str(), "zh-Hans");
+        assert!(!resolved.is_default_locale());
+        let localized_view = resolved.view("hero").unwrap();
+        assert_eq!(localized_view.label(), Some("入口"));
+        assert_eq!(localized_view.view().position(), [0.0, 1.0, 3.0]);
+        assert_eq!(
+            localized_view.view().thumbnail_id(),
+            Some("view.hero.thumbnail")
+        );
+        let localized_marker = resolved.marker("door").unwrap();
+        assert_eq!(localized_marker.label(), Some("木门"));
+        assert_eq!(localized_marker.marker().anchor(), [2.0, 0.5, 0.0]);
+        assert_eq!(localized_marker.marker().view_id(), "marker-door");
+        assert_eq!(
+            localized_marker.content(),
+            [GaussianPackageMarkerContent::Paragraph {
+                text: "雕刻细节。".into()
+            }]
+        );
+        let localized_tour = resolved.tour("intro").unwrap();
+        assert_eq!(localized_tour.label(), None);
+        assert_eq!(
+            localized_tour.tour().stops(),
+            package.tour("intro").unwrap().stops()
+        );
+
+        let default = package.resolve_localization_tag("fr-CA").unwrap();
+        assert!(default.is_default_locale());
+        assert_eq!(default.resolved_locale().as_str(), "en-US");
+        assert_eq!(
+            default.marker("door").unwrap().content(),
+            package.marker("door").unwrap().content()
+        );
+
+        let canonical = package.to_json_pretty().unwrap();
+        assert!(canonical.contains(r#""defaultLocale": "en-US""#));
+        let canonical_value: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        let marker_door_view = canonical_value["localizations"][0]["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|view| view["id"] == "marker-door")
+            .unwrap();
+        assert!(marker_door_view.as_object().unwrap().contains_key("label"));
+        assert!(marker_door_view["label"].is_null());
+        assert!(
+            canonical_value["localizations"][0]["tours"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("label")
+        );
+        assert!(canonical_value["localizations"][0]["tours"][0]["label"].is_null());
+        assert_eq!(
+            parse_gaussian_package(canonical.as_bytes())
+                .unwrap()
+                .to_json_pretty()
+                .unwrap(),
+            canonical
+        );
+
+        let mut missing_view: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        missing_view["localizations"][0]["views"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let error =
+            parse_gaussian_package(&serde_json::to_vec(&missing_view).unwrap()).unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/localizations/0/views");
+
+        let mut structural_override: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        structural_override["localizations"][0]["views"][0]["position"] =
+            serde_json::json!([0, 0, 0]);
+        assert_eq!(
+            parse_gaussian_package(&serde_json::to_vec(&structural_override).unwrap())
+                .unwrap_err()
+                .code(),
+            GaussianPackageErrorCode::InvalidJson
+        );
+
+        let mut missing_explicit_label: serde_json::Value =
+            serde_json::from_str(&canonical).unwrap();
+        missing_explicit_label["localizations"][0]["markers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("label");
+        assert_eq!(
+            parse_gaussian_package(&serde_json::to_vec(&missing_explicit_label).unwrap())
+                .unwrap_err()
+                .code(),
+            GaussianPackageErrorCode::InvalidJson
+        );
+    }
+
+    #[test]
+    fn localized_media_is_in_the_same_authenticated_closure() {
+        let mut package = guide_package();
+        package.resources.push(
+            GaussianPackageResource::new("media.zh", "guide/zh-door.webp", 1, digest('d')).unwrap(),
+        );
+        let mut media = package.media.clone();
+        media.push(GaussianPackageMedia::image_webp("marker.zh.photo", 1, 1, "media.zh").unwrap());
+        let localization = guide_localization(
+            "zh-CN",
+            vec![
+                GaussianPackageMarkerContent::image("marker.zh.photo", "木门特写").unwrap(),
+                GaussianPackageMarkerContent::link("详情", "https://example.com/zh/door").unwrap(),
+            ],
+        );
+        package
+            .set_localized_scene_guide(
+                media,
+                package.default_view.clone(),
+                package.listed_views.clone(),
+                package.views.clone(),
+                package.markers.clone(),
+                package.tours.clone(),
+                GaussianPortableLocale::parse("en").unwrap(),
+                vec![localization],
+            )
+            .unwrap();
+        assert!(package.media_by_id("marker.zh.photo").is_some());
+        assert_eq!(
+            package
+                .resolve_localization_tag("zh-CN")
+                .unwrap()
+                .marker("door")
+                .unwrap()
+                .content()[0],
+            GaussianPackageMarkerContent::Image {
+                media: "marker.zh.photo".into(),
+                alt: "木门特写".into()
+            }
+        );
+
+        let before = package.clone();
+        let missing_media = guide_localization(
+            "zh-CN",
+            vec![GaussianPackageMarkerContent::image("missing", "木门特写").unwrap()],
+        );
+        let error = package
+            .set_localizations(
+                GaussianPortableLocale::parse("en").unwrap(),
+                vec![missing_media],
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::MissingReference);
+        assert_eq!(
+            error.pointer(),
+            "/localizations/0/markers/0/content/0/media"
+        );
+        assert_eq!(package, before);
+    }
+
+    #[test]
+    fn package_locale_and_manifest_budgets_are_bounded() {
+        assert_eq!(GAUSSIAN_PACKAGE_MAX_LOCALES, 16);
+        assert_eq!(GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, 8 * 1024 * 1024);
+        let mut package = basic_package_with_resources(vec![
+            GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+        ]);
+        let tags = [
+            "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an",
+            "ao",
+        ];
+        let localizations = tags
+            .iter()
+            .rev()
+            .map(|locale| {
+                GaussianPackageLocalization::new(
+                    GaussianPortableLocale::parse(*locale).unwrap(),
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+                .unwrap()
+            })
+            .collect();
+        package
+            .set_localizations(GaussianPortableLocale::parse("und").unwrap(), localizations)
+            .unwrap();
+        assert_eq!(package.localizations().len(), 15);
+        assert_eq!(package.localizations()[0].locale().as_str(), "aa");
+        assert_eq!(package.localizations()[14].locale().as_str(), "ao");
+
+        let mut too_many = package.localizations().to_vec();
+        too_many.push(
+            GaussianPackageLocalization::new(
+                GaussianPortableLocale::parse("ap").unwrap(),
+                vec![],
+                vec![],
+                vec![],
+            )
+            .unwrap(),
+        );
+        let error = package
+            .set_localizations(GaussianPortableLocale::parse("und").unwrap(), too_many)
+            .unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::LimitExceeded);
+        assert_eq!(error.pointer(), "/localizations");
+        assert_eq!(package.localizations().len(), 15);
+
+        let oversized = vec![b' '; GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES + 1];
+        let error = parse_gaussian_package(&oversized).unwrap_err();
+        assert_eq!(error.code(), GaussianPackageErrorCode::LimitExceeded);
+        assert_eq!(error.pointer(), "/");
+    }
+
+    #[test]
+    fn default_package_is_byte_stable_schema_v015_and_reopens_canonically() {
         let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
         let package = GaussianPackage::new(
             content,
@@ -3700,7 +4851,7 @@ mod tests {
             concat!(
                 "{{\n",
                 "  \"kind\": \"myth.gaussian-package\",\n",
-                "  \"schemaVersion\": \"0.14\",\n",
+                "  \"schemaVersion\": \"0.15\",\n",
                 "  \"resources\": [\n",
                 "    {{\n",
                 "      \"id\": \"visual\",\n",
@@ -3714,9 +4865,11 @@ mod tests {
                 "    \"format\": \"ply\"\n",
                 "  }},\n",
                 "  \"media\": [],\n",
+                "  \"defaultLocale\": \"und\",\n",
                 "  \"listedViews\": [],\n",
                 "  \"markers\": [],\n",
-                "  \"tours\": []\n",
+                "  \"tours\": [],\n",
+                "  \"localizations\": []\n",
                 "}}\n"
             ),
             digest('a')
@@ -3727,7 +4880,19 @@ mod tests {
         assert_eq!(parsed.schema_version(), GAUSSIAN_PACKAGE_SCHEMA_VERSION);
         assert_eq!(parsed.to_json_pretty().unwrap(), canonical);
 
-        let retired = canonical.replace(r#""schemaVersion": "0.14""#, r#""schemaVersion": "0.13""#);
+        for required in ["defaultLocale", "localizations"] {
+            let mut missing: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+            missing.as_object_mut().unwrap().remove(required);
+            assert_eq!(
+                parse_gaussian_package(&serde_json::to_vec(&missing).unwrap())
+                    .unwrap_err()
+                    .code(),
+                GaussianPackageErrorCode::InvalidJson,
+                "{required} must be required in Package 0.15"
+            );
+        }
+
+        let retired = canonical.replace(r#""schemaVersion": "0.15""#, r#""schemaVersion": "0.14""#);
         let error = parse_gaussian_package(retired.as_bytes()).unwrap_err();
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
@@ -3804,7 +4969,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             package_build_key.sha256(),
-            "714a58e539a76b6b0fcfa770c8b13e12094c190e1daad5bb03d239eb0d0f912c"
+            "c6ba6fd63681ae9baec640f10c7f002ca1c21dfffbf9a314d721a17804b56d2d"
         );
         let provenance =
             GaussianPackageProvenance::new(visual_build_key.clone(), package_build_key.clone())
@@ -3817,10 +4982,10 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.ends_with('\n'));
-        assert!(first.contains(r#""schemaVersion": "0.14""#));
-        let retired = first.replace(r#""schemaVersion": "0.14""#, r#""schemaVersion": "0.13""#);
+        assert!(first.contains(r#""schemaVersion": "0.15""#));
+        let retired = first.replace(r#""schemaVersion": "0.15""#, r#""schemaVersion": "0.14""#);
         let error = parse_gaussian_package(retired.as_bytes())
-            .expect_err("only Package schema 0.14 is supported");
+            .expect_err("only Package schema 0.15 is supported");
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
         assert_eq!(parsed.resources()[0].id(), "legal.attribution");
@@ -3950,7 +5115,7 @@ mod tests {
                     .unwrap_err()
                     .code(),
                 GaussianPackageErrorCode::InvalidJson,
-                "{required} must remain required in Package 0.14"
+                "{required} must remain required in Package 0.15"
             );
         }
 
@@ -4118,7 +5283,7 @@ mod tests {
             );
         }
 
-        let retired = canonical.replace(r#""schemaVersion": "0.14""#, r#""schemaVersion": "0.13""#);
+        let retired = canonical.replace(r#""schemaVersion": "0.15""#, r#""schemaVersion": "0.14""#);
         let error = parse_gaussian_package(retired.as_bytes()).unwrap_err();
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
@@ -4511,7 +5676,7 @@ mod tests {
         )
         .unwrap();
         let current = package.to_json_pretty().unwrap();
-        assert!(current.contains(r#""schemaVersion": "0.14""#));
+        assert!(current.contains(r#""schemaVersion": "0.15""#));
         let legacy_field = current.replace(
             r#""spzFrame": "rub""#,
             r#""spzUntaggedSourceFrame": "official-rub""#,
@@ -4585,6 +5750,8 @@ mod tests {
         );
         assert_eq!(parsed.captured_view().thumbnail_id(), None);
         assert!(first.ends_with('\n'));
+        assert!(!first.contains("defaultLocale"));
+        assert!(!first.contains("localizations"));
 
         let mut invalid_capture = parsed.captured_view().clone();
         invalid_capture
@@ -4700,10 +5867,10 @@ mod tests {
 
     #[test]
     fn provenance_keys_are_current_role_typed_and_profiles_are_current_only() {
-        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.14");
+        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.15");
         assert_eq!(
             GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE,
-            "myth.gaussian-package-build-identity.v0.6"
+            "myth.gaussian-package-build-identity.v0.7"
         );
         assert_eq!(
             GAUSSIAN_VISUAL_BUILD_KEY_PROFILE,
@@ -4744,7 +5911,7 @@ mod tests {
         let mut old_package_profile: serde_json::Value =
             serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
         old_package_profile["provenance"]["packageBuildKey"]["profile"] =
-            serde_json::json!("myth.gaussian-package-build-identity.v0.5");
+            serde_json::json!("myth.gaussian-package-build-identity.v0.6");
         let error = parse_gaussian_package(
             serde_json::to_string(&old_package_profile)
                 .unwrap()
@@ -4796,13 +5963,14 @@ mod tests {
         let invalid = format!(
             r#"{{
   "kind": "myth.gaussian-package",
-  "schemaVersion": "0.14",
+  "schemaVersion": "0.15",
   "resources": [
     {{"id":"visual","uri":"scene.ply","byteLength":1,"sha256":"{}"}},
     {{"id":"other","uri":"SCENE.PLY","byteLength":1,"sha256":"{}"}}
   ],
   "content": {{"entry":"visual","format":"ply"}},
   "media": [],
+  "defaultLocale": "und",
   "defaultView": "missing",
   "listedViews": [],
   "views": [
@@ -4814,7 +5982,8 @@ mod tests {
     }}
   ],
   "markers": [],
-  "tours": []
+  "tours": [],
+  "localizations": []
 }}"#,
             digest('a'),
             digest('b')
@@ -4826,7 +5995,7 @@ mod tests {
         let duplicate = br#"{
           "kind":"myth.gaussian-package",
           "kind":"myth.gaussian-package",
-          "schemaVersion":"0.14"
+          "schemaVersion":"0.15"
         }"#;
         let duplicate_error = parse_gaussian_package(duplicate).unwrap_err();
         assert_eq!(

@@ -55,38 +55,59 @@ The current MGS contract is pre-release and current-schema-only. The runtime int
 
 ## Portable Package scene guides
 
-Gaussian Package `0.14` keeps MGS content at `0.11` and defines one strict,
-portable scene-guide contract. `listedViews` is the explicit public View order;
-it may be empty or name only a subset of the canonical id-ordered `views`, and
-the default View is never inserted implicitly. A View can reference one static
-WebP thumbnail. Package-space Markers reference an existing View and contain
-only bounded plain-text paragraph/list/link blocks or Package-owned image
-blocks. Tours retain an explicit ordered sequence of View and Marker stops.
-Every Tour requires a closed `none` or `loop` repeat policy. Every stop requires
-an integer `dwellMilliseconds` in `1000..=60000` and a closed `smooth` or
-`instant` transition; repeats preserve their authored order. These are portable
-playback inputs, not permission to start playback without an explicit user Play
-action. Package publication identities use the independent `v0.6` domain, so
-0.13 Packages and v0.5 Package build keys must be repackaged rather than
-reinterpreted.
-Unknown fields, duplicate ids, missing references, orphan media, non-HTTPS
-links, and media aliases are rejected.
+Gaussian Package `0.15` keeps MGS content at `0.11` and defines one strict,
+portable scene-guide contract. Every Package requires `defaultLocale` and a
+`localizations` array. Authored locale tags use `myth.portable-locale-v1`: at
+most 35 ASCII bytes, a canonical lower-case language, optional Title-Case
+script, optional upper-case or numeric region, and bounded lower-case variants.
+Extensions, private use, aliases, duplicate variants, non-canonical case, and
+underscores are rejected. A Package carries at most 16 locales. Resolution
+tries the exact request, removes variants right-to-left, then removes region
+and script, and finally selects the authored default; it never uses platform
+locale services or per-field fallback.
+
+The top-level `views`, `markers`, and `tours` are the complete default-locale
+Guide. Every non-default localization must contain exactly the same canonical
+View, Marker, and Tour ids. View and Tour overlays replace their explicit
+nullable labels. A Marker overlay replaces its explicit nullable label and its
+complete content sequence, including localized plain text, HTTPS links,
+alternative text, and authenticated static-WebP images. Cameras, thumbnails,
+anchors, reveal Views, Tour repeat/stops/pacing/transitions, companions, and
+transforms remain language-neutral and cannot appear in an overlay.
+
+`listedViews` remains the explicit public View order; it may be empty or name
+only a subset of canonical id-ordered `views`, and the default View is never
+inserted implicitly. Every Tour requires a closed `none` or `loop` repeat
+policy. Every stop requires an integer `dwellMilliseconds` in `1000..=60000`
+and a closed `smooth` or `instant` transition; repeats preserve their authored
+order. These are portable playback inputs, not permission to start playback
+without an explicit user Play action. Package publication identities use the
+independent `v0.7` domain, so Package 0.14 documents and v0.6 Package build keys
+must be repackaged rather than reinterpreted. Unknown fields, duplicate ids,
+incomplete overlays, missing references, orphan media, non-HTTPS links, and
+media aliases are rejected.
 
 Portable media descriptors carry `image/webp`, decoded dimensions, and a
-resource-catalog id. A Package admits at most 512 images and 16 MiB of encoded
-guide media; generic images are limited to 2 MiB, 2048 pixels on either side,
-and 4,194,304 decoded pixels. View thumbnails are exactly 512 by 288 and at
-most 256 KiB. The Package resource catalog is bounded at 1024 members.
+resource-catalog id. Default and localized Marker references share one closed
+media catalog, the same reference accounting, and the same limits. A Package
+admits at most 512 images and 16 MiB of encoded guide media; generic images are
+limited to 2 MiB, 2048 pixels on either side, and 4,194,304 decoded pixels.
+View thumbnails are exactly 512 by 288 and at most 256 KiB. The Package
+resource catalog is bounded at 1024 members, and the complete manifest remains
+bounded at 8 MiB.
 
 `GaussianPackageAsset::media_bindings()` exposes each descriptor together with
 its validated relative URI, length, and SHA-256 without fetching image bytes.
 This lets shells lazy-load only visible thumbnails while the Gaussian visual
 bootstraps independently. `listed_views()` resolves the explicit presentation
-order. Camera handoffs remain current-only schema `0.2`: they carry only active
-View state plus opaque Package recipe/build digests, so the Package identity
-domain change does not alter their shape. Active Views retain their
-thumbnail references, while a newly captured View cannot inherit a thumbnail
-because a camera capture is not a media upload.
+order. `GaussianPackage::resolve_localization()` and
+`GaussianPackageAsset::resolve_localization()` expose one borrowed, fully
+resolved Guide while preserving the base camera, placement, and Tour state.
+Camera handoffs remain current-only schema `0.2`: they carry only active View
+state plus opaque Package recipe/build digests, so localized Guide data and the
+Package identity-domain change do not alter their shape. Active Views retain
+their thumbnail references, while a newly captured View cannot inherit a
+thumbnail because a camera capture is not a media upload.
 
 ## Minimal loading example
 

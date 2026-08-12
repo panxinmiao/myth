@@ -20,8 +20,9 @@ use myth_gaussian::package::GaussianPackageCompanionFormat;
 use myth_gaussian::package::GaussianStreamedSogCompatibility;
 use myth_gaussian::package::{
     GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, GaussianContentFormat, GaussianPackage,
-    GaussianPackageCompanionKind, GaussianPackageMedia, GaussianPackageResource,
-    GaussianPackageTransform, GaussianPackageView, GaussianSpzFrame, parse_gaussian_package,
+    GaussianPackageCompanionKind, GaussianPackageMedia, GaussianPackageResolvedLocalization,
+    GaussianPackageResource, GaussianPackageTransform, GaussianPackageView, GaussianPortableLocale,
+    GaussianSpzFrame, parse_gaussian_package,
 };
 use myth_resources::gaussian_splat::GaussianAsset;
 use myth_resources::{GaussianAssetHandle, VoxelCollisionHandle};
@@ -196,6 +197,26 @@ impl GaussianPackageAsset {
                 .expect("validated Package media resource exists");
             GaussianPackageMediaBinding { media, resource }
         })
+    }
+
+    /// Resolves the loaded Package Guide to one canonical authored locale.
+    #[must_use]
+    pub fn resolve_localization(
+        &self,
+        requested_locale: &GaussianPortableLocale,
+    ) -> GaussianPackageResolvedLocalization<'_> {
+        self.document.resolve_localization(requested_locale)
+    }
+
+    /// Parses and resolves one canonical authored-locale tag.
+    pub fn resolve_localization_tag(
+        &self,
+        requested_locale: &str,
+    ) -> std::result::Result<
+        GaussianPackageResolvedLocalization<'_>,
+        myth_gaussian::package::GaussianPackageError,
+    > {
+        self.document.resolve_localization_tag(requested_locale)
     }
 
     /// Explicit public View order resolved against the canonical View table.
@@ -1050,8 +1071,9 @@ mod tests {
         GaussianPackageCompanion, GaussianPackageCompanionFormat, GaussianPackageTransform,
     };
     use myth_gaussian::package::{
-        GaussianPackageContent, GaussianPackageMedia, GaussianPackageProjection,
-        GaussianPackageResource, GaussianPackageView,
+        GaussianPackageContent, GaussianPackageLocalization, GaussianPackageLocalizedView,
+        GaussianPackageMedia, GaussianPackageProjection, GaussianPackageResource,
+        GaussianPackageView, GaussianPortableLocale,
     };
     #[cfg(feature = "3dgs-voxel")]
     use myth_gaussian::stream::{
@@ -1320,6 +1342,22 @@ mod tests {
                 vec![],
             )
             .unwrap();
+        package
+            .set_localizations(
+                GaussianPortableLocale::parse("en").unwrap(),
+                vec![
+                    GaussianPackageLocalization::new(
+                        GaussianPortableLocale::parse("zh-CN").unwrap(),
+                        vec![
+                            GaussianPackageLocalizedView::new("hero", Some("入口".into())).unwrap(),
+                        ],
+                        vec![],
+                        vec![],
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
         let package_path = fixture.0.join("scene.myth-gaussian.json");
         std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
 
@@ -1350,6 +1388,13 @@ mod tests {
             ["hero"]
         );
         assert!(loaded.media_binding("missing").is_none());
+        let resolved = loaded.resolve_localization_tag("zh-CN").unwrap();
+        assert_eq!(resolved.resolved_locale().as_str(), "zh-CN");
+        assert_eq!(resolved.view("hero").unwrap().label(), Some("入口"));
+        assert_eq!(
+            resolved.view("hero").unwrap().view().position(),
+            [0.0, 0.0, 2.0]
+        );
     }
 
     #[test]

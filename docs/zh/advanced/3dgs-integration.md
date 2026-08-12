@@ -55,31 +55,46 @@ myth-engine = {
 
 ## 可移植的 Package 场景导览
 
-Gaussian Package `0.14` 继续使用 MGS `0.11`，并定义一套严格、可移植的场景导览契约。
-`listedViews` 是公开 View 的显式顺序；它可以为空，也可以只包含按 id canonical 排列的
-`views` 的一个子集，Runtime 绝不会自动把默认 View 插入其中。View 可以引用一张静态
-WebP 缩略图。Package 空间中的 Marker 引用已有 View，内容只允许有界的纯文本段落、
-列表、链接或 Package 自有图片 block。Tour 保留由 View 与 Marker stop 组成的显式顺序；
-每个 Tour 必须声明封闭的 `none` 或 `loop` repeat 策略，每个 stop 必须声明
-`1000..=60000` 范围内的整数 `dwellMilliseconds`，以及封闭的 `smooth` 或
-`instant` transition。重复 stop 仍严格保留创作顺序。这些字段是可移植的播放输入，
-不授权 Runtime 绕过用户显式 Play 自动开始播放。Package 发布 identity 使用独立的
-`v0.6` domain，因此 0.13 Package 与 v0.5 Package build key 必须重新 Package，不能
-被静默重解释。
-未知字段、重复 id、缺失引用、孤立 media、非 HTTPS 链接和 media 别名都会被拒绝。
+Gaussian Package `0.15` 继续使用 MGS `0.11`，并定义一套严格、可移植的场景导览契约。
+每个 Package 都必须声明 `defaultLocale` 与 `localizations` 数组。创作内容的 locale tag
+采用 `myth.portable-locale-v1`：最长 35 个 ASCII 字节，由 canonical 小写 language、
+可选 Title-Case script、可选大写或数字 region，以及有界的小写 variant 构成。
+extension、private-use、alias、重复 variant、非 canonical 大小写和下划线都会被拒绝。
+一个 Package 最多包含 16 个 locale。解析时依次尝试精确 tag、从右向左移除 variant、
+移除 region、移除 script，最后选择作者声明的默认 locale；不会调用平台 locale 服务，
+也不会在已声明的 localization 内逐字段 fallback。
 
-可移植 media descriptor 记录 `image/webp`、解码尺寸与 resource catalog id。每个 Package
-最多包含 512 张图片和 16 MiB 编码后的导览图片；普通图片最大 2 MiB，单边不超过
-2048 像素，解码像素总数不超过 4,194,304。View 缩略图必须恰好为 512×288，且最大
-256 KiB。Package resource catalog 最多包含 1024 个成员。
+顶层 `views`、`markers` 与 `tours` 是完整的默认 locale Guide。每个非默认 localization
+必须包含与基础 Guide 完全相同的 canonical View、Marker 和 Tour id。View 与 Tour overlay
+替换显式可空的 label；Marker overlay 则替换显式可空的 label 及完整 content 序列，
+其中可包含本地化纯文本、HTTPS 链接、替代文本和经过认证的静态 WebP 图片。相机、
+thumbnail、anchor、reveal View、Tour repeat/stop/pacing/transition、companion 和 transform
+保持语言中立，不得出现在 overlay 中。
+
+`listedViews` 仍是公开 View 的显式顺序；它可以为空，也可以只包含按 id canonical 排列的
+`views` 的一个子集，Runtime 绝不会自动插入默认 View。每个 Tour 必须声明封闭的 `none`
+或 `loop` repeat 策略；每个 stop 必须声明 `1000..=60000` 范围内的整数
+`dwellMilliseconds`，以及封闭的 `smooth` 或 `instant` transition。重复 stop 仍严格保留
+创作顺序。这些字段是可移植的播放输入，不授权 Runtime 绕过用户显式 Play 自动开始播放。
+Package 发布 identity 使用独立的 `v0.7` domain，因此 Package 0.14 文档与 v0.6 Package
+build key 必须重新 Package，不能被静默重解释。未知字段、重复 id、不完整 overlay、
+缺失引用、孤立 media、非 HTTPS 链接和 media 别名都会被拒绝。
+
+可移植 media descriptor 记录 `image/webp`、解码尺寸与 resource catalog id。默认和
+本地化 Marker 引用共享同一个闭合 media catalog、引用核算和限制。每个 Package 最多
+包含 512 张图片和 16 MiB 编码后的导览图片；普通图片最大 2 MiB，单边不超过 2048
+像素，解码像素总数不超过 4,194,304。View 缩略图必须恰好为 512×288，且最大 256 KiB。
+Package resource catalog 最多包含 1024 个成员，完整 manifest 仍限制为 8 MiB。
 
 `GaussianPackageAsset::media_bindings()` 返回 descriptor 及其已验证的相对 URI、长度与
 SHA-256，但不会读取图片字节，因此 Shell 可以只延迟加载当前可见的缩略图，Gaussian
-画面则独立完成 bootstrap。`listed_views()` 用于解析显式展示顺序。相机 handoff 仍采用
-current-only schema `0.2`：它只携带 active View 状态以及不透明的 Package recipe/build
-digest，因此 Package identity domain 的变化不会改变其 wire shape。active View 保留
-thumbnail 引用；新捕获的 View 不得继承
-thumbnail，因为相机捕获并不等于上传了 media。
+画面则独立完成 bootstrap。`listed_views()` 用于解析显式展示顺序。
+`GaussianPackage::resolve_localization()` 与
+`GaussianPackageAsset::resolve_localization()` 返回一个借用的、完整解析后的 Guide，同时
+保留基础相机、放置和 Tour 状态。相机 handoff 仍采用 current-only schema `0.2`：它只
+携带 active View 状态以及不透明的 Package recipe/build digest，因此本地化 Guide 数据
+与 Package identity domain 变化都不会改变其 wire shape。active View 保留 thumbnail
+引用；新捕获的 View 不得继承 thumbnail，因为相机捕获并不等于上传了 media。
 
 ## 最小加载示例
 
