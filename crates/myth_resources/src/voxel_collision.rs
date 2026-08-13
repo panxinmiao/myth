@@ -858,14 +858,14 @@ impl CollisionQuery for VoxelCollisionAsset {
 /// accepted. Non-uniform scale, shear, or tilt are rejected because they turn
 /// spheres/vertical capsules into shapes this query interface does not model.
 #[derive(Debug, Clone, Copy)]
-pub struct TransformedCollision<'a, Q: CollisionQuery + ?Sized> {
+pub struct TransformedCollision<'a, Q: ?Sized> {
     query: &'a Q,
     local_to_world: Affine3A,
     world_to_local: Affine3A,
     uniform_scale: f32,
 }
 
-impl<'a, Q: CollisionQuery + ?Sized> TransformedCollision<'a, Q> {
+impl<'a, Q: ?Sized> TransformedCollision<'a, Q> {
     /// Creates a transformed view while preserving sphere/capsule semantics.
     pub fn new(query: &'a Q, local_to_world: Affine3A) -> Result<Self, VoxelCollisionError> {
         let origin = local_to_world.transform_point3(Vec3::ZERO);
@@ -964,7 +964,7 @@ impl TransformedCollision<'_, VoxelCollisionAsset> {
 
 impl<Q> CharacterCollisionQuery for TransformedCollision<'_, Q>
 where
-    Q: CharacterCollisionQuery + CollisionQuery + ?Sized,
+    Q: CharacterCollisionQuery + ?Sized,
 {
     fn vertical_capsule_overlap(
         &self,
@@ -1787,6 +1787,27 @@ mod tests {
 
     use super::*;
 
+    struct CharacterOnlyQuery;
+
+    impl CharacterCollisionQuery for CharacterOnlyQuery {
+        fn vertical_capsule_overlap(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+        ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+            Err(CharacterCollisionQueryError::Unavailable)
+        }
+
+        fn vertical_capsule_cast(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+            _displacement: Vec3,
+        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+            Err(CharacterCollisionQueryError::Unavailable)
+        }
+    }
+
     fn compact_fixture() -> VoxelCollisionAsset {
         let descriptor = VoxelCollisionDescriptor {
             generator: Some("Myth fixture".to_string()),
@@ -1815,6 +1836,24 @@ mod tests {
             vec![1, 1 << 25, 0, 1 << 11].into_boxed_slice(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn transformed_character_query_does_not_require_the_legacy_collision_trait() {
+        let query = CharacterOnlyQuery;
+        let transformed = TransformedCollision::new(&query, Affine3A::IDENTITY).unwrap();
+        let capsule = VerticalCapsule {
+            radius: 0.2,
+            half_height: 0.65,
+        };
+        assert_eq!(
+            transformed.vertical_capsule_overlap(Vec3::ZERO, capsule),
+            Err(CharacterCollisionQueryError::Unavailable)
+        );
+        assert_eq!(
+            transformed.vertical_capsule_cast(Vec3::ZERO, capsule, Vec3::X),
+            Err(CharacterCollisionQueryError::Unavailable)
+        );
     }
 
     #[test]

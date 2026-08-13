@@ -32,8 +32,8 @@ pub use orbit_controls::OrbitControls;
 #[cfg(feature = "3dgs-voxel")]
 pub use walk_controls::VoxelWalkSpawnPolicy;
 pub use walk_controls::{
-    FirstPersonConstraint, WalkCommand, WalkControls, WalkControlsConfig, WalkControlsError,
-    WalkEvents, WalkMode, WalkUpdate,
+    FirstPersonConstraint, StreamedWalkAdvance, WalkCommand, WalkControls, WalkControlsConfig,
+    WalkControlsError, WalkEvents, WalkMode, WalkUpdate,
 };
 pub use walk_navigation::{
     WalkTargetNavigator, WalkTargetNavigatorConfig, WalkTargetNavigatorError, WalkTargetStatus,

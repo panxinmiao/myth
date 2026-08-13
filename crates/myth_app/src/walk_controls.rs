@@ -292,7 +292,7 @@ bitflags! {
 }
 
 /// Aggregate result for one display-frame controller update.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WalkUpdate {
     /// Net physics displacement during this display frame.
     pub displacement: Vec3,
@@ -703,6 +703,33 @@ impl WalkControls {
         })
     }
 
+    /// Advances collision-constrained motion while treating incomplete
+    /// streamed coverage as a temporary hold rather than poisoned controller
+    /// state.
+    ///
+    /// The regular [`Self::advance_colliding`] contract remains strict for
+    /// resident providers. Stream managers use this entry point only with an
+    /// immutable coverage snapshot. If that snapshot reports
+    /// [`CharacterCollisionQueryError::Unavailable`], every byte of motion
+    /// state and view orientation is restored and the caller receives an
+    /// explicit `Pending` result; missing pages are never interpreted as air.
+    pub fn advance_streamed<Q: CharacterCollisionQuery + ?Sized>(
+        &mut self,
+        collision: &Q,
+        command: WalkCommand,
+        dt: f32,
+    ) -> Result<StreamedWalkAdvance, WalkControlsError> {
+        let before = self.clone();
+        match self.advance_colliding(collision, command, dt) {
+            Ok(update) => Ok(StreamedWalkAdvance::Ready(update)),
+            Err(WalkControlsError::Collision(CharacterCollisionQueryError::Unavailable)) => {
+                *self = before;
+                Ok(StreamedWalkAdvance::Pending)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Advances unconstrained three-dimensional first-person motion.
     pub fn advance_free_flight(
         &mut self,
@@ -1085,6 +1112,15 @@ pub enum WalkControlsError {
     RecoveryExhausted,
     /// The collision provider rejected or could not resolve a query.
     Collision(CharacterCollisionQueryError),
+}
+
+/// Result of one collision-stream-aware Walk transaction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StreamedWalkAdvance {
+    /// Complete query coverage was pinned and motion committed normally.
+    Ready(WalkUpdate),
+    /// Required collision coverage was unavailable and no state was changed.
+    Pending,
 }
 
 impl fmt::Display for WalkControlsError {
@@ -1929,15 +1965,132 @@ fn wrap_angle(angle: f32) -> f32 {
 
 #[cfg(all(test, feature = "3dgs-voxel"))]
 mod tests {
+    use std::cell::Cell;
+
     use myth_resources::{
         BoundingBox, VOXEL_LEAF_SIZE, VoxelCollisionAsset, VoxelCollisionDescriptor,
     };
 
     use super::*;
 
+    struct UnavailableQuery;
+
+    impl CharacterCollisionQuery for UnavailableQuery {
+        fn vertical_capsule_overlap(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+        ) -> Result<Option<myth_resources::CapsuleOverlap>, CharacterCollisionQueryError> {
+            Err(CharacterCollisionQueryError::Unavailable)
+        }
+
+        fn vertical_capsule_cast(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+            _displacement: Vec3,
+        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+            Err(CharacterCollisionQueryError::Unavailable)
+        }
+    }
+
+    struct DelayedUnavailableQuery {
+        calls: Cell<u32>,
+        fail_after: u32,
+    }
+
+    impl CharacterCollisionQuery for DelayedUnavailableQuery {
+        fn vertical_capsule_overlap(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+        ) -> Result<Option<myth_resources::CapsuleOverlap>, CharacterCollisionQueryError> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call >= self.fail_after {
+                Err(CharacterCollisionQueryError::Unavailable)
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn vertical_capsule_cast(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+            _displacement: Vec3,
+        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call >= self.fail_after {
+                Err(CharacterCollisionQueryError::Unavailable)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
     const TEST_GRID_VOXELS: u32 = 8;
     const TEST_VOXEL_SIZE: f32 = 0.5;
     const SOLID_LEAF_WORD: u32 = 0xff00_0000;
+
+    #[test]
+    fn streamed_unavailable_coverage_rolls_back_the_complete_walk_transaction() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
+        let before = controls.clone();
+        let result = controls
+            .advance_streamed(
+                &UnavailableQuery,
+                WalkCommand {
+                    movement: Vec2::Y,
+                    look_delta: Vec2::new(12.0, -5.0),
+                    speed_multiplier: 1.0,
+                    ..WalkCommand::default()
+                },
+                controls.config().fixed_dt,
+            )
+            .unwrap();
+        assert_eq!(result, StreamedWalkAdvance::Pending);
+        assert_eq!(controls.capsule_center(), before.capsule_center());
+        assert_eq!(controls.velocity(), before.velocity());
+        assert_eq!(controls.mode(), before.mode());
+        assert_eq!(controls.constraint(), before.constraint());
+        assert_eq!(controls.view_forward(), before.view_forward());
+    }
+
+    #[test]
+    fn streamed_late_unavailability_rolls_back_prior_completed_substeps() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
+        let before = controls.clone();
+        let query = DelayedUnavailableQuery {
+            calls: Cell::new(0),
+            fail_after: 4,
+        };
+        let result = controls
+            .advance_streamed(
+                &query,
+                WalkCommand {
+                    movement: Vec2::Y,
+                    look_delta: Vec2::new(12.0, -5.0),
+                    speed_multiplier: 1.0,
+                    ..WalkCommand::default()
+                },
+                controls.config().fixed_dt * 2.0,
+            )
+            .unwrap();
+        assert_eq!(result, StreamedWalkAdvance::Pending);
+        assert!(query.calls.get() > query.fail_after);
+        assert_eq!(controls.capsule_center(), before.capsule_center());
+        assert_eq!(controls.velocity(), before.velocity());
+        assert_eq!(controls.mode(), before.mode());
+        assert_eq!(controls.constraint(), before.constraint());
+        assert_eq!(controls.ground_normal(), before.ground_normal());
+        assert_eq!(controls.view_forward(), before.view_forward());
+        let mut expected = before;
+        assert_eq!(controls.reset_to_spawn(), expected.reset_to_spawn());
+    }
 
     fn walk_fixture() -> VoxelCollisionAsset {
         let occupied = |x: u32, y: u32, z: u32| {

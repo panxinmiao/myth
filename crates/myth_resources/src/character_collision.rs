@@ -53,6 +53,12 @@ pub enum CharacterCollisionQueryError {
     InitialOverlap,
     /// The capsule overlaps solid space but no finite in-grid separation exists.
     Unresolvable,
+    /// The provider cannot prove complete collision coverage for this query.
+    ///
+    /// Streamed collision implementations return this while any page required
+    /// by the requested shape or sweep is missing, stale, or no longer pinned.
+    /// It must never be interpreted as empty space.
+    Unavailable,
 }
 
 impl fmt::Display for CharacterCollisionQueryError {
@@ -61,6 +67,7 @@ impl fmt::Display for CharacterCollisionQueryError {
             Self::InvalidInput => "invalid character collision query input",
             Self::InitialOverlap => "character collision cast begins in solid space",
             Self::Unresolvable => "character collision overlap cannot be resolved inside the grid",
+            Self::Unavailable => "character collision coverage is unavailable for this query",
         })
     }
 }
