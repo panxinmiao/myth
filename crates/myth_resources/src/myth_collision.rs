@@ -202,7 +202,7 @@ pub struct MythCollisionRayHit {
 enum LocalSvoTile {
     /// Ownership is transferred from the authenticated wire Page without
     /// copying its potentially 64-KiB decoded allocation.
-    Validated(MythCollisionLocalSvoPage),
+    Validated(Arc<MythCollisionLocalSvoPage>),
     #[cfg(test)]
     Fixture {
         nodes: Box<[u32]>,
@@ -252,7 +252,10 @@ pub struct MythCollisionSnapshot {
     tile_count: [u32; 3],
     tile_bounds: MythCollisionTileBounds,
     tile_dimensions: [u32; 3],
-    tiles: Box<[TileState]>,
+    /// Shared because snapshot cloning is a hot publication/observation path.
+    /// Distinct working sets still allocate distinct dense closures; the
+    /// assets range manager accounts those allocations independently.
+    tiles: Arc<[TileState]>,
     source_generation: MythCollisionSourceGeneration,
     captured_generation: u64,
 }
@@ -272,13 +275,39 @@ impl MythCollisionSnapshot {
         closure: &MythCollisionPageClosure,
         mixed_pages: Vec<MythCollisionLocalSvoPage>,
     ) -> Result<Self, MythCollisionSnapshotError> {
+        // Preserve the pre-existing fail-before-allocation property: reject a
+        // hostile oversized Vec before wrapping every owned Page in an Arc.
+        validate_resident_page_budget(&mixed_pages)?;
+        Self::from_shared_page_closure(
+            index,
+            source_generation,
+            load_token,
+            closure,
+            mixed_pages.into_iter().map(Arc::new).collect(),
+        )
+    }
+
+    /// Publishes a CPU snapshot while sharing authenticated mixed-Page
+    /// allocations with the streaming cache.
+    ///
+    /// This has the same validation and fail-closed semantics as
+    /// [`Self::from_page_closure`]. The supplied `Arc`s are retained directly,
+    /// so publication and subsequent snapshot clones do not copy decoded SVO
+    /// node/leaf buffers.
+    pub fn from_shared_page_closure(
+        index: &MythCollisionStreamIndex,
+        source_generation: MythCollisionSourceGeneration,
+        load_token: &MythCollisionLoadToken,
+        closure: &MythCollisionPageClosure,
+        mixed_pages: Vec<Arc<MythCollisionLocalSvoPage>>,
+    ) -> Result<Self, MythCollisionSnapshotError> {
         validate_publication_identity(
             index.trusted_index_digest(),
             closure.directory().trusted_index_digest(),
             &source_generation,
             load_token,
         )?;
-        validate_resident_page_budget(&mixed_pages)?;
+        validate_shared_resident_page_budget(&mixed_pages)?;
         let captured_generation = load_token.generation;
         let lattice = index.metadata().lattice();
         validate_query_lattice(
@@ -362,7 +391,7 @@ impl MythCollisionSnapshot {
             tile_count,
             tile_bounds,
             tile_dimensions,
-            tiles: tiles.into_boxed_slice(),
+            tiles: tiles.into(),
             source_generation,
             captured_generation,
         })
@@ -1076,6 +1105,15 @@ fn validate_publication_identity(
         return Err(MythCollisionSnapshotError::StaleGeneration);
     }
     Ok(())
+}
+
+fn validate_shared_resident_page_budget(
+    pages: &[Arc<MythCollisionLocalSvoPage>],
+) -> Result<(), MythCollisionSnapshotError> {
+    let decoded_bytes = pages.iter().try_fold(0_u64, |total, page| {
+        total.checked_add(u64::from(page.descriptor().decoded_byte_length()))
+    });
+    validate_resident_page_claims(pages.len(), decoded_bytes)
 }
 
 fn validate_resident_page_budget(
@@ -1874,7 +1912,7 @@ mod tests {
                 tile_count: global_tile_count,
                 tile_bounds,
                 tile_dimensions: dimensions,
-                tiles: tiles.into_boxed_slice(),
+                tiles: tiles.into(),
                 source_generation: generation.clone(),
                 captured_generation: generation.current(),
             },
@@ -1995,21 +2033,21 @@ mod tests {
             Err(CharacterCollisionQueryError::Unavailable)
         );
 
-        missing.tiles[1] = TileState::Solid;
+        Arc::make_mut(&mut missing.tiles)[1] = TileState::Solid;
         let hit = missing
             .raycast(Vec3::new(32.0, 1.0, 32.0), direction, 50.0)
             .unwrap()
             .unwrap();
         assert!(hit.distance > 45.0 && hit.distance < 46.0);
 
-        missing.tiles[1] = TileState::Missing;
+        Arc::make_mut(&mut missing.tiles)[1] = TileState::Missing;
         let diagonal = Vec3::new(1.0, 0.0, 1.0);
         let diagonal_seam = Vec3::new(32.0, 0.0, 32.0).length();
         assert_eq!(
             missing.raycast(Vec3::new(32.0, 1.0, 32.0), diagonal, diagonal_seam),
             Err(CharacterCollisionQueryError::Unavailable)
         );
-        missing.tiles[1] = TileState::Solid;
+        Arc::make_mut(&mut missing.tiles)[1] = TileState::Solid;
         let corner_hit = missing
             .raycast(Vec3::new(32.0, 1.0, 32.0), diagonal, diagonal_seam)
             .unwrap()
@@ -2042,7 +2080,7 @@ mod tests {
             Err(CharacterCollisionQueryError::Unavailable)
         );
 
-        snapshot.tiles[530] = TileState::Solid;
+        Arc::make_mut(&mut snapshot.tiles)[530] = TileState::Solid;
         assert!(
             snapshot
                 .vertical_capsule_overlap(overlapping_center, capsule)
@@ -2080,7 +2118,7 @@ mod tests {
             Err(CharacterCollisionQueryError::Unavailable)
         );
 
-        snapshot.tiles[target] = TileState::Solid;
+        Arc::make_mut(&mut snapshot.tiles)[target] = TileState::Solid;
         let hit = snapshot
             .raycast(ray_origin, direction, limit)
             .unwrap()
@@ -2225,14 +2263,30 @@ mod tests {
         )
         .unwrap();
         let resident_load = source.begin_load().unwrap();
-        let resident = MythCollisionSnapshot::from_page_closure(
+        let shared_page = Arc::new(page.clone());
+        let resident = MythCollisionSnapshot::from_shared_page_closure(
             &index,
             source.clone(),
             &resident_load,
             &closure,
-            vec![page.clone()],
+            vec![Arc::clone(&shared_page)],
         )
         .unwrap();
+        let resident_page = resident
+            .tiles
+            .iter()
+            .find_map(|tile| match tile {
+                TileState::Mixed(local_svo) => match local_svo.as_ref() {
+                    LocalSvoTile::Validated(page) => Some(page),
+                    LocalSvoTile::Fixture { .. } => None,
+                },
+                _ => None,
+            })
+            .expect("resident closure contains its shared mixed Page");
+        assert!(Arc::ptr_eq(resident_page, &shared_page));
+        let resident_clone = resident.clone();
+        assert!(Arc::ptr_eq(&resident.tiles, &resident_clone.tiles));
+        assert_eq!(Arc::strong_count(&shared_page), 2);
         assert!(
             resident
                 .is_solid_at(Vec3::new(-9.59, -3.19, -12.79))

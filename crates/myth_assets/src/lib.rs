@@ -7,6 +7,8 @@
 //! helpers.
 
 #[cfg(feature = "3dgs")]
+pub mod collision_stream;
+#[cfg(feature = "3dgs")]
 mod gaussian_policy;
 #[cfg(feature = "3dgs-sog")]
 mod gaussian_stream;
