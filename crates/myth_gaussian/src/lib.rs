@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod collision;
 pub mod conformance;
 pub mod package;
 pub mod reference_math;

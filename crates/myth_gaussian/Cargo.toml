@@ -25,6 +25,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 url = { workspace = true }
 zmij = { workspace = true }
+zstd = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = { workspace = true }
