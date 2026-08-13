@@ -34,6 +34,8 @@ pub mod image;
 pub mod input;
 pub mod material;
 pub mod mesh;
+#[cfg(feature = "3dgs")]
+pub mod myth_collision;
 pub mod primitives;
 pub mod ray;
 pub mod shader_defines;
@@ -62,6 +64,12 @@ pub use material::{
     TextureTransform, UnlitMaterial,
 };
 pub use mesh::Mesh;
+#[cfg(feature = "3dgs")]
+pub use myth_collision::{
+    MYTH_COLLISION_MAX_SNAPSHOT_DECODED_BYTES, MYTH_COLLISION_MAX_SNAPSHOT_PAGES,
+    MYTH_COLLISION_MAX_SNAPSHOT_TILES, MythCollisionLoadToken, MythCollisionRayHit,
+    MythCollisionSnapshot, MythCollisionSnapshotError, MythCollisionSourceGeneration,
+};
 
 // Re-export the material definition macro
 pub use myth_macros::myth_material;
