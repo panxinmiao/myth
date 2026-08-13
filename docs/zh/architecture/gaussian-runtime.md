@@ -29,7 +29,7 @@ flowchart TB
     J["PersistentRenderWorld<br/>handle · visibility · transform"] --> I
     I --> K["GPU preprocess"]
     K --> L["per-view workset<br/>global sort + indirect draw"]
-    M["Voxel collision companion"] --> N["CollisionQuery · WalkControls"]
+    M["Legacy PlayCanvas voxel<br/>规划中的 MCS collision"] --> N["CollisionQuery · WalkControls"]
 ```
 
 ## 2. 资产与 Runtime Page
@@ -144,19 +144,42 @@ Gaussian pass 读取不透明几何阶段的深度缓冲，并在 Bloom、Tone M
 
 ## 6. Voxel 与 Walk 的独立边界
 
-Walk 碰撞不是另一种 Gaussian 页面编码。PlayCanvas/SplatTransform voxel 1.1 companion 被加载为独立的 `VoxelCollisionAsset`，保留压缩 sparse voxel octree，并通过 `CollisionQuery`、`CharacterCollisionQuery` 和 `WalkControls` 使用。
+Walk 碰撞不是另一种 Gaussian Page encoding。当前已实现的路径会完整加载
+PlayCanvas/SplatTransform voxel 1.1 companion，将其作为独立的
+`VoxelCollisionAsset`，保留压缩 sparse voxel octree，并通过 `CollisionQuery`、
+`CharacterCollisionQuery` 和 `WalkControls` 使用。这个 resident legacy 路径仍是
+Engine 当前唯一支持的碰撞格式。
 
-voxel 数据位于 PlayCanvas render frame。应用应按 `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()` 的顺序组合变换；该 companion adapter 直接进入与渲染共享的 canonical render-local，不依赖资产解码时使用的 source basis。当前角色碰撞只接受 uniform scale、无 shear 且保持竖直轴的变换，以维持 sphere/capsule 查询语义。
+PlayCanvas voxel 数据位于 PlayCanvas render frame。应用应按
+`Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()`
+的顺序组合变换；这个一次性的绕 Y 轴 180 度 companion adapter 直接进入与渲染共享的
+canonical render-local，不依赖资产解码时使用的 source basis。当前角色碰撞只接受
+uniform scale、无 shear 且保持竖直轴的变换，以维持 sphere/capsule query 语义。
 
-这种分离使视觉资产、相机相关 Gaussian 工作集和导航碰撞拥有各自的生命周期，也允许应用替换控制器或碰撞来源，而不改变 Gaussian 资源模型。
+规划中的预发布 Myth Collision Stream（MCS）会扩展这条独立边界，而不是扩展
+Gaussian Page model。它的目标 Runtime 采用 AssetServer-owned 异步 I/O/cache
+manager 与可 clone 的 RAII region demand。ready demand 会 pin 住完整空间 Page
+closure；query 保持同步，并且只对 immutable、完整覆盖的 snapshot 执行。`Pending`
+明确表示 coverage unavailable，绝不表示 empty space；缺失 Page 不得转化成
+false-negative collision answer。
+
+MCS 直接制作在 Myth Gaussian render-local 坐标中，因此未来的 MCS Package companion
+会直接应用 authored `resourceToPackage`，不使用 PlayCanvas Y-rotation adapter。
+Package 支持、Walk region-demand integration，以及替换 PlayCanvas-specific automatic
+lattice spawn search 都是规划中的迁移阶段；当前 Runtime 尚未实现这些能力。当前/目标
+边界与验收门槛见 [Myth Collision Stream 架构](/zh/architecture/myth-collision-stream)。
+
+这种分离使视觉资产、相机相关 Gaussian 工作集和导航碰撞拥有各自的生命周期，也允许
+应用替换控制器或碰撞来源，而不改变 Gaussian 资源模型。
 
 ## 7. 扩展原则
 
 未来能力应建立在当前稳定边界上：
 
 - 新文件格式可以提供新的页面编码，而不必改变场景 API。
-- 离线工具可以打包 voxel companion，并在不改变运行时选择语义
-  的前提下增加新的 page codec；authoring provider 与质量策略属于独立的
+- 离线工具可以打包当前已实现的 PlayCanvas voxel companion。规划中的 MCS Schema
+  与 Page codec 会扩展独立 collision lifecycle，而不是 Gaussian Runtime selection
+  语义；authoring provider 与质量策略属于独立的
   [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)。
 - 第二种神经表示应先作为真实实现接入，再判断哪些 residency、相机准备、时域状态和合成接口值得上升为通用抽象。
 
@@ -164,5 +187,6 @@ voxel 数据位于 PlayCanvas render frame。应用应按 `Gaussian node transfo
 
 - 加载和配置 Gaussian 资产 → [3DGS 融合渲染](/zh/advanced/3dgs-integration)
 - 构建和部署 MGS 与 Gaussian Package → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)
+- 了解规划中的原生流式碰撞边界 → [Myth Collision Stream 架构](/zh/architecture/myth-collision-stream)
 - 了解持久场景与帧合成 → [渲染路径与帧合成](/zh/architecture/rendering-pipeline)
 - 了解逐帧资源依赖 → [Render Graph 渲染图](/zh/architecture/render-graph)

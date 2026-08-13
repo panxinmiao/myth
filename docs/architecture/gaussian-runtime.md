@@ -29,7 +29,7 @@ flowchart TB
     J["PersistentRenderWorld<br/>handle · visibility · transform"] --> I
     I --> K["GPU preprocess"]
     K --> L["per-view workset<br/>global sort + indirect draw"]
-    M["Voxel collision companion"] --> N["CollisionQuery · WalkControls"]
+    M["Legacy PlayCanvas voxel<br/>planned MCS collision"] --> N["CollisionQuery · WalkControls"]
 ```
 
 ## 2. Assets and Runtime Pages
@@ -159,20 +159,51 @@ The compositing domain is a view contract, not a per-asset workset category. Bot
 
 ## 6. Independent Voxel and Walk Boundary
 
-Walk collision is not another Gaussian page encoding. A PlayCanvas/SplatTransform voxel 1.1 companion is loaded as an independent `VoxelCollisionAsset`, retains its compressed sparse voxel octree, and is consumed through `CollisionQuery`, `CharacterCollisionQuery`, and `WalkControls`.
+Walk collision is not another Gaussian page encoding. The implemented path
+loads a complete PlayCanvas/SplatTransform voxel 1.1 companion as an independent
+`VoxelCollisionAsset`, retains its compressed sparse voxel octree, and consumes
+it through `CollisionQuery`, `CharacterCollisionQuery`, and `WalkControls`.
+This resident legacy path remains the only collision format currently supported
+by the Engine.
 
-Voxel data is expressed in the PlayCanvas render frame. Applications compose `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()`; this companion adapter maps directly into the canonical render-local frame shared with rendering and does not depend on the asset's decoded source basis. Character collision currently accepts only uniform scale, no shear, and transforms that preserve the vertical axis, maintaining sphere/capsule query semantics.
+PlayCanvas voxel data is expressed in the PlayCanvas render frame. Applications
+compose `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()`;
+this one-time 180-degree Y companion adapter maps directly into the canonical
+render-local frame shared with rendering and does not depend on the asset's
+decoded source basis. Character collision currently accepts only uniform scale,
+no shear, and transforms that preserve the vertical axis, maintaining
+sphere/capsule query semantics.
 
-This separation gives visual assets, camera-dependent Gaussian worksets, and navigation collision independent lifecycles. It also lets applications replace the controller or collision source without changing the Gaussian resource model.
+The planned, pre-release Myth Collision Stream (MCS) extends this independent
+boundary rather than the Gaussian page model. Its target runtime uses an
+asynchronous AssetServer-owned I/O/cache manager and cloneable RAII region
+demands. A ready demand pins a complete spatial page closure; queries remain
+synchronous and operate only on immutable, fully covered snapshots. `Pending`
+is explicitly unavailable coverage, never empty space, and missing pages must
+not become false-negative collision answers.
+
+MCS is authored directly in Myth Gaussian render-local coordinates, so a future
+MCS Package companion applies its authored `resourceToPackage` without the
+PlayCanvas Y-rotation adapter. Package support, region-demand integration with
+Walk, and replacement of the PlayCanvas-specific automatic lattice spawn search
+are planned migration stages; none is implemented by the current runtime. See
+[Myth Collision Stream Architecture](/architecture/myth-collision-stream) for
+the current/target split and validation gates.
+
+This separation gives visual assets, camera-dependent Gaussian worksets, and
+navigation collision independent lifecycles. It also lets applications replace
+the controller or collision source without changing the Gaussian resource
+model.
 
 ## 7. Extension Principles
 
 Future capabilities should build on the current stable boundaries:
 
 - A new file format can introduce a new page encoding without changing the scene API.
-- Offline tooling can package voxel companions and add new page
-  codecs without changing runtime selection semantics. Authoring providers and
-  quality policy belong to the independent
+- Offline tooling can package the implemented PlayCanvas voxel companions. The
+  planned MCS schema and page codecs will extend the independent collision
+  lifecycle rather than Gaussian runtime selection semantics. Authoring
+  providers and quality policy belong to the independent
   [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/).
 - A second neural representation should first be integrated as a real implementation; only then should shared residency, camera preparation, temporal-state, and composition interfaces be promoted into general abstractions.
 
@@ -180,5 +211,6 @@ Future capabilities should build on the current stable boundaries:
 
 - Load and configure Gaussian assets → [3DGS Hybrid Rendering](/advanced/3dgs-integration)
 - Build and deploy MGS and Gaussian Packages → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/)
+- Understand the planned native streaming collision boundary → [Myth Collision Stream Architecture](/architecture/myth-collision-stream)
 - Understand persistent scenes and frame composition → [Render Paths & Frame Composer](/architecture/rendering-pipeline)
 - Understand per-frame resource dependencies → [Render Graph](/architecture/render-graph)
