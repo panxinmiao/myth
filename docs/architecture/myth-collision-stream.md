@@ -1,10 +1,10 @@
 # Myth Collision Stream Architecture
 
 > Status: experimental, pre-release implementation. The MCS 0.1 wire/query
-> core, authenticated range manager, and Gaussian Package 0.16 bootstrap are
-> implemented. Walk coverage planning and automatic streamed spawn are not;
-> an authenticated Package binding is therefore not yet a supported Walk
-> collision source.
+> core, Toolchain writer, authenticated file/HTTP range manager, Gaussian
+> Package 0.16 binding, and coverage-driven Walk path are implemented. The
+> format is not yet a stable release contract; applications must still choose
+> explicit cache, retry, and fallback policy.
 
 Myth Collision Stream spatially streams navigation collision without coupling
 collision data to Gaussian rendering pages. This record describes the current
@@ -16,13 +16,13 @@ does not make an `.mcs` asset ready for unrestricted queries or Walk.
 
 | Area | Implemented now | Remaining before supported Walk use |
 | --- | --- | --- |
-| Physical format | PlayCanvas voxel 1.1 plus pre-release authenticated MCS 0.1 packed pages | Toolchain-produced parity fixtures and release/version policy |
-| CPU residency | Resident PlayCanvas SVO, or an authenticated MCS index with decoded pages cached on demand | Application/server-wide memory-pressure policy and diagnostics |
-| Query | `VoxelCollisionAsset` and immutable complete pinned `MythCollisionSnapshot` queries | Coverage planner guarantees for every application query |
-| I/O | Complete legacy loads and bounded MCS Range reads owned by `MythCollisionRangeManager` | Background source registry, retries/policy facade, and scheduling integration |
-| Package | Package 0.16 typed MCS companion; strict legacy 0.15 PlayCanvas read compatibility | Catalog/deployment tooling and viewer readiness presentation |
-| Coordinates | Legacy PlayCanvas Y adapter; MCS authored transform is preserved directly | One verified world-to-local coverage transform used by Walk |
-| Walk | Generic streamed rollback exists, but automatic spawn remains PlayCanvas-specific | Region planning, background demand resolution, and format-independent spawn |
+| Physical format | PlayCanvas voxel 1.1 plus Toolchain-authored, pre-release authenticated MCS 0.1 packed pages | Stable release/version policy |
+| CPU residency | Resident PlayCanvas SVO, or an authenticated MCS index with per-source bounded decoded-page cache | Application-wide memory-pressure policy and aggregated diagnostics |
+| Query | Resident queries plus immutable complete pinned `MythCollisionSnapshot` point, ray, sphere, and capsule queries | Application-specific planners for query kinds beyond the Walk contract |
+| I/O | Complete legacy loads; bounded file/HTTP MCS Range reads; one queued worker per Package source | Optional retry policy and cross-source scheduling policy |
+| Package | Package 0.16 typed MCS companion emitted by the Toolchain; strict legacy 0.15 PlayCanvas read compatibility | Deployment policy for servers that do not honor Range |
+| Coordinates | Legacy PlayCanvas Y adapter; MCS authored transform is preserved directly; Walk shares the verified transform | Tilted gravity or non-uniform capsule transforms, if required |
+| Walk | Coverage planning, background demand resolution, frame rollback/hold, explicit streamed spawn, and Viewer integration | Product-specific navigation policy beyond straight-line Point-and-Go |
 
 The current `VoxelCollisionAsset` path remains a valid resident backend. MCS
 does not redefine PlayCanvas voxel 1.1, and the first MCS implementation must
@@ -38,15 +38,17 @@ flowchart LR
     B --> C["RAII region demand<br/>page closure + pins"]
     C --> D["immutable query snapshot<br/>complete covered region"]
     D --> E["CharacterCollisionQuery<br/>synchronous overlap + cast"]
-    E -. "coverage integration pending" .-> F["WalkControls"]
+    E --> F["WalkControls<br/>coverage plan · hold/rollback"]
     C -. "final lease release" .-> G["unpinned LRU candidates"]
     G --> B
 ```
 
 The range manager owns source generations, authenticated index state,
 single-attempt asynchronous reads, decoded-page sharing, cache budgets, and
-eviction. `WalkControls` and collision query methods never perform I/O, wait on
-a future, or make transport progress.
+eviction. `AssetServer` starts at most one queued worker per Package source;
+dropped demands are unlinked without retaining historical futures.
+`WalkControls` and collision query methods never perform I/O, wait on a future,
+or make transport progress.
 
 A region demand is an immutable, cloneable RAII lease. It names the complete
 physical page closure required for a local-space query region. Overlapping
@@ -148,11 +150,12 @@ transport ownership separate:
 | `crates/myth_resources/src/voxel_collision.rs` | Resident PlayCanvas voxel asset and queries | Implemented; retained as legacy backend |
 | `crates/myth_gaussian/src/collision/` | MCS schema, packed layout, limits, integrity, canonical validation | Implemented, pre-release |
 | `crates/myth_resources/src/myth_collision.rs` | Decoded page representation and immutable synchronous query snapshot | Implemented, pre-release |
-| `crates/myth_assets/src/collision_stream.rs` | Async reads, demand coalescing, pins, source generations, cache admission, retirement | Implemented per source; global scheduling remains |
-| `crates/myth_assets/src/server.rs` | Range configuration and Package-owned source bootstrap | Implemented; source registry/background worker remains |
+| `crates/myth_assets/src/collision_stream.rs` | Async reads, queued demand coalescing, pins, source generations, cache admission, retirement | Implemented per source; no global registry by design |
+| `crates/myth_assets/src/server.rs` | Range configuration, Package-owned source bootstrap, and per-source background worker launch | Implemented, pre-release |
 | `crates/myth_gaussian/src/package.rs` | Package 0.16 typed MCS companion and strict legacy 0.15 reader | Implemented, pre-release |
 | `crates/myth_assets/src/package.rs` | Bootstrap transaction, source binding, clone-shared retirement lease, direct MCS transform | Implemented, pre-release |
-| `crates/myth_app/src/walk_controls.rs` | Format-independent movement and spawn-query boundary | Partly implemented; migration required |
+| `crates/myth_app/src/walk_controls.rs` | Format-independent movement, bounded recovery, streamed rollback, and explicit spawn-query boundary | Implemented |
+| `crates/myth_app/src/walk_streaming.rs` | Package MCS coverage planning, active/pending working sets, and synchronous Walk transaction | Implemented, pre-release |
 
 The collision manager should reuse the existing `AssetReader` range and
 cancellation facilities and the proven source-generation/RAII lifecycle
@@ -175,18 +178,22 @@ Migration is staged so legacy deployments keep working throughout:
    it to the exact MGS visual source, and clone-shares terminal retirement.
    Package 0.15 remains readable only for its legacy PlayCanvas companion
    contract. The authored MCS `resourceToPackage` is applied directly.
-4. **Walk integration (planned).** Request coverage for the current and swept
-   capsule before constrained movement. Replace the PlayCanvas-specific
-   automatic lattice search with a format-independent spawn contract, or use
-   explicit application-provided candidates until that contract is ready.
-5. **Viewer and diagnostics (planned).** Expose bootstrap, demand, ready,
-   failure, cache, and cancellation state without presenting bootstrap as Walk
-   readiness. Switching or removing collision drops the corresponding leases.
+4. **Walk integration (implemented, pre-release).** `MythCollisionWalkSession`
+   plans current and swept capsule coverage, queues background demands, keeps a
+   covered active snapshot while prefetching the next region, and holds the
+   complete controller frame when required coverage is not ready. Streamed
+   spawn consumes a finite list of explicit world-space eye candidates.
+5. **Viewer integration (implemented, pre-release).** The Viewer uses a rendered
+   Gaussian pick only as an explicit candidate; authenticated MCS collision
+   remains the spawn and movement authority. It presents pending/failure
+   feedback, falls back explicitly, and drops session leases when collision is
+   switched or removed. Detailed cache statistics remain available through the
+   session API rather than the current Viewer UI.
 
-The existing movement core already consumes `CharacterCollisionQuery`, but
-`TransformedCollision` and `spawn_near_voxel` still expose resident voxel
-assumptions. Their migration must preserve the current PlayCanvas implementation
-as one backend rather than replacing its data layout in place.
+The resident PlayCanvas path retains its `spawn_near_voxel` convenience API.
+The MCS path deliberately does not infer a whole-lattice search: applications
+or the Viewer provide a bounded candidate, then the same format-independent
+movement core validates it against complete authenticated coverage.
 
 ## 7. Validation Gates
 
@@ -194,19 +201,21 @@ MCS is not considered supported until all of these boundaries are exercised:
 
 - canonical header/index/page validation rejects overflow, overlapping ranges,
   oversized decode claims, unknown versions, and digest mismatches;
-- resident and MCS encodings of the same fixture agree on point, ray, sphere,
-  capsule-overlap, and capsule-cast results, including page boundaries;
+- the canonical Toolchain-produced fixture exercises two independently
+  authenticated Pages; resident/dense expectations and MCS agree on point,
+  ray, sphere, capsule-overlap, and capsule-cast results at page boundaries;
 - missing pages, stale generations, and dropped demands never report clean
   space;
 - concurrent overlapping demands share reads and pins, and only unpinned pages
   are evicted under the configured CPU budget or memory pressure;
-- file and HTTP range transports load a bounded bootstrap and do not fetch the
-  complete large companion before the first regional query;
+- file and real HTTP range transports load a bounded bootstrap and do not fetch
+  the complete companion before the first regional query;
 - Package rollback, clone/drop ownership, collision replacement, and failed
   bootstrap cannot publish or retain stale resources;
-- Walk remains blocked or explicitly falls back while coverage is pending, and
-  crosses page boundaries without tunnelling after the full sweep closure is
-  ready;
+- Walk is byte-for-byte held while coverage is pending and explicitly falls
+  back on terminal stream failure. A closed Page-boundary query remains
+  unavailable until both Pages are pinned; authenticated cast and Walk contact
+  do not tunnel after their complete closures are ready;
 - legacy PlayCanvas files, transforms, Package companions, and Walk tests keep
   their existing results.
 

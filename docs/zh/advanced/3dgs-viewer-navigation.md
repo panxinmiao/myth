@@ -1,6 +1,6 @@
 # Gaussian Viewer 与导航
 
-`gaussian_splatting_viewer` 示例是 Myth 用于检查常驻资产、MGS、Streamed SOG 兼容场景、Gaussian Package 与可选 voxel collision companion 的通用界面。它也展示了应用可以独立复用的相机与拾取 API。
+`gaussian_splatting_viewer` 示例是 Myth 用于检查常驻资产、MGS、Streamed SOG 兼容场景、Gaussian Package、resident voxel collision 与实验性 streamed MCS companion 的通用界面。它也展示了应用可以独立复用的相机与拾取 API。
 
 ## 运行 Viewer
 
@@ -46,13 +46,13 @@ Viewer 会推导更稳健、可复用的 frame：
 
 Viewer 默认使用 Orbit，并将 First Person 作为具有两种约束的一种统一导航模式：
 
-- **Collision** 使用 voxel companion、重力、跳跃与 Point-and-Go。
+- **Collision** 使用 resident voxel companion 或 Package MCS source，并提供重力、跳跃与 Point-and-Go。
 - **Free Flight** 不依赖碰撞资产，提供直接 no-clip 移动。
 
 控制方式：
 
-- `Tab` 从当前 Orbit 位置进入 First Person，或返回 Orbit。没有安全 voxel spawn 时使用 Free Flight。
-- Collision 模式中，**Choose Walk spawn on surface** 可在 occupied surface 上选择安全 spawn。左键或单指点击设置 Point-and-Go 目标；`WASD` 手动移动并取消目标；`Space` 跳跃。
+- `Tab` 从当前 Orbit 位置进入 First Person，或返回 Orbit。没有安全的 authenticated collision spawn 时使用 Free Flight。
+- Collision 模式中，**Choose Walk spawn on surface** 可在 occupied surface 上选择安全 spawn。对于 MCS，rendered pick 只提供 candidate，必须由 authenticated collision 确认。左键或单指点击设置 Point-and-Go 目标；`WASD` 手动移动并取消目标；`Space` 跳跃。
 - 按住鼠标右键进入 Direct look。Free Flight 中，Direct 状态下使用 `WASD` 移动，`Space`/`Q` 上升或下降。
 - `N` 在 collision 与 No-clip 之间切换。只有角色 capsule 不与实体空间重叠时，才能恢复 collision。
 - `R` 返回当前 First Person session 的 spawn 与保存的约束模式。
@@ -60,7 +60,13 @@ Viewer 默认使用 Orbit，并将 First Person 作为具有两种约束的一�
 
 Point-and-Go 使用直线 steering。障碍阻止到达时会报告 `Blocked`，但不会进行 navmesh pathfinding。
 
-## 连接 voxel collision companion
+当 Package 0.16 visual 带有 MCS companion 时，Viewer 会创建 Package-owned
+`MythCollisionWalkSession`。进入 Collision 或选择目标会请求 current/swept capsule 的
+完整 coverage；请求 pending 时相机与 controller 保持不变。terminal stream 或 coverage
+contract failure 会降级到 Free Flight，而不会把未知空间当作 empty。移除 collision 或
+替换 Package 会释放 active/pending coverage lease。
+
+## 连接 resident voxel collision companion
 
 `WalkControls`、`FirstPersonConstraint` 和 `CharacterCollisionQuery` 不依赖 Gaussian feature。`3dgs-voxel` 在此基础上增加 PlayCanvas/SplatTransform voxel 1.1 loader 与坐标 adapter。
 
@@ -140,7 +146,7 @@ match engine.try_resolve_visual_pick(request)? {
 
 坐标使用 render target 物理像素，原点位于左上角。Web UI 必须根据 canvas backing size 转换 CSS 坐标。
 
-结果描述已提交画面中的可见位置，但不会使该位置自动变得可导航。Collision 与 Point-and-Go 仍使用 voxel。当前 coverage 包含 `VisualPickCoverage::GAUSSIAN`，不包含 opaque mesh。默认 alpha threshold 为 `0.3`，因此 `hit: None` 既不排除同像素上的 opaque mesh，也不排除阈值以下仍可见的 Gaussian。
+结果描述已提交画面中的可见位置，但不会使该位置自动变得可导航。Collision 与 Point-and-Go 仍使用 active resident 或 authenticated MCS authority；Gaussian hit 只提供显式 candidate。当前 coverage 包含 `VisualPickCoverage::GAUSSIAN`，不包含 opaque mesh。默认 alpha threshold 为 `0.3`，因此 `hit: None` 既不排除同像素上的 opaque mesh，也不排除阈值以下仍可见的 Gaussian。
 
 每个请求都应轮询至完成，或在放弃时调用 `cancel_visual_pick`。
 

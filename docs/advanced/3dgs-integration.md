@@ -48,7 +48,7 @@ The file extension is only one part of the choice. Decide first whether the comp
 | Native MGS | `.mgs`, `.myth-gaussian-stream.json` | Selects Regions and Representations, fetches only required resources, and refines atomically | New Myth applications and large spatial scenes |
 | Gaussian Package | `.myth-gaussian.json` | Resolves an MGS visual together with an ordered scene guide, companions, provenance, and legal metadata | Deployable experiences rather than a visual alone |
 | Voxel companion | `.voxel.json` + `.voxel.bin`, `.voxel.zip` | Provides collision queries independently of visual streaming | First Person navigation and Point-and-Go |
-| Experimental MCS companion | `.mcs` in Package 0.16 | Authenticates a bounded index, then resolves pinned collision Pages on demand | Coverage-driven collision prototypes; not automatic Walk yet |
+| Experimental MCS companion | `.mcs` in Package 0.16 | Authenticates a bounded index, then resolves pinned collision Pages for coverage-driven Walk | Large scenes that need spatially streamed CPU collision |
 
 MGS is the native choice for new streaming pipelines. Streamed SOG remains a supported compatibility path and enters the same GPU residency, preprocess, sort, and composite stages after its chunks have been decoded.
 
@@ -118,10 +118,14 @@ Metadata + Root, while the catalog `byteLength` constrains the complete file.
 The authenticated MCS source digest must match the Package visual's trusted MGS
 root. The runtime preserves the authored `resourceToPackage` directly; the
 legacy PlayCanvas 180-degree Y adapter is not applied. Loading such a Package
-publishes only an authenticated collision bootstrap. Applications must still
-create and resolve a complete regional demand before obtaining a synchronous
-snapshot, and the current Walk controller does not yet plan those regions or
-perform format-independent streamed spawn.
+publishes only an authenticated collision bootstrap. Direct query users must
+still create and resolve a complete regional demand before obtaining a
+synchronous snapshot. `MythCollisionWalkSession` performs that planning for
+Walk: it queues Package-owned background demands, keeps the controller frame
+unchanged while required coverage is pending, and validates explicit spawn
+candidates against authenticated collision. The Viewer uses the rendered
+Gaussian pick as a hint only; it never substitutes rendered depth for MCS
+collision authority.
 
 ## Minimal loading example
 

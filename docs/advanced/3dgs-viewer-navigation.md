@@ -1,6 +1,6 @@
 # Gaussian Viewer and Navigation
 
-The `gaussian_splatting_viewer` example is Myth's general-purpose inspection surface for resident assets, MGS, Streamed SOG compatibility scenes, Gaussian Packages, and optional voxel collision companions. It also demonstrates the camera and picking APIs that applications can reuse independently.
+The `gaussian_splatting_viewer` example is Myth's general-purpose inspection surface for resident assets, MGS, Streamed SOG compatibility scenes, Gaussian Packages, resident voxel collision, and experimental streamed MCS companions. It also demonstrates the camera and picking APIs that applications can reuse independently.
 
 ## Run the Viewer
 
@@ -46,13 +46,14 @@ The **Camera framing** panel provides three policies:
 
 The Viewer starts in Orbit and keeps First Person as one navigation mode with two constraints:
 
-- **Collision** uses a voxel companion, gravity, jumping, and Point-and-Go.
+- **Collision** uses either a resident voxel companion or a Package MCS source,
+  together with gravity, jumping, and Point-and-Go.
 - **Free Flight** requires no collision asset and supports direct no-clip movement.
 
 Controls:
 
-- `Tab` enters First Person from the current Orbit position or returns to Orbit. If no safe voxel spawn is available, the Viewer uses Free Flight.
-- In collision mode, **Choose Walk spawn on surface** selects a safe occupied surface. Left-click or single-finger tap sets a Point-and-Go destination; `WASD` moves manually and cancels that target; `Space` jumps.
+- `Tab` enters First Person from the current Orbit position or returns to Orbit. If no safe authenticated collision spawn is available, the Viewer uses Free Flight.
+- In collision mode, **Choose Walk spawn on surface** selects a safe occupied surface. For MCS, the rendered pick is only a candidate and authenticated collision confirms it. Left-click or single-finger tap sets a Point-and-Go destination; `WASD` moves manually and cancels that target; `Space` jumps.
 - Hold the right mouse button for Direct look. In Free Flight, `WASD` moves and `Space`/`Q` moves up/down while Direct is active.
 - `N` switches between collision and No-clip. Restoring collision is accepted only when the character capsule does not overlap solid space.
 - `R` returns to the current First Person session's spawn and saved constraint.
@@ -60,7 +61,15 @@ Controls:
 
 Point-and-Go uses straight-line steering. It reports `Blocked` when an obstacle prevents arrival, but does not perform navmesh pathfinding.
 
-## Attach a voxel collision companion
+When a Package 0.16 visual carries an MCS companion, the Viewer creates a
+Package-owned `MythCollisionWalkSession`. Entering collision or choosing a
+destination requests the complete current/swept capsule coverage. The camera
+and controller remain unchanged while that request is pending; a terminal
+stream or coverage-contract failure falls back to Free Flight instead of
+treating unknown space as empty. Removing collision or replacing the Package
+drops active and pending coverage leases.
+
+## Attach a resident voxel collision companion
 
 `WalkControls`, `FirstPersonConstraint`, and `CharacterCollisionQuery` do not depend on Gaussian features. `3dgs-voxel` adds the PlayCanvas/SplatTransform voxel 1.1 loader and its coordinate adapter.
 
@@ -140,7 +149,7 @@ match engine.try_resolve_visual_pick(request)? {
 
 Coordinates are physical render-target pixels with a top-left origin. A Web UI must convert CSS coordinates using the canvas backing size.
 
-The result describes a visible point in the submitted frame; it does not make the point navigable. Collision and Point-and-Go continue to use voxel data. Current coverage contains `VisualPickCoverage::GAUSSIAN`, not opaque meshes. With the default alpha threshold of `0.3`, `hit: None` excludes neither an opaque mesh nor a visible Gaussian below the threshold at the same pixel.
+The result describes a visible point in the submitted frame; it does not make the point navigable. Collision and Point-and-Go continue to use the active resident or authenticated MCS authority; a Gaussian hit supplies only an explicit candidate. Current coverage contains `VisualPickCoverage::GAUSSIAN`, not opaque meshes. With the default alpha threshold of `0.3`, `hit: None` excludes neither an opaque mesh nor a visible Gaussian below the threshold at the same pixel.
 
 Poll every request to completion or call `cancel_visual_pick` when abandoning it.
 

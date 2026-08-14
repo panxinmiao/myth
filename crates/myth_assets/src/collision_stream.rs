@@ -1,11 +1,11 @@
 //! Authenticated range streaming for Myth Collision Stream (MCS) 0.1.
 //!
-//! This module deliberately stops at a file/range-backed CPU working set.
-//! Package-owned bootstrap is implemented; a global source registry,
-//! background scheduling, HTTP full-response fallback, and renderer/Walk
-//! ownership are later integration milestones. Synchronous observation never
-//! performs I/O: callers must explicitly await
-//! [`MythCollisionRangeManager::resolve`] before a query snapshot is ready.
+//! This module owns a file/HTTP range-backed CPU working set. Package bootstrap,
+//! per-source queued background resolution, strict bounded HTTP Range policy,
+//! and Package/Walk ownership are implemented without a global source registry.
+//! Synchronous observation never performs I/O: callers either explicitly await
+//! [`MythCollisionRangeManager::resolve`] or let `AssetServer` run the one
+//! Package-source worker before a query snapshot becomes ready.
 
 use std::collections::BTreeMap;
 use std::error::Error;

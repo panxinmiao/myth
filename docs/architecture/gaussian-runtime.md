@@ -29,7 +29,7 @@ flowchart TB
     J["PersistentRenderWorld<br/>handle · visibility · transform"] --> I
     I --> K["GPU preprocess"]
     K --> L["per-view workset<br/>global sort + indirect draw"]
-    M["Legacy PlayCanvas voxel<br/>experimental MCS range snapshots"] --> N["CharacterCollisionQuery<br/>Walk coverage integration pending"]
+    M["Legacy PlayCanvas voxel<br/>experimental MCS range snapshots"] --> N["CharacterCollisionQuery<br/>coverage-driven Walk"]
 ```
 
 ## 2. Assets and Runtime Pages
@@ -163,8 +163,8 @@ Walk collision is not another Gaussian page encoding. The implemented path
 loads a complete PlayCanvas/SplatTransform voxel 1.1 companion as an independent
 `VoxelCollisionAsset`, retains its compressed sparse voxel octree, and consumes
 it through `CollisionQuery`, `CharacterCollisionQuery`, and `WalkControls`.
-This resident legacy path remains the only collision format currently wired to
-automatic Walk coverage and spawn.
+The resident legacy path keeps its complete-load and automatic lattice-spawn
+convenience behavior. Experimental MCS provides the streamed alternative.
 
 PlayCanvas voxel data is expressed in the PlayCanvas render frame. Applications
 compose `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()`;
@@ -188,9 +188,11 @@ MCS is authored directly in Myth Gaussian render-local coordinates. Package
 adapter, authenticates Header + Metadata + Root through `packedIndexDigest`,
 checks the complete catalog length, and binds the MCS source digest to the
 Package's MGS visual root. This bounded bootstrap is not query readiness.
-AssetServer background coverage scheduling, Walk region planning, and
-replacement of the PlayCanvas-specific automatic lattice spawn search remain
-planned. See
+`AssetServer` schedules one bounded worker per Package source, while
+`MythCollisionWalkSession` plans current/swept capsule coverage and holds the
+complete movement frame until the required immutable snapshot is ready. MCS
+spawn uses a finite explicit candidate list rather than an unbounded lattice
+search. See
 [Myth Collision Stream Architecture](/architecture/myth-collision-stream) for
 the current/target split and validation gates.
 

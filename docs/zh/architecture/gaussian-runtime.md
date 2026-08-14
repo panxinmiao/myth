@@ -29,7 +29,7 @@ flowchart TB
     J["PersistentRenderWorld<br/>handle · visibility · transform"] --> I
     I --> K["GPU preprocess"]
     K --> L["per-view workset<br/>global sort + indirect draw"]
-    M["Legacy PlayCanvas voxel<br/>实验性 MCS range snapshot"] --> N["CharacterCollisionQuery<br/>Walk coverage 集成待完成"]
+    M["Legacy PlayCanvas voxel<br/>实验性 MCS range snapshot"] --> N["CharacterCollisionQuery<br/>coverage-driven Walk"]
 ```
 
 ## 2. 资产与 Runtime Page
@@ -147,8 +147,8 @@ Gaussian pass 读取不透明几何阶段的深度缓冲，并在 Bloom、Tone M
 Walk 碰撞不是另一种 Gaussian Page encoding。当前已实现的路径会完整加载
 PlayCanvas/SplatTransform voxel 1.1 companion，将其作为独立的
 `VoxelCollisionAsset`，保留压缩 sparse voxel octree，并通过 `CollisionQuery`、
-`CharacterCollisionQuery` 和 `WalkControls` 使用。这个 resident legacy 路径仍是
-唯一已接入 automatic Walk coverage 与 spawn 的碰撞格式。
+`CharacterCollisionQuery` 和 `WalkControls` 使用。resident legacy 路径继续保留完整
+加载与 automatic lattice-spawn convenience 行为；实验性 MCS 提供流式替代路径。
 
 PlayCanvas voxel 数据位于 PlayCanvas render frame。应用应按
 `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()`
@@ -167,8 +167,10 @@ MCS 直接制作在 Myth Gaussian render-local 坐标中。Package 0.16 直接�
 `resourceToPackage`，不使用 PlayCanvas Y-rotation adapter；它通过
 `packedIndexDigest` 认证 Header + Metadata + Root，核对完整 catalog length，并把 MCS
 source digest 绑定到 Package 的 MGS visual root。这个有界 bootstrap 不等于 query
-readiness。AssetServer 后台 coverage scheduling、Walk region planning，以及替换
-PlayCanvas-specific automatic lattice spawn search 仍在规划中。当前边界与验收门槛见
+readiness。`AssetServer` 为每个 Package source 调度一个有界 worker，
+`MythCollisionWalkSession` 规划 current/swept capsule coverage，并在所需 immutable
+snapshot ready 前保持整个 movement frame 不变。MCS spawn 使用有限显式 candidate，
+而不是无界 lattice 搜索。当前边界与验收门槛见
 [Myth Collision Stream 架构](/zh/architecture/myth-collision-stream)。
 
 这种分离使视觉资产、相机相关 Gaussian 工作集和导航碰撞拥有各自的生命周期，也允许

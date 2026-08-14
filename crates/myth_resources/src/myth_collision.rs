@@ -5,11 +5,10 @@
 //! layers. A snapshot only accepts wire records that `myth_gaussian` has
 //! already authenticated and validated.
 //!
-//! This milestone is the correctness/reference CPU path. Mixed-tile overlap,
-//! cast, and ray queries traverse the validated local SVO without heap
-//! allocation, but do not yet prune whole SVO nodes against the query shape.
-//! A production Walk hot path should add node-level pruning and adversarial
-//! latency benchmarks without changing these fail-closed semantics.
+//! Mixed-tile overlap, cast, and ray queries traverse the validated local SVO
+//! without heap allocation. Whole node AABBs are rejected before their
+//! children are visited, while leaf regions retain the same exact fail-closed
+//! query semantics.
 
 use std::error::Error;
 use std::fmt;
@@ -165,6 +164,39 @@ const LOCAL_SVO_SOLID_WORD: u32 = 0xff00_0000;
 const LOCAL_SVO_FIELD_MASK: u32 = 0x00ff_ffff;
 const LOCAL_SVO_DEPTH: u8 = 4;
 const LOCAL_SVO_STACK_CAPACITY: usize = 1 + 7 * (LOCAL_SVO_DEPTH as usize + 1);
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct SvoTraversalProbe {
+    node_tests: AtomicU64,
+    pruned_nodes: AtomicU64,
+    emitted_regions: AtomicU64,
+}
+
+#[cfg(test)]
+impl SvoTraversalProbe {
+    fn reset(&self) {
+        self.node_tests.store(0, Ordering::Relaxed);
+        self.pruned_nodes.store(0, Ordering::Relaxed);
+        self.emitted_regions.store(0, Ordering::Relaxed);
+    }
+
+    fn counts(&self) -> SvoTraversalCounts {
+        SvoTraversalCounts {
+            node_tests: self.node_tests.load(Ordering::Relaxed),
+            pruned_nodes: self.pruned_nodes.load(Ordering::Relaxed),
+            emitted_regions: self.emitted_regions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SvoTraversalCounts {
+    node_tests: u64,
+    pruned_nodes: u64,
+    emitted_regions: u64,
+}
 
 /// A shared monotonically increasing identity for one collision source.
 ///
@@ -381,6 +413,8 @@ pub struct MythCollisionSnapshot {
     tiles: Arc<[TileState]>,
     source_generation: MythCollisionSourceGeneration,
     captured_generation: u64,
+    #[cfg(test)]
+    svo_traversal_probe: Arc<SvoTraversalProbe>,
 }
 
 impl MythCollisionSnapshot {
@@ -517,6 +551,8 @@ impl MythCollisionSnapshot {
             tiles: tiles.into(),
             source_generation,
             captured_generation,
+            #[cfg(test)]
+            svo_traversal_probe: Arc::default(),
         })
     }
 
@@ -638,6 +674,7 @@ impl MythCollisionSnapshot {
         direction: Vec3,
         max_distance: f32,
     ) -> Result<Option<MythCollisionRayHit>, CharacterCollisionQueryError> {
+        self.reset_svo_traversal_probe();
         self.begin_query()?;
         let result = self.raycast_unchecked(origin, direction, max_distance);
         self.finish_query(result)
@@ -750,9 +787,12 @@ impl MythCollisionSnapshot {
                     TileState::Mixed(page) => {
                         let event = origin + direction * tile_exit;
                         let mut touched = false;
-                        self.for_each_local_svo_region(candidate, page, |region| {
-                            touched |= point_in_closed_box(event, region);
-                        });
+                        self.for_each_local_svo_region(
+                            candidate,
+                            page,
+                            |node_region| point_in_closed_box(event, node_region),
+                            |region| touched |= point_in_closed_box(event, region),
+                        );
                         if touched {
                             return Ok(Some(MythCollisionRayHit {
                                 position: event,
@@ -808,14 +848,21 @@ impl MythCollisionSnapshot {
             }
             TileState::Mixed(page) => {
                 let mut nearest = None;
-                self.for_each_local_svo_region(tile, page, |region| {
-                    if let Some((near, _)) =
-                        ray_box_interval(origin, direction, region, max_distance)
-                        && nearest.is_none_or(|current| near < current)
-                    {
-                        nearest = Some(near);
-                    }
-                });
+                self.for_each_local_svo_region(
+                    tile,
+                    page,
+                    |node_region| {
+                        ray_box_interval(origin, direction, node_region, max_distance).is_some()
+                    },
+                    |region| {
+                        if let Some((near, _)) =
+                            ray_box_interval(origin, direction, region, max_distance)
+                            && nearest.is_none_or(|current| near < current)
+                        {
+                            nearest = Some(near);
+                        }
+                    },
+                );
                 Ok(nearest)
             }
         }
@@ -857,6 +904,7 @@ impl MythCollisionSnapshot {
         &self,
         tile: [u32; 3],
         page: &LocalSvoTile,
+        mut node_may_contribute: impl FnMut(Aabb) -> bool,
         mut visit: impl FnMut(Aabb),
     ) {
         let tile_voxel_min = tile.map(|value| value * MYTH_COLLISION_TILE_VOXELS_PER_AXIS);
@@ -870,13 +918,16 @@ impl MythCollisionSnapshot {
         while stack_len != 0 {
             stack_len -= 1;
             let frame = stack[stack_len];
+            let region = self.local_svo_frame_region(tile_voxel_min, frame);
+            self.record_svo_node_test();
+            if !node_may_contribute(region) {
+                self.record_svo_node_pruned();
+                continue;
+            }
             let word = page.nodes()[frame.node_index];
             if word == LOCAL_SVO_SOLID_WORD {
-                let block_span = 1_u32 << (LOCAL_SVO_DEPTH - frame.depth);
-                let voxel_min =
-                    std::array::from_fn(|axis| tile_voxel_min[axis] + frame.block_min[axis] * 4);
-                let voxel_max = voxel_min.map(|value| value + block_span * 4);
-                visit(self.voxel_region(voxel_min, voxel_max));
+                self.record_svo_region_emitted();
+                visit(region);
                 continue;
             }
             let child_mask = (word >> 24) as u8;
@@ -891,6 +942,7 @@ impl MythCollisionSnapshot {
                         tile_voxel_min[1] + frame.block_min[1] * 4 + ((bit >> 2) & 3),
                         tile_voxel_min[2] + frame.block_min[2] * 4 + ((bit >> 4) & 3),
                     ];
+                    self.record_svo_region_emitted();
                     visit(self.voxel_region(voxel_min, voxel_min.map(|value| value + 1)));
                 }
                 continue;
@@ -919,11 +971,20 @@ impl MythCollisionSnapshot {
         }
     }
 
+    fn local_svo_frame_region(&self, tile_voxel_min: [u32; 3], frame: SvoFrame) -> Aabb {
+        let block_span = 1_u32 << (LOCAL_SVO_DEPTH - frame.depth);
+        let voxel_min =
+            std::array::from_fn(|axis| tile_voxel_min[axis] + frame.block_min[axis] * 4);
+        let voxel_max = voxel_min.map(|value| value + block_span * 4);
+        self.voxel_region(voxel_min, voxel_max)
+    }
+
     fn scan_capsule_overlap(
         &self,
         center: Vec3,
         capsule: VerticalCapsule,
     ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        self.reset_svo_traversal_probe();
         let extent = validate_capsule_query(center, capsule, None)?;
         self.begin_query()?;
         let result = self.scan_capsule_overlap_unchecked(center, capsule, extent);
@@ -977,18 +1038,26 @@ impl MythCollisionSnapshot {
                     }
                 }
                 TileState::Mixed(page) => {
-                    self.for_each_local_svo_region(tile, page, |region| {
-                        if !boxes_overlap(query_bounds, region)
-                            || !vertical_capsule_aabb_overlaps(center, capsule, region)
-                        {
-                            return;
-                        }
-                        intersects_solid = true;
-                        match vertical_capsule_aabb_penetration(center, capsule, region, grid) {
-                            Some(candidate) => keep_deepest(&mut deepest, candidate),
-                            None => unresolvable = true,
-                        }
-                    });
+                    self.for_each_local_svo_region(
+                        tile,
+                        page,
+                        |node_region| {
+                            boxes_overlap(query_bounds, node_region)
+                                && vertical_capsule_aabb_overlaps(center, capsule, node_region)
+                        },
+                        |region| {
+                            if !boxes_overlap(query_bounds, region)
+                                || !vertical_capsule_aabb_overlaps(center, capsule, region)
+                            {
+                                return;
+                            }
+                            intersects_solid = true;
+                            match vertical_capsule_aabb_penetration(center, capsule, region, grid) {
+                                Some(candidate) => keep_deepest(&mut deepest, candidate),
+                                None => unresolvable = true,
+                            }
+                        },
+                    );
                 }
             }
             Ok(())
@@ -1017,6 +1086,7 @@ impl MythCollisionSnapshot {
         capsule: VerticalCapsule,
         displacement: Vec3,
     ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        self.reset_svo_traversal_probe();
         let extent = validate_capsule_query(center, capsule, Some(displacement))?;
         self.begin_query()?;
         let result = self.cast_capsule_unchecked(center, capsule, extent, displacement);
@@ -1071,25 +1141,30 @@ impl MythCollisionSnapshot {
                     }
                 }
                 TileState::Mixed(page) => {
-                    self.for_each_local_svo_region(tile, page, |region| {
-                        if !boxes_touch_or_overlap(swept_bounds, region) {
-                            return;
-                        }
-                        if let Some((fraction, normal)) =
-                            sweep_vertical_capsule_aabb(center, capsule, displacement, region)
-                        {
-                            keep_first_cast_hit(
-                                &mut best,
-                                CapsuleCastHit {
-                                    fraction,
-                                    distance: distance * fraction,
-                                    center: center + displacement * fraction,
-                                    normal,
-                                },
-                                displacement,
-                            );
-                        }
-                    });
+                    self.for_each_local_svo_region(
+                        tile,
+                        page,
+                        |node_region| boxes_touch_or_overlap(swept_bounds, node_region),
+                        |region| {
+                            if !boxes_touch_or_overlap(swept_bounds, region) {
+                                return;
+                            }
+                            if let Some((fraction, normal)) =
+                                sweep_vertical_capsule_aabb(center, capsule, displacement, region)
+                            {
+                                keep_first_cast_hit(
+                                    &mut best,
+                                    CapsuleCastHit {
+                                        fraction,
+                                        distance: distance * fraction,
+                                        center: center + displacement * fraction,
+                                        normal,
+                                    },
+                                    displacement,
+                                );
+                            }
+                        },
+                    );
                 }
             }
             Ok(())
@@ -1137,6 +1212,41 @@ impl MythCollisionSnapshot {
             TileState::Missing => Err(CharacterCollisionQueryError::Unavailable),
             _ => Ok(()),
         })
+    }
+
+    #[inline]
+    fn reset_svo_traversal_probe(&self) {
+        #[cfg(test)]
+        self.svo_traversal_probe.reset();
+    }
+
+    #[inline]
+    fn record_svo_node_test(&self) {
+        #[cfg(test)]
+        self.svo_traversal_probe
+            .node_tests
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_svo_node_pruned(&self) {
+        #[cfg(test)]
+        self.svo_traversal_probe
+            .pruned_nodes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_svo_region_emitted(&self) {
+        #[cfg(test)]
+        self.svo_traversal_probe
+            .emitted_regions
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn svo_traversal_counts(&self) -> SvoTraversalCounts {
+        self.svo_traversal_probe.counts()
     }
 }
 
@@ -2093,6 +2203,7 @@ mod tests {
                 tiles: tiles.into(),
                 source_generation: generation.clone(),
                 captured_generation: generation.current(),
+                svo_traversal_probe: Arc::default(),
             },
             generation,
         )
@@ -2105,6 +2216,105 @@ mod tests {
             nodes: [0x0200_0001, 0x0200_0002, 0x0200_0003, 0x0200_0004, 0].into(),
             mixed_leaves: [1_u64 << 3].into(),
         }))
+    }
+
+    fn maximal_branching_local_svo() -> (TileState, usize) {
+        // A full depth-four octree has the largest possible topology for one
+        // local tile: 1 + 8 + 64 + 512 + 4096 nodes. Every terminal node is a
+        // genuinely mixed 4^3 leaf, so none of its ancestors can collapse.
+        let node_count = (0..=u32::from(LOCAL_SVO_DEPTH))
+            .map(|depth| 8_usize.pow(depth))
+            .sum::<usize>();
+        let mut nodes = vec![0_u32; node_count];
+        let mut level_start = 0usize;
+        let mut level_len = 1usize;
+        let mut next_level_start = 1usize;
+        for _ in 0..LOCAL_SVO_DEPTH {
+            for offset in 0..level_len {
+                let first_child = next_level_start + offset * 8;
+                nodes[level_start + offset] = 0xff00_0000 | u32::try_from(first_child).unwrap();
+            }
+            level_start = next_level_start;
+            level_len *= 8;
+            next_level_start += level_len;
+        }
+        let mut mixed_leaves = vec![0_u64; level_len];
+        for (leaf_index, (node, occupancy)) in nodes[level_start..]
+            .iter_mut()
+            .zip(&mut mixed_leaves)
+            .enumerate()
+        {
+            *node = u32::try_from(leaf_index).unwrap();
+            *occupancy = 1;
+        }
+        (
+            TileState::Mixed(Arc::new(LocalSvoTile::Fixture {
+                nodes: nodes.into(),
+                mixed_leaves: mixed_leaves.into(),
+            })),
+            node_count,
+        )
+    }
+
+    #[test]
+    fn local_queries_prune_unrelated_subtrees_in_a_maximal_page() {
+        let (tile, full_tree_node_count) = maximal_branching_local_svo();
+        assert_eq!(full_tree_node_count, 4_681);
+        let (snapshot, _) = snapshot(vec![tile], 1);
+        let capsule = VerticalCapsule {
+            radius: 0.1,
+            half_height: 0.1,
+        };
+
+        assert!(
+            snapshot
+                .vertical_capsule_overlap(Vec3::splat(0.5), capsule)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            snapshot.svo_traversal_counts(),
+            SvoTraversalCounts {
+                node_tests: 33,
+                pruned_nodes: 28,
+                emitted_regions: 1,
+            }
+        );
+
+        let ray = snapshot
+            .raycast(Vec3::new(1.5, 0.5, 0.5), Vec3::X, 4.0)
+            .unwrap()
+            .unwrap();
+        assert!((ray.distance - 2.5).abs() <= f32::EPSILON);
+        assert_eq!(ray.position, Vec3::new(4.0, 0.5, 0.5));
+        assert_eq!(
+            snapshot.svo_traversal_counts(),
+            SvoTraversalCounts {
+                node_tests: 33,
+                pruned_nodes: 27,
+                emitted_regions: 2,
+            }
+        );
+
+        let cast = snapshot
+            .vertical_capsule_cast(Vec3::new(1.5, 0.5, 0.5), capsule, Vec3::new(3.0, 0.0, 0.0))
+            .unwrap()
+            .unwrap();
+        assert!((cast.fraction - 0.8).abs() <= 8.0 * f32::EPSILON);
+        assert_eq!(cast.normal, Vec3::NEG_X);
+        assert_eq!(
+            snapshot.svo_traversal_counts(),
+            SvoTraversalCounts {
+                // The cast includes its required initial-overlap proof.
+                node_tests: 66,
+                pruned_nodes: 55,
+                emitted_regions: 3,
+            }
+        );
+        assert!(
+            usize::try_from(snapshot.svo_traversal_counts().node_tests).unwrap()
+                < full_tree_node_count / 64
+        );
     }
 
     #[test]

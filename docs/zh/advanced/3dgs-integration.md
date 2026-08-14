@@ -48,7 +48,7 @@ myth-engine = {
 | 原生 MGS | `.mgs`、`.myth-gaussian-stream.json` | 选择 Region 与 Representation，只获取需要的资源并原子细化 | 新的 Myth 应用与大型空间场景 |
 | Gaussian Package | `.myth-gaussian.json` | 将 MGS 画面与有序场景导览、companion、provenance 和法律元数据一同解析 | 可部署的完整体验，而不只是视觉资产 |
 | Voxel companion | `.voxel.json` + `.voxel.bin`、`.voxel.zip` | 独立于视觉流式过程提供碰撞查询 | First Person 与 Point-and-Go |
-| 实验性 MCS companion | Package 0.16 中的 `.mcs` | 认证有界 index，再按需解析并 pin 碰撞 Page | coverage-driven 碰撞原型；尚未自动接入 Walk |
+| 实验性 MCS companion | Package 0.16 中的 `.mcs` | 认证有界 index，再为 coverage-driven Walk 按需解析并 pin 碰撞 Page | 需要空间流式 CPU 碰撞的大型场景 |
 
 对于新的流式发布管线，MGS 是原生选择。Streamed SOG 继续作为兼容路径；chunk 解码后，它与 MGS 共用 GPU residency、preprocess、排序和合成阶段。
 
@@ -103,8 +103,11 @@ companion-level `packedIndexDigest` 只认证 Header + Metadata + Root，catalog
 `byteLength` 则约束完整文件；authenticated MCS source digest 必须匹配 Package visual 的
 trusted MGS root。Runtime 直接保留 authored `resourceToPackage`，不应用 legacy
 PlayCanvas 绕 Y 轴 180 度 adapter。加载这类 Package 只会发布 authenticated collision
-bootstrap；应用仍需创建并 resolve 完整 region demand，才能获得同步 snapshot。当前 Walk
-controller 还不会规划这些 region，也没有格式无关 streamed spawn。
+bootstrap；直接 query 的应用仍需创建并 resolve 完整 region demand，才能获得同步
+snapshot。`MythCollisionWalkSession` 会为 Walk 完成该规划：排队 Package-owned 后台
+demand，在必要 coverage pending 时保持 controller frame 不变，并在 authenticated
+collision 上验证显式 spawn candidate。Viewer 的 rendered Gaussian pick 只提供 hint，
+不会取代 MCS collision authority。
 
 ## 最小加载示例
 
