@@ -13,6 +13,8 @@ pub mod orbit_controls;
 mod platform;
 pub mod walk_controls;
 pub mod walk_navigation;
+#[cfg(feature = "3dgs")]
+mod walk_streaming;
 pub mod window;
 
 #[cfg(feature = "winit")]
@@ -38,6 +40,11 @@ pub use walk_controls::{
 pub use walk_navigation::{
     WalkTargetNavigator, WalkTargetNavigatorConfig, WalkTargetNavigatorError, WalkTargetStatus,
     WalkTargetUpdate,
+};
+#[cfg(feature = "3dgs")]
+pub use walk_streaming::{
+    MythCollisionWalkAdvance, MythCollisionWalkError, MythCollisionWalkPolicy,
+    MythCollisionWalkSession, MythCollisionWalkSpawn, MythCollisionWalkState,
 };
 pub use window::{CursorCaptureMode, Window};
 

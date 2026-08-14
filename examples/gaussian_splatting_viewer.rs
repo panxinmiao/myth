@@ -59,6 +59,7 @@ const DEFAULT_CLOUD_NAME: &str = "point_cloud.npz";
 const MGS_LOOSE_FILE_SUFFIX: &str = ".myth-gaussian-stream.json";
 const MGS_PACKED_FILE_SUFFIX: &str = ".mgs";
 const WALK_PICK_MAX_DISTANCE: f32 = 10_000.0;
+const WALK_STREAM_SPAWN_MAX_DROP: f32 = 8.0;
 const WALK_CLICK_DRAG_THRESHOLD: f32 = 10.0;
 const WALK_FOV: f32 = 90.0_f32.to_radians();
 const FRAME_TIMING_WINDOW: usize = 240;
@@ -750,6 +751,26 @@ enum SceneClickMode {
     Disabled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum McsWalkVisualPickAction {
+    Spawn,
+    Target { speed_multiplier: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct McsWalkVisualPickContext {
+    action: McsWalkVisualPickAction,
+    gaussian_asset: GaussianAssetHandle,
+    collision_epoch: u64,
+}
+
+enum ViewerWalkAdvance {
+    Ready,
+    Held,
+    ResidentError(WalkControlsError),
+    McsError(MythCollisionWalkError),
+}
+
 #[derive(Debug, Clone, Copy)]
 enum NavigationAction {
     Toggle,
@@ -1333,6 +1354,13 @@ struct GaussianSplattingDemo {
     current_voxel_name: Option<String>,
     voxel_loading_state: LoadingState,
     active_package: Option<GaussianPackageAsset>,
+    myth_collision_walk: Option<MythCollisionWalkSession>,
+    myth_collision_epoch: u64,
+    myth_collision_enable_requested: bool,
+    myth_collision_spawn_candidate: Option<Vec3>,
+    mcs_walk_visual_pick_action: Option<McsWalkVisualPickContext>,
+    mcs_walk_visual_pick_result: Option<(McsWalkVisualPickContext, Option<SceneHit>)>,
+    mcs_walk_visual_pick_cancel_requested: bool,
     deferred_cloud_releases: Vec<GaussianAssetHandle>,
     deferred_package_releases: Vec<GaussianPackageAsset>,
     package_feedback: Option<String>,
@@ -1503,6 +1531,13 @@ impl AppHandler for GaussianSplattingDemo {
             current_voxel_name: None,
             voxel_loading_state: LoadingState::Idle,
             active_package: None,
+            myth_collision_walk: None,
+            myth_collision_epoch: 0,
+            myth_collision_enable_requested: false,
+            myth_collision_spawn_candidate: None,
+            mcs_walk_visual_pick_action: None,
+            mcs_walk_visual_pick_result: None,
+            mcs_walk_visual_pick_cancel_requested: false,
             deferred_cloud_releases: Vec::new(),
             deferred_package_releases: Vec::new(),
             package_feedback: None,
@@ -1641,6 +1676,13 @@ impl AppHandler for GaussianSplattingDemo {
         self.frame_timings.record(frame.dt);
         #[cfg(target_arch = "wasm32")]
         self.process_web_pointer_lock_events(&mut engine.input, window, frame.time);
+        if self.mcs_walk_visual_pick_cancel_requested
+            || (self.mcs_walk_visual_pick_action.is_some() && self.myth_collision_walk.is_none())
+        {
+            let _ = self.cancel_visual_selection(engine, false);
+            self.mcs_walk_visual_pick_result = None;
+            self.mcs_walk_visual_pick_cancel_requested = false;
+        }
         self.poll_visual_selection(engine);
         let gaussian_gpu_stats = (
             engine.renderer.gaussian_residency_stats(),
@@ -1716,9 +1758,15 @@ impl AppHandler for GaussianSplattingDemo {
                         }
                     },
                 );
-        self.walk_ready = walk_query.as_ref().is_some_and(walk_query_is_usable)
+        self.walk_ready = (walk_query.as_ref().is_some_and(walk_query_is_usable)
+            || self.myth_collision_walk.is_some())
             && self.cloud_request.is_none()
             && self.voxel_request.is_none();
+        if selection_cloud_changed {
+            self.mcs_walk_visual_pick_result = None;
+        } else {
+            self.apply_mcs_walk_visual_pick_result(scene);
+        }
         #[cfg(target_arch = "wasm32")]
         self.log_web_walk_readiness(walk_query.as_ref());
 
@@ -1770,6 +1818,7 @@ impl AppHandler for GaussianSplattingDemo {
                 self.enter_point_and_go();
             } else if self.pick_spawn_active {
                 self.pick_spawn_active = false;
+                self.cancel_myth_collision_request();
                 self.clear_scene_click();
                 self.walk_feedback = Some("Walk spawn selection cancelled.".to_string());
             }
@@ -1805,6 +1854,19 @@ impl AppHandler for GaussianSplattingDemo {
                                 }
                             }
                         }
+                    } else if self.walk_ready && self.myth_collision_walk.is_some() {
+                        match self.enter_free_flight(scene) {
+                            Ok(eye) => {
+                                self.request_myth_collision_spawn(eye);
+                                self.walk_feedback = Some(format!(
+                                    "First Person started at {eye:?}; authenticated MCS coverage is loading a clean collision spawn."
+                                ));
+                            }
+                            Err(error) => {
+                                self.walk_feedback =
+                                    Some(format!("First Person could not start: {error}."));
+                            }
+                        }
                     } else {
                         match self.enter_free_flight(scene) {
                             Ok(eye) => {
@@ -1824,47 +1886,130 @@ impl AppHandler for GaussianSplattingDemo {
         }
 
         if toggle_collision && self.navigation_mode == NavigationMode::Walk {
-            let constraint = self.walk_controls.as_ref().map(WalkControls::constraint);
-            match constraint {
-                Some(FirstPersonConstraint::Collision) => {
-                    if let Some(walk) = self.walk_controls.as_mut() {
-                        walk.enter_free_flight();
+            if self.myth_collision_enable_requested {
+                self.release_myth_collision_coverage();
+                self.cancel_myth_collision_request();
+                self.walk_feedback = Some(
+                    "Pending MCS collision enable request cancelled; Free Flight remains active."
+                        .to_string(),
+                );
+            } else {
+                let constraint = self.walk_controls.as_ref().map(WalkControls::constraint);
+                match constraint {
+                    Some(FirstPersonConstraint::Collision) => {
+                        if let Some(walk) = self.walk_controls.as_mut() {
+                            walk.enter_free_flight();
+                        }
+                        self.release_myth_collision_coverage();
+                        self.cancel_myth_collision_request();
+                        self.walk_target.cancel();
+                        self.walk_feedback = Some(
+                            "No-clip enabled. Hold right mouse and use WASD; Space/Q move up/down. Press N to retry collision."
+                                .to_string(),
+                        );
                     }
-                    self.walk_target.cancel();
-                    self.walk_feedback = Some(
-                        "No-clip enabled. Hold right mouse and use WASD; Space/Q move up/down. Press N to retry collision."
-                            .to_string(),
-                    );
-                }
-                Some(FirstPersonConstraint::FreeFlight) => {
-                    if !self.walk_ready {
-                        self.walk_feedback = Some(format!(
-                            "Collision remains disabled: {}",
-                            self.walk_unavailable_message()
-                        ));
-                    } else if let (Some(walk), Some(query)) =
-                        (self.walk_controls.as_mut(), walk_query.as_ref())
-                    {
-                        match walk.try_enable_collision(query) {
-                            Ok(true) => {
-                                self.walk_feedback =
-                                    Some("Collision enabled at the current position.".to_string());
+                    Some(FirstPersonConstraint::FreeFlight) => {
+                        if !self.walk_ready {
+                            self.walk_feedback = Some(format!(
+                                "Collision remains disabled: {}",
+                                self.walk_unavailable_message()
+                            ));
+                        } else if let (Some(walk), Some(query)) =
+                            (self.walk_controls.as_mut(), walk_query.as_ref())
+                        {
+                            match walk.try_enable_collision(query) {
+                                Ok(true) => {
+                                    self.walk_feedback = Some(
+                                        "Collision enabled at the current position.".to_string(),
+                                    );
+                                }
+                                Ok(false) => {
+                                    self.walk_feedback = Some(
+                                        "Collision was not enabled because the character capsule overlaps solid space. Continue in No-clip or return to the safe spawn."
+                                            .to_string(),
+                                    );
+                                }
+                                Err(error) => {
+                                    self.walk_feedback = Some(format!(
+                                        "Collision could not be enabled ({error}); Free Flight remains active."
+                                    ));
+                                }
                             }
-                            Ok(false) => {
-                                self.walk_feedback = Some(
-                                    "Collision was not enabled because the character capsule overlaps solid space. Continue in No-clip or return to the safe spawn."
-                                        .to_string(),
-                                );
-                            }
-                            Err(error) => {
-                                self.walk_feedback = Some(format!(
-                                    "Collision could not be enabled ({error}); Free Flight remains active."
-                                ));
-                            }
+                        } else if self.myth_collision_walk.is_some()
+                            && let Some(eye) =
+                                self.walk_controls.as_ref().map(WalkControls::eye_position)
+                        {
+                            self.request_myth_collision_spawn(eye);
+                            self.walk_feedback = Some(
+                                "Loading authenticated MCS coverage for a clean collision spawn."
+                                    .to_string(),
+                            );
                         }
                     }
+                    None => {}
                 }
-                None => {}
+            }
+        }
+
+        let mut fatal_mcs_error = None;
+        let streamed_spawn = if self.myth_collision_enable_requested
+            && self.navigation_mode == NavigationMode::Walk
+        {
+            match (
+                self.myth_collision_walk.as_mut(),
+                self.walk_controls.as_mut(),
+                self.myth_collision_spawn_candidate,
+            ) {
+                (Some(session), Some(walk), Some(candidate))
+                    if walk.constraint() == FirstPersonConstraint::FreeFlight =>
+                {
+                    let candidates = [candidate];
+                    Some(session.spawn_from_eye_candidates(
+                        walk,
+                        &candidates,
+                        WALK_STREAM_SPAWN_MAX_DROP,
+                    ))
+                }
+                (Some(_), Some(_), _) => {
+                    self.cancel_myth_collision_request();
+                    None
+                }
+                _ => {
+                    self.cancel_myth_collision_request();
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(streamed_spawn) = streamed_spawn {
+            match streamed_spawn {
+                Ok(MythCollisionWalkSpawn::Ready(eye)) => {
+                    self.cancel_myth_collision_request();
+                    self.walk_target.cancel();
+                    self.enter_point_and_go();
+                    self.voxel_loading_state = LoadingState::Idle;
+                    if let Some(walk) = self.walk_controls.as_ref() {
+                        let _ = scene.edit_main_camera_bundle(|transform, _| {
+                            walk.apply_camera(transform);
+                        });
+                    }
+                    self.walk_feedback =
+                        Some(format!("Authenticated MCS collision enabled at {eye:?}."));
+                }
+                Ok(MythCollisionWalkSpawn::Held) => {}
+                Err(error) => {
+                    self.release_myth_collision_coverage();
+                    self.cancel_myth_collision_request();
+                    match error {
+                        MythCollisionWalkError::Walk(error) => {
+                            self.walk_feedback = Some(format!(
+                                "MCS collision could not establish a clean spawn ({error}); Free Flight remains active."
+                            ));
+                        }
+                        error => fatal_mcs_error = Some(error),
+                    }
+                }
             }
         }
 
@@ -1901,12 +2046,12 @@ impl AppHandler for GaussianSplattingDemo {
             && scene_click_mode != SceneClickMode::Disabled;
         let click_pixel =
             self.collect_scene_click(&engine.input, accepts_scene_click, click_drag_threshold);
-        let mut visual_selection_pixel = None;
+        let mut visual_selection_request = None;
 
         if let Some(pixel) = click_pixel {
             match scene_click_mode {
                 SceneClickMode::VisualSelection => {
-                    visual_selection_pixel = Some(pixel);
+                    visual_selection_request = Some((pixel, None));
                 }
                 SceneClickMode::WalkSpawn | SceneClickMode::WalkTarget => {
                     let mut ray = None;
@@ -1925,7 +2070,36 @@ impl AppHandler for GaussianSplattingDemo {
                         })
                     });
 
-                    if scene_click_mode == SceneClickMode::WalkSpawn {
+                    if walk_query.is_none() && self.myth_collision_walk.is_some() {
+                        let action = if scene_click_mode == SceneClickMode::WalkSpawn {
+                            McsWalkVisualPickAction::Spawn
+                        } else {
+                            self.walk_target.cancel();
+                            let config = self
+                                .walk_controls
+                                .as_ref()
+                                .map(WalkControls::config)
+                                .copied()
+                                .unwrap_or_default();
+                            let sprint = engine.input.get_key(myth::resources::Key::ShiftLeft)
+                                || engine.input.get_key(myth::resources::Key::ShiftRight);
+                            let slow = engine.input.get_key(myth::resources::Key::ControlLeft)
+                                || engine.input.get_key(myth::resources::Key::ControlRight);
+                            let speed_multiplier = if sprint {
+                                config.sprint_multiplier
+                            } else if slow {
+                                config.slow_multiplier
+                            } else {
+                                1.0
+                            };
+                            McsWalkVisualPickAction::Target { speed_multiplier }
+                        };
+                        visual_selection_request = Some((pixel, Some(action)));
+                        self.walk_feedback = Some(
+                            "Resolving the rendered Gaussian surface before requesting bounded MCS coverage."
+                                .to_string(),
+                        );
+                    } else if scene_click_mode == SceneClickMode::WalkSpawn {
                         if let (Some(query), Some(hit)) = (walk_query.as_ref(), hit) {
                             let eye_height = WalkControlsConfig::default().eye_height;
                             let origin = hit.position + Vec3::Y * eye_height;
@@ -2005,7 +2179,10 @@ impl AppHandler for GaussianSplattingDemo {
                     }
                 } else if let Some(walk) = self.walk_controls.as_mut() {
                     let constraint = walk.constraint();
-                    if constraint == FirstPersonConstraint::Collision && walk_query.is_none() {
+                    if constraint == FirstPersonConstraint::Collision
+                        && walk_query.is_none()
+                        && self.myth_collision_walk.is_none()
+                    {
                         walk_query_missing = true;
                     } else {
                         let manual_command = WalkCommand::from_input(
@@ -2025,6 +2202,14 @@ impl AppHandler for GaussianSplattingDemo {
                         ]
                         .into_iter()
                         .any(|key| engine.input.get_key(key));
+                        let point_and_go_transaction = constraint
+                            == FirstPersonConstraint::Collision
+                            && !manual_locomotion_requested
+                            && self.walk_interaction == WalkInteractionMode::PointAndGo;
+                        let navigator_before =
+                            point_and_go_transaction.then(|| self.walk_target.clone());
+                        let feedback_before =
+                            point_and_go_transaction.then(|| self.walk_feedback.clone());
                         let command = match constraint {
                             FirstPersonConstraint::FreeFlight => {
                                 self.walk_target.cancel();
@@ -2072,22 +2257,60 @@ impl AppHandler for GaussianSplattingDemo {
                                 },
                             },
                         };
-                        let _ = scene.edit_main_camera_bundle(|transform, _| {
-                            let result = match constraint {
-                                FirstPersonConstraint::Collision => walk.advance_colliding(
-                                    walk_query
-                                        .as_ref()
-                                        .expect("collision constraint checked the query above"),
-                                    command,
-                                    frame.dt,
-                                ),
-                                FirstPersonConstraint::FreeFlight => {
-                                    walk.advance_free_flight(command, frame.dt)
+                        let result = match constraint {
+                            FirstPersonConstraint::Collision => {
+                                if let Some(query) = walk_query.as_ref() {
+                                    match walk.advance_colliding(query, command, frame.dt) {
+                                        Ok(_) => ViewerWalkAdvance::Ready,
+                                        Err(error) => ViewerWalkAdvance::ResidentError(error),
+                                    }
+                                } else if let Some(session) = self.myth_collision_walk.as_mut() {
+                                    match session.advance(walk, command, frame.dt) {
+                                        Ok(MythCollisionWalkAdvance::Ready(_)) => {
+                                            ViewerWalkAdvance::Ready
+                                        }
+                                        Ok(MythCollisionWalkAdvance::Held) => {
+                                            ViewerWalkAdvance::Held
+                                        }
+                                        Err(error) => ViewerWalkAdvance::McsError(error),
+                                    }
+                                } else {
+                                    walk_query_missing = true;
+                                    ViewerWalkAdvance::Held
                                 }
-                            };
-                            if let Err(error) = result {
-                                walk_error = Some(error);
                             }
+                            FirstPersonConstraint::FreeFlight
+                                if self.myth_collision_enable_requested =>
+                            {
+                                ViewerWalkAdvance::Held
+                            }
+                            FirstPersonConstraint::FreeFlight => {
+                                match walk.advance_free_flight(command, frame.dt) {
+                                    Ok(_) => ViewerWalkAdvance::Ready,
+                                    Err(error) => ViewerWalkAdvance::ResidentError(error),
+                                }
+                            }
+                        };
+                        match result {
+                            ViewerWalkAdvance::Held => {
+                                if let Some(navigator) = navigator_before {
+                                    self.walk_target = navigator;
+                                }
+                                self.walk_feedback = feedback_before.flatten().or_else(|| {
+                                    Some(
+                                        "Walk held while authenticated MCS coverage catches up."
+                                            .to_string(),
+                                    )
+                                });
+                            }
+                            ViewerWalkAdvance::Ready => {}
+                            ViewerWalkAdvance::ResidentError(error) => walk_error = Some(error),
+                            ViewerWalkAdvance::McsError(MythCollisionWalkError::Walk(error)) => {
+                                walk_error = Some(error)
+                            }
+                            ViewerWalkAdvance::McsError(error) => fatal_mcs_error = Some(error),
+                        }
+                        let _ = scene.edit_main_camera_bundle(|transform, _| {
                             walk.apply_camera(transform);
                         });
                     }
@@ -2128,6 +2351,19 @@ impl AppHandler for GaussianSplattingDemo {
                 walk_query_missing = true;
             }
         }
+        if let Some(error) = fatal_mcs_error {
+            let message = format!(
+                "Authenticated MCS collision failed ({error}); First Person continues in Free Flight. Press N to request fresh bounded coverage."
+            );
+            // The session has already discarded the failed active/pending
+            // coverage. Keep its authenticated Package source so an explicit
+            // N press can create a fresh demand; only Remove/source replacement
+            // detaches that authority.
+            self.cancel_myth_collision_request();
+            self.voxel_loading_state = LoadingState::Error(error.to_string());
+            self.degrade_to_free_flight(scene, &message);
+            walk_query_missing = false;
+        }
         if walk_query_missing {
             self.degrade_to_free_flight(
                 scene,
@@ -2145,6 +2381,11 @@ impl AppHandler for GaussianSplattingDemo {
         let camera_snapshot = self.camera_snapshot(scene);
         if selection_cloud_changed {
             self.cancel_visual_selection(engine, false);
+        } else if let Some((pixel, action)) = visual_selection_request {
+            self.request_visual_selection(engine, pixel, render_extent, action);
+        } else if self.mcs_walk_visual_pick_action.is_some() {
+            // MCS navigation intentionally keeps the renderer pick alive while
+            // collision coverage remains represented by a separate bounded demand.
         } else if self.scene_click_mode() != SceneClickMode::VisualSelection {
             if self.cancel_visual_selection(engine, false) {
                 self.visual_selection_feedback = Some(
@@ -2152,8 +2393,6 @@ impl AppHandler for GaussianSplattingDemo {
                         .to_string(),
                 );
             }
-        } else if let Some(pixel) = visual_selection_pixel {
-            self.request_visual_selection(engine, pixel, render_extent);
         }
 
         if let Some(fps) = self.fps_counter.update() {
@@ -2325,10 +2564,137 @@ impl GaussianSplattingDemo {
     fn scene_click_mode_label(&self) -> &'static str {
         match self.scene_click_mode() {
             SceneClickMode::VisualSelection => "Selection (rendered Gaussian)",
-            SceneClickMode::WalkSpawn => "Walk spawn (voxel collision)",
-            SceneClickMode::WalkTarget => "Walk target (voxel collision)",
+            SceneClickMode::WalkSpawn if self.voxel_collision.is_some() => {
+                "Walk spawn (resident collision)"
+            }
+            SceneClickMode::WalkTarget if self.voxel_collision.is_some() => {
+                "Walk target (resident collision)"
+            }
+            SceneClickMode::WalkSpawn => "Walk spawn (rendered hint + MCS authority)",
+            SceneClickMode::WalkTarget => "Walk target (rendered hint + MCS authority)",
             SceneClickMode::Disabled => "Direct navigation (scene clicks disabled)",
         }
+    }
+
+    fn apply_mcs_walk_visual_pick_result(&mut self, scene: &mut Scene) {
+        let Some((context, hit)) = self.mcs_walk_visual_pick_result.take() else {
+            return;
+        };
+        if context.gaussian_asset != self.active_cloud
+            || context.collision_epoch != self.myth_collision_epoch
+        {
+            self.walk_feedback = Some(
+                "The visual navigation pick became stale after its Gaussian or MCS source changed."
+                    .to_string(),
+            );
+            return;
+        }
+        let action = context.action;
+        let hit = hit.filter(|hit| {
+            hit.domain == SceneHitDomain::Gaussian
+                && matches!(
+                    hit.source,
+                    SceneHitSource::Gaussian { asset, .. }
+                        if asset == context.gaussian_asset && asset == self.active_cloud
+                )
+        });
+        let Some(hit) = hit else {
+            self.walk_feedback = Some(match action {
+                McsWalkVisualPickAction::Spawn => {
+                    "The rendered surface pick missed; choose a visible MCS Walk spawn surface."
+                        .to_string()
+                }
+                McsWalkVisualPickAction::Target { .. } => {
+                    "Point-and-Go pick missed the rendered Gaussian surface.".to_string()
+                }
+            });
+            return;
+        };
+        if self.myth_collision_walk.is_none() {
+            self.walk_feedback = Some(
+                "The MCS collision source changed before the visual pick completed.".to_string(),
+            );
+            return;
+        }
+
+        match action {
+            McsWalkVisualPickAction::Spawn => {
+                if self.navigation_mode == NavigationMode::Orbit
+                    && let Err(error) = self.enter_free_flight(scene)
+                {
+                    self.walk_feedback = Some(format!(
+                        "The visual spawn was selected, but First Person could not start: {error}."
+                    ));
+                    return;
+                }
+                let candidate =
+                    hit.world_position + Vec3::Y * WalkControlsConfig::default().eye_height;
+                self.request_myth_collision_spawn(candidate);
+                self.pick_spawn_active = false;
+                self.walk_feedback = Some(format!(
+                    "Rendered surface selected at {:?}; loading bounded MCS coverage for a clean spawn.",
+                    hit.world_position
+                ));
+            }
+            McsWalkVisualPickAction::Target { speed_multiplier } => {
+                let collision_walk_active = self.navigation_mode == NavigationMode::Walk
+                    && self
+                        .walk_controls
+                        .as_ref()
+                        .is_some_and(|walk| walk.constraint() == FirstPersonConstraint::Collision);
+                if !collision_walk_active {
+                    self.walk_feedback = Some(
+                        "The MCS Walk state changed before the Point-and-Go pick completed."
+                            .to_string(),
+                    );
+                    return;
+                }
+                self.walk_target.cancel();
+                match self
+                    .walk_target
+                    .navigate_to(hit.world_position, speed_multiplier)
+                {
+                    Ok(()) => {
+                        self.walk_feedback = Some(format!(
+                            "Walking to rendered surface with authenticated MCS collision ({speed_multiplier:.2}x)."
+                        ));
+                    }
+                    Err(error) => {
+                        self.walk_feedback = Some(format!("Walk target rejected: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel_myth_collision_request(&mut self) {
+        self.myth_collision_enable_requested = false;
+        self.myth_collision_spawn_candidate = None;
+        self.mcs_walk_visual_pick_result = None;
+        if self.mcs_walk_visual_pick_action.is_some() {
+            self.mcs_walk_visual_pick_cancel_requested = true;
+        }
+    }
+
+    fn request_myth_collision_spawn(&mut self, candidate: Vec3) {
+        debug_assert!(candidate.is_finite());
+        self.myth_collision_spawn_candidate = Some(candidate);
+        self.myth_collision_enable_requested = true;
+    }
+
+    fn release_myth_collision_coverage(&mut self) {
+        if let Some(session) = self.myth_collision_walk.as_mut() {
+            session.release_coverage();
+        }
+    }
+
+    fn detach_myth_collision(&mut self) {
+        self.cancel_myth_collision_request();
+        self.myth_collision_walk = None;
+        self.myth_collision_epoch = self
+            .myth_collision_epoch
+            .checked_add(1)
+            .expect("Viewer MCS collision epoch exhausted");
     }
 
     fn poll_visual_selection(&mut self, engine: &Engine) {
@@ -2338,24 +2704,36 @@ impl GaussianSplattingDemo {
         match engine.try_resolve_visual_pick(request) {
             Ok(VisualPickStatus::Ready(result)) => {
                 self.visual_pick_request = None;
-                self.selected_visual_hit = result.hit;
-                self.visual_selection_feedback = Some(match result.hit {
-                    Some(_) => format!(
-                        "Visual selection ready ({:?}); it is not used as a Walk target.",
+                if let Some(context) = self.mcs_walk_visual_pick_action.take() {
+                    self.mcs_walk_visual_pick_result = Some((context, result.hit));
+                    self.visual_selection_feedback = Some(format!(
+                        "Rendered Gaussian pick resolved for bounded MCS navigation ({:?}).",
                         result.coverage
-                    ),
-                    None => format!(
-                        "Selection missed {:?}; voxel collision was not queried.",
-                        result.coverage
-                    ),
-                });
+                    ));
+                } else {
+                    self.selected_visual_hit = result.hit;
+                    self.visual_selection_feedback = Some(match result.hit {
+                        Some(_) => format!(
+                            "Visual selection ready ({:?}); it is not used as a Walk target.",
+                            result.coverage
+                        ),
+                        None => format!(
+                            "Selection missed {:?}; voxel collision was not queried.",
+                            result.coverage
+                        ),
+                    });
+                }
             }
             Ok(_) => {}
             Err(error) => {
                 self.visual_pick_request = None;
                 self.selected_visual_hit = None;
-                self.visual_selection_feedback =
-                    Some(format!("Visual selection did not complete: {error}."));
+                let mcs_action = self.mcs_walk_visual_pick_action.take();
+                self.visual_selection_feedback = Some(if mcs_action.is_some() {
+                    format!("Rendered surface pick for MCS navigation did not complete: {error}.")
+                } else {
+                    format!("Visual selection did not complete: {error}.")
+                });
             }
         }
     }
@@ -2371,6 +2749,8 @@ impl GaussianSplattingDemo {
             self.selected_visual_hit = None;
             self.visual_selection_feedback = None;
         }
+        self.mcs_walk_visual_pick_action = None;
+        self.mcs_walk_visual_pick_result = None;
         cancelled
     }
 
@@ -2379,6 +2759,7 @@ impl GaussianSplattingDemo {
         engine: &Engine,
         pixel: Vec2,
         render_extent: (u32, u32),
+        mcs_action: Option<McsWalkVisualPickAction>,
     ) {
         let _ = self.cancel_visual_selection(engine, false);
         self.selected_visual_hit = None;
@@ -2398,6 +2779,13 @@ impl GaussianSplattingDemo {
         match engine.request_visual_pick(physical_pixel, VisualPickOptions::default()) {
             Ok(request) => {
                 self.visual_pick_request = Some(request);
+                self.mcs_walk_visual_pick_action =
+                    mcs_action.map(|action| McsWalkVisualPickContext {
+                        action,
+                        gaussian_asset: self.active_cloud,
+                        collision_epoch: self.myth_collision_epoch,
+                    });
+                self.mcs_walk_visual_pick_cancel_requested = false;
                 self.visual_selection_feedback = None;
             }
             Err(error) => {
@@ -3053,6 +3441,7 @@ impl GaussianSplattingDemo {
     }
 
     fn cancel_navigation_interaction(&mut self) {
+        self.cancel_myth_collision_request();
         self.pick_spawn_active = false;
         self.walk_target.cancel();
         self.clear_scene_click();
@@ -3323,6 +3712,7 @@ impl GaussianSplattingDemo {
             if assets.voxel_collisions.get(pending.handle).is_some() {
                 self.pending_voxel = None;
                 self.voxel_request = None;
+                self.detach_myth_collision();
                 let previous = self.voxel_collision.replace(pending.handle);
                 self.package_collision_to_world = None;
                 let collision_changed = previous != Some(pending.handle);
@@ -3602,11 +3992,23 @@ impl GaussianSplattingDemo {
             assets.voxel_collisions.remove(previous);
             self.invalidate_navigation();
         }
-        if let Some(binding) = package.collision() {
-            self.voxel_collision = Some(binding.handle());
-            self.package_collision_to_world =
-                Some(package_transform_affine(binding.resource_to_package()));
-            let label = package
+        let myth_collision_error =
+            package.myth_collision().and_then(
+                |binding| match MythCollisionWalkSession::from_package(
+                    assets.clone(),
+                    binding,
+                    Affine3A::IDENTITY,
+                    MythCollisionWalkPolicy::default(),
+                ) {
+                    Ok(session) => {
+                        self.myth_collision_walk = Some(session);
+                        None
+                    }
+                    Err(error) => Some(error.to_string()),
+                },
+            );
+        let collision_label = || {
+            package
                 .document()
                 .companions()
                 .iter()
@@ -3615,13 +4017,33 @@ impl GaussianSplattingDemo {
                 .map_or_else(
                     || "package collision".to_string(),
                     |resource| resource.uri().to_string(),
-                );
-            self.current_voxel_name = Some(label);
+                )
+        };
+        if let Some(binding) = package.collision() {
+            self.voxel_collision = Some(binding.handle());
+            self.package_collision_to_world =
+                Some(package_transform_affine(binding.resource_to_package()));
+            self.current_voxel_name = Some(collision_label());
             self.voxel_loading_state = LoadingState::Idle;
             self.walk_feedback = Some(
                 "Package collision is ready; format canonicalization and its authored resourceToPackage transform are both active."
                     .to_string(),
             );
+        } else if self.myth_collision_walk.is_some() {
+            self.package_collision_to_world = None;
+            self.current_voxel_name = Some(collision_label());
+            self.voxel_loading_state = LoadingState::Idle;
+            self.walk_feedback = Some(
+                "Authenticated Myth Collision Stream is ready to provide bounded Walk coverage on demand."
+                    .to_string(),
+            );
+        } else if let Some(error) = myth_collision_error {
+            self.package_collision_to_world = None;
+            self.current_voxel_name = None;
+            self.voxel_loading_state = LoadingState::Error(error.clone());
+            self.walk_feedback = Some(format!(
+                "Package collision could not start ({error}); Free Flight remains available."
+            ));
         } else {
             self.package_collision_to_world = None;
             self.current_voxel_name = None;
@@ -3765,6 +4187,7 @@ impl GaussianSplattingDemo {
         assets: &AssetServer,
         replacement: Option<&GaussianPackageAsset>,
     ) {
+        self.detach_myth_collision();
         let Some(previous) = self.active_package.take() else {
             self.package_collision_to_world = None;
             return;
@@ -3879,6 +4302,8 @@ impl GaussianSplattingDemo {
     }
 
     fn degrade_to_free_flight(&mut self, scene: &mut Scene, message: &str) {
+        self.release_myth_collision_coverage();
+        self.cancel_myth_collision_request();
         let Some(walk) = self.walk_controls.as_mut() else {
             return;
         };
@@ -3911,6 +4336,8 @@ impl GaussianSplattingDemo {
             self.reset_orbit_from_camera(scene);
         }
         self.navigation_mode = NavigationMode::Orbit;
+        self.release_myth_collision_coverage();
+        self.cancel_myth_collision_request();
         self.walk_controls = None;
         self.walk_target.cancel();
         self.enter_point_and_go();
@@ -4267,7 +4694,7 @@ impl GaussianSplattingDemo {
             format!(
                 "Walk collision transform is incompatible ({error}); Free Flight remains available"
             )
-        } else if self.voxel_collision.is_none() {
+        } else if self.voxel_collision.is_none() && self.myth_collision_walk.is_none() {
             "No collision sidecar is active; First Person uses Free Flight.".to_string()
         } else {
             "Walk collision is not ready yet; Free Flight remains available.".to_string()
@@ -4276,6 +4703,7 @@ impl GaussianSplattingDemo {
 
     fn remove_collision(&mut self, assets: &AssetServer) {
         self.invalidate_navigation();
+        self.detach_myth_collision();
         self.voxel_request = None;
         self.discard_pending_voxel(assets, false);
         if let Some(handle) = self.voxel_collision.take() {
@@ -4842,9 +5270,13 @@ impl GaussianSplattingDemo {
                         );
                     }
                     SceneClickMode::WalkSpawn | SceneClickMode::WalkTarget => {
-                        ui.label(
-                            "Clicks query only the matching voxel sidecar; visual hits are not navigation fallbacks.",
-                        );
+                        if self.voxel_collision.is_some() {
+                            ui.label("Clicks query the matching resident collision sidecar.");
+                        } else {
+                            ui.label(
+                                "Rendered Gaussian depth selects only a candidate; authenticated MCS coverage remains the collision authority.",
+                            );
+                        }
                     }
                     SceneClickMode::Disabled => {
                         ui.label("Release Direct mode to restore selection or collision target clicks.");
@@ -4853,7 +5285,11 @@ impl GaussianSplattingDemo {
                 if self.visual_pick_request.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Resolving visual selection...");
+                        ui.label(if self.mcs_walk_visual_pick_action.is_some() {
+                            "Resolving rendered surface candidate for MCS navigation..."
+                        } else {
+                            "Resolving visual selection..."
+                        });
                     });
                 }
                 if let Some(hit) = self.selected_visual_hit {
@@ -4889,6 +5325,7 @@ impl GaussianSplattingDemo {
                         }
                         if self.pick_spawn_active && ui.button("Cancel spawn selection").clicked() {
                             self.pick_spawn_active = false;
+                            self.cancel_myth_collision_request();
                             self.clear_scene_click();
                         }
                     }

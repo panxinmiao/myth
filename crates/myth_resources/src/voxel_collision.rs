@@ -852,86 +852,7 @@ impl CollisionQuery for VoxelCollisionAsset {
     }
 }
 
-/// A collision query explicitly mapped into a scene/world coordinate frame.
-///
-/// Uniform scale and transforms that keep local Y parallel to world Y are
-/// accepted. Non-uniform scale, shear, or tilt are rejected because they turn
-/// spheres/vertical capsules into shapes this query interface does not model.
-#[derive(Debug, Clone, Copy)]
-pub struct TransformedCollision<'a, Q: ?Sized> {
-    query: &'a Q,
-    local_to_world: Affine3A,
-    world_to_local: Affine3A,
-    uniform_scale: f32,
-}
-
-impl<'a, Q: ?Sized> TransformedCollision<'a, Q> {
-    /// Creates a transformed view while preserving sphere/capsule semantics.
-    pub fn new(query: &'a Q, local_to_world: Affine3A) -> Result<Self, VoxelCollisionError> {
-        let origin = local_to_world.transform_point3(Vec3::ZERO);
-        let basis = [
-            local_to_world.transform_point3(Vec3::X) - origin,
-            local_to_world.transform_point3(Vec3::Y) - origin,
-            local_to_world.transform_point3(Vec3::Z) - origin,
-        ];
-        if !origin.is_finite() || basis.iter().any(|axis| !axis.is_finite()) {
-            return Err(VoxelCollisionError::new(
-                "collision transform contains non-finite values",
-            ));
-        }
-
-        let scales = [basis[0].length(), basis[1].length(), basis[2].length()];
-        let scale = scales[0];
-        let tolerance = scale * 1.0e-4;
-        if !scale.is_finite()
-            || scale <= f32::EPSILON
-            || scales
-                .iter()
-                .any(|axis_scale| !axis_scale.is_finite() || (axis_scale - scale).abs() > tolerance)
-        {
-            return Err(VoxelCollisionError::new(
-                "collision transform must use a finite, non-zero uniform scale",
-            ));
-        }
-
-        let orthogonality_tolerance = scale * scale * 1.0e-4;
-        if basis[0].dot(basis[1]).abs() > orthogonality_tolerance
-            || basis[0].dot(basis[2]).abs() > orthogonality_tolerance
-            || basis[1].dot(basis[2]).abs() > orthogonality_tolerance
-        {
-            return Err(VoxelCollisionError::new(
-                "collision transform must not contain shear",
-            ));
-        }
-
-        if basis[1].normalize().dot(Vec3::Y).abs() < 1.0 - 1.0e-4 {
-            return Err(VoxelCollisionError::new(
-                "collision transform must keep local Y parallel to world Y",
-            ));
-        }
-
-        Ok(Self {
-            query,
-            local_to_world,
-            world_to_local: local_to_world.inverse(),
-            uniform_scale: scale,
-        })
-    }
-
-    /// Returns the underlying local-space query.
-    #[inline]
-    #[must_use]
-    pub const fn local_query(&self) -> &'a Q {
-        self.query
-    }
-
-    /// Returns the local-to-world transform used by this view.
-    #[inline]
-    #[must_use]
-    pub const fn local_to_world(&self) -> Affine3A {
-        self.local_to_world
-    }
-}
+pub use crate::character_collision::TransformedCollision;
 
 impl TransformedCollision<'_, VoxelCollisionAsset> {
     /// Finds occupied voxel data in world space without turning the finite
@@ -947,116 +868,49 @@ impl TransformedCollision<'_, VoxelCollisionAsset> {
         direction: Vec3,
         max_distance: f32,
     ) -> Option<CollisionRayHit> {
-        let local_origin = self.world_to_local.transform_point3(origin);
-        let local_direction = self.world_to_local.transform_vector3(direction);
-        self.query
+        let local_origin = self.world_to_local().transform_point3(origin);
+        let local_direction = self.world_to_local().transform_vector3(direction);
+        self.local_query()
             .raycast_occupied(
                 local_origin,
                 local_direction,
-                max_distance / self.uniform_scale,
+                max_distance / self.uniform_scale(),
             )
             .map(|hit| CollisionRayHit {
-                position: self.local_to_world.transform_point3(hit.position),
-                distance: hit.distance * self.uniform_scale,
-            })
-    }
-}
-
-impl<Q> CharacterCollisionQuery for TransformedCollision<'_, Q>
-where
-    Q: CharacterCollisionQuery + ?Sized,
-{
-    fn vertical_capsule_overlap(
-        &self,
-        center: Vec3,
-        capsule: VerticalCapsule,
-    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
-        validate_capsule_query(center, capsule, None)?;
-        let local_capsule = VerticalCapsule {
-            radius: capsule.radius / self.uniform_scale,
-            half_height: capsule.half_height / self.uniform_scale,
-        };
-        self.query
-            .vertical_capsule_overlap(self.world_to_local.transform_point3(center), local_capsule)
-            .and_then(|overlap| {
-                overlap
-                    .map(|overlap| {
-                        let translation =
-                            self.local_to_world.transform_vector3(overlap.translation);
-                        let normal =
-                            stable_normalize(self.local_to_world.transform_vector3(overlap.normal))
-                                .ok_or(CharacterCollisionQueryError::Unresolvable)?;
-                        Ok(CapsuleOverlap {
-                            translation,
-                            normal,
-                        })
-                    })
-                    .transpose()
-            })
-    }
-
-    fn vertical_capsule_cast(
-        &self,
-        center: Vec3,
-        capsule: VerticalCapsule,
-        displacement: Vec3,
-    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
-        validate_capsule_query(center, capsule, Some(displacement))?;
-        let local_capsule = VerticalCapsule {
-            radius: capsule.radius / self.uniform_scale,
-            half_height: capsule.half_height / self.uniform_scale,
-        };
-        let local_center = self.world_to_local.transform_point3(center);
-        let local_displacement = self.world_to_local.transform_vector3(displacement);
-        self.query
-            .vertical_capsule_cast(local_center, local_capsule, local_displacement)
-            .and_then(|hit| {
-                hit.map(|hit| {
-                    let normal =
-                        stable_normalize(self.local_to_world.transform_vector3(hit.normal))
-                            .ok_or(CharacterCollisionQueryError::Unresolvable)?;
-                    let world_center = center + displacement * hit.fraction;
-                    let world_distance = displacement_length(displacement)? * hit.fraction;
-                    Ok(CapsuleCastHit {
-                        fraction: hit.fraction,
-                        distance: world_distance,
-                        center: world_center,
-                        normal,
-                    })
-                })
-                .transpose()
+                position: self.local_to_world().transform_point3(hit.position),
+                distance: hit.distance * self.uniform_scale(),
             })
     }
 }
 
 impl<Q: CollisionQuery + ?Sized> CollisionQuery for TransformedCollision<'_, Q> {
     fn is_solid_at(&self, point: Vec3) -> bool {
-        self.query
-            .is_solid_at(self.world_to_local.transform_point3(point))
+        self.local_query()
+            .is_solid_at(self.world_to_local().transform_point3(point))
     }
 
     fn raycast(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<CollisionRayHit> {
-        let local_origin = self.world_to_local.transform_point3(origin);
-        let local_direction = self.world_to_local.transform_vector3(direction);
-        self.query
+        let local_origin = self.world_to_local().transform_point3(origin);
+        let local_direction = self.world_to_local().transform_vector3(direction);
+        self.local_query()
             .raycast(
                 local_origin,
                 local_direction,
-                max_distance / self.uniform_scale,
+                max_distance / self.uniform_scale(),
             )
             .map(|hit| CollisionRayHit {
-                position: self.local_to_world.transform_point3(hit.position),
-                distance: hit.distance * self.uniform_scale,
+                position: self.local_to_world().transform_point3(hit.position),
+                distance: hit.distance * self.uniform_scale(),
             })
     }
 
     fn sphere_penetration(&self, center: Vec3, radius: f32) -> Option<Vec3> {
-        self.query
+        self.local_query()
             .sphere_penetration(
-                self.world_to_local.transform_point3(center),
-                radius / self.uniform_scale,
+                self.world_to_local().transform_point3(center),
+                radius / self.uniform_scale(),
             )
-            .map(|penetration| self.local_to_world.transform_vector3(penetration))
+            .map(|penetration| self.local_to_world().transform_vector3(penetration))
     }
 
     fn vertical_capsule_penetration(
@@ -1065,13 +919,13 @@ impl<Q: CollisionQuery + ?Sized> CollisionQuery for TransformedCollision<'_, Q> 
         half_height: f32,
         radius: f32,
     ) -> Option<Vec3> {
-        self.query
+        self.local_query()
             .vertical_capsule_penetration(
-                self.world_to_local.transform_point3(center),
-                half_height / self.uniform_scale,
-                radius / self.uniform_scale,
+                self.world_to_local().transform_point3(center),
+                half_height / self.uniform_scale(),
+                radius / self.uniform_scale(),
             )
-            .map(|penetration| self.local_to_world.transform_vector3(penetration))
+            .map(|penetration| self.local_to_world().transform_vector3(penetration))
     }
 }
 

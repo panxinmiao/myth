@@ -18,13 +18,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::Vec3;
 use myth_gaussian::collision::{
-    MYTH_COLLISION_TILE_VOXELS_PER_AXIS, MythCollisionDigest, MythCollisionLocalSvoPage,
-    MythCollisionPageClosure, MythCollisionStreamIndex, MythCollisionTileBounds,
+    MYTH_COLLISION_TILE_VOXELS_PER_AXIS, MythCollisionDigest, MythCollisionLattice,
+    MythCollisionLocalSvoPage, MythCollisionPageClosure, MythCollisionStreamIndex,
+    MythCollisionTileBounds, MythCollisionTileCoord, MythCollisionVoxelBounds,
 };
 
 use crate::{
-    CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
-    VerticalCapsule,
+    CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
+    CharacterCollisionQueryError, VerticalCapsule,
 };
 
 /// Hard bound on the dense tile closure owned by one CPU-query snapshot.
@@ -37,6 +38,128 @@ pub const MYTH_COLLISION_MAX_SNAPSHOT_TILES: u64 = 65_536;
 pub const MYTH_COLLISION_MAX_SNAPSHOT_PAGES: usize = 4_096;
 /// Hard bound on total decoded mixed-Page bytes in one CPU-query snapshot.
 pub const MYTH_COLLISION_MAX_SNAPSHOT_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Exact authenticated tile coverage required by one closed collision bound.
+///
+/// The plan is tied to one packed-index digest. Its voxel bounds can be passed
+/// to the range loader without repeating floating-point tile selection there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MythCollisionCoveragePlan {
+    trusted_index_digest: MythCollisionDigest,
+    lattice: MythCollisionLattice,
+    closed_local_bounds: CharacterCollisionBounds,
+    tile_bounds: MythCollisionTileBounds,
+    voxel_bounds: MythCollisionVoxelBounds,
+}
+
+impl MythCollisionCoveragePlan {
+    /// Plans the closed tile span for a local-space bound plus tile padding.
+    ///
+    /// `None` means the bound has no positive-volume intersection with the
+    /// global lattice. Space outside that lattice is solid and needs no range
+    /// request.
+    pub fn for_closed_local_bounds(
+        index: &MythCollisionStreamIndex,
+        closed_local_bounds: CharacterCollisionBounds,
+        padding_tiles: u32,
+    ) -> Result<Option<Self>, MythCollisionSnapshotError> {
+        let lattice = index.metadata().lattice();
+        validate_query_lattice(
+            lattice.origin(),
+            lattice.voxel_size(),
+            lattice.grid_voxel_count(),
+        )?;
+        let Some((mut tile_min, tile_max)) = tile_span_for_aabb(
+            Vec3::from_array(lattice.origin()),
+            lattice.voxel_size(),
+            lattice.grid_voxel_count(),
+            lattice.tile_count(),
+            Aabb {
+                min: closed_local_bounds.min(),
+                max: closed_local_bounds.max(),
+            },
+            true,
+        ) else {
+            return Ok(None);
+        };
+        let tile_count = lattice.tile_count();
+        let mut tile_max_exclusive = [0_u32; 3];
+        for axis in 0..3 {
+            tile_min[axis] = tile_min[axis].saturating_sub(padding_tiles);
+            tile_max_exclusive[axis] = tile_max[axis]
+                .saturating_add(1)
+                .saturating_add(padding_tiles)
+                .min(tile_count[axis]);
+        }
+        let tile_min_coord = MythCollisionTileCoord::new(tile_min[0], tile_min[1], tile_min[2])
+            .map_err(|_| MythCollisionSnapshotError::ClosureOutsideLattice)?;
+        let tile_bounds = MythCollisionTileBounds::new(tile_min_coord, tile_max_exclusive)
+            .map_err(|_| MythCollisionSnapshotError::ClosureOutsideLattice)?;
+        let voxel_min =
+            tile_min.map(|value| i64::from(value) * i64::from(MYTH_COLLISION_TILE_VOXELS_PER_AXIS));
+        let grid_voxel_count = lattice.grid_voxel_count();
+        let voxel_max_exclusive = std::array::from_fn(|axis| {
+            i64::from(
+                tile_max_exclusive[axis]
+                    .saturating_mul(MYTH_COLLISION_TILE_VOXELS_PER_AXIS)
+                    .min(grid_voxel_count[axis]),
+            )
+        });
+        let voxel_bounds = MythCollisionVoxelBounds::new(voxel_min, voxel_max_exclusive)
+            .map_err(|_| MythCollisionSnapshotError::ClosureOutsideLattice)?;
+        Ok(Some(Self {
+            trusted_index_digest: index.trusted_index_digest(),
+            lattice,
+            closed_local_bounds,
+            tile_bounds,
+            voxel_bounds,
+        }))
+    }
+
+    /// Returns the authenticated packed-index identity used by the plan.
+    #[must_use]
+    pub const fn trusted_index_digest(self) -> MythCollisionDigest {
+        self.trusted_index_digest
+    }
+
+    /// Returns the authenticated source lattice used by the plan.
+    #[must_use]
+    pub const fn lattice(self) -> MythCollisionLattice {
+        self.lattice
+    }
+
+    /// Returns the requested closed local bounds before tile padding.
+    #[must_use]
+    pub const fn closed_local_bounds(self) -> CharacterCollisionBounds {
+        self.closed_local_bounds
+    }
+
+    /// Returns the exact padded half-open tile bounds.
+    #[must_use]
+    pub const fn tile_bounds(self) -> MythCollisionTileBounds {
+        self.tile_bounds
+    }
+
+    /// Returns exact grid-clipped voxel bounds for directory planning.
+    #[must_use]
+    pub const fn voxel_bounds(self) -> MythCollisionVoxelBounds {
+        self.voxel_bounds
+    }
+
+    /// Returns whether this plan's authenticated tile closure covers another.
+    #[must_use]
+    pub fn covers(self, other: Self) -> bool {
+        if self.trusted_index_digest != other.trusted_index_digest || self.lattice != other.lattice
+        {
+            return false;
+        }
+        let self_min = self.tile_bounds.min().as_array();
+        let self_max = self.tile_bounds.max_exclusive();
+        let other_min = other.tile_bounds.min().as_array();
+        let other_max = other.tile_bounds.max_exclusive();
+        (0..3).all(|axis| self_min[axis] <= other_min[axis] && self_max[axis] >= other_max[axis])
+    }
+}
 
 const LOCAL_SVO_SOLID_WORD: u32 = 0xff00_0000;
 const LOCAL_SVO_FIELD_MASK: u32 = 0x00ff_ffff;
@@ -420,6 +543,21 @@ impl MythCollisionSnapshot {
         self.begin_query()?;
         let result = self.point_is_solid_unchecked(point);
         self.finish_query(result)
+    }
+
+    /// Returns one deepest overlap for a sphere.
+    pub fn sphere_overlap(
+        &self,
+        center: Vec3,
+        radius: f32,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        self.vertical_capsule_overlap(
+            center,
+            VerticalCapsule {
+                radius,
+                half_height: 0.0,
+            },
+        )
     }
 
     fn begin_query(&self) -> Result<(), CharacterCollisionQueryError> {
@@ -965,38 +1103,16 @@ impl MythCollisionSnapshot {
         include_touching: bool,
         mut visit: impl FnMut(&TileState, [u32; 3]) -> Result<(), CharacterCollisionQueryError>,
     ) -> Result<(), CharacterCollisionQueryError> {
-        let grid = self.grid_bounds();
-        let clipped = Aabb {
-            min: bounds.min.max(grid.min),
-            max: bounds.max.min(grid.max),
-        };
-        if !clipped.min.cmplt(clipped.max).all() {
+        let Some((tile_min, tile_max)) = tile_span_for_aabb(
+            self.origin,
+            self.voxel_size,
+            self.grid_voxel_count,
+            self.tile_count,
+            bounds,
+            include_touching,
+        ) else {
             return Ok(());
-        }
-        let min_sample = if include_touching {
-            Vec3::new(
-                previous_f32(clipped.min.x),
-                previous_f32(clipped.min.y),
-                previous_f32(clipped.min.z),
-            )
-            .max(grid.min)
-        } else {
-            clipped.min
         };
-        let max_sample = if include_touching {
-            clipped.max
-        } else {
-            // `max` is an exclusive geometric boundary for strict overlap.
-            Vec3::new(
-                previous_f32(clipped.max.x),
-                previous_f32(clipped.max.y),
-                previous_f32(clipped.max.z),
-            )
-        };
-        let tile_min: [u32; 3] =
-            std::array::from_fn(|axis| self.tile_for_coordinate(axis, min_sample[axis]));
-        let tile_max: [u32; 3] =
-            std::array::from_fn(|axis| self.tile_for_coordinate(axis, max_sample[axis]));
         for z in tile_min[2]..=tile_max[2] {
             for y in tile_min[1]..=tile_max[1] {
                 for x in tile_min[0]..=tile_max[0] {
@@ -1006,24 +1122,6 @@ impl MythCollisionSnapshot {
             }
         }
         Ok(())
-    }
-
-    fn tile_for_coordinate(&self, axis: usize, coordinate: f32) -> u32 {
-        // Binary search the exact same f32 tile-boundary function used by
-        // `tile_region`. Division by `(voxel_size * 64)` is not equivalent at
-        // distant non-unit seams and can skip a genuinely intersected tile.
-        let mut low = 0_u32;
-        let mut high = self.tile_count[axis];
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let boundary = self.tile_boundary(axis, middle);
-            if boundary <= coordinate {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        low.saturating_sub(1).min(self.tile_count[axis] - 1)
     }
 
     fn tile_boundary(&self, axis: usize, tile: u32) -> f32 {
@@ -1059,6 +1157,86 @@ impl CharacterCollisionQuery for MythCollisionSnapshot {
     ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
         self.cast_capsule(center, capsule, displacement)
     }
+}
+
+fn tile_span_for_aabb(
+    origin: Vec3,
+    voxel_size: f32,
+    grid_voxel_count: [u32; 3],
+    tile_count: [u32; 3],
+    bounds: Aabb,
+    include_touching: bool,
+) -> Option<([u32; 3], [u32; 3])> {
+    let grid = Aabb {
+        min: origin,
+        max: Vec3::new(
+            lattice_voxel_boundary(origin, voxel_size, 0, grid_voxel_count[0]),
+            lattice_voxel_boundary(origin, voxel_size, 1, grid_voxel_count[1]),
+            lattice_voxel_boundary(origin, voxel_size, 2, grid_voxel_count[2]),
+        ),
+    };
+    let clipped = Aabb {
+        min: bounds.min.max(grid.min),
+        max: bounds.max.min(grid.max),
+    };
+    if !clipped.min.cmplt(clipped.max).all() {
+        return None;
+    }
+    let min_sample = if include_touching {
+        Vec3::new(
+            previous_f32(clipped.min.x),
+            previous_f32(clipped.min.y),
+            previous_f32(clipped.min.z),
+        )
+        .max(grid.min)
+    } else {
+        clipped.min
+    };
+    let max_sample = if include_touching {
+        clipped.max
+    } else {
+        Vec3::new(
+            previous_f32(clipped.max.x),
+            previous_f32(clipped.max.y),
+            previous_f32(clipped.max.z),
+        )
+    };
+    let tile_min = std::array::from_fn(|axis| {
+        lattice_tile_for_coordinate(origin, voxel_size, tile_count, axis, min_sample[axis])
+    });
+    let tile_max = std::array::from_fn(|axis| {
+        lattice_tile_for_coordinate(origin, voxel_size, tile_count, axis, max_sample[axis])
+    });
+    Some((tile_min, tile_max))
+}
+
+fn lattice_tile_for_coordinate(
+    origin: Vec3,
+    voxel_size: f32,
+    tile_count: [u32; 3],
+    axis: usize,
+    coordinate: f32,
+) -> u32 {
+    // Binary search the exact same f32 boundary function used by queries.
+    // Division by `(voxel_size * 64)` is not equivalent at distant non-unit
+    // seams and can skip a genuinely intersected tile.
+    let mut low = 0_u32;
+    let mut high = tile_count[axis];
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let voxel = middle.saturating_mul(MYTH_COLLISION_TILE_VOXELS_PER_AXIS);
+        let boundary = lattice_voxel_boundary(origin, voxel_size, axis, voxel);
+        if boundary <= coordinate {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low.saturating_sub(1).min(tile_count[axis] - 1)
+}
+
+fn lattice_voxel_boundary(origin: Vec3, voxel_size: f32, axis: usize, voxel: u32) -> f32 {
+    origin[axis] + voxel as f32 * voxel_size
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2096,6 +2274,48 @@ mod tests {
                 )
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn coverage_plan_reuses_closed_exact_tile_seams_and_padding() {
+        let (index, _, _) = authenticated_page_closure_fixture();
+        let lattice = index.metadata().lattice();
+        let origin = Vec3::from_array(lattice.origin());
+        let seam = origin.x + MYTH_COLLISION_TILE_VOXELS_PER_AXIS as f32 * lattice.voxel_size();
+        let y = origin.y + 1.0;
+        let z = origin.z + 1.0;
+        let low_to_seam = CharacterCollisionBounds::new(
+            Vec3::new(seam - 0.1, y, z),
+            Vec3::new(seam, y + 0.1, z + 0.1),
+        )
+        .unwrap();
+        let plan = MythCollisionCoveragePlan::for_closed_local_bounds(&index, low_to_seam, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.tile_bounds().min().as_array(), [0, 0, 0]);
+        assert_eq!(plan.tile_bounds().max_exclusive(), [2, 1, 1]);
+        assert_eq!(plan.voxel_bounds().min(), [0, 0, 0]);
+        assert_eq!(plan.voxel_bounds().max_exclusive(), [128, 64, 64]);
+
+        let padded = MythCollisionCoveragePlan::for_closed_local_bounds(&index, low_to_seam, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(padded.tile_bounds().min().as_array(), [0, 0, 0]);
+        assert_eq!(padded.tile_bounds().max_exclusive(), [3, 2, 2]);
+        assert!(padded.covers(plan));
+        assert!(!plan.covers(padded));
+
+        let grid_max = origin
+            + Vec3::from_array(lattice.grid_voxel_count().map(|count| count as f32))
+                * lattice.voxel_size();
+        let outside =
+            CharacterCollisionBounds::new(grid_max + Vec3::ONE, grid_max + Vec3::splat(2.0))
+                .unwrap();
+        assert!(
+            MythCollisionCoveragePlan::for_closed_local_bounds(&index, outside, 0)
+                .unwrap()
+                .is_none()
         );
     }
 

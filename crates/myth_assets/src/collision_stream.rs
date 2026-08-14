@@ -34,8 +34,9 @@ use myth_gaussian::collision::{
 use myth_resources::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
     MYTH_COLLISION_MAX_SNAPSHOT_DECODED_BYTES, MYTH_COLLISION_MAX_SNAPSHOT_PAGES,
-    MYTH_COLLISION_MAX_SNAPSHOT_TILES, MythCollisionRayHit, MythCollisionSnapshot,
-    MythCollisionSnapshotError, MythCollisionSourceGeneration, VerticalCapsule,
+    MYTH_COLLISION_MAX_SNAPSHOT_TILES, MythCollisionCoveragePlan, MythCollisionRayHit,
+    MythCollisionSnapshot, MythCollisionSnapshotError, MythCollisionSourceGeneration,
+    VerticalCapsule,
 };
 use parking_lot::Mutex;
 
@@ -300,6 +301,15 @@ impl MythCollisionRangeSnapshot {
         self.snapshot.is_solid_at(point)
     }
 
+    /// Returns one deepest authenticated sphere overlap.
+    pub fn sphere_overlap(
+        &self,
+        center: Vec3,
+        radius: f32,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        self.snapshot.sphere_overlap(center, radius)
+    }
+
     /// Finds the first authenticated solid region along a ray.
     pub fn raycast(
         &self,
@@ -506,6 +516,9 @@ struct RangeState {
     retired: bool,
     cancellation: AssetReadCancellation,
     next_demand_id: u64,
+    pending_head: Option<u64>,
+    pending_tail: Option<u64>,
+    worker_running: bool,
     access_tick: u64,
     demands: BTreeMap<u64, DemandRecord>,
     shard_pins: BTreeMap<MythCollisionDirectoryShardId, u32>,
@@ -523,6 +536,9 @@ impl Default for RangeState {
             retired: false,
             cancellation: AssetReadCancellation::new(),
             next_demand_id: 1,
+            pending_head: None,
+            pending_tail: None,
+            worker_running: false,
             access_tick: 0,
             demands: BTreeMap::new(),
             shard_pins: BTreeMap::new(),
@@ -541,6 +557,9 @@ struct DemandRecord {
     directory: MythCollisionDirectoryClosure,
     pages: Vec<MythCollisionPageDescriptor>,
     pins_released: bool,
+    pending_prev: Option<u64>,
+    pending_next: Option<u64>,
+    queued: bool,
     state: MythCollisionRangeDemandState,
     snapshot: Option<MythCollisionRangeSnapshot>,
     failure: Option<Arc<MythCollisionRangeError>>,
@@ -816,6 +835,48 @@ impl MythCollisionRangeManager {
         &self,
         bounds: MythCollisionVoxelBounds,
     ) -> Result<MythCollisionRangeDemand, MythCollisionRangeError> {
+        self.register_demand(bounds, false)
+            .map(|(demand, _)| demand)
+    }
+
+    /// Registers coverage that was planned against this exact authenticated index.
+    pub fn demand_plan(
+        &self,
+        plan: &MythCollisionCoveragePlan,
+    ) -> Result<MythCollisionRangeDemand, MythCollisionRangeError> {
+        self.require_plan_identity(plan)?;
+        self.demand(plan.voxel_bounds())
+    }
+
+    pub(crate) fn request_background(
+        &self,
+        plan: &MythCollisionCoveragePlan,
+    ) -> Result<(MythCollisionRangeDemand, Option<Self>), MythCollisionRangeError> {
+        self.require_plan_identity(plan)?;
+        let (demand, start_worker) = self.register_demand(plan.voxel_bounds(), true)?;
+        Ok((demand, start_worker.then(|| self.clone())))
+    }
+
+    fn require_plan_identity(
+        &self,
+        plan: &MythCollisionCoveragePlan,
+    ) -> Result<(), MythCollisionRangeError> {
+        if plan.trusted_index_digest() != self.inner.index.trusted_index_digest()
+            || plan.lattice() != self.inner.index.metadata().lattice()
+        {
+            return Err(MythCollisionRangeError::new(
+                MythCollisionRangeErrorCode::SourceMismatch,
+                "MCS coverage plan belongs to a different authenticated source",
+            ));
+        }
+        Ok(())
+    }
+
+    fn register_demand(
+        &self,
+        bounds: MythCollisionVoxelBounds,
+        enqueue: bool,
+    ) -> Result<(MythCollisionRangeDemand, bool), MythCollisionRangeError> {
         let directory =
             plan_myth_collision_directory_closure(&self.inner.index, bounds, &self.inner.limits)
                 .map_err(|error| MythCollisionRangeError::wire("MCS Directory closure", &error))?;
@@ -848,6 +909,7 @@ impl MythCollisionRangeManager {
             &mut state.shard_pins,
             directory.shards().iter().map(|descriptor| descriptor.id()),
         )?;
+        let pending_prev = enqueue.then_some(state.pending_tail).flatten();
         state.demands.insert(
             demand_id,
             DemandRecord {
@@ -855,24 +917,46 @@ impl MythCollisionRangeManager {
                 directory,
                 pages: Vec::new(),
                 pins_released: false,
+                pending_prev,
+                pending_next: None,
+                queued: enqueue,
                 state: MythCollisionRangeDemandState::Pending,
                 snapshot: None,
                 failure: None,
             },
         );
+        if enqueue {
+            if let Some(previous) = pending_prev {
+                state
+                    .demands
+                    .get_mut(&previous)
+                    .expect("pending MCS tail must remain live")
+                    .pending_next = Some(demand_id);
+            } else {
+                state.pending_head = Some(demand_id);
+            }
+            state.pending_tail = Some(demand_id);
+        }
+        let start_worker = enqueue && !state.worker_running;
+        if start_worker {
+            state.worker_running = true;
+        }
         state.counters.live_demands = state.counters.live_demands.saturating_add(1);
         let token = MythCollisionRangeDemandToken {
             source_id: self.inner.source_id,
             generation,
             demand_id,
         };
-        Ok(MythCollisionRangeDemand {
-            inner: Arc::new(MythCollisionRangeDemandInner {
-                manager: Arc::downgrade(&self.inner),
-                token,
-                bounds,
-            }),
-        })
+        Ok((
+            MythCollisionRangeDemand {
+                inner: Arc::new(MythCollisionRangeDemandInner {
+                    manager: Arc::downgrade(&self.inner),
+                    token,
+                    bounds,
+                }),
+            },
+            start_worker,
+        ))
     }
 
     /// Resolves one demand. Concurrent calls for the same source serialize at
@@ -893,7 +977,17 @@ impl MythCollisionRangeManager {
                 "MCS demand belongs to a different range manager",
             ));
         }
-        let token = demand.token();
+        self.resolve_token(demand.token()).await
+    }
+
+    /// Resolves a live token without retaining the caller's RAII demand.
+    ///
+    /// Background workers use this entry so dropping the final demand can
+    /// synchronously unlink and unpin it even while an I/O future is in flight.
+    pub async fn resolve_token(
+        &self,
+        token: MythCollisionRangeDemandToken,
+    ) -> Result<MythCollisionRangeSnapshot, MythCollisionRangeError> {
         let _operation = self.inner.operation.lock().await;
         if let Some(result) = self.inner.terminal_result(token)? {
             return result;
@@ -903,6 +997,12 @@ impl MythCollisionRangeManager {
             self.inner.fail_demand(token, error.clone());
         }
         result
+    }
+
+    pub(crate) async fn run_queued_demands(self) {
+        while let Some(token) = self.inner.take_pending_or_stop() {
+            let _ = self.resolve_token(token).await;
+        }
     }
 
     /// Synchronous token observation. Missing and Pending never fabricate an
@@ -957,8 +1057,13 @@ impl MythCollisionRangeManager {
                 record.state = MythCollisionRangeDemandState::Stale;
                 record.snapshot = None;
                 record.failure = None;
+                record.queued = false;
+                record.pending_prev = None;
+                record.pending_next = None;
             }
         }
+        state.pending_head = None;
+        state.pending_tail = None;
         enforce_budgets(&mut state, self.inner.config);
         drop(state);
         generation_result.map_err(MythCollisionRangeError::from)
@@ -984,6 +1089,42 @@ impl MythCollisionRangeManager {
 }
 
 impl MythCollisionRangeManagerInner {
+    fn take_pending_or_stop(&self) -> Option<MythCollisionRangeDemandToken> {
+        let mut state = self.state.lock();
+        let demand_id = match state.pending_head {
+            Some(demand_id) => demand_id,
+            None => {
+                state.worker_running = false;
+                return None;
+            }
+        };
+        let (generation, next) = {
+            let record = state
+                .demands
+                .get_mut(&demand_id)
+                .expect("queued MCS demand must remain live");
+            debug_assert!(record.queued);
+            record.queued = false;
+            record.pending_prev = None;
+            (record.generation, record.pending_next.take())
+        };
+        state.pending_head = next;
+        if let Some(next) = next {
+            state
+                .demands
+                .get_mut(&next)
+                .expect("queued MCS successor must remain live")
+                .pending_prev = None;
+        } else {
+            state.pending_tail = None;
+        }
+        Some(MythCollisionRangeDemandToken {
+            source_id: self.source_id,
+            generation,
+            demand_id,
+        })
+    }
+
     fn terminal_result(
         &self,
         token: MythCollisionRangeDemandToken,
@@ -1368,10 +1509,15 @@ impl MythCollisionRangeManagerInner {
             return Err(MythCollisionRangeError::stale());
         }
         let state = self.state.lock();
-        if state.demands.get(&token.demand_id).is_none_or(|record| {
-            record.generation != token.generation
-                || record.state != MythCollisionRangeDemandState::Pending
-        }) {
+        let Some(record) = state.demands.get(&token.demand_id) else {
+            return Err(MythCollisionRangeError::new(
+                MythCollisionRangeErrorCode::MissingDemand,
+                "MCS demand disappeared during resolution",
+            ));
+        };
+        if record.generation != token.generation
+            || record.state != MythCollisionRangeDemandState::Pending
+        {
             return Err(MythCollisionRangeError::stale());
         }
         Ok(())
@@ -1386,10 +1532,17 @@ impl MythCollisionRangeManagerInner {
         if cancellation.is_cancelled()
             || token.generation != self.source_generation.current()
             || token.source_id != self.source_id
-            || state.demands.get(&token.demand_id).is_none_or(|record| {
-                record.generation != token.generation
-                    || record.state != MythCollisionRangeDemandState::Pending
-            })
+        {
+            return Err(MythCollisionRangeError::stale());
+        }
+        let Some(record) = state.demands.get(&token.demand_id) else {
+            return Err(MythCollisionRangeError::new(
+                MythCollisionRangeErrorCode::MissingDemand,
+                "MCS demand disappeared during resolution",
+            ));
+        };
+        if record.generation != token.generation
+            || record.state != MythCollisionRangeDemandState::Pending
         {
             return Err(MythCollisionRangeError::stale());
         }
@@ -1471,10 +1624,37 @@ impl MythCollisionRangeManagerInner {
         }
         let mut state = self.state.lock();
         release_record_pins(&mut state, token.demand_id);
+        unlink_pending_demand(&mut state, token.demand_id);
         if state.demands.remove(&token.demand_id).is_some() {
             state.counters.live_demands = state.counters.live_demands.saturating_sub(1);
         }
         enforce_budgets(&mut state, self.config);
+    }
+}
+
+fn unlink_pending_demand(state: &mut RangeState, demand_id: u64) {
+    let Some((previous, next)) = state.demands.get_mut(&demand_id).and_then(|record| {
+        if !record.queued {
+            return None;
+        }
+        record.queued = false;
+        Some((record.pending_prev.take(), record.pending_next.take()))
+    }) else {
+        return;
+    };
+    if let Some(previous) = previous {
+        if let Some(record) = state.demands.get_mut(&previous) {
+            record.pending_next = next;
+        }
+    } else {
+        state.pending_head = next;
+    }
+    if let Some(next) = next {
+        if let Some(record) = state.demands.get_mut(&next) {
+            record.pending_prev = previous;
+        }
+    } else {
+        state.pending_tail = previous;
     }
 }
 
@@ -1497,8 +1677,13 @@ fn retire_range_state(state: &mut RangeState, source_generation: &MythCollisionS
             record.state = MythCollisionRangeDemandState::Stale;
             record.snapshot = None;
             record.failure = None;
+            record.queued = false;
+            record.pending_prev = None;
+            record.pending_next = None;
         }
     }
+    state.pending_head = None;
+    state.pending_tail = None;
 
     // No later generation can reuse this cache. Clear it eagerly while
     // externally retained guarded snapshots remain independently budgeted
@@ -2045,6 +2230,7 @@ pub(crate) mod tests {
         MYTH_COLLISION_PACKED_ROOT_RECORD_BYTES, MYTH_COLLISION_PACKED_VERSION,
         myth_collision_packed_index_digest,
     };
+    use myth_resources::CharacterCollisionBounds;
     use sha2::{Digest, Sha256};
     use uuid::Uuid;
 
@@ -3140,6 +3326,128 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), MythCollisionRangeErrorCode::InvalidConfig);
+        });
+    }
+
+    #[test]
+    fn token_resolution_after_final_demand_drop_is_missing_without_io() {
+        let fixture = fixture();
+        block_on(async {
+            let (_file, manager) =
+                open_fixture(&fixture, MythCollisionRangeConfig::default()).await;
+            let demand = manager.demand(bounds(0, 64)).unwrap();
+            let token = demand.token();
+            let before = manager.stats();
+            drop(demand);
+            let error = manager.resolve_token(token).await.unwrap_err();
+            assert_eq!(error.code(), MythCollisionRangeErrorCode::MissingDemand);
+            let after = manager.stats();
+            assert_eq!(after.range_requests, before.range_requests);
+            assert_eq!(after.live_demands, 0);
+            assert!(manager.inner.state.lock().shard_pins.is_empty());
+        });
+    }
+
+    #[test]
+    fn dropping_in_flight_token_demand_unpins_and_rejects_late_publication() {
+        let fixture = fixture();
+        block_on(async {
+            let (_file, manager) =
+                open_fixture(&fixture, MythCollisionRangeConfig::default()).await;
+            let demand = manager.demand(bounds(0, 64)).unwrap();
+            let token = demand.token();
+            let (arrived_tx, arrived_rx) = flume::bounded(1);
+            let (proceed_tx, proceed_rx) = flume::bounded(1);
+            manager.inner.commit_hook.lock().replace(TestCommitHook {
+                arrived: arrived_tx,
+                proceed: proceed_rx,
+            });
+            let resolver = manager.clone();
+            let resolving = async move { resolver.resolve_token(token).await };
+            let dropping_manager = manager.clone();
+            let dropping = async move {
+                arrived_rx.recv_async().await.unwrap();
+                drop(demand);
+                assert_eq!(dropping_manager.stats().live_demands, 0);
+                assert!(dropping_manager.inner.state.lock().shard_pins.is_empty());
+                proceed_tx.send(()).unwrap();
+            };
+            let (result, ()) = futures::join!(resolving, dropping);
+            assert_eq!(
+                result.unwrap_err().code(),
+                MythCollisionRangeErrorCode::MissingDemand
+            );
+            assert_eq!(manager.stats().published_snapshots, 0);
+        });
+    }
+
+    #[test]
+    fn queued_demands_unlink_in_constant_time_and_start_one_worker() {
+        let fixture = fixture();
+        block_on(async {
+            let (_file, manager) =
+                open_fixture(&fixture, MythCollisionRangeConfig::default()).await;
+            let (first, starts_first) = manager.register_demand(bounds(0, 64), true).unwrap();
+            let (middle, starts_middle) = manager.register_demand(bounds(64, 128), true).unwrap();
+            let (last, starts_last) = manager.register_demand(bounds(0, 128), true).unwrap();
+            assert!(starts_first);
+            assert!(!starts_middle && !starts_last);
+            let first_id = first.token().demand_id;
+            let middle_id = middle.token().demand_id;
+            let last_id = last.token().demand_id;
+            drop(middle);
+            {
+                let state = manager.inner.state.lock();
+                assert_eq!(state.pending_head, Some(first_id));
+                assert_eq!(state.pending_tail, Some(last_id));
+                assert_eq!(state.demands[&first_id].pending_next, Some(last_id));
+                assert_eq!(state.demands[&last_id].pending_prev, Some(first_id));
+                assert!(!state.demands.contains_key(&middle_id));
+            }
+            assert_eq!(
+                manager.inner.take_pending_or_stop().unwrap().demand_id,
+                first_id
+            );
+            assert_eq!(
+                manager.inner.take_pending_or_stop().unwrap().demand_id,
+                last_id
+            );
+            assert!(manager.inner.take_pending_or_stop().is_none());
+            assert!(!manager.inner.state.lock().worker_running);
+            drop(first);
+            drop(last);
+        });
+    }
+
+    #[test]
+    fn planned_background_worker_publishes_once_and_wrong_source_token_is_rejected() {
+        let first_fixture = fixture();
+        block_on(async {
+            let (_file, manager) =
+                open_fixture(&first_fixture, MythCollisionRangeConfig::default()).await;
+            let local = CharacterCollisionBounds::new(
+                Vec3::new(-12.7, -3.1, -12.7),
+                Vec3::new(-9.7, -0.1, -9.7),
+            )
+            .unwrap();
+            let plan =
+                MythCollisionCoveragePlan::for_closed_local_bounds(manager.index(), local, 0)
+                    .unwrap()
+                    .unwrap();
+            let (demand, worker) = manager.request_background(&plan).unwrap();
+            worker.unwrap().run_queued_demands().await;
+            let snapshot = match manager.observe(demand.token()) {
+                MythCollisionRangeObservation::Ready(snapshot) => snapshot,
+                other => panic!("expected ready background demand, got {other:?}"),
+            };
+            assert!(snapshot.tile_bounds().contains(plan.tile_bounds().min()));
+
+            let second_fixture = fixture();
+            let (_second_file, second) =
+                open_fixture(&second_fixture, MythCollisionRangeConfig::default()).await;
+            let error = second.resolve_token(demand.token()).await.unwrap_err();
+            assert_eq!(error.code(), MythCollisionRangeErrorCode::SourceMismatch);
+            assert_eq!(second.stats().live_demands, 0);
         });
     }
 

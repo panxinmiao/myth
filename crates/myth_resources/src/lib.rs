@@ -67,8 +67,9 @@ pub use mesh::Mesh;
 #[cfg(feature = "3dgs")]
 pub use myth_collision::{
     MYTH_COLLISION_MAX_SNAPSHOT_DECODED_BYTES, MYTH_COLLISION_MAX_SNAPSHOT_PAGES,
-    MYTH_COLLISION_MAX_SNAPSHOT_TILES, MythCollisionLoadToken, MythCollisionRayHit,
-    MythCollisionSnapshot, MythCollisionSnapshotError, MythCollisionSourceGeneration,
+    MYTH_COLLISION_MAX_SNAPSHOT_TILES, MythCollisionCoveragePlan, MythCollisionLoadToken,
+    MythCollisionRayHit, MythCollisionSnapshot, MythCollisionSnapshotError,
+    MythCollisionSourceGeneration,
 };
 
 // Re-export the material definition macro
@@ -81,8 +82,9 @@ pub use anti_aliasing::AntiAliasingMode;
 pub use bloom::BloomSettings;
 pub use buffer::BufferRef;
 pub use character_collision::{
-    CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
-    VerticalCapsule,
+    CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
+    CharacterCollisionQueryError, CharacterCollisionTransform, CharacterCollisionTransformError,
+    TransformedCollision, VerticalCapsule,
 };
 pub use fxaa::{FxaaQuality, FxaaSettings};
 #[cfg(feature = "3dgs")]
@@ -113,9 +115,9 @@ pub use uniforms::{Mat3Uniform, WgslType};
 #[cfg(feature = "3dgs-voxel")]
 pub use voxel_collision::{
     CollisionQuery, CollisionRayHit, MAX_VOXEL_TREE_ITEMS,
-    PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE, PLAYCANVAS_VOXEL_VERSION,
-    TransformedCollision, VOXEL_LEAF_SIZE, VoxelCollisionAsset, VoxelCollisionDescriptor,
-    VoxelCollisionError, playcanvas_voxel_to_gaussian_render_local_transform,
+    PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE, PLAYCANVAS_VOXEL_VERSION, VOXEL_LEAF_SIZE,
+    VoxelCollisionAsset, VoxelCollisionDescriptor, VoxelCollisionError,
+    playcanvas_voxel_to_gaussian_render_local_transform,
 };
 
 // Re-export binding/builder types for myth_render

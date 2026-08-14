@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
 
 #[cfg(feature = "3dgs")]
-use crate::collision_stream::{MythCollisionRangeConfig, MythCollisionRangeError};
+use crate::collision_stream::{
+    MythCollisionRangeConfig, MythCollisionRangeDemand, MythCollisionRangeError,
+};
 #[cfg(feature = "3dgs")]
 use crate::gaussian_policy::{
     GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError,
@@ -26,11 +28,11 @@ use crate::mgs::{
 };
 #[cfg(feature = "3dgs-sog")]
 use crate::package::AssetResourceResolver;
+#[cfg(feature = "3dgs")]
+use crate::package::GaussianPackageMythCollisionBinding;
 use crate::prefab::SharedPrefab;
 use crate::storage::AssetStorage;
 use myth_core::{AssetError, Error, Result};
-#[cfg(feature = "3dgs")]
-use myth_resources::GaussianAssetHandle;
 #[cfg(feature = "3dgs")]
 use myth_resources::gaussian_splat::GaussianAsset;
 use myth_resources::geometry::Geometry;
@@ -38,6 +40,8 @@ use myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
 use myth_resources::material::Material;
 use myth_resources::ssss::SssRegistry;
 use myth_resources::texture::Texture;
+#[cfg(feature = "3dgs")]
+use myth_resources::{GaussianAssetHandle, MythCollisionCoveragePlan};
 use myth_resources::{GeometryHandle, ImageHandle, MaterialHandle, PrefabHandle, TextureHandle};
 #[cfg(feature = "3dgs-voxel")]
 use myth_resources::{VoxelCollisionAsset, VoxelCollisionHandle};
@@ -953,6 +957,24 @@ impl AssetServer {
             spawn_asset_task(async move {
                 streams.run_queued_demands(source).await;
             });
+        }
+        Ok(demand)
+    }
+
+    /// Requests one exact Package-owned MCS coverage plan in the background.
+    ///
+    /// AssetServer schedules at most one worker for a source and does not own
+    /// that source. Dropping the Package's final shared lease still retires the
+    /// range manager and invalidates every late worker result.
+    #[cfg(feature = "3dgs")]
+    pub fn request_package_myth_collision_range(
+        &self,
+        source: &GaussianPackageMythCollisionBinding,
+        plan: &MythCollisionCoveragePlan,
+    ) -> std::result::Result<MythCollisionRangeDemand, MythCollisionRangeError> {
+        let (demand, worker) = source.manager().request_background(plan)?;
+        if let Some(worker) = worker {
+            spawn_asset_task(worker.run_queued_demands());
         }
         Ok(demand)
     }

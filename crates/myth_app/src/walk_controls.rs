@@ -15,7 +15,8 @@ use glam::{Quat, Vec2, Vec3};
 use myth_core::Transform;
 use myth_resources::input::{Input, Key};
 use myth_resources::{
-    CapsuleCastHit, CharacterCollisionQuery, CharacterCollisionQueryError, VerticalCapsule,
+    CapsuleCastHit, CharacterCollisionBounds, CharacterCollisionQuery,
+    CharacterCollisionQueryError, VerticalCapsule,
 };
 #[cfg(feature = "3dgs-voxel")]
 use myth_resources::{CollisionQuery, TransformedCollision, VoxelCollisionAsset};
@@ -446,6 +447,174 @@ impl WalkControls {
         Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch) * Vec3::NEG_Z
     }
 
+    /// Conservatively bounds every capsule query a display-frame transaction
+    /// may issue, without mutating controller state.
+    ///
+    /// Streamed providers use this bound for prefetch. The runtime still
+    /// checks each actual query against the authenticated tile plan, so any
+    /// future controller path that exceeds this estimate fails closed rather
+    /// than querying absent pages as empty space.
+    pub fn streamed_frame_bounds(
+        &self,
+        command: WalkCommand,
+        dt: f32,
+    ) -> Result<CharacterCollisionBounds, WalkControlsError> {
+        let substeps = self.streamed_substep_count(command, dt)?;
+        let steps = f32::from(substeps);
+        let capsule = inflated_capsule(self.config);
+        let horizontal_speed = Vec2::new(self.velocity.x, self.velocity.z)
+            .length()
+            .max(self.config.walk_speed * command.speed_multiplier);
+        let vertical_speed = self
+            .velocity
+            .y
+            .abs()
+            .max(self.config.jump_speed)
+            .max(self.config.terminal_fall_speed);
+        let recovery_margin = capsule.radius * f32::from(self.config.recovery_iterations);
+        let horizontal_reach =
+            steps * (horizontal_speed * self.config.fixed_dt + capsule.radius + recovery_margin);
+        let upward_reach = steps
+            * (vertical_speed * self.config.fixed_dt + self.config.step_height + recovery_margin);
+        let downward_reach = steps
+            * (vertical_speed * self.config.fixed_dt
+                + self.config.step_height
+                + self.config.ground_snap
+                + recovery_margin);
+        let vertical_extent = capsule.radius + capsule.half_height;
+        let center = self.position;
+        CharacterCollisionBounds::new(
+            center
+                - Vec3::new(
+                    capsule.radius + horizontal_reach,
+                    vertical_extent + downward_reach,
+                    capsule.radius + horizontal_reach,
+                ),
+            center
+                + Vec3::new(
+                    capsule.radius + horizontal_reach,
+                    vertical_extent + upward_reach,
+                    capsule.radius + horizontal_reach,
+                ),
+        )
+        .map_err(WalkControlsError::from)
+    }
+
+    fn streamed_substep_count(
+        &self,
+        command: WalkCommand,
+        dt: f32,
+    ) -> Result<u8, WalkControlsError> {
+        validate_command(command, dt)?;
+        let max_accumulator = self.config.fixed_dt * f32::from(self.config.max_substeps);
+        let mut accumulator = (self.accumulator + dt).min(max_accumulator);
+        let mut substeps = 0_u8;
+        while accumulator + f32::EPSILON >= self.config.fixed_dt
+            && substeps < self.config.max_substeps
+        {
+            accumulator -= self.config.fixed_dt;
+            substeps += 1;
+        }
+        Ok(substeps)
+    }
+
+    /// Conservatively bounds a finite clean-spawn candidate search.
+    pub fn streamed_spawn_bounds(
+        &self,
+        candidates: &[Vec3],
+        max_drop: f32,
+        max_candidates: u32,
+    ) -> Result<CharacterCollisionBounds, WalkControlsError> {
+        if !max_drop.is_finite()
+            || max_drop < 0.0
+            || max_candidates == 0
+            || candidates.len() > max_candidates as usize
+        {
+            return Err(if candidates.len() > max_candidates as usize {
+                WalkControlsError::SpawnSearchBudgetExceeded
+            } else {
+                WalkControlsError::InvalidPose
+            });
+        }
+        let capsule = inflated_capsule(self.config);
+        let mut combined: Option<CharacterCollisionBounds> = None;
+        for &eye in candidates {
+            if !eye.is_finite() {
+                continue;
+            }
+            let center = eye - Vec3::Y * eye_offset(self.config);
+            let bounds = CharacterCollisionBounds::closed_vertical_capsule_sweep(
+                center,
+                capsule,
+                Vec3::NEG_Y * max_drop,
+            )?
+            .expanded(contact_epsilon(capsule))?;
+            combined = Some(match combined {
+                Some(current) => current.union(bounds)?,
+                None => bounds,
+            });
+        }
+        combined.ok_or(WalkControlsError::NoValidSpawn)
+    }
+
+    /// Commits the first already-clean grounded spawn in a finite candidate set.
+    ///
+    /// Unlike the legacy resident convenience search, this streamed entry does
+    /// not perform hidden depenetration. Its complete query envelope is exactly
+    /// representable before any candidate is tested.
+    pub fn spawn_from_clean_eye_candidates<Q: CharacterCollisionQuery + ?Sized>(
+        &mut self,
+        collision: &Q,
+        candidates: &[Vec3],
+        max_drop: f32,
+        max_candidates: u32,
+    ) -> Result<Vec3, WalkControlsError> {
+        self.streamed_spawn_bounds(candidates, max_drop, max_candidates)?;
+        let capsule = inflated_capsule(self.config);
+        for &eye in candidates {
+            if !eye.is_finite() {
+                continue;
+            }
+            let center = eye - Vec3::Y * eye_offset(self.config);
+            match collision.vertical_capsule_overlap(center, capsule) {
+                Ok(None) => {}
+                Ok(Some(_))
+                | Err(CharacterCollisionQueryError::InitialOverlap)
+                | Err(CharacterCollisionQueryError::Unresolvable)
+                | Err(CharacterCollisionQueryError::InvalidInput) => continue,
+                Err(CharacterCollisionQueryError::Unavailable) => {
+                    return Err(CharacterCollisionQueryError::Unavailable.into());
+                }
+            }
+            let hit = match collision.vertical_capsule_cast(center, capsule, Vec3::NEG_Y * max_drop)
+            {
+                Ok(Some(hit)) => hit,
+                Ok(None)
+                | Err(CharacterCollisionQueryError::InitialOverlap)
+                | Err(CharacterCollisionQueryError::Unresolvable)
+                | Err(CharacterCollisionQueryError::InvalidInput) => continue,
+                Err(CharacterCollisionQueryError::Unavailable) => {
+                    return Err(CharacterCollisionQueryError::Unavailable.into());
+                }
+            };
+            if !is_walkable(hit.normal, self.config) {
+                continue;
+            }
+            let grounded = hit.center + hit.normal * contact_epsilon(capsule);
+            match collision.vertical_capsule_overlap(grounded, capsule) {
+                Ok(None) => return Ok(self.commit_grounded_spawn(grounded, hit.normal)),
+                Ok(Some(_))
+                | Err(CharacterCollisionQueryError::InitialOverlap)
+                | Err(CharacterCollisionQueryError::Unresolvable)
+                | Err(CharacterCollisionQueryError::InvalidInput) => {}
+                Err(CharacterCollisionQueryError::Unavailable) => {
+                    return Err(CharacterCollisionQueryError::Unavailable.into());
+                }
+            }
+        }
+        Err(WalkControlsError::NoValidSpawn)
+    }
+
     /// Searches the PlayCanvas voxel lattice nearest to `origin_eye` and
     /// commits the closest fully supported capsule placement.
     ///
@@ -620,14 +789,32 @@ impl WalkControls {
                 continue;
             }
             let initial = eye - Vec3::Y * eye_offset(self.config);
-            let Ok((recovered, _)) =
-                recover_position(collision, initial, capsule, self.config.recovery_iterations)
-            else {
-                continue;
+            let mut recovery_budget = RecoveryBudget::Unlimited;
+            let (recovered, _) = match recover_position(
+                collision,
+                initial,
+                capsule,
+                self.config.recovery_iterations,
+                &mut recovery_budget,
+            ) {
+                Ok(recovered) => recovered,
+                Err(WalkControlsError::Collision(CharacterCollisionQueryError::Unavailable)) => {
+                    return Err(WalkControlsError::Collision(
+                        CharacterCollisionQueryError::Unavailable,
+                    ));
+                }
+                Err(_) => continue,
             };
             let down = Vec3::NEG_Y * max_drop;
-            let Ok(Some(hit)) = collision.vertical_capsule_cast(recovered, capsule, down) else {
-                continue;
+            let hit = match collision.vertical_capsule_cast(recovered, capsule, down) {
+                Ok(Some(hit)) => hit,
+                Ok(None) => continue,
+                Err(CharacterCollisionQueryError::Unavailable) => {
+                    return Err(WalkControlsError::Collision(
+                        CharacterCollisionQueryError::Unavailable,
+                    ));
+                }
+                Err(_) => continue,
             };
             if !is_walkable(hit.normal, self.config) {
                 continue;
@@ -698,8 +885,9 @@ impl WalkControls {
         if self.constraint != FirstPersonConstraint::Collision {
             return Err(WalkControlsError::ConstraintMismatch);
         }
+        let mut recovery_budget = RecoveryBudget::Unlimited;
         self.advance_with(command, dt, |controls, step_command| {
-            controls.fixed_step(collision, step_command)
+            controls.fixed_step(collision, step_command, &mut recovery_budget)
         })
     }
 
@@ -719,14 +907,29 @@ impl WalkControls {
         command: WalkCommand,
         dt: f32,
     ) -> Result<StreamedWalkAdvance, WalkControlsError> {
+        if self.constraint != FirstPersonConstraint::Collision {
+            return Err(WalkControlsError::ConstraintMismatch);
+        }
+        let substeps = self.streamed_substep_count(command, dt)?;
+        let capsule = inflated_capsule(self.config);
+        let mut recovery_budget = RecoveryBudget::Limited {
+            remaining: f32::from(substeps)
+                * capsule.radius
+                * f32::from(self.config.recovery_iterations),
+        };
         let before = self.clone();
-        match self.advance_colliding(collision, command, dt) {
+        match self.advance_with(command, dt, |controls, step_command| {
+            controls.fixed_step(collision, step_command, &mut recovery_budget)
+        }) {
             Ok(update) => Ok(StreamedWalkAdvance::Ready(update)),
             Err(WalkControlsError::Collision(CharacterCollisionQueryError::Unavailable)) => {
                 *self = before;
                 Ok(StreamedWalkAdvance::Pending)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                *self = before;
+                Err(error)
+            }
         }
     }
 
@@ -851,6 +1054,7 @@ impl WalkControls {
         &mut self,
         collision: &Q,
         command: WalkCommand,
+        recovery_budget: &mut RecoveryBudget,
     ) -> Result<WalkUpdate, WalkControlsError> {
         let mut update = WalkUpdate::new(self.mode);
         let capsule = inflated_capsule(self.config);
@@ -859,6 +1063,7 @@ impl WalkControls {
             self.position,
             capsule,
             self.config.recovery_iterations,
+            recovery_budget,
         )?;
         let clean_tick_start = position;
         if recovery_count != 0 {
@@ -909,6 +1114,7 @@ impl WalkControls {
             horizontal,
             self.config.move_iterations,
             self.config.recovery_iterations,
+            recovery_budget,
         )?;
         let mut horizontal_result = direct;
         if direct.recovered {
@@ -933,6 +1139,7 @@ impl WalkControls {
                 horizontal,
                 direct.position,
                 self.config,
+                recovery_budget,
             )?
         {
             horizontal_result.position = step.position;
@@ -973,6 +1180,7 @@ impl WalkControls {
             vertical,
             self.config.move_iterations,
             self.config.recovery_iterations,
+            recovery_budget,
         )?;
         position = vertical_result.position;
         update.contacts = update
@@ -1007,6 +1215,7 @@ impl WalkControls {
                 capsule,
                 down,
                 self.config.recovery_iterations,
+                recovery_budget,
             )? {
                 MotionCast::Complete {
                     origin,
@@ -1027,6 +1236,7 @@ impl WalkControls {
                             candidate,
                             capsule,
                             self.config.recovery_iterations,
+                            recovery_budget,
                         )? {
                             position = grounded;
                             velocity.y = 0.0;
@@ -1063,6 +1273,7 @@ impl WalkControls {
             position,
             capsule,
             self.config.recovery_iterations,
+            recovery_budget,
         )? {
             position = settled;
             update.contacts = update.contacts.saturating_add(u16::from(recoveries));
@@ -1522,11 +1733,37 @@ fn validate_command(command: WalkCommand, dt: f32) -> Result<(), WalkControlsErr
     Ok(())
 }
 
+#[derive(Debug)]
+enum RecoveryBudget {
+    Unlimited,
+    Limited { remaining: f32 },
+}
+
+impl RecoveryBudget {
+    fn consume(&mut self, correction: Vec3) -> Result<(), WalkControlsError> {
+        let distance = correction.length();
+        if !distance.is_finite() {
+            return Err(WalkControlsError::Collision(
+                CharacterCollisionQueryError::Unresolvable,
+            ));
+        }
+        match self {
+            Self::Unlimited => Ok(()),
+            Self::Limited { remaining } if distance <= *remaining => {
+                *remaining = (*remaining - distance).max(0.0);
+                Ok(())
+            }
+            Self::Limited { .. } => Err(WalkControlsError::RecoveryExhausted),
+        }
+    }
+}
+
 fn recover_position<Q: CharacterCollisionQuery + ?Sized>(
     collision: &Q,
     initial: Vec3,
     capsule: VerticalCapsule,
     iterations: u8,
+    recovery_budget: &mut RecoveryBudget,
 ) -> Result<(Vec3, u8), WalkControlsError> {
     let mut position = initial;
     let mut normals = [Vec3::ZERO; 16];
@@ -1584,6 +1821,7 @@ fn recover_position<Q: CharacterCollisionQuery + ?Sized>(
         {
             return Err(WalkControlsError::RecoveryExhausted);
         }
+        recovery_budget.consume(correction)?;
 
         let candidate = position + correction;
         if !candidate.is_finite() {
@@ -1622,8 +1860,15 @@ fn settle_motion_position<Q: CharacterCollisionQuery + ?Sized>(
     candidate: Vec3,
     capsule: VerticalCapsule,
     recovery_iterations: u8,
+    recovery_budget: &mut RecoveryBudget,
 ) -> Result<Option<(Vec3, u8)>, WalkControlsError> {
-    match recover_position(collision, candidate, capsule, recovery_iterations) {
+    match recover_position(
+        collision,
+        candidate,
+        capsule,
+        recovery_iterations,
+        recovery_budget,
+    ) {
         Ok(settled) => Ok(Some(settled)),
         Err(
             WalkControlsError::RecoveryExhausted
@@ -1642,6 +1887,7 @@ fn cast_with_recovery<Q: CharacterCollisionQuery + ?Sized>(
     capsule: VerticalCapsule,
     displacement: Vec3,
     recovery_iterations: u8,
+    recovery_budget: &mut RecoveryBudget,
 ) -> Result<MotionCast, WalkControlsError> {
     match collision.vertical_capsule_cast(origin, capsule, displacement) {
         Ok(hit) => Ok(MotionCast::Complete {
@@ -1650,8 +1896,13 @@ fn cast_with_recovery<Q: CharacterCollisionQuery + ?Sized>(
             recoveries: 0,
         }),
         Err(CharacterCollisionQueryError::InitialOverlap) => {
-            let Some((recovered, recoveries)) =
-                settle_motion_position(collision, origin, capsule, recovery_iterations)?
+            let Some((recovered, recoveries)) = settle_motion_position(
+                collision,
+                origin,
+                capsule,
+                recovery_iterations,
+                recovery_budget,
+            )?
             else {
                 return Ok(MotionCast::Blocked);
             };
@@ -1685,6 +1936,7 @@ fn sweep_and_slide<Q: CharacterCollisionQuery + ?Sized>(
     displacement: Vec3,
     iterations: u8,
     recovery_iterations: u8,
+    recovery_budget: &mut RecoveryBudget,
 ) -> Result<SweepResult, WalkControlsError> {
     let mut result = SweepResult {
         position: start,
@@ -1707,6 +1959,7 @@ fn sweep_and_slide<Q: CharacterCollisionQuery + ?Sized>(
             capsule,
             remaining,
             recovery_iterations,
+            recovery_budget,
         )? {
             MotionCast::Complete {
                 origin,
@@ -1735,8 +1988,13 @@ fn sweep_and_slide<Q: CharacterCollisionQuery + ?Sized>(
         add_contact_normal(&mut result.normals, &mut result.normal_count, hit_normal);
 
         let contact_candidate = hit.center + hit_normal * contact_epsilon(capsule);
-        let Some((settled, recoveries)) =
-            settle_motion_position(collision, contact_candidate, capsule, recovery_iterations)?
+        let Some((settled, recoveries)) = settle_motion_position(
+            collision,
+            contact_candidate,
+            capsule,
+            recovery_iterations,
+            recovery_budget,
+        )?
         else {
             // `cast_origin` is the last clean point owned by this transaction.
             // Rejecting the contact candidate keeps the controller usable and
@@ -1786,19 +2044,26 @@ fn try_step<Q: CharacterCollisionQuery + ?Sized>(
     horizontal: Vec3,
     direct_position: Vec3,
     config: WalkControlsConfig,
+    recovery_budget: &mut RecoveryBudget,
 ) -> Result<Option<StepResult>, WalkControlsError> {
     let direction = horizontal.try_normalize().unwrap_or(Vec3::ZERO);
     let direct_progress = (direct_position - start).dot(direction);
     let up = Vec3::Y * config.step_height;
-    let (step_origin, up_hit, up_recoveries) =
-        match cast_with_recovery(collision, start, capsule, up, config.recovery_iterations)? {
-            MotionCast::Complete {
-                origin,
-                hit,
-                recoveries,
-            } => (origin, hit, recoveries),
-            MotionCast::Blocked => return Ok(None),
-        };
+    let (step_origin, up_hit, up_recoveries) = match cast_with_recovery(
+        collision,
+        start,
+        capsule,
+        up,
+        config.recovery_iterations,
+        recovery_budget,
+    )? {
+        MotionCast::Complete {
+            origin,
+            hit,
+            recoveries,
+        } => (origin, hit, recoveries),
+        MotionCast::Blocked => return Ok(None),
+    };
     if up_hit.is_some() {
         return Ok(None);
     }
@@ -1823,6 +2088,7 @@ fn try_step<Q: CharacterCollisionQuery + ?Sized>(
             probe_displacement,
             config.move_iterations,
             config.recovery_iterations,
+            recovery_budget,
         )?;
         let required_progress = probe_displacement.length() - epsilon;
         if forward.blocked || (forward.position - raised).dot(direction) < required_progress {
@@ -1837,6 +2103,7 @@ fn try_step<Q: CharacterCollisionQuery + ?Sized>(
             capsule,
             down,
             config.recovery_iterations,
+            recovery_budget,
         )? {
             MotionCast::Complete {
                 hit: Some(hit),
@@ -1851,6 +2118,7 @@ fn try_step<Q: CharacterCollisionQuery + ?Sized>(
             grounded_candidate,
             capsule,
             config.recovery_iterations,
+            recovery_budget,
         )?
         else {
             continue;
@@ -1965,132 +2233,15 @@ fn wrap_angle(angle: f32) -> f32 {
 
 #[cfg(all(test, feature = "3dgs-voxel"))]
 mod tests {
-    use std::cell::Cell;
-
     use myth_resources::{
         BoundingBox, VOXEL_LEAF_SIZE, VoxelCollisionAsset, VoxelCollisionDescriptor,
     };
 
     use super::*;
 
-    struct UnavailableQuery;
-
-    impl CharacterCollisionQuery for UnavailableQuery {
-        fn vertical_capsule_overlap(
-            &self,
-            _center: Vec3,
-            _capsule: VerticalCapsule,
-        ) -> Result<Option<myth_resources::CapsuleOverlap>, CharacterCollisionQueryError> {
-            Err(CharacterCollisionQueryError::Unavailable)
-        }
-
-        fn vertical_capsule_cast(
-            &self,
-            _center: Vec3,
-            _capsule: VerticalCapsule,
-            _displacement: Vec3,
-        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
-            Err(CharacterCollisionQueryError::Unavailable)
-        }
-    }
-
-    struct DelayedUnavailableQuery {
-        calls: Cell<u32>,
-        fail_after: u32,
-    }
-
-    impl CharacterCollisionQuery for DelayedUnavailableQuery {
-        fn vertical_capsule_overlap(
-            &self,
-            _center: Vec3,
-            _capsule: VerticalCapsule,
-        ) -> Result<Option<myth_resources::CapsuleOverlap>, CharacterCollisionQueryError> {
-            let call = self.calls.get();
-            self.calls.set(call + 1);
-            if call >= self.fail_after {
-                Err(CharacterCollisionQueryError::Unavailable)
-            } else {
-                Ok(None)
-            }
-        }
-
-        fn vertical_capsule_cast(
-            &self,
-            _center: Vec3,
-            _capsule: VerticalCapsule,
-            _displacement: Vec3,
-        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
-            let call = self.calls.get();
-            self.calls.set(call + 1);
-            if call >= self.fail_after {
-                Err(CharacterCollisionQueryError::Unavailable)
-            } else {
-                Ok(None)
-            }
-        }
-    }
-
     const TEST_GRID_VOXELS: u32 = 8;
     const TEST_VOXEL_SIZE: f32 = 0.5;
     const SOLID_LEAF_WORD: u32 = 0xff00_0000;
-
-    #[test]
-    fn streamed_unavailable_coverage_rolls_back_the_complete_walk_transaction() {
-        let eye = Vec3::new(1.0, 2.0, 3.0);
-        let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
-        let before = controls.clone();
-        let result = controls
-            .advance_streamed(
-                &UnavailableQuery,
-                WalkCommand {
-                    movement: Vec2::Y,
-                    look_delta: Vec2::new(12.0, -5.0),
-                    speed_multiplier: 1.0,
-                    ..WalkCommand::default()
-                },
-                controls.config().fixed_dt,
-            )
-            .unwrap();
-        assert_eq!(result, StreamedWalkAdvance::Pending);
-        assert_eq!(controls.capsule_center(), before.capsule_center());
-        assert_eq!(controls.velocity(), before.velocity());
-        assert_eq!(controls.mode(), before.mode());
-        assert_eq!(controls.constraint(), before.constraint());
-        assert_eq!(controls.view_forward(), before.view_forward());
-    }
-
-    #[test]
-    fn streamed_late_unavailability_rolls_back_prior_completed_substeps() {
-        let eye = Vec3::new(1.0, 2.0, 3.0);
-        let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
-        let before = controls.clone();
-        let query = DelayedUnavailableQuery {
-            calls: Cell::new(0),
-            fail_after: 4,
-        };
-        let result = controls
-            .advance_streamed(
-                &query,
-                WalkCommand {
-                    movement: Vec2::Y,
-                    look_delta: Vec2::new(12.0, -5.0),
-                    speed_multiplier: 1.0,
-                    ..WalkCommand::default()
-                },
-                controls.config().fixed_dt * 2.0,
-            )
-            .unwrap();
-        assert_eq!(result, StreamedWalkAdvance::Pending);
-        assert!(query.calls.get() > query.fail_after);
-        assert_eq!(controls.capsule_center(), before.capsule_center());
-        assert_eq!(controls.velocity(), before.velocity());
-        assert_eq!(controls.mode(), before.mode());
-        assert_eq!(controls.constraint(), before.constraint());
-        assert_eq!(controls.ground_normal(), before.ground_normal());
-        assert_eq!(controls.view_forward(), before.view_forward());
-        let mut expected = before;
-        assert_eq!(controls.reset_to_spawn(), expected.reset_to_spawn());
-    }
 
     fn walk_fixture() -> VoxelCollisionAsset {
         let occupied = |x: u32, y: u32, z: u32| {
@@ -2507,7 +2658,360 @@ mod tests {
 
 #[cfg(test)]
 mod core_tests {
+    use std::cell::{Cell, RefCell};
+
     use super::*;
+
+    struct UnavailableQuery;
+
+    impl CharacterCollisionQuery for UnavailableQuery {
+        fn vertical_capsule_overlap(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+        ) -> Result<Option<myth_resources::CapsuleOverlap>, CharacterCollisionQueryError> {
+            Err(CharacterCollisionQueryError::Unavailable)
+        }
+
+        fn vertical_capsule_cast(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+            _displacement: Vec3,
+        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+            Err(CharacterCollisionQueryError::Unavailable)
+        }
+    }
+
+    struct DelayedUnavailableQuery {
+        calls: Cell<u32>,
+        fail_after: u32,
+    }
+
+    impl CharacterCollisionQuery for DelayedUnavailableQuery {
+        fn vertical_capsule_overlap(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+        ) -> Result<Option<myth_resources::CapsuleOverlap>, CharacterCollisionQueryError> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call >= self.fail_after {
+                Err(CharacterCollisionQueryError::Unavailable)
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn vertical_capsule_cast(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+            _displacement: Vec3,
+        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call >= self.fail_after {
+                Err(CharacterCollisionQueryError::Unavailable)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingEmptyQuery {
+        query_bounds: RefCell<Vec<CharacterCollisionBounds>>,
+    }
+
+    impl RecordingEmptyQuery {
+        fn record(&self, center: Vec3, capsule: VerticalCapsule, displacement: Vec3) {
+            self.query_bounds.borrow_mut().push(
+                CharacterCollisionBounds::closed_vertical_capsule_sweep(
+                    center,
+                    capsule,
+                    displacement,
+                )
+                .unwrap(),
+            );
+        }
+    }
+
+    impl CharacterCollisionQuery for RecordingEmptyQuery {
+        fn vertical_capsule_overlap(
+            &self,
+            center: Vec3,
+            capsule: VerticalCapsule,
+        ) -> Result<Option<myth_resources::CapsuleOverlap>, CharacterCollisionQueryError> {
+            self.record(center, capsule, Vec3::ZERO);
+            Ok(None)
+        }
+
+        fn vertical_capsule_cast(
+            &self,
+            center: Vec3,
+            capsule: VerticalCapsule,
+            displacement: Vec3,
+        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+            self.record(center, capsule, displacement);
+            Ok(None)
+        }
+    }
+
+    struct HugeRecoveryQuery {
+        overlap_calls: Cell<u32>,
+    }
+
+    impl CharacterCollisionQuery for HugeRecoveryQuery {
+        fn vertical_capsule_overlap(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+        ) -> Result<Option<myth_resources::CapsuleOverlap>, CharacterCollisionQueryError> {
+            self.overlap_calls.set(self.overlap_calls.get() + 1);
+            Ok(Some(myth_resources::CapsuleOverlap {
+                translation: Vec3::X * 100.0,
+                normal: Vec3::X,
+            }))
+        }
+
+        fn vertical_capsule_cast(
+            &self,
+            _center: Vec3,
+            _capsule: VerticalCapsule,
+            _displacement: Vec3,
+        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+            Ok(None)
+        }
+    }
+
+    struct OneShotRecoveryQuery {
+        overlap_calls: Cell<u32>,
+        correction: Vec3,
+        query_bounds: RefCell<Vec<CharacterCollisionBounds>>,
+    }
+
+    impl OneShotRecoveryQuery {
+        fn new(correction: Vec3) -> Self {
+            Self {
+                overlap_calls: Cell::new(0),
+                correction,
+                query_bounds: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, center: Vec3, capsule: VerticalCapsule, displacement: Vec3) {
+            self.query_bounds.borrow_mut().push(
+                CharacterCollisionBounds::closed_vertical_capsule_sweep(
+                    center,
+                    capsule,
+                    displacement,
+                )
+                .unwrap(),
+            );
+        }
+    }
+
+    impl CharacterCollisionQuery for OneShotRecoveryQuery {
+        fn vertical_capsule_overlap(
+            &self,
+            center: Vec3,
+            capsule: VerticalCapsule,
+        ) -> Result<Option<myth_resources::CapsuleOverlap>, CharacterCollisionQueryError> {
+            self.record(center, capsule, Vec3::ZERO);
+            let call = self.overlap_calls.get();
+            self.overlap_calls.set(call + 1);
+            Ok((call == 0).then_some(myth_resources::CapsuleOverlap {
+                translation: self.correction,
+                normal: self.correction.normalize_or_zero(),
+            }))
+        }
+
+        fn vertical_capsule_cast(
+            &self,
+            center: Vec3,
+            capsule: VerticalCapsule,
+            displacement: Vec3,
+        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+            self.record(center, capsule, displacement);
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn streamed_unavailability_rolls_back_early_and_late_transactions() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let command = WalkCommand {
+            movement: Vec2::Y,
+            look_delta: Vec2::new(12.0, -5.0),
+            speed_multiplier: 1.0,
+            ..WalkCommand::default()
+        };
+
+        for (query, dt_scale) in [
+            (
+                DelayedUnavailableQuery {
+                    calls: Cell::new(0),
+                    fail_after: 0,
+                },
+                1.0,
+            ),
+            (
+                DelayedUnavailableQuery {
+                    calls: Cell::new(0),
+                    fail_after: 4,
+                },
+                2.0,
+            ),
+        ] {
+            let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
+            let before = controls.clone();
+            let fixed_dt = controls.config().fixed_dt;
+            let result = controls
+                .advance_streamed(&query, command, fixed_dt * dt_scale)
+                .unwrap();
+            assert_eq!(result, StreamedWalkAdvance::Pending);
+            assert!(query.calls.get() > query.fail_after);
+            assert_eq!(controls.capsule_center(), before.capsule_center());
+            assert_eq!(controls.velocity(), before.velocity());
+            assert_eq!(controls.mode(), before.mode());
+            assert_eq!(controls.constraint(), before.constraint());
+            assert_eq!(controls.ground_normal(), before.ground_normal());
+            assert_eq!(controls.view_forward(), before.view_forward());
+            let mut expected = before;
+            assert_eq!(controls.reset_to_spawn(), expected.reset_to_spawn());
+        }
+    }
+
+    #[test]
+    fn streamed_spawn_search_propagates_unavailability_without_mutation() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let candidates = [eye, eye + Vec3::X];
+        for clean in [false, true] {
+            let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
+            let before = controls.clone();
+            let result = if clean {
+                controls.spawn_from_clean_eye_candidates(
+                    &UnavailableQuery,
+                    &candidates,
+                    4.0,
+                    candidates.len() as u32,
+                )
+            } else {
+                controls.spawn_from_eye_candidates(&UnavailableQuery, candidates, 4.0)
+            };
+            assert!(matches!(
+                result,
+                Err(WalkControlsError::Collision(
+                    CharacterCollisionQueryError::Unavailable
+                ))
+            ));
+            assert_eq!(controls.capsule_center(), before.capsule_center());
+            assert_eq!(controls.velocity(), before.velocity());
+            assert_eq!(controls.mode(), before.mode());
+            assert_eq!(controls.view_forward(), before.view_forward());
+        }
+    }
+
+    #[test]
+    fn streamed_frame_bounds_enclose_every_actual_query() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
+        let query = RecordingEmptyQuery::default();
+        let command = WalkCommand {
+            movement: Vec2::new(0.6, 0.8),
+            jump_requested: true,
+            speed_multiplier: 1.75,
+            ..WalkCommand::default()
+        };
+        let dt = controls.config().fixed_dt * 3.0;
+        let planned = controls.streamed_frame_bounds(command, dt).unwrap();
+        assert!(matches!(
+            controls.advance_streamed(&query, command, dt).unwrap(),
+            StreamedWalkAdvance::Ready(_)
+        ));
+        let actual = query.query_bounds.borrow();
+        assert!(!actual.is_empty());
+        assert!(
+            actual
+                .iter()
+                .copied()
+                .all(|bounds| planned.contains(bounds))
+        );
+    }
+
+    #[test]
+    fn streamed_frame_bounds_enclose_under_budget_recovery_queries() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
+        let query = OneShotRecoveryQuery::new(Vec3::X * 0.2);
+        let command = WalkCommand {
+            movement: Vec2::new(0.6, 0.8),
+            speed_multiplier: 1.25,
+            ..WalkCommand::default()
+        };
+        let dt = controls.config().fixed_dt * 2.0;
+        let planned = controls.streamed_frame_bounds(command, dt).unwrap();
+        assert!(matches!(
+            controls.advance_streamed(&query, command, dt).unwrap(),
+            StreamedWalkAdvance::Ready(_)
+        ));
+        let actual = query.query_bounds.borrow();
+        assert!(query.overlap_calls.get() >= 2);
+        assert!(!actual.is_empty());
+        assert!(
+            actual
+                .iter()
+                .copied()
+                .all(|bounds| planned.contains(bounds))
+        );
+    }
+
+    #[test]
+    fn limited_recovery_budget_accumulates_small_corrections() {
+        let mut budget = RecoveryBudget::Limited { remaining: 0.6 };
+        budget.consume(Vec3::X * 0.2).unwrap();
+        budget.consume(Vec3::Y * 0.2).unwrap();
+        budget.consume(Vec3::Z * 0.2).unwrap();
+        assert_eq!(
+            budget.consume(Vec3::X * 0.01),
+            Err(WalkControlsError::RecoveryExhausted)
+        );
+    }
+
+    #[test]
+    fn streamed_recovery_budget_rejects_large_mtv_and_rolls_back() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
+        let before = controls.clone();
+        let query = HugeRecoveryQuery {
+            overlap_calls: Cell::new(0),
+        };
+        let error = controls
+            .advance_streamed(&query, WalkCommand::default(), controls.config().fixed_dt)
+            .unwrap_err();
+        assert_eq!(error, WalkControlsError::RecoveryExhausted);
+        assert_eq!(query.overlap_calls.get(), 1);
+        assert_eq!(controls.capsule_center(), before.capsule_center());
+        assert_eq!(controls.velocity(), before.velocity());
+        assert_eq!(controls.mode(), before.mode());
+        assert_eq!(controls.constraint(), before.constraint());
+        assert_eq!(controls.ground_normal(), before.ground_normal());
+        assert_eq!(controls.view_forward(), before.view_forward());
+    }
+
+    #[test]
+    fn resident_collision_keeps_unlimited_recovery_semantics() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let mut controls = WalkControls::new(eye, eye + Vec3::NEG_Z);
+        let query = OneShotRecoveryQuery::new(Vec3::X * 100.0);
+        let before = controls.capsule_center();
+        controls
+            .advance_colliding(&query, WalkCommand::default(), controls.config().fixed_dt)
+            .unwrap();
+        assert!(controls.capsule_center().x > before.x + 99.0);
+        assert!(query.overlap_calls.get() >= 2);
+    }
 
     #[test]
     fn free_flight_requires_no_collision_provider() {

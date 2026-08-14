@@ -106,7 +106,9 @@ pub mod engine {
     pub use myth_app::{AppLifecycleEvent, AppLifecycleGeneration, AppLifecycleState};
     #[cfg(feature = "3dgs")]
     pub use myth_app::{
-        GaussianRuntimePreset, VisualPickCoverage, VisualPickError, VisualPickOptions,
+        GaussianRuntimePreset, MythCollisionWalkAdvance, MythCollisionWalkError,
+        MythCollisionWalkPolicy, MythCollisionWalkSession, MythCollisionWalkSpawn,
+        MythCollisionWalkState, VisualPickCoverage, VisualPickError, VisualPickOptions,
         VisualPickRequestId, VisualPickResult, VisualPickStatus,
     };
 }
@@ -191,7 +193,9 @@ pub mod prelude {
     pub use myth_app::{Engine, FrameState};
     #[cfg(feature = "3dgs")]
     pub use myth_app::{
-        GaussianRuntimePreset, VisualPickCoverage, VisualPickError, VisualPickOptions,
+        GaussianRuntimePreset, MythCollisionWalkAdvance, MythCollisionWalkError,
+        MythCollisionWalkPolicy, MythCollisionWalkSession, MythCollisionWalkSpawn,
+        MythCollisionWalkState, VisualPickCoverage, VisualPickError, VisualPickOptions,
         VisualPickRequestId, VisualPickResult, VisualPickStatus,
     };
 
@@ -215,6 +219,8 @@ pub mod prelude {
     };
 
     // Resources
+    #[cfg(feature = "3dgs")]
+    pub use myth_resources::MythCollisionCoveragePlan;
     pub use myth_resources::{
         AlphaMode, BloomSettings, FxaaQuality, FxaaSettings, Geometry, Image, Material,
         MaterialType, Mesh, PhongMaterial, PhysicalMaterial, Ray3, RenderableMaterialTrait, Side,
@@ -222,14 +228,14 @@ pub mod prelude {
         TaaSettings, Texture, TextureSlot, UnlitMaterial,
     };
     pub use myth_resources::{
-        CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
-        VerticalCapsule,
+        CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
+        CharacterCollisionQueryError, CharacterCollisionTransform,
+        CharacterCollisionTransformError, TransformedCollision, VerticalCapsule,
     };
     #[cfg(feature = "3dgs-voxel")]
     pub use myth_resources::{
-        CollisionQuery, CollisionRayHit, TransformedCollision, VoxelCollisionAsset,
-        VoxelCollisionDescriptor, VoxelCollisionHandle,
-        playcanvas_voxel_to_gaussian_render_local_transform,
+        CollisionQuery, CollisionRayHit, VoxelCollisionAsset, VoxelCollisionDescriptor,
+        VoxelCollisionHandle, playcanvas_voxel_to_gaussian_render_local_transform,
     };
 
     // Assets
@@ -312,8 +318,6 @@ pub mod prelude {
 // ============================================================================
 
 // Application
-#[cfg(feature = "3dgs")]
-pub use myth_app::GaussianRuntimePreset;
 #[cfg(feature = "winit")]
 pub use myth_app::winit::App;
 pub use myth_app::{
@@ -321,6 +325,12 @@ pub use myth_app::{
     Window,
 };
 pub use myth_app::{Engine, FrameState};
+#[cfg(feature = "3dgs")]
+pub use myth_app::{
+    GaussianRuntimePreset, MythCollisionWalkAdvance, MythCollisionWalkError,
+    MythCollisionWalkPolicy, MythCollisionWalkSession, MythCollisionWalkSpawn,
+    MythCollisionWalkState,
+};
 pub use myth_macros::main;
 pub use myth_render::ClusteredShadingMode;
 #[cfg(feature = "3dgs")]
@@ -394,6 +404,8 @@ pub use myth_gaussian::package::{
     parse_gaussian_package_view_handoff,
 };
 #[cfg(feature = "3dgs")]
+pub use myth_resources::MythCollisionCoveragePlan;
+#[cfg(feature = "3dgs")]
 pub use myth_resources::gaussian_splat::{
     GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings, GaussianCloud,
     GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianDataError, GaussianPackedV1Builder,
@@ -413,13 +425,14 @@ pub use myth_resources::{
     VertexFormat,
 };
 pub use myth_resources::{
-    CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
-    VerticalCapsule,
+    CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
+    CharacterCollisionQueryError, CharacterCollisionTransform, CharacterCollisionTransformError,
+    TransformedCollision, VerticalCapsule,
 };
 #[cfg(feature = "3dgs-voxel")]
 pub use myth_resources::{
     CollisionQuery, CollisionRayHit, PLAYCANVAS_VOXEL_TO_GAUSSIAN_RENDER_LOCAL_SCALE,
-    TransformedCollision, VoxelCollisionAsset, VoxelCollisionDescriptor, VoxelCollisionError,
+    VoxelCollisionAsset, VoxelCollisionDescriptor, VoxelCollisionError,
     playcanvas_voxel_to_gaussian_render_local_transform,
 };
 
