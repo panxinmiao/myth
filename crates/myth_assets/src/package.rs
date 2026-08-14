@@ -1,9 +1,11 @@
 //! Runtime loading for Myth Gaussian Package documents.
 //!
 //! Package resources are resolved through their logical catalog rather than
-//! through filesystem enumeration or format-specific path guessing. Every
-//! fetched resource is checked against its declared length and SHA-256 before
-//! a decoder can observe it.
+//! through filesystem enumeration or format-specific path guessing. Resident
+//! resources are checked against their declared length and whole-resource
+//! SHA-256 before decode. Range-addressable formats instead require an explicit
+//! authenticated bootstrap digest plus the exact catalog length, then verify
+//! every independently fetched closure through that trusted index.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -14,21 +16,22 @@ use futures::{StreamExt as _, TryStreamExt as _};
 #[cfg(feature = "3dgs-voxel")]
 use glam::Quat;
 use myth_core::{AssetError, Error, Result};
-#[cfg(feature = "3dgs-voxel")]
-use myth_gaussian::package::GaussianPackageCompanionFormat;
+use myth_gaussian::collision::MythCollisionDigest;
 #[cfg(feature = "3dgs-sog")]
 use myth_gaussian::package::GaussianStreamedSogCompatibility;
 use myth_gaussian::package::{
     GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, GaussianContentFormat, GaussianPackage,
-    GaussianPackageCompanionKind, GaussianPackageMedia, GaussianPackageResolvedLocalization,
-    GaussianPackageResource, GaussianPackageTransform, GaussianPackageView, GaussianPortableLocale,
-    GaussianSpzFrame, parse_gaussian_package,
+    GaussianPackageCompanion, GaussianPackageCompanionFormat, GaussianPackageCompanionKind,
+    GaussianPackageMedia, GaussianPackageResolvedLocalization, GaussianPackageResource,
+    GaussianPackageTransform, GaussianPackageView, GaussianPortableLocale, GaussianSpzFrame,
+    parse_gaussian_package,
 };
 use myth_resources::gaussian_splat::GaussianAsset;
 use myth_resources::{GaussianAssetHandle, VoxelCollisionHandle};
 use sha2::{Digest as _, Sha256};
 
 use crate::AssetServer;
+use crate::collision_stream::{MythCollisionRangeManager, MythCollisionRangeStats};
 use crate::io::{AssetReadCancellation, AssetReaderVariant, AssetSource, asset_source_for_log};
 use crate::server::{CommittedGaussianAssetLease, GaussianAssetTransactionLease};
 use crate::stream_retry::{
@@ -45,15 +48,18 @@ use crate::stream_retry::{
 ///
 /// This value is also the ownership token for anonymous package resources.
 /// Keep at least one clone alive for as long as a scene uses any handle
-/// returned by [`Self::visual`] or [`Self::collision`]. Before releasing the final clone, detach those
-/// handles from the scene and finish any render work that can still observe
-/// them. The final clone reclaims the package-owned resource closure; cached
-/// streaming visuals remain owned by the [`AssetServer`].
+/// returned by [`Self::visual`], [`Self::collision`], or
+/// [`Self::myth_collision`]. Before releasing the final clone, detach those
+/// bindings from the scene and finish any work that can still observe them.
+/// The final clone reclaims the package-owned resource closure and retires its
+/// MCS source generation; cached streaming visuals remain owned by the
+/// [`AssetServer`].
 #[derive(Clone, Debug)]
 pub struct GaussianPackageAsset {
     document: Arc<GaussianPackage>,
     visual: GaussianAssetHandle,
     collision: Option<GaussianPackageCollisionBinding>,
+    myth_collision: Option<GaussianPackageMythCollisionBinding>,
     source: Arc<str>,
     _lease: Arc<GaussianPackageAssetLease>,
 }
@@ -68,6 +74,7 @@ struct GaussianPackageAssetLease {
     assets: AssetServer,
     package_owned_visual: Option<GaussianAssetHandle>,
     collision: Option<VoxelCollisionHandle>,
+    myth_collision: Option<MythCollisionRangeManager>,
 }
 
 impl std::fmt::Debug for GaussianPackageAssetLease {
@@ -76,6 +83,7 @@ impl std::fmt::Debug for GaussianPackageAssetLease {
             .debug_struct("GaussianPackageAssetLease")
             .field("package_owned_visual", &self.package_owned_visual)
             .field("collision", &self.collision)
+            .field("myth_collision", &self.myth_collision)
             .finish_non_exhaustive()
     }
 }
@@ -85,6 +93,9 @@ impl Drop for GaussianPackageAssetLease {
         #[cfg(feature = "3dgs-voxel")]
         if let Some(handle) = self.collision.take() {
             self.assets.voxel_collisions.remove(handle);
+        }
+        if let Some(manager) = self.myth_collision.take() {
+            manager.retire();
         }
         if let Some(handle) = self.package_owned_visual.take() {
             self.assets.gaussian_assets.remove(handle);
@@ -101,6 +112,20 @@ impl Drop for GaussianPackageAssetLease {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GaussianPackageCollisionBinding {
     handle: VoxelCollisionHandle,
+    resource_to_package: GaussianPackageTransform,
+}
+
+/// Authenticated range-backed MCS companion in package-local coordinates.
+///
+/// MCS is authored directly in Myth render-local space, so this binding
+/// preserves the authored transform exactly and never composes the legacy
+/// PlayCanvas Y-axis adapter. Cloning the manager does not outlive Package
+/// ownership authority: releasing the final Package clone explicitly retires
+/// the shared source generation, making every retained demand and snapshot
+/// stale.
+#[derive(Clone, Debug)]
+pub struct GaussianPackageMythCollisionBinding {
+    manager: MythCollisionRangeManager,
     resource_to_package: GaussianPackageTransform,
 }
 
@@ -151,6 +176,26 @@ impl GaussianPackageCollisionBinding {
     }
 }
 
+impl GaussianPackageMythCollisionBinding {
+    /// Authenticated bootstrap and on-demand range manager.
+    #[must_use]
+    pub const fn manager(&self) -> &MythCollisionRangeManager {
+        &self.manager
+    }
+
+    /// Authored MCS-local to package-local transform, without import adapters.
+    #[must_use]
+    pub const fn resource_to_package(&self) -> GaussianPackageTransform {
+        self.resource_to_package
+    }
+
+    /// Current transport/cache statistics for diagnostics and policy tests.
+    #[must_use]
+    pub fn stats(&self) -> MythCollisionRangeStats {
+        self.manager.stats()
+    }
+}
+
 impl GaussianPackageAsset {
     /// Immutable validated package document.
     #[inline]
@@ -171,6 +216,13 @@ impl GaussianPackageAsset {
     #[must_use]
     pub const fn collision(&self) -> Option<GaussianPackageCollisionBinding> {
         self.collision
+    }
+
+    /// Optional authenticated MCS collision companion.
+    #[inline]
+    #[must_use]
+    pub const fn myth_collision(&self) -> Option<&GaussianPackageMythCollisionBinding> {
+        self.myth_collision.as_ref()
     }
 
     /// Resolves one guide-media id to its authenticated catalog descriptor
@@ -518,18 +570,25 @@ pub(crate) async fn load_gaussian_package_asset(
         handle: visual,
         package_owned,
     } = visual.commit();
-    let PackageCompanionCommit { collision } = companions.commit();
+    let PackageCompanionCommit {
+        collision,
+        myth_collision,
+    } = companions.commit();
 
     let lease = Arc::new(GaussianPackageAssetLease {
         assets: assets.clone(),
         package_owned_visual: package_owned.then_some(visual),
         collision: collision.map(GaussianPackageCollisionBinding::handle),
+        myth_collision: myth_collision
+            .as_ref()
+            .map(|binding| binding.manager.clone()),
     });
 
     Ok(GaussianPackageAsset {
         document,
         visual,
         collision,
+        myth_collision,
         source: source_uri.into(),
         _lease: lease,
     })
@@ -537,6 +596,7 @@ pub(crate) async fn load_gaussian_package_asset(
 
 struct PackageCompanionCommit {
     collision: Option<GaussianPackageCollisionBinding>,
+    myth_collision: Option<GaussianPackageMythCollisionBinding>,
 }
 
 /// Attempt-scoped owner for package companions.
@@ -549,6 +609,7 @@ struct PackageCompanionTransaction {
     #[cfg(feature = "3dgs-voxel")]
     assets: AssetServer,
     collision: Option<GaussianPackageCollisionBinding>,
+    myth_collision: Option<GaussianPackageMythCollisionBinding>,
     committed: bool,
 }
 
@@ -560,6 +621,7 @@ impl PackageCompanionTransaction {
             #[cfg(feature = "3dgs-voxel")]
             assets: assets.clone(),
             collision: None,
+            myth_collision: None,
             committed: false,
         }
     }
@@ -568,6 +630,7 @@ impl PackageCompanionTransaction {
         self.committed = true;
         PackageCompanionCommit {
             collision: self.collision.take(),
+            myth_collision: self.myth_collision.take(),
         }
     }
 }
@@ -581,10 +644,12 @@ impl Drop for PackageCompanionTransaction {
         if let Some(binding) = self.collision.take() {
             self.assets.voxel_collisions.remove(binding.handle());
         }
+        if let Some(binding) = self.myth_collision.take() {
+            binding.manager.retire();
+        }
     }
 }
 
-#[cfg(feature = "3dgs-voxel")]
 async fn load_package_companions(
     assets: &AssetServer,
     package: &GaussianPackage,
@@ -594,22 +659,37 @@ async fn load_package_companions(
     for companion in package.companions() {
         match companion.kind() {
             GaussianPackageCompanionKind::Collision => {
-                #[cfg(feature = "3dgs-voxel")]
-                {
-                    let resource = package
-                        .resource(companion.resource())
-                        .expect("validated companion resource exists");
-                    let asset = load_package_voxel(resolver, resource, companion.format()).await?;
-                    let resource_to_package =
-                        playcanvas_voxel_to_package_transform(companion.resource_to_package())?;
-                    transaction.collision = Some(GaussianPackageCollisionBinding {
-                        handle: assets.voxel_collisions.add(asset),
-                        resource_to_package,
-                    });
-                }
-                #[cfg(not(feature = "3dgs-voxel"))]
-                {
-                    return Err(feature_not_enabled("3dgs-voxel"));
+                let resource = package
+                    .resource(companion.resource())
+                    .expect("validated companion resource exists");
+                match companion.format() {
+                    GaussianPackageCompanionFormat::MythCollisionStreamV01Packed => {
+                        transaction.myth_collision = Some(
+                            load_package_myth_collision(
+                                assets, package, resolver, resource, companion,
+                            )
+                            .await?,
+                        );
+                    }
+                    GaussianPackageCompanionFormat::PlayCanvasVoxelJson
+                    | GaussianPackageCompanionFormat::PlayCanvasVoxelZip => {
+                        #[cfg(feature = "3dgs-voxel")]
+                        {
+                            let asset =
+                                load_package_voxel(resolver, resource, companion.format()).await?;
+                            let resource_to_package = playcanvas_voxel_to_package_transform(
+                                companion.resource_to_package(),
+                            )?;
+                            transaction.collision = Some(GaussianPackageCollisionBinding {
+                                handle: assets.voxel_collisions.add(asset),
+                                resource_to_package,
+                            });
+                        }
+                        #[cfg(not(feature = "3dgs-voxel"))]
+                        {
+                            return Err(feature_not_enabled("3dgs-voxel"));
+                        }
+                    }
                 }
             }
         }
@@ -617,21 +697,87 @@ async fn load_package_companions(
     Ok(transaction)
 }
 
-#[cfg(not(feature = "3dgs-voxel"))]
-fn load_package_companions(
+async fn load_package_myth_collision(
     assets: &AssetServer,
     package: &GaussianPackage,
-    _resolver: &AssetResourceResolver,
-) -> std::future::Ready<Result<PackageCompanionTransaction>> {
-    let result = match package
-        .companions()
-        .first()
-        .map(myth_gaussian::package::GaussianPackageCompanion::kind)
-    {
-        Some(GaussianPackageCompanionKind::Collision) => Err(feature_not_enabled("3dgs-voxel")),
-        None => Ok(PackageCompanionTransaction::new(assets)),
+    resolver: &AssetResourceResolver,
+    resource: &GaussianPackageResource,
+    companion: &GaussianPackageCompanion,
+) -> Result<GaussianPackageMythCollisionBinding> {
+    let filename = resource.uri().rsplit('/').next().unwrap_or(resource.uri());
+    let reader = resolver.reader_scoped_to_resource(resource.uri())?;
+    let digest = package_myth_collision_digest(
+        companion
+            .packed_index_digest()
+            .expect("validated Packed MCS companion has an index digest")
+            .value(),
+    )?;
+    let manager = MythCollisionRangeManager::open_constrained(
+        reader,
+        filename,
+        digest,
+        resource.byte_length(),
+        assets.myth_collision_range_config(),
+    )
+    .await
+    .map_err(|error| {
+        Error::Asset(AssetError::InvalidData(format!(
+            "could not authenticate Packed MCS package companion: {error}"
+        )))
+    })?;
+    let visual_entry = package
+        .resource(package.content().entry())
+        .expect("validated Package visual entry exists");
+    let expected_source_digest = if package.content().format().is_myth_gaussian_stream_loose() {
+        package_myth_collision_digest(visual_entry.sha256())?
+    } else {
+        package_myth_collision_digest(
+            package
+                .content()
+                .packed_index_digest()
+                .expect("validated packed MGS content has an index digest")
+                .value(),
+        )?
     };
-    std::future::ready(result)
+    if manager.index().metadata().source().index_digest() != expected_source_digest {
+        manager.retire();
+        return Err(Error::Asset(AssetError::InvalidData(
+            "Packed MCS source index digest does not match the Package visual".to_string(),
+        )));
+    }
+    Ok(GaussianPackageMythCollisionBinding {
+        manager,
+        resource_to_package: companion.resource_to_package(),
+    })
+}
+
+fn package_myth_collision_digest(encoded: &str) -> Result<MythCollisionDigest> {
+    let encoded = encoded.as_bytes();
+    if encoded.len() != 64 {
+        return Err(Error::Asset(AssetError::InvalidData(
+            "Packed MCS index digest is not a SHA-256 value".to_string(),
+        )));
+    }
+    let mut bytes = [0_u8; 32];
+    for (index, output) in bytes.iter_mut().enumerate() {
+        let high = lower_hex_nibble(encoded[index * 2]);
+        let low = lower_hex_nibble(encoded[index * 2 + 1]);
+        let (Some(high), Some(low)) = (high, low) else {
+            return Err(Error::Asset(AssetError::InvalidData(
+                "Packed MCS index digest is not lowercase hexadecimal".to_string(),
+            )));
+        };
+        *output = (high << 4) | low;
+    }
+    Ok(MythCollisionDigest::new(bytes))
+}
+
+const fn lower_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "3dgs-voxel")]
@@ -707,6 +853,9 @@ async fn load_package_voxel(
             .map_err(|error| Error::Asset(AssetError::TaskJoin(error.to_string())))?;
             #[cfg(target_arch = "wasm32")]
             crate::loaders::voxel::decode_voxel_collision(&metadata, &binary)
+        }
+        GaussianPackageCompanionFormat::MythCollisionStreamV01Packed => {
+            unreachable!("Packed MCS companions use the range-backed loader")
         }
     }
 }
@@ -1067,15 +1216,15 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[cfg(feature = "3dgs-voxel")]
+    use myth_gaussian::package::GaussianPackageCompanionFormat;
     use myth_gaussian::package::{
-        GaussianPackageCompanion, GaussianPackageCompanionFormat, GaussianPackageTransform,
+        GaussianPackageCompanion, GaussianPackageDigest, GaussianPackageTransform,
     };
     use myth_gaussian::package::{
         GaussianPackageContent, GaussianPackageLocalization, GaussianPackageLocalizedView,
         GaussianPackageMedia, GaussianPackageProjection, GaussianPackageResource,
         GaussianPackageView, GaussianPortableLocale,
     };
-    #[cfg(feature = "3dgs-voxel")]
     use myth_gaussian::stream::{
         GaussianRegion, GaussianRepresentation, GaussianRepresentationId, GaussianSharedTable,
         GaussianSharedTableId, GaussianSpatialIndex, GaussianStream,
@@ -1083,7 +1232,6 @@ mod tests {
         GaussianStreamPageId, GaussianStreamProfile, GaussianStreamResource,
         GaussianStreamResourceId, GaussianStreamSpan, GaussianStreamSpanId,
     };
-    #[cfg(feature = "3dgs-voxel")]
     use myth_resources::gaussian_splat::GaussianPackedV1Splat;
 
     use super::*;
@@ -1467,7 +1615,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "3dgs-voxel")]
     fn loose_mgs_package_parts(
         root: &std::path::Path,
     ) -> (GaussianPackageContent, Vec<GaussianPackageResource>) {
@@ -1573,6 +1720,190 @@ mod tests {
         )
         .unwrap();
         (content, resources)
+    }
+
+    fn collision_digest_hex(digest: MythCollisionDigest) -> String {
+        let mut encoded = String::with_capacity(64);
+        for byte in digest.bytes() {
+            write!(&mut encoded, "{byte:02x}").expect("writing hexadecimal cannot fail");
+        }
+        encoded
+    }
+
+    fn write_mcs_package(
+        root: &std::path::Path,
+        source_override: Option<MythCollisionDigest>,
+    ) -> (PathBuf, usize) {
+        let (content, mut resources) = loose_mgs_package_parts(root);
+        let visual_entry = resources
+            .iter()
+            .find(|resource| resource.id() == "visual.entry")
+            .unwrap();
+        let visual_digest = package_myth_collision_digest(visual_entry.sha256()).unwrap();
+        let source_digest = source_override.unwrap_or(visual_digest);
+        let (mcs, index_digest) =
+            crate::collision_stream::tests::packed_fixture_bytes_for_source(source_digest);
+        std::fs::write(root.join("collision.mcs"), &mcs).unwrap();
+        resources.push(
+            GaussianPackageResource::new(
+                "collision.main",
+                "collision.mcs",
+                mcs.len() as u64,
+                format!("{:x}", Sha256::digest(&mcs)),
+            )
+            .unwrap(),
+        );
+        let mut package = GaussianPackage::new(content, resources).unwrap();
+        package
+            .set_companions(vec![
+                GaussianPackageCompanion::myth_collision_stream_v01_packed(
+                    "collision.main",
+                    GaussianPackageDigest::sha256(collision_digest_hex(index_digest)).unwrap(),
+                    GaussianPackageTransform::new(
+                        [3.0, 4.0, 5.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [2.0, 2.0, 2.0],
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        let package_path = root.join("scene.myth-gaussian.json");
+        std::fs::write(&package_path, package.to_json_pretty().unwrap()).unwrap();
+        (package_path, mcs.len())
+    }
+
+    #[test]
+    fn package_mcs_bootstrap_is_bounded_and_final_owner_retires_external_clones() {
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-mcs-owned-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let (package_path, mcs_length) = write_mcs_package(&fixture.0, None);
+
+        let assets = AssetServer::new();
+        let loaded = crate::server::get_asset_runtime()
+            .block_on(
+                assets.load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+        assert!(loaded.collision().is_none());
+        let binding = loaded.myth_collision().unwrap();
+        assert_eq!(binding.resource_to_package().translation(), [3.0, 4.0, 5.0]);
+        assert_eq!(
+            binding.resource_to_package().rotation(),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(binding.resource_to_package().scale(), [2.0, 2.0, 2.0]);
+        assert_eq!(binding.manager().index().file_length(), mcs_length as u64);
+        let bootstrap = binding.stats();
+        assert_eq!(
+            bootstrap.range_requests, 0,
+            "authenticated Header/Metadata/Root bootstrap is not page demand I/O"
+        );
+        assert_eq!(bootstrap.transport_bytes, 0);
+        assert_eq!(bootstrap.resident_pages, 0);
+
+        let manager = binding.manager().clone();
+        let demand = manager
+            .demand(
+                myth_gaussian::collision::MythCollisionVoxelBounds::new([0, 0, 0], [128, 64, 64])
+                    .unwrap(),
+            )
+            .unwrap();
+        let snapshot = crate::server::get_asset_runtime()
+            .block_on(manager.resolve(&demand))
+            .unwrap();
+        let final_owner = loaded.clone();
+        loaded.release();
+        assert!(!manager.is_retired());
+        final_owner.release();
+        assert!(manager.is_retired());
+        assert!(
+            snapshot
+                .is_solid_at(glam::Vec3::new(-12.775, -3.175, -12.775))
+                .is_err()
+        );
+        assert_eq!(
+            demand.state(),
+            crate::collision_stream::MythCollisionRangeDemandState::Stale
+        );
+    }
+
+    #[test]
+    fn package_mcs_rejects_a_valid_collision_authored_from_another_visual() {
+        let root = std::env::temp_dir().join(format!(
+            "myth-gaussian-package-mcs-source-mismatch-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixture = FixtureDirectory(root);
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let (package_path, _) =
+            write_mcs_package(&fixture.0, Some(MythCollisionDigest::new([0x33; 32])));
+
+        let error = crate::server::get_asset_runtime()
+            .block_on(
+                AssetServer::new()
+                    .load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("source index digest does not match the Package visual")
+        );
+    }
+
+    #[test]
+    fn package_mcs_rejects_wrong_bootstrap_digest_and_declared_length() {
+        for case in ["digest", "length"] {
+            let root = std::env::temp_dir().join(format!(
+                "myth-gaussian-package-mcs-{case}-mismatch-{}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let fixture = FixtureDirectory(root);
+            std::fs::create_dir_all(&fixture.0).unwrap();
+            let (package_path, _) = write_mcs_package(&fixture.0, None);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&package_path).unwrap()).unwrap();
+            match case {
+                "digest" => {
+                    document["companions"][0]["packedIndexDigest"]["value"] = serde_json::json!(
+                        collision_digest_hex(MythCollisionDigest::new([0x44; 32]))
+                    );
+                }
+                "length" => {
+                    let resource = document["resources"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|resource| resource["id"] == "collision.main")
+                        .unwrap();
+                    let length = resource["byteLength"].as_u64().unwrap();
+                    resource["byteLength"] = serde_json::json!(length + 1);
+                }
+                _ => unreachable!(),
+            }
+            std::fs::write(&package_path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+
+            let error = crate::server::get_asset_runtime()
+                .block_on(
+                    AssetServer::new()
+                        .load_gaussian_package_async(package_path.to_string_lossy().into_owned()),
+                )
+                .expect_err("Package MCS trust-anchor mismatch must fail before publication");
+            let message = error.to_string();
+            assert!(
+                message.contains("could not authenticate Packed MCS package companion"),
+                "unexpected {case} error: {message}"
+            );
+        }
     }
 
     #[test]

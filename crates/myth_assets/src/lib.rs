@@ -54,6 +54,13 @@ pub use myth_resources::{
 };
 pub use server::{AssetLoadingProgress, AssetServer};
 
+#[cfg(feature = "3dgs")]
+pub use collision_stream::{
+    MythCollisionRangeConfig, MythCollisionRangeDemand, MythCollisionRangeDemandState,
+    MythCollisionRangeDemandToken, MythCollisionRangeError, MythCollisionRangeErrorCode,
+    MythCollisionRangeManager, MythCollisionRangeObservation, MythCollisionRangeSnapshot,
+    MythCollisionRangeStats,
+};
 pub use handle::{AssetTracker, StrongHandle, TrackedAsset, WeakHandle};
 pub use io::{
     AssetByteRange, AssetFullResponsePolicy, AssetRangeRead, AssetReadCancellation, AssetReader,
@@ -75,6 +82,7 @@ pub use myth_scene::{GeometryQuery, GeometrySnapshot};
 #[cfg(feature = "3dgs")]
 pub use package::{
     GaussianPackageAsset, GaussianPackageCollisionBinding, GaussianPackageMediaBinding,
+    GaussianPackageMythCollisionBinding,
 };
 pub use prefab::{Prefab, PrefabNode, PrefabSkeleton, SharedPrefab};
 pub use resolve::{ResolveGeometry, ResolveMaterial};

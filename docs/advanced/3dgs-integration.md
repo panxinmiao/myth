@@ -12,7 +12,7 @@ MGS authoring, format validation, and the normative format contract live in the 
 
 ## Enable Gaussian rendering
 
-The `3dgs` feature enables the core data model, PLY loading, and rendering path. Most applications can start with `3dgs-full`, which adds every supported Gaussian source adapter and voxel collision companions. General glTF/meshopt loading remains available independently through `gltf-meshopt`:
+The `3dgs` feature enables the core data model, PLY loading, rendering, MGS, and the experimental MCS schema/range/Package bootstrap. Most applications can start with `3dgs-full`, which adds every supported Gaussian source adapter and resident voxel collision companions. General glTF/meshopt loading remains available independently through `gltf-meshopt`:
 
 ```toml
 myth-engine = {
@@ -26,7 +26,7 @@ Applications that need a smaller dependency surface can select formats individua
 
 | Feature | Adds |
 | --- | --- |
-| `3dgs` | Gaussian scene components, PLY loading, MGS loading, and rendering |
+| `3dgs` | Gaussian scene components, PLY/MGS loading, rendering, and experimental MCS range/Package bootstrap |
 | `3dgs-full` | NPZ, SPZ, SOG, and voxel collision support |
 | `3dgs-npz` | NPZ source assets |
 | `3dgs-spz` | SPZ v4 source assets |
@@ -48,6 +48,7 @@ The file extension is only one part of the choice. Decide first whether the comp
 | Native MGS | `.mgs`, `.myth-gaussian-stream.json` | Selects Regions and Representations, fetches only required resources, and refines atomically | New Myth applications and large spatial scenes |
 | Gaussian Package | `.myth-gaussian.json` | Resolves an MGS visual together with an ordered scene guide, companions, provenance, and legal metadata | Deployable experiences rather than a visual alone |
 | Voxel companion | `.voxel.json` + `.voxel.bin`, `.voxel.zip` | Provides collision queries independently of visual streaming | First Person navigation and Point-and-Go |
+| Experimental MCS companion | `.mcs` in Package 0.16 | Authenticates a bounded index, then resolves pinned collision Pages on demand | Coverage-driven collision prototypes; not automatic Walk yet |
 
 MGS is the native choice for new streaming pipelines. Streamed SOG remains a supported compatibility path and enters the same GPU residency, preprocess, sort, and composite stages after its chunks have been decoded.
 
@@ -55,8 +56,10 @@ The current MGS contract is pre-release and current-schema-only. The runtime int
 
 ## Portable Package scene guides
 
-Gaussian Package `0.15` keeps MGS content at `0.11` and defines one strict,
-portable scene-guide contract. Every Package requires `defaultLocale` and a
+Gaussian Package `0.16` keeps MGS content at `0.11` and defines one strict,
+portable scene-guide contract. Package `0.15` remains readable only for its
+original PlayCanvas collision companion contract; new documents emit `0.16`.
+Every Package requires `defaultLocale` and a
 `localizations` array. Authored locale tags use `myth.portable-locale-v1`: at
 most 35 ASCII bytes, a canonical lower-case language, optional Title-Case
 script, optional upper-case or numeric region, and bounded lower-case variants.
@@ -108,6 +111,17 @@ state plus opaque Package recipe/build digests, so localized Guide data and the
 Package identity-domain change do not alter their shape. Active Views retain
 their thumbnail references, while a newly captured View cannot inherit a
 thumbnail because a camera capture is not a media upload.
+
+Package 0.16 can bind one Packed MCS 0.1 collision companion to an MGS visual.
+Its companion-level `packedIndexDigest` authenticates exactly Header +
+Metadata + Root, while the catalog `byteLength` constrains the complete file.
+The authenticated MCS source digest must match the Package visual's trusted MGS
+root. The runtime preserves the authored `resourceToPackage` directly; the
+legacy PlayCanvas 180-degree Y adapter is not applied. Loading such a Package
+publishes only an authenticated collision bootstrap. Applications must still
+create and resolve a complete regional demand before obtaining a synchronous
+snapshot, and the current Walk controller does not yet plan those regions or
+perform format-independent streamed spawn.
 
 ## Minimal loading example
 

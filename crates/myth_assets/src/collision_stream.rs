@@ -1,9 +1,10 @@
 //! Authenticated range streaming for Myth Collision Stream (MCS) 0.1.
 //!
 //! This module deliberately stops at a file/range-backed CPU working set.
-//! Package binding, background scheduling, HTTP full-response fallback and
-//! renderer/Walk ownership are later integration milestones. Synchronous
-//! observation never performs I/O: callers must explicitly await
+//! Package-owned bootstrap is implemented; a global source registry,
+//! background scheduling, HTTP full-response fallback, and renderer/Walk
+//! ownership are later integration milestones. Synchronous observation never
+//! performs I/O: callers must explicitly await
 //! [`MythCollisionRangeManager::resolve`] before a query snapshot is ready.
 
 use std::collections::BTreeMap;
@@ -102,7 +103,7 @@ impl Default for MythCollisionRangeConfig {
 }
 
 impl MythCollisionRangeConfig {
-    fn validate(self) -> Result<Self, MythCollisionRangeError> {
+    pub(crate) fn validate(self) -> Result<Self, MythCollisionRangeError> {
         if self.max_live_demands == 0
             || self.max_resident_directory_shards == 0
             || self.max_resident_directory_bytes == 0
@@ -2033,7 +2034,8 @@ struct TestRetireEnterHook {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
+    use std::fmt::Write as _;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -2116,7 +2118,7 @@ mod tests {
         Sha256::digest(bytes).into()
     }
 
-    fn metadata_bytes() -> Vec<u8> {
+    fn metadata_bytes(source_digest: &str) -> Vec<u8> {
         format!(
             concat!(
                 "{{\"kind\":\"myth.collision-stream\",",
@@ -2134,7 +2136,7 @@ mod tests {
                 "\"all-regions-finest-plus-always-resident-v1\"}},",
                 "\"recipeSha256\":\"{}\"}}\n"
             ),
-            SOURCE_DIGEST, RECIPE_DIGEST
+            source_digest, RECIPE_DIGEST
         )
         .into_bytes()
     }
@@ -2159,7 +2161,11 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        let metadata = metadata_bytes();
+        fixture_with_source_digest(SOURCE_DIGEST)
+    }
+
+    fn fixture_with_source_digest(source_digest: &str) -> Fixture {
+        let metadata = metadata_bytes(source_digest);
         let root_offset =
             align_up(MYTH_COLLISION_PACKED_HEADER_BYTES as u64 + metadata.len() as u64);
         let root_length = MYTH_COLLISION_PACKED_ROOT_RECORD_BYTES as u64;
@@ -2242,6 +2248,19 @@ mod tests {
             directory_offset: directory_offset as usize,
             page_offsets: [first_page_offset as usize, second_page_offset as usize],
         }
+    }
+
+    /// Canonical fixture whose authenticated MGS source binding is selected
+    /// by a Package test rather than by the range-manager fixture constant.
+    pub(crate) fn packed_fixture_bytes_for_source(
+        source_digest: MythCollisionDigest,
+    ) -> (Vec<u8>, MythCollisionDigest) {
+        let mut encoded = String::with_capacity(64);
+        for byte in source_digest.bytes() {
+            write!(&mut encoded, "{byte:02x}").expect("writing hexadecimal to String cannot fail");
+        }
+        let fixture = fixture_with_source_digest(&encoded);
+        (fixture.bytes, fixture.index_digest)
     }
 
     async fn open_fixture(

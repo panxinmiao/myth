@@ -12,7 +12,7 @@ MGS 制作、格式验证与规范性格式契约由独立的 [Myth Gaussian 文
 
 ## 启用 Gaussian 渲染
 
-`3dgs` feature 启用核心数据模型、PLY 加载和渲染路径。多数应用可以从 `3dgs-full` 开始，它还包含全部受支持的 Gaussian 源格式 adapter 与 voxel 碰撞 companion。通用 glTF/meshopt 加载仍可通过独立的 `gltf-meshopt` feature 启用：
+`3dgs` feature 启用核心数据模型、PLY 加载、渲染、MGS，以及实验性 MCS Schema/range/Package bootstrap。多数应用可以从 `3dgs-full` 开始，它还包含全部受支持的 Gaussian 源格式 adapter 与 resident voxel 碰撞 companion。通用 glTF/meshopt 加载仍可通过独立的 `gltf-meshopt` feature 启用：
 
 ```toml
 myth-engine = {
@@ -26,7 +26,7 @@ myth-engine = {
 
 | Feature | 增加的能力 |
 | --- | --- |
-| `3dgs` | Gaussian 场景组件、PLY/MGS 加载与渲染 |
+| `3dgs` | Gaussian 场景组件、PLY/MGS 加载、渲染与实验性 MCS range/Package bootstrap |
 | `3dgs-full` | NPZ、SPZ、SOG 与 voxel 碰撞支持 |
 | `3dgs-npz` | NPZ 源资产 |
 | `3dgs-spz` | SPZ v4 源资产 |
@@ -48,6 +48,7 @@ myth-engine = {
 | 原生 MGS | `.mgs`、`.myth-gaussian-stream.json` | 选择 Region 与 Representation，只获取需要的资源并原子细化 | 新的 Myth 应用与大型空间场景 |
 | Gaussian Package | `.myth-gaussian.json` | 将 MGS 画面与有序场景导览、companion、provenance 和法律元数据一同解析 | 可部署的完整体验，而不只是视觉资产 |
 | Voxel companion | `.voxel.json` + `.voxel.bin`、`.voxel.zip` | 独立于视觉流式过程提供碰撞查询 | First Person 与 Point-and-Go |
+| 实验性 MCS companion | Package 0.16 中的 `.mcs` | 认证有界 index，再按需解析并 pin 碰撞 Page | coverage-driven 碰撞原型；尚未自动接入 Walk |
 
 对于新的流式发布管线，MGS 是原生选择。Streamed SOG 继续作为兼容路径；chunk 解码后，它与 MGS 共用 GPU residency、preprocess、排序和合成阶段。
 
@@ -55,8 +56,9 @@ myth-engine = {
 
 ## 可移植的 Package 场景导览
 
-Gaussian Package `0.15` 继续使用 MGS `0.11`，并定义一套严格、可移植的场景导览契约。
-每个 Package 都必须声明 `defaultLocale` 与 `localizations` 数组。创作内容的 locale tag
+Gaussian Package `0.16` 继续使用 MGS `0.11`，并定义一套严格、可移植的场景导览契约。
+Package `0.15` 只为原有 PlayCanvas collision companion contract 保留读取兼容；新文档
+均发出 `0.16`。每个 Package 都必须声明 `defaultLocale` 与 `localizations` 数组。创作内容的 locale tag
 采用 `myth.portable-locale-v1`：最长 35 个 ASCII 字节，由 canonical 小写 language、
 可选 Title-Case script、可选大写或数字 region，以及有界的小写 variant 构成。
 extension、private-use、alias、重复 variant、非 canonical 大小写和下划线都会被拒绝。
@@ -95,6 +97,14 @@ SHA-256，但不会读取图片字节，因此 Shell 可以只延迟加载当前
 携带 active View 状态以及不透明的 Package recipe/build digest，因此本地化 Guide 数据
 与 Package identity domain 变化都不会改变其 wire shape。active View 保留 thumbnail
 引用；新捕获的 View 不得继承 thumbnail，因为相机捕获并不等于上传了 media。
+
+Package 0.16 可以把一个 Packed MCS 0.1 collision companion 绑定到 MGS visual。
+companion-level `packedIndexDigest` 只认证 Header + Metadata + Root，catalog
+`byteLength` 则约束完整文件；authenticated MCS source digest 必须匹配 Package visual 的
+trusted MGS root。Runtime 直接保留 authored `resourceToPackage`，不应用 legacy
+PlayCanvas 绕 Y 轴 180 度 adapter。加载这类 Package 只会发布 authenticated collision
+bootstrap；应用仍需创建并 resolve 完整 region demand，才能获得同步 snapshot。当前 Walk
+controller 还不会规划这些 region，也没有格式无关 streamed spawn。
 
 ## 最小加载示例
 

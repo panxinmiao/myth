@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
 
 #[cfg(feature = "3dgs")]
+use crate::collision_stream::{MythCollisionRangeConfig, MythCollisionRangeError};
+#[cfg(feature = "3dgs")]
 use crate::gaussian_policy::{
     GaussianStreamingResourcePolicy, GaussianStreamingResourcePolicyError,
 };
@@ -252,6 +254,8 @@ pub struct AssetServer {
     gaussian_streams: Arc<GaussianStreamManager>,
     #[cfg(feature = "3dgs")]
     myth_gaussian_streams: Arc<MythGaussianStreamManager>,
+    #[cfg(feature = "3dgs")]
+    myth_collision_range_config: Arc<RwLock<MythCollisionRangeConfig>>,
 
     pub sss_registry: Arc<RwLock<SssRegistry>>,
 
@@ -420,6 +424,8 @@ impl AssetServer {
             gaussian_streams: Arc::new(GaussianStreamManager::new()),
             #[cfg(feature = "3dgs")]
             myth_gaussian_streams: Arc::new(MythGaussianStreamManager::default()),
+            #[cfg(feature = "3dgs")]
+            myth_collision_range_config: Arc::new(RwLock::new(MythCollisionRangeConfig::default())),
 
             sss_registry: Arc::new(RwLock::new(SssRegistry::new())),
 
@@ -465,6 +471,30 @@ impl AssetServer {
     #[must_use]
     pub fn loading_progress(&self) -> AssetLoadingProgress {
         self.loading.stats.snapshot()
+    }
+
+    /// Returns the limits captured by subsequently opened MCS sources.
+    ///
+    /// Existing managers retain the exact configuration with which their
+    /// authenticated bootstrap was admitted.
+    #[cfg(feature = "3dgs")]
+    #[must_use]
+    pub fn myth_collision_range_config(&self) -> MythCollisionRangeConfig {
+        *self.myth_collision_range_config.read()
+    }
+
+    /// Replaces the limits captured by subsequently opened MCS sources.
+    ///
+    /// Validation is transactional; an invalid value leaves the previous
+    /// policy unchanged. Existing managers are not silently re-budgeted.
+    #[cfg(feature = "3dgs")]
+    pub fn set_myth_collision_range_config(
+        &self,
+        config: MythCollisionRangeConfig,
+    ) -> std::result::Result<(), MythCollisionRangeError> {
+        let config = config.validate()?;
+        *self.myth_collision_range_config.write() = config;
+        Ok(())
     }
 
     fn expected_image_byte_len(

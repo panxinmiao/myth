@@ -23,9 +23,15 @@ pub const GAUSSIAN_PACKAGE_KIND: &str = "myth.gaussian-package";
 /// Exact experimental Package schema accepted and emitted by this crate.
 ///
 /// Package compatibility is current-only before the format is frozen. Schema
-/// `0.14` and every other earlier generation must be repackaged rather than
-/// routed through a runtime compatibility reader.
-pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.15";
+/// Package `0.15` remains readable for its legacy companion contract. Schema
+/// `0.14` and every earlier generation must be repackaged rather than routed
+/// through a runtime compatibility reader.
+pub const GAUSSIAN_PACKAGE_SCHEMA_VERSION: &str = "0.16";
+/// Previous Package schema retained as a read-compatible legacy generation.
+///
+/// Schema `0.15` remains valid only with its original PlayCanvas collision
+/// companion formats. New documents and every MCS companion require `0.16`.
+pub const GAUSSIAN_PACKAGE_LEGACY_SCHEMA_VERSION: &str = "0.15";
 /// Recommended suffix while the package schema remains experimental.
 pub const GAUSSIAN_PACKAGE_FILE_SUFFIX: &str = ".myth-gaussian.json";
 /// Identifies the runtime-to-authoring camera-view handoff document.
@@ -828,7 +834,7 @@ impl GaussianPackageCompanionKind {
     }
 }
 
-/// Closed set of physical companion formats understood by schema `0.15`.
+/// Closed set of physical companion formats understood by schema `0.16`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaussianPackageCompanionFormat {
     /// PlayCanvas voxel 1.1 JSON descriptor with a sibling binary resource.
@@ -837,6 +843,9 @@ pub enum GaussianPackageCompanionFormat {
     /// Self-contained PlayCanvas voxel 1.1 ZIP archive.
     #[serde(rename = "playcanvas-voxel-zip")]
     PlayCanvasVoxelZip,
+    /// Range-addressable Myth Collision Stream Packed 0.1 resource.
+    #[serde(rename = "myth-collision-stream-v0.1-packed")]
+    MythCollisionStreamV01Packed,
 }
 
 impl GaussianPackageCompanionFormat {
@@ -846,6 +855,7 @@ impl GaussianPackageCompanionFormat {
         match self {
             Self::PlayCanvasVoxelJson => "playcanvas-voxel-json",
             Self::PlayCanvasVoxelZip => "playcanvas-voxel-zip",
+            Self::MythCollisionStreamV01Packed => "myth-collision-stream-v0.1-packed",
         }
     }
 
@@ -854,6 +864,7 @@ impl GaussianPackageCompanionFormat {
         match self {
             Self::PlayCanvasVoxelJson => filename.to_ascii_lowercase().ends_with(".voxel.json"),
             Self::PlayCanvasVoxelZip => filename.to_ascii_lowercase().ends_with(".voxel.zip"),
+            Self::MythCollisionStreamV01Packed => filename.to_ascii_lowercase().ends_with(".mcs"),
         }
     }
 }
@@ -869,6 +880,8 @@ pub struct GaussianPackageCompanion {
     format: GaussianPackageCompanionFormat,
     resource: String,
     resource_to_package: GaussianPackageTransform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packed_index_digest: Option<GaussianPackageDigest>,
 }
 
 impl GaussianPackageCompanion {
@@ -884,6 +897,7 @@ impl GaussianPackageCompanion {
             format,
             resource: resource.into(),
             resource_to_package,
+            packed_index_digest: None,
         };
         value.validate("/companions/0")?;
         Ok(value)
@@ -901,6 +915,28 @@ impl GaussianPackageCompanion {
             resource,
             resource_to_package,
         )
+    }
+
+    /// Creates a Packed MCS 0.1 collision companion.
+    ///
+    /// `index_digest` authenticates exactly the Header + Metadata + Root
+    /// Index bootstrap. Every Directory Shard and Page is then authenticated
+    /// through that closure, allowing the runtime to publish a bounded index
+    /// without downloading the complete companion.
+    pub fn myth_collision_stream_v01_packed(
+        resource: impl Into<String>,
+        packed_index_digest: GaussianPackageDigest,
+        resource_to_package: GaussianPackageTransform,
+    ) -> Result<Self, GaussianPackageError> {
+        let value = Self {
+            kind: GaussianPackageCompanionKind::Collision,
+            format: GaussianPackageCompanionFormat::MythCollisionStreamV01Packed,
+            resource: resource.into(),
+            resource_to_package,
+            packed_index_digest: Some(packed_index_digest),
+        };
+        value.validate("/companions/0")?;
+        Ok(value)
     }
 
     #[must_use]
@@ -923,6 +959,13 @@ impl GaussianPackageCompanion {
         self.resource_to_package
     }
 
+    /// Trusted bootstrap digest required by formats with independently
+    /// authenticated range closures.
+    #[must_use]
+    pub const fn packed_index_digest(&self) -> Option<&GaussianPackageDigest> {
+        self.packed_index_digest.as_ref()
+    }
+
     fn validate(&self, pointer: &str) -> Result<(), GaussianPackageError> {
         validate_id(&self.resource, &format!("{pointer}/resource"))?;
         let compatible = matches!(
@@ -931,6 +974,7 @@ impl GaussianPackageCompanion {
                 GaussianPackageCompanionKind::Collision,
                 GaussianPackageCompanionFormat::PlayCanvasVoxelJson
                     | GaussianPackageCompanionFormat::PlayCanvasVoxelZip
+                    | GaussianPackageCompanionFormat::MythCollisionStreamV01Packed
             )
         );
         if !compatible {
@@ -943,6 +987,24 @@ impl GaussianPackageCompanion {
                     self.kind.as_str()
                 ),
             ));
+        }
+        match (self.format, self.packed_index_digest.as_ref()) {
+            (GaussianPackageCompanionFormat::MythCollisionStreamV01Packed, Some(digest)) => {
+                digest.validate(&format!("{pointer}/packedIndexDigest"))?;
+            }
+            (GaussianPackageCompanionFormat::MythCollisionStreamV01Packed, None) => {
+                return invalid(
+                    &format!("{pointer}/packedIndexDigest"),
+                    "Packed MCS companions require an authenticated bootstrap index digest",
+                );
+            }
+            (_, Some(_)) => {
+                return invalid(
+                    &format!("{pointer}/packedIndexDigest"),
+                    "packedIndexDigest is defined only for Packed MCS companions",
+                );
+            }
+            (_, None) => {}
         }
         self.resource_to_package
             .validate(&format!("{pointer}/resourceToPackage"))
@@ -2892,13 +2954,31 @@ impl GaussianPackage {
                 ),
             ));
         }
-        if self.schema_version != GAUSSIAN_PACKAGE_SCHEMA_VERSION {
+        if !matches!(
+            self.schema_version.as_str(),
+            GAUSSIAN_PACKAGE_SCHEMA_VERSION | GAUSSIAN_PACKAGE_LEGACY_SCHEMA_VERSION
+        ) {
             return Err(GaussianPackageError::new(
                 GaussianPackageErrorCode::UnsupportedVersion,
                 "/schemaVersion",
                 format!(
-                    "unsupported schema version '{}'; expected '{}'",
-                    self.schema_version, GAUSSIAN_PACKAGE_SCHEMA_VERSION
+                    "unsupported schema version '{}'; expected '{}' or legacy '{}'",
+                    self.schema_version,
+                    GAUSSIAN_PACKAGE_SCHEMA_VERSION,
+                    GAUSSIAN_PACKAGE_LEGACY_SCHEMA_VERSION
+                ),
+            ));
+        }
+        if self.schema_version == GAUSSIAN_PACKAGE_LEGACY_SCHEMA_VERSION
+            && self.companions.iter().any(|companion| {
+                companion.format == GaussianPackageCompanionFormat::MythCollisionStreamV01Packed
+            })
+        {
+            return Err(GaussianPackageError::new(
+                GaussianPackageErrorCode::UnsupportedVersion,
+                "/schemaVersion",
+                format!(
+                    "Packed MCS companions require Package schema {GAUSSIAN_PACKAGE_SCHEMA_VERSION}"
                 ),
             ));
         }
@@ -2983,6 +3063,15 @@ impl GaussianPackage {
         for (index, companion) in self.companions.iter().enumerate() {
             let pointer = format!("/companions/{index}");
             companion.validate(&pointer)?;
+            if companion.format == GaussianPackageCompanionFormat::MythCollisionStreamV01Packed
+                && !self.content.format.is_myth_gaussian_stream()
+            {
+                return Err(GaussianPackageError::new(
+                    GaussianPackageErrorCode::FormatMismatch,
+                    format!("{pointer}/format"),
+                    "Packed MCS must be bound to a Myth Gaussian Stream visual whose authenticated index is named by the collision metadata",
+                ));
+            }
             if !companion_kinds.insert(companion.kind) {
                 return Err(GaussianPackageError::new(
                     GaussianPackageErrorCode::DuplicateId,
@@ -3854,16 +3943,22 @@ pub fn parse_gaussian_package(bytes: &[u8]) -> Result<GaussianPackage, GaussianP
             ),
         ));
     }
-    if header.schema_version != GAUSSIAN_PACKAGE_SCHEMA_VERSION {
+    if !matches!(
+        header.schema_version.as_str(),
+        GAUSSIAN_PACKAGE_SCHEMA_VERSION | GAUSSIAN_PACKAGE_LEGACY_SCHEMA_VERSION
+    ) {
         return Err(GaussianPackageError::new(
             GaussianPackageErrorCode::UnsupportedVersion,
             "/schemaVersion",
             format!(
-                "unsupported schema version '{}'; expected '{}'",
-                header.schema_version, GAUSSIAN_PACKAGE_SCHEMA_VERSION
+                "unsupported schema version '{}'; expected '{}' or legacy '{}'",
+                header.schema_version,
+                GAUSSIAN_PACKAGE_SCHEMA_VERSION,
+                GAUSSIAN_PACKAGE_LEGACY_SCHEMA_VERSION
             ),
         ));
     }
+    reject_invalid_companion_field_presence(bytes, &header.schema_version)?;
     let raw: RawGaussianPackage =
         serde_json::from_slice(bytes).map_err(|error| json_error(&error))?;
     let mut package = GaussianPackage {
@@ -3885,6 +3980,37 @@ pub fn parse_gaussian_package(bytes: &[u8]) -> Result<GaussianPackage, GaussianP
     };
     package.validate_and_canonicalize()?;
     Ok(package)
+}
+
+fn reject_invalid_companion_field_presence(
+    bytes: &[u8],
+    schema_version: &str,
+) -> Result<(), GaussianPackageError> {
+    let document: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| json_error(&error))?;
+    let companions = document
+        .get("companions")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten();
+    for (index, companion) in companions.enumerate() {
+        let Some(companion) = companion.as_object() else {
+            continue;
+        };
+        if companion.contains_key("packedIndexDigest")
+            && (schema_version == GAUSSIAN_PACKAGE_LEGACY_SCHEMA_VERSION
+                || companion.get("format").and_then(serde_json::Value::as_str)
+                    != Some("myth-collision-stream-v0.1-packed"))
+        {
+            let message = if schema_version == GAUSSIAN_PACKAGE_LEGACY_SCHEMA_VERSION {
+                "packedIndexDigest is not defined by legacy Package schema 0.15"
+            } else {
+                "packedIndexDigest is defined only for Packed MCS companions"
+            };
+            return invalid(format!("/companions/{index}/packedIndexDigest"), message);
+        }
+    }
+    Ok(())
 }
 
 struct UniqueJson;
@@ -4846,7 +4972,7 @@ mod tests {
     }
 
     #[test]
-    fn default_package_is_byte_stable_schema_v015_and_reopens_canonically() {
+    fn default_package_is_byte_stable_schema_v016_and_reopens_canonically() {
         let content = GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap();
         let package = GaussianPackage::new(
             content,
@@ -4858,7 +4984,7 @@ mod tests {
             concat!(
                 "{{\n",
                 "  \"kind\": \"myth.gaussian-package\",\n",
-                "  \"schemaVersion\": \"0.15\",\n",
+                "  \"schemaVersion\": \"0.16\",\n",
                 "  \"resources\": [\n",
                 "    {{\n",
                 "      \"id\": \"visual\",\n",
@@ -4895,11 +5021,11 @@ mod tests {
                     .unwrap_err()
                     .code(),
                 GaussianPackageErrorCode::InvalidJson,
-                "{required} must be required in Package 0.15"
+                "{required} must be required in Package 0.16"
             );
         }
 
-        let retired = canonical.replace(r#""schemaVersion": "0.15""#, r#""schemaVersion": "0.14""#);
+        let retired = canonical.replace(r#""schemaVersion": "0.16""#, r#""schemaVersion": "0.14""#);
         let error = parse_gaussian_package(retired.as_bytes()).unwrap_err();
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
@@ -4989,10 +5115,10 @@ mod tests {
 
         assert_eq!(first, second);
         assert!(first.ends_with('\n'));
-        assert!(first.contains(r#""schemaVersion": "0.15""#));
-        let retired = first.replace(r#""schemaVersion": "0.15""#, r#""schemaVersion": "0.14""#);
-        let error = parse_gaussian_package(retired.as_bytes())
-            .expect_err("only Package schema 0.15 is supported");
+        assert!(first.contains(r#""schemaVersion": "0.16""#));
+        let retired = first.replace(r#""schemaVersion": "0.16""#, r#""schemaVersion": "0.14""#);
+        let error =
+            parse_gaussian_package(retired.as_bytes()).expect_err("Package schema 0.14 is retired");
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
         assert_eq!(parsed.resources()[0].id(), "legal.attribution");
@@ -5122,7 +5248,7 @@ mod tests {
                     .unwrap_err()
                     .code(),
                 GaussianPackageErrorCode::InvalidJson,
-                "{required} must remain required in Package 0.15"
+                "{required} must remain required in Package 0.16"
             );
         }
 
@@ -5288,7 +5414,7 @@ mod tests {
             );
         }
 
-        let retired = canonical.replace(r#""schemaVersion": "0.15""#, r#""schemaVersion": "0.14""#);
+        let retired = canonical.replace(r#""schemaVersion": "0.16""#, r#""schemaVersion": "0.14""#);
         let error = parse_gaussian_package(retired.as_bytes()).unwrap_err();
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
@@ -5681,7 +5807,7 @@ mod tests {
         )
         .unwrap();
         let current = package.to_json_pretty().unwrap();
-        assert!(current.contains(r#""schemaVersion": "0.15""#));
+        assert!(current.contains(r#""schemaVersion": "0.16""#));
         let legacy_field = current.replace(
             r#""spzFrame": "rub""#,
             r#""spzUntaggedSourceFrame": "official-rub""#,
@@ -5872,7 +5998,7 @@ mod tests {
 
     #[test]
     fn provenance_keys_are_current_role_typed_and_profiles_are_current_only() {
-        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.15");
+        assert_eq!(GAUSSIAN_PACKAGE_SCHEMA_VERSION, "0.16");
         assert_eq!(
             GAUSSIAN_PACKAGE_BUILD_KEY_PROFILE,
             "myth.gaussian-package-build-identity.v0.7"
@@ -6150,6 +6276,195 @@ mod tests {
         invalid_legacy["schemaVersion"] = serde_json::json!("0.8");
         let error = parse_gaussian_package(serde_json::to_vec(&invalid_legacy).unwrap().as_slice())
             .expect_err("pre-1.0 Package schemas are unsupported");
+        assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
+        assert_eq!(error.pointer(), "/schemaVersion");
+    }
+
+    #[test]
+    fn package_v016_mcs_companion_is_canonical_and_strictly_bound_to_mgs() {
+        let transform =
+            GaussianPackageTransform::new([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], [2.0, 2.0, 2.0])
+                .unwrap();
+        let companion = GaussianPackageCompanion::myth_collision_stream_v01_packed(
+            "nav.collision",
+            GaussianPackageDigest::sha256(digest('c')).unwrap(),
+            transform,
+        )
+        .unwrap();
+        let mut package = GaussianPackage::new(
+            GaussianPackageContent::new(
+                "visual",
+                GaussianContentFormat::MythGaussianStreamV011Loose,
+            )
+            .unwrap(),
+            vec![
+                GaussianPackageResource::new(
+                    "visual",
+                    "scene.myth-gaussian-stream.json",
+                    64,
+                    digest('a'),
+                )
+                .unwrap(),
+                GaussianPackageResource::new(
+                    "nav.collision",
+                    "collision/scene.mcs",
+                    4_096,
+                    digest('b'),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        package.set_companions(vec![companion.clone()]).unwrap();
+
+        let canonical = package.to_json_pretty().unwrap();
+        assert!(canonical.contains(r#""schemaVersion": "0.16""#));
+        assert!(canonical.contains(r#""format": "myth-collision-stream-v0.1-packed""#));
+        let reparsed = parse_gaussian_package(canonical.as_bytes()).unwrap();
+        let reparsed_companion = &reparsed.companions()[0];
+        assert_eq!(reparsed_companion.resource_to_package(), transform);
+        assert_eq!(
+            reparsed_companion
+                .packed_index_digest()
+                .expect("MCS bootstrap digest")
+                .value(),
+            digest('c')
+        );
+        assert_eq!(reparsed.to_json_pretty().unwrap(), canonical);
+
+        let mut missing_digest: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        missing_digest["companions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("packedIndexDigest");
+        let error = parse_gaussian_package(&serde_json::to_vec(&missing_digest).unwrap())
+            .expect_err("MCS must carry an authenticated bootstrap digest");
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/companions/0/packedIndexDigest");
+
+        let mut malformed_digest: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        malformed_digest["companions"][0]["packedIndexDigest"]["value"] = serde_json::json!("ABC");
+        let error = parse_gaussian_package(&serde_json::to_vec(&malformed_digest).unwrap())
+            .expect_err("MCS digest must be canonical lowercase SHA-256");
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/companions/0/packedIndexDigest/value");
+
+        let mut wrong_suffix: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        wrong_suffix["resources"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|resource| resource["id"] == "nav.collision")
+            .unwrap()["uri"] = serde_json::json!("collision/scene.bin");
+        let error = parse_gaussian_package(&serde_json::to_vec(&wrong_suffix).unwrap())
+            .expect_err("MCS companion resources must use the .mcs suffix");
+        assert_eq!(error.code(), GaussianPackageErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/companions/0/format");
+
+        let mut legacy_format_with_digest: serde_json::Value =
+            serde_json::from_str(&canonical).unwrap();
+        legacy_format_with_digest["companions"][0]["format"] =
+            serde_json::json!("playcanvas-voxel-zip");
+        legacy_format_with_digest["resources"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|resource| resource["id"] == "nav.collision")
+            .unwrap()["uri"] = serde_json::json!("collision/scene.voxel.zip");
+        let error =
+            parse_gaussian_package(&serde_json::to_vec(&legacy_format_with_digest).unwrap())
+                .expect_err("legacy collision formats cannot claim an MCS bootstrap digest");
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/companions/0/packedIndexDigest");
+
+        let mut legacy_format_with_null_digest = legacy_format_with_digest.clone();
+        legacy_format_with_null_digest["companions"][0]["packedIndexDigest"] =
+            serde_json::Value::Null;
+        let error =
+            parse_gaussian_package(&serde_json::to_vec(&legacy_format_with_null_digest).unwrap())
+                .expect_err("schema 0.16 must reject an explicit null field on legacy companions");
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/companions/0/packedIndexDigest");
+
+        let mut non_mgs = GaussianPackage::new(
+            GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap(),
+            vec![
+                GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+                GaussianPackageResource::new(
+                    "nav.collision",
+                    "collision/scene.mcs",
+                    4_096,
+                    digest('b'),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let error = non_mgs
+            .set_companions(vec![companion])
+            .expect_err("MCS source identity must be anchored to an MGS visual");
+        assert_eq!(error.code(), GaussianPackageErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/companions/0/format");
+        assert!(non_mgs.companions().is_empty());
+    }
+
+    #[test]
+    fn package_v015_legacy_collision_remains_readable_but_rejects_v016_fields() {
+        let mut package = GaussianPackage::new(
+            GaussianPackageContent::new("visual", GaussianContentFormat::Ply).unwrap(),
+            vec![
+                GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
+                GaussianPackageResource::new(
+                    "nav.collision",
+                    "collision/scene.voxel.zip",
+                    2,
+                    digest('b'),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        package
+            .set_companions(vec![
+                GaussianPackageCompanion::collision(
+                    "nav.collision",
+                    GaussianPackageCompanionFormat::PlayCanvasVoxelZip,
+                    GaussianPackageTransform::default(),
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        let legacy = package
+            .to_json_pretty()
+            .unwrap()
+            .replace(r#""schemaVersion": "0.16""#, r#""schemaVersion": "0.15""#);
+        let reparsed = parse_gaussian_package(legacy.as_bytes()).unwrap();
+        assert_eq!(
+            reparsed.schema_version(),
+            GAUSSIAN_PACKAGE_LEGACY_SCHEMA_VERSION
+        );
+        assert_eq!(reparsed.to_json_pretty().unwrap(), legacy);
+
+        let mut explicit_null: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+        explicit_null["companions"][0]["packedIndexDigest"] = serde_json::Value::Null;
+        let error = parse_gaussian_package(&serde_json::to_vec(&explicit_null).unwrap())
+            .expect_err("schema 0.15 must reject even a null schema 0.16 field");
+        assert_eq!(error.code(), GaussianPackageErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/companions/0/packedIndexDigest");
+
+        let mut legacy_mcs_without_digest: serde_json::Value =
+            serde_json::from_str(&legacy).unwrap();
+        legacy_mcs_without_digest["companions"][0]["format"] =
+            serde_json::json!("myth-collision-stream-v0.1-packed");
+        legacy_mcs_without_digest["resources"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|resource| resource["id"] == "nav.collision")
+            .unwrap()["uri"] = serde_json::json!("collision/scene.mcs");
+        let error =
+            parse_gaussian_package(&serde_json::to_vec(&legacy_mcs_without_digest).unwrap())
+                .expect_err("MCS is not part of legacy Package schema 0.15");
         assert_eq!(error.code(), GaussianPackageErrorCode::UnsupportedVersion);
         assert_eq!(error.pointer(), "/schemaVersion");
     }

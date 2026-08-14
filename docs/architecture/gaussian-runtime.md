@@ -29,7 +29,7 @@ flowchart TB
     J["PersistentRenderWorld<br/>handle · visibility · transform"] --> I
     I --> K["GPU preprocess"]
     K --> L["per-view workset<br/>global sort + indirect draw"]
-    M["Legacy PlayCanvas voxel<br/>planned MCS collision"] --> N["CollisionQuery · WalkControls"]
+    M["Legacy PlayCanvas voxel<br/>experimental MCS range snapshots"] --> N["CharacterCollisionQuery<br/>Walk coverage integration pending"]
 ```
 
 ## 2. Assets and Runtime Pages
@@ -163,8 +163,8 @@ Walk collision is not another Gaussian page encoding. The implemented path
 loads a complete PlayCanvas/SplatTransform voxel 1.1 companion as an independent
 `VoxelCollisionAsset`, retains its compressed sparse voxel octree, and consumes
 it through `CollisionQuery`, `CharacterCollisionQuery`, and `WalkControls`.
-This resident legacy path remains the only collision format currently supported
-by the Engine.
+This resident legacy path remains the only collision format currently wired to
+automatic Walk coverage and spawn.
 
 PlayCanvas voxel data is expressed in the PlayCanvas render frame. Applications
 compose `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()`;
@@ -174,19 +174,23 @@ decoded source basis. Character collision currently accepts only uniform scale,
 no shear, and transforms that preserve the vertical axis, maintaining
 sphere/capsule query semantics.
 
-The planned, pre-release Myth Collision Stream (MCS) extends this independent
-boundary rather than the Gaussian page model. Its target runtime uses an
-asynchronous AssetServer-owned I/O/cache manager and cloneable RAII region
-demands. A ready demand pins a complete spatial page closure; queries remain
-synchronous and operate only on immutable, fully covered snapshots. `Pending`
-is explicitly unavailable coverage, never empty space, and missing pages must
-not become false-negative collision answers.
+The experimental, pre-release Myth Collision Stream (MCS) extends this
+independent boundary rather than the Gaussian page model. Its schema, decoded
+snapshot queries, authenticated range manager, cloneable RAII region demands,
+and Package 0.16 bootstrap are implemented. A ready demand pins a complete
+spatial page closure; queries remain synchronous and operate only on immutable,
+fully covered snapshots. `Pending` is explicitly unavailable coverage, never
+empty space, and missing pages must not become false-negative collision
+answers.
 
-MCS is authored directly in Myth Gaussian render-local coordinates, so a future
-MCS Package companion applies its authored `resourceToPackage` without the
-PlayCanvas Y-rotation adapter. Package support, region-demand integration with
-Walk, and replacement of the PlayCanvas-specific automatic lattice spawn search
-are planned migration stages; none is implemented by the current runtime. See
+MCS is authored directly in Myth Gaussian render-local coordinates. Package
+0.16 applies its authored `resourceToPackage` without the PlayCanvas Y-rotation
+adapter, authenticates Header + Metadata + Root through `packedIndexDigest`,
+checks the complete catalog length, and binds the MCS source digest to the
+Package's MGS visual root. This bounded bootstrap is not query readiness.
+AssetServer background coverage scheduling, Walk region planning, and
+replacement of the PlayCanvas-specific automatic lattice spawn search remain
+planned. See
 [Myth Collision Stream Architecture](/architecture/myth-collision-stream) for
 the current/target split and validation gates.
 
@@ -201,8 +205,8 @@ Future capabilities should build on the current stable boundaries:
 
 - A new file format can introduce a new page encoding without changing the scene API.
 - Offline tooling can package the implemented PlayCanvas voxel companions. The
-  planned MCS schema and page codecs will extend the independent collision
-  lifecycle rather than Gaussian runtime selection semantics. Authoring
+  pre-release MCS schema, pages, and Package 0.16 binding extend the independent
+  collision lifecycle rather than Gaussian runtime selection semantics. Authoring
   providers and quality policy belong to the independent
   [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/).
 - A second neural representation should first be integrated as a real implementation; only then should shared residency, camera preparation, temporal-state, and composition interfaces be promoted into general abstractions.
@@ -211,6 +215,6 @@ Future capabilities should build on the current stable boundaries:
 
 - Load and configure Gaussian assets → [3DGS Hybrid Rendering](/advanced/3dgs-integration)
 - Build and deploy MGS and Gaussian Packages → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/)
-- Understand the planned native streaming collision boundary → [Myth Collision Stream Architecture](/architecture/myth-collision-stream)
+- Understand native streaming collision status and remaining Walk boundary → [Myth Collision Stream Architecture](/architecture/myth-collision-stream)
 - Understand persistent scenes and frame composition → [Render Paths & Frame Composer](/architecture/rendering-pipeline)
 - Understand per-frame resource dependencies → [Render Graph](/architecture/render-graph)
