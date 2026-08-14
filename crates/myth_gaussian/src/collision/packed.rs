@@ -1,6 +1,8 @@
 //! Canonical little-endian Packed transport for MCS 0.1.
 
-use std::io;
+use std::error::Error;
+use std::fmt;
+use std::io::{self, Read, Seek, SeekFrom};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,6 +47,178 @@ const LOCAL_SVO_MAGIC: [u8; 8] = *b"MCSLSV01";
 const LOCAL_SVO_VERSION: u16 = 1;
 const LOCAL_SVO_HEADER_BYTES: usize = 32;
 const LOCAL_SVO_SOLID_WORD: u32 = 0xff00_0000;
+
+/// I/O or format failure from sequentially validating a Packed MCS reader.
+#[derive(Debug)]
+pub enum MythCollisionPackedReaderError {
+    Io {
+        operation: &'static str,
+        offset: u64,
+        source: io::Error,
+    },
+    Collision(MythCollisionError),
+}
+
+impl MythCollisionPackedReaderError {
+    fn io(operation: &'static str, offset: u64, source: io::Error) -> Self {
+        Self::Io {
+            operation,
+            offset,
+            source,
+        }
+    }
+
+    /// Returns the underlying schema/integrity error, when validation reached one.
+    #[must_use]
+    pub const fn validation_error(&self) -> Option<&MythCollisionError> {
+        match self {
+            Self::Collision(error) => Some(error),
+            Self::Io { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for MythCollisionPackedReaderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io {
+                operation,
+                offset,
+                source,
+            } => {
+                write!(
+                    formatter,
+                    "Packed MCS reader {operation} failed at byte {offset}: {source}"
+                )
+            }
+            Self::Collision(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl Error for MythCollisionPackedReaderError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Collision(error) => Some(error),
+        }
+    }
+}
+
+impl From<MythCollisionError> for MythCollisionPackedReaderError {
+    fn from(error: MythCollisionError) -> Self {
+        Self::Collision(error)
+    }
+}
+
+/// Independent resource limits for one observed seekable-reader validation.
+///
+/// Both limits must be nonzero. Working bytes measure simultaneously live
+/// allocator-granted `Vec` capacities owned by the reader validator; work
+/// visits measure admitted reads, hashes, decodes, and typed record walks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MythCollisionPackedReaderResourceLimits {
+    max_working_bytes: u64,
+    max_work_visits: u64,
+}
+
+impl MythCollisionPackedReaderResourceLimits {
+    #[must_use]
+    pub const fn new(max_working_bytes: u64, max_work_visits: u64) -> Self {
+        Self {
+            max_working_bytes,
+            max_work_visits,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_working_bytes(self) -> u64 {
+        self.max_working_bytes
+    }
+
+    #[must_use]
+    pub const fn max_work_visits(self) -> u64 {
+        self.max_work_visits
+    }
+
+    const fn unbounded() -> Self {
+        Self::new(u64::MAX, u64::MAX)
+    }
+
+    fn validate(self) -> Result<(), MythCollisionError> {
+        if self.max_working_bytes == 0 {
+            return Err(limit(
+                "readerResources/maxWorkingBytes",
+                "observed reader working-byte limit must be nonzero",
+            ));
+        }
+        if self.max_work_visits == 0 {
+            return Err(limit(
+                "readerResources/maxWorkVisits",
+                "observed reader work-visit limit must be nonzero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Phase of one copy-only observed-reader resource update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MythCollisionPackedReaderResourcePhase {
+    PlannedStorage,
+    ActualStorage,
+    WorkVisits,
+}
+
+/// Resource evidence retained by a successful observed reader validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MythCollisionPackedReaderResourceReceipt {
+    planned_peak_working_bytes: u64,
+    peak_working_bytes: u64,
+    work_visits: u64,
+}
+
+impl MythCollisionPackedReaderResourceReceipt {
+    #[must_use]
+    pub const fn planned_peak_working_bytes(self) -> u64 {
+        self.planned_peak_working_bytes
+    }
+
+    #[must_use]
+    pub const fn peak_working_bytes(self) -> u64 {
+        self.peak_working_bytes
+    }
+
+    #[must_use]
+    pub const fn work_visits(self) -> u64 {
+        self.work_visits
+    }
+}
+
+/// Copy-only progress update emitted before work/allocation and after allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MythCollisionPackedReaderResourceProgress {
+    phase: MythCollisionPackedReaderResourcePhase,
+    label: &'static str,
+    receipt: MythCollisionPackedReaderResourceReceipt,
+}
+
+impl MythCollisionPackedReaderResourceProgress {
+    #[must_use]
+    pub const fn phase(self) -> MythCollisionPackedReaderResourcePhase {
+        self.phase
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        self.label
+    }
+
+    #[must_use]
+    pub const fn receipt(self) -> MythCollisionPackedReaderResourceReceipt {
+        self.receipt
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MythCollisionPackedHeader {
@@ -223,6 +397,320 @@ pub fn parse_myth_collision_packed_header(
     })
 }
 
+/// Encodes the canonical MCS 0.1 Packed Header for an offline writer.
+///
+/// All offsets that are derivable from the schema are computed here. The
+/// caller supplies only the final file/count closure and the Metadata length.
+pub fn encode_canonical_myth_collision_packed_header_v01(
+    metadata_length: u64,
+    shard_count: u32,
+    file_length: u64,
+    directory_record_count: u64,
+    mixed_page_count: u64,
+) -> Result<[u8; MYTH_COLLISION_PACKED_HEADER_BYTES], MythCollisionError> {
+    let metadata_offset = MYTH_COLLISION_PACKED_HEADER_BYTES as u64;
+    let metadata_end = metadata_offset
+        .checked_add(metadata_length)
+        .ok_or_else(|| bounds("metadataLength", "Metadata end overflows u64"))?;
+    let root_offset = align_up(metadata_end)?;
+    let root_length = u64::from(shard_count)
+        .checked_mul(MYTH_COLLISION_PACKED_ROOT_RECORD_BYTES as u64)
+        .ok_or_else(|| bounds("rootLength", "Root Index length overflows u64"))?;
+    let header = MythCollisionPackedHeader {
+        shard_count,
+        metadata_range: MythCollisionByteRange::from_validated_parts(
+            metadata_offset,
+            metadata_length,
+        ),
+        root_range: MythCollisionByteRange::from_validated_parts(root_offset, root_length),
+        file_length,
+        directory_record_count,
+        mixed_page_count,
+    };
+    let bytes = header.to_bytes();
+    parse_myth_collision_packed_header(&bytes, &MythCollisionLimits::default())?;
+    Ok(bytes)
+}
+
+/// Encodes one canonical identity-encoded Root Index record.
+pub fn encode_canonical_myth_collision_root_record_v01(
+    first_tile: MythCollisionTileCoord,
+    last_tile: MythCollisionTileCoord,
+    stored_offset: u64,
+    record_count: u32,
+    stored_digest: MythCollisionDigest,
+) -> Result<[u8; MYTH_COLLISION_PACKED_ROOT_RECORD_BYTES], MythCollisionError> {
+    let first_tile_morton = first_tile.morton();
+    let last_tile_morton = last_tile.morton();
+    if first_tile_morton > last_tile_morton {
+        return Err(failure(
+            MythCollisionErrorCode::InvalidRoot,
+            "root/tileMorton",
+            "Root Morton interval must be ascending",
+        ));
+    }
+    if record_count == 0 || record_count > MYTH_COLLISION_MAX_RECORDS_PER_SHARD {
+        return Err(limit(
+            "root/recordCount",
+            "Directory Shard record count exceeds its schema bound",
+        ));
+    }
+    if !stored_offset.is_multiple_of(MYTH_COLLISION_PACKED_ALIGNMENT) {
+        return Err(noncanonical(
+            "root/storedOffset",
+            "Directory Shard offset must use canonical Packed alignment",
+        ));
+    }
+    let stored_length = u64::from(record_count)
+        .checked_mul(MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES as u64)
+        .ok_or_else(|| bounds("root/storedLength", "Directory Shard length overflows u64"))?;
+    stored_offset.checked_add(stored_length).ok_or_else(|| {
+        bounds(
+            "root/storedRange",
+            "Directory Shard byte range overflows u64",
+        )
+    })?;
+
+    let mut bytes = [0_u8; MYTH_COLLISION_PACKED_ROOT_RECORD_BYTES];
+    put_u64(&mut bytes, 0, first_tile_morton);
+    put_u64(&mut bytes, 8, last_tile_morton);
+    put_u64(&mut bytes, 16, stored_offset);
+    put_u64(&mut bytes, 24, stored_length);
+    put_u64(&mut bytes, 32, stored_length);
+    put_u32(&mut bytes, 40, record_count);
+    put_u16(&mut bytes, 44, 0);
+    put_u16(
+        &mut bytes,
+        46,
+        MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES as u16,
+    );
+    bytes[48..80].copy_from_slice(&stored_digest.bytes());
+    Ok(bytes)
+}
+
+/// Encodes one canonical inline-solid Directory record.
+#[must_use]
+pub fn encode_canonical_myth_collision_solid_record_v01(
+    tile: MythCollisionTileCoord,
+) -> [u8; MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES] {
+    let mut bytes = [0_u8; MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES];
+    let coordinate = tile.as_array();
+    put_u64(&mut bytes, 0, tile.morton());
+    put_u32(&mut bytes, 8, coordinate[0]);
+    put_u32(&mut bytes, 12, coordinate[1]);
+    put_u32(&mut bytes, 16, coordinate[2]);
+    bytes[20] = 1;
+    bytes
+}
+
+/// Encodes one canonical identity-encoded mixed-Page Directory record.
+pub fn encode_canonical_myth_collision_mixed_record_v01(
+    tile: MythCollisionTileCoord,
+    stored_offset: u64,
+    page_length: u32,
+    page_digest: MythCollisionDigest,
+    node_count: u32,
+    mixed_leaf_count: u32,
+) -> Result<[u8; MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES], MythCollisionError> {
+    if !stored_offset.is_multiple_of(MYTH_COLLISION_PACKED_ALIGNMENT) {
+        return Err(noncanonical(
+            "directory/page/storedOffset",
+            "mixed Page offset must use canonical Packed alignment",
+        ));
+    }
+    if page_length == 0 || page_length > MYTH_COLLISION_MAX_PAGE_BYTES {
+        return Err(limit(
+            "directory/page/storedLength",
+            "mixed Page length exceeds its schema bound",
+        ));
+    }
+    if node_count == 0
+        || node_count > MYTH_COLLISION_MAX_LOCAL_SVO_NODES
+        || mixed_leaf_count > MYTH_COLLISION_MAX_MIXED_LEAVES
+    {
+        return Err(limit(
+            "directory/page/counts",
+            "mixed Page topology counts exceed their schema bounds",
+        ));
+    }
+    stored_offset
+        .checked_add(u64::from(page_length))
+        .ok_or_else(|| bounds("directory/page/storedRange", "Page range overflows u64"))?;
+
+    let mut bytes = [0_u8; MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES];
+    let coordinate = tile.as_array();
+    put_u64(&mut bytes, 0, tile.morton());
+    put_u32(&mut bytes, 8, coordinate[0]);
+    put_u32(&mut bytes, 12, coordinate[1]);
+    put_u32(&mut bytes, 16, coordinate[2]);
+    bytes[20] = 2;
+    bytes[21] = 0;
+    put_u64(&mut bytes, 24, stored_offset);
+    put_u32(&mut bytes, 32, page_length);
+    put_u32(&mut bytes, 36, page_length);
+    bytes[40..72].copy_from_slice(&page_digest.bytes());
+    put_u32(&mut bytes, 72, node_count);
+    put_u32(&mut bytes, 76, mixed_leaf_count);
+    Ok(bytes)
+}
+
+/// Encodes one canonical decoded `local-svo-v1` Page payload.
+pub fn encode_canonical_myth_collision_local_svo_page_v01(
+    nodes: &[u32],
+    mixed_leaves: &[u64],
+) -> Result<Vec<u8>, MythCollisionError> {
+    let node_count = u32::try_from(nodes.len())
+        .map_err(|_| limit("page/nodeCount", "local-SVO node count does not fit u32"))?;
+    let mixed_leaf_count = u32::try_from(mixed_leaves.len()).map_err(|_| {
+        limit(
+            "page/mixedLeafCount",
+            "local-SVO mixed-leaf count does not fit u32",
+        )
+    })?;
+    if node_count == 0
+        || node_count > MYTH_COLLISION_MAX_LOCAL_SVO_NODES
+        || mixed_leaf_count > MYTH_COLLISION_MAX_MIXED_LEAVES
+    {
+        return Err(limit(
+            "page/counts",
+            "local-SVO counts exceed their schema bounds",
+        ));
+    }
+    if mixed_leaves
+        .iter()
+        .any(|mask| *mask == 0 || *mask == u64::MAX)
+    {
+        return Err(noncanonical(
+            "page/mixedLeaves",
+            "mixed Brick masks must be neither empty nor fully solid",
+        ));
+    }
+    validate_local_svo_topology(nodes, mixed_leaves.len())?;
+    let byte_length = LOCAL_SVO_HEADER_BYTES
+        .checked_add(nodes.len().checked_mul(4).ok_or_else(|| {
+            limit(
+                "page/nodeCount",
+                "local-SVO node byte length overflows usize",
+            )
+        })?)
+        .and_then(|length| length.checked_add(mixed_leaves.len().checked_mul(8)?))
+        .ok_or_else(|| {
+            limit(
+                "page/decodedLength",
+                "local-SVO Page length overflows usize",
+            )
+        })?;
+    if byte_length > MYTH_COLLISION_MAX_PAGE_BYTES as usize {
+        return Err(limit(
+            "page/decodedLength",
+            "local-SVO Page exceeds its schema byte bound",
+        ));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_length)
+        .map_err(|_| limit("page/decodedLength", "local-SVO Page allocation failed"))?;
+    bytes.extend_from_slice(&LOCAL_SVO_MAGIC);
+    bytes.extend_from_slice(&LOCAL_SVO_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(LOCAL_SVO_HEADER_BYTES as u16).to_le_bytes());
+    bytes.push(super::MYTH_COLLISION_LOCAL_SVO_DEPTH);
+    bytes.push(MYTH_COLLISION_LEAF_VOXELS_PER_AXIS as u8);
+    bytes.push(4);
+    bytes.push(0);
+    bytes.extend_from_slice(&node_count.to_le_bytes());
+    bytes.extend_from_slice(&mixed_leaf_count.to_le_bytes());
+    bytes.extend_from_slice(&[0; 8]);
+    for node in nodes {
+        bytes.extend_from_slice(&node.to_le_bytes());
+    }
+    for mask in mixed_leaves {
+        bytes.extend_from_slice(&mask.to_le_bytes());
+    }
+    debug_assert_eq!(bytes.len(), byte_length);
+    Ok(bytes)
+}
+
+/// Encodes a canonical local-SVO Page from the PlayCanvas-compatible
+/// low/high `u32` mask-word representation used by the offline SVO builder.
+pub fn encode_canonical_myth_collision_local_svo_page_words_v01(
+    nodes: &[u32],
+    mixed_leaf_words: &[u32],
+) -> Result<Vec<u8>, MythCollisionError> {
+    if !mixed_leaf_words.len().is_multiple_of(2) {
+        return Err(noncanonical(
+            "page/mixedLeafWords",
+            "mixed-leaf words must contain one low/high pair per mask",
+        ));
+    }
+    let mixed_leaf_count = mixed_leaf_words.len() / 2;
+    if mixed_leaf_count > MYTH_COLLISION_MAX_MIXED_LEAVES as usize {
+        return Err(limit(
+            "page/mixedLeafCount",
+            "local-SVO mixed-leaf count exceeds its schema bound",
+        ));
+    }
+    for words in mixed_leaf_words.chunks_exact(2) {
+        let mask = u64::from(words[0]) | (u64::from(words[1]) << 32);
+        if mask == 0 || mask == u64::MAX {
+            return Err(noncanonical(
+                "page/mixedLeaves",
+                "mixed Brick masks must be neither empty nor fully solid",
+            ));
+        }
+    }
+    let node_count = u32::try_from(nodes.len())
+        .map_err(|_| limit("page/nodeCount", "local-SVO node count does not fit u32"))?;
+    if node_count == 0 || node_count > MYTH_COLLISION_MAX_LOCAL_SVO_NODES {
+        return Err(limit(
+            "page/nodeCount",
+            "local-SVO node count exceeds its schema bound",
+        ));
+    }
+    validate_local_svo_topology(nodes, mixed_leaf_count)?;
+    let byte_length = LOCAL_SVO_HEADER_BYTES
+        .checked_add(nodes.len().checked_mul(4).ok_or_else(|| {
+            limit(
+                "page/nodeCount",
+                "local-SVO node byte length overflows usize",
+            )
+        })?)
+        .and_then(|length| length.checked_add(mixed_leaf_words.len().checked_mul(4)?))
+        .ok_or_else(|| {
+            limit(
+                "page/decodedLength",
+                "local-SVO Page length overflows usize",
+            )
+        })?;
+    if byte_length > MYTH_COLLISION_MAX_PAGE_BYTES as usize {
+        return Err(limit(
+            "page/decodedLength",
+            "local-SVO Page exceeds its schema byte bound",
+        ));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_length)
+        .map_err(|_| limit("page/decodedLength", "local-SVO Page allocation failed"))?;
+    bytes.extend_from_slice(&LOCAL_SVO_MAGIC);
+    bytes.extend_from_slice(&LOCAL_SVO_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(LOCAL_SVO_HEADER_BYTES as u16).to_le_bytes());
+    bytes.push(super::MYTH_COLLISION_LOCAL_SVO_DEPTH);
+    bytes.push(MYTH_COLLISION_LEAF_VOXELS_PER_AXIS as u8);
+    bytes.push(4);
+    bytes.push(0);
+    bytes.extend_from_slice(&node_count.to_le_bytes());
+    bytes.extend_from_slice(&(mixed_leaf_count as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0; 8]);
+    for node in nodes {
+        bytes.extend_from_slice(&node.to_le_bytes());
+    }
+    for word in mixed_leaf_words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    debug_assert_eq!(bytes.len(), byte_length);
+    Ok(bytes)
+}
+
 #[must_use]
 pub fn myth_collision_packed_index_digest(
     header_bytes: &[u8],
@@ -235,6 +723,67 @@ pub fn myth_collision_packed_index_digest(
     hasher.update(metadata_bytes);
     hasher.update(root_bytes);
     MythCollisionDigest::new(hasher.finalize().into())
+}
+
+/// Encodes canonical MCS 0.1 Metadata for an offline writer.
+///
+/// The function owns every fixed schema string and numeric representation so
+/// producers cannot drift from the reader's canonical JSON contract. The
+/// returned bytes include the required single trailing line feed.
+pub fn encode_canonical_myth_collision_metadata_v01(
+    origin: [f32; 3],
+    voxel_size: f32,
+    grid_voxel_count: [u32; 3],
+    source_index_digest: MythCollisionDigest,
+    recipe_digest: MythCollisionDigest,
+) -> Result<Vec<u8>, MythCollisionError> {
+    let source_index_sha256 = lower_hex_digest(source_index_digest);
+    let recipe_sha256 = lower_hex_digest(recipe_digest);
+    let wire = MetadataWire {
+        kind: MYTH_COLLISION_STREAM_KIND,
+        schema_version: MYTH_COLLISION_STREAM_SCHEMA_VERSION,
+        coordinate_space: MYTH_COLLISION_COORDINATE_SPACE,
+        lattice: LatticeWire {
+            origin,
+            voxel_size,
+            grid_voxel_count,
+            leaf_voxels_per_axis: MYTH_COLLISION_LEAF_VOXELS_PER_AXIS as u8,
+            tile_blocks_per_axis: MYTH_COLLISION_TILE_BLOCKS_PER_AXIS as u8,
+            outside_grid: "solid",
+        },
+        source: SourceWire {
+            kind: MYTH_COLLISION_SOURCE_KIND,
+            index_sha256: &source_index_sha256,
+            selection_profile: MYTH_COLLISION_SOURCE_SELECTION_PROFILE,
+        },
+        recipe_sha256: &recipe_sha256,
+    };
+    let mut canonical = Vec::new();
+    let metadata_capacity = usize::try_from(MYTH_COLLISION_MAX_METADATA_BYTES).map_err(|_| {
+        limit(
+            "metadata",
+            "Metadata bound does not fit this target's usize",
+        )
+    })?;
+    canonical
+        .try_reserve_exact(metadata_capacity)
+        .map_err(|_| {
+            limit(
+                "metadata",
+                "cannot reserve bounded canonical Metadata storage",
+            )
+        })?;
+    let mut serializer = serde_json::Serializer::with_formatter(&mut canonical, CanonicalFormatter);
+    wire.serialize(&mut serializer).map_err(|error| {
+        failure(
+            MythCollisionErrorCode::InvalidMetadata,
+            "metadata",
+            error.to_string(),
+        )
+    })?;
+    canonical.push(b'\n');
+    parse_canonical_metadata(&canonical)?;
+    Ok(canonical)
 }
 
 pub fn parse_myth_collision_packed_bootstrap(
@@ -259,6 +808,67 @@ pub fn parse_myth_collision_packed_bootstrap(
     exact_slice(root_bytes, header.root_range, "rootRange")?;
     let metadata = parse_canonical_metadata(metadata_bytes)?;
     let shards = parse_root(root_bytes, header, limits)?;
+    let actual_digest =
+        myth_collision_packed_index_digest(header_bytes, metadata_bytes, root_bytes);
+    if actual_digest != trusted_index_digest {
+        return Err(failure(
+            MythCollisionErrorCode::Integrity,
+            "indexSha256",
+            "trusted MCS metadata-index digest does not match Header + Metadata + Root Index",
+        ));
+    }
+    Ok(MythCollisionStreamIndex::from_validated_parts(
+        metadata,
+        trusted_index_digest,
+        header.metadata_range,
+        header.root_range,
+        header.file_length,
+        header.directory_record_count,
+        header.mixed_page_count,
+        shards,
+    ))
+}
+
+fn parse_myth_collision_packed_bootstrap_observed(
+    header_bytes: &[u8],
+    metadata_bytes: &[u8],
+    root_bytes: &[u8],
+    actual_file_length: u64,
+    trusted_index_digest: MythCollisionDigest,
+    limits: &MythCollisionLimits,
+    budget: &mut ReaderResourceBudget<'_>,
+) -> Result<MythCollisionStreamIndex, MythCollisionError> {
+    budget.charge_work_entries(header_bytes.len(), "reader/bootstrap/headerReparse")?;
+    let header = parse_myth_collision_packed_header(header_bytes, limits)?;
+    if actual_file_length != header.file_length {
+        return Err(bounds(
+            "fileLength",
+            format!(
+                "Header declares {} bytes but transport reports {actual_file_length}",
+                header.file_length
+            ),
+        ));
+    }
+    exact_slice(metadata_bytes, header.metadata_range, "metadataRange")?;
+    exact_slice(root_bytes, header.root_range, "rootRange")?;
+    budget.charge_work_entries(metadata_bytes.len(), "reader/bootstrap/metadataParse")?;
+    let metadata = parse_canonical_metadata(metadata_bytes)?;
+    budget.charge_work_entries(
+        header.shard_count as usize,
+        "reader/bootstrap/rootRecordParse",
+    )?;
+    let shards = parse_root_observed(root_bytes, header, limits, budget)?;
+    let digest_visits = header_bytes
+        .len()
+        .checked_add(metadata_bytes.len())
+        .and_then(|visits| visits.checked_add(root_bytes.len()))
+        .ok_or_else(|| {
+            limit(
+                "reader/bootstrap/indexDigest",
+                "digest work overflows usize",
+            )
+        })?;
+    budget.charge_work_entries(digest_visits, "reader/bootstrap/indexDigest")?;
     let actual_digest =
         myth_collision_packed_index_digest(header_bytes, metadata_bytes, root_bytes);
     if actual_digest != trusted_index_digest {
@@ -318,6 +928,65 @@ pub fn parse_myth_collision_directory_shard(
         }
     })?;
     parse_decoded_directory(index, descriptor, &decoded_bytes, limits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_myth_collision_directory_shard_observed(
+    index: &MythCollisionStreamIndex,
+    id: MythCollisionDirectoryShardId,
+    stored_bytes: &[u8],
+    limits: &MythCollisionLimits,
+    budget: &mut ReaderResourceBudget<'_>,
+    digest_label: &'static str,
+    decoded_label: &'static str,
+    tiles_label: &'static str,
+) -> Result<MythCollisionDirectoryShard, MythCollisionError> {
+    validate_limits(limits)?;
+    let descriptor = index.directory_shard(id).ok_or_else(|| {
+        failure(
+            MythCollisionErrorCode::InvalidDirectory,
+            "directoryShard/id",
+            "Directory Shard ID is absent from the authenticated Root Index",
+        )
+    })?;
+    exact_slice(
+        stored_bytes,
+        descriptor.stored_range(),
+        "directoryShard/storedRange",
+    )?;
+    budget.charge_work_entries(stored_bytes.len(), digest_label)?;
+    verify_digest(descriptor.digest(), stored_bytes, "directoryShard/digest")?;
+    let decoded_bytes = decode_myth_collision_resource_v1_observed(
+        descriptor.encoding(),
+        stored_bytes,
+        descriptor.decoded_byte_length(),
+        limits,
+        budget,
+        decoded_label,
+    )
+    .map_err(|error| {
+        if error.code() == MythCollisionErrorCode::InvalidPage {
+            failure(
+                MythCollisionErrorCode::InvalidDirectory,
+                format!("directoryShard/{}", error.field()),
+                error.message(),
+            )
+        } else {
+            error
+        }
+    })?;
+    let decoded_capacity = decoded_bytes.capacity();
+    let shard = parse_decoded_directory_observed(
+        index,
+        descriptor,
+        &decoded_bytes,
+        limits,
+        budget,
+        tiles_label,
+    )?;
+    drop(decoded_bytes);
+    budget.release_storage::<u8>(decoded_capacity, decoded_label)?;
+    Ok(shard)
 }
 
 pub fn plan_myth_collision_directory_closure(
@@ -511,6 +1180,43 @@ pub fn decode_myth_collision_local_svo_page(
         &decoded_bytes,
         limits,
     )
+}
+
+fn decode_myth_collision_local_svo_page_observed(
+    index: &MythCollisionStreamIndex,
+    descriptor: MythCollisionPageDescriptor,
+    stored_bytes: &[u8],
+    limits: &MythCollisionLimits,
+    budget: &mut ReaderResourceBudget<'_>,
+) -> Result<MythCollisionLocalSvoPage, MythCollisionError> {
+    if descriptor.trusted_index_digest() != index.trusted_index_digest() {
+        return Err(failure(
+            MythCollisionErrorCode::Integrity,
+            "page/index",
+            "Page descriptor belongs to a different authenticated metadata index",
+        ));
+    }
+    budget.charge_work_entries(stored_bytes.len(), "reader/pass2/pageDigest")?;
+    verify_myth_collision_page_payload(descriptor, stored_bytes, limits)?;
+    let decoded_bytes = decode_myth_collision_resource_v1_observed(
+        descriptor.encoding(),
+        stored_bytes,
+        u64::from(descriptor.decoded_byte_length()),
+        limits,
+        budget,
+        "reader/pass2/pageDecoded",
+    )?;
+    let decoded_capacity = decoded_bytes.capacity();
+    let page = parse_decoded_myth_collision_local_svo_page_observed(
+        index.metadata(),
+        descriptor,
+        &decoded_bytes,
+        limits,
+        budget,
+    )?;
+    drop(decoded_bytes);
+    budget.release_storage::<u8>(decoded_capacity, "reader/pass2/pageDecoded")?;
+    Ok(page)
 }
 
 /// Fully validates one resident Packed MCS artifact against an authenticated
@@ -728,6 +1434,561 @@ pub fn validate_myth_collision_packed_file(
     ))
 }
 
+#[derive(Clone, Copy)]
+struct ReaderStoragePlan {
+    base_working_bytes: u64,
+}
+
+struct ReaderResourceBudget<'observer> {
+    limits: MythCollisionPackedReaderResourceLimits,
+    working_bytes: u64,
+    receipt: MythCollisionPackedReaderResourceReceipt,
+    observer: &'observer mut dyn FnMut(MythCollisionPackedReaderResourceProgress) -> bool,
+}
+
+impl<'observer> ReaderResourceBudget<'observer> {
+    fn new(
+        limits: MythCollisionPackedReaderResourceLimits,
+        observer: &'observer mut dyn FnMut(MythCollisionPackedReaderResourceProgress) -> bool,
+    ) -> Result<Self, MythCollisionError> {
+        limits.validate()?;
+        Ok(Self {
+            limits,
+            working_bytes: 0,
+            receipt: MythCollisionPackedReaderResourceReceipt::default(),
+            observer,
+        })
+    }
+
+    fn notify(
+        &mut self,
+        phase: MythCollisionPackedReaderResourcePhase,
+        label: &'static str,
+    ) -> Result<(), MythCollisionError> {
+        let accepted = (self.observer)(MythCollisionPackedReaderResourceProgress {
+            phase,
+            label,
+            receipt: self.receipt,
+        });
+        if accepted {
+            Ok(())
+        } else {
+            Err(limit(
+                label,
+                "observed reader resource update was rejected by the observer",
+            ))
+        }
+    }
+
+    fn storage_bytes<T>(capacity: usize, label: &'static str) -> Result<u64, MythCollisionError> {
+        let capacity = u64::try_from(capacity)
+            .map_err(|_| limit(label, "allocation capacity does not fit u64"))?;
+        capacity
+            .checked_mul(std::mem::size_of::<T>() as u64)
+            .ok_or_else(|| limit(label, "allocation byte count overflows u64"))
+    }
+
+    fn plan_storage<T>(
+        &mut self,
+        capacity: usize,
+        label: &'static str,
+    ) -> Result<ReaderStoragePlan, MythCollisionError> {
+        let bytes = Self::storage_bytes::<T>(capacity, label)?;
+        let planned = self
+            .working_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| limit(label, "planned working-byte count overflows u64"))?;
+        self.receipt.planned_peak_working_bytes =
+            self.receipt.planned_peak_working_bytes.max(planned);
+        self.notify(
+            MythCollisionPackedReaderResourcePhase::PlannedStorage,
+            label,
+        )?;
+        if planned > self.limits.max_working_bytes {
+            return Err(limit(
+                label,
+                "observed reader planned working bytes exceed the configured limit",
+            ));
+        }
+        Ok(ReaderStoragePlan {
+            base_working_bytes: self.working_bytes,
+        })
+    }
+
+    fn reconcile_storage<T>(
+        &mut self,
+        plan: ReaderStoragePlan,
+        actual_capacity: usize,
+        label: &'static str,
+    ) -> Result<(), MythCollisionError> {
+        debug_assert_eq!(self.working_bytes, plan.base_working_bytes);
+        let bytes = Self::storage_bytes::<T>(actual_capacity, label)?;
+        self.working_bytes = plan
+            .base_working_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| limit(label, "actual working-byte count overflows u64"))?;
+        self.receipt.peak_working_bytes = self.receipt.peak_working_bytes.max(self.working_bytes);
+        self.notify(MythCollisionPackedReaderResourcePhase::ActualStorage, label)?;
+        if self.working_bytes > self.limits.max_working_bytes {
+            return Err(limit(
+                label,
+                "allocator-granted reader working bytes exceed the configured limit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn try_vec_with_capacity<T>(
+        &mut self,
+        capacity: usize,
+        label: &'static str,
+    ) -> Result<Vec<T>, MythCollisionError> {
+        let plan = self.plan_storage::<T>(capacity, label)?;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(capacity)
+            .map_err(|_| limit(label, "observed reader allocation failed"))?;
+        self.reconcile_storage::<T>(plan, output.capacity(), label)?;
+        Ok(output)
+    }
+
+    fn try_vec_filled<T: Clone>(
+        &mut self,
+        length: usize,
+        value: T,
+        label: &'static str,
+    ) -> Result<Vec<T>, MythCollisionError> {
+        let mut output = self.try_vec_with_capacity::<T>(length, label)?;
+        output.resize(length, value);
+        Ok(output)
+    }
+
+    fn release_storage<T>(
+        &mut self,
+        capacity: usize,
+        label: &'static str,
+    ) -> Result<(), MythCollisionError> {
+        let bytes = Self::storage_bytes::<T>(capacity, label)?;
+        self.working_bytes = self
+            .working_bytes
+            .checked_sub(bytes)
+            .ok_or_else(|| limit(label, "reader working-byte release underflowed"))?;
+        Ok(())
+    }
+
+    fn charge_work_visits(
+        &mut self,
+        visits: u64,
+        label: &'static str,
+    ) -> Result<(), MythCollisionError> {
+        let next = self
+            .receipt
+            .work_visits
+            .checked_add(visits)
+            .ok_or_else(|| limit(label, "reader work-visit count overflows u64"))?;
+        if next > self.limits.max_work_visits {
+            return Err(limit(
+                label,
+                "observed reader work visits exceed the configured limit",
+            ));
+        }
+        self.receipt.work_visits = next;
+        self.notify(MythCollisionPackedReaderResourcePhase::WorkVisits, label)
+    }
+
+    fn charge_work_entries(
+        &mut self,
+        entries: usize,
+        label: &'static str,
+    ) -> Result<(), MythCollisionError> {
+        let visits = u64::try_from(entries)
+            .map_err(|_| limit(label, "reader work-entry count does not fit u64"))?;
+        self.charge_work_visits(visits, label)
+    }
+
+    const fn receipt(&self) -> MythCollisionPackedReaderResourceReceipt {
+        self.receipt
+    }
+}
+
+/// Fully validates one seekable Packed MCS artifact without loading the whole
+/// file into memory.
+///
+/// The authenticated bootstrap index is re-read and compared exactly. The
+/// validator then performs two bounded Directory passes: the first proves
+/// global ordering and range closure, while the second authenticates and
+/// immediately drops each mixed Page. Peak resident input is therefore one
+/// stored Directory Shard plus one stored Page. The reader's final cursor
+/// position is intentionally unspecified.
+pub fn validate_myth_collision_packed_reader<R: Read + Seek>(
+    index: &MythCollisionStreamIndex,
+    reader: &mut R,
+    limits: &MythCollisionLimits,
+) -> Result<MythCollisionFullValidation, MythCollisionPackedReaderError> {
+    let mut noop = |_progress: MythCollisionPackedReaderResourceProgress| true;
+    validate_myth_collision_packed_reader_observed(
+        index,
+        reader,
+        limits,
+        MythCollisionPackedReaderResourceLimits::unbounded(),
+        &mut noop,
+    )
+    .map(|(validation, _receipt)| validation)
+}
+
+/// Fully validates one seekable Packed MCS artifact with explicit resource
+/// admission and copy-only progress evidence.
+///
+/// Planned storage is reported before allocation. Actual storage is reported
+/// immediately after allocation from allocator-granted `Vec` capacities and
+/// before any typed parsing that uses the allocation. Work visits are admitted
+/// and reported before the corresponding read, hash, decode, or record walk.
+/// Returning `false` from `observer` rejects the pending action with a typed
+/// reader resource-limit error.
+/// Caller-owned `index`/`reader` storage and third-party decoder internals are
+/// outside this incremental receipt.
+pub fn validate_myth_collision_packed_reader_observed<R: Read + Seek>(
+    index: &MythCollisionStreamIndex,
+    reader: &mut R,
+    limits: &MythCollisionLimits,
+    resource_limits: MythCollisionPackedReaderResourceLimits,
+    observer: &mut impl FnMut(MythCollisionPackedReaderResourceProgress) -> bool,
+) -> Result<
+    (
+        MythCollisionFullValidation,
+        MythCollisionPackedReaderResourceReceipt,
+    ),
+    MythCollisionPackedReaderError,
+> {
+    validate_limits(limits)?;
+    let mut budget = ReaderResourceBudget::new(resource_limits, observer)?;
+    budget.charge_work_visits(1, "reader/fileLength")?;
+    let actual_file_length = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|error| MythCollisionPackedReaderError::io("seek file length", 0, error))?;
+    if actual_file_length != index.file_length() {
+        return Err(bounds(
+            "fileLength",
+            "seekable Packed bytes differ from authenticated fileLength",
+        )
+        .into());
+    }
+
+    let header_range =
+        MythCollisionByteRange::from_validated_parts(0, MYTH_COLLISION_PACKED_HEADER_BYTES as u64);
+    let header_bytes = read_exact_reader_range_observed(
+        reader,
+        header_range,
+        &mut budget,
+        "reader/bootstrap/headerBytes",
+    )?;
+    budget.charge_work_entries(header_bytes.len(), "reader/bootstrap/headerParse")?;
+    let header = parse_myth_collision_packed_header(&header_bytes, limits)?;
+    let metadata_bytes = read_exact_reader_range_observed(
+        reader,
+        header.metadata_range(),
+        &mut budget,
+        "reader/bootstrap/metadataBytes",
+    )?;
+    let root_bytes = read_exact_reader_range_observed(
+        reader,
+        header.root_range(),
+        &mut budget,
+        "reader/bootstrap/rootBytes",
+    )?;
+    let reader_index = parse_myth_collision_packed_bootstrap_observed(
+        &header_bytes,
+        &metadata_bytes,
+        &root_bytes,
+        actual_file_length,
+        index.trusted_index_digest(),
+        limits,
+        &mut budget,
+    )?;
+    budget.charge_work_entries(
+        reader_index.directory_shards().len(),
+        "reader/bootstrap/indexCompare",
+    )?;
+    if &reader_index != index {
+        return Err(failure(
+            MythCollisionErrorCode::Integrity,
+            "index",
+            "seekable Packed metadata index differs from the authenticated typed index",
+        )
+        .into());
+    }
+    validate_zero_padding_reader_observed(
+        reader,
+        index.metadata_range().end(),
+        index.root_range().offset(),
+        &mut budget,
+        "reader/bootstrap/padding",
+    )?;
+    let reader_index_capacity = reader_index.shards.capacity();
+    let root_capacity = root_bytes.capacity();
+    let metadata_capacity = metadata_bytes.capacity();
+    let header_capacity = header_bytes.capacity();
+    drop(reader_index);
+    budget.release_storage::<MythCollisionDirectoryShardDescriptor>(
+        reader_index_capacity,
+        "reader/bootstrap/rootDescriptors",
+    )?;
+    drop(root_bytes);
+    budget.release_storage::<u8>(root_capacity, "reader/bootstrap/rootBytes")?;
+    drop(metadata_bytes);
+    budget.release_storage::<u8>(metadata_capacity, "reader/bootstrap/metadataBytes")?;
+    drop(header_bytes);
+    budget.release_storage::<u8>(header_capacity, "reader/bootstrap/headerBytes")?;
+
+    if index.mixed_page_count() > u64::from(limits.max_full_validation_pages) {
+        return Err(limit(
+            "fullValidation/mixedPageCount",
+            "mixed Page count exceeds the full-validation operational budget",
+        )
+        .into());
+    }
+    let final_directory_end = index
+        .directory_shards()
+        .last()
+        .expect("validated index has a Directory Shard")
+        .stored_range()
+        .end();
+    let mut previous_directory_end = index.root_range().end();
+    let mut previous_page_end = final_directory_end;
+    let mut previous_tile_key = None;
+    let mut discovered_pages = 0_u64;
+    let mut claimed_decoded_page_bytes = 0_u64;
+    for descriptor in index.directory_shards() {
+        budget.charge_work_visits(1, "reader/pass1/directoryDescriptor")?;
+        let expected_offset = align_up(previous_directory_end)?;
+        if descriptor.stored_range().offset() != expected_offset {
+            return Err(noncanonical(
+                "directoryShard/storedRange",
+                "Directory Shards do not form the canonical globally aligned sequence",
+            )
+            .into());
+        }
+        validate_zero_padding_reader_observed(
+            reader,
+            previous_directory_end,
+            expected_offset,
+            &mut budget,
+            "reader/pass1/directoryPadding",
+        )?;
+        let stored_bytes = read_exact_reader_range_observed(
+            reader,
+            descriptor.stored_range(),
+            &mut budget,
+            "reader/pass1/directoryStored",
+        )?;
+        let stored_capacity = stored_bytes.capacity();
+        let shard = parse_myth_collision_directory_shard_observed(
+            index,
+            descriptor.id(),
+            &stored_bytes,
+            limits,
+            &mut budget,
+            "reader/pass1/directoryDigest",
+            "reader/pass1/directoryDecoded",
+            "reader/pass1/directoryTiles",
+        )?;
+        drop(stored_bytes);
+        budget.release_storage::<u8>(stored_capacity, "reader/pass1/directoryStored")?;
+        let tile_capacity = shard.tiles.capacity();
+        budget.charge_work_entries(shard.tiles().len(), "reader/pass1/globalTileScan")?;
+        for tile in shard.tiles() {
+            let coordinate = tile.coordinate().as_array();
+            let key = (
+                tile.tile_morton(),
+                coordinate[0],
+                coordinate[1],
+                coordinate[2],
+            );
+            if previous_tile_key.is_some_and(|previous| previous >= key) {
+                return Err(failure(
+                    MythCollisionErrorCode::Overlap,
+                    "directory/tileMorton",
+                    "Directory Records are not globally ordered and unique across Shards",
+                )
+                .into());
+            }
+            previous_tile_key = Some(key);
+            if let MythCollisionTileOccupancy::Mixed(page) = tile.occupancy() {
+                discovered_pages = discovered_pages.checked_add(1).ok_or_else(|| {
+                    limit(
+                        "fullValidation/mixedPageCount",
+                        "discovered mixed Page count overflows u64",
+                    )
+                })?;
+                if discovered_pages > index.mixed_page_count()
+                    || discovered_pages > u64::from(limits.max_full_validation_pages)
+                {
+                    return Err(limit(
+                        "fullValidation/mixedPageCount",
+                        "discovered mixed Page count exceeds its authenticated or operational bound",
+                    )
+                    .into());
+                }
+                claimed_decoded_page_bytes = claimed_decoded_page_bytes
+                    .checked_add(u64::from(page.decoded_byte_length()))
+                    .ok_or_else(|| {
+                        limit(
+                            "fullValidation/decodedPageBytes",
+                            "decoded Page byte sum overflows u64",
+                        )
+                    })?;
+                if claimed_decoded_page_bytes > limits.max_full_validation_decoded_bytes {
+                    return Err(limit(
+                        "fullValidation/decodedPageBytes",
+                        "decoded Page bytes exceed the full-validation operational budget",
+                    )
+                    .into());
+                }
+                let expected_page_offset = align_up(previous_page_end)?;
+                if page.stored_range().offset() != expected_page_offset {
+                    let code = if page.stored_range().offset() < expected_page_offset {
+                        MythCollisionErrorCode::Overlap
+                    } else {
+                        MythCollisionErrorCode::NonCanonical
+                    };
+                    return Err(failure(
+                        code,
+                        format!("page/{}/storedRange", discovered_pages - 1),
+                        "mixed Pages do not form the canonical global Directory-order sequence",
+                    )
+                    .into());
+                }
+                previous_page_end = page.stored_range().end();
+            }
+        }
+        drop(shard);
+        budget.release_storage::<MythCollisionTileDescriptor>(
+            tile_capacity,
+            "reader/pass1/directoryTiles",
+        )?;
+        previous_directory_end = descriptor.stored_range().end();
+    }
+    if discovered_pages != index.mixed_page_count() {
+        return Err(failure(
+            MythCollisionErrorCode::InvalidDirectory,
+            "directory/mixedPageCount",
+            "decoded mixed Page count differs from the authenticated Header",
+        )
+        .into());
+    }
+    let expected_file_end = if discovered_pages == 0 {
+        final_directory_end
+    } else {
+        previous_page_end
+    };
+    if expected_file_end != index.file_length() {
+        return Err(noncanonical(
+            "fileLength",
+            "final Directory Shard or mixed Page does not end exactly at authenticated fileLength",
+        )
+        .into());
+    }
+
+    let mut previous_page_end = final_directory_end;
+    let mut page_position = 0_u64;
+    let mut decoded_page_bytes = 0_u64;
+    for descriptor in index.directory_shards() {
+        budget.charge_work_visits(1, "reader/pass2/directoryDescriptor")?;
+        let stored_bytes = read_exact_reader_range_observed(
+            reader,
+            descriptor.stored_range(),
+            &mut budget,
+            "reader/pass2/directoryStored",
+        )?;
+        let stored_capacity = stored_bytes.capacity();
+        let shard = parse_myth_collision_directory_shard_observed(
+            index,
+            descriptor.id(),
+            &stored_bytes,
+            limits,
+            &mut budget,
+            "reader/pass2/directoryDigest",
+            "reader/pass2/directoryDecoded",
+            "reader/pass2/directoryTiles",
+        )?;
+        drop(stored_bytes);
+        budget.release_storage::<u8>(stored_capacity, "reader/pass2/directoryStored")?;
+        let tile_capacity = shard.tiles.capacity();
+        budget.charge_work_entries(shard.tiles().len(), "reader/pass2/directoryTileScan")?;
+        for tile in shard.tiles() {
+            let MythCollisionTileOccupancy::Mixed(page) = tile.occupancy() else {
+                continue;
+            };
+            let expected_offset = align_up(previous_page_end)?;
+            validate_zero_padding_reader_observed(
+                reader,
+                previous_page_end,
+                expected_offset,
+                &mut budget,
+                "reader/pass2/pagePadding",
+            )?;
+            let stored_page = read_exact_reader_range_observed(
+                reader,
+                page.stored_range(),
+                &mut budget,
+                "reader/pass2/pageStored",
+            )?;
+            let stored_page_capacity = stored_page.capacity();
+            let decoded = decode_myth_collision_local_svo_page_observed(
+                index,
+                page,
+                &stored_page,
+                limits,
+                &mut budget,
+            )?;
+            decoded_page_bytes = decoded_page_bytes
+                .checked_add(u64::from(decoded.descriptor().decoded_byte_length()))
+                .ok_or_else(|| {
+                    limit(
+                        "fullValidation/decodedPageBytes",
+                        "decoded Page byte sum overflows u64",
+                    )
+                })?;
+            let node_capacity = decoded.nodes.capacity();
+            let mixed_leaf_capacity = decoded.mixed_leaves.capacity();
+            drop(decoded);
+            budget.release_storage::<u64>(mixed_leaf_capacity, "reader/pass2/pageMixedLeaves")?;
+            budget.release_storage::<u32>(node_capacity, "reader/pass2/pageNodes")?;
+            drop(stored_page);
+            budget.release_storage::<u8>(stored_page_capacity, "reader/pass2/pageStored")?;
+            previous_page_end = page.stored_range().end();
+            page_position = page_position.checked_add(1).ok_or_else(|| {
+                limit(
+                    "fullValidation/mixedPageCount",
+                    "validated mixed Page count overflows u64",
+                )
+            })?;
+        }
+        drop(shard);
+        budget.release_storage::<MythCollisionTileDescriptor>(
+            tile_capacity,
+            "reader/pass2/directoryTiles",
+        )?;
+    }
+    if page_position != discovered_pages || decoded_page_bytes != claimed_decoded_page_bytes {
+        return Err(failure(
+            MythCollisionErrorCode::Integrity,
+            "fullValidation",
+            "second-pass Page evidence differs from the authenticated first pass",
+        )
+        .into());
+    }
+    let validation = MythCollisionFullValidation::from_validated_counts(
+        index.directory_shards().len() as u32,
+        index.directory_record_count(),
+        discovered_pages,
+        decoded_page_bytes,
+    );
+    debug_assert_eq!(budget.working_bytes, 0);
+    let receipt = budget.receipt();
+    Ok((validation, receipt))
+}
+
 /// Decodes one identity or dictionary-free single-frame Zstandard resource
 /// under an exact authenticated output bound.
 pub fn decode_myth_collision_resource_v1(
@@ -735,6 +1996,42 @@ pub fn decode_myth_collision_resource_v1(
     stored_bytes: &[u8],
     exact_decoded_length: u64,
     limits: &MythCollisionLimits,
+) -> Result<Vec<u8>, MythCollisionError> {
+    decode_myth_collision_resource_v1_with_budget(
+        encoding,
+        stored_bytes,
+        exact_decoded_length,
+        limits,
+        None,
+        "resource/decodedBytes",
+    )
+}
+
+fn decode_myth_collision_resource_v1_observed(
+    encoding: MythCollisionResourceEncoding,
+    stored_bytes: &[u8],
+    exact_decoded_length: u64,
+    limits: &MythCollisionLimits,
+    budget: &mut ReaderResourceBudget<'_>,
+    label: &'static str,
+) -> Result<Vec<u8>, MythCollisionError> {
+    decode_myth_collision_resource_v1_with_budget(
+        encoding,
+        stored_bytes,
+        exact_decoded_length,
+        limits,
+        Some(budget),
+        label,
+    )
+}
+
+fn decode_myth_collision_resource_v1_with_budget(
+    encoding: MythCollisionResourceEncoding,
+    stored_bytes: &[u8],
+    exact_decoded_length: u64,
+    limits: &MythCollisionLimits,
+    mut budget: Option<&mut ReaderResourceBudget<'_>>,
+    label: &'static str,
 ) -> Result<Vec<u8>, MythCollisionError> {
     validate_limits(limits)?;
     let operational_directory_limit = u64::from(limits.max_records_per_shard)
@@ -757,34 +2054,58 @@ pub fn decode_myth_collision_resource_v1(
             "decoded resource length does not fit this target's usize",
         )
     })?;
+    if let Some(budget) = budget.as_deref_mut() {
+        let visits = stored_bytes
+            .len()
+            .checked_add(output_length)
+            .ok_or_else(|| limit(label, "resource decode work overflows usize"))?;
+        budget.charge_work_entries(visits, label)?;
+    }
+    if encoding == MythCollisionResourceEncoding::ZstdFrameV1 {
+        validate_zstd_frame_v1(stored_bytes, exact_decoded_length)?;
+    } else if stored_bytes.len() != output_length {
+        return Err(bounds(
+            "resource/identity",
+            "identity stored length differs from exact decoded length",
+        ));
+    }
+    let mut decoded = if let Some(budget) = budget.as_deref_mut() {
+        budget.try_vec_filled(output_length, 0_u8, label)?
+    } else {
+        try_vec_filled(output_length, 0_u8, label)?
+    };
     match encoding {
         MythCollisionResourceEncoding::Identity => {
-            if stored_bytes.len() != output_length {
-                return Err(bounds(
-                    "resource/identity",
-                    "identity stored length differs from exact decoded length",
-                ));
-            }
-            Ok(stored_bytes.to_vec())
+            decoded.copy_from_slice(stored_bytes);
         }
         MythCollisionResourceEncoding::ZstdFrameV1 => {
-            validate_zstd_frame_v1(stored_bytes, exact_decoded_length)?;
-            let decoded = zstd::bulk::decompress(stored_bytes, output_length).map_err(|error| {
-                failure(
-                    MythCollisionErrorCode::InvalidPage,
+            let mut context = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
+                limit(
                     "resource/zstd",
-                    format!("bounded Zstandard decode failed: {error}"),
+                    "cannot allocate bounded Zstandard decoder context",
                 )
             })?;
-            if decoded.len() != output_length {
+            let written = context
+                .decompress(&mut decoded[..], stored_bytes)
+                .map_err(|code| {
+                    failure(
+                        MythCollisionErrorCode::InvalidPage,
+                        "resource/zstd",
+                        format!(
+                            "bounded Zstandard decode failed: {}",
+                            zstd::zstd_safe::get_error_name(code)
+                        ),
+                    )
+                })?;
+            if written != output_length {
                 return Err(bounds(
                     "resource/decodedLength",
                     "Zstandard output differs from the exact authenticated decoded length",
                 ));
             }
-            Ok(decoded)
         }
     }
+    Ok(decoded)
 }
 
 fn validate_zstd_frame_v1(
@@ -921,6 +2242,38 @@ fn parse_decoded_myth_collision_local_svo_page(
     decoded_bytes: &[u8],
     limits: &MythCollisionLimits,
 ) -> Result<MythCollisionLocalSvoPage, MythCollisionError> {
+    parse_decoded_myth_collision_local_svo_page_with_budget(
+        metadata,
+        descriptor,
+        decoded_bytes,
+        limits,
+        None,
+    )
+}
+
+fn parse_decoded_myth_collision_local_svo_page_observed(
+    metadata: MythCollisionStreamMetadata,
+    descriptor: MythCollisionPageDescriptor,
+    decoded_bytes: &[u8],
+    limits: &MythCollisionLimits,
+    budget: &mut ReaderResourceBudget<'_>,
+) -> Result<MythCollisionLocalSvoPage, MythCollisionError> {
+    parse_decoded_myth_collision_local_svo_page_with_budget(
+        metadata,
+        descriptor,
+        decoded_bytes,
+        limits,
+        Some(budget),
+    )
+}
+
+fn parse_decoded_myth_collision_local_svo_page_with_budget(
+    metadata: MythCollisionStreamMetadata,
+    descriptor: MythCollisionPageDescriptor,
+    decoded_bytes: &[u8],
+    limits: &MythCollisionLimits,
+    mut budget: Option<&mut ReaderResourceBudget<'_>>,
+) -> Result<MythCollisionLocalSvoPage, MythCollisionError> {
     validate_limits(limits)?;
     if decoded_bytes.len() != descriptor.decoded_byte_length() as usize
         || decoded_bytes.len() > limits.max_page_bytes as usize
@@ -992,14 +2345,37 @@ fn parse_decoded_myth_collision_local_svo_page(
             "decoded Page has a gap, truncation, or trailing bytes",
         ));
     }
-    let nodes = decoded_bytes[LOCAL_SVO_HEADER_BYTES..nodes_end]
-        .chunks_exact(4)
-        .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four-byte node")))
-        .collect::<Vec<_>>();
-    let mixed_leaves = decoded_bytes[nodes_end..leaves_end]
-        .chunks_exact(8)
-        .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("eight-byte leaf")))
-        .collect::<Vec<_>>();
+    let node_count = node_count as usize;
+    let mut nodes = if let Some(budget) = budget.as_deref_mut() {
+        budget.try_vec_with_capacity(node_count, "reader/pass2/pageNodes")?
+    } else {
+        try_vec_with_capacity(node_count, "page/nodes")?
+    };
+    if let Some(budget) = budget.as_deref_mut() {
+        budget.charge_work_entries(node_count, "reader/pass2/pageNodeMaterialize")?;
+    }
+    for bytes in decoded_bytes[LOCAL_SVO_HEADER_BYTES..nodes_end].chunks_exact(4) {
+        nodes.push(u32::from_le_bytes(
+            bytes.try_into().expect("four-byte node"),
+        ));
+    }
+    let mixed_leaf_count = mixed_leaf_count as usize;
+    let mut mixed_leaves = if let Some(budget) = budget.as_deref_mut() {
+        budget.try_vec_with_capacity(mixed_leaf_count, "reader/pass2/pageMixedLeaves")?
+    } else {
+        try_vec_with_capacity(mixed_leaf_count, "page/mixedLeaves")?
+    };
+    if let Some(budget) = budget.as_deref_mut() {
+        budget.charge_work_entries(mixed_leaf_count, "reader/pass2/pageMixedLeafMaterialize")?;
+    }
+    for bytes in decoded_bytes[nodes_end..leaves_end].chunks_exact(8) {
+        mixed_leaves.push(u64::from_le_bytes(
+            bytes.try_into().expect("eight-byte leaf"),
+        ));
+    }
+    if let Some(budget) = budget.as_deref_mut() {
+        budget.charge_work_entries(mixed_leaves.len(), "reader/pass2/pageMixedLeafCheck")?;
+    }
     if mixed_leaves
         .iter()
         .any(|mask| *mask == 0 || *mask == u64::MAX)
@@ -1009,8 +2385,14 @@ fn parse_decoded_myth_collision_local_svo_page(
             "mixed Brick masks must be neither empty nor fully solid",
         ));
     }
-    validate_local_svo_topology(&nodes, mixed_leaves.len())?;
-    validate_local_svo_edge_padding(metadata, descriptor, &nodes, &mixed_leaves)?;
+    validate_local_svo_topology_with_budget(&nodes, mixed_leaves.len(), budget.as_deref_mut())?;
+    validate_local_svo_edge_padding_with_budget(
+        metadata,
+        descriptor,
+        &nodes,
+        &mixed_leaves,
+        budget.as_deref_mut(),
+    )?;
     Ok(MythCollisionLocalSvoPage::from_validated_parts(
         descriptor,
         nodes,
@@ -1022,10 +2404,25 @@ fn validate_local_svo_topology(
     nodes: &[u32],
     mixed_leaf_count: usize,
 ) -> Result<(), MythCollisionError> {
+    validate_local_svo_topology_with_budget(nodes, mixed_leaf_count, None)
+}
+
+fn validate_local_svo_topology_with_budget(
+    nodes: &[u32],
+    mixed_leaf_count: usize,
+    mut budget: Option<&mut ReaderResourceBudget<'_>>,
+) -> Result<(), MythCollisionError> {
     let mut expected_next_node = 1_usize;
     let mut expected_mixed_leaf = 0_usize;
-    let mut depths = vec![u8::MAX; nodes.len()];
+    let mut depths = if let Some(budget) = budget.as_deref_mut() {
+        budget.try_vec_filled(nodes.len(), u8::MAX, "reader/pass2/pageDepths")?
+    } else {
+        try_vec_filled(nodes.len(), u8::MAX, "page/depths")?
+    };
     depths[0] = 0;
+    if let Some(budget) = budget.as_deref_mut() {
+        budget.charge_work_entries(nodes.len(), "reader/pass2/pageTopologyNodes")?;
+    }
     for (node_index, word) in nodes.iter().copied().enumerate() {
         let depth = depths[node_index];
         if depth == u8::MAX {
@@ -1067,11 +2464,18 @@ fn validate_local_svo_topology(
                 "interior child range is not the next canonical contiguous BFS range",
             ));
         }
-        if high == 0xff
-            && nodes[pointer..pointer + child_count]
+        let collapses_to_solid = if high == 0xff {
+            if let Some(budget) = budget.as_deref_mut() {
+                budget
+                    .charge_work_entries(child_count, "reader/pass2/pageTopologyCollapseProbe")?;
+            }
+            nodes[pointer..pointer + child_count]
                 .iter()
                 .all(|child| *child == LOCAL_SVO_SOLID_WORD)
-        {
+        } else {
+            false
+        };
+        if collapses_to_solid {
             return Err(noncanonical(
                 format!("page/nodes/{node_index}"),
                 "fully solid children must collapse to one solid-subtree word",
@@ -1084,6 +2488,9 @@ fn validate_local_svo_topology(
                 "local-SVO depth overflows u8",
             )
         })?;
+        if let Some(budget) = budget.as_deref_mut() {
+            budget.charge_work_entries(child_count, "reader/pass2/pageTopologyDepthWrites")?;
+        }
         depths[pointer..pointer + child_count].fill(child_depth);
         expected_next_node += child_count;
     }
@@ -1099,15 +2506,24 @@ fn validate_local_svo_topology(
             "mixed Page decodes to a fully solid tile; it must use an inline solid record",
         ));
     }
+    let depth_capacity = depths.capacity();
+    drop(depths);
+    if let Some(budget) = budget.as_deref_mut() {
+        budget.release_storage::<u8>(depth_capacity, "reader/pass2/pageDepths")?;
+    }
     Ok(())
 }
 
-fn validate_local_svo_edge_padding(
+fn validate_local_svo_edge_padding_with_budget(
     metadata: MythCollisionStreamMetadata,
     descriptor: MythCollisionPageDescriptor,
     nodes: &[u32],
     mixed_leaves: &[u64],
+    mut budget: Option<&mut ReaderResourceBudget<'_>>,
 ) -> Result<(), MythCollisionError> {
+    if let Some(budget) = budget.as_deref_mut() {
+        budget.charge_work_visits(1, "reader/pass2/pageEdgeBounds")?;
+    }
     let grid = metadata.lattice().grid_voxel_count();
     let tile = descriptor.tile().as_array();
     let tile_origin = tile.map(|value| value * MYTH_COLLISION_TILE_VOXELS_PER_AXIS);
@@ -1125,7 +2541,7 @@ fn validate_local_svo_edge_padding(
     if valid == [MYTH_COLLISION_TILE_VOXELS_PER_AXIS; 3] {
         return Ok(());
     }
-    validate_node_padding(
+    validate_node_padding_with_budget(
         nodes,
         mixed_leaves,
         0,
@@ -1133,10 +2549,12 @@ fn validate_local_svo_edge_padding(
         [0, 0, 0],
         MYTH_COLLISION_TILE_VOXELS_PER_AXIS,
         valid,
+        budget.as_deref_mut(),
     )
 }
 
-fn validate_node_padding(
+#[allow(clippy::too_many_arguments)]
+fn validate_node_padding_with_budget(
     nodes: &[u32],
     mixed_leaves: &[u64],
     node_index: usize,
@@ -1144,7 +2562,11 @@ fn validate_node_padding(
     origin: [u32; 3],
     edge: u32,
     valid: [u32; 3],
+    mut budget: Option<&mut ReaderResourceBudget<'_>>,
 ) -> Result<(), MythCollisionError> {
+    if let Some(budget) = budget.as_deref_mut() {
+        budget.charge_work_visits(1, "reader/pass2/pageEdgeNode")?;
+    }
     let word = nodes[node_index];
     let wholly_inside = (0..3).all(|axis| origin[axis] + edge <= valid[axis]);
     if wholly_inside {
@@ -1162,6 +2584,9 @@ fn validate_node_padding(
     }
     if depth == super::MYTH_COLLISION_LOCAL_SVO_DEPTH {
         let mask = mixed_leaves[(word & 0x00ff_ffff) as usize];
+        if let Some(budget) = budget.as_deref_mut() {
+            budget.charge_work_visits(64, "reader/pass2/pageEdgeVoxels")?;
+        }
         for z in 0..4_u32 {
             for y in 0..4_u32 {
                 for x in 0..4_u32 {
@@ -1200,7 +2625,7 @@ fn validate_node_padding(
             origin[1] + u32::from((octant >> 1) & 1) * child_edge,
             origin[2] + u32::from((octant >> 2) & 1) * child_edge,
         ];
-        validate_node_padding(
+        validate_node_padding_with_budget(
             nodes,
             mixed_leaves,
             first + rank,
@@ -1208,6 +2633,7 @@ fn validate_node_padding(
             child_origin,
             child_edge,
             valid,
+            budget.as_deref_mut(),
         )?;
         rank += 1;
     }
@@ -1216,21 +2642,27 @@ fn validate_node_padding(
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct MetadataWire {
-    kind: String,
+struct MetadataWire<'a> {
+    #[serde(borrow)]
+    kind: &'a str,
     #[serde(rename = "schemaVersion")]
-    schema_version: String,
+    #[serde(borrow)]
+    schema_version: &'a str,
     #[serde(rename = "coordinateSpace")]
-    coordinate_space: String,
-    lattice: LatticeWire,
-    source: SourceWire,
+    #[serde(borrow)]
+    coordinate_space: &'a str,
+    #[serde(borrow)]
+    lattice: LatticeWire<'a>,
+    #[serde(borrow)]
+    source: SourceWire<'a>,
     #[serde(rename = "recipeSha256")]
-    recipe_sha256: String,
+    #[serde(borrow)]
+    recipe_sha256: &'a str,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LatticeWire {
+struct LatticeWire<'a> {
     origin: [f32; 3],
     #[serde(rename = "voxelSize")]
     voxel_size: f32,
@@ -1241,17 +2673,55 @@ struct LatticeWire {
     #[serde(rename = "tileBlocksPerAxis")]
     tile_blocks_per_axis: u8,
     #[serde(rename = "outsideGrid")]
-    outside_grid: String,
+    #[serde(borrow)]
+    outside_grid: &'a str,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SourceWire {
-    kind: String,
+struct SourceWire<'a> {
+    #[serde(borrow)]
+    kind: &'a str,
     #[serde(rename = "indexSha256")]
-    index_sha256: String,
+    #[serde(borrow)]
+    index_sha256: &'a str,
     #[serde(rename = "selectionProfile")]
-    selection_profile: String,
+    #[serde(borrow)]
+    selection_profile: &'a str,
+}
+
+struct CanonicalMetadataComparator<'a> {
+    expected: &'a [u8],
+    offset: usize,
+    mismatch: bool,
+}
+
+impl CanonicalMetadataComparator<'_> {
+    fn consume(&mut self, bytes: &[u8]) {
+        let Some(end) = self.offset.checked_add(bytes.len()) else {
+            self.mismatch = true;
+            return;
+        };
+        if self.expected.get(self.offset..end) != Some(bytes) {
+            self.mismatch = true;
+        }
+        self.offset = end;
+    }
+
+    const fn matches(&self) -> bool {
+        !self.mismatch && self.offset == self.expected.len()
+    }
+}
+
+impl io::Write for CanonicalMetadataComparator<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.consume(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 struct CanonicalFormatter;
@@ -1275,14 +2745,18 @@ impl serde_json::ser::Formatter for CanonicalFormatter {
 fn parse_canonical_metadata(
     bytes: &[u8],
 ) -> Result<MythCollisionStreamMetadata, MythCollisionError> {
-    let wire: MetadataWire = serde_json::from_slice(bytes).map_err(|error| {
+    let wire: MetadataWire<'_> = serde_json::from_slice(bytes).map_err(|error| {
         failure(
             MythCollisionErrorCode::InvalidMetadata,
             "metadata",
             error.to_string(),
         )
     })?;
-    let mut canonical = Vec::new();
+    let mut canonical = CanonicalMetadataComparator {
+        expected: bytes,
+        offset: 0,
+        mismatch: false,
+    };
     let mut serializer = serde_json::Serializer::with_formatter(&mut canonical, CanonicalFormatter);
     wire.serialize(&mut serializer).map_err(|error| {
         failure(
@@ -1291,8 +2765,8 @@ fn parse_canonical_metadata(
             error.to_string(),
         )
     })?;
-    canonical.push(b'\n');
-    if canonical != bytes {
+    canonical.consume(b"\n");
+    if !canonical.matches() {
         return Err(noncanonical(
             "metadata",
             "Metadata is not exact canonical JSON with one trailing line feed",
@@ -1386,7 +2860,32 @@ fn parse_root(
     header: MythCollisionPackedHeader,
     limits: &MythCollisionLimits,
 ) -> Result<Vec<MythCollisionDirectoryShardDescriptor>, MythCollisionError> {
-    let mut shards = Vec::with_capacity(header.shard_count as usize);
+    let shards = try_vec_with_capacity(
+        header.shard_count as usize,
+        "root/directoryShardDescriptors",
+    )?;
+    parse_root_into(bytes, header, limits, shards)
+}
+
+fn parse_root_observed(
+    bytes: &[u8],
+    header: MythCollisionPackedHeader,
+    limits: &MythCollisionLimits,
+    budget: &mut ReaderResourceBudget<'_>,
+) -> Result<Vec<MythCollisionDirectoryShardDescriptor>, MythCollisionError> {
+    let shards = budget.try_vec_with_capacity(
+        header.shard_count as usize,
+        "reader/bootstrap/rootDescriptors",
+    )?;
+    parse_root_into(bytes, header, limits, shards)
+}
+
+fn parse_root_into(
+    bytes: &[u8],
+    header: MythCollisionPackedHeader,
+    limits: &MythCollisionLimits,
+    mut shards: Vec<MythCollisionDirectoryShardDescriptor>,
+) -> Result<Vec<MythCollisionDirectoryShardDescriptor>, MythCollisionError> {
     let mut total_records = 0_u64;
     let mut previous_last = None;
     let mut expected_offset = align_up(header.root_range.end())?;
@@ -1426,7 +2925,7 @@ fn parse_root(
             stored_offset,
             stored_length,
             header.file_length,
-            field("storedRange"),
+            "root/storedRange",
         )?;
         expected_offset = align_up(stored_range.end())?;
         let record_count = get_u32(record, 40);
@@ -1448,7 +2947,7 @@ fn parse_root(
                 "decoded Directory length must equal recordCount * 80",
             ));
         }
-        let encoding = parse_directory_encoding(get_u16(record, 44), field("encoding"))?;
+        let encoding = parse_directory_encoding(get_u16(record, 44), "root/encoding")?;
         if get_u16(record, 46) != MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES as u16 {
             return Err(noncanonical(
                 field("recordLength"),
@@ -1461,6 +2960,30 @@ fn parse_root(
             return Err(noncanonical(
                 field("storedLength"),
                 "identity Directory stored and decoded lengths must match",
+            ));
+        }
+        let decoded_length_usize = usize::try_from(decoded_length).map_err(|_| {
+            limit(
+                field("decodedLength"),
+                "decoded Directory length does not fit this target's usize",
+            )
+        })?;
+        let maximum_stored_length = match encoding {
+            MythCollisionResourceEncoding::Identity => decoded_length,
+            MythCollisionResourceEncoding::ZstdFrameV1 => u64::try_from(
+                zstd::zstd_safe::compress_bound(decoded_length_usize),
+            )
+            .map_err(|_| {
+                limit(
+                    field("storedRange"),
+                    "stored compression bound overflows u64",
+                )
+            })?,
+        };
+        if stored_length == 0 || stored_length > maximum_stored_length {
+            return Err(limit(
+                field("storedRange"),
+                "Directory Shard stored length exceeds its bounded encoding limit",
             ));
         }
         total_records = total_records
@@ -1513,6 +3036,36 @@ fn parse_decoded_directory(
     bytes: &[u8],
     limits: &MythCollisionLimits,
 ) -> Result<MythCollisionDirectoryShard, MythCollisionError> {
+    let tiles = try_vec_with_capacity(
+        descriptor.record_count() as usize,
+        "directory/tileDescriptors",
+    )?;
+    parse_decoded_directory_into(index, descriptor, bytes, limits, tiles)
+}
+
+fn parse_decoded_directory_observed(
+    index: &MythCollisionStreamIndex,
+    descriptor: MythCollisionDirectoryShardDescriptor,
+    bytes: &[u8],
+    limits: &MythCollisionLimits,
+    budget: &mut ReaderResourceBudget<'_>,
+    tiles_label: &'static str,
+) -> Result<MythCollisionDirectoryShard, MythCollisionError> {
+    let tiles = budget.try_vec_with_capacity(descriptor.record_count() as usize, tiles_label)?;
+    budget.charge_work_entries(
+        descriptor.record_count() as usize,
+        "reader/directoryRecordParse",
+    )?;
+    parse_decoded_directory_into(index, descriptor, bytes, limits, tiles)
+}
+
+fn parse_decoded_directory_into(
+    index: &MythCollisionStreamIndex,
+    descriptor: MythCollisionDirectoryShardDescriptor,
+    bytes: &[u8],
+    limits: &MythCollisionLimits,
+    mut tiles: Vec<MythCollisionTileDescriptor>,
+) -> Result<MythCollisionDirectoryShard, MythCollisionError> {
     let tile_count = index.metadata().lattice().tile_count();
     let payload_floor = align_up(
         index
@@ -1522,7 +3075,6 @@ fn parse_decoded_directory(
             .stored_range()
             .end(),
     )?;
-    let mut tiles = Vec::with_capacity(descriptor.record_count() as usize);
     let mut previous_key = None;
     let mut previous_page_end = None;
     for (record_index, record) in bytes
@@ -1591,7 +3143,7 @@ fn parse_decoded_directory(
                 MythCollisionTileOccupancy::Solid
             }
             TILE_KIND_MIXED => {
-                let encoding = parse_payload_encoding(encoding_value, field("encoding"))?;
+                let encoding = parse_payload_encoding(encoding_value, "directory/encoding")?;
                 if stored_length == 0
                     || stored_length > MYTH_COLLISION_MAX_PAGE_BYTES
                     || stored_length > limits.max_page_bytes
@@ -1643,7 +3195,7 @@ fn parse_decoded_directory(
                     stored_offset,
                     u64::from(stored_length),
                     index.file_length(),
-                    field("storedRange"),
+                    "directory/storedRange",
                 )?;
                 if previous_page_end.is_some_and(|end| end > range.offset()) {
                     return Err(failure(
@@ -1753,6 +3305,16 @@ fn parse_hex_digest(value: &str, field: &str) -> Result<MythCollisionDigest, Myt
     Ok(MythCollisionDigest::new(bytes))
 }
 
+fn lower_hex_digest(digest: MythCollisionDigest) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(SHA256_HEX_LENGTH);
+    for byte in digest.bytes() {
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    output
+}
+
 fn hex_nibble(byte: u8) -> u8 {
     match byte {
         b'0'..=b'9' => byte - b'0',
@@ -1832,19 +3394,99 @@ fn validate_zero_padding(
     Ok(())
 }
 
+fn try_vec_with_capacity<T>(
+    capacity: usize,
+    field: &'static str,
+) -> Result<Vec<T>, MythCollisionError> {
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(capacity)
+        .map_err(|_| limit(field, "allocation failed"))?;
+    Ok(output)
+}
+
+fn try_vec_filled<T: Clone>(
+    length: usize,
+    value: T,
+    field: &'static str,
+) -> Result<Vec<T>, MythCollisionError> {
+    let mut output = try_vec_with_capacity(length, field)?;
+    output.resize(length, value);
+    Ok(output)
+}
+
+fn read_exact_reader_range_observed<R: Read + Seek>(
+    reader: &mut R,
+    range: MythCollisionByteRange,
+    budget: &mut ReaderResourceBudget<'_>,
+    label: &'static str,
+) -> Result<Vec<u8>, MythCollisionPackedReaderError> {
+    let length = usize::try_from(range.length()).map_err(|_| {
+        MythCollisionPackedReaderError::from(limit(
+            "reader/range",
+            "authenticated range length does not fit this target's usize",
+        ))
+    })?;
+    let mut bytes = budget.try_vec_filled(length, 0_u8, label)?;
+    budget.charge_work_entries(length, label)?;
+    reader
+        .seek(SeekFrom::Start(range.offset()))
+        .map_err(|error| MythCollisionPackedReaderError::io("seek", range.offset(), error))?;
+    reader
+        .read_exact(&mut bytes)
+        .map_err(|error| MythCollisionPackedReaderError::io("read", range.offset(), error))?;
+    Ok(bytes)
+}
+
+fn validate_zero_padding_reader_observed<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    budget: &mut ReaderResourceBudget<'_>,
+    label: &'static str,
+) -> Result<(), MythCollisionPackedReaderError> {
+    let length = end
+        .checked_sub(start)
+        .ok_or_else(|| bounds("padding", "padding range is reversed"))?;
+    if length == 0 {
+        return Ok(());
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|error| MythCollisionPackedReaderError::io("seek padding", start, error))?;
+    let mut remaining = length;
+    let mut offset = start;
+    let mut buffer = [0_u8; 4_096];
+    while remaining != 0 {
+        let chunk = usize::try_from(remaining.min(buffer.len() as u64))
+            .expect("padding chunk is bounded by its fixed buffer");
+        budget.charge_work_entries(chunk, label)?;
+        reader
+            .read_exact(&mut buffer[..chunk])
+            .map_err(|error| MythCollisionPackedReaderError::io("read padding", offset, error))?;
+        if buffer[..chunk].iter().any(|byte| *byte != 0) {
+            return Err(noncanonical("padding", "canonical alignment padding must be zero").into());
+        }
+        let chunk = chunk as u64;
+        remaining -= chunk;
+        offset += chunk;
+    }
+    Ok(())
+}
+
 fn checked_range(
     offset: u64,
     length: u64,
     file_length: u64,
-    field: impl Into<String>,
+    field: impl AsRef<str>,
 ) -> Result<MythCollisionByteRange, MythCollisionError> {
-    let field = field.into();
+    let field = field.as_ref();
     if length == 0 {
         return Err(bounds(field, "range must be nonzero"));
     }
     let end = offset
         .checked_add(length)
-        .ok_or_else(|| bounds(&field, "offset plus length overflows u64"))?;
+        .ok_or_else(|| bounds(field, "offset plus length overflows u64"))?;
     if end > file_length {
         return Err(bounds(field, "range lies outside fileLength"));
     }
@@ -1933,6 +3575,7 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     const SOURCE_DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const RECIPE_DIGEST: &str = "2222222222222222222222222222222222222222222222222222222222222222";
@@ -1944,6 +3587,46 @@ mod tests {
         directory: Vec<u8>,
         page: Vec<u8>,
         file_length: u64,
+    }
+
+    struct TrackingReader {
+        inner: Cursor<Vec<u8>>,
+        maximum_read: usize,
+        fail_read_at: Option<u64>,
+    }
+
+    impl TrackingReader {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                inner: Cursor::new(bytes),
+                maximum_read: 0,
+                fail_read_at: None,
+            }
+        }
+
+        fn failing_at(bytes: Vec<u8>, offset: u64) -> Self {
+            Self {
+                inner: Cursor::new(bytes),
+                maximum_read: 0,
+                fail_read_at: Some(offset),
+            }
+        }
+    }
+
+    impl Read for TrackingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.fail_read_at == Some(self.inner.position()) {
+                return Err(io::Error::other("injected reader failure"));
+            }
+            self.maximum_read = self.maximum_read.max(buffer.len());
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Seek for TrackingReader {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(position)
+        }
     }
 
     impl Fixture {
@@ -2253,6 +3936,318 @@ mod tests {
         assert_eq!(validation.directory_record_count(), 2);
         assert_eq!(validation.mixed_page_count(), 1);
         assert_eq!(validation.decoded_page_bytes(), fixture.page.len() as u64);
+    }
+
+    #[test]
+    fn canonical_metadata_encoder_matches_reader_contract() {
+        let encoded = encode_canonical_myth_collision_metadata_v01(
+            [-12.8, -3.2, -12.8],
+            0.05,
+            [512, 192, 512],
+            MythCollisionDigest::new([0x11; 32]),
+            MythCollisionDigest::new([0x22; 32]),
+        )
+        .unwrap();
+        assert_eq!(encoded, metadata_bytes());
+        let parsed = parse_canonical_metadata(&encoded).unwrap();
+        assert_eq!(parsed.lattice().origin(), [-12.8, -3.2, -12.8]);
+        assert_eq!(parsed.lattice().voxel_size(), 0.05);
+        assert_eq!(parsed.lattice().grid_voxel_count(), [512, 192, 512]);
+
+        for (origin, voxel_size, grid, source, recipe) in [
+            ([-0.0, 1.0, 2.0], 0.05, [1, 1, 1], [1; 32], [2; 32]),
+            ([0.0, 1.0, 2.0], f32::NAN, [1, 1, 1], [1; 32], [2; 32]),
+            ([0.0, 1.0, 2.0], 0.0, [1, 1, 1], [1; 32], [2; 32]),
+            ([0.0, 1.0, 2.0], 0.05, [0, 1, 1], [1; 32], [2; 32]),
+            (
+                [0.0, 1.0, 2.0],
+                0.05,
+                [MYTH_COLLISION_MAX_GRID_VOXELS_PER_AXIS + 1, 1, 1],
+                [1; 32],
+                [2; 32],
+            ),
+            ([0.0, 1.0, 2.0], 0.05, [1, 1, 1], [0; 32], [2; 32]),
+            ([0.0, 1.0, 2.0], 0.05, [1, 1, 1], [1; 32], [0; 32]),
+        ] {
+            assert!(
+                encode_canonical_myth_collision_metadata_v01(
+                    origin,
+                    voxel_size,
+                    grid,
+                    MythCollisionDigest::new(source),
+                    MythCollisionDigest::new(recipe),
+                )
+                .is_err()
+            );
+        }
+
+        let far = encode_canonical_myth_collision_metadata_v01(
+            [16_777_216.0, -8_388_608.0, 0.125],
+            0.1,
+            [1, 2, 3],
+            MythCollisionDigest::new([3; 32]),
+            MythCollisionDigest::new([4; 32]),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_canonical_metadata(&far)
+                .unwrap()
+                .lattice()
+                .voxel_size(),
+            0.1
+        );
+    }
+
+    #[test]
+    fn seekable_reader_matches_resident_validation_with_bounded_reads() {
+        let fixture = fixture();
+        let packed = fixture.packed_bytes();
+        let index = parse_fixture(&fixture).unwrap();
+        let limits = MythCollisionLimits::default();
+        let expected = validate_myth_collision_packed_file(&index, &packed, &limits).unwrap();
+        let mut reader = TrackingReader::new(packed.clone());
+        reader.seek(SeekFrom::Start(17)).unwrap();
+        let actual = validate_myth_collision_packed_reader(&index, &mut reader, &limits).unwrap();
+        assert_eq!(actual, expected);
+        let largest_authenticated_resource = fixture
+            .metadata
+            .len()
+            .max(fixture.root.len())
+            .max(fixture.directory.len())
+            .max(fixture.page.len())
+            .max(MYTH_COLLISION_PACKED_HEADER_BYTES);
+        assert!(reader.maximum_read <= largest_authenticated_resource);
+        assert!(reader.maximum_read < packed.len());
+
+        let page_offset = get_u64(
+            &fixture.directory,
+            MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES + 24,
+        );
+        let mut failing = TrackingReader::failing_at(packed, page_offset);
+        match validate_myth_collision_packed_reader(&index, &mut failing, &limits).unwrap_err() {
+            MythCollisionPackedReaderError::Io {
+                operation,
+                offset,
+                source,
+            } => {
+                assert_eq!(operation, "read");
+                assert_eq!(offset, page_offset);
+                assert_eq!(source.kind(), io::ErrorKind::Other);
+            }
+            error => panic!("expected typed I/O error, got {error}"),
+        }
+    }
+
+    #[test]
+    fn observed_reader_receipt_and_working_limit_are_exact() {
+        let fixture = fixture();
+        let packed = fixture.packed_bytes();
+        let index = parse_fixture(&fixture).unwrap();
+        let limits = MythCollisionLimits::default();
+        let mut saw_planned = false;
+        let mut saw_work = false;
+        let mut actual_peak_from_updates = 0_u64;
+        let mut actual_labels = Vec::new();
+        let mut reader = Cursor::new(packed.clone());
+        let (validation, receipt) = validate_myth_collision_packed_reader_observed(
+            &index,
+            &mut reader,
+            &limits,
+            MythCollisionPackedReaderResourceLimits::new(u64::MAX, u64::MAX),
+            &mut |progress| {
+                saw_planned |=
+                    progress.phase() == MythCollisionPackedReaderResourcePhase::PlannedStorage;
+                saw_work |= progress.phase() == MythCollisionPackedReaderResourcePhase::WorkVisits;
+                if progress.phase() == MythCollisionPackedReaderResourcePhase::ActualStorage {
+                    actual_peak_from_updates =
+                        actual_peak_from_updates.max(progress.receipt().peak_working_bytes());
+                    actual_labels.push(progress.label());
+                }
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(validation.mixed_page_count(), 1);
+        assert!(saw_planned);
+        assert!(saw_work);
+        assert!(receipt.planned_peak_working_bytes() > 0);
+        assert!(receipt.peak_working_bytes() >= receipt.planned_peak_working_bytes());
+        assert!(receipt.work_visits() > 0);
+        assert_eq!(actual_peak_from_updates, receipt.peak_working_bytes());
+        for label in [
+            "reader/bootstrap/headerBytes",
+            "reader/bootstrap/metadataBytes",
+            "reader/bootstrap/rootBytes",
+            "reader/bootstrap/rootDescriptors",
+            "reader/pass1/directoryStored",
+            "reader/pass1/directoryDecoded",
+            "reader/pass1/directoryTiles",
+            "reader/pass2/directoryStored",
+            "reader/pass2/directoryDecoded",
+            "reader/pass2/directoryTiles",
+            "reader/pass2/pageStored",
+            "reader/pass2/pageDecoded",
+            "reader/pass2/pageNodes",
+            "reader/pass2/pageMixedLeaves",
+            "reader/pass2/pageDepths",
+        ] {
+            assert!(
+                actual_labels.contains(&label),
+                "missing actual update {label}"
+            );
+        }
+
+        let mut exact_reader = Cursor::new(packed.clone());
+        let (_, exact_receipt) = validate_myth_collision_packed_reader_observed(
+            &index,
+            &mut exact_reader,
+            &limits,
+            MythCollisionPackedReaderResourceLimits::new(receipt.peak_working_bytes(), u64::MAX),
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(exact_receipt, receipt);
+
+        let mut below_reader = Cursor::new(packed);
+        let error = validate_myth_collision_packed_reader_observed(
+            &index,
+            &mut below_reader,
+            &limits,
+            MythCollisionPackedReaderResourceLimits::new(
+                receipt.peak_working_bytes() - 1,
+                u64::MAX,
+            ),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.validation_error().unwrap().code(),
+            MythCollisionErrorCode::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn observed_reader_work_limit_and_observer_rejection_are_pre_action() {
+        let fixture = fixture();
+        let packed = fixture.packed_bytes();
+        let index = parse_fixture(&fixture).unwrap();
+        let limits = MythCollisionLimits::default();
+        let mut baseline_reader = Cursor::new(packed.clone());
+        let (_, baseline) = validate_myth_collision_packed_reader_observed(
+            &index,
+            &mut baseline_reader,
+            &limits,
+            MythCollisionPackedReaderResourceLimits::new(u64::MAX, u64::MAX),
+            &mut |_| true,
+        )
+        .unwrap();
+
+        let mut exact_reader = Cursor::new(packed.clone());
+        let (_, exact) = validate_myth_collision_packed_reader_observed(
+            &index,
+            &mut exact_reader,
+            &limits,
+            MythCollisionPackedReaderResourceLimits::new(u64::MAX, baseline.work_visits()),
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(exact, baseline);
+
+        let mut below_reader = Cursor::new(packed.clone());
+        let error = validate_myth_collision_packed_reader_observed(
+            &index,
+            &mut below_reader,
+            &limits,
+            MythCollisionPackedReaderResourceLimits::new(u64::MAX, baseline.work_visits() - 1),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.validation_error().unwrap().code(),
+            MythCollisionErrorCode::LimitExceeded
+        );
+
+        let mut rejected = false;
+        let mut rejecting_reader = TrackingReader::new(packed.clone());
+        let error = validate_myth_collision_packed_reader_observed(
+            &index,
+            &mut rejecting_reader,
+            &limits,
+            MythCollisionPackedReaderResourceLimits::new(u64::MAX, u64::MAX),
+            &mut |progress| {
+                if progress.phase() == MythCollisionPackedReaderResourcePhase::WorkVisits {
+                    rejected = true;
+                    false
+                } else {
+                    true
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(rejected);
+        assert_eq!(rejecting_reader.maximum_read, 0);
+        assert_eq!(rejecting_reader.inner.position(), 0);
+        assert_eq!(
+            error.validation_error().unwrap().code(),
+            MythCollisionErrorCode::LimitExceeded
+        );
+
+        for resource_limits in [
+            MythCollisionPackedReaderResourceLimits::new(0, 1),
+            MythCollisionPackedReaderResourceLimits::new(1, 0),
+        ] {
+            let mut reader = Cursor::new(packed.clone());
+            assert_eq!(
+                validate_myth_collision_packed_reader_observed(
+                    &index,
+                    &mut reader,
+                    &limits,
+                    resource_limits,
+                    &mut |_| true,
+                )
+                .unwrap_err()
+                .validation_error()
+                .unwrap()
+                .code(),
+                MythCollisionErrorCode::LimitExceeded
+            );
+        }
+    }
+
+    #[test]
+    fn seekable_reader_rejects_noncanonical_and_overlapping_artifacts() {
+        let fixture = fixture();
+        let index = parse_fixture(&fixture).unwrap();
+        let mut nonzero_padding = fixture.packed_bytes();
+        nonzero_padding[index.metadata_range().end() as usize] = 1;
+        let mut reader = Cursor::new(nonzero_padding);
+        assert_eq!(
+            validate_myth_collision_packed_reader(
+                &index,
+                &mut reader,
+                &MythCollisionLimits::default(),
+            )
+            .unwrap_err()
+            .validation_error()
+            .unwrap()
+            .code(),
+            MythCollisionErrorCode::NonCanonical
+        );
+
+        let (overlap_index, overlap) = cross_shard_overlapping_pages_fixture();
+        let mut reader = Cursor::new(overlap);
+        assert_eq!(
+            validate_myth_collision_packed_reader(
+                &overlap_index,
+                &mut reader,
+                &MythCollisionLimits::default(),
+            )
+            .unwrap_err()
+            .validation_error()
+            .unwrap()
+            .code(),
+            MythCollisionErrorCode::Overlap
+        );
     }
 
     #[test]

@@ -853,6 +853,15 @@ impl MythCollisionStreamIndex {
         &self.shards
     }
 
+    /// Returns allocator-owned heap storage retained by this typed index.
+    ///
+    /// Metadata and scalar claims are stored inline; the Directory Shard
+    /// descriptor table is the index's only resident heap allocation.
+    #[must_use]
+    pub fn resident_storage_bytes(&self) -> usize {
+        self.shards.capacity() * std::mem::size_of::<MythCollisionDirectoryShardDescriptor>()
+    }
+
     #[must_use]
     pub fn directory_shard(
         &self,
