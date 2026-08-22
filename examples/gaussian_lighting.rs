@@ -22,7 +22,7 @@ use std::sync::Arc;
 use half::f16;
 use myth::prelude::*;
 use myth::resources::{
-    GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings, GaussianPackedV1Page,
+    GaussianAsset, GaussianAssetSettings, GaussianColorSpace, GaussianPackedV1Page,
     GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable,
     GaussianSourceBasis,
 };
@@ -204,7 +204,7 @@ fn build_gaussian_fixture() -> GaussianAsset {
         GaussianAssetSettings {
             mip_splatting: true,
             kernel_size: 0.3,
-            appearance_encoding: GaussianAppearanceEncoding::Linear,
+            color_space: GaussianColorSpace::LinRec709Display,
         },
     )
     .expect("procedural Gaussian fixture must be valid")

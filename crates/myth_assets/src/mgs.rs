@@ -39,16 +39,16 @@ use myth_gaussian::stream::selection::{
 };
 use myth_gaussian::stream::{
     GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES, GaussianRegionSelection, GaussianSharedTable,
-    GaussianSharedTableCodec, GaussianSharedTableId, GaussianStreamAppearanceEncoding,
-    GaussianStreamPage, GaussianStreamPageCodec, GaussianStreamResource,
-    GaussianStreamResourceEncoding, GaussianStreamResourceId, parse_gaussian_stream_canonical,
+    GaussianSharedTableCodec, GaussianSharedTableId, GaussianStreamColorSpace, GaussianStreamPage,
+    GaussianStreamPageCodec, GaussianStreamResource, GaussianStreamResourceEncoding,
+    GaussianStreamResourceId, parse_gaussian_stream_canonical,
 };
 use myth_resources::GaussianAssetHandle;
 use myth_resources::gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
-    GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianPackedV1Page,
-    GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable,
-    GaussianSourceBasis, GaussianSourcePageKey,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianCodebookQ16Page,
+    GaussianCodebookQ16Tables, GaussianColorSpace, GaussianPackedV1Page, GaussianPackedV1Splat,
+    GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable, GaussianSourceBasis,
+    GaussianSourcePageKey,
 };
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest as _, Sha256};
@@ -72,6 +72,13 @@ pub enum MythGaussianStreamTransportKind {
     Loose,
     /// One manifest-first, range-addressable `.mgs` container.
     Packed,
+}
+
+const fn mgs_runtime_color_space(color_space: GaussianStreamColorSpace) -> GaussianColorSpace {
+    match color_space {
+        GaussianStreamColorSpace::SrgbRec709Display => GaussianColorSpace::SrgbRec709Display,
+        GaussianStreamColorSpace::LinRec709Display => GaussianColorSpace::LinRec709Display,
+    }
 }
 
 /// Deterministic steady-state source footprint for one logical MGS selection.
@@ -3581,18 +3588,13 @@ impl MgsSource {
 
     fn runtime_contract(&self) -> Result<(GaussianSourceBasis, GaussianAssetSettings)> {
         let profile = self.manifest.profile();
-        let source_basis = GaussianSourceBasis::try_from_signed_axes(profile.source_basis())
-            .map_err(|error| invalid_mgs(format!("MGS source basis: {error}")))?;
-        let appearance_encoding = match profile.appearance_encoding() {
-            GaussianStreamAppearanceEncoding::Gamma22 => GaussianAppearanceEncoding::Gamma22,
-            GaussianStreamAppearanceEncoding::Linear => GaussianAppearanceEncoding::Linear,
-        };
+        let color_space = mgs_runtime_color_space(profile.color_space());
         Ok((
-            source_basis,
+            GaussianSourceBasis::IDENTITY,
             GaussianAssetSettings {
-                mip_splatting: profile.mip_splatting(),
-                kernel_size: profile.kernel_size(),
-                appearance_encoding,
+                mip_splatting: false,
+                kernel_size: 0.0,
+                color_space,
             },
         ))
     }
@@ -4651,6 +4653,18 @@ mod tests {
         GaussianBlockPositionQ16Record, encode_gaussian_block_position_q16_page,
     };
 
+    #[test]
+    fn mgs_color_spaces_map_exactly_to_khr_runtime_semantics() {
+        assert_eq!(
+            mgs_runtime_color_space(GaussianStreamColorSpace::SrgbRec709Display),
+            GaussianColorSpace::SrgbRec709Display
+        );
+        assert_eq!(
+            mgs_runtime_color_space(GaussianStreamColorSpace::LinRec709Display),
+            GaussianColorSpace::LinRec709Display
+        );
+    }
+
     fn admission_policy(
         requests: u32,
         decodes: u32,
@@ -5317,14 +5331,8 @@ mod tests {
                 GaussianStreamResource::new(*name, bytes.len() as u64, digest(bytes)).unwrap()
             })
             .collect();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.3,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let stream_bounds = GaussianStreamBounds::new([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]).unwrap();
         let always_bounds = GaussianStreamBounds::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]).unwrap();
         let adaptive_bounds = GaussianStreamBounds::new([2.0, 0.0, 0.0], [2.0, 0.0, 0.0]).unwrap();
@@ -5424,14 +5432,8 @@ mod tests {
                 GaussianStreamResource::new(*name, bytes.len() as u64, digest(bytes)).unwrap()
             })
             .collect();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.3,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let bounds = GaussianStreamBounds::new([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]).unwrap();
         let stream = GaussianStream::new(
             profile,
@@ -5636,14 +5638,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let profile = GaussianStreamProfile::new(
-            1,
-            [1, 2, 3],
-            false,
-            0.3,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(1, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let all_positions = expected_positions
             .iter()
             .flatten()
@@ -6116,6 +6112,15 @@ mod tests {
             assert_eq!(packed_metadata.num_points(), 2);
             assert!(loose_metadata.pages().is_empty());
             assert!(packed_metadata.pages().is_empty());
+            for metadata in [&loose_metadata, &packed_metadata] {
+                assert_eq!(metadata.source_basis(), GaussianSourceBasis::IDENTITY);
+                assert!(!metadata.settings().mip_splatting);
+                assert_eq!(metadata.settings().kernel_size.to_bits(), 0.0_f32.to_bits());
+                assert_eq!(
+                    metadata.settings().color_space,
+                    GaussianColorSpace::SrgbRec709Display
+                );
+            }
             let loose_storage_stamp = assets
                 .gaussian_assets
                 .get_version_and_identity(loose_handle)

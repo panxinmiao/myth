@@ -286,7 +286,7 @@ texture.update_data(next_rgba_bytes)
 
 ```python
 asset = ctx.load_gaussian_npz("assets/point_cloud.npz")
-asset.appearance_encoding = "linear"
+asset.color_space = "lin_rec709_display"
 
 node = scene.add_gaussian_asset("gaussian_asset", asset)
 node.rotation_euler = [90.0, 0.0, 0.0]

@@ -232,11 +232,11 @@ pub enum GpuDrivenMode {
 #[derive(Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GaussianCompositingDomain {
-    /// Blend fitted gamma-2.2 values before resolving the Gaussian layer to
-    /// linear premultiplied HDR for composition with the rest of the scene.
+    /// Blend fitted display-encoded values before resolving the Gaussian layer
+    /// through the exact sRGB transfer to linear premultiplied HDR.
     ///
-    /// This preserves the encoded-domain alpha blending used by classic 3DGS
-    /// training and reference viewers. It describes the Gaussian layer; exact
+    /// This preserves the display-encoded alpha blending used by classic 3DGS
+    /// training and KHR's sRGB profile. It describes the Gaussian layer; exact
     /// display-referred blending against an arbitrary HDR background would
     /// require a later background-aware resolve.
     #[default]

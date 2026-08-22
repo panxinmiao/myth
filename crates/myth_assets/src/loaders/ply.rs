@@ -24,7 +24,7 @@ use half::f16;
 use myth_core::{AssetError, Error, Result};
 use myth_gaussian::reference_math::{exp_f32_v1, sigmoid_f32_v1, sqrt_f32_v1, sqrt_f64_v1};
 use myth_resources::gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianColorSpace,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
     GaussianPageId, GaussianShTable, GaussianSourceBasis, sh_words_per_record,
 };
@@ -370,7 +370,7 @@ pub(crate) fn pack2x16float(a: f32, b: f32) -> u32 {
 const PLY_ASSET_SETTINGS: GaussianAssetSettings = GaussianAssetSettings {
     mip_splatting: false,
     kernel_size: 0.3,
-    appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+    color_space: GaussianColorSpace::SrgbRec709Display,
 };
 
 /// Validated, format-level metadata available before PLY pages are decoded.

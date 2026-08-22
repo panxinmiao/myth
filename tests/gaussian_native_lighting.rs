@@ -29,10 +29,9 @@ use myth::renderer::graph::core::{
     BufferDesc, BufferNodeId, ExecuteContext, HookStage, PassNode, TextureNodeId,
 };
 use myth::resources::{
-    ColorSpace, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
-    GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
-    GaussianPageId, GaussianShTable, GaussianSourceBasis, Image, ImageDimension, PixelFormat,
-    Texture,
+    ColorSpace, GaussianAsset, GaussianAssetSettings, GaussianColorSpace, GaussianPackedV1Page,
+    GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId, GaussianShTable,
+    GaussianSourceBasis, Image, ImageDimension, PixelFormat, Texture,
 };
 
 const WIDTH: u32 = 128;
@@ -42,6 +41,14 @@ const SH_C0: f32 = 0.282_094_8;
 const GRID_HALF_WIDTH: i32 = 22;
 const GRID_SPACING: f32 = 0.07;
 const BASE_COLOR: Vec3 = Vec3::new(0.24, 0.32, 0.42);
+
+fn srgb_oetf_component(linear: f32) -> f32 {
+    if linear <= 0.003_130_8 {
+        12.92 * linear
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    }
+}
 
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -363,7 +370,7 @@ fn deterministic_hdr_cube(size: u32) -> Image {
 
 fn planar_gaussian_asset_with_appearance(
     source_color: Vec3,
-    appearance_encoding: GaussianAppearanceEncoding,
+    color_space: GaussianColorSpace,
 ) -> GaussianAsset {
     let side = (GRID_HALF_WIDTH * 2 + 1) as usize;
     let mut splats = Vec::with_capacity(side * side);
@@ -405,14 +412,14 @@ fn planar_gaussian_asset_with_appearance(
         GaussianAssetSettings {
             mip_splatting: true,
             kernel_size: 0.3,
-            appearance_encoding,
+            color_space,
         },
     )
     .expect("procedural Gaussian asset must be valid")
 }
 
 fn planar_gaussian_asset() -> GaussianAsset {
-    planar_gaussian_asset_with_appearance(BASE_COLOR, GaussianAppearanceEncoding::Linear)
+    planar_gaussian_asset_with_appearance(BASE_COLOR, GaussianColorSpace::LinRec709Display)
 }
 
 fn new_headless_engine() -> Engine {
@@ -992,11 +999,7 @@ fn pre_tone_hdr_reference_resolve_is_exactly_once_and_preserves_headroom() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let encoded_color = Vec3::new(
-        BASE_COLOR.x.powf(1.0 / 2.2),
-        BASE_COLOR.y.powf(1.0 / 2.2),
-        BASE_COLOR.z.powf(1.0 / 2.2),
-    );
+    let encoded_color = BASE_COLOR.map(srgb_oetf_component);
     let mut reference_engine = new_headless_engine();
     assert_eq!(
         reference_engine
@@ -1007,7 +1010,7 @@ fn pre_tone_hdr_reference_resolve_is_exactly_once_and_preserves_headroom() {
     );
     let reference_fixture = create_direct_fixture_with_asset(
         &mut reference_engine,
-        planar_gaussian_asset_with_appearance(encoded_color, GaussianAppearanceEncoding::Gamma22),
+        planar_gaussian_asset_with_appearance(encoded_color, GaussianColorSpace::SrgbRec709Display),
     );
 
     let mut linear_engine = new_headless_engine();
@@ -1026,7 +1029,7 @@ fn pre_tone_hdr_reference_resolve_is_exactly_once_and_preserves_headroom() {
     );
     let linear_fixture = create_direct_fixture_with_asset(
         &mut linear_engine,
-        planar_gaussian_asset_with_appearance(BASE_COLOR, GaussianAppearanceEncoding::Linear),
+        planar_gaussian_asset_with_appearance(BASE_COLOR, GaussianColorSpace::LinRec709Display),
     );
 
     let reference_radiance =

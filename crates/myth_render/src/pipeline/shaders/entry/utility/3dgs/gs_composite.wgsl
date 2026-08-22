@@ -2,7 +2,7 @@
 //
 // Resolves the isolated premultiplied Gaussian accumulation buffer back into
 // Myth's linear-HDR scene color. ReferenceEncoded accumulation is blended in
-// the classic 3DGS gamma-2.2 training domain, then converted as one layer;
+// the KHR sRGB display domain, then converted through the exact EOTF as one layer;
 // LinearLight accumulation is already ready for scene composition.
 
 {$ include 'core/full_screen_vertex' $}

@@ -59,6 +59,8 @@ Page 是 CPU 资产与 GPU source residency 之间的传输单位，不是独立
 
 同一视图中合成语义兼容的实例共享 `GaussianViewWorkset`。renderer 对工作集进行一次逐点全局排序和一次 indirect draw，从而正确处理来自不同页面或实例、空间上相互穿插的 splats。工作集是相机相关的 RDG transient 资源，不会进入持久 Render World。
 
+主透明路径按世界空间相机距离平方进行从后到前排序，并使用 premultiplied source-over 混合。每个投影 Gaussian 采用 KHR 的局部三西格玛支撑与不重归一化的 `exp(-0.5 * r²)` 核。MGS 将运行时 basis 固定为 identity，并禁用旧的 mip 低通（`kernel_size = 0`）；直接加载的 PLY/SOG/NPZ/SPZ adapter 则保留各自显式的兼容设置。
+
 `RendererSettings::gaussian_workset` 设置应用希望使用的逐视图上限；最终容量还会与真实设备限制相交。因此，运行时可加载的资产点数与单帧可 preprocess、排序和绘制的点数是两个不同概念。
 
 `PreserveReferenceDensity` 会在每个 Region 的 desired post-LOD population domain 中分配 workset 配额。当前 active Representation 再通过稳定、嵌套的采样把该 Region 自己的配额映射到各个 Page，因此一次 active 层级的原子切换不会移动其他 Region 的 reference interval 或 source-index selection。预算变化只会扩展或收缩嵌套样本，而不会每帧生成无关样本：受限目标降低的是空间密度，而不是时序身份。Native 与 WASM 可以保留不同的默认容量，同时遵循相同的稳定性契约。
@@ -138,7 +140,7 @@ fallback 仍保持无状态。
 
 Gaussian pass 读取不透明几何阶段的深度缓冲，并在 Bloom、Tone Mapping 等后处理之前完成合成。传统网格和 Gaussian 因而共享相同的深度与最终色彩管线。
 
-资产的 `GaussianAppearanceEncoding::{Gamma22, Linear}` 只描述拟合颜色的来源编码；视图通过 `GaussianCompositingDomain` 独立选择混合语义。默认 `ReferenceEncoded` 把所有实例转换到 gamma-2.2 域，在一次全局排序中混合，再将完整 Gaussian 层解析为 linear premultiplied HDR。`LinearLight` 则在 preprocess 中逐 splat 转为 scene-linear，供 HDR、雾和原生光照使用。
+资产的 `GaussianColorSpace::{SrgbRec709Display, LinRec709Display}` 与 KHR 的颜色空间词汇一致；视图通过 `GaussianCompositingDomain` 独立选择混合语义。默认 `ReferenceEncoded` 使用精确的分段传递函数把所有实例转换到 sRGB/Rec.709 display 域，在一次全局排序中混合，再将完整 Gaussian 层解析为 linear premultiplied HDR。`LinearLight` 则在 preprocess 中逐 splat 转为 scene-linear，供 HDR、雾和原生光照使用。
 
 混合域是逐视图契约，而不是逐资产 workset 分类。因此两种模式都保持一个工作集、一次点级全局排序和一次间接绘制；不会恢复按颜色空间拆分、丢失跨资产顺序的旧路径。`ReferenceEncoded` 的保证限定在 Gaussian 层内，任意 HDR 背景下的严格 display-referred 合成需要更晚的背景感知 resolve。
 

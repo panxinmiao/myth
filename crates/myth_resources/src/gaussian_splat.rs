@@ -288,8 +288,8 @@ pub struct GaussianCloud {
     /// Reference screen-space low-pass variance. The footprint always applies
     /// it; [`Self::mip_splatting`] additionally enables opacity compensation.
     pub kernel_size: f32,
-    /// Numeric encoding of the fitted Gaussian appearance values.
-    pub appearance_encoding: GaussianAppearanceEncoding,
+    /// KHR color space of the reconstructed Gaussian appearance values.
+    pub color_space: GaussianColorSpace,
 }
 
 impl GaussianCloud {
@@ -427,18 +427,17 @@ impl fmt::Display for GaussianDataError {
 
 impl std::error::Error for GaussianDataError {}
 
-/// Numeric encoding of fitted Gaussian appearance values.
+/// KHR color space of reconstructed Gaussian appearance values.
 ///
-/// This describes asset data, not the domain in which a render pass blends
-/// Gaussian fragments. The compositing domain is a view-level render policy.
+/// This is authored asset semantics. In particular, Gaussian alpha blending
+/// happens in this color space before a display transfer conversion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum GaussianAppearanceEncoding {
-    /// The fitted RGB values use the gamma-2.2 convention common to classic
-    /// 3DGS training pipelines and interchange formats.
+pub enum GaussianColorSpace {
+    /// BT.709 primaries with the sRGB display transfer function.
     #[default]
-    Gamma22,
-    /// The fitted RGB values are already scene-linear HDR values.
-    Linear,
+    SrgbRec709Display,
+    /// BT.709 primaries in a linear, display-referred representation.
+    LinRec709Display,
 }
 
 /// Per-asset appearance metadata and rendering settings.
@@ -449,8 +448,8 @@ pub struct GaussianAssetSettings {
     /// Reference screen-space low-pass variance. The footprint always applies
     /// it; [`Self::mip_splatting`] additionally enables opacity compensation.
     pub kernel_size: f32,
-    /// Numeric encoding of the fitted Gaussian appearance values.
-    pub appearance_encoding: GaussianAppearanceEncoding,
+    /// KHR color space of reconstructed Gaussian appearance values.
+    pub color_space: GaussianColorSpace,
 }
 
 impl Default for GaussianAssetSettings {
@@ -458,7 +457,7 @@ impl Default for GaussianAssetSettings {
         Self {
             mip_splatting: false,
             kernel_size: 0.3,
-            appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+            color_space: GaussianColorSpace::SrgbRec709Display,
         }
     }
 }
@@ -1604,17 +1603,14 @@ impl GaussianAsset {
 
     /// Returns a metadata-only replacement sharing all immutable page payloads.
     ///
-    /// This is intentionally cheap: changing appearance interpretation must
+    /// This is intentionally cheap: changing color-space interpretation must
     /// not clone or expand a multi-million-splat asset.
     #[must_use]
-    pub fn with_appearance_encoding(
-        &self,
-        appearance_encoding: GaussianAppearanceEncoding,
-    ) -> Self {
+    pub fn with_color_space(&self, color_space: GaussianColorSpace) -> Self {
         let mut settings = self.settings;
-        settings.appearance_encoding = appearance_encoding;
+        settings.color_space = color_space;
         self.with_settings(settings)
-            .expect("changing appearance encoding preserves validated Gaussian settings")
+            .expect("changing color space preserves validated Gaussian settings")
     }
 
     /// Scene extent (half of the bounding-box diagonal).
@@ -1790,7 +1786,7 @@ impl GaussianAsset {
             source_basis: self.source_basis,
             mip_splatting: self.settings.mip_splatting,
             kernel_size: self.settings.kernel_size,
-            appearance_encoding: self.settings.appearance_encoding,
+            color_space: self.settings.color_space,
         })
     }
 }
@@ -1807,7 +1803,7 @@ fn pack_expanded_cloud_to_myth_packed_v1(
         source_basis,
         mip_splatting,
         kernel_size,
-        appearance_encoding,
+        color_space,
         ..
     } = cloud;
     if num_points != gaussians.len() {
@@ -1820,7 +1816,7 @@ fn pack_expanded_cloud_to_myth_packed_v1(
     let settings = GaussianAssetSettings {
         mip_splatting,
         kernel_size,
-        appearance_encoding,
+        color_space,
     };
     validate_asset_settings(settings)?;
     let sh_stride = sh_words_per_record(sh_degree)?;
@@ -2505,7 +2501,7 @@ mod runtime_asset_tests {
     }
 
     #[test]
-    fn appearance_encoding_replacement_shares_page_payloads() {
+    fn color_space_replacement_shares_page_payloads() {
         let table = Arc::new(GaussianShTable::new(0, vec![0; 2]).unwrap());
         let asset = GaussianAsset::new(
             vec![packed_test_page(0, 0, 0.0, Arc::clone(&table), 0)],
@@ -2513,13 +2509,13 @@ mod runtime_asset_tests {
             GaussianAssetSettings::default(),
         )
         .unwrap();
-        let updated = asset.with_appearance_encoding(GaussianAppearanceEncoding::Linear);
+        let updated = asset.with_color_space(GaussianColorSpace::LinRec709Display);
 
         assert!(Arc::ptr_eq(&asset.pages, &updated.pages));
         assert_eq!(updated.source_identity(), asset.source_identity());
         assert_eq!(
-            updated.settings().appearance_encoding,
-            GaussianAppearanceEncoding::Linear
+            updated.settings().color_space,
+            GaussianColorSpace::LinRec709Display
         );
     }
 
@@ -2548,7 +2544,7 @@ mod runtime_asset_tests {
             source_basis: GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
             mip_splatting: false,
             kernel_size: 0.3,
-            appearance_encoding: GaussianAppearanceEncoding::Linear,
+            color_space: GaussianColorSpace::LinRec709Display,
         }
         .try_pack_myth_packed_v1()
         .unwrap();
@@ -2596,7 +2592,7 @@ mod runtime_asset_tests {
         let settings = GaussianAssetSettings {
             mip_splatting: true,
             kernel_size: 0.25,
-            appearance_encoding: GaussianAppearanceEncoding::Linear,
+            color_space: GaussianColorSpace::LinRec709Display,
         };
         let mut builder =
             GaussianPackedV1Builder::new(1, GaussianSourceBasis::IDENTITY, settings).unwrap();

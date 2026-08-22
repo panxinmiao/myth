@@ -28,7 +28,7 @@ use half::f16;
 use myth_core::{AssetError, Error, Result};
 use myth_gaussian::reference_math::{exp_f32_v1, sqrt_f32_v1, sqrt_f64_v1};
 use myth_resources::gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianColorSpace,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
     GaussianPageId, GaussianShTable, GaussianSourceBasis, sh_words_per_record,
 };
@@ -1032,7 +1032,7 @@ fn load_gaussian_npz_source_with_limits<R: Read + Seek>(
     let settings = GaussianAssetSettings {
         mip_splatting: mip_splatting_flag,
         kernel_size: kernel_size_val,
-        appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+        color_space: GaussianColorSpace::SrgbRec709Display,
     };
     Ok(GaussianNpzSource {
         info: GaussianNpzInfo {

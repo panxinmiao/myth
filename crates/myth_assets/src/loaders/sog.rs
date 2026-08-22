@@ -22,8 +22,8 @@ use myth_gaussian::stream::codebook_q16::{
     canonical_gaussian_codebook_q16_position_f32, decode_gaussian_codebook_q16_position_component,
 };
 use myth_resources::gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
-    GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianPage, GaussianPageEncoding,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianCodebookQ16Page,
+    GaussianCodebookQ16Tables, GaussianColorSpace, GaussianPage, GaussianPageEncoding,
     GaussianPageId, GaussianSourceBasis,
 };
 use serde::{Deserialize, Deserializer};
@@ -829,7 +829,7 @@ impl GaussianSogV2Source {
         GaussianAssetSettings {
             mip_splatting: self.meta.antialias,
             kernel_size: 0.3,
-            appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+            color_space: GaussianColorSpace::SrgbRec709Display,
         }
     }
 
@@ -1272,7 +1272,7 @@ fn decode_gaussian_sog_range_with_tables(
     let settings = GaussianAssetSettings {
         mip_splatting: meta.antialias,
         kernel_size: 0.3,
-        appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+        color_space: GaussianColorSpace::SrgbRec709Display,
     };
     GaussianAsset::new(
         pages,
@@ -2196,7 +2196,7 @@ mod tests {
             GaussianAssetSettings {
                 mip_splatting: true,
                 kernel_size: 0.3,
-                appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+                color_space: GaussianColorSpace::SrgbRec709Display,
             }
         );
 

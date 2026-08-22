@@ -105,30 +105,30 @@ impl PyGaussianAsset {
         })
     }
 
-    /// Numeric encoding of the fitted Gaussian appearance values.
+    /// KHR color space of the reconstructed Gaussian appearance values.
     #[getter]
-    fn appearance_encoding(&self) -> PyResult<&'static str> {
+    fn color_space(&self) -> PyResult<&'static str> {
         with_engine(|engine| {
             engine
                 .assets
                 .gaussian_assets
                 .get(self.handle)
-                .map(|asset| match asset.settings().appearance_encoding {
-                    myth_engine::GaussianAppearanceEncoding::Gamma22 => "gamma22",
-                    myth_engine::GaussianAppearanceEncoding::Linear => "linear",
+                .map(|asset| match asset.settings().color_space {
+                    myth_engine::GaussianColorSpace::SrgbRec709Display => "srgb_rec709_display",
+                    myth_engine::GaussianColorSpace::LinRec709Display => "lin_rec709_display",
                 })
-                .unwrap_or("gamma22")
+                .unwrap_or("srgb_rec709_display")
         })
     }
 
     #[setter]
-    fn set_appearance_encoding(&self, value: &str) -> PyResult<()> {
-        let appearance_encoding = match value.to_lowercase().as_str() {
-            "gamma22" => myth_engine::GaussianAppearanceEncoding::Gamma22,
-            "linear" => myth_engine::GaussianAppearanceEncoding::Linear,
+    fn set_color_space(&self, value: &str) -> PyResult<()> {
+        let color_space = match value.to_lowercase().as_str() {
+            "srgb_rec709_display" => myth_engine::GaussianColorSpace::SrgbRec709Display,
+            "lin_rec709_display" => myth_engine::GaussianColorSpace::LinRec709Display,
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
-                    "appearance_encoding must be 'gamma22' or 'linear'",
+                    "color_space must be 'srgb_rec709_display' or 'lin_rec709_display'",
                 ));
             }
         };
@@ -142,7 +142,7 @@ impl PyGaussianAsset {
                     pyo3::exceptions::PyRuntimeError::new_err("GaussianAsset not found")
                 })?;
 
-            let updated_asset = asset.with_appearance_encoding(appearance_encoding);
+            let updated_asset = asset.with_color_space(color_space);
 
             engine
                 .assets

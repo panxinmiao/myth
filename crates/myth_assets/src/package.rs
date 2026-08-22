@@ -1038,10 +1038,10 @@ fn encoded_limit(format: GaussianContentFormat) -> Result<u64> {
             #[cfg(not(feature = "3dgs-sog"))]
             Err(feature_not_enabled("3dgs-sog"))
         }
-        GaussianContentFormat::MythGaussianStreamV011Loose => {
+        GaussianContentFormat::MythGaussianStreamV012Loose => {
             Ok(myth_gaussian::stream::GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES as u64)
         }
-        GaussianContentFormat::MythGaussianStreamV011Packed => {
+        GaussianContentFormat::MythGaussianStreamV012Packed => {
             Err(Error::Asset(AssetError::InvalidData(
                 "packed Myth Gaussian Stream content must use the range-addressable loader"
                     .to_string(),
@@ -1137,8 +1137,8 @@ fn decode_static_sync(
         }
         GaussianContentFormat::PlayCanvasSogV2Unbundled
         | GaussianContentFormat::PlayCanvasStreamedSogV1
-        | GaussianContentFormat::MythGaussianStreamV011Loose
-        | GaussianContentFormat::MythGaussianStreamV011Packed => Err(Error::Asset(
+        | GaussianContentFormat::MythGaussianStreamV012Loose
+        | GaussianContentFormat::MythGaussianStreamV012Packed => Err(Error::Asset(
             AssetError::InvalidData("streaming Gaussian payload reached static decoder".into()),
         )),
     }
@@ -1227,10 +1227,9 @@ mod tests {
     };
     use myth_gaussian::stream::{
         GaussianRegion, GaussianRepresentation, GaussianRepresentationId, GaussianSharedTable,
-        GaussianSharedTableId, GaussianSpatialIndex, GaussianStream,
-        GaussianStreamAppearanceEncoding, GaussianStreamBounds, GaussianStreamPage,
-        GaussianStreamPageId, GaussianStreamProfile, GaussianStreamResource,
-        GaussianStreamResourceId, GaussianStreamSpan, GaussianStreamSpanId,
+        GaussianSharedTableId, GaussianSpatialIndex, GaussianStream, GaussianStreamBounds,
+        GaussianStreamColorSpace, GaussianStreamPage, GaussianStreamPageId, GaussianStreamProfile,
+        GaussianStreamResource, GaussianStreamResourceId, GaussianStreamSpan, GaussianStreamSpanId,
     };
     use myth_resources::gaussian_splat::GaussianPackedV1Splat;
 
@@ -1416,21 +1415,21 @@ mod tests {
     #[test]
     fn typed_mgs_package_format_must_match_entry_schema() {
         assert!(
-            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV011Loose, "0.11")
+            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV012Loose, "0.12")
                 .is_ok()
         );
         assert!(
             validate_package_mgs_schema(
-                GaussianContentFormat::MythGaussianStreamV011Packed,
-                "0.11"
+                GaussianContentFormat::MythGaussianStreamV012Packed,
+                "0.12"
             )
             .is_ok()
         );
         assert!(
-            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV011Loose, "0.10")
+            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV012Loose, "0.11")
                 .unwrap_err()
                 .to_string()
-                .contains("requires MGS schema 0.11")
+                .contains("requires MGS schema 0.12")
         );
     }
 
@@ -1647,14 +1646,7 @@ mod tests {
             .collect();
         let bounds = GaussianStreamBounds::new([0.0, 1.0, 2.0], [0.0, 1.0, 2.0]).unwrap();
         let stream = GaussianStream::new(
-            GaussianStreamProfile::new(
-                0,
-                [1, 2, 3],
-                false,
-                0.3,
-                GaussianStreamAppearanceEncoding::Gamma22,
-            )
-            .unwrap(),
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap(),
             bounds,
             catalog,
             vec![GaussianSharedTable::myth_sh_f16_v1(
@@ -1716,7 +1708,7 @@ mod tests {
         );
         let content = GaussianPackageContent::new(
             "visual.entry",
-            GaussianContentFormat::MythGaussianStreamV011Loose,
+            GaussianContentFormat::MythGaussianStreamV012Loose,
         )
         .unwrap();
         (content, resources)

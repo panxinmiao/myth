@@ -17,7 +17,7 @@ use myth_gaussian::reference_math::{exp_f32_v1, sqrt_f32_v1};
 #[cfg(test)]
 use myth_resources::gaussian_splat::MAX_SH_DEGREE;
 use myth_resources::gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianColorSpace,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
     GaussianPageId, GaussianShTable, GaussianSourceBasis, MAX_SH_COEFFICIENTS, sh_words_per_record,
 };
@@ -1149,7 +1149,7 @@ fn parse_spz_v4_layout<R: Read + Seek>(
     let settings = GaussianAssetSettings {
         mip_splatting: (header.flags & FLAG_ANTIALIASED) != 0,
         kernel_size: 0.3,
-        appearance_encoding: GaussianAppearanceEncoding::Gamma22,
+        color_space: GaussianColorSpace::SrgbRec709Display,
     };
     let info = GaussianSpzV4Info {
         splat_count: header.num_points,

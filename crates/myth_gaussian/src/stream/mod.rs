@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 pub const GAUSSIAN_STREAM_KIND: &str = "myth.gaussian-stream";
 /// Current experimental MGS schema generation emitted by writers.
 ///
-/// Schema 0.11 adds exact degree-4 SH through MythPackedV1/myth-sh-f16-v1.
-pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.11";
+/// Schema 0.12 adopts the core `KHR_gaussian_splatting` appearance contract.
+pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.12";
 /// Recommended suffix while the stream schema remains experimental.
 pub const GAUSSIAN_STREAM_FILE_SUFFIX: &str = ".myth-gaussian-stream.json";
 /// Stable spelling profile for canonical Manifest binary32 values.
@@ -326,13 +326,15 @@ impl GaussianStreamBounds {
     }
 }
 
-/// Numeric encoding of authored Gaussian appearance values.
+/// Color space of reconstructed Gaussian appearance values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GaussianStreamAppearanceEncoding {
-    #[serde(rename = "gamma-2.2")]
-    Gamma22,
-    #[serde(rename = "linear")]
-    Linear,
+pub enum GaussianStreamColorSpace {
+    /// BT.709 sRGB display-referred color space.
+    #[serde(rename = "srgb_rec709_display")]
+    SrgbRec709Display,
+    /// BT.709 linear display-referred color space.
+    #[serde(rename = "lin_rec709_display")]
+    LinRec709Display,
 }
 
 /// Stream-wide Gaussian interpretation contract.
@@ -340,27 +342,18 @@ pub enum GaussianStreamAppearanceEncoding {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GaussianStreamProfile {
     sh_degree: u8,
-    source_basis: [i8; 3],
-    mip_splatting: bool,
-    kernel_size: f32,
-    appearance_encoding: GaussianStreamAppearanceEncoding,
+    color_space: GaussianStreamColorSpace,
 }
 
 impl GaussianStreamProfile {
-    /// Creates a profile. Signed axes use `±1 = X`, `±2 = Y`, `±3 = Z`.
+    /// Creates a core KHR-aligned stream profile.
     pub fn new(
         sh_degree: u8,
-        source_basis: [i8; 3],
-        mip_splatting: bool,
-        kernel_size: f32,
-        appearance_encoding: GaussianStreamAppearanceEncoding,
+        color_space: GaussianStreamColorSpace,
     ) -> Result<Self, GaussianStreamError> {
         let value = Self {
             sh_degree,
-            source_basis,
-            mip_splatting,
-            kernel_size: canonical_f32_zero(kernel_size),
-            appearance_encoding,
+            color_space,
         };
         value.validate("/profile")?;
         Ok(value)
@@ -372,61 +365,15 @@ impl GaussianStreamProfile {
     }
 
     #[must_use]
-    pub const fn source_basis(self) -> [i8; 3] {
-        self.source_basis
-    }
-
-    #[must_use]
-    pub const fn mip_splatting(self) -> bool {
-        self.mip_splatting
-    }
-
-    #[must_use]
-    pub const fn kernel_size(self) -> f32 {
-        self.kernel_size
-    }
-
-    #[must_use]
-    pub const fn appearance_encoding(self) -> GaussianStreamAppearanceEncoding {
-        self.appearance_encoding
+    pub const fn color_space(self) -> GaussianStreamColorSpace {
+        self.color_space
     }
 
     fn validate(&self, pointer: &str) -> Result<(), GaussianStreamError> {
-        if self.sh_degree > 4 {
+        if self.sh_degree > 3 {
             return invalid(
                 format!("{pointer}/shDegree"),
-                "spherical-harmonic degree must be in 0..=4",
-            );
-        }
-        let mut seen = [false; 3];
-        for axis in self.source_basis {
-            let Some(index) = axis
-                .unsigned_abs()
-                .checked_sub(1)
-                .filter(|index| *index < 3)
-            else {
-                return invalid(
-                    format!("{pointer}/sourceBasis"),
-                    "source basis axes must be encoded as ±1, ±2, or ±3",
-                );
-            };
-            if std::mem::replace(&mut seen[usize::from(index)], true) {
-                return invalid(
-                    format!("{pointer}/sourceBasis"),
-                    "source basis must use every source axis exactly once",
-                );
-            }
-        }
-        if !self.kernel_size.is_finite() || self.kernel_size < 0.0 {
-            return invalid(
-                format!("{pointer}/kernelSize"),
-                "kernel size must be finite and non-negative",
-            );
-        }
-        if is_negative_f32_zero(self.kernel_size) {
-            return invalid(
-                format!("{pointer}/kernelSize"),
-                "kernel size must encode zero as positive zero",
+                "spherical-harmonic degree must be in 0..=3",
             );
         }
         Ok(())
@@ -679,7 +626,7 @@ pub enum GaussianSharedTableCodec {
 /// values, tightly paired into little-endian `u32` words.
 #[must_use]
 pub const fn gaussian_sh_f16_v1_record_bytes(sh_degree: u8) -> Option<u64> {
-    if sh_degree > 4 {
+    if sh_degree > 3 {
         return None;
     }
     let coefficient_count = (sh_degree as u64 + 1) * (sh_degree as u64 + 1);
@@ -689,9 +636,6 @@ pub const fn gaussian_sh_f16_v1_record_bytes(sh_degree: u8) -> Option<u64> {
 
 /// Maximum exact `myth-sh-f16-v1` entries that fit both the table-entry and
 /// decoded-byte limits for one SH degree.
-///
-/// Degree four uses a 152-byte record, so the 8 MiB decoded-table boundary is
-/// tighter than the generic 65,536-entry boundary and permits 55,188 records.
 #[must_use]
 pub const fn gaussian_sh_f16_v1_max_entries(sh_degree: u8) -> Option<u32> {
     let Some(record_bytes) = gaussian_sh_f16_v1_record_bytes(sh_degree) else {
@@ -2836,14 +2780,8 @@ mod tests {
     }
 
     fn shared_page_stream() -> GaussianStream {
-        let profile = GaussianStreamProfile::new(
-            1,
-            [1, -2, -3],
-            true,
-            0.3,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(1, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let bounds = GaussianStreamBounds::new([-1.0; 3], [1.0; 3]).unwrap();
         let resources = vec![
             GaussianStreamResource::new("pages/geometry.bin", 96, digest('a')).unwrap(),
@@ -2953,7 +2891,7 @@ mod tests {
     #[test]
     fn retired_schemas_are_explicitly_unsupported() {
         let canonical = shared_page_stream().to_json_pretty().unwrap();
-        for retired in ["0.10", "0.9"] {
+        for retired in ["0.11", "0.10", "0.9"] {
             let mut legacy: serde_json::Value = serde_json::from_str(&canonical).unwrap();
             legacy["schemaVersion"] = serde_json::json!(retired);
             let error = parse_gaussian_stream(serde_json::to_vec(&legacy).unwrap().as_slice())
@@ -2977,7 +2915,7 @@ mod tests {
                 .unwrap()
                 .as_slice(),
         )
-        .expect_err("schema 0.11 must require Representation bounds");
+        .expect_err("schema 0.12 must require Representation bounds");
         assert_eq!(error.code(), GaussianStreamErrorCode::InvalidJson);
 
         let mut outside = shared_page_stream();
@@ -3510,68 +3448,48 @@ mod tests {
     }
 
     #[test]
-    fn mgs_wire_profile_supports_exact_sh4_without_extending_codebook_q16() {
-        let profile = GaussianStreamProfile::new(
-            4,
-            [1, -2, -3],
-            true,
-            0.3,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
-        assert_eq!(profile.sh_degree(), 4);
+    fn mgs_wire_profile_is_khr_core_degree_and_color_space() {
+        let profile =
+            GaussianStreamProfile::new(3, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
+        assert_eq!(profile.sh_degree(), 3);
+        assert_eq!(
+            profile.color_space(),
+            GaussianStreamColorSpace::SrgbRec709Display
+        );
+        let linear =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::LinRec709Display).unwrap();
+        assert_eq!(
+            linear.color_space(),
+            GaussianStreamColorSpace::LinRec709Display
+        );
         assert_eq!(gaussian_sh_f16_v1_record_bytes(3), Some(96));
-        assert_eq!(gaussian_sh_f16_v1_record_bytes(4), Some(152));
+        assert_eq!(gaussian_sh_f16_v1_record_bytes(4), None);
         assert_eq!(gaussian_sh_f16_v1_max_entries(3), Some(65_536));
-        assert_eq!(gaussian_sh_f16_v1_max_entries(4), Some(55_188));
-        assert_eq!(gaussian_sh_f16_v1_max_entries(5), None);
+        assert_eq!(gaussian_sh_f16_v1_max_entries(4), None);
 
-        let mut exact: serde_json::Value =
-            serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
-        exact["profile"]["shDegree"] = serde_json::json!(4);
-        exact["resources"][2]["byteLength"] = serde_json::json!(304);
-        let exact = parse_gaussian_stream(serde_json::to_vec(&exact).unwrap().as_slice())
-            .expect("degree-4 MGS must support exact myth-sh-f16-v1 appearance");
-        assert_eq!(exact.profile().sh_degree(), 4);
-        assert_eq!(
-            exact.pages()[0].codec(),
-            GaussianStreamPageCodec::MythPackedV1
-        );
-        assert_eq!(
-            exact.shared_tables()[0].codec(),
-            GaussianSharedTableCodec::MythShF16V1
-        );
-
-        let error = GaussianStreamProfile::new(
-            5,
-            [1, -2, -3],
-            true,
-            0.3,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap_err();
+        let error =
+            GaussianStreamProfile::new(4, GaussianStreamColorSpace::SrgbRec709Display).unwrap_err();
         assert_eq!(error.code(), GaussianStreamErrorCode::InvalidValue);
         assert_eq!(error.pointer(), "/profile/shDegree");
 
-        let mut codebook: serde_json::Value =
+        let mut degree_four: serde_json::Value =
             serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
-        codebook["profile"]["shDegree"] = serde_json::json!(4);
-        codebook["resources"] = serde_json::json!([
-            {"uri":"pages/codebook.bin","byteLength":121,"sha256":digest('d')},
-            {"uri":"tables/codebook.bin","byteLength":3108,"sha256":digest('e')}
-        ]);
-        codebook["sharedTables"] = serde_json::json!([{
-            "entryCount":4,
-            "payload":{"codec":"myth-codebook-q16-v1","coefficients":1}
-        }]);
-        codebook["pages"] = serde_json::json!([{
-            "splatCount":4,
-            "payload":{"codec":"myth-codebook-q16-v1","geometry":0,"sharedTable":0}
-        }]);
-        let error = parse_gaussian_stream(serde_json::to_vec(&codebook).unwrap().as_slice())
-            .expect_err("degree-4 MGS must not enter the SH0-3 Codebook-Q16 path");
-        assert_eq!(error.code(), GaussianStreamErrorCode::FormatMismatch);
-        assert_eq!(error.pointer(), "/sharedTables/0/payload/codec");
+        degree_four["profile"]["shDegree"] = serde_json::json!(4);
+        let error = parse_gaussian_stream(serde_json::to_vec(&degree_four).unwrap().as_slice())
+            .expect_err("core MGS 0.12 must reject degree-4 SH");
+        assert_eq!(error.code(), GaussianStreamErrorCode::InvalidValue);
+        assert_eq!(error.pointer(), "/profile/shDegree");
+
+        let canonical = shared_page_stream().to_json_canonical().unwrap();
+        assert!(
+            canonical
+                .contains("\"profile\":{\"shDegree\":1,\"colorSpace\":\"srgb_rec709_display\"}")
+        );
+        let mut obsolete: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        obsolete["profile"]["sourceBasis"] = serde_json::json!([1, 2, 3]);
+        let error = parse_gaussian_stream(serde_json::to_vec(&obsolete).unwrap().as_slice())
+            .expect_err("schema 0.12 must fail closed on the obsolete profile shape");
+        assert_eq!(error.code(), GaussianStreamErrorCode::InvalidJson);
     }
 
     #[test]
@@ -3579,14 +3497,11 @@ mod tests {
         let canonical = shared_page_stream().to_json_pretty().unwrap();
         for (pointer, mutate) in [
             (
-                "/profile/kernelSize",
+                "/bounds",
                 (|document: &mut serde_json::Value| {
-                    document["profile"]["kernelSize"] = serde_json::json!(-0.0);
+                    document["bounds"]["min"][0] = serde_json::json!(-0.0);
                 }) as fn(&mut serde_json::Value),
             ),
-            ("/bounds", |document: &mut serde_json::Value| {
-                document["bounds"]["min"][0] = serde_json::json!(-0.0);
-            }),
             (
                 "/representations/0/geometricError",
                 |document: &mut serde_json::Value| {
@@ -3605,15 +3520,6 @@ mod tests {
         let bounds = GaussianStreamBounds::new([-0.0; 3], [-0.0; 3]).unwrap();
         assert_eq!(bounds.min().map(f32::to_bits), [0; 3]);
         assert_eq!(bounds.max().map(f32::to_bits), [0; 3]);
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            -0.0,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
-        assert_eq!(profile.kernel_size().to_bits(), 0);
         let representation = GaussianRepresentation::new(
             0,
             Some(-0.0),
@@ -3637,8 +3543,8 @@ mod tests {
         // These literals pin the little-endian ABI independently of the parser.
         let expected_header = [
             77, 89, 84, 72, 77, 71, 83, 0, 1, 0, 64, 0, 32, 0, 64, 0, 0, 0, 0, 0, 3, 0, 0, 0, 64,
-            0, 0, 0, 0, 0, 0, 0, 126, 5, 0, 0, 0, 0, 0, 0, 192, 5, 0, 0, 0, 0, 0, 0, 48, 7, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 67, 5, 0, 0, 0, 0, 0, 0, 192, 5, 0, 0, 0, 0, 0, 0, 48, 7, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         let expected_bindings = [
             0, 0, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0, 0, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,

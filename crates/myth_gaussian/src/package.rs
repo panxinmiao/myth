@@ -286,11 +286,11 @@ pub enum GaussianContentFormat {
     #[serde(rename = "playcanvas-streamed-sog-v1")]
     PlayCanvasStreamedSogV1,
     /// Current Myth Gaussian Stream manifest with immutable package-local resources.
-    #[serde(rename = "myth-gaussian-stream-v0.11-loose")]
-    MythGaussianStreamV011Loose,
+    #[serde(rename = "myth-gaussian-stream-v0.12-loose")]
+    MythGaussianStreamV012Loose,
     /// Current Myth Gaussian Stream packed container with range-addressable resources.
-    #[serde(rename = "myth-gaussian-stream-v0.11-packed")]
-    MythGaussianStreamV011Packed,
+    #[serde(rename = "myth-gaussian-stream-v0.12-packed")]
+    MythGaussianStreamV012Packed,
 }
 
 impl GaussianContentFormat {
@@ -301,8 +301,8 @@ impl GaussianContentFormat {
         Self::PlayCanvasSogV2Bundled,
         Self::PlayCanvasSogV2Unbundled,
         Self::PlayCanvasStreamedSogV1,
-        Self::MythGaussianStreamV011Loose,
-        Self::MythGaussianStreamV011Packed,
+        Self::MythGaussianStreamV012Loose,
+        Self::MythGaussianStreamV012Packed,
     ];
 
     /// Stable manifest spelling.
@@ -315,8 +315,8 @@ impl GaussianContentFormat {
             Self::PlayCanvasSogV2Bundled => "playcanvas-sog-v2-bundled",
             Self::PlayCanvasSogV2Unbundled => "playcanvas-sog-v2-unbundled",
             Self::PlayCanvasStreamedSogV1 => "playcanvas-streamed-sog-v1",
-            Self::MythGaussianStreamV011Loose => "myth-gaussian-stream-v0.11-loose",
-            Self::MythGaussianStreamV011Packed => "myth-gaussian-stream-v0.11-packed",
+            Self::MythGaussianStreamV012Loose => "myth-gaussian-stream-v0.12-loose",
+            Self::MythGaussianStreamV012Packed => "myth-gaussian-stream-v0.12-packed",
         }
     }
 
@@ -324,7 +324,7 @@ impl GaussianContentFormat {
     #[must_use]
     pub const fn myth_gaussian_stream_schema_version(self) -> Option<&'static str> {
         match self {
-            Self::MythGaussianStreamV011Loose | Self::MythGaussianStreamV011Packed => {
+            Self::MythGaussianStreamV012Loose | Self::MythGaussianStreamV012Packed => {
                 Some(GAUSSIAN_STREAM_SCHEMA_VERSION)
             }
             _ => None,
@@ -340,13 +340,13 @@ impl GaussianContentFormat {
     /// Whether this format names a loose MGS manifest.
     #[must_use]
     pub const fn is_myth_gaussian_stream_loose(self) -> bool {
-        matches!(self, Self::MythGaussianStreamV011Loose)
+        matches!(self, Self::MythGaussianStreamV012Loose)
     }
 
     /// Whether this format names a packed, range-addressable MGS container.
     #[must_use]
     pub const fn is_myth_gaussian_stream_packed(self) -> bool {
-        matches!(self, Self::MythGaussianStreamV011Packed)
+        matches!(self, Self::MythGaussianStreamV012Packed)
     }
 
     /// Whether a portable entry URI has the conventional spelling for this
@@ -364,8 +364,8 @@ impl GaussianContentFormat {
             Self::PlayCanvasSogV2Bundled => extension_is(filename, "sog"),
             Self::PlayCanvasSogV2Unbundled => filename == "meta.json",
             Self::PlayCanvasStreamedSogV1 => filename == "lod-meta.json",
-            Self::MythGaussianStreamV011Loose => filename.ends_with(".myth-gaussian-stream.json"),
-            Self::MythGaussianStreamV011Packed => extension_is(filename, "mgs"),
+            Self::MythGaussianStreamV012Loose => filename.ends_with(".myth-gaussian-stream.json"),
+            Self::MythGaussianStreamV012Packed => extension_is(filename, "mgs"),
         }
     }
 
@@ -399,8 +399,8 @@ impl FromStr for GaussianContentFormat {
             "playcanvas-sog-v2-bundled" => Ok(Self::PlayCanvasSogV2Bundled),
             "playcanvas-sog-v2-unbundled" => Ok(Self::PlayCanvasSogV2Unbundled),
             "playcanvas-streamed-sog-v1" => Ok(Self::PlayCanvasStreamedSogV1),
-            "myth-gaussian-stream-v0.11-loose" => Ok(Self::MythGaussianStreamV011Loose),
-            "myth-gaussian-stream-v0.11-packed" => Ok(Self::MythGaussianStreamV011Packed),
+            "myth-gaussian-stream-v0.12-loose" => Ok(Self::MythGaussianStreamV012Loose),
+            "myth-gaussian-stream-v0.12-packed" => Ok(Self::MythGaussianStreamV012Packed),
             _ => Err(GaussianPackageError::new(
                 GaussianPackageErrorCode::InvalidValue,
                 "/content/format",
@@ -696,7 +696,7 @@ impl GaussianPackageContent {
     ) -> Result<Self, GaussianPackageError> {
         let value = Self {
             entry: entry.into(),
-            format: GaussianContentFormat::MythGaussianStreamV011Packed,
+            format: GaussianContentFormat::MythGaussianStreamV012Packed,
             decoder_options: None,
             packed_index_digest: Some(packed_index_digest),
             resource_to_package: None,
@@ -6173,7 +6173,7 @@ mod tests {
 
         let missing_packed_digest = GaussianPackageContent::new(
             "visual",
-            GaussianContentFormat::MythGaussianStreamV011Packed,
+            GaussianContentFormat::MythGaussianStreamV012Packed,
         )
         .unwrap_err();
         assert_eq!(
@@ -6211,15 +6211,15 @@ mod tests {
     fn current_mgs_content_formats_preserve_schema_and_transport_routing() {
         let cases = [
             (
-                "myth-gaussian-stream-v0.11-loose",
-                GaussianContentFormat::MythGaussianStreamV011Loose,
-                "0.11",
+                "myth-gaussian-stream-v0.12-loose",
+                GaussianContentFormat::MythGaussianStreamV012Loose,
+                "0.12",
                 true,
             ),
             (
-                "myth-gaussian-stream-v0.11-packed",
-                GaussianContentFormat::MythGaussianStreamV011Packed,
-                "0.11",
+                "myth-gaussian-stream-v0.12-packed",
+                GaussianContentFormat::MythGaussianStreamV012Packed,
+                "0.12",
                 false,
             ),
         ];
@@ -6232,6 +6232,8 @@ mod tests {
             assert_eq!(parsed.is_myth_gaussian_stream_packed(), !loose);
         }
         for retired in [
+            "myth-gaussian-stream-v0.11-loose",
+            "myth-gaussian-stream-v0.11-packed",
             "myth-gaussian-stream-v0.10-loose",
             "myth-gaussian-stream-v0.10-packed",
             "myth-gaussian-stream-v0.9-loose",
@@ -6258,7 +6260,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             packed.format(),
-            GaussianContentFormat::MythGaussianStreamV011Packed
+            GaussianContentFormat::MythGaussianStreamV012Packed
         );
         let package = GaussianPackage::new(
             packed,
@@ -6269,7 +6271,7 @@ mod tests {
             parse_gaussian_package(package.to_json_pretty().unwrap().as_bytes()).unwrap();
         assert_eq!(
             reparsed.content().format(),
-            GaussianContentFormat::MythGaussianStreamV011Packed
+            GaussianContentFormat::MythGaussianStreamV012Packed
         );
         let mut invalid_legacy: serde_json::Value =
             serde_json::from_str(&package.to_json_pretty().unwrap()).unwrap();
@@ -6294,7 +6296,7 @@ mod tests {
         let mut package = GaussianPackage::new(
             GaussianPackageContent::new(
                 "visual",
-                GaussianContentFormat::MythGaussianStreamV011Loose,
+                GaussianContentFormat::MythGaussianStreamV012Loose,
             )
             .unwrap(),
             vec![
@@ -6486,11 +6488,11 @@ mod tests {
             ),
             (
                 "scene/scene.myth-gaussian-stream.json",
-                GaussianContentFormat::MythGaussianStreamV011Loose,
+                GaussianContentFormat::MythGaussianStreamV012Loose,
             ),
             (
                 "scene.mgs",
-                GaussianContentFormat::MythGaussianStreamV011Packed,
+                GaussianContentFormat::MythGaussianStreamV012Packed,
             ),
         ] {
             assert_eq!(

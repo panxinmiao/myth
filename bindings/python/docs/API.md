@@ -480,7 +480,7 @@ Simple mode on `Renderer` wraps the same machinery with:
 ```python
 asset = ctx.load_gaussian_npz("point_cloud.npz")
 print(asset.count)
-asset.appearance_encoding = "linear"
+asset.color_space = "lin_rec709_display"
 ```
 
 Properties:
@@ -494,7 +494,7 @@ Properties:
 | `aabb_max` | Bounding box maximum corner |
 | `center` | Bounding-box center |
 | `scene_extent` | Scene extent derived from the bounds |
-| `appearance_encoding` | `"gamma22"` (default) or `"linear"`; describes the numeric encoding of the fitted Gaussian appearance values |
+| `color_space` | `"srgb_rec709_display"` (default) or `"lin_rec709_display"`; declares the KHR Gaussian color space |
 
 Attach it with `scene.add_gaussian_asset(name, asset)`.
 

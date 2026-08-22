@@ -88,7 +88,7 @@ fn fs_main(in: VertexOutput) -> @location(0) u32 {
 
     // The main opaque depth stays untouched. Reject covered pixels behind it
     // manually, then let this pass's independent reverse-Z attachment select
-    // the nearest accepted Gaussian surface across the front-to-back draw.
+    // the nearest accepted Gaussian surface independent of draw order.
     let opaque_depth = textureLoad(scene_depth, vec2<i32>(in.position.xy), 0);
     if in.center_depth < opaque_depth {
         discard;

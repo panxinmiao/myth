@@ -21,7 +21,7 @@ use myth::renderer::graph::core::{
     BufferDesc, BufferNodeId, ExecuteContext, HookStage, PassNode, RdgAttemptOutcome, TextureNodeId,
 };
 use myth::{
-    GaussianAppearanceEncoding, GaussianAsset, GaussianCompositingDomain, GaussianPageEncoding,
+    GaussianAsset, GaussianColorSpace, GaussianCompositingDomain, GaussianPageEncoding,
     GaussianRepresentationId, GaussianStreamPageId, GaussianStreamingPresentationStats,
     GaussianStreamingRegionKey, GaussianStreamingSourceKind, MythGaussianStreamDemandState,
     MythGaussianStreamRepresentationDemand, MythGaussianStreamSnapshot,
@@ -265,7 +265,7 @@ struct QualityAssetObservations {
     format: &'static str,
     spz_untagged_source_frame: Option<&'static str>,
     source_basis: QualitySourceBasisObservation,
-    appearance_encoding: &'static str,
+    color_space: &'static str,
     streaming_metadata: bool,
     page_count: usize,
     page_encodings: Vec<&'static str>,
@@ -1573,9 +1573,9 @@ fn inspect_asset(
         }
     }
     page_encodings.sort_unstable();
-    let appearance_encoding = match asset.settings().appearance_encoding {
-        GaussianAppearanceEncoding::Gamma22 => "gamma22",
-        GaussianAppearanceEncoding::Linear => "linear",
+    let color_space = match asset.settings().color_space {
+        GaussianColorSpace::SrgbRec709Display => "srgb_rec709_display",
+        GaussianColorSpace::LinRec709Display => "lin_rec709_display",
     };
     QualityAssetObservations {
         format,
@@ -1586,7 +1586,7 @@ fn inspect_asset(
         source_basis: QualitySourceBasisObservation {
             signed_axes: asset.source_basis().signed_axes(),
         },
-        appearance_encoding,
+        color_space,
         streaming_metadata: asset.is_streaming_metadata(),
         page_count: asset.pages().len(),
         page_encodings,

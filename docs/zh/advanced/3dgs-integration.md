@@ -144,7 +144,7 @@ let node = scene.add_gaussian_asset("city", cloud);
 
 对于每个视图，语义兼容的 Gaussian instance 会进入同一个 workset，共用一次 point-global 深度排序和一次 indirect draw。持久化的 GPU source Page 与相机相关的瞬态 workset 相互独立，因此加载大型资产并不意味着每帧都要处理其中所有 splat。
 
-Gaussian pass 读取不透明几何深度，并在 Bloom 与 Tone Mapping 前完成合成。`GaussianAppearanceEncoding` 记录拟合后源颜色的编码方式，`RendererSettings::gaussian_compositing_domain` 则选择逐视图的混合语义：
+Gaussian pass 读取不透明几何深度，并在 Bloom 与 Tone Mapping 前完成合成。`GaussianColorSpace` 记录资产声明的 KHR display-referred Rec.709 颜色空间，`RendererSettings::gaussian_compositing_domain` 则选择逐视图的混合语义：
 
 - `ReferenceEncoded` 保留经典 3DGS 训练流程常见的编码域混合，再将完整 Gaussian layer 解析为线性预乘 HDR。
 - `LinearLight` 在 preprocess 时把 splat 转换到场景线性光域，适合强调 HDR 合成、雾效与原生 Gaussian 光照的场景。

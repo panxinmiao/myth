@@ -34,13 +34,13 @@ use crate::stream::quaternion::{
     validate_gaussian_stream_quaternion_v1,
 };
 use crate::stream::{
-    GAUSSIAN_STREAM_CANONICAL_JSON_F32_PROFILE_V1, GaussianSharedTableCodec, GaussianStream,
-    GaussianStreamPageCodec, GaussianStreamResourceEncoding,
-    format_gaussian_stream_canonical_f32_v1, parse_gaussian_stream_canonical,
+    GAUSSIAN_STREAM_CANONICAL_JSON_F32_PROFILE_V1, GaussianStream, GaussianStreamPageCodec,
+    GaussianStreamResourceEncoding, format_gaussian_stream_canonical_f32_v1,
+    parse_gaussian_stream_canonical,
 };
 
 /// Public identity of the compact MGS FC structure/codec/resource vector.
-pub const MGS_FC_CODEC_VECTOR_V6: &str = "mgs-1.0-fc-codecs-sh4-v6";
+pub const MGS_FC_CODEC_VECTOR_V7: &str = "mgs-1.0-fc-khr-codecs-v7";
 /// Public identity of the first MGS reference-math vector.
 pub const MGS_SUPPORT_REFERENCE_VECTOR_V1: &str = "mgs-support-reference-v1";
 /// Canonical finite-binary32 JSON spelling profile used by MGS v1 manifests.
@@ -56,14 +56,12 @@ const MAX_SUPPORT_POSITION_ZERO_CASES: usize = 8;
 const MAX_SUPPORT_QUATERNION_CASES: usize = 16;
 const MAX_CANONICAL_JSON_CASES: usize = 32;
 const FC_INDEX_KIND: &str = "myth.mgs.conformance-index";
-const FC_INDEX_SCHEMA_VERSION: &str = "0.1";
+const FC_INDEX_SCHEMA_VERSION: &str = "0.2";
 const FC_INDEX_SCOPE: &str = "structure-codec-resource-container";
 const SUPPORT_VECTOR_KIND: &str = "myth.mgs.support-reference-vector";
 const SUPPORT_VECTOR_SCHEMA_VERSION: &str = "1.0";
 const FC_MANIFEST_PATH: &str = "loose/scene.myth-gaussian-stream.json";
 const FC_PACKED_PATH: &str = "scene.mgs";
-const FC_SH4_MANIFEST_PATH: &str = "sh4/loose/scene.myth-gaussian-stream.json";
-const FC_SH4_PACKED_PATH: &str = "sh4/scene.mgs";
 
 /// One caller-owned Loose fixture file, addressed by its conformance-index
 /// path.
@@ -89,8 +87,6 @@ pub struct GaussianFcCodecValidation {
     resource_count: u32,
     page_count: u32,
     physical_splat_count: u64,
-    sh4_coefficient_count: u32,
-    sh4_words_per_record: u32,
 }
 
 impl GaussianFcCodecValidation {
@@ -122,16 +118,6 @@ impl GaussianFcCodecValidation {
     #[must_use]
     pub const fn physical_splat_count(&self) -> u64 {
         self.physical_splat_count
-    }
-
-    #[must_use]
-    pub const fn sh4_coefficient_count(&self) -> u32 {
-        self.sh4_coefficient_count
-    }
-
-    #[must_use]
-    pub const fn sh4_words_per_record(&self) -> u32 {
-        self.sh4_words_per_record
     }
 }
 
@@ -246,10 +232,10 @@ impl Error for GaussianConformanceError {}
 /// Verifies the compact FC structure/codec vector without filesystem access.
 ///
 /// `loose_files` contains the remaining files named by the vector index:
-/// Resource payloads plus auxiliary SH4 loose and Packed vectors. The primary
-/// manifest and Packed container are passed separately because their canonical
-/// paths are fixed by this vector generation.
-pub fn verify_mgs_fc_codec_vector_v6(
+/// Resource payloads. The primary manifest and Packed container are passed
+/// separately because their canonical paths are fixed by this vector
+/// generation.
+pub fn verify_mgs_fc_codec_vector_v7(
     index_bytes: &[u8],
     manifest_bytes: &[u8],
     packed_bytes: &[u8],
@@ -289,7 +275,7 @@ pub fn verify_mgs_fc_codec_vector_v6(
     }
     if index.kind != FC_INDEX_KIND
         || index.schema_version != FC_INDEX_SCHEMA_VERSION
-        || index.vector_id != MGS_FC_CODEC_VECTOR_V6
+        || index.vector_id != MGS_FC_CODEC_VECTOR_V7
         || index.scope != FC_INDEX_SCOPE
     {
         return Err(invalid("unsupported FC structure/codec vector header"));
@@ -412,8 +398,6 @@ pub fn verify_mgs_fc_codec_vector_v6(
     }
     verify_fc_page_contracts(&loose_stream, loose_files, &index.decode.pages)?;
     verify_fc_shared_table_contracts(&loose_stream, loose_files)?;
-    let (sh4_coefficient_count, sh4_words_per_record) =
-        verify_fc_sh4_exact_contract(&index.sh4_exact, loose_files)?;
 
     Ok(GaussianFcCodecValidation {
         vector_sha256: sha256(index_bytes),
@@ -423,133 +407,7 @@ pub fn verify_mgs_fc_codec_vector_v6(
             .map_err(|_| invalid("FC Resource count exceeds u32"))?,
         page_count: index.decode.page_count,
         physical_splat_count: index.decode.physical_splat_count,
-        sh4_coefficient_count,
-        sh4_words_per_record,
     })
-}
-
-fn verify_fc_sh4_exact_contract(
-    expected: &FcSh4ExactSummary,
-    files: &[GaussianConformanceFile<'_>],
-) -> Result<(u32, u32), GaussianConformanceError> {
-    if expected.schema_version != "0.11"
-        || expected.sh_degree != 4
-        || expected.coefficient_count != 25
-        || expected.words_per_record != 38
-        || expected.page_codec != "myth-packed-v1"
-        || expected.shared_table_codec != "myth-sh-f16-v1"
-        || expected.transports != ["loose", "packed"]
-    {
-        return Err(invalid("FC SH4 exact summary is not the MGS 0.11 contract"));
-    }
-    let manifest_bytes = find_file(files, FC_SH4_MANIFEST_PATH)
-        .ok_or_else(|| invalid("FC SH4 Loose manifest was not supplied"))?;
-    let packed_bytes = find_file(files, FC_SH4_PACKED_PATH)
-        .ok_or_else(|| invalid("FC SH4 Packed container was not supplied"))?;
-    if packed_bytes.len() as u64 != expected.packed_byte_length
-        || sha256(packed_bytes) != expected.packed_sha256
-    {
-        return Err(invalid("FC SH4 Packed summary identity mismatch"));
-    }
-
-    let loose_stream = parse_gaussian_stream_canonical(manifest_bytes)
-        .map_err(|error| invalid(format!("FC SH4 canonical Loose manifest: {error}")))?;
-    if loose_stream
-        .to_json_canonical()
-        .map_err(|error| invalid(format!("FC SH4 canonical serialization: {error}")))?
-        .as_bytes()
-        != manifest_bytes
-        || loose_stream.profile().sh_degree() != 4
-        || loose_stream.resources().len() != 2
-        || loose_stream.pages().len() != 1
-        || loose_stream.shared_tables().len() != 1
-    {
-        return Err(invalid(
-            "FC SH4 Loose stream shape is not canonical exact SH4",
-        ));
-    }
-    let page = &loose_stream.pages()[0];
-    let table = &loose_stream.shared_tables()[0];
-    if page.codec() != GaussianStreamPageCodec::MythPackedV1
-        || page.splat_count() != 1
-        || table.codec() != GaussianSharedTableCodec::MythShF16V1
-        || table.entry_count() != 1
-    {
-        return Err(invalid(
-            "FC SH4 Page/table does not use exact MythPacked/f16",
-        ));
-    }
-    let coefficients = loose_stream
-        .resource(table.coefficients())
-        .ok_or_else(|| invalid("FC SH4 SharedTable Resource is missing"))?;
-    if coefficients.encoding() != GaussianStreamResourceEncoding::Identity
-        || coefficients.decoded_byte_length() != 38 * 4
-    {
-        return Err(invalid(
-            "FC SH4 f16 record is not one exact 38-word Resource",
-        ));
-    }
-    let coefficients_path = format!("sh4/loose/{}", coefficients.uri());
-    let coefficient_bytes = find_file(files, &coefficients_path)
-        .ok_or_else(|| invalid("FC SH4 f16 Resource was not supplied"))?;
-    if coefficient_bytes.len() as u64 != coefficients.byte_length()
-        || sha256(coefficient_bytes) != coefficients.sha256()
-        || coefficient_bytes.len() != 38 * 4
-        || u32::from_le_bytes(
-            coefficient_bytes[144..148]
-                .try_into()
-                .expect("fixed SH4 word slice"),
-        ) != 0x4000_3c00
-        || u32::from_le_bytes(
-            coefficient_bytes[148..152]
-                .try_into()
-                .expect("fixed SH4 word slice"),
-        ) != 0x0000_4200
-    {
-        return Err(invalid(
-            "FC SH4 f16 Resource truncates or changes coefficient 24",
-        ));
-    }
-
-    if packed_bytes.len() < GAUSSIAN_STREAM_PACKED_HEADER_BYTES {
-        return Err(invalid(
-            "FC SH4 Packed container is shorter than its header",
-        ));
-    }
-    let header =
-        parse_gaussian_stream_packed_header(&packed_bytes[..GAUSSIAN_STREAM_PACKED_HEADER_BYTES])
-            .map_err(|error| invalid(format!("FC SH4 Packed header: {error}")))?;
-    if header.file_length() != packed_bytes.len() as u64 {
-        return Err(invalid(
-            "FC SH4 Packed header length differs from its bytes",
-        ));
-    }
-    let packed_manifest = checked_range(packed_bytes, header.manifest_range())?;
-    let packed_bindings = checked_range(packed_bytes, header.binding_table_range())?;
-    let (packed_stream, layout) = parse_gaussian_stream_packed_index(
-        &packed_bytes[..GAUSSIAN_STREAM_PACKED_HEADER_BYTES],
-        packed_manifest,
-        packed_bindings,
-        packed_bytes.len() as u64,
-    )
-    .map_err(|error| invalid(format!("FC SH4 Packed metadata index: {error}")))?;
-    if packed_manifest != manifest_bytes || packed_stream != loose_stream {
-        return Err(invalid("FC SH4 Loose/Packed logical streams differ"));
-    }
-    for (resource_index, resource) in loose_stream.resources().iter().enumerate() {
-        let path = format!("sh4/loose/{}", resource.uri());
-        let loose_bytes = find_file(files, &path)
-            .ok_or_else(|| invalid(format!("FC SH4 Resource '{path}' was not supplied")))?;
-        let binding = layout.bindings()[resource_index];
-        if binding.resource().index() as usize != resource_index
-            || checked_range(packed_bytes, binding.range())? != loose_bytes
-        {
-            return Err(invalid(format!(
-                "FC SH4 Resource '{path}' differs between Loose and Packed transport"
-            )));
-        }
-    }
-    Ok((expected.coefficient_count, expected.words_per_record))
 }
 
 /// Verifies the target-independent codec/reference-math subset of the public
@@ -600,7 +458,6 @@ struct FcIndex {
     files: Vec<FcFileDigest>,
     decode: FcDecodeSummary,
     packed: FcPackedSummary,
-    sh4_exact: FcSh4ExactSummary,
 }
 
 #[derive(Deserialize)]
@@ -633,20 +490,6 @@ struct FcPackedSummary {
     byte_length: u64,
     index_sha256: String,
     container_sha256: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FcSh4ExactSummary {
-    schema_version: String,
-    sh_degree: u8,
-    coefficient_count: u32,
-    words_per_record: u32,
-    page_codec: String,
-    shared_table_codec: String,
-    transports: Vec<String>,
-    packed_byte_length: u64,
-    packed_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -1272,7 +1115,7 @@ fn verify_fc_page_contracts(
     }
     if native_page_count != 1 {
         return Err(invalid(format!(
-            "FC v6 must contain exactly one native Codebook-Q16 Page Resource; found {native_page_count}"
+            "FC v7 must contain exactly one native Codebook-Q16 Page Resource; found {native_page_count}"
         )));
     }
     Ok(())
@@ -1318,7 +1161,7 @@ fn verify_fc_shared_table_contracts(
     }
     if native_table_count != 1 {
         return Err(invalid(format!(
-            "FC v6 must contain exactly one native Codebook-Q16 SharedTable Resource; found {native_table_count}"
+            "FC v7 must contain exactly one native Codebook-Q16 SharedTable Resource; found {native_table_count}"
         )));
     }
     Ok(())
@@ -1468,7 +1311,7 @@ fn f64_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v6,
+        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v7,
         verify_mgs_support_reference_core_v1,
     };
 
@@ -1485,7 +1328,7 @@ mod tests {
                 .contains("maximum")
         );
         assert!(
-            verify_mgs_fc_codec_vector_v6(&[], &[], &oversized, &[])
+            verify_mgs_fc_codec_vector_v7(&[], &[], &oversized, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("Packed container")

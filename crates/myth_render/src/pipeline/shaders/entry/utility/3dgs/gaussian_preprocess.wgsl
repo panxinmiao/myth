@@ -1,7 +1,7 @@
 // Encoding-aware Gaussian splatting preprocess shader.
 //
 // Projects 3D Gaussians into 2D screen-space splats, evaluates view-dependent
-// SH colour, and emits linear view-depth keys for front-to-back compositing.
+// SH colour, and emits camera-distance keys for KHR back-to-front compositing.
 // Every selected source page appends into one view workset. The source
 // decoder is specialized by GS_SOURCE_ENCODING while projection, SH
 // evaluation, sorting keys and the render ABI stay common.
@@ -26,12 +26,12 @@ const GS_RADIAL_SPHERICAL_DOTS: u32 = 1u << 1u;
 const GS_RADIAL_CLAMP_DOTS_TO_SOURCE: u32 = 1u << 2u;
 const GS_RADIAL_ADDITIVE_TINT: u32 = 1u << 3u;
 const GS_RADIAL_RESTORE_ACTIVE: u32 = 1u << 4u;
-const GS_APPEARANCE_GAMMA22: u32 = 0u;
+const GS_COLOR_SPACE_SRGB_REC709_DISPLAY: u32 = 0u;
 const GS_COMPOSITING_REFERENCE_ENCODED: u32 = 0u;
 const INV_SQRT_2: f32 = 0.7071067811865476;
 const F16_MAX: f32 = 65504.0;
-const GAMMA22_F16_INPUT_MAX: f32 = 154.601123589358;
-const SQRT_2: f32 = 1.4142135623730951;
+// Largest extended-sRGB value whose EOTF result remains finite in f16.
+const SRGB_F16_INPUT_MAX: f32 = 107.10451;
 const GS_MIN_PROJECTIVE_DEPTH: f32 = 0.001;
 const GS_MAX_FOOTPRINT_PIXELS: f32 = 1024.0;
 const PI: f32 = 3.14159265358979323846;
@@ -127,7 +127,7 @@ struct RenderSettings {
     mip_splatting: u32,
     kernel_size: f32,
     scene_extent: f32,
-    appearance_encoding_flag: u32,
+    color_space_flag: u32,
     compositing_domain_flag: u32,
     pick_token: u32,
     active_splat_capacity: u32,
@@ -498,6 +498,25 @@ fn safe_normalize3(v: vec3<f32>) -> vec3<f32> {
     }
     return vec3<f32>(0.0, 0.0, 1.0);
 }
+
+fn world_to_model_rotation_direction(direction_world: vec3<f32>) -> vec3<f32> {
+    // KHR SH follows only the rotation component of the node transform. Strip
+    // positive scale from the model columns and orthogonalize their small
+    // floating-point drift; applying the full inverse would skew the viewing
+    // direction under non-uniform scale.
+    let axis_x = safe_normalize3(render_settings.model_matrix[0].xyz);
+    let model_y = render_settings.model_matrix[1].xyz;
+    let axis_y = safe_normalize3(model_y - axis_x * dot(model_y, axis_x));
+    var axis_z = safe_normalize3(cross(axis_x, axis_y));
+    if dot(axis_z, render_settings.model_matrix[2].xyz) < 0.0 {
+        axis_z = -axis_z;
+    }
+    return vec3<f32>(
+        dot(direction_world, axis_x),
+        dot(direction_world, axis_y),
+        dot(direction_world, axis_z),
+    );
+}
 {$ endif $}
 
 fn finite_f32(value: f32) -> bool {
@@ -517,6 +536,36 @@ fn finite_vec3(value: vec3<f32>) -> bool {
 
 fn finite_vec4(value: vec4<f32>) -> bool {
     return finite_vec3(value.xyz) && finite_f32(value.w);
+}
+
+fn srgb_eotf_component(encoded: f32) -> f32 {
+    if encoded <= 0.04045 {
+        return encoded / 12.92;
+    }
+    return pow((encoded + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_eotf(encoded: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_eotf_component(encoded.r),
+        srgb_eotf_component(encoded.g),
+        srgb_eotf_component(encoded.b),
+    );
+}
+
+fn srgb_oetf_component(linear: f32) -> f32 {
+    if linear <= 0.0031308 {
+        return 12.92 * linear;
+    }
+    return 1.055 * pow(linear, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_oetf(linear: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_oetf_component(linear.r),
+        srgb_oetf_component(linear.g),
+        srgb_oetf_component(linear.b),
+    );
 }
 
 fn reveal_hash(position: vec3<f32>) -> f32 {
@@ -897,9 +946,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let center_ndc = pos2d.xy / pos2d.w;
     let raw_center_depth = pos2d.z / pos2d.w;
     let raster_depth = clamp(raw_center_depth, 0.0, 1.0);
-    let linear_view_depth = -camspace.z;
-    if !finite_vec2(center_ndc) || !finite_f32(raw_center_depth)
-        || !finite_f32(linear_view_depth) {
+    if !finite_vec2(center_ndc) || !finite_f32(raw_center_depth) {
         return;
     }
     {$ if GS_STANDARD_Z $}
@@ -918,6 +965,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // onto depth zero. Values above one are intentionally retained so a
     // near-plane-crossing footprint can still contribute visible pixels.
     if raw_center_depth < 0.0 {
+        return;
+    }
+    let camera_delta = world_pos.xyz - u_render_state.camera_position;
+    let camera_distance_sq = dot(camera_delta, camera_delta);
+    if !finite_f32(camera_distance_sq) {
         return;
     }
     {$ endif $}
@@ -1048,9 +1100,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let T = W * J;
     let cov = transpose(T) * Vrk * T;
 
-    // PlayCanvas evaluates covariance with a focal length twice ours and then
-    // adds its 0.3 low-pass variance. Covariance therefore differs by four;
-    // convert the asset setting into Myth's pixel-covariance units here.
+    // Legacy source adapters may request their authored screen-space low-pass
+    // variance. KHR-aligned MGS assets set this to zero. The base KHR ellipse
+    // kernel itself adds no variance or opacity compensation.
     let kernel_size = render_settings.kernel_size * 0.25;
     if render_settings.mip_splatting != 0u {
         let det_0 = cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1];
@@ -1060,11 +1112,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         opacity *= coefficient;
     }
 
-    // Limit the finite support in pixel space before converting its axes to
-    // f16. PlayCanvas caps the actual half-footprint to the smaller viewport
-    // dimension (and at most 1024 px). Myth's vertex kernel spans local radius
-    // 2, so its unscaled half-extent is 2 * sqrt(2 * covariance_diagonal).
-    // Uniform covariance scaling preserves anisotropy under the cap.
+    // Limit the finite three-sigma support in pixel space before converting
+    // its axes to f16. Uniform covariance scaling preserves anisotropy under
+    // the implementation safety cap.
     var projected_covariance = vec3<f32>(
         cov[0][0] + kernel_size,
         cov[0][1],
@@ -1081,9 +1131,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if !finite_f32(max_footprint_pixels) || max_footprint_pixels <= 0.0 {
         return;
     }
-    // sqrt first so multiplying by 2 * sqrt(2) cannot overflow merely because
-    // the otherwise finite covariance diagonal is greater than f32::MAX / 2.
-    let uncapped_extent_pixels = (2.0 * SQRT_2) * sqrt(max(
+    // sqrt first so multiplying by the three-sigma support cannot overflow
+    // merely because the otherwise finite covariance diagonal is large.
+    let uncapped_extent_pixels = 3.0 * sqrt(max(
         projected_covariance.xz,
         vec2<f32>(0.0),
     ));
@@ -1104,16 +1154,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mid = 0.5 * (diagonal1 + diagonal2);
     let radius = length(vec2<f32>((diagonal1 - diagonal2) / 2.0, off_diagonal));
     let lambda1 = mid + radius;
-    let lambda2 = max(mid - radius, 0.025);
+    let lambda2 = max(mid - radius, 0.0);
     if !finite_f32(lambda1) || !finite_f32(lambda2) || lambda1 < 0.0 {
         return;
     }
     let diagonal_vector = safe_normalize(vec2<f32>(off_diagonal, lambda1 - diagonal1));
-    // The stored Myth axes are multiplied by a local support radius of 2 in
-    // the vertex shader, so their limit is half the pixel half-footprint cap.
-    let max_axis_pixels = max_footprint_pixels * 0.5;
-    let axis1_pixels = min(SQRT_2 * sqrt(lambda1), max_axis_pixels);
-    let axis2_pixels = min(SQRT_2 * sqrt(lambda2), max_axis_pixels);
+    // The stored axes are one projected standard deviation. Raster shaders
+    // multiply them by the KHR local support radius of three.
+    let max_axis_pixels = max_footprint_pixels / 3.0;
+    let axis1_pixels = min(sqrt(lambda1), max_axis_pixels);
+    let axis2_pixels = min(sqrt(lambda2), max_axis_pixels);
     let v1 = axis1_pixels * diagonal_vector;
     let v2 = axis2_pixels * vec2<f32>(diagonal_vector.y, -diagonal_vector.x);
     if !finite_vec2(v1) || !finite_vec2(v2) {
@@ -1121,9 +1171,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Exact axis-aligned bounds of A*q for the circular finite kernel
-    // |q| <= 2. Convert the pixel half-extent to NDC before rejecting a center
+    // |q| <= 3. Convert the pixel half-extent to NDC before rejecting a center
     // outside the viewport; a fixed center-only margin drops visible splats.
-    let footprint_extent_pixels = 2.0 * vec2<f32>(
+    let footprint_extent_pixels = 3.0 * vec2<f32>(
         length(vec2<f32>(v1.x, v2.x)),
         length(vec2<f32>(v1.y, v2.y)),
     );
@@ -1141,9 +1191,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let output_token = 0u;
     {$ else $}
     let dir_world = safe_normalize3(world_pos.xyz - u_render_state.camera_position);
-    let dir_source = safe_normalize3(
-        (render_settings.model_inv_matrix * vec4<f32>(dir_world, 0.0)).xyz
-    );
+    let dir_source = safe_normalize3(world_to_model_rotation_direction(dir_world));
     let evaluated_color = evaluate_sh(dir_source, index, render_settings.max_sh_deg);
     // Splat2D stores RGB in f16. Fail closed on NaN and saturate before packing
     // so an extreme SH fit cannot introduce Inf into the accumulation target.
@@ -1151,26 +1199,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var workset_color: vec3<f32>;
     if GS_PRESENTATION_MODE == GS_PRESENTATION_NONE || reveal_source_color {
         if render_settings.compositing_domain_flag == GS_COMPOSITING_REFERENCE_ENCODED {
-            if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
-                // ReferenceEncoded resolves the completed layer through pow(2.2).
+            if render_settings.color_space_flag == GS_COLOR_SPACE_SRGB_REC709_DISPLAY {
+                // ReferenceEncoded resolves the completed layer through the
+                // exact sRGB EOTF.
                 // Bound the encoded input so that later conversion stays finite in
                 // the RGBA16F scene target without imposing an LDR clamp at one.
                 workset_color = clamp(
                     finite_color,
                     vec3<f32>(0.0),
-                    vec3<f32>(GAMMA22_F16_INPUT_MAX),
+                    vec3<f32>(SRGB_F16_INPUT_MAX),
                 );
             } else {
                 let linear_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
-                workset_color = pow(linear_color, vec3<f32>(1.0 / 2.2));
+                workset_color = srgb_oetf(linear_color);
             }
-        } else if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
-            let gamma_color = clamp(
+        } else if render_settings.color_space_flag == GS_COLOR_SPACE_SRGB_REC709_DISPLAY {
+            let encoded_color = clamp(
                 finite_color,
                 vec3<f32>(0.0),
-                vec3<f32>(GAMMA22_F16_INPUT_MAX),
+                vec3<f32>(SRGB_F16_INPUT_MAX),
             );
-            workset_color = pow(gamma_color, vec3<f32>(2.2));
+            workset_color = srgb_eotf(encoded_color);
         } else {
             workset_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
         }
@@ -1178,12 +1227,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Presentation tint is defined in scene-linear space. Convert source
         // appearance before blending, then encode only the completed result
         // for the active workset domain. In particular, ReferenceEncoded does
-        // not accidentally blend a linear tint into gamma-encoded RGB.
+        // not accidentally blend a linear tint into sRGB-encoded RGB.
         var linear_color: vec3<f32>;
-        if render_settings.appearance_encoding_flag == GS_APPEARANCE_GAMMA22 {
-            linear_color = pow(
-                clamp(finite_color, vec3<f32>(0.0), vec3<f32>(GAMMA22_F16_INPUT_MAX)),
-                vec3<f32>(2.2),
+        if render_settings.color_space_flag == GS_COLOR_SPACE_SRGB_REC709_DISPLAY {
+            linear_color = srgb_eotf(
+                clamp(finite_color, vec3<f32>(0.0), vec3<f32>(SRGB_F16_INPUT_MAX)),
             );
         } else {
             linear_color = clamp(finite_color, vec3<f32>(0.0), vec3<f32>(F16_MAX));
@@ -1211,7 +1259,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             );
         }
         if render_settings.compositing_domain_flag == GS_COMPOSITING_REFERENCE_ENCODED {
-            workset_color = pow(linear_color, vec3<f32>(1.0 / 2.2));
+            workset_color = srgb_oetf(linear_color);
         } else {
             workset_color = linear_color;
         }
@@ -1309,10 +1357,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // workset/index contract.
     sort_depths[store_index] = bitcast<u32>(raster_depth);
     {$ else $}
-    // Positive f32 bit patterns preserve numeric order, so ascending radix
-    // order over linear view depth remains front-to-back even when multiple
-    // centers clamp to the near-plane raster depth.
-    sort_depths[store_index] = bitcast<u32>(linear_view_depth);
+    // Positive f32 bit patterns preserve numeric order. Invert every bit so
+    // the ascending radix implementation emits KHR camera-distance order from
+    // farthest to nearest (back-to-front). Squared distance is monotonic with
+    // the specified vector length and avoids an unnecessary square root.
+    sort_depths[store_index] = ~bitcast<u32>(camera_distance_sq);
     {$ endif $}
     sort_indices[store_index] = store_index;
     {$ endif $}

@@ -5,9 +5,9 @@
 //! 1. Frame residency — union physical source pages across view-local
 //!    dispatches and publish each requested GPU page once.
 //! 2. Preprocess — project 3D Gaussians to 2D screen-space splats, evaluate
-//!    SH colour, cull invisible points, and emit linear view-depth keys.
+//!    SH colour, cull invisible points, and emit camera-distance keys.
 //! 3. Portable GPU radix sort — build per-workgroup histograms, scan them with
-//!    a hierarchical Blelloch prefix sum, then stably scatter front-to-back.
+//!    a hierarchical Blelloch prefix sum, then stably scatter back-to-front.
 //! 4. Render — draw storage-buffer-pulled triangle strips into an isolated
 //!    accumulation target in the selected view compositing domain, then
 //!    resolve that layer into Myth's linear-HDR scene colour.
@@ -16,7 +16,7 @@
 //! workset is globally sorted and rendered with one indirect draw, so
 //! overlapping instances have point-level depth order instead of relying on
 //! instance bounds. Source pages remain independently resident and instances
-//! retain their own transforms and appearance encodings during preprocess.
+//! retain their own transforms and KHR color spaces during preprocess.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -99,7 +99,7 @@ use myth_resources::gaussian_splat::{
     DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAssetSettings, GaussianShTable, GaussianSourceBasis,
 };
 use myth_resources::gaussian_splat::{
-    GaussianAppearanceEncoding, GaussianAsset, GaussianCodebookQ16Page, GaussianPackedV1Page,
+    GaussianAsset, GaussianCodebookQ16Page, GaussianColorSpace, GaussianPackedV1Page,
     GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding, GaussianPageId,
     GaussianSourcePageKey, GaussianSurfaceAttributes, Splat2D,
 };
@@ -141,19 +141,17 @@ const SPLAT_VERTEX_COUNT: u32 = 4;
 /// Bump whenever the shadow projection producer changes without an ABI-size
 /// change. The epoch is part of every exact cache fingerprint, so stale
 /// projected payloads can never survive a producer semantic change.
-// P3a changes the projected payload producer (single-pass scheduling plus the
-// depth-only WGSL specialization). Persistent P2 entries from epoch 1 must be
-// rebuilt even when a runtime template override preserves its option hash.
-const GAUSSIAN_SHADOW_PROJECTION_CACHE_PRODUCER_EPOCH: u64 = 2;
+// Epoch 3 adopts KHR three-sigma axes/kernel semantics. Persistent projections
+// from the previous finite-kernel profile must be rebuilt even if an external
+// shader-template override happens to preserve its option hash.
+const GAUSSIAN_SHADOW_PROJECTION_CACHE_PRODUCER_EPOCH: u64 = 3;
 const GAUSSIAN_SHADOW_PROJECTION_CACHE_TTL_FRAMES: u64 = 120;
 const GAUSSIAN_SHADOW_PROJECTION_CACHE_HARD_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 const GAUSSIAN_SHADOW_SPLAT_SCHEMA_ID: u64 = 0x4753_5348_5350_4c54;
 const GAUSSIAN_SHADOW_SURFACE_SCHEMA_ID: u64 = 0x4753_5348_5355_5246;
 const GAUSSIAN_SHADOW_INDIRECT_SCHEMA_ID: u64 = 0x4753_5348_494e_4452;
-// Keep streamed region culling conservative with the low-pass footprint in
-// `gaussian_preprocess.wgsl`. The shader applies the kernel even when
-// mip-splatting opacity compensation is disabled.
-const STREAMED_FRUSTUM_MIN_VARIANCE_PIXELS_SQ: f64 = 0.025;
+// Keep streamed region culling conservative with any legacy source adapter's
+// explicit low-pass footprint. KHR-aligned MGS uses zero additional variance.
 const STREAMED_FRUSTUM_MAX_FOOTPRINT_PIXELS: f64 = 1024.0;
 // Static page ids are dense and every page is non-empty. Because one asset is
 // capped at u32::MAX splats, u32::MAX can never be a real page index and is a
@@ -311,7 +309,7 @@ struct GpuRenderSettings {
     mip_splatting: u32,
     kernel_size: f32,
     scene_extent: f32,
-    appearance_encoding_flag: u32,
+    color_space_flag: u32,
     compositing_domain_flag: u32,
     pick_token: u32,
     active_splat_capacity: u32,
@@ -1611,7 +1609,7 @@ fn myth_stream_region_visibility(
     };
     for (region_index, region) in stream.regions().iter().enumerate() {
         if let GaussianRegionSelection::AlwaysResident { representation } = region.selection() {
-            // Residency is unconditional, but submission is not. Schema 0.11
+            // Residency is unconditional, but submission is not. Schema 0.12
             // gives even an always-resident Representation an exact support
             // bound, so keeping an off-screen bootstrap Page in preprocess and
             // sort would throw away that contract's runtime value.
@@ -2507,13 +2505,13 @@ fn streamed_frustum_margin_profile_for_projection(
         return None;
     }
 
-    // The vertex kernel has local radius two. This bounds both the low-pass
-    // variance and the shader's 0.025 minimum minor eigenvalue. The original
-    // 3D finite support is already present in the Region AABB.
-    let variance = f64::from(kernel_size) * 0.25 + STREAMED_FRUSTUM_MIN_VARIANCE_PIXELS_SQ;
+    // The KHR vertex kernel has local radius three. The original 3D finite
+    // support is already present in the Region AABB, so this margin covers
+    // only an explicitly requested screen-space low-pass variance.
+    let variance = f64::from(kernel_size) * 0.25;
     let max_footprint =
         STREAMED_FRUSTUM_MAX_FOOTPRINT_PIXELS.min(f64::from(viewport.x.min(viewport.y)));
-    let pixel_margin = (2.0 * std::f64::consts::SQRT_2 * variance.sqrt()).min(max_footprint);
+    let pixel_margin = (3.0 * variance.sqrt()).min(max_footprint);
 
     let focal_x = f64::from(projection.x_axis.x.abs()) * f64::from(viewport.x) * 0.5;
     let focal_y = f64::from(projection.y_axis.y.abs()) * f64::from(viewport.y) * 0.5;
@@ -3503,7 +3501,7 @@ struct GaussianInstancePlan {
     mip_splatting: bool,
     kernel_size: f32,
     scene_extent: f32,
-    appearance_encoding_flag: u32,
+    color_space_flag: u32,
     compositing_domain_flag: u32,
     presentation: GaussianPresentationPlan,
     lod_constraint: GaussianLodConstraint,
@@ -3534,7 +3532,7 @@ struct GaussianInstanceSourcePlan {
     mip_splatting: bool,
     kernel_size: f32,
     scene_extent: f32,
-    appearance_encoding_flag: u32,
+    color_space_flag: u32,
     compositing_domain_flag: u32,
     presentation: GaussianPresentationPlan,
     lod_constraint: GaussianLodConstraint,
@@ -3567,7 +3565,7 @@ impl GaussianInstanceSourcePlan {
             mip_splatting: self.mip_splatting,
             kernel_size: self.kernel_size,
             scene_extent: self.scene_extent,
-            appearance_encoding_flag: self.appearance_encoding_flag,
+            color_space_flag: self.color_space_flag,
             compositing_domain_flag: self.compositing_domain_flag,
             presentation: self.presentation,
             lod_constraint: self.lod_constraint,
@@ -5539,7 +5537,7 @@ impl MythStreamShadowSourcePlan {
             mip_splatting: settings.mip_splatting,
             kernel_size: settings.kernel_size,
             scene_extent: metadata.scene_extent().max(1e-5),
-            appearance_encoding_flag: appearance_encoding_flag(settings.appearance_encoding),
+            color_space_flag: color_space_flag(settings.color_space),
             compositing_domain_flag: self.compositing_domain_flag,
             presentation: self.presentation,
             lod_constraint: self.lod_constraint,
@@ -5605,7 +5603,7 @@ impl StreamedSogShadowSourcePlan {
             mip_splatting: settings.mip_splatting,
             kernel_size: settings.kernel_size,
             scene_extent: metadata.scene_extent().max(1e-5),
-            appearance_encoding_flag: appearance_encoding_flag(settings.appearance_encoding),
+            color_space_flag: color_space_flag(settings.color_space),
             compositing_domain_flag: self.compositing_domain_flag,
             presentation: self.presentation,
             lod_constraint: self.lod_constraint,
@@ -6194,7 +6192,9 @@ fn myth_stream_shadow_region_visible(
     let Some(region) = manifest.region(region) else {
         return false;
     };
-    let kernel_size = manifest.profile().kernel_size();
+    // MGS 0.12 adopts the base KHR ellipse kernel, which has no authored
+    // screen-space low-pass variance.
+    let kernel_size = 0.0;
     let visible = |representation| {
         manifest
             .representation(representation)
@@ -6733,7 +6733,7 @@ fn plan_myth_stream_shadow_family(
                         source_to_world,
                         presentation_bounds,
                         view,
-                        manifest.profile().kernel_size(),
+                        0.0,
                     )
                 });
             if !selected_visible {
@@ -6846,7 +6846,7 @@ fn build_myth_stream_shadow_source_plan(
         .iter()
         .map(|family| family.key)
         .collect::<FxHashSet<_>>();
-    let kernel_size = snapshot.manifest().profile().kernel_size();
+    let kernel_size = 0.0;
     let mut views = Vec::new();
     for (projection_view_index, view) in shadow_views.iter().enumerate() {
         if !active_families.contains(&view.family_key) {
@@ -10857,10 +10857,10 @@ fn matrix_signature(matrix: Mat4) -> [u32; 16] {
     matrix.to_cols_array().map(f32::to_bits)
 }
 
-const fn appearance_encoding_flag(encoding: GaussianAppearanceEncoding) -> u32 {
-    match encoding {
-        GaussianAppearanceEncoding::Gamma22 => 0,
-        GaussianAppearanceEncoding::Linear => 1,
+const fn color_space_flag(color_space: GaussianColorSpace) -> u32 {
+    match color_space {
+        GaussianColorSpace::SrgbRec709Display => 0,
+        GaussianColorSpace::LinRec709Display => 1,
     }
 }
 
@@ -10879,6 +10879,21 @@ const fn effective_composite_domain_flag(
         compositing_domain_flag(GaussianCompositingDomain::LinearLight)
     } else {
         compositing_domain_flag(domain)
+    }
+}
+
+fn gaussian_back_to_front_blend() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
     }
 }
 
@@ -11548,7 +11563,7 @@ impl GaussianSplattingFeature {
             let local_center = cloud.center();
             let world_center = Vec3A::from(source_to_world.transform_point3(local_center));
             let distance_sq = camera.position.distance_squared(world_center);
-            let appearance_encoding_flag = appearance_encoding_flag(settings.appearance_encoding);
+            let color_space_flag = color_space_flag(settings.color_space);
             static_candidate_count = static_candidate_count.saturating_add(u64::from(num_points));
             let frame_asset = &frame_assets[asset_index as usize];
             let source = GaussianInstanceSourcePlan {
@@ -11563,7 +11578,7 @@ impl GaussianSplattingFeature {
                 mip_splatting: settings.mip_splatting,
                 kernel_size: settings.kernel_size,
                 scene_extent: cloud.scene_extent().max(1e-5),
-                appearance_encoding_flag,
+                color_space_flag,
                 compositing_domain_flag: compositing_domain_flag(self.compositing_domain),
                 presentation,
                 lod_constraint: instance.lod_constraint,
@@ -12491,9 +12506,7 @@ impl GaussianSplattingFeature {
                     mip_splatting: settings.mip_splatting,
                     kernel_size: settings.kernel_size,
                     scene_extent: metadata.scene_extent().max(1e-5),
-                    appearance_encoding_flag: appearance_encoding_flag(
-                        settings.appearance_encoding,
-                    ),
+                    color_space_flag: color_space_flag(settings.color_space),
                     compositing_domain_flag: compositing_domain_flag(self.compositing_domain),
                     presentation: pending.presentation,
                     lod_constraint: pending.lod_constraint,
@@ -12888,9 +12901,7 @@ impl GaussianSplattingFeature {
                                 mip_splatting: settings.mip_splatting,
                                 kernel_size: settings.kernel_size,
                                 scene_extent: metadata.scene_extent().max(1e-5),
-                                appearance_encoding_flag: appearance_encoding_flag(
-                                    settings.appearance_encoding,
-                                ),
+                                color_space_flag: color_space_flag(settings.color_space),
                                 compositing_domain_flag: compositing_domain_flag(
                                     self.compositing_domain,
                                 ),
@@ -13260,9 +13271,7 @@ impl GaussianSplattingFeature {
                             mip_splatting: settings.mip_splatting,
                             kernel_size: settings.kernel_size,
                             scene_extent: metadata.scene_extent().max(1e-5),
-                            appearance_encoding_flag: appearance_encoding_flag(
-                                settings.appearance_encoding,
-                            ),
+                            color_space_flag: color_space_flag(settings.color_space),
                             compositing_domain_flag: compositing_domain_flag(
                                 self.compositing_domain,
                             ),
@@ -15537,7 +15546,7 @@ impl GaussianComputeResources {
             mip_splatting: u32::from(plan.mip_splatting),
             kernel_size: plan.kernel_size,
             scene_extent: plan.scene_extent,
-            appearance_encoding_flag: plan.appearance_encoding_flag,
+            color_space_flag: plan.color_space_flag,
             compositing_domain_flag: plan.compositing_domain_flag,
             pick_token: plan.pick_token,
             active_splat_capacity: plan.active_capacity,
@@ -15630,28 +15639,17 @@ impl GaussianRenderResources {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-        let front_to_back_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
+        let back_to_front_blend = gaussian_back_to_front_blend();
         let target = ColorTargetKey::from(wgpu::ColorTargetState {
             format: GS_ACCUMULATION_FORMAT,
-            blend: Some(front_to_back_blend),
+            blend: Some(back_to_front_blend),
             write_mask: wgpu::ColorWrites::ALL,
         });
         let mut targets = smallvec::smallvec![target];
         if native_surface {
             targets.push(ColorTargetKey::from(wgpu::ColorTargetState {
                 format: GS_INTEGRATED_NORMAL_FORMAT,
-                blend: Some(front_to_back_blend),
+                blend: Some(back_to_front_blend),
                 write_mask: wgpu::ColorWrites::ALL,
             }));
         }
@@ -18680,10 +18678,9 @@ mod tests {
     use crate::test_support::SharedTestContext;
     use myth_gaussian::stream::{
         GaussianRegion, GaussianRepresentation, GaussianSharedTable, GaussianSharedTableId,
-        GaussianSpatialIndex, GaussianSpatialNode, GaussianSpatialNodeId,
-        GaussianStreamAppearanceEncoding, GaussianStreamPage, GaussianStreamPageId,
-        GaussianStreamProfile, GaussianStreamResource, GaussianStreamResourceId,
-        GaussianStreamSpan, GaussianStreamSpanId,
+        GaussianSpatialIndex, GaussianSpatialNode, GaussianSpatialNodeId, GaussianStreamColorSpace,
+        GaussianStreamPage, GaussianStreamPageId, GaussianStreamProfile, GaussianStreamResource,
+        GaussianStreamResourceId, GaussianStreamSpan, GaussianStreamSpanId,
     };
     use myth_scene::{DirectionalLight, PointLight, SpotLight};
 
@@ -18740,7 +18737,7 @@ mod tests {
             mip_splatting: false,
             kernel_size: 0.3,
             scene_extent: 1.0,
-            appearance_encoding_flag: 1,
+            color_space_flag: 1,
             compositing_domain_flag: 1,
             presentation: GaussianPresentationPlan::None,
             lod_constraint: GaussianLodConstraint::Adaptive,
@@ -19499,7 +19496,7 @@ mod tests {
             mip_splatting: settings.mip_splatting,
             kernel_size: settings.kernel_size,
             scene_extent: frame_asset.asset.scene_extent().max(1e-5),
-            appearance_encoding_flag: appearance_encoding_flag(settings.appearance_encoding),
+            color_space_flag: color_space_flag(settings.color_space),
             compositing_domain_flag: compositing_domain_flag(
                 GaussianCompositingDomain::LinearLight,
             ),
@@ -20221,14 +20218,8 @@ mod tests {
         coarse_error: Option<f32>,
     ) -> GaussianStream {
         let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.0,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let resources = vec![
             GaussianStreamResource::new("fine.geometry", 96, digest('a')).unwrap(),
             GaussianStreamResource::new("fine.sh", 32, digest('b')).unwrap(),
@@ -20303,14 +20294,8 @@ mod tests {
 
     fn mgs_reversed_identity_quality_test_stream(bounds: GaussianStreamBounds) -> GaussianStream {
         let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.0,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let resources = vec![
             GaussianStreamResource::new("fine.geometry", 96, digest('a')).unwrap(),
             GaussianStreamResource::new("fine.sh", 32, digest('b')).unwrap(),
@@ -20390,14 +20375,8 @@ mod tests {
         region_bounds: GaussianStreamBounds,
     ) -> GaussianStream {
         let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.0,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let resources = vec![
             GaussianStreamResource::new("resident.geometry", 96, digest('a')).unwrap(),
             GaussianStreamResource::new("resident.sh", 32, digest('b')).unwrap(),
@@ -20445,14 +20424,8 @@ mod tests {
         region_bounds: GaussianStreamBounds,
     ) -> GaussianStream {
         let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.0,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let resources = vec![
             GaussianStreamResource::new("fine.geometry", 96, digest('a')).unwrap(),
             GaussianStreamResource::new("fine.sh", 32, digest('b')).unwrap(),
@@ -20796,6 +20769,129 @@ mod tests {
 
             assert_eq!(recorder.diagnostics().dropped_samples, 0);
         });
+    }
+
+    #[test]
+    fn khr_camera_distance_key_is_back_to_front_and_not_view_depth() {
+        fn key(camera: Vec3, mean: Vec3) -> u32 {
+            !(mean - camera).length_squared().to_bits()
+        }
+
+        let camera = Vec3::ZERO;
+        let axial = Vec3::new(0.0, 0.0, -5.0);
+        let off_axis = Vec3::new(10.0, 0.0, -4.0);
+        assert!(axial.z.abs() > off_axis.z.abs());
+        assert!((off_axis - camera).length() > (axial - camera).length());
+        assert!(
+            key(camera, off_axis) < key(camera, axial),
+            "ascending radix keys must place the farther off-axis splat first"
+        );
+
+        let preprocess =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
+        assert!(preprocess.contains("dot(camera_delta, camera_delta)"));
+        assert!(preprocess.contains("~bitcast<u32>(camera_distance_sq)"));
+
+        let blend = gaussian_back_to_front_blend();
+        for component in [blend.color, blend.alpha] {
+            assert_eq!(component.src_factor, wgpu::BlendFactor::One);
+            assert_eq!(component.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
+            assert_eq!(component.operation, wgpu::BlendOperation::Add);
+        }
+    }
+
+    #[test]
+    fn khr_kernel_is_unrenormalized_three_sigma_gaussian() {
+        let weight = |radius_sq: f32| (-0.5 * radius_sq).exp();
+        assert_eq!(weight(0.0).to_bits(), 1.0_f32.to_bits());
+        assert!((weight(9.0) - 0.011_108_997).abs() < 1.0e-8);
+        assert!(
+            weight(9.0) > 0.0,
+            "the three-sigma edge is not renormalized to zero"
+        );
+
+        let kernel = include_str!("../../pipeline/shaders/modules/gaussian_kernel.wgsl");
+        assert!(kernel.contains("GAUSSIAN_SUPPORT_RADIUS: f32 = 3.0"));
+        assert!(kernel.contains("GAUSSIAN_SUPPORT_RADIUS_SQ: f32 = 9.0"));
+        assert!(kernel.contains("exp(-0.5 * radius_sq)"));
+        assert!(!kernel.contains("GAUSSIAN_EDGE_WEIGHT"));
+        assert!(!kernel.contains("GAUSSIAN_WEIGHT_NORMALIZATION"));
+    }
+
+    #[test]
+    fn exact_srgb_transfer_matches_khr_goldens() {
+        fn eotf(encoded: f32) -> f32 {
+            if encoded <= 0.040_45 {
+                encoded / 12.92
+            } else {
+                ((encoded + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn oetf(linear: f32) -> f32 {
+            if linear <= 0.003_130_8 {
+                12.92 * linear
+            } else {
+                1.055 * linear.powf(1.0 / 2.4) - 0.055
+            }
+        }
+
+        assert_eq!(eotf(0.0).to_bits(), 0.0_f32.to_bits());
+        assert!((eotf(0.040_45) - 0.003_130_805).abs() < 1.0e-8);
+        assert!((eotf(0.5) - 0.214_041_14).abs() < 1.0e-7);
+        assert_eq!(eotf(1.0).to_bits(), 1.0_f32.to_bits());
+        for encoded in [0.0, 0.02, 0.040_45, 0.18, 0.5, 1.0] {
+            assert!((oetf(eotf(encoded)) - encoded).abs() < 2.0e-6);
+        }
+
+        let preprocess =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
+        let resolve =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_resolve.wgsl");
+        for shader in [preprocess, resolve] {
+            assert!(shader.contains("0.04045"));
+            assert!(shader.contains("12.92"));
+            assert!(shader.contains("2.4"));
+        }
+        assert!(!resolve.contains("vec3<f32>(2.2)"));
+    }
+
+    #[test]
+    fn sh_view_direction_uses_rotation_without_nonuniform_scale() {
+        fn rotation_only_direction(model: Mat4, direction_world: Vec3) -> Vec3 {
+            let axis_x = model.x_axis.truncate().normalize();
+            let model_y = model.y_axis.truncate();
+            let axis_y = (model_y - axis_x * model_y.dot(axis_x)).normalize();
+            let mut axis_z = axis_x.cross(axis_y).normalize();
+            if axis_z.dot(model.z_axis.truncate()) < 0.0 {
+                axis_z = -axis_z;
+            }
+            Vec3::new(
+                direction_world.dot(axis_x),
+                direction_world.dot(axis_y),
+                direction_world.dot(axis_z),
+            )
+            .normalize()
+        }
+
+        let rotation = glam::Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.4, 0.2);
+        let translation = Vec3::new(4.0, -2.0, 7.0);
+        let uniform = Mat4::from_scale_rotation_translation(Vec3::ONE, rotation, translation);
+        let nonuniform =
+            Mat4::from_scale_rotation_translation(Vec3::new(0.5, 2.0, 4.0), rotation, translation);
+        let direction_world = Vec3::new(0.3, -0.5, 0.8).normalize();
+        let expected = rotation_only_direction(uniform, direction_world);
+        let actual = rotation_only_direction(nonuniform, direction_world);
+        assert!((expected - actual).length() < 1.0e-6);
+        let incorrectly_scaled = nonuniform
+            .inverse()
+            .transform_vector3(direction_world)
+            .normalize();
+        assert!((expected - incorrectly_scaled).length() > 0.1);
+
+        let preprocess =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
+        assert!(preprocess.contains("world_to_model_rotation_direction(dir_world)"));
+        assert!(!preprocess.contains("model_inv_matrix * vec4<f32>(dir_world"));
     }
 
     #[test]
@@ -21334,27 +21430,16 @@ mod tests {
                     bind_group_layouts: &[Some(&render_layout)],
                     immediate_size: 0,
                 });
-        let front_to_back_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
+        let back_to_front_blend = gaussian_back_to_front_blend();
         let render_targets = [
             Some(wgpu::ColorTargetState {
                 format: GS_ACCUMULATION_FORMAT,
-                blend: Some(front_to_back_blend),
+                blend: Some(back_to_front_blend),
                 write_mask: wgpu::ColorWrites::ALL,
             }),
             Some(wgpu::ColorTargetState {
                 format: GS_INTEGRATED_NORMAL_FORMAT,
-                blend: Some(front_to_back_blend),
+                blend: Some(back_to_front_blend),
                 write_mask: wgpu::ColorWrites::ALL,
             }),
         ];
@@ -22058,7 +22143,7 @@ mod tests {
             vec![page],
             GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
             GaussianAssetSettings {
-                appearance_encoding: GaussianAppearanceEncoding::Linear,
+                color_space: GaussianColorSpace::LinRec709Display,
                 ..Default::default()
             },
         )
@@ -22942,7 +23027,7 @@ mod tests {
             mip_splatting: false,
             kernel_size: 0.3,
             scene_extent: 1.0,
-            appearance_encoding_flag: 1,
+            color_space_flag: 1,
             compositing_domain_flag: 1,
             presentation,
             lod_constraint: GaussianLodConstraint::Adaptive,
@@ -27218,7 +27303,7 @@ mod tests {
             mip_splatting: false,
             kernel_size: 0.3,
             scene_extent: 1.0,
-            appearance_encoding_flag: 1,
+            color_space_flag: 1,
             compositing_domain_flag: 1,
             presentation: GaussianPresentationPlan::None,
             lod_constraint: GaussianLodConstraint::Adaptive,
@@ -27713,7 +27798,7 @@ mod tests {
             mip_splatting: false,
             kernel_size: 0.3,
             scene_extent: 1.0,
-            appearance_encoding_flag: 1,
+            color_space_flag: 1,
             compositing_domain_flag: 1,
             presentation: GaussianPresentationPlan::None,
             lod_constraint: GaussianLodConstraint::Adaptive,
@@ -27851,7 +27936,7 @@ mod tests {
             mip_splatting: false,
             kernel_size: 0.3,
             scene_extent: 1.0,
-            appearance_encoding_flag: 1,
+            color_space_flag: 1,
             compositing_domain_flag: 1,
             presentation: GaussianPresentationPlan::None,
             lod_constraint: GaussianLodConstraint::Adaptive,
@@ -27981,7 +28066,7 @@ mod tests {
             mip_splatting: false,
             kernel_size: 0.3,
             scene_extent: 1.0,
-            appearance_encoding_flag: 1,
+            color_space_flag: 1,
             compositing_domain_flag: 1,
             presentation: GaussianPresentationPlan::None,
             lod_constraint: GaussianLodConstraint::Adaptive,

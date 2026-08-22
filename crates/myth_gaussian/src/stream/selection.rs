@@ -896,10 +896,9 @@ fn selection_error(message: impl Into<String>) -> GaussianStreamSelectionError {
 mod tests {
     use crate::stream::{
         GaussianRegion, GaussianRepresentation, GaussianSharedTable, GaussianSharedTableId,
-        GaussianSpatialIndex, GaussianSpatialNode, GaussianSpatialNodeId,
-        GaussianStreamAppearanceEncoding, GaussianStreamPage, GaussianStreamPageId,
-        GaussianStreamProfile, GaussianStreamResource, GaussianStreamResourceId,
-        GaussianStreamSpan, GaussianStreamSpanId,
+        GaussianSpatialIndex, GaussianSpatialNode, GaussianSpatialNodeId, GaussianStreamColorSpace,
+        GaussianStreamPage, GaussianStreamPageId, GaussianStreamProfile, GaussianStreamResource,
+        GaussianStreamResourceId, GaussianStreamSpan, GaussianStreamSpanId,
     };
 
     use super::*;
@@ -910,14 +909,8 @@ mod tests {
 
     fn two_level_stream(coarse_error: Option<f32>) -> GaussianStream {
         let bounds = GaussianStreamBounds::new([-1.0; 3], [1.0; 3]).unwrap();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.3,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let resources = vec![
             GaussianStreamResource::new("fine.geometry", 96, digest('a')).unwrap(),
             GaussianStreamResource::new("fine.sh", 32, digest('b')).unwrap(),
@@ -992,14 +985,8 @@ mod tests {
 
     fn sparse_source_authored_error_stream() -> GaussianStream {
         let bounds = GaussianStreamBounds::new([-1.0; 3], [1.0; 3]).unwrap();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.3,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let resources = vec![
             GaussianStreamResource::new("sparse-source.geometry", 96, digest('e')).unwrap(),
             GaussianStreamResource::new("sparse-source.sh", 32, digest('f')).unwrap(),
@@ -1075,14 +1062,8 @@ mod tests {
 
     fn authored_level_hole_stream() -> GaussianStream {
         let bounds = GaussianStreamBounds::new([-1.0; 3], [1.0; 3]).unwrap();
-        let profile = GaussianStreamProfile::new(
-            0,
-            [1, 2, 3],
-            false,
-            0.3,
-            GaussianStreamAppearanceEncoding::Gamma22,
-        )
-        .unwrap();
+        let profile =
+            GaussianStreamProfile::new(0, GaussianStreamColorSpace::SrgbRec709Display).unwrap();
         let resources = vec![
             GaussianStreamResource::new("level-0.geometry", 96, digest('a')).unwrap(),
             GaussianStreamResource::new("level-0.sh", 32, digest('b')).unwrap(),

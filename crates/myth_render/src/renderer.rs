@@ -1936,8 +1936,8 @@ mod tests {
     use myth_core::NodeHandle;
     #[cfg(feature = "3dgs")]
     use myth_resources::gaussian_splat::{
-        GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings, GaussianCodebookQ16Page,
-        GaussianCodebookQ16Tables, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
+        GaussianAsset, GaussianAssetSettings, GaussianCodebookQ16Page, GaussianCodebookQ16Tables,
+        GaussianColorSpace, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
         GaussianPageEncoding, GaussianPageId, GaussianShTable, GaussianSourceBasis,
     };
     use myth_resources::geometry::{Attribute, Geometry, VertexFormat};
@@ -3473,7 +3473,7 @@ mod tests {
             .gaussian_assets
             .get(cloud)
             .expect("Gaussian test asset missing")
-            .with_appearance_encoding(GaussianAppearanceEncoding::Gamma22);
+            .with_color_space(GaussianColorSpace::SrgbRec709Display);
         assert_eq!(assets.gaussian_assets.update(cloud, metadata_only), Some(2));
         render_frame(&mut renderer, &mut scene, camera, &assets, 2);
         let metadata_replacement = renderer
@@ -4133,8 +4133,12 @@ mod tests {
             total_error += u64::from(error);
         }
         let mean_error = total_error as f64 / codebook_pixels.len() as f64;
+        // KHR's unrenormalized 3-sigma support exposes a handful of additional
+        // low-coverage edge pixels. Their two quantized decode paths can differ
+        // by several display-code values while remaining identical everywhere
+        // that contributes material coverage.
         assert!(
-            maximum_error <= 2 && mean_error <= 0.01,
+            maximum_error <= 6 && mean_error <= 0.003,
             "Codebook-Q16 SH3 GPU decode diverged from its packed CPU oracle: max={maximum_error}, mean={mean_error}"
         );
     }

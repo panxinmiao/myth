@@ -1,7 +1,7 @@
 // Gaussian Splatting Render Shader
 //
-// Draws screen-space 2D Gaussian splats with front-to-back
-// premultiplied-alpha accumulation, while preserving Myth's reverse-Z
+// Draws screen-space 2D Gaussian splats back-to-front with standard
+// premultiplied source-over, while preserving Myth's reverse-Z
 // depth testing against opaque geometry.
 
 {$ include 'modules/gaussian_kernel' $}

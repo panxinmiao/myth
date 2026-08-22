@@ -1820,12 +1820,12 @@ class GaussianAsset:
         ...
 
     @property
-    def appearance_encoding(self) -> str:
-        """Gaussian appearance encoding: ``'gamma22'`` or ``'linear'``."""
+    def color_space(self) -> str:
+        """KHR Gaussian colour space: ``'srgb_rec709_display'`` or ``'lin_rec709_display'``."""
         ...
 
-    @appearance_encoding.setter
-    def appearance_encoding(self, value: str) -> None: ...
+    @color_space.setter
+    def color_space(self, value: str) -> None: ...
 
     def __repr__(self) -> str: ...
 

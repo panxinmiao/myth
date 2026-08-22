@@ -407,8 +407,8 @@ pub use myth_gaussian::package::{
 pub use myth_resources::MythCollisionCoveragePlan;
 #[cfg(feature = "3dgs")]
 pub use myth_resources::gaussian_splat::{
-    GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings, GaussianCloud,
-    GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianDataError, GaussianPackedV1Builder,
+    GaussianAsset, GaussianAssetSettings, GaussianCloud, GaussianCodebookQ16Page,
+    GaussianCodebookQ16Tables, GaussianColorSpace, GaussianDataError, GaussianPackedV1Builder,
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
     GaussianPageId, GaussianShTable, GaussianSourceBasis,
 };

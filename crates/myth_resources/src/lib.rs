@@ -89,8 +89,8 @@ pub use character_collision::{
 pub use fxaa::{FxaaQuality, FxaaSettings};
 #[cfg(feature = "3dgs")]
 pub use gaussian_splat::{
-    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAppearanceEncoding, GaussianAsset, GaussianAssetSettings,
-    GaussianCloud, GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianDataError,
+    DEFAULT_GAUSSIAN_PAGE_SPLATS, GaussianAsset, GaussianAssetSettings, GaussianCloud,
+    GaussianCodebookQ16Page, GaussianCodebookQ16Tables, GaussianColorSpace, GaussianDataError,
     GaussianPackedV1Builder, GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage,
     GaussianPageEncoding, GaussianPageId, GaussianSH4Coefficients, GaussianSHCoefficients,
     GaussianShTable, GaussianSourceBasis, GaussianSplat, MAX_EXPANDED_SH_WORDS_PER_RECORD,

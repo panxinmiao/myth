@@ -162,7 +162,7 @@ For a stream, “loaded” means that its initial renderable closure is ready. I
 
 For each view, compatible Gaussian instances contribute to one workset, one point-global depth sort, and one indirect draw. Persistent GPU source pages are separate from that transient camera-dependent workset, so a large loaded asset does not automatically imply that every splat is processed in every frame.
 
-The Gaussian pass reads opaque depth and composites before Bloom and Tone Mapping. `GaussianAppearanceEncoding` records how fitted source colors are encoded, while `RendererSettings::gaussian_compositing_domain` chooses view-wide blending semantics:
+The Gaussian pass reads opaque depth and composites before Bloom and Tone Mapping. `GaussianColorSpace` records the KHR display-referred Rec.709 color space declared by the asset, while `RendererSettings::gaussian_compositing_domain` chooses view-wide blending semantics:
 
 - `ReferenceEncoded` preserves the encoded-domain blend commonly learned by classic 3DGS training pipelines, then resolves the completed Gaussian layer to linear premultiplied HDR.
 - `LinearLight` converts splats to scene-linear light during preprocess and is the appropriate choice for HDR-centric composition, fog, and native Gaussian lighting.

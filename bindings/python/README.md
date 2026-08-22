@@ -178,7 +178,7 @@ Use the headless smoke test in `examples/headless_screen_space_test.py` for a co
 
 ```python
 asset = ctx.load_gaussian_npz("path/to/point_cloud.npz")
-asset.appearance_encoding = "linear"
+asset.color_space = "lin_rec709_display"
 
 node = scene.add_gaussian_asset("gaussian_asset", asset)
 node.rotation_euler = [90, 0, 0]

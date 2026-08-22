@@ -28,8 +28,8 @@ use myth_gaussian::package::{
 use myth_resources::{CharacterCollisionQuery as _, CharacterCollisionQueryError, VerticalCapsule};
 use sha2::{Digest as _, Sha256};
 
-const MGS_INDEX_SHA256: &str = "cf9d7954a83c0bae19e5af886e542964a3c1a4cd999c5a60efe173ae932970ce";
-const MCS_INDEX_SHA256: &str = "126f3c9f688e7dc11e732400c720f87f8fd6c1623665989f3e7adf4363ad600a";
+const MGS_INDEX_SHA256: &str = "210ea9b54a055bef325c0d988ecc44b4f40f067016f8467ef9bf9d5b5ac088d0";
+const MCS_INDEX_SHA256: &str = "f5a6d1017bb62b5b7b17bb080ed49998b539d8395d3b3a5a5027979b1e6e6cc7";
 
 const MGS_BYTES: &[u8] = include_bytes!("fixtures/mgs-1.0-fc/scene.mgs");
 const MCS_BYTES: &[u8] = include_bytes!("fixtures/myth-collision-stream-v0.1/surface.mcs");

@@ -619,8 +619,8 @@ mod tests {
 
     use super::*;
     use myth::{
-        GaussianAppearanceEncoding, GaussianAssetSettings, GaussianPackedV1Page,
-        GaussianPackedV1Splat, GaussianPageId, GaussianShTable, GaussianSourceBasis,
+        GaussianAssetSettings, GaussianColorSpace, GaussianPackedV1Page, GaussianPackedV1Splat,
+        GaussianPageId, GaussianShTable, GaussianSourceBasis,
     };
 
     fn resident_asset(positions: &[Vec3]) -> GaussianAsset {
@@ -656,7 +656,7 @@ mod tests {
             vec![page],
             GaussianSourceBasis::IDENTITY,
             GaussianAssetSettings {
-                appearance_encoding: GaussianAppearanceEncoding::Linear,
+                color_space: GaussianColorSpace::LinRec709Display,
                 ..Default::default()
             },
         )

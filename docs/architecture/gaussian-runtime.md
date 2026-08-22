@@ -59,6 +59,8 @@ Compact source pages remain resident on the GPU across frames. Upload and evicti
 
 Semantically compatible instances in the same view share a `GaussianViewWorkset`. The renderer performs one point-global sort and one indirect draw for the workset, correctly handling spatially interleaved splats from different pages or instances. Because the workset is camera-dependent, it remains an RDG transient rather than entering persistent Render World state.
 
+The main transparency path sorts back-to-front by squared world-space camera distance and uses premultiplied source-over blending. Each projected Gaussian uses the KHR three-sigma local support and the unrenormalized `exp(-0.5 * r²)` kernel. MGS fixes its runtime basis to identity and disables the legacy mip low-pass (`kernel_size = 0`); direct PLY/SOG/NPZ/SPZ adapters retain their explicit compatibility settings.
+
 `RendererSettings::gaussian_workset` sets the per-view limit requested by the application; the final capacity is also constrained by actual device limits. The number of points the runtime can load and the number it can preprocess, sort, and draw in one frame are therefore separate concepts.
 
 `PreserveReferenceDensity` allocates workset quota in each Region's desired post-LOD population domain. The active Representation maps that Region-owned quota to its Pages with stable nested sampling, so an atomic active-level transition does not shift other Regions' reference intervals or source-index selections. Budget changes grow or shrink nested samples instead of generating unrelated samples each frame: constrained targets lose spatial density, not temporal identity. Native and WASM may retain different default capacities without changing this stability contract.
@@ -153,7 +155,7 @@ Unknown-error distance fallback remains stateless.
 
 The Gaussian pass reads the depth buffer produced by opaque geometry and composites before post-processing such as Bloom and Tone Mapping. Traditional meshes and Gaussian content therefore share the same depth and final colour pipeline.
 
-`GaussianAppearanceEncoding::{Gamma22, Linear}` describes only the source encoding of fitted asset colours. A view independently selects its blend semantics through `GaussianCompositingDomain`. The default `ReferenceEncoded` converts every instance to gamma-2.2, blends one globally sorted Gaussian layer, and resolves that complete layer to linear premultiplied HDR. `LinearLight` instead converts each splat to scene-linear light during preprocess for HDR, fog, and native lighting.
+`GaussianColorSpace::{SrgbRec709Display, LinRec709Display}` mirrors the KHR asset colour-space vocabulary. A view independently selects its blend semantics through `GaussianCompositingDomain`. The default `ReferenceEncoded` converts every instance to the sRGB/Rec.709 display domain with the exact piecewise transfer function, blends one globally sorted Gaussian layer, and resolves that complete layer to linear premultiplied HDR. `LinearLight` instead converts each splat to scene-linear light during preprocess for HDR, fog, and native lighting.
 
 The compositing domain is a view contract, not a per-asset workset category. Both modes therefore retain one workset, one point-global sort, and one indirect draw; the old split that lost ordering across colour spaces is not restored. `ReferenceEncoded` guarantees the training-style blend within the Gaussian layer. Exact display-referred composition against an arbitrary HDR background would require a later background-aware resolve.
 

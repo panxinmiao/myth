@@ -478,7 +478,7 @@ GaussianAsset 表示一个已加载但尚未挂到场景里的 splat 数据集�
 ```python
 asset = ctx.load_gaussian_npz("point_cloud.npz")
 print(asset.count)
-asset.appearance_encoding = "linear"
+asset.color_space = "lin_rec709_display"
 ```
 
 属性：
@@ -492,7 +492,7 @@ asset.appearance_encoding = "linear"
 | aabb_max | 包围盒最大角 |
 | center | 包围盒中心 |
 | scene_extent | 由包围盒估算出的场景尺度 |
-| appearance_encoding | `"gamma22"`（默认）或 `"linear"`；描述 Gaussian 拟合外观数值采用的编码方式 |
+| color_space | `"srgb_rec709_display"`（默认）或 `"lin_rec709_display"`；声明 KHR Gaussian 颜色空间 |
 
 将它挂入场景时使用 scene.add_gaussian_asset(name, asset)。
 
