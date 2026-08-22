@@ -1100,9 +1100,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let T = W * J;
     let cov = transpose(T) * Vrk * T;
 
-    // Legacy source adapters may request their authored screen-space low-pass
-    // variance. KHR-aligned MGS assets set this to zero. The base KHR ellipse
-    // kernel itself adds no variance or opacity compensation.
+    // Source adapters and MYTH_gaussian_filtering may request authored
+    // screen-space low-pass variance. The base KHR ellipse kernel itself adds
+    // no variance or opacity compensation.
     let kernel_size = render_settings.kernel_size * 0.25;
     if render_settings.mip_splatting != 0u {
         let det_0 = cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1];

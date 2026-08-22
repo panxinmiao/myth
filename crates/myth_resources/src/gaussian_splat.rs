@@ -285,8 +285,11 @@ pub struct GaussianCloud {
     pub source_basis: GaussianSourceBasis,
     /// Whether mip-splatting filtering is enabled.
     pub mip_splatting: bool,
-    /// Reference screen-space low-pass variance. The footprint always applies
-    /// it; [`Self::mip_splatting`] additionally enables opacity compensation.
+    /// Legacy screen-space low-pass control. The renderer adds
+    /// `kernel_size * 0.25` px² to projected covariance; the footprint always
+    /// applies it and [`Self::mip_splatting`] additionally enables opacity
+    /// compensation. MGS Extensions expose the actual px² variance and adapt
+    /// it at the asset boundary.
     pub kernel_size: f32,
     /// KHR color space of the reconstructed Gaussian appearance values.
     pub color_space: GaussianColorSpace,
@@ -445,8 +448,11 @@ pub enum GaussianColorSpace {
 pub struct GaussianAssetSettings {
     /// Whether mip-splatting filtering is enabled.
     pub mip_splatting: bool,
-    /// Reference screen-space low-pass variance. The footprint always applies
-    /// it; [`Self::mip_splatting`] additionally enables opacity compensation.
+    /// Legacy screen-space low-pass control. The renderer adds
+    /// `kernel_size * 0.25` px² to projected covariance; the footprint always
+    /// applies it and [`Self::mip_splatting`] additionally enables opacity
+    /// compensation. MGS Extensions expose the actual px² variance and adapt
+    /// it at the asset boundary.
     pub kernel_size: f32,
     /// KHR color space of reconstructed Gaussian appearance values.
     pub color_space: GaussianColorSpace,

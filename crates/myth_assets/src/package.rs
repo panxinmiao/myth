@@ -1038,10 +1038,10 @@ fn encoded_limit(format: GaussianContentFormat) -> Result<u64> {
             #[cfg(not(feature = "3dgs-sog"))]
             Err(feature_not_enabled("3dgs-sog"))
         }
-        GaussianContentFormat::MythGaussianStreamV012Loose => {
+        GaussianContentFormat::MythGaussianStreamV013Loose => {
             Ok(myth_gaussian::stream::GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES as u64)
         }
-        GaussianContentFormat::MythGaussianStreamV012Packed => {
+        GaussianContentFormat::MythGaussianStreamV013Packed => {
             Err(Error::Asset(AssetError::InvalidData(
                 "packed Myth Gaussian Stream content must use the range-addressable loader"
                     .to_string(),
@@ -1137,8 +1137,8 @@ fn decode_static_sync(
         }
         GaussianContentFormat::PlayCanvasSogV2Unbundled
         | GaussianContentFormat::PlayCanvasStreamedSogV1
-        | GaussianContentFormat::MythGaussianStreamV012Loose
-        | GaussianContentFormat::MythGaussianStreamV012Packed => Err(Error::Asset(
+        | GaussianContentFormat::MythGaussianStreamV013Loose
+        | GaussianContentFormat::MythGaussianStreamV013Packed => Err(Error::Asset(
             AssetError::InvalidData("streaming Gaussian payload reached static decoder".into()),
         )),
     }
@@ -1415,21 +1415,21 @@ mod tests {
     #[test]
     fn typed_mgs_package_format_must_match_entry_schema() {
         assert!(
-            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV012Loose, "0.12")
+            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV013Loose, "0.13")
                 .is_ok()
         );
         assert!(
             validate_package_mgs_schema(
-                GaussianContentFormat::MythGaussianStreamV012Packed,
-                "0.12"
+                GaussianContentFormat::MythGaussianStreamV013Packed,
+                "0.13"
             )
             .is_ok()
         );
         assert!(
-            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV012Loose, "0.11")
+            validate_package_mgs_schema(GaussianContentFormat::MythGaussianStreamV013Loose, "0.12")
                 .unwrap_err()
                 .to_string()
-                .contains("requires MGS schema 0.12")
+                .contains("requires MGS schema 0.13")
         );
     }
 
@@ -1708,7 +1708,7 @@ mod tests {
         );
         let content = GaussianPackageContent::new(
             "visual.entry",
-            GaussianContentFormat::MythGaussianStreamV012Loose,
+            GaussianContentFormat::MythGaussianStreamV013Loose,
         )
         .unwrap();
         (content, resources)

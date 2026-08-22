@@ -38,10 +38,10 @@ use myth_gaussian::stream::selection::{
     GaussianStreamSelectionClosure, resolve_gaussian_stream_selection,
 };
 use myth_gaussian::stream::{
-    GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES, GaussianRegionSelection, GaussianSharedTable,
-    GaussianSharedTableCodec, GaussianSharedTableId, GaussianStreamColorSpace, GaussianStreamPage,
-    GaussianStreamPageCodec, GaussianStreamResource, GaussianStreamResourceEncoding,
-    GaussianStreamResourceId, parse_gaussian_stream_canonical,
+    GAUSSIAN_STREAM_MAX_DOCUMENT_BYTES, GaussianFilteringMode, GaussianRegionSelection,
+    GaussianSharedTable, GaussianSharedTableCodec, GaussianSharedTableId, GaussianStreamColorSpace,
+    GaussianStreamPage, GaussianStreamPageCodec, GaussianStreamResource,
+    GaussianStreamResourceEncoding, GaussianStreamResourceId, parse_gaussian_stream_canonical,
 };
 use myth_resources::GaussianAssetHandle;
 use myth_resources::gaussian_splat::{
@@ -3589,11 +3589,27 @@ impl MgsSource {
     fn runtime_contract(&self) -> Result<(GaussianSourceBasis, GaussianAssetSettings)> {
         let profile = self.manifest.profile();
         let color_space = mgs_runtime_color_space(profile.color_space());
+        let (mip_splatting, kernel_size) = if let Some(filtering) =
+            self.manifest.gaussian_filtering()
+        {
+            // GaussianAssetSettings predates MGS 0.13 and its shader ABI
+            // stores four times the actual projected covariance variance.
+            // Preserve the Extension's px^2 semantics across that adapter.
+            let kernel_size = filtering.low_pass_variance() * 4.0;
+            if !kernel_size.is_finite() {
+                return Err(invalid_mgs(
+                    "MYTH_gaussian_filtering lowPassVariance exceeds the runtime f32 adapter range",
+                ));
+            }
+            (filtering.mode() == GaussianFilteringMode::Mip, kernel_size)
+        } else {
+            (false, 0.0)
+        };
         Ok((
             GaussianSourceBasis::IDENTITY,
             GaussianAssetSettings {
-                mip_splatting: false,
-                kernel_size: 0.0,
+                mip_splatting,
+                kernel_size,
                 color_space,
             },
         ))
@@ -5082,9 +5098,10 @@ mod tests {
     use myth_gaussian::stream::codebook_q16_table_rans::encode_gaussian_codebook_q16_table_rans_v1;
     use myth_gaussian::stream::packed::GaussianStreamPackedLayout;
     use myth_gaussian::stream::{
-        GaussianRegion, GaussianRepresentation, GaussianSharedTable, GaussianSpatialIndex,
-        GaussianSpatialNode, GaussianSpatialNodeId, GaussianStreamBounds, GaussianStreamPage,
-        GaussianStreamProfile, GaussianStreamResource, GaussianStreamSpan, GaussianStreamSpanId,
+        GaussianFilteringExtension, GaussianFilteringMode, GaussianRegion, GaussianRepresentation,
+        GaussianSharedTable, GaussianSpatialIndex, GaussianSpatialNode, GaussianSpatialNodeId,
+        GaussianStreamBounds, GaussianStreamPage, GaussianStreamProfile, GaussianStreamResource,
+        GaussianStreamSpan, GaussianStreamSpanId,
     };
     use uuid::Uuid;
 
@@ -6291,6 +6308,54 @@ mod tests {
             ));
             assert_eq!(final_snapshot.live_demands(), 2);
             assert_eq!(final_snapshot.cpu_ready_demands(), 2);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn filtering_extension_maps_px2_variance_to_runtime_settings() {
+        let mut fixture = adaptive_fixture();
+        fixture.stream = fixture
+            .stream
+            .with_gaussian_filtering(
+                GaussianFilteringExtension::new(GaussianFilteringMode::Mip, 0.075).unwrap(),
+            )
+            .unwrap();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let assets = crate::AssetServer::new();
+            let handle = assets
+                .load_myth_gaussian_stream_async(loose.to_string_lossy().into_owned())
+                .await
+                .unwrap();
+            let metadata = assets.gaussian_assets.get(handle).unwrap();
+            assert!(metadata.settings().mip_splatting);
+            assert_eq!(metadata.settings().kernel_size.to_bits(), 0.3_f32.to_bits());
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dilation_filtering_maps_px2_variance_without_opacity_compensation() {
+        let mut fixture = adaptive_fixture();
+        fixture.stream = fixture
+            .stream
+            .with_gaussian_filtering(
+                GaussianFilteringExtension::new(GaussianFilteringMode::Dilation, 0.075).unwrap(),
+            )
+            .unwrap();
+        let root = test_directory();
+        let loose = write_loose(&root, &fixture);
+        crate::server::get_asset_runtime().block_on(async {
+            let assets = crate::AssetServer::new();
+            let handle = assets
+                .load_myth_gaussian_stream_async(loose.to_string_lossy().into_owned())
+                .await
+                .unwrap();
+            let metadata = assets.gaussian_assets.get(handle).unwrap();
+            assert!(!metadata.settings().mip_splatting);
+            assert_eq!(metadata.settings().kernel_size.to_bits(), 0.3_f32.to_bits());
         });
         fs::remove_dir_all(root).unwrap();
     }

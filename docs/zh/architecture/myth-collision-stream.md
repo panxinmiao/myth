@@ -1,7 +1,7 @@
 # Myth Collision Stream 架构
 
 > 状态：实验性预发布实现。MCS 0.1 wire/query core、Toolchain writer、经过认证的
-> file/HTTP range manager、Gaussian Package 0.16 binding 与 coverage-driven Walk
+> file/HTTP range manager、Gaussian Package 0.17 binding 与 coverage-driven Walk
 > 路径均已实现。格式尚不是稳定 release contract；应用仍需明确选择 cache、retry
 > 与 fallback policy。
 
@@ -17,7 +17,7 @@ Myth Collision Stream 用于空间流式导航碰撞，同时不把碰撞数据�
 | CPU 驻留 | Resident PlayCanvas SVO，或 authenticated MCS index 加每 source 有界 decoded Page cache | 应用级 memory-pressure policy 与聚合 diagnostics |
 | 查询 | Resident query，以及完整 pinned `MythCollisionSnapshot` 的 point、ray、sphere 与 capsule query | Walk contract 之外应用 query 的专用 planner |
 | I/O | Legacy 完整加载；有界 file/HTTP MCS Range read；每个 Package source 一个排队 worker | 可选 retry 与跨 source 调度 policy |
-| Package | Toolchain 输出的 Package 0.16 typed MCS companion；严格读取 legacy 0.15 PlayCanvas Package | 不支持 Range 的服务器部署 policy |
+| Package | Toolchain 输出的 Package 0.17 typed MCS companion；严格读取 legacy 0.15 PlayCanvas Package | 不支持 Range 的服务器部署 policy |
 | 坐标 | Legacy PlayCanvas Y adapter；MCS 直接保留 authored transform；Walk 共用经过验证的 transform | tilted gravity 或非 uniform capsule transform（若产品需要） |
 | Walk | coverage planning、后台 demand resolve、整帧 rollback/hold、显式 streamed spawn 与 Viewer 集成 | straight-line Point-and-Go 之外的产品导航 policy |
 
@@ -102,7 +102,7 @@ AssetServer。它已实现在 `crates/myth_gaussian/src/collision/`，使 Toolch
 byte layout 仍是预发布且只支持 current Schema；不兼容的实验资产必须用匹配的
 Toolchain 重新 cook。
 
-Package 0.16 通过独立的 `packedIndexDigest` 认证 Packed MCS companion。该摘要只覆盖
+Package 0.17 通过独立的 `packedIndexDigest` 认证 Packed MCS companion。该摘要只覆盖
 Header + Metadata + Root，因此 Runtime 无需 hash 或下载完整文件就能发布有界
 bootstrap。catalog `byteLength` 必须与完整 transport 长度相等；Directory Shard 与 Page
 再通过 Root 获得认证。发布前，authenticated MCS metadata 中的 MGS source index digest
@@ -129,7 +129,7 @@ scale、无 shear，且 local Y 与 world Y 平行。tilted gravity 或 non-unif
 | `crates/myth_resources/src/myth_collision.rs` | decoded Page 表示与 immutable synchronous query snapshot | 已实现，预发布 |
 | `crates/myth_assets/src/collision_stream.rs` | 异步读取、排队 demand 合并、pin、source generation、cache admission 与 retirement | 单 source 已实现；设计上没有 global registry |
 | `crates/myth_assets/src/server.rs` | range config、Package-owned source bootstrap 与每 source 后台 worker 启动 | 已实现，预发布 |
-| `crates/myth_gaussian/src/package.rs` | Package 0.16 typed MCS companion 与严格 legacy 0.15 reader | 已实现，预发布 |
+| `crates/myth_gaussian/src/package.rs` | Package 0.17 typed MCS companion 与严格 legacy 0.15 reader | 已实现，预发布 |
 | `crates/myth_assets/src/package.rs` | bootstrap transaction、source binding、clone-shared retirement lease 与直接 MCS transform | 已实现，预发布 |
 | `crates/myth_app/src/walk_controls.rs` | 格式无关运动、有界 recovery、streamed rollback 与显式 spawn-query 边界 | 已实现 |
 | `crates/myth_app/src/walk_streaming.rs` | Package MCS coverage planning、active/pending working set 与同步 Walk transaction | 已实现，预发布 |
@@ -148,7 +148,7 @@ Representation。
 2. **MCS core（已实现，预发布）。** 已有共享 Schema validation、decoded Page query、
    独立 range manager、RAII region demand、immutable snapshot，以及明确的
    Pending/Ready/Failed/Stale 状态。
-3. **Package binding（已实现，预发布）。** Package 0.16 在不下载全部 Page 的前提下
+3. **Package binding（已实现，预发布）。** Package 0.17 在不下载全部 Page 的前提下
    认证并发布 MCS index/bootstrap，把它绑定到准确的 MGS visual source，并通过 clone
    共享 terminal retirement。Package 0.15 只保留 legacy PlayCanvas companion 读取；
    authored MCS `resourceToPackage` 直接使用，不经过 PlayCanvas adapter。

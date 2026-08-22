@@ -1,8 +1,8 @@
 {
   "kind": "myth.mgs.conformance-index",
-  "schemaVersion": "0.2",
-  "vectorId": "mgs-1.0-fc-khr-codecs-v7",
-  "scope": "structure-codec-resource-container",
+  "schemaVersion": "0.3",
+  "vectorId": "mgs-1.0-fc-khr-extensions-codecs-v8",
+  "scope": "structure-extension-codec-resource-container",
   "files": [
     {
       "path": "loose/resources/000-always-packed.bin",
@@ -35,17 +35,35 @@
       "sha256": "793cfdc16006dc96bee20dd67cfb6f31469afe66c6578306342c0b420ffc5a34"
     },
     {
+      "path": "loose/resources/900-extension-metadata.bin",
+      "byteLength": 47,
+      "sha256": "e373143155c1827e8bca1051b14651ba496ef4e5ccf2d06ee92cc734ffb84c90"
+    },
+    {
       "path": "loose/scene.myth-gaussian-stream.json",
-      "byteLength": 2701,
-      "sha256": "86ac90a53355fbaa5fbf1a93a8825d9d4a4d519a348b2cc8646de1b1f596c0d5"
+      "byteLength": 3127,
+      "sha256": "d9c0b814a97250675d8d78e9ec24ed810a61a96b93c4c286d63346cb55499e2d"
     },
     {
       "path": "scene.mgs",
-      "byteLength": 8196,
-      "sha256": "de34ed1434e2d061ce5c0d278a2465567479bb87b5b8ea5d32a503c57be6b848"
+      "byteLength": 8751,
+      "sha256": "fde81d2211cb61e033b9c3752529bae8ca740d1738e954895a265477c3dbafeb"
     }
   ],
   "coverage": {
+    "extensions": [
+      "MYTH_gaussian_filtering",
+      "VENDOR_conformance_metadata"
+    ],
+    "extensionCompatibility": [
+      "known-required",
+      "unknown-optional"
+    ],
+    "resourceOwners": [
+      "page",
+      "shared-table",
+      "extension"
+    ],
     "pageCodecs": [
       "myth-packed-v1",
       "myth-block-position-q16-v1",
@@ -75,7 +93,10 @@
     ]
   },
   "manifest": {
-    "resources": 6,
+    "extensions": 2,
+    "requiredExtensions": 1,
+    "extensionOwnedResources": 1,
+    "resources": 7,
     "sharedTables": 2,
     "pages": 3,
     "spans": 3,
@@ -445,8 +466,8 @@
     ]
   },
   "packed": {
-    "byteLength": 8196,
-    "indexSha256": "210ea9b54a055bef325c0d988ecc44b4f40f067016f8467ef9bf9d5b5ac088d0",
-    "containerSha256": "de34ed1434e2d061ce5c0d278a2465567479bb87b5b8ea5d32a503c57be6b848"
+    "byteLength": 8751,
+    "indexSha256": "ce63e81585629824f6101e6bf912e912cc81babe36068ad0503f1ef92adc8421",
+    "containerSha256": "fde81d2211cb61e033b9c3752529bae8ca740d1738e954895a265477c3dbafeb"
   }
 }

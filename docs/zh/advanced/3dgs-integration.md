@@ -48,7 +48,7 @@ myth-engine = {
 | 原生 MGS | `.mgs`、`.myth-gaussian-stream.json` | 选择 Region 与 Representation，只获取需要的资源并原子细化 | 新的 Myth 应用与大型空间场景 |
 | Gaussian Package | `.myth-gaussian.json` | 将 MGS 画面与有序场景导览、companion、provenance 和法律元数据一同解析 | 可部署的完整体验，而不只是视觉资产 |
 | Voxel companion | `.voxel.json` + `.voxel.bin`、`.voxel.zip` | 独立于视觉流式过程提供碰撞查询 | First Person 与 Point-and-Go |
-| 实验性 MCS companion | Package 0.16 中的 `.mcs` | 认证有界 index，再为 coverage-driven Walk 按需解析并 pin 碰撞 Page | 需要空间流式 CPU 碰撞的大型场景 |
+| 实验性 MCS companion | Package 0.17 中的 `.mcs` | 认证有界 index，再为 coverage-driven Walk 按需解析并 pin 碰撞 Page | 需要空间流式 CPU 碰撞的大型场景 |
 
 对于新的流式发布管线，MGS 是原生选择。Streamed SOG 继续作为兼容路径；chunk 解码后，它与 MGS 共用 GPU residency、preprocess、排序和合成阶段。
 
@@ -56,9 +56,9 @@ myth-engine = {
 
 ## 可移植的 Package 场景导览
 
-Gaussian Package `0.16` 继续使用 MGS `0.11`，并定义一套严格、可移植的场景导览契约。
+Gaussian Package `0.17` 使用 MGS `0.13`，并定义一套严格、可移植的场景导览契约。
 Package `0.15` 只为原有 PlayCanvas collision companion contract 保留读取兼容；新文档
-均发出 `0.16`。每个 Package 都必须声明 `defaultLocale` 与 `localizations` 数组。创作内容的 locale tag
+均发出 `0.17`。每个 Package 都必须声明 `defaultLocale` 与 `localizations` 数组。创作内容的 locale tag
 采用 `myth.portable-locale-v1`：最长 35 个 ASCII 字节，由 canonical 小写 language、
 可选 Title-Case script、可选大写或数字 region，以及有界的小写 variant 构成。
 extension、private-use、alias、重复 variant、非 canonical 大小写和下划线都会被拒绝。
@@ -98,7 +98,7 @@ SHA-256，但不会读取图片字节，因此 Shell 可以只延迟加载当前
 与 Package identity domain 变化都不会改变其 wire shape。active View 保留 thumbnail
 引用；新捕获的 View 不得继承 thumbnail，因为相机捕获并不等于上传了 media。
 
-Package 0.16 可以把一个 Packed MCS 0.1 collision companion 绑定到 MGS visual。
+Package 0.17 可以把一个 Packed MCS 0.1 collision companion 绑定到 MGS visual。
 companion-level `packedIndexDigest` 只认证 Header + Metadata + Root，catalog
 `byteLength` 则约束完整文件；authenticated MCS source digest 必须匹配 Package visual 的
 trusted MGS root。Runtime 直接保留 authored `resourceToPackage`，不应用 legacy

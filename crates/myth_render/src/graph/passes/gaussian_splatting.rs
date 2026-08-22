@@ -150,8 +150,8 @@ const GAUSSIAN_SHADOW_PROJECTION_CACHE_HARD_BUDGET_BYTES: u64 = 16 * 1024 * 1024
 const GAUSSIAN_SHADOW_SPLAT_SCHEMA_ID: u64 = 0x4753_5348_5350_4c54;
 const GAUSSIAN_SHADOW_SURFACE_SCHEMA_ID: u64 = 0x4753_5348_5355_5246;
 const GAUSSIAN_SHADOW_INDIRECT_SCHEMA_ID: u64 = 0x4753_5348_494e_4452;
-// Keep streamed region culling conservative with any legacy source adapter's
-// explicit low-pass footprint. KHR-aligned MGS uses zero additional variance.
+// Keep streamed region culling conservative with the effective low-pass
+// footprint from either a legacy source adapter or MYTH_gaussian_filtering.
 const STREAMED_FRUSTUM_MAX_FOOTPRINT_PIXELS: f64 = 1024.0;
 // Static page ids are dense and every page is non-empty. Because one asset is
 // capped at u32::MAX splats, u32::MAX can never be a real page index and is a
@@ -1609,7 +1609,7 @@ fn myth_stream_region_visibility(
     };
     for (region_index, region) in stream.regions().iter().enumerate() {
         if let GaussianRegionSelection::AlwaysResident { representation } = region.selection() {
-            // Residency is unconditional, but submission is not. Schema 0.12
+            // Residency is unconditional, but submission is not. Schema 0.13
             // gives even an always-resident Representation an exact support
             // bound, so keeping an off-screen bootstrap Page in preprocess and
             // sort would throw away that contract's runtime value.
@@ -6083,6 +6083,7 @@ struct PendingMythStreamedInstance {
     cast_shadows: bool,
     shadow_bounds: Option<BoundingBox>,
     view: MythGaussianStreamingView,
+    kernel_size: f32,
     distance_sq: f32,
 }
 
@@ -6188,13 +6189,11 @@ fn myth_stream_shadow_region_visible(
     source_to_world: Mat4,
     presentation_bounds: GaussianStreamingPresentationBounds,
     view: &GaussianShadowProjectionViewPlan,
+    kernel_size: f32,
 ) -> bool {
     let Some(region) = manifest.region(region) else {
         return false;
     };
-    // MGS 0.12 adopts the base KHR ellipse kernel, which has no authored
-    // screen-space low-pass variance.
-    let kernel_size = 0.0;
     let visible = |representation| {
         manifest
             .representation(representation)
@@ -6682,6 +6681,7 @@ fn plan_myth_stream_shadow_family(
     family: GaussianShadowFamilyPlan,
     family_views: &[GaussianShadowProjectionViewPlan],
     policy: MythGaussianStreamingPolicy,
+    kernel_size: f32,
 ) -> Option<MythStreamShadowFamilyEvaluation> {
     let region_count = manifest.regions().len();
     let mut desired = vec![None; region_count];
@@ -6705,6 +6705,7 @@ fn plan_myth_stream_shadow_family(
                     source_to_world,
                     presentation_bounds,
                     view,
+                    kernel_size,
                 )
             })
             .collect::<Vec<_>>();
@@ -6733,7 +6734,7 @@ fn plan_myth_stream_shadow_family(
                         source_to_world,
                         presentation_bounds,
                         view,
-                        0.0,
+                        kernel_size,
                     )
                 });
             if !selected_visible {
@@ -6786,6 +6787,7 @@ fn evaluate_myth_stream_shadow_families(
             *family,
             family_views,
             policy,
+            pending.kernel_size,
         ) else {
             continue;
         };
@@ -6846,7 +6848,7 @@ fn build_myth_stream_shadow_source_plan(
         .iter()
         .map(|family| family.key)
         .collect::<FxHashSet<_>>();
-    let kernel_size = 0.0;
+    let kernel_size = pending.kernel_size;
     let mut views = Vec::new();
     for (projection_view_index, view) in shadow_views.iter().enumerate() {
         if !active_families.contains(&view.family_key) {
@@ -11502,6 +11504,7 @@ impl GaussianSplattingFeature {
                     )
                     .or(instance.world_aabb),
                     view,
+                    kernel_size: cloud.settings().kernel_size,
                     distance_sq: Vec3::from(camera.position).distance_squared(world_center),
                 });
                 continue;
@@ -25099,6 +25102,7 @@ mod tests {
             family,
             &[coarse_view],
             policy,
+            0.0,
         )
         .expect("coarse shadow family view must plan");
         let fine = plan_myth_stream_shadow_family(
@@ -25109,6 +25113,7 @@ mod tests {
             family,
             &[fine_view],
             policy,
+            0.0,
         )
         .expect("fine shadow family view must plan");
         assert_eq!(coarse.desired, [Some(GaussianRepresentationId::new(1))]);
@@ -25122,6 +25127,7 @@ mod tests {
             family,
             &[coarse_view, fine_view],
             policy,
+            0.0,
         )
         .expect("two-view shadow family must plan");
         assert_eq!(
@@ -25156,6 +25162,8 @@ mod tests {
         };
         let touching = GaussianStreamBounds::new([0.999_9, -0.1, 0.0], [1.0, 0.1, 0.1])
             .expect("touching finite-support bounds must be valid");
+        let low_pass_only = GaussianStreamBounds::new([1.01, -0.1, 0.0], [1.02, 0.1, 0.1])
+            .expect("low-pass-only support bounds must be valid");
         let outside = GaussianStreamBounds::new([1.5, -0.1, 0.0], [1.6, 0.1, 0.1])
             .expect("outside finite-support bounds must be valid");
         assert!(myth_stream_shadow_bounds_intersect_view(
@@ -25166,12 +25174,60 @@ mod tests {
             0.0,
         ));
         assert!(!myth_stream_shadow_bounds_intersect_view(
+            low_pass_only,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            view,
+            0.0,
+        ));
+        assert!(myth_stream_shadow_bounds_intersect_view(
+            low_pass_only,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            view,
+            // Legacy shader ABI 0.3 maps back to 0.075 px^2.
+            0.3,
+        ));
+        assert!(!myth_stream_shadow_bounds_intersect_view(
             outside,
             Mat4::IDENTITY,
             GaussianStreamingPresentationBounds::Baseline,
             &view,
             0.0,
         ));
+
+        let stream = mgs_visibility_test_stream(low_pass_only, low_pass_only, low_pass_only);
+        let family = GaussianShadowFamilyPlan {
+            key: view.family_key,
+            target: view.target,
+            attachment_resolution: view.attachment_resolution,
+            view_start: 0,
+            view_count: 1,
+        };
+        let unfiltered = plan_myth_stream_shadow_family(
+            &stream,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            GaussianLodConstraint::Adaptive,
+            family,
+            &[view],
+            MythGaussianStreamingPolicy::default(),
+            0.0,
+        )
+        .expect("finite unfiltered shadow family must plan");
+        let filtered = plan_myth_stream_shadow_family(
+            &stream,
+            Mat4::IDENTITY,
+            GaussianStreamingPresentationBounds::Baseline,
+            GaussianLodConstraint::Adaptive,
+            family,
+            &[view],
+            MythGaussianStreamingPolicy::default(),
+            0.3,
+        )
+        .expect("finite filtered shadow family must plan");
+        assert_eq!(unfiltered.desired, [None]);
+        assert!(filtered.desired[0].is_some());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -25376,6 +25432,7 @@ mod tests {
                 uniform_scale: 1.0,
                 orthographic_pixels_per_source_unit: None,
             },
+            kernel_size: asset.settings().kernel_size,
             distance_sq: 0.0,
         };
         let family_key = GaussianShadowFamilyKey::Point(47);

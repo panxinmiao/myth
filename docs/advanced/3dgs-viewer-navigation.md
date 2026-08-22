@@ -61,7 +61,7 @@ Controls:
 
 Point-and-Go uses straight-line steering. It reports `Blocked` when an obstacle prevents arrival, but does not perform navmesh pathfinding.
 
-When a Package 0.16 visual carries an MCS companion, the Viewer creates a
+When a Package 0.17 visual carries an MCS companion, the Viewer creates a
 Package-owned `MythCollisionWalkSession`. Entering collision or choosing a
 destination requests the complete current/swept capsule coverage. The camera
 and controller remain unchanged while that request is pending; a terminal

@@ -62,7 +62,7 @@ let cloud = engine
 
 ### SPZ v4 与 SH4
 
-通用 SPZ runtime 会完整保留并渲染 SPZ v4 degree-4 的 25 个 SH 系数。MGS 0.12 则明确遵循 KHR Gaussian Splatting 核心，只接受 SH0–3；因此把 SH4 SPZ Cook 为 MGS 会在语义边界直接失败，而不会静默截断。PLY、NPZ、SOG 和直接 SPZ 加载在 MGS wire contract 之外仍遵守各自的源格式能力边界。
+通用 SPZ runtime 会完整保留并渲染 SPZ v4 degree-4 的 25 个 SH 系数。MGS 0.13 则明确遵循 KHR Gaussian Splatting 核心，只接受 SH0–3；因此把 SH4 SPZ Cook 为 MGS 会在语义边界直接失败，而不会静默截断。PLY、NPZ、SOG 和直接 SPZ 加载在 MGS wire contract 之外仍遵守各自的源格式能力边界。
 
 ## 加载 MGS 与 Gaussian Package
 

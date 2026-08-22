@@ -13,20 +13,22 @@ pub mod packed;
 pub mod quaternion;
 pub mod selection;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::io;
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 
 /// Identifies a Myth Gaussian stream manifest.
 pub const GAUSSIAN_STREAM_KIND: &str = "myth.gaussian-stream";
 /// Current experimental MGS schema generation emitted by writers.
 ///
-/// Schema 0.12 adopts the core `KHR_gaussian_splatting` appearance contract.
-pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.12";
+/// Schema 0.13 adds the deterministic MGS Extension framework while retaining
+/// the core `KHR_gaussian_splatting` appearance contract.
+pub const GAUSSIAN_STREAM_SCHEMA_VERSION: &str = "0.13";
 /// Recommended suffix while the stream schema remains experimental.
 pub const GAUSSIAN_STREAM_FILE_SUFFIX: &str = ".myth-gaussian-stream.json";
 /// Stable spelling profile for canonical Manifest binary32 values.
@@ -77,6 +79,16 @@ pub const GAUSSIAN_STREAM_MAX_PAGE_SPLATS: u32 = 65_536;
 /// This is a cross-target wire limit: a validated full-detail count must fit
 /// the runtime `usize` ABI on both wasm32 and native targets.
 pub const GAUSSIAN_STREAM_MAX_LOGICAL_SPLATS: u64 = u32::MAX as u64;
+/// Maximum number of root Extension declarations.
+pub const GAUSSIAN_STREAM_MAX_EXTENSIONS: usize = 256;
+/// Maximum UTF-8 byte length of one portable Extension name.
+pub const GAUSSIAN_STREAM_MAX_EXTENSION_NAME_BYTES: usize = 128;
+/// Maximum JSON nesting depth of one unknown Extension payload; the root
+/// payload object has depth one.
+pub const GAUSSIAN_STREAM_MAX_EXTENSION_JSON_DEPTH: usize = 32;
+
+/// Registered screen-space filtering Extension.
+pub const GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING: &str = "MYTH_gaussian_filtering";
 
 const MAX_URI_BYTES: usize = 4_096;
 const SHA256_HEX_BYTES: usize = 64;
@@ -124,6 +136,7 @@ pub enum GaussianStreamErrorCode {
     LimitExceeded,
     UnsupportedKind,
     UnsupportedVersion,
+    UnsupportedExtension,
     InvalidValue,
     UnsafeUri,
     DuplicateId,
@@ -140,6 +153,7 @@ impl GaussianStreamErrorCode {
             Self::LimitExceeded => "limit-exceeded",
             Self::UnsupportedKind => "unsupported-kind",
             Self::UnsupportedVersion => "unsupported-version",
+            Self::UnsupportedExtension => "unsupported-extension",
             Self::InvalidValue => "invalid-value",
             Self::UnsafeUri => "unsafe-uri",
             Self::DuplicateId => "duplicate-id",
@@ -378,6 +392,245 @@ impl GaussianStreamProfile {
         }
         Ok(())
     }
+}
+
+/// Screen-space filtering operation applied after KHR ellipse projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GaussianFilteringMode {
+    /// Add `v I` to the projected covariance without changing opacity.
+    #[serde(rename = "dilation")]
+    Dilation,
+    /// Add `v I` and multiply opacity by
+    /// `sqrt(det(Sigma) / det(Sigma + v I))`.
+    #[serde(rename = "mip")]
+    Mip,
+}
+
+/// Payload of the registered `MYTH_gaussian_filtering` Extension.
+///
+/// Absence of the Extension is the one canonical encoding of KHR core
+/// filtering (`variance = 0`, no opacity compensation), so a present payload
+/// must declare a strictly positive variance. `low_pass_variance` is `v` in
+/// square screen pixels (px²) and is added directly to both diagonal terms of
+/// the projected 2D covariance.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GaussianFilteringExtension {
+    low_pass_variance: f32,
+    mode: GaussianFilteringMode,
+}
+
+impl GaussianFilteringExtension {
+    /// Creates one finite, strictly-positive filtering declaration.
+    pub fn new(
+        mode: GaussianFilteringMode,
+        low_pass_variance: f32,
+    ) -> Result<Self, GaussianStreamError> {
+        let value = Self {
+            low_pass_variance,
+            mode,
+        };
+        value.validate(&format!(
+            "/extensions/{GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING}"
+        ))?;
+        Ok(value)
+    }
+
+    #[must_use]
+    pub const fn mode(self) -> GaussianFilteringMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn low_pass_variance(self) -> f32 {
+        self.low_pass_variance
+    }
+
+    fn validate(&self, pointer: &str) -> Result<(), GaussianStreamError> {
+        if !self.low_pass_variance.is_finite() || self.low_pass_variance <= 0.0 {
+            return invalid(
+                format!("{pointer}/lowPassVariance"),
+                "low-pass variance must be finite and strictly positive; omit the Extension for zero",
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum GaussianStreamExtensionPayload {
+    GaussianFiltering(GaussianFilteringExtension),
+    Unknown(serde_json::Value),
+}
+
+/// Deterministically ordered root Extension payload map.
+///
+/// Unknown optional payloads are retained so a parse/serialize tool does not
+/// silently destroy them. Runtime consumers may ignore those payloads. The
+/// registered filtering payload remains typed so binary32 serialization uses
+/// the MGS canonical float profile.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GaussianStreamExtensions(BTreeMap<String, GaussianStreamExtensionPayload>);
+
+impl GaussianStreamExtensions {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// Returns an unknown Extension payload exactly as retained semantically.
+    /// Registered payloads have typed accessors instead.
+    #[must_use]
+    pub fn unknown(&self, name: &str) -> Option<&serde_json::Value> {
+        match self.0.get(name) {
+            Some(GaussianStreamExtensionPayload::Unknown(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn gaussian_filtering(&self) -> Option<GaussianFilteringExtension> {
+        match self
+            .0
+            .get(GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING)
+        {
+            Some(GaussianStreamExtensionPayload::GaussianFiltering(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Inserts or replaces the registered filtering payload.
+    pub fn insert_gaussian_filtering(&mut self, value: GaussianFilteringExtension) {
+        self.0.insert(
+            GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING.to_string(),
+            GaussianStreamExtensionPayload::GaussianFiltering(value),
+        );
+    }
+
+    /// Inserts or replaces an unregistered payload. The enclosing stream
+    /// validates its name, object shape, declarations, and Resource ownership.
+    pub fn insert_unknown(
+        &mut self,
+        name: String,
+        value: serde_json::Value,
+    ) -> Result<(), GaussianStreamError> {
+        if name == GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING {
+            return invalid(
+                format!("/extensions/{name}"),
+                "registered Extensions must use their typed authoring API",
+            );
+        }
+        validate_extension_name(&name, &format!("/extensions/{name}"))?;
+        if !value.is_object() {
+            return invalid(
+                format!("/extensions/{name}"),
+                "Extension payload must be a JSON object",
+            );
+        }
+        self.0
+            .insert(name, GaussianStreamExtensionPayload::Unknown(value));
+        Ok(())
+    }
+
+    fn insert_unknown_unchecked(&mut self, name: String, value: serde_json::Value) {
+        self.0
+            .insert(name, GaussianStreamExtensionPayload::Unknown(value));
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&String, &GaussianStreamExtensionPayload)> {
+        self.0.iter()
+    }
+}
+
+struct CanonicalJsonValue<'a>(&'a serde_json::Value);
+
+impl Serialize for CanonicalJsonValue<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self.0 {
+            serde_json::Value::Null => serializer.serialize_unit(),
+            serde_json::Value::Bool(value) => serializer.serialize_bool(*value),
+            serde_json::Value::Number(value) => value.serialize(serializer),
+            serde_json::Value::String(value) => serializer.serialize_str(value),
+            serde_json::Value::Array(values) => {
+                use serde::ser::SerializeSeq;
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    sequence.serialize_element(&CanonicalJsonValue(value))?;
+                }
+                sequence.end()
+            }
+            serde_json::Value::Object(values) => {
+                let mut keys = values.keys().collect::<Vec<_>>();
+                keys.sort_unstable();
+                let mut map = serializer.serialize_map(Some(keys.len()))?;
+                for key in keys {
+                    map.serialize_entry(key, &CanonicalJsonValue(&values[key]))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl Serialize for GaussianStreamExtensions {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, payload) in &self.0 {
+            match payload {
+                GaussianStreamExtensionPayload::GaussianFiltering(value) => {
+                    map.serialize_entry(name, value)?;
+                }
+                GaussianStreamExtensionPayload::Unknown(value) => {
+                    map.serialize_entry(name, &CanonicalJsonValue(value))?;
+                }
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for GaussianStreamExtensions {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let values = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut extensions = Self::new();
+        for (name, payload) in values {
+            if name == GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING {
+                let filtering = serde_json::from_value(payload).map_err(de::Error::custom)?;
+                extensions.insert_gaussian_filtering(filtering);
+            } else {
+                extensions.insert_unknown_unchecked(name, payload);
+            }
+        }
+        Ok(extensions)
+    }
+}
+
+fn extensions_are_empty(extensions: &GaussianStreamExtensions) -> bool {
+    extensions.is_empty()
 }
 
 /// Transport encoding of one immutable physical resource.
@@ -1300,6 +1553,12 @@ pub struct GaussianStream {
     kind: String,
     schema_version: String,
     profile: GaussianStreamProfile,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extensions_used: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extensions_required: Vec<String>,
+    #[serde(default, skip_serializing_if = "extensions_are_empty")]
+    extensions: GaussianStreamExtensions,
     bounds: GaussianStreamBounds,
     resources: Vec<GaussianStreamResource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1327,10 +1586,47 @@ impl GaussianStream {
         regions: Vec<GaussianRegion>,
         spatial_index: GaussianSpatialIndex,
     ) -> Result<Self, GaussianStreamError> {
+        Self::new_with_extensions(
+            profile,
+            Vec::new(),
+            Vec::new(),
+            GaussianStreamExtensions::new(),
+            bounds,
+            resources,
+            shared_tables,
+            pages,
+            spans,
+            representations,
+            regions,
+            spatial_index,
+        )
+    }
+
+    /// Creates and validates a stream with explicit root Extension
+    /// declarations. This constructor permits an Extension to own Resources
+    /// before the exact-one-owner invariant is checked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_extensions(
+        profile: GaussianStreamProfile,
+        extensions_used: Vec<String>,
+        extensions_required: Vec<String>,
+        extensions: GaussianStreamExtensions,
+        bounds: GaussianStreamBounds,
+        resources: Vec<GaussianStreamResource>,
+        shared_tables: Vec<GaussianSharedTable>,
+        pages: Vec<GaussianStreamPage>,
+        spans: Vec<GaussianStreamSpan>,
+        representations: Vec<GaussianRepresentation>,
+        regions: Vec<GaussianRegion>,
+        spatial_index: GaussianSpatialIndex,
+    ) -> Result<Self, GaussianStreamError> {
         let value = Self {
             kind: GAUSSIAN_STREAM_KIND.to_string(),
             schema_version: GAUSSIAN_STREAM_SCHEMA_VERSION.to_string(),
             profile,
+            extensions_used,
+            extensions_required,
+            extensions,
             bounds,
             resources,
             shared_tables,
@@ -1342,6 +1638,23 @@ impl GaussianStream {
         };
         value.validate()?;
         Ok(value)
+    }
+
+    /// Adds the registered filtering Extension as required visual semantics.
+    pub fn with_gaussian_filtering(
+        mut self,
+        filtering: GaussianFilteringExtension,
+    ) -> Result<Self, GaussianStreamError> {
+        let name = GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING.to_string();
+        self.extensions_used.push(name.clone());
+        self.extensions_required.push(name);
+        self.extensions.insert_gaussian_filtering(filtering);
+        self.extensions_used.sort_unstable();
+        self.extensions_used.dedup();
+        self.extensions_required.sort_unstable();
+        self.extensions_required.dedup();
+        self.validate()?;
+        Ok(self)
     }
 
     #[must_use]
@@ -1357,6 +1670,26 @@ impl GaussianStream {
     #[must_use]
     pub const fn profile(&self) -> GaussianStreamProfile {
         self.profile
+    }
+
+    #[must_use]
+    pub fn extensions_used(&self) -> &[String] {
+        &self.extensions_used
+    }
+
+    #[must_use]
+    pub fn extensions_required(&self) -> &[String] {
+        &self.extensions_required
+    }
+
+    #[must_use]
+    pub const fn extensions(&self) -> &GaussianStreamExtensions {
+        &self.extensions
+    }
+
+    #[must_use]
+    pub fn gaussian_filtering(&self) -> Option<GaussianFilteringExtension> {
+        self.extensions.gaussian_filtering()
     }
 
     #[must_use]
@@ -1490,6 +1823,12 @@ struct RawGaussianStream {
     kind: String,
     schema_version: String,
     profile: GaussianStreamProfile,
+    #[serde(default)]
+    extensions_used: Vec<String>,
+    #[serde(default)]
+    extensions_required: Vec<String>,
+    #[serde(default)]
+    extensions: GaussianStreamExtensions,
     bounds: GaussianStreamBounds,
     resources: Vec<GaussianStreamResource>,
     #[serde(default)]
@@ -1506,6 +1845,9 @@ fn stream_from_raw(raw: RawGaussianStream) -> GaussianStream {
         kind: raw.kind,
         schema_version: raw.schema_version,
         profile: raw.profile,
+        extensions_used: raw.extensions_used,
+        extensions_required: raw.extensions_required,
+        extensions: raw.extensions,
         bounds: raw.bounds,
         resources: raw.resources,
         shared_tables: raw.shared_tables,
@@ -1607,6 +1949,7 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
     }
     stream.profile.validate("/profile")?;
     stream.bounds.validate("/bounds")?;
+    validate_extensions(stream)?;
 
     validate_nonempty_limit(
         stream.resources.len(),
@@ -1693,6 +2036,47 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
                  {GAUSSIAN_STREAM_MAX_TOTAL_RESOURCE_BYTES}"
             ),
         );
+    }
+
+    let mut extension_resource_references = 0_usize;
+    for (name, payload) in stream.extensions.iter() {
+        let GaussianStreamExtensionPayload::Unknown(payload) = payload else {
+            // MYTH_gaussian_filtering changes only rendering semantics and is
+            // intentionally forbidden from owning Resources.
+            continue;
+        };
+        let Some(resource_values) = payload
+            .as_object()
+            .and_then(|object| object.get("resources"))
+        else {
+            continue;
+        };
+        let resources = resource_values
+            .as_array()
+            .expect("Extension shape was validated before ownership");
+        extension_resource_references = extension_resource_references
+            .checked_add(resources.len())
+            .ok_or_else(|| limit_error("/extensions", "reference count overflows usize"))?;
+        for (slot, resource_value) in resources.iter().enumerate() {
+            let pointer = format!("/extensions/{name}/resources/{slot}");
+            let index = resource_value
+                .as_u64()
+                .and_then(|index| u32::try_from(index).ok())
+                .expect("Extension Resource ID was validated before ownership");
+            let id = GaussianStreamResourceId::new(index);
+            let resource = resolve(&stream.resources, index, &pointer, "resource")?;
+            if matches!(
+                resource.encoding(),
+                GaussianStreamResourceEncoding::CodebookQ16PageRansV1
+                    | GaussianStreamResourceEncoding::CodebookQ16TableRansV1
+            ) {
+                return format_mismatch(
+                    pointer,
+                    "specialized codebook-q16 rANS Resources cannot be owned by an Extension",
+                );
+            }
+            claim_resource(&mut resource_owners, id, pointer)?;
+        }
     }
 
     let mut shared_table_users = vec![0_u32; stream.shared_tables.len()];
@@ -1974,7 +2358,7 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
         if owner.is_none() {
             return missing(
                 format!("/resources/{index}"),
-                "resource is not bound to a page or shared table",
+                "resource is not bound to a page, shared table, or Extension",
             );
         }
     }
@@ -2034,7 +2418,7 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
     }
 
     let mut representation_owners = vec![None; stream.representations.len()];
-    let mut total_references = 0_usize;
+    let mut total_references = extension_resource_references;
     let mut total_logical_splats = 0_u64;
     for (index, representation) in stream.representations.iter().enumerate() {
         let pointer = format!("/representations/{index}");
@@ -2283,6 +2667,242 @@ fn validate_stream(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
                 "stream contains {total_references} list references; maximum is \
                  {GAUSSIAN_STREAM_MAX_REFERENCES}"
             ),
+        );
+    }
+    Ok(())
+}
+
+fn validate_extensions(stream: &GaussianStream) -> Result<(), GaussianStreamError> {
+    validate_limit(
+        stream.extensions_used.len(),
+        GAUSSIAN_STREAM_MAX_EXTENSIONS,
+        "/extensionsUsed",
+        "used Extensions",
+    )?;
+    validate_limit(
+        stream.extensions_required.len(),
+        GAUSSIAN_STREAM_MAX_EXTENSIONS,
+        "/extensionsRequired",
+        "required Extensions",
+    )?;
+    validate_limit(
+        stream.extensions.len(),
+        GAUSSIAN_STREAM_MAX_EXTENSIONS,
+        "/extensions",
+        "Extension payloads",
+    )?;
+
+    validate_extension_name_list(&stream.extensions_used, "/extensionsUsed")?;
+    validate_extension_name_list(&stream.extensions_required, "/extensionsRequired")?;
+
+    for (index, name) in stream.extensions_used.iter().enumerate() {
+        if !stream.extensions.contains(name) {
+            return missing(
+                format!("/extensionsUsed/{index}"),
+                format!("declared Extension '{name}' has no root payload"),
+            );
+        }
+    }
+    for name in stream.extensions.0.keys() {
+        validate_extension_name(name, &format!("/extensions/{name}"))?;
+        if stream.extensions_used.binary_search(name).is_err() {
+            return missing(
+                format!("/extensions/{name}"),
+                format!("Extension payload '{name}' is not declared in extensionsUsed"),
+            );
+        }
+    }
+    for (index, name) in stream.extensions_required.iter().enumerate() {
+        if stream.extensions_used.binary_search(name).is_err() {
+            return missing(
+                format!("/extensionsRequired/{index}"),
+                format!("required Extension '{name}' is not declared in extensionsUsed"),
+            );
+        }
+        if name != GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING {
+            return Err(GaussianStreamError::new(
+                GaussianStreamErrorCode::UnsupportedExtension,
+                format!("/extensionsRequired/{index}"),
+                format!("required Extension '{name}' is not supported"),
+            ));
+        }
+    }
+
+    for (name, payload) in stream.extensions.iter() {
+        let pointer = format!("/extensions/{name}");
+        match payload {
+            GaussianStreamExtensionPayload::GaussianFiltering(filtering) => {
+                filtering.validate(&pointer)?;
+                if stream.extensions_required.binary_search(name).is_err() {
+                    return missing(
+                        "/extensionsRequired",
+                        "MYTH_gaussian_filtering changes rendered appearance and must be required",
+                    );
+                }
+            }
+            GaussianStreamExtensionPayload::Unknown(payload) => {
+                let Some(object) = payload.as_object() else {
+                    return invalid(pointer, "Extension payload must be a JSON object");
+                };
+                validate_unknown_extension_value(payload, &pointer, 1)?;
+                if let Some(resources) = object.get("resources") {
+                    let Some(resources) = resources.as_array() else {
+                        return invalid(
+                            format!("{pointer}/resources"),
+                            "Extension resources must be an array of Resource IDs",
+                        );
+                    };
+                    if resources.is_empty() {
+                        return invalid(
+                            format!("{pointer}/resources"),
+                            "empty Extension resources must be omitted",
+                        );
+                    }
+                    let mut seen = HashSet::with_capacity(resources.len());
+                    for (slot, resource) in resources.iter().enumerate() {
+                        let resource_pointer = format!("{pointer}/resources/{slot}");
+                        let Some(id) = resource.as_u64().and_then(|id| u32::try_from(id).ok())
+                        else {
+                            return invalid(
+                                resource_pointer,
+                                "Extension Resource ID must be an unsigned 32-bit integer",
+                            );
+                        };
+                        if !seen.insert(id) {
+                            return duplicate(
+                                resource_pointer,
+                                "Extension references the same Resource twice",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_unknown_extension_value(
+    value: &serde_json::Value,
+    pointer: &str,
+    depth: usize,
+) -> Result<(), GaussianStreamError> {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+        serde_json::Value::Number(number) => {
+            let Some(value) = number.as_f64() else {
+                return invalid(
+                    pointer,
+                    "Extension number must have a finite JSON representation",
+                );
+            };
+            if !value.is_finite() {
+                return invalid(pointer, "Extension number must be finite");
+            }
+            if value.to_bits() == (-0.0_f64).to_bits() {
+                return invalid(
+                    pointer,
+                    "Extension number must encode zero as positive zero",
+                );
+            }
+        }
+        serde_json::Value::String(value) => {
+            if !value.is_ascii() {
+                return invalid(pointer, "Extension string values must use portable ASCII");
+            }
+        }
+        serde_json::Value::Array(values) => {
+            if depth > GAUSSIAN_STREAM_MAX_EXTENSION_JSON_DEPTH {
+                return limit(
+                    pointer,
+                    format!(
+                        "Extension JSON nesting exceeds {GAUSSIAN_STREAM_MAX_EXTENSION_JSON_DEPTH}"
+                    ),
+                );
+            }
+            for (index, value) in values.iter().enumerate() {
+                validate_unknown_extension_value(value, &format!("{pointer}/{index}"), depth + 1)?;
+            }
+        }
+        serde_json::Value::Object(values) => {
+            if depth > GAUSSIAN_STREAM_MAX_EXTENSION_JSON_DEPTH {
+                return limit(
+                    pointer,
+                    format!(
+                        "Extension JSON nesting exceeds {GAUSSIAN_STREAM_MAX_EXTENSION_JSON_DEPTH}"
+                    ),
+                );
+            }
+            for (key, value) in values {
+                if !key.is_ascii() {
+                    return invalid(pointer, "Extension object keys must use portable ASCII");
+                }
+                let escaped = key.replace('~', "~0").replace('/', "~1");
+                validate_unknown_extension_value(
+                    value,
+                    &format!("{pointer}/{escaped}"),
+                    depth + 1,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_extension_name_list(
+    names: &[String],
+    pointer: &str,
+) -> Result<(), GaussianStreamError> {
+    for (index, name) in names.iter().enumerate() {
+        validate_extension_name(name, &format!("{pointer}/{index}"))?;
+        if let Some(previous) = index.checked_sub(1).map(|previous| &names[previous]) {
+            if previous == name {
+                return duplicate(
+                    format!("{pointer}/{index}"),
+                    format!("Extension '{name}' is declared twice"),
+                );
+            }
+            if previous > name {
+                return invalid(
+                    format!("{pointer}/{index}"),
+                    "Extension declarations must be in ascending lexical order",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_extension_name(name: &str, pointer: &str) -> Result<(), GaussianStreamError> {
+    if name.is_empty() || name.len() > GAUSSIAN_STREAM_MAX_EXTENSION_NAME_BYTES {
+        return invalid(
+            pointer,
+            format!(
+                "Extension name must contain 1..={GAUSSIAN_STREAM_MAX_EXTENSION_NAME_BYTES} ASCII bytes"
+            ),
+        );
+    }
+    let Some((vendor, extension)) = name.split_once('_') else {
+        return invalid(
+            pointer,
+            "Extension name must use an uppercase vendor prefix followed by '_'",
+        );
+    };
+    let vendor_valid = vendor
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_uppercase())
+        && vendor
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+    let extension_valid = !extension.is_empty()
+        && extension
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if !vendor_valid || !extension_valid {
+        return invalid(
+            pointer,
+            "Extension name must match the portable glTF-style VENDOR_name grammar",
         );
     }
     Ok(())
@@ -2891,7 +3511,7 @@ mod tests {
     #[test]
     fn retired_schemas_are_explicitly_unsupported() {
         let canonical = shared_page_stream().to_json_pretty().unwrap();
-        for retired in ["0.11", "0.10", "0.9"] {
+        for retired in ["0.12", "0.11", "0.10", "0.9"] {
             let mut legacy: serde_json::Value = serde_json::from_str(&canonical).unwrap();
             legacy["schemaVersion"] = serde_json::json!(retired);
             let error = parse_gaussian_stream(serde_json::to_vec(&legacy).unwrap().as_slice())
@@ -2915,7 +3535,7 @@ mod tests {
                 .unwrap()
                 .as_slice(),
         )
-        .expect_err("schema 0.12 must require Representation bounds");
+        .expect_err("schema 0.13 must require Representation bounds");
         assert_eq!(error.code(), GaussianStreamErrorCode::InvalidJson);
 
         let mut outside = shared_page_stream();
@@ -3476,7 +4096,7 @@ mod tests {
             serde_json::from_str(&shared_page_stream().to_json_pretty().unwrap()).unwrap();
         degree_four["profile"]["shDegree"] = serde_json::json!(4);
         let error = parse_gaussian_stream(serde_json::to_vec(&degree_four).unwrap().as_slice())
-            .expect_err("core MGS 0.12 must reject degree-4 SH");
+            .expect_err("core MGS 0.13 must reject degree-4 SH");
         assert_eq!(error.code(), GaussianStreamErrorCode::InvalidValue);
         assert_eq!(error.pointer(), "/profile/shDegree");
 
@@ -3488,8 +4108,211 @@ mod tests {
         let mut obsolete: serde_json::Value = serde_json::from_str(&canonical).unwrap();
         obsolete["profile"]["sourceBasis"] = serde_json::json!([1, 2, 3]);
         let error = parse_gaussian_stream(serde_json::to_vec(&obsolete).unwrap().as_slice())
-            .expect_err("schema 0.12 must fail closed on the obsolete profile shape");
+            .expect_err("schema 0.13 must fail closed on the obsolete profile shape");
         assert_eq!(error.code(), GaussianStreamErrorCode::InvalidJson);
+    }
+
+    #[test]
+    fn filtering_extension_is_required_typed_and_canonical() {
+        let filtering = GaussianFilteringExtension::new(GaussianFilteringMode::Mip, 0.075).unwrap();
+        let stream = shared_page_stream()
+            .with_gaussian_filtering(filtering)
+            .unwrap();
+        assert_eq!(stream.gaussian_filtering(), Some(filtering));
+        assert_eq!(
+            stream.extensions_used(),
+            &[GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING.to_string()]
+        );
+        assert_eq!(stream.extensions_required(), stream.extensions_used());
+
+        let canonical = stream.to_json_canonical().unwrap();
+        assert!(canonical.contains(
+            "\"extensionsUsed\":[\"MYTH_gaussian_filtering\"],\"extensionsRequired\":[\"MYTH_gaussian_filtering\"],\"extensions\":{\"MYTH_gaussian_filtering\":{\"lowPassVariance\":0.075,\"mode\":\"mip\"}}"
+        ));
+        let parsed = parse_gaussian_stream_canonical(canonical.as_bytes()).unwrap();
+        assert_eq!(parsed.gaussian_filtering(), Some(filtering));
+
+        for variance in [0.0, -0.0, -1.0, f32::INFINITY, f32::NAN] {
+            GaussianFilteringExtension::new(GaussianFilteringMode::Dilation, variance)
+                .expect_err("present filtering must have one strictly-positive finite encoding");
+        }
+    }
+
+    #[test]
+    fn extension_declarations_fail_closed_and_optional_unknowns_round_trip() {
+        let mut registered_bypass = GaussianStreamExtensions::new();
+        registered_bypass
+            .insert_unknown(
+                GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING.to_string(),
+                serde_json::json!({"resources": [0]}),
+            )
+            .expect_err("registered payloads cannot bypass their typed schema");
+
+        let mut missing_required = shared_page_stream();
+        missing_required.extensions_used =
+            vec![GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING.to_string()];
+        missing_required.extensions.insert_gaussian_filtering(
+            GaussianFilteringExtension::new(GaussianFilteringMode::Dilation, 0.075).unwrap(),
+        );
+        let error = missing_required
+            .validate()
+            .expect_err("appearance-changing filtering must be required");
+        assert_eq!(error.pointer(), "/extensionsRequired");
+
+        let mut unknown_required = shared_page_stream();
+        unknown_required.extensions_used = vec!["VENDOR_futureFeature".to_string()];
+        unknown_required.extensions_required = unknown_required.extensions_used.clone();
+        unknown_required
+            .extensions
+            .insert_unknown(
+                "VENDOR_futureFeature".to_string(),
+                serde_json::json!({"enabled": true}),
+            )
+            .unwrap();
+        let error = unknown_required
+            .validate()
+            .expect_err("unknown required semantics cannot be ignored");
+        assert_eq!(error.code(), GaussianStreamErrorCode::UnsupportedExtension);
+        assert_eq!(error.pointer(), "/extensionsRequired/0");
+
+        let mut optional = shared_page_stream();
+        optional.extensions_used = vec!["VENDOR_futureFeature".to_string()];
+        optional
+            .extensions
+            .insert_unknown(
+                "VENDOR_futureFeature".to_string(),
+                serde_json::json!({"z": {"second": 2, "first": 1}, "a": true}),
+            )
+            .unwrap();
+        optional.validate().unwrap();
+        let canonical = optional.to_json_canonical().unwrap();
+        assert!(
+            canonical
+                .contains("\"VENDOR_futureFeature\":{\"a\":true,\"z\":{\"first\":1,\"second\":2}}")
+        );
+        parse_gaussian_stream_canonical(canonical.as_bytes()).unwrap();
+
+        let noncanonical = canonical.replace(
+            "{\"a\":true,\"z\":{\"first\":1,\"second\":2}}",
+            "{\"z\":{\"second\":2,\"first\":1},\"a\":true}",
+        );
+        let error = parse_gaussian_stream_canonical(noncanonical.as_bytes())
+            .expect_err("unknown Extension object order is part of canonical MGS bytes");
+        assert_eq!(error.code(), GaussianStreamErrorCode::FormatMismatch);
+
+        let mut negative_zero: serde_json::Value =
+            serde_json::from_str(&optional.to_json_pretty().unwrap()).unwrap();
+        negative_zero["extensions"]["VENDOR_futureFeature"]["z"]["first"] = serde_json::json!(-0.0);
+        let error = parse_gaussian_stream(&serde_json::to_vec(&negative_zero).unwrap())
+            .expect_err("unknown Extension numbers must use canonical positive zero");
+        assert_eq!(error.code(), GaussianStreamErrorCode::InvalidValue);
+
+        let mut non_ascii = optional;
+        non_ascii.extensions.0.insert(
+            "VENDOR_futureFeature".to_string(),
+            GaussianStreamExtensionPayload::Unknown(serde_json::json!({"label": "café"})),
+        );
+        non_ascii
+            .validate()
+            .expect_err("unknown Extension strings use the portable ASCII profile");
+
+        let mut exact_depth_payload = serde_json::json!({"leaf": true});
+        for _ in 1..GAUSSIAN_STREAM_MAX_EXTENSION_JSON_DEPTH {
+            exact_depth_payload = serde_json::json!({"next": exact_depth_payload});
+        }
+        let mut exact_depth = shared_page_stream();
+        exact_depth.extensions_used = vec!["VENDOR_deepPayload".to_string()];
+        exact_depth
+            .extensions
+            .insert_unknown(
+                "VENDOR_deepPayload".to_string(),
+                exact_depth_payload.clone(),
+            )
+            .unwrap();
+        exact_depth
+            .validate()
+            .expect("a scalar leaf inside exactly 32 nested containers is valid");
+
+        let nested_payload = serde_json::json!({"next": exact_depth_payload});
+        let mut too_deep = shared_page_stream();
+        too_deep.extensions_used = vec!["VENDOR_deepPayload".to_string()];
+        too_deep
+            .extensions
+            .insert_unknown("VENDOR_deepPayload".to_string(), nested_payload)
+            .unwrap();
+        let error = too_deep
+            .validate()
+            .expect_err("unknown Extension payload nesting is bounded");
+        assert_eq!(error.code(), GaussianStreamErrorCode::LimitExceeded);
+    }
+
+    #[test]
+    fn optional_extensions_participate_in_exact_resource_ownership() {
+        let mut empty = shared_page_stream();
+        empty.extensions_used = vec!["VENDOR_auxData".to_string()];
+        empty
+            .extensions
+            .insert_unknown(
+                "VENDOR_auxData".to_string(),
+                serde_json::json!({"resources": []}),
+            )
+            .unwrap();
+        let error = empty
+            .validate()
+            .expect_err("an empty Extension Resource list has no semantic content");
+        assert_eq!(error.pointer(), "/extensions/VENDOR_auxData/resources");
+
+        let mut stream = shared_page_stream();
+        stream
+            .resources
+            .push(GaussianStreamResource::new("extensions/data.bin", 4, digest('d')).unwrap());
+        stream.extensions_used = vec!["VENDOR_auxData".to_string()];
+        stream
+            .extensions
+            .insert_unknown(
+                "VENDOR_auxData".to_string(),
+                serde_json::json!({"resources": [3], "purpose": "test"}),
+            )
+            .unwrap();
+        stream
+            .validate()
+            .expect("an optional Extension may uniquely own an ordinary Resource");
+
+        let mut specialized = shared_page_stream();
+        specialized.resources.push(
+            GaussianStreamResource::codebook_q16_page_rans_v1(
+                "extensions/data.rans",
+                3,
+                digest('d'),
+                4,
+            )
+            .unwrap(),
+        );
+        specialized.extensions_used = vec!["VENDOR_auxData".to_string()];
+        specialized
+            .extensions
+            .insert_unknown(
+                "VENDOR_auxData".to_string(),
+                serde_json::json!({"resources": [3]}),
+            )
+            .unwrap();
+        let error = specialized
+            .validate()
+            .expect_err("specialized rANS Resources cannot be Extension-owned");
+        assert_eq!(error.code(), GaussianStreamErrorCode::FormatMismatch);
+        assert_eq!(error.pointer(), "/extensions/VENDOR_auxData/resources/0");
+
+        stream.extensions.0.insert(
+            "VENDOR_auxData".to_string(),
+            GaussianStreamExtensionPayload::Unknown(
+                serde_json::json!({"resources": [0], "purpose": "test"}),
+            ),
+        );
+        let error = stream
+            .validate()
+            .expect_err("a Page and Extension cannot own the same Resource");
+        assert_eq!(error.code(), GaussianStreamErrorCode::DuplicateId);
+        assert_eq!(error.pointer(), "/pages/0/payload/geometry");
     }
 
     #[test]

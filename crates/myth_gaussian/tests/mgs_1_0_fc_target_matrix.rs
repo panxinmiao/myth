@@ -1,5 +1,5 @@
 use myth_gaussian::conformance::{
-    GaussianConformanceFile, verify_mgs_fc_codec_vector_v7, verify_mgs_support_reference_core_v1,
+    GaussianConformanceFile, verify_mgs_fc_codec_vector_v8, verify_mgs_support_reference_core_v1,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -11,7 +11,7 @@ const MANIFEST: &[u8] =
 const PACKED: &[u8] = include_bytes!("../../../tests/fixtures/mgs-1.0-fc/scene.mgs");
 const SUPPORT_REFERENCE: &[u8] =
     include_bytes!("../../../tests/fixtures/mgs-support-reference-v1.json");
-const LOOSE_FILES: [GaussianConformanceFile<'static>; 6] = [
+const LOOSE_FILES: [GaussianConformanceFile<'static>; 7] = [
     GaussianConformanceFile::new(
         "loose/resources/000-always-packed.bin",
         include_bytes!("../../../tests/fixtures/mgs-1.0-fc/loose/resources/000-always-packed.bin"),
@@ -44,28 +44,34 @@ const LOOSE_FILES: [GaussianConformanceFile<'static>; 6] = [
             "../../../tests/fixtures/mgs-1.0-fc/loose/resources/110-codebook-q16-table.rans"
         ),
     ),
+    GaussianConformanceFile::new(
+        "loose/resources/900-extension-metadata.bin",
+        include_bytes!(
+            "../../../tests/fixtures/mgs-1.0-fc/loose/resources/900-extension-metadata.bin"
+        ),
+    ),
 ];
 
-const INDEX_SHA256: &str = "cf195e831da2491cdd7666402d849ec41e2eff0ccc11f56428f065ab9dfcb50b";
+const INDEX_SHA256: &str = "bfad5975d23fd24313da05951fcebedcd95cba84b0b797bb202a949f1355b212";
 const SUPPORT_REFERENCE_SHA256: &str =
     "a18b360db3a43cd9719da062a7b3e607393f9fd7bd40624ac2c1afb5ba966576";
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn fc_bytes_and_math_match_on_native_and_wasm() {
-    let fc = verify_mgs_fc_codec_vector_v7(INDEX, MANIFEST, PACKED, &LOOSE_FILES)
+    let fc = verify_mgs_fc_codec_vector_v8(INDEX, MANIFEST, PACKED, &LOOSE_FILES)
         .expect("the embedded FC structure/codec vector must validate");
     assert_eq!(fc.vector_sha256(), INDEX_SHA256);
-    assert_eq!(fc.resource_count(), 6);
+    assert_eq!(fc.resource_count(), 7);
     assert_eq!(fc.page_count(), 3);
     assert_eq!(fc.physical_splat_count(), 67);
     assert_eq!(
         fc.packed_container_sha256(),
-        "de34ed1434e2d061ce5c0d278a2465567479bb87b5b8ea5d32a503c57be6b848"
+        "fde81d2211cb61e033b9c3752529bae8ca740d1738e954895a265477c3dbafeb"
     );
     assert_eq!(
         fc.packed_index_sha256(),
-        "210ea9b54a055bef325c0d988ecc44b4f40f067016f8467ef9bf9d5b5ac088d0"
+        "ce63e81585629824f6101e6bf912e912cc81babe36068ad0503f1ef92adc8421"
     );
 
     let support = verify_mgs_support_reference_core_v1(SUPPORT_REFERENCE)

@@ -62,7 +62,7 @@ This option is not content-based auto-detection. Valid coordinate metadata in th
 
 ### SPZ v4 and SH4
 
-The generic SPZ runtime preserves and renders all 25 SH coefficients declared by an SPZ v4 degree-4 asset. MGS 0.12 deliberately follows the KHR Gaussian-splatting core and accepts only SH0–3, so cooking an SH4 SPZ to MGS fails at the semantic boundary instead of silently truncating it. PLY, NPZ, SOG, and direct SPZ loading retain their own source-format limits outside the MGS wire contract.
+The generic SPZ runtime preserves and renders all 25 SH coefficients declared by an SPZ v4 degree-4 asset. MGS 0.13 deliberately follows the KHR Gaussian-splatting core and accepts only SH0–3, so cooking an SH4 SPZ to MGS fails at the semantic boundary instead of silently truncating it. PLY, NPZ, SOG, and direct SPZ loading retain their own source-format limits outside the MGS wire contract.
 
 ## Load MGS and Gaussian Packages
 

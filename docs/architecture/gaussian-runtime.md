@@ -59,7 +59,9 @@ Compact source pages remain resident on the GPU across frames. Upload and evicti
 
 Semantically compatible instances in the same view share a `GaussianViewWorkset`. The renderer performs one point-global sort and one indirect draw for the workset, correctly handling spatially interleaved splats from different pages or instances. Because the workset is camera-dependent, it remains an RDG transient rather than entering persistent Render World state.
 
-The main transparency path sorts back-to-front by squared world-space camera distance and uses premultiplied source-over blending. Each projected Gaussian uses the KHR three-sigma local support and the unrenormalized `exp(-0.5 * r²)` kernel. MGS fixes its runtime basis to identity and disables the legacy mip low-pass (`kernel_size = 0`); direct PLY/SOG/NPZ/SPZ adapters retain their explicit compatibility settings.
+The main transparency path sorts back-to-front by squared world-space camera distance and uses premultiplied source-over blending. Each projected Gaussian uses the KHR three-sigma local support and the unrenormalized `exp(-0.5 * r²)` kernel. MGS fixes its runtime basis to identity. An MGS document without filtering Extensions uses the strict KHR core footprint; the required `MYTH_gaussian_filtering` Extension may explicitly add a positive screen-space covariance variance, with either dilation-only or determinant opacity compensation. Direct PLY/SOG/NPZ/SPZ adapters retain their explicit compatibility settings.
+
+MGS schema 0.13 introduces deterministic root `extensionsUsed`, `extensionsRequired`, and `extensions` declarations. Unknown required Extensions fail closed. Unknown optional object payloads may be ignored by runtime consumers, but remain authenticated canonical Manifest content and are retained by schema-level parse/serialize tools. Extension names and declaration lists use portable, lexically ordered spelling; nested payload objects are serialized in lexical key order. A payload may list ordinary Resources through its reserved `resources` array, and every Resource must still have exactly one Page, SharedTable, or Extension owner.
 
 `RendererSettings::gaussian_workset` sets the per-view limit requested by the application; the final capacity is also constrained by actual device limits. The number of points the runtime can load and the number it can preprocess, sort, and draw in one frame are therefore separate concepts.
 
@@ -179,14 +181,14 @@ sphere/capsule query semantics.
 The experimental, pre-release Myth Collision Stream (MCS) extends this
 independent boundary rather than the Gaussian page model. Its schema, decoded
 snapshot queries, authenticated range manager, cloneable RAII region demands,
-and Package 0.16 bootstrap are implemented. A ready demand pins a complete
+and Package 0.17 bootstrap are implemented. A ready demand pins a complete
 spatial page closure; queries remain synchronous and operate only on immutable,
 fully covered snapshots. `Pending` is explicitly unavailable coverage, never
 empty space, and missing pages must not become false-negative collision
 answers.
 
 MCS is authored directly in Myth Gaussian render-local coordinates. Package
-0.16 applies its authored `resourceToPackage` without the PlayCanvas Y-rotation
+0.17 applies its authored `resourceToPackage` without the PlayCanvas Y-rotation
 adapter, authenticates Header + Metadata + Root through `packedIndexDigest`,
 checks the complete catalog length, and binds the MCS source digest to the
 Package's MGS visual root. This bounded bootstrap is not query readiness.
@@ -209,7 +211,7 @@ Future capabilities should build on the current stable boundaries:
 
 - A new file format can introduce a new page encoding without changing the scene API.
 - Offline tooling can package the implemented PlayCanvas voxel companions. The
-  pre-release MCS schema, pages, and Package 0.16 binding extend the independent
+  pre-release MCS schema, pages, and Package 0.17 binding extend the independent
   collision lifecycle rather than Gaussian runtime selection semantics. Authoring
   providers and quality policy belong to the independent
   [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/).

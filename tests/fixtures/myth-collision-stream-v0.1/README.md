@@ -5,11 +5,11 @@ range, Package, query, and Walk integration tests. It was authored from the
 Toolchain `tests/fixtures/mgs-1.0-fc/scene.mgs` fixture with the `surface`
 recipe, seed `[0, 0, 0]`, and the production large-surface pipeline.
 
-- Source MGS file SHA-256: `de34ed1434e2d061ce5c0d278a2465567479bb87b5b8ea5d32a503c57be6b848`
-- Authenticated MGS packed-index SHA-256: `210ea9b54a055bef325c0d988ecc44b4f40f067016f8467ef9bf9d5b5ac088d0`
+- Source MGS file SHA-256: `fde81d2211cb61e033b9c3752529bae8ca740d1738e954895a265477c3dbafeb`
+- Authenticated MGS packed-index SHA-256: `ce63e81585629824f6101e6bf912e912cc81babe36068ad0503f1ef92adc8421`
 - MCS recipe SHA-256: `29fb37acfee0a3923861719994823cce90404ff86528a2e6e46acf3b4c78901d`
-- MCS packed-index SHA-256: `f5a6d1017bb62b5b7b17bb080ed49998b539d8395d3b3a5a5027979b1e6e6cc7`
-- MCS file SHA-256: `64b1fd77093e183bef41a206bbec42d85b80ebb26ae71dd5fc052b1dc6bf16d2`
+- MCS packed-index SHA-256: `31634a87a4b86d2cec6eea27f502994f883d3b45d5ca2e184f558899c54ab3c9`
+- MCS file SHA-256: `3268961f53b0f5573cfbaaaaebbd6adaa872859b7e1cd1b588917779b8c89fae`
 - File length: `2256` bytes
 - Lattice: origin `[-3.4, -0.4, -0.4]`, voxel size `0.05`, voxel counts `[116, 20, 16]`
 - Directory: one Shard, two mixed-tile records, two Pages

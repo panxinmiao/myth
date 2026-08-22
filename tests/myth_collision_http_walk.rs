@@ -28,8 +28,8 @@ use myth_gaussian::package::{
 use myth_resources::{CharacterCollisionQuery as _, CharacterCollisionQueryError, VerticalCapsule};
 use sha2::{Digest as _, Sha256};
 
-const MGS_INDEX_SHA256: &str = "210ea9b54a055bef325c0d988ecc44b4f40f067016f8467ef9bf9d5b5ac088d0";
-const MCS_INDEX_SHA256: &str = "f5a6d1017bb62b5b7b17bb080ed49998b539d8395d3b3a5a5027979b1e6e6cc7";
+const MGS_INDEX_SHA256: &str = "ce63e81585629824f6101e6bf912e912cc81babe36068ad0503f1ef92adc8421";
+const MCS_INDEX_SHA256: &str = "31634a87a4b86d2cec6eea27f502994f883d3b45d5ca2e184f558899c54ab3c9";
 
 const MGS_BYTES: &[u8] = include_bytes!("fixtures/mgs-1.0-fc/scene.mgs");
 const MCS_BYTES: &[u8] = include_bytes!("fixtures/myth-collision-stream-v0.1/surface.mcs");
@@ -312,7 +312,7 @@ fn package_bytes() -> Vec<u8> {
         )
         .expect("valid MGS resource"),
     ];
-    let mut package = GaussianPackage::new(content, resources).expect("valid Package 0.16");
+    let mut package = GaussianPackage::new(content, resources).expect("valid Package 0.17");
     package
         .set_companions(vec![
             GaussianPackageCompanion::myth_collision_stream_v01_packed(
@@ -325,7 +325,7 @@ fn package_bytes() -> Vec<u8> {
         .expect("bind MCS companion");
     package
         .to_json_pretty()
-        .expect("serialize Package 0.16")
+        .expect("serialize Package 0.17")
         .into_bytes()
 }
 
@@ -365,7 +365,7 @@ async fn http_package_two_page_coverage_and_walk_are_bounded_and_fail_closed() {
     let loaded = assets
         .load_gaussian_package_async(server.url("/scene.myth-gaussian.json"))
         .await
-        .expect("load Package 0.16 over local HTTP");
+        .expect("load Package 0.17 over local HTTP");
     let binding = loaded
         .myth_collision()
         .expect("Package publishes its MCS companion");

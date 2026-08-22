@@ -48,7 +48,7 @@ The file extension is only one part of the choice. Decide first whether the comp
 | Native MGS | `.mgs`, `.myth-gaussian-stream.json` | Selects Regions and Representations, fetches only required resources, and refines atomically | New Myth applications and large spatial scenes |
 | Gaussian Package | `.myth-gaussian.json` | Resolves an MGS visual together with an ordered scene guide, companions, provenance, and legal metadata | Deployable experiences rather than a visual alone |
 | Voxel companion | `.voxel.json` + `.voxel.bin`, `.voxel.zip` | Provides collision queries independently of visual streaming | First Person navigation and Point-and-Go |
-| Experimental MCS companion | `.mcs` in Package 0.16 | Authenticates a bounded index, then resolves pinned collision Pages for coverage-driven Walk | Large scenes that need spatially streamed CPU collision |
+| Experimental MCS companion | `.mcs` in Package 0.17 | Authenticates a bounded index, then resolves pinned collision Pages for coverage-driven Walk | Large scenes that need spatially streamed CPU collision |
 
 MGS is the native choice for new streaming pipelines. Streamed SOG remains a supported compatibility path and enters the same GPU residency, preprocess, sort, and composite stages after its chunks have been decoded.
 
@@ -56,9 +56,9 @@ The current MGS contract is pre-release and current-schema-only. The runtime int
 
 ## Portable Package scene guides
 
-Gaussian Package `0.16` keeps MGS content at `0.11` and defines one strict,
+Gaussian Package `0.17` keeps MGS content at `0.13` and defines one strict,
 portable scene-guide contract. Package `0.15` remains readable only for its
-original PlayCanvas collision companion contract; new documents emit `0.16`.
+original PlayCanvas collision companion contract; new documents emit `0.17`.
 Every Package requires `defaultLocale` and a
 `localizations` array. Authored locale tags use `myth.portable-locale-v1`: at
 most 35 ASCII bytes, a canonical lower-case language, optional Title-Case
@@ -112,7 +112,7 @@ Package identity-domain change do not alter their shape. Active Views retain
 their thumbnail references, while a newly captured View cannot inherit a
 thumbnail because a camera capture is not a media upload.
 
-Package 0.16 can bind one Packed MCS 0.1 collision companion to an MGS visual.
+Package 0.17 can bind one Packed MCS 0.1 collision companion to an MGS visual.
 Its companion-level `packedIndexDigest` authenticates exactly Header +
 Metadata + Root, while the catalog `byteLength` constrains the complete file.
 The authenticated MCS source digest must match the Package visual's trusted MGS

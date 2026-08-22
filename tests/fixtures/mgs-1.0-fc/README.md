@@ -1,10 +1,10 @@
 # MGS current-preview conformance vector
 
-`mgs-1.0-fc-khr-codecs-v7` is the compact development conformance vector for the
-current KHR-aligned MGS `0.12` candidate. It is generated entirely by Myth code under the
+`mgs-1.0-fc-khr-extensions-codecs-v8` is the compact development conformance vector for the
+current KHR-aligned MGS `0.13` candidate. It is generated entirely by Myth code under the
 repository's MIT/Apache-2.0 license; it contains no third-party scene data.
 
-The checked-in manifests carry the exact current `schemaVersion: "0.12"` wire
+The checked-in manifests carry the exact current `schemaVersion: "0.13"` wire
 value and required per-Representation finite-support bounds. MGS has not been
 frozen or released: this vector is replaced when the pre-release schema
 changes, and it does not create a backward-compatibility promise for older
@@ -25,6 +25,8 @@ without multiplying fixtures:
 | Residency | One always-resident Region; one adaptive Region with LOD0 and LOD1 |
 | Spatial structure | One adaptive Region indexed by one root node |
 | Appearance profile | KHR SH1 with `srgb_rec709_display`; MGS core accepts SH0 through SH3 |
+| Extensions | Required `MYTH_gaussian_filtering` (`mip`, `0.075 px²`) and unknown optional `VENDOR_conformance_metadata` |
+| Resource ownership | Page, SharedTable, and Extension owners; the optional Extension owns one identity Resource |
 
 The adaptive Region contains a 64-splat Codebook-Q16 LOD0 stored in one exact
 native Page-rANS v13 envelope and a two-splat block-Q16 LOD1. The
@@ -72,15 +74,15 @@ runtime tests and the release-corpus gate.
 - the manifest graph counts and coverage matrix; and
 - every decoded Page position as exact `f32` bit patterns.
 
-The vector contains nine generated artifacts: `index.json` plus the eight
+The vector contains ten generated artifacts: `index.json` plus the nine
 files that it indexes. Top-level identities:
 
 | Object | Byte length | SHA-256 |
 | --- | ---: | --- |
-| `index.json` | 9,471 | `cf195e831da2491cdd7666402d849ec41e2eff0ccc11f56428f065ab9dfcb50b` |
-| `scene.mgs` | 8,196 | `de34ed1434e2d061ce5c0d278a2465567479bb87b5b8ea5d32a503c57be6b848` |
-| Packed metadata index | — | `210ea9b54a055bef325c0d988ecc44b4f40f067016f8467ef9bf9d5b5ac088d0` |
-| Canonical Loose manifest | 2,701 | `86ac90a53355fbaa5fbf1a93a8825d9d4a4d519a348b2cc8646de1b1f596c0d5` |
+| `index.json` | 10,025 | `bfad5975d23fd24313da05951fcebedcd95cba84b0b797bb202a949f1355b212` |
+| `scene.mgs` | 8,751 | `fde81d2211cb61e033b9c3752529bae8ca740d1738e954895a265477c3dbafeb` |
+| Packed metadata index | — | `ce63e81585629824f6101e6bf912e912cc81babe36068ad0503f1ef92adc8421` |
+| Canonical Loose manifest | 3,127 | `d9c0b814a97250675d8d78e9ec24ed810a61a96b93c4c286d63346cb55499e2d` |
 
 The integration verifier independently pins both `index.json` and
 `scene.mgs`, validates every file listed by the index, performs complete
@@ -125,7 +127,7 @@ focused writer-side conformance gates:
 
 ```powershell
 cargo run -p myth_gaussian_cook --example generate_mgs_conformance -- `
-  target/mgs-1.0-fc-khr-v7-reproduction
+  target/mgs-1.0-fc-khr-extensions-v8-reproduction
 cargo test -p myth_gaussian_cook --test mgs_1_0_fc_conformance
 cargo test -p myth_gaussian_cook --test mgs_support_reference_conformance
 ```

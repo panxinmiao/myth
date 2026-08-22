@@ -2,7 +2,7 @@
 
 > Status: experimental, pre-release implementation. The MCS 0.1 wire/query
 > core, Toolchain writer, authenticated file/HTTP range manager, Gaussian
-> Package 0.16 binding, and coverage-driven Walk path are implemented. The
+> Package 0.17 binding, and coverage-driven Walk path are implemented. The
 > format is not yet a stable release contract; applications must still choose
 > explicit cache, retry, and fallback policy.
 
@@ -20,7 +20,7 @@ does not make an `.mcs` asset ready for unrestricted queries or Walk.
 | CPU residency | Resident PlayCanvas SVO, or an authenticated MCS index with per-source bounded decoded-page cache | Application-wide memory-pressure policy and aggregated diagnostics |
 | Query | Resident queries plus immutable complete pinned `MythCollisionSnapshot` point, ray, sphere, and capsule queries | Application-specific planners for query kinds beyond the Walk contract |
 | I/O | Complete legacy loads; bounded file/HTTP MCS Range reads; one queued worker per Package source | Optional retry policy and cross-source scheduling policy |
-| Package | Package 0.16 typed MCS companion emitted by the Toolchain; strict legacy 0.15 PlayCanvas read compatibility | Deployment policy for servers that do not honor Range |
+| Package | Package 0.17 typed MCS companion emitted by the Toolchain; strict legacy 0.15 PlayCanvas read compatibility | Deployment policy for servers that do not honor Range |
 | Coordinates | Legacy PlayCanvas Y adapter; MCS authored transform is preserved directly; Walk shares the verified transform | Tilted gravity or non-uniform capsule transforms, if required |
 | Walk | Coverage planning, background demand resolution, frame rollback/hold, explicit streamed spawn, and Viewer integration | Product-specific navigation policy beyond straight-line Point-and-Go |
 
@@ -119,7 +119,7 @@ The pre-release format provides:
 The byte layout is pre-release and current-schema-only. Incompatible
 experimental assets must be recooked with the matching Toolchain.
 
-Package 0.16 authenticates a Packed MCS companion with a separate
+Package 0.17 authenticates a Packed MCS companion with a separate
 `packedIndexDigest`. That digest covers exactly Header + Metadata + Root, so
 the runtime can publish a bounded bootstrap without hashing or downloading the
 complete file. The catalog `byteLength` must equal the complete transport
@@ -152,7 +152,7 @@ transport ownership separate:
 | `crates/myth_resources/src/myth_collision.rs` | Decoded page representation and immutable synchronous query snapshot | Implemented, pre-release |
 | `crates/myth_assets/src/collision_stream.rs` | Async reads, queued demand coalescing, pins, source generations, cache admission, retirement | Implemented per source; no global registry by design |
 | `crates/myth_assets/src/server.rs` | Range configuration, Package-owned source bootstrap, and per-source background worker launch | Implemented, pre-release |
-| `crates/myth_gaussian/src/package.rs` | Package 0.16 typed MCS companion and strict legacy 0.15 reader | Implemented, pre-release |
+| `crates/myth_gaussian/src/package.rs` | Package 0.17 typed MCS companion and strict legacy 0.15 reader | Implemented, pre-release |
 | `crates/myth_assets/src/package.rs` | Bootstrap transaction, source binding, clone-shared retirement lease, direct MCS transform | Implemented, pre-release |
 | `crates/myth_app/src/walk_controls.rs` | Format-independent movement, bounded recovery, streamed rollback, and explicit spawn-query boundary | Implemented |
 | `crates/myth_app/src/walk_streaming.rs` | Package MCS coverage planning, active/pending working sets, and synchronous Walk transaction | Implemented, pre-release |
@@ -173,7 +173,7 @@ Migration is staged so legacy deployments keep working throughout:
 2. **MCS core (implemented, pre-release).** Shared schema validation, decoded
    page queries, the independent range manager, RAII region demands, immutable
    snapshots, and explicit Pending/Ready/Failed/Stale state are present.
-3. **Package binding (implemented, pre-release).** Package 0.16 authenticates
+3. **Package binding (implemented, pre-release).** Package 0.17 authenticates
    and publishes an MCS index/bootstrap without downloading all Pages, binds
    it to the exact MGS visual source, and clone-shares terminal retirement.
    Package 0.15 remains readable only for its legacy PlayCanvas companion

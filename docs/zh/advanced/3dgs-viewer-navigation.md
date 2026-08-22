@@ -60,7 +60,7 @@ Viewer 默认使用 Orbit，并将 First Person 作为具有两种约束的一�
 
 Point-and-Go 使用直线 steering。障碍阻止到达时会报告 `Blocked`，但不会进行 navmesh pathfinding。
 
-当 Package 0.16 visual 带有 MCS companion 时，Viewer 会创建 Package-owned
+当 Package 0.17 visual 带有 MCS companion 时，Viewer 会创建 Package-owned
 `MythCollisionWalkSession`。进入 Collision 或选择目标会请求 current/swept capsule 的
 完整 coverage；请求 pending 时相机与 controller 保持不变。terminal stream 或 coverage
 contract failure 会降级到 Free Flight，而不会把未知空间当作 empty。移除 collision 或

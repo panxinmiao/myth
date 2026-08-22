@@ -59,7 +59,9 @@ Page 是 CPU 资产与 GPU source residency 之间的传输单位，不是独立
 
 同一视图中合成语义兼容的实例共享 `GaussianViewWorkset`。renderer 对工作集进行一次逐点全局排序和一次 indirect draw，从而正确处理来自不同页面或实例、空间上相互穿插的 splats。工作集是相机相关的 RDG transient 资源，不会进入持久 Render World。
 
-主透明路径按世界空间相机距离平方进行从后到前排序，并使用 premultiplied source-over 混合。每个投影 Gaussian 采用 KHR 的局部三西格玛支撑与不重归一化的 `exp(-0.5 * r²)` 核。MGS 将运行时 basis 固定为 identity，并禁用旧的 mip 低通（`kernel_size = 0`）；直接加载的 PLY/SOG/NPZ/SPZ adapter 则保留各自显式的兼容设置。
+主透明路径按世界空间相机距离平方进行从后到前排序，并使用 premultiplied source-over 混合。每个投影 Gaussian 采用 KHR 的局部三西格玛支撑与不重归一化的 `exp(-0.5 * r²)` 核。MGS 将运行时 basis 固定为 identity。没有 filtering Extension 的 MGS 使用严格的 KHR core footprint；required 的 `MYTH_gaussian_filtering` Extension 可以显式加入正值屏幕空间 covariance 方差，并选择只 dilation 或附加 determinant opacity compensation。直接加载的 PLY/SOG/NPZ/SPZ adapter 则保留各自显式的兼容设置。
+
+MGS schema 0.13 引入确定性的根级 `extensionsUsed`、`extensionsRequired` 与 `extensions` 声明。未知 required Extension 会 fail closed；runtime 可以忽略未知 optional object payload，但它仍属于经过认证的 canonical Manifest 内容，schema 级解析/重写工具必须保留。Extension 名称与声明列表采用可移植且按字典序排列的拼写，嵌套 payload object 也按 key 字典序序列化。payload 可通过保留的 `resources` 数组引用普通 Resource，而每个 Resource 仍必须恰好由一个 Page、SharedTable 或 Extension 拥有。
 
 `RendererSettings::gaussian_workset` 设置应用希望使用的逐视图上限；最终容量还会与真实设备限制相交。因此，运行时可加载的资产点数与单帧可 preprocess、排序和绘制的点数是两个不同概念。
 
@@ -160,12 +162,12 @@ uniform scale、无 shear 且保持竖直轴的变换，以维持 sphere/capsule
 
 实验性的预发布 Myth Collision Stream（MCS）扩展这条独立边界，而不是 Gaussian Page
 model。它的 Schema、decoded snapshot query、authenticated range manager、可 clone
-的 RAII region demand 与 Package 0.16 bootstrap 已实现。ready demand 会 pin 住完整
+的 RAII region demand 与 Package 0.17 bootstrap 已实现。ready demand 会 pin 住完整
 空间 Page closure；query 保持同步，并且只对 immutable、完整覆盖的 snapshot 执行。
 `Pending` 明确表示 coverage unavailable，绝不表示 empty space；缺失 Page 不得转化成
 false-negative collision answer。
 
-MCS 直接制作在 Myth Gaussian render-local 坐标中。Package 0.16 直接应用 authored
+MCS 直接制作在 Myth Gaussian render-local 坐标中。Package 0.17 直接应用 authored
 `resourceToPackage`，不使用 PlayCanvas Y-rotation adapter；它通过
 `packedIndexDigest` 认证 Header + Metadata + Root，核对完整 catalog length，并把 MCS
 source digest 绑定到 Package 的 MGS visual root。这个有界 bootstrap 不等于 query
@@ -184,7 +186,7 @@ snapshot ready 前保持整个 movement frame 不变。MCS spawn 使用有限显
 
 - 新文件格式可以提供新的页面编码，而不必改变场景 API。
 - 离线工具可以打包当前已实现的 PlayCanvas voxel companion。预发布 MCS Schema、
-  Page 与 Package 0.16 binding 会扩展独立 collision lifecycle，而不是 Gaussian Runtime selection
+  Page 与 Package 0.17 binding 会扩展独立 collision lifecycle，而不是 Gaussian Runtime selection
   语义；authoring provider 与质量策略属于独立的
   [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)。
 - 第二种神经表示应先作为真实实现接入，再判断哪些 residency、相机准备、时域状态和合成接口值得上升为通用抽象。

@@ -34,13 +34,14 @@ use crate::stream::quaternion::{
     validate_gaussian_stream_quaternion_v1,
 };
 use crate::stream::{
-    GAUSSIAN_STREAM_CANONICAL_JSON_F32_PROFILE_V1, GaussianStream, GaussianStreamPageCodec,
-    GaussianStreamResourceEncoding, format_gaussian_stream_canonical_f32_v1,
-    parse_gaussian_stream_canonical,
+    GAUSSIAN_STREAM_CANONICAL_JSON_F32_PROFILE_V1,
+    GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING, GaussianFilteringMode, GaussianStream,
+    GaussianStreamPageCodec, GaussianStreamResourceEncoding,
+    format_gaussian_stream_canonical_f32_v1, parse_gaussian_stream_canonical,
 };
 
 /// Public identity of the compact MGS FC structure/codec/resource vector.
-pub const MGS_FC_CODEC_VECTOR_V7: &str = "mgs-1.0-fc-khr-codecs-v7";
+pub const MGS_FC_CODEC_VECTOR_V8: &str = "mgs-1.0-fc-khr-extensions-codecs-v8";
 /// Public identity of the first MGS reference-math vector.
 pub const MGS_SUPPORT_REFERENCE_VECTOR_V1: &str = "mgs-support-reference-v1";
 /// Canonical finite-binary32 JSON spelling profile used by MGS v1 manifests.
@@ -56,8 +57,8 @@ const MAX_SUPPORT_POSITION_ZERO_CASES: usize = 8;
 const MAX_SUPPORT_QUATERNION_CASES: usize = 16;
 const MAX_CANONICAL_JSON_CASES: usize = 32;
 const FC_INDEX_KIND: &str = "myth.mgs.conformance-index";
-const FC_INDEX_SCHEMA_VERSION: &str = "0.2";
-const FC_INDEX_SCOPE: &str = "structure-codec-resource-container";
+const FC_INDEX_SCHEMA_VERSION: &str = "0.3";
+const FC_INDEX_SCOPE: &str = "structure-extension-codec-resource-container";
 const SUPPORT_VECTOR_KIND: &str = "myth.mgs.support-reference-vector";
 const SUPPORT_VECTOR_SCHEMA_VERSION: &str = "1.0";
 const FC_MANIFEST_PATH: &str = "loose/scene.myth-gaussian-stream.json";
@@ -235,7 +236,7 @@ impl Error for GaussianConformanceError {}
 /// Resource payloads. The primary manifest and Packed container are passed
 /// separately because their canonical paths are fixed by this vector
 /// generation.
-pub fn verify_mgs_fc_codec_vector_v7(
+pub fn verify_mgs_fc_codec_vector_v8(
     index_bytes: &[u8],
     manifest_bytes: &[u8],
     packed_bytes: &[u8],
@@ -275,7 +276,7 @@ pub fn verify_mgs_fc_codec_vector_v7(
     }
     if index.kind != FC_INDEX_KIND
         || index.schema_version != FC_INDEX_SCHEMA_VERSION
-        || index.vector_id != MGS_FC_CODEC_VECTOR_V7
+        || index.vector_id != MGS_FC_CODEC_VECTOR_V8
         || index.scope != FC_INDEX_SCOPE
     {
         return Err(invalid("unsupported FC structure/codec vector header"));
@@ -396,6 +397,7 @@ pub fn verify_mgs_fc_codec_vector_v7(
             "FC decoded Page/splat counts differ from the index",
         ));
     }
+    verify_fc_extension_contracts(&loose_stream, &index)?;
     verify_fc_page_contracts(&loose_stream, loose_files, &index.decode.pages)?;
     verify_fc_shared_table_contracts(&loose_stream, loose_files)?;
 
@@ -408,6 +410,66 @@ pub fn verify_mgs_fc_codec_vector_v7(
         page_count: index.decode.page_count,
         physical_splat_count: index.decode.physical_splat_count,
     })
+}
+
+fn verify_fc_extension_contracts(
+    stream: &GaussianStream,
+    index: &FcIndex,
+) -> Result<(), GaussianConformanceError> {
+    const OPTIONAL_EXTENSION: &str = "VENDOR_conformance_metadata";
+    let expected_used = [
+        GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING,
+        OPTIONAL_EXTENSION,
+    ];
+    if stream.extensions_used().len() != expected_used.len()
+        || !stream
+            .extensions_used()
+            .iter()
+            .map(String::as_str)
+            .eq(expected_used)
+        || !stream
+            .extensions_required()
+            .iter()
+            .map(String::as_str)
+            .eq([GAUSSIAN_STREAM_EXTENSION_MYTH_GAUSSIAN_FILTERING])
+    {
+        return Err(invalid("FC Extension used/required declarations differ"));
+    }
+    let filtering = stream
+        .gaussian_filtering()
+        .ok_or_else(|| invalid("FC required filtering Extension is missing"))?;
+    if filtering.mode() != GaussianFilteringMode::Mip
+        || filtering.low_pass_variance().to_bits() != 0.075_f32.to_bits()
+    {
+        return Err(invalid("FC filtering Extension semantics differ"));
+    }
+    let extension_resource = stream
+        .extensions()
+        .unknown(OPTIONAL_EXTENSION)
+        .and_then(|payload| payload.get("resources"))
+        .and_then(serde_json::Value::as_array)
+        .filter(|resources| resources.len() == 1 && resources[0].as_u64().is_some_and(|id| id == 6))
+        .ok_or_else(|| invalid("FC optional Extension Resource ownership differs"))?;
+    debug_assert_eq!(extension_resource.len(), 1);
+    if stream
+        .resources()
+        .get(6)
+        .map(|resource| resource.encoding())
+        != Some(GaussianStreamResourceEncoding::Identity)
+    {
+        return Err(invalid("FC Extension-owned Resource encoding differs"));
+    }
+    if index.coverage.extensions != expected_used
+        || index.coverage.extension_compatibility != ["known-required", "unknown-optional"]
+        || index.coverage.resource_owners != ["page", "shared-table", "extension"]
+        || index.manifest.extensions != expected_used.len()
+        || index.manifest.required_extensions != 1
+        || index.manifest.extension_owned_resources != 1
+        || index.manifest.resources != stream.resources().len()
+    {
+        return Err(invalid("FC Extension coverage summary differs"));
+    }
+    Ok(())
 }
 
 /// Verifies the target-independent codec/reference-math subset of the public
@@ -456,8 +518,27 @@ struct FcIndex {
     vector_id: String,
     scope: String,
     files: Vec<FcFileDigest>,
+    coverage: FcCoverage,
+    manifest: FcManifestSummary,
     decode: FcDecodeSummary,
     packed: FcPackedSummary,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FcCoverage {
+    extensions: Vec<String>,
+    extension_compatibility: Vec<String>,
+    resource_owners: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FcManifestSummary {
+    extensions: usize,
+    required_extensions: usize,
+    extension_owned_resources: usize,
+    resources: usize,
 }
 
 #[derive(Deserialize)]
@@ -1311,7 +1392,7 @@ fn f64_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v7,
+        MGS_CONFORMANCE_MAX_VECTOR_BYTES, verify_mgs_fc_codec_vector_v8,
         verify_mgs_support_reference_core_v1,
     };
 
@@ -1328,7 +1409,7 @@ mod tests {
                 .contains("maximum")
         );
         assert!(
-            verify_mgs_fc_codec_vector_v7(&[], &[], &oversized, &[])
+            verify_mgs_fc_codec_vector_v8(&[], &[], &oversized, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("Packed container")
