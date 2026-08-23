@@ -3445,6 +3445,10 @@ mod tests {
             "transparent rendering must consume marker-active depth without replacing canonical scene depth"
         );
         assert!(
+            read_names("WorldMarker_Overlay").contains(&"Surface_Present"),
+            "the load-preserving overlay must consume a materialized surface version"
+        );
+        assert!(
             state.resource_manager.get_texture_image(atlas).is_some(),
             "the live marker atlas must use the graph-owned asset texture path"
         );

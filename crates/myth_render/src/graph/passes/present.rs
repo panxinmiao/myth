@@ -10,8 +10,10 @@
 //!
 //! Centralising surface ownership decouples the Composer from the question of
 //! *which* pass happens to run last (ToneMapping, FXAA, DebugView, …).  Passes
-//! no longer need to know whether they are the final stage — they always write
-//! an intermediate, and `PresentPass` is the sole writer of the surface.
+//! no longer need to know whether they are the final post-process stage — they
+//! always write an intermediate, and `PresentPass` owns the handoff to the
+//! surface. A terminal load-preserving UI overlay may explicitly mutate the
+//! returned surface SSA version after that handoff.
 //!
 //! # Zero runtime cost
 //!

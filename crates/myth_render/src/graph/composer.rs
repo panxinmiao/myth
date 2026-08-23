@@ -2682,9 +2682,9 @@ impl<'a> FrameComposer<'a> {
             #[cfg(feature = "debug_view")]
             let mut dbg_clustered_records: Option<crate::graph::core::BufferNodeId> = None;
 
-            // Final surface handle, written by the unified PresentPass at the
-            // tail of whichever pipeline path runs below.
-            let current_surface;
+            // Final surface handle, materialized by the unified PresentPass and
+            // optionally advanced by terminal surface overlays.
+            let mut current_surface;
 
             if is_high_fidelity {
                 // ────────────────────────────────────────────────────────────
@@ -3224,12 +3224,23 @@ impl<'a> FrameComposer<'a> {
                         capture_out,
                     );
                 }
+                // Materialize the post-processed image on the external surface
+                // before a load-preserving overlay mutates it. If the overlay
+                // precedes Present, the Present-fold optimization can retarget
+                // only that final load pass to an uninitialized swap-chain
+                // image, losing the scene underneath the marker.
+                current_surface =
+                    self.ctx
+                        .present_pass
+                        .add_to_graph(&mut graph_ctx, current_target, surface_out);
+
                 // Myth's stable-UI adaptation of the PlayCanvas Overlay: draw
-                // the faint, depth-free layer after post-processing so its
-                // opacity is exposure-independent and TAA cannot smear it.
-                // It is deliberately scheduled after the capture branch;
-                // callers that require marker-free captures must also suppress
-                // Base submission for that capture frame.
+                // the faint, depth-free layer after post-processing and after
+                // Present so its opacity is exposure-independent, TAA cannot
+                // smear it, and the surface already contains the scene. It is
+                // deliberately scheduled after the capture branch; callers
+                // that require marker-free captures must also suppress Base
+                // submission for that capture frame.
                 if let Some(marker_snapshot) = stage_world_marker_snapshot(
                     &mut graph_ctx,
                     false,
@@ -3243,20 +3254,16 @@ impl<'a> FrameComposer<'a> {
                     None,
                     1,
                 ) {
-                    current_target = self.ctx.world_marker_overlay_pass.add_overlay_to_graph(
+                    current_surface = self.ctx.world_marker_overlay_pass.add_overlay_to_graph(
                         &mut graph_ctx,
                         marker_snapshot,
-                        current_target,
+                        current_surface,
                     );
                 }
-                current_surface =
-                    self.ctx
-                        .present_pass
-                        .add_to_graph(&mut graph_ctx, current_target, surface_out);
             } else {
                 // BasicForward pipeline: single-pass LDR rendering.
 
-                let mut scene_color = graph_ctx.with_group("BasicForward", |c| {
+                let scene_color = graph_ctx.with_group("BasicForward", |c| {
                     let scene_lights = c.with_group("Scene_Lighting", |c| {
                         import_scene_lighting(c, self.ctx.extracted_scene)
                     });
@@ -3339,10 +3346,18 @@ impl<'a> FrameComposer<'a> {
                         capture_out,
                     );
                 }
+                current_surface =
+                    self.ctx
+                        .present_pass
+                        .add_to_graph(&mut graph_ctx, scene_color, surface_out);
+
                 // BasicForward has no split scene depth into which a Base can
                 // safely write.  Preserve the public primitive's visibility
                 // with one full-opacity, depth-free LDR layer instead of
-                // rendering only the normal 25% discovery overlay.
+                // rendering only the normal 25% discovery overlay. As in the
+                // HighFidelity path, mutate the already materialized external
+                // surface so a load operation cannot be folded onto an empty
+                // swap-chain image.
                 if let Some(marker_snapshot) = stage_world_marker_snapshot(
                     &mut graph_ctx,
                     false,
@@ -3356,16 +3371,12 @@ impl<'a> FrameComposer<'a> {
                     None,
                     1,
                 ) {
-                    scene_color = self.ctx.world_marker_overlay_pass.add_overlay_to_graph(
+                    current_surface = self.ctx.world_marker_overlay_pass.add_overlay_to_graph(
                         &mut graph_ctx,
                         marker_snapshot,
-                        scene_color,
+                        current_surface,
                     );
                 }
-                current_surface =
-                    self.ctx
-                        .present_pass
-                        .add_to_graph(&mut graph_ctx, scene_color, surface_out);
             }
 
             // drop(graph_ctx);
