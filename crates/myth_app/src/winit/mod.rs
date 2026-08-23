@@ -34,7 +34,7 @@ use winit::window::{Window, WindowId};
 use crate::app::AppHandler;
 use crate::engine::{Engine, FrameState};
 use crate::lifecycle::AppLifecycleState;
-use crate::window::{CursorCaptureMode, Window as WindowTrait};
+use crate::window::{CursorCaptureMode, CursorIcon, Window as WindowTrait};
 use myth_core::{Error, PlatformError};
 use myth_render::settings::{RendererInitConfig, RendererSettings};
 
@@ -271,6 +271,10 @@ impl WindowTrait for Window {
         Window::set_cursor_visible(self, visible);
     }
 
+    fn set_cursor_icon(&self, icon: CursorIcon) {
+        Window::set_cursor(self, winit_cursor_icon(icon));
+    }
+
     fn set_cursor_capture(&self, mode: CursorCaptureMode) -> Result<(), PlatformError> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -313,6 +317,43 @@ impl WindowTrait for Window {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+fn winit_cursor_icon(icon: CursorIcon) -> winit::window::CursorIcon {
+    match icon {
+        CursorIcon::Default => winit::window::CursorIcon::Default,
+        CursorIcon::Pointer => winit::window::CursorIcon::Pointer,
+        CursorIcon::Crosshair => winit::window::CursorIcon::Crosshair,
+        CursorIcon::Grab => winit::window::CursorIcon::Grab,
+        CursorIcon::Grabbing => winit::window::CursorIcon::Grabbing,
+        CursorIcon::Wait => winit::window::CursorIcon::Wait,
+        CursorIcon::NotAllowed => winit::window::CursorIcon::NotAllowed,
+    }
+}
+
+#[cfg(test)]
+mod cursor_icon_tests {
+    use super::*;
+
+    #[test]
+    fn maps_platform_independent_cursor_icons_to_winit() {
+        let cases = [
+            (CursorIcon::Default, winit::window::CursorIcon::Default),
+            (CursorIcon::Pointer, winit::window::CursorIcon::Pointer),
+            (CursorIcon::Crosshair, winit::window::CursorIcon::Crosshair),
+            (CursorIcon::Grab, winit::window::CursorIcon::Grab),
+            (CursorIcon::Grabbing, winit::window::CursorIcon::Grabbing),
+            (CursorIcon::Wait, winit::window::CursorIcon::Wait),
+            (
+                CursorIcon::NotAllowed,
+                winit::window::CursorIcon::NotAllowed,
+            ),
+        ];
+
+        for (portable, winit) in cases {
+            assert_eq!(winit_cursor_icon(portable), winit);
+        }
     }
 }
 

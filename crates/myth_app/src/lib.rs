@@ -46,7 +46,7 @@ pub use walk_streaming::{
     MythCollisionWalkAdvance, MythCollisionWalkError, MythCollisionWalkPolicy,
     MythCollisionWalkSession, MythCollisionWalkSpawn, MythCollisionWalkState,
 };
-pub use window::{CursorCaptureMode, Window};
+pub use window::{CursorCaptureMode, CursorIcon, Window};
 
 #[doc(hidden)]
 pub mod __macro_support {

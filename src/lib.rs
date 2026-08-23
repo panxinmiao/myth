@@ -188,7 +188,7 @@ pub mod prelude {
     pub use myth_app::winit::App;
     pub use myth_app::{
         AppHandler, AppLifecycleEvent, AppLifecycleGeneration, AppLifecycleState,
-        CursorCaptureMode, Window,
+        CursorCaptureMode, CursorIcon, Window,
     };
     pub use myth_app::{Engine, FrameState};
     #[cfg(feature = "3dgs")]
@@ -329,7 +329,7 @@ pub mod prelude {
 pub use myth_app::winit::App;
 pub use myth_app::{
     AppHandler, AppLifecycleEvent, AppLifecycleGeneration, AppLifecycleState, CursorCaptureMode,
-    Window,
+    CursorIcon, Window,
 };
 pub use myth_app::{Engine, FrameState};
 #[cfg(feature = "3dgs")]
