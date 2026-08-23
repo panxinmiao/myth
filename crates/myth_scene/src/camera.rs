@@ -598,6 +598,35 @@ impl Camera {
         self.frustum = Frustum::from_matrix(self.view_projection_matrix);
     }
 
+    /// Returns the cached clean (non-TAA-jittered) view-projection matrix used
+    /// by the most recent camera transform update.
+    ///
+    /// Unlike [`Self::extract_render_camera`], this read-only snapshot does
+    /// not consume the pending camera-cut bit.  Input systems may therefore
+    /// project native overlays against the visible/cached frame before the
+    /// next transform-system flush.
+    #[inline]
+    #[must_use]
+    pub fn unjittered_view_projection_matrix(&self) -> Mat4 {
+        self.unjittered_projection * self.view_matrix
+    }
+
+    /// Computes a clean view-projection snapshot for an explicit camera world
+    /// transform without mutating temporal state or consuming camera-cut.
+    ///
+    /// This is useful when an input system owns a newly sampled pose which has
+    /// not yet reached [`Self::update_view_projection`].  Returns `None` for a
+    /// non-finite or singular transform.
+    #[must_use]
+    pub fn unjittered_view_projection_for_world(&self, world_transform: &Affine3A) -> Option<Mat4> {
+        let world = Mat4::from(*world_transform);
+        if !world.is_finite() || world.determinant().abs() <= f32::EPSILON {
+            return None;
+        }
+        let view_projection = self.unjittered_projection * world.inverse();
+        view_projection.is_finite().then_some(view_projection)
+    }
+
     /// Builds an unjittered world-space ray through a point in the viewport.
     ///
     /// `physical_pixel` is expressed in physical pixels relative to the
@@ -977,5 +1006,26 @@ mod tests {
 
         camera.update_view_projection(&Affine3A::from_translation(Vec3::new(3.0, 0.0, 0.0)));
         assert_eq!(camera.extract_render_camera().camera_cut, 1);
+    }
+
+    #[test]
+    fn unjittered_overlay_snapshots_do_not_consume_camera_cut() {
+        let mut camera = Camera::new_perspective(60.0, 1.0, 0.1);
+        let cached_world = Affine3A::from_translation(Vec3::new(0.0, 0.0, 3.0));
+        camera.update_view_projection(&cached_world);
+        camera.mark_camera_cut();
+
+        let cached = camera.unjittered_view_projection_matrix();
+        let explicit = camera
+            .unjittered_view_projection_for_world(&cached_world)
+            .unwrap();
+        assert!(cached.abs_diff_eq(explicit, 1.0e-6));
+        assert_eq!(camera.extract_render_camera().camera_cut, 1);
+
+        assert!(
+            camera
+                .unjittered_view_projection_for_world(&Affine3A::from_scale(Vec3::ZERO))
+                .is_none()
+        );
     }
 }

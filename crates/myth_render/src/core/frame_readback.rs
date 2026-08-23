@@ -189,6 +189,24 @@ impl FrameReadbackQueue {
         matches!(self.state, State::Pending(_))
     }
 
+    /// Reports whether this request's copy reached GPU submission.
+    ///
+    /// A failed frame rolls [`State::Recorded`] back to [`State::Pending`], so
+    /// callers observing the queue after that frame receive `false` again.
+    pub(crate) fn was_submitted(
+        &self,
+        id: FrameReadbackRequestId,
+    ) -> Result<bool, FrameReadbackError> {
+        match &self.state {
+            State::Pending(active) if *active == id => Ok(false),
+            State::Recorded(transfer) if transfer.id == id => Ok(false),
+            State::Mapping(mapping) if mapping.transfer.id == id => Ok(true),
+            State::Idle | State::Pending(_) | State::Recorded(_) | State::Mapping(_) => {
+                Err(FrameReadbackError::UnknownRequest)
+            }
+        }
+    }
+
     pub(crate) fn record_pending(
         &mut self,
         device: &wgpu::Device,
@@ -382,10 +400,15 @@ mod tests {
     fn pending_request_is_single_slot_and_cancellable_without_gpu_work() {
         let mut queue = FrameReadbackQueue::default();
         let request = queue.request().unwrap();
+        assert_eq!(queue.was_submitted(request), Ok(false));
         assert_eq!(queue.request(), Err(FrameReadbackError::Busy));
         assert!(queue.has_pending());
         assert!(queue.cancel(request));
         assert!(!queue.has_pending());
+        assert_eq!(
+            queue.was_submitted(request),
+            Err(FrameReadbackError::UnknownRequest)
+        );
         assert!(!queue.cancel(request));
         assert_ne!(queue.request().unwrap(), request);
     }
@@ -421,11 +444,31 @@ mod tests {
             texture.format(),
             context.surface_view_format,
         ));
+        assert_eq!(queue.was_submitted(request), Ok(false));
         drop(encoder);
         queue.rollback_recorded();
 
         assert!(queue.has_pending());
+        assert_eq!(queue.was_submitted(request), Ok(false));
         assert_eq!(queue.try_take(request), Ok(None));
+
+        let mut encoder = context
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Submitted Frame Readback Test Encoder"),
+            });
+        assert!(queue.record_pending(
+            &context.device,
+            &mut encoder,
+            texture,
+            65,
+            3,
+            texture.format(),
+            context.surface_view_format,
+        ));
+        context.queue.submit([encoder.finish()]);
+        queue.commit_recorded();
+        assert_eq!(queue.was_submitted(request), Ok(true));
         assert!(queue.cancel(request));
         assert!(!queue.has_pending());
         assert_ne!(queue.request().unwrap(), request);

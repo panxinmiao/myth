@@ -32,6 +32,7 @@ use crate::graph::passes::{
     MsaaSyncFeature, OpaqueFeature, PrepassFeature, PresentFeature, ShadowFeature,
     SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature, SsrFeature, SsssFeature,
     TaaFeature, ToneMappingFeature, TransmissionCopyFeature, TransparentFeature,
+    WorldMarkerFeature,
 };
 #[cfg(all(
     feature = "3dgs",
@@ -274,6 +275,8 @@ struct RendererState {
     pub(crate) transparent_pass: TransparentFeature,
     pub(crate) transmission_copy_pass: TransmissionCopyFeature,
     pub(crate) simple_forward_pass: SimpleForwardFeature,
+    pub(crate) world_marker_base_pass: WorldMarkerFeature,
+    pub(crate) world_marker_overlay_pass: WorldMarkerFeature,
     pub(crate) ssss_pass: SsssFeature,
     pub(crate) msaa_sync_pass: MsaaSyncFeature,
 
@@ -485,6 +488,8 @@ impl Renderer {
             transparent_pass: TransparentFeature::new(),
             transmission_copy_pass: TransmissionCopyFeature::new(),
             simple_forward_pass: SimpleForwardFeature::new(),
+            world_marker_base_pass: WorldMarkerFeature::new_base(),
+            world_marker_overlay_pass: WorldMarkerFeature::new_overlay(),
             ssss_pass: SsssFeature::new(),
             msaa_sync_pass: MsaaSyncFeature::new(),
 
@@ -809,6 +814,8 @@ impl Renderer {
             transparent_pass: &mut state.transparent_pass,
             transmission_copy_pass: &mut state.transmission_copy_pass,
             simple_forward_pass: &mut state.simple_forward_pass,
+            world_marker_base_pass: &mut state.world_marker_base_pass,
+            world_marker_overlay_pass: &mut state.world_marker_overlay_pass,
             ssss_pass: &mut state.ssss_pass,
             msaa_sync_pass: &mut state.msaa_sync_pass,
 
@@ -1897,6 +1904,25 @@ impl Renderer {
             .is_some_and(|state| state.frame_readback.cancel(request))
     }
 
+    /// Returns whether an active frame-readback request has reached a GPU
+    /// submission.
+    ///
+    /// `false` means the request is still waiting for the next successfully
+    /// submitted frame. If frame acquisition or graph execution fails, the
+    /// request remains pending and this method continues to return `false`.
+    /// Completed, cancelled, or unrelated request IDs return
+    /// [`FrameReadbackError::UnknownRequest`].
+    pub fn frame_readback_was_submitted(
+        &self,
+        request: FrameReadbackRequestId,
+    ) -> std::result::Result<bool, FrameReadbackError> {
+        let state = self
+            .context
+            .as_ref()
+            .ok_or(FrameReadbackError::NotInitialized)?;
+        state.frame_readback.was_submitted(request)
+    }
+
     /// Polls one frame-readback request without blocking.
     pub fn try_take_frame_readback(
         &mut self,
@@ -1931,7 +1957,7 @@ mod tests {
         TextureDesc,
     };
     use crate::test_support::SharedTestContext;
-    use glam::{Affine3A, Mat4, Quat, Vec3, Vec4};
+    use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
     use myth_assets::{AssetServer, MaterialHandle, SceneExt, TextureHandle};
     use myth_core::NodeHandle;
     #[cfg(feature = "3dgs")]
@@ -1947,7 +1973,7 @@ mod tests {
     use myth_scene::background::BackgroundMode;
     use myth_scene::camera::Camera;
     use myth_scene::skeleton::Skeleton;
-    use myth_scene::{BindMode, Light, Scene};
+    use myth_scene::{BindMode, Light, Scene, WorldMarker, WorldMarkerBatch};
 
     #[cfg(all(
         feature = "3dgs",
@@ -2161,6 +2187,7 @@ mod tests {
             Renderer::new(RendererInitConfig::default(), RendererSettings::default());
         init_shared_headless_renderer(&mut renderer, 65, 3, None);
         let request = renderer.request_frame_readback().unwrap();
+        assert_eq!(renderer.frame_readback_was_submitted(request), Ok(false));
         assert_eq!(
             renderer.request_frame_readback(),
             Err(FrameReadbackError::Busy)
@@ -2169,6 +2196,7 @@ mod tests {
         let assets = AssetServer::new();
         let mut scene = Scene::new();
         render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+        assert_eq!(renderer.frame_readback_was_submitted(request), Ok(true));
         let state = renderer.context.as_ref().unwrap();
         let capture_pass = state
             .graph_storage
@@ -2218,6 +2246,10 @@ mod tests {
             renderer.try_take_frame_readback(request),
             Err(FrameReadbackError::UnknownRequest)
         );
+        assert_eq!(
+            renderer.frame_readback_was_submitted(request),
+            Err(FrameReadbackError::UnknownRequest)
+        );
     }
 
     #[test]
@@ -2233,6 +2265,7 @@ mod tests {
                 .expect("frame composer must exist"),
         );
 
+        assert_eq!(renderer.frame_readback_was_submitted(request), Ok(false));
         assert_eq!(renderer.try_take_frame_readback(request), Ok(None));
         assert!(renderer.cancel_frame_readback(request));
         assert_eq!(
@@ -3335,6 +3368,152 @@ mod tests {
             .execution_queue
             .iter()
             .any(|&index| state.graph_storage.passes[index].name == name)
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn world_marker_layers_compile_and_bracket_gaussian_rendering() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let cloud = assets.gaussian_assets.add(tiny_gaussian_asset());
+        let atlas_image = assets.images.add(Image::new(
+            8,
+            8,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some([255_u8, 255, 255, 255].repeat(8 * 8)),
+        ));
+        let mut atlas_texture = Texture::new_2d(Some("WorldMarker Test Atlas"), atlas_image);
+        atlas_texture.color_space = ColorSpace::Srgb;
+        let atlas = assets.textures.add(atlas_texture);
+        let mut scene = Scene::new();
+        scene.add_gaussian_asset("marker-occlusion-cloud", cloud);
+        let mut marker = WorldMarker::new(42, Vec3::ZERO, Vec2::splat(24.0));
+        marker.color = Vec4::new(1.0, 0.1, 0.05, 1.0);
+        scene.replace_world_marker_batches(vec![WorldMarkerBatch {
+            atlas: Some(atlas),
+            declutter: false,
+            markers: vec![marker],
+            ..Default::default()
+        }]);
+
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        for pass in [
+            "WorldMarker_Base",
+            "GS_Render",
+            "GS_Composite",
+            "WorldMarker_Overlay",
+        ] {
+            assert!(execution_contains_pass(state, pass), "{pass} must execute");
+        }
+        let position = |name: &str| {
+            state
+                .graph_storage
+                .execution_queue
+                .iter()
+                .position(|&index| state.graph_storage.passes[index].name == name)
+                .unwrap_or_else(|| panic!("{name} missing from execution queue"))
+        };
+        assert!(position("WorldMarker_Base") < position("GS_Render"));
+        assert!(position("GS_Composite") < position("WorldMarker_Overlay"));
+        let read_names = |pass_name: &str| {
+            let pass_index = state
+                .graph_storage
+                .passes
+                .iter()
+                .position(|pass| pass.name == pass_name)
+                .unwrap_or_else(|| panic!("{pass_name} missing from graph"));
+            state
+                .graph_storage
+                .pass_reads(pass_index)
+                .iter()
+                .map(|read| state.graph_storage.resources[read.index() as usize].name)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            read_names("GS_Render").contains(&"WorldMarker_Base_Depth"),
+            "Gaussian depth testing must consume the marker-active depth SSA version"
+        );
+        assert!(
+            read_names("GS_Composite").contains(&"WorldMarker_Base_Color"),
+            "Gaussian compositing must relay marker Base colour"
+        );
+        assert!(
+            read_names("Transparent_Pass").contains(&"WorldMarker_Base_Depth"),
+            "transparent rendering must consume marker-active depth without replacing canonical scene depth"
+        );
+        assert!(
+            state.resource_manager.get_texture_image(atlas).is_some(),
+            "the live marker atlas must use the graph-owned asset texture path"
+        );
+    }
+
+    #[test]
+    fn world_markers_fall_back_to_one_full_opacity_layer_in_basic_forward() {
+        let mut renderer = init_headless_basic_forward_gpu_renderer(GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.replace_world_marker_batches(vec![WorldMarkerBatch {
+            markers: vec![WorldMarker::new(7, Vec3::ZERO, Vec2::splat(24.0))],
+            ..Default::default()
+        }]);
+
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(!graph_contains_pass(state, "WorldMarker_Base"));
+        assert!(execution_contains_pass(state, "WorldMarker_Overlay"));
+    }
+
+    #[test]
+    fn empty_and_disabled_world_markers_create_no_render_passes() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert!(!graph_contains_pass(state, "WorldMarker_Base"));
+            assert!(!graph_contains_pass(state, "WorldMarker_Overlay"));
+        }
+
+        scene.replace_world_marker_batches(vec![WorldMarkerBatch {
+            enabled: false,
+            markers: vec![WorldMarker::new(7, Vec3::ZERO, Vec2::splat(24.0))],
+            ..Default::default()
+        }]);
+
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 1);
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert!(!graph_contains_pass(state, "WorldMarker_Base"));
+            assert!(!graph_contains_pass(state, "WorldMarker_Overlay"));
+        }
+
+        let image = assets.images.add(Image::new(
+            1,
+            1,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(vec![255; 4]),
+        ));
+        let missing_atlas = assets
+            .textures
+            .add(Texture::new_2d(Some("Removed Marker Atlas"), image));
+        assert!(assets.textures.remove(missing_atlas).is_some());
+        scene.replace_world_marker_batches(vec![WorldMarkerBatch {
+            atlas: Some(missing_atlas),
+            markers: vec![WorldMarker::new(8, Vec3::ZERO, Vec2::splat(24.0))],
+            ..Default::default()
+        }]);
+
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 2);
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(!graph_contains_pass(state, "WorldMarker_Base"));
+        assert!(!graph_contains_pass(state, "WorldMarker_Overlay"));
     }
 
     #[cfg(feature = "3dgs")]

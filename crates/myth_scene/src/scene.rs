@@ -33,6 +33,7 @@ use crate::node::Node;
 use crate::node_editor::NodeEditor;
 use crate::skeleton::{BindMode, Skeleton, SkinBinding};
 use crate::transform_system;
+use crate::world_marker::WorldMarkerBatch;
 use glam::{Affine3A, Quat, Vec3};
 use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap};
@@ -447,6 +448,10 @@ pub struct Scene {
     /// [`Scene::gaussian_instance`] and [`Scene::edit_gaussian_presentation`].
     /// Direct mutable access forces a conservative RenderWorld rebuild.
     pub gaussian_instances: SceneStorage<SparseSecondaryMap<NodeHandle, GaussianInstance>>,
+    /// Camera-facing annotation and point-of-interest batches.  They bypass
+    /// the persistent mesh RenderWorld and are consumed as a small dynamic
+    /// overlay at the current camera extraction boundary.
+    world_marker_batches: Vec<WorldMarkerBatch>,
     // === Resource Pools (only truly shared resources) ===
     /// Low-level shared skeleton pool. Direct mutable access forces a
     /// conservative RenderWorld rebuild.
@@ -519,6 +524,7 @@ impl Scene {
             split_primitive_tags: SceneStorage::new(SparseSecondaryMap::new(), id),
             #[cfg(feature = "3dgs")]
             gaussian_instances: SceneStorage::new(SparseSecondaryMap::new(), id),
+            world_marker_batches: Vec::new(),
 
             // Resource pools (only truly shared resources)
             skeleton_pool: SceneStorage::new(SlotMap::with_key(), id),
@@ -551,6 +557,32 @@ impl Scene {
     // ========================================================================
     // Accessors
     // ========================================================================
+
+    /// Retained native world-marker batches rendered for this scene.
+    #[inline]
+    #[must_use]
+    pub fn world_marker_batches(&self) -> &[WorldMarkerBatch] {
+        &self.world_marker_batches
+    }
+
+    /// Atomically replaces all native world-marker batches.
+    pub fn replace_world_marker_batches(&mut self, batches: Vec<WorldMarkerBatch>) {
+        self.world_marker_batches = batches;
+    }
+
+    /// Applies a scoped edit to the native world-marker batches.
+    pub fn edit_world_marker_batches<R>(
+        &mut self,
+        edit: impl FnOnce(&mut Vec<WorldMarkerBatch>) -> R,
+    ) -> R {
+        edit(&mut self.world_marker_batches)
+    }
+
+    /// Removes every native world marker from the scene while preserving the
+    /// allocations of unrelated scene domains.
+    pub fn clear_world_marker_batches(&mut self) {
+        self.world_marker_batches.clear();
+    }
 
     /// Returns the unique scene identifier.
     #[inline]

@@ -111,12 +111,14 @@ use crate::graph::passes::ibl_compute::EnvironmentCacheSnapshot;
 use crate::graph::passes::shadow::ShadowSubmissions;
 use crate::graph::passes::skybox::{ProceduralSkyboxInputs, TextureSkyboxInput};
 use crate::graph::passes::utils::add_msaa_resolve_pass;
+use crate::graph::passes::world_marker::stage_world_marker_snapshot;
 use crate::graph::passes::{
     AtmosphereFeature, BloomFeature, CasFeature, ClusteredLightingFeature, ClusteredLightingInputs,
     EnvironmentCacheFeature, EquirectToCubeFeature, FxaaFeature, HiZFeature, IblComputeFeature,
     MipmapFeature, MsaaSyncFeature, OpaqueFeature, PrepassFeature, PresentFeature, ShadowFeature,
     SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature, SsrFeature, SsssFeature,
     TaaFeature, ToneMappingFeature, TransmissionCopyFeature, TransparentFeature,
+    WorldMarkerFeature,
 };
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
@@ -202,6 +204,8 @@ pub struct ComposerContext<'a> {
     pub transparent_pass: &'a mut TransparentFeature,
     pub transmission_copy_pass: &'a mut TransmissionCopyFeature,
     pub simple_forward_pass: &'a mut SimpleForwardFeature,
+    pub(crate) world_marker_base_pass: &'a mut WorldMarkerFeature,
+    pub(crate) world_marker_overlay_pass: &'a mut WorldMarkerFeature,
     pub ssss_pass: &'a mut SsssFeature,
     pub msaa_sync_pass: &'a mut MsaaSyncFeature,
 
@@ -323,6 +327,23 @@ fn skybox_mapping_accepts(
 
 #[inline]
 fn asset_skybox_format_supported(device: &wgpu::Device, snapshot: AssetTextureSnapshot) -> bool {
+    let features = snapshot
+        .format
+        .guaranteed_format_features(device.features());
+    features
+        .flags
+        .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+        && features.allowed_usages.contains(snapshot.usage)
+}
+
+#[inline]
+fn asset_world_marker_atlas_supported(
+    device: &wgpu::Device,
+    snapshot: AssetTextureSnapshot,
+) -> bool {
+    if snapshot.view_dimension != wgpu::TextureViewDimension::D2 {
+        return false;
+    }
     let features = snapshot
         .format
         .guaranteed_format_features(device.features());
@@ -1894,7 +1915,21 @@ impl<'a> FrameComposer<'a> {
             None
         };
 
-        // Material and Skybox requests are now complete. Seal the one
+        let world_marker_atlas_requests = self
+            .ctx
+            .scene
+            .world_marker_batches()
+            .iter()
+            .map(|batch| {
+                batch
+                    .enabled
+                    .then_some(batch.atlas)
+                    .flatten()
+                    .map(|handle| graph_ctx.graph.storage.asset_texture_plans.request(handle))
+            })
+            .collect::<Vec<_>>();
+
+        // Material, Skybox, and WorldMarker requests are now complete. Seal the one
         // graph-attempt Texture -> Image batch before either publishes an RDG
         // consumer edge, then resolve all Copy topology snapshots from it.
         graph_ctx
@@ -1974,6 +2009,20 @@ impl<'a> FrameComposer<'a> {
                 source_plan,
             ))
         });
+        let world_marker_atlas_plans = world_marker_atlas_requests
+            .iter()
+            .map(|request| {
+                let owner_plan = (*request)?;
+                let snapshot = graph_ctx
+                    .graph
+                    .storage
+                    .asset_texture_plans
+                    .state(owner_plan)?
+                    .ready?;
+                asset_world_marker_atlas_supported(&self.ctx.wgpu_ctx.device, snapshot)
+                    .then_some((owner_plan, snapshot))
+            })
+            .collect::<Vec<_>>();
         let gradient_skybox_snapshot = matches!(
             &self.ctx.scene.background.mode,
             myth_scene::background::BackgroundMode::Gradient { .. }
@@ -2188,6 +2237,56 @@ impl<'a> FrameComposer<'a> {
             let mut atmosphere_bake_params = None;
 
             let mipmap_snapshot = self.ctx.mipmap_pass.extract(self.ctx.resource_manager);
+            let mut world_marker_atlases = Vec::with_capacity(world_marker_atlas_plans.len());
+            for plan in world_marker_atlas_plans.iter().copied() {
+                let Some((owner_plan, snapshot)) = plan else {
+                    world_marker_atlases.push(None);
+                    continue;
+                };
+                let imported = graph_ctx.graph.import_planned_asset_texture(
+                    "WorldMarker_Atlas_Texture",
+                    owner_plan,
+                    snapshot,
+                );
+                let ready =
+                    if let Some(ready) = graph_ctx.graph.planned_asset_texture_ready(owner_plan) {
+                        ready
+                    } else {
+                        let needs_mipmap_generation = snapshot.mip_count > 1
+                            && !self
+                                .ctx
+                                .resource_manager
+                                .asset_snapshot_mipmaps_submitted(snapshot);
+                        let ready = MipmapFeature::add_asset_texture_to_graph(
+                            &mut graph_ctx,
+                            imported,
+                            needs_mipmap_generation,
+                        );
+                        graph_ctx
+                            .graph
+                            .set_planned_asset_texture_ready(owner_plan, ready);
+                        ready
+                    };
+                world_marker_atlases.push(Some(ready));
+            }
+            let world_marker_view_projection =
+                self.ctx.camera.unjittered_projection * self.ctx.camera.view_matrix;
+            let world_marker_viewport =
+                glam::UVec2::new(self.frame_config.width, self.frame_config.height);
+            let world_marker_batch_visibility = self
+                .ctx
+                .scene
+                .world_marker_batches()
+                .iter()
+                .zip(world_marker_atlas_plans.iter())
+                .map(|(batch, plan)| batch.enabled && (batch.atlas.is_none() || plan.is_some()))
+                .collect::<Vec<_>>();
+            let world_marker_layout = myth_scene::layout_world_markers_with_visibility(
+                &self.ctx.camera,
+                world_marker_viewport,
+                self.ctx.scene.world_marker_batches(),
+                &world_marker_batch_visibility,
+            );
             // Register every lazy material import before its draw consumers.
             // The import store coordinates repeated exact snapshots into one
             // optional Mipmap SSA chain; each canonical submission receives only
@@ -2716,6 +2815,11 @@ impl<'a> FrameComposer<'a> {
                         );
 
                         let mut active_color = opaque_out.active_color;
+                        // This SSA version may be extended by native marker
+                        // depth for GS/transparent occlusion.  Keep the
+                        // canonical single-sample `scene_depth` unchanged for
+                        // Hi-Z, screen-space effects, debug views, and hooks.
+                        let mut active_depth = opaque_out.active_depth;
 
                         let scene_hiz =
                             needs_scene_hiz.then(|| self.ctx.hiz_pass.add_to_graph(c, scene_depth));
@@ -2879,6 +2983,33 @@ impl<'a> FrameComposer<'a> {
                             });
                         }
 
+                        // PlayCanvas-style annotation Base: full-opacity HDR
+                        // colour plus reverse-Z depth before Gaussian work.
+                        // Foreground splats subsequently cover the marker;
+                        // splats behind its anchor fail their depth test.
+                        if let Some(marker_snapshot) = stage_world_marker_snapshot(
+                            c,
+                            true,
+                            None,
+                            self.ctx.scene.world_marker_batches(),
+                            &world_marker_layout,
+                            &world_marker_atlases,
+                            world_marker_view_projection,
+                            world_marker_viewport,
+                            crate::HDR_TEXTURE_FORMAT,
+                            Some(self.frame_config.depth_format),
+                            self.frame_config.msaa_samples,
+                        ) {
+                            let marker_outputs = self.ctx.world_marker_base_pass.add_base_to_graph(
+                                c,
+                                marker_snapshot,
+                                active_color,
+                                active_depth,
+                            );
+                            active_color = marker_outputs.color;
+                            active_depth = marker_outputs.depth;
+                        }
+
                         #[cfg(feature = "3dgs")]
                         if let Some(snapshot) = gaussian_snapshot {
                             // 7a. Gaussian Splatting
@@ -2891,7 +3022,7 @@ impl<'a> FrameComposer<'a> {
                                             "staged Gaussian snapshot missing residency producer",
                                         ),
                                         active_color,
-                                        opaque_out.active_depth,
+                                        active_depth,
                                         scene_depth,
                                         GaussianNativeLightingInput::new(
                                             shadow_output.shadow_2d,
@@ -2922,7 +3053,7 @@ impl<'a> FrameComposer<'a> {
                             c,
                             global_state_key,
                             active_color,
-                            opaque_out.active_depth,
+                            active_depth,
                             transmission_tex,
                             ssao_output,
                             shadow_output.shadow_2d,
@@ -3093,6 +3224,31 @@ impl<'a> FrameComposer<'a> {
                         capture_out,
                     );
                 }
+                // Myth's stable-UI adaptation of the PlayCanvas Overlay: draw
+                // the faint, depth-free layer after post-processing so its
+                // opacity is exposure-independent and TAA cannot smear it.
+                // It is deliberately scheduled after the capture branch;
+                // callers that require marker-free captures must also suppress
+                // Base submission for that capture frame.
+                if let Some(marker_snapshot) = stage_world_marker_snapshot(
+                    &mut graph_ctx,
+                    false,
+                    None,
+                    self.ctx.scene.world_marker_batches(),
+                    &world_marker_layout,
+                    &world_marker_atlases,
+                    world_marker_view_projection,
+                    world_marker_viewport,
+                    self.frame_config.surface_format,
+                    None,
+                    1,
+                ) {
+                    current_target = self.ctx.world_marker_overlay_pass.add_overlay_to_graph(
+                        &mut graph_ctx,
+                        marker_snapshot,
+                        current_target,
+                    );
+                }
                 current_surface =
                     self.ctx
                         .present_pass
@@ -3100,7 +3256,7 @@ impl<'a> FrameComposer<'a> {
             } else {
                 // BasicForward pipeline: single-pass LDR rendering.
 
-                let scene_color = graph_ctx.with_group("BasicForward", |c| {
+                let mut scene_color = graph_ctx.with_group("BasicForward", |c| {
                     let scene_lights = c.with_group("Scene_Lighting", |c| {
                         import_scene_lighting(c, self.ctx.extracted_scene)
                     });
@@ -3181,6 +3337,29 @@ impl<'a> FrameComposer<'a> {
                         &mut graph_ctx,
                         scene_color,
                         capture_out,
+                    );
+                }
+                // BasicForward has no split scene depth into which a Base can
+                // safely write.  Preserve the public primitive's visibility
+                // with one full-opacity, depth-free LDR layer instead of
+                // rendering only the normal 25% discovery overlay.
+                if let Some(marker_snapshot) = stage_world_marker_snapshot(
+                    &mut graph_ctx,
+                    false,
+                    Some(1.0),
+                    self.ctx.scene.world_marker_batches(),
+                    &world_marker_layout,
+                    &world_marker_atlases,
+                    world_marker_view_projection,
+                    world_marker_viewport,
+                    self.frame_config.surface_format,
+                    None,
+                    1,
+                ) {
+                    scene_color = self.ctx.world_marker_overlay_pass.add_overlay_to_graph(
+                        &mut graph_ctx,
+                        marker_snapshot,
+                        scene_color,
                     );
                 }
                 current_surface =

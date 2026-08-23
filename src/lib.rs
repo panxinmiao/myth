@@ -206,7 +206,14 @@ pub mod prelude {
         BackgroundMapping, BackgroundMode, BackgroundSettings, Camera, DayNightCycle, Light,
         LightKind, Node, NodeEditor, ProceduralSkyParams, Scene, SceneHit, SceneHitDomain,
         SceneHitQuality, SceneHitSource, SceneLogic, SceneRaycastLimitations, SceneRaycastOptions,
-        SceneRaycastOutcome,
+        SceneRaycastOutcome, WorldMarker, WorldMarkerBatch, WorldMarkerHit, WorldMarkerOcclusion,
+        WorldMarkerScreenRegion, hit_test_world_markers,
+        hit_test_world_markers_with_view_projection,
+        hit_test_world_markers_with_view_projection_and_visibility,
+        hit_test_world_markers_with_visibility, layout_world_markers,
+        layout_world_markers_with_view_projection,
+        layout_world_markers_with_view_projection_and_visibility,
+        layout_world_markers_with_visibility,
     };
     #[cfg(feature = "3dgs")]
     pub use myth_scene::{
@@ -357,7 +364,12 @@ pub use myth_scene::{
     BackgroundMapping, BackgroundMode, BackgroundSettings, Camera, DayNightCycle, GeometryQuery,
     GeometrySnapshot, Light, Node, ProceduralSkyParams, Scene, SceneHit, SceneHitDomain,
     SceneHitQuality, SceneHitSource, SceneRaycastLimitations, SceneRaycastOptions,
-    SceneRaycastOutcome,
+    SceneRaycastOutcome, WorldMarker, WorldMarkerBatch, WorldMarkerHit, WorldMarkerOcclusion,
+    WorldMarkerScreenRegion, hit_test_world_markers, hit_test_world_markers_with_view_projection,
+    hit_test_world_markers_with_view_projection_and_visibility,
+    hit_test_world_markers_with_visibility, layout_world_markers,
+    layout_world_markers_with_view_projection,
+    layout_world_markers_with_view_projection_and_visibility, layout_world_markers_with_visibility,
 };
 #[cfg(feature = "3dgs")]
 pub use myth_scene::{

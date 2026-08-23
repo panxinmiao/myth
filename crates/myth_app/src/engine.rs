@@ -426,6 +426,19 @@ impl Engine {
         self.renderer.cancel_frame_readback(request)
     }
 
+    /// Returns whether an active readback request has been attached to a frame
+    /// that reached GPU submission.
+    ///
+    /// A request waiting through a failed surface acquire or frame submission
+    /// returns `false`, allowing temporary scene changes made for capture to
+    /// remain in effect until a frame is actually captured.
+    pub fn frame_readback_was_submitted(
+        &self,
+        request: FrameReadbackRequestId,
+    ) -> Result<bool, FrameReadbackError> {
+        self.renderer.frame_readback_was_submitted(request)
+    }
+
     /// Polls and consumes an on-demand frame readback without blocking.
     pub fn try_take_frame_readback(
         &mut self,

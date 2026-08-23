@@ -32,6 +32,7 @@ pub mod tone_mapping;
 pub mod transmission_copy;
 pub mod transparent;
 pub mod utils;
+pub(crate) mod world_marker;
 
 pub use atmosphere::AtmosphereFeature;
 pub use bloom::BloomFeature;
@@ -74,3 +75,4 @@ pub use taa::TaaFeature;
 pub use tone_mapping::ToneMappingFeature;
 pub use transmission_copy::TransmissionCopyFeature;
 pub use transparent::TransparentFeature;
+pub(crate) use world_marker::WorldMarkerFeature;

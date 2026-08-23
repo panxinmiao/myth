@@ -20,6 +20,7 @@ pub mod scene;
 pub mod scene_hit;
 pub mod skeleton;
 pub mod transform_system;
+pub mod world_marker;
 
 // Re-exports from dependencies
 pub use myth_core::{NodeHandle, SkeletonKey, Transform};
@@ -91,3 +92,11 @@ pub use scene_hit::{
 };
 pub use skeleton::{BindMode, Skeleton, SkinBinding};
 pub use transform_system::TransformUpdateStats;
+pub use world_marker::{
+    WorldMarker, WorldMarkerBatch, WorldMarkerHit, WorldMarkerOcclusion, WorldMarkerScreenRegion,
+    hit_test_world_markers, hit_test_world_markers_with_view_projection,
+    hit_test_world_markers_with_view_projection_and_visibility,
+    hit_test_world_markers_with_visibility, layout_world_markers,
+    layout_world_markers_with_view_projection,
+    layout_world_markers_with_view_projection_and_visibility, layout_world_markers_with_visibility,
+};
