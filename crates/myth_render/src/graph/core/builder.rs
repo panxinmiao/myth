@@ -117,6 +117,9 @@ impl<'a> PassBuilder<'_, 'a> {
 
         self.graph.storage.passes[self.pass_index].writes.push(raw);
         res.producer = Some(self.pass_index);
+        self.graph
+            .storage
+            .note_resource_producer_declared(resource_index);
         id
     }
 
@@ -141,17 +144,30 @@ impl<'a> PassBuilder<'_, 'a> {
     }
 
     #[must_use = "The returned resource handle must be used for downstream wiring"]
+    /// Declares an in-place read-modify-write and returns its next logical
+    /// version.
+    ///
+    /// Versions share one physical allocation and form a linear chain. Any
+    /// later mutation or replacement must use the handle returned here rather
+    /// than branching again from `input_id`. Compilation schedules all live
+    /// readers of the old version before this overwrite.
     pub fn mutate<T: GraphResourceType>(
         &mut self,
         input_id: ResourceNodeId<T>,
         new_name: &'static str,
     ) -> ResourceNodeId<T> {
         self.read(input_id);
-        let new_id = self.graph.create_alias(input_id, new_name);
+        let new_id = self.graph.create_mutation_alias(input_id, new_name);
         self.write(new_id)
     }
 
     #[must_use = "The returned resource handle must be used for downstream wiring"]
+    /// Declares an in-place full replacement and returns its next logical
+    /// version without reading the previous contents.
+    ///
+    /// Versions share one physical allocation and form a linear chain. Any
+    /// later mutation or replacement must use the handle returned here rather
+    /// than branching again from `input_id`.
     pub fn replace<T: GraphResourceType>(
         &mut self,
         input_id: ResourceNodeId<T>,

@@ -717,27 +717,32 @@ impl DenseGenerationScratch {
     }
 }
 
+#[inline]
 fn append_logical_read(
     logical_reads: &mut Vec<ErasedResourceNodeId>,
     pass: &mut PassRecord,
     resources: &mut [ResourceRecord],
+    version_successors: &[u32],
     read: ErasedResourceNodeId,
-) {
+) -> bool {
     let resource_index = read.index() as usize;
     assert!(
         resource_index < resources.len(),
         "pass '{}' read a resource from another graph",
         pass.name
     );
+    debug_assert_eq!(resources.len(), version_successors.len());
     debug_assert_eq!(
         pass.logical_read_range.end,
         logical_reads.len(),
         "pass '{}' logical reads are no longer the open flat-table tail",
         pass.name
     );
+    let reads_version_with_successor = version_successors[resource_index] != 0;
     logical_reads.push(read);
     pass.logical_read_range.end += 1;
     resources[resource_index].add_consumer_edge();
+    reads_version_with_successor
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -752,6 +757,26 @@ enum GraphCompilePhase {
     Building,
     TopologyCompiled,
     PhysicalMaterialized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InPlaceHazardScan {
+    NotRequired,
+    Required,
+}
+
+impl InPlaceHazardScan {
+    #[inline]
+    fn require_if(&mut self, condition: bool) {
+        if condition {
+            *self = Self::Required;
+        }
+    }
+
+    #[inline]
+    const fn is_required(self) -> bool {
+        matches!(self, Self::Required)
+    }
 }
 
 impl GraphCompilePhase {
@@ -851,14 +876,27 @@ pub struct GraphStorage {
     pub passes: Vec<PassRecord>,
     /// All resource records for the current frame.
     pub resources: Vec<ResourceRecord>,
+    /// One-based index of the single logical version that overwrites each
+    /// resource's shared physical backing; zero means no successor.
+    ///
+    /// Keeping this cold, compile-only metadata in a parallel compact table
+    /// preserves the cache-critical [`ResourceRecord`] layout. In-place SSA is
+    /// deliberately linear: a fork would require two snapshots while every
+    /// alias still resolves to one GPU allocation.
+    version_successors: Vec<u32>,
     /// Compiled execution queue (topologically sorted pass indices).
     pub execution_queue: Vec<usize>,
     /// Capacity-retaining flat logical-read table. Pass records address this
     /// table by range.
     logical_reads: Vec<ErasedResourceNodeId>,
-    /// Capacity-retaining flat physical producer table. Pass records address
-    /// this table by range after topology compilation.
+    /// Capacity-retaining flat physical prerequisite table (RAW/WAR/WAW).
+    /// Pass records address this table by range after topology compilation.
     physical_dependencies: Vec<usize>,
+    /// Fast-path gate: graphs with no potential old-version reader or
+    /// replacement WAW can reuse their already-built RAW dependency table
+    /// after DPE without any hazard scan. This includes ordinary graphs and
+    /// pure linear mutate relays whose writer RAW already supplies the WAW.
+    in_place_hazard_scan: InPlaceHazardScan,
     /// Whether topology compilation has started for the current graph attempt.
     ///
     /// Compilation derives mutable state in-place (reference counts, physical
@@ -1003,9 +1041,11 @@ impl GraphStorage {
             frame_drop_owners: Vec::with_capacity(4),
             passes: Vec::new(),
             resources: Vec::new(),
+            version_successors: Vec::new(),
             execution_queue: Vec::new(),
             logical_reads: Vec::with_capacity(256),
             physical_dependencies: Vec::with_capacity(256),
+            in_place_hazard_scan: InPlaceHazardScan::NotRequired,
             compile_phase: GraphCompilePhase::Building,
             persistent_texture_lookup: FxHashMap::default(),
             persistent_buffer_lookup: FxHashMap::default(),
@@ -1056,6 +1096,36 @@ impl GraphStorage {
     }
 
     #[inline]
+    #[must_use]
+    fn version_successor_index(&self, resource_index: usize) -> Option<usize> {
+        let encoded = self.version_successors[resource_index];
+        if encoded == 0 {
+            None
+        } else {
+            Some((encoded - 1) as usize)
+        }
+    }
+
+    #[inline]
+    fn set_version_successor_index(&mut self, resource_index: usize, successor_index: u32) {
+        debug_assert_eq!(self.resources.len(), self.version_successors.len());
+        debug_assert!(successor_index <= ErasedResourceNodeId::MAX_INDEX);
+        debug_assert!((successor_index as usize) < self.resources.len());
+        let slot = &mut self.version_successors[resource_index];
+        debug_assert_eq!(*slot, 0, "RDG resource version already has a successor");
+        *slot = successor_index + 1;
+    }
+
+    /// A producer can legally be declared after an alias successor was
+    /// created. Record that late WAW candidate at the declaration site so the
+    /// compile fast path cannot miss it.
+    #[inline]
+    pub(crate) fn note_resource_producer_declared(&mut self, resource_index: usize) {
+        self.in_place_hazard_scan
+            .require_if(self.version_successors[resource_index] != 0);
+    }
+
+    #[inline]
     fn persistent_buffer_attempt_identity(&self) -> Option<PersistentBufferAttemptIdentity> {
         self.persistent_buffer_commit_groups
             .first()
@@ -1065,6 +1135,7 @@ impl GraphStorage {
     fn capacity_snapshot(&self) -> [CapacityUsage; GRAPH_CAPACITY_FAMILY_COUNT] {
         let topology = vec_footprint(&self.passes, 64)
             + vec_footprint(&self.resources, 128)
+            + vec_footprint(&self.version_successors, 128)
             + vec_footprint(&self.execution_queue, 64)
             + vec_footprint(&self.logical_reads, 256)
             + vec_footprint(&self.physical_dependencies, 256)
@@ -1209,6 +1280,12 @@ impl GraphStorage {
     fn trim_topology_capacity(&mut self, target_bytes: usize, retained_bytes: usize) {
         shrink_vec_by_family_ratio(&mut self.passes, 64, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(&mut self.resources, 128, target_bytes, retained_bytes);
+        shrink_vec_by_family_ratio(
+            &mut self.version_successors,
+            128,
+            target_bytes,
+            retained_bytes,
+        );
         shrink_vec_by_family_ratio(&mut self.execution_queue, 64, target_bytes, retained_bytes);
         #[cfg(feature = "3dgs")]
         shrink_vec_by_family_ratio(&mut self.frame_drop_owners, 4, target_bytes, retained_bytes);
@@ -1430,9 +1507,11 @@ impl GraphStorage {
         }
         self.passes.clear();
         self.resources.clear();
+        self.version_successors.clear();
         self.execution_queue.clear();
         self.logical_reads.clear();
         self.physical_dependencies.clear();
+        self.in_place_hazard_scan = InPlaceHazardScan::NotRequired;
         self.compile_reverse_offsets.clear();
         self.compile_reverse_edges.clear();
         self.compile_reverse_cursors.clear();
@@ -1545,8 +1624,9 @@ impl GraphStorage {
             })
     }
 
-    /// Unique physical producer passes required by one pass, in the order
-    /// their first logical read declared them.
+    /// Unique physical prerequisite passes (RAW/WAR/WAW) required by one pass.
+    /// RAW prerequisites retain first logical-read order; in-place hazards are
+    /// appended in deterministic reader/resource order.
     ///
     /// The slice is empty before topology compilation. If compilation aborts,
     /// already-derived passes retain a valid prefix for post-mortem inspection;
@@ -1574,12 +1654,16 @@ impl GraphStorage {
             self.passes.len(),
             "logical reads must target the currently open final pass"
         );
-        append_logical_read(
+        let reads_old_version = append_logical_read(
             &mut self.logical_reads,
             &mut self.passes[pass_index],
             &mut self.resources,
+            &self.version_successors,
             read,
         );
+        // A read declared after an in-place successor exists may survive DPE
+        // and need WAR ordering.
+        self.in_place_hazard_scan.require_if(reads_old_version);
     }
 
     /// Make one pass's logical-read view empty and remove its resource-side
@@ -1687,12 +1771,14 @@ impl GraphStorage {
                 {
                     continue;
                 }
-                append_logical_read(
+                let reads_old_version = append_logical_read(
                     &mut self.logical_reads,
                     &mut self.passes[pass_index],
                     &mut self.resources,
+                    &self.version_successors,
                     dependency,
                 );
+                self.in_place_hazard_scan.require_if(reads_old_version);
             }
         }
     }
@@ -2837,6 +2923,11 @@ impl<'a> RenderGraph<'a> {
             kind,
             alias_of: None,
         });
+        self.storage.version_successors.push(0);
+        debug_assert_eq!(
+            self.storage.resources.len(),
+            self.storage.version_successors.len()
+        );
         id
     }
 
@@ -3885,17 +3976,48 @@ impl<'a> RenderGraph<'a> {
         });
     }
 
-    /// Creates a versioned alias of `input_id` that shares the same physical
-    /// GPU memory.
+    /// Creates the next versioned alias of `input_id`, sharing its physical GPU
+    /// memory.
+    ///
+    /// The in-place version chain is linear. Creating a second successor from
+    /// the same logical version panics; callers must continue from the handle
+    /// returned by the first mutation/replacement.
     pub fn create_alias<T: GraphResourceType>(
         &mut self,
         input_id: ResourceNodeId<T>,
         name: &'static str,
     ) -> ResourceNodeId<T> {
+        self.create_alias_impl(input_id, name, false)
+    }
+
+    /// Mutation-specific alias creation. The builder has already declared all
+    /// of this pass's old-version reads, allowing the common linear relay case
+    /// to prove that RAW alone covers its WAW ordering.
+    pub(crate) fn create_mutation_alias<T: GraphResourceType>(
+        &mut self,
+        input_id: ResourceNodeId<T>,
+        name: &'static str,
+    ) -> ResourceNodeId<T> {
+        self.create_alias_impl(input_id, name, true)
+    }
+
+    fn create_alias_impl<T: GraphResourceType>(
+        &mut self,
+        input_id: ResourceNodeId<T>,
+        name: &'static str,
+        is_mutation: bool,
+    ) -> ResourceNodeId<T> {
         self.assert_topology_mutable();
         let input_idx = self
             .storage
             .validate_resource_node(input_id, "alias creation");
+        if let Some(existing_index) = self.storage.version_successor_index(input_idx) {
+            let existing_name = self.storage.resources[existing_index].name;
+            panic!(
+                "RDG in-place SSA branch from resource '{}' is unsupported: successor '{}' already exists; chain mutate/replace calls from the returned version instead",
+                self.storage.resources[input_idx].name, existing_name,
+            );
+        }
         let root_idx = self.resolve_alias_root(input_idx);
         let root_id = ErasedResourceNodeId::from_parts(
             self.storage.resource_attempt(),
@@ -3923,9 +4045,28 @@ impl<'a> RenderGraph<'a> {
             .ssa_version()
             .checked_add(1)
             .expect("RDG resource SSA version space exhausted");
+        let input_has_producer = self.storage.resources[input_idx].producer.is_some();
+        let input_consumer_edges = self.storage.resources[input_idx].consumer_edge_count();
         let new_id =
             self.register_resource_with_root(name, kind, is_external, is_output_root, version);
         self.storage.resources[new_id.index() as usize].alias_of = Some(root_id);
+        self.storage
+            .set_version_successor_index(input_idx, new_id.index());
+        // `mutate` just appended its own old-version read. When it is the only
+        // edge, RAW already orders the old producer before the new writer and
+        // the self-WAR is irrelevant. Any additional edge may belong to an old
+        // reader (a repeated same-pass read is a safe false positive). A full
+        // replacement needs a scan only when the overwritten version already
+        // has a producer (WAW) or reader (WAR); a producer/reader declared
+        // later notices the successor at its own declaration site.
+        let requires_hazard_scan = if is_mutation {
+            input_consumer_edges > 1
+        } else {
+            input_has_producer || input_consumer_edges > 0
+        };
+        self.storage
+            .in_place_hazard_scan
+            .require_if(requires_hazard_scan);
         ResourceNodeId::from_erased(new_id)
     }
 
@@ -4035,8 +4176,9 @@ impl<'a> RenderGraph<'a> {
         self.enter_diagnostics_phase(RdgFramePhase::CompileGraph);
         self.storage.compile_phase = GraphCompilePhase::TopologyCompiled;
         self.fold_simple_passes();
-        self.build_physical_dependencies();
+        self.build_logical_dependencies_for_dpe();
         self.cull_dead_passes();
+        self.rebuild_live_physical_dependencies();
         self.validate_live_asset_texture_dependencies();
         self.topological_sort();
         self.collect_live_global_state_demand();
@@ -4278,7 +4420,11 @@ impl<'a> RenderGraph<'a> {
     ///    sharing physical memory is valid; a mismatch keeps the real blit.
     /// 2. **Unique consumer** — the source feeds only this forwarding pass; if
     ///    anything else samples it, the intermediate must survive.
-    /// 3. **Known producer** — the source has an upstream producer to redirect.
+    /// 3. **Unsplittable source** — the source has no later in-place successor,
+    ///    and its producer does not read the immediately preceding version.
+    ///    A full replacement may safely move to the destination allocation;
+    ///    a load-preserving mutation cannot discard its predecessor contents.
+    /// 4. **Known producer** — the source has an upstream producer to redirect.
     ///
     /// Runs as the first compilation stage so the rewired relationships feed
     /// into the subsequently built physical dependency graph.
@@ -4321,6 +4467,26 @@ impl<'a> RenderGraph<'a> {
                 || self.storage.resources[dst_root_idx]
                     .asset_texture_import_id()
                     .is_some()
+            {
+                continue;
+            }
+
+            // A replace successor does not logically read `src`, so it is not
+            // reflected in consumer_edge_count. A versioned source is unsafe
+            // to redirect only when its producer reads the immediately
+            // preceding version (load-preserving mutate). A full replacement
+            // can safely split from the old physical chain, which preserves
+            // DebugView -> Present folding and avoids an extra fullscreen blit.
+            let source_is_load_preserving =
+                self.storage.resources[src_idx]
+                    .producer
+                    .is_some_and(|producer_index| {
+                        self.storage.pass_reads(producer_index).iter().any(|read| {
+                            self.storage.version_successor_index(read.index() as usize)
+                                == Some(src_idx)
+                        })
+                    });
+            if self.storage.version_successor_index(src_idx).is_some() || source_is_load_preserving
             {
                 continue;
             }
@@ -4403,7 +4569,11 @@ impl<'a> RenderGraph<'a> {
         }
     }
 
-    fn build_physical_dependencies(&mut self) {
+    /// Builds only logical producer-to-reader (RAW) edges for dead-pass
+    /// elimination. Physical WAR/WAW hazards must not participate yet: doing
+    /// so would keep otherwise dead old-version readers alive merely because a
+    /// later in-place successor is live.
+    fn build_logical_dependencies_for_dpe(&mut self) {
         self.storage.physical_dependencies.clear();
         let pass_count = self.storage.passes.len();
         for pass_idx in 0..pass_count {
@@ -4431,6 +4601,194 @@ impl<'a> RenderGraph<'a> {
                 self.storage.passes[pass_idx].physical_dependency_range.end =
                     self.storage.physical_dependencies.len();
             }
+        }
+    }
+
+    /// Rebuilds the live schedule dependencies with physical in-place hazards.
+    ///
+    /// Every logical version chain shares one physical allocation. Once DPE
+    /// has selected the independently live passes, the first live successor
+    /// writer must wait for all live readers (WAR) and the live producer (WAW)
+    /// of each preceding version. Linear successor links ensure every logical
+    /// read/producer contributes to at most one such boundary, keeping this
+    /// pass O(resources + reads + dependencies).
+    fn rebuild_live_physical_dependencies(&mut self) {
+        const NO_WRITER: usize = usize::MAX;
+
+        if !self.storage.in_place_hazard_scan.is_required() {
+            return;
+        }
+
+        let pass_count = self.storage.passes.len();
+        let resource_count = self.storage.resources.len();
+
+        // DPE has finished with its resource-sized external-root scratch, so
+        // reuse that allocation here instead of growing the pass-sized
+        // topological in-degree array to the (potentially much larger)
+        // resource count. For each logical version, cache the first DPE-live
+        // writer reachable through its linear in-place successor chain.
+        // Descendants always have larger resource indices, so one reverse scan
+        // is sufficient even when an intermediate replacement was culled or
+        // has no producer.
+        self.storage.compile_max_ext_indices.clear();
+        self.storage
+            .compile_max_ext_indices
+            .resize(resource_count, NO_WRITER);
+        for resource_index in (0..resource_count).rev() {
+            let Some(successor_index) = self.storage.version_successor_index(resource_index) else {
+                continue;
+            };
+            debug_assert!(
+                successor_index > resource_index,
+                "RDG version successor must be registered after its predecessor"
+            );
+            if self.resolve_alias_root(resource_index) != self.resolve_alias_root(successor_index) {
+                // Pure-forwarding contraction may graft an unrelated source
+                // onto an external destination root. Such a graft is physical
+                // redirection, not an in-place successor boundary.
+                continue;
+            }
+            let immediate_live_writer = self.storage.resources[successor_index]
+                .producer
+                .filter(|&producer| self.storage.passes[producer].reference_count > 0);
+            self.storage.compile_max_ext_indices[resource_index] = immediate_live_writer
+                .unwrap_or(self.storage.compile_max_ext_indices[successor_index]);
+        }
+
+        // Reuse reverse-CSR scratch to group physical prerequisites by their
+        // successor writer. Duplicate logical reads are retained here and
+        // deduplicated together with RAW edges when the final flat dependency
+        // table is emitted below.
+        self.storage.compile_reverse_offsets.clear();
+        self.storage
+            .compile_reverse_offsets
+            .resize(pass_count + 1, 0);
+        for reader_index in 0..pass_count {
+            if self.storage.passes[reader_index].reference_count == 0 {
+                continue;
+            }
+            let read_range = self.storage.passes[reader_index].logical_read_range.clone();
+            for read_index in read_range {
+                let resource_index = self.storage.logical_reads[read_index].index() as usize;
+                let writer_index = self.storage.compile_max_ext_indices[resource_index];
+                if writer_index == NO_WRITER || writer_index == reader_index {
+                    continue;
+                }
+                self.storage.compile_reverse_offsets[writer_index + 1] += 1;
+            }
+        }
+        for resource_index in 0..resource_count {
+            let Some(producer_index) = self.storage.resources[resource_index]
+                .producer
+                .filter(|&producer| self.storage.passes[producer].reference_count > 0)
+            else {
+                continue;
+            };
+            let writer_index = self.storage.compile_max_ext_indices[resource_index];
+            if writer_index == NO_WRITER || writer_index == producer_index {
+                continue;
+            }
+            self.storage.compile_reverse_offsets[writer_index + 1] += 1;
+        }
+
+        for pass_index in 0..pass_count {
+            self.storage.compile_reverse_offsets[pass_index + 1] +=
+                self.storage.compile_reverse_offsets[pass_index];
+        }
+        let hazard_count = self.storage.compile_reverse_offsets[pass_count];
+        self.storage.compile_reverse_edges.clear();
+        self.storage
+            .compile_reverse_edges
+            .resize(hazard_count, usize::MAX);
+        self.storage.compile_reverse_cursors.clear();
+        self.storage
+            .compile_reverse_cursors
+            .extend_from_slice(&self.storage.compile_reverse_offsets[..pass_count]);
+
+        for reader_index in 0..pass_count {
+            if self.storage.passes[reader_index].reference_count == 0 {
+                continue;
+            }
+            let read_range = self.storage.passes[reader_index].logical_read_range.clone();
+            for read_index in read_range {
+                let resource_index = self.storage.logical_reads[read_index].index() as usize;
+                let writer_index = self.storage.compile_max_ext_indices[resource_index];
+                if writer_index == NO_WRITER || writer_index == reader_index {
+                    continue;
+                }
+                let cursor = self.storage.compile_reverse_cursors[writer_index];
+                self.storage.compile_reverse_edges[cursor] = reader_index;
+                self.storage.compile_reverse_cursors[writer_index] += 1;
+            }
+        }
+        for resource_index in 0..resource_count {
+            let Some(producer_index) = self.storage.resources[resource_index]
+                .producer
+                .filter(|&producer| self.storage.passes[producer].reference_count > 0)
+            else {
+                continue;
+            };
+            let writer_index = self.storage.compile_max_ext_indices[resource_index];
+            if writer_index == NO_WRITER || writer_index == producer_index {
+                continue;
+            }
+            let cursor = self.storage.compile_reverse_cursors[writer_index];
+            self.storage.compile_reverse_edges[cursor] = producer_index;
+            self.storage.compile_reverse_cursors[writer_index] += 1;
+        }
+        debug_assert!((0..pass_count).all(|pass_index| {
+            self.storage.compile_reverse_cursors[pass_index]
+                == self.storage.compile_reverse_offsets[pass_index + 1]
+        }));
+
+        self.storage.physical_dependencies.clear();
+        for pass_index in 0..pass_count {
+            let dependency_start = self.storage.physical_dependencies.len();
+            self.storage.passes[pass_index].physical_dependency_range =
+                dependency_start..dependency_start;
+            let pass_is_live = self.storage.passes[pass_index].reference_count > 0;
+
+            self.storage.physical_dependency_scratch.begin(pass_count);
+            let read_range = self.storage.passes[pass_index].logical_read_range.clone();
+            for read_index in read_range {
+                let read = self.storage.logical_reads[read_index];
+                let Some(producer_index) = self.storage.resources[read.index() as usize].producer
+                else {
+                    continue;
+                };
+                if producer_index >= pass_index {
+                    continue;
+                }
+                debug_assert!(
+                    !pass_is_live || self.storage.passes[producer_index].reference_count > 0
+                );
+                if self
+                    .storage
+                    .physical_dependency_scratch
+                    .insert(producer_index)
+                {
+                    self.storage.physical_dependencies.push(producer_index);
+                }
+            }
+
+            if pass_is_live {
+                let hazard_start = self.storage.compile_reverse_offsets[pass_index];
+                let hazard_end = self.storage.compile_reverse_offsets[pass_index + 1];
+                for hazard_index in hazard_start..hazard_end {
+                    let prerequisite = self.storage.compile_reverse_edges[hazard_index];
+                    debug_assert!(self.storage.passes[prerequisite].reference_count > 0);
+                    if self
+                        .storage
+                        .physical_dependency_scratch
+                        .insert(prerequisite)
+                    {
+                        self.storage.physical_dependencies.push(prerequisite);
+                    }
+                }
+            }
+            self.storage.passes[pass_index]
+                .physical_dependency_range
+                .end = self.storage.physical_dependencies.len();
         }
     }
 
@@ -7475,6 +7833,27 @@ mod tests {
             [0, 1, 2],
             "SSA generations belong to ResourceRecord metadata, not the packed ID"
         );
+        assert_eq!(
+            graph
+                .storage
+                .version_successor_index(color_v0.index() as usize),
+            Some(color_v1.index() as usize),
+            "v0 must point at its single in-place successor"
+        );
+        assert_eq!(
+            graph
+                .storage
+                .version_successor_index(color_v1.index() as usize),
+            Some(color_v2.index() as usize),
+            "v1 must point at its single in-place successor"
+        );
+        assert_eq!(
+            graph
+                .storage
+                .version_successor_index(color_v2.index() as usize),
+            None,
+            "the last version has no successor"
+        );
 
         graph.add_pass("ToneMap", |builder| {
             builder.read_texture(color_v2);
@@ -7537,6 +7916,11 @@ mod tests {
             (MockExec, ())
         });
 
+        assert!(
+            !graph.storage.in_place_hazard_scan.is_required(),
+            "a pure linear mutate relay is fully ordered by its existing RAW edges"
+        );
+
         graph.compile_topology();
 
         assert_eq!(graph.storage.execution_queue.len(), 3);
@@ -7547,6 +7931,434 @@ mod tests {
             .map(|&i| graph.storage.passes[i].name)
             .collect();
         assert_eq!(names, vec!["Writer", "Mutator", "Reader"]);
+    }
+
+    #[test]
+    fn fresh_surface_replace_keeps_physical_hazard_fast_path() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        let source = graph.add_pass("Producer", |builder| {
+            let output = builder.create_texture("Source", dummy_desc());
+            (MockExec, output)
+        });
+        graph.add_pass("Present", |builder| {
+            builder.read_texture(source);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            (MockExec, output)
+        });
+
+        assert!(
+            !graph.storage.in_place_hazard_scan.is_required(),
+            "replacing an unread, producer-free surface has no WAR/WAW boundary"
+        );
+
+        graph.compile_topology();
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["Producer", "Present"]);
+    }
+
+    #[test]
+    fn late_old_version_producer_enables_waw_hazard_scan() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let color_v0 = graph.register_texture("Color_v0", dummy_desc(), false);
+        let color_v1 = graph.add_pass("Replacer", |builder| {
+            let output = builder.replace_texture(color_v0, "Color_v1");
+            (MockExec, output)
+        });
+        assert!(
+            !graph.storage.in_place_hazard_scan.is_required(),
+            "an empty old version has no hazard before its producer is declared"
+        );
+        graph.add_pass("LateWriter", |builder| {
+            builder.write_texture(color_v0);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v1);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        assert!(graph.storage.in_place_hazard_scan.is_required());
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["LateWriter", "Replacer", "Final"]);
+    }
+
+    #[test]
+    fn in_place_mutation_waits_for_late_old_version_reader() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let color_v0 = graph.add_pass("Writer", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            (MockExec, output)
+        });
+        let color_v1 = graph.add_pass("Mutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            (MockExec, output)
+        });
+        graph.add_pass("OldReader", |builder| {
+            builder.read_texture(color_v0);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v1);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        assert!(graph.storage.in_place_hazard_scan.is_required());
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["Writer", "OldReader", "Mutator", "Final"]);
+
+        let mutator_dependencies: Vec<_> = graph
+            .storage
+            .pass_physical_dependencies(1)
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(mutator_dependencies, ["Writer", "OldReader"]);
+    }
+
+    #[test]
+    fn mutation_records_war_for_old_reader_declared_before_successor() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let color_v0 = graph.add_pass("Writer", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            (MockExec, output)
+        });
+        graph.add_pass("OldReader", |builder| {
+            builder.read_texture(color_v0);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        let color_v1 = graph.add_pass("Mutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            (MockExec, output)
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v1);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        assert!(
+            graph.storage.in_place_hazard_scan.is_required(),
+            "alias creation must notice old-version readers already declared by other passes"
+        );
+        graph.compile_topology();
+
+        let mutator_dependencies: Vec<_> = graph
+            .storage
+            .pass_physical_dependencies(2)
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(mutator_dependencies, ["Writer", "OldReader"]);
+    }
+
+    #[test]
+    fn dead_old_version_reader_is_not_rooted_by_physical_hazard() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let color_v0 = graph.add_pass("Writer", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            (MockExec, output)
+        });
+        let color_v1 = graph.add_pass("Mutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            (MockExec, output)
+        });
+        graph.add_pass("DeadOldReader", |builder| {
+            builder.read_texture(color_v0);
+            (MockExec, ())
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v1);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["Writer", "Mutator", "Final"]);
+        assert_eq!(
+            graph.storage.passes[2].reference_count, 0,
+            "a physical WAR edge must not turn a logically dead reader into a DPE root"
+        );
+    }
+
+    #[test]
+    fn replace_skips_dead_intermediate_and_waits_for_old_reader() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let color_v0 = graph.add_pass("Writer", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            (MockExec, output)
+        });
+        let color_v1 = graph.add_pass("DeadReplace", |builder| {
+            let output = builder.replace_texture(color_v0, "Color_v1");
+            (MockExec, output)
+        });
+        let color_v2 = graph.add_pass("LiveReplace", |builder| {
+            let output = builder.replace_texture(color_v1, "Color_v2");
+            (MockExec, output)
+        });
+        let gate = graph.add_pass("Gate", |builder| {
+            let output = builder.create_texture("GateValue", dummy_desc());
+            (MockExec, output)
+        });
+        graph.add_pass("OldReader", |builder| {
+            builder.read_texture(color_v0);
+            builder.read_texture(gate);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v2);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(
+            names,
+            ["Writer", "Gate", "OldReader", "LiveReplace", "Final"]
+        );
+        assert_eq!(
+            graph.storage.passes[1].reference_count, 0,
+            "a replaced version with no logical reader must remain dead"
+        );
+
+        let replacement_dependencies: Vec<_> = graph
+            .storage
+            .pass_physical_dependencies(2)
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(replacement_dependencies, ["OldReader", "Writer"]);
+    }
+
+    #[test]
+    fn in_place_ssa_rejects_multiple_successors() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let buffer_v0 = graph.add_pass("Writer", |builder| {
+            let output = builder.create_buffer(
+                "Buffer_v0",
+                BufferDesc::new(64, wgpu::BufferUsages::STORAGE),
+            );
+            (MockExec, output)
+        });
+        let _buffer_v1 = graph.add_pass("FirstMutator", |builder| {
+            let output = builder.mutate_buffer(buffer_v0, "Buffer_v1");
+            (MockExec, output)
+        });
+
+        assert_panics_with("RDG in-place SSA branch", || {
+            graph.add_pass("BranchMutator", |builder| {
+                let output = builder.mutate_buffer(buffer_v0, "Buffer_branch");
+                (MockExec, output)
+            });
+        });
+    }
+
+    #[test]
+    fn reader_of_old_and_new_in_place_versions_is_rejected_as_a_cycle() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let color_v0 = graph.add_pass("Writer", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            (MockExec, output)
+        });
+        let color_v1 = graph.add_pass("Mutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            (MockExec, output)
+        });
+        graph.add_pass("ImpossibleReader", |builder| {
+            builder.read_texture(color_v0);
+            builder.read_texture(color_v1);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        assert_panics_with("Render Graph Detected Circular Dependency", || {
+            graph.compile_topology();
+        });
+    }
+
+    #[test]
+    fn pure_forwarding_does_not_fold_source_with_version_successor() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        let source = graph.add_pass("Producer", |builder| {
+            let output = builder.create_texture("Source", dummy_desc());
+            (MockExec, output)
+        });
+        graph.add_pass("Replacer", |builder| {
+            let output = builder.replace_texture(source, "Source_v1");
+            builder.mark_side_effect();
+            (MockExec, output)
+        });
+        graph.add_pass("Present", |builder| {
+            builder.read_texture(source);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["Producer", "Present", "Replacer"]);
+        assert!(
+            graph.storage.resources[source.index() as usize]
+                .alias_of
+                .is_none(),
+            "folding must not split an in-place version chain across physical roots"
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn pure_forwarding_folds_full_replacement_source() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let prior_target = graph.register_texture("PriorTarget", dummy_desc(), false);
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        let debug_output = graph.add_pass("DebugView", |builder| {
+            let output = builder.replace_texture(prior_target, "DebugView_Output");
+            (MockExec, output)
+        });
+        graph.add_pass("Present", |builder| {
+            builder.read_texture(debug_output);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["DebugView"]);
+        assert_eq!(graph.diagnostics().folded_passes(), 1);
+        assert_eq!(
+            graph.resolve_alias_root(debug_output.index() as usize),
+            surface.index() as usize,
+            "a full replacement can render directly into the final surface"
+        );
+    }
+
+    #[test]
+    fn pure_forwarding_does_not_fold_load_preserving_version() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        let color_v0 = graph.add_pass("Producer", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            (MockExec, output)
+        });
+        let color_v1 = graph.add_pass("LoadPreservingMutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            (MockExec, output)
+        });
+        graph.add_pass("Present", |builder| {
+            builder.read_texture(color_v1);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["Producer", "LoadPreservingMutator", "Present"]);
+        assert_eq!(
+            graph.storage.resources[color_v1.index() as usize].alias_of,
+            Some(color_v0.erase()),
+            "a load-preserving version must remain on its predecessor's physical root"
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
     }
 
     #[test]

@@ -1128,6 +1128,53 @@ fn bench_asset_texture_dpe_live_ratio(c: &mut Criterion) {
     group.finish();
 }
 
+/// Stresses the realistic sparse-hazard shape: a high-cardinality texture
+/// graph plus one old-version reader registered after its in-place writer.
+/// This keeps the correctness path visible in CPU compile benchmarks without
+/// turning every unrelated asset chain into a version hazard.
+fn bench_asset_texture_sparse_version_hazard(c: &mut Criterion) {
+    const TEXTURE_COUNT: usize = 10_000;
+
+    let mut group = c.benchmark_group("AssetTexture_SparseVersionHazard_10k");
+    configure_high_cardinality_group(&mut group);
+    group.throughput(Throughput::Elements(TEXTURE_COUNT as u64));
+
+    group.bench_function("cold_mip", |b| {
+        let mut storage = GraphStorage::new();
+        let mut arena = FrameArena::new();
+
+        b.iter(|| {
+            arena.reset();
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            build_asset_texture_topology(&mut graph, TEXTURE_COUNT, AssetTextureTopology::ColdMip);
+
+            let color_v0 = graph.add_pass("HazardWriter", |builder| {
+                let output = builder.create_texture("HazardColor_v0", bench_desc());
+                (MockNode { tag: 1 }, output)
+            });
+            let color_v1 = graph.add_pass("HazardMutator", |builder| {
+                let output = builder.mutate_texture(color_v0, "HazardColor_v1");
+                (MockNode { tag: 2 }, output)
+            });
+            graph.add_pass("HazardOldReader", |builder| {
+                builder.read_texture(color_v0);
+                builder.mark_side_effect();
+                (MockNode { tag: 3 }, ())
+            });
+            graph.add_pass("HazardFinal", |builder| {
+                builder.read_texture(color_v1);
+                builder.mark_side_effect();
+                (MockNode { tag: 4 }, ())
+            });
+
+            graph.compile_topology();
+            black_box(&graph);
+        });
+    });
+
+    group.finish();
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Register all benchmark groups
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1150,5 +1197,6 @@ criterion_group!(
     bench_asset_texture_legacy_proxy_upload,
     bench_asset_texture_cold_mip,
     bench_asset_texture_dpe_live_ratio,
+    bench_asset_texture_sparse_version_hazard,
 );
 criterion_main!(benches);
