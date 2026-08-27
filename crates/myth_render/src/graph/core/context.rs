@@ -2155,11 +2155,13 @@ mod tests {
         resolve_buffer_resource, resolve_texture_resource, with_buffer_binding_identity,
     };
     use crate::core::binding::BindGroupKey;
-    use crate::core::gpu::{AssetTextureMaterialization, AssetTextureSnapshot};
+    use crate::core::gpu::{AssetTextureMaterialization, AssetTextureSnapshot, Tracked};
     use crate::graph::core::{
-        FrameArena, GraphStorage, HistoryRegistry, PersistentBufferRegistry, RenderGraph,
-        SubViewKey, TransientPool,
+        BufferDesc, FrameArena, GraphStorage, HistoryRegistry, PersistentBufferRegistry,
+        RenderGraph, SubViewKey, TextureDesc, TransientPool,
     };
+    use crate::settings::{RendererInitConfig, RendererSettings};
+    use crate::test_support::SharedTestContext as WgpuContext;
 
     fn unavailable_asset_snapshot() -> AssetTextureSnapshot {
         AssetTextureSnapshot {
@@ -2196,6 +2198,92 @@ mod tests {
         assert_ne!(small, large);
         assert_ne!(small, shifted);
         assert_ne!(small, whole);
+    }
+
+    #[test]
+    fn eager_external_imports_resolve_graph_lifetime_owners() {
+        let Ok(context) = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            4,
+            4,
+            None,
+        )) else {
+            return;
+        };
+        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Eager External Lifetime Texture"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = Tracked::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let buffer = Tracked::new(context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Eager External Lifetime Buffer"),
+            size: 256,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        }));
+        let expected_view_id = view.id();
+        let expected_buffer_id = buffer.id();
+
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut pool = TransientPool::new();
+        {
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let texture_id = graph.import_external_texture(
+                "Eager_External_Texture",
+                TextureDesc::new_2d(
+                    4,
+                    4,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureUsages::TEXTURE_BINDING,
+                ),
+                &view,
+            );
+            let buffer_id = graph.import_external_buffer(
+                "Eager_External_Buffer",
+                BufferDesc::new(256, wgpu::BufferUsages::STORAGE),
+                &buffer,
+            );
+
+            let histories = HistoryRegistry::new();
+            let persistent_buffers = PersistentBufferRegistry::new();
+            let persistent_buffer_tokens = rustc_hash::FxHashMap::default();
+            let persistent_buffer_resolver =
+                PersistentBufferResolver::new(&persistent_buffers, &persistent_buffer_tokens);
+            let views = ViewResolver {
+                resource_attempt: graph.storage.resource_attempt(),
+                resources: &graph.storage.resources,
+                pool: &mut pool,
+                persistent_resources: &histories,
+                persistent_buffers: persistent_buffer_resolver,
+                asset_textures: graph.storage.asset_texture_imports.resolver(),
+                scene_buffers: graph.storage.scene_buffer_imports.resolver(),
+            };
+
+            assert_eq!(
+                views
+                    .try_get_tracked_texture_view(texture_id)
+                    .expect("eager external texture must resolve")
+                    .id(),
+                expected_view_id
+            );
+            assert_eq!(views.get_tracked_buffer(buffer_id).id(), expected_buffer_id);
+            graph.finish();
+        }
+
+        assert_eq!(view.id(), expected_view_id);
+        assert_eq!(buffer.id(), expected_buffer_id);
     }
 
     #[test]

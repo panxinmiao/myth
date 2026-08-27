@@ -20,7 +20,7 @@ pub struct PassBuilder<'graph, 'a> {
     pub(crate) pass_index: usize,
 }
 
-impl PassBuilder<'_, '_> {
+impl<'a> PassBuilder<'_, 'a> {
     pub fn create_texture(&mut self, name: &'static str, desc: TextureDesc) -> TextureNodeId {
         let id = self.graph.register_texture(name, desc, false);
         self.graph.storage.passes[self.pass_index]
@@ -41,7 +41,7 @@ impl PassBuilder<'_, '_> {
         &mut self,
         name: &'static str,
         desc: TextureDesc,
-        view: &Tracked<wgpu::TextureView>,
+        view: &'a Tracked<wgpu::TextureView>,
     ) -> TextureNodeId {
         let id = self.graph.import_external_texture(name, desc, view);
         self.read(id)
@@ -51,7 +51,7 @@ impl PassBuilder<'_, '_> {
         &mut self,
         name: &'static str,
         desc: TextureDesc,
-        view: &Tracked<wgpu::TextureView>,
+        view: &'a Tracked<wgpu::TextureView>,
     ) -> TextureNodeId {
         let id = self.graph.import_external_texture(name, desc, view);
         self.write(id)
@@ -61,7 +61,7 @@ impl PassBuilder<'_, '_> {
         &mut self,
         name: &'static str,
         desc: BufferDesc,
-        buffer: &Tracked<wgpu::Buffer>,
+        buffer: &'a Tracked<wgpu::Buffer>,
     ) -> BufferNodeId {
         let id = self.graph.import_external_buffer(name, desc, buffer);
         self.read(id)
@@ -71,7 +71,7 @@ impl PassBuilder<'_, '_> {
         &mut self,
         name: &'static str,
         desc: BufferDesc,
-        buffer: &Tracked<wgpu::Buffer>,
+        buffer: &'a Tracked<wgpu::Buffer>,
     ) -> BufferNodeId {
         let id = self.graph.import_external_buffer(name, desc, buffer);
         self.write(id)

@@ -330,6 +330,14 @@ pub enum ResourceClass {
     Buffer,
 }
 
+// External-resource ownership decision:
+// Keep eager and late external backings non-owning while the built-in frame
+// path has only a few imports and the pointer representation remains the
+// measured minimum-overhead option. A GraphStorage-owned, typed dense-ID
+// owner store has been evaluated but is deliberately deferred. Reconsider it
+// if external-import cardinality grows, this explicit lifetime boundary causes
+// maintenance defects, or an import/resolve/drop benchmark demonstrates that
+// handle ownership and indexed resolution fit the frame CPU budget.
 #[derive(Debug, Clone, Copy)]
 pub enum TextureBacking {
     Transient,
@@ -411,7 +419,17 @@ impl ResourceKind {
     }
 
     #[inline]
-    pub fn bind_external_texture(&mut self, external_view: &Tracked<wgpu::TextureView>) {
+    /// Attaches a non-owning physical view to a late external placeholder.
+    ///
+    /// # Safety
+    ///
+    /// `external_view` must remain alive until every graph resolver that can
+    /// observe this backing has been dropped. The owning graph is responsible
+    /// for making that lifetime boundary explicit.
+    pub(crate) unsafe fn bind_external_texture(
+        &mut self,
+        external_view: &Tracked<wgpu::TextureView>,
+    ) {
         match self {
             Self::Texture { backing, .. } => {
                 assert!(

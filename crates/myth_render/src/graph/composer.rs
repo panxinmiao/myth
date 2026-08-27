@@ -3576,12 +3576,22 @@ impl<'a> FrameComposer<'a> {
                 unreachable!("render-target presence was checked before graph construction");
             }
 
-            graph.bind_late_external_texture(surface_out, &surface_view_tracked);
+            // SAFETY: both physical views were declared before `graph`, so
+            // every early return drops the graph first; the success path also
+            // drops it explicitly before either view below.
+            unsafe {
+                graph.bind_late_external_texture(surface_out, &surface_view_tracked);
+            }
             if let Some(capture_out) = frame_capture_out {
-                graph.bind_late_external_texture(
-                    capture_out,
-                    frame_capture_view_tracked.as_ref().unwrap(),
-                );
+                // SAFETY: the capture view was declared before `graph`, so
+                // every early return drops the graph first; the success path
+                // also drops it explicitly below.
+                unsafe {
+                    graph.bind_late_external_texture(
+                        capture_out,
+                        frame_capture_view_tracked.as_ref().unwrap(),
+                    );
+                }
             }
             graph.materialize_transient_resources(
                 self.ctx.transient_pool,

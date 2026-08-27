@@ -2876,11 +2876,29 @@ impl<'a> RenderGraph<'a> {
         self.storage.resources[index].buffer_desc()
     }
 
+    /// Imports a texture view that remains alive for the complete graph attempt.
+    ///
+    /// The graph stores a non-owning pointer so the reference is deliberately
+    /// tied to the frame lifetime. A temporary view cannot be imported and
+    /// dropped before prepare or execute resolves the resource.
+    ///
+    /// ```compile_fail
+    /// use myth_render::core::gpu::Tracked;
+    /// use myth_render::graph::core::{RenderGraph, TextureDesc};
+    ///
+    /// fn import_short_lived<'frame>(
+    ///     graph: &mut RenderGraph<'frame>,
+    ///     desc: TextureDesc,
+    ///     view: Tracked<wgpu::TextureView>,
+    /// ) {
+    ///     graph.import_external_texture("Temporary", desc, &view);
+    /// }
+    /// ```
     pub fn import_external_texture(
         &mut self,
         name: &'static str,
         desc: TextureDesc,
-        view: &Tracked<wgpu::TextureView>,
+        view: &'a Tracked<wgpu::TextureView>,
     ) -> TextureNodeId {
         ResourceNodeId::from_erased(self.register_resource(
             name,
@@ -2894,16 +2912,30 @@ impl<'a> RenderGraph<'a> {
         &mut self,
         name: &'static str,
         desc: TextureDesc,
-        view: &Tracked<wgpu::TextureView>,
+        view: &'a Tracked<wgpu::TextureView>,
     ) -> TextureNodeId {
         self.import_external_texture(name, desc, view)
     }
 
+    /// Imports a buffer that remains alive for the complete graph attempt.
+    ///
+    /// ```compile_fail
+    /// use myth_render::core::gpu::Tracked;
+    /// use myth_render::graph::core::{BufferDesc, RenderGraph};
+    ///
+    /// fn import_short_lived<'frame>(
+    ///     graph: &mut RenderGraph<'frame>,
+    ///     desc: BufferDesc,
+    ///     buffer: Tracked<wgpu::Buffer>,
+    /// ) {
+    ///     graph.import_external_buffer("Temporary", desc, &buffer);
+    /// }
+    /// ```
     pub fn import_external_buffer(
         &mut self,
         name: &'static str,
         desc: BufferDesc,
-        buffer: &Tracked<wgpu::Buffer>,
+        buffer: &'a Tracked<wgpu::Buffer>,
     ) -> BufferNodeId {
         ResourceNodeId::from_erased(self.register_resource(
             name,
@@ -3674,8 +3706,13 @@ impl<'a> RenderGraph<'a> {
         ))
     }
 
-    /// Attaches the physical view for one compiled external placeholder.
-    pub(crate) fn bind_late_external_texture(
+    /// Attaches a frame-local physical view to a compiled placeholder.
+    ///
+    /// # Safety
+    ///
+    /// `view` must outlive this `RenderGraph` and every prepare/execute context
+    /// derived from it. Callers must drop the graph before dropping the view.
+    pub(crate) unsafe fn bind_late_external_texture(
         &mut self,
         id: TextureNodeId,
         view: &Tracked<wgpu::TextureView>,
@@ -3694,7 +3731,8 @@ impl<'a> RenderGraph<'a> {
             "late external texture '{}' is not an external output root",
             resource.name
         );
-        resource.kind.bind_external_texture(view);
+        // SAFETY: upheld by the caller of this unsafe late-binding boundary.
+        unsafe { resource.kind.bind_external_texture(view) };
     }
 
     /// Retain the finalized persistent Group 0 bind group for this attempt.
@@ -5394,7 +5432,8 @@ mod tests {
                     .is_none()
             );
 
-            graph.bind_late_external_texture(output, &view);
+            // SAFETY: `view` is declared outside this graph scope and outlives it.
+            unsafe { graph.bind_late_external_texture(output, &view) };
             assert_eq!(
                 graph.storage.resources[output.index() as usize].external_texture_ptr(),
                 Some(std::ptr::from_ref(&view))
