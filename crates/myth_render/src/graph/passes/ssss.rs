@@ -77,7 +77,7 @@ pub struct SsssFeature {
 struct SsssSharedResources {
     bind_group_layout: OnceLock<Tracked<wgpu::BindGroupLayout>>,
     profiles_buffer: OnceLock<Tracked<wgpu::Buffer>>,
-    last_uploaded_registry_version: AtomicU64,
+    last_submitted_registry_version: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +107,7 @@ impl SsssFeature {
             shared: SsssSharedResources {
                 bind_group_layout: OnceLock::new(),
                 profiles_buffer: OnceLock::new(),
-                last_uploaded_registry_version: AtomicU64::new(u64::MAX),
+                last_submitted_registry_version: AtomicU64::new(u64::MAX),
             },
             horizontal: SsssPipelineResources::default(),
             vertical: SsssPipelineResources::default(),
@@ -213,6 +213,15 @@ impl SsssFeature {
 }
 
 impl SsssSharedResources {
+    fn profiles_need_upload(&self, registry_version: u64) -> bool {
+        self.last_submitted_registry_version.load(Ordering::Acquire) != registry_version
+    }
+
+    fn mark_profiles_submitted(&self, registry_version: u64) {
+        self.last_submitted_registry_version
+            .store(registry_version, Ordering::Release);
+    }
+
     /// Ensure the shared cross-frame resources exist and that dynamic profile
     /// contents match the snapshot observed by this live graph.
     fn ensure_resources(&self, ctx: &PrepareContext<'_>, snapshot: SsssSnapshot<'_>) {
@@ -228,15 +237,12 @@ impl SsssSharedResources {
             }))
         });
 
-        if self.last_uploaded_registry_version.load(Ordering::Acquire) != snapshot.registry_version
-        {
+        if self.profiles_need_upload(snapshot.registry_version) {
             ctx.queue_writes.write_buffer(
                 profiles_buffer,
                 0,
                 bytemuck::cast_slice(snapshot.profiles),
             );
-            self.last_uploaded_registry_version
-                .store(snapshot.registry_version, Ordering::Release);
         }
     }
 
@@ -446,6 +452,11 @@ impl<'a> PassNode<'a> for SsssHorizontalNode<'a> {
         rpass.set_bind_group(0, bind_group, &[]);
         rpass.draw(0..3, 0..1);
     }
+
+    fn after_submit(&mut self) {
+        self.shared
+            .mark_profiles_submitted(self.snapshot.registry_version);
+    }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -521,5 +532,44 @@ impl<'a> PassNode<'a> for SsssVerticalNode<'a> {
         );
         rpass.set_bind_group(0, bind_group, &[]);
         rpass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SsssSharedResources;
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+
+    fn shared() -> SsssSharedResources {
+        SsssSharedResources {
+            bind_group_layout: OnceLock::new(),
+            profiles_buffer: OnceLock::new(),
+            last_submitted_registry_version: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    #[test]
+    fn profile_version_advances_only_at_submission() {
+        let shared = shared();
+        assert!(shared.profiles_need_upload(1));
+
+        // An aborted prepare does not acknowledge the staged profile bytes.
+        assert!(shared.profiles_need_upload(1));
+
+        shared.mark_profiles_submitted(1);
+        assert!(!shared.profiles_need_upload(1));
+        assert!(shared.profiles_need_upload(2));
+    }
+
+    #[test]
+    fn newer_retry_publishes_only_its_own_version() {
+        let shared = shared();
+        assert!(shared.profiles_need_upload(4));
+        assert!(shared.profiles_need_upload(5));
+
+        shared.mark_profiles_submitted(5);
+        assert!(!shared.profiles_need_upload(5));
+        assert!(shared.profiles_need_upload(4));
     }
 }

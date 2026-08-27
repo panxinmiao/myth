@@ -901,7 +901,9 @@ mod tests {
         PersistentBufferGraphMaterializationFailure, PersistentBufferWriteCoverage,
         SubmittedGraphReceipt,
     };
-    use crate::graph::core::{ExecuteContext, FrameArena, GraphStorage, PassNode, RenderGraph};
+    use crate::graph::core::{
+        ExecuteContext, FrameArena, GraphStorage, PassNode, RdgQueueWrites, RenderGraph,
+    };
     use crate::settings::{RendererInitConfig, RendererSettings};
     use wgpu::util::DeviceExt;
 
@@ -1657,6 +1659,131 @@ mod tests {
     }
 
     #[test]
+    fn rejected_submission_discards_queue_writes_and_skips_after_submit_hooks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SubmitProbe<'a>(&'a AtomicUsize);
+
+        impl PassNode<'_> for SubmitProbe<'_> {
+            fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+
+            fn after_submit(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        const SENTINEL: [u8; 16] = [0x29; 16];
+        const REJECTED: [u8; 16] = [0xC9; 16];
+        let gpu = gpu();
+        let target = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rejected RDG queue-write target"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&target, 0, &SENTINEL);
+        gpu.queue.submit([]);
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("rejected queue-write sentinel flush failed");
+
+        let hooks = AtomicUsize::new(0);
+        let mut registry = PersistentBufferRegistry::new();
+        let id = registry.create_buffer();
+        let plan = registry
+            .plan_buffer(
+                id,
+                1,
+                1,
+                spec(
+                    256,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    91,
+                    16,
+                ),
+            )
+            .unwrap();
+        let commit = plan
+            .commit
+            .expect("new persistent buffer needs publication");
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        {
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            let persistent = graph.import_persistent_buffer("Rejected_Persistent", plan);
+            graph.add_pass("Unencoded_Persistent_Writer", |builder| {
+                builder.write_buffer(persistent);
+                (MockPass, ())
+            });
+            graph.add_pass("Rejected_Submit_Probe", |builder| {
+                builder.read_buffer(persistent);
+                builder.mark_side_effect();
+                (SubmitProbe(&hooks), ())
+            });
+            graph.register_persistent_buffer_commit_group(&[(commit, persistent)]);
+            graph.compile_topology();
+            graph
+                .materialize_live_persistent_buffers(&mut registry, &gpu.device)
+                .unwrap();
+            let encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rejected RDG queue-write graph encoder"),
+                });
+            graph.storage.queue_write_batch.begin(&gpu.device, encoder);
+            RdgQueueWrites::new(&graph.storage.queue_write_batch)
+                .write_buffer(&target, 0, &REJECTED);
+            let encoder = graph.storage.queue_write_batch.take_unified_encoder();
+            assert!(matches!(
+                graph.submit_command_buffer(&gpu.queue, encoder.finish()),
+                Err(PersistentBufferCommitFailure::LiveGroupNotEncoded)
+            ));
+            assert_eq!(hooks.load(Ordering::Relaxed), 0);
+
+            let mut retry_encoder =
+                gpu.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rejected RDG queue-write retry encoder"),
+                    });
+            retry_encoder.clear_buffer(&target, 0, None);
+            assert!(matches!(
+                graph.submit_command_buffer(&gpu.queue, retry_encoder.finish()),
+                Err(PersistentBufferCommitFailure::InvalidSubmissionReceipt)
+            ));
+            assert_eq!(hooks.load(Ordering::Relaxed), 0);
+        }
+
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rejected RDG queue-write readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rejected RDG queue-write readback encoder"),
+            });
+        encoder.copy_buffer_to_buffer(&target, 0, &readback, 0, 16);
+        gpu.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            tx.send(result).ok();
+        });
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("rejected RDG queue-write readback poll failed");
+        rx.recv()
+            .expect("rejected RDG queue-write map callback dropped")
+            .expect("rejected RDG queue-write map failed");
+        let mapped = slice.get_mapped_range();
+        assert_eq!(&mapped[..16], &SENTINEL);
+        drop(mapped);
+        readback.unmap();
+    }
+
+    #[test]
     fn live_graph_materializes_resolves_and_publishes_exact_buffer() {
         let gpu = gpu();
         let mut registry = PersistentBufferRegistry::new();
@@ -1723,17 +1850,6 @@ mod tests {
             graph.storage.persistent_buffer_materializations[&id].recreated,
             "an idempotent second barrier must preserve the first create-and-swap fact"
         );
-
-        let rejected_encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("unencoded persistent Buffer submit"),
-            });
-        assert!(matches!(
-            graph.submit_command_buffer(&gpu.queue, rejected_encoder.finish()),
-            Err(PersistentBufferCommitFailure::LiveGroupNotEncoded)
-        ));
-        assert!(!registry.is_published(plan.buffer));
 
         let sentinel = 0x7A11_C0DE_u32;
         let staging = gpu

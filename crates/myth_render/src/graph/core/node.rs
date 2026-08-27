@@ -71,6 +71,8 @@ pub trait PassNode<'a>: Send + Sync {
     /// acquisition, preparation, or command encoding does not reach
     /// submission. The callback observes queue submission, not GPU completion;
     /// wgpu retains submitted resources for as long as the device needs them.
+    /// Implementations must be infallible: the Queue has already accepted the
+    /// frame and other pass-local CPU mirrors still need this same boundary.
     fn after_submit(&mut self) {}
 }
 

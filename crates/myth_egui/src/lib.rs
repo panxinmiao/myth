@@ -22,11 +22,12 @@ use winit::{event::WindowEvent, window::Window};
 pub use egui;
 pub use renderer::{Renderer, RendererOptions, ScreenDescriptor};
 
-/// Texture commands waiting for the next UI pass that reaches RDG prepare.
+/// Texture commands waiting for the next UI pass that reaches Queue submission.
 ///
-/// Surface acquisition can skip a frame before pass preparation. Keep commands
-/// from those frames so a later partial update never overtakes the full texture
-/// allocation it depends on.
+/// Surface acquisition can skip a frame before pass preparation, and a prepared
+/// graph can still fail before submission. Keep commands from both cases so a
+/// later partial update never overtakes the full texture allocation it depends
+/// on.
 #[derive(Default)]
 struct PendingTexturesDelta(egui::TexturesDelta);
 
@@ -39,7 +40,7 @@ impl PendingTexturesDelta {
         self.0.free.push(id);
     }
 
-    fn clear_prepared_sets(&mut self) {
+    fn clear_submitted_sets(&mut self) {
         self.0.set.clear();
     }
 
@@ -406,11 +407,6 @@ impl<'a> PassNode<'a> for UiPassNode<'a> {
             &self.pass.clipped_primitives,
             &self.pass.screen_descriptor,
         );
-
-        // A prepared frame can still fail before queue submission. Acknowledge
-        // texture uploads now, but retain frees until `after_submit` proves that
-        // this frame's last texture uses were accepted by the queue.
-        self.pass.textures_delta.clear_prepared_sets();
     }
 
     fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
@@ -442,6 +438,8 @@ impl<'a> PassNode<'a> for UiPassNode<'a> {
     }
 
     fn after_submit(&mut self) {
+        self.pass.renderer.commit_submitted_rdg_updates();
+        self.pass.textures_delta.clear_submitted_sets();
         self.pass.retire_submitted_texture_frees();
     }
 }
@@ -496,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn texture_deltas_survive_a_frame_that_skips_prepare() {
+    fn texture_deltas_survive_frames_without_submission() {
         let texture_id = egui::TextureId::Managed(0);
         let options = egui::TextureOptions::LINEAR;
         let full = egui::epaint::ImageDelta::full(
@@ -529,7 +527,8 @@ mod tests {
         assert_eq!(updates[1].0, texture_id);
         assert_eq!(updates[1].1.pos, Some([1, 1]));
 
-        pending.clear_prepared_sets();
+        // Only the successful submission boundary acknowledges both uploads.
+        pending.clear_submitted_sets();
         assert!(pending.0.set.is_empty());
     }
 
@@ -543,12 +542,10 @@ mod tests {
             set: Vec::new(),
             free: vec![first],
         });
-        pending.clear_prepared_sets();
 
         // Simulate a failure after prepare but before queue submission. The
         // explicit-free path then queues more work without retiring the first.
         pending.queue_free(second);
-        pending.clear_prepared_sets();
         assert_eq!(pending.0.free, [first, second]);
 
         let retired = pending.drain_submitted_frees().collect::<Vec<_>>();

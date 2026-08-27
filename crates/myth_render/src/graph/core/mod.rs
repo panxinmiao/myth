@@ -14,6 +14,7 @@ pub mod graph;
 pub mod node;
 pub mod persistent;
 mod persistent_buffer;
+mod queue_write;
 mod scene_buffer;
 pub(crate) mod scene_submission;
 pub mod template_pass;
@@ -29,7 +30,7 @@ pub(crate) use context::SceneDrawPrepareContext;
 pub use context::{
     BindGroupBuilder, BindableResource, ClusteredScreenBindings, ExecuteContext, ExtractContext,
     GraphBinding, PrepareContext, RawBufferBinding, RawSamplerBinding, RawTextureViewBinding,
-    RdgQueueWrites, ViewResolver, build_screen_bind_group,
+    ViewResolver, build_screen_bind_group,
 };
 #[cfg(feature = "rdg_bench_support")]
 pub use diagnostics::RdgDetailPhase;
@@ -69,6 +70,7 @@ pub(crate) use persistent_buffer::{
     PersistentBufferMaterializationFailure, PersistentBufferPlan, PersistentBufferRef,
     PersistentBufferRegistry, PersistentBufferResolver, PersistentBufferSpec,
 };
+pub use queue_write::RdgQueueWrites;
 pub use scene_buffer::SceneBufferImportId;
 pub(crate) use scene_buffer::{
     SceneBufferMaterializationFailure, SceneBufferResolver, SceneBufferSources,

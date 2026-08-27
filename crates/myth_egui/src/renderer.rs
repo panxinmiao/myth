@@ -122,6 +122,22 @@ struct UniformBuffer {
     predictable_texture_filtering: u32,
 }
 
+fn pending_uniform_update(
+    submitted: UniformBuffer,
+    candidate: UniformBuffer,
+) -> Option<UniformBuffer> {
+    (candidate != submitted).then_some(candidate)
+}
+
+fn commit_pending_uniform_update(
+    submitted: &mut UniformBuffer,
+    pending: &mut Option<UniformBuffer>,
+) {
+    if let Some(content) = pending.take() {
+        *submitted = content;
+    }
+}
+
 struct SlicedBuffer {
     buffer: wgpu::Buffer,
     slices: Vec<Range<usize>>,
@@ -165,6 +181,7 @@ pub struct Renderer {
     vertex_buffer: SlicedBuffer,
     uniform_buffer: wgpu::Buffer,
     previous_uniform_buffer_content: UniformBuffer,
+    pending_rdg_uniform_buffer_content: Option<UniformBuffer>,
     uniform_bind_group: wgpu::BindGroup,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     placeholder_bind_group: wgpu::BindGroup,
@@ -387,6 +404,7 @@ impl Renderer {
             },
             uniform_buffer,
             previous_uniform_buffer_content: UniformBuffer::zeroed(),
+            pending_rdg_uniform_buffer_content: None,
             uniform_bind_group,
             texture_bind_group_layout,
             placeholder_bind_group,
@@ -717,7 +735,11 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
-        self.update_buffers_with(device, queue, paint_jobs, screen_descriptor);
+        let staged = self.update_buffers_with(device, queue, paint_jobs, screen_descriptor);
+        if let Some(content) = staged {
+            self.previous_uniform_buffer_content = content;
+        }
+        self.pending_rdg_uniform_buffer_content = None;
     }
 
     pub(crate) fn update_buffers_rdg(
@@ -727,7 +749,8 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
-        self.update_buffers_with(device, queue_writes, paint_jobs, screen_descriptor);
+        self.pending_rdg_uniform_buffer_content =
+            self.update_buffers_with(device, queue_writes, paint_jobs, screen_descriptor);
     }
 
     fn update_buffers_with<Q: QueueWriteCapability + ?Sized>(
@@ -736,19 +759,20 @@ impl Renderer {
         queue_writes: &Q,
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
-    ) {
+    ) -> Option<UniformBuffer> {
         let uniform_buffer_content = UniformBuffer {
             screen_size_in_points: screen_descriptor.screen_size_in_points(),
             dithering: u32::from(self.options.dithering),
             predictable_texture_filtering: u32::from(self.options.predictable_texture_filtering),
         };
-        if uniform_buffer_content != self.previous_uniform_buffer_content {
+        let staged_uniform =
+            pending_uniform_update(self.previous_uniform_buffer_content, uniform_buffer_content);
+        if staged_uniform.is_some() {
             queue_writes.write_buffer(
                 &self.uniform_buffer,
                 0,
                 bytemuck::cast_slice(&[uniform_buffer_content]),
             );
-            self.previous_uniform_buffer_content = uniform_buffer_content;
         }
 
         let (vertex_count, index_count) =
@@ -833,6 +857,15 @@ impl Renderer {
                 );
             };
         }
+
+        staged_uniform
+    }
+
+    pub(crate) fn commit_submitted_rdg_updates(&mut self) {
+        commit_pending_uniform_update(
+            &mut self.previous_uniform_buffer_content,
+            &mut self.pending_rdg_uniform_buffer_content,
+        );
     }
 }
 
@@ -907,5 +940,52 @@ impl ScissorRect {
             width: clip_max_x - clip_min_x,
             height: clip_max_y - clip_min_y,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UniformBuffer, commit_pending_uniform_update, pending_uniform_update};
+    use bytemuck::Zeroable;
+
+    #[test]
+    fn rdg_uniform_gate_advances_only_after_submission() {
+        let mut submitted = UniformBuffer::zeroed();
+        let updated = UniformBuffer {
+            screen_size_in_points: [1280.0, 720.0],
+            dithering: 1,
+            predictable_texture_filtering: 1,
+        };
+
+        let aborted = pending_uniform_update(submitted, updated);
+        assert_eq!(aborted, Some(updated));
+        assert_eq!(submitted, UniformBuffer::zeroed());
+
+        let mut retried = pending_uniform_update(submitted, updated);
+        assert_eq!(retried, Some(updated));
+        commit_pending_uniform_update(&mut submitted, &mut retried);
+        assert_eq!(submitted, updated);
+        assert!(retried.is_none());
+        assert_eq!(pending_uniform_update(submitted, updated), None);
+    }
+
+    #[test]
+    fn newer_retry_cannot_publish_an_aborted_uniform() {
+        let mut submitted = UniformBuffer::zeroed();
+        let aborted = UniformBuffer {
+            screen_size_in_points: [640.0, 480.0],
+            dithering: 0,
+            predictable_texture_filtering: 1,
+        };
+        let newer = UniformBuffer {
+            screen_size_in_points: [1920.0, 1080.0],
+            dithering: 1,
+            predictable_texture_filtering: 0,
+        };
+
+        let _aborted_pending = pending_uniform_update(submitted, aborted);
+        let mut retried = pending_uniform_update(submitted, newer);
+        commit_pending_uniform_update(&mut submitted, &mut retried);
+        assert_eq!(submitted, newer);
     }
 }

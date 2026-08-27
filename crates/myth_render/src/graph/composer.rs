@@ -3860,6 +3860,15 @@ impl<'a> FrameComposer<'a> {
                 let finalized_global_state_key = graph.finalized_global_state_key();
                 #[cfg(feature = "3dgs")]
                 let frame_owner_attempt = graph.storage.resource_attempt();
+                let unified_encoder = self.ctx.wgpu_ctx.device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("Unified Encoder"),
+                    },
+                );
+                graph
+                    .storage
+                    .queue_write_batch
+                    .begin(&self.ctx.wgpu_ctx.device, unified_encoder);
                 let mut prepare_ctx = PrepareContext {
                     views: ViewResolver {
                         resource_attempt: graph.storage.resource_attempt(),
@@ -3874,7 +3883,7 @@ impl<'a> FrameComposer<'a> {
                         scene_buffers: graph.storage.scene_buffer_imports.resolver(),
                     },
                     device: &self.ctx.wgpu_ctx.device,
-                    queue_writes: RdgQueueWrites::new(&self.ctx.wgpu_ctx.queue),
+                    queue_writes: RdgQueueWrites::new(&graph.storage.queue_write_batch),
                     pipeline_cache: self.ctx.pipeline_cache,
                     shader_manager: self.ctx.shader_manager,
                     assets: self.ctx.assets,
@@ -4000,13 +4009,10 @@ impl<'a> FrameComposer<'a> {
 
             // ─── 3d. Execute ───────────────────────────────────────────────
 
-            let mut encoder =
-                self.ctx
-                    .wgpu_ctx
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("Unified Encoder"),
-                    });
+            // Queue-write copies were recorded first during prepare. Taking
+            // the encoder finishes/unmaps their staging belt before execute
+            // appends graph commands to the same command buffer.
+            let mut encoder = graph.storage.queue_write_batch.take_unified_encoder();
             #[cfg(feature = "rdg_bench_support")]
             let mut gpu_timing_sample = self.ctx.rdg_gpu_timings.begin_sample(
                 self.ctx.frame_time.frame_count,
@@ -4211,7 +4217,6 @@ impl<'a> FrameComposer<'a> {
             self.ctx
                 .environment_cache
                 .observe_publications(&cache_publications);
-            graph.run_after_submit_hooks();
 
             // `ResourceKind::External` stores a raw pointer to this view.
             // Make the unsafe lifetime contract explicit instead of relying on

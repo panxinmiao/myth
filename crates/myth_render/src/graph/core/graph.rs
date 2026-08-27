@@ -55,6 +55,7 @@ use super::persistent_buffer::{
     PersistentBufferMaterializationPreflight, PersistentBufferPlan, PersistentBufferRef,
     PersistentBufferRegistry,
 };
+use super::queue_write::RdgQueueWriteBatch;
 use super::scene_buffer::{
     SceneBufferImportStore, SceneBufferMaterializationFailure, SceneBufferRecipe,
     SceneBufferSources,
@@ -881,6 +882,14 @@ pub struct GraphStorage {
     /// Atomic post-submit publication groups. Registration adds no dependency
     /// and therefore never roots an otherwise dead patch branch.
     pub(crate) persistent_buffer_commit_groups: Vec<PersistentBufferCommitGroup>,
+    /// One-shot guard shared by graphs with and without persistent buffers.
+    /// Passing a command buffer to submission consumes it even when preflight
+    /// rejects the attempt, so no second submission can reconstruct the same
+    /// graph commands or transactional uploads.
+    command_submission_attempted: bool,
+    /// Pass-local uploads that become Queue-visible only with this graph's
+    /// successful command-buffer submission.
+    pub(crate) queue_write_batch: RdgQueueWriteBatch,
     /// Logical asset roots and destructible live-prepare materialization slots.
     pub(crate) asset_texture_imports: AssetTextureImportStore,
     /// Canonical CPU Texture -> Image owners shared by every graph producer
@@ -1002,6 +1011,8 @@ impl GraphStorage {
             persistent_buffer_lookup: FxHashMap::default(),
             persistent_buffer_materializations: FxHashMap::default(),
             persistent_buffer_commit_groups: Vec::new(),
+            command_submission_attempted: false,
+            queue_write_batch: RdgQueueWriteBatch::new(),
             asset_texture_imports: AssetTextureImportStore::new(),
             asset_texture_plans: AssetTextureBatch::new(),
             scene_buffer_imports: SceneBufferImportStore::new(),
@@ -1157,8 +1168,10 @@ impl GraphStorage {
 
     /// Queue one pressure-driven family trim. Selection uses the most recent
     /// attempt sample and is applied at the earliest safe `clear` boundary
-    /// after any active global trim cooldown has elapsed.
+    /// after any active global trim cooldown has elapsed. GPU upload staging
+    /// is not part of the CPU-family estimate and is released independently.
     pub fn request_retained_capacity_trim(&mut self) {
+        self.queue_write_batch.request_retained_trim();
         self.capacity_governor.request_trim();
     }
 
@@ -1438,6 +1451,7 @@ impl GraphStorage {
         self.persistent_texture_lookup.clear();
         self.persistent_buffer_lookup.clear();
         self.persistent_buffer_materializations.clear();
+        self.command_submission_attempted = false;
         self.history_commit_requests.clear();
         self.cache_commit_requests.clear();
         self.persistent_cache_finalization = None;
@@ -1738,6 +1752,7 @@ impl GraphStorage {
         // survives `release_prepare_owners`. This terminal boundary drops it
         // for submitted, abandoned, and unwinding attempts alike.
         self.persistent_buffer_commit_groups.clear();
+        self.queue_write_batch.release_attempt();
         self.release_prepare_owners();
         self.scene_submissions.clear();
         self.draw_plans.clear();
@@ -3358,12 +3373,22 @@ impl<'a> RenderGraph<'a> {
     /// Submit this graph's command buffer after proving that every DPE-live
     /// persistent-Buffer writer group explicitly acknowledged complete
     /// encoding. The returned receipt is one-shot and graph-attempt-bound.
+    /// Consumes this graph's sole command-buffer submission attempt. An error
+    /// is terminal as well: the owned command buffer and any transactional
+    /// upload commands it contained cannot be reconstructed for a retry.
     #[inline]
     pub(crate) fn submit_command_buffer(
         &mut self,
         queue: &wgpu::Queue,
         command_buffer: wgpu::CommandBuffer,
     ) -> Result<SubmittedGraphReceipt, PersistentBufferCommitFailure> {
+        if self.storage.command_submission_attempted {
+            return Err(PersistentBufferCommitFailure::InvalidSubmissionReceipt);
+        }
+        // The command buffer is owned by this call and will be dropped on any
+        // rejection or unwind. Mark the graph terminal before every fallible
+        // check so a retry cannot silently omit commands from that buffer.
+        self.storage.command_submission_attempted = true;
         assert!(
             self.storage.compile_phase.topology_compiled(),
             "a RenderGraph cannot submit before topology compilation"
@@ -3383,7 +3408,15 @@ impl<'a> RenderGraph<'a> {
                 return Err(PersistentBufferCommitFailure::InvalidSubmissionReceipt);
             }
         }
-        queue.submit(Some(command_buffer));
+        self.storage.queue_write_batch.prepare_submission();
+        queue.submit(std::iter::once(command_buffer));
+        // Queue acceptance transfers staging ownership to wgpu. Release our
+        // attempt-local handles before any post-submit publication can fail.
+        self.storage.queue_write_batch.mark_submitted();
+        // Pass-local CPU mirrors must advance at the same boundary as their
+        // accepted uploads. Keep this before the caller's diagnostics, cache
+        // publication, or other fallible post-submit bookkeeping.
+        self.run_after_submit_hooks();
         Ok(SubmittedGraphReceipt {
             persistent_buffer_attempt: self.storage.persistent_buffer_attempt_identity(),
         })
@@ -4826,10 +4859,10 @@ impl<'a> RenderGraph<'a> {
     /// Notify every DPE-live pass after the frame has crossed the queue-submit
     /// boundary.
     ///
-    /// The composer calls this exactly once after a successful submission.
-    /// Keeping the traversal on `RenderGraph` centralizes access to the
-    /// arena-backed pass nodes.
-    pub(crate) fn run_after_submit_hooks(&mut self) {
+    /// `submit_command_buffer` calls this exactly once, immediately after the
+    /// Queue accepts the graph. Keeping the traversal on `RenderGraph`
+    /// centralizes access to the arena-backed pass nodes.
+    fn run_after_submit_hooks(&mut self) {
         for &pass_idx in &self.storage.execution_queue {
             // SAFETY: The graph still owns the live FrameArena and this loop
             // visits each DPE-live pass sequentially after submission.
@@ -7545,8 +7578,35 @@ mod tests {
         });
 
         graph.compile_topology();
-        graph.run_after_submit_hooks();
+        let gpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("after-submit hook test encoder"),
+            });
+        graph
+            .submit_command_buffer(&gpu.queue, encoder.finish())
+            .expect("live hook graph submission must succeed");
 
+        assert_eq!(live_submissions.load(Ordering::Relaxed), 1);
+        assert_eq!(dead_submissions.load(Ordering::Relaxed), 0);
+
+        let second_encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("duplicate after-submit hook test encoder"),
+            });
+        assert!(matches!(
+            graph.submit_command_buffer(&gpu.queue, second_encoder.finish()),
+            Err(PersistentBufferCommitFailure::InvalidSubmissionReceipt)
+        ));
         assert_eq!(live_submissions.load(Ordering::Relaxed), 1);
         assert_eq!(dead_submissions.load(Ordering::Relaxed), 0);
     }

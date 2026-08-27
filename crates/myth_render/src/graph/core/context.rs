@@ -23,7 +23,6 @@ use crate::pipeline::{PipelineCache, ShaderManager};
 use myth_assets::AssetServer;
 use myth_scene::RenderCamera;
 use smallvec::SmallVec;
-use std::{marker::PhantomData, rc::Rc};
 use wgpu::{Device, TextureView};
 
 use super::allocator::{SubViewKey, TransientPool};
@@ -37,6 +36,7 @@ use super::graph::{
 };
 use super::persistent::HistoryRegistry;
 use super::persistent_buffer::PersistentBufferResolver;
+use super::queue_write::RdgQueueWrites;
 use super::scene_submission::{
     SceneSubmissionPlanId, SceneSubmissionResolver, SceneSubmissionStore,
 };
@@ -77,96 +77,6 @@ pub struct ExtractContext<'a> {
     pub render_state: &'a RenderState,
     pub assets: &'a AssetServer,
     pub render_camera: &'a RenderCamera,
-}
-
-/// Owner-thread capability for CPU-to-GPU writes during deferred preparation.
-///
-/// The facade intentionally exposes only writes that are queued before the
-/// Composer-owned frame submission. It cannot submit or present work, inspect
-/// the queue timeline, or reveal the underlying [`wgpu::Queue`]. The
-/// zero-sized [`Rc`] marker keeps the capability `!Send + !Sync` on every
-/// target, including WASM builds that enable wgpu's fragile Send/Sync shim.
-///
-/// The write-only slice used by [`Self::with_buffer_write`] cannot outlive the
-/// callback. A caller may fill that slice with scoped parallel work when the
-/// backend permits it, but the outer Queue staging owner remains here and is
-/// dropped on the Composer thread to schedule the write deterministically.
-///
-/// ```compile_fail
-/// use myth_render::graph::core::RdgQueueWrites;
-///
-/// fn submit_is_not_a_pass_capability(
-///     writes: &RdgQueueWrites<'_>,
-///     command_buffer: wgpu::CommandBuffer,
-/// ) {
-///     writes.submit([command_buffer]);
-/// }
-/// ```
-///
-/// ```compile_fail
-/// use myth_render::graph::core::RdgQueueWrites;
-///
-/// fn assert_send<T: Send>() {}
-/// assert_send::<RdgQueueWrites<'static>>();
-/// ```
-///
-/// ```compile_fail
-/// use myth_render::graph::core::RdgQueueWrites;
-///
-/// fn assert_sync<T: Sync>() {}
-/// assert_sync::<RdgQueueWrites<'static>>();
-/// ```
-#[repr(transparent)]
-pub struct RdgQueueWrites<'a> {
-    queue: &'a wgpu::Queue,
-    _owner_thread: PhantomData<Rc<()>>,
-}
-
-impl<'a> RdgQueueWrites<'a> {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn new(queue: &'a wgpu::Queue) -> Self {
-        Self {
-            queue,
-            _owner_thread: PhantomData,
-        }
-    }
-
-    /// Copies `data` into `buffer` before the next Composer-owned submission.
-    #[inline]
-    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
-        self.queue.write_buffer(buffer, offset, data);
-    }
-
-    /// Copies CPU texels into `texture` before the next Composer-owned submission.
-    #[inline]
-    pub fn write_texture(
-        &self,
-        texture: wgpu::TexelCopyTextureInfo<'_>,
-        data: &[u8],
-        data_layout: wgpu::TexelCopyBufferLayout,
-        size: wgpu::Extent3d,
-    ) {
-        self.queue.write_texture(texture, data, data_layout, size);
-    }
-
-    /// Fills queue-owned staging memory without allowing the staging view to
-    /// escape the owner thread.
-    #[inline]
-    #[must_use]
-    pub fn with_buffer_write<R, F>(
-        &self,
-        buffer: &wgpu::Buffer,
-        offset: wgpu::BufferAddress,
-        size: wgpu::BufferSize,
-        fill: F,
-    ) -> Option<R>
-    where
-        F: for<'staging> FnOnce(wgpu::WriteOnly<'staging, [u8]>) -> R,
-    {
-        let mut staging = self.queue.write_buffer_with(buffer, offset, size)?;
-        Some(fill(staging.slice(..)))
-    }
 }
 
 // ─── Prepare Context (Post-Compile Deferred Preparation) ─────────────────────
@@ -2156,12 +2066,605 @@ mod tests {
     };
     use crate::core::binding::BindGroupKey;
     use crate::core::gpu::{AssetTextureMaterialization, AssetTextureSnapshot, Tracked};
+    use crate::graph::core::queue_write::RdgQueueWriteBatch;
     use crate::graph::core::{
         BufferDesc, FrameArena, GraphStorage, HistoryRegistry, PersistentBufferRegistry,
         RenderGraph, SubViewKey, TextureDesc, TransientPool,
     };
     use crate::settings::{RendererInitConfig, RendererSettings};
     use crate::test_support::SharedTestContext as WgpuContext;
+
+    fn with_aborted_queue_writes<F>(device: &wgpu::Device, record: F)
+    where
+        F: for<'batch> FnOnce(&RdgQueueWrites<'batch>),
+    {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let graph = RenderGraph::new(&mut storage, &arena);
+        begin_queue_write_batch(&mut graph.storage.queue_write_batch, device);
+        record(&RdgQueueWrites::new(&graph.storage.queue_write_batch));
+        drop(graph);
+    }
+
+    fn begin_queue_write_batch(batch: &mut RdgQueueWriteBatch, device: &wgpu::Device) {
+        let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("RDG queue-write test unified encoder"),
+        });
+        batch.begin(device, encoder);
+    }
+
+    fn flush_queue(device: &wgpu::Device, queue: &wgpu::Queue) {
+        queue.submit([]);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("RDG queue-write test flush failed");
+    }
+
+    fn submit_and_read_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Buffer,
+        size: u64,
+    ) -> Vec<u8> {
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG queue-write readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("RDG queue-write readback encoder"),
+        });
+        encoder.copy_buffer_to_buffer(source, 0, &readback, 0, size);
+        queue.submit([encoder.finish()]);
+
+        map_read_buffer(device, &readback)
+    }
+
+    fn map_read_buffer(device: &wgpu::Device, readback: &wgpu::Buffer) -> Vec<u8> {
+        let slice = readback.slice(..);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).ok();
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("RDG buffer readback poll failed");
+        receiver
+            .recv()
+            .expect("RDG buffer map callback dropped")
+            .expect("RDG buffer map failed");
+        let mapped = slice.get_mapped_range();
+        let bytes = mapped.to_vec();
+        drop(mapped);
+        readback.unmap();
+        bytes
+    }
+
+    fn submit_and_read_rgba8_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        extent: wgpu::Extent3d,
+    ) -> Vec<u8> {
+        let row_bytes = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback_size = row_bytes
+            .checked_mul(u64::from(extent.height))
+            .and_then(|bytes| bytes.checked_mul(u64::from(extent.depth_or_array_layers)))
+            .expect("RDG texture readback size overflowed");
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG queue-write texture readback"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("RDG queue-write texture readback encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                    rows_per_image: Some(extent.height),
+                },
+            },
+            extent,
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).ok();
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("RDG texture readback poll failed");
+        receiver
+            .recv()
+            .expect("RDG texture map callback dropped")
+            .expect("RDG texture map failed");
+        let mapped = slice.get_mapped_range();
+        let bytes = mapped.to_vec();
+        drop(mapped);
+        readback.unmap();
+        bytes
+    }
+
+    #[test]
+    fn aborted_write_buffer_does_not_reach_next_submission() {
+        const SENTINEL: [u8; 16] = [0x11; 16];
+        const ABORTED: [u8; 16] = [0xA5; 16];
+        let context = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("shared headless GPU context required");
+        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG aborted write_buffer target"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        context.queue.write_buffer(&target, 0, &SENTINEL);
+        flush_queue(&context.device, &context.queue);
+
+        with_aborted_queue_writes(&context.device, |writes| {
+            writes.write_buffer(&target, 0, &ABORTED);
+        });
+
+        assert_eq!(
+            submit_and_read_buffer(&context.device, &context.queue, &target, 16),
+            SENTINEL,
+            "aborted buffer write leaked into the next submission"
+        );
+    }
+
+    #[test]
+    fn aborted_with_buffer_write_does_not_reach_next_submission() {
+        const SENTINEL: [u8; 16] = [0x22; 16];
+        const ABORTED: [u8; 16] = [0xB6; 16];
+        let context = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("shared headless GPU context required");
+        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG aborted with_buffer_write target"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        context.queue.write_buffer(&target, 0, &SENTINEL);
+        flush_queue(&context.device, &context.queue);
+
+        with_aborted_queue_writes(&context.device, |writes| {
+            let result = writes.with_buffer_write(
+                &target,
+                0,
+                wgpu::BufferSize::new(16).expect("non-zero test write"),
+                |mut upload| {
+                    upload.copy_from_slice(&ABORTED);
+                    37_u32
+                },
+            );
+            assert_eq!(result, Some(37));
+        });
+
+        assert_eq!(
+            submit_and_read_buffer(&context.device, &context.queue, &target, 16),
+            SENTINEL,
+            "aborted write_buffer_with staging leaked into the next submission"
+        );
+    }
+
+    #[test]
+    fn aborted_write_texture_does_not_reach_next_submission() {
+        const ROW_BYTES: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        const WIDTH: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4;
+        let sentinel = [0x33_u8; ROW_BYTES];
+        let aborted = [0xC7_u8; ROW_BYTES];
+        let extent = wgpu::Extent3d {
+            width: WIDTH,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let context = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("shared headless GPU context required");
+        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("RDG aborted write_texture target"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Uint,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+            rows_per_image: Some(1),
+        };
+        context.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &sentinel,
+            layout,
+            extent,
+        );
+        flush_queue(&context.device, &context.queue);
+
+        with_aborted_queue_writes(&context.device, |writes| {
+            writes.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &aborted,
+                layout,
+                extent,
+            );
+        });
+
+        assert_eq!(
+            submit_and_read_rgba8_texture(&context.device, &context.queue, &texture, extent),
+            sentinel,
+            "aborted texture write leaked into the next submission"
+        );
+    }
+
+    #[test]
+    fn submitted_queue_writes_execute_before_graph_commands() {
+        const SENTINEL: [u8; 16] = [0x44; 16];
+        const SUBMITTED: [u8; 16] = [0xD8; 16];
+        let context = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("shared headless GPU context required");
+        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG submitted queue-write target"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        context.queue.write_buffer(&target, 0, &SENTINEL);
+        flush_queue(&context.device, &context.queue);
+
+        let readback = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG submitted queue-write readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        graph.compile_topology();
+        begin_queue_write_batch(&mut graph.storage.queue_write_batch, &context.device);
+        RdgQueueWrites::new(&graph.storage.queue_write_batch).write_buffer(&target, 0, &SUBMITTED);
+
+        let mut encoder = graph.storage.queue_write_batch.take_unified_encoder();
+        encoder.copy_buffer_to_buffer(&target, 0, &readback, 0, 16);
+        graph
+            .submit_command_buffer(&context.queue, encoder.finish())
+            .expect("empty graph submission should accept its queue writes");
+
+        assert_eq!(
+            map_read_buffer(&context.device, &readback),
+            SUBMITTED,
+            "graph commands observed the destination before transactional uploads"
+        );
+    }
+
+    #[test]
+    fn nested_buffer_write_preserves_queue_write_buffer_view_drop_order() {
+        const OUTER: [u8; 16] = [0x59; 16];
+        const NESTED: [u8; 4] = [0xE3; 4];
+        let context = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("shared headless GPU context required");
+        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG nested queue-write target"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut batch = RdgQueueWriteBatch::new();
+        begin_queue_write_batch(&mut batch, &context.device);
+        let writes = RdgQueueWrites::new(&batch);
+        let result = writes.with_buffer_write(
+            &target,
+            0,
+            wgpu::BufferSize::new(16).expect("non-zero test write"),
+            |mut outer| {
+                outer.copy_from_slice(&OUTER);
+                writes.write_buffer(&target, 4, &NESTED);
+                91_u32
+            },
+        );
+        assert_eq!(result, Some(91));
+        let encoder = batch.take_unified_encoder();
+        context.queue.submit([encoder.finish()]);
+        batch.mark_submitted();
+
+        assert_eq!(
+            submit_and_read_buffer(&context.device, &context.queue, &target, 16),
+            OUTER,
+            "outer write_buffer_with must be ordered after writes nested in its callback"
+        );
+    }
+
+    #[test]
+    fn panicking_buffer_fill_is_unmapped_and_not_recorded() {
+        const SENTINEL: [u8; 16] = [0x6A; 16];
+        const ABORTED: [u8; 16] = [0xF4; 16];
+        let context = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("shared headless GPU context required");
+        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG panicking buffer-fill target"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        context.queue.write_buffer(&target, 0, &SENTINEL);
+        flush_queue(&context.device, &context.queue);
+
+        let mut batch = RdgQueueWriteBatch::new();
+        begin_queue_write_batch(&mut batch, &context.device);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let writes = RdgQueueWrites::new(&batch);
+            let _: Option<()> = writes.with_buffer_write(
+                &target,
+                0,
+                wgpu::BufferSize::new(16).expect("non-zero test write"),
+                |mut upload| {
+                    upload.copy_from_slice(&ABORTED);
+                    panic!("intentional queue-write fill panic");
+                },
+            );
+        }));
+        assert!(panic.is_err());
+        batch.release_attempt();
+
+        assert_eq!(
+            submit_and_read_buffer(&context.device, &context.queue, &target, 16),
+            SENTINEL,
+            "panicking buffer fill recorded a transactional upload"
+        );
+    }
+
+    #[test]
+    fn caught_buffer_fill_panic_allows_same_attempt_to_submit_later_writes() {
+        const SENTINEL: [u8; 32] = [0x31; 32];
+        const PANICKED: [u8; 16] = [0xF1; 16];
+        const SUBMITTED: [u8; 16] = [0x71; 16];
+        let context = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("shared headless GPU context required");
+        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG recovered buffer-fill target"),
+            size: 32,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        context.queue.write_buffer(&target, 0, &SENTINEL);
+        flush_queue(&context.device, &context.queue);
+
+        let mut batch = RdgQueueWriteBatch::new();
+        begin_queue_write_batch(&mut batch, &context.device);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let writes = RdgQueueWrites::new(&batch);
+            let _: Option<()> = writes.with_buffer_write(
+                &target,
+                0,
+                wgpu::BufferSize::new(16).expect("non-zero test write"),
+                |mut upload| {
+                    upload.copy_from_slice(&PANICKED);
+                    panic!("intentional recoverable queue-write fill panic");
+                },
+            );
+        }));
+        assert!(panic.is_err());
+
+        RdgQueueWrites::new(&batch).write_buffer(&target, 16, &SUBMITTED);
+        let encoder = batch.take_unified_encoder();
+        context.queue.submit([encoder.finish()]);
+        batch.mark_submitted();
+        batch.release_attempt();
+
+        let readback = submit_and_read_buffer(&context.device, &context.queue, &target, 32);
+        assert_eq!(
+            &readback[..16],
+            &SENTINEL[..16],
+            "a panicking fill was incorrectly recorded before unwinding"
+        );
+        assert_eq!(
+            &readback[16..],
+            &SUBMITTED,
+            "a caught fill panic poisoned later writes in the same attempt"
+        );
+    }
+
+    #[test]
+    fn recalled_chunks_from_a_released_belt_cannot_enter_a_later_attempt() {
+        const FIRST: [u8; 16] = [0x82; 16];
+        const ABORTED: [u8; 16] = [0xE2; 16];
+        const FINAL: [u8; 16] = [0x42; 16];
+        let context = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("shared headless GPU context required");
+        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RDG recalled-chunk isolation target"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut batch = RdgQueueWriteBatch::new();
+
+        begin_queue_write_batch(&mut batch, &context.device);
+        RdgQueueWrites::new(&batch).write_buffer(&target, 0, &FIRST);
+        let first_encoder = batch.take_unified_encoder();
+        context.queue.submit([first_encoder.finish()]);
+        batch.mark_submitted();
+        batch.release_attempt();
+
+        // The first attempt's asynchronous recall may still target the old
+        // belt channel when this aborted attempt forces the belt to be replaced.
+        begin_queue_write_batch(&mut batch, &context.device);
+        RdgQueueWrites::new(&batch).write_buffer(&target, 0, &ABORTED);
+        batch.release_attempt();
+        context
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("old staging-belt recall poll failed");
+
+        begin_queue_write_batch(&mut batch, &context.device);
+        RdgQueueWrites::new(&batch).write_buffer(&target, 0, &FINAL);
+        let final_encoder = batch.take_unified_encoder();
+        context.queue.submit([final_encoder.finish()]);
+        batch.mark_submitted();
+        batch.release_attempt();
+
+        assert_eq!(
+            submit_and_read_buffer(&context.device, &context.queue, &target, 16),
+            FINAL,
+            "an old staging-belt callback contaminated a later attempt"
+        );
+    }
+
+    #[test]
+    fn submitted_texture_write_repacks_unaligned_rows() {
+        const WIDTH: u32 = 3;
+        const HEIGHT: u32 = 2;
+        const LAYERS: u32 = 2;
+        const DENSE_ROW_BYTES: usize = (WIDTH * 4) as usize;
+        const SOURCE_OFFSET: usize = 4;
+        const SOURCE_ROW_BYTES: usize = 20;
+        const SOURCE_ROWS_PER_IMAGE: usize = 3;
+        const SOURCE_IMAGE_BYTES: usize = SOURCE_ROW_BYTES * SOURCE_ROWS_PER_IMAGE;
+        const SOURCE_BYTES: usize =
+            SOURCE_OFFSET + SOURCE_IMAGE_BYTES + SOURCE_ROW_BYTES + DENSE_ROW_BYTES;
+        let expected_rows = std::array::from_fn::<[u8; DENSE_ROW_BYTES], 4, _>(|row| {
+            std::array::from_fn(|column| {
+                u8::try_from(row * DENSE_ROW_BYTES + column).expect("small texture fixture index")
+            })
+        });
+        let mut data = [0xEE_u8; SOURCE_BYTES];
+        for (source_offset, row) in [
+            SOURCE_OFFSET,
+            SOURCE_OFFSET + SOURCE_ROW_BYTES,
+            SOURCE_OFFSET + SOURCE_IMAGE_BYTES,
+            SOURCE_OFFSET + SOURCE_IMAGE_BYTES + SOURCE_ROW_BYTES,
+        ]
+        .into_iter()
+        .zip(&expected_rows)
+        {
+            data[source_offset..source_offset + DENSE_ROW_BYTES].copy_from_slice(row);
+        }
+        let extent = wgpu::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: LAYERS,
+        };
+        let context = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("shared headless GPU context required");
+        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("RDG unaligned-row texture-write target"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Uint,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut batch = RdgQueueWriteBatch::new();
+        begin_queue_write_batch(&mut batch, &context.device);
+        RdgQueueWrites::new(&batch).write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: SOURCE_OFFSET as u64,
+                bytes_per_row: Some(SOURCE_ROW_BYTES as u32),
+                rows_per_image: Some(SOURCE_ROWS_PER_IMAGE as u32),
+            },
+            extent,
+        );
+        let encoder = batch.take_unified_encoder();
+        context.queue.submit([encoder.finish()]);
+        batch.mark_submitted();
+
+        let readback =
+            submit_and_read_rgba8_texture(&context.device, &context.queue, &texture, extent);
+        let readback_row_bytes = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        for (row_index, expected) in expected_rows.iter().enumerate() {
+            let offset = row_index * readback_row_bytes;
+            assert_eq!(&readback[offset..offset + DENSE_ROW_BYTES], expected);
+        }
+    }
 
     fn unavailable_asset_snapshot() -> AssetTextureSnapshot {
         AssetTextureSnapshot {
