@@ -25,6 +25,8 @@ use myth_scene::RenderCamera;
 use smallvec::SmallVec;
 use wgpu::{Device, TextureView};
 
+#[cfg(debug_assertions)]
+use super::access_validation::LogicalResourceAccessValidator;
 use super::allocator::{SubViewKey, TransientPool};
 #[cfg(feature = "3dgs")]
 use super::gaussian::GaussianFrameResolver;
@@ -414,8 +416,10 @@ impl ClusteredScreenBindings {
 
 pub struct ViewResolver<'a> {
     pub(crate) resource_attempt: GraphAttemptId,
-    pub resources: &'a [ResourceRecord],
-    pub pool: &'a mut TransientPool,
+    pub(crate) resources: &'a [ResourceRecord],
+    pub(crate) pool: &'a mut TransientPool,
+    #[cfg(debug_assertions)]
+    pub(crate) logical_access_validation: &'a LogicalResourceAccessValidator,
     pub persistent_resources: &'a HistoryRegistry,
     pub(crate) persistent_buffers: PersistentBufferResolver<'a>,
     pub(crate) asset_textures: AssetTextureResolver<'a>,
@@ -667,6 +671,8 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         size: wgpu::BufferSize,
     ) -> Self {
         let views = self.views;
+        #[cfg(debug_assertions)]
+        views.logical_access_validation.validate(id.erase());
         let (_, resource) = resolve_buffer_resource(views.resources, views.resource_attempt, id);
         let end = offset
             .checked_add(size.get())
@@ -1132,6 +1138,8 @@ impl ViewResolver<'_> {
         &self,
         id: TextureNodeId,
     ) -> Option<AssetTextureImportId> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         res.asset_texture_import_id()
     }
@@ -1142,6 +1150,8 @@ impl ViewResolver<'_> {
     /// For transient resources, the **default** view is obtained from the pool.
     #[must_use]
     pub fn get_texture_view(&self, id: TextureNodeId) -> &Tracked<wgpu::TextureView> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1171,6 +1181,8 @@ impl ViewResolver<'_> {
         &self,
         id: TextureNodeId,
     ) -> Option<&Tracked<wgpu::TextureView>> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1194,6 +1206,8 @@ impl ViewResolver<'_> {
     /// the physical texture is the same and derived state can be reused.
     #[must_use]
     pub fn get_physical_texture_uid(&self, id: TextureNodeId) -> u64 {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         if res.is_external {
             return self.get_texture_view(id).id();
@@ -1207,6 +1221,8 @@ impl ViewResolver<'_> {
     /// Useful for passes that need to create custom views (e.g. Bloom mip chain).
     #[must_use]
     pub fn get_texture(&self, id: TextureNodeId) -> &wgpu::Texture {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         if res.is_external {
             return self.get_texture_view(id).texture();
@@ -1224,6 +1240,8 @@ impl ViewResolver<'_> {
         id: TextureNodeId,
         key: &SubViewKey,
     ) -> &Tracked<wgpu::TextureView> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         assert!(
             res.asset_texture_import_id().is_none(),
@@ -1239,6 +1257,8 @@ impl ViewResolver<'_> {
         id: TextureNodeId,
         key: &SubViewKey,
     ) -> Option<&Tracked<wgpu::TextureView>> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         if res.asset_texture_import_id().is_some() {
             return None;
@@ -1250,6 +1270,8 @@ impl ViewResolver<'_> {
     /// Resolve a virtual [`BufferNodeId`] to its tracked physical buffer.
     #[must_use]
     pub fn get_tracked_buffer(&self, id: BufferNodeId) -> &Tracked<wgpu::Buffer> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1284,6 +1306,8 @@ impl ViewResolver<'_> {
     /// Returns the physical-buffer allocation UID for the given node.
     #[must_use]
     pub fn get_physical_buffer_uid(&self, id: BufferNodeId) -> u64 {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1302,6 +1326,8 @@ impl ViewResolver<'_> {
         &self,
         id: BufferNodeId,
     ) -> Option<super::persistent_buffer::PersistentBufferPhysicalToken> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         let persistent = res.persistent_buffer_id()?;
         self.persistent_buffers
@@ -1312,6 +1338,8 @@ impl ViewResolver<'_> {
     /// Returns a buffer binding truncated to the resource's logical size.
     #[must_use]
     pub fn get_buffer_binding(&self, id: BufferNodeId) -> wgpu::BufferBinding<'_> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         let desc = res.buffer_desc();
         let size = desc.logical_binding_size().unwrap_or_else(|| {
@@ -1331,6 +1359,8 @@ impl ViewResolver<'_> {
     /// Returns a buffer slice truncated to the resource's logical size.
     #[must_use]
     pub fn get_buffer_slice(&self, id: BufferNodeId) -> wgpu::BufferSlice<'_> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         self.get_buffer(id).slice(0..res.buffer_desc().logical_size)
     }
@@ -1344,6 +1374,8 @@ impl ViewResolver<'_> {
     #[inline]
     #[must_use]
     pub fn is_resource_allocated<T: GraphResourceType>(&self, id: ResourceNodeId<T>) -> bool {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         is_graph_resource_allocated(
             self.resources,
             self.resource_attempt,
@@ -1595,8 +1627,10 @@ pub fn build_screen_bind_group(
 /// execution.
 pub struct ExecuteContext<'a> {
     pub(crate) resource_attempt: GraphAttemptId,
-    pub resources: &'a [ResourceRecord],
-    pub pool: &'a TransientPool,
+    pub(crate) resources: &'a [ResourceRecord],
+    pub(crate) pool: &'a TransientPool,
+    #[cfg(debug_assertions)]
+    pub(crate) logical_access_validation: &'a LogicalResourceAccessValidator,
     pub persistent_resources: &'a HistoryRegistry,
     pub(crate) persistent_buffers: PersistentBufferResolver<'a>,
     pub(crate) persistent_buffer_commits: PersistentBufferCommitTracker<'a>,
@@ -1689,6 +1723,8 @@ impl ExecuteContext<'_> {
         &self,
         id: TextureNodeId,
     ) -> Option<AssetTextureImportId> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
         res.asset_texture_import_id()
     }
@@ -1699,6 +1735,8 @@ impl ExecuteContext<'_> {
     /// For transient resources, the view is obtained from the physical pool.
     #[must_use]
     pub fn get_texture_view(&self, id: TextureNodeId) -> &TextureView {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1726,6 +1764,8 @@ impl ExecuteContext<'_> {
     /// Returns the [`Tracked<TextureView>`] for cache-key use during execute.
     #[must_use]
     pub fn get_tracked_texture_view(&self, id: TextureNodeId) -> &Tracked<wgpu::TextureView> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1757,6 +1797,8 @@ impl ExecuteContext<'_> {
     /// (e.g. per-layer shadow map views from a 2D-array texture).
     #[must_use]
     pub fn get_texture(&self, id: TextureNodeId) -> &wgpu::Texture {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1791,6 +1833,8 @@ impl ExecuteContext<'_> {
     /// optimized out.
     #[must_use]
     pub fn try_get_texture_view(&self, id: TextureNodeId) -> Option<&TextureView> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1810,6 +1854,8 @@ impl ExecuteContext<'_> {
 
     #[must_use]
     pub fn try_get_base_mip_view(&self, id: TextureNodeId) -> Option<&TextureView> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_texture_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1831,6 +1877,8 @@ impl ExecuteContext<'_> {
     /// Returns the tracked buffer handle for the given node.
     #[must_use]
     pub fn get_tracked_buffer(&self, id: BufferNodeId) -> &Tracked<wgpu::Buffer> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1867,6 +1915,8 @@ impl ExecuteContext<'_> {
     /// Returns a buffer binding truncated to the resource's logical size.
     #[must_use]
     pub fn get_buffer_binding(&self, id: BufferNodeId) -> wgpu::BufferBinding<'_> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         let desc = res.buffer_desc();
         let size = desc.logical_binding_size().unwrap_or_else(|| {
@@ -1886,6 +1936,8 @@ impl ExecuteContext<'_> {
     /// Returns a buffer slice truncated to the resource's logical size.
     #[must_use]
     pub fn get_buffer_slice(&self, id: BufferNodeId) -> wgpu::BufferSlice<'_> {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
         self.get_buffer(id).slice(0..res.buffer_desc().logical_size)
     }
@@ -1893,6 +1945,8 @@ impl ExecuteContext<'_> {
     /// Returns the physical-buffer allocation UID for the given node.
     #[must_use]
     pub fn get_physical_buffer_uid(&self, id: BufferNodeId) -> u64 {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
 
         if res.is_external {
@@ -1912,6 +1966,8 @@ impl ExecuteContext<'_> {
     #[inline]
     #[must_use]
     pub fn is_resource_allocated<T: GraphResourceType>(&self, id: ResourceNodeId<T>) -> bool {
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.validate(id.erase());
         is_graph_resource_allocated(
             self.resources,
             self.resource_attempt,
@@ -2073,6 +2129,20 @@ mod tests {
     };
     use crate::settings::{RendererInitConfig, RendererSettings};
     use crate::test_support::SharedTestContext as WgpuContext;
+
+    #[cfg(debug_assertions)]
+    fn test_access_validator(
+        attempt: super::super::types::GraphAttemptId,
+        declared: &[super::super::types::ErasedResourceNodeId],
+        resource_count: usize,
+    ) -> super::super::access_validation::LogicalResourceAccessValidator {
+        let mut pass = super::super::node::PassRecord::new_empty("ContextTestPass", 0);
+        pass.writes.extend(declared.iter().copied());
+        let mut validator =
+            super::super::access_validation::LogicalResourceAccessValidator::default();
+        validator.capture_before_folding(attempt, &[pass], &[], resource_count);
+        validator
+    }
 
     fn with_aborted_queue_writes<F>(device: &wgpu::Device, record: F)
     where
@@ -2764,10 +2834,20 @@ mod tests {
             let persistent_buffer_tokens = rustc_hash::FxHashMap::default();
             let persistent_buffer_resolver =
                 PersistentBufferResolver::new(&persistent_buffers, &persistent_buffer_tokens);
+            #[cfg(debug_assertions)]
+            let logical_access_validation = test_access_validator(
+                graph.storage.resource_attempt(),
+                &[texture_id.erase(), buffer_id.erase()],
+                graph.storage.resources.len(),
+            );
+            #[cfg(debug_assertions)]
+            let _logical_access_scope = logical_access_validation.enter_pass(0);
             let views = ViewResolver {
                 resource_attempt: graph.storage.resource_attempt(),
                 resources: &graph.storage.resources,
                 pool: &mut pool,
+                #[cfg(debug_assertions)]
+                logical_access_validation: &logical_access_validation,
                 persistent_resources: &histories,
                 persistent_buffers: persistent_buffer_resolver,
                 asset_textures: graph.storage.asset_texture_imports.resolver(),
@@ -2832,6 +2912,58 @@ mod tests {
         assert!(class_failure.is_err());
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn view_resolver_requires_the_exact_declared_ssa_id_before_alias_resolution() {
+        let arena = FrameArena::new();
+        let mut storage = GraphStorage::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let original = graph.register_texture(
+            "DeclaredOriginal",
+            TextureDesc::new_2d(
+                1,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
+            false,
+        );
+        let alias = graph.create_alias(original, "UndeclaredAlias");
+        assert_eq!(
+            graph.storage.resources[alias.index() as usize].alias_of,
+            Some(original.erase())
+        );
+
+        let histories = HistoryRegistry::new();
+        let persistent_buffers = PersistentBufferRegistry::new();
+        let persistent_buffer_tokens = rustc_hash::FxHashMap::default();
+        let persistent_buffer_resolver =
+            PersistentBufferResolver::new(&persistent_buffers, &persistent_buffer_tokens);
+        let mut pool = TransientPool::new();
+        let logical_access_validation = test_access_validator(
+            graph.storage.resource_attempt(),
+            &[original.erase()],
+            graph.storage.resources.len(),
+        );
+        let _logical_access_scope = logical_access_validation.enter_pass(0);
+        let views = ViewResolver {
+            resource_attempt: graph.storage.resource_attempt(),
+            resources: &graph.storage.resources,
+            pool: &mut pool,
+            logical_access_validation: &logical_access_validation,
+            persistent_resources: &histories,
+            persistent_buffers: persistent_buffer_resolver,
+            asset_textures: graph.storage.asset_texture_imports.resolver(),
+            scene_buffers: graph.storage.scene_buffer_imports.resolver(),
+        };
+
+        assert!(!views.is_resource_allocated(original));
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = views.is_resource_allocated(alias);
+        }));
+        assert!(failure.is_err());
+    }
+
     #[test]
     fn unavailable_asset_import_is_unallocated_and_has_no_sub_view() {
         let mut storage = GraphStorage::new();
@@ -2851,10 +2983,20 @@ mod tests {
         let persistent_buffer_resolver =
             PersistentBufferResolver::new(&persistent_buffers, &persistent_buffer_tokens);
         let mut pool = TransientPool::new();
+        #[cfg(debug_assertions)]
+        let logical_access_validation = test_access_validator(
+            graph.storage.resource_attempt(),
+            &[asset.erase()],
+            graph.storage.resources.len(),
+        );
+        #[cfg(debug_assertions)]
+        let _logical_access_scope = logical_access_validation.enter_pass(0);
         let views = ViewResolver {
             resource_attempt: graph.storage.resource_attempt(),
             resources: &graph.storage.resources,
             pool: &mut pool,
+            #[cfg(debug_assertions)]
+            logical_access_validation: &logical_access_validation,
             persistent_resources: &histories,
             persistent_buffers: persistent_buffer_resolver,
             asset_textures,

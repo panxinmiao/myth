@@ -1,3 +1,5 @@
+#[cfg(debug_assertions)]
+mod access_validation;
 pub mod allocator;
 pub mod arena;
 mod asset_texture;

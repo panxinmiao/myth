@@ -33,6 +33,8 @@ use crate::graph::material_plan::MaterialPlanStore;
 use crate::graph::scene_pipeline_prepare::ScenePipelinePrepareStore;
 use crate::graph::scene_source_prepare::SceneSourcePrepareStore;
 
+#[cfg(debug_assertions)]
+use super::access_validation::LogicalResourceAccessValidator;
 use super::asset_texture::{AssetTextureImportStore, snapshot_texture_desc};
 use super::builder::PassBuilder;
 #[cfg(feature = "rdg_bench_support")]
@@ -889,6 +891,9 @@ pub struct GraphStorage {
     /// Capacity-retaining flat logical-read table. Pass records address this
     /// table by range.
     logical_reads: Vec<ErasedResourceNodeId>,
+    /// Exact per-pass logical resource declarations captured before folding.
+    #[cfg(debug_assertions)]
+    pub(crate) logical_access_validation: LogicalResourceAccessValidator,
     /// Capacity-retaining flat physical prerequisite table (RAW/WAR/WAW).
     /// Pass records address this table by range after topology compilation.
     physical_dependencies: Vec<usize>,
@@ -1044,6 +1049,8 @@ impl GraphStorage {
             version_successors: Vec::new(),
             execution_queue: Vec::new(),
             logical_reads: Vec::with_capacity(256),
+            #[cfg(debug_assertions)]
+            logical_access_validation: LogicalResourceAccessValidator::default(),
             physical_dependencies: Vec::with_capacity(256),
             in_place_hazard_scan: InPlaceHazardScan::NotRequired,
             compile_phase: GraphCompilePhase::Building,
@@ -1510,6 +1517,8 @@ impl GraphStorage {
         self.version_successors.clear();
         self.execution_queue.clear();
         self.logical_reads.clear();
+        #[cfg(debug_assertions)]
+        self.logical_access_validation.clear_attempt();
         self.physical_dependencies.clear();
         self.in_place_hazard_scan = InPlaceHazardScan::NotRequired;
         self.compile_reverse_offsets.clear();
@@ -4175,6 +4184,15 @@ impl<'a> RenderGraph<'a> {
         self.assert_topology_mutable();
         self.enter_diagnostics_phase(RdgFramePhase::CompileGraph);
         self.storage.compile_phase = GraphCompilePhase::TopologyCompiled;
+        #[cfg(debug_assertions)]
+        self.storage
+            .logical_access_validation
+            .capture_before_folding(
+                self.storage.resource_attempt,
+                &self.storage.passes,
+                &self.storage.logical_reads,
+                self.storage.resources.len(),
+            );
         let needs_live_pure_forwarding_validation = self.fold_simple_passes();
         let needs_live_producer_validation = self.build_logical_dependencies_for_dpe();
         self.cull_dead_passes();
@@ -7782,6 +7800,42 @@ mod tests {
         assert_eq!(diagnostics.declared_passes(), 2);
         assert_eq!(diagnostics.folded_passes(), 1);
         assert_eq!(diagnostics.live_passes(), Some(1));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn pure_forwarding_fold_keeps_original_producer_id_in_access_snapshot() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let surface = graph.register_texture("SnapshotSurface", dummy_desc(), true);
+        let intermediate = graph.add_pass("SnapshotProducer", |builder| {
+            let output = builder.create_texture("SnapshotIntermediate", dummy_desc());
+            (MockExec, output)
+        });
+        graph.add_pass("SnapshotPresent", |builder| {
+            builder.read_texture(intermediate);
+            let output = builder.replace_texture(surface, "SnapshotSurface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let producer = graph.storage.execution_queue[0];
+        assert_eq!(graph.storage.passes[producer].name, "SnapshotProducer");
+        assert_eq!(graph.diagnostics().folded_passes(), 1);
+        let access = &graph.storage.logical_access_validation;
+        let _scope = access.enter_pass(producer);
+        access.validate(intermediate.erase());
+
+        let folded_destination = graph.storage.passes[producer].writes[0];
+        assert_ne!(folded_destination, intermediate.erase());
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            access.validate(folded_destination);
+        }));
+        assert!(failure.is_err());
     }
 
     #[test]

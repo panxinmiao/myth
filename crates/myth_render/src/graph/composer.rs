@@ -3874,6 +3874,8 @@ impl<'a> FrameComposer<'a> {
                         resource_attempt: graph.storage.resource_attempt(),
                         resources: &graph.storage.resources,
                         pool: self.ctx.transient_pool,
+                        #[cfg(debug_assertions)]
+                        logical_access_validation: &graph.storage.logical_access_validation,
                         persistent_resources: self.ctx.history_registry,
                         persistent_buffers: PersistentBufferResolver::new(
                             self.ctx.persistent_buffer_registry,
@@ -3933,6 +3935,9 @@ impl<'a> FrameComposer<'a> {
                 };
 
                 for &pass_idx in &graph.storage.execution_queue {
+                    #[cfg(debug_assertions)]
+                    let _logical_access_scope =
+                        graph.storage.logical_access_validation.enter_pass(pass_idx);
                     // SAFETY: RenderGraph still owns the live FrameArena and
                     // the execution queue is traversed sequentially, so this
                     // pass has no competing mutable reference.
@@ -3948,6 +3953,11 @@ impl<'a> FrameComposer<'a> {
                 // canonical requests, creates only cold physical pipelines,
                 // and assigns Copy IDs before Feature L1 publication.
                 rdg_diagnostics.enter_phase(RdgFramePhase::FinalizeDrawPlans);
+                #[cfg(debug_assertions)]
+                prepare_ctx
+                    .views
+                    .logical_access_validation
+                    .assert_inactive();
                 prepare_ctx.coordinate_scene_draws(
                     &graph.storage.draw_plans,
                     finalized_global_state_key,
@@ -3973,6 +3983,9 @@ impl<'a> FrameComposer<'a> {
                     let _timing =
                         rdg_diagnostics.detail_timer(RdgDetailPhase::PipelineFeatureFinalize);
                     for &pass_idx in &graph.storage.execution_queue {
+                        #[cfg(debug_assertions)]
+                        let _logical_access_scope =
+                            graph.storage.logical_access_validation.enter_pass(pass_idx);
                         // SAFETY: This is the second serial barrier over the same
                         // live arena nodes; no competing mutable reference exists.
                         let pass = unsafe { graph.storage.passes[pass_idx].get_pass_mut() };
@@ -3983,6 +3996,11 @@ impl<'a> FrameComposer<'a> {
                 // Execute will consume only these immutable, contiguous
                 // Direct streams. No shader/cache/asset lookup occurs here.
                 {
+                    #[cfg(debug_assertions)]
+                    prepare_ctx
+                        .views
+                        .logical_access_validation
+                        .assert_inactive();
                     #[cfg(feature = "rdg_bench_support")]
                     let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::PipelineFinalize);
                     prepare_ctx.finalize_scene_draws(&mut graph.storage.draw_plans);
@@ -4034,6 +4052,8 @@ impl<'a> FrameComposer<'a> {
                     resource_attempt: graph.storage.resource_attempt(),
                     resources: &graph.storage.resources,
                     pool: self.ctx.transient_pool,
+                    #[cfg(debug_assertions)]
+                    logical_access_validation: &graph.storage.logical_access_validation,
                     persistent_resources: self.ctx.history_registry,
                     persistent_buffers: PersistentBufferResolver::new(
                         self.ctx.persistent_buffer_registry,
@@ -4062,6 +4082,9 @@ impl<'a> FrameComposer<'a> {
                 for (timeline_index, &pass_idx) in graph.storage.execution_queue.iter().enumerate()
                 {
                     execute_ctx.current_timeline_index = timeline_index;
+                    #[cfg(debug_assertions)]
+                    let _logical_access_scope =
+                        graph.storage.logical_access_validation.enter_pass(pass_idx);
                     // SAFETY: topology compilation freezes `passes`; every
                     // execution-queue index is valid and visited serially.
                     let pass = unsafe { &mut *passes.add(pass_idx) };
