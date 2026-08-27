@@ -251,12 +251,22 @@ impl<'a> PassBuilder<'_, 'a> {
 
     /// Flags this pass as a pure forwarding (blit/present) node.
     ///
-    /// The pass must read exactly one source and write exactly one
-    /// destination of identical format and size.  At compile time the graph
-    /// will attempt to fold the pass away via edge contraction — rewiring the
-    /// source's producer to write the destination directly — so the forwarding
-    /// copy carries no runtime cost in the common case.  See
+    /// The pass must declare exactly one logical source read and one
+    /// destination write. A live pass that violates this shape is rejected
+    /// during topology compilation; a dead optional branch remains cullable.
+    ///
+    /// When the endpoints have compatible physical layouts and the remaining
+    /// safety conditions hold, the graph folds the pass away via edge
+    /// contraction — rewiring the source's producer to write the destination
+    /// directly. Otherwise the real forwarding pass remains in the execution
+    /// queue. A pass with an explicit side effect, global-state demand, or
+    /// scene-submission demand is never folded. See
     /// [`RenderGraph::fold_simple_passes`](super::graph::RenderGraph).
+    ///
+    /// Calling this method promises that eliminating the pass node — including
+    /// its `prepare`, `execute`, and `after_submit` hooks — is semantically
+    /// equivalent to forwarding the source write. Do not mark a pass whose
+    /// node performs any other externally observable work.
     pub fn mark_pure_forwarding(&mut self) {
         self.graph.storage.passes[self.pass_index].is_pure_forwarding = true;
     }

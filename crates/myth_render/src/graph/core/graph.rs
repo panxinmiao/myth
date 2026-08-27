@@ -4175,9 +4175,12 @@ impl<'a> RenderGraph<'a> {
         self.assert_topology_mutable();
         self.enter_diagnostics_phase(RdgFramePhase::CompileGraph);
         self.storage.compile_phase = GraphCompilePhase::TopologyCompiled;
-        self.fold_simple_passes();
+        let needs_live_pure_forwarding_validation = self.fold_simple_passes();
         let needs_live_producer_validation = self.build_logical_dependencies_for_dpe();
         self.cull_dead_passes();
+        if needs_live_pure_forwarding_validation {
+            self.validate_live_pure_forwarding_contracts();
+        }
         self.rebuild_live_physical_dependencies();
         self.validate_live_asset_texture_dependencies();
         if needs_live_producer_validation {
@@ -4428,17 +4431,31 @@ impl<'a> RenderGraph<'a> {
     ///    A full replacement may safely move to the destination allocation;
     ///    a load-preserving mutation cannot discard its predecessor contents.
     /// 4. **Known producer** — the source has an upstream producer to redirect.
+    /// 5. **No execution-only metadata** — a pass with an explicit side effect,
+    ///    global-state demand, or scene-submission demand must remain in the
+    ///    execution queue.
     ///
     /// Runs as the first compilation stage so the rewired relationships feed
     /// into the subsequently built physical dependency graph.
-    fn fold_simple_passes(&mut self) {
+    ///
+    /// Returns whether any marked pass violated the required one-read,
+    /// one-write shape. The caller validates only DPE-live violations, keeping
+    /// incomplete optional branches cullable without adding work to valid
+    /// graphs.
+    fn fold_simple_passes(&mut self) -> bool {
+        let mut needs_live_contract_validation = false;
         for i in 0..self.storage.passes.len() {
             // ── Gate: only fold flagged single-in / single-out passes ──
             let pass = &self.storage.passes[i];
-            if !pass.is_pure_forwarding
-                || self.storage.pass_reads(i).len() != 1
-                || pass.writes.len() != 1
-            {
+            if !pass.is_pure_forwarding {
+                continue;
+            }
+            let violates_shape = self.storage.pass_reads(i).len() != 1 || pass.writes.len() != 1;
+            needs_live_contract_validation |= violates_shape;
+            let has_execution_metadata = pass.has_side_effect
+                || pass.global_state_demand.is_some()
+                || !pass.scene_submission_demand_range.is_empty();
+            if violates_shape || has_execution_metadata {
                 continue;
             }
 
@@ -4573,8 +4590,28 @@ impl<'a> RenderGraph<'a> {
             let folded = &mut self.storage.passes[i];
             folded.writes.clear();
             folded.creates.clear();
-            folded.has_side_effect = false;
+            debug_assert!(!folded.has_side_effect);
             self.record_folded_pass();
+        }
+        needs_live_contract_validation
+    }
+
+    /// Enforce the explicit resource shape promised by
+    /// [`PassBuilder::mark_pure_forwarding`] only after DPE. Optional branches
+    /// may be assembled incompletely and culled, but an executable forwarding
+    /// node must have one unambiguous source and destination.
+    fn validate_live_pure_forwarding_contracts(&self) {
+        for (pass_index, pass) in self.storage.passes.iter().enumerate() {
+            if pass.reference_count == 0 || !pass.is_pure_forwarding {
+                continue;
+            }
+            let read_count = self.storage.pass_reads(pass_index).len();
+            let write_count = pass.writes.len();
+            assert!(
+                read_count == 1 && write_count == 1,
+                "live pure-forwarding pass '{}' must declare exactly one logical read and one write, but declares {read_count} read(s) and {write_count} write(s)",
+                pass.name
+            );
         }
     }
 
@@ -7797,6 +7834,44 @@ mod tests {
     }
 
     #[test]
+    fn layout_mismatched_pure_forwarding_remains_real_fallback() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let source_desc = dummy_desc();
+        let mut destination_desc = source_desc;
+        destination_desc.size.width += 1;
+        let surface = graph.register_texture("MismatchedSurface", destination_desc, true);
+        let source = graph.add_pass("ForwardSourceProducer", |builder| {
+            let output = builder.create_texture("ForwardSource", source_desc);
+            (MockExec, output)
+        });
+        graph.add_pass("LayoutMismatchForwarder", |builder| {
+            builder.read_texture(source);
+            let output = builder.replace_texture(surface, "MismatchedSurface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["ForwardSourceProducer", "LayoutMismatchForwarder"]);
+        assert!(
+            graph.storage.resources[source.index() as usize]
+                .alias_of
+                .is_none()
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
     fn test_resource_lifetime_deduction() {
         let mut storage = GraphStorage::new();
         let arena = FrameArena::new();
@@ -8224,7 +8299,34 @@ mod tests {
     }
 
     #[test]
-    fn pure_forwarding_cannot_clear_an_extra_invalid_read() {
+    fn live_pure_forwarding_rejects_an_extra_read() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let (source, extra) = graph.add_pass("ForwardInputsProducer", |builder| {
+            let source = builder.create_texture("ForwardSource", dummy_desc());
+            let extra = builder.create_texture("ExtraForwardInput", dummy_desc());
+            (MockExec, (source, extra))
+        });
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        graph.add_pass("MalformedForwarder", |builder| {
+            builder.read_texture(source);
+            builder.read_texture(extra);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        assert_panics_with(
+            "live pure-forwarding pass 'MalformedForwarder' must declare exactly one logical read and one write, but declares 2 read(s) and 1 write(s)",
+            || graph.compile_topology(),
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn live_pure_forwarding_rejects_an_extra_write() {
         let mut storage = GraphStorage::new();
         let arena = FrameArena::new();
         let mut graph = begin_test_frame(&mut storage, &arena);
@@ -8233,21 +8335,220 @@ mod tests {
             let output = builder.create_texture("ForwardSource", dummy_desc());
             (MockExec, output)
         });
-        let missing = graph.register_texture("ExtraUninitialized", dummy_desc(), false);
         let surface = graph.register_texture("Surface", dummy_desc(), true);
+        let extra = graph.register_texture("ExtraForwardOutput", dummy_desc(), false);
         graph.add_pass("MalformedForwarder", |builder| {
             builder.read_texture(source);
-            builder.read_texture(missing);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.write_texture(extra);
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        assert_panics_with(
+            "live pure-forwarding pass 'MalformedForwarder' must declare exactly one logical read and one write, but declares 1 read(s) and 2 write(s)",
+            || graph.compile_topology(),
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn live_pure_forwarding_rejects_a_missing_read() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        graph.add_pass("MissingReadForwarder", |builder| {
             let output = builder.replace_texture(surface, "Surface_Present");
             builder.mark_pure_forwarding();
             (MockExec, output)
         });
 
         assert_panics_with(
-            "reads resource 'ExtraUninitialized' without a producer",
-            || {
-                graph.compile_topology();
-            },
+            "live pure-forwarding pass 'MissingReadForwarder' must declare exactly one logical read and one write, but declares 0 read(s) and 1 write(s)",
+            || graph.compile_topology(),
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn live_pure_forwarding_rejects_a_missing_write() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let source = graph.add_pass("ForwardSourceProducer", |builder| {
+            let output = builder.create_texture("ForwardSource", dummy_desc());
+            (MockExec, output)
+        });
+        graph.add_pass("MissingWriteForwarder", |builder| {
+            builder.read_texture(source);
+            builder.mark_pure_forwarding();
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        assert_panics_with(
+            "live pure-forwarding pass 'MissingWriteForwarder' must declare exactly one logical read and one write, but declares 1 read(s) and 0 write(s)",
+            || graph.compile_topology(),
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn dead_malformed_pure_forwarding_is_ignored() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let (source, extra) = graph.add_pass("DeadForwardInputs", |builder| {
+            let source = builder.create_texture("DeadForwardSource", dummy_desc());
+            let extra = builder.create_texture("DeadExtraForwardInput", dummy_desc());
+            (MockExec, (source, extra))
+        });
+        graph.add_pass("DeadMalformedForwarder", |builder| {
+            builder.read_texture(source);
+            builder.read_texture(extra);
+            let output = builder.create_texture("DeadForwardOutput", dummy_desc());
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        assert!(graph.storage.execution_queue.is_empty());
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn side_effecting_pure_forwarding_pass_is_not_folded() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let source = graph.add_pass("ForwardSourceProducer", |builder| {
+            let output = builder.create_texture("ForwardSource", dummy_desc());
+            (MockExec, output)
+        });
+        let destination = graph.register_texture("ForwardDestination", dummy_desc(), false);
+        graph.add_pass("ObservableForwarder", |builder| {
+            builder.read_texture(source);
+            builder.write_texture(destination);
+            builder.mark_pure_forwarding();
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["ForwardSourceProducer", "ObservableForwarder"]);
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn global_state_demand_blocks_pure_forwarding_fold() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let source = graph.add_pass("ForwardSourceProducer", |builder| {
+            let output = builder.create_texture("ForwardSource", dummy_desc());
+            (MockExec, output)
+        });
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        let key = GlobalStateKey::new(7, 11);
+        graph.add_pass("StateDemandingForwarder", |builder| {
+            builder.read_texture(source);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.demand_global_state(key);
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["ForwardSourceProducer", "StateDemandingForwarder"]);
+        assert_eq!(graph.storage.passes[1].global_state_demand, Some(key));
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn scene_submission_demand_blocks_pure_forwarding_fold() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let submission = graph.reserve_scene_submission(SceneSubmissionKey::Opaque);
+        let source = graph.add_pass("ForwardSourceProducer", |builder| {
+            let output = builder.create_texture("ForwardSource", dummy_desc());
+            (MockExec, output)
+        });
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        graph.add_pass("SubmissionDemandingForwarder", |builder| {
+            builder.read_texture(source);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.demand_scene_submission(submission);
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(
+            names,
+            ["ForwardSourceProducer", "SubmissionDemandingForwarder"]
+        );
+        assert!(graph.storage.scene_submissions.is_live(submission));
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn scene_submission_dependency_participates_in_forwarding_shape_validation() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let (source, submission_dependency) = graph.add_pass("ForwardInputsProducer", |builder| {
+            let source = builder.create_texture("ForwardSource", dummy_desc());
+            let dependency = builder.create_texture("SubmissionForwardDependency", dummy_desc());
+            (MockExec, (source, dependency))
+        });
+        graph.set_scene_submission_texture_dependencies(
+            SceneSubmissionKey::Opaque,
+            [submission_dependency],
+        );
+        let submission = graph.reserve_scene_submission(SceneSubmissionKey::Opaque);
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        graph.add_pass("MalformedSubmissionForwarder", |builder| {
+            builder.read_texture(source);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.demand_scene_submission(submission);
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        assert_panics_with(
+            "live pure-forwarding pass 'MalformedSubmissionForwarder' must declare exactly one logical read and one write, but declares 2 read(s) and 1 write(s)",
+            || graph.compile_topology(),
         );
         assert_eq!(graph.diagnostics().folded_passes(), 0);
     }

@@ -14,9 +14,9 @@ use myth_render::graph::bench_support::{
     GpuDrivenMatrixMode, GpuDrivenMatrixRunToken, HighFanOutBenchHarness, HighFanOutBenchSpec,
     HighFanOutRoot, HighFanOutRunToken, MaterialSceneCpuBenchHarness, MaterialSceneCpuBenchStage,
     MaterialSceneCpuRunToken, MorphHistoryWarmBenchHarness, MorphHistoryWarmBenchSpec,
-    MorphHistoryWarmRunToken, RdgBenchDiagnosticsMode, RdgRecorderLifecycleBenchHarness,
-    RdgRecorderLifecycleToken, ScenePipelineWarmBenchHarness, ScenePipelineWarmBenchSpec,
-    ScenePipelineWarmRunToken,
+    MorphHistoryWarmRunToken, PureForwardingBenchHarness, PureForwardingRunToken,
+    RdgBenchDiagnosticsMode, RdgRecorderLifecycleBenchHarness, RdgRecorderLifecycleToken,
+    ScenePipelineWarmBenchHarness, ScenePipelineWarmBenchSpec, ScenePipelineWarmRunToken,
 };
 
 #[global_allocator]
@@ -223,6 +223,11 @@ fn main() {
             run_high_fan_out_scenario(root, consumer_count);
         }
     }
+
+    println!(
+        "pure_forwarding pairs declared live folded alloc zeroed realloc dealloc alloc_bytes realloc_old realloc_new dealloc_bytes"
+    );
+    run_pure_forwarding_scenario(128);
 
     println!(
         "recorder_lifecycle live alloc zeroed realloc dealloc alloc_bytes realloc_old realloc_new dealloc_bytes"
@@ -561,6 +566,65 @@ fn measure_high_fan_out_plateau(
     (
         token.expect("high-fan-out workload was not sampled"),
         baseline.expect("high-fan-out allocation baseline was not sampled"),
+    )
+}
+
+fn run_pure_forwarding_scenario(pair_count: usize) {
+    let mut harness = PureForwardingBenchHarness::new();
+    let (token, stats) = measure_pure_forwarding_plateau(&mut harness, pair_count);
+
+    assert_eq!(
+        stats,
+        AllocationStats::default(),
+        "pure-forwarding workload regressed from its zero-allocation plateau"
+    );
+    assert_eq!(token.declared_pass_count, pair_count * 2);
+    assert_eq!(token.compiled_live_pass_count, pair_count);
+    assert_eq!(token.folded_pass_count, pair_count);
+
+    println!(
+        "{} {} {} {} {} {} {} {} {} {} {} {}",
+        pair_count,
+        token.declared_pass_count,
+        token.compiled_live_pass_count,
+        token.folded_pass_count,
+        stats.alloc_calls,
+        stats.alloc_zeroed_calls,
+        stats.realloc_calls,
+        stats.dealloc_calls,
+        stats.allocated_bytes,
+        stats.reallocated_old_bytes,
+        stats.reallocated_new_bytes,
+        stats.deallocated_bytes,
+    );
+}
+
+fn measure_pure_forwarding_plateau(
+    harness: &mut PureForwardingBenchHarness,
+    pair_count: usize,
+) -> (PureForwardingRunToken, AllocationStats) {
+    for _ in 0..3 {
+        black_box(harness.run_iteration(pair_count));
+    }
+
+    let mut baseline = None;
+    let mut token = None;
+    for _ in 0..3 {
+        let (current_token, stats) = measure(|| black_box(harness.run_iteration(pair_count)));
+        if let Some(expected) = baseline {
+            assert_eq!(
+                stats, expected,
+                "pure-forwarding steady allocation counts did not plateau"
+            );
+        } else {
+            baseline = Some(stats);
+        }
+        token = Some(current_token);
+    }
+
+    (
+        token.expect("pure-forwarding workload was not sampled"),
+        baseline.expect("pure-forwarding allocation baseline was not sampled"),
     )
 }
 

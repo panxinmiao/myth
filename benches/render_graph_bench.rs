@@ -1174,6 +1174,61 @@ fn bench_asset_texture_sparse_version_hazard(c: &mut Criterion) {
     group.finish();
 }
 
+/// Measures the exact production-shaped forwarding fast path: each pair has
+/// one transient producer and one marked 1R/1W present node that contracts onto
+/// its own DPE output root.
+fn bench_pure_forwarding_fold(c: &mut Criterion) {
+    const PAIR_COUNTS: &[usize] = &[1, 64, 256];
+
+    let mut group = c.benchmark_group("PureForwardingFold");
+    configure_high_cardinality_group(&mut group);
+
+    for &pair_count in PAIR_COUNTS {
+        group.throughput(Throughput::Elements((pair_count * 2) as u64));
+        group.bench_with_input(
+            BenchmarkId::new("build_and_compile", pair_count),
+            &pair_count,
+            |b, &count| {
+                let mut storage = GraphStorage::new();
+                let mut arena = FrameArena::new();
+
+                b.iter(|| {
+                    arena.reset();
+                    let mut graph = RenderGraph::new(&mut storage, &arena);
+                    for pair_index in 0..count {
+                        let surface = graph.register_texture("Forward_Surface", bench_desc(), true);
+                        let source = graph.add_pass("Forward_Producer", |builder| {
+                            let output = builder.create_texture("Forward_Source", bench_desc());
+                            (
+                                MockNode {
+                                    tag: pair_index as u32,
+                                },
+                                output,
+                            )
+                        });
+                        graph.add_pass("Forward_Present", |builder| {
+                            builder.read_texture(source);
+                            let output =
+                                builder.replace_texture(surface, "Forward_Surface_Present");
+                            builder.mark_pure_forwarding();
+                            (
+                                MockNode {
+                                    tag: pair_index as u32,
+                                },
+                                output,
+                            )
+                        });
+                    }
+                    graph.compile_topology();
+                    black_box(&graph);
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Register all benchmark groups
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1197,5 +1252,6 @@ criterion_group!(
     bench_asset_texture_cold_mip,
     bench_asset_texture_dpe_live_ratio,
     bench_asset_texture_sparse_version_hazard,
+    bench_pure_forwarding_fold,
 );
 criterion_main!(benches);

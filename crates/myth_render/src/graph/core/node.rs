@@ -163,14 +163,15 @@ pub struct PassRecord {
     pub reference_count: u32,
 
     /// Marks the pass as a pure forwarding (blit/present) node whose sole
-    /// purpose is to copy a single source resource into a single destination
-    /// of identical format and size.
+    /// observable purpose is to copy one source resource into one destination.
     ///
     /// Such passes are candidates for compile-time **edge contraction** in
     /// [`RenderGraph::fold_simple_passes`](super::graph::RenderGraph): the
     /// upstream producer is rewired to write the destination directly and the
     /// forwarding pass is stripped to an island for the subsequent dead-pass
-    /// cull, eliminating the redundant copy at zero runtime cost.
+    /// cull, eliminating the redundant copy at zero runtime cost. Physical
+    /// layout compatibility and the other safety gates are checked separately;
+    /// an ineligible pass remains executable as the real fallback.
     pub is_pure_forwarding: bool,
 }
 

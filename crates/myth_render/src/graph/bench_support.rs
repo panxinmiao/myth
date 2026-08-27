@@ -778,6 +778,82 @@ pub fn import_synthetic_asset_texture(
     )
 }
 
+/// O(1) correctness token for one pure-forwarding topology iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PureForwardingRunToken {
+    /// Producer and forwarding passes declared before compilation.
+    pub declared_pass_count: usize,
+    /// Producer passes retained after every forwarding pass is contracted.
+    pub compiled_live_pass_count: usize,
+    /// Forwarding passes contracted during compilation.
+    pub folded_pass_count: usize,
+}
+
+/// Reusable topology-only harness for warm pure-forwarding allocation probes.
+///
+/// Every pair owns an independent DPE output root and builds
+/// `Producer -> marked Present`. A successful compile contracts every Present
+/// pass and retains only its producer.
+pub struct PureForwardingBenchHarness {
+    storage: GraphStorage,
+    arena: FrameArena,
+}
+
+impl PureForwardingBenchHarness {
+    /// Construct an empty reusable harness.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            storage: GraphStorage::new(),
+            arena: FrameArena::new(),
+        }
+    }
+
+    /// Build and compile `pair_count` independent forwarding pairs.
+    #[must_use]
+    pub fn run_iteration(&mut self, pair_count: usize) -> PureForwardingRunToken {
+        self.arena.reset();
+        let mut graph = RenderGraph::new_for_benchmark(&mut self.storage, &self.arena, true);
+        let desc = dependency_desc();
+
+        for _ in 0..pair_count {
+            let destination = graph.register_texture("PureForwarding_Surface", desc, true);
+            let source = graph.add_pass(
+                "PureForwarding_Producer",
+                |builder: &mut PassBuilder<'_, '_>| {
+                    let source = builder.create_texture("PureForwarding_Source", desc);
+                    (DrawDemandBenchNode, source)
+                },
+            );
+            graph.add_pass(
+                "PureForwarding_Present",
+                |builder: &mut PassBuilder<'_, '_>| {
+                    builder.read_texture(source);
+                    let output = builder.replace_texture(destination, "PureForwarding_Output");
+                    builder.mark_pure_forwarding();
+                    (DrawDemandBenchNode, output)
+                },
+            );
+        }
+
+        graph.compile_topology();
+        let diagnostics = graph.diagnostics();
+        PureForwardingRunToken {
+            declared_pass_count: diagnostics.declared_passes(),
+            compiled_live_pass_count: diagnostics
+                .live_passes()
+                .expect("pure-forwarding benchmark compile did not publish a live-pass count"),
+            folded_pass_count: diagnostics.folded_passes(),
+        }
+    }
+}
+
+impl Default for PureForwardingBenchHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Pure-CPU workload for the retained M6 ScenePipeline planner/finalizer.
 ///
 /// `vertex_bindings_per_draw` must exceed the old two-binding inline shape so
@@ -2813,9 +2889,9 @@ mod tests {
         DrawDemandPlanKey, DrawDemandRoot, DrawDemandTextureTopology, GpuDrivenMatrixBackend,
         GpuDrivenMatrixBenchHarness, GpuDrivenMatrixBenchSpec, GpuDrivenMatrixMode,
         HighFanOutBenchHarness, HighFanOutBenchSpec, HighFanOutRoot, MaterialSceneCpuBenchHarness,
-        MaterialSceneCpuBenchStage, RdgBenchDiagnosticsMode, RdgRecorderLifecycleBenchHarness,
-        RenderPath, RenderWorldBenchHarness, RenderWorldBenchWorkload, project_plan_key,
-        shadow_plan_key,
+        MaterialSceneCpuBenchStage, PureForwardingBenchHarness, RdgBenchDiagnosticsMode,
+        RdgRecorderLifecycleBenchHarness, RenderPath, RenderWorldBenchHarness,
+        RenderWorldBenchWorkload, project_plan_key, shadow_plan_key,
     };
 
     fn spec(
@@ -3248,6 +3324,17 @@ mod tests {
             assert_eq!(snapshot.prepared_passes(), live_passes);
             assert_eq!(snapshot.executed_passes(), live_passes);
             assert!(snapshot.queue_submitted());
+        }
+    }
+
+    #[test]
+    fn pure_forwarding_benchmark_fixture_contracts_every_marked_present() {
+        let mut harness = PureForwardingBenchHarness::new();
+        for pair_count in [1, 16, 128] {
+            let token = harness.run_iteration(pair_count);
+            assert_eq!(token.declared_pass_count, pair_count * 2);
+            assert_eq!(token.compiled_live_pass_count, pair_count);
+            assert_eq!(token.folded_pass_count, pair_count);
         }
     }
 
