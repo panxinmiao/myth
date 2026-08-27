@@ -965,7 +965,8 @@ mod tests {
     use crate::core::gpu::GlobalStateKey;
     use crate::graph::core::graph::FrameConfig;
     use crate::graph::core::{FrameArena, GraphStorage, RenderGraph};
-    use myth_resources::uniforms::LightBufferMetadata;
+    use myth_resources::buffer::CpuBuffer;
+    use myth_resources::uniforms::{GpuLightStorage, LightBufferMetadata};
 
     struct TestNode;
 
@@ -1039,16 +1040,36 @@ mod tests {
         )
     }
 
+    fn import_cpu_light_inputs(graph: &mut RenderGraph<'_>) -> (BufferNodeId, BufferNodeId) {
+        let metadata = CpuBuffer::new(
+            LightBufferMetadata::default(),
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            Some("clustered lighting test metadata"),
+        );
+        let lights = CpuBuffer::new(
+            vec![GpuLightStorage::default(); 4],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            Some("clustered lighting test lights"),
+        );
+        (
+            graph.import_scene_light_metadata_buffer("CPU_Metadata", &metadata),
+            graph.import_scene_light_storage_buffer("CPU_Lights", &lights),
+        )
+    }
+
     fn final_lights_live_passes(clustered_enabled: bool) -> Vec<&'static str> {
         let mut feature = ClusteredLightingFeature::new();
         let mut storage = GraphStorage::new();
         let arena = FrameArena::new();
         let mut graph = RenderGraph::new(&mut storage, &arena);
-        let cpu_metadata = graph.register_buffer("CPU_Metadata", metadata_desc(), true);
-        let cpu_lights = graph.register_buffer("CPU_Lights", light_storage_desc(4), true);
-        let gpu_metadata = graph.register_buffer("GPU_Metadata", metadata_desc(), true);
-        let gpu_lights = graph.register_buffer("GPU_Lights", light_storage_desc(8), true);
-        let gpu_count = graph.register_buffer("GPU_Count", indirect_count_desc(), true);
+        let (cpu_metadata, cpu_lights) = import_cpu_light_inputs(&mut graph);
+        let (gpu_metadata, gpu_lights, gpu_count) =
+            graph.add_pass("Cluster_Test_Injected_GPU_Input_Producer", |builder| {
+                let gpu_metadata = builder.create_buffer("GPU_Metadata", metadata_desc());
+                let gpu_lights = builder.create_buffer("GPU_Lights", light_storage_desc(8));
+                let gpu_count = builder.create_buffer("GPU_Count", indirect_count_desc());
+                (TestNode, (gpu_metadata, gpu_lights, gpu_count))
+            });
         let config = frame_config();
         let outputs = {
             let mut ctx = GraphBuilderContext::new(&mut graph, &config, 1);
@@ -1079,6 +1100,9 @@ mod tests {
             .storage
             .execution_queue
             .iter()
+            .filter(|&&index| {
+                graph.storage.passes[index].name != "Cluster_Test_Injected_GPU_Input_Producer"
+            })
             .map(|&index| graph.storage.passes[index].name)
             .collect()
     }
@@ -1131,8 +1155,7 @@ mod tests {
         let mut storage = GraphStorage::new();
         let arena = FrameArena::new();
         let mut graph = RenderGraph::new(&mut storage, &arena);
-        let cpu_metadata = graph.register_buffer("CPU_Metadata", metadata_desc(), true);
-        let cpu_lights = graph.register_buffer("CPU_Lights", light_storage_desc(4), true);
+        let (cpu_metadata, cpu_lights) = import_cpu_light_inputs(&mut graph);
         let config = frame_config();
         let outputs = {
             let mut ctx = GraphBuilderContext::new(&mut graph, &config, 1);

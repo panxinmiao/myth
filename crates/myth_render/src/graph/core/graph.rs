@@ -4176,10 +4176,13 @@ impl<'a> RenderGraph<'a> {
         self.enter_diagnostics_phase(RdgFramePhase::CompileGraph);
         self.storage.compile_phase = GraphCompilePhase::TopologyCompiled;
         self.fold_simple_passes();
-        self.build_logical_dependencies_for_dpe();
+        let needs_live_producer_validation = self.build_logical_dependencies_for_dpe();
         self.cull_dead_passes();
         self.rebuild_live_physical_dependencies();
         self.validate_live_asset_texture_dependencies();
+        if needs_live_producer_validation {
+            self.validate_live_resource_producers();
+        }
         self.topological_sort();
         self.collect_live_global_state_demand();
         self.collect_live_scene_submission_demands();
@@ -4433,8 +4436,8 @@ impl<'a> RenderGraph<'a> {
             // ── Gate: only fold flagged single-in / single-out passes ──
             let pass = &self.storage.passes[i];
             if !pass.is_pure_forwarding
-                || self.storage.pass_reads(i).is_empty()
-                || pass.writes.is_empty()
+                || self.storage.pass_reads(i).len() != 1
+                || pass.writes.len() != 1
             {
                 continue;
             }
@@ -4520,6 +4523,12 @@ impl<'a> RenderGraph<'a> {
             let Some(producer_idx) = src_res.producer else {
                 continue;
             };
+            if producer_idx >= i {
+                // Keep malformed late/self RAW declarations intact so the
+                // post-DPE live-producer validator can diagnose them. Folding
+                // first would erase the read and silently bypass the contract.
+                continue;
+            }
 
             // ── Edge contraction ──
             // Resolve the destination's physical root (the surface) that the
@@ -4573,9 +4582,10 @@ impl<'a> RenderGraph<'a> {
     /// elimination. Physical WAR/WAW hazards must not participate yet: doing
     /// so would keep otherwise dead old-version readers alive merely because a
     /// later in-place successor is live.
-    fn build_logical_dependencies_for_dpe(&mut self) {
+    fn build_logical_dependencies_for_dpe(&mut self) -> bool {
         self.storage.physical_dependencies.clear();
         let pass_count = self.storage.passes.len();
+        let mut needs_live_producer_validation = false;
         for pass_idx in 0..pass_count {
             let dependency_start = self.storage.physical_dependencies.len();
             self.storage.passes[pass_idx].physical_dependency_range =
@@ -4585,15 +4595,19 @@ impl<'a> RenderGraph<'a> {
             let read_count = self.storage.pass_reads(pass_idx).len();
             for read_index in 0..read_count {
                 let read = self.storage.pass_reads(pass_idx)[read_index];
-                let Some(producer_index) = self.storage.resources[read.index() as usize].producer
-                else {
+                let resource = &self.storage.resources[read.index() as usize];
+                let Some(producer_index) = resource.producer else {
+                    needs_live_producer_validation |= !resource.is_producer_free_input_root();
                     continue;
                 };
-                if producer_index >= pass_idx
-                    || !self
-                        .storage
-                        .physical_dependency_scratch
-                        .insert(producer_index)
+                if producer_index >= pass_idx {
+                    needs_live_producer_validation = true;
+                    continue;
+                }
+                if !self
+                    .storage
+                    .physical_dependency_scratch
+                    .insert(producer_index)
                 {
                     continue;
                 }
@@ -4602,6 +4616,7 @@ impl<'a> RenderGraph<'a> {
                     self.storage.physical_dependencies.len();
             }
         }
+        needs_live_producer_validation
     }
 
     /// Rebuilds the live schedule dependencies with physical in-place hazards.
@@ -4861,6 +4876,50 @@ impl<'a> RenderGraph<'a> {
                         .any(|read| { self.resolve_alias_root(read.index() as usize) == root_idx }),
                     "derived asset texture producer '{}' must read the lazy import chain it mutates",
                     self.storage.passes[producer].name
+                );
+            }
+        }
+    }
+
+    /// Validate only suspicious RAW declarations after DPE has selected the
+    /// executable graph. Dead optional branches may remain deliberately
+    /// incomplete, while every live transient or derived logical version must
+    /// be produced by an earlier pass.
+    fn validate_live_resource_producers(&self) {
+        for (consumer_index, consumer) in self.storage.passes.iter().enumerate() {
+            if consumer.reference_count == 0 {
+                continue;
+            }
+            for read in self.storage.pass_reads(consumer_index) {
+                let resource = &self.storage.resources[read.index() as usize];
+                let Some(producer_index) = resource.producer else {
+                    assert!(
+                        resource.is_producer_free_input_root(),
+                        "live pass '{}' reads resource '{}' without a producer; only imported external, persistent, Asset Texture, or Scene Buffer roots may be read producer-free",
+                        consumer.name,
+                        resource.name
+                    );
+                    continue;
+                };
+
+                assert_ne!(
+                    producer_index, consumer_index,
+                    "live pass '{}' reads and writes resource '{}' as the same SSA version; use builder.mutate() for read-modify-write or builder.replace() for a full replacement",
+                    consumer.name, resource.name
+                );
+                assert!(
+                    producer_index < consumer_index,
+                    "resource producer '{}' must be registered before live consumer '{}' for resource '{}'; register the producer first or create explicit SSA versions with builder.mutate()/replace()",
+                    self.storage.passes[producer_index].name,
+                    consumer.name,
+                    resource.name
+                );
+                assert!(
+                    self.storage.passes[producer_index].reference_count > 0,
+                    "internal RDG DPE invariant failed: live consumer '{}' depends on culled producer '{}' for resource '{}'",
+                    consumer.name,
+                    self.storage.passes[producer_index].name,
+                    resource.name
                 );
             }
         }
@@ -7963,6 +8022,255 @@ mod tests {
             .map(|&pass_index| graph.storage.passes[pass_index].name)
             .collect();
         assert_eq!(names, ["Producer", "Present"]);
+    }
+
+    #[test]
+    fn live_transient_read_without_producer_is_rejected() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let input = graph.register_texture("Uninitialized", dummy_desc(), false);
+        graph.add_pass("BrokenConsumer", |builder| {
+            builder.read_texture(input);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        assert_panics_with("reads resource 'Uninitialized' without a producer", || {
+            graph.compile_topology();
+        });
+    }
+
+    #[test]
+    fn transient_output_flag_does_not_supply_input_contents() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let output = graph.register_texture("UnwrittenOutput", dummy_desc(), true);
+        graph.add_pass("BrokenOutputReader", |builder| {
+            builder.read_texture(output);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        assert_panics_with(
+            "reads resource 'UnwrittenOutput' without a producer",
+            || {
+                graph.compile_topology();
+            },
+        );
+    }
+
+    #[test]
+    fn live_consumer_rejects_late_resource_producer() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let input = graph.register_texture("LateValue", dummy_desc(), false);
+        graph.add_pass("EarlyConsumer", |builder| {
+            builder.read_texture(input);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.add_pass("LateProducer", |builder| {
+            builder.write_texture(input);
+            (MockExec, ())
+        });
+
+        assert_panics_with(
+            "producer 'LateProducer' must be registered before live consumer 'EarlyConsumer'",
+            || graph.compile_topology(),
+        );
+    }
+
+    #[test]
+    fn live_same_pass_read_write_requires_a_new_ssa_version() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let value = graph.register_texture("SameVersion", dummy_desc(), false);
+        graph.add_pass("SelfDependent", |builder| {
+            builder.read_texture(value);
+            builder.write_texture(value);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        assert_panics_with(
+            "reads and writes resource 'SameVersion' as the same SSA version",
+            || graph.compile_topology(),
+        );
+    }
+
+    #[test]
+    fn dpe_dead_invalid_read_is_not_validated() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let dead_input = graph.register_texture("DeadUninitialized", dummy_desc(), false);
+        graph.add_pass("DeadConsumer", |builder| {
+            builder.read_texture(dead_input);
+            (MockExec, ())
+        });
+        let output = graph.register_texture("Output", dummy_desc(), true);
+        graph.add_pass("LiveWriter", |builder| {
+            builder.write_texture(output);
+            (MockExec, ())
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["LiveWriter"]);
+    }
+
+    #[test]
+    fn imported_external_root_can_be_read_without_graph_producer() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let input = graph.import_late_external_texture("ImportedInput", dummy_desc());
+        graph.add_pass("ExternalConsumer", |builder| {
+            builder.read_texture(input);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        graph.compile_topology();
+
+        assert_eq!(graph.storage.execution_queue, [0]);
+    }
+
+    #[test]
+    fn derived_external_version_still_requires_a_producer() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let input = graph.import_late_external_texture("ImportedInput", dummy_desc());
+        let derived = graph.create_alias(input, "UnwrittenDerived");
+        graph.add_pass("DerivedConsumer", |builder| {
+            builder.read_texture(derived);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        assert_panics_with(
+            "reads resource 'UnwrittenDerived' without a producer",
+            || {
+                graph.compile_topology();
+            },
+        );
+    }
+
+    #[test]
+    fn live_mutation_rejects_late_predecessor_producer() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let input = graph.register_texture("LatePredecessor", dummy_desc(), false);
+        graph.add_pass("EarlyMutator", |builder| {
+            let _output = builder.mutate_texture(input, "Mutated");
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.add_pass("LatePredecessorProducer", |builder| {
+            builder.write_texture(input);
+            (MockExec, ())
+        });
+
+        assert_panics_with(
+            "producer 'LatePredecessorProducer' must be registered before live consumer 'EarlyMutator'",
+            || graph.compile_topology(),
+        );
+    }
+
+    #[test]
+    fn pure_forwarding_cannot_fold_away_a_late_source_producer() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let source = graph.register_texture("LateForwardSource", dummy_desc(), false);
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        graph.add_pass("EarlyForwarder", |builder| {
+            builder.read_texture(source);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+        graph.add_pass("LateForwardSourceProducer", |builder| {
+            builder.write_texture(source);
+            (MockExec, ())
+        });
+
+        assert_panics_with(
+            "producer 'LateForwardSourceProducer' must be registered before live consumer 'EarlyForwarder'",
+            || graph.compile_topology(),
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn pure_forwarding_cannot_clear_an_extra_invalid_read() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let source = graph.add_pass("ForwardSourceProducer", |builder| {
+            let output = builder.create_texture("ForwardSource", dummy_desc());
+            (MockExec, output)
+        });
+        let missing = graph.register_texture("ExtraUninitialized", dummy_desc(), false);
+        let surface = graph.register_texture("Surface", dummy_desc(), true);
+        graph.add_pass("MalformedForwarder", |builder| {
+            builder.read_texture(source);
+            builder.read_texture(missing);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        assert_panics_with(
+            "reads resource 'ExtraUninitialized' without a producer",
+            || {
+                graph.compile_topology();
+            },
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn pure_forwarding_cannot_fold_away_same_version_read_write() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let surface = graph.register_texture("SameSurfaceVersion", dummy_desc(), true);
+        graph.add_pass("SelfForwarder", |builder| {
+            builder.read_texture(surface);
+            builder.write_texture(surface);
+            builder.mark_pure_forwarding();
+            (MockExec, ())
+        });
+
+        assert_panics_with(
+            "reads and writes resource 'SameSurfaceVersion' as the same SSA version",
+            || graph.compile_topology(),
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
     }
 
     #[test]

@@ -508,6 +508,32 @@ impl ResourceKind {
         }
     }
 
+    /// Whether this resource enters the graph with physical contents supplied
+    /// outside graph-pass execution.
+    ///
+    /// `ResourceRecord::is_external` is intentionally not used for this
+    /// decision: transient output roots carry that flag as DPE metadata, but
+    /// they still have no physical input contents until a pass writes them.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_imported_input_contents(&self) -> bool {
+        matches!(
+            self,
+            Self::Texture {
+                backing: TextureBacking::External(_)
+                    | TextureBacking::UnboundExternal
+                    | TextureBacking::Persistent(_)
+                    | TextureBacking::Asset(_),
+                ..
+            } | Self::Buffer {
+                backing: BufferBacking::External(_)
+                    | BufferBacking::Persistent(_)
+                    | BufferBacking::Scene(_),
+                ..
+            }
+        )
+    }
+
     #[inline]
     #[must_use]
     pub const fn without_external_binding(self) -> Self {
@@ -648,11 +674,11 @@ pub struct ResourceRecord {
 
     pub kind: ResourceKind,
 
-    /// If this resource is a versioned alias produced by
-    /// [`PassBuilder::mutate_texture`], points to the root (non-alias)
-    /// resource.  Aliased resources share the same physical GPU memory as
-    /// their root ancestor, enabling in-place relay rendering (e.g.
-    /// Opaque → Skybox → Transparent) without ambiguous read-write edges.
+    /// If this resource is a versioned alias produced by a mutate/replace
+    /// operation, points to the root (non-alias) resource. Aliased resources
+    /// share the same physical GPU memory as their root ancestor, enabling
+    /// in-place relay rendering (e.g. Opaque → Skybox → Transparent) without
+    /// ambiguous read-write edges.
     pub alias_of: Option<ErasedResourceNodeId>,
 }
 
@@ -671,6 +697,19 @@ impl ResourceRecord {
     #[must_use]
     pub const fn consumer_edge_count(&self) -> usize {
         self.consumer_edge_count
+    }
+
+    /// Whether this logical version can be read without a graph pass that
+    /// produces it.
+    ///
+    /// Only genuine external/lazy/persistent roots enter the graph with
+    /// pre-existing physical contents. A transient output may carry
+    /// `is_external` for DPE, and a derived alias may inherit that flag, but
+    /// neither case supplies input contents for that logical version.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_producer_free_input_root(&self) -> bool {
+        self.alias_of.is_none() && self.kind.has_imported_input_contents()
     }
 
     #[inline]

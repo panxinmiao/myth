@@ -22041,6 +22041,36 @@ mod tests {
         }
     }
 
+    fn add_test_render_target_producer(
+        graph: &mut RenderGraph<'_>,
+        config: &FrameConfig,
+        color_name: &'static str,
+        depth_name: &'static str,
+        depth_sampled: bool,
+    ) -> (TextureNodeId, TextureNodeId) {
+        let color_desc = TextureDesc::new_2d(
+            config.width,
+            config.height,
+            HDR_TEXTURE_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let mut depth_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if depth_sampled {
+            depth_usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        }
+        let depth_desc = TextureDesc::new_2d(
+            config.width,
+            config.height,
+            config.depth_format,
+            depth_usage,
+        );
+        graph.add_pass("Gaussian_Test_Render_Target_Producer", |builder| {
+            let color = builder.create_texture(color_name, color_desc);
+            let depth = builder.create_texture(depth_name, depth_desc);
+            (TestRootNode, (color, depth))
+        })
+    }
+
     #[test]
     fn radial_reveal_is_converted_from_canonical_render_local_to_source_basis() {
         let mut reveal =
@@ -27253,25 +27283,12 @@ mod tests {
             let arena = FrameArena::new();
             let mut graph = RenderGraph::new(&mut storage, &arena);
             let config = frame_config();
-            let active_color = graph.register_texture(
+            let (active_color, active_depth) = add_test_render_target_producer(
+                &mut graph,
+                &config,
                 "GS_Test_Color",
-                TextureDesc::new_2d(
-                    config.width,
-                    config.height,
-                    HDR_TEXTURE_FORMAT,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                ),
-                false,
-            );
-            let active_depth = graph.register_texture(
                 "GS_Test_Depth",
-                TextureDesc::new_2d(
-                    config.width,
-                    config.height,
-                    config.depth_format,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT,
-                ),
-                true,
+                false,
             );
             let plans = arena.alloc_slice_copy(&[plan]);
             let worksets = arena.alloc_slice_copy(&[GaussianViewWorksetPlan {
@@ -28015,24 +28032,11 @@ mod tests {
             let arena = FrameArena::new();
             let mut graph = RenderGraph::new(&mut storage, &arena);
             let config = frame_config();
-            let active_color = graph.register_texture(
+            let (active_color, active_depth) = add_test_render_target_producer(
+                &mut graph,
+                &config,
                 "GS_Native_Test_Color",
-                TextureDesc::new_2d(
-                    config.width,
-                    config.height,
-                    HDR_TEXTURE_FORMAT,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                ),
-                true,
-            );
-            let active_depth = graph.register_texture(
                 "GS_Native_Test_Depth",
-                TextureDesc::new_2d(
-                    config.width,
-                    config.height,
-                    config.depth_format,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                ),
                 true,
             );
             let plans = arena.alloc_slice_copy(&[plan]);

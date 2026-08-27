@@ -1486,25 +1486,21 @@ mod tests {
             let arena = FrameArena::new();
             let mut graph = RenderGraph::new(&mut storage, &arena);
             let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
-            let color = graph.register_texture(
+            let color = graph.import_late_external_texture(
                 "SSGI_Test_Color",
                 TextureDesc::new_2d(1280, 720, HDR_TEXTURE_FORMAT, sampled),
-                true,
             );
-            let depth = graph.register_texture(
+            let depth = graph.import_late_external_texture(
                 "SSGI_Test_Depth",
                 TextureDesc::new_2d(1280, 720, wgpu::TextureFormat::Depth32Float, sampled),
-                true,
             );
-            let hiz = graph.register_texture(
+            let hiz = graph.import_late_external_texture(
                 "SSGI_Test_HiZ",
                 TextureDesc::new_2d(1280, 720, wgpu::TextureFormat::R32Float, sampled),
-                true,
             );
-            let data = graph.register_texture(
+            let data = graph.import_late_external_texture(
                 "SSGI_Test_Data",
                 TextureDesc::new_2d(1280, 720, SSGI_TEXTURE_FORMAT, sampled),
-                true,
             );
             let config = FrameConfig {
                 width: 1280,

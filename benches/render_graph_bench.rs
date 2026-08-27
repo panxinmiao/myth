@@ -18,6 +18,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use myth::renderer::graph::core::{
     ExecuteContext, FrameArena, GraphStorage, PassBuilder, PassNode, RenderGraph, TextureDesc,
 };
+use myth_render::graph::bench_support::import_synthetic_asset_texture;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Mock Infrastructure
@@ -842,20 +843,17 @@ fn bench_compile_only(c: &mut Criterion) {
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // Asset textures are logical, lazy external inputs in the runtime graph. The
-// exact import API is crate-private because it also records asset snapshots,
-// so this CPU-only benchmark models an import as a producer-less, non-root
-// internal texture. This is a synthetic lower bound: it covers common
-// resource/pass/edge/DPE/toposort/lifetime work but deliberately does not run
-// AssetTextureImportStore lookup or asset-specific dependency validation. The
-// resident-vs-legacy comparison remains a fair measure of the N proxy passes
-// and N dependency edges removed by the lazy-import architecture; absolute
-// production timings require a future crate-private benchmark seam.
+// resident and cold CPU-only topologies use the benchmark-support seam to
+// import distinct synthetic AssetTextureSnapshots, exercising the production
+// backing kind, import lookup, producer-free root contract, and post-DPE
+// validation without materializing a GPU texture. The legacy baseline keeps
+// its historical explicit per-texture producer shape.
 //
 // Resident / no-mip:
 //   N lazy imports ────────────────→ Opaque → Backbuffer
 //
 // Legacy proxy upload:
-//   N lazy imports → N no-op Upload passes → Opaque → Backbuffer
+//   N proxy Upload producers ──────→ Opaque → Backbuffer
 //
 // Cold / mip producer:
 //   N lazy imports → N Mipmap passes → Opaque → Backbuffer
@@ -905,18 +903,19 @@ fn build_asset_texture_topology_with_live_count(
     let mut sampled_textures = Vec::with_capacity(live_texture_count);
 
     for i in 0..texture_count {
-        // Producer-less and non-root approximates a lazy Asset Texture import.
-        // It becomes live only because the final draw pass reads it.
-        let imported = graph.register_texture("Asset_Texture_Import", bench_desc(), false);
         let sampled = match topology {
-            AssetTextureTopology::ResidentNoMip => imported,
+            AssetTextureTopology::ResidentNoMip => {
+                import_synthetic_asset_texture(graph, "Asset_Texture_Import", i, bench_desc())
+            }
             AssetTextureTopology::LegacyProxyUpload => {
                 graph.add_pass("Asset_Texture_Upload", |builder| {
-                    builder.write_texture(imported);
-                    (MockNode { tag: i as u32 }, imported)
+                    let proxy = builder.create_texture("Asset_Texture_Proxy", bench_desc());
+                    (MockNode { tag: i as u32 }, proxy)
                 })
             }
             AssetTextureTopology::ColdMip => {
+                let imported =
+                    import_synthetic_asset_texture(graph, "Asset_Texture_Import", i, bench_desc());
                 graph.add_pass("Asset_Texture_Mipmap_Generation", |builder| {
                     let mip_ready = builder.mutate_texture(imported, "Asset_Texture_MipReady");
                     (MockNode { tag: i as u32 }, mip_ready)

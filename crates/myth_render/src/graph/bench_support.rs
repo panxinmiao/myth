@@ -17,7 +17,7 @@ use myth_resources::{
 use myth_scene::{Node, NodeHandle, Scene, camera::Camera, transform_system::TransformUpdateStats};
 use slotmap::{Key, KeyData};
 
-use crate::core::BindingInterfaceId;
+use crate::core::{BindingInterfaceId, gpu::AssetTextureSnapshot};
 use crate::graph::core::scene_submission::{SceneSubmissionKey, SceneSubmissionPlanId};
 use crate::graph::core::types::ErasedResourceNodeId;
 use crate::graph::core::{
@@ -595,9 +595,8 @@ fn register_texture_input(
 ) -> TextureNodeId {
     match topology {
         DrawDemandTextureTopology::ResidentInputs => {
-            // Producer-less/non-root matches the steady resident lazy-import topology
-            // without invoking Asset-specific lookup and validation.
-            graph.register_texture("Shadow_Material_Texture", desc, false)
+            let ordinal = graph.storage.resources.len();
+            import_synthetic_asset_texture(graph, "Shadow_Material_Texture", ordinal, desc)
         }
         DrawDemandTextureTopology::PerTextureProducer => graph.add_pass(
             "Shadow_Material_Texture_Producer",
@@ -720,6 +719,62 @@ fn dependency_desc() -> TextureDesc {
         1,
         wgpu::TextureFormat::R8Unorm,
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    )
+}
+
+/// Import one distinct, topology-only Asset Texture input for CPU benchmarks.
+///
+/// The snapshot is deliberately synthetic and must never be materialized or
+/// executed against an [`AssetServer`]. Unlike a transient `register_texture`
+/// stand-in, however, it exercises the real Asset import lookup, backing kind,
+/// producer-free root contract, and post-DPE validation used by production
+/// graphs.
+#[must_use]
+pub fn import_synthetic_asset_texture(
+    graph: &mut RenderGraph<'_>,
+    name: &'static str,
+    ordinal: usize,
+    desc: TextureDesc,
+) -> TextureNodeId {
+    assert_eq!(
+        desc.sample_count, 1,
+        "synthetic Asset Texture benchmark inputs must be single-sampled"
+    );
+    assert_eq!(
+        desc.dimension,
+        wgpu::TextureDimension::D2,
+        "synthetic Asset Texture benchmark inputs must be 2D"
+    );
+    assert_eq!(
+        desc.size.depth_or_array_layers, 1,
+        "synthetic Asset Texture benchmark inputs must have one layer"
+    );
+
+    let ordinal = u64::try_from(ordinal).expect("synthetic Asset Texture ordinal exceeds u64");
+    let identity = ordinal
+        .checked_add(1)
+        .expect("synthetic Asset Texture identity overflowed");
+    let handle_index = 0x0010_0000_u64
+        .checked_add(ordinal)
+        .expect("synthetic Asset Texture handle index overflowed");
+    graph.import_asset_texture(
+        name,
+        AssetTextureSnapshot {
+            texture_handle: TextureHandle::system_reserved(handle_index),
+            image_handle: myth_assets::ImageHandle::default(),
+            texture_version: 1,
+            texture_identity: identity,
+            image_version: 1,
+            image_identity: 1,
+            logical_version: identity,
+            extent: desc.size,
+            format: desc.format,
+            dimension: desc.dimension,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            mip_count: desc.mip_level_count,
+            usage: desc.usage,
+            generate_mipmaps: desc.mip_level_count > 1,
+        },
     )
 }
 
@@ -2906,6 +2961,29 @@ mod tests {
             assert_eq!(facts.compiled_pass_count, 0);
             assert!(facts.d2.physical_dependencies.is_empty());
             assert!(facts.cube.physical_dependencies.is_empty());
+        }
+    }
+
+    #[test]
+    fn resident_draw_demand_inputs_use_real_asset_import_backing() {
+        for pattern in [
+            DrawDemandDependencyPattern::Shared,
+            DrawDemandDependencyPattern::Disjoint,
+        ] {
+            let mut harness = DrawDemandBenchHarness::new();
+            let facts =
+                harness.run_observed_iteration(spec(pattern, 1, true, DrawDemandRoot::Both));
+            let input_count = unique_texture_count(pattern);
+
+            assert_eq!(facts.registered_resource_count, input_count + 4);
+            assert!(
+                harness.storage.resources[..input_count]
+                    .iter()
+                    .all(|resource| resource.asset_texture_import_id().is_some()
+                        && resource.producer.is_none()
+                        && resource.alias_of.is_none()),
+                "resident benchmark inputs must remain genuine producer-free Asset roots"
+            );
         }
     }
 
