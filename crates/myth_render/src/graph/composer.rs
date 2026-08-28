@@ -254,6 +254,9 @@ pub struct ComposerContext<'a> {
 }
 
 pub struct GraphBuilderContext<'a, 'g> {
+    /// Renderer-managed graph build view. Hooks may declare resources and
+    /// passes, but `FrameComposer` retains compilation authority until every
+    /// hook has completed.
     pub graph: &'g mut RenderGraph<'a>,
     pub frame_config: &'g FrameConfig,
     scene_local_light_count: u32,
@@ -1018,6 +1021,9 @@ impl<'a> FrameComposer<'a> {
     /// the [`GraphBlackboard`] containing the frame's well-known resource slots.
     /// It must return an (optionally updated) [`GraphBlackboard`] — the Rust
     /// type system enforces that every hook path returns a valid blackboard.
+    /// Hooks are build-only: they may inspect the graph and declare resources
+    /// or passes, while `FrameComposer` compiles the completed topology after
+    /// every hook has returned.
     ///
     /// Hooks registered with [`HookStage::AfterPostProcess`] run after all
     /// built-in post-processing (Bloom, ToneMap, FXAA) and are typically used
@@ -3445,7 +3451,7 @@ impl<'a> FrameComposer<'a> {
             // Logical topology, DPE, lifetimes, and submission demand are all
             // CPU-only and intentionally complete before waiting for a
             // swap-chain image.
-            graph.compile_topology();
+            graph.compile_topology_for_composer();
 
             let mut gpu_scene_live_submission = false;
             for submission in diagnostic_main_submissions.into_iter().flatten() {

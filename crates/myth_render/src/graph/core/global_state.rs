@@ -687,7 +687,7 @@ mod tests {
                 builder.mark_side_effect();
                 (EmptyNode, ())
             });
-            graph.compile_topology();
+            graph.compile_topology_for_composer();
         }));
         assert!(renderer_missing_plan.is_err());
 

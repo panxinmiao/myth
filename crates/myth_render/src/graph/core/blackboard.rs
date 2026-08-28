@@ -88,6 +88,9 @@ pub enum HookStage {
 /// a potentially updated copy.  This pure-functional signature ensures that
 /// the caller cannot silently forget to propagate modified resource slots
 /// — the Rust type system makes omission a compile-time error.
+/// Hooks participate only in graph construction; compilation remains owned by
+/// `FrameComposer` so later hooks and renderer passes cannot be excluded from
+/// the topology.
 ///
 /// # Example
 ///

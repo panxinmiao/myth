@@ -257,6 +257,11 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   overwrite another independent root. These transients remain reusable across
   frames, while textures without `COPY_DST` retain same-frame lifetime
   aliasing. Explicit in-place SSA versions remain one intentional alias group.
+- Reserved compilation of renderer-managed RenderGraphs for `FrameComposer`.
+  Custom hooks may continue to declare passes and resources through their graph
+  build view, but can no longer compile a partial topology before later hooks
+  and renderer passes have been registered. Standalone graphs retain their
+  public compile APIs.
 
 ### Engineering & DX (Developer Experience)
 

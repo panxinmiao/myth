@@ -4289,7 +4289,36 @@ impl<'a> RenderGraph<'a> {
         output
     }
 
+    /// Compiles the logical topology of a standalone graph.
+    ///
+    /// Renderer-managed graphs exposed through custom hooks remain in their
+    /// build phase until `FrameComposer` has run every hook and established
+    /// the complete topology.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a renderer-managed graph. Hooks may add passes
+    /// and resources, but the renderer retains authority over its compile
+    /// barrier.
     pub fn compile_topology(&mut self) {
+        assert!(
+            self.renderer_diagnostics.is_none(),
+            "renderer-managed RenderGraph compilation is reserved for FrameComposer"
+        );
+        self.compile_topology_impl();
+    }
+
+    /// Crosses the topology barrier owned by `FrameComposer` after all custom
+    /// hooks have completed.
+    pub(in crate::graph) fn compile_topology_for_composer(&mut self) {
+        debug_assert!(
+            self.renderer_diagnostics.is_some(),
+            "FrameComposer compile entry requires a renderer-managed RenderGraph"
+        );
+        self.compile_topology_impl();
+    }
+
+    fn compile_topology_impl(&mut self) {
         self.assert_topology_mutable();
         self.enter_diagnostics_phase(RdgFramePhase::CompileGraph);
         self.storage.compile_phase = GraphCompilePhase::TopologyCompiled;
@@ -4323,6 +4352,12 @@ impl<'a> RenderGraph<'a> {
         self.record_compiled_live_passes(live_passes);
     }
 
+    /// Compiles and materializes a standalone graph.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a renderer-managed graph. `FrameComposer` owns
+    /// compilation and late-output materialization for renderer attempts.
     pub fn compile(&mut self, pool: &mut TransientPool, device: &Device) {
         self.compile_topology();
 
@@ -5660,6 +5695,76 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         )
+    }
+
+    #[test]
+    fn renderer_owned_graph_rejects_public_topology_compile_before_mutation() {
+        let diagnostics = RdgDiagnosticsRecorder::default();
+        diagnostics.start_renderer_attempt(1);
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph =
+            RenderGraph::from_started_renderer_attempt(&mut storage, &arena, &diagnostics);
+        graph.add_pass("Renderer_Owned_Root", |builder| {
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            graph.compile_topology();
+        }));
+
+        assert!(
+            result.is_err(),
+            "public compilation must not cross FrameComposer's topology barrier"
+        );
+        assert_eq!(
+            graph.storage.compile_phase,
+            GraphCompilePhase::Building,
+            "rejection must happen before any compile-time mutation"
+        );
+        assert_eq!(
+            diagnostics
+                .current()
+                .expect("renderer diagnostics attempt disappeared")
+                .phase(),
+            RdgFramePhase::BuildGraph,
+            "rejection must not advance renderer diagnostics"
+        );
+        assert!(
+            graph.storage.execution_queue.is_empty(),
+            "rejection must not leave a partial execution queue"
+        );
+
+        graph.add_pass("Renderer_Owned_After_Rejection", |builder| {
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.compile_topology_for_composer();
+        assert_eq!(
+            graph.storage.compile_phase,
+            GraphCompilePhase::TopologyCompiled
+        );
+        assert_eq!(graph.storage.execution_queue.len(), 2);
+    }
+
+    #[test]
+    fn standalone_graph_retains_public_topology_compile_authority() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        graph.add_pass("Standalone_Root", |builder| {
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        graph.compile_topology();
+
+        assert_eq!(
+            graph.storage.compile_phase,
+            GraphCompilePhase::TopologyCompiled
+        );
+        assert_eq!(graph.storage.execution_queue.len(), 1);
     }
 
     fn materialize_non_overlapping_texture_roots(
