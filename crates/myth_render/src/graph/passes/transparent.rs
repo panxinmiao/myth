@@ -21,7 +21,7 @@
 //! |--------------------|-----------|-------|
 //! | `in_color`         | read      | Previous colour version (from Skybox / Opaque) |
 //! | `out_color`        | write     | New colour version (SSA alias of `in_color`) |
-//! | `depth_target`     | read      | Depth buffer for depth testing |
+//! | `depth_target`     | read / mutate | Depth buffer for testing and optional material depth writes |
 //! | `resolve_target`   | write     | Optional single-sample HDR for MSAA resolve |
 //! | `transmission_input` | read    | Optional transmission texture |
 //! | `ssao_input`       | read      | Optional SSAO texture |
@@ -44,6 +44,23 @@ use crate::graph::passes::draw::submit_scene_submission;
 
 pub struct TransparentFeature;
 
+/// Logical outputs of the transparent scene pass.
+///
+/// `active_depth` is the exact next SSA version when any submitted transparent
+/// material may write depth; otherwise it is the unchanged input version.
+#[must_use = "SSA Graph: propagate both transparent color and active depth outputs"]
+#[derive(Debug, Clone, Copy)]
+pub struct TransparentOutputs {
+    /// Scene-colour version produced by the pass (or its MSAA resolve target).
+    pub color: TextureNodeId,
+    /// Exact logical depth version after transparent rendering.
+    ///
+    /// This inherits the input depth texture's sample count and usages. In an
+    /// MSAA frame it is normally render-attachment-only and must not be treated
+    /// as a sampleable depth texture without an explicit resolve/copy path.
+    pub active_depth: TextureNodeId,
+}
+
 impl Default for TransparentFeature {
     fn default() -> Self {
         Self::new()
@@ -63,10 +80,14 @@ impl TransparentFeature {
     /// edges.  In MSAA mode a dedicated single-sample resolve target is
     /// also registered.
     ///
-    /// Returns the [`TextureNodeId`] that downstream consumers (Bloom,
-    /// ToneMap, hooks) should read:
-    /// - **MSAA**: the resolve target (`Scene_Color_HDR_Final`).
-    /// - **Non-MSAA**: the mutated colour alias.
+    /// Conservatively declares a depth write because public callers do not own
+    /// the renderer's exact visible-material classification. Both logical
+    /// outputs are returned so downstream passes cannot accidentally combine
+    /// the new colour version with a stale depth version.
+    ///
+    /// `outputs.color` is the MSAA resolve target when MSAA is enabled and the
+    /// mutated colour alias otherwise. `outputs.active_depth` is always the
+    /// exact depth SSA version that follows this pass.
     pub fn add_to_graph<'a>(
         &'a self,
         ctx: &mut GraphBuilderContext<'a, '_>,
@@ -78,7 +99,40 @@ impl TransparentFeature {
         shadow_tex: Option<TextureNodeId>,
         shadow_cube_tex: Option<TextureNodeId>,
         scene_lighting: ClusteredScreenBindings,
-    ) -> TextureNodeId {
+    ) -> TransparentOutputs {
+        self.add_to_graph_with_depth_access(
+            ctx,
+            global_state_key,
+            color_target,
+            depth_target,
+            transmission_tex,
+            ssao_tex,
+            shadow_tex,
+            shadow_cube_tex,
+            scene_lighting,
+            true,
+        )
+    }
+
+    /// Internal exact-access entry point used by the frame Composer.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::unused_self,
+        reason = "the stateless Feature facade keeps pass construction uniform with stateful Features"
+    )]
+    pub(crate) fn add_to_graph_with_depth_access<'a>(
+        &'a self,
+        ctx: &mut GraphBuilderContext<'a, '_>,
+        global_state_key: GlobalStateKey,
+        color_target: TextureNodeId,
+        depth_target: TextureNodeId,
+        transmission_tex: Option<TextureNodeId>,
+        ssao_tex: Option<TextureNodeId>,
+        shadow_tex: Option<TextureNodeId>,
+        shadow_cube_tex: Option<TextureNodeId>,
+        scene_lighting: ClusteredScreenBindings,
+        transparent_writes_depth: bool,
+    ) -> TransparentOutputs {
         let fc = ctx.frame_config;
         let scene_submission = ctx
             .graph
@@ -98,7 +152,12 @@ impl TransparentFeature {
                 None
             };
 
-            builder.read_texture(depth_target);
+            let depth_output = if transparent_writes_depth {
+                builder.mutate_texture(depth_target, "Scene_Depth_Transparent")
+            } else {
+                builder.read_texture(depth_target);
+                depth_target
+            };
 
             if let Some(tx) = transmission_tex {
                 builder.read_texture(tx);
@@ -139,7 +198,7 @@ impl TransparentFeature {
             let node = TransparentPassNode::new(
                 color_target,
                 color_output,
-                depth_target,
+                depth_output,
                 resolve_target,
                 transmission_tex,
                 ssao_tex,
@@ -149,7 +208,13 @@ impl TransparentFeature {
                 scene_submission,
             );
 
-            (node, result)
+            (
+                node,
+                TransparentOutputs {
+                    color: result,
+                    active_depth: depth_output,
+                },
+            )
         })
     }
 }
@@ -243,5 +308,229 @@ impl<'a> PassNode<'a> for TransparentPassNode {
             self.scene_submission,
             ctx.pipeline_cache,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::core::graph::FrameConfig;
+    use crate::graph::core::{FrameArena, GraphStorage, RenderGraph, TextureDesc};
+
+    struct TestNode;
+
+    impl PassNode<'_> for TestNode {
+        fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+    }
+
+    fn frame_config() -> FrameConfig {
+        FrameConfig {
+            width: 320,
+            height: 180,
+            depth_format: wgpu::TextureFormat::Depth32Float,
+            msaa_samples: 1,
+            surface_format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            hdr_format: crate::HDR_TEXTURE_FORMAT,
+        }
+    }
+
+    fn texture_desc(format: wgpu::TextureFormat) -> TextureDesc {
+        TextureDesc::new_2d(
+            16,
+            16,
+            format,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        )
+    }
+
+    fn add_scene_targets(graph: &mut RenderGraph<'_>) -> (TextureNodeId, TextureNodeId) {
+        let color = graph.add_pass("Transparent_Test_Color", |builder| {
+            let output =
+                builder.create_texture("Scene_Color", texture_desc(crate::HDR_TEXTURE_FORMAT));
+            (TestNode, output)
+        });
+        let depth = graph.add_pass("Transparent_Test_Depth", |builder| {
+            let output = builder.create_texture(
+                "Scene_Depth",
+                texture_desc(wgpu::TextureFormat::Depth32Float),
+            );
+            (TestNode, output)
+        });
+        (color, depth)
+    }
+
+    fn add_transparent<'a>(
+        feature: &'a TransparentFeature,
+        graph: &mut RenderGraph<'a>,
+        config: &FrameConfig,
+        color: TextureNodeId,
+        depth: TextureNodeId,
+        writes_depth: bool,
+    ) -> TransparentOutputs {
+        let mut ctx = GraphBuilderContext::new(graph, config, 0);
+        feature.add_to_graph_with_depth_access(
+            &mut ctx,
+            GlobalStateKey::new(1, 1),
+            color,
+            depth,
+            None,
+            None,
+            None,
+            None,
+            ClusteredScreenBindings::default(),
+            writes_depth,
+        )
+    }
+
+    fn transparent_pass_index(graph: &RenderGraph<'_>) -> usize {
+        graph
+            .storage
+            .passes
+            .iter()
+            .position(|pass| pass.name == "Transparent_Pass")
+            .expect("transparent pass missing")
+    }
+
+    #[test]
+    fn read_only_plan_preserves_exact_depth_version_without_alias() {
+        let feature = TransparentFeature::new();
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let (color, depth) = add_scene_targets(&mut graph);
+        let outputs = add_transparent(&feature, &mut graph, &frame_config(), color, depth, false);
+        let pass_index = transparent_pass_index(&graph);
+
+        assert_eq!(outputs.active_depth, depth);
+        assert!(
+            graph
+                .storage
+                .pass_reads(pass_index)
+                .contains(&depth.erase())
+        );
+        assert!(
+            !graph.storage.passes[pass_index]
+                .writes
+                .contains(&depth.erase())
+        );
+        assert!(
+            graph
+                .storage
+                .resources
+                .iter()
+                .all(|resource| resource.name != "Scene_Depth_Transparent")
+        );
+    }
+
+    #[test]
+    fn depth_writing_plan_produces_next_alias_and_waits_for_old_readers() {
+        let feature = TransparentFeature::new();
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let (color, depth) = add_scene_targets(&mut graph);
+        let outputs = add_transparent(&feature, &mut graph, &frame_config(), color, depth, true);
+        let pass_index = transparent_pass_index(&graph);
+        let output_record = &graph.storage.resources[outputs.active_depth.index() as usize];
+        let input_record = &graph.storage.resources[depth.index() as usize];
+
+        assert_ne!(outputs.active_depth, depth);
+        assert!(
+            graph
+                .storage
+                .pass_reads(pass_index)
+                .contains(&depth.erase())
+        );
+        assert!(
+            graph.storage.passes[pass_index]
+                .writes
+                .contains(&outputs.active_depth.erase())
+        );
+        assert_eq!(output_record.name, "Scene_Depth_Transparent");
+        assert_eq!(output_record.producer, Some(pass_index));
+        assert_eq!(output_record.alias_of, Some(depth.erase()));
+        assert_eq!(output_record.ssa_version(), input_record.ssa_version() + 1);
+
+        let late_reader_index = graph.storage.passes.len();
+        graph.add_pass("Transparent_Test_Old_Depth_Reader", |builder| {
+            builder.read_texture(depth);
+            builder.mark_side_effect();
+            (TestNode, ())
+        });
+        graph.add_pass("Transparent_Test_Root", |builder| {
+            builder.read_texture(outputs.color);
+            builder.read_texture(outputs.active_depth);
+            builder.mark_side_effect();
+            (TestNode, ())
+        });
+        graph.compile_topology();
+
+        let position = |name: &str| {
+            graph
+                .storage
+                .execution_queue
+                .iter()
+                .position(|&index| graph.storage.passes[index].name == name)
+                .unwrap_or_else(|| panic!("{name} missing from execution queue"))
+        };
+        assert!(
+            position("Transparent_Test_Old_Depth_Reader") < position("Transparent_Pass"),
+            "the in-place depth writer must wait for every live old-version reader"
+        );
+        assert!(position("Transparent_Pass") < position("Transparent_Test_Root"));
+        assert!(
+            graph
+                .storage
+                .pass_physical_dependencies(pass_index)
+                .contains(&late_reader_index),
+            "the late old-version reader must become a physical WAR prerequisite"
+        );
+    }
+
+    #[test]
+    fn marker_then_transparent_forms_one_linear_depth_ssa_chain() {
+        let feature = TransparentFeature::new();
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let (color, depth) = add_scene_targets(&mut graph);
+        let marker_depth = graph.add_pass("Marker", |builder| {
+            let output = builder.mutate_texture(depth, "Scene_Depth_Marker");
+            (TestNode, output)
+        });
+        let outputs = add_transparent(
+            &feature,
+            &mut graph,
+            &frame_config(),
+            color,
+            marker_depth,
+            true,
+        );
+        let pass_index = transparent_pass_index(&graph);
+        let output_record = &graph.storage.resources[outputs.active_depth.index() as usize];
+        let marker_record = &graph.storage.resources[marker_depth.index() as usize];
+
+        assert!(
+            graph
+                .storage
+                .pass_reads(pass_index)
+                .contains(&marker_depth.erase())
+        );
+        assert!(
+            !graph
+                .storage
+                .pass_reads(pass_index)
+                .contains(&depth.erase())
+        );
+        assert_eq!(output_record.alias_of, Some(depth.erase()));
+        assert_eq!(output_record.ssa_version(), marker_record.ssa_version() + 1);
+
+        graph.add_pass("Transparent_Test_Root", |builder| {
+            builder.read_texture(outputs.color);
+            builder.read_texture(outputs.active_depth);
+            builder.mark_side_effect();
+            (TestNode, ())
+        });
+        graph.compile_topology();
     }
 }

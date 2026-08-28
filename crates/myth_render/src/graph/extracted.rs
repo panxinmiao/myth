@@ -51,6 +51,9 @@ bitflags! {
     pub(crate) struct MaterialClassification: u8 {
         const TRANSPARENT = 1 << 0;
         const USES_TRANSMISSION = 1 << 1;
+        /// The exact captured material generation may write its depth
+        /// attachment when submitted through the transparent draw plan.
+        const DEPTH_WRITE = 1 << 2;
     }
 }
 
@@ -1522,6 +1525,7 @@ pub(crate) fn capture_coherent_material_facts(
         MaterialClassification::USES_TRANSMISSION,
         material.use_transmission(),
     );
+    classification.set(MaterialClassification::DEPTH_WRITE, settings.depth_write);
     Some(CoherentMaterialFacts {
         material_version: material.data.version(),
         classification,

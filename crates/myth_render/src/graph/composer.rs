@@ -80,7 +80,7 @@ use crate::graph::core::{
     RdgRenderWorldRebuildReason, RdgResourceMaterializationFailure, RdgSceneSubmissionBackend,
     RdgSceneSubmissionFamily, RdgSceneSubmissionSelectionReason, RenderGraph,
     SceneBufferMaterializationFailure, SceneBufferSources, SceneDrawPrepareContext, TextureDesc,
-    TransientPool, ViewResolver,
+    TextureNodeId, TransientPool, ViewResolver,
 };
 use crate::graph::extracted::SceneFeatures;
 use crate::graph::frame::{RenderLists, ShadowLightInstance};
@@ -134,6 +134,30 @@ use myth_scene::light::LightKind;
 use smallvec::SmallVec;
 
 use crate::core::frame_readback::FrameReadbackQueue;
+
+/// Select the depth/Hi-Z pair exposed after late scene passes.
+///
+/// The non-MSAA active depth aliases the canonical sampleable depth, so late
+/// marker or transparent writes must advance the published SSA version. Any
+/// Hi-Z built before that mutation no longer describes the published depth.
+/// MSAA active depth is a separate render-attachment-only texture and cannot be
+/// sampled without an explicit resolve/copy, so hooks keep the canonical
+/// single-sample depth and its matching Hi-Z.
+#[inline]
+fn publish_post_transparent_depth(
+    is_msaa: bool,
+    canonical_depth: TextureNodeId,
+    active_depth: TextureNodeId,
+    canonical_hiz: Option<TextureNodeId>,
+) -> (TextureNodeId, Option<TextureNodeId>) {
+    if is_msaa {
+        (canonical_depth, canonical_hiz)
+    } else if active_depth == canonical_depth {
+        (active_depth, canonical_hiz)
+    } else {
+        (active_depth, None)
+    }
+}
 
 fn present_then_reconfigure_if_needed<T>(
     output: T,
@@ -2816,9 +2840,10 @@ impl<'a> FrameComposer<'a> {
 
                         let mut active_color = opaque_out.active_color;
                         // This SSA version may be extended by native marker
-                        // depth for GS/transparent occlusion.  Keep the
-                        // canonical single-sample `scene_depth` unchanged for
-                        // Hi-Z, screen-space effects, debug views, and hooks.
+                        // depth for GS/transparent occlusion. Screen-space
+                        // effects above the late scene passes consume the
+                        // canonical depth; publication below selects the newest
+                        // sampleable version for hooks and later consumers.
                         let mut active_depth = opaque_out.active_depth;
 
                         let scene_hiz =
@@ -3049,16 +3074,27 @@ impl<'a> FrameComposer<'a> {
                         };
 
                         // 8. Transparent
-                        let active_color = self.ctx.transparent_pass.add_to_graph(
-                            c,
-                            global_state_key,
-                            active_color,
+                        let transparent_outputs =
+                            self.ctx.transparent_pass.add_to_graph_with_depth_access(
+                                c,
+                                global_state_key,
+                                active_color,
+                                active_depth,
+                                transmission_tex,
+                                ssao_output,
+                                shadow_output.shadow_2d,
+                                shadow_output.shadow_cube,
+                                scene_lighting,
+                                self.ctx.render_lists.transparent_writes_depth,
+                            );
+                        active_color = transparent_outputs.color;
+                        active_depth = transparent_outputs.active_depth;
+
+                        let (published_depth, published_hiz) = publish_post_transparent_depth(
+                            is_msaa,
+                            scene_depth,
                             active_depth,
-                            transmission_tex,
-                            ssao_output,
-                            shadow_output.shadow_2d,
-                            shadow_output.shadow_cube,
-                            scene_lighting,
+                            scene_hiz,
                         );
 
                         // Capture intermediate IDs for debug view resolution.
@@ -3069,7 +3105,7 @@ impl<'a> FrameComposer<'a> {
                             dbg_ssao = ssao_output;
                         }
 
-                        (active_color, scene_depth, scene_hiz)
+                        (active_color, published_depth, published_hiz)
                     });
 
                 // ── Before-Post-Process Hooks ──────────────────────────────
@@ -4719,7 +4755,8 @@ mod diagnostic_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::present_then_reconfigure_if_needed;
+    use super::{present_then_reconfigure_if_needed, publish_post_transparent_depth};
+    use crate::graph::core::TextureNodeId;
 
     #[test]
     fn suboptimal_surface_reconfigures_only_after_present() {
@@ -4742,5 +4779,40 @@ mod tests {
             || events.borrow_mut().push("reconfigure"),
         );
         assert_eq!(*events.borrow(), ["present"]);
+    }
+
+    #[test]
+    fn non_msaa_depth_publication_keeps_matching_hiz_until_depth_advances() {
+        let canonical = TextureNodeId::for_test(0, 0);
+        let advanced = TextureNodeId::for_test(1, 0);
+        let canonical_hiz = TextureNodeId::for_test(2, 0);
+
+        assert_eq!(
+            publish_post_transparent_depth(false, canonical, canonical, Some(canonical_hiz)),
+            (canonical, Some(canonical_hiz))
+        );
+        assert_eq!(
+            publish_post_transparent_depth(false, canonical, advanced, Some(canonical_hiz)),
+            (advanced, None),
+            "late marker/transparent aliases invalidate Hi-Z built from canonical depth"
+        );
+    }
+
+    #[test]
+    fn msaa_depth_publication_keeps_sampleable_canonical_pair() {
+        let canonical = TextureNodeId::for_test(0, 0);
+        let multisampled_active = TextureNodeId::for_test(1, 0);
+        let canonical_hiz = TextureNodeId::for_test(2, 0);
+
+        assert_eq!(
+            publish_post_transparent_depth(
+                true,
+                canonical,
+                multisampled_active,
+                Some(canonical_hiz),
+            ),
+            (canonical, Some(canonical_hiz)),
+            "render-attachment-only MSAA depth must not escape as sampleable blackboard depth"
+        );
     }
 }

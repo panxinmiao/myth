@@ -138,6 +138,9 @@ fn collect_draw_intents_impl<const DENSE_GPU_COMPLEMENT: bool>(
         };
 
         if is_transparent || use_transmission {
+            render_lists.transparent_writes_depth |= item
+                .material_classification
+                .contains(MaterialClassification::DEPTH_WRITE);
             render_lists.insert_transparent(intent);
         } else {
             render_lists.insert_opaque(intent);

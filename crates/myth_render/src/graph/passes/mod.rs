@@ -74,5 +74,5 @@ pub use ssss::SsssFeature;
 pub use taa::TaaFeature;
 pub use tone_mapping::ToneMappingFeature;
 pub use transmission_copy::TransmissionCopyFeature;
-pub use transparent::TransparentFeature;
+pub use transparent::{TransparentFeature, TransparentOutputs};
 pub(crate) use world_marker::WorldMarkerFeature;

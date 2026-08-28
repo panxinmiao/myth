@@ -1954,7 +1954,7 @@ mod tests {
         ExecuteContext, GraphBlackboard, HookStage, PassNode, RdgAttemptOutcome, RdgFramePhase,
         RdgGpuDrivenFailure, RdgResourceMaterializationFailure, RdgSceneSubmissionBackend,
         RdgSceneSubmissionFamily, RdgSceneSubmissionSelectionReason, RdgSurfaceAcquireFailure,
-        TextureDesc,
+        ResourceClass, TextureDesc,
     };
     use crate::test_support::SharedTestContext;
     use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -1968,7 +1968,7 @@ mod tests {
     };
     use myth_resources::geometry::{Attribute, Geometry, VertexFormat};
     use myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
-    use myth_resources::material::{PhysicalFeatures, PhysicalMaterial, UnlitMaterial};
+    use myth_resources::material::{AlphaMode, PhysicalFeatures, PhysicalMaterial, UnlitMaterial};
     use myth_resources::texture::{Texture, TextureSource};
     use myth_scene::background::BackgroundMode;
     use myth_scene::camera::Camera;
@@ -3442,7 +3442,7 @@ mod tests {
         );
         assert!(
             read_names("Transparent_Pass").contains(&"WorldMarker_Base_Depth"),
-            "transparent rendering must consume marker-active depth without replacing canonical scene depth"
+            "transparent rendering must consume the exact marker-active depth SSA version"
         );
         assert!(
             read_names("WorldMarker_Overlay").contains(&"Surface_Present"),
@@ -5321,6 +5321,113 @@ mod tests {
             state,
             "Asset_Texture_Mipmap_Generation"
         ));
+    }
+
+    #[test]
+    fn transparent_depth_write_summary_tracks_visible_current_frame_intents() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let material =
+            UnlitMaterial::new(Vec4::new(0.4, 0.7, 1.0, 0.5)).with_alpha_mode(AlphaMode::Blend);
+        assert!(material.settings().depth_write);
+        let mesh_node = scene.spawn_box(1.0, 1.0, 1.0, material, &assets);
+        let material_handle = scene
+            .meshes
+            .get(mesh_node)
+            .expect("transparent test mesh missing")
+            .material;
+
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+        let writer_physical_texture_count;
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert_eq!(state.render_lists.transparent.len(), 1);
+            assert!(state.render_lists.transparent_writes_depth);
+            let transparent_depth = state
+                .graph_storage
+                .resources
+                .iter()
+                .find(|resource| resource.name == "Scene_Depth_Transparent")
+                .expect("Composer must declare the exact transparent depth mutation");
+            let depth_root = &state.graph_storage.resources[transparent_depth
+                .alias_of
+                .expect("transparent depth output must alias its input root")
+                .index() as usize];
+            assert!(
+                transparent_depth.physical_index.is_some(),
+                "the live transparent depth output must be materialized"
+            );
+            assert_eq!(
+                transparent_depth.physical_index, depth_root.physical_index,
+                "the logical depth successor must not allocate another GPU texture"
+            );
+            writer_physical_texture_count = state
+                .graph_storage
+                .resources
+                .iter()
+                .filter(|resource| resource.class() == ResourceClass::Texture)
+                .filter(|resource| !resource.is_external)
+                .filter_map(|resource| resource.physical_index)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+        }
+
+        scene
+            .edit_node(mesh_node)
+            .set_position(1_000_000.0, 0.0, 0.0);
+        scene.update_matrix_world();
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 1);
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert!(state.render_lists.transparent.is_empty());
+            assert!(!state.render_lists.transparent_writes_depth);
+            assert!(
+                state
+                    .graph_storage
+                    .resources
+                    .iter()
+                    .all(|resource| resource.name != "Scene_Depth_Transparent"),
+                "culled intents must not force a depth alias"
+            );
+        }
+
+        assets
+            .materials
+            .get(material_handle)
+            .expect("transparent test material missing")
+            .as_unlit()
+            .expect("transparent test material changed type")
+            .set_depth_write(false);
+        scene.edit_node(mesh_node).set_position(0.0, 0.0, 0.0);
+        scene.update_matrix_world();
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 2);
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert_eq!(state.render_lists.transparent.len(), 1);
+            assert!(!state.render_lists.transparent_writes_depth);
+            assert!(
+                state
+                    .graph_storage
+                    .resources
+                    .iter()
+                    .all(|resource| resource.name != "Scene_Depth_Transparent"),
+                "read-only transparent materials must preserve the input depth ID"
+            );
+            let read_only_physical_texture_count = state
+                .graph_storage
+                .resources
+                .iter()
+                .filter(|resource| resource.class() == ResourceClass::Texture)
+                .filter(|resource| !resource.is_external)
+                .filter_map(|resource| resource.physical_index)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            assert_eq!(
+                writer_physical_texture_count, read_only_physical_texture_count,
+                "the depth-writing topology must not increase physical texture count"
+            );
+        }
     }
 
     #[test]

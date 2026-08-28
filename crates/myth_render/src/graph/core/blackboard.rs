@@ -22,8 +22,8 @@ use super::types::{BufferNodeId, TextureNodeId};
 /// | Slot | Semantic | Typical consumer |
 /// |------|----------|------------------|
 /// | `scene_color` | HDR scene colour buffer | Custom post-FX |
-/// | `scene_depth` | Main depth buffer (reverse-Z) | Depth-aware FX |
-/// | `scene_hiz` | Reverse-Z Hi-Z pyramid (max-depth mip chain) | Hierarchical screen-space ray tracing |
+/// | `scene_depth` | Newest sampleable scene depth (reverse-Z) | Depth-aware FX |
+/// | `scene_hiz` | Hi-Z built from the exact published `scene_depth`, when available | Hierarchical screen-space ray tracing |
 /// | `environment_base_cube` | Scene environment cube before prefiltering | Custom reflections / sky lighting |
 /// | `environment_pmrem` | Prefiltered scene environment cube | Custom image-based lighting |
 /// | `environment_pmrem_max_mip_level` | Max LOD of `environment_pmrem` | Roughness-to-LOD mapping |
@@ -34,9 +34,18 @@ use super::types::{BufferNodeId, TextureNodeId};
 pub struct GraphBlackboard {
     /// HDR scene colour render target (written by Opaque / Skybox / Transparent).
     pub scene_color: Option<TextureNodeId>,
-    /// Main depth buffer (reverse-Z, written by scene passes).
+    /// Newest sampleable scene depth (reverse-Z).
+    ///
+    /// In a single-sample frame this advances with late scene-depth writers.
+    /// With hardware MSAA, the late depth attachment is multisampled and not
+    /// exposed through this sampled-texture slot, so this remains the
+    /// canonical single-sample Prepass depth.
     pub scene_depth: Option<TextureNodeId>,
     /// Reverse-Z Hi-Z pyramid storing the maximum depth per mip texel.
+    ///
+    /// The engine publishes this only when it was built from the exact logical
+    /// version in `scene_depth`. A hook that replaces `scene_depth` is likewise
+    /// responsible for replacing or clearing this paired slot.
     pub scene_hiz: Option<TextureNodeId>,
     /// Optional scene environment cube before PMREM prefiltering.
     ///

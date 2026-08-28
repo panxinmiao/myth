@@ -139,6 +139,10 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   expose a queue that can submit or present outside the Composer transaction.
   The raw `ResourceManager::prepare_mesh` compatibility entry point was also
   removed in favor of graph-planned, deferred scene preparation.
+- `TransparentFeature::add_to_graph` now returns `TransparentOutputs` instead
+  of only a colour `TextureNodeId`. Custom graph integrations should propagate
+  both `.color` and `.active_depth`; this prevents later passes from combining
+  the transparent colour result with a stale depth SSA version.
 - Removed the unused BRDF LUT runtime path, including `BrdfLutFeature`, the
   ResourceManager BRDF APIs, the `entry/utility/brdf_lut` shader, and generated
   `t_brdf_lut` / `s_brdf_lut` bindings. Built-in physical materials continue

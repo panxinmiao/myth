@@ -1467,6 +1467,9 @@ pub struct RenderLists {
 
     /// Whether a transmission copy is needed this frame
     pub use_transmission: bool,
+    /// Whether any main-view, CPU-owned transparent intent was captured from
+    /// a material generation whose graphics pipeline may write depth.
+    pub(crate) transparent_writes_depth: bool,
 }
 
 impl RenderLists {
@@ -1497,6 +1500,7 @@ impl RenderLists {
             gpu_cpu_complement_families: GpuDrivenFamilyMask::empty(),
             active_views: Vec::with_capacity(16),
             use_transmission: false,
+            transparent_writes_depth: false,
         }
     }
 
@@ -1523,6 +1527,7 @@ impl RenderLists {
         #[cfg(test)]
         self.advance_gpu_family_ownership_generation();
         self.use_transmission = false;
+        self.transparent_writes_depth = false;
     }
 
     /// Intern one immutable extraction source into this frame's compact domain.
@@ -1789,6 +1794,21 @@ impl RenderLists {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.opaque.is_empty() && self.transparent.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod transparent_depth_tests {
+    use super::RenderLists;
+
+    #[test]
+    fn beginning_intent_collection_clears_transparent_depth_write_summary() {
+        let mut lists = RenderLists::new();
+        lists.transparent_writes_depth = true;
+
+        lists.begin_intent_collection();
+
+        assert!(!lists.transparent_writes_depth);
     }
 }
 

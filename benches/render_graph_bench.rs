@@ -59,6 +59,17 @@ fn bench_desc() -> TextureDesc {
     )
 }
 
+/// Creates the reverse-Z depth descriptor used by the transparent-access A/B.
+#[inline]
+fn bench_depth_desc() -> TextureDesc {
+    TextureDesc::new_2d(
+        1920,
+        1080,
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    )
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Benchmark 1: Linear Chain — Build + Compile Topology
 // ═══════════════════════════════════════════════════════════════════════════
@@ -738,12 +749,316 @@ fn bench_high_fidelity_pipeline(c: &mut Criterion) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Benchmark 11: Isolated Compilation Phases
+// Targeted Benchmark: Transparent Depth Access
 // ═══════════════════════════════════════════════════════════════════════════
+// Compares the two exact logical declarations used by Transparent:
+//
+//   read_only:   read depth_v0 and forward it unchanged
+//   depth_write: mutate depth_v0 and forward depth_v1
+//
+// Opaque deliberately reads depth before Transparent. Consequently the
+// depth-write arm exercises the live in-place hazard rebuild, while the
+// read-only arm retains the ordinary RAW-only compiler fast path. Both arms
+// keep the same pass count, logical-read count, and execution order.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransparentDepthAccess {
+    ReadOnly,
+    DepthWrite,
+}
+
+impl TransparentDepthAccess {
+    const ALL: [Self; 2] = [Self::ReadOnly, Self::DepthWrite];
+
+    #[inline]
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::DepthWrite => "depth_write",
+        }
+    }
+
+    #[inline]
+    const fn writes_depth(self) -> bool {
+        matches!(self, Self::DepthWrite)
+    }
+
+    #[inline]
+    const fn resources_per_pipeline(self) -> usize {
+        if self.writes_depth() { 5 } else { 4 }
+    }
+}
+
+/// Builds independent production-shaped mini-pipelines:
+///
+/// `Prepass(depth) -> Opaque(color) -> Transparent(color + active depth) -> Final`.
+fn build_transparent_depth_access_topology(
+    graph: &mut RenderGraph<'_>,
+    pipeline_count: usize,
+    access: TransparentDepthAccess,
+) {
+    for pipeline_index in 0..pipeline_count {
+        let tag = pipeline_index as u32;
+        let surface = graph.register_texture("TransparentDepth_Surface", bench_desc(), true);
+
+        let depth_v0 = graph.add_pass("TransparentDepth_Prepass", |builder| {
+            let depth = builder.create_texture("TransparentDepth_Depth_v0", bench_depth_desc());
+            (MockNode { tag }, depth)
+        });
+
+        let color_v0 = graph.add_pass("TransparentDepth_Opaque", |builder| {
+            builder.read_texture(depth_v0);
+            let color = builder.create_texture("TransparentDepth_Color_v0", bench_desc());
+            (MockNode { tag }, color)
+        });
+
+        let (color_v1, active_depth) = graph.add_pass("TransparentDepth_Transparent", |builder| {
+            let color = builder.mutate_texture(color_v0, "TransparentDepth_Color_Transparent");
+            let depth = if access.writes_depth() {
+                builder.mutate_texture(depth_v0, "TransparentDepth_Depth_Transparent")
+            } else {
+                builder.read_texture(depth_v0);
+                depth_v0
+            };
+            (MockNode { tag }, (color, depth))
+        });
+
+        graph.add_pass("TransparentDepth_Final", |builder| {
+            builder.read_texture(color_v1);
+            builder.read_texture(active_depth);
+            builder.write_texture(surface);
+            (MockNode { tag }, ())
+        });
+    }
+}
+
+/// Validate the fixture once outside Criterion's timed loops. This keeps the
+/// measured work limited to graph construction/compilation while preventing a
+/// benchmark refactor from silently changing the compared topology.
+fn verify_transparent_depth_access_topology(pipeline_count: usize, access: TransparentDepthAccess) {
+    const PASSES_PER_PIPELINE: usize = 4;
+    const READS_PER_PIPELINE: usize = 5;
+
+    let mut storage = GraphStorage::new();
+    let arena = FrameArena::new();
+    {
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        build_transparent_depth_access_topology(&mut graph, pipeline_count, access);
+        graph.compile_topology();
+    }
+
+    let expected_pass_count = pipeline_count * PASSES_PER_PIPELINE;
+    let expected_resource_count = pipeline_count * access.resources_per_pipeline();
+    let expected_write_count = pipeline_count * if access.writes_depth() { 5 } else { 4 };
+    let expected_alias_count = pipeline_count * if access.writes_depth() { 2 } else { 1 };
+
+    assert_eq!(storage.passes.len(), expected_pass_count);
+    assert_eq!(storage.execution_queue.len(), expected_pass_count);
+    assert_eq!(storage.resources.len(), expected_resource_count);
+    assert_eq!(
+        storage
+            .passes
+            .iter()
+            .map(|pass| pass.writes.len())
+            .sum::<usize>(),
+        expected_write_count
+    );
+    assert_eq!(
+        (0..storage.passes.len())
+            .map(|pass_index| storage.pass_reads(pass_index).len())
+            .sum::<usize>(),
+        pipeline_count * READS_PER_PIPELINE
+    );
+    assert_eq!(
+        storage
+            .resources
+            .iter()
+            .filter(|resource| resource.alias_of.is_some())
+            .count(),
+        expected_alias_count
+    );
+    assert!(
+        storage
+            .resources
+            .iter()
+            .all(|resource| resource.physical_index.is_none()),
+        "topology-only benchmark must not materialize GPU resources"
+    );
+    assert!(
+        storage
+            .execution_queue
+            .iter()
+            .copied()
+            .eq(0..expected_pass_count),
+        "depth access must not change the production-shaped pass order"
+    );
+
+    for pipeline_index in 0..pipeline_count {
+        let pass_base = pipeline_index * PASSES_PER_PIPELINE;
+        let resource_base = pipeline_index * access.resources_per_pipeline();
+        let surface_index = resource_base;
+        let depth_v0_index = resource_base + 1;
+        let color_v0_index = resource_base + 2;
+        let color_v1_index = resource_base + 3;
+        let depth_v1_index = access.writes_depth().then_some(resource_base + 4);
+
+        let prepass_index = pass_base;
+        let opaque_index = pass_base + 1;
+        let transparent_index = pass_base + 2;
+        let final_index = pass_base + 3;
+
+        assert_eq!(
+            storage.passes[prepass_index].name,
+            "TransparentDepth_Prepass"
+        );
+        assert_eq!(storage.passes[opaque_index].name, "TransparentDepth_Opaque");
+        assert_eq!(
+            storage.passes[transparent_index].name,
+            "TransparentDepth_Transparent"
+        );
+        assert_eq!(storage.passes[final_index].name, "TransparentDepth_Final");
+        assert!(
+            storage.passes[pass_base..pass_base + PASSES_PER_PIPELINE]
+                .iter()
+                .all(|pass| pass.reference_count > 0),
+            "all fixture passes must remain DPE-live"
+        );
+
+        let surface = &storage.resources[surface_index];
+        let depth_v0 = &storage.resources[depth_v0_index];
+        let color_v0 = &storage.resources[color_v0_index];
+        let color_v1 = &storage.resources[color_v1_index];
+
+        assert!(surface.is_external && surface.is_output_root);
+        assert_eq!(surface.producer, Some(final_index));
+        assert!(surface.alias_of.is_none());
+        assert_eq!(depth_v0.producer, Some(prepass_index));
+        assert!(depth_v0.alias_of.is_none());
+        assert_eq!(depth_v0.ssa_version(), 0);
+        assert_eq!(color_v0.producer, Some(opaque_index));
+        assert!(color_v0.alias_of.is_none());
+        assert_eq!(color_v0.ssa_version(), 0);
+        assert_eq!(color_v1.producer, Some(transparent_index));
+        assert_eq!(
+            color_v1.alias_of.map(|root| root.index() as usize),
+            Some(color_v0_index)
+        );
+        assert_eq!(color_v1.ssa_version(), 1);
+
+        let expected_depth_v0_consumers = if access.writes_depth() { 2 } else { 3 };
+        assert_eq!(depth_v0.consumer_edge_count(), expected_depth_v0_consumers);
+        assert_eq!(color_v0.consumer_edge_count(), 1);
+        assert_eq!(color_v1.consumer_edge_count(), 1);
+
+        let transparent_reads = storage.pass_reads(transparent_index);
+        assert_eq!(transparent_reads.len(), 2);
+        assert_eq!(transparent_reads[0].index() as usize, color_v0_index);
+        assert_eq!(transparent_reads[1].index() as usize, depth_v0_index);
+
+        let final_reads = storage.pass_reads(final_index);
+        assert_eq!(final_reads.len(), 2);
+        assert_eq!(final_reads[0].index() as usize, color_v1_index);
+        assert_eq!(
+            final_reads[1].index() as usize,
+            depth_v1_index.unwrap_or(depth_v0_index),
+            "Final must consume the exact active depth returned by Transparent"
+        );
+
+        if let Some(depth_v1_index) = depth_v1_index {
+            let depth_v1 = &storage.resources[depth_v1_index];
+            assert_eq!(depth_v1.producer, Some(transparent_index));
+            assert_eq!(
+                depth_v1.alias_of.map(|root| root.index() as usize),
+                Some(depth_v0_index)
+            );
+            assert_eq!(depth_v1.ssa_version(), 1);
+            assert_eq!(depth_v1.consumer_edge_count(), 1);
+            assert_eq!(depth_v1.first_use, depth_v0.first_use);
+            assert_eq!(depth_v1.last_use, depth_v0.last_use);
+        }
+
+        assert_eq!(depth_v0.first_use, prepass_index);
+        assert_eq!(depth_v0.last_use, final_index);
+        assert_eq!(color_v0.first_use, opaque_index);
+        assert_eq!(color_v0.last_use, final_index);
+        assert_eq!(color_v1.first_use, color_v0.first_use);
+        assert_eq!(color_v1.last_use, color_v0.last_use);
+
+        assert_eq!(storage.passes[prepass_index].writes.len(), 1);
+        assert_eq!(storage.passes[opaque_index].writes.len(), 1);
+        assert_eq!(
+            storage.passes[transparent_index].writes.len(),
+            if access.writes_depth() { 2 } else { 1 }
+        );
+        assert_eq!(storage.passes[final_index].writes.len(), 1);
+
+        assert!(storage.pass_physical_dependencies(prepass_index).is_empty());
+        assert_eq!(
+            storage.pass_physical_dependencies(opaque_index),
+            [prepass_index]
+        );
+        assert_eq!(
+            storage.pass_physical_dependencies(transparent_index),
+            [opaque_index, prepass_index]
+        );
+        if access.writes_depth() {
+            assert_eq!(
+                storage.pass_physical_dependencies(final_index),
+                [transparent_index]
+            );
+        } else {
+            assert_eq!(
+                storage.pass_physical_dependencies(final_index),
+                [transparent_index, prepass_index]
+            );
+        }
+    }
+}
+
+fn bench_transparent_depth_access(c: &mut Criterion) {
+    const PIPELINE_COUNTS: &[usize] = &[1, 64, 256];
+
+    let mut group = c.benchmark_group("TransparentDepthAccess");
+    group.sample_size(50);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(3));
+
+    for &pipeline_count in PIPELINE_COUNTS {
+        group.throughput(Throughput::Elements(pipeline_count as u64));
+
+        for access in TransparentDepthAccess::ALL {
+            verify_transparent_depth_access_topology(pipeline_count, access);
+
+            for (phase, compile_topology) in [("build", false), ("build_and_compile", true)] {
+                group.bench_with_input(
+                    BenchmarkId::new(format!("{}_{}", access.label(), phase), pipeline_count),
+                    &pipeline_count,
+                    |b, &count| {
+                        let mut storage = GraphStorage::new();
+                        let mut arena = FrameArena::new();
+
+                        b.iter(|| {
+                            arena.reset();
+                            let mut graph = RenderGraph::new(&mut storage, &arena);
+                            build_transparent_depth_access_topology(&mut graph, count, access);
+                            if compile_topology {
+                                graph.compile_topology();
+                            }
+                            black_box(&graph);
+                        });
+                    },
+                );
+            }
+        }
+    }
+
+    group.finish();
+}
+
+// Benchmark 11: Isolated Compilation Phases
 //
 // Measures build-only vs compile-only costs separately to identify which
 // phase dominates. This helps focus optimisation efforts.
-
 fn bench_build_only(c: &mut Criterion) {
     let mut group = c.benchmark_group("Isolated_BuildOnly");
 
@@ -1245,6 +1560,7 @@ criterion_group!(
     bench_multi_frame_capacity_reuse,
     bench_side_effect_passes,
     bench_high_fidelity_pipeline,
+    bench_transparent_depth_access,
     bench_build_only,
     bench_compile_only,
     bench_asset_texture_resident_no_mip,
