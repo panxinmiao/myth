@@ -3616,7 +3616,7 @@ impl<'a> RenderGraph<'a> {
     ) -> bool {
         assert!(
             self.storage.compile_phase.topology_compiled(),
-            "persistent texture materialization requires a compiled graph"
+            "persistent Texture materialization requires a compiled graph"
         );
         if let Some(any_cache_member_touched) = self.storage.persistent_cache_finalization {
             return any_cache_member_touched;
@@ -3673,8 +3673,9 @@ impl<'a> RenderGraph<'a> {
     /// replacement physical texture.
     ///
     /// Call this after [`Self::compile`] (or [`Self::compile_topology`]) and
-    /// before prepare/execute/submission. Compilation already freezes graph
-    /// topology; repeated calls in the same attempt are idempotent.
+    /// before prepare/execute/submission. Compilation has already frozen graph
+    /// topology; repeated materialization calls in the same attempt are
+    /// idempotent.
     ///
     /// # Panics
     ///
@@ -10249,6 +10250,91 @@ mod tests {
         assert_eq!(indirect_res.class(), ResourceClass::Buffer);
         assert_eq!(indirect_res.first_use, 1);
         assert_eq!(indirect_res.last_use, 2);
+    }
+
+    #[test]
+    fn persistent_texture_materialization_rejects_before_state_mutation_when_uncompiled() {
+        let wgpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut registry = HistoryRegistry::new();
+        let cache = registry.create_cache();
+        let published_key = CacheKey::new(1);
+        let replacement_key = CacheKey::new(2);
+        let spec = PersistentTextureSpec::default_view(dummy_desc());
+        let published = registry.plan_cache(cache, published_key, [spec], 1);
+        assert!(
+            registry
+                .commit_cache(
+                    published.commit.expect("initial cache needs a token"),
+                    &[published.textures[0].id],
+                )
+                .is_some()
+        );
+        let replacement = registry.plan_cache(cache, replacement_key, [spec], 2);
+
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+        let replacement_texture =
+            graph.import_persistent_texture("Replacement", replacement.textures[0]);
+
+        assert_panics_with(
+            "persistent Texture materialization requires a compiled graph",
+            || {
+                graph.materialize_live_persistent_textures(&mut registry, &wgpu.device);
+            },
+        );
+        assert_eq!(
+            graph.storage.compile_phase,
+            GraphCompilePhase::Building,
+            "rejection must not advance the graph compile phase"
+        );
+        assert_eq!(
+            graph.storage.persistent_cache_finalization, None,
+            "rejection must not freeze topology through cache finalization"
+        );
+        assert!(
+            !registry.is_cache_valid(cache, published_key),
+            "rejection must not roll the staged cache replacement back"
+        );
+        assert!(
+            !registry.is_cache_valid(cache, replacement_key),
+            "rejection must not publish the staged cache replacement"
+        );
+
+        graph.add_pass("Consume_After_Rejection", |builder| {
+            builder.read_texture(replacement_texture);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.compile_topology();
+        assert_eq!(
+            graph.storage.compile_phase,
+            GraphCompilePhase::TopologyCompiled
+        );
+        assert_eq!(graph.storage.execution_queue.len(), 1);
+        assert_ne!(
+            graph.storage.resources[replacement_texture.index() as usize].first_use,
+            usize::MAX,
+            "the post-rejection consumer must make the replacement live"
+        );
+
+        graph.materialize_live_persistent_textures(&mut registry, &wgpu.device);
+        assert_eq!(graph.storage.persistent_cache_finalization, Some(true));
+        assert!(
+            !registry.is_cache_valid(cache, published_key),
+            "a live replacement must forfeit rollback to the old publication"
+        );
+        assert!(
+            !registry.is_cache_valid(cache, replacement_key),
+            "materialization alone must not publish the replacement"
+        );
     }
 
     #[test]
