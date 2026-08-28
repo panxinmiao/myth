@@ -1879,6 +1879,12 @@ pub struct ExecuteContext<'a> {
     /// [`ExecuteContext::get_depth_stencil_attachment`] to auto-deduce
     /// `LoadOp` / `StoreOp`.
     pub current_timeline_index: usize,
+    /// Original graph pass index for the currently executing queue entry.
+    ///
+    /// Unlike the compacted timeline index, this identity can be compared
+    /// directly with [`ResourceRecord::producer`] to distinguish a full
+    /// replacement's initializing write from later attachment reads.
+    pub(crate) current_pass_index: usize,
 }
 
 impl ExecuteContext<'_> {
@@ -2205,7 +2211,7 @@ impl ExecuteContext<'_> {
     /// | Variant    | GPU Effect | Notes |
     /// |------------|------------|-------|
     /// | `Clear(c)` | `LoadOp::Clear(c)` | Use when a known background is required. |
-    /// | `Load`     | `LoadOp::Load`     | Imported external backing or an explicit SSA alias with defined contents. |
+    /// | `Load`     | `LoadOp::Load`     | Contents defined by an import, `mutate` predecessor, or earlier producer. |
     /// | `DontCare` | `LoadOp::DontCare` | Full-screen replace; prior contents may be discarded. |
     ///
     /// # Store Semantics (Automatic)
@@ -2216,10 +2222,10 @@ impl ExecuteContext<'_> {
     ///
     /// # Safety Validation
     ///
-    /// In debug builds, using `RenderTargetOps::Load` on a freshly created
-    /// transient resource (first write, non-alias, non-external) will
-    /// **panic** — this catches uninitialised-memory reads that would
-    /// produce visual artefacts and waste GPU bandwidth.
+    /// Using `RenderTargetOps::Load` on a first-use resource without defined
+    /// incoming contents (a transient root or full `replace` alias) will
+    /// **panic**. This catches uninitialised-memory reads that would produce
+    /// visual artefacts and waste GPU bandwidth.
     ///
     /// # MSAA Resolve
     ///
@@ -2246,31 +2252,26 @@ impl ExecuteContext<'_> {
         let res = &self.resources[index];
         let ti = self.current_timeline_index;
 
-        let is_first_write = res.first_use == ti && !res.is_external && res.alias_of.is_none();
+        let needs_initialization =
+            color_attachment_needs_initialization(res, ti, self.current_pass_index);
 
-        // Validate: Load on an uninitialised transient resource is always a bug.
+        // Validate: Load on a logical version without incoming contents is
+        // always a bug, even if a pooled backing happens to contain old data.
         assert!(
-            !(matches!(ops, RenderTargetOps::Load) && is_first_write),
-            "RDG Validation Error: LoadOp::Load on freshly created transient \
-             resource '{name}' (node {id:?}).  This reads uninitialised GPU \
-             memory and wastes bandwidth.  Use RenderTargetOps::DontCare for \
-             full-screen replace shaders, or RenderTargetOps::Clear(color) \
-             when a specific background is needed.",
+            !(matches!(ops, RenderTargetOps::Load) && needs_initialization),
+            "RDG Validation Error: LoadOp::Load on first-use resource '{name}' \
+             (node {id:?}) without defined incoming contents. This reads \
+             uninitialised GPU memory and wastes bandwidth. Use \
+             RenderTargetOps::DontCare for full-screen replacement shaders, \
+             or RenderTargetOps::Clear(color) when a specific background is \
+             needed.",
             name = res.name,
         );
 
-        // For alias resources the caller should pass `Load` explicitly;
-        // the graph guarantees content inheritance from the prior version.
-        let load = if is_first_write {
-            ops.to_wgpu_load_op()
-        } else {
-            // Aliases and subsequent writes always load prior content
-            // unless the caller explicitly requests Clear/DontCare.
-            match ops {
-                RenderTargetOps::Load => wgpu::LoadOp::Load,
-                other => other.to_wgpu_load_op(),
-            }
-        };
+        // Content-preserving aliases may explicitly Load. Full replacements
+        // must use Clear or DontCare because physical aliasing alone does not
+        // define incoming logical contents.
+        let load = ops.to_wgpu_load_op();
 
         let store = if res.last_use == ti && !res.is_external {
             wgpu::StoreOp::Discard
@@ -2292,8 +2293,9 @@ impl ExecuteContext<'_> {
     ///
     /// Unlike [`Self::get_color_attachment`], depth has no caller-selected
     /// load operation:
-    /// - First use of any non-alias resource → `Clear(clear_depth)`, otherwise
-    ///   `Load` (including a first-use external attachment).
+    /// - First use of a root or full `replace` alias → `Clear(clear_depth)`.
+    /// - First use of a content-preserving `mutate` alias, and all subsequent
+    ///   uses → `Load`.
     /// - Last use on a non-external resource → `Discard`, otherwise `Store`.
     ///
     /// Returns `None` if the resource was culled.
@@ -2313,11 +2315,7 @@ impl ExecuteContext<'_> {
         let res = &self.resources[index];
         let ti = self.current_timeline_index;
 
-        let load = if res.first_use == ti && res.alias_of.is_none() {
-            wgpu::LoadOp::Clear(clear_depth)
-        } else {
-            wgpu::LoadOp::Load
-        };
+        let load = depth_attachment_load_op(res, ti, self.current_pass_index, clear_depth);
 
         let store = if res.last_use == ti && !res.is_external {
             wgpu::StoreOp::Discard
@@ -2330,6 +2328,47 @@ impl ExecuteContext<'_> {
             depth_ops: Some(wgpu::Operations { load, store }),
             stencil_ops: None,
         })
+    }
+}
+
+/// Whether an explicit color `Load` in this pass would read contents that the
+/// logical version has not defined yet. External roots retain the existing
+/// caller-selected load contract; aliases follow their explicit
+/// mutate/replace semantics and producer identity.
+#[inline]
+pub(super) fn color_attachment_needs_initialization(
+    resource: &ResourceRecord,
+    timeline_index: usize,
+    pass_index: usize,
+) -> bool {
+    if resource.alias_of.is_some() {
+        !resource.preserves_predecessor_contents && resource.producer == Some(pass_index)
+    } else {
+        resource.first_use == timeline_index && !resource.is_external
+    }
+}
+
+/// Resolve depth's automatic first-use policy without consulting the physical
+/// allocation. Every root keeps the existing clear-on-first-use behavior. A
+/// `mutate` alias loads its predecessor; a `replace` alias clears only in its
+/// producer and loads the produced contents in later attachment uses.
+#[inline]
+pub(super) fn depth_attachment_load_op(
+    resource: &ResourceRecord,
+    timeline_index: usize,
+    pass_index: usize,
+    clear_depth: f32,
+) -> wgpu::LoadOp<f32> {
+    if resource.alias_of.is_some() {
+        if !resource.preserves_predecessor_contents && resource.producer == Some(pass_index) {
+            wgpu::LoadOp::Clear(clear_depth)
+        } else {
+            wgpu::LoadOp::Load
+        }
+    } else if resource.first_use == timeline_index {
+        wgpu::LoadOp::Clear(clear_depth)
+    } else {
+        wgpu::LoadOp::Load
     }
 }
 

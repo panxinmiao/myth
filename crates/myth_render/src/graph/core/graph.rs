@@ -3004,6 +3004,7 @@ impl<'a> RenderGraph<'a> {
             name,
             is_external,
             is_output_root,
+            preserves_predecessor_contents: false,
             producer: None,
             consumer_edge_count: 0,
             first_use: usize::MAX,
@@ -4207,7 +4208,9 @@ impl<'a> RenderGraph<'a> {
         let input_consumer_edges = self.storage.resources[input_idx].consumer_edge_count();
         let new_id =
             self.register_resource_with_root(name, kind, is_external, is_output_root, version);
-        self.storage.resources[new_id.index() as usize].alias_of = Some(root_id);
+        let new_resource = &mut self.storage.resources[new_id.index() as usize];
+        new_resource.alias_of = Some(root_id);
+        new_resource.preserves_predecessor_contents = is_mutation;
         self.storage
             .set_version_successor_index(input_idx, new_id.index());
         // `mutate` just appended its own old-version read. When it is the only
@@ -4809,6 +4812,19 @@ impl<'a> RenderGraph<'a> {
                 || self.storage.resources[dst_root_idx]
                     .asset_texture_import_id()
                     .is_some()
+            {
+                continue;
+            }
+
+            // A producer that writes an imported root may legally Load its
+            // caller-supplied contents. Redirecting that root onto the
+            // forwarding destination would silently change what gets loaded.
+            // An explicit replacement alias remains foldable because its
+            // producer has declared that the imported predecessor is discarded.
+            if src_idx == src_root_idx
+                && self.storage.resources[src_root_idx]
+                    .kind
+                    .has_imported_input_contents()
             {
                 continue;
             }
@@ -8717,6 +8733,209 @@ mod tests {
     }
 
     #[test]
+    fn attachment_initialization_distinguishes_mutate_from_replace() {
+        use crate::graph::core::context::{
+            color_attachment_needs_initialization, depth_attachment_load_op,
+        };
+
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let fresh_root = graph.add_pass("FreshRootWriter", |builder| {
+            let output = builder.create_texture("FreshRoot", dummy_desc());
+            builder.mark_side_effect();
+            (MockExec, output)
+        });
+
+        let external_root = graph.register_texture("ExternalRoot", dummy_desc(), true);
+        graph.add_pass("ExternalRootWriter", |builder| {
+            builder.write_texture(external_root);
+            (MockExec, ())
+        });
+
+        let fresh_replace_root = graph.register_texture("FreshReplaceRoot", dummy_desc(), false);
+        let fresh_replacement = graph.add_pass("FreshReplacer", |builder| {
+            let output = builder.replace_texture(fresh_replace_root, "FreshReplacement");
+            builder.mark_side_effect();
+            (MockExec, output)
+        });
+
+        let produced_replace_root = graph.add_pass("ReplaceRootWriter", |builder| {
+            let output = builder.create_texture("ProducedReplaceRoot", dummy_desc());
+            (MockExec, output)
+        });
+        graph.add_pass("OldReplaceRootReader", |builder| {
+            builder.read_texture(produced_replace_root);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        let produced_replacement = graph.add_pass("ProducedReplacer", |builder| {
+            let output = builder.replace_texture(produced_replace_root, "ProducedReplacement");
+            builder.mark_side_effect();
+            (MockExec, output)
+        });
+        graph.add_pass("ProducedReplacementReader", |builder| {
+            builder.read_texture(produced_replacement);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        let mutate_root = graph.add_pass("MutateRootWriter", |builder| {
+            let output = builder.create_texture("MutateRoot", dummy_desc());
+            (MockExec, output)
+        });
+        let mutation = graph.add_pass("Mutator", |builder| {
+            let output = builder.mutate_texture(mutate_root, "Mutation");
+            builder.mark_side_effect();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let producer_timeline = |id: TextureNodeId| {
+            let resource = &graph.storage.resources[id.index() as usize];
+            let producer = resource.producer.expect("live attachment has no producer");
+            graph
+                .storage
+                .execution_queue
+                .iter()
+                .position(|&pass_index| pass_index == producer)
+                .expect("live attachment producer is absent from execution queue")
+        };
+        let pass_index = |name: &str| {
+            graph
+                .storage
+                .passes
+                .iter()
+                .position(|pass| pass.name == name)
+                .expect("named regression pass is absent")
+        };
+        let pass_timeline = |pass_index: usize| {
+            graph
+                .storage
+                .execution_queue
+                .iter()
+                .position(|&candidate| candidate == pass_index)
+                .expect("live regression pass is absent from execution queue")
+        };
+        let clear_depth = 0.375;
+        for id in [
+            fresh_root,
+            external_root,
+            fresh_replacement,
+            produced_replacement,
+        ] {
+            let resource = &graph.storage.resources[id.index() as usize];
+            assert!(
+                matches!(
+                    depth_attachment_load_op(
+                        resource,
+                        producer_timeline(id),
+                        resource.producer.expect("live attachment has no producer"),
+                        clear_depth,
+                    ),
+                    wgpu::LoadOp::Clear(value) if value == clear_depth
+                ),
+                "root and replacement versions must clear depth on first use: {}",
+                resource.name
+            );
+        }
+
+        let mutation_resource = &graph.storage.resources[mutation.index() as usize];
+        assert!(
+            matches!(
+                depth_attachment_load_op(
+                    mutation_resource,
+                    producer_timeline(mutation),
+                    mutation_resource
+                        .producer
+                        .expect("live mutation has no producer"),
+                    clear_depth,
+                ),
+                wgpu::LoadOp::Load
+            ),
+            "a mutate alias must preserve depth contents on first use"
+        );
+
+        for id in [fresh_root, fresh_replacement, produced_replacement] {
+            let resource = &graph.storage.resources[id.index() as usize];
+            assert!(
+                color_attachment_needs_initialization(
+                    resource,
+                    producer_timeline(id),
+                    resource.producer.expect("live attachment has no producer"),
+                ),
+                "an explicit color Load must reject undefined first-use contents: {}",
+                resource.name
+            );
+        }
+        let external_resource = &graph.storage.resources[external_root.index() as usize];
+        assert!(
+            !color_attachment_needs_initialization(
+                external_resource,
+                producer_timeline(external_root),
+                external_resource
+                    .producer
+                    .expect("live external attachment has no producer"),
+            ),
+            "external color roots retain their existing explicit Load contract"
+        );
+        assert!(
+            !color_attachment_needs_initialization(
+                mutation_resource,
+                producer_timeline(mutation),
+                mutation_resource
+                    .producer
+                    .expect("live mutation has no producer"),
+            ),
+            "a mutate alias may explicitly Load its predecessor contents"
+        );
+
+        let produced_replacement_resource =
+            &graph.storage.resources[produced_replacement.index() as usize];
+        assert_ne!(
+            produced_replacement_resource.first_use,
+            producer_timeline(produced_replacement),
+            "the regression fixture must prove alias policy independently of the physical group's first use"
+        );
+
+        let replacement_reader = pass_index("ProducedReplacementReader");
+        let replacement_reader_timeline = pass_timeline(replacement_reader);
+        assert!(
+            matches!(
+                depth_attachment_load_op(
+                    produced_replacement_resource,
+                    replacement_reader_timeline,
+                    replacement_reader,
+                    clear_depth,
+                ),
+                wgpu::LoadOp::Load
+            ),
+            "a later read-only depth attachment must load the replacement producer's result"
+        );
+        assert!(
+            !color_attachment_needs_initialization(
+                produced_replacement_resource,
+                replacement_reader_timeline,
+                replacement_reader,
+            ),
+            "a later attachment use may load contents produced by the replacement"
+        );
+
+        assert!(
+            mutation_resource.preserves_predecessor_contents,
+            "mutate must retain its content-preserving metadata"
+        );
+        assert!(
+            !graph.storage.resources[fresh_replacement.index() as usize]
+                .preserves_predecessor_contents
+                && !produced_replacement_resource.preserves_predecessor_contents,
+            "replace must not inherit predecessor contents"
+        );
+    }
+
+    #[test]
     fn fresh_surface_replace_keeps_physical_hazard_fast_path() {
         let mut storage = GraphStorage::new();
         let arena = FrameArena::new();
@@ -9577,6 +9796,79 @@ mod tests {
             graph.resolve_alias_root(debug_output.index() as usize),
             surface.index() as usize,
             "a full replacement can render directly into the final surface"
+        );
+    }
+
+    #[test]
+    fn pure_forwarding_keeps_imported_root_source_contents() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let imported = graph.import_late_external_texture("ImportedSource", dummy_desc());
+        graph.add_pass("ImportedSourceWriter", |builder| {
+            builder.write_texture(imported);
+            (MockExec, ())
+        });
+        let surface = graph.import_late_external_texture("Surface", dummy_desc());
+        graph.add_pass("Present", |builder| {
+            builder.read_texture(imported);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["ImportedSourceWriter", "Present"]);
+        assert!(
+            graph.storage.resources[imported.index() as usize]
+                .alias_of
+                .is_none(),
+            "an imported root must retain the backing its producer may Load"
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn pure_forwarding_still_folds_imported_source_replacement() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let imported = graph.import_late_external_texture("ImportedSource", dummy_desc());
+        let replacement = graph.add_pass("ImportedSourceReplacement", |builder| {
+            let output = builder.replace_texture(imported, "ImportedSource_Replaced");
+            (MockExec, output)
+        });
+        let surface = graph.import_late_external_texture("Surface", dummy_desc());
+        graph.add_pass("Present", |builder| {
+            builder.read_texture(replacement);
+            let output = builder.replace_texture(surface, "Surface_Present");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["ImportedSourceReplacement"]);
+        assert_eq!(graph.diagnostics().folded_passes(), 1);
+        assert_eq!(
+            graph.resolve_alias_root(replacement.index() as usize),
+            surface.index() as usize,
+            "an explicit replacement remains safe to redirect onto the final surface"
         );
     }
 

@@ -4160,11 +4160,13 @@ impl<'a> FrameComposer<'a> {
                     scene_submissions,
                     global_bind_group: finalized_global_bind_group.as_ref(),
                     current_timeline_index: 0,
+                    current_pass_index: 0,
                 };
 
                 for (timeline_index, &pass_idx) in graph.storage.execution_queue.iter().enumerate()
                 {
                     execute_ctx.current_timeline_index = timeline_index;
+                    execute_ctx.current_pass_index = pass_idx;
                     #[cfg(debug_assertions)]
                     let _logical_access_scope =
                         graph.storage.logical_access_validation.enter_pass(pass_idx);

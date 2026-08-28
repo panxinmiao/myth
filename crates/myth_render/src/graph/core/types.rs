@@ -684,6 +684,16 @@ pub struct ResourceRecord {
     /// `is_external` while intentionally leaving this bit false.
     pub is_output_root: bool,
 
+    /// Whether this alias starts with the immediately preceding logical
+    /// version's contents.
+    ///
+    /// `mutate` sets this bit because the producing pass declares a read of
+    /// the predecessor. `replace` leaves it clear: the versions still share
+    /// physical memory, but the new logical version must not load whatever
+    /// happened to be stored there. Roots also leave it clear; their
+    /// attachment-specific first-use policy remains separate.
+    pub(crate) preserves_predecessor_contents: bool,
+
     // 在严格 SSA 下，一个资源最多只能有一个生产者
     pub producer: Option<usize>,
     /// Number of logical read edges that currently target this resource.

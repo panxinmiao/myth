@@ -261,6 +261,13 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   overwrite another independent root. These transients remain reusable across
   frames, while textures without `COPY_DST` retain same-frame lifetime
   aliasing. Explicit in-place SSA versions remain one intentional alias group.
+- Fixed attachment initialization for full `replace` aliases. Depth targets now
+  clear instead of loading undefined or pooled predecessor data, and color
+  targets reject an explicit `Load` on the replacement's initializing write;
+  later reads and content-preserving `mutate` aliases retain their load
+  behavior without increasing `ResourceRecord` size. Pure-forward folding also
+  preserves imported source roots whose producers may load their original
+  backing.
 - Reserved compilation of renderer-managed RenderGraphs for `FrameComposer`.
   Custom hooks may continue to declare passes and resources through their graph
   build view, but can no longer compile a partial topology before later hooks
