@@ -542,16 +542,19 @@ pub struct BindGroupBuilder<'ctx, 'frame> {
 }
 
 #[inline]
-fn with_buffer_binding_identity(
-    key: BindGroupKey,
+fn push_buffer_binding_identity(
+    key: &mut BindGroupKey,
+    binding: u32,
     resource_id: u64,
     offset: u64,
     size: Option<wgpu::BufferSize>,
-) -> BindGroupKey {
-    key.with_resource(resource_id)
-        .with_resource(offset)
-        .with_resource(u64::from(size.is_some()))
-        .with_resource(size.map_or(0, wgpu::BufferSize::get))
+) {
+    key.push_buffer_entry(
+        binding,
+        resource_id,
+        offset,
+        size.map(wgpu::BufferSize::get),
+    );
 }
 
 struct KeyedBufferBinding<'a> {
@@ -561,13 +564,14 @@ struct KeyedBufferBinding<'a> {
 
 impl<'a> KeyedBufferBinding<'a> {
     #[inline]
-    fn extend_key(&self, key: BindGroupKey) -> BindGroupKey {
-        with_buffer_binding_identity(
+    fn push_key_entry(&self, key: &mut BindGroupKey, binding: u32) {
+        push_buffer_binding_identity(
             key,
+            binding,
             self.resource_id,
             self.binding.offset,
             self.binding.size,
-        )
+        );
     }
 
     #[inline]
@@ -651,7 +655,7 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         resource_id: u64,
         resource: wgpu::BindingResource<'ctx>,
     ) -> Self {
-        self.key = self.key.with_resource(resource_id);
+        self.key.push_resource_entry(binding, resource_id);
         self.entries
             .push(wgpu::BindGroupEntry { binding, resource });
         self
@@ -690,7 +694,7 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         let buffer_binding = views.get_buffer_binding(id);
         let size = buffer_binding.size;
         let resource = wgpu::BindingResource::Buffer(buffer_binding);
-        self.key = with_buffer_binding_identity(self.key, resource_id, 0, size);
+        push_buffer_binding_identity(&mut self.key, binding, resource_id, 0, size);
         self.entries
             .push(wgpu::BindGroupEntry { binding, resource });
         self
@@ -724,8 +728,9 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
             "RDG buffer binding range exceeds logical resource size"
         );
 
-        self.key = with_buffer_binding_identity(
-            self.key,
+        push_buffer_binding_identity(
+            &mut self.key,
+            binding,
             views.get_physical_buffer_uid(id),
             offset,
             Some(size),
@@ -769,7 +774,7 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
     ) -> Self {
         #[cfg(debug_assertions)]
         self.record_logical_dependency(_id.erase());
-        self.key = self.key.with_resource(view.id());
+        self.key.push_resource_entry(binding, view.id());
         self.entries.push(wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -794,7 +799,7 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         {
             self.has_opaque_resource_origin = true;
         }
-        self.key = with_buffer_binding_identity(self.key, buffer.id(), 0, size);
+        push_buffer_binding_identity(&mut self.key, binding, buffer.id(), 0, size);
         self.entries.push(wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -851,7 +856,7 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         {
             self.has_opaque_resource_origin = true;
         }
-        self.key = with_buffer_binding_identity(self.key, raw.resource_id, 0, raw.size);
+        push_buffer_binding_identity(&mut self.key, binding, raw.resource_id, 0, raw.size);
         self.entries.push(wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -907,7 +912,7 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
     ) -> Self {
         #[cfg(debug_assertions)]
         self.record_logical_dependency(_id.erase());
-        self.key = self.key.with_resource(resource_id);
+        self.key.push_resource_entry(binding, resource_id);
         self.entries.push(wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -1650,24 +1655,28 @@ pub fn build_screen_bind_group(
         &sys.atmosphere_bake_params,
     );
 
-    let base_key = BindGroupKey::new(layout.id())
-        .with_resource(transmission_view.id())
-        .with_resource(sys.screen_sampler.id())
-        .with_resource(ssao_view.id())
-        .with_resource(shadow_view.id())
-        .with_resource(shadow_cube_view.id())
-        .with_resource(sys.shadow_compare_sampler.id());
-    let base_key = light_metadata.extend_key(base_key);
-    let base_key = light_storage
-        .extend_key(base_key)
-        .with_resource(atmosphere_transmittance_view.id());
-    let base_key = atmosphere_bake_params
-        .extend_key(base_key)
-        .with_resource(sys.blue_noise.id())
-        .with_resource(sys.blue_noise_sampler.id());
+    let (entry_recipe_bytes, resource_word_count) = if use_clustered_layout {
+        (15, 33)
+    } else {
+        (12, 21)
+    };
+    let mut key =
+        BindGroupKey::with_capacities(layout.id(), entry_recipe_bytes, resource_word_count);
+    key.push_resource_entry(0, transmission_view.id());
+    key.push_resource_entry(1, sys.screen_sampler.id());
+    key.push_resource_entry(2, ssao_view.id());
+    key.push_resource_entry(3, shadow_view.id());
+    key.push_resource_entry(4, shadow_cube_view.id());
+    key.push_resource_entry(5, sys.shadow_compare_sampler.id());
+    light_metadata.push_key_entry(&mut key, 6);
+    light_storage.push_key_entry(&mut key, 7);
+    key.push_resource_entry(11, atmosphere_transmittance_view.id());
+    atmosphere_bake_params.push_key_entry(&mut key, 12);
+    key.push_resource_entry(13, sys.blue_noise.id());
+    key.push_resource_entry(14, sys.blue_noise_sampler.id());
 
     if !use_clustered_layout {
-        let id = prepared.get_or_create(cache, base_key, || {
+        let id = prepared.get_or_create(cache, key, || {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Screen BindGroup (Group 3)"),
                 layout,
@@ -1737,9 +1746,9 @@ pub fn build_screen_bind_group(
     let cluster_light_indices =
         keyed_screen_buffer_binding(views, clustered.light_indices, &sys.clustered_light_indices);
 
-    let key = cluster_params.extend_key(base_key);
-    let key = cluster_records.extend_key(key);
-    let key = cluster_light_indices.extend_key(key);
+    cluster_params.push_key_entry(&mut key, 8);
+    cluster_records.push_key_entry(&mut key, 9);
+    cluster_light_indices.push_key_entry(&mut key, 10);
 
     let id = prepared.get_or_create(cache, key, || {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2320,8 +2329,8 @@ impl ExecuteContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PersistentBufferResolver, ViewResolver, is_graph_resource_allocated,
-        resolve_buffer_resource, resolve_texture_resource, with_buffer_binding_identity,
+        PersistentBufferResolver, RdgQueueWrites, ViewResolver, is_graph_resource_allocated,
+        push_buffer_binding_identity, resolve_buffer_resource, resolve_texture_resource,
     };
     use crate::core::binding::BindGroupKey;
     use crate::core::gpu::{AssetTextureMaterialization, AssetTextureSnapshot, Tracked};
@@ -2965,12 +2974,20 @@ mod tests {
     #[test]
     fn buffer_binding_key_tracks_logical_range() {
         let base = BindGroupKey::new(17);
-        let small = with_buffer_binding_identity(base.clone(), 23, 0, wgpu::BufferSize::new(256));
-        let large = with_buffer_binding_identity(base.clone(), 23, 0, wgpu::BufferSize::new(512));
-        let shifted =
-            with_buffer_binding_identity(base.clone(), 23, 256, wgpu::BufferSize::new(256));
-        let whole = with_buffer_binding_identity(base, 23, 0, None);
+        let make_key = |binding, offset, size| {
+            let mut key = base.clone();
+            push_buffer_binding_identity(&mut key, binding, 23, offset, size);
+            key
+        };
+        let small = make_key(3, 0, wgpu::BufferSize::new(256));
+        let same = make_key(3, 0, wgpu::BufferSize::new(256));
+        let other_slot = make_key(4, 0, wgpu::BufferSize::new(256));
+        let large = make_key(3, 0, wgpu::BufferSize::new(512));
+        let shifted = make_key(3, 256, wgpu::BufferSize::new(256));
+        let whole = make_key(3, 0, None);
 
+        assert_eq!(small, same);
+        assert_ne!(small, other_slot);
         assert_ne!(small, large);
         assert_ne!(small, shifted);
         assert_ne!(small, whole);

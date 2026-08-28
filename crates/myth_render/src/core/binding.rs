@@ -5,6 +5,7 @@
 //! domain objects (Material, Geometry, Mesh, etc.) to the builder, plus
 //! a frame-based bind-group cache with TTL eviction.
 
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_hash::FxHashMap;
@@ -457,28 +458,141 @@ impl PreparedBindGroupStore {
     }
 }
 
-/// Global `BindGroup` cache key
-/// Contains the unique identifier of the Layout + unique identifiers of all binding resources
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Global `BindGroup` cache key.
+///
+/// Besides the layout and resource identities, the key records the structural
+/// recipe of each entry: its binding slot and whether it is a plain resource or
+/// a buffer resource. This prevents different descriptor layouts that happen to
+/// append the same resource words from aliasing in the cache.
+#[derive(Debug, Clone)]
 pub struct BindGroupKey {
     layout_id: u64,
+    entry_recipe: SmallVec<[u8; 16]>,
+    header_fingerprint: u64,
     resources: SmallVec<[u64; 8]>,
 }
 
 impl BindGroupKey {
     #[must_use]
+    #[inline]
     pub fn new(layout_id: u64) -> Self {
+        Self::with_capacities(layout_id, 16, 8)
+    }
+
+    /// Creates a key with explicit capacities for a known manual recipe.
+    ///
+    /// `entry_recipe_bytes` counts encoded entry-header bytes, while
+    /// `resource_words` counts flattened `u64` identity words. Capacity never
+    /// participates in equality or hashing.
+    #[must_use]
+    #[inline]
+    pub fn with_capacities(
+        layout_id: u64,
+        entry_recipe_bytes: usize,
+        resource_words: usize,
+    ) -> Self {
         Self {
             layout_id,
-            resources: SmallVec::with_capacity(8), // Estimated common size
+            entry_recipe: SmallVec::with_capacity(entry_recipe_bytes),
+            header_fingerprint: layout_id
+                .wrapping_add(ENTRY_FINGERPRINT_SEED)
+                .wrapping_mul(ENTRY_FINGERPRINT_MIX),
+            resources: SmallVec::with_capacity(resource_words),
         }
     }
 
-    #[must_use]
-    pub fn with_resource(mut self, id: u64) -> Self {
+    /// Appends a non-buffer binding entry to this cache key.
+    ///
+    /// Call this exactly once for the matching bind-group descriptor entry.
+    #[inline]
+    pub fn push_resource_entry(&mut self, binding: u32, id: u64) {
+        append_entry_recipe(
+            &mut self.entry_recipe,
+            &mut self.header_fingerprint,
+            binding,
+            ENTRY_KIND_RESOURCE,
+        );
         self.resources.push(id);
+    }
+
+    /// Appends a buffer binding entry to this cache key.
+    ///
+    /// Call this exactly once for the matching bind-group descriptor entry.
+    #[inline]
+    pub fn push_buffer_entry(&mut self, binding: u32, id: u64, offset: u64, size: Option<u64>) {
+        append_entry_recipe(
+            &mut self.entry_recipe,
+            &mut self.header_fingerprint,
+            binding,
+            ENTRY_KIND_BUFFER,
+        );
+        self.resources.push(id);
+        self.resources.push(offset);
+        self.resources.push(u64::from(size.is_some()));
+        self.resources.push(size.unwrap_or(0));
+    }
+
+    #[cfg(test)]
+    fn with_resource_entry(mut self, binding: u32, id: u64) -> Self {
+        self.push_resource_entry(binding, id);
         self
     }
+
+    #[cfg(test)]
+    fn with_buffer_entry(mut self, binding: u32, id: u64, offset: u64, size: Option<u64>) -> Self {
+        self.push_buffer_entry(binding, id, offset, size);
+        self
+    }
+}
+
+impl PartialEq for BindGroupKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.layout_id == other.layout_id
+            && self.resources == other.resources
+            && self.entry_recipe == other.entry_recipe
+    }
+}
+
+impl Eq for BindGroupKey {}
+
+impl Hash for BindGroupKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Equality still compares the complete canonical recipe. Hashing its
+        // layout-seeded, incrementally maintained fingerprint keeps the header
+        // to one machine word; a fingerprint collision merely reaches `Eq`.
+        self.header_fingerprint.hash(state);
+        self.resources.hash(state);
+    }
+}
+
+const ENTRY_KIND_RESOURCE: u64 = 0;
+const ENTRY_KIND_BUFFER: u64 = 1;
+const ENTRY_FINGERPRINT_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const ENTRY_FINGERPRINT_MIX: u64 = 0xd6e8_feb8_6659_fd93;
+
+/// Appends one self-delimiting entry descriptor using canonical unsigned
+/// LEB128. Concatenated descriptors remain uniquely decodable without a byte
+/// per-entry delimiter, and the common binding range occupies one byte.
+#[inline]
+fn append_entry_recipe(
+    recipe: &mut SmallVec<[u8; 16]>,
+    fingerprint: &mut u64,
+    binding: u32,
+    kind: u64,
+) {
+    let entry_code = (u64::from(binding) << 1) | kind;
+    *fingerprint = fingerprint
+        .rotate_left(17)
+        .wrapping_add(entry_code)
+        .wrapping_mul(ENTRY_FINGERPRINT_MIX);
+    let mut code = entry_code;
+    while code >= 0x80 {
+        recipe.push(((code as u8) & 0x7f) | 0x80);
+        code >>= 7;
+    }
+    recipe.push(code as u8);
 }
 
 #[cfg(test)]
@@ -500,6 +614,121 @@ mod tests {
     }
 
     #[test]
+    fn bind_group_key_distinguishes_swapped_binding_slots() {
+        let original = BindGroupKey::new(1)
+            .with_resource_entry(0, 11)
+            .with_resource_entry(1, 22);
+        let swapped = BindGroupKey::new(1)
+            .with_resource_entry(1, 11)
+            .with_resource_entry(0, 22);
+
+        assert_eq!(original.resources, swapped.resources);
+        assert_ne!(original.entry_recipe, swapped.entry_recipe);
+        assert_ne!(original, swapped);
+    }
+
+    #[test]
+    fn bind_group_key_recipe_distinguishes_entry_kind_and_arity() {
+        let buffer = BindGroupKey::new(1).with_buffer_entry(3, 17, 64, Some(128));
+        let four_resources = BindGroupKey::new(1)
+            .with_resource_entry(3, 17)
+            .with_resource_entry(3, 64)
+            .with_resource_entry(3, 1)
+            .with_resource_entry(3, 128);
+
+        assert_eq!(buffer.resources, four_resources.resources);
+        assert_eq!(buffer.entry_recipe.as_slice(), &[7]);
+        assert_eq!(four_resources.entry_recipe.as_slice(), &[6, 6, 6, 6]);
+        assert_ne!(buffer, four_resources);
+    }
+
+    #[test]
+    fn bind_group_key_recipe_encodes_binding_boundaries_canonically() {
+        let key = BindGroupKey::new(1)
+            .with_resource_entry(0, 1)
+            .with_buffer_entry(0, 2, 0, None)
+            .with_resource_entry(63, 3)
+            .with_buffer_entry(63, 4, 0, None)
+            .with_resource_entry(64, 5)
+            .with_buffer_entry(64, 6, 0, None)
+            .with_resource_entry(u32::MAX, 11)
+            .with_buffer_entry(u32::MAX, 22, 0, None);
+
+        assert_eq!(
+            key.entry_recipe.as_slice(),
+            &[
+                0x00, // (0 << 1) | resource
+                0x01, // (0 << 1) | buffer
+                0x7e, // (63 << 1) | resource
+                0x7f, // (63 << 1) | buffer
+                0x80, 0x01, // (64 << 1) | resource
+                0x81, 0x01, // (64 << 1) | buffer
+                0xfe, 0xff, 0xff, 0xff, 0x1f, // (u32::MAX << 1) | resource
+                0xff, 0xff, 0xff, 0xff, 0x1f, // (u32::MAX << 1) | buffer
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_group_key_exact_recipe_has_exact_equality_and_hash() {
+        let first = BindGroupKey::new(7)
+            .with_resource_entry(2, 99)
+            .with_buffer_entry(5, 123, 16, Some(256));
+        let second = BindGroupKey::with_capacities(7, 64, 64)
+            .with_resource_entry(2, 99)
+            .with_buffer_entry(5, 123, 16, Some(256));
+
+        assert!(second.entry_recipe.spilled());
+        assert!(second.resources.spilled());
+        assert_eq!(first, second);
+        let mut map = FxHashMap::default();
+        map.insert(first, 42);
+        assert_eq!(map.get(&second), Some(&42));
+    }
+
+    #[test]
+    fn bind_group_key_two_buffer_shape_stays_inline() {
+        let key = BindGroupKey::new(1)
+            .with_buffer_entry(0, 10, 0, Some(256))
+            .with_buffer_entry(1, 20, 256, Some(512));
+
+        assert_eq!(key.entry_recipe.as_slice(), &[1, 3]);
+        assert_eq!(key.resources.as_slice(), &[10, 0, 1, 256, 20, 256, 1, 512]);
+        assert!(!key.entry_recipe.spilled());
+        assert!(!key.resources.spilled());
+    }
+
+    #[test]
+    fn bind_group_key_fifteen_entry_screen_recipe_stays_inline() {
+        let key = BindGroupKey::with_capacities(1, 15, 33)
+            .with_resource_entry(0, 0x5000)
+            .with_resource_entry(1, 0x5001)
+            .with_resource_entry(2, 0x5002)
+            .with_resource_entry(3, 0x5003)
+            .with_resource_entry(4, 0x5004)
+            .with_resource_entry(5, 0x5005)
+            .with_buffer_entry(6, 0x5006, 0, Some(64))
+            .with_buffer_entry(7, 0x5007, 0, None)
+            .with_resource_entry(11, 0x500b)
+            .with_buffer_entry(12, 0x500c, 0, Some(128))
+            .with_resource_entry(13, 0x500d)
+            .with_resource_entry(14, 0x500e)
+            .with_buffer_entry(8, 0x5008, 0, Some(32))
+            .with_buffer_entry(9, 0x5009, 0, None)
+            .with_buffer_entry(10, 0x500a, 0, None);
+
+        assert_eq!(
+            key.entry_recipe.as_slice(),
+            &[0, 2, 4, 6, 8, 10, 13, 15, 22, 25, 26, 28, 17, 19, 21]
+        );
+        assert_eq!(key.entry_recipe.len(), 15);
+        assert!(!key.entry_recipe.spilled());
+        assert_eq!(key.resources.len(), 33);
+        assert!(key.resources.spilled());
+        assert!(key.resources.capacity() >= 33);
+    }
+
+    #[test]
     fn frame_store_deduplicates_isolates_attempts_and_survives_cache_clear() {
         let wgpu = pollster::block_on(WgpuContext::new_headless(
             &RendererInitConfig::default(),
@@ -513,7 +742,9 @@ mod tests {
         let mut cache = GlobalBindGroupCache::new();
         cache.begin_frame();
         let mut prepared = PreparedBindGroupStore::new();
-        let key = BindGroupKey::new(1).with_resource(7);
+        let key = BindGroupKey::new(1)
+            .with_resource_entry(0, 7)
+            .with_resource_entry(1, 8);
         let id = prepared.get_or_create(&mut cache, key.clone(), || {
             empty_bind_group(&wgpu.device, "Prepared BindGroup A")
         });
@@ -536,6 +767,21 @@ mod tests {
                 .resolve(same)
                 .expect("deduplicated construction must resolve"),
         ));
+
+        let swapped_key = BindGroupKey::new(1)
+            .with_resource_entry(1, 7)
+            .with_resource_entry(0, 8);
+        let mut swapped_factory_ran = false;
+        let swapped = prepared.get_or_create(&mut cache, swapped_key, || {
+            swapped_factory_ran = true;
+            empty_bind_group(&wgpu.device, "Prepared BindGroup swapped slots")
+        });
+        assert!(
+            swapped_factory_ran,
+            "swapping binding slots must create a distinct physical bind group"
+        );
+        assert_eq!(prepared.len(), 2);
+        assert!(prepared.resolve(swapped).is_some());
 
         let mut other_attempt = PreparedBindGroupStore::new();
         let other_id = other_attempt.get_or_create(&mut cache, key, || {
@@ -577,8 +823,8 @@ mod tests {
 
         let mut cache = GlobalBindGroupCache::new();
         cache.begin_frame();
-        let idle_key = BindGroupKey::new(10).with_resource(1);
-        let active_key = BindGroupKey::new(11).with_resource(2);
+        let idle_key = BindGroupKey::new(10).with_resource_entry(0, 1);
+        let active_key = BindGroupKey::new(11).with_resource_entry(0, 2);
         cache.insert(
             idle_key.clone(),
             empty_bind_group(&wgpu.device, "Idle cached BindGroup"),

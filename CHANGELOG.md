@@ -247,6 +247,11 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   group. Graph-derived custom views now preserve their logical origin, while
   source-erased raw and tracked buffer/texture-view bindings remain
   owner-scoped in debug builds.
+- Fixed RenderGraph bind-group cache identity so each entry's binding slot and
+  resource arity participate in equality and hashing; descriptors that append
+  the same resource IDs under different slots can no longer reuse the wrong
+  physical WGPU bind group. Manual key producers now use the slot-aware
+  `push_resource_entry` and `push_buffer_entry` APIs instead of `with_resource`.
 
 ### Engineering & DX (Developer Experience)
 

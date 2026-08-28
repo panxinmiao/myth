@@ -257,6 +257,11 @@ harness = false
 required-features = ["rdg_bench_support"]
 
 [[bench]]
+name = "rdg_bind_group_key_bench"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[bench]]
 name = "rdg_diagnostics_ab"
 harness = false
 required-features = ["rdg_bench_support"]
