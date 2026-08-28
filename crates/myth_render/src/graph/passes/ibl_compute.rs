@@ -871,7 +871,7 @@ impl<'a> PassNode<'a> for IblComputePassNode<'a> {
             ));
             mip.dest_bg = Some(
                 ctx.build_bind_group(dest_layout, Some("IBL Dest BG"))
-                    .bind_tracked_texture_view(0, &mip_view)
+                    .bind_graph_texture_view(0, self.pmrem, &mip_view)
                     .build(),
             );
         }

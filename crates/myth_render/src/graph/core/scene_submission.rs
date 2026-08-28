@@ -23,6 +23,8 @@ use crate::graph::frame::{
 };
 use crate::pipeline::RenderPipelineId;
 
+#[cfg(debug_assertions)]
+use super::access_validation::LogicalResourceAccessValidator;
 use super::persistent_buffer::PersistentBufferPhysicalToken;
 use super::types::{BufferNodeId, ErasedResourceNodeId, TextureNodeId};
 
@@ -1241,6 +1243,8 @@ pub(crate) struct SceneSubmissionResolver<'a> {
     draw_plan_store: &'a DrawPlanStore,
     draw_plans: DrawPlanResolver<'a>,
     prepared_bind_groups: Option<&'a PreparedBindGroupStore>,
+    #[cfg(debug_assertions)]
+    logical_access_validation: Option<&'a LogicalResourceAccessValidator>,
 }
 
 impl<'a> SceneSubmissionResolver<'a> {
@@ -1254,6 +1258,8 @@ impl<'a> SceneSubmissionResolver<'a> {
             draw_plan_store: draw_plans,
             draw_plans: draw_plans.resolver(),
             prepared_bind_groups: None,
+            #[cfg(debug_assertions)]
+            logical_access_validation: None,
         }
     }
 
@@ -1263,6 +1269,19 @@ impl<'a> SceneSubmissionResolver<'a> {
         prepared_bind_groups: &'a PreparedBindGroupStore,
     ) -> Self {
         self.prepared_bind_groups = Some(prepared_bind_groups);
+        self
+    }
+
+    /// Attach the active-pass provenance verifier used by execute-time scene
+    /// submission resolution. The field and this setup path do not exist in
+    /// release builds.
+    #[cfg(debug_assertions)]
+    #[must_use]
+    pub(crate) const fn with_logical_access_validation(
+        mut self,
+        logical_access_validation: &'a LogicalResourceAccessValidator,
+    ) -> Self {
+        self.logical_access_validation = Some(logical_access_validation);
         self
     }
 
@@ -1333,9 +1352,15 @@ impl<'a> SceneSubmissionResolver<'a> {
     #[inline]
     #[must_use]
     pub(crate) fn prepared_bind_group(self, id: PreparedBindGroupId) -> &'a wgpu::BindGroup {
-        self.prepared_bind_groups
+        let bind_group = self
+            .prepared_bind_groups
             .and_then(|store| store.resolve(id))
-            .expect("GPU scene submission retained a stale prepared bind group")
+            .expect("GPU scene submission retained a stale prepared bind group");
+        #[cfg(debug_assertions)]
+        self.logical_access_validation
+            .expect("GPU scene submission resolver is missing logical-access validation")
+            .validate_prepared_bind_group(id);
+        bind_group
     }
 }
 

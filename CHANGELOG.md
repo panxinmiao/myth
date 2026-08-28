@@ -241,6 +241,12 @@ their readers support only the current schemas. MGS 1.0 has not been released.
 - Fixed transient RenderGraph identity aliasing, retained SSSS preparation
   state, inactive environment-resource retirement, and repeated allocation of
   topology-diagnostic storage.
+- Fixed indirect prepared-bind-group access validation so cross-pass consumers
+  must declare the exact logical SSA dependencies of the construction they
+  received, even when several constructions reuse one physical WGPU bind
+  group. Graph-derived custom views now preserve their logical origin, while
+  source-erased raw and tracked buffer/texture-view bindings remain
+  owner-scoped in debug builds.
 
 ### Engineering & DX (Developer Experience)
 

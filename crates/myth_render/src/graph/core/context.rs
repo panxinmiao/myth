@@ -42,6 +42,8 @@ use super::queue_write::RdgQueueWrites;
 use super::scene_submission::{
     SceneSubmissionPlanId, SceneSubmissionResolver, SceneSubmissionStore,
 };
+#[cfg(debug_assertions)]
+use super::types::ErasedResourceNodeId;
 use super::types::{
     BufferNodeId, GraphAttemptId, GraphResourceType, RenderTargetOps, ResourceNodeId,
     ResourceRecord, TextureNodeId,
@@ -495,6 +497,14 @@ impl<'a> RawSamplerBinding<'a> {
 
 /// Unified binding descriptor used by [`BindGroupBuilder`] to hide the
 /// differences between RDG-managed and raw WGPU resources.
+///
+/// `Tracked*` and `Raw*` variants do not carry logical RDG provenance. Debug
+/// validation therefore scopes groups containing their buffer/view variants to
+/// the pass that built them. Logical RDG buffers must use [`GraphBinding::Buffer`]
+/// or [`BindGroupBuilder::bind_buffer_range`]; custom RDG texture views must use
+/// [`BindGroupBuilder::bind_graph_texture_view`] or
+/// [`BindGroupBuilder::bind_graph_texture_view_with_id`] so their SSA provenance
+/// remains explicit and safe to share across passes.
 #[derive(Clone, Copy)]
 pub enum GraphBinding<'a> {
     Buffer(BufferNodeId),
@@ -525,6 +535,10 @@ pub struct BindGroupBuilder<'ctx, 'frame> {
     label: Option<&'static str>,
     key: BindGroupKey,
     entries: SmallVec<[wgpu::BindGroupEntry<'ctx>; 8]>,
+    #[cfg(debug_assertions)]
+    logical_dependencies: SmallVec<[ErasedResourceNodeId; 8]>,
+    #[cfg(debug_assertions)]
+    has_opaque_resource_origin: bool,
 }
 
 #[inline]
@@ -603,7 +617,32 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
             label,
             key: BindGroupKey::new(layout.id()),
             entries: SmallVec::new(),
+            #[cfg(debug_assertions)]
+            logical_dependencies: SmallVec::new(),
+            #[cfg(debug_assertions)]
+            has_opaque_resource_origin: false,
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn record_logical_dependency(&mut self, id: ErasedResourceNodeId) {
+        if !self.logical_dependencies.contains(&id) {
+            self.logical_dependencies.push(id);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn with_opaque_resource_origin(mut self) -> Self {
+        self.has_opaque_resource_origin = true;
+        self
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    fn with_opaque_resource_origin(self) -> Self {
+        self
     }
 
     fn push_entry(
@@ -643,17 +682,18 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
 
     /// Binds an RDG buffer with automatic logical-size truncation.
     #[must_use]
-    pub fn bind_buffer(self, binding: u32, id: BufferNodeId) -> Self {
+    pub fn bind_buffer(mut self, binding: u32, id: BufferNodeId) -> Self {
+        #[cfg(debug_assertions)]
+        self.record_logical_dependency(id.erase());
         let views = self.views;
         let resource_id = views.get_physical_buffer_uid(id);
         let buffer_binding = views.get_buffer_binding(id);
         let size = buffer_binding.size;
         let resource = wgpu::BindingResource::Buffer(buffer_binding);
-        let mut this = self;
-        this.key = with_buffer_binding_identity(this.key, resource_id, 0, size);
-        this.entries
+        self.key = with_buffer_binding_identity(self.key, resource_id, 0, size);
+        self.entries
             .push(wgpu::BindGroupEntry { binding, resource });
-        this
+        self
     }
 
     /// Binds a logical RDG buffer range.
@@ -670,6 +710,8 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         offset: u64,
         size: wgpu::BufferSize,
     ) -> Self {
+        #[cfg(debug_assertions)]
+        self.record_logical_dependency(id.erase());
         let views = self.views;
         #[cfg(debug_assertions)]
         views.logical_access_validation.validate(id.erase());
@@ -701,11 +743,46 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
 
     #[must_use]
     pub fn bind_texture(self, binding: u32, id: TextureNodeId) -> Self {
-        let views = self.views;
+        #[cfg(debug_assertions)]
+        let mut this = self;
+        #[cfg(not(debug_assertions))]
+        let this = self;
+        #[cfg(debug_assertions)]
+        this.record_logical_dependency(id.erase());
+        let views = this.views;
         let view = views.get_texture_view(id);
-        self.push_entry(binding, view.id(), wgpu::BindingResource::TextureView(view))
+        this.push_entry(binding, view.id(), wgpu::BindingResource::TextureView(view))
     }
 
+    /// Binds a custom view derived from an RDG texture while preserving the
+    /// exact logical SSA dependency for cross-phase validation.
+    ///
+    /// Use this instead of [`Self::bind_tracked_texture_view`] for mip, layer,
+    /// dimension, or usage-specific views created from `PrepareContext::views`.
+    #[must_use]
+    #[inline]
+    pub fn bind_graph_texture_view(
+        mut self,
+        binding: u32,
+        _id: TextureNodeId,
+        view: &'ctx Tracked<wgpu::TextureView>,
+    ) -> Self {
+        #[cfg(debug_assertions)]
+        self.record_logical_dependency(_id.erase());
+        self.key = self.key.with_resource(view.id());
+        self.entries.push(wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        });
+        self
+    }
+
+    /// Binds a tracked buffer without logical RDG provenance.
+    ///
+    /// Debug validation owner-scopes groups using this path. Buffers obtained
+    /// from an RDG [`BufferNodeId`] must use [`Self::bind_buffer`] or
+    /// [`Self::bind_buffer_range`] so their logical origin and logical bounds
+    /// are preserved.
     #[must_use]
     pub fn bind_tracked_buffer_with_size(
         mut self,
@@ -713,6 +790,10 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         buffer: &'ctx Tracked<wgpu::Buffer>,
         size: Option<wgpu::BufferSize>,
     ) -> Self {
+        #[cfg(debug_assertions)]
+        {
+            self.has_opaque_resource_origin = true;
+        }
         self.key = with_buffer_binding_identity(self.key, buffer.id(), 0, size);
         self.entries.push(wgpu::BindGroupEntry {
             binding,
@@ -730,13 +811,23 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         self.bind_tracked_buffer_with_size(binding, buffer, None)
     }
 
+    /// Binds a tracked texture view without logical RDG provenance.
+    ///
+    /// Debug validation owner-scopes groups using this path. Views derived from
+    /// an RDG [`TextureNodeId`] must use
+    /// [`Self::bind_graph_texture_view`] so prepared-bind-group provenance is
+    /// not erased.
     #[must_use]
     pub fn bind_tracked_texture_view(
         self,
         binding: u32,
         view: &'ctx Tracked<wgpu::TextureView>,
     ) -> Self {
-        self.push_entry(binding, view.id(), wgpu::BindingResource::TextureView(view))
+        self.with_opaque_resource_origin().push_entry(
+            binding,
+            view.id(),
+            wgpu::BindingResource::TextureView(view),
+        )
     }
 
     #[must_use]
@@ -748,8 +839,18 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         )
     }
 
+    /// Binds a raw buffer without logical RDG provenance.
+    ///
+    /// Debug validation owner-scopes groups using this path. Buffers obtained
+    /// from an RDG [`BufferNodeId`] must use [`Self::bind_buffer`] or
+    /// [`Self::bind_buffer_range`] so their logical origin and logical bounds
+    /// are preserved.
     #[must_use]
     pub fn bind_raw_buffer(mut self, binding: u32, raw: RawBufferBinding<'ctx>) -> Self {
+        #[cfg(debug_assertions)]
+        {
+            self.has_opaque_resource_origin = true;
+        }
         self.key = with_buffer_binding_identity(self.key, raw.resource_id, 0, raw.size);
         self.entries.push(wgpu::BindGroupEntry {
             binding,
@@ -762,15 +863,27 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         self
     }
 
+    /// Binds a raw texture view without logical RDG provenance.
+    ///
+    /// Debug validation owner-scopes groups using this path. Raw views derived
+    /// from an RDG [`TextureNodeId`] must use
+    /// [`Self::bind_graph_texture_view_with_id`] so their logical origin is
+    /// preserved.
     #[must_use]
     pub fn bind_raw_texture_view(self, binding: u32, raw: RawTextureViewBinding<'ctx>) -> Self {
-        self.push_entry(
+        self.with_opaque_resource_origin().push_entry(
             binding,
             raw.resource_id,
             wgpu::BindingResource::TextureView(raw.view),
         )
     }
 
+    /// Binds a raw texture view with explicit cache identity but no logical RDG
+    /// provenance.
+    ///
+    /// Debug validation owner-scopes groups using this path. Views derived from
+    /// an RDG [`TextureNodeId`] must use
+    /// [`Self::bind_graph_texture_view_with_id`] instead.
     #[must_use]
     pub fn bind_texture_view_with_id(
         self,
@@ -779,6 +892,27 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
         resource_id: u64,
     ) -> Self {
         self.bind_raw_texture_view(binding, RawTextureViewBinding::new(view, resource_id))
+    }
+
+    /// Binds a custom raw view derived from an RDG texture while preserving
+    /// the exact logical SSA dependency for cross-phase validation.
+    #[must_use]
+    #[inline]
+    pub fn bind_graph_texture_view_with_id(
+        mut self,
+        binding: u32,
+        _id: TextureNodeId,
+        view: &'ctx wgpu::TextureView,
+        resource_id: u64,
+    ) -> Self {
+        #[cfg(debug_assertions)]
+        self.record_logical_dependency(_id.erase());
+        self.key = self.key.with_resource(resource_id);
+        self.entries.push(wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        });
+        self
     }
 
     #[must_use]
@@ -813,6 +947,8 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
     #[must_use]
     pub fn build(self) -> PreparedBindGroupId {
         let Self {
+            #[cfg(debug_assertions)]
+            views,
             cache,
             prepared,
             device,
@@ -820,16 +956,31 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
             label,
             key,
             entries,
+            #[cfg(debug_assertions)]
+            logical_dependencies,
+            #[cfg(debug_assertions)]
+            has_opaque_resource_origin,
             ..
         } = self;
 
-        prepared.get_or_create(cache, key, || {
+        let id = prepared.get_or_create(cache, key, || {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label,
                 layout,
                 entries: &entries,
             })
-        })
+        });
+        #[cfg(debug_assertions)]
+        if has_opaque_resource_origin {
+            views
+                .logical_access_validation
+                .register_opaque_prepared_bind_group_dependencies(id, logical_dependencies);
+        } else {
+            views
+                .logical_access_validation
+                .register_prepared_bind_group_dependencies(id, logical_dependencies);
+        }
+        id
     }
 }
 
@@ -1403,6 +1554,44 @@ pub fn build_screen_bind_group(
     shadow_cube_input: Option<TextureNodeId>,
     clustered: ClusteredScreenBindings,
 ) -> PreparedBindGroupId {
+    let use_clustered_layout = clustered.is_complete();
+    #[cfg(debug_assertions)]
+    let logical_dependencies = {
+        let mut dependencies = SmallVec::<[ErasedResourceNodeId; 8]>::new();
+        for dependency in [
+            transmission_input.map(|id| id.erase()),
+            ssao_input.map(|id| id.erase()),
+            shadow_input.map(|id| id.erase()),
+            shadow_cube_input.map(|id| id.erase()),
+            clustered.light_metadata.map(|id| id.erase()),
+            clustered.lights.map(|id| id.erase()),
+            clustered.atmosphere_transmittance.map(|id| id.erase()),
+            clustered.atmosphere_bake_params.map(|id| id.erase()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !dependencies.contains(&dependency) {
+                dependencies.push(dependency);
+            }
+        }
+        if use_clustered_layout {
+            for dependency in [
+                clustered.params.map(|id| id.erase()),
+                clustered.records.map(|id| id.erase()),
+                clustered.light_indices.map(|id| id.erase()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !dependencies.contains(&dependency) {
+                    dependencies.push(dependency);
+                }
+            }
+        }
+        dependencies
+    };
+
     let d2array_key = SubViewKey {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
@@ -1446,7 +1635,6 @@ pub fn build_screen_bind_group(
         .atmosphere_transmittance
         .map_or(&sys.white_2d, |id| views.get_texture_view(id));
 
-    let use_clustered_layout = clustered.is_complete();
     let layout = if use_clustered_layout {
         &sys.screen_layout_clustered
     } else {
@@ -1479,7 +1667,7 @@ pub fn build_screen_bind_group(
         .with_resource(sys.blue_noise_sampler.id());
 
     if !use_clustered_layout {
-        return prepared.get_or_create(cache, base_key, || {
+        let id = prepared.get_or_create(cache, base_key, || {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Screen BindGroup (Group 3)"),
                 layout,
@@ -1535,6 +1723,11 @@ pub fn build_screen_bind_group(
                 ],
             })
         });
+        #[cfg(debug_assertions)]
+        views
+            .logical_access_validation
+            .register_prepared_bind_group_dependencies(id, logical_dependencies.clone());
+        return id;
     }
 
     let cluster_params =
@@ -1548,7 +1741,7 @@ pub fn build_screen_bind_group(
     let key = cluster_records.extend_key(key);
     let key = cluster_light_indices.extend_key(key);
 
-    prepared.get_or_create(cache, key, || {
+    let id = prepared.get_or_create(cache, key, || {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Screen BindGroup (Group 3)"),
             layout,
@@ -1615,7 +1808,12 @@ pub fn build_screen_bind_group(
                 },
             ],
         })
-    })
+    });
+    #[cfg(debug_assertions)]
+    views
+        .logical_access_validation
+        .register_prepared_bind_group_dependencies(id, logical_dependencies);
+    id
 }
 
 // ─── Execute Context ──────────────────────────────────────────────────────────
@@ -1713,9 +1911,14 @@ impl ExecuteContext<'_> {
     /// becoming dangling WGPU references.
     #[must_use]
     pub fn resolve_prepared_bind_group(&self, id: PreparedBindGroupId) -> &wgpu::BindGroup {
-        self.prepared_bind_groups
+        let bind_group = self
+            .prepared_bind_groups
             .resolve(id)
-            .expect("prepared bind-group ID does not belong to this graph attempt")
+            .expect("prepared bind-group ID does not belong to this graph attempt");
+        #[cfg(debug_assertions)]
+        self.logical_access_validation
+            .validate_prepared_bind_group(id);
+        bind_group
     }
 
     #[must_use]

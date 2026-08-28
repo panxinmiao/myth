@@ -4085,6 +4085,14 @@ impl<'a> FrameComposer<'a> {
                 // each arena-backed PassNode is visited mutably exactly once.
                 let passes = graph.storage.passes.as_mut_ptr();
                 let finalized_global_bind_group = graph.finalized_global_bind_group().cloned();
+                let scene_submissions = SceneSubmissionResolver::new(
+                    &graph.storage.scene_submissions,
+                    &graph.storage.draw_plans,
+                )
+                .with_prepared_bind_groups(&graph.storage.prepared_bind_groups);
+                #[cfg(debug_assertions)]
+                let scene_submissions = scene_submissions
+                    .with_logical_access_validation(&graph.storage.logical_access_validation);
                 let mut execute_ctx = ExecuteContext {
                     resource_attempt: graph.storage.resource_attempt(),
                     resources: &graph.storage.resources,
@@ -4107,11 +4115,7 @@ impl<'a> FrameComposer<'a> {
                     mipmap_generator: &*mipmap_generator,
                     mipmap_requests: MipmapRequestResolver::new(&graph.storage.mipmap_batches),
                     mipmap_encode_coordinator: &graph.storage.mipmap_encode_coordinator,
-                    scene_submissions: SceneSubmissionResolver::new(
-                        &graph.storage.scene_submissions,
-                        &graph.storage.draw_plans,
-                    )
-                    .with_prepared_bind_groups(&graph.storage.prepared_bind_groups),
+                    scene_submissions,
                     global_bind_group: finalized_global_bind_group.as_ref(),
                     current_timeline_index: 0,
                 };

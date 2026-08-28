@@ -388,7 +388,7 @@ impl<'a> PassNode<'a> for EquirectToCubePassNode<'a> {
         };
         self.bind_group = Some(
             builder
-                .bind_texture_view_with_id(2, &storage_view, base_cube_uid)
+                .bind_graph_texture_view_with_id(2, self.base_cube, &storage_view, base_cube_uid)
                 .build(),
         );
     }

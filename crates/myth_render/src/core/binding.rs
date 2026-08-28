@@ -308,10 +308,30 @@ impl GlobalBindGroupCache {
 ///
 /// The process-unique 64-bit attempt token prevents a stale ID from aliasing a
 /// later frame or a different renderer even when the vector index is reused.
+/// Debug builds also distinguish each logical construction of a physically
+/// deduplicated bind group, allowing exact SSA provenance checks without
+/// cloning another WGPU handle or changing the release lookup path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PreparedBindGroupId {
     attempt_token: u64,
     index: u32,
+    #[cfg(debug_assertions)]
+    construction_token: u32,
+}
+
+impl PreparedBindGroupId {
+    /// Test-only fabrication for the graph's indirect-access validator.
+    #[cfg(all(test, debug_assertions))]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn for_test(attempt_token: u64, index: u32, _construction_token: u32) -> Self {
+        Self {
+            attempt_token,
+            index,
+            #[cfg(debug_assertions)]
+            construction_token: _construction_token,
+        }
+    }
 }
 
 /// Destructor-aware, frame-scoped ownership for bind groups used by live RDG
@@ -326,6 +346,8 @@ pub(crate) struct PreparedBindGroupStore {
     bind_groups: Vec<wgpu::BindGroup>,
     lookup: FxHashMap<BindGroupKey, PreparedBindGroupId>,
     attempt_token: u64,
+    #[cfg(debug_assertions)]
+    next_construction_token: u32,
 }
 
 impl Default for PreparedBindGroupStore {
@@ -341,6 +363,8 @@ impl PreparedBindGroupStore {
             bind_groups: Vec::new(),
             lookup: FxHashMap::default(),
             attempt_token: next_prepared_bind_group_attempt(),
+            #[cfg(debug_assertions)]
+            next_construction_token: 0,
         }
     }
 
@@ -354,8 +378,9 @@ impl PreparedBindGroupStore {
         shrink_hash_map_by_family_ratio(&mut self.lookup, 64, target_bytes, retained_bytes);
     }
 
-    /// Returns the frame-local ID for `key`, cloning a cache-owned WGPU handle
-    /// only on the first use in this graph attempt.
+    /// Returns a construction ID resolving to the frame-local physical entry
+    /// for `key`, cloning a cache-owned WGPU handle only on the first use in
+    /// this graph attempt.
     pub(crate) fn get_or_create(
         &mut self,
         cache: &mut GlobalBindGroupCache,
@@ -364,12 +389,18 @@ impl PreparedBindGroupStore {
     ) -> PreparedBindGroupId {
         if let Some(&id) = self.lookup.get(&key) {
             debug_assert!(self.resolve(id).is_some());
+            #[cfg(debug_assertions)]
+            return self.fresh_construction_id(id.index);
+            #[cfg(not(debug_assertions))]
             return id;
         }
 
         let bind_group = cache.get_or_create(key.clone(), factory).clone();
         let index = u32::try_from(self.bind_groups.len())
             .expect("one graph attempt cannot prepare more than u32::MAX bind groups");
+        #[cfg(debug_assertions)]
+        let id = self.fresh_construction_id(index);
+        #[cfg(not(debug_assertions))]
         let id = PreparedBindGroupId {
             attempt_token: self.attempt_token,
             index,
@@ -388,10 +419,29 @@ impl PreparedBindGroupStore {
         self.bind_groups.get(id.index as usize)
     }
 
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn fresh_construction_id(&mut self, index: u32) -> PreparedBindGroupId {
+        let construction_token = self.next_construction_token;
+        self.next_construction_token = self
+            .next_construction_token
+            .checked_add(1)
+            .expect("one graph attempt cannot prepare more than u32::MAX bind-group constructions");
+        PreparedBindGroupId {
+            attempt_token: self.attempt_token,
+            index,
+            construction_token,
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.lookup.clear();
         self.bind_groups.clear();
         self.attempt_token = next_prepared_bind_group_attempt();
+        #[cfg(debug_assertions)]
+        {
+            self.next_construction_token = 0;
+        }
     }
 
     #[cfg(test)]
@@ -470,8 +520,22 @@ mod tests {
         let same = prepared.get_or_create(&mut cache, key.clone(), || {
             panic!("same-frame prepared bind group must be deduplicated")
         });
+        #[cfg(debug_assertions)]
+        assert_ne!(
+            id, same,
+            "debug IDs retain exact logical construction provenance"
+        );
+        #[cfg(not(debug_assertions))]
         assert_eq!(id, same);
         assert_eq!(prepared.len(), 1);
+        assert!(std::ptr::eq(
+            prepared
+                .resolve(id)
+                .expect("first construction must resolve"),
+            prepared
+                .resolve(same)
+                .expect("deduplicated construction must resolve"),
+        ));
 
         let mut other_attempt = PreparedBindGroupStore::new();
         let other_id = other_attempt.get_or_create(&mut cache, key, || {

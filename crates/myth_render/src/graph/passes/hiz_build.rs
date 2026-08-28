@@ -230,7 +230,7 @@ impl<'a> PassNode<'a> for HiZBuildNode<'a> {
         self.init_bg = Some(
             ctx.build_bind_group(init_layout, Some("Hi-Z Init BG"))
                 .bind_texture(0, self.scene_depth)
-                .bind_tracked_texture_view(1, &mip0)
+                .bind_graph_texture_view(1, self.hiz_texture, &mip0)
                 .build(),
         );
 
@@ -262,8 +262,8 @@ impl<'a> PassNode<'a> for HiZBuildNode<'a> {
 
             mip.bind_group = Some(
                 ctx.build_bind_group(downsample_layout, Some("Hi-Z Downsample BG"))
-                    .bind_tracked_texture_view(0, &src_view)
-                    .bind_tracked_texture_view(1, &dst_view)
+                    .bind_graph_texture_view(0, self.hiz_texture, &src_view)
+                    .bind_graph_texture_view(1, self.hiz_texture, &dst_view)
                     .build(),
             );
         }

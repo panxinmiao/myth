@@ -867,7 +867,7 @@ impl SkyboxFeature {
                 "texture Skybox snapshot must select a texture-backed pipeline variant"
             ),
         };
-        let (texture_view, texture_view_id) = match input {
+        let (texture_view, texture_view_id, graph_texture) = match input {
             TextureSkyboxInput::Graph(texture) => {
                 let Some(texture_view) = ctx.views.try_get_tracked_texture_view(texture).cloned()
                 else {
@@ -877,7 +877,7 @@ impl SkyboxFeature {
                     );
                     return None;
                 };
-                ((*texture_view).clone(), texture_view.id())
+                ((*texture_view).clone(), texture_view.id(), Some(texture))
             }
             TextureSkyboxInput::Attachment {
                 source,
@@ -904,7 +904,7 @@ impl SkyboxFeature {
                     );
                     return None;
                 }
-                (prepared.view, prepared.view_id)
+                (prepared.view, prepared.view_id, None)
             }
         };
 
@@ -955,10 +955,13 @@ impl SkyboxFeature {
             .clone();
         let bind_group = ctx
             .build_bind_group(&layout, Some("Skybox BG (Texture)"))
-            .bind_buffer(0, params_buffer)
-            .bind_texture_view_with_id(1, &texture_view, texture_view_id)
-            .bind_tracked_sampler(2, &sampler)
-            .build();
+            .bind_buffer(0, params_buffer);
+        let bind_group = if let Some(texture) = graph_texture {
+            bind_group.bind_graph_texture_view_with_id(1, texture, &texture_view, texture_view_id)
+        } else {
+            bind_group.bind_texture_view_with_id(1, &texture_view, texture_view_id)
+        };
+        let bind_group = bind_group.bind_tracked_sampler(2, &sampler).build();
 
         Some((pipeline_id, bind_group))
     }

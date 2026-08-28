@@ -1150,7 +1150,7 @@ impl<'a> PassNode<'a> for AtmosphereSkyToCubeNode<'a> {
             .bind_texture(0, self.sky_view)
             .bind_common_sampler(1, CommonSampler::LinearClamp)
             .bind_buffer(2, self.canonical_bake_params)
-            .bind_tracked_texture_view(3, &base_cube_storage_view)
+            .bind_graph_texture_view(3, self.base_cube, &base_cube_storage_view)
             .bind_texture(4, self.transmittance);
         let builder = if let Some(moon) = moon.as_ref() {
             builder.bind_texture_view_with_id(5, &moon.view, moon.view_id)
