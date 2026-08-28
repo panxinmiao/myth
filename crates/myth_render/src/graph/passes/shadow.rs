@@ -397,8 +397,7 @@ impl<'a> PassNode<'a> for ShadowVpUploadNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         let uniform_data =
             pack_shadow_matrices(self.d2_lights, self.cube_lights, self.uniform_stride);
-        ctx.queue_writes
-            .write_buffer(ctx.views.get_buffer(self.buffer), 0, &uniform_data);
+        ctx.write_buffer(self.buffer, 0, &uniform_data);
 
         let layout = self.feature.ensure_bind_group_layout(ctx.device);
         // Register the actual Feature-owned Group 0 layout before central

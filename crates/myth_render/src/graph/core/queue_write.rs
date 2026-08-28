@@ -492,23 +492,34 @@ fn align_up(value: u64, alignment: u64) -> u64 {
 /// zero-sized [`Rc`] marker keeps the capability `!Send + !Sync` on every
 /// target, including WASM builds that enable wgpu's fragile Send/Sync shim.
 ///
-/// The write-only slice used by [`Self::with_buffer_write`] cannot outlive the
-/// callback. A caller may fill that slice with scoped parallel work when the
-/// backend permits it; normal callback return records the staging owner in the
-/// current graph attempt, while unwinding drops it without scheduling a write.
+/// The write-only slice used by [`Self::with_unmanaged_buffer_write`] cannot
+/// outlive the callback. A caller may fill that slice with scoped parallel work
+/// when the backend permits it; normal callback return records the staging
+/// owner in the current graph attempt, while unwinding drops it without
+/// scheduling a write.
 ///
 /// Every buffer and texture copy recorded here is encoded before the graph's
-/// pass-execution timeline. Use this capability to initialize one independent
-/// logical destination, not to represent writes to distinct versions of an
-/// explicit `mutate` / `replace` SSA chain. Those versions intentionally share
-/// one physical backing and need pass-relative ordering that this raw physical
-/// destination API cannot express.
+/// pass-execution timeline. RDG-managed buffers must be uploaded through
+/// [`super::context::PrepareContext::write_buffer`] or
+/// [`super::context::PrepareContext::with_buffer_write`], which validate the
+/// logical descriptor before resolving pooled physical memory. The raw buffer
+/// methods on this facade are reserved for feature-owned buffers that were not
+/// registered in the graph.
 ///
 /// [`crate::core::gpu::BufferUploadContext`] is a separate persistent-cache
 /// warming channel whose Queue writes intentionally survive an aborted graph.
 /// Do not target the same physical resource through both capabilities in one
 /// attempt: cache-warming writes execute before this transaction's upload
 /// commands, and no interleaved ordering is defined between them.
+///
+/// ```compile_fail
+/// use myth_render::graph::core::{BufferNodeId, PrepareContext};
+///
+/// fn bypass_logical_buffer_contract(ctx: &PrepareContext<'_>, id: BufferNodeId) {
+///     ctx.queue_writes
+///         .write_unmanaged_buffer(ctx.views.get_buffer(id), 0, &[0; 4]);
+/// }
+/// ```
 ///
 /// ```compile_fail
 /// use myth_render::graph::core::RdgQueueWrites;
@@ -550,8 +561,11 @@ impl<'a> RdgQueueWrites<'a> {
         }
     }
 
-    /// Stages `data` for the current graph attempt under the type-level SSA
-    /// alias restriction documented on [`RdgQueueWrites`].
+    /// Stages `data` into a feature-owned buffer that is not RDG-managed.
+    ///
+    /// RDG buffers must use [`super::context::PrepareContext::write_buffer`]
+    /// so a pooled backing's usage or padded size cannot extend the logical
+    /// resource contract.
     ///
     /// Empty `data` is a no-op.
     ///
@@ -561,15 +575,34 @@ impl<'a> RdgQueueWrites<'a> {
     /// offset or payload size is not `COPY_BUFFER_ALIGNMENT` aligned, or the
     /// destination range is out of bounds (including address overflow).
     #[inline]
-    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+    pub fn write_unmanaged_buffer(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        data: &[u8],
+    ) {
         self.batch.record_buffer(buffer, offset, data);
+    }
+
+    /// Compatibility alias for [`Self::write_unmanaged_buffer`].
+    ///
+    /// New code should use `PrepareContext::write_buffer` for RDG-managed
+    /// resources, or name the unmanaged destination explicitly through
+    /// [`Self::write_unmanaged_buffer`].
+    #[deprecated(
+        note = "use PrepareContext::write_buffer for RDG buffers or write_unmanaged_buffer for raw buffers"
+    )]
+    #[inline]
+    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        self.write_unmanaged_buffer(buffer, offset, data);
     }
 
     /// Stages CPU texels for the current graph attempt.
     ///
-    /// A transient destination may initialize one independent logical texture;
-    /// the type-level SSA alias restriction documented on [`RdgQueueWrites`]
-    /// still applies.
+    /// A transient destination may initialize one independent logical texture.
+    /// Because this raw physical API cannot observe graph IDs or SSA versions,
+    /// the caller must not use it to encode differently ordered writes to
+    /// multiple versions that share one backing.
     /// A zero width, height, or depth/layer count is a no-op.
     ///
     /// # Panics
@@ -588,12 +621,32 @@ impl<'a> RdgQueueWrites<'a> {
         self.batch.record_texture(texture, data, data_layout, size);
     }
 
-    /// Fills attempt-owned staging memory without allowing the view to escape
-    /// the owner thread. The type-level SSA alias restriction documented on
-    /// [`RdgQueueWrites`] applies. Invalid destination usage, alignment, or
-    /// range returns `None`, matching [`wgpu::Queue::write_buffer_with`].
+    /// Fills attempt-owned staging memory for a feature-owned buffer that is
+    /// not RDG-managed, without allowing the view to escape the owner thread.
+    /// Invalid destination usage, alignment, or range returns `None`, matching
+    /// [`wgpu::Queue::write_buffer_with`]. RDG buffers must use
+    /// [`super::context::PrepareContext::with_buffer_write`].
     /// Device allocation failures continue to use wgpu's configured
     /// device-error handling.
+    #[inline]
+    #[must_use]
+    pub fn with_unmanaged_buffer_write<R, F>(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        size: wgpu::BufferSize,
+        fill: F,
+    ) -> Option<R>
+    where
+        F: for<'staging> FnOnce(wgpu::WriteOnly<'staging, [u8]>) -> R,
+    {
+        self.batch.record_buffer_with(buffer, offset, size, fill)
+    }
+
+    /// Compatibility alias for [`Self::with_unmanaged_buffer_write`].
+    #[deprecated(
+        note = "use PrepareContext::with_buffer_write for RDG buffers or with_unmanaged_buffer_write for raw buffers"
+    )]
     #[inline]
     #[must_use]
     pub fn with_buffer_write<R, F>(
@@ -606,6 +659,6 @@ impl<'a> RdgQueueWrites<'a> {
     where
         F: for<'staging> FnOnce(wgpu::WriteOnly<'staging, [u8]>) -> R,
     {
-        self.batch.record_buffer_with(buffer, offset, size, fill)
+        self.with_unmanaged_buffer_write(buffer, offset, size, fill)
     }
 }

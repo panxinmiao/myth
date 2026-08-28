@@ -1755,7 +1755,7 @@ mod tests {
                 });
             graph.storage.queue_write_batch.begin(&gpu.device, encoder);
             RdgQueueWrites::new(&graph.storage.queue_write_batch)
-                .write_buffer(&target, 0, &REJECTED);
+                .write_unmanaged_buffer(&target, 0, &REJECTED);
             let encoder = graph.storage.queue_write_batch.take_unified_encoder();
             assert!(matches!(
                 graph.submit_command_buffer(&gpu.queue, encoder.finish()),

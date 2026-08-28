@@ -945,11 +945,7 @@ impl<'a> PassNode<'a> for SsrTraceNode<'a> {
             self.feature
                 .pipeline_id(self.max_steps, self.trace_diagnostics),
         );
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.uniforms),
-            0,
-            bytemuck::bytes_of(&self.uniforms_data),
-        );
+        ctx.write_buffer(self.uniforms, 0, bytemuck::bytes_of(&self.uniforms_data));
 
         let layout = self.feature.layout().clone();
         let blue_noise_view = ctx.system_textures.blue_noise.clone();

@@ -363,11 +363,7 @@ impl<'a> PassNode<'a> for TaaPassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         self.resources.ensure_resources(ctx);
         self.pipeline_id = Some(self.resources.pipeline_id());
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.params_buffer),
-            0,
-            bytemuck::cast_slice(&self.params),
-        );
+        ctx.write_buffer(self.params_buffer, 0, bytemuck::cast_slice(&self.params));
         self.bind_group = Some(
             crate::myth_bind_group!(ctx, self.resources.layout(), Some("TAA BindGroup"), [
                 0 => self.current_color,

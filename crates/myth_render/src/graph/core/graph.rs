@@ -4747,8 +4747,9 @@ impl<'a> RenderGraph<'a> {
     ///
     /// Folding is applied only when it cannot change observable behaviour:
     ///
-    /// 1. **Layout match** — identical class and (for textures) format/size, so
-    ///    sharing physical memory is valid; a mismatch keeps the real blit.
+    /// 1. **Layout match** — identical class and (for textures) format/size;
+    ///    buffer destinations must also cover every source usage. A mismatch
+    ///    keeps the real forwarding operation.
     /// 2. **Unique consumer** — the source feeds only this forwarding pass; if
     ///    anything else samples it, the intermediate must survive.
     /// 3. **Unsplittable source** — the source has no later in-place successor,
@@ -4769,6 +4770,22 @@ impl<'a> RenderGraph<'a> {
     /// graphs.
     fn fold_simple_passes(&mut self) -> bool {
         let mut needs_live_contract_validation = false;
+        // Keep the exact logical forwarding edges until every candidate has
+        // been visited. Each immediate alias remains flattened to a physical
+        // root, preserving the graph-wide one-hop invariant during the scan;
+        // the reverse fix-up below then carries earlier captured source IDs
+        // through any later forwarding folds in O(number of folds). Reuse two
+        // retained compile vectors that are resized to at least pass/resource
+        // count later in this same compilation, avoiding a per-frame heap
+        // allocation even for long forwarding chains.
+        self.storage.compile_in_degrees.clear();
+        self.storage
+            .compile_in_degrees
+            .reserve(self.storage.passes.len());
+        self.storage.compile_max_ext_indices.clear();
+        self.storage
+            .compile_max_ext_indices
+            .reserve(self.storage.resources.len());
         for i in 0..self.storage.passes.len() {
             // ── Gate: only fold flagged single-in / single-out passes ──
             let pass = &self.storage.passes[i];
@@ -4862,7 +4879,9 @@ impl<'a> RenderGraph<'a> {
                     s.format == d.format && s.size == d.size
                 }
                 ResourceClass::Buffer => {
-                    src_res.buffer_desc().logical_size == dst_res.buffer_desc().logical_size
+                    let s = src_res.buffer_desc();
+                    let d = dst_res.buffer_desc();
+                    s.logical_size == d.logical_size && d.usage.contains(s.usage)
                 }
             };
             if !layout_match {
@@ -4918,6 +4937,8 @@ impl<'a> RenderGraph<'a> {
             src_res.alias_of = Some(dst_root_id);
             src_res.is_external = dst_root_external;
             src_res.is_output_root = dst_root_output;
+            self.storage.compile_in_degrees.push(src_idx);
+            self.storage.compile_max_ext_indices.push(dst_idx);
 
             // (3) Transfer destination ownership to the producer.
             self.storage.resources[dst_idx].producer = Some(producer_idx);
@@ -4931,6 +4952,35 @@ impl<'a> RenderGraph<'a> {
             debug_assert!(!folded.has_side_effect);
             self.record_folded_pass();
         }
+
+        // A folded producer PassNode still contains its originally captured
+        // source ID. If the first forwarding destination is itself folded by a
+        // later pass, redirect that earlier source to the final physical root
+        // as well. Processing the exact logical edges in reverse means every
+        // destination has already reached its terminal root: accepted folds
+        // are scanned in pass order, and the strict earlier-producer rule puts
+        // any consumer that can fold that destination later in this list.
+        // Every stored `alias_of` remains one hop for prepare/execute hot paths.
+        while let Some(dst_idx) = self.storage.compile_max_ext_indices.pop() {
+            let src_idx = self
+                .storage
+                .compile_in_degrees
+                .pop()
+                .expect("RDG forwarding redirect scratch lost its source");
+            let dst_root_idx = self.resolve_alias_root(dst_idx);
+            let dst_root_id = ErasedResourceNodeId::from_parts(
+                self.storage.resource_attempt(),
+                u32::try_from(dst_root_idx)
+                    .expect("validated RDG resource index no longer fits u32"),
+            );
+            let dst_root_external = self.storage.resources[dst_root_idx].is_external;
+            let dst_root_output = self.storage.resources[dst_root_idx].is_output_root;
+            let src_res = &mut self.storage.resources[src_idx];
+            src_res.alias_of = Some(dst_root_id);
+            src_res.is_external = dst_root_external;
+            src_res.is_output_root = dst_root_output;
+        }
+        debug_assert!(self.storage.compile_in_degrees.is_empty());
         needs_live_contract_validation
     }
 
@@ -5732,7 +5782,7 @@ mod tests {
     use crate::graph::RdgAttemptOutcome;
     #[cfg(feature = "rdg_inspector")]
     use crate::graph::composer::GraphBuilderContext;
-    use crate::graph::core::context::ExecuteContext;
+    use crate::graph::core::context::{ExecuteContext, logical_buffer_copy_is_valid};
     use crate::graph::core::persistent::{CacheKey, PersistentTextureSpec};
     use crate::graph::core::types::ResourceClass;
     use crate::settings::{RendererInitConfig, RendererSettings};
@@ -8534,6 +8584,198 @@ mod tests {
                 .is_none()
         );
         assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn buffer_forwarding_rejects_a_destination_missing_source_usage() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+        let source_desc = BufferDesc::new(
+            256,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let destination = graph.register_buffer(
+            "GpuOnlyDestination",
+            BufferDesc::new(256, wgpu::BufferUsages::STORAGE),
+            true,
+        );
+        let source = graph.add_pass("UploadSourceProducer", |builder| {
+            let output = builder.create_buffer("UploadSource", source_desc);
+            (MockExec, output)
+        });
+        graph.add_pass("BufferForwarder", |builder| {
+            builder.read_buffer(source);
+            let output = builder.replace_buffer(destination, "GpuOnlyDestination_Forwarded");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["UploadSourceProducer", "BufferForwarder"]);
+        assert!(
+            graph.storage.resources[source.index() as usize]
+                .alias_of
+                .is_none(),
+            "folding must not redirect a logical COPY_DST source onto a GPU-only buffer"
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 0);
+    }
+
+    #[test]
+    fn buffer_forwarding_accepts_a_destination_usage_superset() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+        let source_desc = BufferDesc::new(
+            256,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let destination = graph.register_buffer(
+            "UsageSupersetDestination",
+            BufferDesc::new(
+                256,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            ),
+            true,
+        );
+        let source = graph.add_pass("UploadSourceProducer", |builder| {
+            let output = builder.create_buffer("UploadSource", source_desc);
+            (MockExec, output)
+        });
+        graph.add_pass("BufferForwarder", |builder| {
+            builder.read_buffer(source);
+            let output = builder.replace_buffer(destination, "UsageSupersetDestination_Forwarded");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["UploadSourceProducer"]);
+        assert_eq!(
+            graph.resolve_alias_root(source.index() as usize),
+            destination.index() as usize,
+            "a destination usage superset remains a valid fold target"
+        );
+        let source_resource = &graph.storage.resources[source.index() as usize];
+        let source_producer = source_resource
+            .producer
+            .expect("folded source lost its producer");
+        assert_eq!(source_resource.ssa_version(), 0);
+        assert!(source_resource.alias_of.is_some());
+        assert!(
+            logical_buffer_copy_is_valid(source_resource, Some(source_producer), 0, 4),
+            "a folded version-0 node must retain logical upload authority"
+        );
+        assert_eq!(graph.diagnostics().folded_passes(), 1);
+    }
+
+    #[test]
+    fn chained_buffer_forwarding_redirects_the_original_source_to_the_final_root() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+        let source_desc = BufferDesc::new(
+            256,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let middle = graph.register_buffer(
+            "MiddleDestination",
+            BufferDesc::new(
+                256,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            ),
+            false,
+        );
+        let final_destination = graph.register_buffer(
+            "FinalDestination",
+            BufferDesc::new(
+                256,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::INDIRECT,
+            ),
+            true,
+        );
+        let source = graph.add_pass("UploadSourceProducer", |builder| {
+            let output = builder.create_buffer("UploadSource", source_desc);
+            (MockExec, output)
+        });
+        let middle_version = graph.add_pass("FirstBufferForwarder", |builder| {
+            builder.read_buffer(source);
+            let output = builder.replace_buffer(middle, "MiddleDestination_Forwarded");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+        let final_version = graph.add_pass("SecondBufferForwarder", |builder| {
+            builder.read_buffer(middle_version);
+            let output = builder.replace_buffer(final_destination, "FinalDestination_Forwarded");
+            builder.mark_pure_forwarding();
+            (MockExec, output)
+        });
+
+        graph.compile_topology();
+
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["UploadSourceProducer"]);
+        let final_root = graph.resolve_alias_root(final_version.index() as usize);
+        assert_eq!(final_root, final_destination.index() as usize);
+        assert_eq!(
+            graph.resolve_alias_root(source.index() as usize),
+            final_root,
+            "the producer's captured source ID must reach the terminal forwarding destination"
+        );
+        assert_eq!(
+            graph.resolve_alias_root(middle_version.index() as usize),
+            final_root,
+            "the intermediate logical destination must also reach the terminal root"
+        );
+        assert_eq!(
+            graph.resolve_alias_root(middle.index() as usize),
+            middle.index() as usize,
+            "forwarding a replacement version must not move its predecessor root"
+        );
+        assert!(
+            graph.storage.resources[middle.index() as usize]
+                .alias_of
+                .is_none(),
+            "the replacement predecessor must remain an independent physical root"
+        );
+        assert_eq!(
+            graph.storage.resources[source.index() as usize]
+                .alias_of
+                .expect("folded source lost its physical redirect")
+                .index() as usize,
+            final_root,
+            "fold compilation must retain the one-hop runtime alias invariant"
+        );
+        assert!(graph.storage.resources[source.index() as usize].is_external);
+        assert!(graph.storage.resources[source.index() as usize].is_output_root);
+        assert_eq!(graph.diagnostics().folded_passes(), 2);
     }
 
     #[test]

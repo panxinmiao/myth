@@ -78,8 +78,9 @@ so callers must discard the graph rather than edit and retry it.
 During graph setup, passes declare logical reads, writes, aliases, and resource
 usages; topology compilation derives dependencies and execution order. Command
 recording only encodes the compiled live passes. `wgpu` validates the actual
-usages and performs backend-specific resource-state transitions; this layer
-does not hand-author Vulkan/D3D barriers.
+physical usages and performs backend-specific resource-state transitions.
+Graph-aware prepare uploads first validate the `BufferNodeId` against its
+logical descriptor; this layer does not hand-author Vulkan/D3D barriers.
 
 Through this architecture, the engine can derive several low-level decisions automatically:
 
@@ -95,9 +96,10 @@ that usage can reuse only a backing that was idle at frame start, so two
 independent prepare-upload destinations cannot overwrite each other before
 execution; cross-frame reuse remains enabled. A later GPU-only buffer request
 may still reuse a compatible `COPY_DST`-capable backing after the uploaded
-root's execution lifetime expires. Explicit `mutate` / `replace` SSA versions
-continue to share one backing, so raw prepare uploads must not target different
-versions of that chain.
+root's execution lifetime expires. Extra physical usage bits and power-of-two
+padding never extend the later buffer's logical permissions or range. Explicit
+`mutate` / `replace` SSA versions continue to share one backing and cannot be
+prepare-upload destinations because all prepare copies precede execution.
 
 ### External Resources and Prepare Uploads
 
@@ -110,11 +112,18 @@ infer. The window/headless output uses an internal late-bound variant: its
 logical descriptor participates in topology compilation first, then the exact
 frame view is attached after acquisition and before materialization.
 
-Pass preparation receives `RdgQueueWrites`, an owner-thread-only transactional
-upload capability. Its staging copies are part of the same command buffer and
-are discarded with an abandoned attempt. `BufferUploadContext` is a separate
-persistent-cache warming path whose writes may survive an aborted graph; the
-same physical resource must not be targeted through both paths in one attempt.
+Pass preparation uploads RDG buffers through the ID-addressed
+`PrepareContext::write_buffer` / `with_buffer_write` methods. They require the
+current pass to be the version-0 logical node's producer and validate logical
+`COPY_DST`, alignment, and range before resolving its physical backing.
+`RdgQueueWrites` remains the owner-thread-only transactional escape hatch for
+unmanaged physical buffers; it validates only the physical destination.
+Prepare-time raw resolution of RDG buffers is crate-private, so public custom
+passes cannot compose that escape hatch with pooled graph memory. Both paths
+encode staging copies into the graph's command buffer and discard them with an
+abandoned attempt. `BufferUploadContext` is a separate persistent-cache warming
+path whose writes may survive an aborted graph; the same physical resource must
+not be targeted through both paths in one attempt.
 
 ### Dead Pass Elimination (DPE)
 

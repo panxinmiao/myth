@@ -828,8 +828,7 @@ impl<'a> PassNode<'a> for IblComputePassNode<'a> {
             let end = start + PMREM_PARAMS_SIZE as usize;
             packed_params[start..end].copy_from_slice(bytemuck::bytes_of(&params));
         }
-        ctx.queue_writes
-            .write_buffer(ctx.views.get_buffer(self.params_buffer), 0, &packed_params);
+        ctx.write_buffer(self.params_buffer, 0, &packed_params);
 
         let source_layout = self
             .feature

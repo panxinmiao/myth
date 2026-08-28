@@ -291,7 +291,16 @@ impl TextureDesc {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferDesc {
+    /// Addressable bytes in the logical RDG resource.
+    ///
+    /// A pooled physical allocation may be larger due to power-of-two sizing;
+    /// that padding never extends bindings, slices, or prepare uploads.
     pub logical_size: u64,
+    /// Capabilities declared by the logical RDG resource.
+    ///
+    /// A reused physical allocation may contain additional usage bits. Those
+    /// bits are allocator compatibility metadata, not permissions granted to
+    /// this logical resource.
     pub usage: wgpu::BufferUsages,
 }
 

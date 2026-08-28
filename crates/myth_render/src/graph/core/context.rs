@@ -297,8 +297,13 @@ pub struct PrepareContext<'a> {
     pub views: ViewResolver<'a>,
     /// GPU device for creating bind groups and sub-views.
     pub device: &'a wgpu::Device,
-    /// Owner-thread CPU-to-GPU writes. Submission remains Composer-owned.
+    /// Owner-thread raw CPU-to-GPU writes for unmanaged physical resources.
+    /// Use [`Self::write_buffer`] for RDG-managed buffers. Submission remains
+    /// Composer-owned.
     pub queue_writes: RdgQueueWrites<'a>,
+    /// Pass whose `prepare` / `finalize_prepare` callback is currently active.
+    /// Logical uploads require this pass to be the destination's producer.
+    pub(crate) current_pass_index: Option<usize>,
     /// Cached pipelines and their tracked bind-group layouts. Mutable only so
     /// surviving passes can lazily compile missing variants.
     pub pipeline_cache: &'a mut PipelineCache,
@@ -346,6 +351,71 @@ pub struct PrepareContext<'a> {
 }
 
 impl PrepareContext<'_> {
+    /// Stages CPU data into one version-0 logical RDG buffer node.
+    ///
+    /// Validation uses the logical [`super::types::BufferDesc`], never the
+    /// pooled physical allocation. This prevents a usage-superset backing or
+    /// its power-of-two padding from granting undeclared `COPY_DST` capability
+    /// or address space. Explicit `mutate` / `replace` versions are rejected
+    /// because all prepare copies execute before the pass timeline and cannot
+    /// express version-relative ordering.
+    ///
+    /// Empty `data` is a no-op.
+    ///
+    /// # Panics
+    ///
+    /// For a non-empty write, panics if called outside a pass's `prepare` or
+    /// `finalize_prepare`, if `id` is stale, foreign, not declared by the
+    /// preparing pass in debug builds, or if that pass is not the resource's
+    /// producer. Also panics when `id` has a non-zero SSA version, lacks
+    /// logical `COPY_DST`, has an unaligned offset or
+    /// payload size, or exceeds the logical buffer size.
+    #[inline]
+    #[track_caller]
+    pub fn write_buffer(&self, id: BufferNodeId, offset: wgpu::BufferAddress, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+
+        let size = wgpu::BufferAddress::try_from(data.len())
+            .expect("RDG logical buffer-write payload exceeds the addressable GPU range");
+        let resource = logical_buffer_upload_resource(&self.views, id);
+        validate_logical_buffer_copy(resource, self.current_pass_index, offset, size);
+        self.queue_writes
+            .write_unmanaged_buffer(self.views.get_buffer(id), offset, data);
+    }
+
+    /// Fills attempt-owned staging memory for one version-0 logical RDG buffer
+    /// node without allowing the write-only view to escape the owner thread.
+    ///
+    /// Logical producer identity, usage, range, and SSA-version validation
+    /// occurs before physical resolution. A missing active producer pass or
+    /// invalid logical/physical usage, alignment, range, or SSA version returns
+    /// `None`, matching [`wgpu::Queue::write_buffer_with`]. Stale, foreign, or
+    /// wrong-class IDs still panic; undeclared pass access panics in debug
+    /// builds.
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn with_buffer_write<R, F>(
+        &self,
+        id: BufferNodeId,
+        offset: wgpu::BufferAddress,
+        size: wgpu::BufferSize,
+        fill: F,
+    ) -> Option<R>
+    where
+        F: for<'staging> FnOnce(wgpu::WriteOnly<'staging, [u8]>) -> R,
+    {
+        let resource = logical_buffer_upload_resource(&self.views, id);
+        if !logical_buffer_copy_is_valid(resource, self.current_pass_index, offset, size.get()) {
+            return None;
+        }
+
+        self.queue_writes
+            .with_unmanaged_buffer_write(self.views.get_buffer(id), offset, size, fill)
+    }
+
     #[cfg(feature = "3dgs")]
     #[must_use]
     pub(crate) fn resolve_owned_shared_state<T>(&self, id: FrameOwnerId<T>) -> &T
@@ -522,10 +592,10 @@ pub enum GraphBinding<'a> {
 /// Fluent bind-group builder for live RDG prepare.
 ///
 /// The critical safety property lives in [`Self::bind_buffer`]: binding a
-/// `BufferNodeId` always resolves through [`ViewResolver::get_buffer_binding`],
-/// which truncates the physical pooled allocation to the resource's logical
-/// size. This prevents shaders from reading stale bytes past the logical end
-/// of a transient power-of-two buffer allocation.
+/// `BufferNodeId` always resolves through an internal logical binding path that
+/// truncates the physical pooled allocation to the resource's logical size.
+/// This prevents shaders from reading stale bytes past the logical end of a
+/// transient power-of-two buffer allocation.
 pub struct BindGroupBuilder<'ctx, 'frame> {
     views: &'ctx ViewResolver<'frame>,
     cache: &'ctx mut GlobalBindGroupCache,
@@ -1220,6 +1290,87 @@ fn validate_resource_node<T: GraphResourceType>(
     index
 }
 
+#[inline]
+fn logical_buffer_upload_resource<'a>(
+    views: &'a ViewResolver<'_>,
+    id: BufferNodeId,
+) -> &'a ResourceRecord {
+    let index = validate_resource_node(
+        views.resources,
+        views.resource_attempt,
+        id,
+        "logical buffer upload",
+    );
+    #[cfg(debug_assertions)]
+    views.logical_access_validation.validate(id.erase());
+    &views.resources[index]
+}
+
+#[inline]
+pub(super) fn logical_buffer_copy_is_valid(
+    resource: &ResourceRecord,
+    current_pass_index: Option<usize>,
+    destination_offset: wgpu::BufferAddress,
+    size: wgpu::BufferAddress,
+) -> bool {
+    let desc = resource.buffer_desc();
+    resource.ssa_version() == 0
+        && current_pass_index.is_some_and(|pass_index| resource.producer == Some(pass_index))
+        && desc.usage.contains(wgpu::BufferUsages::COPY_DST)
+        && destination_offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        && size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        && destination_offset
+            .checked_add(size)
+            .is_some_and(|end| end <= desc.logical_size)
+}
+
+#[inline]
+#[track_caller]
+fn validate_logical_buffer_copy(
+    resource: &ResourceRecord,
+    current_pass_index: Option<usize>,
+    destination_offset: wgpu::BufferAddress,
+    size: wgpu::BufferAddress,
+) {
+    let desc = resource.buffer_desc();
+    assert_eq!(
+        resource.ssa_version(),
+        0,
+        "RDG prepare upload cannot target explicit mutate/replace buffer version '{}' because prepare copies execute before the pass timeline",
+        resource.name,
+    );
+    let current_pass_index =
+        current_pass_index.expect("RDG logical buffer upload issued outside pass preparation");
+    assert_eq!(
+        resource.producer,
+        Some(current_pass_index),
+        "RDG prepare upload to '{}' must be issued by that logical resource's producer pass",
+        resource.name,
+    );
+    assert!(
+        desc.usage.contains(wgpu::BufferUsages::COPY_DST),
+        "RDG logical buffer-write destination '{}' is missing COPY_DST usage; pooled physical capabilities do not extend its logical descriptor",
+        resource.name,
+    );
+    assert_eq!(
+        destination_offset % wgpu::COPY_BUFFER_ALIGNMENT,
+        0,
+        "RDG logical buffer-write destination offset is not COPY_BUFFER_ALIGNMENT aligned"
+    );
+    assert_eq!(
+        size % wgpu::COPY_BUFFER_ALIGNMENT,
+        0,
+        "RDG logical buffer-write size is not COPY_BUFFER_ALIGNMENT aligned"
+    );
+    assert!(
+        destination_offset
+            .checked_add(size)
+            .is_some_and(|end| end <= desc.logical_size),
+        "RDG logical buffer write exceeds '{}' logical size",
+        resource.name,
+    );
+}
+
 #[must_use]
 fn resolve_root_id<T: GraphResourceType>(
     resources: &[ResourceRecord],
@@ -1427,8 +1578,14 @@ impl ViewResolver<'_> {
     }
 
     /// Resolve a virtual [`BufferNodeId`] to its tracked physical buffer.
+    ///
+    /// Its size and usage may be supersets of the logical
+    /// [`BufferDesc`](super::types::BufferDesc)
+    /// because transient allocations are pooled. The raw handle must not be
+    /// used to infer upload permission or logical range; use
+    /// [`PrepareContext::write_buffer`] during prepare.
     #[must_use]
-    pub fn get_tracked_buffer(&self, id: BufferNodeId) -> &Tracked<wgpu::Buffer> {
+    pub(crate) fn get_tracked_buffer(&self, id: BufferNodeId) -> &Tracked<wgpu::Buffer> {
         #[cfg(debug_assertions)]
         self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
@@ -1457,8 +1614,13 @@ impl ViewResolver<'_> {
     }
 
     /// Returns the raw `wgpu::Buffer` handle for the given node.
+    ///
+    /// Physical usage and size may exceed the logical descriptor. During
+    /// prepare, upload RDG buffers through [`PrepareContext::write_buffer`]
+    /// rather than passing this handle to the unmanaged queue-write escape
+    /// hatch.
     #[must_use]
-    pub fn get_buffer(&self, id: BufferNodeId) -> &wgpu::Buffer {
+    pub(crate) fn get_buffer(&self, id: BufferNodeId) -> &wgpu::Buffer {
         self.get_tracked_buffer(id)
     }
 
@@ -1496,7 +1658,7 @@ impl ViewResolver<'_> {
 
     /// Returns a buffer binding truncated to the resource's logical size.
     #[must_use]
-    pub fn get_buffer_binding(&self, id: BufferNodeId) -> wgpu::BufferBinding<'_> {
+    pub(crate) fn get_buffer_binding(&self, id: BufferNodeId) -> wgpu::BufferBinding<'_> {
         #[cfg(debug_assertions)]
         self.logical_access_validation.validate(id.erase());
         let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
@@ -1513,15 +1675,6 @@ impl ViewResolver<'_> {
             offset: 0,
             size: Some(size),
         }
-    }
-
-    /// Returns a buffer slice truncated to the resource's logical size.
-    #[must_use]
-    pub fn get_buffer_slice(&self, id: BufferNodeId) -> wgpu::BufferSlice<'_> {
-        #[cfg(debug_assertions)]
-        self.logical_access_validation.validate(id.erase());
-        let (_, res) = resolve_buffer_resource(self.resources, self.resource_attempt, id);
-        self.get_buffer(id).slice(0..res.buffer_desc().logical_size)
     }
 
     /// Returns `true` if the resource has a physical GPU allocation.
@@ -2376,14 +2529,15 @@ pub(super) fn depth_attachment_load_op(
 mod tests {
     use super::{
         PersistentBufferResolver, RdgQueueWrites, ViewResolver, is_graph_resource_allocated,
-        push_buffer_binding_identity, resolve_buffer_resource, resolve_texture_resource,
+        logical_buffer_copy_is_valid, push_buffer_binding_identity, resolve_buffer_resource,
+        resolve_texture_resource, validate_logical_buffer_copy,
     };
     use crate::core::binding::BindGroupKey;
     use crate::core::gpu::{AssetTextureMaterialization, AssetTextureSnapshot, Tracked};
     use crate::graph::core::queue_write::RdgQueueWriteBatch;
     use crate::graph::core::{
-        BufferDesc, FrameArena, GraphStorage, HistoryRegistry, PersistentBufferRegistry,
-        RenderGraph, SubViewKey, TextureDesc, TransientPool,
+        BufferDesc, ExecuteContext, FrameArena, GraphStorage, HistoryRegistry, PassNode,
+        PersistentBufferRegistry, RenderGraph, SubViewKey, TextureDesc, TransientPool,
     };
     use crate::settings::{RendererInitConfig, RendererSettings};
     use crate::test_support::SharedTestContext as WgpuContext;
@@ -2400,6 +2554,129 @@ mod tests {
             super::super::access_validation::LogicalResourceAccessValidator::default();
         validator.capture_before_folding(attempt, &[pass], &[], resource_count);
         validator
+    }
+
+    #[test]
+    fn logical_buffer_upload_validation_uses_the_logical_contract() {
+        struct MetadataPass;
+        impl PassNode<'_> for MetadataPass {
+            fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+        }
+
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let gpu_only = graph.register_buffer(
+            "GpuOnly",
+            BufferDesc::new(12, wgpu::BufferUsages::STORAGE),
+            false,
+        );
+        let upload = graph.register_buffer(
+            "Upload",
+            BufferDesc::new(
+                12,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ),
+            false,
+        );
+        graph.add_pass("UploadProducer", |builder| {
+            builder.write_buffer(gpu_only);
+            builder.write_buffer(upload);
+            (MetadataPass, ())
+        });
+        let version = graph.add_pass("VersionProducer", |builder| {
+            let version = builder.replace_buffer(upload, "Upload_V1");
+            builder.mark_side_effect();
+            (MetadataPass, version)
+        });
+        graph.add_pass("UploadReader", |builder| {
+            builder.read_buffer(upload);
+            builder.mark_side_effect();
+            (MetadataPass, ())
+        });
+        graph.compile_topology();
+
+        let gpu_only_resource = &graph.storage.resources[gpu_only.index() as usize];
+        let upload_resource = &graph.storage.resources[upload.index() as usize];
+        let version_resource = &graph.storage.resources[version.index() as usize];
+        let producer = upload_resource
+            .producer
+            .expect("logical upload fixture lost its producer");
+        let reader = graph
+            .storage
+            .passes
+            .iter()
+            .position(|pass| pass.name == "UploadReader")
+            .expect("logical upload fixture lost its reader");
+        let version_producer = version_resource
+            .producer
+            .expect("logical version fixture lost its producer");
+
+        assert_eq!(
+            upload_resource.buffer_desc().physical_allocation_size(),
+            BufferDesc::MIN_ALLOCATION_SIZE,
+            "the fixture must leave physical padding beyond the logical range"
+        );
+        assert!(logical_buffer_copy_is_valid(
+            upload_resource,
+            Some(producer),
+            0,
+            12,
+        ));
+        assert!(
+            !logical_buffer_copy_is_valid(gpu_only_resource, Some(producer), 0, 4),
+            "a pooled COPY_DST-capable backing must not extend logical usage"
+        );
+        assert!(
+            !logical_buffer_copy_is_valid(upload_resource, Some(producer), 12, 4),
+            "physical POT padding must not extend the logical write range"
+        );
+        assert!(
+            !logical_buffer_copy_is_valid(upload_resource, Some(reader), 0, 4),
+            "a reader or unrelated pass must not upload to the producer's root"
+        );
+        assert!(
+            !logical_buffer_copy_is_valid(upload_resource, None, 0, 4),
+            "coordinator work outside pass preparation has no logical upload authority"
+        );
+        assert!(
+            !logical_buffer_copy_is_valid(version_resource, Some(version_producer), 0, 4),
+            "prepare cannot order an upload relative to an explicit SSA version"
+        );
+        assert!(!logical_buffer_copy_is_valid(
+            upload_resource,
+            Some(producer),
+            2,
+            4,
+        ));
+        assert!(!logical_buffer_copy_is_valid(
+            upload_resource,
+            Some(producer),
+            0,
+            2,
+        ));
+        assert!(!logical_buffer_copy_is_valid(
+            upload_resource,
+            Some(producer),
+            u64::MAX - 3,
+            4,
+        ));
+
+        validate_logical_buffer_copy(upload_resource, Some(producer), 0, 12);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                validate_logical_buffer_copy(gpu_only_resource, Some(producer), 0, 4);
+            }))
+            .is_err(),
+            "the panicking write path must enforce the same logical usage"
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                validate_logical_buffer_copy(upload_resource, Some(reader), 0, 4);
+            }))
+            .is_err(),
+            "the panicking write path must reject uploads from a reader pass"
+        );
     }
 
     fn with_aborted_queue_writes<F>(device: &wgpu::Device, record: F)
@@ -2549,7 +2826,7 @@ mod tests {
         flush_queue(&context.device, &context.queue);
 
         with_aborted_queue_writes(&context.device, |writes| {
-            writes.write_buffer(&target, 0, &ABORTED);
+            writes.write_unmanaged_buffer(&target, 0, &ABORTED);
         });
 
         assert_eq!(
@@ -2581,7 +2858,7 @@ mod tests {
         flush_queue(&context.device, &context.queue);
 
         with_aborted_queue_writes(&context.device, |writes| {
-            let result = writes.with_buffer_write(
+            let result = writes.with_unmanaged_buffer_write(
                 &target,
                 0,
                 wgpu::BufferSize::new(16).expect("non-zero test write"),
@@ -2700,7 +2977,8 @@ mod tests {
         let mut graph = RenderGraph::new(&mut storage, &arena);
         graph.compile_topology();
         begin_queue_write_batch(&mut graph.storage.queue_write_batch, &context.device);
-        RdgQueueWrites::new(&graph.storage.queue_write_batch).write_buffer(&target, 0, &SUBMITTED);
+        RdgQueueWrites::new(&graph.storage.queue_write_batch)
+            .write_unmanaged_buffer(&target, 0, &SUBMITTED);
 
         let mut encoder = graph.storage.queue_write_batch.take_unified_encoder();
         encoder.copy_buffer_to_buffer(&target, 0, &readback, 0, 16);
@@ -2736,13 +3014,13 @@ mod tests {
         let mut batch = RdgQueueWriteBatch::new();
         begin_queue_write_batch(&mut batch, &context.device);
         let writes = RdgQueueWrites::new(&batch);
-        let result = writes.with_buffer_write(
+        let result = writes.with_unmanaged_buffer_write(
             &target,
             0,
             wgpu::BufferSize::new(16).expect("non-zero test write"),
             |mut outer| {
                 outer.copy_from_slice(&OUTER);
-                writes.write_buffer(&target, 4, &NESTED);
+                writes.write_unmanaged_buffer(&target, 4, &NESTED);
                 91_u32
             },
         );
@@ -2783,7 +3061,7 @@ mod tests {
         begin_queue_write_batch(&mut batch, &context.device);
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let writes = RdgQueueWrites::new(&batch);
-            let _: Option<()> = writes.with_buffer_write(
+            let _: Option<()> = writes.with_unmanaged_buffer_write(
                 &target,
                 0,
                 wgpu::BufferSize::new(16).expect("non-zero test write"),
@@ -2829,7 +3107,7 @@ mod tests {
         begin_queue_write_batch(&mut batch, &context.device);
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let writes = RdgQueueWrites::new(&batch);
-            let _: Option<()> = writes.with_buffer_write(
+            let _: Option<()> = writes.with_unmanaged_buffer_write(
                 &target,
                 0,
                 wgpu::BufferSize::new(16).expect("non-zero test write"),
@@ -2841,7 +3119,7 @@ mod tests {
         }));
         assert!(panic.is_err());
 
-        RdgQueueWrites::new(&batch).write_buffer(&target, 16, &SUBMITTED);
+        RdgQueueWrites::new(&batch).write_unmanaged_buffer(&target, 16, &SUBMITTED);
         let encoder = batch.take_unified_encoder();
         context.queue.submit([encoder.finish()]);
         batch.mark_submitted();
@@ -2882,7 +3160,7 @@ mod tests {
         let mut batch = RdgQueueWriteBatch::new();
 
         begin_queue_write_batch(&mut batch, &context.device);
-        RdgQueueWrites::new(&batch).write_buffer(&target, 0, &FIRST);
+        RdgQueueWrites::new(&batch).write_unmanaged_buffer(&target, 0, &FIRST);
         let first_encoder = batch.take_unified_encoder();
         context.queue.submit([first_encoder.finish()]);
         batch.mark_submitted();
@@ -2891,7 +3169,7 @@ mod tests {
         // The first attempt's asynchronous recall may still target the old
         // belt channel when this aborted attempt forces the belt to be replaced.
         begin_queue_write_batch(&mut batch, &context.device);
-        RdgQueueWrites::new(&batch).write_buffer(&target, 0, &ABORTED);
+        RdgQueueWrites::new(&batch).write_unmanaged_buffer(&target, 0, &ABORTED);
         batch.release_attempt();
         context
             .device
@@ -2899,7 +3177,7 @@ mod tests {
             .expect("old staging-belt recall poll failed");
 
         begin_queue_write_batch(&mut batch, &context.device);
-        RdgQueueWrites::new(&batch).write_buffer(&target, 0, &FINAL);
+        RdgQueueWrites::new(&batch).write_unmanaged_buffer(&target, 0, &FINAL);
         let final_encoder = batch.take_unified_encoder();
         context.queue.submit([final_encoder.finish()]);
         batch.mark_submitted();

@@ -105,8 +105,7 @@ fn timeline_allocation_reuse_limit(first_use: usize, prepare_upload_capable: boo
 /// allocation from a previous frame (`active_until == 0`).
 ///
 /// The usage flag is deliberately conservative: before materialization it is
-/// the only indication that the public raw-destination upload capability may
-/// target this texture.
+/// the only indication that graph-attempt preparation may upload this texture.
 #[inline]
 fn texture_allocation_reuse_limit(first_use: usize, requested_usage: wgpu::TextureUsages) -> usize {
     timeline_allocation_reuse_limit(
@@ -118,18 +117,30 @@ fn texture_allocation_reuse_limit(first_use: usize, requested_usage: wgpu::Textu
 /// Returns the greatest current-frame occupancy that a physical buffer may
 /// have while remaining reusable for this logical allocation.
 ///
-/// `COPY_DST` buffers may be populated by attempt-owned upload copies during
-/// the graph-wide prepare phase. Because every live node prepares before any
-/// node executes, aliasing two such logical buffers would let a later prepare
-/// overwrite data needed by an earlier draw. They may still reuse a pooled
-/// allocation from a previous frame (`active_until == 0`), but never another
-/// logical allocation from the current frame.
+/// Logical `COPY_DST` buffers may be populated by attempt-owned upload copies
+/// during the graph-wide prepare phase. Because every live node prepares before
+/// any node executes, aliasing two such logical buffers would let a later
+/// prepare overwrite data needed by an earlier draw. They may still reuse a
+/// pooled allocation from a previous frame (`active_until == 0`), but never
+/// another logical upload destination from the current frame. Extra physical
+/// usage bits on a pooled backing do not enter this decision.
 #[inline]
 fn buffer_allocation_reuse_limit(first_use: usize, requested_usage: wgpu::BufferUsages) -> usize {
     timeline_allocation_reuse_limit(
         first_use,
         requested_usage.contains(wgpu::BufferUsages::COPY_DST),
     )
+}
+
+/// Whether one pooled physical buffer can provide the requested logical GPU
+/// operations. Additional physical usage bits remain available to the
+/// allocator but do not change the logical resource contract.
+#[inline]
+fn buffer_usage_is_compatible(
+    physical_usage: wgpu::BufferUsages,
+    requested_usage: wgpu::BufferUsages,
+) -> bool {
+    physical_usage.contains(requested_usage)
 }
 
 #[cfg(test)]
@@ -180,11 +191,12 @@ pub(crate) struct PhysicalBuffer {
 /// Textures are bucketed by `(Dimension, Format)` and buffers by power-of-two
 /// physical size. Compatible resources can reuse allocations across frames and
 /// may alias within one frame when their execution lifetimes do not overlap.
-/// A `COPY_DST` request reuses only an allocation that was idle at frame start
-/// because graph-wide prepare uploads precede execution. A later GPU-only
+/// A logical `COPY_DST` request reuses only an allocation that was idle at frame
+/// start because graph-wide prepare uploads precede execution. A later GPU-only
 /// buffer request may still reuse a compatible usage-superset backing after its
-/// lifetime expires. Textures and buffers idle for three consecutive frames
-/// are evicted automatically.
+/// lifetime expires; ID-addressed prepare uploads continue to enforce the later
+/// buffer's narrower logical usage and size. Textures and buffers idle for
+/// three consecutive frames are evicted automatically.
 pub struct TransientPool {
     /// All physical textures, indexed by dense slot index.
     pub(crate) resources: Vec<Option<PhysicalTexture>>,
@@ -427,11 +439,12 @@ impl TransientPool {
     /// Acquires a transient buffer matching the requested descriptor,
     /// reusing a POT-sized allocation when both the lifetime and usage allow it.
     ///
-    /// A request whose usage includes `COPY_DST` can reuse only an allocation
-    /// that was idle at frame start because prepare uploads are encoded before
-    /// pass execution. Cross-frame reuse remains enabled. A later GPU-only
-    /// request may safely reuse this usage-superset backing after the uploaded
-    /// root's execution lifetime has expired.
+    /// A request whose logical usage includes `COPY_DST` can reuse only an
+    /// allocation that was idle at frame start because prepare uploads are
+    /// encoded before pass execution. Cross-frame reuse remains enabled. A
+    /// later GPU-only request may safely reuse this usage-superset backing after
+    /// the uploaded root's execution lifetime has expired because logical
+    /// uploads validate the requesting descriptor before physical resolution.
     pub fn acquire_buffer(
         &mut self,
         device: &Device,
@@ -446,7 +459,7 @@ impl TransientPool {
             for &idx in bucket {
                 if self.buffer_active_allocations[idx] <= reuse_limit
                     && let Some(buffer) = &mut self.buffers[idx]
-                    && buffer.usage.contains(desc.usage)
+                    && buffer_usage_is_compatible(buffer.usage, desc.usage)
                 {
                     self.buffer_active_allocations[idx] = last_use + 1;
                     buffer.last_accessed_frame = self.current_frame_index;
@@ -615,7 +628,10 @@ impl TransientPool {
 
 #[cfg(test)]
 mod tests {
-    use super::{TransientPool, buffer_allocation_is_available, texture_allocation_is_available};
+    use super::{
+        TransientPool, buffer_allocation_is_available, buffer_usage_is_compatible,
+        texture_allocation_is_available,
+    };
     use crate::core::gpu::Tracked;
     use crate::graph::core::{BufferDesc, TextureDesc};
     use crate::settings::{RendererInitConfig, RendererSettings};
@@ -719,6 +735,50 @@ mod tests {
             2,
             wgpu::BufferUsages::STORAGE,
         ));
+        assert!(buffer_usage_is_compatible(
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::STORAGE,
+        ));
+        assert!(!buffer_usage_is_compatible(
+            wgpu::BufferUsages::STORAGE,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        ));
+    }
+
+    #[test]
+    fn gpu_only_buffer_reuses_a_copy_dst_usage_superset_backing() {
+        let Ok(context) = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            4,
+            4,
+            None,
+        )) else {
+            return;
+        };
+        let uploaded_desc = BufferDesc::new(
+            300,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let gpu_only_desc = BufferDesc::new(300, wgpu::BufferUsages::STORAGE);
+        let mut pool = TransientPool::new();
+
+        pool.begin_frame();
+        let uploaded = pool.acquire_buffer(&context.device, &uploaded_desc, 0, 0);
+        let gpu_only = pool.acquire_buffer(&context.device, &gpu_only_desc, 1, 1);
+
+        assert_eq!(
+            gpu_only, uploaded,
+            "logical upload validation must preserve safe usage-superset reuse"
+        );
+        assert!(
+            pool.buffers[gpu_only]
+                .as_ref()
+                .expect("reused physical buffer disappeared")
+                .usage
+                .contains(wgpu::BufferUsages::COPY_DST),
+            "the regression fixture must expose extra physical COPY_DST capability"
+        );
     }
 
     #[test]

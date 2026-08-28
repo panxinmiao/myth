@@ -3965,6 +3965,7 @@ impl<'a> FrameComposer<'a> {
                     },
                     device: &self.ctx.wgpu_ctx.device,
                     queue_writes: RdgQueueWrites::new(&graph.storage.queue_write_batch),
+                    current_pass_index: None,
                     pipeline_cache: self.ctx.pipeline_cache,
                     shader_manager: self.ctx.shader_manager,
                     assets: self.ctx.assets,
@@ -4014,6 +4015,7 @@ impl<'a> FrameComposer<'a> {
                 };
 
                 for &pass_idx in &graph.storage.execution_queue {
+                    prepare_ctx.current_pass_index = Some(pass_idx);
                     #[cfg(debug_assertions)]
                     let _logical_access_scope =
                         graph.storage.logical_access_validation.enter_pass(pass_idx);
@@ -4024,6 +4026,7 @@ impl<'a> FrameComposer<'a> {
                     pass.prepare(&mut prepare_ctx);
                     rdg_diagnostics.record_prepared_pass();
                 }
+                prepare_ctx.current_pass_index = None;
 
                 // ─── 3c. Gather barrier + typed scene coordinators ─────────
                 //
@@ -4062,6 +4065,7 @@ impl<'a> FrameComposer<'a> {
                     let _timing =
                         rdg_diagnostics.detail_timer(RdgDetailPhase::PipelineFeatureFinalize);
                     for &pass_idx in &graph.storage.execution_queue {
+                        prepare_ctx.current_pass_index = Some(pass_idx);
                         #[cfg(debug_assertions)]
                         let _logical_access_scope =
                             graph.storage.logical_access_validation.enter_pass(pass_idx);
@@ -4070,6 +4074,7 @@ impl<'a> FrameComposer<'a> {
                         let pass = unsafe { graph.storage.passes[pass_idx].get_pass_mut() };
                         pass.finalize_prepare(&mut prepare_ctx);
                     }
+                    prepare_ctx.current_pass_index = None;
                 }
 
                 // Execute will consume only these immutable, contiguous

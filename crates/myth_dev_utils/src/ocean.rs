@@ -610,11 +610,7 @@ struct OceanSurfaceNode<'a> {
 
 impl<'a> PassNode<'a> for OceanSurfaceNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.uniforms),
-            0,
-            bytemuck::bytes_of(&self.uniform_snapshot),
-        );
+        ctx.write_buffer(self.uniforms, 0, bytemuck::bytes_of(&self.uniform_snapshot));
         self.inner.prepare(ctx);
     }
 

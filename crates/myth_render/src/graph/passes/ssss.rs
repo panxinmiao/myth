@@ -238,7 +238,7 @@ impl SsssSharedResources {
         });
 
         if self.profiles_need_upload(snapshot.registry_version) {
-            ctx.queue_writes.write_buffer(
+            ctx.queue_writes.write_unmanaged_buffer(
                 profiles_buffer,
                 0,
                 bytemuck::cast_slice(snapshot.profiles),

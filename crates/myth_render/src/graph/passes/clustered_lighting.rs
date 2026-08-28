@@ -782,11 +782,7 @@ impl<'a> PassNode<'a> for ClusterParamsPassNode<'a> {
             self.snapshot.camera_near,
             self.snapshot.camera_far,
         );
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.params_buffer),
-            0,
-            bytemuck::bytes_of(&params),
-        );
+        ctx.write_buffer(self.params_buffer, 0, bytemuck::bytes_of(&params));
     }
 
     fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}

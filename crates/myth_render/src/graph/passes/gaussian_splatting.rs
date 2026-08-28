@@ -15050,7 +15050,7 @@ impl GaussianComputeResources {
         let size = std::mem::size_of_val(words).max(4) as u64;
         let buffer = Self::create_empty_source_buffer(device, label, size);
         if !words.is_empty() {
-            queue_writes.write_buffer(&buffer, 0, bytemuck::cast_slice(words));
+            queue_writes.write_unmanaged_buffer(&buffer, 0, bytemuck::cast_slice(words));
         }
         (buffer, size)
     }
@@ -15244,7 +15244,7 @@ impl GaussianComputeResources {
             0,
             0,
         ];
-        queue_writes.write_buffer(&source_points, 0, bytemuck::cast_slice(&header));
+        queue_writes.write_unmanaged_buffer(&source_points, 0, bytemuck::cast_slice(&header));
 
         let mut write_offset = std::mem::size_of_val(&header) as u64;
         for page in asset.pages() {
@@ -15252,7 +15252,7 @@ impl GaussianComputeResources {
                 unreachable!("batchable PackedV1 asset changed encoding");
             };
             let geometry = bytemuck::cast_slice(packed.splats());
-            queue_writes.write_buffer(&source_points, write_offset, geometry);
+            queue_writes.write_unmanaged_buffer(&source_points, write_offset, geometry);
             write_offset += geometry.len() as u64;
         }
         debug_assert_eq!(write_offset, indices_offset as u64 * 4);
@@ -15265,7 +15265,7 @@ impl GaussianComputeResources {
                     .sh_indices()
                     .expect("batchable PackedV1 page lost its indices"),
             );
-            queue_writes.write_buffer(&source_points, write_offset, indices);
+            queue_writes.write_unmanaged_buffer(&source_points, write_offset, indices);
             write_offset += indices.len() as u64;
         }
         debug_assert_eq!(write_offset, source_points_size);
@@ -17367,11 +17367,7 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
             }),
             self.view_uniform_stride,
         );
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.view_uniform_buf),
-            0,
-            &packed_views,
-        );
+        ctx.write_buffer(self.view_uniform_buf, 0, &packed_views);
         self.view_bind_group = Some(
             ctx.build_bind_group(&layout_g0, Some("GS Shadow Projection BG0"))
                 .bind_buffer_range(
@@ -17396,16 +17392,12 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
             self.page_dispatch_stride,
         );
         if !packed_dispatches.is_empty() {
-            ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(self.page_dispatch_buf),
-                0,
-                &packed_dispatches,
-            );
+            ctx.write_buffer(self.page_dispatch_buf, 0, &packed_dispatches);
         }
 
         for workset in self.worksets.iter_mut() {
-            ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(workset.buffers.draw_indirect_buf),
+            ctx.write_buffer(
+                workset.buffers.draw_indirect_buf,
                 0,
                 bytemuck::bytes_of(&workset.buffers.draw_indirect_init),
             );
@@ -17417,8 +17409,8 @@ impl<'a> PassNode<'a> for GaussianShadowProjectionPassNode<'a> {
         }
         for instance in self.instances.iter_mut() {
             let settings = GaussianComputeResources::render_settings(&instance.plan);
-            ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(instance.render_settings_buf),
+            ctx.write_buffer(
+                instance.render_settings_buf,
                 0,
                 bytemuck::bytes_of(&settings),
             );
@@ -17859,11 +17851,7 @@ impl<'a> PassNode<'a> for GaussianFrameResidencyPassNode<'a> {
             }
         }
 
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.ready_token),
-            0,
-            bytemuck::bytes_of(&1_u32),
-        );
+        ctx.write_buffer(self.ready_token, 0, bytemuck::bytes_of(&1_u32));
     }
 
     fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
@@ -17944,21 +17932,17 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             self.page_dispatch_stride,
         );
         if !packed_page_dispatch.is_empty() {
-            ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(self.page_dispatch_buf),
-                0,
-                &packed_page_dispatch,
-            );
+            ctx.write_buffer(self.page_dispatch_buf, 0, &packed_page_dispatch);
         }
 
         for workset in self.worksets.iter_mut() {
-            ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(workset.buffers.sort_infos_buf),
+            ctx.write_buffer(
+                workset.buffers.sort_infos_buf,
                 0,
                 bytemuck::bytes_of(&workset.buffers.sort_infos_init),
             );
-            ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(workset.buffers.draw_indirect_buf),
+            ctx.write_buffer(
+                workset.buffers.draw_indirect_buf,
                 0,
                 bytemuck::bytes_of(&workset.buffers.draw_indirect_init),
             );
@@ -17996,8 +17980,8 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
 
         for instance in self.instances.iter_mut() {
             let render_settings = GaussianComputeResources::render_settings(&instance.plan);
-            ctx.queue_writes.write_buffer(
-                ctx.views.get_buffer(instance.render_settings_buf),
+            ctx.write_buffer(
+                instance.render_settings_buf,
                 0,
                 bytemuck::bytes_of(&render_settings),
             );
@@ -18285,11 +18269,7 @@ struct GaussianPickPassNode<'a> {
 impl<'a> PassNode<'a> for GaussianPickPassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         self.pipeline = Some(self.resources.ensure_pipeline(ctx, self.depth_format));
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.settings_buffer),
-            0,
-            bytemuck::bytes_of(&self.settings),
-        );
+        ctx.write_buffer(self.settings_buffer, 0, bytemuck::bytes_of(&self.settings));
         let layout = self.resources.layout().clone();
         for workset in self.worksets.iter_mut() {
             workset.pick_bg = Some(
@@ -18530,16 +18510,12 @@ impl<'a> PassNode<'a> for GaussianNativeDeferredPassNode<'a> {
             self.global_state_key,
             self.lighting,
         ));
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.material_buffer),
+        ctx.write_buffer(
+            self.material_buffer,
             0,
             bytemuck::cast_slice(self.materials),
         );
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.settings_buffer),
-            0,
-            bytemuck::bytes_of(&self.settings),
-        );
+        ctx.write_buffer(self.settings_buffer, 0, bytemuck::bytes_of(&self.settings));
         let layout = self.resources.layout().clone();
         self.local_bind_group = Some(
             ctx.build_bind_group(&layout, Some("GS Native Deferred Local BG"))
@@ -18625,8 +18601,8 @@ impl<'a> PassNode<'a> for GaussianCompositePassNode<'a> {
             self.color_format,
             self.msaa_samples,
         ));
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.composite_settings_buf),
+        ctx.write_buffer(
+            self.composite_settings_buf,
             0,
             bytemuck::bytes_of(&self.settings),
         );

@@ -920,11 +920,7 @@ impl SkyboxFeature {
 
         self.ensure_layout_for_variant(ctx.device, snapshot.variant, ProceduralStarboxKind::None);
         self.ensure_texture_sampler(ctx.device);
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(params_buffer),
-            0,
-            bytemuck::bytes_of(&snapshot.params),
-        );
+        ctx.write_buffer(params_buffer, 0, bytemuck::bytes_of(&snapshot.params));
 
         let global_state = ctx
             .global_states
@@ -977,11 +973,7 @@ impl SkyboxFeature {
             SkyboxVariant::Gradient,
             ProceduralStarboxKind::None,
         );
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(params_buffer),
-            0,
-            bytemuck::bytes_of(&snapshot.params),
-        );
+        ctx.write_buffer(params_buffer, 0, bytemuck::bytes_of(&snapshot.params));
 
         let global_state = ctx
             .global_states

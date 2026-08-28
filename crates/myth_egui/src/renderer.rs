@@ -70,7 +70,7 @@ impl QueueWriteCapability for wgpu::Queue {
 
 impl QueueWriteCapability for RdgQueueWrites<'_> {
     fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
-        RdgQueueWrites::write_buffer(self, buffer, offset, data);
+        RdgQueueWrites::write_unmanaged_buffer(self, buffer, offset, data);
     }
 
     fn write_texture(
@@ -93,7 +93,7 @@ impl QueueWriteCapability for RdgQueueWrites<'_> {
     where
         F: for<'staging> FnOnce(wgpu::WriteOnly<'staging, [u8]>) -> R,
     {
-        RdgQueueWrites::with_buffer_write(self, buffer, offset, size, fill)
+        RdgQueueWrites::with_unmanaged_buffer_write(self, buffer, offset, size, fill)
     }
 }
 

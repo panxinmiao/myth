@@ -261,6 +261,21 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   overwrite another independent root. These transients remain reusable across
   frames, while textures without `COPY_DST` retain same-frame lifetime
   aliasing. Explicit in-place SSA versions remain one intentional alias group.
+- Closed a logical/physical capability leak in RenderGraph buffer preparation.
+  ID-addressed uploads now require the current producer, a version-0 SSA node,
+  logical `COPY_DST`, and a range within `BufferDesc::logical_size` before
+  resolving pooled memory. GPU-only buffers still reuse compatible
+  `COPY_DST`-capable and power-of-two-sized backings without inheriting their
+  extra permissions or capacity. Prepare-time raw RDG buffer resolution is now
+  crate-private, while public unmanaged uploads remain available for buffers
+  whose physical handles are owned outside the graph. Custom prepare code must
+  migrate RDG uploads to `PrepareContext::{write_buffer,with_buffer_write}` and
+  bindings to `PrepareContext::build_bind_group(...).bind_buffer[_range]`.
+- Fixed chained pure-forwarding contraction so a producer's originally captured
+  resource ID follows every accepted forwarding edge to the final physical
+  root. The compiler flattens the result back to one-hop aliases using retained
+  scratch storage, preserving prepare/execute lookup cost and the warm
+  zero-allocation compilation path.
 - Fixed attachment initialization for full `replace` aliases. Depth targets now
   clear instead of loading undefined or pooled predecessor data, and color
   targets reject an explicit `Load` on the replacement's initializing write;

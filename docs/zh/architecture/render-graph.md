@@ -69,8 +69,9 @@ one-shot 状态转换：即使是在跨过屏障后的 validation panic，也会
 调用方必须丢弃 graph，而不能修改后重试。
 
 建图阶段由 Pass 声明逻辑 read、write、alias 与资源 usage，拓扑编译再推导依赖和
-执行顺序；命令录制只编码编译后存活的 Pass。`wgpu` 负责验证实际 usage 并执行
-后端特定的资源状态转换。本层不会手工生成 Vulkan / D3D barrier。
+执行顺序；命令录制只编码编译后存活的 Pass。`wgpu` 负责验证实际物理 usage 并执行
+后端特定的资源状态转换；graph-aware prepare upload 则先依据 `BufferNodeId` 校验
+逻辑 descriptor。本层不会手工生成 Vulkan / D3D barrier。
 
 通过这种架构，引擎可以自动推导多项底层决策：
 
@@ -83,9 +84,10 @@ one-shot 状态转换：即使是在跨过屏障后的 validation panic，也会
 `COPY_DST` 采用有意保守的规则。带有该 usage 的 transient allocation 请求只能复用
 帧开始时处于 idle 的 backing，因此两个独立 prepare-upload destination 不会在执行前
 互相覆盖；跨帧复用仍然保留。稍后的纯 GPU buffer 请求则可在已上传 root 的执行
-lifetime 结束后，安全复用兼容且具备 `COPY_DST` usage superset 的 backing。显式
-`mutate` / `replace` SSA 版本仍共享同一 backing，因此 raw prepare upload 不得分别
-写入同一链中的不同版本。
+lifetime 结束后，安全复用兼容且具备 `COPY_DST` usage superset 的 backing；多出的
+物理 usage 与 power-of-two padding 不会扩展该 buffer 的逻辑权限或范围。显式
+`mutate` / `replace` SSA 版本仍共享同一 backing，而且所有 prepare copy 都先于执行，
+因此这些版本不能作为 prepare-upload destination。
 
 ### 外部资源与 Prepare Upload
 
@@ -96,8 +98,13 @@ descriptor 是调用方对物理 backing 的声明，而传入的 `Tracked` 资�
 窗口 / headless 输出使用内部 late-bound 变体：先由逻辑 descriptor 参与拓扑编译，
 再于 target 获取成功后、materialization 之前绑定当帧的精确 view。
 
-Pass prepare 阶段可使用 `RdgQueueWrites`，这是只能在 owner thread 使用的事务性
-上传能力。其 staging copy 属于同一 command buffer，并会随未提交 attempt 一起
+Pass prepare 阶段通过 ID-addressed `PrepareContext::write_buffer` /
+`with_buffer_write` 上传 RDG buffer。它要求当前 Pass 是该 version-0 逻辑节点的
+producer，并在解析物理 backing 前校验逻辑 `COPY_DST`、alignment 与 range。`RdgQueueWrites`
+仍是只能在 owner thread 使用的事务性 escape hatch，但仅用于 unmanaged 物理 buffer，
+且只校验物理 destination。prepare 阶段对 RDG buffer 的 raw resolution 已限制为
+crate-private，因此公开的自定义 Pass 无法把该 escape hatch 与池化 graph memory 组合。
+两条路径的 staging copy 都属于 graph command buffer，并会随未提交 attempt 一起
 丢弃。`BufferUploadContext` 是独立的 persistent-cache warming 路径，其写入可能在
 graph 中止后仍然生效；同一次 attempt 不得通过两种路径写入同一物理资源。
 

@@ -17,7 +17,7 @@ use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::Tracked;
 use crate::core::gpu::binding_layout::{storage_buffer, uniform_buffer};
 use crate::graph::core::{
-    BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RdgQueueWrites, RenderGraph,
+    BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RenderGraph,
 };
 use crate::graph::gpu_scene::{GpuSceneActiveBatchDescriptor, GpuSceneActiveBatchSet};
 use crate::pipeline::{
@@ -364,8 +364,8 @@ fn fill_gpu_scene_multi_bin_cull_parameters(
 }
 
 fn upload_gpu_scene_multi_bin_cull_parameters(
-    queue_writes: &RdgQueueWrites<'_>,
-    buffer: &wgpu::Buffer,
+    ctx: &PrepareContext<'_>,
+    buffer: BufferNodeId,
     layout: GpuSceneMultiBinCullParameterLayout,
     active_batches: &[GpuSceneMultiBinCullActiveBatch],
     views: &[GpuSceneMultiBinCullView],
@@ -373,7 +373,7 @@ fn upload_gpu_scene_multi_bin_cull_parameters(
 ) {
     let size = NonZeroU64::new(layout.total_size)
         .expect("GPU Scene Cull packed parameter upload is empty");
-    let Some(()) = queue_writes.with_buffer_write(buffer, 0, size, |mut upload| {
+    let Some(()) = ctx.with_buffer_write(buffer, 0, size, |mut upload| {
         fill_gpu_scene_multi_bin_cull_parameters(
             upload.slice(..),
             layout,
@@ -1215,11 +1215,7 @@ impl<'a> PassNode<'a> for GpuSceneCullNode<'a> {
         );
 
         let resources = self.feature.resources(ctx, self.mode);
-        ctx.queue_writes.write_buffer(
-            ctx.views.get_buffer(self.params_buffer),
-            0,
-            bytemuck::cast_slice(self.params),
-        );
+        ctx.write_buffer(self.params_buffer, 0, bytemuck::cast_slice(self.params));
         let bind_group = ctx
             .build_bind_group(&resources.layout, Some("GpuScene Cull Bind Group"))
             .bind_buffer(0, self.instances)
@@ -1285,8 +1281,8 @@ impl<'a> PassNode<'a> for GpuSceneMultiBinCullNode<'a> {
             &ctx.device.limits(),
         );
         upload_gpu_scene_multi_bin_cull_parameters(
-            &ctx.queue_writes,
-            ctx.views.get_buffer(self.parameter_buffer),
+            ctx,
+            self.parameter_buffer,
             self.parameter_layout,
             self.active_batches,
             self.views,
