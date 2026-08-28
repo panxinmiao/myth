@@ -15,21 +15,62 @@ Myth 的 RDG 核心思想来源于编译器设计中的 **SSA (Static Single Ass
 当一个 Pass 需要修改纹理时，它会消费前一个逻辑版本并产生一个 **新的** 逻辑版本。图编译器理解这个拓扑链，并保证在物理层面，**它们指向同一块物理 GPU 内存**。
 
 ```rust
-let pass_out = graph.add_pass("Some_Pass", |builder| {
-    // 声明对输入资源的只读依赖
-    builder.read_texture(input_id);
-    
-    // 声明一个 alias 输入资源的新逻辑资源 (Read-Modify-Write)
-    let output_texture = builder.mutate_texture(input_id, "Some_Out_Res", TextureDesc::new(...));
-    
-    // ...
+// 保留 attachment 内容的就地更新：新版本与旧版本共享 backing。
+let surface = graph.add_pass("Overlay", |builder| {
+    let target = builder.mutate_texture(surface, "Surface_With_Overlay");
+    (OverlayNode { target }, target)
 });
 
+// 采样式全屏变换：input 与 output 必须是不同物理资源。
+let post = graph.add_pass("Post_FX", |builder| {
+    builder.read_texture(input);
+    let output = builder.create_texture("Post_FX_Output", output_desc);
+    (PostFxNode { input, output }, output)
+});
 ```
+
+`mutate_texture` 会声明旧版本 read 与新版本 write，并继承 descriptor 和物理
+backing。`replace_texture` 也建立显式就地 alias，但表示不读取旧逻辑内容的完整覆盖。
+两种版本链都必须保持线性：后续操作始终使用最新返回的 handle，不能从旧版本分叉。
+若 Pass 一边采样 input、一边写入全屏结果，则必须像上例一样创建独立 output，不能
+同时采样并挂载同一 backing 的两个版本。
 
 ## 2. 编译期优化与物理资源 Materialization
 
-图编译器的生命周期被严格划分为：**Setup (声明) -> Compilation (编译) -> Preparation (准备) -> Execution (执行)**。
+拓扑编译与物理工作被有意拆开。renderer-managed 帧的生命周期如下：
+
+```mermaid
+flowchart LR
+    A[建图<br/>内建 Pass + hooks] --> B[拓扑编译<br/>fold / DPE / 排序 / 生命周期]
+    B --> C[获取并 late-bind<br/>窗口或 headless target]
+    C --> D[Materialize<br/>仅 DPE-live 资源]
+    D --> E[Prepare + finalize]
+    E --> F[录制命令]
+    F --> G[Queue submit]
+    G --> H[发布已提交状态<br/>after_submit hooks]
+    H --> I[销毁 graph<br/>释放窗口 surface view]
+    I --> J[窗口 present]
+```
+
+拓扑屏障只进行 CPU 工作，并在等待 swap-chain image 之前完成。如果 target
+获取失败，本次 attempt 会在 transient materialization、Pass prepare、命令录制与
+提交之前结束。Headless 帧遵循相同链路，但没有最后的窗口 present 操作。
+
+所有 late external placeholder 绑定完成后，materialization 只为 DPE-live transient
+root 分配资源，并把 root allocation 传播到它的显式 SSA 版本。存活的 lazy scene、
+global、persistent 与 asset import 也按需解析；之后才会 prepare 存活 Pass。
+
+renderer-managed graph 的编译屏障归 `FrameComposer` 所有。自定义 hook 可以声明
+资源和 Pass，但若通过其 graph view 调用公开编译方法，会立即失败，从而避免遗漏
+后续 hook 与内建 Pass。使用 `GraphStorage`、`FrameArena` 和 `RenderGraph::new`
+创建的低层 standalone graph 仍保留公开 `compile_topology` 与 `compile` 权限；
+其中 `compile` 只执行拓扑编译和 transient materialization，并不提交 Queue。编译是
+one-shot 状态转换：即使是在跨过屏障后的 validation panic，也会使该 attempt 终结；
+调用方必须丢弃 graph，而不能修改后重试。
+
+建图阶段由 Pass 声明逻辑 read、write、alias 与资源 usage，拓扑编译再推导依赖和
+执行顺序；命令录制只编码编译后存活的 Pass。`wgpu` 负责验证实际 usage 并执行
+后端特定的资源状态转换。本层不会手工生成 Vulkan / D3D barrier。
 
 通过这种架构，引擎可以自动推导多项底层决策：
 
@@ -39,9 +80,33 @@ let pass_out = graph.add_pass("Some_Pass", |builder| {
 共享同一份瞬态 GPU allocation，从而降低 transient VRAM 峰值。外部资源、
 不兼容资源或同时存活的资源仍会保持独立。
 
+`COPY_DST` 采用有意保守的规则。带有该 usage 的 transient allocation 请求只能复用
+帧开始时处于 idle 的 backing，因此两个独立 prepare-upload destination 不会在执行前
+互相覆盖；跨帧复用仍然保留。稍后的纯 GPU buffer 请求则可在已上传 root 的执行
+lifetime 结束后，安全复用兼容且具备 `COPY_DST` usage superset 的 backing。显式
+`mutate` / `replace` SSA 版本仍共享同一 backing，因此 raw prepare upload 不得分别
+写入同一链中的不同版本。
+
+### 外部资源与 Prepare Upload
+
+`import_external_texture` 和 `import_external_buffer` 是非 owning import。其
+descriptor 是调用方对物理 backing 的声明，而传入的 `Tracked` 资源必须比 graph
+存活更久。每个物理或重叠 backing 应只建立一个 canonical logical root，并通过
+其 SSA handle 串联所有访问；相互独立的重复 import 会隐藏编译器无法推导的 hazard。
+窗口 / headless 输出使用内部 late-bound 变体：先由逻辑 descriptor 参与拓扑编译，
+再于 target 获取成功后、materialization 之前绑定当帧的精确 view。
+
+Pass prepare 阶段可使用 `RdgQueueWrites`，这是只能在 owner thread 使用的事务性
+上传能力。其 staging copy 属于同一 command buffer，并会随未提交 attempt 一起
+丢弃。`BufferUploadContext` 是独立的 persistent-cache warming 路径，其写入可能在
+graph 中止后仍然生效；同一次 attempt 不得通过两种路径写入同一物理资源。
+
 ### 死节点剔除 (Dead Pass Elimination, DPE)
 
-如果我们禁用了某些高级特效（例如 SSAO），其前置的依赖节点（如仅仅为了 SSAO 存在的 Normal Pre-pass）会变成零引用状态。编译器在编译期间会自动检测并将其标记为 Dead，自动绕过其物理内存分配和 GPU 命令录制。**全程零配置。**
+配置中禁用的 feature 通常不会在建图阶段被声明。DPE 会进一步移除已经声明、但无法
+到达最新 terminal external output 且没有 `mark_side_effect` 的 Pass，以及只服务于
+这些 dead branch 的依赖。被剔除的工作不会获得物理 transient allocation，也不会
+进入 prepare 或 GPU 命令录制。
 
 ### 复用 Capacity 的逐帧编译
 
@@ -54,11 +119,20 @@ $O(V \log V)$ 的 priority-queue 项。历史记录中，i9-9900K 上一个 19-P
 benchmark 约为 1.6 µs，但当时的精确代码 revision 没有保留；这个数字属于设计
 历史，而不是当前 release guarantee。
 
+每个 `RenderGraph<'frame>` 都只是一次 frame attempt 的借用视图。每个
+`ResourceNodeId` 都携带该 attempt 的 identity，绝不能缓存到下一帧。开始下一张图时，
+`GraphStorage` 会清理上一次 attempt 并分配新 identity，但保留内部 capacity。
+`FrameArena` 不会为 Pass payload 执行析构，因此 `PassNode` 可以持有 frame borrow、
+`Copy` / no-`Drop` 数据，但不能持有需要析构的值。
+
 ## 3. 动态拓扑可视化
 
-Myth 引擎支持在运行时实时 Dump 渲染图拓扑。以下是开启多项后处理的高保真渲染管线 (High-Fidelity) 自动生成的局部图谱：
+Myth 引擎支持在运行时 Dump 当前渲染图拓扑。下图是早期 High-Fidelity 管线的
+历史截取，并非文档构建时实时生成；其中的 Pass 名称与序号也不代表当前 renderer
+的权威结构。排查当前帧时应以运行时 Mermaid dump 为准。
 
-*(注：单箭头 `-->` 代表逻辑数据依赖；双箭头 `==>` 代表物理内存别名 / 就地复用)*
+*(注：单箭头 `-->` 代表逻辑数据依赖；双箭头 `==>` 只代表显式就地 SSA alias edge；
+独立 transient root 之间的机会式 pool 复用不会显示在图中。)*
 
 ```mermaid
 flowchart TD

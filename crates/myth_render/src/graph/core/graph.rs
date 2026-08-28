@@ -902,12 +902,13 @@ impl<'a> FrameOwnerResolver<'a> {
     }
 }
 
-/// Declarative Render Graph — persistent capacity storage.
+/// Declarative Render Graph — persistent capacity and attempt-owned storage.
 ///
 /// Holds the backing `Vec`s whose heap capacity is reused across frames.
-/// This struct never appears in the public API — it is hidden inside
-/// [`RendererState`] and lent to [`RenderGraph`] each frame via a
-/// mutable reference.
+/// `Renderer` owns one internally for its frame composer. Low-level standalone
+/// users may also construct this public type directly and lend it to
+/// [`RenderGraph::new`]; creating that graph clears the previous attempt while
+/// retaining reusable capacity.
 ///
 /// # Why separate?
 ///
@@ -2360,9 +2361,14 @@ impl<T> AssertNoDrop for T {
 
 /// Declarative Render Graph — per-frame view with lifetime `'a`.
 ///
-/// Provides the full graph construction, compilation, and execution API.
-/// Created each frame by [`FrameComposer`] from a [`GraphStorage`]
-/// reference and a [`FrameArena`] reference, ensuring that:
+/// Provides graph construction plus standalone topology compilation and
+/// transient materialization. A standalone caller creates it with [`Self::new`]
+/// and owns the public compile barrier. Renderer-managed graphs are created
+/// internally by [`FrameComposer`](crate::graph::FrameComposer); custom hooks
+/// receive a build-phase view, while the composer retains compilation,
+/// preparation, execution, submission, and presentation authority.
+///
+/// Both paths borrow a [`GraphStorage`] and [`FrameArena`], ensuring that:
 ///
 /// - All `PassNode<'a>` values can borrow data with frame scope.
 /// - The underlying `Vec` capacity is silently reused across frames.
@@ -2412,8 +2418,9 @@ impl Drop for RenderGraph<'_> {
 impl<'a> RenderGraph<'a> {
     /// Creates a new per-frame render graph view.
     ///
-    /// Clears the storage's per-frame data and records the frame config
-    /// for pass-level access via [`PassBuilder::frame_config`].
+    /// Clears the storage's previous per-frame attempt, retains its reusable
+    /// capacity, and starts standalone diagnostics. The caller may then build
+    /// passes and invoke [`Self::compile_topology`] or [`Self::compile`].
     pub fn new(storage: &'a mut GraphStorage, arena: &'a FrameArena) -> Self {
         storage.clear();
         let standalone_diagnostics = storage.diagnostics.begin_attempt();
@@ -3014,7 +3021,13 @@ impl<'a> RenderGraph<'a> {
         id
     }
 
-    /// Registers a named texture resource.
+    /// Registers a named logical texture without attaching external backing.
+    ///
+    /// Pass `false` for a normal transient texture. `is_external = true` is a
+    /// low-level topology-only marker: it makes this node a terminal DPE root
+    /// and suppresses transient allocation, but does **not** provide a physical
+    /// view. Use [`Self::import_external_texture`] for a caller-owned view;
+    /// renderer output placeholders use a crate-private late-binding path.
     pub fn register_texture(
         &mut self,
         name: &'static str,
@@ -3029,6 +3042,12 @@ impl<'a> RenderGraph<'a> {
         ))
     }
 
+    /// Registers a named logical buffer without attaching external backing.
+    ///
+    /// Pass `false` for a normal transient buffer. `is_external = true` only
+    /// marks a terminal DPE root and suppresses transient allocation; it does
+    /// **not** provide a physical buffer. Use [`Self::import_external_buffer`]
+    /// for a caller-owned buffer.
     pub fn register_buffer(
         &mut self,
         name: &'static str,
@@ -3071,6 +3090,13 @@ impl<'a> RenderGraph<'a> {
     /// tied to the frame lifetime. A temporary view cannot be imported and
     /// dropped before prepare or execute resolves the resource.
     ///
+    /// `desc` is the caller's declaration of the physical view and must match
+    /// its actual dimension, extent, format, mip/sample shape, and permitted
+    /// usages. Thread the returned SSA handle through every access to that
+    /// backing. Importing the same or overlapping physical backing as unrelated
+    /// roots hides its hazards from the compiler and is valid only when the
+    /// caller can prove those accesses cannot conflict.
+    ///
     /// ```compile_fail
     /// use myth_render::core::gpu::Tracked;
     /// use myth_render::graph::core::{RenderGraph, TextureDesc};
@@ -3097,6 +3123,11 @@ impl<'a> RenderGraph<'a> {
         ))
     }
 
+    /// Backward-compatible texture-only alias for
+    /// [`Self::import_external_texture`].
+    ///
+    /// It has the same descriptor, non-owning lifetime, and canonical-root
+    /// hazard contract. Prefer the explicitly named method in new code.
     pub fn import_external_resource(
         &mut self,
         name: &'static str,
@@ -3107,6 +3138,12 @@ impl<'a> RenderGraph<'a> {
     }
 
     /// Imports a buffer that remains alive for the complete graph attempt.
+    ///
+    /// `desc` must describe a range and usage supported by the physical buffer.
+    /// Thread the returned SSA handle through every graph access. Importing the
+    /// same or overlapping backing as unrelated roots hides its hazards from
+    /// the compiler and is valid only when the caller can prove those accesses
+    /// cannot conflict.
     ///
     /// ```compile_fail
     /// use myth_render::core::gpu::Tracked;
@@ -3676,6 +3713,8 @@ impl<'a> RenderGraph<'a> {
     /// before prepare/execute/submission. Compilation has already frozen graph
     /// topology; repeated materialization calls in the same attempt are
     /// idempotent.
+    /// Renderer-managed custom hooks do not own this barrier; `FrameComposer`
+    /// invokes it after completing the full topology and acquiring the target.
     ///
     /// # Panics
     ///
@@ -4300,7 +4339,11 @@ impl<'a> RenderGraph<'a> {
     ///
     /// Panics when called on a renderer-managed graph. Hooks may add passes
     /// and resources, but the renderer retains authority over its compile
-    /// barrier.
+    /// barrier. Also panics if topology was already compiled or otherwise
+    /// frozen; compilation is a one-shot state transition. The phase changes
+    /// before DPE and validation begin, so a panic during compilation is
+    /// failure-terminal for that attempt: discard this graph and start a new
+    /// attempt rather than editing and retrying it.
     pub fn compile_topology(&mut self) {
         assert!(
             self.renderer_diagnostics.is_none(),
@@ -4353,11 +4396,15 @@ impl<'a> RenderGraph<'a> {
         self.record_compiled_live_passes(live_passes);
     }
 
-    /// Compiles and materializes a standalone graph.
+    /// Compiles and materializes the live transient roots of a standalone
+    /// graph. External resources retain caller-owned backing, and persistent
+    /// textures require [`Self::materialize_live_persistent_textures`]. This
+    /// method does not prepare passes, record commands, or submit a queue.
     ///
     /// # Panics
     ///
-    /// Panics when called on a renderer-managed graph. `FrameComposer` owns
+    /// Panics when called on a renderer-managed graph, or when the standalone
+    /// topology is no longer in its initial build phase. `FrameComposer` owns
     /// compilation and late-output materialization for renderer attempts.
     pub fn compile(&mut self, pool: &mut TransientPool, device: &Device) {
         self.compile_topology();
@@ -5577,8 +5624,9 @@ impl<'a> RenderGraph<'a> {
     /// Dumps the current Render Graph topology as a Mermaid flowchart.
     ///
     /// When the `rdg_inspector` feature is enabled, passes that share the
-    /// same [`with_group`](Self::with_group) scope are wrapped in Mermaid
-    /// `subgraph` blocks for high-level readability.  Without the feature
+    /// same [`GraphBuilderContext::with_group`](crate::graph::composer::GraphBuilderContext::with_group)
+    /// scope are wrapped in Mermaid `subgraph` blocks for high-level
+    /// readability. Without the feature
     /// the output is a flat graph (still fully functional for debugging).
     #[must_use]
     pub fn dump_mermaid(&self) -> String {

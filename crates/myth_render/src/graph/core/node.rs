@@ -16,7 +16,8 @@ use wgpu::CommandEncoder;
 /// # Lifecycle
 ///
 /// Resource topology and naming are declared **outside** the `PassNode`,
-/// inside the closure passed to [`RenderGraph::add_pass`].  The node
+/// inside the closure passed to
+/// [`RenderGraph::add_pass`](crate::graph::core::RenderGraph::add_pass). The node
 /// itself participates in four runtime phases:
 ///
 /// 1. **`prepare`** — called after graph compilation and transient memory
@@ -125,21 +126,25 @@ impl NodeSlot {
 
 // ─── PassRecord ────────────────────────────────────────────────────────────
 
-/// Per-pass metadata stored in the [`RenderGraph`].
+/// Per-pass metadata stored in the
+/// [`RenderGraph`](crate::graph::core::RenderGraph).
 ///
 /// Holds per-frame topology information (reads, writes, dependencies) and
 /// a type-erased handle to the [`PassNode`] allocated on the
 /// [`FrameArena`](super::arena::FrameArena).
 pub struct PassRecord {
     /// Human-readable name for debug labels, topology dumps, and GPU
-    /// debug groups.  Set once by [`RenderGraph::add_pass`].
+    /// debug groups. Set once by
+    /// [`RenderGraph::add_pass`](crate::graph::core::RenderGraph::add_pass).
     pub name: &'static str,
 
     /// Logical group this pass belongs to (e.g. `"Bloom_System"`).
     ///
-    /// Populated by [`RenderGraph::with_group`] when the `rdg_inspector`
-    /// feature is enabled; otherwise always `None`.  Used exclusively
-    /// by [`RenderGraph::dump_mermaid`] to emit Mermaid `subgraph` blocks.
+    /// Populated by
+    /// [`GraphBuilderContext::with_group`](crate::graph::composer::GraphBuilderContext::with_group).
+    /// Used exclusively by
+    /// [`RenderGraph::dump_mermaid`](crate::graph::core::RenderGraph::dump_mermaid)
+    /// to emit Mermaid `subgraph` blocks.
     #[cfg(feature = "rdg_inspector")]
     pub groups: smallvec::SmallVec<[&'static str; 4]>,
 

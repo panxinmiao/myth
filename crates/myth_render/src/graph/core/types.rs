@@ -191,22 +191,21 @@ pub type BufferNodeId = ResourceNodeId<Buffer>;
 /// | Variant    | GPU Effect                | When to Use |
 /// |------------|---------------------------|-------------|
 /// | `Clear(c)` | `LoadOp::Clear(c)`       | Passes that need a known background colour. |
-/// | `Load`     | `LoadOp::Load`            | Relay / alias passes that inherit prior content. |
-/// | `DontCare` | `LoadOp::Clear(BLACK)`    | Full-screen replace shaders that overwrite every pixel. |
+/// | `Load`     | `LoadOp::Load`            | Imported backing or an explicit SSA alias with defined contents. |
+/// | `DontCare` | `LoadOp::DontCare`        | Full-screen replace shaders that overwrite every pixel. |
 ///
-/// `DontCare` maps to a zero-cost `Clear` rather than a true `DontCare`
-/// because TBDR mobile GPUs must otherwise read back tile memory, incurring
-/// significant bandwidth overhead.
+/// `DontCare` explicitly permits the backend to discard prior contents and
+/// avoids an unnecessary attachment read when every pixel will be replaced.
 #[derive(Debug, Clone, Copy)]
 pub enum RenderTargetOps {
     /// Clear the attachment to a specific colour (maps to `LoadOp::Clear`).
     Clear(wgpu::Color),
     /// Preserve existing content (maps to `LoadOp::Load`).
     ///
-    /// Only legal when the resource was already written in the current frame
-    /// (e.g. an SSA alias produced by `mutate_texture`).  The RDG will
-    /// panic if this is used on a freshly created transient resource that
-    /// has never been written.
+    /// Only legal when the backing's contents are already defined, such as an
+    /// imported external/persistent resource or an SSA alias produced by
+    /// `mutate_texture`. The RDG panics if this is used on a freshly created
+    /// transient resource that has never been written.
     Load,
     /// Content is irrelevant — the shader will overwrite every pixel.
     ///
@@ -349,6 +348,12 @@ pub enum TextureBacking {
     /// bound before transient materialization or any prepare/execute resolver
     /// is allowed to observe it.
     UnboundExternal,
+    /// Non-owning frame-lifetime pointer installed by external import/binding.
+    ///
+    /// Normal graph users should create this backing through
+    /// `RenderGraph::import_external_texture`, not construct or dereference the
+    /// pointer directly. It must remain valid until the graph and every
+    /// prepare/execute resolver that can observe it have been dropped.
     External(*const Tracked<wgpu::TextureView>),
     Persistent(PersistentTextureId),
     /// Frame-scoped logical import of one exact asset-texture snapshot.
@@ -362,6 +367,12 @@ pub enum TextureBacking {
 #[derive(Debug, Clone, Copy)]
 pub enum BufferBacking {
     Transient,
+    /// Non-owning frame-lifetime pointer installed by an external import.
+    ///
+    /// Normal graph users should create this backing through
+    /// `RenderGraph::import_external_buffer`, not construct or dereference the
+    /// pointer directly. It must remain valid until the graph and every
+    /// prepare/execute resolver that can observe it have been dropped.
     External(*const Tracked<wgpu::Buffer>),
     /// Cross-frame logical backing owned by the RDG persistent-buffer
     /// registry. The physical buffer is materialized only after DPE leaves a
@@ -399,6 +410,11 @@ impl ResourceKind {
 
     #[inline]
     #[must_use]
+    /// Constructs the internal non-owning representation of an external view.
+    ///
+    /// Prefer `RenderGraph::import_external_texture`, whose frame lifetime
+    /// guarantees that `external_view_ptr` stays valid. This value must not be
+    /// resolved after the pointed-to `Tracked` view is dropped.
     pub const fn external_texture(
         desc: TextureDesc,
         external_view_ptr: *const Tracked<wgpu::TextureView>,
@@ -471,6 +487,11 @@ impl ResourceKind {
 
     #[inline]
     #[must_use]
+    /// Constructs the internal non-owning representation of an external buffer.
+    ///
+    /// Prefer `RenderGraph::import_external_buffer`, whose frame lifetime
+    /// guarantees that `external_buffer_ptr` stays valid. This value must not
+    /// be resolved after the pointed-to `Tracked` buffer is dropped.
     pub const fn external_buffer(
         desc: BufferDesc,
         external_buffer_ptr: *const Tracked<wgpu::Buffer>,
@@ -648,10 +669,19 @@ impl ResourceKind {
 
 pub struct ResourceRecord {
     pub name: &'static str,
+    /// Logical external/terminal metadata, not proof of imported GPU backing.
+    ///
+    /// Imported resources set this bit, but transient terminal outputs and
+    /// their derived aliases may set it as well. Follow `alias_of` and inspect
+    /// the canonical root's `kind`/backing when physical input ownership
+    /// matters. Whether a logical version has defined prior contents also
+    /// depends on its SSA operation and producer, never on this bit alone.
     pub is_external: bool,
 
-    /// Whether writing this external resource seeds DPE liveness.
-    /// Persistent history backing is external but intentionally not a root.
+    /// Whether writing this logical terminal root seeds DPE liveness.
+    ///
+    /// Persistent history backing and derived aliases may carry
+    /// `is_external` while intentionally leaving this bit false.
     pub is_output_root: bool,
 
     // 在严格 SSA 下，一个资源最多只能有一个生产者

@@ -497,6 +497,13 @@ fn align_up(value: u64, alignment: u64) -> u64 {
 /// backend permits it; normal callback return records the staging owner in the
 /// current graph attempt, while unwinding drops it without scheduling a write.
 ///
+/// Every buffer and texture copy recorded here is encoded before the graph's
+/// pass-execution timeline. Use this capability to initialize one independent
+/// logical destination, not to represent writes to distinct versions of an
+/// explicit `mutate` / `replace` SSA chain. Those versions intentionally share
+/// one physical backing and need pass-relative ordering that this raw physical
+/// destination API cannot express.
+///
 /// [`crate::core::gpu::BufferUploadContext`] is a separate persistent-cache
 /// warming channel whose Queue writes intentionally survive an aborted graph.
 /// Do not target the same physical resource through both capabilities in one
@@ -543,7 +550,16 @@ impl<'a> RdgQueueWrites<'a> {
         }
     }
 
-    /// Stages `data` for the current graph attempt.
+    /// Stages `data` for the current graph attempt under the type-level SSA
+    /// alias restriction documented on [`RdgQueueWrites`].
+    ///
+    /// Empty `data` is a no-op.
+    ///
+    /// # Panics
+    ///
+    /// For a non-empty write, panics if the destination lacks `COPY_DST`, the
+    /// offset or payload size is not `COPY_BUFFER_ALIGNMENT` aligned, or the
+    /// destination range is out of bounds (including address overflow).
     #[inline]
     pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
         self.batch.record_buffer(buffer, offset, data);
@@ -551,12 +567,16 @@ impl<'a> RdgQueueWrites<'a> {
 
     /// Stages CPU texels for the current graph attempt.
     ///
-    /// All such copies are encoded before the graph execution timeline. A
-    /// transient destination may therefore initialize an independent logical
-    /// texture, but callers must not use prepare uploads to represent writes
-    /// to distinct versions of one explicit in-place SSA alias chain: those
-    /// versions intentionally share one physical texture and require
-    /// pass-relative ordering that this raw-destination API cannot express.
+    /// A transient destination may initialize one independent logical texture;
+    /// the type-level SSA alias restriction documented on [`RdgQueueWrites`]
+    /// still applies.
+    /// A zero width, height, or depth/layer count is a no-op.
+    ///
+    /// # Panics
+    ///
+    /// For a non-empty write, panics if the destination lacks `COPY_DST`, the
+    /// source layout is invalid for its format/aspect/extent, the payload is
+    /// shorter than that layout requires, or size/address arithmetic overflows.
     #[inline]
     pub fn write_texture(
         &self,
@@ -569,9 +589,11 @@ impl<'a> RdgQueueWrites<'a> {
     }
 
     /// Fills attempt-owned staging memory without allowing the view to escape
-    /// the owner thread. Invalid destination usage, alignment, or range returns
-    /// `None`, matching [`wgpu::Queue::write_buffer_with`]. Device allocation
-    /// failures continue to use wgpu's configured device-error handling.
+    /// the owner thread. The type-level SSA alias restriction documented on
+    /// [`RdgQueueWrites`] applies. Invalid destination usage, alignment, or
+    /// range returns `None`, matching [`wgpu::Queue::write_buffer_with`].
+    /// Device allocation failures continue to use wgpu's configured
+    /// device-error handling.
     #[inline]
     #[must_use]
     pub fn with_buffer_write<R, F>(

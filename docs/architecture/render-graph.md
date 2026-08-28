@@ -15,20 +15,71 @@ We introduce the concept of **aliasing**:
 when a pass needs to modify a texture, it consumes the previous logical version and produces a **new** logical version. The graph compiler understands this topological chain and guarantees that, at the physical level, **they point to the same physical GPU memory**.
 
 ```rust
-let pass_out = graph.add_pass("Some_Pass", |builder| {
-    // Declare a read-only dependency on the input resource
-    builder.read_texture(input_id);
+// Load-preserving attachment update: the new version aliases the old backing.
+let surface = graph.add_pass("Overlay", |builder| {
+    let target = builder.mutate_texture(surface, "Surface_With_Overlay");
+    (OverlayNode { target }, target)
+});
 
-    // Declare a new logical resource aliasing the input (Read-Modify-Write)
-    let output_texture = builder.mutate_texture(input_id, "Some_Out_Res", TextureDesc::new(...));
-
-    // ...
+// Sampled fullscreen transform: input and output must be distinct.
+let post = graph.add_pass("Post_FX", |builder| {
+    builder.read_texture(input);
+    let output = builder.create_texture("Post_FX_Output", output_desc);
+    (PostFxNode { input, output }, output)
 });
 ```
 
+`mutate_texture` declares the old-version read and new-version write and
+inherits the descriptor and physical backing. `replace_texture` creates the
+same explicit in-place alias but declares a complete overwrite with no logical
+read of the old contents. Both chains must remain linear: every later operation
+uses the newest returned handle, never a branch from an older version. A pass
+that samples an input while writing a fullscreen result must create a distinct
+output, as above; it must not sample and attach two versions of one backing.
+
 ## 2. Compile-Time Optimization and Materialization
 
-The compiler's lifecycle is strictly divided into: **Setup (declaration) → Compilation → Preparation → Execution**.
+Topology compilation and physical work are deliberately separate. The
+renderer-managed frame lifecycle is:
+
+```mermaid
+flowchart LR
+    A[Build graph<br/>built-ins + hooks] --> B[Compile topology<br/>fold / DPE / order / lifetimes]
+    B --> C[Acquire and late-bind<br/>window or headless target]
+    C --> D[Materialize<br/>DPE-live resources]
+    D --> E[Prepare + finalize]
+    E --> F[Record commands]
+    F --> G[Queue submit]
+    G --> H[Publish submitted state<br/>after_submit hooks]
+    H --> I[Drop graph<br/>release window surface view]
+    I --> J[Window present]
+```
+
+The topology barrier is CPU-only and runs before waiting for a swap-chain
+image. If target acquisition fails, the attempt ends without transient
+materialization, pass preparation, command recording, or submission. Headless
+frames follow the same chain but have no final window-present operation.
+
+After every late external placeholder has been bound, materialization allocates
+only DPE-live transient roots and propagates each root allocation to its
+explicit SSA versions. Live lazy scene, global, persistent, and asset imports
+are also resolved on demand; only then are the surviving passes prepared.
+
+`FrameComposer` owns the compile barrier for renderer-managed graphs. Custom
+hooks may declare resources and passes, but calling a public compile method on
+their graph view fails fast so later hooks and built-in passes cannot be
+excluded. Low-level standalone graphs created with `GraphStorage`,
+`FrameArena`, and `RenderGraph::new` retain public `compile_topology` and
+`compile` authority; `compile` performs topology compilation plus transient
+materialization, not queue submission. Compilation is a one-shot transition:
+even a validation panic after entering the barrier makes that attempt terminal,
+so callers must discard the graph rather than edit and retry it.
+
+During graph setup, passes declare logical reads, writes, aliases, and resource
+usages; topology compilation derives dependencies and execution order. Command
+recording only encodes the compiled live passes. `wgpu` validates the actual
+usages and performs backend-specific resource-state transitions; this layer
+does not hand-author Vulkan/D3D barriers.
 
 Through this architecture, the engine can derive several low-level decisions automatically:
 
@@ -39,9 +90,39 @@ with compatible descriptors and non-overlapping lifetimes can share one
 transient GPU allocation. This reduces peak transient VRAM; external,
 incompatible, or simultaneously live resources remain separate.
 
+`COPY_DST` is intentionally conservative. A transient allocation request with
+that usage can reuse only a backing that was idle at frame start, so two
+independent prepare-upload destinations cannot overwrite each other before
+execution; cross-frame reuse remains enabled. A later GPU-only buffer request
+may still reuse a compatible `COPY_DST`-capable backing after the uploaded
+root's execution lifetime expires. Explicit `mutate` / `replace` SSA versions
+continue to share one backing, so raw prepare uploads must not target different
+versions of that chain.
+
+### External Resources and Prepare Uploads
+
+`import_external_texture` and `import_external_buffer` are non-owning imports.
+Their descriptors are caller assertions about the physical backing, and the
+referenced `Tracked` resource must outlive the graph. Import one canonical
+logical root for each physical or overlapping backing and thread its SSA handle
+through every access; unrelated imports hide hazards that the compiler cannot
+infer. The window/headless output uses an internal late-bound variant: its
+logical descriptor participates in topology compilation first, then the exact
+frame view is attached after acquisition and before materialization.
+
+Pass preparation receives `RdgQueueWrites`, an owner-thread-only transactional
+upload capability. Its staging copies are part of the same command buffer and
+are discarded with an abandoned attempt. `BufferUploadContext` is a separate
+persistent-cache warming path whose writes may survive an aborted graph; the
+same physical resource must not be targeted through both paths in one attempt.
+
 ### Dead Pass Elimination (DPE)
 
-If we disable certain advanced effects (e.g. SSAO), their upstream dependency nodes (such as a Normal Pre-pass that existed only for SSAO) become zero-referenced. During compilation the compiler detects this and marks them Dead, automatically bypassing their physical memory allocation and GPU command recording. **Zero configuration throughout.**
+Configuration-disabled features are normally omitted while the graph is built.
+DPE additionally removes passes that were declared but cannot reach the latest
+terminal external output and were not marked with `mark_side_effect`, together
+with dependencies that serve only those dead branches. Culled work receives no
+physical transient allocation, preparation, or GPU command recording.
 
 ### Capacity-Reusing Per-Frame Compilation
 
@@ -56,11 +137,24 @@ recorded about 1.6 µs for one 19-pass benchmark on an i9-9900K, but the exact
 tested revision was not retained; treat that number as design history, not a
 current release guarantee.
 
+Each `RenderGraph<'frame>` is a borrowed view over exactly one frame attempt.
+Every `ResourceNodeId` carries that attempt's identity and must never be cached
+for a later frame. Starting the next graph clears the prior attempt and assigns
+a new identity while retaining `GraphStorage` capacities. `FrameArena` does not
+run destructors for pass payloads, so a `PassNode` may contain frame borrows and
+`Copy`/no-`Drop` data, but not values that require destruction.
+
 ## 3. Dynamic Topology Visualization
 
-Myth can dump the render graph topology live at runtime. Below is a partial, auto-generated graph of the High-Fidelity pipeline with multiple post-processing effects enabled:
+Myth can dump the current render graph topology at runtime. The diagram below
+is a historical captured excerpt from an earlier High-Fidelity pipeline; it is
+not generated by the documentation build and its pass names/indices are not an
+authoritative description of the current renderer. Use the runtime Mermaid
+dump when investigating a current frame.
 
-*(Note: a single arrow `-->` represents a logical data dependency; a double arrow `==>` represents physical memory aliasing / in-place reuse.)*
+*(Note: a single arrow `-->` represents a logical data dependency; a double
+arrow `==>` represents an explicit in-place SSA alias edge. Opportunistic pool
+reuse between independent transient roots is not shown.)*
 
 ```mermaid
 flowchart TD

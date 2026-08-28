@@ -276,6 +276,11 @@ their readers support only the current schemas. MGS 1.0 has not been released.
 
 ### Engineering & DX (Developer Experience)
 
+- Documented the renderer-managed and standalone RenderGraph lifecycles,
+  one-shot compile authority, non-owning external imports, transient
+  materialization, `COPY_DST` alias restrictions, and transactional prepare
+  uploads. Corrected attachment load semantics and stale public rustdoc links,
+  with matching English and Chinese architecture guidance.
 - Aligned the English and Chinese custom-pass guides and RenderGraph rustdoc
   with the current `add_custom_pass` API, both render-path blackboard
   contracts, headless presentation targets, and the frame-capture boundary.

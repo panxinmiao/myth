@@ -1,15 +1,20 @@
 //! RDG Transient Resource Pool
 //!
 //! Manages GPU texture and buffer allocation for RDG transient resources with
-//! three key performance features:
+//! four key performance features:
 //!
-//! 1. **Bucketed O(1) lookup** — textures are indexed by `(Dimension, Format)`
-//!    for fast acquisition instead of linear scanning.
-//! 2. **Frame-based eviction** — textures unused for [`EVICTION_THRESHOLD`]
-//!    consecutive frames are automatically released, preventing VRAM leaks
-//!    after resize or dynamic resolution changes.
+//! 1. **Bucketed lookup** — textures are indexed by `(Dimension, Format)` and
+//!    buffers by power-of-two physical size instead of scanning the whole pool.
+//! 2. **Frame-based eviction** — textures and buffers unused for three
+//!    consecutive frames are released, preventing retained VRAM growth after
+//!    resize or dynamic resolution changes.
 //! 3. **Lazy sub-view caching** — per-texture sub-views (mip slices, array
 //!    layers, depth-only aspects) are created on demand and cached for reuse.
+//! 4. **Lifetime reuse** — compatible independent roots may alias one physical
+//!    allocation when execution lifetimes do not overlap. A `COPY_DST` request
+//!    reuses only an allocation that was idle at frame start because prepare
+//!    uploads precede execution. A later GPU-only buffer request may still
+//!    reuse a compatible usage-superset backing after its lifetime expires.
 
 use crate::core::gpu::Tracked;
 use rustc_hash::FxHashMap;
@@ -170,11 +175,16 @@ pub(crate) struct PhysicalBuffer {
 
 // --- RDG Transient Pool --------------------------------------------------------
 
-/// GPU texture pool for RDG transient resources.
+/// GPU texture-and-buffer pool for RDG transient resources.
 ///
-/// Textures are bucketed by `(Dimension, Format)` for O(1) lookup, with
-/// automatic eviction of stale textures that have been idle for more than
-/// [`EVICTION_THRESHOLD`] frames.
+/// Textures are bucketed by `(Dimension, Format)` and buffers by power-of-two
+/// physical size. Compatible resources can reuse allocations across frames and
+/// may alias within one frame when their execution lifetimes do not overlap.
+/// A `COPY_DST` request reuses only an allocation that was idle at frame start
+/// because graph-wide prepare uploads precede execution. A later GPU-only
+/// buffer request may still reuse a compatible usage-superset backing after its
+/// lifetime expires. Textures and buffers idle for three consecutive frames
+/// are evicted automatically.
 pub struct TransientPool {
     /// All physical textures, indexed by dense slot index.
     pub(crate) resources: Vec<Option<PhysicalTexture>>,
@@ -416,6 +426,12 @@ impl TransientPool {
 
     /// Acquires a transient buffer matching the requested descriptor,
     /// reusing a POT-sized allocation when both the lifetime and usage allow it.
+    ///
+    /// A request whose usage includes `COPY_DST` can reuse only an allocation
+    /// that was idle at frame start because prepare uploads are encoded before
+    /// pass execution. Cross-frame reuse remains enabled. A later GPU-only
+    /// request may safely reuse this usage-superset backing after the uploaded
+    /// root's execution lifetime has expired.
     pub fn acquire_buffer(
         &mut self,
         device: &Device,

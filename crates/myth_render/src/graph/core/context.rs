@@ -281,7 +281,8 @@ impl<'a> SceneDrawPrepareContext<'a> {
 /// Context available during the RDG **prepare** phase.
 ///
 /// After the render graph has been compiled and transient resources allocated,
-/// each live pass's [`PassNode::prepare`] receives this context.  This is the
+/// each live pass's [`crate::graph::core::PassNode::prepare`] receives this
+/// context. This is the
 /// first phase in which feature-specific heavy work is allowed: lazy pipeline
 /// creation, persistent buffer upload, and bind-group assembly all happen here
 /// so dead-pass elimination can suppress them completely.
@@ -1302,8 +1303,10 @@ impl ViewResolver<'_> {
 
     /// Resolve a virtual [`TextureNodeId`] to its physical [`Tracked<TextureView>`].
     ///
-    /// For external resources, the view is looked up in `external_resources`.
-    /// For transient resources, the **default** view is obtained from the pool.
+    /// Eagerly imported and late-bound external views use the non-owning
+    /// backing recorded on their logical root. Persistent and asset imports
+    /// resolve through their materialized registries. A transient resource's
+    /// **default** view is obtained from the pool.
     #[must_use]
     pub fn get_texture_view(&self, id: TextureNodeId) -> &Tracked<wgpu::TextureView> {
         #[cfg(debug_assertions)]
@@ -1872,8 +1875,9 @@ pub struct ExecuteContext<'a> {
     pub global_bind_group: Option<&'a wgpu::BindGroup>,
 
     /// Index of the currently executing pass within the compiled execution
-    /// queue timeline.  Used by [`get_color_attachment`] and
-    /// [`get_depth_stencil_attachment`] to auto-deduce `LoadOp` / `StoreOp`.
+    /// queue timeline. Used by [`ExecuteContext::get_color_attachment`] and
+    /// [`ExecuteContext::get_depth_stencil_attachment`] to auto-deduce
+    /// `LoadOp` / `StoreOp`.
     pub current_timeline_index: usize,
 }
 
@@ -1943,8 +1947,10 @@ impl ExecuteContext<'_> {
 
     /// Resolve a virtual [`TextureNodeId`] to its physical [`TextureView`].
     ///
-    /// For external resources, the view is looked up in `external_views`.
-    /// For transient resources, the view is obtained from the physical pool.
+    /// Eagerly imported and late-bound external views use the non-owning
+    /// backing recorded on their logical root. Persistent and asset imports
+    /// resolve through their materialized registries. Transient views come
+    /// from the physical pool.
     #[must_use]
     pub fn get_texture_view(&self, id: TextureNodeId) -> &TextureView {
         #[cfg(debug_assertions)]
@@ -2173,7 +2179,7 @@ impl ExecuteContext<'_> {
 
     /// Returns `true` if the resource is backed by physical GPU memory.
     ///
-    /// Equivalent to [`RdgViewResolver::is_resource_allocated`] but
+    /// Equivalent to [`ViewResolver::is_resource_allocated`] but
     /// available during the execute phase.
     #[inline]
     #[must_use]
@@ -2199,8 +2205,8 @@ impl ExecuteContext<'_> {
     /// | Variant    | GPU Effect | Notes |
     /// |------------|------------|-------|
     /// | `Clear(c)` | `LoadOp::Clear(c)` | Use when a known background is required. |
-    /// | `Load`     | `LoadOp::Load`     | Only valid on resources with prior content (aliases or multi-write). |
-    /// | `DontCare` | `LoadOp::Clear(BLACK)` | Full-screen replace — zero bandwidth on TBDR. |
+    /// | `Load`     | `LoadOp::Load`     | Imported external backing or an explicit SSA alias with defined contents. |
+    /// | `DontCare` | `LoadOp::DontCare` | Full-screen replace; prior contents may be discarded. |
     ///
     /// # Store Semantics (Automatic)
     ///
@@ -2284,9 +2290,10 @@ impl ExecuteContext<'_> {
 
     /// Auto-deduce `LoadOp` and `StoreOp` for a depth-stencil attachment.
     ///
-    /// Rules mirror [`get_color_attachment`]:
-    /// - First use of a non-alias, non-external resource →
-    ///   `Clear(clear_depth)`, otherwise `Load`.
+    /// Unlike [`Self::get_color_attachment`], depth has no caller-selected
+    /// load operation:
+    /// - First use of any non-alias resource → `Clear(clear_depth)`, otherwise
+    ///   `Load` (including a first-use external attachment).
     /// - Last use on a non-external resource → `Discard`, otherwise `Store`.
     ///
     /// Returns `None` if the resource was culled.
