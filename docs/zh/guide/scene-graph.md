@@ -65,13 +65,13 @@ scene.active_camera = Some(camera);
 
 Myth 场景通常将一个或多个分析光源（Analytic Lights）与基于图像的光照（IBL）混合使用。
 
-方向光（Directional Light）始终走全局光照路径；而点光源（Point）和聚光灯（Spot）将被 RDG 托管，并送入高性能的**聚类光照 (Clustered Lighting)** 轨道：
+方向光（Directional Light）走全局光照路径；点光源（Point）与聚光灯（Spot）进入 RDG 管理的 local-light 路径。默认的 `ClusteredShadingMode::Auto { threshold: 32 }` 在低于 extracted local-light 阈值时使用 classic forward loop，达到阈值后启用 clustered culling。`ForceOff` 始终选择 classic shading；`ForceOn` 在至少存在一个 extracted local light 时选择 clustered shading。
 
 ```rust
 // 全局方向光，投射主要阴影
 scene.add_light(Light::new_directional(Vec3::ONE, 5.0));
 
-// 局部点光源，参与聚类光照剔除
+// 局部点光源；effective mode 选择 clustered 路径时参与聚类剔除
 scene.add_light(Light::new_point(Vec3::new(1.0, 0.8, 0.6), 100.0, 0.0));
 
 ```

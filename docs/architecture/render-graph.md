@@ -132,10 +132,11 @@ capacity reduces steady-state allocator traffic. `compile_topology` performs
 DPE, a priority-queue topological sort, demand collection, and lifetime
 analysis; physical pool acquisition happens later during materialization. A
 larger frame may still grow retained storage, and the conservative topology
-bound includes an $O(V \log V)$ priority-queue term. Historical measurements
-recorded about 1.6 µs for one 19-pass benchmark on an i9-9900K, but the exact
-tested revision was not retained; treat that number as design history, not a
-current release guarantee.
+bound includes an $O(V \log V)$ priority-queue term. Historical source commit
+`db254f49` recorded about 1.6 µs on an i9-9900K for a synthetic 20-Pass
+`MockNode` graph build plus `compile_topology`. It excluded materialization,
+preparation, command recording, submission, and presentation; treat that
+number as design history, not a current release guarantee.
 
 Each `RenderGraph<'frame>` is a borrowed view over exactly one frame attempt.
 Every `ResourceNodeId` carries that attempt's identity and must never be cached

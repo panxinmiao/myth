@@ -276,6 +276,10 @@ their readers support only the current schemas. MGS 1.0 has not been released.
 
 ### Engineering & DX (Developer Experience)
 
+- Aligned the current English and Chinese RenderGraph overview and guides with
+  `wgpu` state-transition ownership, conditional post-effect construction,
+  transient-pool reuse limits, custom-pass validation, clustered-light merge
+  costs, and the pinned historical benchmark phase boundary.
 - Documented the renderer-managed and standalone RenderGraph lifecycles,
   one-shot compile authority, non-owning external imports, transient
   materialization, `COPY_DST` alias restrictions, and transactional prepare

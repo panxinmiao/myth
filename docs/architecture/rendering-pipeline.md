@@ -69,7 +69,7 @@ Key points per stage:
 
 - **Shadow Pass:** Generates Cascaded Shadow Maps (CSM) for shadow-casting directional lights, and separate shadows for spot lights.
 - **Pre Pass:** Writes scene depth, normals, and velocity buffers ahead of time, reused by screen-space effects like SSAO, SSSS, and TAA.
-- **Opaque Pass:** The main shading stage for PBR opaque geometry, where clustered light lookups happen.
+- **Opaque Pass:** The main shading stage for PBR opaque geometry. It shades local lights through the classic loop or clustered lists according to the effective `ClusteredShadingMode`.
 - **SSSS:** Screen-space subsurface scattering, depending on Pre Pass normals and Feature ID.
 - **3DGS:** Gaussian splatting reads the opaque depth buffer for correct occlusion against traditional geometry (present only when the `3dgs` feature is enabled).
 - **BeforePostProcess:** Receives HDR scene colour on HighFidelity. On
@@ -82,7 +82,7 @@ Key points per stage:
   overlays and After hooks, so those additions are not part of that capture.
 
 ::: tip Automatic Culling
-Not all of these stages run every frame. If an effect is disabled (e.g. SSAO), the compiler automatically culls it and any predecessor nodes that exist solely to serve it (dead-pass elimination), with zero configuration. See [Render Graph](/architecture/render-graph).
+Not all of these stages run every frame. Configuration-disabled effects such as SSAO are normally omitted while the graph is built. DPE additionally removes already-declared branches that neither reach a terminal output nor carry an explicit side effect; omitted or culled work receives no transient materialization, preparation, or command recording. See [Render Graph](/architecture/render-graph).
 :::
 
 ## 3. Injecting Custom Stages

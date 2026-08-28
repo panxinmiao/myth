@@ -1,6 +1,6 @@
 # 后处理与屏幕空间特效
 
-Myth 的 `HighFidelity` 渲染路径内置了一整套现代后处理与屏幕空间特效。所有特效都作为 Render Graph 的节点参与编译，**未启用的特效会被自动剔除，不产生任何开销**。
+Myth 的 `HighFidelity` 渲染路径内置了一整套现代后处理与屏幕空间特效。启用的特效会向 Render Graph 添加 Pass；未启用的特效通常在建图时直接省略。DPE 还会移除既无法到达 terminal output、也没有显式 side effect 的已声明分支。
 
 大部分后处理特效都挂在 `scene` 上，可在初始化或运行时随时配置。
 
@@ -82,10 +82,10 @@ TAA 是高保真路径的推荐方案，它在解析阶段读写历史颜色 / �
 
 得益于 SSA Render Graph，这些特效**按需付费**：
 
-- 关闭某个特效 → 编译器自动剔除其节点及唯一为其服务的前置节点（死节点剔除）。
-- 多个特效共享的中间纹理 → 编译器自动进行内存别名复用，零显存浪费。
+- 关闭某个特效 → composer 通常直接省略其 Pass；DPE 还会移除只服务于不可达分支且没有显式 side effect 的已声明工作。
+- descriptor 兼容且生命周期不重叠的 transient texture 可以复用 pool backing，从而降低 transient 显存峰值。
 
-因此你可以放心地按场景需求自由开关特效，无需担心残留开销。详见 [Render Graph 渲染图](/zh/architecture/render-graph)。
+被禁用 feature 的 Pass 不会进入 transient materialization、prepare 或 command recording。共享的帧设置仍然存在；已初始化的 pipeline 可能在 renderer 生命周期内保持缓存，pool allocation 与 temporal resource 则遵循各自的 retention window。禁用特效并不等同于立即回收内存。详见 [Render Graph 渲染图](/zh/architecture/render-graph)。
 
 ## 下一步
 

@@ -1,6 +1,6 @@
 # Post-Processing & Screen-Space FX
 
-Myth's `HighFidelity` render path includes a full suite of modern post-processing and screen-space effects. Every effect participates in Render Graph compilation as a node, and **effects that aren't enabled are automatically culled with zero overhead**.
+Myth's `HighFidelity` render path includes a full suite of modern post-processing and screen-space effects. Enabled effects add their passes to the Render Graph; disabled effects are normally omitted while the frame graph is built. DPE can additionally remove declared branches that neither reach a terminal output nor carry an explicit side effect.
 
 Most post-processing effects hang off `scene` and can be configured at init time or at runtime.
 
@@ -82,10 +82,10 @@ The entire pipeline runs in **HDR linear color space**. Before final output, the
 
 Thanks to the SSA Render Graph, these effects are **pay-as-you-go**:
 
-- Turn off an effect → the compiler automatically culls its node and any predecessor that exists solely to serve it (dead-pass elimination).
-- Intermediate textures shared across effects → the compiler aliases them automatically, with zero VRAM waste.
+- Turn off an effect → the composer normally omits its passes; DPE additionally removes already-declared work that only serves an unreachable branch and has no explicit side effect.
+- Compatible transient textures with non-overlapping lifetimes may reuse pooled backing, reducing peak transient VRAM.
 
-So you can freely toggle effects per scene without worrying about residual overhead. See [Render Graph](/architecture/render-graph).
+Disabled feature passes receive no transient materialization, preparation, or command recording. Shared frame setup still runs; initialized pipelines may remain cached for the renderer's lifetime, while pooled allocations and temporal resources follow their own retention windows. Disabling an effect is not immediate memory reclamation. See [Render Graph](/architecture/render-graph).
 
 ## Next Steps
 

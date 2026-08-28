@@ -1,6 +1,6 @@
 # 自定义 Shader 与后处理
 
-Myth 提供了一套极为强大的面向高级用户的自定义扩展机制。得益于基于 SSA 的 Render Graph，所有自定义逻辑都可以零副作用地嵌入引擎的主循环。
+Myth 为高级用户提供自定义扩展机制。自定义 Pass 与内建工作进入同一张 SSA Render Graph，因此其声明的资源依赖与返回的 output cursor 会参与正常的校验、调度和生命周期分析。自定义节点可以有意执行 CPU、GPU 或 post-submit side effect；无法通过 terminal resource 表达的可观察工作必须使用 `mark_side_effect` 声明。
 
 ## 1. 自定义网格材质 (`#[myth_material]`)
 

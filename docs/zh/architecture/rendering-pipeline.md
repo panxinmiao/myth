@@ -67,7 +67,7 @@ flowchart LR
 
 - **Shadow Pass：** 为投射阴影的方向光生成级联阴影贴图 (CSM)，聚光灯生成独立阴影。
 - **Pre Pass：** 提前写入场景深度、法线与速度缓冲，供 SSAO、SSSS、TAA 等屏幕空间特效复用。
-- **Opaque Pass：** PBR 不透明几何的主着色阶段，在此进行聚类光照查找。
+- **Opaque Pass：** PBR 不透明几何的主着色阶段；它根据 effective `ClusteredShadingMode`，通过 classic loop 或 clustered list 处理 local light。
 - **SSSS：** 基于屏幕空间的次表面散射，依赖 Pre Pass 的法线与 Feature ID。
 - **3DGS：** 高斯溅射读取不透明深度缓冲，实现与传统几何的正确遮挡（仅在启用 `3dgs` 特性时存在）。
 - **BeforePostProcess：** 在 HighFidelity 中接收 HDR 场景颜色；在
@@ -79,7 +79,7 @@ flowchart LR
   末端 overlay 和 After 钩子之前分支，因此不会包含这些后续内容。
 
 ::: tip 自动剔除
-上述阶段并非每帧全部执行。若某个特效被关闭（例如 SSAO），编译器会自动剔除它及其唯一为它服务的前置节点（死节点剔除），完全零配置。详见 [Render Graph 渲染图](/zh/architecture/render-graph)。
+上述阶段并非每帧全部执行。配置中禁用的特效（例如 SSAO）通常在建图时直接省略。DPE 还会移除既无法到达 terminal output、也没有显式 side effect 的已声明分支；被省略或剔除的工作不会进入 transient materialization、prepare 或 command recording。详见 [Render Graph 渲染图](/zh/architecture/render-graph)。
 :::
 
 ## 3. 在合成流程中注入自定义阶段

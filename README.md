@@ -37,7 +37,7 @@
     * Efficient Clustered Forward Lighting.
     * A suite of advanced post-processing effects including Screen Space Global Illumination (SSGI), Screen Space Reflections (SSR), and SSAO.
     * **Built-in 3D Gaussian Splatting (3DGS) rendering support** for high-fidelity novel view synthesis.
-* **Modern Render Graph Architecture:** The core utilizes a strict SSA (Static Single Assignment) [render graph architecture](https://panxinmiao.github.io/myth/architecture/render-graph), automatically handling complex VRAM reuse, pipeline barriers, and dependency synchronization.
+* **Modern Render Graph Architecture:** The strict SSA [render graph](https://panxinmiao.github.io/myth/architecture/render-graph) derives logical dependencies, deterministic order, transient lifetimes, and compatible VRAM reuse; `wgpu` validates resource usages and performs backend state transitions.
 * **Rich Productivity Ecosystem:** Complete glTF support, asynchronous asset loading, and native support for Python bindings to meet various workflow requirements.
 
 > To see the full list of features, please visit the [Features page](https://panxinmiao.github.io/myth/guide/features) in the documentation.

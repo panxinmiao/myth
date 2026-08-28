@@ -16,7 +16,7 @@ Myth was born to fill that gap. We refuse to compromise: through a strict low-le
 
 At its foundation, Myth is not merely a renderer — it is a **graph compiler**.
 
-- **SSA-based Declarative RenderGraph:** We abandon traditional manual state management and treat rendering as a compiler problem. You simply declare the topological needs of each render stage, and the engine performs topological sorting, computes aggressive memory aliasing, and culls dead passes automatically. **No manual resource lifetime or memory-barrier management required.**
+- **SSA-based Declarative RenderGraph:** Passes declare logical resource access, while the graph derives dependency order, transient lifetimes, compatible reuse, and dead-pass elimination. `wgpu` validates the recorded usages and performs backend state transitions. Imported external and persistent resources still retain explicit owners and lifetime contracts.
 - **Built for Next-Gen 3D Interaction:** Natively integrates a 3D Gaussian Splatting (3DGS) hybrid pipeline and provides powerful GPU-driven Clustered Lighting to effortlessly handle massive numbers of dynamic lights.
 - **One Codebase, Every Platform:** Thanks to Rust's cross-platform nature, Myth runs on native desktop (Windows, macOS, Linux), mobile (iOS, Android), and seamlessly targets WebGPU browsers via WebAssembly.
 

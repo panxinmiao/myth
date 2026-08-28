@@ -62,13 +62,13 @@ scene.active_camera = Some(camera);
 
 A Myth scene typically blends one or more analytic lights with Image-Based Lighting (IBL).
 
-Directional lights always take the global-lighting path; point and spot lights are managed by the RDG and routed into the high-performance **Clustered Lighting** track:
+Directional lights take the global-lighting path; point and spot lights enter the local-light path managed by the RDG. The default `ClusteredShadingMode::Auto { threshold: 32 }` uses the classic forward loop below the extracted local-light threshold and clustered culling at or above it. `ForceOff` always selects classic shading; `ForceOn` selects clustered shading when at least one extracted local light exists.
 
 ```rust
 // Global directional light, casting the main shadow
 scene.add_light(Light::new_directional(Vec3::ONE, 5.0));
 
-// Local point light, participating in clustered light culling
+// Local point light; clustered when the effective mode selects that path
 scene.add_light(Light::new_point(Vec3::new(1.0, 0.8, 0.6), 100.0, 0.0));
 ```
 

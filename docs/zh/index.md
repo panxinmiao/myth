@@ -30,7 +30,7 @@ features:
     details: 内存安全、零成本抽象、无 GC 负担。基于 wgpu，覆盖 Vulkan / Metal / DX12 / WebGPU。
   - icon: ⚙️
     title: SSA 渲染图编译器
-    details: 声明式 RenderGraph，自动拓扑排序、死节点剔除与内存别名，零手动屏障。
+    details: 声明式依赖排序、死节点剔除、transient 生命周期分析与兼容内存复用；后端状态转换由 wgpu 完成。
   - icon: ✨
     title: 完整 PBR 与后处理
     details: Clearcoat / Transmission / Sheen 等高级材质，搭配 Bloom、TAA 与 SSAO / SSR / SSGI / SSSS。

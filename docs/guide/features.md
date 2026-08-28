@@ -25,7 +25,7 @@ Myth's goal is not to be yet another "batteries-included" engine, but a **focuse
 
 - **Focused on rendering:** We concentrate on the graphics pipeline itself. Physics, audio, and networking are left to your choice — the engine imposes no architecture on you.
 - **Embeddable:** The engine can run windowless, or embed into existing winit / egui / custom event loops, making it ideal for editors, visualization tools, or server-side rendering.
-- **Compiler mindset:** Rendering is modeled as a graph-compilation problem. You declare topological needs; the compiler handles scheduling, synchronization, and memory reuse — leaving the complexity to the compiler and the creativity to you.
+- **Compiler mindset:** Rendering is modeled as a graph-compilation problem. You declare logical resource access; the graph derives dependency order, transient lifetimes, and compatible reuse, while `wgpu` performs backend state transitions.
 
 ## Render Paths at a Glance
 

@@ -37,7 +37,7 @@
     * 高效的前向集群光照 (Clustered Forward Lighting)。
     * 包含屏幕空间全局光照 (SSGI)、屏幕空间反射 (SSR) 与 SSAO 等高级后处理矩阵。
     * **内置 3D 高斯溅射 (3DGS) 渲染支持**，实现高保真的前沿视图合成。
-* **现代渲染图架构：** 核心采用严格的 SSA（静态单赋值）[渲染图架构](https://panxinmiao.github.io/myth/zh/architecture/render-graph)，自动处理复杂的显存复用、管线屏障 (Barriers) 与依赖同步。
+* **现代渲染图架构：** 严格的 SSA [渲染图](https://panxinmiao.github.io/myth/zh/architecture/render-graph) 推导逻辑依赖、确定性顺序、transient 生命周期与兼容显存复用；`wgpu` 校验资源 usage 并执行后端状态转换。
 * **丰富的生产力生态：** 完整的 glTF 支持，提供异步资产加载，并原生支持 Python 绑定，满足多种开发流需求。
 
 > 查看完整的特性列表，请访问文档的 [Features 页面](https://panxinmiao.github.io/myth/zh/guide/features)。

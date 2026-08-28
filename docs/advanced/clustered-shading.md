@@ -2,15 +2,14 @@
 
 In complex 3D scenes, as the number of dynamic lights grows, traditional forward rendering degrades sharply in performance, while deferred rendering struggles with transparency and MSAA.
 
-Myth natively adopts a **Clustered Forward Lighting** architecture, combined with a powerful GPU-driven pipeline, to effortlessly handle massive numbers of dynamic lights.
+Myth supports a GPU-compute **Clustered Forward Lighting** path alongside the classic forward local-light loop. The renderer selects the effective path per frame through `ClusteredShadingMode`; the default is `Auto { threshold: 32 }`.
 
 ## 1. Principle & Advantages
 
-Clustered lighting divides the camera frustum into many sub-frusta (clusters) in 3D space.
-Before rendering each frame, the engine dispatches a compute shader to perform precise **light culling**, recording the indices of lights affecting each cluster in GPU memory.
+Clustered lighting divides the camera frustum into many sub-frusta (clusters) in 3D space. When the effective mode enables clustered shading and the extracted scene contains local lights, the engine dispatches compute work to record the lights affecting each cluster.
 
-- **Extreme Performance:** In the final shading stage (fragment shader), each pixel only iterates over the lights in its own cluster, dropping lighting complexity from $O(M \times N)$ to $O(M \times K)$ (where $K \ll N$).
-- **Artifact-Free Shading:** The engine uses extremely rigorous bounding-box / frustum intersection tests. This precise math not only improves culling efficiency but fundamentally eliminates the "blocky shadows" or lighting discontinuities common in cluster-based approaches.
+- **Bounded per-pixel light loops:** In the clustered path, each pixel iterates over its cluster's compact light list instead of every local light. The benefit depends on the scene's spatial distribution and cluster occupancy.
+- **Capacity-aware culling:** Conservative bounds reduce missed intersections, while per-cluster and global index capacity remain finite. Extremely dense scenes can exhaust the compact index budget, so the path does not promise artifact-free output for every workload.
 
 ## 2. Hybrid Light Injection System
 
@@ -33,7 +32,7 @@ composer.inject_gpu_local_lights(move |ctx| {
 });
 ```
 
-The engine handles routing automatically, intelligently feeding pure-CPU lights, pure-GPU lights, or a merged track into the downstream Clustered Lighting computation, achieving seamless zero-overhead fallback and integration.
+The engine routes these inputs automatically. Pure-CPU and pure-GPU inputs bypass the merge pass; when both are present, the graph adds an explicit merge pass and transient buffers before the selected classic or clustered forward-lighting path. Clustered selection is resolved from the extracted scene's local-light count before this injection hook, so a GPU-only track does not enable clustered culling by itself.
 
 ## Next Steps
 

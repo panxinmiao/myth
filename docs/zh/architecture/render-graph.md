@@ -115,9 +115,10 @@ Myth 选择了**每帧重建 (per-frame rebuild)** 图的策略。
 稳态帧的 allocator 流量。`compile_topology` 负责 DPE、基于 priority queue 的
 拓扑排序、demand 收集和生命周期分析；物理 pool 获取在之后的 materialization
 阶段完成。更大的帧仍可能扩容保留存储，而保守拓扑上界也包含
-$O(V \log V)$ 的 priority-queue 项。历史记录中，i9-9900K 上一个 19-Pass
-benchmark 约为 1.6 µs，但当时的精确代码 revision 没有保留；这个数字属于设计
-历史，而不是当前 release guarantee。
+$O(V \log V)$ 的 priority-queue 项。历史 source commit `db254f49` 记录了
+i9-9900K 上一个 synthetic 20-Pass `MockNode` 图的 build + `compile_topology`，
+耗时约 1.6 µs；它不包含 materialization、prepare、command recording、submit 或
+present。这个数字属于设计历史，而不是当前 release guarantee。
 
 每个 `RenderGraph<'frame>` 都只是一次 frame attempt 的借用视图。每个
 `ResourceNodeId` 都携带该 attempt 的 identity，绝不能缓存到下一帧。开始下一张图时，

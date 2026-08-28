@@ -16,7 +16,7 @@ Myth 正是为填补这一空白而生。我们拒绝妥协，通过引入一套
 
 Myth 的引擎底层不仅是一个渲染器，更是一个**图编译器**。
 
-- **基于 SSA 的声明式渲染图 (RenderGraph)：** 我们抛弃了传统的手动状态管理，将渲染过程视为编译器问题。你只需声明渲染阶段的拓扑需求，引擎会自动执行拓扑排序、计算激进的内存别名（Aliasing），并自动剔除死节点（Dead-pass elimination）。**完全无需手动管理资源生命周期和内存屏障。**
+- **基于 SSA 的声明式渲染图 (RenderGraph)：** Pass 声明逻辑资源访问，由图推导依赖顺序、transient 生命周期、兼容复用与死节点剔除；`wgpu` 校验实际录制的 usage 并执行后端状态转换。导入的 external 与 persistent 资源仍有明确的 owner 和生命周期契约。
 - **为下一代 3D 交互打造：** 原生集成 3D Gaussian Splatting (3DGS) 混合管线，并提供强大的 GPU-driven 聚类光照（Clustered Lighting），轻松应对海量动态光源。
 - **一套代码，全平台运行：** 基于 Rust 的跨平台特性，支持原生桌面端 (Windows, macOS, Linux)、移动端 (iOS, Android)、以及通过 WebAssembly 无缝导出至 WebGPU 浏览器环境。
 

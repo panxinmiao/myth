@@ -2,15 +2,14 @@
 
 在复杂的 3D 场景中，随着动态光源数量的增加，传统的前向渲染（Forward Rendering）会导致性能急剧下降，而延迟渲染（Deferred Rendering）又在处理透明物体和多重采样抗锯齿（MSAA）时面临诸多限制。
 
-Myth 引擎原生采用 **聚类前向光照 (Clustered Forward Lighting)** 架构，结合强大的 GPU-Driven 管线，轻松应对海量动态光源。
+Myth 同时支持 GPU compute 驱动的**聚类前向光照 (Clustered Forward Lighting)** 与 classic forward local-light loop。renderer 通过 `ClusteredShadingMode` 逐帧选择 effective path，默认值为 `Auto { threshold: 32 }`。
 
 ## 1. 原理与优势
 
-聚类光照将相机的视锥体在 3D 空间中划分为多个小视锥（即 Cluster 聚类）。
-在渲染每一帧之前，引擎会调度 Compute Shader 执行精准的**灯光剔除 (Light Culling)**，将影响每个 Cluster 的光源索引记录在 GPU 的显存中。
+聚类光照将相机视锥体划分为多个 3D Cluster。只有当 effective mode 启用 clustered shading 且 extracted scene 中存在 local light 时，引擎才会调度 compute work，记录影响各 Cluster 的光源。
 
-- **极致性能：** 在最终的着色阶段 (Fragment Shader)，每个像素只需遍历其所属 Cluster 内部的光源，从而将光照计算的复杂度从 $O(M \times N)$ 骤降至 $O(M \times K)$（$K$ 远小于 $N$）。
-- **无瑕疵着色：** 引擎底层采用了极其严谨的包围盒与视锥体相交测试逻辑。这种精确的数学计算不仅提高了剔除效率，更从根本上消除了聚类分块时容易出现的“块状阴影 (Blocky Shadows)”或光照割裂等视觉瑕疵。
+- **有界的逐像素灯光循环：** clustered 路径中，每个像素只遍历所属 Cluster 的紧凑 light list，而不是全部 local light；收益取决于场景空间分布与 Cluster 占用率。
+- **容量受控的剔除：** 保守 bounds 可减少遗漏相交，但 per-cluster 与全局 index capacity 仍是有限的。极端密集场景可能耗尽紧凑 index budget，因此该路径不承诺所有工作负载都无视觉瑕疵。
 
 ## 2. 混合光源注入体系
 
@@ -35,7 +34,7 @@ composer.inject_gpu_local_lights(move |ctx| {
 
 ```
 
-引擎内部会自动处理路由逻辑，智能地将纯 CPU 光源、纯 GPU 光源或两者的合并轨道送入后续的 Clustered Lighting 计算中，实现零开销的无缝回退与整合。
+引擎会自动路由这些输入。纯 CPU 或纯 GPU 输入会绕过 merge Pass；两者同时存在时，图会显式添加 merge Pass 与 transient buffer，再送入当帧选定的 classic 或 clustered forward-lighting 路径。clustered selection 在 injection hook 之前根据 extracted scene 的 local-light count 决定，因此仅注入 GPU track 本身不会启用 clustered culling。
 
 ## 下一步
 

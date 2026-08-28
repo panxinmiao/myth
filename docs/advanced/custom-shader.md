@@ -1,6 +1,6 @@
 # Custom Shaders & Post FX
 
-Myth provides an extremely powerful extension mechanism for advanced users. Thanks to the SSA-based Render Graph, all custom logic can be embedded into the engine's main loop with zero side effects.
+Myth provides an extension mechanism for advanced users. Custom passes join the same SSA Render Graph as built-in work, so their declared resource dependencies and returned output cursors participate in normal validation, scheduling, and lifetime analysis. A custom node may intentionally perform CPU, GPU, or post-submit side effects; observable work that is not represented by a terminal resource must be declared with `mark_side_effect`.
 
 ## 1. Custom Mesh Materials (`#[myth_material]`)
 

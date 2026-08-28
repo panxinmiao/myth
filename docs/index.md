@@ -30,7 +30,7 @@ features:
     details: Memory-safe, zero-cost abstractions, no GC overhead. Built on wgpu across Vulkan / Metal / DX12 / WebGPU.
   - icon: ⚙️
     title: SSA RenderGraph Compiler
-    details: Declarative RenderGraph with automatic topological sort, dead-pass elimination and memory aliasing, zero manual barriers.
+    details: Declarative dependency ordering, dead-pass elimination, transient lifetime analysis and compatible memory reuse, with backend transitions handled by wgpu.
   - icon: ✨
     title: Full PBR & Post-Processing
     details: Advanced materials like Clearcoat / Transmission / Sheen, paired with Bloom, TAA and SSAO / SSR / SSGI / SSSS.
