@@ -262,6 +262,10 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   build view, but can no longer compile a partial topology before later hooks
   and renderer passes have been registered. Standalone graphs retain their
   public compile APIs.
+- Restored `BeforePostProcess` custom-hook dispatch in the BasicForward render
+  path. Hooks now receive the completed LDR scene colour before capture and
+  presentation. Their returned scene colour feeds capture/presentation, while
+  the full scene-colour/depth/Hi-Z cursor reaches `AfterPostProcess` hooks.
 
 ### Engineering & DX (Developer Experience)
 

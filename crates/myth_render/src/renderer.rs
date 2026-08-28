@@ -3594,6 +3594,160 @@ mod tests {
     }
 
     #[test]
+    fn basic_forward_runs_before_post_process_hooks_and_publishes_their_scene_color() {
+        let mut renderer = init_headless_basic_forward_gpu_renderer(GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let surface_format = renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .surface_view_format;
+        let capture_request = renderer
+            .request_frame_readback()
+            .expect("BasicForward frame capture must be supported");
+        let before_called = std::cell::Cell::new(false);
+        let before_scene_color = std::cell::Cell::new(None);
+        let after_scene_color = std::cell::Cell::new(None);
+        let events = std::cell::RefCell::new(Vec::new());
+        let before_called_ref = &before_called;
+        let before_scene_color_ref = &before_scene_color;
+        let before_scene_color_after_ref = &before_scene_color;
+        let after_scene_color_ref = &after_scene_color;
+        let before_events = &events;
+        let after_events = &events;
+
+        renderer
+            .begin_frame(&mut scene, make_camera(), &assets, FrameTime::default())
+            .expect("BasicForward frame composer must exist")
+            // Register After first to prove stage ordering is independent of
+            // registration order.
+            .add_custom_pass(HookStage::AfterPostProcess, move |graph, blackboard| {
+                after_events.borrow_mut().push("after");
+                let expected = before_scene_color_after_ref
+                    .get()
+                    .expect("BeforePostProcess hook did not publish scene color");
+                assert_eq!(
+                    blackboard.scene_color,
+                    Some(expected),
+                    "AfterPostProcess must receive the color returned by the before hook"
+                );
+                let present_index = graph
+                    .storage
+                    .passes
+                    .iter()
+                    .position(|pass| pass.name == "Present_Pass")
+                    .expect("Present must be declared before AfterPostProcess hooks");
+                let capture_index = graph
+                    .storage
+                    .passes
+                    .iter()
+                    .position(|pass| pass.name == "Frame_Capture_Pass")
+                    .expect("frame capture must be declared before AfterPostProcess hooks");
+                assert_eq!(
+                    graph.storage.pass_reads(present_index),
+                    &[expected.erase()],
+                    "Present must consume the color returned by the before hook"
+                );
+                assert_eq!(
+                    graph.storage.pass_reads(capture_index),
+                    &[expected.erase()],
+                    "frame capture must consume the color returned by the before hook"
+                );
+                after_scene_color_ref.set(blackboard.scene_color);
+                blackboard
+            })
+            .add_custom_pass(HookStage::BeforePostProcess, move |graph, blackboard| {
+                before_events.borrow_mut().push("before");
+                before_called_ref.set(true);
+                assert!(
+                    graph
+                        .storage
+                        .passes
+                        .iter()
+                        .any(|pass| pass.name == "SimpleForward_Pass"),
+                    "SimpleForward must be declared before its scene hook"
+                );
+                assert!(
+                    graph
+                        .storage
+                        .passes
+                        .iter()
+                        .all(|pass| pass.name != "Present_Pass"),
+                    "BeforePostProcess must run before Present is declared"
+                );
+                let input = blackboard
+                    .scene_color
+                    .expect("BasicForward must publish its LDR scene color");
+                assert_eq!(
+                    graph.texture_desc(input).format,
+                    surface_format,
+                    "BasicForward must publish scene color in the surface format"
+                );
+                assert!(
+                    blackboard.scene_depth.is_none(),
+                    "BasicForward has no separately published sampleable scene depth"
+                );
+                assert!(
+                    blackboard.scene_hiz.is_none(),
+                    "BasicForward does not build a scene Hi-Z pyramid"
+                );
+                let output = graph.add_pass("Basic_Before_Post_Process_Hook", |builder| {
+                    let output = builder.mutate_texture(input, "Basic_Before_Post_Process_Color");
+                    (DepthOnlyTestRoot, output)
+                });
+                before_scene_color_ref.set(Some(output));
+                GraphBlackboard {
+                    scene_color: Some(output),
+                    ..blackboard
+                }
+            })
+            .render();
+
+        assert_eq!(
+            renderer.frame_readback_was_submitted(capture_request),
+            Ok(true),
+            "the requested frame capture must reach submission"
+        );
+        assert!(
+            before_called.get(),
+            "BasicForward silently skipped its BeforePostProcess hook"
+        );
+        assert_eq!(
+            after_scene_color.get(),
+            before_scene_color.get(),
+            "the scene-color cursor returned by the before hook must reach later hooks"
+        );
+        assert_eq!(
+            events.borrow().as_slice(),
+            &["before", "after"],
+            "hook stages must execute in pipeline order, not registration order"
+        );
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        let pass_position = |name: &str| {
+            state
+                .graph_storage
+                .execution_queue
+                .iter()
+                .position(|&index| state.graph_storage.passes[index].name == name)
+                .unwrap_or_else(|| panic!("{name} missing from execution queue"))
+        };
+        assert!(
+            pass_position("SimpleForward_Pass") < pass_position("Basic_Before_Post_Process_Hook"),
+            "the before-post-process hook must consume the completed BasicForward scene"
+        );
+        assert!(
+            execution_contains_pass(state, "Frame_Capture_Pass"),
+            "the capture consumer must remain live beside presentation"
+        );
+        assert!(
+            renderer.cancel_frame_readback(capture_request),
+            "the submitted test capture must remain cancellable"
+        );
+    }
+
+    #[test]
     fn empty_and_disabled_world_markers_create_no_render_passes() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();

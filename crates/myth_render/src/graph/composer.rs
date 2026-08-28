@@ -24,12 +24,13 @@
 //! │  HighFidelity:                                                 │
 //! │  IBL → Shadow → Prepass → SSAO → Opaque →                    │
 //! │  SSSS → Skybox → TransmissionCopy → Transparent →             │
+//! │  [Before Hooks] →                                             │
 //! │  [Bloom_System: Extract → DS_1..N → US_N..0 → Composite] →   │
-//! │  ToneMap → FXAA → [User Hooks] → Surface                     │
+//! │  ToneMap → FXAA → Surface → [After Hooks]                    │
 //! │                                                                │
 //! │  BasicForward:                                                 │
 //! │  IBL → Shadow → Skybox(prepare) →                             │
-//! │  SimpleForward → [User Hooks] → Surface                       │
+//! │  SimpleForward → [Before Hooks] → Surface → [After Hooks]    │
 //! └────────────────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -1024,6 +1025,8 @@ impl<'a> FrameComposer<'a> {
     /// Hooks are build-only: they may inspect the graph and declare resources
     /// or passes, while `FrameComposer` compiles the completed topology after
     /// every hook has returned.
+    /// [`HookStage::BeforePostProcess`] runs on both render paths; BasicForward
+    /// supplies its completed LDR scene colour and no built-in depth or Hi-Z.
     ///
     /// Hooks registered with [`HookStage::AfterPostProcess`] run after all
     /// built-in post-processing (Bloom, ToneMap, FXAA) and are typically used
@@ -3306,7 +3309,7 @@ impl<'a> FrameComposer<'a> {
             } else {
                 // BasicForward pipeline: single-pass LDR rendering.
 
-                let scene_color = graph_ctx.with_group("BasicForward", |c| {
+                let mut scene_color = graph_ctx.with_group("BasicForward", |c| {
                     let scene_lights = c.with_group("Scene_Lighting", |c| {
                         import_scene_lighting(c, self.ctx.extracted_scene)
                     });
@@ -3378,6 +3381,36 @@ impl<'a> FrameComposer<'a> {
                         scene_lighting,
                     )
                 });
+
+                // BasicForward has no built-in post-processing chain, but its
+                // completed LDR scene is still the BeforePostProcess boundary.
+                // Preserve the same one-shot hook ordering and blackboard
+                // cursor semantics as HighFidelity before capture/present.
+                {
+                    let mut blackboard = GraphBlackboard {
+                        scene_color: Some(scene_color),
+                        scene_depth: None,
+                        scene_hiz: None,
+                        environment_base_cube: environment_base,
+                        environment_pmrem: env_dependency_pmrem,
+                        environment_pmrem_max_mip_level,
+                        atmosphere_transmittance,
+                        atmosphere_bake_params,
+                        surface_out,
+                    };
+                    for (stage, hook_opt) in &mut self.hooks {
+                        if *stage == HookStage::BeforePostProcess
+                            && let Some(hook) = hook_opt.take()
+                        {
+                            blackboard = hook(graph_ctx.graph, blackboard);
+                        }
+                    }
+
+                    scene_color = blackboard.scene_color.unwrap_or(scene_color);
+                    bb_scene_color = Some(scene_color);
+                    bb_scene_depth = blackboard.scene_depth;
+                    bb_scene_hiz = blackboard.scene_hiz;
+                }
 
                 // ── Present ────────────────────────────────────────────────
                 // Forward the rendered LDR image onto the swap-chain surface

@@ -21,7 +21,7 @@ use super::types::{BufferNodeId, TextureNodeId};
 ///
 /// | Slot | Semantic | Typical consumer |
 /// |------|----------|------------------|
-/// | `scene_color` | HDR scene colour buffer | Custom post-FX |
+/// | `scene_color` | Current scene colour (HDR before HighFidelity post-FX; LDR after post-FX and in BasicForward) | Custom post-FX |
 /// | `scene_depth` | Newest sampleable scene depth (reverse-Z) | Depth-aware FX |
 /// | `scene_hiz` | Hi-Z built from the exact published `scene_depth`, when available | Hierarchical screen-space ray tracing |
 /// | `environment_base_cube` | Scene environment cube before prefiltering | Custom reflections / sky lighting |
@@ -32,14 +32,19 @@ use super::types::{BufferNodeId, TextureNodeId};
 /// | `surface_out` | Final swap-chain output | UI overlay |
 #[derive(Clone, Copy)]
 pub struct GraphBlackboard {
-    /// HDR scene colour render target (written by Opaque / Skybox / Transparent).
+    /// Current scene-colour render target.
+    ///
+    /// This is HDR at the HighFidelity `BeforePostProcess` boundary and LDR at
+    /// `AfterPostProcess`. BasicForward is LDR at both boundaries because it
+    /// has no separate post-processing chain.
     pub scene_color: Option<TextureNodeId>,
     /// Newest sampleable scene depth (reverse-Z).
     ///
     /// In a single-sample frame this advances with late scene-depth writers.
     /// With hardware MSAA, the late depth attachment is multisampled and not
     /// exposed through this sampled-texture slot, so this remains the
-    /// canonical single-sample Prepass depth.
+    /// canonical single-sample Prepass depth. BasicForward does not publish
+    /// its internal depth attachment, so this starts as `None` on that path.
     pub scene_depth: Option<TextureNodeId>,
     /// Reverse-Z Hi-Z pyramid storing the maximum depth per mip texel.
     ///
@@ -66,7 +71,10 @@ pub struct GraphBlackboard {
     /// Optional procedural-sky bake parameters paired with the transmittance
     /// LUT. Falls back to the renderer default when unavailable.
     pub atmosphere_bake_params: Option<BufferNodeId>,
-    /// Final swap-chain output target.  UI and overlays should write here.
+    /// Final swap-chain output target. UI and overlays should write here from
+    /// `AfterPostProcess`. A `BeforePostProcess` hook should replace
+    /// `scene_color`; `FrameComposer` retains authority over the later present
+    /// target.
     pub surface_out: TextureNodeId,
 }
 
@@ -76,9 +84,14 @@ pub struct GraphBlackboard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HookStage {
     /// After scene rendering, before post-processing (Bloom, ToneMap, FXAA).
+    /// BasicForward invokes this after `SimpleForward` and before capture or
+    /// presentation even though it has no built-in post-processing passes.
+    /// Cross-path hooks must therefore tolerate unavailable depth and Hi-Z.
     BeforePostProcess,
-    /// After all post-processing, before surface presentation.
-    /// This is the typical stage for UI overlays.
+    /// After the scene has reached the latest `surface_out` and built-in
+    /// terminal overlays have been wired, but before graph submission and the
+    /// swap-chain present operation. UI and custom overlays should mutate
+    /// `surface_out` here.
     AfterPostProcess,
 }
 
