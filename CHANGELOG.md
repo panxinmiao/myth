@@ -290,6 +290,12 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   planning or refreshing unused TAA history domains, allowing previously
   materialized color/depth banks to age out normally instead of remaining
   resident indefinitely.
+- Fixed `Renderer::set_debug_view_mode` being overwritten by the next camera
+  extraction. It is now a persistent, pre-initialization-safe renderer-wide
+  override with an explicit clear operation. All frame consumers use one
+  resolved camera snapshot, `RenderState` keeps only a diagnostic mirror, and
+  BasicForward filters unsupported post-process debug modes while retaining
+  material-attribute modes.
 - Fixed custom-hook blackboard cursor propagation across render paths and hook
   stages. Explicitly cleared depth no longer revives after HighFidelity
   post-processing or feeds depth debug views, inherited Hi-Z is invalidated

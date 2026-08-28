@@ -131,7 +131,11 @@ impl DebugViewMode {
 /// Mounted on [`Camera`] so that each camera can independently select a
 /// debug view mode.  The renderer reads this during the extract phase and
 /// either injects a post-process overlay or activates shader defines for
-/// material attribute visualisation.
+/// material attribute visualisation. A persistent renderer-wide override, when
+/// configured, supersedes only `mode` on the copied render snapshot; clearing
+/// that override restores per-camera authority without mutating this value.
+/// Post-process overlays require the high-fidelity render path, while material
+/// attribute modes remain path-independent.
 #[cfg(feature = "debug_view")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DebugViewSettings {

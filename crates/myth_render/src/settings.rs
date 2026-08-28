@@ -69,6 +69,8 @@ pub use myth_resources::AntiAliasingMode;
 /// | Depth-Normal Prepass    | ❌                | ✅ (auto-skipped w/ MSAA)|
 /// | SSAO                    | ❌                | ✅                      |
 /// | SSSS                    | ❌                | ✅                      |
+/// | Post-process debug views| ❌                | ✅                      |
+/// | Material debug views    | ✅                | ✅                      |
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum RenderPath {
     /// Lightweight forward rendering pipeline.
