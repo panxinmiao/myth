@@ -1687,7 +1687,11 @@ impl<'a> FrameComposer<'a> {
         #[cfg(not(feature = "debug_view"))]
         let (dbg_needs_normal, dbg_needs_velocity, ssr_trace_diagnostics) = (false, false, false);
 
-        let taa_enabled = self.ctx.camera.aa_mode.is_taa();
+        // TAA is a path-effective capability, not just a camera request.
+        // Keep this gate local even though Renderer already normalizes its
+        // camera snapshot so no alternate construction path can plan history
+        // that this topology will never import, resolve, or submit.
+        let taa_enabled = is_high_fidelity && self.ctx.camera.aa_mode.is_taa();
         let needs_normal = ssao_enabled || ssgi_enabled || needs_feature_id || dbg_needs_normal;
         let needs_velocity = taa_enabled || ssgi_enabled || ssr_enabled || dbg_needs_velocity;
         let prepass_snapshot = is_high_fidelity.then(|| {

@@ -283,6 +283,13 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   behavior without increasing `ResourceRecord` size. Pure-forward folding also
   preserves imported source roots whose producers may load their original
   backing.
+- Fixed BasicForward frames configured with TAA, including runtime switches
+  from HighFidelity. The renderer now resolves a path-effective camera before
+  extraction, restoring the clean projection, view-projection, frustum, and
+  zero jitter on the path that has no temporal resolve. BasicForward also stops
+  planning or refreshing unused TAA history domains, allowing previously
+  materialized color/depth banks to age out normally instead of remaining
+  resident indefinitely.
 - Reserved compilation of renderer-managed RenderGraphs for `FrameComposer`.
   Custom hooks may continue to declare passes and resources through their graph
   build view, but can no longer compile a partial topology before later hooks

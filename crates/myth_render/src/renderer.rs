@@ -48,10 +48,11 @@ use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature
 use crate::graph::render_world::RenderWorldFullRebuildReason;
 use myth_assets::AssetServer;
 use myth_core::Result;
+use myth_resources::AntiAliasingMode;
 use myth_resources::uniforms::GpuLightStorage;
 use myth_scene::Scene;
 use myth_scene::background::BackgroundMode;
-use myth_scene::camera::RenderCamera;
+use myth_scene::camera::{Frustum, RenderCamera};
 
 use crate::core::frame_readback::FrameReadbackQueue;
 use crate::core::{
@@ -187,6 +188,28 @@ fn build_pipeline_layout(
     });
 
     (pipeline_layout, tracked_layouts)
+}
+
+/// Resolve camera state against the selected render path before any frame
+/// extraction observes it.
+///
+/// `BasicForward` has no temporal resolve. Feeding it a TAA camera unchanged
+/// would therefore rasterize a jittered frame that is presented directly, and
+/// would keep TAA-specific pipeline/history state alive despite never building
+/// a TAA pass. Preserve the caller-owned camera and downgrade only this copied
+/// render snapshot to the clean projection used by the path.
+#[inline]
+fn camera_for_render_path(mut camera: RenderCamera, render_path: RenderPath) -> RenderCamera {
+    if render_path.supports_post_processing() || !camera.aa_mode.is_taa() {
+        return camera;
+    }
+
+    camera.aa_mode = AntiAliasingMode::None;
+    camera.jitter = glam::Vec2::ZERO;
+    camera.projection_matrix = camera.unjittered_projection;
+    camera.view_projection_matrix = camera.unjittered_projection * camera.view_matrix;
+    camera.frustum = Frustum::from_matrix(camera.view_projection_matrix);
+    camera
 }
 
 /// The main renderer responsible for GPU rendering operations.
@@ -607,6 +630,7 @@ impl Renderer {
         }
 
         let state = self.context.as_mut()?;
+        let camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         #[cfg(feature = "rdg_bench_support")]
         state
             .rdg_gpu_timings
@@ -2205,6 +2229,15 @@ mod tests {
         camera.extract_render_camera()
     }
 
+    fn make_taa_camera() -> RenderCamera {
+        let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
+        camera.set_viewport_size(128.0, 128.0);
+        camera.set_aa_mode(AntiAliasingMode::taa());
+        camera.step_frame();
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
+        camera.extract_render_camera()
+    }
+
     #[test]
     fn one_shot_frame_readback_is_submission_bound_and_tightly_packed() {
         let mut renderer =
@@ -3595,6 +3628,132 @@ mod tests {
         let state = renderer.context.as_ref().expect("renderer state missing");
         assert!(!graph_contains_pass(state, "WorldMarker_Base"));
         assert!(execution_contains_pass(state, "WorldMarker_Overlay"));
+    }
+
+    #[test]
+    fn basic_forward_downgrades_taa_before_extract_and_does_not_plan_history() {
+        let mut renderer = init_headless_basic_forward_gpu_renderer(GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let requested_camera = make_taa_camera();
+        assert!(requested_camera.aa_mode.is_taa());
+        assert_ne!(requested_camera.jitter, Vec2::ZERO);
+        assert!(
+            !requested_camera
+                .projection_matrix
+                .abs_diff_eq(requested_camera.unjittered_projection, 1.0e-7),
+            "the regression fixture must carry a genuinely jittered projection"
+        );
+
+        render_frame(&mut renderer, &mut scene, requested_camera, &assets, 0);
+
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            let uniforms = state.render_frame.render_state.uniforms().read();
+            assert_eq!(uniforms.jitter, Vec2::ZERO);
+            assert!(
+                uniforms
+                    .projection_matrix
+                    .abs_diff_eq(requested_camera.unjittered_projection, 1.0e-7),
+                "BasicForward must rasterize with the clean projection"
+            );
+            assert!(
+                uniforms.view_projection.abs_diff_eq(
+                    requested_camera.unjittered_projection * requested_camera.view_matrix,
+                    1.0e-7,
+                ),
+                "BasicForward must publish a clean view-projection snapshot"
+            );
+            assert!(execution_contains_pass(state, "SimpleForward_Pass"));
+            for pass in [
+                "Pre_Pass",
+                "TAA_Resolve",
+                "CAS_Pass",
+                "ToneMap_Pass",
+                "FXAA_Pass",
+            ] {
+                assert!(
+                    !graph_contains_pass(state, pass),
+                    "BasicForward must not declare unsupported pass {pass}"
+                );
+            }
+        }
+
+        let state = renderer.context.as_mut().expect("renderer state missing");
+        let retired = state
+            .taa_pass
+            .garbage_collect(&mut state.history_registry, u64::MAX, 0);
+        assert_eq!(
+            retired, 0,
+            "BasicForward must not create or refresh a TAA history domain"
+        );
+    }
+
+    #[test]
+    fn high_fidelity_preserves_taa_and_builds_its_temporal_chain() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let requested_camera = make_taa_camera();
+
+        render_frame(&mut renderer, &mut scene, requested_camera, &assets, 0);
+
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        let uniforms = state.render_frame.render_state.uniforms().read();
+        assert_eq!(uniforms.jitter, requested_camera.jitter);
+        assert_eq!(
+            uniforms.projection_matrix,
+            requested_camera.projection_matrix
+        );
+        drop(uniforms);
+        let pass_position = |name: &str| {
+            state
+                .graph_storage
+                .execution_queue
+                .iter()
+                .position(|&index| state.graph_storage.passes[index].name == name)
+                .unwrap_or_else(|| panic!("HighFidelity TAA must execute {name}"))
+        };
+        for pass in ["Pre_Pass", "TAA_Resolve", "CAS_Pass", "ToneMap_Pass"] {
+            assert!(
+                execution_contains_pass(state, pass),
+                "HighFidelity TAA must execute {pass}"
+            );
+        }
+        assert!(pass_position("Pre_Pass") < pass_position("TAA_Resolve"));
+        assert!(pass_position("TAA_Resolve") < pass_position("CAS_Pass"));
+        assert!(pass_position("CAS_Pass") < pass_position("ToneMap_Pass"));
+    }
+
+    #[test]
+    fn switching_to_basic_forward_stops_refreshing_taa_history() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let requested_camera = make_taa_camera();
+
+        render_frame(&mut renderer, &mut scene, requested_camera, &assets, 0);
+        let last_taa_frame = renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .resource_manager
+            .frame_index();
+
+        renderer.set_render_path(RenderPath::BasicForward);
+        render_frame(&mut renderer, &mut scene, requested_camera, &assets, 1);
+
+        let state = renderer.context.as_mut().expect("renderer state missing");
+        assert!(!graph_contains_pass(state, "TAA_Resolve"));
+        let retired = state.taa_pass.garbage_collect(
+            &mut state.history_registry,
+            last_taa_frame + TEMPORAL_DOMAIN_TTL_FRAMES + 1,
+            TEMPORAL_DOMAIN_TTL_FRAMES,
+        );
+        assert_eq!(
+            retired, 1,
+            "an unsupported BasicForward frame must not refresh the previous TAA domain TTL"
+        );
     }
 
     #[test]
