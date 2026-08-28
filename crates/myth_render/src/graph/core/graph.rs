@@ -5662,6 +5662,143 @@ mod tests {
         )
     }
 
+    fn materialize_non_overlapping_texture_roots(
+        device: &wgpu::Device,
+        desc: TextureDesc,
+    ) -> (usize, usize) {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut pool = TransientPool::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+
+        let first = graph.add_pass("First_Texture_Producer", |builder| {
+            let texture = builder.create_texture("First_Texture", desc);
+            (MockExec, texture)
+        });
+        let ordering = graph.add_pass("First_Texture_Consumer", |builder| {
+            builder.read_texture(first);
+            let ordering = builder.create_buffer(
+                "Independent_Texture_Order",
+                BufferDesc::new(4, wgpu::BufferUsages::STORAGE),
+            );
+            (MockExec, ordering)
+        });
+        let second = graph.add_pass("Second_Texture_Producer", |builder| {
+            builder.read_buffer(ordering);
+            let texture = builder.create_texture("Second_Texture", desc);
+            (MockExec, texture)
+        });
+        graph.add_pass("Second_Texture_Consumer", |builder| {
+            builder.read_texture(second);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        graph.compile(&mut pool, device);
+        let first_record = &graph.storage.resources[first.index() as usize];
+        let second_record = &graph.storage.resources[second.index() as usize];
+        assert!(
+            first_record.last_use < second_record.first_use,
+            "the allocator regression fixture requires disjoint compiled lifetimes"
+        );
+        (
+            first_record
+                .physical_index
+                .expect("first live transient texture was not materialized"),
+            second_record
+                .physical_index
+                .expect("second live transient texture was not materialized"),
+        )
+    }
+
+    #[test]
+    fn graph_materialization_isolates_independent_copy_dst_texture_roots() {
+        let Ok(wgpu) = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            4,
+            4,
+            None,
+        )) else {
+            return;
+        };
+        let copy_dst_desc = TextureDesc::new_2d(
+            4,
+            4,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let gpu_only_desc = TextureDesc::new_2d(
+            4,
+            4,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+
+        let (first_upload, second_upload) =
+            materialize_non_overlapping_texture_roots(&wgpu.device, copy_dst_desc);
+        assert_ne!(
+            first_upload, second_upload,
+            "independent prepare-upload destinations must not share one physical texture"
+        );
+
+        let (first_gpu_only, second_gpu_only) =
+            materialize_non_overlapping_texture_roots(&wgpu.device, gpu_only_desc);
+        assert_eq!(
+            first_gpu_only, second_gpu_only,
+            "non-COPY_DST roots must retain opportunistic timeline aliasing"
+        );
+    }
+
+    #[test]
+    fn explicit_copy_dst_ssa_aliases_remain_one_physical_texture() {
+        let Ok(wgpu) = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            4,
+            4,
+            None,
+        )) else {
+            return;
+        };
+        let desc = TextureDesc::new_2d(
+            4,
+            4,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        );
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut pool = TransientPool::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+
+        let root = graph.add_pass("SSA_Texture_Producer", |builder| {
+            let texture = builder.create_texture("SSA_Texture_v0", desc);
+            (MockExec, texture)
+        });
+        let alias = graph.add_pass("SSA_Texture_Mutation", |builder| {
+            let alias = builder.mutate_texture(root, "SSA_Texture_v1");
+            (MockExec, alias)
+        });
+        graph.add_pass("SSA_Texture_Consumer", |builder| {
+            builder.read_texture(alias);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+
+        graph.compile(&mut pool, &wgpu.device);
+        let root_physical = graph.storage.resources[root.index() as usize]
+            .physical_index
+            .expect("live SSA root texture was not materialized");
+        let alias_physical = graph.storage.resources[alias.index() as usize]
+            .physical_index
+            .expect("live SSA alias texture was not materialized");
+        assert_eq!(
+            root_physical, alias_physical,
+            "explicit in-place SSA versions are one intentional alias group"
+        );
+    }
+
     fn empty_persistent_buffer_commit_group(
         attempt: PersistentBufferAttemptIdentity,
     ) -> PersistentBufferCommitGroup {

@@ -550,6 +550,13 @@ impl<'a> RdgQueueWrites<'a> {
     }
 
     /// Stages CPU texels for the current graph attempt.
+    ///
+    /// All such copies are encoded before the graph execution timeline. A
+    /// transient destination may therefore initialize an independent logical
+    /// texture, but callers must not use prepare uploads to represent writes
+    /// to distinct versions of one explicit in-place SSA alias chain: those
+    /// versions intentionally share one physical texture and require
+    /// pass-relative ordering that this raw-destination API cannot express.
     #[inline]
     pub fn write_texture(
         &self,

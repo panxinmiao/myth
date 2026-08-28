@@ -252,6 +252,11 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   the same resource IDs under different slots can no longer reuse the wrong
   physical WGPU bind group. Manual key producers now use the slot-aware
   `push_resource_entry` and `push_buffer_entry` APIs instead of `with_resource`.
+- Prevented independently-lived `COPY_DST` RenderGraph textures from sharing a
+  physical allocation within one frame, so graph-wide prepare uploads cannot
+  overwrite another independent root. These transients remain reusable across
+  frames, while textures without `COPY_DST` retain same-frame lifetime
+  aliasing. Explicit in-place SSA versions remain one intentional alias group.
 
 ### Engineering & DX (Developer Experience)
 

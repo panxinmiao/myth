@@ -83,26 +83,66 @@ impl BufferBucketKey {
     }
 }
 
-/// Returns whether a physical buffer can back another logical allocation in
-/// the current frame.
+/// Shared timeline reuse boundary for resources that can receive graph-wide
+/// prepare uploads before any pass executes.
+#[inline]
+fn timeline_allocation_reuse_limit(first_use: usize, prepare_upload_capable: bool) -> usize {
+    if prepare_upload_capable { 0 } else { first_use }
+}
+
+/// Returns the greatest current-frame occupancy that a physical texture may
+/// have while remaining reusable for this logical allocation.
 ///
-/// `COPY_DST` buffers may be populated through `Queue::write_buffer` during
+/// `COPY_DST` textures may be populated by attempt-owned upload copies during
+/// the graph-wide prepare phase. Those copies are encoded before every pass
+/// executes, so two independently-lived logical textures must not share one
+/// physical destination within the same frame. They may still reuse a pooled
+/// allocation from a previous frame (`active_until == 0`).
+///
+/// The usage flag is deliberately conservative: before materialization it is
+/// the only indication that the public raw-destination upload capability may
+/// target this texture.
+#[inline]
+fn texture_allocation_reuse_limit(first_use: usize, requested_usage: wgpu::TextureUsages) -> usize {
+    timeline_allocation_reuse_limit(
+        first_use,
+        requested_usage.contains(wgpu::TextureUsages::COPY_DST),
+    )
+}
+
+/// Returns the greatest current-frame occupancy that a physical buffer may
+/// have while remaining reusable for this logical allocation.
+///
+/// `COPY_DST` buffers may be populated by attempt-owned upload copies during
 /// the graph-wide prepare phase. Because every live node prepares before any
 /// node executes, aliasing two such logical buffers would let a later prepare
 /// overwrite data needed by an earlier draw. They may still reuse a pooled
 /// allocation from a previous frame (`active_until == 0`), but never another
 /// logical allocation from the current frame.
 #[inline]
+fn buffer_allocation_reuse_limit(first_use: usize, requested_usage: wgpu::BufferUsages) -> usize {
+    timeline_allocation_reuse_limit(
+        first_use,
+        requested_usage.contains(wgpu::BufferUsages::COPY_DST),
+    )
+}
+
+#[cfg(test)]
+fn texture_allocation_is_available(
+    active_until: usize,
+    first_use: usize,
+    requested_usage: wgpu::TextureUsages,
+) -> bool {
+    active_until <= texture_allocation_reuse_limit(first_use, requested_usage)
+}
+
+#[cfg(test)]
 fn buffer_allocation_is_available(
     active_until: usize,
     first_use: usize,
     requested_usage: wgpu::BufferUsages,
 ) -> bool {
-    if requested_usage.contains(wgpu::BufferUsages::COPY_DST) {
-        active_until == 0
-    } else {
-        active_until <= first_use
-    }
+    active_until <= buffer_allocation_reuse_limit(first_use, requested_usage)
 }
 
 // --- Physical Texture ----------------------------------------------------------
@@ -274,7 +314,11 @@ impl TransientPool {
     ///
     /// The `first_use` / `last_use` parameters are timeline indices from the
     /// compiled execution queue, enabling within-frame aliasing: a texture
-    /// whose last use is ≤ another resource's first use can be reused.
+    /// whose last use is strictly before another resource's first use can be
+    /// reused.
+    /// `COPY_DST` textures are the exception because prepare uploads are
+    /// encoded ahead of that execution timeline; they reuse only allocations
+    /// that were idle at the start of the frame.
     ///
     /// # Lookup strategy
     ///
@@ -290,11 +334,14 @@ impl TransientPool {
         last_use: usize,
     ) -> usize {
         let bucket_key = BucketKey::from_desc(desc);
+        // Compute the invariant boundary once so bucket scans retain one
+        // integer comparison per candidate on the allocation hot path.
+        let reuse_limit = texture_allocation_reuse_limit(first_use, desc.usage);
 
         // Search within the bucket for a compatible, idle texture.
         if let Some(bucket) = self.buckets.get(&bucket_key) {
             for &idx in bucket {
-                if self.active_allocations[idx] <= first_use
+                if self.active_allocations[idx] <= reuse_limit
                     && let Some(tex) = &mut self.resources[idx]
                     && tex.desc == *desc
                 {
@@ -377,14 +424,12 @@ impl TransientPool {
         last_use: usize,
     ) -> usize {
         let bucket_key = BufferBucketKey::from_desc(desc);
+        let reuse_limit = buffer_allocation_reuse_limit(first_use, desc.usage);
 
         if let Some(bucket) = self.buffer_buckets.get(&bucket_key) {
             for &idx in bucket {
-                if buffer_allocation_is_available(
-                    self.buffer_active_allocations[idx],
-                    first_use,
-                    desc.usage,
-                ) && let Some(buffer) = &mut self.buffers[idx]
+                if self.buffer_active_allocations[idx] <= reuse_limit
+                    && let Some(buffer) = &mut self.buffers[idx]
                     && buffer.usage.contains(desc.usage)
                 {
                     self.buffer_active_allocations[idx] = last_use + 1;
@@ -554,11 +599,82 @@ impl TransientPool {
 
 #[cfg(test)]
 mod tests {
-    use super::{TransientPool, buffer_allocation_is_available};
+    use super::{TransientPool, buffer_allocation_is_available, texture_allocation_is_available};
     use crate::core::gpu::Tracked;
     use crate::graph::core::{BufferDesc, TextureDesc};
     use crate::settings::{RendererInitConfig, RendererSettings};
     use crate::test_support::SharedTestContext as WgpuContext;
+
+    #[test]
+    fn copy_dst_texture_can_reuse_a_previous_frame_allocation() {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+
+        assert!(texture_allocation_is_available(0, 5, usage));
+    }
+
+    #[test]
+    fn copy_dst_texture_cannot_alias_within_a_frame() {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+
+        assert!(!texture_allocation_is_available(2, 2, usage));
+        assert!(!texture_allocation_is_available(2, 8, usage));
+    }
+
+    #[test]
+    fn gpu_only_texture_keeps_timeline_aliasing() {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
+
+        assert!(texture_allocation_is_available(2, 2, usage));
+        assert!(!texture_allocation_is_available(3, 2, usage));
+    }
+
+    #[test]
+    fn texture_pool_isolates_copy_dst_within_frame_and_reuses_it_next_frame() {
+        let Ok(context) = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            4,
+            4,
+            None,
+        )) else {
+            return;
+        };
+        let copy_dst_desc = TextureDesc::new_2d(
+            4,
+            4,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let gpu_only_desc = TextureDesc::new_2d(
+            4,
+            4,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let mut pool = TransientPool::new();
+
+        pool.begin_frame();
+        let first_upload = pool.acquire(&context.device, &copy_dst_desc, 0, 0);
+        let second_upload = pool.acquire(&context.device, &copy_dst_desc, 1, 1);
+        assert_ne!(
+            first_upload, second_upload,
+            "prepare-upload destinations must not timeline-alias within a frame"
+        );
+
+        let first_gpu_only = pool.acquire(&context.device, &gpu_only_desc, 0, 0);
+        let second_gpu_only = pool.acquire(&context.device, &gpu_only_desc, 1, 1);
+        assert_eq!(
+            first_gpu_only, second_gpu_only,
+            "GPU-only textures should retain timeline aliasing"
+        );
+
+        pool.begin_frame();
+        let retained_upload = pool.acquire(&context.device, &copy_dst_desc, 0, 0);
+        assert!(
+            retained_upload == first_upload || retained_upload == second_upload,
+            "COPY_DST textures should still reuse retained cross-frame allocations"
+        );
+    }
 
     #[test]
     fn copy_dst_buffer_can_reuse_a_previous_frame_allocation() {
