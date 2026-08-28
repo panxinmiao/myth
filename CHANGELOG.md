@@ -85,6 +85,10 @@ their readers support only the current schemas. MGS 1.0 has not been released.
 
 ### Breaking Changes / Upgrade Notes
 
+- Corrected `CustomPassHook<'frame>` to the one-shot `FnOnce` contract already
+  used by `FrameComposer::add_custom_pass`, and tied its graph argument to the
+  frame lifetime. Code that directly stored this public alias must now consume
+  it when invoking the hook; `add_custom_pass` call sites are unchanged.
 - Normalized the Scene API around mutation-aware read and edit boundaries.
   Read accessors such as `get_node`, `get_name`, `get_mesh`, `get_camera`, and
   `get_light` are now `node`, `name`, `mesh`, `camera`, and `light`;

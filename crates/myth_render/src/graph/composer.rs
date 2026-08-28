@@ -80,15 +80,16 @@ use crate::graph::core::scene_submission::{
     SceneSubmissionKey, SceneSubmissionPlanId, SceneSubmissionResolver,
 };
 use crate::graph::core::{
-    BufferDesc, BufferNodeId, ExecuteContext, FrameArena, GlobalStateMaterializationFailure,
-    GlobalStateSources, GraphBlackboard, HistoryRegistry, HookStage, PersistentBufferRegistry,
-    PersistentBufferResolver, PrepareContext, RdgCommandEncodingFailure, RdgComposerAttemptGuard,
-    RdgDiagnosticsRecorder, RdgFramePhase, RdgGpuDrivenFailure, RdgGpuDrivenPolicySnapshot,
-    RdgPostSubmitPublicationFailure, RdgQueueWrites, RdgRenderTargetKind,
-    RdgRenderWorldRebuildReason, RdgResourceMaterializationFailure, RdgSceneSubmissionBackend,
-    RdgSceneSubmissionFamily, RdgSceneSubmissionSelectionReason, RenderGraph,
-    SceneBufferMaterializationFailure, SceneBufferSources, SceneDrawPrepareContext, TextureDesc,
-    TextureNodeId, TransientPool, ViewResolver,
+    BufferDesc, BufferNodeId, CustomPassHook, ExecuteContext, FrameArena,
+    GlobalStateMaterializationFailure, GlobalStateSources, GraphBlackboard, HistoryRegistry,
+    HookStage, PersistentBufferRegistry, PersistentBufferResolver, PrepareContext,
+    RdgCommandEncodingFailure, RdgComposerAttemptGuard, RdgDiagnosticsRecorder, RdgFramePhase,
+    RdgGpuDrivenFailure, RdgGpuDrivenPolicySnapshot, RdgPostSubmitPublicationFailure,
+    RdgQueueWrites, RdgRenderTargetKind, RdgRenderWorldRebuildReason,
+    RdgResourceMaterializationFailure, RdgSceneSubmissionBackend, RdgSceneSubmissionFamily,
+    RdgSceneSubmissionSelectionReason, RenderGraph, SceneBufferMaterializationFailure,
+    SceneBufferSources, SceneDrawPrepareContext, TextureDesc, TextureNodeId, TransientPool,
+    ViewResolver,
 };
 use crate::graph::extracted::SceneFeatures;
 use crate::graph::frame::{RenderLists, ShadowLightInstance};
@@ -424,13 +425,7 @@ pub struct FrameComposer<'a> {
     gpu_local_light_hook: Option<
         Box<dyn for<'g> FnMut(&mut GraphBuilderContext<'a, 'g>) -> Option<GpuLightBuffers> + 'a>,
     >,
-    #[allow(clippy::type_complexity)]
-    hooks: smallvec::SmallVec<
-        [(
-            HookStage,
-            Option<Box<dyn FnOnce(&mut RenderGraph<'a>, GraphBlackboard) -> GraphBlackboard + 'a>>,
-        ); 4],
-    >,
+    hooks: smallvec::SmallVec<[(HookStage, Option<CustomPassHook<'a>>); 4]>,
     #[cfg(test)]
     forced_surface_acquisition_failure: Option<RdgSurfaceAcquireFailure>,
     // Declared last so hook captures and every other Composer field are

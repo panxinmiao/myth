@@ -99,15 +99,17 @@ pub enum HookStage {
     AfterPostProcess,
 }
 
-/// A builder-time callback that injects passes into the render graph.
+/// A one-shot, builder-time callback that injects passes into one frame's
+/// render graph.
 ///
 /// The closure **consumes** the current [`GraphBlackboard`] and **returns**
 /// a potentially updated copy.  This pure-functional signature ensures that
 /// the caller cannot silently forget to propagate modified resource slots
 /// — the Rust type system makes omission a compile-time error.
-/// Hooks participate only in graph construction; compilation remains owned by
-/// `FrameComposer` so later hooks and renderer passes cannot be excluded from
-/// the topology.
+/// The hook is consumed when its selected stage is built, so it may move
+/// frame-scoped state into graph nodes. Hooks participate only in graph
+/// construction; compilation remains owned by `FrameComposer` so later hooks
+/// and renderer passes cannot be excluded from the topology.
 ///
 /// # Example
 ///
@@ -124,6 +126,30 @@ pub enum HookStage {
 ///     })
 ///     .render();
 /// ```
-pub type CustomPassHook<'a> = Box<
-    dyn for<'g> FnMut(&mut super::graph::RenderGraph<'g>, GraphBlackboard) -> GraphBlackboard + 'a,
+pub type CustomPassHook<'frame> = Box<
+    dyn FnOnce(&mut super::graph::RenderGraph<'frame>, GraphBlackboard) -> GraphBlackboard + 'frame,
 >;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_pass_hook_accepts_one_shot_frame_capture() {
+        fn build_hook(state: &mut Vec<String>) -> CustomPassHook<'_> {
+            let captured = String::from("consumed once");
+            // Moving `captured` into the vector makes this closure
+            // `FnOnce`-only, while `state` proves the alias accepts the same
+            // non-static frame lifetime as the graph.
+            Box::new(move |_graph, blackboard| {
+                state.push(captured);
+                blackboard
+            })
+        }
+
+        let mut state = Vec::new();
+        let hook = build_hook(&mut state);
+        drop(hook);
+        assert!(state.is_empty());
+    }
+}
