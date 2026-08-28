@@ -1514,7 +1514,9 @@ mod tests {
                 .collect();
             assert_eq!(live, expected_live, "{name} root live chain");
 
-            graph.commit_submitted_histories(&mut histories);
+            graph
+                .commit_histories_for_test(&mut histories)
+                .expect("SSR test history publication must succeed");
             let followup = histories.plan_set(
                 snapshot.history.commit.set_id,
                 snapshot.history.next.map(|texture| texture.desc),

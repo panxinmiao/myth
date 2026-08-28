@@ -1,4 +1,3 @@
-#[cfg(feature = "3dgs")]
 use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -379,7 +378,9 @@ impl PersistentBufferCommitGroup {
         encoded_coverage: u8,
         requires_full_initialization: bool,
     ) -> Result<(), PersistentBufferCommitFailure> {
-        debug_assert!(matches!(encoded_coverage, 1 | 2));
+        if !matches!(encoded_coverage, 1 | 2) {
+            return Err(PersistentBufferCommitFailure::InvalidEncodedCoverage);
+        }
         if requires_full_initialization
             && encoded_coverage != PersistentBufferWriteCoverage::Full as u8
         {
@@ -568,8 +569,71 @@ impl<'a> PersistentBufferCommitTracker<'a> {
 /// it, preventing a second acknowledgement from the same queue submission.
 #[derive(Debug)]
 pub(crate) struct SubmittedGraphReceipt {
+    graph_attempt: GraphAttemptId,
     persistent_buffer_attempt: Option<PersistentBufferAttemptIdentity>,
 }
+
+/// Submission/publication phase for one graph attempt.
+///
+/// `Attempted` is terminal even when preflight rejects the owned command
+/// buffer: the commands cannot be reconstructed for a retry. `Submitted` is
+/// the irreversible Queue boundary, while `PublicationConsumed` prevents any
+/// graph-owned state or live-pass hook from being replayed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum GraphSubmissionPhase {
+    #[default]
+    Ready,
+    Attempted,
+    Submitted,
+    PublicationConsumed,
+}
+
+/// A panic deferred until every submitted graph publication and live
+/// `after_submit` hook has had one opportunity to complete.
+pub(crate) struct DeferredAfterSubmitPanic {
+    pub(crate) payload: Box<dyn Any + Send>,
+    pub(crate) panic_count: usize,
+    pub(crate) first_pass_name: &'static str,
+}
+
+/// Failure to publish a legacy graph-owned mipmap batch after submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MipmapPublicationFailure {
+    UnknownBatch,
+    AlreadyConsumed,
+    NotEncoded,
+}
+
+/// Failure to publish the frame's atomic history transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryPublicationFailure {
+    InvalidWriterBacking,
+    RegistryStateDrift,
+}
+
+/// Failure to publish the frame's atomic ordinary-cache transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachePublicationFailure {
+    NotFinalizedBeforeSubmit,
+    InvalidWriterBacking,
+    RegistryStateDrift,
+}
+
+/// Aggregate result of consuming one exact graph-submission receipt and
+/// attempting every graph-owned publication and live-pass hook.
+pub(crate) struct SubmittedGraphPublications {
+    pub(crate) persistent_buffers: Result<(), PersistentBufferCommitFailure>,
+    pub(crate) mipmap_batch: Option<Result<(), MipmapPublicationFailure>>,
+    pub(crate) histories: Result<(), HistoryPublicationFailure>,
+    pub(crate) cache_publications:
+        Result<SmallVec<[CachePublicationReceipt; 4]>, CachePublicationFailure>,
+    pub(crate) after_submit_panic: Option<DeferredAfterSubmitPanic>,
+}
+
+/// The supplied receipt is stale, foreign, already consumed, or does not
+/// describe the persistent-buffer transaction submitted by this graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvalidSubmittedGraphReceipt;
 
 /// Failure to establish an exact physical persistent-buffer set for the
 /// DPE-live graph. Every variant terminates the attempt before Pass prepare.
@@ -929,7 +993,7 @@ pub struct GraphStorage {
     /// Passing a command buffer to submission consumes it even when preflight
     /// rejects the attempt, so no second submission can reconstruct the same
     /// graph commands or transactional uploads.
-    command_submission_attempted: bool,
+    submission_phase: GraphSubmissionPhase,
     /// Pass-local uploads that become Queue-visible only with this graph's
     /// successful command-buffer submission.
     pub(crate) queue_write_batch: RdgQueueWriteBatch,
@@ -1058,7 +1122,7 @@ impl GraphStorage {
             persistent_buffer_lookup: FxHashMap::default(),
             persistent_buffer_materializations: FxHashMap::default(),
             persistent_buffer_commit_groups: Vec::new(),
-            command_submission_attempted: false,
+            submission_phase: GraphSubmissionPhase::Ready,
             queue_write_batch: RdgQueueWriteBatch::new(),
             asset_texture_imports: AssetTextureImportStore::new(),
             asset_texture_plans: AssetTextureBatch::new(),
@@ -1539,7 +1603,7 @@ impl GraphStorage {
         self.persistent_texture_lookup.clear();
         self.persistent_buffer_lookup.clear();
         self.persistent_buffer_materializations.clear();
-        self.command_submission_attempted = false;
+        self.submission_phase = GraphSubmissionPhase::Ready;
         self.history_commit_requests.clear();
         self.cache_commit_requests.clear();
         self.persistent_cache_finalization = None;
@@ -1876,15 +1940,22 @@ impl GraphStorage {
         Some(batch)
     }
 
-    fn commit_submitted_mipmap_batch(&mut self, batch: MipmapBatchId) -> bool {
-        let attempt = self.mipmap_batches[batch.index()]
+    fn commit_submitted_mipmap_batch(
+        &mut self,
+        batch: MipmapBatchId,
+    ) -> Result<(), MipmapPublicationFailure> {
+        let slot = self
+            .mipmap_batches
+            .get_mut(batch.index())
+            .ok_or(MipmapPublicationFailure::UnknownBatch)?;
+        let attempt = slot
             .take()
-            .expect("mipmap request batch already released");
+            .ok_or(MipmapPublicationFailure::AlreadyConsumed)?;
         if !attempt.was_encoded() {
-            return false;
+            return Err(MipmapPublicationFailure::NotEncoded);
         }
         attempt.publish_submitted();
-        true
+        Ok(())
     }
 
     #[cfg(feature = "3dgs")]
@@ -2859,7 +2930,10 @@ impl<'a> RenderGraph<'a> {
 
     /// Publishes generation tokens only after the batch was encoded by a live
     /// node and the containing command buffer was submitted.
-    pub(crate) fn commit_submitted_mipmap_batch(&mut self, batch: MipmapBatchId) -> bool {
+    fn commit_mipmap_batch_after_submit(
+        &mut self,
+        batch: MipmapBatchId,
+    ) -> Result<(), MipmapPublicationFailure> {
         self.storage.commit_submitted_mipmap_batch(batch)
     }
 
@@ -3227,7 +3301,7 @@ impl<'a> RenderGraph<'a> {
 
     /// Publish exact mip generations encoded by live logical asset producers.
     /// Call only after submitting the containing command buffer.
-    pub(crate) fn commit_submitted_asset_texture_mipmaps(&mut self) -> usize {
+    fn commit_asset_texture_mipmaps_after_submit(&mut self) -> usize {
         self.storage
             .asset_texture_imports
             .commit_submitted_mipmaps()
@@ -3435,13 +3509,15 @@ impl<'a> RenderGraph<'a> {
             if encoded_coverage == 0 {
                 return Err(PersistentBufferCommitFailure::LiveGroupNotEncoded);
             }
-            let requires_full_initialization = group.members.iter().any(|(commit, _)| {
-                self.storage
+            let mut requires_full_initialization = false;
+            for (commit, _) in &group.members {
+                let materialization = self
+                    .storage
                     .persistent_buffer_materializations
                     .get(&commit.buffer_id)
-                    .expect("live persistent Buffer commit member was not materialized")
-                    .requires_full_initialization
-            });
+                    .ok_or(PersistentBufferCommitFailure::MissingGraphMaterialization)?;
+                requires_full_initialization |= materialization.requires_full_initialization;
+            }
             PersistentBufferCommitGroup::preflight_write_coverage(
                 encoded_coverage,
                 requires_full_initialization,
@@ -3456,6 +3532,7 @@ impl<'a> RenderGraph<'a> {
     }
 
     #[inline]
+    #[cfg(test)]
     pub(crate) fn has_persistent_buffer_commit_groups(&self) -> bool {
         !self.storage.persistent_buffer_commit_groups.is_empty()
     }
@@ -3482,13 +3559,13 @@ impl<'a> RenderGraph<'a> {
         queue: &wgpu::Queue,
         command_buffer: wgpu::CommandBuffer,
     ) -> Result<SubmittedGraphReceipt, PersistentBufferCommitFailure> {
-        if self.storage.command_submission_attempted {
+        if self.storage.submission_phase != GraphSubmissionPhase::Ready {
             return Err(PersistentBufferCommitFailure::InvalidSubmissionReceipt);
         }
         // The command buffer is owned by this call and will be dropped on any
         // rejection or unwind. Mark the graph terminal before every fallible
         // check so a retry cannot silently omit commands from that buffer.
-        self.storage.command_submission_attempted = true;
+        self.storage.submission_phase = GraphSubmissionPhase::Attempted;
         assert!(
             self.storage.compile_phase.topology_compiled(),
             "a RenderGraph cannot submit before topology compilation"
@@ -3509,17 +3586,19 @@ impl<'a> RenderGraph<'a> {
             }
         }
         self.storage.queue_write_batch.prepare_submission();
-        queue.submit(std::iter::once(command_buffer));
-        // Queue acceptance transfers staging ownership to wgpu. Release our
-        // attempt-local handles before any post-submit publication can fail.
-        self.storage.queue_write_batch.mark_submitted();
-        // Pass-local CPU mirrors must advance at the same boundary as their
-        // accepted uploads. Keep this before the caller's diagnostics, cache
-        // publication, or other fallible post-submit bookkeeping.
-        self.run_after_submit_hooks();
-        Ok(SubmittedGraphReceipt {
+        // Build the one-shot authority only after every pre-submit check has
+        // succeeded. It remains local until Queue acceptance and therefore
+        // cannot authorize publication if `submit` unwinds.
+        let receipt = SubmittedGraphReceipt {
+            graph_attempt: self.storage.resource_attempt(),
             persistent_buffer_attempt: self.storage.persistent_buffer_attempt_identity(),
-        })
+        };
+        queue.submit(std::iter::once(command_buffer));
+        self.storage.submission_phase = GraphSubmissionPhase::Submitted;
+        // Queue acceptance transfers staging ownership to wgpu. Release our
+        // attempt-local handles before returning publication authority.
+        self.storage.queue_write_batch.mark_submitted();
+        Ok(receipt)
     }
 
     /// Finalize ordinary-cache rollback eligibility after DPE and before any
@@ -3907,6 +3986,13 @@ impl<'a> RenderGraph<'a> {
             !required_writes.is_empty(),
             "history commit requires writers"
         );
+        assert!(
+            required_writes
+                .iter()
+                .enumerate()
+                .all(|(index, id)| !required_writes[..index].contains(id)),
+            "history commit writer set contains duplicates"
+        );
         for &id in required_writes {
             let resource_index = self
                 .storage
@@ -3918,11 +4004,34 @@ impl<'a> RenderGraph<'a> {
                 "history commit output must be a persistent texture"
             );
         }
+        let required_writes: SmallVec<[ErasedResourceNodeId; 4]> =
+            required_writes.iter().map(|id| id.erase()).collect();
+        if let Some(existing) = self
+            .storage
+            .history_commit_requests
+            .iter()
+            .find(|request| request.token.set_id == token.set_id)
+        {
+            assert_eq!(
+                existing.token, token,
+                "history set registered with conflicting commit tokens"
+            );
+            let same_set = existing.required_writes.len() == required_writes.len()
+                && existing
+                    .required_writes
+                    .iter()
+                    .all(|id| required_writes.contains(id));
+            assert!(
+                same_set,
+                "history commit token registered with conflicting writer sets"
+            );
+            return;
+        }
         self.storage
             .history_commit_requests
             .push(HistoryCommitRequest {
                 token,
-                required_writes: required_writes.iter().map(|id| id.erase()).collect(),
+                required_writes,
             });
     }
 
@@ -4252,39 +4361,84 @@ impl<'a> RenderGraph<'a> {
         self.allocate_physical_resources(pool, device);
     }
 
-    /// Publish history banks after the frame's command buffer was submitted.
-    /// Only the renderer's submission path may authorize this publication.
-    pub(crate) fn commit_submitted_histories(&self, registry: &mut HistoryRegistry) {
-        for request in &self.storage.history_commit_requests {
-            let live_writers = request
-                .required_writes
-                .iter()
-                .filter(|id| {
-                    self.storage.resources[id.index() as usize]
-                        .producer
-                        .is_some_and(|producer| self.storage.passes[producer].reference_count > 0)
-                })
-                .count();
+    #[inline]
+    fn persistent_texture_live_writer_count(
+        &self,
+        required_writes: &[ErasedResourceNodeId],
+    ) -> usize {
+        required_writes
+            .iter()
+            .filter(|id| {
+                self.storage.resources[id.index() as usize]
+                    .producer
+                    .is_some_and(|producer| self.storage.passes[producer].reference_count > 0)
+            })
+            .count()
+    }
 
-            if live_writers == request.required_writes.len() {
-                let written_textures: SmallVec<[PersistentTextureId; 4]> = request
-                    .required_writes
-                    .iter()
-                    .map(|id| {
-                        self.storage.resources[id.index() as usize]
-                            .persistent_texture_id()
-                            .expect("validated history writer lost persistent backing")
-                    })
-                    .collect();
-                let committed = registry.commit(request.token, &written_textures);
-                debug_assert!(committed, "stale history commit token");
-            } else {
-                debug_assert_eq!(
-                    live_writers, 0,
-                    "history set was only partially written by live passes"
-                );
+    fn persistent_texture_backings(
+        &self,
+        required_writes: &[ErasedResourceNodeId],
+    ) -> Option<SmallVec<[PersistentTextureId; 4]>> {
+        required_writes
+            .iter()
+            .map(|id| {
+                self.storage
+                    .resources
+                    .get(id.index() as usize)?
+                    .persistent_texture_id()
+            })
+            .collect()
+    }
+
+    /// Publish history banks after the frame's command buffer was submitted.
+    ///
+    /// Every fully-live group is preflighted before the first mutation. A
+    /// partially-live group follows the public atomic-registration contract
+    /// and is skipped; stale registry state fails the whole history class
+    /// without suppressing independent cache, mipmap, or hook completion.
+    fn commit_histories_after_submit(
+        &self,
+        registry: &mut HistoryRegistry,
+    ) -> Result<(), HistoryPublicationFailure> {
+        for request in &self.storage.history_commit_requests {
+            if self.persistent_texture_live_writer_count(&request.required_writes)
+                != request.required_writes.len()
+            {
+                continue;
+            }
+            let written_textures = self
+                .persistent_texture_backings(&request.required_writes)
+                .ok_or(HistoryPublicationFailure::InvalidWriterBacking)?;
+            if !registry.preflight_history_commit(request.token, &written_textures) {
+                return Err(HistoryPublicationFailure::RegistryStateDrift);
             }
         }
+
+        for request in &self.storage.history_commit_requests {
+            if self.persistent_texture_live_writer_count(&request.required_writes)
+                != request.required_writes.len()
+            {
+                continue;
+            }
+            let written_textures = self
+                .persistent_texture_backings(&request.required_writes)
+                .ok_or(HistoryPublicationFailure::InvalidWriterBacking)?;
+            if !registry.commit(request.token, &written_textures) {
+                return Err(HistoryPublicationFailure::RegistryStateDrift);
+            }
+        }
+        Ok(())
+    }
+
+    /// Test-only observation seam for topology/history unit tests that do not
+    /// own a GPU submission. Production publication is aggregate-only.
+    #[cfg(test)]
+    pub(crate) fn commit_histories_for_test(
+        &self,
+        registry: &mut HistoryRegistry,
+    ) -> Result<(), HistoryPublicationFailure> {
+        self.commit_histories_after_submit(registry)
     }
 
     /// Publish exact persistent-buffer revisions after queue submission.
@@ -4294,23 +4448,52 @@ impl<'a> RenderGraph<'a> {
     /// the post-DPE materialization barrier. Registry preflight keeps each
     /// live group atomic even if a token was retired or superseded between
     /// graph construction and publication.
+    #[cfg(test)]
     #[expect(
         clippy::needless_pass_by_value,
-        reason = "consuming one-shot submission authority prevents accidental reuse"
+        reason = "test-only compatibility helper consumes one-shot authority"
     )]
+    /// Test-only narrow entry point retained for persistent-buffer transaction
+    /// unit tests. Production code must consume receipts through
+    /// [`Self::publish_submitted_graph`].
     pub(crate) fn commit_submitted_persistent_buffers(
-        &self,
+        &mut self,
         registry: &mut PersistentBufferRegistry,
         receipt: SubmittedGraphReceipt,
     ) -> Result<(), PersistentBufferCommitFailure> {
-        if receipt.persistent_buffer_attempt != self.storage.persistent_buffer_attempt_identity()
-            || (!self.storage.persistent_buffer_commit_groups.is_empty()
-                && !self.storage.persistent_buffer_commit_groups[0]
-                    .submission_issued
-                    .load(AtomicOrdering::Acquire))
+        self.consume_submitted_receipt(&receipt)
+            .map_err(|_| PersistentBufferCommitFailure::InvalidSubmissionReceipt)?;
+        self.commit_persistent_buffers_after_submit(registry)
+    }
+
+    fn consume_submitted_receipt(
+        &mut self,
+        receipt: &SubmittedGraphReceipt,
+    ) -> Result<(), InvalidSubmittedGraphReceipt> {
+        let persistent_submission_matches = self
+            .storage
+            .persistent_buffer_commit_groups
+            .first()
+            .is_none_or(|group| group.submission_issued.load(AtomicOrdering::Acquire));
+        if self.storage.submission_phase != GraphSubmissionPhase::Submitted
+            || receipt.graph_attempt != self.storage.resource_attempt()
+            || receipt.persistent_buffer_attempt
+                != self.storage.persistent_buffer_attempt_identity()
+            || !persistent_submission_matches
         {
-            return Err(PersistentBufferCommitFailure::InvalidSubmissionReceipt);
+            return Err(InvalidSubmittedGraphReceipt);
         }
+        // Consume authority before the first publication side effect. A panic
+        // or registry error cannot make an already-attempted publication safe
+        // to replay.
+        self.storage.submission_phase = GraphSubmissionPhase::PublicationConsumed;
+        Ok(())
+    }
+
+    fn commit_persistent_buffers_after_submit(
+        &self,
+        registry: &mut PersistentBufferRegistry,
+    ) -> Result<(), PersistentBufferCommitFailure> {
         if self.storage.persistent_buffer_commit_groups.is_empty() {
             return Ok(());
         }
@@ -4325,86 +4508,124 @@ impl<'a> RenderGraph<'a> {
             if live_writers == 0 {
                 continue;
             }
-            registry.preflight_commit_batch(group.members.iter().map(|&(commit, _)| {
+            for &(commit, _) in &group.members {
                 let physical = self
                     .storage
                     .persistent_buffer_materializations
                     .get(&commit.buffer_id)
-                    .expect("submitted persistent Buffer writer was not materialized");
-                PersistentBufferCommitRequest::new(commit, physical.token)
-            }))?;
+                    .ok_or(PersistentBufferCommitFailure::MissingGraphMaterialization)?;
+                registry
+                    .preflight_commit(PersistentBufferCommitRequest::new(commit, physical.token))?;
+            }
         }
 
         for group in &self.storage.persistent_buffer_commit_groups {
             if self.persistent_buffer_live_writer_count(group) == 0 {
                 continue;
             }
-            registry.publish_preflighted_batch(group.members.iter().map(|&(commit, _)| {
+            for &(commit, _) in &group.members {
                 let physical = *self
                     .storage
                     .persistent_buffer_materializations
                     .get(&commit.buffer_id)
-                    .expect("submitted persistent Buffer writer was not materialized");
-                PersistentBufferCommitRequest::new(commit, physical.token)
-            }));
+                    .ok_or(PersistentBufferCommitFailure::MissingGraphMaterialization)?;
+                registry.publish_preflighted(PersistentBufferCommitRequest::new(
+                    commit,
+                    physical.token,
+                ))?;
+            }
         }
         Ok(())
     }
 
-    /// Publish every eligible persistent resource after command submission.
+    /// Publish every eligible ordinary cache after command submission.
     ///
-    /// History behavior is intentionally delegated to the existing API. Cache
-    /// requests return typed receipts instead of storing callbacks or feature
+    /// Requests return typed receipts instead of storing callbacks or feature
     /// pointers in graph storage; callers may use those receipts to update
     /// feature-local bookkeeping after submission.
-    pub(crate) fn commit_submitted_persistent_resources(
+    fn commit_caches_after_submit(
         &mut self,
         registry: &mut HistoryRegistry,
-    ) -> SmallVec<[CachePublicationReceipt; 4]> {
+    ) -> Result<SmallVec<[CachePublicationReceipt; 4]>, CachePublicationFailure> {
+        if self.storage.cache_commit_requests.is_empty() {
+            return Ok(SmallVec::new());
+        }
         if self.storage.persistent_cache_finalization.is_none() {
-            let any_cache_member_touched =
-                self.finalize_persistent_cache_attempts_after_dpe(registry);
-            assert!(
-                !any_cache_member_touched,
-                "live persistent cache members must be finalized before post-submit publication"
-            );
+            return Err(CachePublicationFailure::NotFinalizedBeforeSubmit);
         }
 
-        self.commit_submitted_histories(registry);
+        for request in &self.storage.cache_commit_requests {
+            if self.persistent_texture_live_writer_count(&request.required_writes)
+                != request.required_writes.len()
+            {
+                continue;
+            }
+            let written_textures = self
+                .persistent_texture_backings(&request.required_writes)
+                .ok_or(CachePublicationFailure::InvalidWriterBacking)?;
+            if !registry.preflight_cache_commit(request.token, &written_textures) {
+                return Err(CachePublicationFailure::RegistryStateDrift);
+            }
+        }
 
         let mut receipts = SmallVec::new();
         for request in &self.storage.cache_commit_requests {
-            let live_writers = request
-                .required_writes
-                .iter()
-                .filter(|id| {
-                    self.storage.resources[id.index() as usize]
-                        .producer
-                        .is_some_and(|producer| self.storage.passes[producer].reference_count > 0)
-                })
-                .count();
-            if live_writers != request.required_writes.len() {
+            if self.persistent_texture_live_writer_count(&request.required_writes)
+                != request.required_writes.len()
+            {
                 // DPE-time finalization already resolved rollback before any
                 // persistent materialization. Submission only publishes a
                 // complete live writer group; every other shape stays invalid.
                 continue;
             }
 
-            let written_textures: SmallVec<[PersistentTextureId; 4]> = request
-                .required_writes
-                .iter()
-                .map(|id| {
-                    self.storage.resources[id.index() as usize]
-                        .persistent_texture_id()
-                        .expect("validated cache writer lost persistent backing")
-                })
-                .collect();
+            let written_textures = self
+                .persistent_texture_backings(&request.required_writes)
+                .ok_or(CachePublicationFailure::InvalidWriterBacking)?;
             let receipt = registry
                 .commit_cache(request.token, &written_textures)
-                .expect("live persistent cache commit token or writer group is invalid");
+                .ok_or(CachePublicationFailure::RegistryStateDrift)?;
             receipts.push(receipt);
         }
-        receipts
+        Ok(receipts)
+    }
+
+    /// Consume this exact graph's one-shot Queue-submission authority and
+    /// complete every graph-owned publication in deterministic order.
+    ///
+    /// Persistent-buffer registry drift is reported but does not suppress
+    /// independent mipmap, history, cache, or live-pass completion. Hooks run
+    /// last inside the aggregate so a user panic cannot strand graph-owned
+    /// state; the first unwind payload is returned to the Composer for deferred
+    /// propagation after present and outer bookkeeping.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "consuming one-shot submission authority prevents accidental reuse"
+    )]
+    pub(crate) fn publish_submitted_graph(
+        &mut self,
+        receipt: SubmittedGraphReceipt,
+        persistent_buffer_registry: &mut PersistentBufferRegistry,
+        history_registry: &mut HistoryRegistry,
+        mipmap_batch: Option<MipmapBatchId>,
+    ) -> Result<SubmittedGraphPublications, InvalidSubmittedGraphReceipt> {
+        self.consume_submitted_receipt(&receipt)?;
+
+        self.commit_asset_texture_mipmaps_after_submit();
+        let persistent_buffers =
+            self.commit_persistent_buffers_after_submit(persistent_buffer_registry);
+        let mipmap_batch = mipmap_batch.map(|batch| self.commit_mipmap_batch_after_submit(batch));
+        let histories = self.commit_histories_after_submit(history_registry);
+        let cache_publications = self.commit_caches_after_submit(history_registry);
+        let after_submit_panic = self.run_after_submit_hooks();
+
+        Ok(SubmittedGraphPublications {
+            persistent_buffers,
+            mipmap_batch,
+            histories,
+            cache_publications,
+            after_submit_panic,
+        })
     }
 
     /// Compile-time **edge contraction** for pure-forwarding (blit / present)
@@ -5328,17 +5549,65 @@ impl<'a> RenderGraph<'a> {
         self.storage.dump_mermaid()
     }
 
-    /// Notify every DPE-live pass after the frame has crossed the queue-submit
-    /// boundary.
+    /// Notify every DPE-live pass after all graph-owned submitted state has
+    /// been published.
     ///
-    /// `submit_command_buffer` calls this exactly once, immediately after the
-    /// Queue accepts the graph. Keeping the traversal on `RenderGraph`
-    /// centralizes access to the arena-backed pass nodes.
-    fn run_after_submit_hooks(&mut self) {
-        for &pass_idx in &self.storage.execution_queue {
-            // SAFETY: The graph still owns the live FrameArena and this loop
-            // visits each DPE-live pass sequentially after submission.
-            unsafe { self.storage.passes[pass_idx].get_pass_mut() }.after_submit();
+    /// On unwind-capable builds, the traversal enters one unwind boundary at a
+    /// time. If a public pass hook panics, its index was already advanced, so
+    /// the traversal re-enters after that pass and gives every remaining live
+    /// hook exactly one opportunity to complete. The first payload is retained
+    /// for the caller to resume only after its outer post-submit work is
+    /// finished. Panic-abort builds invoke hooks directly.
+    fn run_after_submit_hooks(&mut self) -> Option<DeferredAfterSubmitPanic> {
+        #[cfg(panic = "abort")]
+        {
+            for &pass_idx in &self.storage.execution_queue {
+                // SAFETY: The graph still owns the live FrameArena and visits
+                // each DPE-live pass sequentially after submission.
+                unsafe { self.storage.passes[pass_idx].get_pass_mut() }.after_submit();
+            }
+            return None;
+        }
+
+        #[cfg(panic = "unwind")]
+        {
+            let mut next_hook = 0;
+            let mut current_pass_name = "<unknown>";
+            let mut first_panic = None;
+            let mut panic_count = 0usize;
+
+            while next_hook < self.storage.execution_queue.len() {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    while next_hook < self.storage.execution_queue.len() {
+                        let pass_idx = self.storage.execution_queue[next_hook];
+                        // Advance before invoking public code so an unwind cannot
+                        // replay a partially-mutated hook.
+                        next_hook += 1;
+                        current_pass_name = self.storage.passes[pass_idx].name;
+                        // SAFETY: The graph still owns the live FrameArena and
+                        // visits each DPE-live pass sequentially after submission.
+                        unsafe { self.storage.passes[pass_idx].get_pass_mut() }.after_submit();
+                    }
+                }));
+                let Err(payload) = result else {
+                    break;
+                };
+                panic_count += 1;
+                if first_panic.is_none() {
+                    first_panic = Some((payload, current_pass_name));
+                } else {
+                    // A user panic payload may itself panic from Drop. Forgetting
+                    // secondary payloads keeps complete-forward traversal intact;
+                    // the first payload remains the authoritative unwind.
+                    std::mem::forget(payload);
+                }
+            }
+
+            first_panic.map(|(payload, first_pass_name)| DeferredAfterSubmitPanic {
+                payload,
+                panic_count,
+                first_pass_name,
+            })
         }
     }
 
@@ -7386,7 +7655,7 @@ mod tests {
         assert_eq!(resolver.mipmap_requests(bad_import).count(), 0);
 
         resolver.mark_mipmaps_encoded(good_import);
-        assert_eq!(graph.commit_submitted_asset_texture_mipmaps(), 1);
+        assert_eq!(graph.commit_asset_texture_mipmaps_after_submit(), 1);
         assert!(resource_manager.asset_snapshot_mipmaps_submitted(good_snapshot));
         assert!(!resource_manager.asset_snapshot_mipmaps_submitted(bad_snapshot));
     }
@@ -7551,6 +7820,19 @@ mod tests {
         RenderGraph::new(storage, arena)
     }
 
+    fn submit_empty_test_graph(
+        graph: &mut RenderGraph<'_>,
+        gpu: &crate::core::WgpuContext,
+        label: &'static str,
+    ) -> SubmittedGraphReceipt {
+        let encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        graph
+            .submit_command_buffer(&gpu.queue, encoder.finish())
+            .expect("test graph submission must succeed")
+    }
+
     #[test]
     fn mipmap_batch_publication_is_gated_by_encoding_and_always_releases() {
         for encoded in [false, true] {
@@ -7562,9 +7844,31 @@ mod tests {
             }
             storage.mipmap_batches.push(Some(attempt));
 
-            assert_eq!(storage.commit_submitted_mipmap_batch(batch), encoded);
+            let expected = if encoded {
+                Ok(())
+            } else {
+                Err(MipmapPublicationFailure::NotEncoded)
+            };
+            assert_eq!(storage.commit_submitted_mipmap_batch(batch), expected);
             assert!(storage.mipmap_batches[batch.index()].is_none());
         }
+
+        let mut storage = GraphStorage::new();
+        assert_eq!(
+            storage.commit_submitted_mipmap_batch(MipmapBatchId::from_index(0)),
+            Err(MipmapPublicationFailure::UnknownBatch)
+        );
+        storage
+            .mipmap_batches
+            .push(Some(MipmapRequestBatch::new(Vec::new())));
+        assert_eq!(
+            storage.commit_submitted_mipmap_batch(MipmapBatchId::from_index(0)),
+            Err(MipmapPublicationFailure::NotEncoded)
+        );
+        assert_eq!(
+            storage.commit_submitted_mipmap_batch(MipmapBatchId::from_index(0)),
+            Err(MipmapPublicationFailure::AlreadyConsumed)
+        );
     }
 
     #[test]
@@ -9066,10 +9370,20 @@ mod tests {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("after-submit hook test encoder"),
             });
-        graph
+        let receipt = graph
             .submit_command_buffer(&gpu.queue, encoder.finish())
             .expect("live hook graph submission must succeed");
 
+        assert_eq!(live_submissions.load(Ordering::Relaxed), 0);
+        assert_eq!(dead_submissions.load(Ordering::Relaxed), 0);
+
+        let mut persistent_buffers = PersistentBufferRegistry::new();
+        let mut histories = HistoryRegistry::new();
+        let publications = graph
+            .publish_submitted_graph(receipt, &mut persistent_buffers, &mut histories, None)
+            .expect("current graph receipt must authorize publication");
+        assert!(publications.persistent_buffers.is_ok());
+        assert!(publications.after_submit_panic.is_none());
         assert_eq!(live_submissions.load(Ordering::Relaxed), 1);
         assert_eq!(dead_submissions.load(Ordering::Relaxed), 0);
 
@@ -9084,6 +9398,569 @@ mod tests {
         ));
         assert_eq!(live_submissions.load(Ordering::Relaxed), 1);
         assert_eq!(dead_submissions.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn no_buffer_receipt_is_exact_to_its_graph_attempt() {
+        let gpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+
+        let mut first_storage = GraphStorage::new();
+        let first_arena = FrameArena::new();
+        let foreign_receipt = {
+            let mut graph = begin_test_frame(&mut first_storage, &first_arena);
+            graph.add_pass("Foreign_Live", |builder| {
+                builder.mark_side_effect();
+                (MockExec, ())
+            });
+            graph.compile_topology();
+            let encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("foreign no-buffer receipt encoder"),
+                });
+            graph
+                .submit_command_buffer(&gpu.queue, encoder.finish())
+                .expect("foreign graph submission must succeed")
+        };
+
+        let mut second_storage = GraphStorage::new();
+        let second_arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut second_storage, &second_arena);
+        graph.add_pass("Current_Live", |builder| {
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.compile_topology();
+        let encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("current no-buffer receipt encoder"),
+            });
+        let current_receipt = graph
+            .submit_command_buffer(&gpu.queue, encoder.finish())
+            .expect("current graph submission must succeed");
+        let mut persistent_buffers = PersistentBufferRegistry::new();
+        let mut histories = HistoryRegistry::new();
+
+        assert!(matches!(
+            graph.publish_submitted_graph(
+                foreign_receipt,
+                &mut persistent_buffers,
+                &mut histories,
+                None,
+            ),
+            Err(InvalidSubmittedGraphReceipt)
+        ));
+        assert_eq!(
+            graph.storage.submission_phase,
+            GraphSubmissionPhase::Submitted,
+            "a foreign receipt must not consume current publication authority"
+        );
+
+        graph
+            .publish_submitted_graph(
+                current_receipt,
+                &mut persistent_buffers,
+                &mut histories,
+                None,
+            )
+            .expect("current no-buffer receipt must remain valid");
+        assert_eq!(
+            graph.storage.submission_phase,
+            GraphSubmissionPhase::PublicationConsumed
+        );
+    }
+
+    #[test]
+    fn submitted_graph_publication_authority_is_one_shot() {
+        let gpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+        graph.add_pass("OneShot_Live", |builder| {
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.compile_topology();
+        let encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("one-shot receipt encoder"),
+            });
+        let receipt = graph
+            .submit_command_buffer(&gpu.queue, encoder.finish())
+            .expect("one-shot graph submission must succeed");
+        let replay = SubmittedGraphReceipt {
+            graph_attempt: receipt.graph_attempt,
+            persistent_buffer_attempt: receipt.persistent_buffer_attempt,
+        };
+        let mut persistent_buffers = PersistentBufferRegistry::new();
+        let mut histories = HistoryRegistry::new();
+
+        graph
+            .publish_submitted_graph(receipt, &mut persistent_buffers, &mut histories, None)
+            .expect("first publication must consume the receipt");
+        assert!(matches!(
+            graph.publish_submitted_graph(replay, &mut persistent_buffers, &mut histories, None,),
+            Err(InvalidSubmittedGraphReceipt)
+        ));
+    }
+
+    #[test]
+    fn history_registration_is_canonical_and_partial_liveness_skips_atomically() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHook<'a>(&'a AtomicUsize);
+
+        impl PassNode<'_> for CountingHook<'_> {
+            fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+
+            fn after_submit(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let gpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+
+        let mut histories = HistoryRegistry::new();
+        let set = histories.create_set();
+        let plan = histories.plan_set(set, [dummy_desc()], 1, false);
+        let hook_attempts = AtomicUsize::new(0);
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        {
+            let mut graph = begin_test_frame(&mut storage, &arena);
+            let history = graph.import_persistent_texture("Canonical_History", plan.next[0]);
+            graph.add_pass("Canonical_History_Writer", |builder| {
+                builder.write_texture(history);
+                builder.mark_side_effect();
+                (CountingHook(&hook_attempts), ())
+            });
+            graph.register_history_commit(plan.commit, &[history]);
+            graph.register_history_commit(plan.commit, &[history]);
+            assert_eq!(graph.storage.history_commit_requests.len(), 1);
+            graph.compile_topology();
+
+            let receipt = submit_empty_test_graph(&mut graph, &gpu, "canonical history submission");
+            let mut persistent_buffers = PersistentBufferRegistry::new();
+            let publications = graph
+                .publish_submitted_graph(receipt, &mut persistent_buffers, &mut histories, None)
+                .expect("canonical history receipt must publish");
+            assert_eq!(publications.histories, Ok(()));
+        }
+        assert_eq!(hook_attempts.load(Ordering::Relaxed), 1);
+        assert!(histories.plan_set(set, [dummy_desc()], 2, false).valid);
+
+        let mut histories = HistoryRegistry::new();
+        let set = histories.create_set();
+        let plan = histories.plan_set(set, [dummy_desc(), dummy_desc()], 1, false);
+        let hook_attempts = AtomicUsize::new(0);
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        {
+            let mut graph = begin_test_frame(&mut storage, &arena);
+            let live = graph.import_persistent_texture("Live_History_Member", plan.next[0]);
+            let dead = graph.import_persistent_texture("Dead_History_Member", plan.next[1]);
+            graph.add_pass("Live_History_Writer", |builder| {
+                builder.write_texture(live);
+                builder.mark_side_effect();
+                (CountingHook(&hook_attempts), ())
+            });
+            graph.add_pass("Dead_History_Writer", |builder| {
+                builder.write_texture(dead);
+                (MockExec, ())
+            });
+            graph.register_history_commit(plan.commit, &[live, dead]);
+            graph.compile_topology();
+            assert_eq!(
+                graph
+                    .storage
+                    .execution_queue
+                    .iter()
+                    .map(|&index| graph.storage.passes[index].name)
+                    .collect::<Vec<_>>(),
+                ["Live_History_Writer"]
+            );
+
+            let receipt =
+                submit_empty_test_graph(&mut graph, &gpu, "partial live history submission");
+            let mut persistent_buffers = PersistentBufferRegistry::new();
+            let publications = graph
+                .publish_submitted_graph(receipt, &mut persistent_buffers, &mut histories, None)
+                .expect("partial history receipt must still be consumed");
+            assert_eq!(publications.histories, Ok(()));
+        }
+        assert_eq!(hook_attempts.load(Ordering::Relaxed), 1);
+        assert!(
+            !histories
+                .plan_set(set, [dummy_desc(), dummy_desc()], 2, false)
+                .valid,
+            "a partially-live history group must remain wholly unpublished"
+        );
+    }
+
+    #[test]
+    fn stale_texture_publications_and_mipmap_drift_complete_forward_hooks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHook<'a>(&'a AtomicUsize);
+
+        impl PassNode<'_> for CountingHook<'_> {
+            fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+
+            fn after_submit(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let gpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut histories = HistoryRegistry::new();
+        let history_set = histories.create_set();
+        let history_plan = histories.plan_set(history_set, [dummy_desc()], 1, false);
+        let cache = histories.create_cache();
+        let cache_key = CacheKey::new(91);
+        let cache_spec = PersistentTextureSpec::default_view(dummy_desc());
+        let cache_plan = histories.plan_cache(cache, cache_key, [cache_spec], 1);
+        let hook_attempts = AtomicUsize::new(0);
+
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+        let history = graph.import_persistent_texture("Stale_History", history_plan.next[0]);
+        let cached = graph.import_persistent_texture("Stale_Cache", cache_plan.textures[0]);
+        graph.add_pass("Stale_Texture_Writer", |builder| {
+            builder.write_texture(history);
+            builder.write_texture(cached);
+            builder.mark_side_effect();
+            (CountingHook(&hook_attempts), ())
+        });
+        graph.register_history_commit(history_plan.commit, &[history]);
+        graph.register_cache_commit(
+            cache_plan.commit.expect("invalid cache needs publication"),
+            &[cached],
+        );
+        graph.compile_topology();
+        assert!(graph.finalize_persistent_cache_attempts_after_dpe(&mut histories));
+
+        let mipmap_batch = MipmapBatchId::from_index(graph.storage.mipmap_batches.len());
+        graph
+            .storage
+            .mipmap_batches
+            .push(Some(MipmapRequestBatch::new(Vec::new())));
+        assert_eq!(
+            graph.storage.commit_submitted_mipmap_batch(mipmap_batch),
+            Err(MipmapPublicationFailure::NotEncoded)
+        );
+
+        let receipt =
+            submit_empty_test_graph(&mut graph, &gpu, "stale texture publication submission");
+        let _ = histories.plan_set(history_set, [dummy_desc()], 2, false);
+        let _ = histories.plan_cache(cache, cache_key, [cache_spec], 2);
+
+        let mut persistent_buffers = PersistentBufferRegistry::new();
+        let publications = graph
+            .publish_submitted_graph(
+                receipt,
+                &mut persistent_buffers,
+                &mut histories,
+                Some(mipmap_batch),
+            )
+            .expect("registry drift must not invalidate receipt authority");
+        assert_eq!(
+            publications.mipmap_batch,
+            Some(Err(MipmapPublicationFailure::AlreadyConsumed))
+        );
+        assert_eq!(
+            publications.histories,
+            Err(HistoryPublicationFailure::RegistryStateDrift)
+        );
+        assert_eq!(
+            publications.cache_publications,
+            Err(CachePublicationFailure::RegistryStateDrift)
+        );
+        assert_eq!(hook_attempts.load(Ordering::Relaxed), 1);
+        assert!(publications.after_submit_panic.is_none());
+    }
+
+    #[test]
+    fn persistent_buffer_failure_does_not_strand_history_or_hooks() {
+        use crate::graph::core::persistent_buffer::PersistentBufferSpec;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SubmitProbe<'a>(&'a AtomicUsize);
+
+        impl PassNode<'_> for SubmitProbe<'_> {
+            fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+
+            fn after_submit(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let gpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let mut persistent_buffers = PersistentBufferRegistry::new();
+        let buffer_id = persistent_buffers.create_buffer();
+        let buffer_desc = BufferDesc::new(
+            256,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let buffer_plan = persistent_buffers
+            .plan_buffer(
+                buffer_id,
+                1,
+                1,
+                PersistentBufferSpec::new(buffer_desc, 1, 16),
+            )
+            .expect("persistent Buffer plan must succeed");
+        let mut histories = HistoryRegistry::new();
+        let history_set = histories.create_set();
+        let history_plan = histories.plan_set(history_set, [dummy_desc()], 1, false);
+        let hook_attempts = AtomicUsize::new(0);
+
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+        let persistent = graph.import_persistent_buffer("Failing_Persistent", buffer_plan);
+        let history = graph.import_persistent_texture("Independent_History", history_plan.next[0]);
+        graph.add_pass("Persistent_And_History_Writer", |builder| {
+            builder.write_buffer(persistent);
+            builder.write_texture(history);
+            (MockExec, ())
+        });
+        graph.add_pass("Independent_Submit_Hook", |builder| {
+            builder.read_buffer(persistent);
+            builder.read_texture(history);
+            builder.mark_side_effect();
+            (SubmitProbe(&hook_attempts), ())
+        });
+        let group = graph.register_persistent_buffer_commit_group(&[(
+            buffer_plan
+                .commit
+                .expect("new persistent Buffer needs publication"),
+            persistent,
+        )]);
+        graph.register_history_commit(history_plan.commit, &[history]);
+        graph.compile_topology();
+        graph
+            .materialize_live_persistent_buffers(&mut persistent_buffers, &gpu.device)
+            .expect("live persistent Buffer materialization must succeed");
+        graph
+            .persistent_buffer_commit_tracker()
+            .mark_encoded_with_coverage(group, PersistentBufferWriteCoverage::Full);
+
+        let encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("persistent Buffer publication failure encoder"),
+            });
+        let receipt = graph
+            .submit_command_buffer(&gpu.queue, encoder.finish())
+            .expect("graph submission must succeed before registry drift");
+        assert!(persistent_buffers.remove_buffer(buffer_id));
+
+        let publications = graph
+            .publish_submitted_graph(receipt, &mut persistent_buffers, &mut histories, None)
+            .expect("registry drift must not invalidate submission authority");
+        assert_eq!(
+            publications.persistent_buffers,
+            Err(PersistentBufferCommitFailure::UnknownOrRetired)
+        );
+        assert_eq!(hook_attempts.load(Ordering::Relaxed), 1);
+        assert!(
+            histories
+                .plan_set(history_set, [dummy_desc()], 2, false)
+                .valid,
+            "persistent Buffer drift must not strand independent history publication"
+        );
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn panicking_after_submit_hook_complete_forwards_publication_and_remaining_hooks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PanickingSubmitProbe<'a>(&'a AtomicUsize, &'static str);
+
+        impl PassNode<'_> for PanickingSubmitProbe<'_> {
+            fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+
+            fn after_submit(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                std::panic::panic_any(self.1);
+            }
+        }
+
+        struct PanicOnDrop;
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("secondary panic payload must not be dropped");
+            }
+        }
+
+        struct DropBombSubmitProbe<'a>(&'a AtomicUsize);
+
+        impl PassNode<'_> for DropBombSubmitProbe<'_> {
+            fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+
+            fn after_submit(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                std::panic::panic_any(PanicOnDrop);
+            }
+        }
+
+        struct CountingSubmitProbe<'a>(&'a AtomicUsize);
+
+        impl PassNode<'_> for CountingSubmitProbe<'_> {
+            fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+
+            fn after_submit(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let gpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let first_hook_attempts = AtomicUsize::new(0);
+        let second_hook_attempts = AtomicUsize::new(0);
+        let later_hook_attempts = AtomicUsize::new(0);
+        let mut histories = HistoryRegistry::new();
+        let history_set = histories.create_set();
+        let history_plan = histories.plan_set(history_set, [dummy_desc()], 1, false);
+        let cache = histories.create_cache();
+        let cache_key = CacheKey::new(77);
+        let cache_spec = PersistentTextureSpec::default_view(dummy_desc());
+        let cache_plan = histories.plan_cache(cache, cache_key, [cache_spec], 1);
+
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+        let history = graph.import_persistent_texture("Hook_History", history_plan.next[0]);
+        let cached = graph.import_persistent_texture("Hook_Cache", cache_plan.textures[0]);
+        let output = graph.register_texture("Hook_Output", dummy_desc(), true);
+        graph.add_pass("Panicking_After_Submit", |builder| {
+            builder.write_texture(history);
+            builder.write_texture(cached);
+            builder.write_texture(output);
+            (
+                PanickingSubmitProbe(&first_hook_attempts, "first hook payload"),
+                (),
+            )
+        });
+        graph.add_pass("Second_Panicking_After_Submit", |builder| {
+            builder.mark_side_effect();
+            (DropBombSubmitProbe(&second_hook_attempts), ())
+        });
+        graph.add_pass("Later_After_Submit", |builder| {
+            builder.mark_side_effect();
+            (CountingSubmitProbe(&later_hook_attempts), ())
+        });
+        graph.register_history_commit(history_plan.commit, &[history]);
+        graph.register_cache_commit(
+            cache_plan.commit.expect("invalid cache needs publication"),
+            &[cached],
+        );
+        graph.compile_topology();
+        assert!(graph.finalize_persistent_cache_attempts_after_dpe(&mut histories));
+
+        let encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("panicking after-submit hook encoder"),
+            });
+        let receipt = graph
+            .submit_command_buffer(&gpu.queue, encoder.finish())
+            .expect("hook graph submission must succeed");
+        assert_eq!(first_hook_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(second_hook_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(later_hook_attempts.load(Ordering::Relaxed), 0);
+
+        let mut persistent_buffers = PersistentBufferRegistry::new();
+        let mut publications = graph
+            .publish_submitted_graph(receipt, &mut persistent_buffers, &mut histories, None)
+            .expect("hook graph receipt must authorize publication");
+        assert!(publications.persistent_buffers.is_ok());
+        assert_eq!(
+            publications
+                .cache_publications
+                .as_ref()
+                .expect("cache publication must succeed")
+                .len(),
+            1
+        );
+        assert_eq!(first_hook_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(second_hook_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(later_hook_attempts.load(Ordering::Relaxed), 1);
+        assert!(
+            histories
+                .plan_set(history_set, [dummy_desc()], 2, false)
+                .valid
+        );
+        assert!(
+            histories
+                .plan_cache(cache, cache_key, [cache_spec], 2)
+                .valid
+        );
+
+        let deferred = publications
+            .after_submit_panic
+            .take()
+            .expect("panicking hook must return deferred unwind authority");
+        assert_eq!(deferred.panic_count, 2);
+        assert_eq!(deferred.first_pass_name, "Panicking_After_Submit");
+        assert_eq!(
+            deferred.payload.downcast_ref::<&'static str>(),
+            Some(&"first hook payload"),
+            "complete-forward must retain the first hook's payload"
+        );
+        let resumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::panic::resume_unwind(deferred.payload);
+        }));
+        assert!(
+            resumed.is_err(),
+            "deferred hook panic must remain resumable"
+        );
     }
 
     #[test]
@@ -9153,7 +10030,9 @@ mod tests {
         graph.compile_topology();
 
         assert!(graph.storage.execution_queue.is_empty());
-        graph.commit_submitted_histories(&mut histories);
+        graph
+            .commit_histories_for_test(&mut histories)
+            .expect("test history publication must succeed");
         assert!(!histories.plan_set(set, [dummy_desc()], 2, false).valid);
     }
 
@@ -9183,9 +10062,11 @@ mod tests {
         graph.compile_topology();
 
         assert!(graph.storage.execution_queue.is_empty());
+        assert!(!graph.finalize_persistent_cache_attempts_after_dpe(&mut registry));
         assert!(
             graph
-                .commit_submitted_persistent_resources(&mut registry)
+                .commit_caches_after_submit(&mut registry)
+                .expect("dead cache publication must remain a valid no-op")
                 .is_empty()
         );
         assert!(
@@ -9248,7 +10129,8 @@ mod tests {
             graph.finalize_persistent_cache_attempts_after_dpe(&mut registry);
             assert!(
                 graph
-                    .commit_submitted_persistent_resources(&mut registry)
+                    .commit_caches_after_submit(&mut registry)
+                    .expect("partial cache publication must skip atomically")
                     .is_empty()
             );
         }
@@ -9274,7 +10156,8 @@ mod tests {
             assert!(graph.storage.execution_queue.is_empty());
             assert!(
                 graph
-                    .commit_submitted_persistent_resources(&mut registry)
+                    .commit_caches_after_submit(&mut registry)
+                    .expect("dead cache publication must remain a valid no-op")
                     .is_empty()
             );
         }
@@ -9379,9 +10262,11 @@ mod tests {
                 &[texture],
             );
             graph.compile_topology();
+            graph.materialize_live_persistent_textures(&mut registry, &context.device);
             assert!(
                 graph
-                    .commit_submitted_persistent_resources(&mut registry)
+                    .commit_caches_after_submit(&mut registry)
+                    .expect("dead replacement must not publish")
                     .is_empty()
             );
             assert!(
@@ -9477,7 +10362,9 @@ mod tests {
         graph.compile_topology();
         graph.finalize_persistent_cache_attempts_after_dpe(&mut registry);
 
-        let receipts = graph.commit_submitted_persistent_resources(&mut registry);
+        let receipts = graph
+            .commit_caches_after_submit(&mut registry)
+            .expect("canonical cache publication must succeed");
         assert_eq!(
             receipts.as_slice(),
             &[CachePublicationReceipt {
@@ -9493,7 +10380,7 @@ mod tests {
 
     #[test]
     fn persistent_cache_rejects_invalid_registration_and_publication_phase_transitions() {
-        let skipped_finalization = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let skipped_finalization = {
             let mut registry = HistoryRegistry::new();
             let cache = registry.create_cache();
             let spec = PersistentTextureSpec::default_view(dummy_desc());
@@ -9519,17 +10406,12 @@ mod tests {
             );
             graph.compile_topology();
 
-            graph.commit_submitted_persistent_resources(&mut registry);
-        }))
-        .expect_err("a live cache must not enter post-submit before DPE finalization");
-        let skipped_finalization = skipped_finalization
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| skipped_finalization.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
-        assert!(skipped_finalization.contains(
-            "live persistent cache members must be finalized before post-submit publication"
-        ));
+            graph.commit_caches_after_submit(&mut registry)
+        };
+        assert_eq!(
+            skipped_finalization,
+            Err(CachePublicationFailure::NotFinalizedBeforeSubmit)
+        );
 
         let conflicting_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut registry = HistoryRegistry::new();
@@ -9611,7 +10493,8 @@ mod tests {
 
         assert!(
             graph
-                .commit_submitted_persistent_resources(&mut registry)
+                .commit_caches_after_submit(&mut registry)
+                .expect("partial cache refresh must skip atomically")
                 .is_empty()
         );
         let next = registry.plan_cache(cache, key, [spec, spec], 3);
@@ -9683,7 +10566,9 @@ mod tests {
                 .is_none()
         );
 
-        graph.commit_submitted_histories(&mut histories);
+        graph
+            .commit_histories_for_test(&mut histories)
+            .expect("test history publication must succeed");
         assert!(histories.plan_set(set, [dummy_desc()], 2, false).valid);
 
         let mut storage = GraphStorage::new();

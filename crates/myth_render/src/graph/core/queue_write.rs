@@ -387,15 +387,15 @@ impl RdgQueueWriteBatch {
 
     pub(crate) fn mark_submitted(&mut self) {
         let state = self.state.get_mut();
-        assert_eq!(
-            state.phase,
-            RdgQueueWritePhase::Finished,
-            "RDG queue-write batch was marked submitted before it was finished"
-        );
+        // `prepare_submission` established `Finished` before the irreversible
+        // Queue boundary while the graph was held exclusively. Do not repeat
+        // that assertion here: after Queue acceptance this transition must be
+        // infallible so the exact submission receipt cannot be stranded by an
+        // engine-owned post-submit check.
+        state.phase = RdgQueueWritePhase::Submitted;
         if let Some(belt) = state.belt.as_mut() {
             belt.recall();
         }
-        state.phase = RdgQueueWritePhase::Submitted;
     }
 
     /// Releases the terminal attempt, retaining only successfully submitted

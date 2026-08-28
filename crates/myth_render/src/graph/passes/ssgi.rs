@@ -1530,7 +1530,9 @@ mod tests {
                 .collect();
             assert_eq!(live, expected_live, "{name} root live chain");
 
-            graph.commit_submitted_histories(&mut histories);
+            graph
+                .commit_histories_for_test(&mut histories)
+                .expect("SSGI test history publication must succeed");
             let indirect = histories.plan_set(
                 snapshot.indirect_history.commit.set_id,
                 snapshot.indirect_history.next.map(|texture| texture.desc),

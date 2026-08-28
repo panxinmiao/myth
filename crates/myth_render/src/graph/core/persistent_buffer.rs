@@ -233,12 +233,16 @@ pub(crate) enum PersistentBufferMaterializationFailure {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersistentBufferCommitFailure {
+    #[cfg(test)]
     EmptyBatch,
+    #[cfg(test)]
     DuplicateBuffer,
     InvalidSubmissionReceipt,
     PartialLiveGroup,
     LiveGroupNotEncoded,
+    InvalidEncodedCoverage,
     FullInitializationRequired,
+    MissingGraphMaterialization,
     UnknownOrRetired,
     StaleLogicalToken,
     LogicalPhysicalMismatch,
@@ -575,13 +579,13 @@ impl PersistentBufferRegistry {
         requests: &[PersistentBufferCommitRequest],
     ) -> Result<(), PersistentBufferCommitFailure> {
         self.preflight_commit_batch(requests.iter().copied())?;
-        self.publish_preflighted_batch(requests.iter().copied());
-        Ok(())
+        self.publish_preflighted_batch(requests.iter().copied())
     }
 
     /// Validate an atomic publication batch without allocating or mutating
     /// registry state. The iterator is replayed only for duplicate detection;
     /// graph commit groups already own the canonical request records.
+    #[cfg(test)]
     pub(crate) fn preflight_commit_batch<I>(
         &self,
         requests: I,
@@ -609,23 +613,42 @@ impl PersistentBufferRegistry {
 
     /// Publish a batch already validated by [`Self::preflight_commit_batch`].
     /// No allocation or fallible work occurs in this mutation pass.
-    pub(crate) fn publish_preflighted_batch<I>(&mut self, requests: I)
+    #[cfg(test)]
+    pub(crate) fn publish_preflighted_batch<I>(
+        &mut self,
+        requests: I,
+    ) -> Result<(), PersistentBufferCommitFailure>
     where
         I: Iterator<Item = PersistentBufferCommitRequest>,
     {
         for request in requests {
-            debug_assert!(self.preflight_commit(request).is_ok());
-            let record = self
-                .records
-                .get_mut(&request.commit.buffer_id)
-                .expect("commit preflight guaranteed a live record");
-            record.published_revision = Some(request.commit.revision);
-            record
-                .physical
-                .as_mut()
-                .expect("commit preflight guaranteed a physical allocation")
-                .contents_initialized = true;
+            self.publish_preflighted(request)?;
         }
+        Ok(())
+    }
+
+    /// Apply one exact request that was already validated while the registry
+    /// was held exclusively. This post-submit mutation is deliberately typed
+    /// and assertion-free so engine invariant drift cannot strand later graph
+    /// publications or user hooks.
+    pub(crate) fn publish_preflighted(
+        &mut self,
+        request: PersistentBufferCommitRequest,
+    ) -> Result<(), PersistentBufferCommitFailure> {
+        let record = self
+            .records
+            .get_mut(&request.commit.buffer_id)
+            .ok_or(PersistentBufferCommitFailure::UnknownOrRetired)?;
+        let physical = record
+            .physical
+            .as_mut()
+            .ok_or(PersistentBufferCommitFailure::StalePhysicalToken)?;
+        if physical.buffer.id() != request.physical.physical_id {
+            return Err(PersistentBufferCommitFailure::StalePhysicalToken);
+        }
+        record.published_revision = Some(request.commit.revision);
+        physical.contents_initialized = true;
+        Ok(())
     }
 
     /// Resolve an exact physical token while it remains current.
@@ -851,7 +874,7 @@ impl PersistentBufferRegistry {
                 .is_some_and(|physical| physical.buffer.id() == token.physical_id)
     }
 
-    fn preflight_commit(
+    pub(crate) fn preflight_commit(
         &self,
         request: PersistentBufferCommitRequest,
     ) -> Result<(), PersistentBufferCommitFailure> {

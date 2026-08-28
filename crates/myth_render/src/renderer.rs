@@ -1952,9 +1952,9 @@ mod tests {
     use crate::graph::core::scene_submission::SceneSubmissionPlanId;
     use crate::graph::core::{
         ExecuteContext, GraphBlackboard, HookStage, PassNode, RdgAttemptOutcome, RdgFramePhase,
-        RdgGpuDrivenFailure, RdgResourceMaterializationFailure, RdgSceneSubmissionBackend,
-        RdgSceneSubmissionFamily, RdgSceneSubmissionSelectionReason, RdgSurfaceAcquireFailure,
-        ResourceClass, TextureDesc,
+        RdgGpuDrivenFailure, RdgPostSubmitPublicationFailure, RdgResourceMaterializationFailure,
+        RdgSceneSubmissionBackend, RdgSceneSubmissionFamily, RdgSceneSubmissionSelectionReason,
+        RdgSurfaceAcquireFailure, ResourceClass, TextureDesc,
     };
     use crate::test_support::SharedTestContext;
     use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -2013,6 +2013,26 @@ mod tests {
 
     impl PassNode<'_> for DepthOnlyTestRoot {
         fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+    }
+
+    struct PanickingAfterSubmitTestRoot;
+
+    impl PassNode<'_> for PanickingAfterSubmitTestRoot {
+        fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+
+        fn after_submit(&mut self) {
+            panic!("intentional after_submit integration-test panic");
+        }
+    }
+
+    struct ObservingAfterSubmitTestRoot<'a>(&'a std::sync::atomic::AtomicUsize);
+
+    impl<'a> PassNode<'a> for ObservingAfterSubmitTestRoot<'a> {
+        fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+
+        fn after_submit(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     struct MaterialEpochGateTestRoot<'a> {
@@ -2993,6 +3013,109 @@ mod tests {
             .morph_uniforms();
         assert!((submitted.weights[0].x - 1.0).abs() <= f32::EPSILON);
         assert!(submitted.prev_weights[0].x.abs() <= f32::EPSILON);
+    }
+
+    #[test]
+    fn after_submit_panic_preserves_submission_and_completes_remaining_hooks() {
+        let mut renderer = Renderer::new(
+            RendererInitConfig::default(),
+            RendererSettings {
+                path: RenderPath::BasicForward,
+                gpu_driven: GpuDrivenMode::Off,
+                ..RendererSettings::default()
+            },
+        );
+        init_shared_headless_renderer(&mut renderer, 1, 1, None);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let completed_hooks = std::sync::atomic::AtomicUsize::new(0);
+        let history_desc = TextureDesc::new_2d(
+            1,
+            1,
+            crate::HDR_TEXTURE_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let (history_set, history_plan) = {
+            let histories = &mut renderer
+                .context
+                .as_mut()
+                .expect("renderer state missing")
+                .history_registry;
+            let set = histories.create_set();
+            (set, histories.plan_set(set, [history_desc], 1, false))
+        };
+
+        let render_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer
+                .begin_frame(
+                    &mut scene,
+                    make_camera(),
+                    &assets,
+                    FrameTime {
+                        frame_count: 25,
+                        ..FrameTime::default()
+                    },
+                )
+                .expect("after-submit panic frame composer missing")
+                .add_custom_pass(HookStage::AfterPostProcess, |graph, blackboard| {
+                    let history = graph.import_persistent_texture(
+                        "After_Submit_Panic_History",
+                        history_plan.next[0],
+                    );
+                    graph.add_pass("Panicking_After_Submit", |builder| {
+                        builder.write_texture(history);
+                        (PanickingAfterSubmitTestRoot, ())
+                    });
+                    graph.add_pass("Observing_After_Submit", |builder| {
+                        builder.read_texture(history);
+                        builder.mark_side_effect();
+                        (ObservingAfterSubmitTestRoot(&completed_hooks), ())
+                    });
+                    graph.register_history_commit(history_plan.commit, &[history]);
+                    blackboard
+                })
+                .render();
+        }));
+
+        let panic_payload = render_result.expect_err("the original hook panic must resume");
+        assert_eq!(
+            panic_payload.downcast_ref::<&'static str>().copied(),
+            Some("intentional after_submit integration-test panic"),
+            "the Composer must resume the first hook's original panic payload"
+        );
+        assert_eq!(
+            completed_hooks.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a panicking hook must not strand later live-pass mirrors"
+        );
+        let diagnostics = renderer
+            .latest_rdg_diagnostics()
+            .expect("after-submit panic diagnostics missing");
+        assert_eq!(diagnostics.renderer_frame(), Some(25));
+        assert_eq!(
+            diagnostics.outcome(),
+            RdgAttemptOutcome::PostSubmitPublicationFailed(
+                RdgPostSubmitPublicationFailure::AfterSubmitHookPanicked,
+            )
+        );
+        assert!(diagnostics.queue_submitted());
+        assert!(diagnostics.panicked());
+        assert_eq!(diagnostics.phase(), RdgFramePhase::Complete);
+        {
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert!(execution_contains_pass(state, "Panicking_After_Submit"));
+            assert!(execution_contains_pass(state, "Observing_After_Submit"));
+        }
+        assert!(
+            renderer
+                .context
+                .as_mut()
+                .expect("renderer state missing")
+                .history_registry
+                .plan_set(history_set, [history_desc], 2, false)
+                .valid,
+            "graph-owned history must publish before after_submit hooks run"
+        );
     }
 
     #[test]

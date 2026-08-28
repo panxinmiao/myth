@@ -2128,6 +2128,7 @@ impl<'a> FrameComposer<'a> {
         // both the graph and its late-bound view have been explicitly dropped.
         let surface_output;
         let mut reconfigure_after_present = false;
+        let mut deferred_after_submit_panic = None;
         // Exactly four semantic families can exist in one frame: Main,
         // Prepass, Shadow2D, and ShadowCube. Variable per-view submissions
         // live in the FrameArena rather than spilling this fixed family list.
@@ -4157,6 +4158,7 @@ impl<'a> FrameComposer<'a> {
             // ━━━ 4. Submit & Present ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
             rdg_diagnostics.enter_phase(RdgFramePhase::Submit);
+            rdg_diagnostics.preflight_queue_submission();
             let Ok(submission_receipt) =
                 graph.submit_command_buffer(&self.ctx.wgpu_ctx.queue, encoder.finish())
             else {
@@ -4168,15 +4170,93 @@ impl<'a> FrameComposer<'a> {
                 );
                 return;
             };
+            // Queue acceptance is an irreversible external fact. Record it
+            // before any post-submit publication or user-defined callback can
+            // fail so diagnostics can never misclassify this attempt as
+            // abandoned before submission.
+            rdg_diagnostics.mark_queue_submitted();
+            rdg_diagnostics.enter_post_submit_publication();
+
+            // Consume the exact one-shot receipt before any engine-owned
+            // post-submit work can panic. The aggregate is complete-forward:
+            // independent graph publications and every live hook still run if
+            // one registry drifts or a public hook unwinds.
+            let persistent_buffers_published;
+            match graph.publish_submitted_graph(
+                submission_receipt,
+                self.ctx.persistent_buffer_registry,
+                self.ctx.history_registry,
+                mipmap_batch,
+            ) {
+                Ok(publications) => {
+                    persistent_buffers_published = match publications.persistent_buffers {
+                        Ok(()) => true,
+                        Err(reason) => {
+                            log::error!(
+                                "submitted persistent Buffer state could not be published: {reason:?}"
+                            );
+                            rdg_diagnostics.mark_post_submit_publication_failed(
+                                RdgPostSubmitPublicationFailure::PersistentBufferStateDrift,
+                            );
+                            false
+                        }
+                    };
+                    if let Some(Err(reason)) = publications.mipmap_batch {
+                        log::error!(
+                            "submitted asset mipmap batch could not be published: {reason:?}"
+                        );
+                        rdg_diagnostics.mark_post_submit_publication_failed(
+                            RdgPostSubmitPublicationFailure::MipmapStateDrift,
+                        );
+                    }
+                    if let Err(reason) = publications.histories {
+                        log::error!("submitted history state could not be published: {reason:?}");
+                        rdg_diagnostics.mark_post_submit_publication_failed(
+                            RdgPostSubmitPublicationFailure::HistoryStateDrift,
+                        );
+                    }
+                    match publications.cache_publications {
+                        Ok(receipts) => self.ctx.environment_cache.observe_publications(&receipts),
+                        Err(reason) => {
+                            log::error!(
+                                "submitted persistent cache state could not be published: {reason:?}"
+                            );
+                            rdg_diagnostics.mark_post_submit_publication_failed(
+                                RdgPostSubmitPublicationFailure::CacheStateDrift,
+                            );
+                        }
+                    }
+                    if let Some(deferred_panic) = publications.after_submit_panic {
+                        log::error!(
+                            "{} RenderGraph after_submit hook(s) panicked; first failure was in {}",
+                            deferred_panic.panic_count,
+                            deferred_panic.first_pass_name,
+                        );
+                        rdg_diagnostics.mark_post_submit_publication_failed(
+                            RdgPostSubmitPublicationFailure::AfterSubmitHookPanicked,
+                        );
+                        deferred_after_submit_panic = Some(deferred_panic);
+                    }
+                }
+                Err(reason) => {
+                    persistent_buffers_published = false;
+                    log::error!("submitted RenderGraph rejected its exact receipt: {reason:?}");
+                    rdg_diagnostics.mark_post_submit_publication_failed(
+                        RdgPostSubmitPublicationFailure::InvalidSubmissionAuthority,
+                    );
+                }
+            }
+
             if frame_readback_recorded {
                 self.ctx.frame_readback.commit_recorded();
             }
             // Queue acceptance is the transactional boundary for retained
             // world-transform and emitted morph history. Publish/commit both
-            // immediately after submit, before diagnostics, timing, policy or
-            // any other fallible/debug-only post-submit bookkeeping. The
-            // actual RenderWorld settle remains deferred until the next
-            // extraction because graph payloads still borrow its records.
+            // immediately after graph-owned publication, before timing,
+            // policy, or other fallible/debug-only post-submit bookkeeping.
+            // The actual RenderWorld settle remains deferred
+            // until the next extraction because graph payloads still borrow
+            // its records.
             self.ctx.extracted_scene.mark_world_history_submitted();
             self.ctx.extracted_scene.commit_prepared_draw_history(
                 self.ctx.scene,
@@ -4193,7 +4273,9 @@ impl<'a> FrameComposer<'a> {
                         log::error!(
                             "submitted Gaussian residency transaction could not be published: {reason}"
                         );
-                        debug_assert!(false, "submitted Gaussian residency transaction drifted");
+                        rdg_diagnostics.mark_post_submit_publication_failed(
+                            RdgPostSubmitPublicationFailure::RendererStateDrift,
+                        );
                         false
                     }
                 }
@@ -4216,7 +4298,6 @@ impl<'a> FrameComposer<'a> {
             }
             #[cfg(feature = "3dgs")]
             gaussian_workset_commit.commit(gaussian_workset_submission);
-            rdg_diagnostics.mark_queue_submitted();
             #[cfg(feature = "3dgs")]
             if let Some(sample) = gaussian_pick_sample {
                 sample.map_after_submit();
@@ -4239,69 +4320,46 @@ impl<'a> FrameComposer<'a> {
             }
             if let Some(token) = gpu_policy_submission_token {
                 let committed = self.ctx.gpu_driven_policy.commit_submitted(token);
-                debug_assert!(
-                    committed,
-                    "submitted GPU-driven Auto decision lost its policy epoch/state"
-                );
-            }
-            rdg_diagnostics.enter_phase(RdgFramePhase::Publish);
-            graph.commit_submitted_asset_texture_mipmaps();
-            let persistent_buffers_published = if graph.has_persistent_buffer_commit_groups() {
-                graph.commit_submitted_persistent_buffers(
-                    self.ctx.persistent_buffer_registry,
-                    submission_receipt,
-                )
-            } else {
-                Ok(())
-            };
-            if persistent_buffers_published.is_err() {
-                rdg_diagnostics.mark_post_submit_publication_failed(
-                    RdgPostSubmitPublicationFailure::PersistentBufferStateDrift,
-                );
+                if !committed {
+                    log::error!("submitted GPU-driven Auto decision lost its policy epoch/state");
+                    rdg_diagnostics.mark_post_submit_publication_failed(
+                        RdgPostSubmitPublicationFailure::RendererStateDrift,
+                    );
+                }
             }
             #[cfg(feature = "3dgs")]
-            if persistent_buffers_published.is_ok() {
+            if persistent_buffers_published {
                 gaussian_shadow_cache_publication
                     .observe_submitted(self.ctx.persistent_buffer_registry);
             }
-            if let Some(batch) = mipmap_batch {
-                let committed = graph.commit_submitted_mipmap_batch(batch);
-                debug_assert!(
-                    committed,
-                    "live asset mipmap batch was not encoded before submit"
-                );
-            }
-            let cache_publications =
-                graph.commit_submitted_persistent_resources(self.ctx.history_registry);
-            self.ctx
-                .environment_cache
-                .observe_publications(&cache_publications);
 
             // `ResourceKind::External` stores a raw pointer to this view.
             // Make the unsafe lifetime contract explicit instead of relying on
             // incidental local drop order, then release the view before present.
             drop(graph);
-            if persistent_buffers_published.is_ok()
-                && let Some(probe) = gpu_scene_publication_probe
-            {
+            if persistent_buffers_published && let Some(probe) = gpu_scene_publication_probe {
                 // Generic publication success means every *live* commit group
                 // was published; a fully DPE-dead group is intentionally
                 // skipped. The exact four-table probe is the authority for
                 // whether GPU Scene may drain its dirty/quarantine journals.
-                let _ = gpu_scene_publication_acknowledger
-                    .as_mut()
-                    .expect("GPU Scene publication probe lost its acknowledger")
-                    .acknowledge_if_published(
+                if let Some(acknowledger) = gpu_scene_publication_acknowledger.as_mut() {
+                    let _ = acknowledger.acknowledge_if_published(
                         self.ctx.persistent_buffer_registry,
                         &probe,
                         gpu_scene_live_submission,
                     );
+                } else {
+                    log::error!("submitted GPU Scene publication probe lost its acknowledger");
+                    rdg_diagnostics.mark_post_submit_publication_failed(
+                        RdgPostSubmitPublicationFailure::RendererStateDrift,
+                    );
+                }
             }
             drop(surface_view_tracked);
         };
 
         if let Some(output) = surface_output {
-            rdg_diagnostics.enter_phase(RdgFramePhase::Present);
+            rdg_diagnostics.enter_present_after_submit();
             present_then_reconfigure_if_needed(
                 output,
                 reconfigure_after_present,
@@ -4319,6 +4377,9 @@ impl<'a> FrameComposer<'a> {
             );
         }
         rdg_diagnostics.mark_completed();
+        if let Some(deferred_panic) = deferred_after_submit_panic {
+            std::panic::resume_unwind(deferred_panic.payload);
+        }
     }
 }
 

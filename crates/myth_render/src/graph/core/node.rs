@@ -28,8 +28,9 @@ use wgpu::CommandEncoder;
 ///    final epoch gates, publish Feature-owned L1 state without creating
 ///    resources or mutating scene-source/asset epochs.
 /// 3. **`execute`** — record GPU commands into the shared encoder.
-/// 4. **`after_submit`** — retire pass-owned resources only after the shared
-///    command buffer has been handed to the queue.
+/// 4. **`after_submit`** — retire pass-owned resources after the shared
+///    command buffer has been handed to the queue and graph-owned persistent
+///    publications have completed.
 ///
 /// # Lifetime Model
 ///
@@ -67,12 +68,18 @@ pub trait PassNode<'a>: Send + Sync {
     /// Retire resources whose last encoded use has been handed to the queue.
     ///
     /// This is called synchronously once for each live pass after
-    /// [`wgpu::Queue::submit`] returns. It is not called when target
-    /// acquisition, preparation, or command encoding does not reach
-    /// submission. The callback observes queue submission, not GPU completion;
-    /// wgpu retains submitted resources for as long as the device needs them.
-    /// Implementations must be infallible: the Queue has already accepted the
-    /// frame and other pass-local CPU mirrors still need this same boundary.
+    /// [`wgpu::Queue::submit`] returns and graph-owned persistent state has
+    /// been published. It is not called when target acquisition, preparation,
+    /// or command encoding does not reach submission. The callback observes
+    /// queue submission, not GPU completion; wgpu retains submitted resources
+    /// for as long as the device needs them.
+    ///
+    /// Implementations must remain logically infallible. On unwind-capable
+    /// builds, a panic is caught so every remaining live hook receives the same
+    /// boundary, then the first payload is returned to the frame coordinator
+    /// for deferred unwind after its outer post-submit work completes. On
+    /// panic-abort targets (including the default Wasm profile), a panic still
+    /// terminates the process or traps and cannot be recovered.
     fn after_submit(&mut self) {}
 }
 

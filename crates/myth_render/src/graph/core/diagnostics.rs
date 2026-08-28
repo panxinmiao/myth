@@ -145,6 +145,23 @@ pub enum RdgCommandEncodingFailure {
 #[non_exhaustive]
 pub enum RdgPostSubmitPublicationFailure {
     PersistentBufferStateDrift,
+    /// The graph rejected the supposedly exact, one-shot submission authority
+    /// before any graph-owned state was published.
+    InvalidSubmissionAuthority,
+    /// A live mipmap producer reached submission without publishing the exact
+    /// physical generation it encoded.
+    MipmapStateDrift,
+    /// Renderer-owned state outside GraphStorage rejected its submitted token.
+    RendererStateDrift,
+    /// A graph-owned history token or writer group drifted before publication.
+    HistoryStateDrift,
+    /// A graph-owned ordinary-cache token or writer group drifted before
+    /// publication.
+    CacheStateDrift,
+    /// A live pass violated the infallible `after_submit` contract. All
+    /// remaining graph-owned publications and live-pass callbacks are still
+    /// completed before the original panic is resumed.
+    AfterSubmitHookPanicked,
 }
 
 /// Stable engine-level classification of `wgpu` surface acquisition failures.
@@ -1238,11 +1255,20 @@ impl RdgDiagnosticsRecorder {
         self.request_outcome(RdgAttemptOutcome::CommandEncodingFailed(reason));
     }
 
-    pub(crate) fn mark_queue_submitted(&self) {
+    /// Validate diagnostic accounting while queue submission is still
+    /// reversible. Any invariant failure must occur before the command buffer
+    /// crosses the Queue boundary.
+    pub(crate) fn preflight_queue_submission(&self) {
         self.assert_active();
-        // Submission is an irreversible external fact. Publish it before any
-        // diagnostic consistency check that may panic in a debug build.
-        self.set_flag(FLAG_QUEUE_SUBMITTED, true);
+        assert_eq!(
+            self.phase.get(),
+            RdgFramePhase::Submit,
+            "RDG queue submission requires the Submit diagnostics phase"
+        );
+        assert!(
+            !self.flag(FLAG_QUEUE_SUBMITTED),
+            "RDG queue submission was already recorded"
+        );
         let Some(live) = self.live_passes.get() else {
             panic!("RDG queue submission recorded before topology compilation completed");
         };
@@ -1250,32 +1276,54 @@ impl RdgDiagnosticsRecorder {
         debug_assert_eq!(self.executed_passes.get(), live);
     }
 
+    /// Record the irreversible Queue fact. All fallible/debug-only validation
+    /// belongs in [`Self::preflight_queue_submission`]; this post-submit path is
+    /// intentionally a single infallible `Cell` update.
+    pub(crate) fn mark_queue_submitted(&self) {
+        self.set_flag(FLAG_QUEUE_SUBMITTED, true);
+    }
+
+    /// Enter publication after Queue acceptance without repeating active-state
+    /// assertions. [`Self::preflight_queue_submission`] established the
+    /// recorder invariants before submission became irreversible.
+    pub(crate) fn enter_post_submit_publication(&self) {
+        #[cfg(feature = "rdg_bench_support")]
+        self.seal_phase_interval(Instant::now(), true);
+        self.phase.set(RdgFramePhase::Publish);
+    }
+
+    /// Enter presentation after Queue acceptance without introducing a new
+    /// failure point between graph publication and the external present call.
+    pub(crate) fn enter_present_after_submit(&self) {
+        #[cfg(feature = "rdg_bench_support")]
+        self.seal_phase_interval(Instant::now(), true);
+        self.phase.set(RdgFramePhase::Present);
+    }
+
     pub(crate) fn mark_post_submit_publication_failed(
         &self,
         reason: RdgPostSubmitPublicationFailure,
     ) {
-        self.assert_active();
-        debug_assert!(self.flag(FLAG_QUEUE_SUBMITTED));
-        self.request_outcome(RdgAttemptOutcome::PostSubmitPublicationFailed(reason));
+        if self.requested_outcome.get().is_none() {
+            self.requested_outcome
+                .set(Some(RdgAttemptOutcome::PostSubmitPublicationFailed(reason)));
+        }
     }
 
     pub(crate) fn mark_presented(&self) {
-        self.assert_active();
-        // Presentation has already returned at this call site; retain that
-        // truth even if a following debug invariant detects recorder drift.
+        // Presentation has already returned at this call site. Recording that
+        // irreversible fact must not introduce a second failure point.
         self.set_flag(FLAG_PRESENTED, true);
-        debug_assert!(self.flag(FLAG_QUEUE_SUBMITTED));
-        debug_assert_eq!(self.target.get(), Some(RdgRenderTargetKind::Surface));
     }
 
     pub(crate) fn mark_completed(&self) {
-        self.assert_active();
-        debug_assert!(self.flag(FLAG_QUEUE_SUBMITTED));
         #[cfg(feature = "rdg_bench_support")]
-        self.enter_phase(RdgFramePhase::Complete);
-        #[cfg(not(feature = "rdg_bench_support"))]
+        self.seal_phase_interval(Instant::now(), true);
         self.phase.set(RdgFramePhase::Complete);
-        self.request_outcome(RdgAttemptOutcome::Submitted);
+        if self.requested_outcome.get().is_none() {
+            self.requested_outcome
+                .set(Some(RdgAttemptOutcome::Submitted));
+        }
     }
 
     fn request_outcome(&self, outcome: RdgAttemptOutcome) {
@@ -1632,6 +1680,26 @@ impl Drop for RdgComposerAttemptGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_submission_validation_precedes_an_infallible_fact_marker() {
+        let recorder = RdgDiagnosticsRecorder::default();
+        recorder.start_renderer_attempt(1);
+        let guard = RdgComposerAttemptGuard::new(&recorder);
+        recorder.record_compiled_live_passes(0);
+        recorder.enter_phase(RdgFramePhase::Submit);
+
+        recorder.preflight_queue_submission();
+        recorder.mark_queue_submitted();
+        recorder.enter_post_submit_publication();
+
+        let active = recorder.current().expect("active diagnostics missing");
+        assert!(active.queue_submitted());
+        assert_eq!(active.phase(), RdgFramePhase::Publish);
+        recorder.mark_completed();
+        drop(guard);
+        assert!(recorder.latest().unwrap().queue_submitted());
+    }
 
     #[test]
     fn scene_submission_diagnostics_distinguish_selection_dpe_and_hybrid_liveness() {
@@ -2002,27 +2070,47 @@ mod tests {
     }
 
     #[test]
-    fn irreversible_external_facts_survive_diagnostic_panics() {
+    fn preflight_rejects_before_submission_and_post_submit_markers_are_infallible() {
         let recorder = RdgDiagnosticsRecorder::default();
 
         let submission_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             recorder.start_renderer_attempt(12);
             let _guard = RdgComposerAttemptGuard::new(&recorder);
-            // Deliberately omit compiled-live state. The recorder must set the
-            // irreversible submission flag before rejecting this drift.
-            recorder.mark_queue_submitted();
+            recorder.enter_phase(RdgFramePhase::Submit);
+            // Deliberately omit compiled-live state. Submission validation must
+            // reject the drift before the irreversible fact marker is reached.
+            recorder.preflight_queue_submission();
         }));
         assert!(submission_result.is_err());
 
-        let submitted = recorder
-            .latest()
-            .expect("submission panic snapshot missing");
-        assert_eq!(
-            submitted.outcome(),
-            RdgAttemptOutcome::SubmittedThenAbandoned
-        );
-        assert!(submitted.queue_submitted());
-        assert!(submitted.panicked());
+        let rejected = recorder.latest().expect("preflight panic snapshot missing");
+        assert_eq!(rejected.outcome(), RdgAttemptOutcome::Abandoned);
+        assert!(!rejected.queue_submitted());
+        assert!(rejected.panicked());
+
+        let presentation_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            recorder.start_renderer_attempt(13);
+            let _guard = RdgComposerAttemptGuard::new(&recorder);
+            recorder.record_compiled_live_passes(0);
+            recorder.enter_phase(RdgFramePhase::Submit);
+            recorder.preflight_queue_submission();
+            recorder.mark_queue_submitted();
+            recorder.enter_post_submit_publication();
+            // Deliberately retain inconsistent diagnostic target metadata.
+            // Once Queue acceptance is external, fact markers must remain
+            // complete-forward and cannot replace the frame's real outcome.
+            recorder.mark_target_acquired(RdgRenderTargetKind::Headless, false);
+            recorder.enter_present_after_submit();
+            recorder.mark_presented();
+            recorder.mark_completed();
+        }));
+        assert!(presentation_result.is_ok());
+
+        let presented = recorder.latest().expect("presentation snapshot missing");
+        assert!(presented.presented());
+        assert!(presented.queue_submitted());
+        assert!(!presented.panicked());
+        assert_eq!(presented.outcome(), RdgAttemptOutcome::Submitted);
     }
 
     #[test]

@@ -143,6 +143,11 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   of only a colour `TextureNodeId`. Custom graph integrations should propagate
   both `.color` and `.active_depth`; this prevents later passes from combining
   the transparent colour result with a stale depth SSA version.
+- Removed the publicly callable `RenderGraph::commit_submitted_histories` and
+  `commit_submitted_persistent_resources` escape hatches. Submission authority
+  is now exact to one graph attempt and is consumed by the renderer's unified
+  post-submit publication step, so history/cache state cannot be published by
+  safe code before the matching command buffer reaches the queue.
 - Removed the unused BRDF LUT runtime path, including `BrdfLutFeature`, the
   ResourceManager BRDF APIs, the `entry/utility/brdf_lut` shader, and generated
   `t_brdf_lut` / `s_brdf_lut` bindings. Built-in physical materials continue

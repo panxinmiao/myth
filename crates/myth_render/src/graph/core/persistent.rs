@@ -867,36 +867,74 @@ impl HistoryRegistry {
         self.textures.contains_key(&id)
     }
 
+    /// Validate a grouped history publication without mutating registry state.
+    ///
+    /// RenderGraph uses this after Queue submission to preflight every live
+    /// history group before publishing the first one. A stale token therefore
+    /// cannot leave a multi-group frame partially published.
+    #[must_use]
+    pub(crate) fn preflight_history_commit(
+        &self,
+        token: HistoryCommitToken,
+        written_textures: &[PersistentTextureId],
+    ) -> bool {
+        let Some(record) = self.sets.get(&token.set_id) else {
+            return false;
+        };
+        let write_bank = usize::from(token.write_bank);
+        record.epoch == token.epoch
+            && record.last_planned_serial == Some(token.temporal_serial)
+            && record
+                .last_commit_serial
+                .is_none_or(|last| last < token.temporal_serial)
+            && token.write_bank <= 1
+            && token.write_bank != record.committed_bank
+            && written_textures.len() == record.members.len()
+            && record
+                .members
+                .iter()
+                .all(|member| written_textures.contains(&member[write_bank]))
+    }
+
     /// Publish a grouped history bank after successful queue submission.
     pub(crate) fn commit(
         &mut self,
         token: HistoryCommitToken,
         written_textures: &[PersistentTextureId],
     ) -> bool {
+        if !self.preflight_history_commit(token, written_textures) {
+            return false;
+        }
         let Some(record) = self.sets.get_mut(&token.set_id) else {
             return false;
         };
-        let write_bank = usize::from(token.write_bank);
-        if record.epoch != token.epoch
-            || record.last_planned_serial != Some(token.temporal_serial)
-            || record
-                .last_commit_serial
-                .is_some_and(|last| last >= token.temporal_serial)
-            || token.write_bank > 1
-            || token.write_bank == record.committed_bank
-            || written_textures.len() != record.members.len()
-            || record
-                .members
-                .iter()
-                .any(|member| !written_textures.contains(&member[write_bank]))
-        {
-            return false;
-        }
-
         record.committed_bank = token.write_bank;
         record.valid = true;
         record.last_commit_serial = Some(token.temporal_serial);
         true
+    }
+
+    /// Validate an ordinary-cache publication without mutating registry state.
+    #[must_use]
+    pub(crate) fn preflight_cache_commit(
+        &self,
+        token: CacheCommitToken,
+        written_textures: &[PersistentTextureId],
+    ) -> bool {
+        let Some(record) = self.caches.get(&token.cache_id) else {
+            return false;
+        };
+        !record.valid
+            && record.key == token.key
+            && record.epoch == token.epoch
+            && record.generation == token.generation
+            && record.last_planned_serial == Some(token.attempt_serial)
+            && record.last_commit_generation != Some(token.generation)
+            && written_textures.len() == record.members.len()
+            && record
+                .members
+                .iter()
+                .all(|member| written_textures.contains(member))
     }
 
     /// Publish an ordinary cache entry after successful queue submission.
@@ -909,22 +947,10 @@ impl HistoryRegistry {
         token: CacheCommitToken,
         written_textures: &[PersistentTextureId],
     ) -> Option<CachePublicationReceipt> {
-        let record = self.caches.get_mut(&token.cache_id)?;
-        if record.valid
-            || record.key != token.key
-            || record.epoch != token.epoch
-            || record.generation != token.generation
-            || record.last_planned_serial != Some(token.attempt_serial)
-            || record.last_commit_generation == Some(token.generation)
-            || written_textures.len() != record.members.len()
-            || record
-                .members
-                .iter()
-                .any(|member| !written_textures.contains(member))
-        {
+        if !self.preflight_cache_commit(token, written_textures) {
             return None;
         }
-
+        let record = self.caches.get_mut(&token.cache_id)?;
         record.valid = true;
         record.last_commit_generation = Some(token.generation);
         record.rollback = None;
