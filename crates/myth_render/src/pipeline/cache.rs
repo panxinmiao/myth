@@ -71,8 +71,24 @@ pub struct FastPipelineKey {
     pub scene_defines_hash: u64,
     pub taa_enabled: bool,
     pub pipeline_settings_version: u64,
+    /// Canonical material-pipeline debug specialization.
+    ///
+    /// [`DebugViewMode::None`] represents both the final image and every
+    /// post-process debug overlay because those modes do not change the main
+    /// material shader. Material-override modes retain their exact value.
     #[cfg(feature = "debug_view")]
     pub debug_view_mode: DebugViewMode,
+}
+
+#[cfg(feature = "debug_view")]
+#[inline]
+#[must_use]
+pub(crate) const fn canonical_material_debug_view_mode(mode: DebugViewMode) -> DebugViewMode {
+    if mode.is_material_override() {
+        mode
+    } else {
+        DebugViewMode::None
+    }
 }
 
 /// L1 fast key for shadow depth-only pipelines.
@@ -740,4 +756,31 @@ impl PipelineCache {
         self.compute_layouts.push(None);
         id
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "debug_view")]
+    #[test]
+    fn material_debug_pipeline_mode_collapses_only_post_process_modes() {
+        assert_eq!(
+            canonical_material_debug_view_mode(DebugViewMode::None),
+            DebugViewMode::None
+        );
+        for &mode in DebugViewMode::ALL {
+            let canonical = canonical_material_debug_view_mode(mode);
+            if mode.is_material_override() {
+                assert_eq!(canonical, mode, "{mode:?} must retain its specialization");
+            } else {
+                assert_eq!(
+                    canonical,
+                    DebugViewMode::None,
+                    "{mode:?} must share the non-material pipeline lane"
+                );
+            }
+        }
+    }
+
 }

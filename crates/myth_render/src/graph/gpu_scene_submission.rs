@@ -42,6 +42,9 @@ use myth_resources::AntiAliasingMode;
 use myth_resources::material::{AlphaMode, Side};
 use myth_scene::camera::RenderCamera;
 
+#[cfg(feature = "debug_view")]
+use crate::pipeline::cache::canonical_material_debug_view_mode;
+
 const GPU_SCENE_FINALIZATION_SCRATCH_BASELINE: usize = 16;
 const GPU_SCENE_PREPASS_PIPELINE_L1_BASELINE: usize = 16;
 
@@ -843,7 +846,7 @@ fn prepare_gpu_scene_main_pipeline(
         taa_enabled: matches!(camera.aa_mode, AntiAliasingMode::TAA { .. }),
         pipeline_settings_version: wgpu_ctx.pipeline_settings_version,
         #[cfg(feature = "debug_view")]
-        debug_view_mode: camera.debug_view.mode,
+        debug_view_mode: canonical_material_debug_view_mode(camera.debug_view.mode),
     };
     if let Some(pipeline) = pipeline_cache.get_pipeline_fast(fast_key) {
         return pipeline;

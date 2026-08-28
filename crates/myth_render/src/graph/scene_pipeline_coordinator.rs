@@ -11,6 +11,9 @@ use myth_resources::{
 };
 use myth_scene::camera::RenderCamera;
 
+#[cfg(feature = "debug_view")]
+use crate::pipeline::cache::canonical_material_debug_view_mode;
+
 use crate::{
     HDR_TEXTURE_FORMAT,
     core::{
@@ -351,6 +354,8 @@ fn gather_main_plan(
     scene_defines_hash: u64,
 ) {
     let taa_enabled = matches!(camera.aa_mode, AntiAliasingMode::TAA { .. });
+    #[cfg(feature = "debug_view")]
+    let debug_view_mode = canonical_material_debug_view_mode(camera.debug_view.mode);
     let transparent_plan = kind.is_transparent();
     for (intent_index, intent) in intents.iter().enumerate() {
         let Some((prepared_source, resolved)) = resolve_prepared_source_for_frame(
@@ -411,7 +416,7 @@ fn gather_main_plan(
             taa_enabled,
             pipeline_settings_version: wgpu_ctx.pipeline_settings_version,
             #[cfg(feature = "debug_view")]
-            debug_view_mode: camera.debug_view.mode,
+            debug_view_mode,
         };
         store.push_main(
             plan,
@@ -1260,7 +1265,8 @@ fn main_request_matches_source(
                 .source_identity_hash(material_shader_source(resolved.material.pipeline()))
         && key.taa_enabled == matches!(camera.aa_mode, AntiAliasingMode::TAA { .. });
     #[cfg(feature = "debug_view")]
-    let matches = matches && key.debug_view_mode == camera.debug_view.mode;
+    let matches = matches
+        && key.debug_view_mode == canonical_material_debug_view_mode(camera.debug_view.mode);
     matches
 }
 

@@ -3901,6 +3901,149 @@ mod tests {
         assert_eq!(camera.debug_view.custom_scale.to_bits(), 7.5_f32.to_bits());
     }
 
+    #[cfg(feature = "debug_view")]
+    #[test]
+    fn cpu_main_pipeline_l1_canonicalizes_post_process_debug_modes() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.spawn_box(1.0, 1.0, 1.0, PhysicalMaterial::new(Vec4::ONE), &assets);
+        let mut camera = make_camera();
+
+        // Start cold in a post-process mode. This proves that both recipe
+        // construction and the later cold-source matcher use the same
+        // canonical key; a half-fix would reject the first pipeline request.
+        camera.debug_view.mode = DebugViewMode::SsgiRaw;
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        let baseline = renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .pipeline_cache
+            .fast_pipeline_count();
+        assert!(baseline > 0, "the cold main pipeline was not published");
+        assert!(execution_contains_pass(
+            renderer.context.as_ref().expect("renderer state missing"),
+            "Opaque_Pass"
+        ));
+
+        let mut frame_index = 1;
+        for &mode in DebugViewMode::ALL {
+            if mode.is_material_override() || mode == DebugViewMode::SsgiRaw {
+                continue;
+            }
+            camera.debug_view.mode = mode;
+            render_frame(&mut renderer, &mut scene, camera, &assets, frame_index);
+            frame_index += 1;
+            assert_eq!(
+                renderer
+                    .context
+                    .as_ref()
+                    .expect("renderer state missing")
+                    .pipeline_cache
+                    .fast_pipeline_count(),
+                baseline,
+                "post-process mode {mode:?} fragmented the main-material L1 cache"
+            );
+        }
+
+        let mut expected = baseline;
+        for mode in [
+            DebugViewMode::Albedo,
+            DebugViewMode::Roughness,
+            DebugViewMode::Metalness,
+        ] {
+            camera.debug_view.mode = mode;
+            render_frame(&mut renderer, &mut scene, camera, &assets, frame_index);
+            frame_index += 1;
+            expected += 1;
+            assert_eq!(
+                renderer
+                    .context
+                    .as_ref()
+                    .expect("renderer state missing")
+                    .pipeline_cache
+                    .fast_pipeline_count(),
+                expected,
+                "material mode {mode:?} must retain its shader specialization"
+            );
+        }
+
+        camera.debug_view.mode = DebugViewMode::None;
+        render_frame(&mut renderer, &mut scene, camera, &assets, frame_index);
+        assert_eq!(
+            renderer
+                .context
+                .as_ref()
+                .expect("renderer state missing")
+                .pipeline_cache
+                .fast_pipeline_count(),
+            expected,
+            "returning to the final image must reuse the original canonical entry"
+        );
+    }
+
+    #[cfg(feature = "debug_view")]
+    #[test]
+    fn gpu_driven_main_pipeline_l1_canonicalizes_post_process_debug_modes() {
+        let mut renderer =
+            init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Required);
+        if !renderer
+            .gpu_driven_capabilities()
+            .is_some_and(GpuDrivenCapabilities::supports_indirect_primitives)
+        {
+            return;
+        }
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.spawn_box(1.0, 1.0, 1.0, PhysicalMaterial::new(Vec4::ONE), &assets);
+        let mut camera = make_camera();
+        camera.debug_view.mode = DebugViewMode::SsgiRaw;
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        let baseline = renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .pipeline_cache
+            .fast_pipeline_count();
+        assert!(baseline > 0, "the GPU-driven main L1 was not published");
+        let main = renderer
+            .latest_rdg_diagnostics()
+            .expect("RDG diagnostics missing")
+            .scene_submission_family(RdgSceneSubmissionFamily::MainPrepass);
+        assert_eq!(main.live_backend(), RdgSceneSubmissionBackend::GpuDriven);
+
+        for (frame_index, mode) in [
+            DebugViewMode::Depth,
+            DebugViewMode::Normal,
+            DebugViewMode::SsrResolved,
+            DebugViewMode::None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            camera.debug_view.mode = mode;
+            render_frame(
+                &mut renderer,
+                &mut scene,
+                camera,
+                &assets,
+                frame_index as u64 + 1,
+            );
+            assert_eq!(
+                renderer
+                    .context
+                    .as_ref()
+                    .expect("renderer state missing")
+                    .pipeline_cache
+                    .fast_pipeline_count(),
+                baseline,
+                "GPU-driven post-process mode {mode:?} fragmented the main L1 cache"
+            );
+        }
+    }
+
     #[test]
     fn high_fidelity_preserves_taa_and_builds_its_temporal_chain() {
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);

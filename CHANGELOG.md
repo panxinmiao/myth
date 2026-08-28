@@ -296,6 +296,10 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   resolved camera snapshot, `RenderState` keeps only a diagnostic mirror, and
   BasicForward filters unsupported post-process debug modes while retaining
   material-attribute modes.
+- Canonicalized main-material L1 pipeline keys so final-image and post-process
+  debug modes share one cache entry. Albedo, roughness, and metalness remain
+  distinct shader specializations, while switching texture-overlay views no
+  longer causes redundant persistent L1 entries or L1-miss/L2-hit work.
 - Fixed custom-hook blackboard cursor propagation across render paths and hook
   stages. Explicitly cleared depth no longer revives after HighFidelity
   post-processing or feeds depth debug views, inherited Hi-Z is invalidated
