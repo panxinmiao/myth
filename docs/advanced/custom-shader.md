@@ -126,6 +126,14 @@ UI/overlay pass, register at `AfterPostProcess` and return an updated
 `surface_out` instead. Those After passes are downstream of the optional
 one-shot frame-capture branch.
 
+`GraphBlackboard` is the complete current-resource cursor, not a patch:
+returning `None` from an optional slot makes that resource unavailable to
+subsequent hooks and stages. Preserve a slot with `..blackboard`. The complete
+Before hook chain must still publish `scene_color`, because the built-in colour
+pipeline consumes it. If a hook replaces or clears `scene_depth`, it must also
+replace or clear the paired `scene_hiz`; the composer defensively drops an
+obviously inherited stale Hi-Z.
+
 ## Next Steps
 
 - Understand the frame composition order for hooks → [Render Paths & Frame Composer](/architecture/rendering-pipeline)

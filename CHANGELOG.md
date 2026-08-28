@@ -290,6 +290,12 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   planning or refreshing unused TAA history domains, allowing previously
   materialized color/depth banks to age out normally instead of remaining
   resident indefinitely.
+- Fixed custom-hook blackboard cursor propagation across render paths and hook
+  stages. Explicitly cleared depth no longer revives after HighFidelity
+  post-processing or feeds depth debug views, inherited Hi-Z is invalidated
+  when its source depth changes, and environment/atmosphere slot updates now
+  reach later stages. The final Before hook must publish the required scene
+  colour instead of silently falling back to an older ID.
 - Reserved compilation of renderer-managed RenderGraphs for `FrameComposer`.
   Custom hooks may continue to declare passes and resources through their graph
   build view, but can no longer compile a partial topology before later hooks

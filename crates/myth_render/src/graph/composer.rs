@@ -168,6 +168,33 @@ fn publish_post_transparent_depth(
     }
 }
 
+/// Keep the optional depth cursor and its derived Hi-Z cursor coherent after
+/// one custom hook.
+///
+/// Blackboard options describe current availability, rather than fields in a
+/// patch. A hook may therefore clear depth explicitly. When it does, or when
+/// it advances depth while returning the exact previous Hi-Z ID, the old
+/// derived resource is visibly stale and must not reach the next hook.
+#[inline]
+fn normalize_hook_cursor(
+    previous_scene_depth: Option<TextureNodeId>,
+    previous_scene_hiz: Option<TextureNodeId>,
+    mut current: GraphBlackboard,
+) -> GraphBlackboard {
+    if current.scene_depth.is_none()
+        || (current.scene_depth != previous_scene_depth && current.scene_hiz == previous_scene_hiz)
+    {
+        current.scene_hiz = None;
+    }
+    current
+}
+
+#[inline]
+#[track_caller]
+fn require_before_post_process_scene_color(scene_color: Option<TextureNodeId>) -> TextureNodeId {
+    scene_color.expect("BeforePostProcess hook chain must publish scene_color")
+}
+
 fn present_then_reconfigure_if_needed<T>(
     output: T,
     reconfigure_after_present: bool,
@@ -2694,10 +2721,10 @@ impl<'a> FrameComposer<'a> {
             // threads `TextureNodeId` values from producer to consumer —
             // no blackboard lookups remain for mutable resources.
 
-            // Track scene_color / scene_depth for the GraphBlackboard (hooks).
-            let mut bb_scene_color = None;
-            let mut bb_scene_depth = None;
-            let mut bb_scene_hiz = None;
+            // Preserve the complete cursor returned by BeforePostProcess so
+            // AfterPostProcess observes every updated slot. Each render path
+            // overwrites the renderer-owned surface cursor after Present.
+            let mut post_scene_blackboard;
 
             // Debug view: capture intermediate texture IDs for safe resolution.
             #[cfg(feature = "debug_view")]
@@ -2744,7 +2771,7 @@ impl<'a> FrameComposer<'a> {
 
                 let fxaa_enabled = self.ctx.camera.aa_mode.is_fxaa();
 
-                let (mut active_color, mut scene_depth, mut scene_hiz) =
+                let (mut active_color, scene_depth, scene_hiz) =
                     graph_ctx.with_group("Scene", |c| {
                         let scene_lights = c.with_group("Scene_Lighting", |c| {
                             import_scene_lighting(c, self.ctx.extracted_scene)
@@ -3126,30 +3153,31 @@ impl<'a> FrameComposer<'a> {
                     });
 
                 // ── Before-Post-Process Hooks ──────────────────────────────
-                {
-                    let mut blackboard = GraphBlackboard {
-                        scene_color: Some(active_color),
-                        scene_depth: Some(scene_depth),
-                        scene_hiz,
-                        environment_base_cube: environment_base,
-                        environment_pmrem: env_dependency_pmrem,
-                        environment_pmrem_max_mip_level,
-                        atmosphere_transmittance,
-                        atmosphere_bake_params,
-                        surface_out,
-                    };
-                    for (stage, hook_opt) in &mut self.hooks {
-                        if *stage == HookStage::BeforePostProcess
-                            && let Some(hook) = hook_opt.take()
-                        {
-                            blackboard = hook(graph_ctx.graph, blackboard);
-                        }
+                let mut blackboard = GraphBlackboard {
+                    scene_color: Some(active_color),
+                    scene_depth: Some(scene_depth),
+                    scene_hiz,
+                    environment_base_cube: environment_base,
+                    environment_pmrem: env_dependency_pmrem,
+                    environment_pmrem_max_mip_level,
+                    atmosphere_transmittance,
+                    atmosphere_bake_params,
+                    surface_out,
+                };
+                for (stage, hook_opt) in &mut self.hooks {
+                    if *stage == HookStage::BeforePostProcess
+                        && let Some(hook) = hook_opt.take()
+                    {
+                        let previous_depth = blackboard.scene_depth;
+                        let previous_hiz = blackboard.scene_hiz;
+                        blackboard = normalize_hook_cursor(
+                            previous_depth,
+                            previous_hiz,
+                            hook(graph_ctx.graph, blackboard),
+                        );
                     }
-
-                    active_color = blackboard.scene_color.unwrap_or(active_color);
-                    scene_depth = blackboard.scene_depth.unwrap_or(scene_depth);
-                    scene_hiz = blackboard.scene_hiz;
                 }
+                active_color = require_before_post_process_scene_color(blackboard.scene_color);
 
                 // ── Post-Processing Group ──────────────────────────────────
                 // Every stage renders into a transient LDR target.  The unified
@@ -3201,10 +3229,6 @@ impl<'a> FrameComposer<'a> {
                         active_color = self.ctx.fxaa_pass.add_to_graph(ctx, snapshot, active_color);
                     }
 
-                    bb_scene_color = Some(active_color);
-                    bb_scene_depth = Some(scene_depth);
-                    bb_scene_hiz = scene_hiz;
-
                     active_color
                 });
 
@@ -3224,7 +3248,7 @@ impl<'a> FrameComposer<'a> {
                         DebugViewTarget::Velocity => dbg_velocity,
                         DebugViewTarget::SsaoRaw => dbg_ssao,
                         DebugViewTarget::SceneDepth | DebugViewTarget::ClusterHeatmap => {
-                            Some(scene_depth)
+                            blackboard.scene_depth
                         }
                         DebugViewTarget::SsgiRaw => dbg_ssgi_raw,
                         DebugViewTarget::SsgiDenoised => dbg_ssgi_denoised,
@@ -3313,6 +3337,12 @@ impl<'a> FrameComposer<'a> {
                         current_surface,
                     );
                 }
+
+                post_scene_blackboard = GraphBlackboard {
+                    scene_color: Some(active_color),
+                    surface_out: current_surface,
+                    ..blackboard
+                };
             } else {
                 // BasicForward pipeline: single-pass LDR rendering.
 
@@ -3393,31 +3423,31 @@ impl<'a> FrameComposer<'a> {
                 // completed LDR scene is still the BeforePostProcess boundary.
                 // Preserve the same one-shot hook ordering and blackboard
                 // cursor semantics as HighFidelity before capture/present.
-                {
-                    let mut blackboard = GraphBlackboard {
-                        scene_color: Some(scene_color),
-                        scene_depth: None,
-                        scene_hiz: None,
-                        environment_base_cube: environment_base,
-                        environment_pmrem: env_dependency_pmrem,
-                        environment_pmrem_max_mip_level,
-                        atmosphere_transmittance,
-                        atmosphere_bake_params,
-                        surface_out,
-                    };
-                    for (stage, hook_opt) in &mut self.hooks {
-                        if *stage == HookStage::BeforePostProcess
-                            && let Some(hook) = hook_opt.take()
-                        {
-                            blackboard = hook(graph_ctx.graph, blackboard);
-                        }
+                let mut blackboard = GraphBlackboard {
+                    scene_color: Some(scene_color),
+                    scene_depth: None,
+                    scene_hiz: None,
+                    environment_base_cube: environment_base,
+                    environment_pmrem: env_dependency_pmrem,
+                    environment_pmrem_max_mip_level,
+                    atmosphere_transmittance,
+                    atmosphere_bake_params,
+                    surface_out,
+                };
+                for (stage, hook_opt) in &mut self.hooks {
+                    if *stage == HookStage::BeforePostProcess
+                        && let Some(hook) = hook_opt.take()
+                    {
+                        let previous_depth = blackboard.scene_depth;
+                        let previous_hiz = blackboard.scene_hiz;
+                        blackboard = normalize_hook_cursor(
+                            previous_depth,
+                            previous_hiz,
+                            hook(graph_ctx.graph, blackboard),
+                        );
                     }
-
-                    scene_color = blackboard.scene_color.unwrap_or(scene_color);
-                    bb_scene_color = Some(scene_color);
-                    bb_scene_depth = blackboard.scene_depth;
-                    bb_scene_hiz = blackboard.scene_hiz;
                 }
+                scene_color = require_before_post_process_scene_color(blackboard.scene_color);
 
                 // ── Present ────────────────────────────────────────────────
                 // Forward the rendered LDR image onto the swap-chain surface
@@ -3460,28 +3490,29 @@ impl<'a> FrameComposer<'a> {
                         current_surface,
                     );
                 }
+
+                post_scene_blackboard = GraphBlackboard {
+                    scene_color: Some(scene_color),
+                    surface_out: current_surface,
+                    ..blackboard
+                };
             }
 
             // drop(graph_ctx);
 
             // ── After-Post-Process Hooks (UI, debug overlays) ──────────────
             {
-                let mut blackboard = GraphBlackboard {
-                    scene_color: bb_scene_color,
-                    scene_depth: bb_scene_depth,
-                    scene_hiz: bb_scene_hiz,
-                    environment_base_cube: environment_base,
-                    environment_pmrem: env_dependency_pmrem,
-                    environment_pmrem_max_mip_level,
-                    atmosphere_transmittance,
-                    atmosphere_bake_params,
-                    surface_out: current_surface,
-                };
                 for (stage, hook_opt) in &mut self.hooks {
                     if *stage == HookStage::AfterPostProcess
                         && let Some(hook) = hook_opt.take()
                     {
-                        blackboard = hook(&mut graph, blackboard);
+                        let previous_depth = post_scene_blackboard.scene_depth;
+                        let previous_hiz = post_scene_blackboard.scene_hiz;
+                        post_scene_blackboard = normalize_hook_cursor(
+                            previous_depth,
+                            previous_hiz,
+                            hook(&mut graph, post_scene_blackboard),
+                        );
                     }
                 }
             }
@@ -4873,8 +4904,28 @@ mod diagnostic_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{present_then_reconfigure_if_needed, publish_post_transparent_depth};
-    use crate::graph::core::TextureNodeId;
+    use super::{
+        normalize_hook_cursor, present_then_reconfigure_if_needed, publish_post_transparent_depth,
+        require_before_post_process_scene_color,
+    };
+    use crate::graph::core::{GraphBlackboard, TextureNodeId};
+
+    fn hook_cursor(
+        scene_depth: Option<TextureNodeId>,
+        scene_hiz: Option<TextureNodeId>,
+    ) -> GraphBlackboard {
+        GraphBlackboard {
+            scene_color: Some(TextureNodeId::for_test(0, 0)),
+            scene_depth,
+            scene_hiz,
+            environment_base_cube: None,
+            environment_pmrem: None,
+            environment_pmrem_max_mip_level: None,
+            atmosphere_transmittance: None,
+            atmosphere_bake_params: None,
+            surface_out: TextureNodeId::for_test(1, 0),
+        }
+    }
 
     #[test]
     fn suboptimal_surface_reconfigures_only_after_present() {
@@ -4932,5 +4983,96 @@ mod tests {
             (canonical, Some(canonical_hiz)),
             "render-attachment-only MSAA depth must not escape as sampleable blackboard depth"
         );
+    }
+
+    #[test]
+    fn hook_cursor_clears_hiz_when_depth_becomes_unavailable() {
+        let depth = TextureNodeId::for_test(2, 0);
+        let hiz = TextureNodeId::for_test(3, 0);
+        let previous = hook_cursor(Some(depth), Some(hiz));
+        let current = GraphBlackboard {
+            scene_depth: None,
+            ..previous
+        };
+
+        assert_eq!(
+            normalize_hook_cursor(previous.scene_depth, previous.scene_hiz, current).scene_hiz,
+            None,
+            "Hi-Z cannot remain published without its exact source depth"
+        );
+    }
+
+    #[test]
+    fn hook_cursor_keeps_unchanged_depth_hiz_pair() {
+        let depth = TextureNodeId::for_test(2, 0);
+        let hiz = TextureNodeId::for_test(3, 0);
+        let previous = hook_cursor(Some(depth), Some(hiz));
+
+        assert_eq!(
+            normalize_hook_cursor(previous.scene_depth, previous.scene_hiz, previous).scene_hiz,
+            Some(hiz)
+        );
+    }
+
+    #[test]
+    fn hook_cursor_clears_inherited_hiz_after_depth_advances() {
+        let depth = TextureNodeId::for_test(2, 0);
+        let advanced_depth = TextureNodeId::for_test(4, 0);
+        let hiz = TextureNodeId::for_test(3, 0);
+        let previous = hook_cursor(Some(depth), Some(hiz));
+        let current = GraphBlackboard {
+            scene_depth: Some(advanced_depth),
+            ..previous
+        };
+
+        assert_eq!(
+            normalize_hook_cursor(previous.scene_depth, previous.scene_hiz, current).scene_hiz,
+            None,
+            "an inherited Hi-Z describes the previous logical depth version"
+        );
+    }
+
+    #[test]
+    fn hook_cursor_keeps_explicit_new_depth_hiz_pair() {
+        let depth = TextureNodeId::for_test(2, 0);
+        let advanced_depth = TextureNodeId::for_test(4, 0);
+        let hiz = TextureNodeId::for_test(3, 0);
+        let advanced_hiz = TextureNodeId::for_test(5, 0);
+        let previous = hook_cursor(Some(depth), Some(hiz));
+        let current = GraphBlackboard {
+            scene_depth: Some(advanced_depth),
+            scene_hiz: Some(advanced_hiz),
+            ..previous
+        };
+
+        assert_eq!(
+            normalize_hook_cursor(previous.scene_depth, previous.scene_hiz, current).scene_hiz,
+            Some(advanced_hiz),
+            "a hook may publish an explicit depth/Hi-Z replacement pair"
+        );
+    }
+
+    #[test]
+    fn hook_cursor_accepts_pair_when_depth_was_previously_unavailable() {
+        let depth = TextureNodeId::for_test(2, 0);
+        let hiz = TextureNodeId::for_test(3, 0);
+        let previous = hook_cursor(None, None);
+        let current = GraphBlackboard {
+            scene_depth: Some(depth),
+            scene_hiz: Some(hiz),
+            ..previous
+        };
+
+        assert_eq!(
+            normalize_hook_cursor(previous.scene_depth, previous.scene_hiz, current).scene_hiz,
+            Some(hiz),
+            "a BasicForward hook may publish an explicit depth/Hi-Z pair"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "BeforePostProcess hook chain must publish scene_color")]
+    fn before_post_process_rejects_a_missing_final_scene_color() {
+        let _ = require_before_post_process_scene_color(None);
     }
 }

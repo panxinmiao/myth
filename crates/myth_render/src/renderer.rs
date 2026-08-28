@@ -3757,6 +3757,161 @@ mod tests {
     }
 
     #[test]
+    fn high_fidelity_before_hook_cursor_reaches_after_hooks_without_fallbacks() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let camera = make_camera();
+        #[cfg(feature = "debug_view")]
+        let camera = {
+            let mut camera = camera;
+            camera.debug_view.mode = myth_scene::camera::DebugViewMode::Depth;
+            camera
+        };
+        let input_color = std::cell::Cell::new(None);
+        let input_depth = std::cell::Cell::new(None);
+        let second_before_called = std::cell::Cell::new(false);
+        let after_called = std::cell::Cell::new(false);
+        let input_color_for_first = &input_color;
+        let input_depth_for_first = &input_depth;
+        let input_color_for_second = &input_color;
+        let input_depth_for_second = &input_depth;
+        let input_color_for_after = &input_color;
+        let input_depth_for_after = &input_depth;
+        let second_before_called_ref = &second_before_called;
+        let after_called_ref = &after_called;
+
+        renderer
+            .begin_frame(&mut scene, camera, &assets, FrameTime::default())
+            .expect("HighFidelity frame composer must exist")
+            // Register After first to prove stage ordering is independent of
+            // registration order.
+            .add_custom_pass(HookStage::AfterPostProcess, move |_graph, blackboard| {
+                after_called_ref.set(true);
+                let original_color = input_color_for_after
+                    .get()
+                    .expect("first BeforePostProcess hook did not observe scene color");
+                let original_depth = input_depth_for_after
+                    .get()
+                    .expect("first BeforePostProcess hook did not observe scene depth");
+                assert!(
+                    blackboard.scene_color.is_some_and(|color| color != original_color),
+                    "AfterPostProcess must receive the built-in LDR color, not the pre-tone-map HDR cursor"
+                );
+                assert_eq!(
+                    blackboard.scene_depth, None,
+                    "a cleared scene-depth cursor must not resurrect {original_depth:?} after post-processing"
+                );
+                assert_eq!(blackboard.scene_hiz, None);
+                assert_eq!(blackboard.environment_base_cube, Some(original_depth));
+                assert_eq!(blackboard.environment_pmrem, Some(original_color));
+                assert_eq!(blackboard.environment_pmrem_max_mip_level, Some(7.0));
+                assert_eq!(blackboard.atmosphere_transmittance, Some(original_depth));
+                blackboard
+            })
+            .add_custom_pass(HookStage::BeforePostProcess, move |_graph, blackboard| {
+                let color = blackboard
+                    .scene_color
+                    .expect("HighFidelity must publish HDR scene color");
+                let depth = blackboard
+                    .scene_depth
+                    .expect("HighFidelity must publish sampleable scene depth");
+                input_color_for_first.set(Some(color));
+                input_depth_for_first.set(Some(depth));
+                GraphBlackboard {
+                    scene_depth: None,
+                    // Deliberately retain the inherited value. Cursor
+                    // normalization must clear it when depth is withdrawn.
+                    scene_hiz: blackboard.scene_hiz,
+                    // These typed IDs are opaque propagation sentinels in this
+                    // test; no pass consumes them under the substituted roles.
+                    environment_base_cube: Some(depth),
+                    environment_pmrem: Some(color),
+                    environment_pmrem_max_mip_level: Some(7.0),
+                    atmosphere_transmittance: Some(depth),
+                    ..blackboard
+                }
+            })
+            .add_custom_pass(HookStage::BeforePostProcess, move |_graph, blackboard| {
+                second_before_called_ref.set(true);
+                let color = input_color_for_second
+                    .get()
+                    .expect("first BeforePostProcess hook did not record scene color");
+                let depth = input_depth_for_second
+                    .get()
+                    .expect("first BeforePostProcess hook did not record scene depth");
+                assert_eq!(blackboard.scene_depth, None);
+                assert_eq!(blackboard.scene_hiz, None);
+                assert_eq!(blackboard.environment_base_cube, Some(depth));
+                assert_eq!(blackboard.environment_pmrem, Some(color));
+                assert_eq!(blackboard.environment_pmrem_max_mip_level, Some(7.0));
+                assert_eq!(blackboard.atmosphere_transmittance, Some(depth));
+                blackboard
+            })
+            .render();
+
+        assert!(
+            second_before_called.get(),
+            "the second BeforePostProcess hook was skipped"
+        );
+        assert!(after_called.get(), "the AfterPostProcess hook was skipped");
+        assert_eq!(
+            renderer
+                .latest_rdg_diagnostics()
+                .expect("frame diagnostics missing")
+                .outcome(),
+            RdgAttemptOutcome::Submitted,
+            "the cursor regression graph must reach queue submission"
+        );
+        #[cfg(feature = "debug_view")]
+        assert!(
+            !graph_contains_pass(
+                renderer.context.as_ref().expect("renderer state missing"),
+                "DebugView_Pass"
+            ),
+            "a cleared scene-depth cursor must disable the depth debug-view branch"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "BeforePostProcess hook chain must publish scene_color")]
+    fn high_fidelity_rejects_missing_final_before_scene_color() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+
+        renderer
+            .begin_frame(&mut scene, make_camera(), &assets, FrameTime::default())
+            .expect("HighFidelity frame composer must exist")
+            .add_custom_pass(HookStage::BeforePostProcess, |_graph, blackboard| {
+                GraphBlackboard {
+                    scene_color: None,
+                    ..blackboard
+                }
+            })
+            .render();
+    }
+
+    #[test]
+    #[should_panic(expected = "BeforePostProcess hook chain must publish scene_color")]
+    fn basic_forward_rejects_missing_final_before_scene_color() {
+        let mut renderer = init_headless_basic_forward_gpu_renderer(GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+
+        renderer
+            .begin_frame(&mut scene, make_camera(), &assets, FrameTime::default())
+            .expect("BasicForward frame composer must exist")
+            .add_custom_pass(HookStage::BeforePostProcess, |_graph, blackboard| {
+                GraphBlackboard {
+                    scene_color: None,
+                    ..blackboard
+                }
+            })
+            .render();
+    }
+
+    #[test]
     fn basic_forward_runs_before_post_process_hooks_and_publishes_their_scene_color() {
         let mut renderer = init_headless_basic_forward_gpu_renderer(GpuDrivenMode::Off);
         let assets = AssetServer::new();

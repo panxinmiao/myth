@@ -124,6 +124,12 @@ BasicForward 此时已经是 surface-format LDR，并且初始不发布 depth �
 并不充分。最终 UI / overlay 应注册在 `AfterPostProcess` 并返回更新后的
 `surface_out`；这类 After Pass 位于可选的一次性帧捕获分支之后。
 
+`GraphBlackboard` 表示完整的当前资源游标，而不是增量补丁：可选 slot 返回
+`None` 会使该资源对后续钩子和阶段不可用；要保留资源，应通过 `..blackboard`
+传回原值。完整的 Before 钩子链最终仍必须发布 `scene_color`，因为内建颜色管线
+需要消费它。若钩子替换或清空 `scene_depth`，也必须替换或清空与其配对的
+`scene_hiz`；合成器会防御性地丢弃明显继承自旧 depth 的过期 Hi-Z。
+
 ## 下一步
 
 - 理解钩子插入的帧合成顺序 → [渲染路径与帧合成](/zh/architecture/rendering-pipeline)
