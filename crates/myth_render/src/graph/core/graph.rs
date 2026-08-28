@@ -967,6 +967,15 @@ pub struct GraphStorage {
     /// after DPE without any hazard scan. This includes ordinary graphs and
     /// pure linear mutate relays whose writer RAW already supplies the WAW.
     in_place_hazard_scan: InPlaceHazardScan,
+    /// Whether live transient roots already appear in non-decreasing compiled
+    /// `first_use` order when traversed by logical resource index.
+    ///
+    /// The common renderer path registers resources close to their first use,
+    /// so materialization can retain its direct allocation loop. Topologies
+    /// whose declaration order differs from execution order use the retained
+    /// compile scratch to restore the chronological precondition required by
+    /// the pool's single-interval first-fit allocator.
+    transient_root_placement_ordered: bool,
     /// Whether topology compilation has started for the current graph attempt.
     ///
     /// Compilation derives mutable state in-place (reference counts, physical
@@ -1069,7 +1078,9 @@ pub struct GraphStorage {
     compile_reverse_edges: Vec<usize>,
     compile_reverse_cursors: Vec<usize>,
 
-    compile_max_ext_indices: Vec<usize>,
+    /// Resource-sized scratch reused by forwarding/hazard/DPE compilation and,
+    /// after those phases finish, by inverted transient placement.
+    compile_resource_scratch: Vec<usize>,
 
     /// One-shot dependency scratch retained at the resource high-water mark.
     draw_texture_dependency_scratch: DenseGenerationScratch,
@@ -1118,6 +1129,7 @@ impl GraphStorage {
             logical_access_validation: LogicalResourceAccessValidator::default(),
             physical_dependencies: Vec::with_capacity(256),
             in_place_hazard_scan: InPlaceHazardScan::NotRequired,
+            transient_root_placement_ordered: true,
             compile_phase: GraphCompilePhase::Building,
             persistent_texture_lookup: FxHashMap::default(),
             persistent_buffer_lookup: FxHashMap::default(),
@@ -1153,7 +1165,7 @@ impl GraphStorage {
             compile_reverse_offsets: Vec::new(),
             compile_reverse_edges: Vec::new(),
             compile_reverse_cursors: Vec::new(),
-            compile_max_ext_indices: Vec::new(),
+            compile_resource_scratch: Vec::new(),
             draw_texture_dependency_scratch: DenseGenerationScratch::default(),
             scene_submission_demand_scratch: DenseGenerationScratch::default(),
             scene_submission_resource_scratch: DenseGenerationScratch::default(),
@@ -1232,7 +1244,7 @@ impl GraphStorage {
             + vec_footprint(&self.compile_reverse_offsets, 129)
             + vec_footprint(&self.compile_reverse_edges, 256)
             + vec_footprint(&self.compile_reverse_cursors, 128)
-            + vec_footprint(&self.compile_max_ext_indices, 128)
+            + vec_footprint(&self.compile_resource_scratch, 128)
             + self.draw_texture_dependency_scratch.capacity_usage(256)
             + self.scene_submission_demand_scratch.capacity_usage(64)
             + self.scene_submission_resource_scratch.capacity_usage(256)
@@ -1465,7 +1477,7 @@ impl GraphStorage {
             retained_bytes,
         );
         shrink_vec_by_family_ratio(
-            &mut self.compile_max_ext_indices,
+            &mut self.compile_resource_scratch,
             128,
             target_bytes,
             retained_bytes,
@@ -1586,13 +1598,14 @@ impl GraphStorage {
         self.logical_access_validation.clear_attempt();
         self.physical_dependencies.clear();
         self.in_place_hazard_scan = InPlaceHazardScan::NotRequired;
+        self.transient_root_placement_ordered = true;
         self.compile_reverse_offsets.clear();
         self.compile_reverse_edges.clear();
         self.compile_reverse_cursors.clear();
         self.compile_stack.clear();
         self.compile_in_degrees.clear();
         self.compile_ready_heap.clear();
-        self.compile_max_ext_indices.clear();
+        self.compile_resource_scratch.clear();
         self.draw_texture_dependency_scratch.reset_active_len();
         self.scene_submission_demand_scratch.reset_active_len();
         self.scene_submission_resource_scratch.reset_active_len();
@@ -4787,9 +4800,9 @@ impl<'a> RenderGraph<'a> {
         self.storage
             .compile_in_degrees
             .reserve(self.storage.passes.len());
-        self.storage.compile_max_ext_indices.clear();
+        self.storage.compile_resource_scratch.clear();
         self.storage
-            .compile_max_ext_indices
+            .compile_resource_scratch
             .reserve(self.storage.resources.len());
         for i in 0..self.storage.passes.len() {
             // ── Gate: only fold flagged single-in / single-out passes ──
@@ -4943,7 +4956,7 @@ impl<'a> RenderGraph<'a> {
             src_res.is_external = dst_root_external;
             src_res.is_output_root = dst_root_output;
             self.storage.compile_in_degrees.push(src_idx);
-            self.storage.compile_max_ext_indices.push(dst_idx);
+            self.storage.compile_resource_scratch.push(dst_idx);
 
             // (3) Transfer destination ownership to the producer.
             self.storage.resources[dst_idx].producer = Some(producer_idx);
@@ -4966,7 +4979,7 @@ impl<'a> RenderGraph<'a> {
         // are scanned in pass order, and the strict earlier-producer rule puts
         // any consumer that can fold that destination later in this list.
         // Every stored `alias_of` remains one hop for prepare/execute hot paths.
-        while let Some(dst_idx) = self.storage.compile_max_ext_indices.pop() {
+        while let Some(dst_idx) = self.storage.compile_resource_scratch.pop() {
             let src_idx = self
                 .storage
                 .compile_in_degrees
@@ -5075,9 +5088,9 @@ impl<'a> RenderGraph<'a> {
         // Descendants always have larger resource indices, so one reverse scan
         // is sufficient even when an intermediate replacement was culled or
         // has no producer.
-        self.storage.compile_max_ext_indices.clear();
+        self.storage.compile_resource_scratch.clear();
         self.storage
-            .compile_max_ext_indices
+            .compile_resource_scratch
             .resize(resource_count, NO_WRITER);
         for resource_index in (0..resource_count).rev() {
             let Some(successor_index) = self.storage.version_successor_index(resource_index) else {
@@ -5096,8 +5109,8 @@ impl<'a> RenderGraph<'a> {
             let immediate_live_writer = self.storage.resources[successor_index]
                 .producer
                 .filter(|&producer| self.storage.passes[producer].reference_count > 0);
-            self.storage.compile_max_ext_indices[resource_index] = immediate_live_writer
-                .unwrap_or(self.storage.compile_max_ext_indices[successor_index]);
+            self.storage.compile_resource_scratch[resource_index] = immediate_live_writer
+                .unwrap_or(self.storage.compile_resource_scratch[successor_index]);
         }
 
         // Reuse reverse-CSR scratch to group physical prerequisites by their
@@ -5115,7 +5128,7 @@ impl<'a> RenderGraph<'a> {
             let read_range = self.storage.passes[reader_index].logical_read_range.clone();
             for read_index in read_range {
                 let resource_index = self.storage.logical_reads[read_index].index() as usize;
-                let writer_index = self.storage.compile_max_ext_indices[resource_index];
+                let writer_index = self.storage.compile_resource_scratch[resource_index];
                 if writer_index == NO_WRITER || writer_index == reader_index {
                     continue;
                 }
@@ -5129,7 +5142,7 @@ impl<'a> RenderGraph<'a> {
             else {
                 continue;
             };
-            let writer_index = self.storage.compile_max_ext_indices[resource_index];
+            let writer_index = self.storage.compile_resource_scratch[resource_index];
             if writer_index == NO_WRITER || writer_index == producer_index {
                 continue;
             }
@@ -5157,7 +5170,7 @@ impl<'a> RenderGraph<'a> {
             let read_range = self.storage.passes[reader_index].logical_read_range.clone();
             for read_index in read_range {
                 let resource_index = self.storage.logical_reads[read_index].index() as usize;
-                let writer_index = self.storage.compile_max_ext_indices[resource_index];
+                let writer_index = self.storage.compile_resource_scratch[resource_index];
                 if writer_index == NO_WRITER || writer_index == reader_index {
                     continue;
                 }
@@ -5173,7 +5186,7 @@ impl<'a> RenderGraph<'a> {
             else {
                 continue;
             };
-            let writer_index = self.storage.compile_max_ext_indices[resource_index];
+            let writer_index = self.storage.compile_resource_scratch[resource_index];
             if writer_index == NO_WRITER || writer_index == producer_index {
                 continue;
             }
@@ -5360,13 +5373,13 @@ impl<'a> RenderGraph<'a> {
 
         let res_count = self.storage.resources.len();
 
-        self.storage.compile_max_ext_indices.clear();
-        self.storage.compile_max_ext_indices.resize(res_count, 0);
+        self.storage.compile_resource_scratch.clear();
+        self.storage.compile_resource_scratch.resize(res_count, 0);
 
         for i in 0..res_count {
             if self.storage.resources[i].is_external && self.storage.resources[i].is_output_root {
                 let root_idx = self.resolve_alias_root(i);
-                self.storage.compile_max_ext_indices[root_idx] = i;
+                self.storage.compile_resource_scratch[root_idx] = i;
             }
         }
 
@@ -5384,7 +5397,7 @@ impl<'a> RenderGraph<'a> {
                 if res.is_external && res.is_output_root {
                     let root_idx = res.alias_of.map_or(write_idx, |id| id.index() as usize);
 
-                    if write_idx == self.storage.compile_max_ext_indices[root_idx] {
+                    if write_idx == self.storage.compile_resource_scratch[root_idx] {
                         self.storage.compile_stack.push(i);
                         pass.reference_count += 1;
                         break;
@@ -5620,13 +5633,31 @@ impl<'a> RenderGraph<'a> {
             }
         }
 
+        let mut previous_first_use = 0;
+        let mut saw_transient_root = false;
+        let mut placement_ordered = true;
         for i in 0..self.storage.resources.len() {
             if self.storage.resources[i].alias_of.is_some() {
                 let root_idx = self.resolve_alias_root(i);
                 self.storage.resources[i].first_use = self.storage.resources[root_idx].first_use;
                 self.storage.resources[i].last_use = self.storage.resources[root_idx].last_use;
             }
+
+            let resource = &self.storage.resources[i];
+            if resource.is_external
+                || resource.first_use == usize::MAX
+                || resource.alias_of.is_some()
+            {
+                continue;
+            }
+
+            if saw_transient_root && resource.first_use < previous_first_use {
+                placement_ordered = false;
+            }
+            previous_first_use = resource.first_use;
+            saw_transient_root = true;
         }
+        self.storage.transient_root_placement_ordered = placement_ordered;
     }
 
     /// Allocates physical GPU resources for live transient roots and shares
@@ -5634,19 +5665,56 @@ impl<'a> RenderGraph<'a> {
     fn allocate_physical_resources(&mut self, pool: &mut TransientPool, device: &Device) {
         pool.begin_frame();
 
-        for i in 0..self.storage.resources.len() {
-            let res = &mut self.storage.resources[i];
-            if res.is_external || res.first_use == usize::MAX || res.alias_of.is_some() {
-                continue;
+        if self.storage.transient_root_placement_ordered {
+            for resource in &mut self.storage.resources {
+                if resource.is_external
+                    || resource.first_use == usize::MAX
+                    || resource.alias_of.is_some()
+                {
+                    continue;
+                }
+                Self::allocate_transient_root(resource, pool, device);
             }
-            res.physical_index = Some(match res.kind {
-                ResourceKind::Texture { desc, .. } => {
-                    pool.acquire(device, &desc, res.first_use, res.last_use)
+        } else {
+            // The pool records one monotonically advancing `active_until` per
+            // allocation. Feed it roots chronologically when declaration and
+            // execution order diverge, otherwise a late interval seen first
+            // can conservatively block reuse by every earlier interval.
+            let resource_count = self.storage.resources.len();
+            let timeline_count = self.storage.execution_queue.len();
+            debug_assert!(self.storage.compile_in_degrees.len() >= timeline_count);
+            debug_assert_eq!(self.storage.compile_resource_scratch.len(), resource_count);
+            self.storage.compile_in_degrees[..timeline_count].fill(usize::MAX);
+            self.storage.compile_resource_scratch.fill(usize::MAX);
+
+            // Prepending in reverse resource order keeps registration order as
+            // the deterministic tie-break for roots with the same first use.
+            for resource_index in (0..resource_count).rev() {
+                let resource = &self.storage.resources[resource_index];
+                if resource.is_external
+                    || resource.first_use == usize::MAX
+                    || resource.alias_of.is_some()
+                {
+                    continue;
                 }
-                ResourceKind::Buffer { desc, .. } => {
-                    pool.acquire_buffer(device, &desc, res.first_use, res.last_use)
+                debug_assert!(resource.first_use < timeline_count);
+                let bucket_head = self.storage.compile_in_degrees[resource.first_use];
+                self.storage.compile_resource_scratch[resource_index] = bucket_head;
+                self.storage.compile_in_degrees[resource.first_use] = resource_index;
+            }
+
+            for timeline_index in 0..timeline_count {
+                let mut resource_index = self.storage.compile_in_degrees[timeline_index];
+                while resource_index != usize::MAX {
+                    let next = self.storage.compile_resource_scratch[resource_index];
+                    Self::allocate_transient_root(
+                        &mut self.storage.resources[resource_index],
+                        pool,
+                        device,
+                    );
+                    resource_index = next;
                 }
-            });
+            }
         }
 
         for i in 0..self.storage.resources.len() {
@@ -5656,6 +5724,25 @@ impl<'a> RenderGraph<'a> {
                     self.storage.resources[root_idx].physical_index;
             }
         }
+    }
+
+    #[inline]
+    fn allocate_transient_root(
+        resource: &mut ResourceRecord,
+        pool: &mut TransientPool,
+        device: &Device,
+    ) {
+        debug_assert!(!resource.is_external);
+        debug_assert_ne!(resource.first_use, usize::MAX);
+        debug_assert!(resource.alias_of.is_none());
+        resource.physical_index = Some(match resource.kind {
+            ResourceKind::Texture { desc, .. } => {
+                pool.acquire(device, &desc, resource.first_use, resource.last_use)
+            }
+            ResourceKind::Buffer { desc, .. } => {
+                pool.acquire_buffer(device, &desc, resource.first_use, resource.last_use)
+            }
+        });
     }
 
     #[cfg(debug_assertions)]
@@ -5920,6 +6007,10 @@ mod tests {
         });
 
         graph.compile(&mut pool, device);
+        assert!(
+            graph.storage.transient_root_placement_ordered,
+            "chronological resource declarations should retain the direct placement path"
+        );
         let first_record = &graph.storage.resources[first.index() as usize];
         let second_record = &graph.storage.resources[second.index() as usize];
         assert!(
@@ -5972,6 +6063,174 @@ mod tests {
         assert_eq!(
             first_gpu_only, second_gpu_only,
             "non-COPY_DST roots must retain opportunistic timeline aliasing"
+        );
+    }
+
+    #[test]
+    fn topology_marks_reverse_registered_transient_roots_for_ordered_placement() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let late = graph.register_texture("Late_Transient", dummy_desc(), false);
+        let middle = graph.register_texture("Middle_Transient", dummy_desc(), false);
+        let early = graph.register_texture("Early_Transient", dummy_desc(), false);
+
+        for (pass_name, texture) in [
+            ("Early_Transient_Pass", early),
+            ("Middle_Transient_Pass", middle),
+            ("Late_Transient_Pass", late),
+        ] {
+            graph.add_pass(pass_name, |builder| {
+                builder.write_texture(texture);
+                builder.mark_side_effect();
+                (MockExec, ())
+            });
+        }
+
+        graph.compile_topology();
+        assert_eq!(
+            [early, middle, late].map(|id| graph.storage.resources[id.index() as usize].first_use),
+            [0, 1, 2]
+        );
+        assert!(
+            !graph.storage.transient_root_placement_ordered,
+            "reverse registration must select chronological placement even without a GPU"
+        );
+    }
+
+    #[test]
+    fn graph_materialization_orders_inverted_transient_roots_by_first_use() {
+        let Ok(wgpu) = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            4,
+            4,
+            None,
+        )) else {
+            return;
+        };
+        let gpu_texture_desc = TextureDesc::new_2d(
+            4,
+            4,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let upload_texture_desc = TextureDesc::new_2d(
+            4,
+            4,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let gpu_buffer_desc = BufferDesc::new(256, wgpu::BufferUsages::STORAGE);
+        let upload_buffer_desc = BufferDesc::new(
+            256,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut pool = TransientPool::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+
+        // Register the roots in the opposite order from the independent passes
+        // that will use them. The old registration-order materializer retained
+        // three physical objects for each GPU-only descriptor in this shape.
+        let late = (
+            graph.register_texture("Late_Gpu_Texture", gpu_texture_desc, false),
+            graph.register_buffer("Late_Gpu_Buffer", gpu_buffer_desc, false),
+            graph.register_texture("Late_Upload_Texture", upload_texture_desc, false),
+            graph.register_buffer("Late_Upload_Buffer", upload_buffer_desc, false),
+        );
+        let middle = (
+            graph.register_texture("Middle_Gpu_Texture", gpu_texture_desc, false),
+            graph.register_buffer("Middle_Gpu_Buffer", gpu_buffer_desc, false),
+            graph.register_texture("Middle_Upload_Texture", upload_texture_desc, false),
+            graph.register_buffer("Middle_Upload_Buffer", upload_buffer_desc, false),
+        );
+        let early = (
+            graph.register_texture("Early_Gpu_Texture", gpu_texture_desc, false),
+            graph.register_buffer("Early_Gpu_Buffer", gpu_buffer_desc, false),
+            graph.register_texture("Early_Upload_Texture", upload_texture_desc, false),
+            graph.register_buffer("Early_Upload_Buffer", upload_buffer_desc, false),
+        );
+
+        for (pass_name, roots) in [
+            ("Early_Independent_Roots", early),
+            ("Middle_Independent_Roots", middle),
+            ("Late_Independent_Roots", late),
+        ] {
+            graph.add_pass(pass_name, |builder| {
+                builder.write_texture(roots.0);
+                builder.write_buffer(roots.1);
+                builder.write_texture(roots.2);
+                builder.write_buffer(roots.3);
+                builder.mark_side_effect();
+                (MockExec, ())
+            });
+        }
+        let early_alias = graph.add_pass("Early_Gpu_Texture_Alias", |builder| {
+            let alias = builder.mutate_texture(early.0, "Early_Gpu_Texture_v1");
+            builder.mark_side_effect();
+            (MockExec, alias)
+        });
+
+        graph.compile(&mut pool, &wgpu.device);
+        assert!(
+            !graph.storage.transient_root_placement_ordered,
+            "the fixture must exercise the first-use bucket placement path"
+        );
+        assert_eq!(
+            [early.0, middle.0, late.0]
+                .map(|id| graph.storage.resources[id.index() as usize].first_use),
+            [0, 2, 3]
+        );
+
+        let gpu_texture_indices = [early.0, middle.0, late.0].map(|id| {
+            graph.storage.resources[id.index() as usize]
+                .physical_index
+                .expect("live GPU-only texture was not materialized")
+        });
+        let gpu_buffer_indices = [early.1, middle.1, late.1].map(|id| {
+            graph.storage.resources[id.index() as usize]
+                .physical_index
+                .expect("live GPU-only buffer was not materialized")
+        });
+        assert!(
+            gpu_texture_indices
+                .windows(2)
+                .all(|pair| pair[0] == pair[1]),
+            "disjoint GPU-only textures should converge on one physical allocation"
+        );
+        assert!(
+            gpu_buffer_indices.windows(2).all(|pair| pair[0] == pair[1]),
+            "disjoint GPU-only buffers should converge on one physical allocation"
+        );
+        assert_eq!(
+            graph.storage.resources[early_alias.index() as usize].physical_index,
+            Some(gpu_texture_indices[0]),
+            "the inverted placement path must propagate a root allocation to its SSA aliases"
+        );
+
+        let upload_texture_indices = [early.2, middle.2, late.2].map(|id| {
+            graph.storage.resources[id.index() as usize]
+                .physical_index
+                .expect("live upload texture was not materialized")
+        });
+        let upload_buffer_indices = [early.3, middle.3, late.3].map(|id| {
+            graph.storage.resources[id.index() as usize]
+                .physical_index
+                .expect("live upload buffer was not materialized")
+        });
+        assert!(
+            upload_texture_indices[0] != upload_texture_indices[1]
+                && upload_texture_indices[0] != upload_texture_indices[2]
+                && upload_texture_indices[1] != upload_texture_indices[2],
+            "independent COPY_DST textures must remain isolated within the frame"
+        );
+        assert!(
+            upload_buffer_indices[0] != upload_buffer_indices[1]
+                && upload_buffer_indices[0] != upload_buffer_indices[2]
+                && upload_buffer_indices[1] != upload_buffer_indices[2],
+            "independent COPY_DST buffers must remain isolated within the frame"
         );
     }
 

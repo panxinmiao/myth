@@ -261,6 +261,11 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   overwrite another independent root. These transients remain reusable across
   frames, while textures without `COPY_DST` retain same-frame lifetime
   aliasing. Explicit in-place SSA versions remain one intentional alias group.
+- Fixed missed transient reuse when logical resources are registered in a
+  different order from their compiled first use. Inverted graphs now place
+  live roots chronologically with retained linear scratch, while already
+  ordered graphs keep the direct fast path and `COPY_DST` roots remain isolated
+  within the frame.
 - Closed a logical/physical capability leak in RenderGraph buffer preparation.
   ID-addressed uploads now require the current producer, a version-0 SSA node,
   logical `COPY_DST`, and a range within `BufferDesc::logical_size` before
