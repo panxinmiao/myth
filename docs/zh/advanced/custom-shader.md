@@ -58,29 +58,71 @@ pub struct HoloMaterial {
 let post_pass = RenderPassBuilder::fullscreen("Custom Post FX")
     .inline_shader_template(SHADER_NAME, SHADER_WGSL)
     .bind_texture_2d(0, 0, wgpu::ShaderStages::FRAGMENT, true) // 声明绑定槽
+    .bind_sampler(
+        0,
+        1,
+        wgpu::ShaderStages::FRAGMENT,
+        wgpu::SamplerBindingType::Filtering,
+    )
     .color_target(...)
     .build(&mut engine.renderer);
 
 ```
 
+应将返回的 `TemplateFullscreenPass` 保存在长生命周期的应用或 feature 状态中。
+图节点会借用已经准备好的模板，因此不能把模板本身移动进一次性钩子。
+
 **阶段 2：Graph 阶段 (注入动态图资源)**
-结合 `FrameComposer` 的钩子系统（如 `HookStage::BeforePostProcess`），在每帧将其插入 Render Graph，并绑定具体的瞬态图纹理：
+
+通过 `FrameComposer::add_custom_pass` 在每帧插入模板。钩子是建图回调：它接收
+当前 `GraphBlackboard`、添加 Pass，并且必须返回最新的 SSA cursor。下面的
+HighFidelity 示例创建独立的 HDR 输出，因为全屏后处理不能同时采样和写入同一
+物理纹理：
 
 ```rust
-let node = post_pass.build_node(
-    builder,
-    "Custom Post FX Pass",
-    out,
-    RenderTargetOps::DontCare,
-    Some("CustomPostFX BindGroup"),
-    |bindings| {
-        bindings.bind_texture(0, 0, scene_color); // 绑定当帧实际产生的场景纹理
-    },
+let post_pass = &self.post_pass;
+let post_output_desc = TextureDesc::new_2d(
+    width,
+    height,
+    HDR_TEXTURE_FORMAT,
+    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
 );
+
+composer
+    .add_custom_pass(HookStage::BeforePostProcess, move |rdg, blackboard| {
+        let Some(scene_color) = blackboard.scene_color else {
+            return blackboard;
+        };
+
+        let new_color = rdg.add_pass("Custom_Post_FX", |builder| {
+            builder.read_texture(scene_color);
+            let out = builder.create_texture("Scene_Color_CustomPost", post_output_desc);
+            let node = post_pass.build_node(
+                builder,
+                "Custom Post FX Pass",
+                out,
+                RenderTargetOps::DontCare,
+                Some("CustomPostFX BindGroup"),
+                |bindings| {
+                    bindings.bind_texture(0, 0, scene_color);
+                    bindings.bind_common_sampler(0, 1, CommonSampler::LinearClamp);
+                },
+            );
+            (node, out)
+        });
+
+        GraphBlackboard { scene_color: Some(new_color), ..blackboard }
+    })
+    .render();
 
 ```
 
-这种设计让编译器能够“看透”你的自定义后处理节点，并智能地在上下游管线之间复用物理内存。
+上例限定用于 HighFidelity，其 `BeforePostProcess.scene_color` 是 HDR。
+BasicForward 此时已经是 surface-format LDR，并且初始不发布 depth 或 Hi-Z。
+跨路径实现必须同时选择颜色目标格式与当前路径匹配的
+`TemplateFullscreenPass`，以及与之匹配的输出 `TextureDesc`；仅切换 descriptor
+并不充分。最终 UI / overlay 应注册在 `AfterPostProcess` 并返回更新后的
+`surface_out`；这类 After Pass 位于可选的一次性帧捕获分支之后。
 
 ## 下一步
 

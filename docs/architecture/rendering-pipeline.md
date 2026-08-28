@@ -27,7 +27,11 @@ Most advanced features (Bloom, SSAO, SSR, SSGI, SSSS, TAA, 3DGS) depend on the `
 
 ## 2. High-Fidelity Frame Composition Order
 
-On the `HighFidelity` path, the `FrameComposer` assembles each stage in the following topological order. Each stage declares its resource dependencies to the Render Graph, which schedules them uniformly:
+The following diagram shows the simplified main-colour path and the relative
+order assembled by `FrameComposer`. Optional stages and side branches such as
+SSGI, SSR, transmission copy, world-marker overlays, and the debug-view
+override are omitted. Every included stage declares its resource dependencies
+to the Render Graph, which schedules them uniformly:
 
 ```mermaid
 flowchart LR
@@ -39,10 +43,26 @@ flowchart LR
     F --> G[TAA / CAS]
     G --> H[3DGS<br/>Gaussian Splatting]
     H --> I[Transparent Pass]
-    I --> J[Bloom]
-    J --> K[Tone Mapping]
-    K --> L[FXAA]
-    L --> M[UI Pass]
+    I --> J[BeforePostProcess hooks]
+    J --> K[Bloom]
+    K --> L[Tone Mapping]
+    L --> M[FXAA]
+    M --> N[Present Pass]
+    M -.-> Q[Optional one-shot capture target]
+    N --> O[Built-in terminal overlays]
+    O --> P[AfterPostProcess hooks]
+```
+
+The lower-cost path has a separate, shorter contract:
+
+```mermaid
+flowchart LR
+    A[Shadow / sky preparation] --> B[SimpleForward<br/>surface-format LDR]
+    B --> C[BeforePostProcess hooks]
+    C --> D[Present Pass]
+    C -.-> G[Optional one-shot capture target]
+    D --> E[Built-in terminal overlays]
+    E --> F[AfterPostProcess hooks]
 ```
 
 Key points per stage:
@@ -52,7 +72,14 @@ Key points per stage:
 - **Opaque Pass:** The main shading stage for PBR opaque geometry, where clustered light lookups happen.
 - **SSSS:** Screen-space subsurface scattering, depending on Pre Pass normals and Feature ID.
 - **3DGS:** Gaussian splatting reads the opaque depth buffer for correct occlusion against traditional geometry (present only when the `3dgs` feature is enabled).
-- **Bloom → Tone Mapping → FXAA:** The HDR post-processing chain, finally output to screen.
+- **BeforePostProcess:** Receives HDR scene colour on HighFidelity. On
+  BasicForward it receives the completed surface-format LDR colour; that path
+  initially publishes no sampleable depth or Hi-Z.
+- **Bloom → Tone Mapping → FXAA:** The HighFidelity HDR-to-LDR post-processing chain.
+- **Present → AfterPostProcess:** Present wires the latest LDR colour to the
+  windowed or headless output. After hooks then mutate `surface_out` for UI or
+  overlays. The optional one-shot frame capture branches before terminal
+  overlays and After hooks, so those additions are not part of that capture.
 
 ::: tip Automatic Culling
 Not all of these stages run every frame. If an effect is disabled (e.g. SSAO), the compiler automatically culls it and any predecessor nodes that exist solely to serve it (dead-pass elimination), with zero configuration. See [Render Graph](/architecture/render-graph).
@@ -64,12 +91,28 @@ The frame composer provides a **hook system** that lets you insert custom Render
 
 ```rust
 // Insert a custom full-screen effect before post-processing
-composer.add_hook(HookStage::BeforePostProcess, move |ctx| {
-    // Declare and return your custom pass on ctx.graph
-});
+composer
+    .add_custom_pass(HookStage::BeforePostProcess, move |graph, blackboard| {
+        // Declare passes on `graph`, then publish the newest SSA cursor.
+        let Some(scene_color) = blackboard.scene_color else {
+            return blackboard;
+        };
+        let new_color = graph.add_pass("My_Post_FX", |builder| {
+            builder.read_texture(scene_color);
+            // Precompute a descriptor matching this hook stage and render path.
+            let out = builder.create_texture("Scene_Color_MyPostFx", post_output_desc);
+            (MyPostFxNode { input: scene_color, output: out }, out)
+        });
+        GraphBlackboard { scene_color: Some(new_color), ..blackboard }
+    })
+    .render();
 ```
 
-This mechanism lets custom post-processing, debug visualization, and GPU data generation embed into the main loop with zero side effects. See [Custom Shaders & Post FX](/advanced/custom-shader).
+Hooks run while the graph is being built. They may add resources and passes,
+but `FrameComposer` retains compilation authority until every hook and built-in
+pass has returned. Use `scene_color` from `BeforePostProcess`; use
+`surface_out` from `AfterPostProcess`. Cross-path Before hooks must handle
+`scene_depth` and `scene_hiz` being absent. See [Custom Shaders & Post FX](/advanced/custom-shader).
 
 ## Next Steps
 

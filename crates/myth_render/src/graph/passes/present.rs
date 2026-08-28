@@ -1,10 +1,10 @@
 //! Present Feature + Ephemeral PassNode
 //!
 //! Provides the single, unified entry point through which any pipeline
-//! configuration delivers its final image to the swap-chain surface (or the
+//! configuration delivers its final image to the swap-chain output (or the
 //! headless render target).  Every post-process stage renders into a transient
 //! LDR target; the Composer then appends one `PresentPass` that forwards that
-//! target onto the external surface.
+//! target onto the external presentation output.
 //!
 //! # Why a dedicated present stage?
 //!
@@ -15,15 +15,18 @@
 //! surface. A terminal load-preserving UI overlay may explicitly mutate the
 //! returned surface SSA version after that handoff.
 //!
-//! # Zero runtime cost
+//! # Folded fast path
 //!
-//! The pass is flagged [`PassBuilder::mark_pure_forwarding`].  Because the
-//! intermediate source always shares the surface's format and size, the graph
-//! compiler folds the pass away during
+//! The pass is flagged
+//! [`PassBuilder::mark_pure_forwarding`](crate::graph::core::PassBuilder::mark_pure_forwarding).
+//! Because the
+//! built-in intermediate source normally shares the output's format and size,
+//! the graph compiler folds the pass away during
 //! [`RenderGraph::fold_simple_passes`](crate::graph::core::RenderGraph) —
-//! rewiring the upstream producer to target the surface directly.  The blit
-//! pipeline below therefore acts purely as a robust fallback for the rare case
-//! where folding is impossible (e.g. a format mismatch).
+//! rewiring the upstream producer to target the output directly. A custom hook
+//! may return a sampled 2D source that cannot be safely retargeted; the blit
+//! pipeline below is the real fallback when the forwarding contract does not
+//! hold.
 
 use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::{CommonSampler, Tracked};

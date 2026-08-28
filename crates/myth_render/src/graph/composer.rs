@@ -7,15 +7,19 @@
 //!
 //! # Resource Ownership (Explicit Wiring)
 //!
-//! The Composer registers only the **external** `Surface_Out` resource and
-//! the routing-level `LDR_Intermediate`.  All scene-level transient resources
-//! (`Scene_Color_HDR`, `Scene_Depth`, MSAA intermediates, specular MRT, etc.)
-//! are created by their **producer passes** inside `add_to_graph()`.  Each
-//! pass returns typed output structs (`PrepassOutputs`, `OpaqueOutputs`, …)
-//! carrying `TextureNodeId` values that the Composer threads to downstream
-//! consumers — no blackboard lookups remain for mutable resources.
+//! The Composer registers the late-bound external presentation output and an
+//! optional one-shot capture target. Scene-level transient resources
+//! (`Scene_Color_HDR`, `Scene_Depth`, LDR intermediates, MSAA attachments,
+//! specular MRT, etc.) are created by their **producer passes** inside
+//! `add_to_graph()`. Each pass returns typed outputs carrying `TextureNodeId`
+//! values that the Composer threads to downstream consumers; the
+//! [`GraphBlackboard`] exposes only the explicit cursor handed to custom
+//! hooks.
 //!
 //! # Rendering Architecture
+//!
+//! The diagram shows the simplified main-colour flow; optional effects and
+//! side branches are omitted.
 //!
 //! ```text
 //! ┌────────────────────────────────────────────────────────────────┐
@@ -26,22 +30,25 @@
 //! │  SSSS → Skybox → TransmissionCopy → Transparent →             │
 //! │  [Before Hooks] →                                             │
 //! │  [Bloom_System: Extract → DS_1..N → US_N..0 → Composite] →   │
-//! │  ToneMap → FXAA → Surface → [After Hooks]                    │
+//! │  ToneMap → FXAA ┬→ Present → Terminal overlays → [After]     │
+//! │                 └→ Optional one-shot capture                   │
 //! │                                                                │
 //! │  BasicForward:                                                 │
 //! │  IBL → Shadow → Skybox(prepare) →                             │
-//! │  SimpleForward → [Before Hooks] → Surface → [After Hooks]    │
+//! │  SimpleForward → [Before] ┬→ Present → Overlays → [After]    │
+//! │                           └→ Optional one-shot capture         │
 //! └────────────────────────────────────────────────────────────────┘
 //! ```
 //!
 //! # Example
 //!
 //! ```ignore
-//! renderer.begin_frame(scene, &camera, assets, time)?
-//!     .add_custom_pass(HookStage::AfterPostProcess, |rdg, bb| {
+//! let ui_pass = &mut ui_pass;
+//! renderer.begin_frame(scene, camera, assets, time)?
+//!     .add_custom_pass(HookStage::AfterPostProcess, move |rdg, bb| {
 //!         let new_surface = rdg.add_pass("UI_Pass", |builder| {
 //!             let out = builder.mutate_texture(bb.surface_out, "Surface_With_UI");
-//!             (ui_node, out)
+//!             (UiPassNode { pass: ui_pass, target_tex: out }, out)
 //!         });
 //!         GraphBlackboard { surface_out: new_surface, ..bb }
 //!     })
@@ -1071,7 +1078,8 @@ impl<'a> FrameComposer<'a> {
     ///
     /// In **windowed mode** the result is presented to the swap-chain surface.
     /// In **headless mode** the result is written to the offscreen render target
-    /// (available for readback via [`Renderer::readback_pixels`]).
+    /// (available for readback via
+    /// [`Renderer::readback_pixels`](crate::Renderer::readback_pixels)).
     ///
     /// # Architecture
     ///

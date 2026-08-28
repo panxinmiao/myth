@@ -57,27 +57,74 @@ The system splits into two stages for maximum decoupling and reuse:
 let post_pass = RenderPassBuilder::fullscreen("Custom Post FX")
     .inline_shader_template(SHADER_NAME, SHADER_WGSL)
     .bind_texture_2d(0, 0, wgpu::ShaderStages::FRAGMENT, true) // declare binding slot
+    .bind_sampler(
+        0,
+        1,
+        wgpu::ShaderStages::FRAGMENT,
+        wgpu::SamplerBindingType::Filtering,
+    )
     .color_target(...)
     .build(&mut engine.renderer);
 ```
 
+Store the returned `TemplateFullscreenPass` in long-lived application or
+feature state. Its graph node borrows the prepared template, so the template
+must not be moved into the one-shot hook.
+
 **Stage 2: Graph stage (inject dynamic graph resources)**
-Combined with the `FrameComposer` hook system (e.g. `HookStage::BeforePostProcess`), insert it into the Render Graph each frame and bind the concrete transient graph texture:
+
+Use `FrameComposer::add_custom_pass` to insert the template each frame. A hook
+is a graph-building callback: it receives the current `GraphBlackboard`, adds a
+pass, and must return the newest SSA cursor. This HighFidelity example creates
+a separate HDR output because sampling and rendering to one physical texture
+at the same time is not a valid fullscreen-post-effect pattern:
 
 ```rust
-let node = post_pass.build_node(
-    builder,
-    "Custom Post FX Pass",
-    out,
-    RenderTargetOps::DontCare,
-    Some("CustomPostFX BindGroup"),
-    |bindings| {
-        bindings.bind_texture(0, 0, scene_color); // bind the scene texture actually produced this frame
-    },
+let post_pass = &self.post_pass;
+let post_output_desc = TextureDesc::new_2d(
+    width,
+    height,
+    HDR_TEXTURE_FORMAT,
+    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
 );
+
+composer
+    .add_custom_pass(HookStage::BeforePostProcess, move |rdg, blackboard| {
+        let Some(scene_color) = blackboard.scene_color else {
+            return blackboard;
+        };
+
+        let new_color = rdg.add_pass("Custom_Post_FX", |builder| {
+            builder.read_texture(scene_color);
+            let out = builder.create_texture("Scene_Color_CustomPost", post_output_desc);
+            let node = post_pass.build_node(
+                builder,
+                "Custom Post FX Pass",
+                out,
+                RenderTargetOps::DontCare,
+                Some("CustomPostFX BindGroup"),
+                |bindings| {
+                    bindings.bind_texture(0, 0, scene_color);
+                    bindings.bind_common_sampler(0, 1, CommonSampler::LinearClamp);
+                },
+            );
+            (node, out)
+        });
+
+        GraphBlackboard { scene_color: Some(new_color), ..blackboard }
+    })
+    .render();
 ```
 
-This design lets the compiler "see through" your custom post-processing node and intelligently reuse physical memory across upstream and downstream pipelines.
+The example above is for HighFidelity, where
+`BeforePostProcess.scene_color` is HDR. On BasicForward it is already
+surface-format LDR, and that path starts with no published depth or Hi-Z. A
+cross-path implementation must select both a `TemplateFullscreenPass` whose
+pipeline colour-target format matches the path and a matching output
+`TextureDesc`; changing only the descriptor is insufficient. For a final
+UI/overlay pass, register at `AfterPostProcess` and return an updated
+`surface_out` instead. Those After passes are downstream of the optional
+one-shot frame-capture branch.
 
 ## Next Steps
 

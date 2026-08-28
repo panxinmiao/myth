@@ -272,6 +272,9 @@ their readers support only the current schemas. MGS 1.0 has not been released.
 
 ### Engineering & DX (Developer Experience)
 
+- Aligned the English and Chinese custom-pass guides and RenderGraph rustdoc
+  with the current `add_custom_pass` API, both render-path blackboard
+  contracts, headless presentation targets, and the frame-capture boundary.
 - Added English and Chinese guides for the Gaussian runtime architecture,
   hybrid rendering, MGS/Streamed SOG deployment, Viewer navigation, and
   resource budgeting.

@@ -577,11 +577,15 @@ impl Renderer {
     /// }
     ///
     /// // Method 2: With custom hooks (e.g., UI overlay)
+    /// let ui_pass = &mut ui_pass;
     /// if let Some(composer) = renderer.begin_frame(scene, camera, assets, time) {
     ///     composer
-    ///         .add_custom_pass(HookStage::AfterPostProcess, |graph, bb| {
-    ///             ui_pass.target_tex = bb.surface_out;
-    ///             graph.add_pass(&mut ui_pass);
+    ///         .add_custom_pass(HookStage::AfterPostProcess, move |graph, bb| {
+    ///             let new_surface = graph.add_pass("UI_Pass", |builder| {
+    ///                 let out = builder.mutate_texture(bb.surface_out, "Surface_With_UI");
+    ///                 (UiPassNode { pass: ui_pass, target_tex: out }, out)
+    ///             });
+    ///             GraphBlackboard { surface_out: new_surface, ..bb }
     ///         })
     ///         .render();
     /// }

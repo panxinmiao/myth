@@ -6,8 +6,9 @@
 //!
 //! # RDG Slots (explicit wiring)
 //!
-//! - `surface_out`: LDR colour output (input, from Composer)
-//! - `scene_depth`: Depth buffer (created internally)
+//! - `scene_color`: surface-format LDR colour output (created internally)
+//! - `scene_depth`: depth attachment (created internally and not published by
+//!   BasicForward through [`GraphBlackboard`])
 //!
 //! # Push Parameters
 //!
@@ -21,6 +22,7 @@
 //! 4. **Transparent** objects (back-to-front)
 //!
 //! [`BasicForward`]: crate::settings::RenderPath::BasicForward
+//! [`GraphBlackboard`]: crate::graph::core::GraphBlackboard
 
 use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::GlobalStateKey;

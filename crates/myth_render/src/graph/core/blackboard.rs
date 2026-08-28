@@ -6,7 +6,8 @@
 //! updated copy — there is no shared mutable state.
 //!
 //! [`CustomPassHook`] is a builder-time callback that lets external code
-//! inject arbitrary [`PassNode`]s into the graph at a chosen stage.
+//! inject arbitrary [`PassNode`](crate::graph::core::PassNode)s into the graph
+//! at a chosen stage.
 
 use super::types::{BufferNodeId, TextureNodeId};
 
@@ -29,7 +30,7 @@ use super::types::{BufferNodeId, TextureNodeId};
 /// | `environment_pmrem_max_mip_level` | Max LOD of `environment_pmrem` | Roughness-to-LOD mapping |
 /// | `atmosphere_transmittance` | Atmosphere transmittance LUT | Custom lit composites |
 /// | `atmosphere_bake_params` | Atmosphere bake uniform buffer | Custom lit composites |
-/// | `surface_out` | Final swap-chain output | UI overlay |
+/// | `surface_out` | Current presentation output (windowed swap chain or headless target) | UI overlay |
 #[derive(Clone, Copy)]
 pub struct GraphBlackboard {
     /// Current scene-colour render target.
@@ -71,10 +72,11 @@ pub struct GraphBlackboard {
     /// Optional procedural-sky bake parameters paired with the transmittance
     /// LUT. Falls back to the renderer default when unavailable.
     pub atmosphere_bake_params: Option<BufferNodeId>,
-    /// Final swap-chain output target. UI and overlays should write here from
+    /// Current presentation output target: a windowed swap-chain image or a
+    /// headless offscreen target. UI and overlays should write here from
     /// `AfterPostProcess`. A `BeforePostProcess` hook should replace
-    /// `scene_color`; `FrameComposer` retains authority over the later present
-    /// target.
+    /// `scene_color`; `FrameComposer` retains authority over the later
+    /// presentation target.
     pub surface_out: TextureNodeId,
 }
 
@@ -89,9 +91,11 @@ pub enum HookStage {
     /// Cross-path hooks must therefore tolerate unavailable depth and Hi-Z.
     BeforePostProcess,
     /// After the scene has reached the latest `surface_out` and built-in
-    /// terminal overlays have been wired, but before graph submission and the
-    /// swap-chain present operation. UI and custom overlays should mutate
-    /// `surface_out` here.
+    /// terminal overlays have been wired, but before graph submission and, on
+    /// a windowed target, the swap-chain present operation. UI and custom
+    /// overlays should mutate `surface_out` here. The one-shot final-LDR frame
+    /// capture branch is wired earlier and therefore does not include passes
+    /// injected at this stage.
     AfterPostProcess,
 }
 
@@ -108,14 +112,17 @@ pub enum HookStage {
 /// # Example
 ///
 /// ```rust,ignore
-/// renderer.add_custom_pass_hook(HookStage::AfterPostProcess, |graph, cursor| {
-///     let new_surface = graph.add_pass("UI_Pass", |builder| {
-///         let exported = builder.mutate_texture(cursor.surface_out, "Surface_With_UI");
-///         let ui_node = UiPassNode { target_tex: exported, .. };
-///         (ui_node, exported)
-///     });
-///     GraphBlackboard { surface_out: new_surface, ..cursor }
-/// });
+/// let ui_pass = &mut ui_pass;
+/// composer
+///     .add_custom_pass(HookStage::AfterPostProcess, move |graph, cursor| {
+///         let new_surface = graph.add_pass("UI_Pass", |builder| {
+///             let exported = builder.mutate_texture(cursor.surface_out, "Surface_With_UI");
+///             let ui_node = UiPassNode { pass: ui_pass, target_tex: exported };
+///             (ui_node, exported)
+///         });
+///         GraphBlackboard { surface_out: new_surface, ..cursor }
+///     })
+///     .render();
 /// ```
 pub type CustomPassHook<'a> = Box<
     dyn for<'g> FnMut(&mut super::graph::RenderGraph<'g>, GraphBlackboard) -> GraphBlackboard + 'a,

@@ -27,7 +27,9 @@ App::new()
 
 ## 2. 高保真帧的合成顺序
 
-`HighFidelity` 路径下，帧合成器 (`FrameComposer`) 按下列拓扑顺序组装各个阶段。每个阶段都会向 Render Graph 声明其资源依赖，由编译器统一调度：
+下图展示 `FrameComposer` 组装的简化主颜色路径及各阶段相对顺序。SSGI、SSR、
+transmission copy、world-marker overlay、debug-view override 等可选阶段或旁路未在
+图中展开。图中每个阶段都会向 Render Graph 声明资源依赖，由编译器统一调度：
 
 ```mermaid
 flowchart LR
@@ -39,10 +41,26 @@ flowchart LR
     F --> G[TAA / CAS]
     G --> H[3DGS<br/>高斯溅射]
     H --> I[Transparent Pass<br/>透明几何]
-    I --> J[Bloom]
-    J --> K[Tone Mapping<br/>色调映射]
-    K --> L[FXAA]
-    L --> M[UI Pass]
+    I --> J[BeforePostProcess 钩子]
+    J --> K[Bloom]
+    K --> L[Tone Mapping<br/>色调映射]
+    L --> M[FXAA]
+    M --> N[Present Pass]
+    M -.-> Q[可选的一次性捕获目标]
+    N --> O[内建末端 Overlay]
+    O --> P[AfterPostProcess 钩子]
+```
+
+低开销路径具有独立且更短的契约：
+
+```mermaid
+flowchart LR
+    A[阴影 / 天空准备] --> B[SimpleForward<br/>surface-format LDR]
+    B --> C[BeforePostProcess 钩子]
+    C --> D[Present Pass]
+    C -.-> G[可选的一次性捕获目标]
+    D --> E[内建末端 Overlay]
+    E --> F[AfterPostProcess 钩子]
 ```
 
 各阶段要点：
@@ -52,7 +70,13 @@ flowchart LR
 - **Opaque Pass：** PBR 不透明几何的主着色阶段，在此进行聚类光照查找。
 - **SSSS：** 基于屏幕空间的次表面散射，依赖 Pre Pass 的法线与 Feature ID。
 - **3DGS：** 高斯溅射读取不透明深度缓冲，实现与传统几何的正确遮挡（仅在启用 `3dgs` 特性时存在）。
-- **Bloom → Tone Mapping → FXAA：** HDR 后处理链，最终输出到屏幕。
+- **BeforePostProcess：** 在 HighFidelity 中接收 HDR 场景颜色；在
+  BasicForward 中接收已经完成的 surface-format LDR 颜色，且后者初始不发布
+  可采样 depth 或 Hi-Z。
+- **Bloom → Tone Mapping → FXAA：** HighFidelity 的 HDR 到 LDR 后处理链。
+- **Present → AfterPostProcess：** Present 将最新 LDR 颜色接到窗口或 headless
+  输出，After 钩子再通过 `surface_out` 注入 UI / overlay。可选的一次性帧捕获在
+  末端 overlay 和 After 钩子之前分支，因此不会包含这些后续内容。
 
 ::: tip 自动剔除
 上述阶段并非每帧全部执行。若某个特效被关闭（例如 SSAO），编译器会自动剔除它及其唯一为它服务的前置节点（死节点剔除），完全零配置。详见 [Render Graph 渲染图](/zh/architecture/render-graph)。
@@ -64,12 +88,28 @@ flowchart LR
 
 ```rust
 // 在后处理之前插入自定义全屏特效
-composer.add_hook(HookStage::BeforePostProcess, move |ctx| {
-    // 向 ctx.graph 声明并返回你的自定义 Pass
-});
+composer
+    .add_custom_pass(HookStage::BeforePostProcess, move |graph, blackboard| {
+        // 在 graph 中声明 Pass，然后发布最新的 SSA cursor。
+        let Some(scene_color) = blackboard.scene_color else {
+            return blackboard;
+        };
+        let new_color = graph.add_pass("My_Post_FX", |builder| {
+            builder.read_texture(scene_color);
+            // 预先构造与当前钩子阶段、渲染路径匹配的 descriptor。
+            let out = builder.create_texture("Scene_Color_MyPostFx", post_output_desc);
+            (MyPostFxNode { input: scene_color, output: out }, out)
+        });
+        GraphBlackboard { scene_color: Some(new_color), ..blackboard }
+    })
+    .render();
 ```
 
-这套机制让自定义后处理、调试可视化、GPU 数据生成等工作都能零副作用地嵌入主循环。详见 [自定义 Shader 与后处理](/zh/advanced/custom-shader)。
+钩子在建图阶段运行：它们可以声明资源和 Pass，但必须返回更新后的
+`GraphBlackboard`；只有等所有钩子和内建 Pass 都返回后，`FrameComposer` 才会
+统一编译。在 `BeforePostProcess` 使用 `scene_color`，在
+`AfterPostProcess` 使用 `surface_out`。跨渲染路径的 Before 钩子必须允许
+`scene_depth` 与 `scene_hiz` 不存在。详见 [自定义 Shader 与后处理](/zh/advanced/custom-shader)。
 
 ## 下一步
 
