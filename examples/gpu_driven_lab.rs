@@ -1639,8 +1639,9 @@ fn draw_gpu_timings(ui: &mut egui::Ui, timings: Option<&RdgGpuFrameTimings>) {
     };
 
     ui.label(format!(
-        "GPU total {:.3} ms | renderer frame {} | lag {} frames",
+        "GPU total {:.3} ms | upload prefix {:.3} ms | renderer frame {} | lag {} frames",
         timings.gpu_total_ms(),
+        timings.upload_prefix_ms(),
         timings.renderer_frame(),
         timings.sample_lag(),
     ));

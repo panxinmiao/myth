@@ -3970,6 +3970,11 @@ impl<'a> FrameComposer<'a> {
             // Only the swapchain surface is truly external — all other textures
             // (scene_color, scene_depth, etc.) are RDG transient resources.
 
+            #[cfg(feature = "rdg_bench_support")]
+            let mut gpu_timing_sample = self.ctx.rdg_gpu_timings.begin_sample(
+                self.ctx.frame_time.frame_count,
+                graph.storage.execution_queue.len(),
+            );
             {
                 let finalized_global_state_key = graph.finalized_global_state_key();
                 #[cfg(feature = "3dgs")]
@@ -3979,6 +3984,18 @@ impl<'a> FrameComposer<'a> {
                         label: Some("Unified Encoder"),
                     },
                 );
+                #[cfg(feature = "rdg_bench_support")]
+                let unified_encoder = {
+                    let mut unified_encoder = unified_encoder;
+                    if let Some(sample) = gpu_timing_sample.as_mut() {
+                        // This must remain the first command in the unified
+                        // encoder. Prepare records every RDG staging-belt copy
+                        // after it, allowing execute to close one exact upload
+                        // prefix before timing individual live passes.
+                        sample.write_start(&mut unified_encoder);
+                    }
+                    unified_encoder
+                };
                 graph
                     .storage
                     .queue_write_batch
@@ -4151,13 +4168,8 @@ impl<'a> FrameComposer<'a> {
             // appends graph commands to the same command buffer.
             let mut encoder = graph.storage.queue_write_batch.take_unified_encoder();
             #[cfg(feature = "rdg_bench_support")]
-            let mut gpu_timing_sample = self.ctx.rdg_gpu_timings.begin_sample(
-                self.ctx.frame_time.frame_count,
-                graph.storage.execution_queue.len(),
-            );
-            #[cfg(feature = "rdg_bench_support")]
             if let Some(sample) = gpu_timing_sample.as_mut() {
-                sample.write_start(&mut encoder);
+                sample.write_upload_prefix_end(&mut encoder);
             }
 
             {
