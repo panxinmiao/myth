@@ -2615,15 +2615,34 @@ mod tests {
     }
 
     fn spawn_test_morph_box(scene: &mut Scene, assets: &AssetServer) -> NodeHandle {
+        spawn_test_morph_box_with_delta(scene, assets, Vec3::ZERO)
+    }
+
+    fn spawn_test_morph_box_with_delta(
+        scene: &mut Scene,
+        assets: &AssetServer,
+        position_delta: Vec3,
+    ) -> NodeHandle {
+        spawn_test_morph_box_with_deltas(scene, assets, &[position_delta])
+    }
+
+    fn spawn_test_morph_box_with_deltas(
+        scene: &mut Scene,
+        assets: &AssetServer,
+        position_deltas: &[Vec3],
+    ) -> NodeHandle {
+        assert!(!position_deltas.is_empty());
         let mut geometry = Geometry::new_box(1.0, 1.0, 1.0);
         let vertex_count = geometry
             .get_attribute("position")
             .expect("box position attribute missing")
             .count as usize;
-        geometry.add_morph_attribute(
-            "position",
-            Attribute::new_planar(&vec![Vec3::ZERO; vertex_count], VertexFormat::Float32x3),
-        );
+        for &position_delta in position_deltas {
+            geometry.add_morph_attribute(
+                "position",
+                Attribute::new_planar(&vec![position_delta; vertex_count], VertexFormat::Float32x3),
+            );
+        }
         geometry.build_morph_storage_buffers();
         assert!(geometry.has_morph_targets());
         let mesh_node = scene.spawn(geometry, PhysicalMaterial::new(Vec4::ONE), assets);
@@ -2631,8 +2650,16 @@ mod tests {
             .meshes
             .get_mut(mesh_node)
             .expect("morph mesh missing")
-            .init_morph_targets(1, vertex_count as u32);
+            .init_morph_targets(position_deltas.len() as u32, vertex_count as u32);
         mesh_node
+    }
+
+    #[cfg(feature = "debug_view")]
+    fn rgb_energy(pixels: &[u8]) -> u64 {
+        pixels
+            .chunks_exact(4)
+            .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
+            .sum()
     }
 
     fn assert_local_light_buffers_unmaterialized(state: &RendererState) {
@@ -6700,6 +6727,154 @@ mod tests {
     }
 
     #[test]
+    fn morph_velocity_pipeline_compiles_and_submits_in_the_default_feature_set() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let mesh_node =
+            spawn_test_morph_box_with_delta(&mut scene, &assets, Vec3::new(0.5, 0.0, 0.0));
+        scene
+            .meshes
+            .get_mut(mesh_node)
+            .expect("morph mesh missing")
+            .set_morph_target_influence(0, 1.0);
+        scene.update_matrix_world();
+
+        render_frame(&mut renderer, &mut scene, make_taa_camera(), &assets, 0);
+
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        assert!(execution_contains_pass(state, "Pre_Pass"));
+        assert!(
+            state
+                .graph_storage
+                .resources
+                .iter()
+                .any(|resource| resource.name == "Velocity_Buffer")
+                && execution_contains_pass(state, "TAA_Resolve"),
+            "the smoke test must compile the morph + velocity shader variant"
+        );
+    }
+
+    #[cfg(feature = "debug_view")]
+    #[test]
+    fn morph_velocity_fast_and_previous_only_paths_reach_the_velocity_buffer() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        // Target 0 deliberately has no delta. Driving targets 1 and 2 proves
+        // that the shader consumes packed indices rather than the
+        // zero-initialized default slot value.
+        let mesh_node = spawn_test_morph_box_with_deltas(
+            &mut scene,
+            &assets,
+            &[
+                Vec3::ZERO,
+                Vec3::new(0.5, 0.0, 0.0),
+                Vec3::new(-0.5, 0.0, 0.0),
+            ],
+        );
+        scene.update_matrix_world();
+
+        let mut camera = make_camera();
+        camera.debug_view.mode = DebugViewMode::Velocity;
+        camera.debug_view.custom_scale = 100.0;
+
+        scene
+            .meshes
+            .get_mut(mesh_node)
+            .expect("morph mesh missing")
+            .set_morph_target_influence(1, 1.0);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+
+        // The ordered index sets match, so this frame must take the shared
+        // fetch fast path while using the independently packed prev weight.
+        scene
+            .meshes
+            .get_mut(mesh_node)
+            .expect("morph mesh missing")
+            .set_morph_target_influence(1, 0.5);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+        let fast_transition_energy = rgb_energy(
+            &renderer
+                .readback_pixels()
+                .expect("fast velocity transition readback failed"),
+        );
+
+        // An identical current/previous pair provides the adapter-local
+        // zero-motion control for the fast path.
+        render_frame(&mut renderer, &mut scene, camera, &assets, 2);
+        let fast_steady_energy = rgb_energy(
+            &renderer
+                .readback_pixels()
+                .expect("fast steady velocity readback failed"),
+        );
+
+        assert!(
+            fast_transition_energy > fast_steady_energy.saturating_add(1_024),
+            "a same-index morph transition must survive the shared-fetch path: \
+             transition RGB energy {fast_transition_energy}, steady RGB energy \
+             {fast_steady_energy}"
+        );
+
+        // Both sides are nonempty and disjoint. This exercises both loops in
+        // the independent-index shader path, rather than only the 1→0 edge.
+        {
+            let mesh = scene.meshes.get_mut(mesh_node).expect("morph mesh missing");
+            mesh.set_morph_target_influence(1, 0.0);
+            mesh.set_morph_target_influence(2, 0.5);
+        }
+        render_frame(&mut renderer, &mut scene, camera, &assets, 3);
+        let disjoint_transition_energy = rgb_energy(
+            &renderer
+                .readback_pixels()
+                .expect("disjoint velocity transition readback failed"),
+        );
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 4);
+        let disjoint_steady_energy = rgb_energy(
+            &renderer
+                .readback_pixels()
+                .expect("disjoint steady velocity readback failed"),
+        );
+
+        assert!(
+            disjoint_transition_energy > disjoint_steady_energy.saturating_add(1_024),
+            "an A→B morph transition must survive both independent target loops: \
+             transition RGB energy {disjoint_transition_energy}, steady RGB energy \
+             {disjoint_steady_energy}"
+        );
+
+        // This transition is the critical slow-path case: the current active
+        // set is empty, while the last submitted frame still contains target
+        // 2. The shader must fetch that nonzero previous index independently.
+        scene
+            .meshes
+            .get_mut(mesh_node)
+            .expect("morph mesh missing")
+            .set_morph_target_influence(2, 0.0);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 5);
+        let previous_only_energy = rgb_energy(
+            &renderer
+                .readback_pixels()
+                .expect("previous-only velocity readback failed"),
+        );
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 6);
+        let empty_steady_energy = rgb_energy(
+            &renderer
+                .readback_pixels()
+                .expect("empty steady velocity readback failed"),
+        );
+
+        assert!(
+            previous_only_energy > empty_steady_energy.saturating_add(1_024),
+            "a 1→0 morph transition must survive the independent previous-target loop: \
+             transition RGB energy {previous_only_energy}, steady RGB energy \
+             {empty_steady_energy}"
+        );
+    }
+
+    #[test]
     fn group2_recipe_matrix_shares_rigid_l0_without_erasing_morph_or_skin_bindings() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
@@ -6714,20 +6889,17 @@ mod tests {
         scene.edit_node(box_node).set_position(-0.75, 0.0, 0.0);
         scene.edit_node(sphere_node).set_position(0.75, 0.0, 0.0);
         scene.update_matrix_world();
-        let rigid_morph_buffer_ids = [
-            scene
-                .meshes
-                .get(box_node)
-                .expect("box mesh missing")
-                .morph_uniforms
-                .id(),
-            scene
-                .meshes
-                .get(sphere_node)
-                .expect("sphere mesh missing")
-                .morph_uniforms
-                .id(),
-        ];
+        for node in [box_node, sphere_node] {
+            assert!(
+                !scene
+                    .meshes
+                    .get(node)
+                    .expect("rigid mesh missing")
+                    .morph_uniforms
+                    .is_initialized(),
+                "a rigid mesh must not allocate its unused morph uniform"
+            );
+        }
 
         render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
         let state = renderer.context.as_ref().expect("renderer state missing");
@@ -6741,13 +6913,15 @@ mod tests {
             state.resource_manager.rigid_object_bind_group_l0_hits() > 0,
             "the second distinct rigid mesh must share the first model-only Group 2"
         );
-        for morph_buffer_id in rigid_morph_buffer_ids {
+        for node in [box_node, sphere_node] {
             assert!(
-                state
-                    .resource_manager
-                    .get_gpu_buffer_by_cpu_id(morph_buffer_id)
-                    .is_none(),
-                "a rigid mesh must not materialize its unused empty morph uniform"
+                !scene
+                    .meshes
+                    .get(node)
+                    .expect("rigid mesh missing")
+                    .morph_uniforms
+                    .is_initialized(),
+                "a rigid render must not initialize its unused morph uniform"
             );
         }
         let hits_before = state.resource_manager.rigid_object_bind_group_l0_hits();
@@ -6783,12 +6957,6 @@ mod tests {
         let skinned_node =
             scene.spawn_box(0.5, 0.5, 0.5, PhysicalMaterial::new(Vec4::ONE), &assets);
         scene.edit_node(skinned_node).set_position(0.0, 0.0, 0.0);
-        let skinned_morph_buffer_id = scene
-            .meshes
-            .get(skinned_node)
-            .expect("skinned mesh missing")
-            .morph_uniforms
-            .id();
         let bone = scene.create_node();
         let skeleton = Skeleton::new(
             "Group2 Recipe Matrix Skeleton",
@@ -6796,8 +6964,21 @@ mod tests {
             vec![Affine3A::IDENTITY],
             0,
         );
+        let skin_buffer_ids = [
+            skeleton.joint_matrices.id(),
+            skeleton.prev_joint_matrices.id(),
+        ];
         let skeleton_key = scene.add_skeleton(skeleton);
         scene.bind_skeleton(skinned_node, skeleton_key, BindMode::Attached);
+        assert!(
+            !scene
+                .meshes
+                .get(skinned_node)
+                .expect("skinned mesh missing")
+                .morph_uniforms
+                .is_initialized(),
+            "binding a skeleton alone must not eagerly allocate a morph uniform"
+        );
 
         let stale_node = scene.spawn_box(0.5, 0.5, 0.5, PhysicalMaterial::new(Vec4::ONE), &assets);
         scene.edit_node(stale_node).set_position(1.5, 0.0, 0.0);
@@ -6814,13 +6995,31 @@ mod tests {
         render_frame(&mut renderer, &mut scene, make_camera(), &assets, 2);
         let state = renderer.context.as_ref().expect("renderer state missing");
         assert_eq!(state.resource_manager.rigid_object_bind_group_l0_len(), 1);
-        for buffer_id in [morph_buffer_id, skinned_morph_buffer_id] {
+        assert!(
+            !scene
+                .meshes
+                .get(skinned_node)
+                .expect("skinned mesh missing")
+                .morph_uniforms
+                .is_initialized(),
+            "a skin-only draw must not allocate an unused morph uniform"
+        );
+        assert!(
+            !scene
+                .meshes
+                .get(stale_node)
+                .expect("stale-skeleton mesh missing")
+                .morph_uniforms
+                .is_initialized(),
+            "a missing skeleton falls back to rigid and must remain lazy"
+        );
+        for buffer_id in std::iter::once(morph_buffer_id).chain(skin_buffer_ids) {
             assert!(
                 state
                     .resource_manager
                     .get_gpu_buffer_by_cpu_id(buffer_id)
                     .is_some(),
-                "non-rigid recipes must preserve their full Group 2 bindings"
+                "morph and skin recipes must preserve their required Group 2 bindings"
             );
         }
         let stale_item = state

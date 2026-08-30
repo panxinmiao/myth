@@ -190,9 +190,9 @@ impl ResourceManager {
         // its dynamic slot and the model buffer can no longer grow this frame.
         self.model_allocator.assert_frozen();
 
-        let is_rigid = skeleton.is_none() && !geometry.has_morph_targets();
-        if !is_rigid {
-            self.ensure_buffer(&mesh.morph_uniforms);
+        let has_morph_targets = geometry.has_morph_targets();
+        if has_morph_targets {
+            self.ensure_buffer(mesh.morph_uniforms.get_or_init());
         }
         if !self.get_geometry(mesh.geometry).is_some_and(|gpu| {
             (gpu.asset_version, gpu.asset_identity)
@@ -211,7 +211,8 @@ impl ResourceManager {
         skeleton: Option<&Skeleton>,
         geometry: &Geometry,
     ) -> u64 {
-        let is_rigid = skeleton.is_none() && !geometry.has_morph_targets();
+        let has_morph_targets = geometry.has_morph_targets();
+        let is_rigid = skeleton.is_none() && !has_morph_targets;
         let rigid_l0_key = if is_rigid {
             let model_cpu_id = self.model_allocator.buffer_handle().id();
             let model_physical_id = self
@@ -243,7 +244,7 @@ impl ResourceManager {
             min_binding_size,
             ShaderStages::VERTEX | ShaderStages::FRAGMENT,
         );
-        if !is_rigid {
+        if has_morph_targets {
             mesh.define_bindings(&mut builder);
         }
         geometry.define_bindings(&mut builder);

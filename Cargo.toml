@@ -272,6 +272,11 @@ harness = false
 required-features = ["rdg_bench_support"]
 
 [[bench]]
+name = "rdg_morph_cpu_bench"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[bench]]
 name = "rdg_gpu_driven_policy_bench"
 harness = false
 required-features = ["rdg_bench_support"]

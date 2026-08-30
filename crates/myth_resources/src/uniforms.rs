@@ -424,18 +424,27 @@ pub struct ClusterRecord {
 }
 
 /// Morph target animation uniforms.
+/// Set when current and previous packed target indices use the same ordered
+/// sequence, allowing the velocity shader to share morph-data fetches.
+pub const MORPH_FLAG_CURRENT_PREVIOUS_INDICES_MATCH: u32 = 1 << 0;
+
+/// GPU-facing morph weights and target indices.
 ///
 /// Weights and indices are packed into Vec4/UVec4 to satisfy the uniform
 /// buffer 16-byte alignment requirement.
 #[gpu_struct(crate_path = "crate")]
 pub struct MorphUniforms {
+    /// Number of current-frame packed targets.
     pub count: u32,
     pub vertex_count: u32,
     pub flags: u32,
+    /// Number of last-submitted-frame packed targets.
+    pub prev_count: u32,
 
     pub weights: UniformArray<Vec4, 32>,
     pub prev_weights: UniformArray<Vec4, 32>,
     pub indices: UniformArray<UVec4, 32>,
+    pub prev_indices: UniformArray<UVec4, 32>,
 }
 
 #[cfg(test)]
@@ -499,6 +508,24 @@ mod tests {
     fn test_nested_wgsl() {
         let wgsl = GpuLightStorage::wgsl_struct_def("GpuLightStorage");
         println!("{wgsl}");
+    }
+
+    #[test]
+    fn morph_uniform_abi_keeps_legacy_offsets_and_appends_previous_indices() {
+        assert_eq!(MORPH_FLAG_CURRENT_PREVIOUS_INDICES_MATCH, 1);
+        assert_eq!(mem::offset_of!(MorphUniforms, count), 0);
+        assert_eq!(mem::offset_of!(MorphUniforms, vertex_count), 4);
+        assert_eq!(mem::offset_of!(MorphUniforms, flags), 8);
+        assert_eq!(mem::offset_of!(MorphUniforms, prev_count), 12);
+        assert_eq!(mem::offset_of!(MorphUniforms, weights), 16);
+        assert_eq!(mem::offset_of!(MorphUniforms, prev_weights), 528);
+        assert_eq!(mem::offset_of!(MorphUniforms, indices), 1_040);
+        assert_eq!(mem::offset_of!(MorphUniforms, prev_indices), 1_552);
+        assert_eq!(mem::size_of::<MorphUniforms>(), 2_064);
+
+        let wgsl = MorphUniforms::wgsl_struct_def("MorphUniforms");
+        assert!(wgsl.contains("prev_count: u32"));
+        assert!(wgsl.contains("prev_indices: array<vec4<u32>, 32>"));
     }
 
     #[test]

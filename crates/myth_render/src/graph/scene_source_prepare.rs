@@ -410,7 +410,7 @@ impl SceneSourcePrepareStore {
             }
 
             let has_morph_targets = geometry.asset.has_morph_targets();
-            if skeleton.is_some() || has_morph_targets {
+            if has_morph_targets {
                 mesh.prepare_morph_uniforms();
             }
             let commits_morph_history =

@@ -85,10 +85,12 @@ impl Bindings for Geometry {
 
 impl Bindings for Mesh {
     fn define_bindings<'a>(&'a self, builder: &mut ResourceBuilder<'a>) {
-        // todo: should we check if geometry features contain USE_MORPHING?
+        // The exact-geometry preparation path calls this only for geometries
+        // that actually contain morph targets. Skin-only recipes must not
+        // allocate or bind an unused empty morph uniform.
         builder.add_uniform::<MorphUniforms>(
             "morph_targets",
-            &self.morph_uniforms,
+            self.morph_uniforms.get_or_init(),
             wgpu::ShaderStages::VERTEX,
         );
     }

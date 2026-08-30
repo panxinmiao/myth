@@ -5,7 +5,8 @@
 // an `apply_morph_targets` pure function to blend all active targets.
 //
 // Required global resources:
-//   - u_morph_targets  (uniform: count, vertex_count, weights, indices, prev_weights)
+//   - u_morph_targets  (uniform: independent current/previous count, weights,
+//                       and indices; flags bit 0 means both index sets match)
 //   - st_morph_positions (storage buffer)
 //   - st_morph_normals   (storage buffer, when HAS_MORPH_NORMALS)
 //   - st_morph_tangents  (storage buffer, when HAS_MORPH_TANGENTS)
@@ -91,6 +92,9 @@ fn apply_morph_targets(
     $$ endif
 
     let active_count = u_morph_targets.count;
+    $$ if HAS_VELOCITY_TARGET is defined
+    let previous_indices_match = (u_morph_targets.flags & 1u) != 0u;
+    $$ endif
 
     for (var i = 0u; i < active_count; i++) {
         let vec_idx = i / 4u;
@@ -102,8 +106,12 @@ fn apply_morph_targets(
         out.position += morph_pos * weight;
 
         $$ if HAS_VELOCITY_TARGET is defined
-        let prev_weight = u_morph_targets.prev_weights[vec_idx][component];
-        out.prev_position += morph_pos * prev_weight;
+        // The common steady-state path reuses the current fetch. Only an
+        // active-set transition needs the independent loop below.
+        if previous_indices_match {
+            let prev_weight = u_morph_targets.prev_weights[vec_idx][component];
+            out.prev_position += morph_pos * prev_weight;
+        }
         $$ endif
 
         $$ if HAS_MORPH_NORMALS and HAS_NORMAL and not SHADOW_PASS and (OUTPUT_NORMAL or not IS_PREPASS)
@@ -114,6 +122,20 @@ fn apply_morph_targets(
         out.tangent += fetch_morph_tangent(vertex_index, target_idx) * weight;
         $$ endif
     }
+
+    $$ if HAS_VELOCITY_TARGET is defined
+    if !previous_indices_match {
+        let previous_active_count = u_morph_targets.prev_count;
+        for (var i = 0u; i < previous_active_count; i++) {
+            let vec_idx = i / 4u;
+            let component = i % 4u;
+            let prev_weight = u_morph_targets.prev_weights[vec_idx][component];
+            let prev_target_idx = u_morph_targets.prev_indices[vec_idx][component];
+            let prev_morph_pos = fetch_morph_position(vertex_index, prev_target_idx);
+            out.prev_position += prev_morph_pos * prev_weight;
+        }
+    }
+    $$ endif
 
     $$ if HAS_MORPH_NORMALS and HAS_NORMAL and not SHADOW_PASS and (OUTPUT_NORMAL or not IS_PREPASS)
     out.normal = normalize(out.normal);

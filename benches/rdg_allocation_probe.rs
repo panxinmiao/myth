@@ -7,6 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
+use std::mem;
 
 use myth_render::graph::bench_support::{
     DrawDemandBenchHarness, DrawDemandBenchSpec, DrawDemandDependencyPattern, DrawDemandRoot,
@@ -17,6 +18,15 @@ use myth_render::graph::bench_support::{
     MorphHistoryWarmRunToken, PureForwardingBenchHarness, PureForwardingRunToken,
     RdgBenchDiagnosticsMode, RdgRecorderLifecycleBenchHarness, RdgRecorderLifecycleToken,
     ScenePipelineWarmBenchHarness, ScenePipelineWarmBenchSpec, ScenePipelineWarmRunToken,
+};
+use myth_resources::buffer::CpuBuffer;
+use myth_resources::uniforms::MorphUniforms;
+
+#[path = "support/morph_prepare.rs"]
+mod morph_prepare;
+
+use morph_prepare::{
+    MORPH_PREPARE_CASES, MorphPrepareCase, MorphPrepareFixture, MorphPrepareObservation, rigid_mesh,
 };
 
 #[global_allocator]
@@ -247,6 +257,18 @@ fn main() {
     for morph_source_stride in [0, 7] {
         run_morph_history_warm_scenario(morph_source_stride);
     }
+
+    println!(
+        "morph_prepare case shape targets alloc zeroed realloc dealloc alloc_bytes realloc_old realloc_new dealloc_bytes"
+    );
+    for case in MORPH_PREPARE_CASES {
+        run_morph_prepare_allocation_scenario(case);
+    }
+
+    println!(
+        "morph_lazy path initialized alloc zeroed realloc dealloc alloc_bytes realloc_old realloc_new dealloc_bytes"
+    );
+    run_morph_lazy_allocation_scenarios();
 
     println!(
         "material_scene_cpu textures alloc zeroed realloc dealloc alloc_bytes realloc_old realloc_new dealloc_bytes"
@@ -882,6 +904,139 @@ fn measure_morph_history_warm_plateau(
         token.expect("warm morph-history workload was not sampled"),
         baseline.expect("warm morph-history allocation baseline was not sampled"),
     )
+}
+
+fn run_morph_prepare_allocation_scenario(case: MorphPrepareCase) {
+    let fixture = MorphPrepareFixture::new(case);
+    let (observation, stats) = measure_morph_prepare_plateau(&fixture);
+    fixture.validate();
+    assert_eq!(observation, fixture.observation());
+
+    if case.source_target_count() <= 128 {
+        assert_eq!(
+            stats,
+            AllocationStats::default(),
+            "warm morph packing at or below 128 source targets must remain allocation-free"
+        );
+    } else {
+        // The 256-target stress arms can exceed SmallVec's 128-entry inline
+        // capacity once. The same spill is retained while selecting the
+        // previous set. Accept zero if that spill is eliminated in the future,
+        // but reject a second allocation or any realloc.
+        assert!(stats.alloc_calls <= 1);
+        assert_eq!(stats.alloc_zeroed_calls, 0);
+        assert_eq!(stats.realloc_calls, 0);
+        assert_eq!(stats.dealloc_calls, stats.alloc_calls);
+        assert_eq!(stats.allocated_bytes, stats.deallocated_bytes);
+    }
+
+    println!(
+        "morph_prepare {} {} {} {} {} {} {} {} {} {} {}",
+        case.label(),
+        case.parameter(),
+        case.source_target_count(),
+        stats.alloc_calls,
+        stats.alloc_zeroed_calls,
+        stats.realloc_calls,
+        stats.dealloc_calls,
+        stats.allocated_bytes,
+        stats.reallocated_old_bytes,
+        stats.reallocated_new_bytes,
+        stats.deallocated_bytes,
+    );
+}
+
+fn measure_morph_prepare_plateau(
+    fixture: &MorphPrepareFixture,
+) -> (MorphPrepareObservation, AllocationStats) {
+    for _ in 0..3 {
+        fixture.prepare();
+        black_box(fixture.observation());
+    }
+
+    let mut baseline = None;
+    let mut observation = None;
+    for _ in 0..3 {
+        let (current_observation, stats) = measure(|| {
+            fixture.prepare();
+            black_box(fixture.observation())
+        });
+        if let Some(expected) = baseline {
+            assert_eq!(
+                stats, expected,
+                "warm morph packing allocation counts did not plateau"
+            );
+        } else {
+            baseline = Some(stats);
+        }
+        observation = Some(current_observation);
+    }
+
+    (
+        observation.expect("warm morph packing workload was not sampled"),
+        baseline.expect("warm morph packing allocation baseline was not sampled"),
+    )
+}
+
+fn run_morph_lazy_allocation_scenarios() {
+    let mesh = rigid_mesh();
+    assert!(
+        !mesh.morph_uniforms.is_initialized(),
+        "a rigid Mesh unexpectedly materialized its morph uniform"
+    );
+
+    let (rigid_initialized, rigid_stats) = measure(|| {
+        for _ in 0..64 {
+            black_box(mesh.morph_uniforms.is_initialized());
+        }
+        mesh.morph_uniforms.is_initialized()
+    });
+    assert!(!rigid_initialized);
+    assert_eq!(
+        rigid_stats,
+        AllocationStats::default(),
+        "observing a rigid Mesh must not materialize its morph uniform"
+    );
+    print_morph_lazy_stats("rigid", rigid_initialized, rigid_stats);
+
+    let (buffer_id, first_stats) = measure(|| black_box(mesh.morph_uniforms.id()));
+    assert!(mesh.morph_uniforms.is_initialized());
+    assert_eq!(first_stats.alloc_calls, 1);
+    assert_eq!(first_stats.alloc_zeroed_calls, 0);
+    assert_eq!(first_stats.realloc_calls, 0);
+    assert_eq!(first_stats.dealloc_calls, 0);
+    assert_eq!(
+        first_stats.allocated_bytes,
+        u64::try_from(mem::size_of::<CpuBuffer<MorphUniforms>>())
+            .expect("CpuBuffer size exceeds u64"),
+        "the first lazy access must allocate exactly one CpuBuffer payload"
+    );
+    print_morph_lazy_stats("first_materialize", true, first_stats);
+
+    let (warm_buffer_id, warm_stats) = measure(|| black_box(mesh.morph_uniforms.id()));
+    assert_eq!(warm_buffer_id, buffer_id);
+    assert_eq!(
+        warm_stats,
+        AllocationStats::default(),
+        "an initialized lazy morph buffer must remain allocation-free"
+    );
+    print_morph_lazy_stats("warm_materialized", true, warm_stats);
+}
+
+fn print_morph_lazy_stats(path: &str, initialized: bool, stats: AllocationStats) {
+    println!(
+        "morph_lazy {} {} {} {} {} {} {} {} {} {}",
+        path,
+        initialized,
+        stats.alloc_calls,
+        stats.alloc_zeroed_calls,
+        stats.realloc_calls,
+        stats.dealloc_calls,
+        stats.allocated_bytes,
+        stats.reallocated_old_bytes,
+        stats.reallocated_new_bytes,
+        stats.deallocated_bytes,
+    );
 }
 
 fn run_wide_dependency_scenario() {
