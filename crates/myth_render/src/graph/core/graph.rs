@@ -825,23 +825,131 @@ enum GraphCompilePhase {
     PhysicalMaterialized,
 }
 
+const INLINE_IN_PLACE_HAZARD_RESOURCE_CAPACITY: usize = 8;
+// Direct RAW slices are deliberately small in renderer graphs. Bound linear
+// coverage probes so an adversarial high-fan-in writer falls back to the
+// existing linear rebuild instead of causing candidates x dependencies work.
+const RAW_COVERAGE_LINEAR_SCAN_LIMIT: usize = 32;
+const SPARSE_HAZARD_TOPOLOGY_PROBE_LIMIT: usize = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InPlaceHazardScan {
+struct InPlaceHazardScan {
+    resource_indices: [u32; INLINE_IN_PLACE_HAZARD_RESOURCE_CAPACITY],
+    len: u8,
+    /// Bit `i` distinguishes a version that directly opened the hazard gate
+    /// from an ancestor retained only to recover WAW across dead writers.
+    triggered_mask: u8,
+    overflowed: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InPlaceHazardCompilePath {
     NotRequired,
-    Required,
+    ReusedRawDependencies,
+    RebuiltPhysicalDependencies,
 }
 
 impl InPlaceHazardScan {
+    const fn new() -> Self {
+        Self {
+            resource_indices: [0; INLINE_IN_PLACE_HAZARD_RESOURCE_CAPACITY],
+            len: 0,
+            triggered_mask: 0,
+            overflowed: false,
+        }
+    }
+
     #[inline]
-    fn require_if(&mut self, condition: bool) {
-        if condition {
-            *self = Self::Required;
+    fn require_resource_if(&mut self, resource_index: usize, condition: bool) {
+        if !condition || self.overflowed {
+            return;
+        }
+        let resource_index = u32::try_from(resource_index)
+            .expect("RDG in-place hazard resource index no longer fits u32");
+        let len = self.len as usize;
+        if self.resource_indices[..len].contains(&resource_index) {
+            return;
+        }
+        if len == self.resource_indices.len() {
+            self.overflowed = true;
+            return;
+        }
+        self.resource_indices[len] = resource_index;
+        self.len += 1;
+    }
+
+    /// Retains the ancestor closure needed to reproduce the full reverse
+    /// writer scan after DPE. A dead intermediate replacement can expose a WAW
+    /// from an earlier version to a later live writer even when only the
+    /// intermediate version directly triggered the hazard gate.
+    fn require_resource_chain_if(
+        &mut self,
+        resources: &[ResourceRecord],
+        version_successors: &[u32],
+        resource_index: usize,
+        condition: bool,
+    ) {
+        if !condition || self.overflowed {
+            return;
+        }
+        let encoded_resource_index = u32::try_from(resource_index)
+            .expect("RDG in-place hazard resource index no longer fits u32");
+        if let Some(position) = self.resource_indices[..self.len as usize]
+            .iter()
+            .position(|&candidate| candidate == encoded_resource_index)
+        {
+            // Every exact candidate is inserted only after its complete root
+            // prefix. Mark a previously ancestor-only version as directly
+            // triggered, then avoid repeating the chain walk.
+            self.triggered_mask |= 1 << position;
+            return;
+        }
+        debug_assert_eq!(resources.len(), version_successors.len());
+        let root_index = resources[resource_index]
+            .alias_of
+            .map_or(resource_index, |root| root.index() as usize);
+        let mut version_index = root_index;
+        loop {
+            self.require_resource_if(version_index, true);
+            if self.overflowed {
+                return;
+            }
+            if version_index == resource_index {
+                let position = self.resource_indices[..self.len as usize]
+                    .iter()
+                    .position(|&candidate| candidate == encoded_resource_index)
+                    .expect("recorded RDG hazard resource disappeared from its ancestor closure");
+                self.triggered_mask |= 1 << position;
+                return;
+            }
+            let encoded_successor = version_successors[version_index];
+            assert_ne!(
+                encoded_successor, 0,
+                "RDG in-place hazard resource is not reachable from its alias root"
+            );
+            version_index = (encoded_successor - 1) as usize;
+            debug_assert!(
+                version_index <= resource_index,
+                "RDG in-place version chain advanced past the recorded hazard resource"
+            );
         }
     }
 
     #[inline]
     const fn is_required(self) -> bool {
-        matches!(self, Self::Required)
+        self.len != 0 || self.overflowed
+    }
+
+    #[inline]
+    fn sparse_resources(&self) -> Option<&[u32]> {
+        (!self.overflowed).then_some(&self.resource_indices[..self.len as usize])
+    }
+
+    #[inline]
+    fn resource_requires_reader_scan(&self, position: usize) -> bool {
+        debug_assert!(position < self.len as usize);
+        self.triggered_mask & (1 << position) != 0
     }
 }
 
@@ -967,6 +1075,11 @@ pub struct GraphStorage {
     /// after DPE without any hazard scan. This includes ordinary graphs and
     /// pure linear mutate relays whose writer RAW already supplies the WAW.
     in_place_hazard_scan: InPlaceHazardScan,
+    /// Test-only proof that redundant physical hazards take the intended fast
+    /// path. The final dependency table alone cannot distinguish reuse from a
+    /// semantically equivalent full rebuild.
+    #[cfg(test)]
+    in_place_hazard_compile_path: InPlaceHazardCompilePath,
     /// Whether live transient roots already appear in non-decreasing compiled
     /// `first_use` order when traversed by logical resource index.
     ///
@@ -1128,7 +1241,9 @@ impl GraphStorage {
             #[cfg(debug_assertions)]
             logical_access_validation: LogicalResourceAccessValidator::default(),
             physical_dependencies: Vec::with_capacity(256),
-            in_place_hazard_scan: InPlaceHazardScan::NotRequired,
+            in_place_hazard_scan: InPlaceHazardScan::new(),
+            #[cfg(test)]
+            in_place_hazard_compile_path: InPlaceHazardCompilePath::NotRequired,
             transient_root_placement_ordered: true,
             compile_phase: GraphCompilePhase::Building,
             persistent_texture_lookup: FxHashMap::default(),
@@ -1205,8 +1320,13 @@ impl GraphStorage {
     /// compile fast path cannot miss it.
     #[inline]
     pub(crate) fn note_resource_producer_declared(&mut self, resource_index: usize) {
-        self.in_place_hazard_scan
-            .require_if(self.version_successors[resource_index] != 0);
+        let has_successor = self.version_successors[resource_index] != 0;
+        self.in_place_hazard_scan.require_resource_chain_if(
+            &self.resources,
+            &self.version_successors,
+            resource_index,
+            has_successor,
+        );
     }
 
     #[inline]
@@ -1597,7 +1717,11 @@ impl GraphStorage {
         #[cfg(debug_assertions)]
         self.logical_access_validation.clear_attempt();
         self.physical_dependencies.clear();
-        self.in_place_hazard_scan = InPlaceHazardScan::NotRequired;
+        self.in_place_hazard_scan = InPlaceHazardScan::new();
+        #[cfg(test)]
+        {
+            self.in_place_hazard_compile_path = InPlaceHazardCompilePath::NotRequired;
+        }
         self.transient_root_placement_ordered = true;
         self.compile_reverse_offsets.clear();
         self.compile_reverse_edges.clear();
@@ -1750,7 +1874,12 @@ impl GraphStorage {
         );
         // A read declared after an in-place successor exists may survive DPE
         // and need WAR ordering.
-        self.in_place_hazard_scan.require_if(reads_old_version);
+        self.in_place_hazard_scan.require_resource_chain_if(
+            &self.resources,
+            &self.version_successors,
+            read.index() as usize,
+            reads_old_version,
+        );
     }
 
     /// Make one pass's logical-read view empty and remove its resource-side
@@ -1865,7 +1994,12 @@ impl GraphStorage {
                     &self.version_successors,
                     dependency,
                 );
-                self.in_place_hazard_scan.require_if(reads_old_version);
+                self.in_place_hazard_scan.require_resource_chain_if(
+                    &self.resources,
+                    &self.version_successors,
+                    resource_index,
+                    reads_old_version,
+                );
             }
         }
     }
@@ -4243,9 +4377,12 @@ impl<'a> RenderGraph<'a> {
         } else {
             input_has_producer || input_consumer_edges > 0
         };
-        self.storage
-            .in_place_hazard_scan
-            .require_if(requires_hazard_scan);
+        self.storage.in_place_hazard_scan.require_resource_chain_if(
+            &self.storage.resources,
+            &self.storage.version_successors,
+            input_idx,
+            requires_hazard_scan,
+        );
         ResourceNodeId::from_erased(new_id)
     }
 
@@ -5062,18 +5199,165 @@ impl<'a> RenderGraph<'a> {
         needs_live_producer_validation
     }
 
+    /// Chases one sparse hazard candidate to the first DPE-live successor that
+    /// writes the same physical version chain.
+    fn first_live_in_place_successor_writer(&self, mut resource_index: usize) -> Option<usize> {
+        loop {
+            let successor_index = self.storage.version_successor_index(resource_index)?;
+            debug_assert!(
+                successor_index > resource_index,
+                "RDG version successor must be registered after its predecessor"
+            );
+            if self.resolve_alias_root(resource_index) != self.resolve_alias_root(successor_index) {
+                // Pure-forwarding contraction may graft an unrelated source
+                // onto an external destination root. Such a graft is physical
+                // redirection, not an in-place successor boundary.
+                return None;
+            }
+            if let Some(writer_index) = self.storage.resources[successor_index]
+                .producer
+                .filter(|&producer| self.storage.passes[producer].reference_count > 0)
+            {
+                return Some(writer_index);
+            }
+            resource_index = successor_index;
+        }
+    }
+
+    /// Checks the fixed-capacity ancestor closure of logical versions that
+    /// caused the in-place hazard gate to open. This avoids the resource-sized
+    /// reverse writer map for the common sparse case while retaining the full
+    /// scan as a conservative fallback on overflow, high fan-in, or any unique
+    /// hazard.
+    fn sparse_in_place_hazards_are_raw_covered(&self) -> bool {
+        let Some(resource_indices) = self.storage.in_place_hazard_scan.sparse_resources() else {
+            return false;
+        };
+        if resource_indices.is_empty() {
+            return false;
+        }
+        let topology_items = self
+            .storage
+            .passes
+            .len()
+            .saturating_add(self.storage.logical_reads.len())
+            .saturating_add(self.storage.resources.len());
+        if resource_indices.len().saturating_mul(topology_items)
+            > SPARSE_HAZARD_TOPOLOGY_PROBE_LIMIT
+        {
+            return false;
+        }
+
+        for (candidate_position, &encoded_resource_index) in resource_indices.iter().enumerate() {
+            let resource_index = encoded_resource_index as usize;
+            let Some(writer_index) = self.first_live_in_place_successor_writer(resource_index)
+            else {
+                continue;
+            };
+            let requires_reader_scan = self
+                .storage
+                .in_place_hazard_scan
+                .resource_requires_reader_scan(candidate_position);
+            if !requires_reader_scan {
+                let immediate_successor_index = self
+                    .storage
+                    .version_successor_index(resource_index)
+                    .expect("sparse RDG hazard writer lost its immediate successor");
+                let immediate_writer = self.storage.resources[immediate_successor_index]
+                    .producer
+                    .filter(|&producer| self.storage.passes[producer].reference_count > 0);
+                let producer = self.storage.resources[resource_index].producer;
+                if immediate_writer == Some(writer_index)
+                    && (producer.is_none()
+                        || producer == Some(writer_index)
+                        || self.storage.resources[immediate_successor_index]
+                            .preserves_predecessor_contents)
+                {
+                    // An ancestor-only candidate had no non-self reader when
+                    // its immediate successor was declared, and no late read
+                    // or producer promoted it. A live mutate successor already
+                    // carries producer ordering through RAW; a producer-free
+                    // replace has no older write to order.
+                    continue;
+                }
+            }
+            let raw_dependencies = self.storage.pass_physical_dependencies(writer_index);
+            if raw_dependencies.len() > RAW_COVERAGE_LINEAR_SCAN_LIMIT {
+                return false;
+            }
+
+            if requires_reader_scan {
+                let mut remaining_reader_edges = self.storage.resources[resource_index]
+                    .consumer_edge_count()
+                    .checked_sub(
+                        self.storage
+                            .pass_reads(writer_index)
+                            .iter()
+                            .filter(|read| read.index() as usize == resource_index)
+                            .count(),
+                    )
+                    .expect("RDG writer read count exceeded resource consumer count");
+                for reader_index in 0..self.storage.passes.len() {
+                    if remaining_reader_edges == 0 {
+                        break;
+                    }
+                    if reader_index == writer_index {
+                        continue;
+                    }
+                    let reader_edge_count = self
+                        .storage
+                        .pass_reads(reader_index)
+                        .iter()
+                        .filter(|read| read.index() as usize == resource_index)
+                        .count();
+                    if reader_edge_count == 0 {
+                        continue;
+                    }
+                    remaining_reader_edges = remaining_reader_edges
+                        .checked_sub(reader_edge_count)
+                        .expect("RDG pass reads exceeded resource consumer count");
+                    if self.storage.passes[reader_index].reference_count > 0
+                        && !raw_dependencies.contains(&reader_index)
+                    {
+                        return false;
+                    }
+                }
+                debug_assert_eq!(remaining_reader_edges, 0);
+            }
+
+            let live_producer = self.storage.resources[resource_index]
+                .producer
+                .filter(|&producer| self.storage.passes[producer].reference_count > 0);
+            if live_producer.is_some_and(|producer_index| {
+                producer_index != writer_index && !raw_dependencies.contains(&producer_index)
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Rebuilds the live schedule dependencies with physical in-place hazards.
     ///
     /// Every logical version chain shares one physical allocation. Once DPE
     /// has selected the independently live passes, the first live successor
     /// writer must wait for all live readers (WAR) and the live producer (WAW)
     /// of each preceding version. Linear successor links ensure every logical
-    /// read/producer contributes to at most one such boundary, keeping this
-    /// pass O(resources + reads + dependencies).
+    /// read/producer contributes to at most one such boundary, keeping the
+    /// fallback O(resources + reads + dependencies).
     fn rebuild_live_physical_dependencies(&mut self) {
         const NO_WRITER: usize = usize::MAX;
 
         if !self.storage.in_place_hazard_scan.is_required() {
+            return;
+        }
+
+        if self.sparse_in_place_hazards_are_raw_covered() {
+            #[cfg(test)]
+            {
+                self.storage.in_place_hazard_compile_path =
+                    InPlaceHazardCompilePath::ReusedRawDependencies;
+            }
             return;
         }
 
@@ -5121,6 +5405,7 @@ impl<'a> RenderGraph<'a> {
         self.storage
             .compile_reverse_offsets
             .resize(pass_count + 1, 0);
+        let mut has_uncovered_hazard = false;
         for reader_index in 0..pass_count {
             if self.storage.passes[reader_index].reference_count == 0 {
                 continue;
@@ -5133,6 +5418,11 @@ impl<'a> RenderGraph<'a> {
                     continue;
                 }
                 self.storage.compile_reverse_offsets[writer_index + 1] += 1;
+                if !has_uncovered_hazard {
+                    let raw_dependencies = self.storage.pass_physical_dependencies(writer_index);
+                    has_uncovered_hazard = raw_dependencies.len() > RAW_COVERAGE_LINEAR_SCAN_LIMIT
+                        || !raw_dependencies.contains(&reader_index);
+                }
             }
         }
         for resource_index in 0..resource_count {
@@ -5147,6 +5437,32 @@ impl<'a> RenderGraph<'a> {
                 continue;
             }
             self.storage.compile_reverse_offsets[writer_index + 1] += 1;
+            if !has_uncovered_hazard {
+                let raw_dependencies = self.storage.pass_physical_dependencies(writer_index);
+                has_uncovered_hazard = raw_dependencies.len() > RAW_COVERAGE_LINEAR_SCAN_LIMIT
+                    || !raw_dependencies.contains(&producer_index);
+            }
+        }
+
+        // `physical_dependencies` still contains the deduplicated RAW table
+        // built before DPE. A direct RAW prerequisite already imposes the exact
+        // ordering requested by its WAR/WAW candidate, and the full rebuild
+        // would deduplicate that candidate back out. Preserve the byte-for-byte
+        // identical table and avoid a second candidate scan, hazard CSR build,
+        // and complete RAW reconstruction when every live hazard is redundant.
+        if !has_uncovered_hazard {
+            #[cfg(test)]
+            {
+                self.storage.in_place_hazard_compile_path =
+                    InPlaceHazardCompilePath::ReusedRawDependencies;
+            }
+            return;
+        }
+
+        #[cfg(test)]
+        {
+            self.storage.in_place_hazard_compile_path =
+                InPlaceHazardCompilePath::RebuiltPhysicalDependencies;
         }
 
         for pass_index in 0..pass_count {
@@ -9986,6 +10302,351 @@ mod tests {
             .map(|&pass_index| graph.storage.passes[pass_index].name)
             .collect();
         assert_eq!(names, ["LateWriter", "Replacer", "Final"]);
+        assert_eq!(
+            graph.storage.pass_physical_dependencies(0),
+            [1],
+            "the late old-version producer must remain a direct WAW prerequisite"
+        );
+    }
+
+    #[test]
+    fn sparse_hazard_candidates_include_dead_intermediate_ancestors() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let color_v0 = graph.add_pass("RootWriter", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            builder.mark_side_effect();
+            (MockExec, output)
+        });
+        let color_v1 = graph.add_pass("DeadMutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            (MockExec, output)
+        });
+        let color_v2 = graph.add_pass("LiveReplacer", |builder| {
+            let output = builder.replace_texture(color_v1, "Color_v2");
+            (MockExec, output)
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v2);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        graph.compile_topology();
+
+        assert_eq!(
+            graph.storage.in_place_hazard_compile_path,
+            InPlaceHazardCompilePath::RebuiltPhysicalDependencies
+        );
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["RootWriter", "LiveReplacer", "Final"]);
+        let replacer_dependencies: Vec<_> = graph
+            .storage
+            .pass_physical_dependencies(2)
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(replacer_dependencies, ["RootWriter"]);
+    }
+
+    #[test]
+    fn ancestor_candidate_promoted_by_late_reader_still_requires_war_rebuild() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let (color_v0, producer_gate) = graph.add_pass("RootWriter", |builder| {
+            let color = builder.create_texture("Color_v0", dummy_desc());
+            let gate = builder.create_texture("ProducerGate", dummy_desc());
+            (MockExec, (color, gate))
+        });
+        let color_v1 = graph.add_pass("DeadMutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            (MockExec, output)
+        });
+        let color_v2 = graph.add_pass("LiveReplacer", |builder| {
+            builder.read_texture(producer_gate);
+            let output = builder.replace_texture(color_v1, "Color_v2");
+            (MockExec, output)
+        });
+        graph.add_pass("LateOldReader", |builder| {
+            builder.read_texture(color_v0);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v2);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        graph.compile_topology();
+
+        assert_eq!(
+            graph.storage.in_place_hazard_compile_path,
+            InPlaceHazardCompilePath::RebuiltPhysicalDependencies
+        );
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(
+            names,
+            ["RootWriter", "LateOldReader", "LiveReplacer", "Final"]
+        );
+        let replacer_dependencies: Vec<_> = graph
+            .storage
+            .pass_physical_dependencies(2)
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(replacer_dependencies, ["RootWriter", "LateOldReader"]);
+    }
+
+    #[test]
+    fn ancestor_only_live_mutate_is_already_raw_ordered() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let color_v0 = graph.add_pass("RootWriter", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            (MockExec, output)
+        });
+        let (color_v1, relay_gate) = graph.add_pass("LiveMutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            let gate = builder.create_texture("RelayGate", dummy_desc());
+            (MockExec, (output, gate))
+        });
+        let color_v2 = graph.add_pass("Replacer", |builder| {
+            builder.read_texture(relay_gate);
+            let output = builder.replace_texture(color_v1, "Color_v2");
+            (MockExec, output)
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v2);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        assert_eq!(
+            graph
+                .storage
+                .in_place_hazard_scan
+                .sparse_resources()
+                .expect("two-version hazard closure must stay inline"),
+            [color_v0.index(), color_v1.index()]
+        );
+        assert!(
+            !graph
+                .storage
+                .in_place_hazard_scan
+                .resource_requires_reader_scan(0)
+        );
+        assert!(
+            graph
+                .storage
+                .in_place_hazard_scan
+                .resource_requires_reader_scan(1)
+        );
+
+        graph.compile_topology();
+
+        assert_eq!(
+            graph.storage.in_place_hazard_compile_path,
+            InPlaceHazardCompilePath::ReusedRawDependencies
+        );
+        assert_eq!(graph.storage.pass_physical_dependencies(1), [0]);
+        assert_eq!(graph.storage.pass_physical_dependencies(2), [1]);
+    }
+
+    #[test]
+    fn raw_dependencies_cover_all_in_place_hazards_without_rebuild() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let color_v0 = graph.add_pass("Writer", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            (MockExec, output)
+        });
+        let old_reader_gate = graph.add_pass("OldReader", |builder| {
+            builder.read_texture(color_v0);
+            let output = builder.create_texture("OldReaderGate", dummy_desc());
+            (MockExec, output)
+        });
+        let color_v1 = graph.add_pass("Mutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            builder.read_texture(old_reader_gate);
+            (MockExec, output)
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v1);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        assert!(graph.storage.in_place_hazard_scan.is_required());
+        graph.compile_topology();
+
+        assert_eq!(
+            graph.storage.in_place_hazard_compile_path,
+            InPlaceHazardCompilePath::ReusedRawDependencies
+        );
+        let mutator_dependencies: Vec<_> = graph
+            .storage
+            .pass_physical_dependencies(2)
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(mutator_dependencies, ["Writer", "OldReader"]);
+        let names: Vec<_> = graph
+            .storage
+            .execution_queue
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(names, ["Writer", "OldReader", "Mutator", "Final"]);
+
+        drop(graph);
+        let graph = begin_test_frame(&mut storage, &arena);
+        assert!(!graph.storage.in_place_hazard_scan.is_required());
+        assert_eq!(
+            graph.storage.in_place_hazard_compile_path,
+            InPlaceHazardCompilePath::NotRequired
+        );
+    }
+
+    #[test]
+    fn in_place_hazard_sparse_candidates_deduplicate_and_overflow_conservatively() {
+        let mut scan = InPlaceHazardScan::new();
+        for resource_index in 0..INLINE_IN_PLACE_HAZARD_RESOURCE_CAPACITY {
+            scan.require_resource_if(resource_index, true);
+        }
+        scan.require_resource_if(INLINE_IN_PLACE_HAZARD_RESOURCE_CAPACITY - 1, true);
+        assert_eq!(
+            scan.sparse_resources()
+                .expect("duplicate candidate must not overflow")
+                .len(),
+            INLINE_IN_PLACE_HAZARD_RESOURCE_CAPACITY
+        );
+
+        scan.require_resource_if(INLINE_IN_PLACE_HAZARD_RESOURCE_CAPACITY, true);
+        assert!(scan.is_required());
+        assert!(
+            scan.sparse_resources().is_none(),
+            "the first unique excess candidate must select the full-scan fallback"
+        );
+    }
+
+    #[test]
+    fn raw_covered_hazard_overflow_uses_full_scan_without_rebuilding() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        for _ in 0..=INLINE_IN_PLACE_HAZARD_RESOURCE_CAPACITY {
+            let value_v0 = graph.add_pass("OverflowWriter", |builder| {
+                let output = builder.create_texture("OverflowValue_v0", dummy_desc());
+                (MockExec, output)
+            });
+            let reader_gate = graph.add_pass("OverflowReader", |builder| {
+                builder.read_texture(value_v0);
+                let output = builder.create_texture("OverflowReaderGate", dummy_desc());
+                (MockExec, output)
+            });
+            graph.add_pass("OverflowMutator", |builder| {
+                let output = builder.mutate_texture(value_v0, "OverflowValue_v1");
+                builder.read_texture(reader_gate);
+                builder.mark_side_effect();
+                (MockExec, output)
+            });
+        }
+
+        assert!(graph.storage.in_place_hazard_scan.is_required());
+        assert!(
+            graph
+                .storage
+                .in_place_hazard_scan
+                .sparse_resources()
+                .is_none()
+        );
+        graph.compile_topology();
+
+        assert_eq!(
+            graph.storage.in_place_hazard_compile_path,
+            InPlaceHazardCompilePath::ReusedRawDependencies
+        );
+        for pipeline_index in 0..=INLINE_IN_PLACE_HAZARD_RESOURCE_CAPACITY {
+            let pass_base = pipeline_index * 3;
+            assert_eq!(
+                graph.storage.pass_physical_dependencies(pass_base + 2),
+                [pass_base, pass_base + 1]
+            );
+        }
+    }
+
+    #[test]
+    fn uncovered_in_place_hazard_preserves_full_rebuild_fallback() {
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+
+        let backbuffer = graph.register_texture("Backbuffer", dummy_desc(), true);
+        let color_v0 = graph.add_pass("Writer", |builder| {
+            let output = builder.create_texture("Color_v0", dummy_desc());
+            (MockExec, output)
+        });
+        let covered_reader_gate = graph.add_pass("CoveredReader", |builder| {
+            builder.read_texture(color_v0);
+            let output = builder.create_texture("CoveredReaderGate", dummy_desc());
+            (MockExec, output)
+        });
+        graph.add_pass("UniqueReader", |builder| {
+            builder.read_texture(color_v0);
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        let color_v1 = graph.add_pass("Mutator", |builder| {
+            let output = builder.mutate_texture(color_v0, "Color_v1");
+            builder.read_texture(covered_reader_gate);
+            (MockExec, output)
+        });
+        graph.add_pass("Final", |builder| {
+            builder.read_texture(color_v1);
+            builder.write_texture(backbuffer);
+            (MockExec, ())
+        });
+
+        graph.compile_topology();
+
+        assert_eq!(
+            graph.storage.in_place_hazard_compile_path,
+            InPlaceHazardCompilePath::RebuiltPhysicalDependencies
+        );
+        let mutator_dependencies: Vec<_> = graph
+            .storage
+            .pass_physical_dependencies(3)
+            .iter()
+            .map(|&pass_index| graph.storage.passes[pass_index].name)
+            .collect();
+        assert_eq!(
+            mutator_dependencies,
+            ["Writer", "CoveredReader", "UniqueReader"]
+        );
     }
 
     #[test]
