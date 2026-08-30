@@ -29,6 +29,10 @@
     pwsh scripts/compare-render-world.ps1 -PlanOnly -Blocks 2
 
 .EXAMPLE
+    pwsh scripts/compare-render-world.ps1 -PlanOnly `
+        -StabilizationWarmupFrames 1000
+
+.EXAMPLE
     pwsh scripts/compare-render-world.ps1 -AnalyzeOnly `
         -OutputDirectory target/perf-results/render-world-existing
 #>
@@ -64,6 +68,15 @@ param(
     [ValidateRange(1, 86400)]
     [int]$ProcessTimeoutSeconds = 1800,
 
+    # Optional process-level stabilization before the formal ABBA/BAAB
+    # schedule. It is intentionally disabled by default: the probe already
+    # performs WarmupFrames inside every formal process, while extra processes
+    # add wall time and can introduce thermal drift. When enabled, one process
+    # per revision/arm warms for this many frames and reports one discarded
+    # sentinel interval; none of those results enter raw.csv.
+    [ValidateRange(0, 100000000)]
+    [int]$StabilizationWarmupFrames = 0,
+
     [ValidateRange(1000, 1000000)]
     [int]$BootstrapResamples = 20000,
 
@@ -81,6 +94,7 @@ $ErrorActionPreference = 'Stop'
 $InvariantCulture = [Globalization.CultureInfo]::InvariantCulture
 $ProbeRelativePath = 'examples/helmet_gltf_fixed_probe.rs'
 $ProbeResultPrefix = 'HELMET_FIXED_PROBE '
+$ProbeReadySurfacePattern = '(?m)^Helmet ready:[^\r\n]*?\bsurface=(?<width>[0-9]+)x(?<height>[0-9]+)(?:,|\s|$)'
 $ProbeEnvironmentNames = @(
     'MYTH_HELMET_PROBE_WARMUP_FRAMES',
     'MYTH_HELMET_PROBE_MEASURE_FRAMES',
@@ -326,11 +340,41 @@ function Convert-ProbeResultLine {
     }
 }
 
+function Convert-ProbeReadySurface {
+    param([Parameter(Mandatory)][string]$Text)
+
+    $matches = [regex]::Matches($Text, $script:ProbeReadySurfacePattern)
+    if ($matches.Count -ne 1) {
+        throw "Expected exactly one positive Helmet-ready surface, found $($matches.Count)."
+    }
+
+    $width = [int]::Parse(
+        $matches[0].Groups['width'].Value,
+        $script:InvariantCulture
+    )
+    $height = [int]::Parse(
+        $matches[0].Groups['height'].Value,
+        $script:InvariantCulture
+    )
+    if ($width -le 0 -or $height -le 0) {
+        throw "Helmet-ready surface must be positive, observed ${width}x${height}."
+    }
+
+    return [pscustomobject][ordered]@{
+        Width = $width
+        Height = $height
+    }
+}
+
 function Assert-ProbeParser {
     $fixture = 'HELMET_FIXED_PROBE warmup=0 frames=1 environment=true textured=false draw_model=true gpu_driven=Off total_ms=1.250 mean_us=1250.000 median_us=1250.000 p95_us=1250.000 p99_us=1250.000 max_us=1250.000 mean_fps=800.00 median_fps=800.00 p95_fps=800.00 p99_fps=800.00'
     $parsed = Convert-ProbeResultLine $fixture
     if ($parsed.Frames -ne 1 -or $parsed.TotalMs -ne 1.25 -or $parsed.Textured) {
         throw 'Internal fixed-probe parser smoke test failed.'
+    }
+    $surface = Convert-ProbeReadySurface 'Helmet ready: root=None, warmup=0, measure=1, surface=1600x900, environment=false'
+    if ($surface.Width -ne 1600 -or $surface.Height -ne 900) {
+        throw 'Internal Helmet-ready surface parser smoke test failed.'
     }
 }
 
@@ -397,28 +441,50 @@ function Get-PairedLogBootstrapCi {
 
 function Get-FormalGateVerdict {
     param(
+        [Parameter(Mandatory)][ValidateSet(1, 2)][int]$GatePolicyVersion,
         [Parameter(Mandatory)][double]$MeanCiLowerPercent,
         [Parameter(Mandatory)][double]$MeanCiUpperPercent,
+        [Parameter(Mandatory)][double]$MedianCiUpperPercent,
         [Parameter(Mandatory)][double]$PairedP95DeltaPercent,
         [Parameter(Mandatory)][int]$PairedBlocks,
         [Parameter(Mandatory)][int]$WarmupFrameCount,
         [Parameter(Mandatory)][int]$MeasureFrameCount
     )
 
-    $meanPassed = $MeanCiLowerPercent -ge -2.0 -and $MeanCiUpperPercent -le 2.0
+    # Policy v1 is the historical runner contract and must remain replayable for
+    # legacy AnalyzeOnly artifacts: it used a two-sided mean equivalence gate.
+    # Policy v2 is the cumulative no-regression contract: both throughput mean
+    # and median upper confidence bounds are capped, while improvements cannot
+    # fail merely because a lower bound crosses -2%.
+    $meanLowerPassed = $MeanCiLowerPercent -ge -2.0
+    $meanUpperPassed = $MeanCiUpperPercent -le 2.0
+    $medianUpperPassed = $MedianCiUpperPercent -le 2.0
+    $meanGatePassed = if ($GatePolicyVersion -eq 1) {
+        $meanLowerPassed -and $meanUpperPassed
+    } else {
+        $meanUpperPassed
+    }
+    $medianGateApplied = $GatePolicyVersion -ge 2
+    $medianGatePassed = -not $medianGateApplied -or $medianUpperPassed
     $p95Passed = $PairedP95DeltaPercent -lt 5.0
     $eligible = $PairedBlocks -ge 8 -and
         $WarmupFrameCount -ge 10000 -and
         $MeasureFrameCount -ge 200000
     $verdict = if (-not $eligible) {
         'INSUFFICIENT_SAMPLES'
-    } elseif ($meanPassed -and $p95Passed) {
+    } elseif ($meanGatePassed -and $medianGatePassed -and $p95Passed) {
         'PASS'
     } else {
         'FAIL'
     }
     return [pscustomobject]@{
-        MeanPassed = $meanPassed
+        PolicyVersion = $GatePolicyVersion
+        MeanLowerPassed = $meanLowerPassed
+        MeanUpperPassed = $meanUpperPassed
+        MeanGatePassed = $meanGatePassed
+        MedianUpperPassed = $medianUpperPassed
+        MedianGateApplied = $medianGateApplied
+        MedianGatePassed = $medianGatePassed
         P95Passed = $p95Passed
         Eligible = $eligible
         Verdict = $verdict
@@ -440,20 +506,58 @@ function Assert-StatisticsHelpers {
     if ((Get-LinearPercentile $percentileFixture 0.25) -ne 2.5) {
         throw 'Internal percentile smoke test failed.'
     }
-    $passingGate = Get-FormalGateVerdict -MeanCiLowerPercent -1.0 `
-        -MeanCiUpperPercent 1.0 -PairedP95DeltaPercent 4.999 -PairedBlocks 8 `
+    $v1PassingGate = Get-FormalGateVerdict -GatePolicyVersion 1 `
+        -MeanCiLowerPercent -1.0 -MeanCiUpperPercent 1.0 `
+        -MedianCiUpperPercent 99.0 `
+        -PairedP95DeltaPercent 4.999 -PairedBlocks 8 `
         -WarmupFrameCount 10000 -MeasureFrameCount 200000
-    $p95Boundary = Get-FormalGateVerdict -MeanCiLowerPercent -1.0 `
-        -MeanCiUpperPercent 1.0 -PairedP95DeltaPercent 5.0 -PairedBlocks 8 `
+    $v1LargeImprovement = Get-FormalGateVerdict -GatePolicyVersion 1 `
+        -MeanCiLowerPercent -2.5 -MeanCiUpperPercent -2.1 `
+        -MedianCiUpperPercent -3.0 `
+        -PairedP95DeltaPercent -1.0 -PairedBlocks 8 `
         -WarmupFrameCount 10000 -MeasureFrameCount 200000
-    $shortRun = Get-FormalGateVerdict -MeanCiLowerPercent -1.0 `
-        -MeanCiUpperPercent 1.0 -PairedP95DeltaPercent 0.0 -PairedBlocks 7 `
+    $v2LargeImprovement = Get-FormalGateVerdict -GatePolicyVersion 2 `
+        -MeanCiLowerPercent -4.0 -MeanCiUpperPercent -2.1 `
+        -MedianCiUpperPercent -2.5 `
+        -PairedP95DeltaPercent -1.0 -PairedBlocks 8 `
         -WarmupFrameCount 10000 -MeasureFrameCount 200000
-    $shortFrames = Get-FormalGateVerdict -MeanCiLowerPercent -1.0 `
-        -MeanCiUpperPercent 1.0 -PairedP95DeltaPercent 0.0 -PairedBlocks 8 `
+    $v2Boundaries = Get-FormalGateVerdict -GatePolicyVersion 2 `
+        -MeanCiLowerPercent -99.0 -MeanCiUpperPercent 2.0 `
+        -MedianCiUpperPercent 2.0 `
+        -PairedP95DeltaPercent 0.0 -PairedBlocks 8 `
+        -WarmupFrameCount 10000 -MeasureFrameCount 200000
+    $meanRegression = Get-FormalGateVerdict -GatePolicyVersion 2 `
+        -MeanCiLowerPercent -1.0 -MeanCiUpperPercent 2.001 `
+        -MedianCiUpperPercent 1.0 `
+        -PairedP95DeltaPercent 0.0 -PairedBlocks 8 `
+        -WarmupFrameCount 10000 -MeasureFrameCount 200000
+    $medianRegression = Get-FormalGateVerdict -GatePolicyVersion 2 `
+        -MeanCiLowerPercent -1.0 -MeanCiUpperPercent 1.0 `
+        -MedianCiUpperPercent 2.001 `
+        -PairedP95DeltaPercent 0.0 -PairedBlocks 8 `
+        -WarmupFrameCount 10000 -MeasureFrameCount 200000
+    $p95Boundary = Get-FormalGateVerdict -GatePolicyVersion 2 `
+        -MeanCiLowerPercent -1.0 -MeanCiUpperPercent 1.0 `
+        -MedianCiUpperPercent 1.0 `
+        -PairedP95DeltaPercent 5.0 -PairedBlocks 8 `
+        -WarmupFrameCount 10000 -MeasureFrameCount 200000
+    $shortRun = Get-FormalGateVerdict -GatePolicyVersion 2 `
+        -MeanCiLowerPercent -1.0 -MeanCiUpperPercent 1.0 `
+        -MedianCiUpperPercent 1.0 `
+        -PairedP95DeltaPercent 0.0 -PairedBlocks 7 `
+        -WarmupFrameCount 10000 -MeasureFrameCount 200000
+    $shortFrames = Get-FormalGateVerdict -GatePolicyVersion 2 `
+        -MeanCiLowerPercent -1.0 -MeanCiUpperPercent 1.0 `
+        -MedianCiUpperPercent 1.0 `
+        -PairedP95DeltaPercent 0.0 -PairedBlocks 8 `
         -WarmupFrameCount 9999 -MeasureFrameCount 199999
     if (
-        $passingGate.Verdict -ne 'PASS' -or
+        $v1PassingGate.Verdict -ne 'PASS' -or
+        $v1LargeImprovement.Verdict -ne 'FAIL' -or
+        $v2LargeImprovement.Verdict -ne 'PASS' -or
+        $v2Boundaries.Verdict -ne 'PASS' -or
+        $meanRegression.Verdict -ne 'FAIL' -or
+        $medianRegression.Verdict -ne 'FAIL' -or
         $p95Boundary.Verdict -ne 'FAIL' -or
         $shortRun.Verdict -ne 'INSUFFICIENT_SAMPLES' -or
         $shortFrames.Verdict -ne 'INSUFFICIENT_SAMPLES'
@@ -576,20 +680,37 @@ function Invoke-ProbeProcess {
     param(
         [Parameter(Mandatory)]$Revision,
         [Parameter(Mandatory)]$Arm,
+        [Parameter(Mandatory)][ValidateSet('formal', 'stabilization')][string]$Phase,
+        [Parameter(Mandatory)][int]$ProbeWarmupFrames,
+        [Parameter(Mandatory)][int]$ProbeMeasureFrames,
         [Parameter(Mandatory)][int]$RunIndex,
         [Parameter(Mandatory)][int]$Block,
         [Parameter(Mandatory)][string]$Pattern,
         [Parameter(Mandatory)][int]$Position
     )
 
-    $stem = 'run-{0:D4}-block-{1:D3}-{2}-{3}' -f @(
-        $RunIndex,
-        $Block,
-        $Arm.Name.ToLowerInvariant(),
-        $Revision.Role
-    )
-    $stdoutPath = Join-Path $script:LogRoot "$stem.stdout.log"
-    $stderrPath = Join-Path $script:LogRoot "$stem.stderr.log"
+    $stem = if ($Phase -eq 'formal') {
+        'run-{0:D4}-block-{1:D3}-{2}-{3}' -f @(
+            $RunIndex,
+            $Block,
+            $Arm.Name.ToLowerInvariant(),
+            $Revision.Role
+        )
+    } else {
+        'stabilization-{0:D3}-{1}-{2}' -f @(
+            $RunIndex,
+            $Arm.Name.ToLowerInvariant(),
+            $Revision.Role
+        )
+    }
+    $phaseLogRoot = if ($Phase -eq 'formal') {
+        $script:LogRoot
+    } else {
+        Join-Path $script:LogRoot 'stabilization'
+    }
+    New-Item -ItemType Directory -Path $phaseLogRoot -Force | Out-Null
+    $stdoutPath = Join-Path $phaseLogRoot "$stem.stdout.log"
+    $stderrPath = Join-Path $phaseLogRoot "$stem.stderr.log"
 
     $startInfo = [Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $Revision.BinaryPath
@@ -602,8 +723,8 @@ function Invoke-ProbeProcess {
     foreach ($name in $script:ProbeEnvironmentNames) {
         $startInfo.Environment.Remove($name) | Out-Null
     }
-    Set-ProcessEnvironmentValue $startInfo 'MYTH_HELMET_PROBE_WARMUP_FRAMES' "$WarmupFrames"
-    Set-ProcessEnvironmentValue $startInfo 'MYTH_HELMET_PROBE_MEASURE_FRAMES' "$MeasureFrames"
+    Set-ProcessEnvironmentValue $startInfo 'MYTH_HELMET_PROBE_WARMUP_FRAMES' "$ProbeWarmupFrames"
+    Set-ProcessEnvironmentValue $startInfo 'MYTH_HELMET_PROBE_MEASURE_FRAMES' "$ProbeMeasureFrames"
     Set-ProcessEnvironmentValue $startInfo 'MYTH_HELMET_PROBE_GPU_DRIVEN' $Arm.GpuDriven
     if ($Arm.DisableEnvironment) {
         Set-ProcessEnvironmentValue $startInfo 'MYTH_HELMET_PROBE_DISABLE_ENV' '1'
@@ -659,9 +780,13 @@ function Invoke-ProbeProcess {
             throw "Expected exactly one HELMET_FIXED_PROBE result, found $($resultLines.Count); see $stdoutPath and $stderrPath"
         }
         $result = Convert-ProbeResultLine $resultLines[0]
-        if ($result.Warmup -ne $WarmupFrames -or $result.Frames -ne $MeasureFrames) {
+        if (
+            $result.Warmup -ne $ProbeWarmupFrames -or
+            $result.Frames -ne $ProbeMeasureFrames
+        ) {
             throw "Probe reported unexpected frame counts in $($resultLines[0])"
         }
+        $surface = Convert-ProbeReadySurface $combined
 
         $expectedEnvironment = -not $Arm.DisableEnvironment
         $expectedTextured = -not $Arm.Untextured
@@ -701,6 +826,15 @@ function Invoke-ProbeProcess {
         )) {
             throw "Adapter drift detected: expected '$script:ReferenceAdapterIdentity', observed '$adapterIdentity'."
         }
+        $surfaceIdentity = "$($surface.Width)x$($surface.Height)"
+        if ($null -eq $script:ReferenceSurfaceIdentity) {
+            $script:ReferenceSurfaceIdentity = $surfaceIdentity
+        } elseif (-not $surfaceIdentity.Equals(
+            $script:ReferenceSurfaceIdentity,
+            [StringComparison]::Ordinal
+        )) {
+            throw "Surface drift detected: expected '$script:ReferenceSurfaceIdentity', observed '$surfaceIdentity'."
+        }
 
         return [pscustomobject][ordered]@{
             RunIndex = $RunIndex
@@ -715,6 +849,8 @@ function Invoke-ProbeProcess {
             ExitCode = $process.ExitCode
             Backend = $observedBackend
             Adapter = $observedAdapter
+            SurfaceWidth = $surface.Width
+            SurfaceHeight = $surface.Height
             Warmup = $result.Warmup
             Frames = $result.Frames
             Environment = $result.Environment
@@ -748,6 +884,8 @@ function Write-RawResults {
 function Write-Summaries {
     param(
         [Parameter(Mandatory)]$Rows,
+        [Parameter(Mandatory)]$Integrity,
+        [Parameter(Mandatory)][ValidateSet(1, 2)][int]$GatePolicyVersion,
         [Parameter(Mandatory)]$ArmConfigurations,
         [Parameter(Mandatory)][int]$BlockCount,
         [Parameter(Mandatory)][int]$WarmupFrameCount,
@@ -776,6 +914,7 @@ function Write-Summaries {
                 Samples = $samples.Count
                 TotalFrames = $totalFrames
                 AggregateMeanUs = $totalMs * 1000.0 / $totalFrames
+                AggregateSampleMedianUs = ($samples | Measure-Object MedianUs -Average).Average
                 AggregateSampleP95Us = ($samples | Measure-Object P95Us -Average).Average
                 AggregateSampleP99Us = ($samples | Measure-Object P99Us -Average).Average
             })
@@ -821,6 +960,12 @@ function Write-Summaries {
             $baselineMeanUs = ($baseline | Measure-Object TotalMs -Sum).Sum * 1000.0 / $baselineFrames
             $candidateMeanUs = ($candidate | Measure-Object TotalMs -Sum).Sum * 1000.0 / $candidateFrames
             $logRatio = [Math]::Log($candidateMeanUs / $baselineMeanUs)
+            # The probe publishes one median per process rather than raw frame
+            # intervals. Average the two same-revision process medians inside
+            # each ABBA/BAAB block, then pair candidate against baseline.
+            $baselineMedianUs = ($baseline | Measure-Object MedianUs -Average).Average
+            $candidateMedianUs = ($candidate | Measure-Object MedianUs -Average).Average
+            $medianLogRatio = [Math]::Log($candidateMedianUs / $baselineMedianUs)
             $baselineP95Us = ($baseline | Measure-Object P95Us -Average).Average
             $candidateP95Us = ($candidate | Measure-Object P95Us -Average).Average
             $p95LogRatio = [Math]::Log($candidateP95Us / $baselineP95Us)
@@ -833,6 +978,11 @@ function Write-Summaries {
                 LogRatio = $logRatio
                 CandidateRatio = [Math]::Exp($logRatio)
                 CandidateDeltaPercent = ([Math]::Exp($logRatio) - 1.0) * 100.0
+                BaselineMeanProcessMedianUs = $baselineMedianUs
+                CandidateMeanProcessMedianUs = $candidateMedianUs
+                MedianLogRatio = $medianLogRatio
+                MedianCandidateRatio = [Math]::Exp($medianLogRatio)
+                MedianCandidateDeltaPercent = ([Math]::Exp($medianLogRatio) - 1.0) * 100.0
                 BaselineMeanProcessP95Us = $baselineP95Us
                 CandidateMeanProcessP95Us = $candidateP95Us
                 P95LogRatio = $p95LogRatio
@@ -859,6 +1009,18 @@ function Write-Summaries {
             [double]::NaN
         }
         $ratio = [Math]::Exp($meanLog)
+        $meanMedianLog = ($pairs | Measure-Object MedianLogRatio -Average).Average
+        $sumMedianSquared = 0.0
+        foreach ($pair in $pairs) {
+            $sumMedianSquared += [Math]::Pow($pair.MedianLogRatio - $meanMedianLog, 2.0)
+        }
+        $medianLogSd = if ($pairs.Count -gt 1) {
+            [Math]::Sqrt($sumMedianSquared / ($pairs.Count - 1))
+        } else {
+            [double]::NaN
+        }
+        $pairedMedianRatio = [Math]::Exp($meanMedianLog)
+        $pairedMedianDeltaPercent = ($pairedMedianRatio - 1.0) * 100.0
         $meanP95Log = ($pairs | Measure-Object P95LogRatio -Average).Average
         $pairedP95Ratio = [Math]::Exp($meanP95Log)
         $pairedP95DeltaPercent = ($pairedP95Ratio - 1.0) * 100.0
@@ -873,6 +1035,23 @@ function Write-Summaries {
             -Seed $armSeed
         $ciLowerPercent = ([Math]::Exp($bootstrap.LowerLogRatio) - 1.0) * 100.0
         $ciUpperPercent = ([Math]::Exp($bootstrap.UpperLogRatio) - 1.0) * 100.0
+        $medianLogRatios = [double[]]@(
+            $pairs | ForEach-Object { [double]$_.MedianLogRatio }
+        )
+        $medianSeedValue = (
+            [uint64]$armSeed + [uint64]2246822507
+        ) % [uint64]4294967296
+        $medianSeed = [uint32]$medianSeedValue
+        $medianBootstrap = Get-PairedLogBootstrapCi `
+            -LogRatios $medianLogRatios `
+            -Resamples $BootstrapResampleCount `
+            -Seed $medianSeed
+        $medianCiLowerPercent = (
+            [Math]::Exp($medianBootstrap.LowerLogRatio) - 1.0
+        ) * 100.0
+        $medianCiUpperPercent = (
+            [Math]::Exp($medianBootstrap.UpperLogRatio) - 1.0
+        ) * 100.0
 
         $baselineAggregate = @($aggregateRows | Where-Object {
             $_.Arm -eq $arm.Name -and $_.RevisionRole -eq 'baseline'
@@ -883,6 +1062,10 @@ function Write-Summaries {
         $aggregateMeanDeltaPercent = (
             $candidateAggregate.AggregateMeanUs / $baselineAggregate.AggregateMeanUs - 1.0
         ) * 100.0
+        $aggregateSampleMedianDeltaPercent = (
+            $candidateAggregate.AggregateSampleMedianUs /
+                $baselineAggregate.AggregateSampleMedianUs - 1.0
+        ) * 100.0
         # The probe publishes one p95 per process, not raw frame intervals. This
         # is therefore the candidate/baseline ratio of the mean process p95s;
         # the explicit name prevents it being mistaken for a pooled-frame p95.
@@ -891,19 +1074,32 @@ function Write-Summaries {
                 $baselineAggregate.AggregateSampleP95Us - 1.0
         ) * 100.0
         $gate = Get-FormalGateVerdict `
+            -GatePolicyVersion $GatePolicyVersion `
             -MeanCiLowerPercent $ciLowerPercent `
             -MeanCiUpperPercent $ciUpperPercent `
+            -MedianCiUpperPercent $medianCiUpperPercent `
             -PairedP95DeltaPercent $pairedP95DeltaPercent `
             -PairedBlocks $pairs.Count `
             -WarmupFrameCount $WarmupFrameCount `
             -MeasureFrameCount $MeasureFrameCount
+        $medianAdvisory = $pairedMedianDeltaPercent -gt 1.0
+        $p95Advisory = $pairedP95DeltaPercent -gt 3.0
+        $advisoryReasons = @(
+            if ($medianAdvisory) { 'median point estimate > +1%' }
+            if ($p95Advisory) { 'paired block-p95 point estimate > +3%' }
+        )
         $pairedSummary.Add([pscustomobject][ordered]@{
             Arm = $arm.Name
+            GatePolicyVersion = $GatePolicyVersion
             PairedBlocks = $pairs.Count
             MeanLogRatio = $meanLog
             LogRatioSampleSd = $logSd
             CandidateGeometricRatio = $ratio
             CandidateDeltaPercent = ($ratio - 1.0) * 100.0
+            MeanMedianLogRatio = $meanMedianLog
+            MedianLogRatioSampleSd = $medianLogSd
+            PairedMedianGeometricRatio = $pairedMedianRatio
+            PairedMedianDeltaPercent = $pairedMedianDeltaPercent
             MeanP95LogRatio = $meanP95Log
             PairedP95GeometricRatio = $pairedP95Ratio
             PairedP95DeltaPercent = $pairedP95DeltaPercent
@@ -913,14 +1109,33 @@ function Write-Summaries {
             Bootstrap95UpperLogRatio = $bootstrap.UpperLogRatio
             Bootstrap95LowerDeltaPercent = $ciLowerPercent
             Bootstrap95UpperDeltaPercent = $ciUpperPercent
+            MedianBootstrapSeed = $medianSeed
+            MedianBootstrap95LowerLogRatio = $medianBootstrap.LowerLogRatio
+            MedianBootstrap95UpperLogRatio = $medianBootstrap.UpperLogRatio
+            MedianBootstrap95LowerDeltaPercent = $medianCiLowerPercent
+            MedianBootstrap95UpperDeltaPercent = $medianCiUpperPercent
             BaselineAggregateMeanUs = $baselineAggregate.AggregateMeanUs
             CandidateAggregateMeanUs = $candidateAggregate.AggregateMeanUs
             AggregateMeanDeltaPercent = $aggregateMeanDeltaPercent
+            BaselineAggregateSampleMedianUs = $baselineAggregate.AggregateSampleMedianUs
+            CandidateAggregateSampleMedianUs = $candidateAggregate.AggregateSampleMedianUs
+            AggregateSampleMedianDeltaPercent = $aggregateSampleMedianDeltaPercent
             BaselineAggregateSampleP95Us = $baselineAggregate.AggregateSampleP95Us
             CandidateAggregateSampleP95Us = $candidateAggregate.AggregateSampleP95Us
             AggregateSampleP95DeltaPercent = $aggregateSampleP95DeltaPercent
-            MeanCiWithinPlusMinus2Percent = $gate.MeanPassed
+            # Preserve the historical artifact column with its genuine
+            # two-sided meaning; v2 verdicts do not use its lower-bound half.
+            MeanCiWithinPlusMinus2Percent = $gate.MeanLowerPassed -and $gate.MeanUpperPassed
+            MeanBootstrap95CiUpperAtOrBelow2Percent = $gate.MeanUpperPassed
+            MeanGateCriterionPassed = $gate.MeanGatePassed
+            MedianBootstrap95CiUpperAtOrBelow2Percent = $gate.MedianUpperPassed
+            MedianGateApplied = $gate.MedianGateApplied
+            MedianGateCriterionPassed = $gate.MedianGatePassed
             PairedP95RegressionBelow5Percent = $gate.P95Passed
+            MedianPointEstimateAbove1PercentWarning = $medianAdvisory
+            PairedP95PointEstimateAbove3PercentWarning = $p95Advisory
+            AdvisoryStatus = if ($advisoryReasons.Count -ne 0) { 'WARNING' } else { 'CLEAR' }
+            AdvisoryReasons = $advisoryReasons -join '; '
             FormalGateEligible = $gate.Eligible
             GateVerdict = $gate.Verdict
         })
@@ -949,19 +1164,50 @@ function Write-Summaries {
     $pairedSummary |
         Select-Object Arm, PairedBlocks,
             @{ Name = 'MeanDelta%'; Expression = { '{0:+0.000;-0.000;0.000}' -f $_.CandidateDeltaPercent } },
-            @{ Name = 'Bootstrap95%'; Expression = {
+            @{ Name = 'Mean95%'; Expression = {
                 '[{0:+0.000;-0.000;0.000}, {1:+0.000;-0.000;0.000}]' -f
                     $_.Bootstrap95LowerDeltaPercent, $_.Bootstrap95UpperDeltaPercent
             } },
-            @{ Name = 'PairedP95Delta%'; Expression = {
+            @{ Name = 'MedianDelta%'; Expression = { '{0:+0.000;-0.000;0.000}' -f $_.PairedMedianDeltaPercent } },
+            @{ Name = 'Median95%'; Expression = {
+                '[{0:+0.000;-0.000;0.000}, {1:+0.000;-0.000;0.000}]' -f
+                    $_.MedianBootstrap95LowerDeltaPercent, $_.MedianBootstrap95UpperDeltaPercent
+            } },
+            @{ Name = 'P95Delta%'; Expression = {
                 '{0:+0.000;-0.000;0.000}' -f $_.PairedP95DeltaPercent
             } },
-            GateVerdict |
+            @{ Name = 'Advisory'; Expression = { $_.AdvisoryStatus } },
+            @{ Name = 'Gate'; Expression = { $_.GateVerdict } } |
         Format-Table -AutoSize |
         Out-String |
         Write-Host
-    Write-Host 'Gate: paired mean-frame-time bootstrap 95% CI must stay in [-2%, +2%], and paired block-p95 regression must be <5%.'
+    if ($GatePolicyVersion -eq 1) {
+        Write-Host 'Gate policy v1 (legacy replay): paired mean-frame-time bootstrap 95% CI must stay in [-2%, +2%], and paired block-p95 regression must be <5%; median is reported but not gated.'
+    } else {
+        Write-Host 'Gate policy v2: paired mean and median bootstrap 95% CI upper bounds must each be <= +2%; lower bounds are informational. Paired block-p95 regression must be <5%.'
+    }
+    Write-Host 'Advisory: median point estimate >+1% or paired block-p95 point estimate >+3% emits WARNING without changing the hard verdict.'
+    $advisories = @($pairedSummary | Where-Object { $_.AdvisoryStatus -eq 'WARNING' })
+    if ($advisories.Count -ne 0) {
+        Write-Host 'WARNING: soft regression threshold crossed:' -ForegroundColor Yellow
+        $advisories |
+            Select-Object Arm, AdvisoryReasons |
+            Format-Table -AutoSize |
+            Out-String |
+            Write-Host
+    }
+    Write-Host 'A hard PASS only clears the no-regression envelope; it is not evidence that an optimization met its benefit target.'
     Write-Host 'Formal PASS/FAIL requires at least eight paired blocks, 10,000 warmup frames, and 200,000 measured frames per process.'
+    if ($Integrity.SurfaceRecorded) {
+        Write-Host (
+            'Observed surface: {0}x{1} across all {2} formal samples.' -f
+                $Integrity.SurfaceWidth,
+                $Integrity.SurfaceHeight,
+                $Integrity.Samples
+        )
+    } else {
+        Write-Host 'Observed surface: unavailable (legacy raw.csv schema; surface consistency was not verifiable).' -ForegroundColor Yellow
+    }
     Write-Host "Raw samples: $script:RawCsvPath"
     Write-Host "Run config:  $script:RunConfigurationPath"
     Write-Host "Counts:      $revisionCountsPath"
@@ -986,7 +1232,8 @@ function Convert-CsvBoolean {
 function Assert-RecordedRunIntegrity {
     param(
         [Parameter(Mandatory)]$Rows,
-        [Parameter(Mandatory)]$Configuration
+        [Parameter(Mandatory)]$Configuration,
+        [switch]$AllowUnfinalizedObservedSurface
     )
 
     $blockCount = [int]$Configuration.Blocks
@@ -1008,11 +1255,42 @@ function Assert-RecordedRunIntegrity {
         throw "Recorded run is incomplete: expected $expectedRowCount raw rows, found $(@($Rows).Count)."
     }
 
+    $surfaceRows = @($Rows | Where-Object {
+        $null -ne $_.PSObject.Properties['SurfaceWidth'] -and
+        $null -ne $_.PSObject.Properties['SurfaceHeight']
+    })
+    $partialSurfaceRows = @($Rows | Where-Object {
+        ($null -ne $_.PSObject.Properties['SurfaceWidth']) -xor
+        ($null -ne $_.PSObject.Properties['SurfaceHeight'])
+    })
+    if ($partialSurfaceRows.Count -ne 0) {
+        throw 'Raw results contain only one of SurfaceWidth/SurfaceHeight.'
+    }
+    if ($surfaceRows.Count -ne 0 -and $surfaceRows.Count -ne @($Rows).Count) {
+        throw 'Raw results mix rows with and without observed surface fields.'
+    }
+    $schemaProperty = $Configuration.PSObject.Properties['RawCsvSchemaVersion']
+    $rawCsvSchemaVersion = if ($null -eq $schemaProperty) {
+        1
+    } else {
+        [int]$schemaProperty.Value
+    }
+    if ($rawCsvSchemaVersion -notin @(1, 2)) {
+        throw "Unsupported recorded RawCsvSchemaVersion '$rawCsvSchemaVersion'."
+    }
+    $surfaceRequired = $rawCsvSchemaVersion -eq 2
+    if ($surfaceRequired -and $surfaceRows.Count -ne @($Rows).Count) {
+        throw 'Raw CSV schema v2 requires SurfaceWidth and SurfaceHeight on every sample.'
+    }
+    $surfaceRecorded = $surfaceRows.Count -eq @($Rows).Count
+
     $seenCells = [Collections.Generic.HashSet[string]]::new(
         [StringComparer]::OrdinalIgnoreCase
     )
     $seenRunIndices = [Collections.Generic.HashSet[int]]::new()
     $adapterIdentity = $null
+    $surfaceWidthIdentity = $null
+    $surfaceHeightIdentity = $null
     foreach ($row in @($Rows)) {
         $runIndex = [int]::Parse([string]$row.RunIndex, $script:InvariantCulture)
         $block = [int]::Parse([string]$row.Block, $script:InvariantCulture)
@@ -1073,6 +1351,32 @@ function Assert-RecordedRunIntegrity {
             throw "Raw result RunIndex $runIndex does not match recorded arm '$($arm.Name)'."
         }
 
+        if ($surfaceRecorded) {
+            $surfaceWidth = [int]::Parse(
+                [string]$row.SurfaceWidth,
+                $script:InvariantCulture
+            )
+            $surfaceHeight = [int]::Parse(
+                [string]$row.SurfaceHeight,
+                $script:InvariantCulture
+            )
+            if ($surfaceWidth -le 0 -or $surfaceHeight -le 0) {
+                throw "Raw result RunIndex $runIndex contains non-positive surface ${surfaceWidth}x${surfaceHeight}."
+            }
+            if ($null -eq $surfaceWidthIdentity) {
+                $surfaceWidthIdentity = $surfaceWidth
+                $surfaceHeightIdentity = $surfaceHeight
+            } elseif (
+                $surfaceWidth -ne $surfaceWidthIdentity -or
+                $surfaceHeight -ne $surfaceHeightIdentity
+            ) {
+                throw (
+                    "Raw results mix surfaces ${surfaceWidthIdentity}x${surfaceHeightIdentity} " +
+                    "and ${surfaceWidth}x${surfaceHeight}."
+                )
+            }
+        }
+
         if ((Convert-BackendName ([string]$row.Backend)) -ne
             (Convert-BackendName ([string]$Configuration.RequestedBackend))
         ) {
@@ -1108,6 +1412,78 @@ function Assert-RecordedRunIntegrity {
             }
         }
     }
+
+    $observedSurfaceProperty = $Configuration.PSObject.Properties['ObservedSurface']
+    if (
+        $surfaceRequired -and
+        -not $AllowUnfinalizedObservedSurface -and
+        ($null -eq $observedSurfaceProperty -or $null -eq $observedSurfaceProperty.Value)
+    ) {
+        throw 'Raw CSV schema v2 requires finalized ObservedSurface in run configuration.'
+    }
+    if (
+        $null -ne $observedSurfaceProperty -and
+        $null -ne $observedSurfaceProperty.Value
+    ) {
+        if (-not $surfaceRecorded) {
+            throw 'Run configuration records an observed surface, but raw.csv has no surface fields.'
+        }
+        $configuredWidth = [int]$observedSurfaceProperty.Value.Width
+        $configuredHeight = [int]$observedSurfaceProperty.Value.Height
+        $formalSamplesProperty = $observedSurfaceProperty.Value.PSObject.Properties['FormalSamples']
+        if ($surfaceRequired -and $null -eq $formalSamplesProperty) {
+            throw 'Raw CSV schema v2 requires ObservedSurface.FormalSamples in run configuration.'
+        }
+        if (
+            $null -ne $formalSamplesProperty -and
+            [int]$formalSamplesProperty.Value -ne @($Rows).Count
+        ) {
+            throw (
+                "Run configuration records $($formalSamplesProperty.Value) formal surface samples, " +
+                "but raw.csv contains $(@($Rows).Count) rows."
+            )
+        }
+        if (
+            $configuredWidth -ne $surfaceWidthIdentity -or
+            $configuredHeight -ne $surfaceHeightIdentity
+        ) {
+            throw (
+                "Run configuration surface ${configuredWidth}x${configuredHeight} does not " +
+                "match raw.csv ${surfaceWidthIdentity}x${surfaceHeightIdentity}."
+            )
+        }
+    }
+
+    return [pscustomobject][ordered]@{
+        SurfaceRecorded = $surfaceRecorded
+        SurfaceWidth = $surfaceWidthIdentity
+        SurfaceHeight = $surfaceHeightIdentity
+        Samples = @($Rows).Count
+    }
+}
+
+function Set-RunConfigurationObservedSurface {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)]$Integrity
+    )
+
+    if (-not $Integrity.SurfaceRecorded) {
+        throw 'Cannot record an observed surface when raw.csv has no surface fields.'
+    }
+    $configuration = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $observed = [pscustomobject][ordered]@{
+        Width = [int]$Integrity.SurfaceWidth
+        Height = [int]$Integrity.SurfaceHeight
+        FormalSamples = [int]$Integrity.Samples
+    }
+    if ($null -eq $configuration.PSObject.Properties['ObservedSurface']) {
+        $configuration | Add-Member -NotePropertyName ObservedSurface -NotePropertyValue $observed
+    } else {
+        $configuration.ObservedSurface = $observed
+    }
+    $configuration | ConvertTo-Json -Depth 6 |
+        Set-Content -LiteralPath $Path -Encoding utf8
 }
 
 function Get-RecordedEnvironmentComparison {
@@ -1143,6 +1519,40 @@ function Get-EligibleGateFailures {
     )
 }
 
+function Get-RecordedGatePolicyVersion {
+    param([Parameter(Mandatory)]$Configuration)
+
+    $property = $Configuration.PSObject.Properties['GatePolicyVersion']
+    $formalGateProperty = $Configuration.PSObject.Properties['FormalGate']
+    $nestedProperty = if (
+        $null -ne $formalGateProperty -and
+        $null -ne $formalGateProperty.Value
+    ) {
+        $formalGateProperty.Value.PSObject.Properties['PolicyVersion']
+    } else {
+        $null
+    }
+    if ($null -eq $property) {
+        # Artifacts produced before policy versioning used the original
+        # two-sided mean gate. AnalyzeOnly must replay that verdict exactly.
+        if ($null -ne $nestedProperty) {
+            throw 'Run configuration has FormalGate.PolicyVersion but no top-level GatePolicyVersion.'
+        }
+        return 1
+    }
+    $version = [int]$property.Value
+    if ($version -notin @(1, 2)) {
+        throw "Unsupported recorded GatePolicyVersion '$version'."
+    }
+    if ($null -ne $nestedProperty -and [int]$nestedProperty.Value -ne $version) {
+        throw (
+            "GatePolicyVersion '$version' does not match " +
+            "FormalGate.PolicyVersion '$($nestedProperty.Value)'."
+        )
+    }
+    return $version
+}
+
 $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 
 if ($AnalyzeOnly -and $PlanOnly) {
@@ -1167,8 +1577,12 @@ if ($AnalyzeOnly) {
 
     $configuration = Get-Content -LiteralPath $RunConfigurationPath -Raw |
         ConvertFrom-Json
+    $recordedGatePolicyVersion = Get-RecordedGatePolicyVersion $configuration
     $rows = @(Import-Csv -LiteralPath $RawCsvPath)
-    Assert-RecordedRunIntegrity -Rows $rows -Configuration $configuration
+    $integrity = Assert-RecordedRunIntegrity -Rows $rows -Configuration $configuration
+    if (-not $integrity.SurfaceRecorded) {
+        Write-Warning 'Legacy raw.csv has no SurfaceWidth/SurfaceHeight; surface consistency cannot be retroactively verified.'
+    }
     $environment = Get-RecordedEnvironmentComparison `
         -Configuration $configuration `
         -ResultsDirectory $ResultsRoot
@@ -1186,6 +1600,7 @@ if ($AnalyzeOnly) {
     $recordedBootstrapSeed = [uint32]$configuration.Bootstrap.BaseSeed
     Write-Host "AnalyzeOnly baseline:  $($configuration.Baseline.Ref) -> $($configuration.Baseline.Oid)"
     Write-Host "AnalyzeOnly candidate: $($configuration.Candidate.Ref) -> $($configuration.Candidate.Oid)"
+    Write-Host "AnalyzeOnly gate policy: v$recordedGatePolicyVersion"
     Write-Host (
         'Recorded workload: warmup={0} measure={1} blocks={2} arms={3}' -f
             $recordedWarmupFrames,
@@ -1195,6 +1610,8 @@ if ($AnalyzeOnly) {
     )
     Write-Summaries `
         -Rows $rows `
+        -Integrity $integrity `
+        -GatePolicyVersion $recordedGatePolicyVersion `
         -ArmConfigurations $recordedArms `
         -BlockCount $recordedBlocks `
         -WarmupFrameCount $recordedWarmupFrames `
@@ -1220,6 +1637,8 @@ $CargoPath = Get-NativeCommandPath 'cargo'
 $SnapshotRoot = Join-Path $RepoRoot 'target/perf-snapshots'
 $BuildRoot = Join-Path $RepoRoot 'target/perf-builds'
 $ReferenceAdapterIdentity = $null
+$ReferenceSurfaceIdentity = $null
+$CurrentGatePolicyVersion = 2
 
 $CanonicalFeatures = @(
     $Features -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
@@ -1268,13 +1687,26 @@ $revisions = @{
     baseline = $baseline
     candidate = $candidate
 }
+$ReuseIdenticalRevisionBinary = $baseline.Oid -ceq $candidate.Oid
 
 Write-Host "Baseline:  $($baseline.Ref) -> $($baseline.Oid)"
 Write-Host "Candidate: $($candidate.Ref) -> $($candidate.Oid)"
+if ($ReuseIdenticalRevisionBinary) {
+    Write-Host 'A/A binary reuse: enabled; both roles will execute the exact same BinaryPath and snapshot.'
+}
 Write-Host "Features:  --no-default-features --features $($CanonicalFeatures -join ',')"
 Write-Host "Backend:   $Backend"
 Write-Host "Workload:  warmup=$WarmupFrames measure=$MeasureFrames blocks=$Blocks arms=$($ArmConfigurations.Name -join ',')"
 Write-Host "Schedule:  $($Blocks * $ArmConfigurations.Count * 4) serial processes; odd blocks ABBA, even blocks BAAB"
+if ($StabilizationWarmupFrames -gt 0) {
+    Write-Host (
+        'Stabilization: {0} discarded processes ({1} warmup frames + 1 sentinel interval each); excluded from raw.csv.' -f
+            ($ArmConfigurations.Count * 2),
+            $StabilizationWarmupFrames
+    )
+} else {
+    Write-Host 'Stabilization: disabled (every formal process still performs its configured warmup).'
+}
 
 if ($PlanOnly) {
     Write-Host 'PlanOnly: refs, probe availability, parameters, schedule, result parser, and deterministic bootstrap helpers validated; no snapshots, builds, or GPU processes were started.'
@@ -1296,9 +1728,12 @@ $RawCsvPath = Join-Path $ResultsRoot 'raw.csv'
 New-Item -ItemType Directory -Path $SnapshotRoot, $BuildRoot, $LogRoot -Force | Out-Null
 $hostEnvironmentStart = Get-HostEnvironmentSnapshot
 [ordered]@{
+    RawCsvSchemaVersion = 2
+    GatePolicyVersion = $CurrentGatePolicyVersion
     CreatedUtc = [DateTimeOffset]::UtcNow.ToString('O', $InvariantCulture)
     Baseline = [ordered]@{ Ref = $baseline.Ref; Oid = $baseline.Oid }
     Candidate = [ordered]@{ Ref = $candidate.Ref; Oid = $candidate.Oid }
+    IdenticalRevisionBinaryReuse = $ReuseIdenticalRevisionBinary
     WarmupFrames = $WarmupFrames
     MeasureFrames = $MeasureFrames
     Blocks = $Blocks
@@ -1320,31 +1755,100 @@ $hostEnvironmentStart = Get-HostEnvironmentSnapshot
     RequestedBackend = $Backend
     ExpectedAdapterSubstring = $ExpectedAdapter
     LogicalWindowSize = '1280x720 (fixed probe/App default)'
+    RequestedLogicalWindowSize = '1280x720 (fixed probe/App logical size before platform DPI scaling)'
+    ObservedSurface = $null
     HostEnvironmentAtStart = $hostEnvironmentStart
     ProcessTimeoutSeconds = $ProcessTimeoutSeconds
+    Stabilization = [ordered]@{
+        Enabled = $StabilizationWarmupFrames -gt 0
+        WarmupFramesPerProcess = $StabilizationWarmupFrames
+        SentinelMeasuredFramesPerProcess = if ($StabilizationWarmupFrames -gt 0) { 1 } else { 0 }
+        RunsPerRevisionPerArm = if ($StabilizationWarmupFrames -gt 0) { 1 } else { 0 }
+        IncludedInRawCsv = $false
+        Order = 'one AB or BA pair per arm, alternating by arm ordinal'
+    }
     Bootstrap = [ordered]@{
-        Unit = 'paired ABBA/BAAB block log-ratio'
+        Unit = 'paired ABBA/BAAB block mean and process-median log-ratios'
         Method = 'percentile'
         Resamples = $BootstrapResamples
         BaseSeed = $BootstrapSeed
         Generator = 'LCG(1664525,1013904223,2^32)'
         IndexMapping = 'multiply-high(state, block_count)'
+        MedianSeedOffset = 2246822507
     }
     FormalGate = [ordered]@{
+        PolicyVersion = $CurrentGatePolicyVersion
         MinimumPairedBlocks = 8
         MinimumWarmupFramesPerProcess = 10000
         MinimumMeasuredFramesPerProcess = 200000
+        # Retained historical keys describe the genuine v1 two-sided mean
+        # interval and remain useful as informational columns under v2.
         MeanBootstrap95CiLowerPercent = -2.0
         MeanBootstrap95CiUpperPercent = 2.0
+        MeanBootstrap95CiRegressionUpperAtOrBelowPercent = 2.0
+        MeanBootstrap95CiLowerBoundRole = 'informational-only'
+        MedianBootstrap95CiRegressionUpperAtOrBelowPercent = 2.0
+        MedianBootstrap95CiLowerBoundRole = 'informational-only'
         PairedBlockP95RegressionStrictlyBelowPercent = 5.0
+    }
+    Advisory = [ordered]@{
+        MedianPointEstimateRegressionAbovePercent = 1.0
+        PairedBlockP95PointEstimateRegressionAbovePercent = 3.0
+        AffectsHardVerdict = $false
+        HardPassEstablishesOptimizationBenefit = $false
     }
 } | ConvertTo-Json -Depth 6 |
     Set-Content -LiteralPath $runConfigurationPath -Encoding utf8
 
 New-SourceSnapshot $baseline
-New-SourceSnapshot $candidate
 Build-Revision $baseline
-Build-Revision $candidate
+if ($ReuseIdenticalRevisionBinary) {
+    $candidate.SnapshotPath = $baseline.SnapshotPath
+    $candidate.TargetPath = $baseline.TargetPath
+    $candidate.BinaryPath = $baseline.BinaryPath
+    Write-Host "Reusing the exact baseline binary for candidate A/A: $($baseline.BinaryPath)"
+} else {
+    New-SourceSnapshot $candidate
+    Build-Revision $candidate
+}
+
+if ($StabilizationWarmupFrames -gt 0) {
+    Write-Host ''
+    Write-Host 'Starting discarded process-level stabilization; these runs are logged separately and never enter raw.csv.'
+    $stabilizationIndex = 0
+    for ($armOrdinal = 0; $armOrdinal -lt $ArmConfigurations.Count; $armOrdinal++) {
+        $arm = $ArmConfigurations[$armOrdinal]
+        $stabilizationOrder = if (($armOrdinal % 2) -eq 0) {
+            @('baseline', 'candidate')
+        } else {
+            @('candidate', 'baseline')
+        }
+        foreach ($role in $stabilizationOrder) {
+            $stabilizationIndex++
+            $revision = $revisions[$role]
+            Write-Host (
+                '[stabilization {0}/{1}] arm={2} revision={3} ({4})' -f
+                    $stabilizationIndex,
+                    ($ArmConfigurations.Count * 2),
+                    $arm.Name,
+                    $role,
+                    $revision.ShortOid
+            )
+            $null = Invoke-ProbeProcess `
+                -Revision $revision `
+                -Arm $arm `
+                -Phase stabilization `
+                -ProbeWarmupFrames $StabilizationWarmupFrames `
+                -ProbeMeasureFrames 1 `
+                -RunIndex $stabilizationIndex `
+                -Block 0 `
+                -Pattern STABILIZATION `
+                -Position 0
+        }
+    }
+    Write-Host 'Discarded stabilization completed; starting the formal ABBA/BAAB schedule.'
+    Write-Host ''
+}
 
 $rows = [Collections.Generic.List[object]]::new()
 $runIndex = 0
@@ -1370,6 +1874,9 @@ for ($block = 1; $block -le $Blocks; $block++) {
             $row = Invoke-ProbeProcess `
                 -Revision $revision `
                 -Arm $arm `
+                -Phase formal `
+                -ProbeWarmupFrames $WarmupFrames `
+                -ProbeMeasureFrames $MeasureFrames `
                 -RunIndex $runIndex `
                 -Block $block `
                 -Pattern $pattern `
@@ -1386,9 +1893,20 @@ for ($block = 1; $block -le $Blocks; $block++) {
 
 $recordedConfiguration = Get-Content -LiteralPath $RunConfigurationPath -Raw |
     ConvertFrom-Json
-Assert-RecordedRunIntegrity -Rows $rows -Configuration $recordedConfiguration
+$integrity = Assert-RecordedRunIntegrity `
+    -Rows $rows `
+    -Configuration $recordedConfiguration `
+    -AllowUnfinalizedObservedSurface
+Set-RunConfigurationObservedSurface `
+    -Path $RunConfigurationPath `
+    -Integrity $integrity
+$recordedConfiguration = Get-Content -LiteralPath $RunConfigurationPath -Raw |
+    ConvertFrom-Json
+$integrity = Assert-RecordedRunIntegrity -Rows $rows -Configuration $recordedConfiguration
 Write-Summaries `
     -Rows $rows `
+    -Integrity $integrity `
+    -GatePolicyVersion $CurrentGatePolicyVersion `
     -ArmConfigurations $ArmConfigurations `
     -BlockCount $Blocks `
     -WarmupFrameCount $WarmupFrames `
