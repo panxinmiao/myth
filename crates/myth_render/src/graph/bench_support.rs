@@ -3468,6 +3468,24 @@ mod tests {
     }
 
     #[test]
+    fn gpu_driven_matrix_uses_the_real_indirect_loop_cost() {
+        let mut spec = GpuDrivenMatrixBenchSpec::main_only(32, 1);
+        spec.render_path = RenderPath::HighFidelity;
+
+        let mut auto = GpuDrivenMatrixBenchHarness::new(spec, GpuDrivenMatrixMode::Auto);
+        let auto_token = auto.stabilize();
+        assert_eq!(auto_token.backend, GpuDrivenMatrixBackend::CpuDirect);
+        assert_eq!(auto_token.cpu_main_source_count, spec.item_count);
+        assert_eq!(auto_token.gpu_main_source_count, 0);
+
+        let mut required = GpuDrivenMatrixBenchHarness::new(spec, GpuDrivenMatrixMode::Required);
+        let required_token = required.run_iteration();
+        assert_eq!(required_token.backend, GpuDrivenMatrixBackend::GpuDriven);
+        assert_eq!(required_token.gpu_main_source_count, spec.item_count);
+        assert_eq!(required_token.gpu_batch_count, 1);
+    }
+
+    #[test]
     fn gpu_driven_matrix_auto_promotes_shared_large_workload() {
         let spec = GpuDrivenMatrixBenchSpec {
             item_count: 10_000,
