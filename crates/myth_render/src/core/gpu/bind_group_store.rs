@@ -241,6 +241,17 @@ struct CachedObjectBindGroup {
     last_used_frame: u64,
 }
 
+/// Non-owning direct shortcut for the canonical rigid Object Group 2 recipe.
+///
+/// The exact key remains here so pruning can synchronize liveness with the
+/// collision-safe owning cache. Warm draws use only `bind_group_id` and
+/// `last_used_frame`; they do not clone or re-hash the full recipe.
+struct CachedRigidObjectBindGroup {
+    full_key: ObjectBindGroupKey,
+    bind_group_id: u64,
+    last_used_frame: u64,
+}
+
 /// Narrow, immutable post-compile capability for resolving global binding
 /// state from a lightweight [`GlobalStateKey`].
 #[derive(Clone, Copy)]
@@ -286,8 +297,9 @@ pub(crate) struct BindGroupStore {
     binding_interface_cache: FxHashMap<BindingInterfaceKey, BindingInterfaceId>,
     object_bind_group_cache: FxHashMap<ObjectBindGroupKey, CachedObjectBindGroup>,
     /// Non-owning shortcut into `object_bind_group_cache`. Values keep the
-    /// full collision-safe key but no WGPU owner.
-    rigid_object_bind_group_l0: FxHashMap<RigidObjectBindGroupL0Key, ObjectBindGroupKey>,
+    /// full collision-safe key for low-frequency liveness synchronization,
+    /// but warm hits resolve the stable bind-group ID directly.
+    rigid_object_bind_group_l0: FxHashMap<RigidObjectBindGroupL0Key, CachedRigidObjectBindGroup>,
     #[cfg(test)]
     rigid_object_bind_group_l0_hits: usize,
     bind_group_id_lookup: FxHashMap<u64, BindGroupContext>,
@@ -332,6 +344,18 @@ impl BindGroupStore {
     pub(super) fn prune(&mut self, cutoff: u64) {
         self.global_states
             .retain(|_, v| v.last_used_frame >= cutoff);
+
+        // Rigid warm hits deliberately avoid the full-key cache. Fold their
+        // liveness back into the owning entries only at the low-frequency
+        // prune boundary, before deciding which WGPU owners may be evicted.
+        for shortcut in self.rigid_object_bind_group_l0.values() {
+            if let Some(entry) = self.object_bind_group_cache.get_mut(&shortcut.full_key) {
+                if entry.context.bind_group_id == shortcut.bind_group_id {
+                    entry.last_used_frame = entry.last_used_frame.max(shortcut.last_used_frame);
+                }
+            }
+        }
+
         let mut stale_object_ids = Vec::new();
         self.object_bind_group_cache.retain(|_, entry| {
             let retain = entry.last_used_frame >= cutoff;
@@ -343,8 +367,11 @@ impl BindGroupStore {
         for bind_group_id in stale_object_ids {
             self.bind_group_id_lookup.remove(&bind_group_id);
         }
-        self.rigid_object_bind_group_l0
-            .retain(|_, key| self.object_bind_group_cache.contains_key(key));
+        self.rigid_object_bind_group_l0.retain(|_, shortcut| {
+            self.object_bind_group_cache
+                .get(&shortcut.full_key)
+                .is_some_and(|entry| entry.context.bind_group_id == shortcut.bind_group_id)
+        });
     }
 
     pub(super) fn remove_scene_global_states(&mut self, scene_id: u32) -> usize {
@@ -362,7 +389,10 @@ impl BindGroupStore {
     }
 
     /// Touch a rigid object entry through its model-buffer physical generation.
-    /// A stale non-owning L0 entry is removed and treated as a miss.
+    ///
+    /// The direct ID is valid while its exact owning cache entry exists. Every
+    /// operation that can remove that owner either clears this table together
+    /// with it or reconciles both tables in [`Self::prune`].
     #[inline]
     #[must_use]
     pub(super) fn touch_cached_rigid_object_bind_group(
@@ -370,17 +400,14 @@ impl BindGroupStore {
         key: RigidObjectBindGroupL0Key,
         frame_index: u64,
     ) -> Option<u64> {
-        let full_key = self.rigid_object_bind_group_l0.get(&key)?.clone();
-        if let Some(entry) = self.object_bind_group_cache.get_mut(&full_key) {
-            entry.last_used_frame = frame_index;
-            #[cfg(test)]
-            {
-                self.rigid_object_bind_group_l0_hits += 1;
-            }
-            return Some(entry.context.bind_group_id);
+        let shortcut = self.rigid_object_bind_group_l0.get_mut(&key)?;
+        shortcut.last_used_frame = frame_index;
+        let bind_group_id = shortcut.bind_group_id;
+        #[cfg(test)]
+        {
+            self.rigid_object_bind_group_l0_hits += 1;
         }
-        self.rigid_object_bind_group_l0.remove(&key);
-        None
+        Some(bind_group_id)
     }
 
     #[inline]
@@ -388,9 +415,32 @@ impl BindGroupStore {
         &mut self,
         key: RigidObjectBindGroupL0Key,
         full_key: ObjectBindGroupKey,
+        bind_group_id: u64,
+        frame_index: u64,
     ) {
-        debug_assert!(self.object_bind_group_cache.contains_key(&full_key));
-        self.rigid_object_bind_group_l0.insert(key, full_key);
+        assert!(
+            self.object_bind_group_cache
+                .get(&full_key)
+                .is_some_and(|entry| entry.context.bind_group_id == bind_group_id),
+            "a rigid shortcut must reference its exact owning cache entry"
+        );
+        match self.rigid_object_bind_group_l0.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let shortcut = entry.get_mut();
+                assert!(
+                    shortcut.full_key == full_key && shortcut.bind_group_id == bind_group_id,
+                    "one rigid model-buffer generation cannot identify different object bind groups"
+                );
+                shortcut.last_used_frame = shortcut.last_used_frame.max(frame_index);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(CachedRigidObjectBindGroup {
+                    full_key,
+                    bind_group_id,
+                    last_used_frame: frame_index,
+                });
+            }
+        }
     }
 
     /// Touch an object cache entry without cloning any WGPU/Arc owner.
@@ -414,14 +464,30 @@ impl BindGroupStore {
         context: BindGroupContext,
         frame_index: u64,
     ) {
-        self.object_bind_group_cache.insert(
-            key,
-            CachedObjectBindGroup {
-                context: context.clone(),
-                last_used_frame: frame_index,
-            },
+        assert_eq!(
+            context.bind_group_id, bind_group_id,
+            "the cached context must own the supplied bind-group ID"
         );
-        self.bind_group_id_lookup.insert(bind_group_id, context);
+        let object_entry = self.object_bind_group_cache.entry(key);
+        let id_entry = self.bind_group_id_lookup.entry(bind_group_id);
+        match (object_entry, id_entry) {
+            (
+                std::collections::hash_map::Entry::Vacant(object_entry),
+                std::collections::hash_map::Entry::Vacant(id_entry),
+            ) => {
+                object_entry.insert(CachedObjectBindGroup {
+                    context: context.clone(),
+                    last_used_frame: frame_index,
+                });
+                id_entry.insert(context);
+            }
+            (std::collections::hash_map::Entry::Occupied(_), _) => {
+                panic!("an exact object bind-group cache entry cannot be replaced")
+            }
+            (_, std::collections::hash_map::Entry::Occupied(_)) => {
+                panic!("a generated bind-group ID cannot replace another cached context")
+            }
+        }
     }
 
     #[inline]

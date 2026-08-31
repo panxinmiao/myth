@@ -322,8 +322,12 @@ impl ResourceManager {
             .touch_cached_object_bind_group(&cache_key, self.frame_index)
         {
             if let Some(rigid_l0_key) = rigid_l0_key {
-                self.bind_groups
-                    .cache_rigid_object_bind_group_l0(rigid_l0_key, cache_key);
+                self.bind_groups.cache_rigid_object_bind_group_l0(
+                    rigid_l0_key,
+                    cache_key,
+                    bind_group_id,
+                    self.frame_index,
+                );
             }
             return bind_group_id;
         }
@@ -358,8 +362,12 @@ impl ResourceManager {
             self.frame_index,
         );
         if let (Some(rigid_l0_key), Some(full_key)) = (rigid_l0_key, rigid_full_key) {
-            self.bind_groups
-                .cache_rigid_object_bind_group_l0(rigid_l0_key, full_key);
+            self.bind_groups.cache_rigid_object_bind_group_l0(
+                rigid_l0_key,
+                full_key,
+                bind_group_id,
+                self.frame_index,
+            );
         }
         bind_group_id
     }

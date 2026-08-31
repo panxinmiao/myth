@@ -6945,6 +6945,18 @@ mod tests {
             "an identical static model stream must not enqueue a redundant queue write"
         );
 
+        // The owning exact-key entry is intentionally not touched on every
+        // rigid L0 hit. Pruning must first fold the shortcut's liveness back
+        // into that owner rather than evicting a still-live bind group.
+        let state = renderer.context.as_mut().expect("renderer state missing");
+        state.resource_manager.prune(0);
+        assert_eq!(
+            state.resource_manager.cached_object_bind_group_ids(),
+            bind_groups_before,
+            "an L0-only warm hit must keep its exact owner alive across pruning"
+        );
+        assert_eq!(state.resource_manager.rigid_object_bind_group_l0_len(), 1);
+
         let morph_node = spawn_test_morph_box(&mut scene, &assets);
         scene.edit_node(morph_node).set_position(-1.5, 0.0, 0.0);
         let morph_buffer_id = scene
