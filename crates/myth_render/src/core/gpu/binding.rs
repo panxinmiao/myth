@@ -214,22 +214,30 @@ impl ResourceManager {
         let has_morph_targets = geometry.has_morph_targets();
         let is_rigid = skeleton.is_none() && !has_morph_targets;
         let rigid_l0_key = if is_rigid {
-            let model_gpu_handle = self
-                .model_allocator
-                .gpu_handle()
-                .expect("frozen model buffer has no GPU handle");
+            if let Some(bind_group_id) = self
+                .bind_groups
+                .touch_cached_rigid_object_bind_group(self.frame_index)
+            {
+                #[cfg(debug_assertions)]
+                {
+                    let model_cpu_id = self.model_allocator.buffer_handle().id();
+                    let model_physical_id = self
+                        .get_gpu_buffer_by_cpu_id(model_cpu_id)
+                        .expect("frozen model buffer is not resident")
+                        .id;
+                    self.bind_groups.debug_assert_rigid_l0_exact_owner(
+                        RigidObjectBindGroupL0Key::new(model_physical_id),
+                        bind_group_id,
+                    );
+                }
+                return bind_group_id;
+            }
+            let model_cpu_id = self.model_allocator.buffer_handle().id();
             let model_physical_id = self
-                .resources
-                .buffer(model_gpu_handle)
+                .get_gpu_buffer_by_cpu_id(model_cpu_id)
                 .expect("frozen model buffer is not resident")
                 .id;
             let key = RigidObjectBindGroupL0Key::new(model_physical_id);
-            if let Some(bind_group_id) = self
-                .bind_groups
-                .touch_cached_rigid_object_bind_group(key, self.frame_index)
-            {
-                return bind_group_id;
-            }
             Some(key)
         } else {
             None

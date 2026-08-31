@@ -6944,6 +6944,15 @@ mod tests {
             uploads_before,
             "an identical static model stream must not enqueue a redundant queue write"
         );
+        let warm_model_buffer = state
+            .resource_manager
+            .get_gpu_buffer_by_cpu_id(state.resource_manager.model_buffer_id())
+            .expect("warm model buffer missing");
+        assert_eq!(
+            warm_model_buffer.last_used_frame,
+            state.resource_manager.frame_index(),
+            "a no-upload flush must still keep the model buffer live for resources-first pruning"
+        );
 
         // The owning exact-key entry is intentionally not touched on every
         // rigid L0 hit. Pruning must first fold the shortcut's liveness back
@@ -7160,6 +7169,47 @@ mod tests {
             .get_gpu_buffer_by_cpu_id(logical_id)
             .expect("model buffer must be recreated before the next prepare");
         assert_ne!(recreated.id, resized_physical_id);
+        let recreated_physical_id = recreated.id;
+        assert_eq!(state.resource_manager.rigid_object_bind_group_l0_len(), 0);
+        for stale_bind_group_id in old_object_bind_group_ids
+            .iter()
+            .copied()
+            .chain(std::iter::once(resized_bind_group_id))
+        {
+            assert!(
+                state
+                    .resource_manager
+                    .get_cached_bind_group(stale_bind_group_id)
+                    .is_none(),
+                "recreating the model buffer must not revive a stale object BindGroup"
+            );
+        }
+
+        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 2);
+        let state = renderer.context.as_ref().expect("renderer state missing");
+        assert_eq!(state.resource_manager.rigid_object_bind_group_l0_len(), 1);
+        assert!(
+            state
+                .resource_manager
+                .rigid_object_bind_group_l0_contains_model(recreated_physical_id),
+            "the first post-recreation draw must publish only the new physical generation"
+        );
+        assert!(
+            !state
+                .resource_manager
+                .rigid_object_bind_group_l0_contains_model(old_model_physical_id)
+                && !state
+                    .resource_manager
+                    .rigid_object_bind_group_l0_contains_model(resized_physical_id),
+            "old model-buffer generations must never reappear in the rigid shortcut"
+        );
+        let post_recreation_bind_group_ids = state.resource_manager.cached_object_bind_group_ids();
+        assert!(
+            post_recreation_bind_group_ids.iter().all(|id| {
+                !old_object_bind_group_ids.contains(id) && *id != resized_bind_group_id
+            }),
+            "post-recreation draws must create a fresh exact BindGroup owner"
+        );
     }
 
     #[test]

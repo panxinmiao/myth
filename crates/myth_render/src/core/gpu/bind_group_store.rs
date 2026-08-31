@@ -400,22 +400,18 @@ impl BindGroupStore {
         self.bind_group_id_lookup.clear();
     }
 
-    /// Touch a rigid object entry through its model-buffer physical generation.
+    /// Touch the current rigid object entry without rediscovering its physical
+    /// model-buffer generation on every draw.
     ///
-    /// The direct ID is valid while its exact owning cache entry exists. Every
-    /// operation that can remove that owner either clears this table together
-    /// with it or reconciles both tables in [`Self::prune`].
+    /// One `ResourceManager` owns one model allocator. Every operation that can
+    /// change that allocator's physical generation clears this shortcut along
+    /// with the exact owner and ID lookup; pruning likewise reconciles all
+    /// three stores. If model buffers become ring-buffered or externally
+    /// mutable, this single-slot invariant must be revisited.
     #[inline]
     #[must_use]
-    pub(super) fn touch_cached_rigid_object_bind_group(
-        &mut self,
-        key: RigidObjectBindGroupL0Key,
-        frame_index: u64,
-    ) -> Option<u64> {
+    pub(super) fn touch_cached_rigid_object_bind_group(&mut self, frame_index: u64) -> Option<u64> {
         let shortcut = self.rigid_object_bind_group_l0.as_mut()?;
-        if shortcut.key != key {
-            return None;
-        }
         shortcut.last_used_frame = frame_index;
         let bind_group_id = shortcut.bind_group_id;
         #[cfg(test)]
@@ -423,6 +419,36 @@ impl BindGroupStore {
             self.rigid_object_bind_group_l0_hits += 1;
         }
         Some(bind_group_id)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_assert_rigid_l0_exact_owner(
+        &self,
+        expected_key: RigidObjectBindGroupL0Key,
+        expected_bind_group_id: u64,
+    ) {
+        let Some(shortcut) = self.rigid_object_bind_group_l0.as_ref() else {
+            panic!("a touched rigid L0 entry must still exist");
+        };
+        debug_assert!(
+            shortcut.key == expected_key
+                && shortcut.bind_group_id == expected_bind_group_id
+                && shortcut.full_key.buffers.len() == 1
+                && shortcut.full_key.buffers[0].physical_id == shortcut.key.model_physical_id,
+            "rigid L0 must describe the current model-only physical recipe and ID"
+        );
+        debug_assert!(
+            self.object_bind_group_cache
+                .get(shortcut.full_key.as_ref())
+                .is_some_and(|entry| entry.context.bind_group_id == shortcut.bind_group_id),
+            "rigid L0 lost its exact owning cache entry"
+        );
+        debug_assert!(
+            self.bind_group_id_lookup
+                .get(&shortcut.bind_group_id)
+                .is_some_and(|context| context.bind_group_id == expected_bind_group_id),
+            "rigid L0 lost its bind-group ID lookup"
+        );
     }
 
     #[inline]

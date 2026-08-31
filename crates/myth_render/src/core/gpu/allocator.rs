@@ -95,15 +95,6 @@ impl ModelBufferAllocator {
         &self.logical_ref
     }
 
-    /// Return the generation-checked arena handle established by the latest
-    /// flush. Object preparation runs only after that flush freezes the model
-    /// stream, so it can resolve the physical buffer without re-hashing the
-    /// stable CPU-side ID.
-    #[inline]
-    pub(crate) fn gpu_handle(&self) -> Option<GpuBufferHandle> {
-        GpuBufferHandle::from_bits(self.cached_gpu_handle.load(Ordering::Acquire))
-    }
-
     pub fn uniform_stride() -> NonZero<u64> {
         std::mem::size_of::<DynamicModelUniforms>()
             .try_into()
