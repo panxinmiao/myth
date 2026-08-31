@@ -214,9 +214,13 @@ impl ResourceManager {
         let has_morph_targets = geometry.has_morph_targets();
         let is_rigid = skeleton.is_none() && !has_morph_targets;
         let rigid_l0_key = if is_rigid {
-            let model_cpu_id = self.model_allocator.buffer_handle().id();
+            let model_gpu_handle = self
+                .model_allocator
+                .gpu_handle()
+                .expect("frozen model buffer has no GPU handle");
             let model_physical_id = self
-                .get_gpu_buffer_by_cpu_id(model_cpu_id)
+                .resources
+                .buffer(model_gpu_handle)
                 .expect("frozen model buffer is not resident")
                 .id;
             let key = RigidObjectBindGroupL0Key::new(model_physical_id);

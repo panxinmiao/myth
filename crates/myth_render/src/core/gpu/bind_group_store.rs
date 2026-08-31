@@ -245,9 +245,12 @@ struct CachedObjectBindGroup {
 ///
 /// The exact key remains here so pruning can synchronize liveness with the
 /// collision-safe owning cache. Warm draws use only `bind_group_id` and
-/// `last_used_frame`; they do not clone or re-hash the full recipe.
+/// `last_used_frame`; they do not clone, dereference, or re-hash the boxed
+/// full recipe. Keeping that cold key indirect also prevents the single-slot
+/// shortcut from inflating [`BindGroupStore`].
 struct CachedRigidObjectBindGroup {
-    full_key: ObjectBindGroupKey,
+    key: RigidObjectBindGroupL0Key,
+    full_key: Box<ObjectBindGroupKey>,
     bind_group_id: u64,
     last_used_frame: u64,
 }
@@ -299,7 +302,7 @@ pub(crate) struct BindGroupStore {
     /// Non-owning shortcut into `object_bind_group_cache`. Values keep the
     /// full collision-safe key for low-frequency liveness synchronization,
     /// but warm hits resolve the stable bind-group ID directly.
-    rigid_object_bind_group_l0: FxHashMap<RigidObjectBindGroupL0Key, CachedRigidObjectBindGroup>,
+    rigid_object_bind_group_l0: Option<CachedRigidObjectBindGroup>,
     #[cfg(test)]
     rigid_object_bind_group_l0_hits: usize,
     bind_group_id_lookup: FxHashMap<u64, BindGroupContext>,
@@ -348,8 +351,11 @@ impl BindGroupStore {
         // Rigid warm hits deliberately avoid the full-key cache. Fold their
         // liveness back into the owning entries only at the low-frequency
         // prune boundary, before deciding which WGPU owners may be evicted.
-        for shortcut in self.rigid_object_bind_group_l0.values() {
-            if let Some(entry) = self.object_bind_group_cache.get_mut(&shortcut.full_key) {
+        if let Some(shortcut) = &self.rigid_object_bind_group_l0 {
+            if let Some(entry) = self
+                .object_bind_group_cache
+                .get_mut(shortcut.full_key.as_ref())
+            {
                 if entry.context.bind_group_id == shortcut.bind_group_id {
                     entry.last_used_frame = entry.last_used_frame.max(shortcut.last_used_frame);
                 }
@@ -367,11 +373,17 @@ impl BindGroupStore {
         for bind_group_id in stale_object_ids {
             self.bind_group_id_lookup.remove(&bind_group_id);
         }
-        self.rigid_object_bind_group_l0.retain(|_, shortcut| {
-            self.object_bind_group_cache
-                .get(&shortcut.full_key)
-                .is_some_and(|entry| entry.context.bind_group_id == shortcut.bind_group_id)
-        });
+        let retain_rigid_shortcut =
+            self.rigid_object_bind_group_l0
+                .as_ref()
+                .is_some_and(|shortcut| {
+                    self.object_bind_group_cache
+                        .get(shortcut.full_key.as_ref())
+                        .is_some_and(|entry| entry.context.bind_group_id == shortcut.bind_group_id)
+                });
+        if !retain_rigid_shortcut {
+            self.rigid_object_bind_group_l0 = None;
+        }
     }
 
     pub(super) fn remove_scene_global_states(&mut self, scene_id: u32) -> usize {
@@ -384,7 +396,7 @@ impl BindGroupStore {
     #[inline]
     pub(super) fn clear_object_bind_group_caches(&mut self) {
         self.object_bind_group_cache.clear();
-        self.rigid_object_bind_group_l0.clear();
+        self.rigid_object_bind_group_l0 = None;
         self.bind_group_id_lookup.clear();
     }
 
@@ -400,7 +412,10 @@ impl BindGroupStore {
         key: RigidObjectBindGroupL0Key,
         frame_index: u64,
     ) -> Option<u64> {
-        let shortcut = self.rigid_object_bind_group_l0.get_mut(&key)?;
+        let shortcut = self.rigid_object_bind_group_l0.as_mut()?;
+        if shortcut.key != key {
+            return None;
+        }
         shortcut.last_used_frame = frame_index;
         let bind_group_id = shortcut.bind_group_id;
         #[cfg(test)]
@@ -424,18 +439,20 @@ impl BindGroupStore {
                 .is_some_and(|entry| entry.context.bind_group_id == bind_group_id),
             "a rigid shortcut must reference its exact owning cache entry"
         );
-        match self.rigid_object_bind_group_l0.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let shortcut = entry.get_mut();
+        match &mut self.rigid_object_bind_group_l0 {
+            Some(shortcut) => {
                 assert!(
-                    shortcut.full_key == full_key && shortcut.bind_group_id == bind_group_id,
+                    shortcut.key == key
+                        && shortcut.full_key.as_ref() == &full_key
+                        && shortcut.bind_group_id == bind_group_id,
                     "one rigid model-buffer generation cannot identify different object bind groups"
                 );
                 shortcut.last_used_frame = shortcut.last_used_frame.max(frame_index);
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(CachedRigidObjectBindGroup {
-                    full_key,
+            None => {
+                self.rigid_object_bind_group_l0 = Some(CachedRigidObjectBindGroup {
+                    key,
+                    full_key: Box::new(full_key),
                     bind_group_id,
                     last_used_frame: frame_index,
                 });
@@ -503,7 +520,7 @@ impl BindGroupStore {
 
     #[cfg(test)]
     pub(super) fn rigid_object_bind_group_l0_len(&self) -> usize {
-        self.rigid_object_bind_group_l0.len()
+        usize::from(self.rigid_object_bind_group_l0.is_some())
     }
 
     #[cfg(test)]
@@ -514,8 +531,8 @@ impl BindGroupStore {
     #[cfg(test)]
     pub(super) fn rigid_object_bind_group_l0_contains_model(&self, physical_id: u64) -> bool {
         self.rigid_object_bind_group_l0
-            .keys()
-            .any(|key| key.model_physical_id == physical_id)
+            .as_ref()
+            .is_some_and(|shortcut| shortcut.key.model_physical_id == physical_id)
     }
 
     pub(super) fn get_or_create_layout(
@@ -607,6 +624,22 @@ mod tests {
 
         assert_eq!(key.render_state_id(), 0x89ab_cdef);
         assert_eq!(key.scene_id(), 0x0123_4567);
+    }
+
+    #[test]
+    fn rigid_l0_single_slot_fits_within_the_replaced_map_header() {
+        let shortcut_size = std::mem::size_of::<Option<super::CachedRigidObjectBindGroup>>();
+        let map_header_size = std::mem::size_of::<
+            rustc_hash::FxHashMap<
+                super::RigidObjectBindGroupL0Key,
+                super::CachedRigidObjectBindGroup,
+            >,
+        >();
+
+        assert!(
+            shortcut_size <= map_header_size,
+            "single-slot rigid L0 grew BindGroupStore: {shortcut_size} > {map_header_size} bytes"
+        );
     }
 
     #[test]
