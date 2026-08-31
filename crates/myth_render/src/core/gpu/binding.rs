@@ -231,6 +231,34 @@ impl ResourceManager {
             None
         };
 
+        self.prepare_object_bindings_id_slow(
+            mesh,
+            skeleton,
+            geometry,
+            has_morph_targets,
+            rigid_l0_key,
+        )
+    }
+
+    /// Materialize the general Object Group 2 recipe after the rigid L0 fast
+    /// path has missed or proved inapplicable.
+    ///
+    /// Keep this out of line: `ResourceBuilder` and its downstream temporary
+    /// recipes require a large stack frame, while a warm rigid draw needs only
+    /// the allocation-free L0 lookup above. This helper is deliberately not
+    /// marked `cold`, because skinned and morphing draws legitimately execute
+    /// it every frame.
+    #[inline(never)]
+    fn prepare_object_bindings_id_slow(
+        &mut self,
+        mesh: &Mesh,
+        skeleton: Option<&Skeleton>,
+        geometry: &Geometry,
+        has_morph_targets: bool,
+        rigid_l0_key: Option<RigidObjectBindGroupL0Key>,
+    ) -> u64 {
+        let is_rigid = rigid_l0_key.is_some();
+
         // Build the exact binding recipe once. Resource preparation and cache
         // fingerprinting must use this same recipe so a future binding cannot
         // be created while silently missing from the cache key.
