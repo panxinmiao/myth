@@ -30,7 +30,7 @@
 //! }
 //! ```
 
-use glam::Vec3;
+use glam::{Mat3, Quat, Vec3};
 use myth_core::Transform;
 use myth_resources::BoundingBox;
 use myth_resources::input::{Input, MouseButton};
@@ -136,6 +136,8 @@ pub struct OrbitControls {
 
     // Internal state
     target: Vec3,
+    orbit_up: Vec3,
+    orbit_to_world: Quat,
     spherical: Spherical,
     spherical_delta: Spherical,
     pan_offset: Vec3,
@@ -151,8 +153,24 @@ impl OrbitControls {
     /// * `target` - Point to orbit around (look-at target)
     #[must_use]
     pub fn new(camera_pos: Vec3, target: Vec3) -> Self {
+        Self::from_frame(camera_pos, target, Vec3::Y, Quat::IDENTITY)
+    }
+
+    /// Creates a new orbit controller whose polar axis follows `camera_up`.
+    ///
+    /// Unlike [`new`](Self::new), this constructor preserves the camera's
+    /// authored roll and starts every valid pose away from an Orbit pole. It
+    /// is intended for restoring a complete camera pose or handing a named
+    /// view to interactive Orbit navigation without a first-input jump.
+    #[must_use]
+    pub fn new_with_up(camera_pos: Vec3, target: Vec3, camera_up: Vec3) -> Self {
+        let (orbit_up, orbit_to_world) = orbit_frame(camera_pos, target, camera_up);
+        Self::from_frame(camera_pos, target, orbit_up, orbit_to_world)
+    }
+
+    fn from_frame(camera_pos: Vec3, target: Vec3, orbit_up: Vec3, orbit_to_world: Quat) -> Self {
         let mut spherical = Spherical::new(1.0, 0.0, 0.0);
-        spherical.set_from_vec3(camera_pos - target);
+        spherical.set_from_vec3(orbit_to_world.inverse() * (camera_pos - target));
 
         Self {
             enable_damping: true,
@@ -174,6 +192,8 @@ impl OrbitControls {
             max_polar_angle: std::f32::consts::PI,
 
             target,
+            orbit_up,
+            orbit_to_world,
             spherical,
             spherical_delta: Spherical::new(0.0, 0.0, 0.0),
             pan_offset: Vec3::ZERO,
@@ -268,14 +288,15 @@ impl OrbitControls {
 
         // Calculate Transform
         let sin_phi_radius = self.spherical.phi.sin() * self.spherical.radius;
-        let offset = Vec3::new(
+        let local_offset = Vec3::new(
             sin_phi_radius * self.spherical.theta.sin(),
             self.spherical.radius * self.spherical.phi.cos(),
             sin_phi_radius * self.spherical.theta.cos(),
         );
+        let offset = self.orbit_to_world * local_offset;
 
         transform.position = self.target + offset;
-        transform.look_at(self.target, Vec3::Y);
+        transform.look_at(self.target, self.orbit_up);
 
         // Rotation damping decay
         if self.enable_damping {
@@ -302,6 +323,13 @@ impl OrbitControls {
         self.target
     }
 
+    /// Returns the stable world-space up axis used by this Orbit frame.
+    #[inline]
+    #[must_use]
+    pub const fn orbit_up(&self) -> Vec3 {
+        self.orbit_up
+    }
+
     /// Rotates the camera around the current target without changing the
     /// pending zoom target.
     ///
@@ -319,8 +347,24 @@ impl OrbitControls {
     /// Updates internal spherical coordinates to match the new position
     /// while keeping the current target.
     pub fn set_position(&mut self, position: Vec3) {
-        let offset = position - self.target;
+        let offset = self.orbit_to_world.inverse() * (position - self.target);
         self.spherical.set_from_vec3(offset);
+        self.target_radius = self.spherical.radius;
+    }
+
+    /// Atomically resets the camera position, target, and Orbit frame.
+    ///
+    /// Pending rotation, pan, and zoom damping are cleared. Use this when an
+    /// application restores an authored camera or changes the focus target.
+    pub fn sync_pose(&mut self, camera_pos: Vec3, target: Vec3, camera_up: Vec3) {
+        let (orbit_up, orbit_to_world) = orbit_frame(camera_pos, target, camera_up);
+        self.target = target;
+        self.orbit_up = orbit_up;
+        self.orbit_to_world = orbit_to_world;
+        self.spherical
+            .set_from_vec3(orbit_to_world.inverse() * (camera_pos - target));
+        self.spherical_delta = Spherical::new(0.0, 0.0, 0.0);
+        self.pan_offset = Vec3::ZERO;
         self.target_radius = self.spherical.radius;
     }
 
@@ -335,6 +379,38 @@ impl OrbitControls {
         self.set_target(center);
         self.set_position(center + Vec3::new(0.0, 0.0, radius * 2.5));
     }
+}
+
+fn orbit_frame(camera_pos: Vec3, target: Vec3, requested_up: Vec3) -> (Vec3, Quat) {
+    const EPSILON_SQUARED: f32 = 1.0e-12;
+
+    let offset = camera_pos - target;
+    let backward = if offset.is_finite() && offset.length_squared() > EPSILON_SQUARED {
+        offset.normalize()
+    } else {
+        Vec3::Z
+    };
+    let requested_up =
+        if requested_up.is_finite() && requested_up.length_squared() > EPSILON_SQUARED {
+            requested_up.normalize()
+        } else {
+            Vec3::Y
+        };
+    let projected_up = requested_up - backward * requested_up.dot(backward);
+    let orbit_up = if projected_up.length_squared() > EPSILON_SQUARED {
+        projected_up.normalize()
+    } else {
+        let fallback = if backward.y.abs() < 0.9 {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        };
+        (fallback - backward * fallback.dot(backward)).normalize()
+    };
+    let right = orbit_up.cross(backward).normalize();
+    let corrected_up = backward.cross(right).normalize();
+    let orbit_to_world = Quat::from_mat3(&Mat3::from_cols(right, corrected_up, backward));
+    (corrected_up, orbit_to_world)
 }
 
 #[cfg(test)]
@@ -413,5 +489,84 @@ mod tests {
         );
 
         assert!(transform.position.length() < first_radius);
+    }
+
+    #[test]
+    fn authored_up_pose_survives_the_first_update() {
+        let position = Vec3::new(3.0, -2.0, 7.0);
+        let target = Vec3::new(-1.0, 4.0, 0.5);
+        let requested_up = Vec3::new(0.35, 0.8, 0.48).normalize();
+        let mut transform = Transform::new();
+        transform.position = position;
+        transform.look_at(target, requested_up);
+        let expected_rotation = transform.rotation;
+        let camera_up = expected_rotation * Vec3::Y;
+        let mut controls = OrbitControls::new_with_up(position, target, camera_up);
+
+        controls.update(
+            &mut transform,
+            &Input::new(),
+            60.0_f32.to_radians(),
+            1.0 / 60.0,
+        );
+
+        assert!((transform.position - position).length() <= 1.0e-5);
+        assert!(transform.rotation.dot(expected_rotation).abs() >= 1.0 - 1.0e-5);
+        assert!((controls.orbit_up() - camera_up).length() <= 1.0e-5);
+    }
+
+    #[test]
+    fn default_constructor_retains_the_world_y_orbit_frame() {
+        let controls = OrbitControls::new(Vec3::new(3.0, 4.0, 5.0), Vec3::ZERO);
+
+        assert_eq!(controls.orbit_up(), Vec3::Y);
+        assert_eq!(controls.orbit_to_world, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn authored_up_avoids_a_polar_start() {
+        let position = Vec3::Y * 10.0;
+        let target = Vec3::ZERO;
+        let camera_up = Vec3::Z;
+        let mut controls = OrbitControls::new_with_up(position, target, camera_up);
+        let mut transform = Transform::new();
+        transform.position = position;
+        transform.look_at(target, camera_up);
+
+        controls.update(
+            &mut transform,
+            &Input::new(),
+            60.0_f32.to_radians(),
+            1.0 / 60.0,
+        );
+
+        assert!(transform.position.is_finite());
+        assert!(transform.rotation.is_finite());
+        assert!((controls.spherical.phi - std::f32::consts::FRAC_PI_2).abs() <= 1.0e-5);
+    }
+
+    #[test]
+    fn sync_pose_clears_pending_motion_and_preserves_the_new_frame() {
+        let mut controls = OrbitControls::new(Vec3::Z * 10.0, Vec3::ZERO);
+        controls.spherical_delta.theta = 1.0;
+        controls.spherical_delta.phi = -0.5;
+        controls.pan_offset = Vec3::ONE;
+        controls.target_radius = 4.0;
+        let position = Vec3::new(5.0, 2.0, -3.0);
+        let target = Vec3::new(1.0, 1.0, 1.0);
+        let camera_up = Vec3::new(-0.1, 1.0, 0.2).normalize();
+
+        controls.sync_pose(position, target, camera_up);
+
+        assert_eq!(controls.target(), target);
+        assert_eq!(controls.spherical_delta.radius.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(controls.spherical_delta.phi.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(controls.spherical_delta.theta.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(controls.pan_offset, Vec3::ZERO);
+        assert_eq!(
+            controls.target_radius.to_bits(),
+            controls.spherical.radius.to_bits()
+        );
+        assert!((controls.orbit_up().dot(position - target)).abs() <= 1.0e-5);
     }
 }
