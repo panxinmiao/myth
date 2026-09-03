@@ -8,6 +8,13 @@ their readers support only the current schemas. MGS 1.0 has not been released.
 
 ### Major Changes
 
+- Added a temporary Safari/WebKit WebGPU upload compatibility path. Affected
+  WebKit runtimes defer transactional RDG uploads as ordered CPU payloads and
+  flush them with Queue writes immediately before submission, avoiding the
+  WebKit 315186 unified-command-encoder regression while native and other web
+  engines retain the staging-belt path. Web builds now log uncaptured GPU errors
+  and device loss; removal criteria are recorded in the architecture guide.
+
 - Reworked the RenderGraph frontend around demand-driven preparation and a
   renderer-owned persistent Render World.
   - Feature pipelines, asset textures, draw plans, scene buffers, and global

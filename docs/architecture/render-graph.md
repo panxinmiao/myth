@@ -119,11 +119,14 @@ current pass to be the version-0 logical node's producer and validate logical
 `RdgQueueWrites` remains the owner-thread-only transactional escape hatch for
 unmanaged physical buffers; it validates only the physical destination.
 Prepare-time raw resolution of RDG buffers is crate-private, so public custom
-passes cannot compose that escape hatch with pooled graph memory. Both paths
-encode staging copies into the graph's command buffer and discard them with an
-abandoned attempt. `BufferUploadContext` is a separate persistent-cache warming
-path whose writes may survive an aborted graph; the same physical resource must
-not be targeted through both paths in one attempt.
+passes cannot compose that escape hatch with pooled graph memory. Normally both
+paths encode staging copies into the graph's command buffer and discard them
+with an abandoned attempt. The temporary
+[WebKit WebGPU upload compatibility path](./webkit-webgpu-upload-workaround.md)
+instead retains ordered CPU payloads and makes them Queue-visible only after
+submission preflight succeeds. `BufferUploadContext` is a separate
+persistent-cache warming path whose writes may survive an aborted graph; the
+same physical resource must not be targeted through both paths in one attempt.
 
 ### Dead Pass Elimination (DPE)
 
