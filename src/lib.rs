@@ -76,6 +76,10 @@ pub mod errors {
 /// Scene graph – nodes, cameras, lights, transforms.
 pub use myth_scene as scene;
 
+/// Native helper primitives and transactional transform/crop tools. Independent
+/// of scene format, windowing, Gaussian rendering and editor persistence.
+pub use myth_gizmos as gizmos;
+
 /// GPU resource definitions – geometry, material, texture, mesh, etc.
 pub use myth_resources as resources;
 

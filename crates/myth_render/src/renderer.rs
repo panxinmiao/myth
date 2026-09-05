@@ -28,8 +28,8 @@ use crate::graph::passes::DebugViewFeature;
 use crate::graph::passes::gpu_scene::GpuSceneCullFeature;
 use crate::graph::passes::{
     AtmosphereFeature, BloomFeature, CasFeature, ClusteredLightingFeature, EnvironmentCacheFeature,
-    EquirectToCubeFeature, FxaaFeature, HiZFeature, IblComputeFeature, MipmapFeature,
-    MsaaSyncFeature, OpaqueFeature, PrepassFeature, PresentFeature, ShadowFeature,
+    EquirectToCubeFeature, FxaaFeature, HelperFeature, HiZFeature, IblComputeFeature,
+    MipmapFeature, MsaaSyncFeature, OpaqueFeature, PrepassFeature, PresentFeature, ShadowFeature,
     SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature, SsrFeature, SsssFeature,
     TaaFeature, ToneMappingFeature, TransmissionCopyFeature, TransparentFeature,
     WorldMarkerFeature,
@@ -329,6 +329,7 @@ struct RendererState {
     pub(crate) simple_forward_pass: SimpleForwardFeature,
     pub(crate) world_marker_base_pass: WorldMarkerFeature,
     pub(crate) world_marker_overlay_pass: WorldMarkerFeature,
+    pub(crate) helper_pass: HelperFeature,
     pub(crate) ssss_pass: SsssFeature,
     pub(crate) msaa_sync_pass: MsaaSyncFeature,
 
@@ -544,6 +545,7 @@ impl Renderer {
             simple_forward_pass: SimpleForwardFeature::new(),
             world_marker_base_pass: WorldMarkerFeature::new_base(),
             world_marker_overlay_pass: WorldMarkerFeature::new_overlay(),
+            helper_pass: HelperFeature::new(),
             ssss_pass: SsssFeature::new(),
             msaa_sync_pass: MsaaSyncFeature::new(),
 
@@ -869,6 +871,7 @@ impl Renderer {
             simple_forward_pass: &mut state.simple_forward_pass,
             world_marker_base_pass: &mut state.world_marker_base_pass,
             world_marker_overlay_pass: &mut state.world_marker_overlay_pass,
+            helper_pass: &mut state.helper_pass,
             ssss_pass: &mut state.ssss_pass,
             msaa_sync_pass: &mut state.msaa_sync_pass,
 
@@ -1783,6 +1786,9 @@ impl Renderer {
     /// The returned `Vec<u8>` contains tightly-packed pixel data whose per-pixel
     /// byte count matches the headless texture format (e.g. 4 bytes for RGBA8,
     /// 8 bytes for RGBA16Float). Row ordering is top-to-bottom.
+    /// This reads the presentation target, including native helpers and UI.
+    /// Use [`Self::request_frame_readback`] for a final-LDR capture before
+    /// those terminal overlays, or disable helpers for a clean direct readback.
     ///
     /// A staging buffer is cached internally and re-used across calls as long
     /// as the required size has not changed, eliminating per-frame allocation.
@@ -1962,6 +1968,7 @@ impl Renderer {
     /// any dependency on swap-chain copy usages. No capture texture or
     /// readback buffer exists while this facility is idle. Hooks that render
     /// only after the final-LDR present boundary are outside the capture.
+    /// Native editing helpers are also excluded, on both render paths.
     pub fn request_frame_readback(
         &mut self,
     ) -> std::result::Result<FrameReadbackRequestId, FrameReadbackError> {
@@ -3871,6 +3878,240 @@ mod tests {
         );
     }
 
+    fn helper_test_batch() -> myth_gizmos::HelperBatch {
+        let mut batch = myth_gizmos::HelperBatch::default();
+        batch.line(
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec4::new(1.0, 0.0, 0.0, 0.5),
+            16.0,
+        );
+        batch
+    }
+
+    #[test]
+    fn helper_overlay_shader_preserves_scene_and_excludes_one_shot_capture() {
+        for (path, aa_mode) in [
+            (RenderPath::BasicForward, AntiAliasingMode::None),
+            (RenderPath::HighFidelity, AntiAliasingMode::msaa_fxaa()),
+            (RenderPath::HighFidelity, AntiAliasingMode::taa_fxaa()),
+        ] {
+            let mut renderer = init_headless_gpu_renderer(path, GpuDrivenMode::Off);
+            let assets = AssetServer::new();
+            let mut scene = Scene::new();
+            scene
+                .background
+                .set_mode(BackgroundMode::Color(Vec4::new(0.02, 0.1, 0.4, 1.0)));
+            let mut camera = make_camera();
+            camera.aa_mode = aa_mode;
+            render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+            let baseline = renderer.readback_pixels().unwrap();
+
+            scene.replace_helper_batches(vec![helper_test_batch()]);
+            // No capture consumer: exercise the Present-folded path and its
+            // load-preserving overlay on an already initialized surface.
+            render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+            let without_capture = renderer.readback_pixels().unwrap();
+            let center = (64 * 128 + 64) * 4;
+            assert!(
+                without_capture[center] > baseline[center] + 30,
+                "{path:?}: helper shader did not draw red"
+            );
+            assert!(
+                without_capture[center + 2] < baseline[center + 2],
+                "{path:?}: straight-alpha helper did not blend"
+            );
+            assert_eq!(
+                &without_capture[..4],
+                &baseline[..4],
+                "{path:?}: overlay lost the scene underneath"
+            );
+
+            let request = renderer.request_frame_readback().unwrap();
+            let after_called = std::cell::Cell::new(false);
+            renderer
+                .begin_frame(
+                    &mut scene,
+                    camera,
+                    &assets,
+                    FrameTime {
+                        frame_count: 2,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .add_custom_pass(HookStage::AfterPostProcess, |graph, blackboard| {
+                    after_called.set(true);
+                    assert_eq!(
+                        graph.storage.resources[blackboard.surface_out.index() as usize].name,
+                        "Helper_Overlay_Color"
+                    );
+                    blackboard
+                })
+                .render();
+            assert!(
+                after_called.get(),
+                "custom UI must observe the helper output"
+            );
+
+            let state = renderer.context.as_ref().unwrap();
+            let position = |name: &str| {
+                state
+                    .graph_storage
+                    .execution_queue
+                    .iter()
+                    .position(|&i| state.graph_storage.passes[i].name == name)
+                    .unwrap_or_else(|| panic!("{path:?}: {name} must execute"))
+            };
+            assert!(position("Frame_Capture_Pass") < position("Helper_Overlay"));
+            assert!(position("Present_Pass") < position("Helper_Overlay"));
+            if path == RenderPath::HighFidelity {
+                assert!(position("ToneMap_Pass") < position("Helper_Overlay"));
+                assert!(position("FXAA_Pass") < position("Helper_Overlay"));
+                if aa_mode.is_taa() {
+                    assert!(position("TAA_Resolve") < position("Helper_Overlay"));
+                }
+            } else {
+                assert!(position("SimpleForward_Pass") < position("Helper_Overlay"));
+            }
+            let helper_index = state
+                .graph_storage
+                .passes
+                .iter()
+                .position(|pass| pass.name == "Helper_Overlay")
+                .unwrap();
+            let reads = state.graph_storage.pass_reads(helper_index);
+            assert_eq!(
+                reads.len(),
+                1,
+                "always-visible helpers must not read scene depth/history"
+            );
+            assert_eq!(
+                state.graph_storage.resources[reads[0].index() as usize].name,
+                "Surface_Present"
+            );
+            state
+                .wgpu_ctx
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+
+            let captured = renderer.try_take_frame_readback(request).unwrap().unwrap();
+            let presented = renderer.readback_pixels().unwrap();
+            assert!(
+                captured
+                    .pixels
+                    .iter()
+                    .zip(&baseline)
+                    .all(|(&a, &b)| a.abs_diff(b) <= 1),
+                "{path:?}: helpers leaked into the clean capture or TAA history"
+            );
+            assert_eq!(
+                presented, without_capture,
+                "{path:?}: capture changed terminal helper pixels"
+            );
+
+            scene.clear_helper_batches();
+            render_frame(&mut renderer, &mut scene, camera, &assets, 3);
+            let cleared = renderer.readback_pixels().unwrap();
+            assert!(
+                cleared
+                    .iter()
+                    .zip(&baseline)
+                    .all(|(&a, &b)| a.abs_diff(b) <= 1),
+                "{path:?}: helpers left temporal feedback after removal"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_overlay_uses_same_frame_clean_camera_and_refreshes_uploaded_geometry() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.replace_helper_batches(vec![helper_test_batch()]);
+        let mut camera = make_taa_camera();
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        let clean = renderer.readback_pixels().unwrap();
+
+        camera.projection_matrix.w_axis.x += 0.75;
+        camera.view_projection_matrix = camera.projection_matrix * camera.view_matrix;
+        camera.jitter = Vec2::new(0.75, 0.0);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+        assert_eq!(
+            renderer.readback_pixels().unwrap(),
+            clean,
+            "TAA jitter must not move helper pixels"
+        );
+
+        // A real clean-camera change must take effect in the very next frame.
+        camera.view_matrix = Mat4::from_translation(Vec3::new(0.0, -1.0, -5.0));
+        camera.position = glam::Vec3A::new(0.0, 1.0, 5.0);
+        camera.view_projection_matrix = camera.projection_matrix * camera.view_matrix;
+        render_frame(&mut renderer, &mut scene, camera, &assets, 2);
+        let moved = renderer.readback_pixels().unwrap();
+        let center = (64 * 128 + 64) * 4;
+        assert_eq!(&moved[center..center + 3], &[0, 0, 0]);
+        assert!(
+            moved.chunks_exact(4).any(|pixel| pixel[0] > 100),
+            "updated helper geometry must still draw"
+        );
+
+        // Grow beyond the original allocation, proving storage-buffer
+        // recreation also refreshes the retained bind group.
+        scene.edit_helper_batches(|batches| {
+            for i in 0..128 {
+                let x = (i % 16) as f32 * 0.05;
+                batches[0].point(Vec3::new(x, 1.0, 0.0), Vec4::new(0.0, 1.0, 0.0, 1.0), 4.0);
+            }
+        });
+        render_frame(&mut renderer, &mut scene, camera, &assets, 3);
+        let grown = renderer.readback_pixels().unwrap();
+        assert!(
+            grown[center + 1] > 200,
+            "grown helper storage must bind the recreated buffer"
+        );
+    }
+
+    #[test]
+    fn empty_disabled_and_culled_helpers_leave_gpu_state_cold() {
+        for path in [RenderPath::BasicForward, RenderPath::HighFidelity] {
+            let mut renderer = init_headless_gpu_renderer(path, GpuDrivenMode::Off);
+            let assets = AssetServer::new();
+            let mut scene = Scene::new();
+            let mut disabled = helper_test_batch();
+            disabled.enabled = false;
+            let mut behind = myth_gizmos::HelperBatch::default();
+            behind.line(
+                Vec3::new(-1.0, 0.0, 10.0),
+                Vec3::new(1.0, 0.0, 10.0),
+                Vec4::ONE,
+                4.0,
+            );
+            for (frame, batches) in [
+                vec![],
+                vec![myth_gizmos::HelperBatch::default()],
+                vec![disabled],
+                vec![behind],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                scene.replace_helper_batches(batches);
+                render_frame(
+                    &mut renderer,
+                    &mut scene,
+                    make_camera(),
+                    &assets,
+                    frame as u64,
+                );
+                let state = renderer.context.as_ref().unwrap();
+                assert!(!graph_contains_pass(state, "Helper_Overlay"));
+                assert!(!state.helper_pass.is_materialized());
+            }
+        }
+    }
+
     #[cfg(feature = "3dgs")]
     #[test]
     fn world_marker_layers_compile_and_bracket_gaussian_rendering() {
@@ -3898,6 +4139,7 @@ mod tests {
             markers: vec![marker],
             ..Default::default()
         }]);
+        scene.replace_helper_batches(vec![helper_test_batch()]);
 
         render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
         let state = renderer.context.as_ref().expect("renderer state missing");
@@ -3906,6 +4148,7 @@ mod tests {
             "GS_Render",
             "GS_Composite",
             "WorldMarker_Overlay",
+            "Helper_Overlay",
         ] {
             assert!(execution_contains_pass(state, pass), "{pass} must execute");
         }
@@ -3919,6 +4162,7 @@ mod tests {
         };
         assert!(position("WorldMarker_Base") < position("GS_Render"));
         assert!(position("GS_Composite") < position("WorldMarker_Overlay"));
+        assert!(position("WorldMarker_Overlay") < position("Helper_Overlay"));
         let read_names = |pass_name: &str| {
             let pass_index = state
                 .graph_storage
@@ -3948,6 +4192,11 @@ mod tests {
         assert!(
             read_names("WorldMarker_Overlay").contains(&"Surface_Present"),
             "the load-preserving overlay must consume a materialized surface version"
+        );
+        assert_eq!(
+            read_names("Helper_Overlay"),
+            ["WorldMarker_Overlay_Color"],
+            "editing helpers must preserve markers without reading Gaussian depth"
         );
         assert!(
             state.resource_manager.get_texture_image(atlas).is_some(),

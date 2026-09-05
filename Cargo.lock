@@ -1955,6 +1955,7 @@ dependencies = [
  "myth_dev_utils",
  "myth_egui",
  "myth_gaussian",
+ "myth_gizmos",
  "myth_macros",
  "myth_render",
  "myth_resources",
@@ -2157,6 +2158,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "myth_gizmos"
+version = "0.3.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+]
+
+[[package]]
 name = "myth_macros"
 version = "0.3.0"
 dependencies = [
@@ -2182,6 +2191,7 @@ dependencies = [
  "myth_assets",
  "myth_core",
  "myth_gaussian",
+ "myth_gizmos",
  "myth_resources",
  "myth_scene",
  "parking_lot",
@@ -2233,6 +2243,7 @@ dependencies = [
  "log",
  "myth_animation",
  "myth_core",
+ "myth_gizmos",
  "myth_resources",
  "parking_lot",
  "rustc-hash 2.1.2",

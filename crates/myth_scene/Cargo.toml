@@ -13,6 +13,7 @@ homepage.workspace = true
 
 [dependencies]
 myth_core      = { workspace = true }
+myth_gizmos    = { workspace = true }
 myth_resources = { workspace = true }
 myth_animation = { workspace = true }
 

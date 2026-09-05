@@ -24,6 +24,7 @@ pub mod world_marker;
 
 // Re-exports from dependencies
 pub use myth_core::{NodeHandle, SkeletonKey, Transform};
+pub use myth_gizmos::HelperBatch;
 
 /// A retained geometry allocation observed through [`GeometryQuery`].
 ///

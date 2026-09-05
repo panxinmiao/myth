@@ -6,6 +6,7 @@
 resolver = "2"
 members = [
     "crates/myth_core",
+    "crates/myth_gizmos",
     "crates/myth_egui",
     "crates/myth_dev_utils",
     "crates/myth_macros",
@@ -45,6 +46,7 @@ categories = ["game-development", "graphics", "rendering::engine"]
 # Internal crates
 myth           = { package = "myth-engine", path = ".", version = "0.3.0" }
 myth_core      = { path = "crates/myth_core", version = "0.3.0" }
+myth_gizmos    = { path = "crates/myth_gizmos", version = "0.3.0" }
 myth_egui      = { path = "crates/myth_egui", version = "0.3.0" }
 myth_dev_utils = { path = "crates/myth_dev_utils", version = "0.3.0" }
 myth_macros    = { path = "crates/myth_macros", version = "0.3.0" }
@@ -193,6 +195,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 myth_core      = { workspace = true }
+myth_gizmos    = { workspace = true }
 myth_macros    = { workspace = true }
 myth_resources = { workspace = true }
 myth_animation = { workspace = true }

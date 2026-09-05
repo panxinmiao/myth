@@ -123,11 +123,11 @@ use crate::graph::passes::utils::add_msaa_resolve_pass;
 use crate::graph::passes::world_marker::stage_world_marker_snapshot;
 use crate::graph::passes::{
     AtmosphereFeature, BloomFeature, CasFeature, ClusteredLightingFeature, ClusteredLightingInputs,
-    EnvironmentCacheFeature, EquirectToCubeFeature, FxaaFeature, HiZFeature, IblComputeFeature,
-    MipmapFeature, MsaaSyncFeature, OpaqueFeature, PrepassFeature, PresentFeature, ShadowFeature,
-    SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature, SsrFeature, SsssFeature,
-    TaaFeature, ToneMappingFeature, TransmissionCopyFeature, TransparentFeature,
-    WorldMarkerFeature,
+    EnvironmentCacheFeature, EquirectToCubeFeature, FxaaFeature, HelperFeature, HiZFeature,
+    IblComputeFeature, MipmapFeature, MsaaSyncFeature, OpaqueFeature, PrepassFeature,
+    PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature,
+    SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature, TransmissionCopyFeature,
+    TransparentFeature, WorldMarkerFeature,
 };
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
@@ -266,6 +266,7 @@ pub struct ComposerContext<'a> {
     pub simple_forward_pass: &'a mut SimpleForwardFeature,
     pub(crate) world_marker_base_pass: &'a mut WorldMarkerFeature,
     pub(crate) world_marker_overlay_pass: &'a mut WorldMarkerFeature,
+    pub(crate) helper_pass: &'a mut HelperFeature,
     pub ssss_pass: &'a mut SsssFeature,
     pub msaa_sync_pass: &'a mut MsaaSyncFeature,
 
@@ -3498,7 +3499,24 @@ impl<'a> FrameComposer<'a> {
                 };
             }
 
-            // drop(graph_ctx);
+            // Shared terminal editing layer on both render paths. Use this
+            // frame's clean camera after Present has materialized the scene.
+            // The earlier final-LDR capture and all temporal-history writers
+            // remain independent; custom UI hooks consume the helper surface.
+            if let Some(view) = myth_gizmos::HelperView::new(
+                self.ctx.camera.unjittered_projection * self.ctx.camera.view_matrix,
+                glam::Vec2::new(
+                    self.frame_config.width as f32,
+                    self.frame_config.height as f32,
+                ),
+            ) {
+                post_scene_blackboard.surface_out = self.ctx.helper_pass.add_to_graph(
+                    &mut graph_ctx,
+                    &view,
+                    self.ctx.scene.helper_batches(),
+                    post_scene_blackboard.surface_out,
+                );
+            }
 
             // ── After-Post-Process Hooks (UI, debug overlays) ──────────────
             {
