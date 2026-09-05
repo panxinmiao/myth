@@ -39,6 +39,8 @@ fn subtract(rect: Rect, cover: Rect, output: &mut Vec<Rect>) {
     }
 }
 
+// Exact authored-grid adjacency: an epsilon would bridge real gaps.
+#[allow(clippy::float_cmp)]
 fn merge(rects: Vec<Rect>, axis: usize) -> Vec<Rect> {
     let other = 1 - axis;
     let mut groups = BTreeMap::<_, Vec<Rect>>::new();
@@ -165,6 +167,7 @@ pub fn helper_surface_color(rgb: Vec3, normal: Vec3, opacity: f32) -> Vec4 {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // Integer-valued fixture areas are exact.
 mod tests {
     use super::*;
     fn cell(min: [f32; 3], max: [f32; 3]) -> GizmoBounds {
