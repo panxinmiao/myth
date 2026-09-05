@@ -36,6 +36,7 @@ pub enum HelperDepthMode {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HelperBatch {
+    pub meshes: Vec<crate::HelperMeshInstance>,
     pub enabled: bool,
     pub depth_mode: HelperDepthMode,
     pub primitives: Vec<HelperPrimitive>,
@@ -44,6 +45,7 @@ pub struct HelperBatch {
 impl Default for HelperBatch {
     fn default() -> Self {
         Self {
+            meshes: Vec::new(),
             enabled: true,
             depth_mode: HelperDepthMode::Overlay,
             primitives: Vec::new(),
@@ -53,6 +55,7 @@ impl Default for HelperBatch {
 
 impl HelperBatch {
     pub fn clear(&mut self) {
+        self.meshes.clear();
         self.primitives.clear();
     }
     pub fn line(&mut self, start: Vec3, end: Vec3, color: Vec4, width: f32) -> &mut Self {

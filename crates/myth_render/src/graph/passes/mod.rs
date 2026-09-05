@@ -13,6 +13,7 @@ pub mod gaussian_shadow_raster;
 pub mod gaussian_splatting;
 pub(crate) mod gpu_scene;
 pub(crate) mod helper;
+pub(crate) mod helper_mesh;
 pub mod hiz_build;
 pub mod ibl_compute;
 pub mod light_merge;
@@ -59,6 +60,7 @@ pub use gaussian_shadow_raster::{
 #[cfg(feature = "3dgs")]
 pub use gaussian_splatting::{GaussianShadowProjectionCacheStats, GaussianSplattingFeature};
 pub(crate) use helper::HelperFeature;
+pub(crate) use helper_mesh::HelperMeshFeature;
 pub use hiz_build::HiZFeature;
 pub use ibl_compute::{EnvironmentCacheFeature, IblComputeFeature};
 pub use mipmap::MipmapFeature;

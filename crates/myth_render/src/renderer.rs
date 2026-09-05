@@ -28,11 +28,11 @@ use crate::graph::passes::DebugViewFeature;
 use crate::graph::passes::gpu_scene::GpuSceneCullFeature;
 use crate::graph::passes::{
     AtmosphereFeature, BloomFeature, CasFeature, ClusteredLightingFeature, EnvironmentCacheFeature,
-    EquirectToCubeFeature, FxaaFeature, HelperFeature, HiZFeature, IblComputeFeature,
-    MipmapFeature, MsaaSyncFeature, OpaqueFeature, PrepassFeature, PresentFeature, ShadowFeature,
-    SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature, SsrFeature, SsssFeature,
-    TaaFeature, ToneMappingFeature, TransmissionCopyFeature, TransparentFeature,
-    WorldMarkerFeature,
+    EquirectToCubeFeature, FxaaFeature, HelperFeature, HelperMeshFeature, HiZFeature,
+    IblComputeFeature, MipmapFeature, MsaaSyncFeature, OpaqueFeature, PrepassFeature,
+    PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature,
+    SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature, TransmissionCopyFeature,
+    TransparentFeature, WorldMarkerFeature,
 };
 #[cfg(all(
     feature = "3dgs",
@@ -330,6 +330,7 @@ struct RendererState {
     pub(crate) world_marker_base_pass: WorldMarkerFeature,
     pub(crate) world_marker_overlay_pass: WorldMarkerFeature,
     pub(crate) helper_pass: HelperFeature,
+    pub(crate) helper_mesh_pass: HelperMeshFeature,
     pub(crate) ssss_pass: SsssFeature,
     pub(crate) msaa_sync_pass: MsaaSyncFeature,
 
@@ -546,6 +547,7 @@ impl Renderer {
             world_marker_base_pass: WorldMarkerFeature::new_base(),
             world_marker_overlay_pass: WorldMarkerFeature::new_overlay(),
             helper_pass: HelperFeature::new(),
+            helper_mesh_pass: HelperMeshFeature::new(),
             ssss_pass: SsssFeature::new(),
             msaa_sync_pass: MsaaSyncFeature::new(),
 
@@ -872,6 +874,7 @@ impl Renderer {
             world_marker_base_pass: &mut state.world_marker_base_pass,
             world_marker_overlay_pass: &mut state.world_marker_overlay_pass,
             helper_pass: &mut state.helper_pass,
+            helper_mesh_pass: &mut state.helper_mesh_pass,
             ssss_pass: &mut state.ssss_pass,
             msaa_sync_pass: &mut state.msaa_sync_pass,
 
@@ -4033,6 +4036,116 @@ mod tests {
                 renderer.context.as_ref().unwrap(),
                 "Helper_Overlay"
             ));
+        }
+    }
+
+    #[test]
+    fn retained_helper_surface_draws_meshes_and_preserves_geometry_across_style_changes() {
+        use myth_gizmos::{HelperBatch, HelperMeshFace, HelperMeshInstance, RetainedHelperMesh};
+        for path in [RenderPath::BasicForward, RenderPath::HighFidelity] {
+            let mut renderer = init_headless_gpu_renderer(path, GpuDrivenMode::Off);
+            let assets = AssetServer::new();
+            let mut scene = Scene::new();
+            let mesh = RetainedHelperMesh::new(vec![HelperMeshFace {
+                origin: [-1.0, -1.0, 0.0, 0.0],
+                edge_u: [2.0, 0.0, 0.0, 0.0],
+                edge_v: [0.0, 2.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0, 0.0],
+            }])
+            .unwrap();
+            let mut instance = HelperMeshInstance {
+                mesh,
+                transform: Mat4::IDENTITY,
+                color: Vec4::new(1.0, 0.0, 0.0, 0.3),
+                wireframe: false,
+                line_width: 2.0,
+            };
+            let batch = |instance| HelperBatch {
+                meshes: vec![instance],
+                ..Default::default()
+            };
+            scene.replace_helper_batches(vec![batch(instance.clone())]);
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+            let surface = renderer.readback_pixels().unwrap();
+            let center = (64 * 128 + 64) * 4;
+            assert!(
+                surface[center] > 40 && surface[center + 1] == 0,
+                "retained surface must fill its interior"
+            );
+            let stamps = renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .helper_mesh_pass
+                .geometry_stamps();
+            assert_eq!(stamps.len(), 1);
+            let gpu_stamp = |renderer: &Renderer| {
+                let gpu = renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .resource_manager
+                    .get_gpu_buffer_by_cpu_id(stamps[0].id)
+                    .unwrap();
+                (gpu.id, gpu.last_uploaded_version)
+            };
+            let uploaded = gpu_stamp(&renderer);
+            instance.wireframe = true;
+            instance.color = Vec4::new(0.0, 1.0, 0.0, 0.5);
+            scene.replace_helper_batches(vec![batch(instance.clone())]);
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 1);
+            let wire = renderer.readback_pixels().unwrap();
+            assert_eq!(
+                &wire[center..center + 3],
+                &[0, 0, 0],
+                "wireframe must not fill the interior or show a diagonal"
+            );
+            assert!(wire.chunks_exact(4).any(|p| p[1] > 40));
+            assert_eq!(
+                renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .helper_mesh_pass
+                    .geometry_stamps(),
+                stamps
+            );
+            assert_eq!(
+                gpu_stamp(&renderer),
+                uploaded,
+                "style changes must not re-upload immutable geometry"
+            );
+            instance.transform = Mat4::from_translation(Vec3::new(0.1, 0.0, 0.0));
+            instance.wireframe = false;
+            scene.replace_helper_batches(vec![batch(instance)]);
+            let capture = renderer.request_frame_readback().unwrap();
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 2);
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .wgpu_ctx
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let capture = renderer.try_take_frame_readback(capture).unwrap().unwrap();
+            assert!(capture.pixels[center..center + 3].iter().all(|v| *v == 0));
+            assert_eq!(
+                gpu_stamp(&renderer),
+                uploaded,
+                "TRS must not re-upload immutable geometry"
+            );
+            scene.replace_helper_batches(vec![]);
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 3);
+            assert!(
+                renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .helper_mesh_pass
+                    .geometry_stamps()
+                    .is_empty()
+            );
         }
     }
 

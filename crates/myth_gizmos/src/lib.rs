@@ -12,10 +12,12 @@
 
 mod draw;
 mod manipulate;
+mod retained;
 mod surface;
 mod view;
 
 pub use draw::*;
 pub use manipulate::*;
+pub use retained::*;
 pub use surface::*;
 pub use view::*;
