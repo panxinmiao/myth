@@ -4725,8 +4725,10 @@ struct GaussianPhysicalPagePlan {
 /// view's dispatch contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GaussianPageViewDispatchPlan {
-    /// Keep this view's complete visible MGS active closure at zero draw quota.
-    /// Physical union deduplication must not discard that residency touch.
+    /// This page belongs to a visible MGS active Representation's atomic
+    /// closure. Its lease survives a zero draw quota; otherwise eviction of
+    /// an unsampled tail page would suppress the entire Region next frame.
+    /// This is frame-local, not a pin on off-screen Regions or other LODs.
     retain_active_closure: bool,
     physical_page_index: u32,
     instance_plan_index: u32,
@@ -5037,7 +5039,7 @@ fn append_static_gaussian_shadow_worksets(
                         point_count: page.point_count,
                     },
                     GaussianPageViewDispatchPlan {
-                        retain_active_closure: page.source_count != 0,
+                        retain_active_closure: true,
                         physical_page_index: u32::MAX,
                         instance_plan_index: shadow_instance_index,
                         source_start: page.source_start,
@@ -13687,7 +13689,7 @@ impl GaussianSplattingFeature {
                             point_count: page.point_count,
                         },
                         GaussianPageViewDispatchPlan {
-                            retain_active_closure: page.source_count != 0,
+                            retain_active_closure: true,
                             physical_page_index: u32::MAX,
                             instance_plan_index,
                             source_start: page.source_start,

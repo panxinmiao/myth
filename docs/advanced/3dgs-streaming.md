@@ -165,6 +165,16 @@ Default runtime budgets are starting points rather than asset limits:
 
 The GPU and CPU-cache values are soft budgets. A visible workset or required bootstrap may temporarily exceed one to preserve forward progress; device storage-buffer and compute limits still cap the final per-view workset.
 
+Visible active MGS Representations retain their **complete physical-page closure**
+on every submitted frame, including pages receiving zero selected splats after
+quota rounding. Drawing quota is not a residency lease. Otherwise budget/TTL
+maintenance can evict a zero-quota page, invalidate the whole atomic Region,
+then repeatedly recover it and redistribute `FillVisible` quotas at a stationary
+camera. This lease applies only to current visible main/shadow dispatches, not
+every loaded LOD or offscreen Region. Leaving visibility releases the lease;
+normal budget/TTL reclamation resumes. Zero-quota pages of non-atomic sources
+retain their previous skip behavior. The fix does not increase the splat cap.
+
 Under `PreserveReferenceDensity`, the workset first assigns each Region a quota in its desired post-LOD population domain, then maps that quota onto the currently active Representation with stable nested page-local sampling. An active transition in one Region therefore does not move the reference intervals or reshuffle the selected source indices of other Regions. Increasing or decreasing a workset cap grows or shrinks nested samples; a lower budget should produce a lower but temporally stable density instead of full-sample shimmer.
 
 The Native and WASM defaults intentionally remain different. WASM's lower workset, residency, upload, and cache budgets can reduce visible density or delay refinement relative to Native, but both targets use the same stable-selection contract; the lower browser budget should not itself cause stronger temporal reshuffling.

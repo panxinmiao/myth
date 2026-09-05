@@ -165,6 +165,13 @@ Region 短暂离开视锥时会进入有界的 `visibility_grace_frames` 宽限�
 
 GPU 和 CPU cache 是软预算。可见 workset 或必要 bootstrap 可以为保证前进而暂时超出预算；最终逐视图 workset 仍受设备 storage-buffer 与 compute 限制。
 
+可见的 active MGS Representation 在每个成功提交帧都保留**完整物理页闭包**，
+包括配额取整后 selected splat 为零的页。绘制配额不等于驻留租约：如果 budget/TTL
+维护回收零配额页，整个原子 Region 就会失效、恢复，并反复触发 `FillVisible`
+配额重分配，导致静止相机下的闪烁。租约只覆盖当前可见主视图/阴影 dispatch，
+并不常驻所有已加载 LOD 或离屏 Region；离开可见集合后仍按预算/TTL 回收。
+非原子来源的零配额页维持原来的跳过行为，点数上限不变。
+
 在 `PreserveReferenceDensity` 下，workset 会先在每个 Region 的 desired post-LOD population domain 中分配配额，再通过稳定、嵌套的 Page 内采样将配额映射到当前 active Representation。因此，一个 Region 的 active 切换不会移动其他 Region 的 reference interval，也不会重排其已选 source index。提高或降低 workset 上限只会扩展或收缩嵌套样本；更低预算应得到较低但时序稳定的密度，而不是整组样本重新洗牌造成的闪烁。
 
 Native 与 WASM 的默认值仍有意保持差异。WASM 较低的 workset、residency、upload 与 cache 预算可能使可见密度低于 Native，或使细化更晚完成，但两个目标遵循相同的稳定选择契约；浏览器预算较低本身不应再导致更剧烈的时序重排。
