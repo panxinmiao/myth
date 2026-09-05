@@ -296,6 +296,7 @@ fn builders_and_cross_batch_tessellation_obey_the_global_primitive_budget() {
     };
     let mut full = HelperBatch {
         enabled: true,
+        depth_mode: HelperDepthMode::Overlay,
         primitives: vec![point; MAX_HELPER_PRIMITIVES],
     };
     full.point(Vec3::NEG_Z, Vec4::ONE, 1.0)
@@ -304,11 +305,13 @@ fn builders_and_cross_batch_tessellation_obey_the_global_primitive_budget() {
     assert_eq!(full.primitives.len(), MAX_HELPER_PRIMITIVES);
     let disabled = HelperBatch {
         enabled: false,
+        depth_mode: HelperDepthMode::Overlay,
         primitives: vec![point; MAX_HELPER_PRIMITIVES],
     };
     // Public primitive storage must not bypass the global draw ceiling.
     let overflow = HelperBatch {
         enabled: true,
+        depth_mode: HelperDepthMode::Overlay,
         primitives: vec![point; 17],
     };
     let vertices = tessellate_helpers(&view, &[disabled, full, overflow]);
@@ -398,6 +401,7 @@ fn quad_submission_retains_six_vertex_budget_and_respects_disabled_batches() {
     };
     let mut batch = HelperBatch {
         enabled: false,
+        depth_mode: HelperDepthMode::Overlay,
         primitives: vec![quad; MAX_HELPER_PRIMITIVES + 1],
     };
     assert!(tessellate_helpers(&view, &[batch.clone()]).is_empty());

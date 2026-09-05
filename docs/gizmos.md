@@ -20,9 +20,10 @@ update, commit and cancel are separate. The host consumes input before Orbit
 and cancels on focus loss, content replacement, pointer cancellation and
 resize. Idle drawing always uses the camera of the frame being rendered.
 
-Always-visible helper overlay is intentional in this first version. It is not
-a collision mesh, does not write scene depth, and does not pretend to solve
-partial Gaussian occlusion. The one-shot frame capture branches before helpers;
+Helpers do not write scene depth or pretend to solve partial Gaussian occlusion.
+`HelperDepthMode::Overlay` remains always visible. `Surface` uses private helper
+depth to suppress rear-layer transparency, independent of scene depth.
+The one-shot frame capture branches before helpers;
 direct headless `readback_pixels()` intentionally reads the displayed surface
 and includes helpers. Disable/clear batches for a clean direct export. Helpers
 never enter temporal history. Native/WASM share geometry and interaction.
@@ -69,6 +70,25 @@ perspective or orthographic view (center-depth sorting alone fails on elongated
 boxes), with reverse-Z depth as a stable secondary key. Fills draw before
 all edges and center handles. Only center handles claim Bounds gestures, leaving
 face interiors available to Orbit. This remains Overlay, not scene-depth/XRay.
+
+## Surface overviews
+
+Set `HelperBatch::depth_mode` to `HelperDepthMode::Surface` for a translucent
+nearest-shell overview. All Surface batches share a private reverse-Z depth
+prepass, then blend only depth-equal fragments. They render before Overlay
+batches, so handles stay accessible. Coplanar caller duplicates still blend:
+callers should deduplicate geometry. This is self-occlusion, **not** scene-depth
+testing, Gaussian visibility, or an XRay mode. No surface geometry means no
+private depth attachment. Both layers share the existing primitive ceiling.
+
+`box_union_surface(cells, max_faces)` removes internal faces of non-overlapping
+AABBs in the same exact coordinate grid, including partial coarse/fine
+interfaces, then merges adjacent coplanar rectangles. At most 4,096 cells and
+16,384 faces/intermediate fragments are admitted; invalid, overlapping or
+excessive inputs return `None`. Callers can fall back to wire boxes. Build this
+geometry when data changes, not every frame. Mixed/conservative proxy cells
+must not be presented as occupied solid surfaces. `helper_surface_color`
+provides optional fixed-world directional contrast, not scene lighting.
 
 ## Interaction ownership
 

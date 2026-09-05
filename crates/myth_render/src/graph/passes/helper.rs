@@ -3,27 +3,33 @@
 //! CPU tessellation expands primitives into clip-space triangles using the
 //! current unjittered view and physical-pixel viewport. The pass loads the
 //! already presented image, alpha blends linear RGBA, and has no depth input
-//! or attachment. It makes no claim of mesh or transparent-Gaussian occlusion.
+//! from the scene. Optional surface batches share a private depth attachment
+//! to show only their nearest surface. This is NOT Gaussian/scene occlusion.
 //! It runs after temporal resolve, tone mapping, FXAA and the one-shot capture
 //! branch, before custom UI hooks. Direct headless presentation readback still
 //! includes helpers; callers must disable submission for clean direct export.
 
-use myth_gizmos::{HelperBatch, HelperVertex, HelperView, tessellate_helpers};
+use myth_gizmos::{
+    HelperBatch, HelperDepthMode, HelperVertex, HelperView, MAX_HELPER_PRIMITIVES,
+    tessellate_helpers,
+};
 use myth_resources::buffer::CpuBuffer;
 
 use crate::core::gpu::Tracked;
 use crate::graph::composer::GraphBuilderContext;
 use crate::graph::core::{
-    ExecuteContext, PassNode, PrepareContext, RenderTargetOps, TextureNodeId,
+    ExecuteContext, PassNode, PrepareContext, RenderTargetOps, TextureDesc, TextureNodeId,
 };
 use crate::pipeline::{
-    ColorTargetKey, FullscreenPipelineKey, RenderPipelineId, ShaderCompilationOptions, ShaderSource,
+    ColorTargetKey, DepthStencilKey, FullscreenPipelineKey, RenderPipelineId,
+    ShaderCompilationOptions, ShaderSource,
 };
 
 /// Retained GPU state; construction and empty frames allocate no GPU resources.
 pub(crate) struct HelperFeature {
     pipeline_format: Option<wgpu::TextureFormat>,
     pipeline_id: Option<RenderPipelineId>,
+    surface_pipelines: Option<[RenderPipelineId; 2]>,
     layout: Option<Tracked<wgpu::BindGroupLayout>>,
     bind_group: Option<wgpu::BindGroup>,
     bound_buffer_id: Option<u64>,
@@ -35,6 +41,7 @@ impl HelperFeature {
         Self {
             pipeline_format: None,
             pipeline_id: None,
+            surface_pipelines: None,
             layout: None,
             bind_group: None,
             bound_buffer_id: None,
@@ -61,7 +68,20 @@ impl HelperFeature {
         {
             return color;
         }
-        let vertices = tessellate_helpers(view, batches);
+        // Partition within ONE shared primitive ceiling. Preserve each layer's
+        // order, keeping interactive overlays above surfaces and out of depth.
+        let mut layers = [HelperBatch::default(), HelperBatch::default()];
+        let mut remaining = MAX_HELPER_PRIMITIVES;
+        for batch in batches.iter().filter(|b| b.enabled) {
+            let count = remaining.min(batch.primitives.len());
+            layers[usize::from(batch.depth_mode == HelperDepthMode::Overlay)]
+                .primitives
+                .extend_from_slice(&batch.primitives[..count]);
+            remaining -= count;
+        }
+        let mut vertices = tessellate_helpers(view, &layers[..1]);
+        let surface_count = vertices.len() as u32;
+        vertices.extend(tessellate_helpers(view, &layers[1..]));
         if vertices.is_empty() {
             return color;
         }
@@ -76,11 +96,24 @@ impl HelperFeature {
         let vertices = ctx.graph.alloc_slice(&vertices);
         ctx.graph.add_pass("Helper_Overlay", |builder| {
             let output = builder.mutate_texture(color, "Helper_Overlay_Color");
+            let depth = (surface_count != 0).then(|| {
+                builder.create_texture(
+                    "Helper_Private_Depth",
+                    TextureDesc::new_2d(
+                        desc.size.width,
+                        desc.size.height,
+                        wgpu::TextureFormat::Depth32Float,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    ),
+                )
+            });
             (
                 HelperPassNode {
                     feature: self,
                     vertices,
                     vertex_count,
+                    surface_count,
+                    depth,
                     color_format: desc.format,
                     output,
                 },
@@ -94,6 +127,7 @@ impl HelperFeature {
         ctx: &mut PrepareContext<'_>,
         vertices: &[HelperVertex],
         color_format: wgpu::TextureFormat,
+        surface: bool,
     ) {
         {
             let mut destination = self.vertices.write();
@@ -155,6 +189,57 @@ impl HelperFeature {
                 "Helper Pipeline",
             ));
             self.pipeline_format = Some(color_format);
+            self.surface_pipelines = None;
+        }
+
+        if surface && self.surface_pipelines.is_none() {
+            let (shader, shader_hash) = ctx.shader_manager.get_or_compile(
+                ctx.device,
+                ShaderSource::File("entry/utility/helper"),
+                &ShaderCompilationOptions::default(),
+            );
+            let layout = ctx
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Helper Surface Layout"),
+                    bind_group_layouts: &[self.layout.as_deref()],
+                    immediate_size: 0,
+                });
+            self.surface_pipelines = Some([true, false].map(|prepass| {
+                let target = ColorTargetKey::from(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: if prepass {
+                        wgpu::ColorWrites::empty()
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
+                });
+                let depth: DepthStencilKey = wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(prepass),
+                    depth_compare: Some(if prepass {
+                        wgpu::CompareFunction::GreaterEqual
+                    } else {
+                        wgpu::CompareFunction::Equal
+                    }),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }
+                .into();
+                let key = FullscreenPipelineKey::fullscreen(
+                    shader_hash,
+                    smallvec::smallvec![target],
+                    Some(depth),
+                );
+                ctx.pipeline_cache.get_or_create_fullscreen(
+                    ctx.device,
+                    shader,
+                    &layout,
+                    &key,
+                    "Helper Private Surface",
+                )
+            }));
         }
 
         let gpu = ctx
@@ -184,17 +269,68 @@ struct HelperPassNode<'a> {
     feature: &'a mut HelperFeature,
     vertices: &'a [HelperVertex],
     vertex_count: u32,
+    surface_count: u32,
+    depth: Option<TextureNodeId>,
     color_format: wgpu::TextureFormat,
     output: TextureNodeId,
 }
 
 impl<'a> PassNode<'a> for HelperPassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
-        self.feature
-            .prepare_resources(ctx, self.vertices, self.color_format);
+        self.feature.prepare_resources(
+            ctx,
+            self.vertices,
+            self.color_format,
+            self.surface_count != 0,
+        );
     }
 
     fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(depth) = self.depth {
+            let pipelines = self
+                .feature
+                .surface_pipelines
+                .expect("surface pipelines missing");
+            for (index, pipeline) in pipelines.into_iter().enumerate() {
+                let color = ctx.get_color_attachment(self.output, RenderTargetOps::Load, None);
+                let mut attachment = ctx
+                    .get_depth_stencil_attachment(depth, 0.0)
+                    .expect("private depth missing");
+                // These two draws share one RDG pass. Explicit Store/Load keeps
+                // nearest depth between them; the terminal surface use discards.
+                attachment.depth_ops = Some(wgpu::Operations {
+                    load: if index == 0 {
+                        wgpu::LoadOp::Clear(0.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: if index == 0 {
+                        wgpu::StoreOp::Store
+                    } else {
+                        wgpu::StoreOp::Discard
+                    },
+                });
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Helper Private Surface"),
+                    color_attachments: &[color],
+                    depth_stencil_attachment: Some(attachment),
+                    ..Default::default()
+                });
+                pass.set_pipeline(ctx.pipeline_cache.get_render_pipeline(pipeline));
+                pass.set_bind_group(
+                    0,
+                    self.feature
+                        .bind_group
+                        .as_ref()
+                        .expect("helper bind group missing"),
+                    &[],
+                );
+                pass.draw(0..self.surface_count, 0..1);
+            }
+        }
+        if self.surface_count == self.vertex_count {
+            return;
+        }
         let color = ctx.get_color_attachment(self.output, RenderTargetOps::Load, None);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Helper Overlay"),
@@ -217,6 +353,6 @@ impl<'a> PassNode<'a> for HelperPassNode<'a> {
                 .expect("helper bind group missing after prepare"),
             &[],
         );
-        pass.draw(0..self.vertex_count, 0..1);
+        pass.draw(self.surface_count..self.vertex_count, 0..1);
     }
 }

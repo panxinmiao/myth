@@ -7,13 +7,15 @@
 //!
 //! Submit [`HelperBatch`] through `Scene::replace_helper_batches` to render in
 //! Myth's terminal editing overlay. Helpers are not scene assets and must not
-//! be included in export/capture. This initial layer is explicitly always
-//! visible; it does not claim physical/transparent-Gaussian occlusion.
+//! be included in export/capture. Overlay is always visible; Surface uses
+//! private nearest-helper depth. Neither claims physical/Gaussian occlusion.
 
 mod draw;
 mod manipulate;
+mod surface;
 mod view;
 
 pub use draw::*;
 pub use manipulate::*;
+pub use surface::*;
 pub use view::*;

@@ -25,9 +25,19 @@ pub enum HelperPrimitive {
     Quad { corners: [Vec3; 4], color: Vec4 },
 }
 
+/// Surface helpers use their own nearest-surface depth, never scene depth.
+/// Overlay keeps the existing always-visible lines and interactive handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HelperDepthMode {
+    #[default]
+    Overlay,
+    Surface,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HelperBatch {
     pub enabled: bool,
+    pub depth_mode: HelperDepthMode,
     pub primitives: Vec<HelperPrimitive>,
 }
 
@@ -35,6 +45,7 @@ impl Default for HelperBatch {
     fn default() -> Self {
         Self {
             enabled: true,
+            depth_mode: HelperDepthMode::Overlay,
             primitives: Vec::new(),
         }
     }

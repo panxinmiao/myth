@@ -3948,6 +3948,95 @@ mod tests {
     }
 
     #[test]
+    fn helper_surface_uses_private_nearest_depth_and_keeps_overlay_above_it() {
+        use myth_gizmos::{HelperBatch, HelperDepthMode};
+        for path in [RenderPath::BasicForward, RenderPath::HighFidelity] {
+            let mut renderer = init_headless_gpu_renderer(path, GpuDrivenMode::Off);
+            let assets = AssetServer::new();
+            let mut scene = Scene::new();
+            let quad = |z| {
+                [
+                    Vec3::new(-1.0, -1.0, z),
+                    Vec3::new(1.0, -1.0, z),
+                    Vec3::new(1.0, 1.0, z),
+                    Vec3::new(-1.0, 1.0, z),
+                ]
+            };
+            let mut near = HelperBatch {
+                depth_mode: HelperDepthMode::Surface,
+                ..Default::default()
+            };
+            near.quad(quad(1.0), Vec4::new(1.0, 0.0, 0.0, 0.2));
+            let mut far = HelperBatch {
+                depth_mode: HelperDepthMode::Surface,
+                ..Default::default()
+            };
+            far.quad(quad(0.0), Vec4::new(0.0, 0.0, 1.0, 0.6));
+            scene.replace_helper_batches(vec![near.clone()]);
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+            let baseline = renderer.readback_pixels().unwrap();
+            let center = (64 * 128 + 64) * 4;
+            assert!(baseline[center] > 50 && baseline[center + 2] == 0);
+            for (frame, batches) in [
+                vec![near.clone(), far.clone()],
+                vec![far.clone(), near.clone()],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                scene.replace_helper_batches(batches);
+                render_frame(
+                    &mut renderer,
+                    &mut scene,
+                    make_camera(),
+                    &assets,
+                    frame as u64 + 1,
+                );
+                let pixels = renderer.readback_pixels().unwrap();
+                assert_eq!(
+                    &pixels[center..center + 4],
+                    &baseline[center..center + 4],
+                    "rear surface must not accumulate alpha in {path:?}"
+                );
+            }
+            let mut overlay = HelperBatch::default();
+            overlay.point(
+                Vec3::new(0.0, 0.0, -2.0),
+                Vec4::new(0.0, 1.0, 0.0, 1.0),
+                8.0,
+            );
+            scene.replace_helper_batches(vec![overlay, near, far]);
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 3);
+            let pixels = renderer.readback_pixels().unwrap();
+            assert!(
+                pixels[center + 1] > 200 && pixels[center] < 10,
+                "interactive overlay must ignore private depth"
+            );
+            let request = renderer.request_frame_readback().unwrap();
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 4);
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .wgpu_ctx
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let capture = renderer.try_take_frame_readback(request).unwrap().unwrap();
+            assert!(
+                capture.pixels[center..center + 3].iter().all(|v| *v == 0),
+                "private surfaces and overlays must not enter clean captures"
+            );
+            scene.replace_helper_batches(Vec::new());
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 5);
+            assert!(!graph_contains_pass(
+                renderer.context.as_ref().unwrap(),
+                "Helper_Overlay"
+            ));
+        }
+    }
+
+    #[test]
     fn helper_overlay_shader_preserves_scene_and_excludes_one_shot_capture() {
         for (path, aa_mode) in [
             (RenderPath::BasicForward, AntiAliasingMode::None),
