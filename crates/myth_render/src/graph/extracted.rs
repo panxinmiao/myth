@@ -311,6 +311,7 @@ pub(crate) struct ExtractedGaussianInstance {
     pub(crate) asset_version: u32,
     pub(crate) asset_identity: u64,
     pub(crate) presentation: myth_scene::GaussianPresentation,
+    pub(crate) clip: Option<myth_scene::GaussianClip>,
     pub(crate) lod_constraint: myth_scene::GaussianLodConstraint,
     pub(crate) native_surface: myth_scene::GaussianNativeSurfaceSettings,
     pub(crate) cast_shadows: bool,

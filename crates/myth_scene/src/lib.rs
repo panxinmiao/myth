@@ -71,12 +71,12 @@ pub use day_night::DayNightCycle;
 pub use environment::Environment;
 #[cfg(feature = "3dgs")]
 pub use gaussian::{
-    GaussianGridReveal, GaussianGridRevealError, GaussianInstance, GaussianLodConstraint,
-    GaussianNativeApproximateMaterial, GaussianNativeApproximateMaterialError,
-    GaussianNativeSurfaceError, GaussianNativeSurfaceMode, GaussianNativeSurfaceSettings,
-    GaussianPresentation, GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
-    GaussianRadialRevealError, GaussianRadialRevealFinish, GaussianRadialRevealMode,
-    GaussianRadialTintBlend, GaussianReveal,
+    GaussianClip, GaussianClipError, GaussianGridReveal, GaussianGridRevealError, GaussianInstance,
+    GaussianLodConstraint, GaussianNativeApproximateMaterial,
+    GaussianNativeApproximateMaterialError, GaussianNativeSurfaceError, GaussianNativeSurfaceMode,
+    GaussianNativeSurfaceSettings, GaussianPresentation, GaussianRadialDotShape,
+    GaussianRadialDualWave, GaussianRadialReveal, GaussianRadialRevealError,
+    GaussianRadialRevealFinish, GaussianRadialRevealMode, GaussianRadialTintBlend, GaussianReveal,
 };
 pub use light::{DirectionalLight, Light, LightKind, PointLight, ShadowConfig, SpotLight};
 pub use mutation::{

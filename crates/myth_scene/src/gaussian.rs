@@ -353,6 +353,52 @@ impl fmt::Display for GaussianNativeSurfaceError {
 
 impl Error for GaussianNativeSurfaceError {}
 
+/// Inclusive center clipping in canonical Gaussian render-local coordinates.
+///
+/// This is a transient per-instance render filter, not an asset rewrite. It
+/// applies to every decoded source page, including pages arriving after an
+/// edit. Covariance tails may cross a boundary when their center is retained.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaussianClip {
+    minimum: Vec3,
+    maximum: Vec3,
+}
+
+impl GaussianClip {
+    pub fn new(minimum: Vec3, maximum: Vec3) -> Result<Self, GaussianClipError> {
+        if !minimum.is_finite() || !maximum.is_finite() || !minimum.cmplt(maximum).all() {
+            return Err(GaussianClipError);
+        }
+        Ok(Self { minimum, maximum })
+    }
+
+    #[must_use]
+    pub const fn minimum(self) -> Vec3 {
+        self.minimum
+    }
+
+    #[must_use]
+    pub const fn maximum(self) -> Vec3 {
+        self.maximum
+    }
+
+    #[must_use]
+    pub fn contains(self, center: Vec3) -> bool {
+        center.cmpge(self.minimum).all() && center.cmple(self.maximum).all()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GaussianClipError;
+
+impl fmt::Display for GaussianClipError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .write_str("Gaussian clip bounds must be finite with positive extent on every axis")
+    }
+}
+impl Error for GaussianClipError {}
+
 /// A Gaussian asset together with its per-scene-instance presentation state.
 ///
 /// Presentation belongs to the scene instance rather than the asset: the same
@@ -361,6 +407,8 @@ impl Error for GaussianNativeSurfaceError {}
 pub struct GaussianInstance {
     pub asset: GaussianAssetHandle,
     pub presentation: GaussianPresentation,
+    /// Independent from reveal animation and never persisted into the asset.
+    pub clip: Option<GaussianClip>,
     pub lod_constraint: GaussianLodConstraint,
     pub native_surface: GaussianNativeSurfaceSettings,
     /// Whether this Gaussian instance participates as a shadow caster.
@@ -380,6 +428,7 @@ impl GaussianInstance {
             presentation: GaussianPresentation {
                 reveal: GaussianReveal::None,
             },
+            clip: None,
             lod_constraint: GaussianLodConstraint::Progressive,
             native_surface: GaussianNativeSurfaceSettings::DISABLED,
             cast_shadows: false,
@@ -395,6 +444,7 @@ impl GaussianInstance {
         Self {
             asset,
             presentation,
+            clip: None,
             lod_constraint: GaussianLodConstraint::Progressive,
             native_surface: GaussianNativeSurfaceSettings::DISABLED,
             cast_shadows: false,
@@ -411,6 +461,7 @@ impl GaussianInstance {
         Self {
             asset,
             presentation,
+            clip: None,
             lod_constraint,
             native_surface: GaussianNativeSurfaceSettings::DISABLED,
             cast_shadows: false,
@@ -1717,6 +1768,20 @@ fn validate_unit(parameter: &'static str, value: f32) -> Result<(), GaussianRadi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gaussian_clip_is_inclusive_finite_and_nonempty() {
+        let clip = super::GaussianClip::new(glam::Vec3::splat(-1.0), glam::Vec3::ONE).unwrap();
+        assert!(clip.contains(glam::Vec3::splat(-1.0)));
+        assert!(clip.contains(glam::Vec3::ONE));
+        assert!(!clip.contains(glam::Vec3::new(1.001, 0.0, 0.0)));
+        assert!(!clip.contains(glam::Vec3::splat(f32::NAN)));
+        assert!(super::GaussianClip::new(glam::Vec3::ZERO, glam::Vec3::ZERO).is_err());
+        assert!(
+            super::GaussianClip::new(glam::Vec3::splat(f32::NEG_INFINITY), glam::Vec3::ONE)
+                .is_err()
+        );
+    }
+
     use super::*;
 
     #[test]

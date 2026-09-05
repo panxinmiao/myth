@@ -180,7 +180,22 @@ snapshot ready 前保持整个 movement frame 不变。MCS spawn 使用有限显
 这种分离使视觉资产、相机相关 Gaussian 工作集和导航碰撞拥有各自的生命周期，也允许
 应用替换控制器或碰撞来源，而不改变 Gaussian 资源模型。
 
-## 7. 扩展原则
+## 7. 临时中心点裁剪
+
+`GaussianInstance::clip` 接受经过校验的 `GaussianClip` 或 `None`。裁剪范围是在
+场景节点变换之前、规范 Gaussian render-local 坐标内的闭合 AABB。使用
+`Scene::edit_gaussian_instance` 修改，确保 Render World 收到变更；清空后恢复原资产。
+
+预处理着色器在渐显动画之前判断每个解码中心，覆盖所有编码以及随后到达的 LOD 页。
+坐标转换使用 source basis 矩阵，不把旋转后的局部框近似为更大的世界 AABB。
+保留高斯的协方差尾部仍可能伸出边界，粗 LOD 代表点也可能与原生 Source 中心不同。
+主视图与阴影共享此过滤；阴影缓存指纹和视觉取点的时效校验也包含裁剪状态。
+裁剪不依赖渐显动画，二者可以独立设置。
+
+此能力只改变渲染/编辑预览，不会重写 MGS、修改 Package 清单、删除标记或裁剪碰撞体。
+发布或导出真正修改后的几何内容，仍需要明确的离线 authoring 操作。
+
+## 8. 扩展原则
 
 未来能力应建立在当前稳定边界上：
 

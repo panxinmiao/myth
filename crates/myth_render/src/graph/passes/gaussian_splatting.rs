@@ -328,6 +328,25 @@ struct GpuRenderSettings {
     _native_surface_pad: u32,
     model_matrix: [f32; 16],
     model_inv_matrix: [f32; 16],
+    clip_minimum_enabled: [f32; 4],
+    clip_maximum: [f32; 4],
+    clip_from_source: [f32; 16],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GaussianClipPlan {
+    bounds: myth_scene::GaussianClip,
+    source_to_render_local: Mat4,
+}
+
+fn gaussian_clip_plan(
+    bounds: Option<myth_scene::GaussianClip>,
+    source_to_render_local: Mat4,
+) -> Option<GaussianClipPlan> {
+    bounds.map(|bounds| GaussianClipPlan {
+        bounds,
+        source_to_render_local,
+    })
 }
 
 #[repr(C)]
@@ -3489,6 +3508,7 @@ impl GaussianPreprocessPipelines {
 
 #[derive(Clone, Copy)]
 struct GaussianInstancePlan {
+    clip: Option<GaussianClipPlan>,
     workset_index: u32,
     asset_index: u32,
     node_handle: NodeHandle,
@@ -3521,6 +3541,7 @@ struct GaussianInstancePlan {
 /// capacity, residency, or camera ordering decisions.
 #[derive(Clone, Copy)]
 struct GaussianInstanceSourcePlan {
+    clip: Option<GaussianClipPlan>,
     asset_index: u32,
     asset_handle: GaussianAssetHandle,
     asset_version: u32,
@@ -3553,6 +3574,7 @@ impl GaussianInstanceSourcePlan {
 
     fn main_instance_plan(self) -> GaussianInstancePlan {
         GaussianInstancePlan {
+            clip: self.clip,
             workset_index: 0,
             asset_index: self.asset_index,
             node_handle: self.node_handle,
@@ -4314,9 +4336,12 @@ fn gaussian_shadow_cacheable_render_settings(settings: &GpuRenderSettings) -> bo
         settings.reveal_shape,
         settings.reveal_band_widths,
         settings.reveal_extra,
+        settings.clip_minimum_enabled,
+        settings.clip_maximum,
     ]
     .into_iter()
     .flatten()
+    .chain(settings.clip_from_source)
     .all(f32::is_finite);
     let model = Mat4::from_cols_array(&settings.model_matrix);
     let model_inverse = Mat4::from_cols_array(&settings.model_inv_matrix);
@@ -5386,6 +5411,7 @@ impl Default for StreamedBudgetScaleState {
 
 #[cfg(feature = "3dgs-sog")]
 struct PendingStreamedInstance {
+    clip: Option<GaussianClipPlan>,
     key: StreamedGaussianInstanceKey,
     asset_index: u32,
     model_matrix: Mat4,
@@ -5493,6 +5519,7 @@ struct MythStreamShadowSourceViewPlan {
 }
 
 struct MythStreamShadowSourcePlan {
+    clip: Option<GaussianClipPlan>,
     asset_index: u32,
     node_handle: NodeHandle,
     presentation: GaussianPresentationPlan,
@@ -5525,6 +5552,7 @@ impl MythStreamShadowSourcePlan {
             .set_alpha_cutoff(self.native_surface.alpha_cutoff())
             .expect("validated MGS shadow alpha cutoff became invalid");
         GaussianInstancePlan {
+            clip: self.clip,
             workset_index,
             asset_index: self.asset_index,
             node_handle: self.node_handle,
@@ -5558,6 +5586,7 @@ struct StreamedSogShadowSourceViewPlan {
 
 #[cfg(feature = "3dgs-sog")]
 struct StreamedSogShadowSourcePlan {
+    clip: Option<GaussianClipPlan>,
     asset_index: u32,
     node_handle: NodeHandle,
     presentation: GaussianPresentationPlan,
@@ -5591,6 +5620,7 @@ impl StreamedSogShadowSourcePlan {
             .set_alpha_cutoff(self.native_surface.alpha_cutoff())
             .expect("validated SSOG shadow alpha cutoff became invalid");
         GaussianInstancePlan {
+            clip: self.clip,
             workset_index,
             asset_index: self.asset_index,
             node_handle: self.node_handle,
@@ -6071,6 +6101,7 @@ fn update_myth_stream_targets(
 }
 
 struct PendingMythStreamedInstance {
+    clip: Option<GaussianClipPlan>,
     key: MythStreamedGaussianInstanceKey,
     asset_index: u32,
     node_handle: NodeHandle,
@@ -6661,6 +6692,7 @@ fn build_streamed_sog_shadow_source_plan(
         });
     }
     (!views.is_empty()).then_some(StreamedSogShadowSourcePlan {
+        clip: pending.clip,
         asset_index: pending.asset_index,
         node_handle: pending.key.node_handle,
         presentation: pending.presentation,
@@ -6916,6 +6948,7 @@ fn build_myth_stream_shadow_source_plan(
         });
     }
     (!views.is_empty()).then_some(MythStreamShadowSourcePlan {
+        clip: pending.clip,
         asset_index: pending.asset_index,
         node_handle: pending.node_handle,
         presentation: pending.presentation,
@@ -7740,6 +7773,7 @@ struct GaussianPickRequest {
 
 #[derive(Clone, Copy)]
 struct GaussianPickProvenance {
+    clip: Option<GaussianClipPlan>,
     node: NodeHandle,
     asset: GaussianAssetHandle,
     version: u32,
@@ -7752,6 +7786,7 @@ struct GaussianPickProvenance {
 
 #[derive(Clone, Copy)]
 struct GaussianRawVisualHit {
+    clip: Option<GaussianClipPlan>,
     hit: SceneHit,
     scene_id: u32,
     model_signature: [u32; 16],
@@ -8009,6 +8044,7 @@ fn resolve_gaussian_pick(
     }
 
     Ok(Some(GaussianRawVisualHit {
+        clip: provenance.clip,
         hit: SceneHit {
             node: provenance.node,
             world_position,
@@ -10845,6 +10881,13 @@ fn validate_gaussian_pick(
     if current_presentation != raw.presentation {
         return Err(VisualPickError::Stale);
     }
+    if gaussian_clip_plan(
+        instance.clip,
+        Mat4::from(asset.source_to_render_local_transform()),
+    ) != raw.clip
+    {
+        return Err(VisualPickError::Stale);
+    }
     Ok(())
 }
 
@@ -11481,6 +11524,7 @@ impl GaussianSplattingFeature {
                     gaussian_presentation_plan(instance.presentation, source_to_render_local);
                 let world_center = source_to_world.transform_point3(cloud.center());
                 pending_mgs.push(PendingMythStreamedInstance {
+                    clip: gaussian_clip_plan(instance.clip, source_to_render_local),
                     key: MythStreamedGaussianInstanceKey {
                         scene_id: scene.scene_id,
                         camera_id: camera.camera_id,
@@ -11526,6 +11570,7 @@ impl GaussianSplattingFeature {
                 let local_center = cloud.center();
                 let world_center = source_to_world.transform_point3(local_center);
                 pending_streamed.push(PendingStreamedInstance {
+                    clip: gaussian_clip_plan(instance.clip, source_to_render_local),
                     key: StreamedGaussianInstanceKey {
                         scene_id: scene.scene_id,
                         camera_id: camera.camera_id,
@@ -11573,6 +11618,7 @@ impl GaussianSplattingFeature {
             static_candidate_count = static_candidate_count.saturating_add(u64::from(num_points));
             let frame_asset = &frame_assets[asset_index as usize];
             let source = GaussianInstanceSourcePlan {
+                clip: gaussian_clip_plan(instance.clip, source_to_render_local),
                 asset_index,
                 asset_handle: frame_asset.handle,
                 asset_version: frame_asset.version,
@@ -12500,6 +12546,7 @@ impl GaussianSplattingFeature {
             ordered_plans.push(OrderedGaussianPlan {
                 static_source: None,
                 plan: GaussianInstancePlan {
+                    clip: pending.clip,
                     workset_index: 0,
                     asset_index: pending.asset_index,
                     node_handle: pending.node_handle,
@@ -12895,6 +12942,7 @@ impl GaussianSplattingFeature {
                         ordered_plans.push(OrderedGaussianPlan {
                             static_source: None,
                             plan: GaussianInstancePlan {
+                                clip: pending.clip,
                                 workset_index: 0,
                                 asset_index: pending.asset_index,
                                 node_handle: pending.key.node_handle,
@@ -13264,6 +13312,7 @@ impl GaussianSplattingFeature {
                     ordered_plans.push(OrderedGaussianPlan {
                         static_source: None,
                         plan: GaussianInstancePlan {
+                            clip: pending.clip,
                             workset_index: 0,
                             asset_index: pending.asset_index,
                             node_handle: pending.key.node_handle,
@@ -13462,6 +13511,7 @@ impl GaussianSplattingFeature {
             for ordered in &mut ordered_plans {
                 let frame_asset = &frame_assets[ordered.plan.asset_index as usize];
                 ordered.plan.pick_token = sample.register_instance(GaussianPickProvenance {
+                    clip: ordered.plan.clip,
                     node: ordered.plan.node_handle,
                     asset: frame_asset.handle,
                     version: frame_asset.version,
@@ -15571,6 +15621,16 @@ impl GaussianComputeResources {
             _native_surface_pad: 0,
             model_matrix: plan.source_to_world,
             model_inv_matrix: source_to_world.inverse().to_cols_array(),
+            clip_minimum_enabled: plan.clip.map_or([0.0; 4], |clip| {
+                clip.bounds.minimum().extend(1.0).to_array()
+            }),
+            clip_maximum: plan.clip.map_or([0.0; 4], |clip| {
+                clip.bounds.maximum().extend(0.0).to_array()
+            }),
+            clip_from_source: plan
+                .clip
+                .map_or(Mat4::IDENTITY, |clip| clip.source_to_render_local)
+                .to_cols_array(),
         }
     }
 }
@@ -18707,6 +18767,7 @@ mod tests {
 
     fn gaussian_shadow_test_instance_plan() -> GaussianInstancePlan {
         GaussianInstancePlan {
+            clip: None,
             workset_index: 0,
             asset_index: 0,
             node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
@@ -19467,6 +19528,7 @@ mod tests {
     ) -> GaussianInstanceSourcePlan {
         let settings = frame_asset.asset.settings();
         GaussianInstanceSourcePlan {
+            clip: None,
             asset_index: 0,
             asset_handle: frame_asset.handle,
             asset_version: frame_asset.version,
@@ -22855,7 +22917,16 @@ mod tests {
 
     #[test]
     fn gaussian_render_settings_match_wgsl_uniform_alignment() {
-        assert_eq!(std::mem::size_of::<GpuRenderSettings>(), 288);
+        assert_eq!(std::mem::size_of::<GpuRenderSettings>(), 384);
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, clip_minimum_enabled),
+            288
+        );
+        assert_eq!(std::mem::offset_of!(GpuRenderSettings, clip_maximum), 304);
+        assert_eq!(
+            std::mem::offset_of!(GpuRenderSettings, clip_from_source),
+            320
+        );
         assert_eq!(
             std::mem::offset_of!(GpuRenderSettings, presentation_flags),
             40
@@ -22900,6 +22971,61 @@ mod tests {
     }
 
     #[test]
+    fn gaussian_clip_keeps_canonical_local_membership_in_every_source_basis() {
+        let bounds =
+            myth_scene::GaussianClip::new(Vec3::new(-1.0, -2.0, -3.0), Vec3::new(1.0, 2.0, 3.0))
+                .unwrap();
+        // Include a general rigid basis: using a transformed enclosing AABB
+        // would incorrectly keep the out-of-range point in this case.
+        for basis in [
+            Mat4::IDENTITY,
+            Mat4::from_rotation_x(std::f32::consts::PI),
+            Mat4::from_rotation_y(0.7),
+            Mat4::from_scale(Vec3::new(-1.0, 1.0, -1.0)),
+        ] {
+            let mut plan = gaussian_shadow_test_instance_plan();
+            let baseline = GaussianComputeResources::render_settings(&plan);
+            assert_eq!(baseline.clip_minimum_enabled[3], 0.0);
+            plan.clip = gaussian_clip_plan(Some(bounds), basis);
+            let settings = GaussianComputeResources::render_settings(&plan);
+            assert_eq!(settings.clip_minimum_enabled[3], 1.0);
+            assert_eq!(settings.clip_from_source, basis.to_cols_array());
+            for (local, keep) in [(Vec3::ZERO, true), (Vec3::new(1.01, 0.0, 0.0), false)] {
+                let source = basis.inverse().transform_point3(local);
+                assert_eq!(
+                    bounds.contains(
+                        Mat4::from_cols_array(&settings.clip_from_source).transform_point3(source)
+                    ),
+                    keep
+                );
+            }
+            assert_ne!(
+                bytemuck::bytes_of(&baseline),
+                bytemuck::bytes_of(&settings),
+                "shadow-cache fingerprints must see clip-only edits"
+            );
+        }
+    }
+
+    #[test]
+    fn gaussian_clip_runs_before_reveal_for_all_decoded_pages() {
+        let shader =
+            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
+        let decode = shader
+            .find("var source_position = decode_position(index)")
+            .unwrap();
+        let clip = shader
+            .find("if (render_settings.clip_minimum_enabled.w > 0.0)")
+            .unwrap();
+        let identity = shader
+            .find("let source_identity_position = source_position")
+            .unwrap();
+        assert!(decode < clip && clip < identity);
+        assert!(shader.contains("any(clip_position < render_settings.clip_minimum_enabled.xyz)"));
+        assert!(shader.contains("any(clip_position > render_settings.clip_maximum.xyz)"));
+    }
+
+    #[test]
     fn radial_header_reuse_does_not_change_grid_uniform_packing() {
         let presentation = GaussianPresentationPlan::GridReveal(GaussianGridRevealPlan {
             center_source: Vec3::new(1.0, 2.0, 3.0),
@@ -22918,6 +23044,7 @@ mod tests {
             swept_radius: 16.0,
         });
         let mut plan = GaussianInstancePlan {
+            clip: None,
             workset_index: 0,
             asset_index: 0,
             node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
@@ -25311,6 +25438,7 @@ mod tests {
             .expect("MGS shadow-source fixture metadata missing");
         let key = mgs_commit_test_key(&fixture, 41, 43);
         let pending = PendingMythStreamedInstance {
+            clip: None,
             key,
             asset_index: 0,
             node_handle: key.node_handle,
@@ -27256,6 +27384,7 @@ mod tests {
     fn gaussian_pass_nodes_form_frame_residency_chain() {
         let sort_config = GaussianSortConfig;
         let plan = GaussianInstancePlan {
+            clip: None,
             workset_index: 0,
             asset_index: 0,
             node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
@@ -27738,6 +27867,7 @@ mod tests {
     fn abandoned_gaussian_projection_does_not_root_frame_residency() {
         let sort_config = GaussianSortConfig;
         let plan = GaussianInstancePlan {
+            clip: None,
             workset_index: 0,
             asset_index: 0,
             node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
@@ -27876,6 +28006,7 @@ mod tests {
     fn prefetch_only_snapshot_keeps_only_frame_residency_live() {
         let sort_config = GaussianSortConfig;
         let plans = [GaussianInstancePlan {
+            clip: None,
             workset_index: 0,
             asset_index: 0,
             node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),
@@ -28006,6 +28137,7 @@ mod tests {
     fn native_surface_outputs_form_portable_second_draw_graph() {
         let sort_config = GaussianSortConfig;
         let plan = GaussianInstancePlan {
+            clip: None,
             workset_index: 0,
             asset_index: 0,
             node_handle: NodeHandle::from(slotmap::KeyData::from_ffi(1)),

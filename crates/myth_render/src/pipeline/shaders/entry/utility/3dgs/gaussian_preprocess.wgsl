@@ -151,6 +151,9 @@ struct RenderSettings {
     _native_surface_pad: u32,
     model_matrix: mat4x4<f32>,
     model_inv_matrix: mat4x4<f32>,
+    clip_minimum_enabled: vec4<f32>,
+    clip_maximum: vec4<f32>,
+    clip_from_source: mat4x4<f32>,
 };
 
 struct PageDispatch {
@@ -636,6 +639,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let focal = u_render_state.focal;
     let viewport = u_render_state.viewport;
     var source_position = decode_position(index);
+    // Inclusive center membership is evaluated before any reveal motion.
+    // Every dispatch (including future LOD pages and shadow views) uses the
+    // current instance filter; source storage remains immutable.
+    if (render_settings.clip_minimum_enabled.w > 0.0) {
+        let clip_position = (render_settings.clip_from_source * vec4<f32>(source_position, 1.0)).xyz;
+        if (any(clip_position < render_settings.clip_minimum_enabled.xyz) ||
+            any(clip_position > render_settings.clip_maximum.xyz)) {
+            return;
+        }
+    }
     let source_identity_position = source_position;
     var reveal_scale = 1.0;
     var reveal_opacity = 1.0;

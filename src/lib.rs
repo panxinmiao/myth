@@ -217,10 +217,11 @@ pub mod prelude {
     };
     #[cfg(feature = "3dgs")]
     pub use myth_scene::{
-        GaussianGridReveal, GaussianGridRevealError, GaussianInstance, GaussianLodConstraint,
-        GaussianNativeApproximateMaterial, GaussianNativeApproximateMaterialError,
-        GaussianNativeSurfaceError, GaussianNativeSurfaceMode, GaussianNativeSurfaceSettings,
-        GaussianPresentation, GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
+        GaussianClip, GaussianClipError, GaussianGridReveal, GaussianGridRevealError,
+        GaussianInstance, GaussianLodConstraint, GaussianNativeApproximateMaterial,
+        GaussianNativeApproximateMaterialError, GaussianNativeSurfaceError,
+        GaussianNativeSurfaceMode, GaussianNativeSurfaceSettings, GaussianPresentation,
+        GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
         GaussianRadialRevealError, GaussianRadialRevealFinish, GaussianRadialRevealMode,
         GaussianRadialTintBlend, GaussianReveal,
     };
@@ -373,12 +374,12 @@ pub use myth_scene::{
 };
 #[cfg(feature = "3dgs")]
 pub use myth_scene::{
-    GaussianGridReveal, GaussianGridRevealError, GaussianInstance, GaussianLodConstraint,
-    GaussianNativeApproximateMaterial, GaussianNativeApproximateMaterialError,
-    GaussianNativeSurfaceError, GaussianNativeSurfaceMode, GaussianNativeSurfaceSettings,
-    GaussianPresentation, GaussianRadialDotShape, GaussianRadialDualWave, GaussianRadialReveal,
-    GaussianRadialRevealError, GaussianRadialRevealFinish, GaussianRadialRevealMode,
-    GaussianRadialTintBlend, GaussianReveal,
+    GaussianClip, GaussianClipError, GaussianGridReveal, GaussianGridRevealError, GaussianInstance,
+    GaussianLodConstraint, GaussianNativeApproximateMaterial,
+    GaussianNativeApproximateMaterialError, GaussianNativeSurfaceError, GaussianNativeSurfaceMode,
+    GaussianNativeSurfaceSettings, GaussianPresentation, GaussianRadialDotShape,
+    GaussianRadialDualWave, GaussianRadialReveal, GaussianRadialRevealError,
+    GaussianRadialRevealFinish, GaussianRadialRevealMode, GaussianRadialTintBlend, GaussianReveal,
 };
 
 // Resources

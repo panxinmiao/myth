@@ -1814,6 +1814,7 @@ fn gaussian_instance(
         asset_version,
         asset_identity,
         presentation: instance.presentation,
+        clip: instance.clip,
         lod_constraint: instance.lod_constraint,
         native_surface: instance.native_surface,
         cast_shadows: instance.cast_shadows,

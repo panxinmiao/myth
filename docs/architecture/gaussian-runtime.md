@@ -205,7 +205,26 @@ navigation collision independent lifecycles. It also lets applications replace
 the controller or collision source without changing the Gaussian resource
 model.
 
-## 7. Extension Principles
+## 7. Transient center clipping
+
+`GaussianInstance::clip` accepts a validated `GaussianClip` or `None`. Bounds
+are an inclusive AABB in canonical Gaussian render-local coordinates, before
+the scene-node transform. Edit it through `Scene::edit_gaussian_instance` so
+the render-world mutation is tracked. Clearing it restores the original asset.
+
+The preprocess shader tests each decoded center before reveal animation,
+for every encoding and every subsequently streamed LOD page. A source-basis
+matrix performs the coordinate conversion; the filter does not approximate
+a rotated local box with a larger world AABB. Covariance tails can cross the
+box, and coarse LOD representatives can differ from the native source centers.
+The filter shares the main/shadow preprocess path and participates in shadow
+cache fingerprints and visual-pick provenance. Reveal animation remains independent.
+
+This is a rendering/edit-preview capability only. It does not mutate MGS,
+change a Package manifest, remove Marker records, or crop collision resources.
+Publishing/exporting edited geometry requires an explicit authoring operation.
+
+## 8. Extension Principles
 
 Future capabilities should build on the current stable boundaries:
 
