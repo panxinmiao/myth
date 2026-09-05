@@ -20,6 +20,9 @@ pub enum HelperPrimitive {
         color: Vec4,
         radius: f32,
     },
+    /// Double-sided, convex planar face with perimeter-ordered world corners.
+    /// Decorative only: gizmos do not derive pointer hit regions from fills.
+    Quad { corners: [Vec3; 4], color: Vec4 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +74,15 @@ impl HelperBatch {
                 color,
                 width,
             );
+        }
+        self
+    }
+    /// Adds a double-sided fill. Submit translucent faces back-to-front, before
+    /// their outlines/handles. Concave, non-planar and degenerate input is ignored.
+    pub fn quad(&mut self, corners: [Vec3; 4], color: Vec4) -> &mut Self {
+        if self.primitives.len() < MAX_HELPER_PRIMITIVES {
+            self.primitives
+                .push(HelperPrimitive::Quad { corners, color });
         }
         self
     }
@@ -209,7 +221,8 @@ pub const AXIS_COLORS: [Vec4; 3] = [
 ];
 pub const HIGHLIGHT_COLOR: Vec4 = Vec4::new(1.0, 0.75, 0.18, 1.0);
 
-/// Triangle-list vertex already expanded to constant pixel thickness.
+/// Homogeneous clip-space triangle-list vertex. Strokes/points have constant
+/// pixel thickness; faces retain W so the GPU clips them across the near plane.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct HelperVertex {
@@ -238,6 +251,34 @@ pub fn tessellate_helpers_into(
         .take(MAX_HELPER_PRIMITIVES)
     {
         let (corners, color) = match *primitive {
+            HelperPrimitive::Quad { corners, color } => {
+                if !valid_quad(corners) || !color.is_finite() || color.w <= 0.0 {
+                    continue;
+                }
+                let clip = corners.map(|p| view.view_projection * p.extend(1.0));
+                if clip.iter().any(|p| !p.is_finite()) {
+                    continue;
+                }
+                // Conservative homogeneous rejection only. Do not project each
+                // corner separately: a visible face may cross the eye/near plane
+                // or surround the viewport with all four corners off screen.
+                let planes = |p: Vec4| [p.w + p.x, p.w - p.x, p.w + p.y, p.w - p.y, p.z, p.w - p.z];
+                let distances = clip.map(planes);
+                if distances.iter().flatten().any(|v| !v.is_finite())
+                    || (0..6).any(|plane| distances.iter().all(|p| p[plane] < 0.0))
+                    || clip.iter().all(|p| p.w <= 0.0)
+                {
+                    continue;
+                }
+                let color = color.clamp(Vec4::ZERO, Vec4::ONE).to_array();
+                for index in [0, 1, 2, 0, 2, 3] {
+                    output.push(HelperVertex {
+                        position: clip[index].to_array(),
+                        color,
+                    });
+                }
+                continue;
+            }
             HelperPrimitive::Line {
                 start,
                 end,
@@ -294,4 +335,24 @@ pub fn tessellate_helpers_into(
             });
         }
     }
+}
+
+fn valid_quad(corners: [Vec3; 4]) -> bool {
+    if corners.iter().any(|p| !p.is_finite()) {
+        return false;
+    }
+    let edges: [Vec3; 4] = std::array::from_fn(|i| corners[(i + 1) % 4] - corners[i]);
+    let extent = edges.iter().map(|e| e.length()).fold(0.0_f32, f32::max);
+    if !extent.is_finite() || extent <= 0.0 {
+        return false;
+    }
+    // Scale first to avoid area overflow/underflow for valid world-space sizes.
+    let edges = edges.map(|e| e / extent);
+    let Some(normal) = edges[0].cross(edges[1]).try_normalize() else {
+        return false;
+    };
+    edges
+        .iter()
+        .all(|e| e.is_finite() && e.dot(normal).abs() <= 1e-5)
+        && (0..4).all(|i| edges[i].cross(edges[(i + 1) % 4]).dot(normal) > 0.0)
 }

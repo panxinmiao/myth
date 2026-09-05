@@ -158,6 +158,14 @@ impl HelperView {
         ]
     }
 
+    /// The inverse reverse-Z depth axis is the projective eye: a position for
+    /// perspective and a direction towards the viewer for orthographic views.
+    /// Unlike projected-center depth, this also classifies faces crossing the eye.
+    pub(crate) fn plane_faces_viewer(self, point: Vec3, outward_normal: Vec3) -> bool {
+        let eye = self.inverse * Vec4::Z;
+        outward_normal.dot(eye.truncate() - point * eye.w) > 0.0
+    }
+
     fn clip_to_pixel(self, clip: Vec4) -> Vec3 {
         let ndc = clip.truncate() / clip.w;
         Vec3::new(

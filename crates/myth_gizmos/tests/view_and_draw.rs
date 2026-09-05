@@ -1,4 +1,6 @@
 //! Public-API tests: no renderer, window, scene, or Gaussian dependency.
+// Vertex ABI and copied/clamped colors are exact contracts, not approximations.
+#![allow(clippy::float_cmp)]
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use myth_gizmos::*;
 
@@ -297,7 +299,8 @@ fn builders_and_cross_batch_tessellation_obey_the_global_primitive_budget() {
         primitives: vec![point; MAX_HELPER_PRIMITIVES],
     };
     full.point(Vec3::NEG_Z, Vec4::ONE, 1.0)
-        .line(Vec3::NEG_Z, Vec3::X, Vec4::ONE, 1.0);
+        .line(Vec3::NEG_Z, Vec3::X, Vec4::ONE, 1.0)
+        .quad([Vec3::ZERO; 4], Vec4::ONE);
     assert_eq!(full.primitives.len(), MAX_HELPER_PRIMITIVES);
     let disabled = HelperBatch {
         enabled: false,
@@ -310,6 +313,99 @@ fn builders_and_cross_batch_tessellation_obey_the_global_primitive_budget() {
     };
     let vertices = tessellate_helpers(&view, &[disabled, full, overflow]);
     assert_eq!(vertices.len(), MAX_HELPER_PRIMITIVES * 6);
+}
+
+fn face_at(z: f32) -> [Vec3; 4] {
+    [
+        Vec3::new(-1.0, -1.0, z),
+        Vec3::new(1.0, -1.0, z),
+        Vec3::new(1.0, 1.0, z),
+        Vec3::new(-1.0, 1.0, z),
+    ]
+}
+
+#[test]
+fn quad_keeps_homogeneous_w_for_gpu_clipping_from_inside_or_outside() {
+    let view = perspective(Vec2::splat(800.0));
+    let crossing = [
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(1.0, -1.0, 1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+    ];
+    for corners in [
+        face_at(-2.0),
+        crossing,
+        face_at(-0.2).map(|p| p * Vec3::new(10.0, 10.0, 1.0)),
+    ] {
+        for corners in [corners, [corners[3], corners[2], corners[1], corners[0]]] {
+            let mut batch = HelperBatch::default();
+            batch.quad(corners, Vec4::new(1.0, 0.5, 0.2, 0.04));
+            let vertices = tessellate_helpers(&view, &[batch]);
+            assert_eq!(vertices.len(), 6);
+            for (vertex, index) in vertices.iter().zip([0, 1, 2, 0, 2, 3]) {
+                assert_eq!(
+                    vertex.position,
+                    (view.view_projection() * corners[index].extend(1.0)).to_array()
+                );
+                assert_eq!(vertex.color, [1.0, 0.5, 0.2, 0.04]);
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_and_culled_quads_do_not_poison_neighbors() {
+    let view = orthographic();
+    let good = face_at(-1.0);
+    let mut warped = good;
+    warped[0].z += 1.0;
+    let mut concave = good;
+    concave[2] = Vec3::new(-0.5, -0.5, -1.0);
+    let mut batch = HelperBatch::default();
+    for corners in [
+        [Vec3::splat(f32::NAN); 4],
+        [Vec3::splat(f32::INFINITY); 4],
+        [Vec3::ZERO; 4],
+        [good[0], good[2], good[1], good[3]],
+        warped,
+        concave,
+        face_at(1.0),
+        face_at(-101.0),
+        good.map(|p| p + Vec3::X * 100.0),
+    ] {
+        batch.quad(corners, Vec4::ONE);
+    }
+    for color in [
+        Vec4::splat(f32::NAN),
+        Vec4::ZERO,
+        Vec4::new(1.0, 1.0, 1.0, -0.1),
+    ] {
+        batch.quad(good, color);
+    }
+    batch.quad(good, Vec4::new(-1.0, 2.0, 0.5, 2.0));
+    let vertices = tessellate_helpers(&view, &[batch]);
+    assert_eq!(vertices.len(), 6);
+    assert!(vertices.iter().all(|v| v.color == [0.0, 1.0, 0.5, 1.0]));
+}
+
+#[test]
+fn quad_submission_retains_six_vertex_budget_and_respects_disabled_batches() {
+    let view = orthographic();
+    let quad = HelperPrimitive::Quad {
+        corners: face_at(-1.0),
+        color: Vec4::ONE,
+    };
+    let mut batch = HelperBatch {
+        enabled: false,
+        primitives: vec![quad; MAX_HELPER_PRIMITIVES + 1],
+    };
+    assert!(tessellate_helpers(&view, &[batch.clone()]).is_empty());
+    batch.enabled = true;
+    assert_eq!(
+        tessellate_helpers(&view, &[batch]).len(),
+        MAX_HELPER_PRIMITIVES * 6
+    );
 }
 
 #[test]

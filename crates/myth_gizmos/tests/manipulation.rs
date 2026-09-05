@@ -1,5 +1,8 @@
 //! Black-box interaction contracts; expected motion is authored in world/local
 //! space and projected into pointer coordinates, never derived from tool deltas.
+// Identity/cancel payloads and copied style constants must remain exact;
+// numerically computed world-space motion is checked with a tolerance below.
+#![allow(clippy::float_cmp)]
 use glam::{Mat4, Quat, Vec2, Vec3};
 use myth_gizmos::*;
 
@@ -736,11 +739,186 @@ fn active_translation_and_crop_draw_follow_preview_then_restore_on_cancel() {
         expected.transform = delta.apply_transform(config.transform);
         expected.pivot = delta.transform_point(config.pivot);
         expected.bounds = delta.bounds;
+        // Geometry follows the same preview, while a held face is intentionally
+        // stronger than a merely hovered face.
+        expected.style.bounds_face_opacity[1] = expected.style.bounds_face_opacity[2];
         let expected = Gizmo::new(expected).unwrap().draw(&view, Some(handle));
         assert_eq!(gizmo.draw(&view, None), expected);
         gizmo.finish(false).unwrap();
         assert_eq!(gizmo.draw(&view, None), before);
     }
+}
+
+#[test]
+fn bounds_faces_follow_transformed_planes_and_draw_before_outlines_and_handles() {
+    let config = crop_config();
+    let inverse = config.transform.matrix().inverse();
+    let bounds = config.bounds.unwrap();
+    for perspective in [false, true] {
+        for eye in [Vec3::new(5.0, 4.0, 7.0), Vec3::new(-5.0, -4.0, -7.0)] {
+            let view = view(eye, perspective, 2.0);
+            let batch = Gizmo::new(config).unwrap().draw(&view, None);
+            let mut depths = Vec::new();
+            let mut planes = Vec::new();
+            for primitive in &batch.primitives[..6] {
+                let HelperPrimitive::Quad { corners, color } = primitive else {
+                    panic!("all six fills precede outlines")
+                };
+                assert_eq!(color.w, 0.04);
+                let local = corners.map(|p| inverse.transform_point3(p));
+                for p in local {
+                    for axis in 0..3 {
+                        assert!(
+                            (p[axis] - bounds.minimum[axis])
+                                .abs()
+                                .min((p[axis] - bounds.maximum[axis]).abs())
+                                < 1e-5
+                        );
+                    }
+                }
+                let plane = (0..3)
+                    .flat_map(|axis| [false, true].map(move |maximum| (axis, maximum)))
+                    .find(|&(axis, maximum)| {
+                        local.iter().all(|p| {
+                            (p[axis]
+                                - if maximum {
+                                    bounds.maximum[axis]
+                                } else {
+                                    bounds.minimum[axis]
+                                })
+                            .abs()
+                                < 1e-5
+                        })
+                    })
+                    .unwrap();
+                assert!(!planes.contains(&plane));
+                planes.push(plane);
+                let center = corners.iter().copied().sum::<Vec3>() * 0.25;
+                let (axis_index, maximum) = plane;
+                let normal = axis(config, axis_index) * if maximum { 1.0 } else { -1.0 };
+                let front = normal.dot(if perspective { eye - center } else { eye }) > 0.0;
+                depths.push((front, view.project(center).unwrap().z));
+            }
+            assert!(depths.windows(2).all(|pair| pair[0] <= pair[1]));
+            assert!(
+                batch.primitives[6..18]
+                    .iter()
+                    .all(|p| matches!(p, HelperPrimitive::Line { .. }))
+            );
+            assert!(
+                batch.primitives[18..]
+                    .iter()
+                    .all(|p| matches!(p, HelperPrimitive::Point { .. }))
+            );
+        }
+    }
+}
+
+#[test]
+fn elongated_bounds_sort_exit_faces_before_entry_faces_even_when_center_depth_disagrees() {
+    let eye = Vec3::new(20.0, 0.7, 3.0);
+    let mut config = config(GizmoMode::Bounds);
+    config.bounds = Some(GizmoBounds {
+        minimum: Vec3::new(-18.0, -0.5, -1.0),
+        maximum: Vec3::new(18.0, 0.5, 1.0),
+    });
+    for perspective in [false, true] {
+        let view = view(eye, perspective, 1.0);
+        let batch = Gizmo::new(config).unwrap().draw(&view, None);
+        let mut fronts = Vec::new();
+        for p in &batch.primitives[..6] {
+            let HelperPrimitive::Quad { corners, .. } = p else {
+                unreachable!()
+            };
+            let center = corners.iter().copied().sum::<Vec3>() * 0.25;
+            let axis = (0..3)
+                .find(|&a| corners.iter().all(|p| p[a] == center[a]))
+                .unwrap();
+            let mut normal = Vec3::ZERO;
+            normal[axis] = center[axis].signum();
+            fronts.push(normal.dot(if perspective { eye - center } else { eye }) > 0.0);
+        }
+        assert_eq!(fronts, vec![false, false, false, true, true, true]);
+    }
+}
+
+#[test]
+fn bounds_fill_hover_drag_and_cancel_have_distinct_opacity_without_stealing_orbit() {
+    let view = oblique();
+    let config = config(GizmoMode::Bounds);
+    let mut gizmo = Gizmo::new(config).unwrap();
+    let handle = GizmoHandle::Face {
+        axis: 0,
+        maximum: true,
+    };
+    let pointer = project(view, Vec3::X);
+    assert_eq!(gizmo.hit_test(&view, pointer), Some(handle));
+    // Clearly inside a visible face but far from its center and all other handles.
+    let empty = project(view, Vec3::new(1.0, 0.6, 0.6));
+    assert_eq!(gizmo.hit_test(&view, empty), None);
+    assert!(gizmo.begin(view, empty).is_none());
+    let opacities = |batch: HelperBatch| {
+        batch
+            .primitives
+            .into_iter()
+            .filter_map(|p| {
+                if let HelperPrimitive::Quad { color, .. } = p {
+                    Some(color.w)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(opacities(gizmo.draw(&view, None)), vec![0.04; 6]);
+    let hovered = gizmo.draw(&view, Some(handle));
+    assert_eq!(
+        opacities(hovered.clone())
+            .iter()
+            .filter(|&&a| a == 0.12)
+            .count(),
+        1
+    );
+    assert_eq!(hovered.primitives.iter().filter(|p| matches!(p, HelperPrimitive::Line { width, .. } if *width == config.style.line_width_points * 1.5)).count(), 4);
+    gizmo.begin(view, pointer).unwrap();
+    // The active face wins even if a host supplies another hovered handle.
+    let held = opacities(gizmo.draw(
+        &view,
+        Some(GizmoHandle::Face {
+            axis: 1,
+            maximum: false,
+        }),
+    ));
+    assert_eq!(held.iter().filter(|&&a| a == 0.18).count(), 1);
+    assert_eq!(held.iter().filter(|&&a| a == 0.04).count(), 5);
+    gizmo.finish(false).unwrap();
+    assert_eq!(opacities(gizmo.draw(&view, None)), vec![0.04; 6]);
+}
+
+#[test]
+fn bounds_fill_style_is_validated_and_can_be_disabled_without_changing_hits() {
+    for opacity in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+        for index in 0..3 {
+            let mut config = config(GizmoMode::Bounds);
+            config.style.bounds_face_opacity[index] = opacity;
+            assert!(Gizmo::new(config).is_none());
+        }
+    }
+    let mut config = config(GizmoMode::Bounds);
+    config.style.bounds_face_opacity = [0.0; 3];
+    let gizmo = Gizmo::new(config).unwrap();
+    assert_eq!(
+        gizmo.hit_test(&oblique(), project(oblique(), Vec3::X)),
+        Some(GizmoHandle::Face {
+            axis: 0,
+            maximum: true
+        })
+    );
+    assert!(
+        tessellate_helpers(&oblique(), &[gizmo.draw(&oblique(), None)])
+            .iter()
+            .all(|v| v.color[3] == 1.0)
+    );
 }
 
 #[test]

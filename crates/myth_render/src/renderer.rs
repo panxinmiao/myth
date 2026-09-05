@@ -3880,6 +3880,15 @@ mod tests {
 
     fn helper_test_batch() -> myth_gizmos::HelperBatch {
         let mut batch = myth_gizmos::HelperBatch::default();
+        batch.quad(
+            [
+                Vec3::new(-0.5, -0.5, 0.0),
+                Vec3::new(0.5, -0.5, 0.0),
+                Vec3::new(0.5, 0.5, 0.0),
+                Vec3::new(-0.5, 0.5, 0.0),
+            ],
+            Vec4::new(1.0, 0.75, 0.18, 0.04),
+        );
         batch.line(
             Vec3::new(-1.0, 0.0, 0.0),
             Vec3::new(1.0, 0.0, 0.0),
@@ -3887,6 +3896,55 @@ mod tests {
             16.0,
         );
         batch
+    }
+
+    #[test]
+    fn helper_quad_is_double_sided_and_clips_across_eye_and_near_planes() {
+        let mut renderer = init_headless_renderer();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let mut frame = 0;
+        // Camera is at (0,0,5), looking towards -Z. Every case covers the
+        // viewport, including when all corners are off screen or two are behind
+        // the eye. Do not discard such faces because their center/corners fail
+        // ordinary point projection.
+        for corners in [
+            [
+                Vec3::new(-10.0, -10.0, 4.8),
+                Vec3::new(10.0, -10.0, 4.8),
+                Vec3::new(10.0, 10.0, 4.8),
+                Vec3::new(-10.0, 10.0, 4.8),
+            ],
+            [
+                Vec3::new(-1.0, -1.0, 3.5),
+                Vec3::new(1.0, -1.0, 5.5),
+                Vec3::new(1.0, 1.0, 5.5),
+                Vec3::new(-1.0, 1.0, 3.5),
+            ],
+        ] {
+            let mut previous = None;
+            for corners in [corners, [corners[3], corners[2], corners[1], corners[0]]] {
+                let mut batch = myth_gizmos::HelperBatch::default();
+                batch.quad(corners, Vec4::new(1.0, 0.0, 0.0, 0.12));
+                scene.replace_helper_batches(vec![batch]);
+                render_frame(&mut renderer, &mut scene, make_camera(), &assets, frame);
+                frame += 1;
+                let pixels = renderer.readback_pixels().unwrap();
+                assert!(
+                    pixels
+                        .chunks_exact(4)
+                        .all(|p| p[0] > 30 && p[0] < 150 && p[1] == 0 && p[2] == 0),
+                    "clipped face must cover the viewport once, with no opaque patch or diagonal seam"
+                );
+                if let Some(previous) = previous {
+                    assert_eq!(
+                        pixels, previous,
+                        "back face must remain visible from inside the box"
+                    );
+                }
+                previous = Some(pixels);
+            }
+        }
     }
 
     #[test]

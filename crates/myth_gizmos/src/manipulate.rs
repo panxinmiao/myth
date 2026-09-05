@@ -81,6 +81,9 @@ pub struct GizmoStyle {
     pub translation_snap: f32,
     pub rotation_snap_radians: f32,
     pub scale_snap: f32,
+    /// Bounds face alpha for idle, hovered and dragged faces respectively.
+    /// Zero disables a fill; outlines and center-handle hit regions are unaffected.
+    pub bounds_face_opacity: [f32; 3],
 }
 impl Default for GizmoStyle {
     fn default() -> Self {
@@ -92,6 +95,7 @@ impl Default for GizmoStyle {
             translation_snap: 0.1,
             rotation_snap_radians: std::f32::consts::PI / 12.0,
             scale_snap: 0.1,
+            bounds_face_opacity: [0.04, 0.12, 0.18],
         }
     }
 }
@@ -112,6 +116,10 @@ impl GizmoStyle {
             && self.radius_points <= 1024.0
             && self.line_width_points <= 16.0
             && self.hit_radius_points <= 64.0
+            && self
+                .bounds_face_opacity
+                .into_iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(&v))
     }
 }
 
@@ -276,6 +284,7 @@ impl Gizmo {
             };
             for primitive in batch.primitives {
                 let d = match primitive {
+                    HelperPrimitive::Quad { .. } => None,
                     HelperPrimitive::Line {
                         start, end, width, ..
                     } => view
@@ -498,6 +507,7 @@ impl Gizmo {
                     match primitive {
                         HelperPrimitive::Line { color, .. }
                         | HelperPrimitive::Point { color, .. } => *color = HIGHLIGHT_COLOR,
+                        HelperPrimitive::Quad { .. } => {}
                     }
                 }
             }
@@ -505,6 +515,69 @@ impl Gizmo {
         };
         if config.mode == GizmoMode::Bounds {
             let bounds = config.bounds.expect("validated bounds");
+            let transform = config.transform.matrix();
+            let mut faces = Vec::with_capacity(6);
+            for axis in 0..3 {
+                for maximum in [false, true] {
+                    let corners = [(false, false), (true, false), (true, true), (false, true)].map(
+                        |(a, b)| {
+                            let mut point = bounds.minimum;
+                            point[axis] = if maximum {
+                                bounds.maximum[axis]
+                            } else {
+                                bounds.minimum[axis]
+                            };
+                            for (index, high) in [((axis + 1) % 3, a), ((axis + 2) % 3, b)] {
+                                point[index] = if high {
+                                    bounds.maximum[index]
+                                } else {
+                                    bounds.minimum[index]
+                                };
+                            }
+                            transform.transform_point3(point)
+                        },
+                    );
+                    let handle = GizmoHandle::Face {
+                        axis: axis as u8,
+                        maximum,
+                    };
+                    let selected = highlight == Some(handle);
+                    let state = if self.active_handle() == Some(handle) {
+                        2
+                    } else {
+                        usize::from(selected)
+                    };
+                    // A restrained common tint avoids six saturated overlapping
+                    // axis colors changing the apparent appearance of the asset.
+                    let color = if selected {
+                        HIGHLIGHT_COLOR.truncate()
+                    } else {
+                        Vec3::new(0.9, 0.78, 0.55)
+                    }
+                    .extend(config.style.bounds_face_opacity[state]);
+                    let center = corners.iter().map(|p| *p * 0.25).sum::<Vec3>();
+                    let clip = view.view_projection * center.extend(1.0);
+                    let depth = if clip.w > 0.0 {
+                        clip.z / clip.w
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    let front = view.plane_faces_viewer(
+                        center,
+                        config.axis(axis) * if maximum { 1.0 } else { -1.0 },
+                    );
+                    faces.push((front, depth, corners, color, selected));
+                }
+            }
+            // Every ray through a convex box meets an entry/front face before
+            // an exit/back face. Group backs first: center-depth sorting alone
+            // is incorrect for elongated boxes. Reverse-Z breaks ties stably.
+            faces.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            for (_, _, corners, color, _) in &faces {
+                let mut fill = HelperBatch::default();
+                fill.quad(*corners, *color);
+                add(None, fill);
+            }
             let mut wire = HelperBatch::default();
             wire.wire_box(
                 bounds.minimum,
@@ -514,6 +587,20 @@ impl Gizmo {
                 width,
             );
             add(None, wire);
+            for (_, _, corners, _, selected) in &faces {
+                if *selected {
+                    let mut outline = HelperBatch::default();
+                    for i in 0..4 {
+                        outline.line(
+                            corners[i],
+                            corners[(i + 1) % 4],
+                            HIGHLIGHT_COLOR,
+                            width * 1.5,
+                        );
+                    }
+                    add(None, outline);
+                }
+            }
             for axis in 0..3 {
                 for maximum in [false, true] {
                     let mut point = bounds.center();
