@@ -777,6 +777,35 @@ mod tests {
     }
 
     #[test]
+    fn transform_validation_preserves_uniform_rotation_at_large_translations() {
+        let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        for scale in [0.125, 1.0, 3.5] {
+            let untranslated = CharacterCollisionTransform::new(
+                Affine3A::from_scale_rotation_translation(Vec3::splat(scale), rotation, Vec3::ZERO),
+            )
+            .unwrap();
+            let translated =
+                CharacterCollisionTransform::new(Affine3A::from_scale_rotation_translation(
+                    Vec3::splat(scale),
+                    rotation,
+                    Vec3::new(1_000_000.0, -2_000_000.0, 3_000_000.0),
+                ))
+                .unwrap();
+            assert_eq!(translated.uniform_scale, untranslated.uniform_scale);
+            assert!((translated.uniform_scale - scale).abs() < 1.0e-6);
+        }
+        assert_eq!(
+            CharacterCollisionTransform::new(Affine3A::from_scale_rotation_translation(
+                Vec3::new(1.0, 2.0, 1.0),
+                rotation,
+                Vec3::splat(1_000_000.0),
+            ))
+            .unwrap_err(),
+            CharacterCollisionTransformError::InvalidUniformScale,
+        );
+    }
+
+    #[test]
     fn transform_accepts_rotation_but_rejects_nonuniform_shear_and_nonfinite_inverse() {
         assert_eq!(
             CharacterCollisionTransform::new(Affine3A::from_scale(Vec3::new(1.0, 2.0, 1.0)))
