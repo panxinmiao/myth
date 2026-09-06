@@ -95,7 +95,7 @@ walk.spawn_near_voxel(&world_query, eye, VoxelWalkSpawnPolicy::default())?;
 walk.update(camera_transform, &engine.input, &world_query, look_enabled, dt)?;
 ```
 
-`TransformedCollision` 当前要求 uniform scale、无 shear，并保持 local Y 与 world Y 平行。角色半径、eye height、step、skin 和移动速度属于应用策略，而不是 voxel 文件属性。
+`TransformedCollision` 支持任意资源旋转，要求 uniform scale 且无 shear。world-vertical capsule 会逆变换成 source-local oriented capsule；重力和地面法线判定保持在世界坐标中。角色半径、eye height、step、skin 和移动速度属于应用策略，而不是 voxel 文件属性。
 
 无需 collision query 即可创建 Free Flight：
 

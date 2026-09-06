@@ -707,3 +707,87 @@ async fn http_package_two_page_coverage_and_walk_are_bounded_and_fail_closed() {
         manager.index().trusted_index_digest()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tilted_http_walk_holds_until_oriented_query_coverage_is_authenticated() {
+    let server = RangeServer::start(BTreeMap::from([
+        (
+            "/scene.myth-gaussian.json".to_string(),
+            Arc::from(package_bytes()),
+        ),
+        ("/scene.mgs".to_string(), Arc::from(MGS_BYTES)),
+        ("/surface.mcs".to_string(), Arc::from(MCS_BYTES)),
+    ]));
+    let assets = AssetServer::new();
+    let loaded = assets
+        .load_gaussian_package_async(server.url("/scene.myth-gaussian.json"))
+        .await
+        .unwrap();
+    let binding = loaded.myth_collision().unwrap();
+    let lattice = binding.manager().index().metadata().lattice();
+    let seam_x = lattice.origin()[0] + 64.0 * lattice.voxel_size();
+    let rotation = glam::Quat::from_euler(glam::EulerRot::XYZ, 0.21, -0.32, 0.17);
+    let matrix =
+        Affine3A::from_scale_rotation_translation(Vec3::ONE, rotation, Vec3::new(3., -4., 7.));
+    let eye = matrix.transform_point3(Vec3::new(seam_x, 0.45, 0.));
+    let config = walk_config();
+    let mut controls = WalkControls::try_with_config(eye, eye + Vec3::NEG_Z, config).unwrap();
+    let mut walk = MythCollisionWalkSession::from_package(
+        assets.clone(),
+        binding,
+        matrix,
+        MythCollisionWalkPolicy {
+            coverage_padding_tiles: 0,
+            max_spawn_candidates: 8,
+        },
+    )
+    .unwrap();
+    let frozen = (
+        controls.eye_position(),
+        controls.velocity(),
+        controls.capsule_center(),
+    );
+    assert_eq!(
+        walk.advance(&mut controls, WalkCommand::default(), config.fixed_dt)
+            .unwrap(),
+        MythCollisionWalkAdvance::Held
+    );
+    server.wait_until_demand_blocked(Duration::from_secs(5));
+    assert_eq!(
+        walk.advance(&mut controls, WalkCommand::default(), config.fixed_dt)
+            .unwrap(),
+        MythCollisionWalkAdvance::Held
+    );
+    assert_eq!(
+        (
+            controls.eye_position(),
+            controls.velocity(),
+            controls.capsule_center()
+        ),
+        frozen
+    );
+    server.release_demand();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match walk
+            .advance(&mut controls, WalkCommand::default(), config.fixed_dt)
+            .unwrap()
+        {
+            MythCollisionWalkAdvance::Ready(_) => break,
+            MythCollisionWalkAdvance::Held => {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+    assert_eq!(walk.stats().resident_pages, 2);
+    assert!(
+        controls.velocity().y < 0.0,
+        "gravity remains world -Y after resource rotation"
+    );
+    assert!((controls.eye_position().x - frozen.0.x).abs() < 1e-6);
+    assert!((controls.eye_position().z - frozen.0.z).abs() < 1e-6);
+    walk.release_coverage();
+    drop(walk);
+    loaded.release();
+}

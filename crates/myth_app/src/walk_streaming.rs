@@ -12,7 +12,7 @@ use myth_assets::{
 use myth_resources::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
     CharacterCollisionQueryError, CharacterCollisionTransform, CharacterCollisionTransformError,
-    MythCollisionCoveragePlan, MythCollisionSnapshotError, VerticalCapsule,
+    MythCollisionCoveragePlan, MythCollisionSnapshotError, OrientedCapsule, VerticalCapsule,
 };
 
 use crate::walk_controls::{
@@ -510,6 +510,34 @@ impl CoverageCheckedSnapshot<'_> {
 }
 
 impl CharacterCollisionQuery for CoverageCheckedSnapshot<'_> {
+    fn oriented_capsule_overlap(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        self.require_bounds(CharacterCollisionBounds::closed_oriented_capsule_sweep(
+            center,
+            capsule,
+            Vec3::ZERO,
+        )?)?;
+        self.snapshot.oriented_capsule_overlap(center, capsule)
+    }
+
+    fn oriented_capsule_cast(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        self.require_bounds(CharacterCollisionBounds::closed_oriented_capsule_sweep(
+            center,
+            capsule,
+            displacement,
+        )?)?;
+        self.snapshot
+            .oriented_capsule_cast(center, capsule, displacement)
+    }
+
     fn vertical_capsule_overlap(
         &self,
         center: Vec3,

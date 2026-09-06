@@ -242,7 +242,7 @@ pub mod prelude {
     pub use myth_resources::{
         CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
         CharacterCollisionQueryError, CharacterCollisionTransform,
-        CharacterCollisionTransformError, TransformedCollision, VerticalCapsule,
+        CharacterCollisionTransformError, OrientedCapsule, TransformedCollision, VerticalCapsule,
     };
     #[cfg(feature = "3dgs-voxel")]
     pub use myth_resources::{
@@ -444,7 +444,7 @@ pub use myth_resources::{
 pub use myth_resources::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
     CharacterCollisionQueryError, CharacterCollisionTransform, CharacterCollisionTransformError,
-    TransformedCollision, VerticalCapsule,
+    OrientedCapsule, TransformedCollision, VerticalCapsule,
 };
 #[cfg(feature = "3dgs-voxel")]
 pub use myth_resources::{

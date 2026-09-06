@@ -174,9 +174,10 @@ PlayCanvas voxel data is expressed in the PlayCanvas render frame. Applications
 compose `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()`;
 this one-time 180-degree Y companion adapter maps directly into the canonical
 render-local frame shared with rendering and does not depend on the asset's
-decoded source basis. Character collision currently accepts only uniform scale,
-no shear, and transforms that preserve the vertical axis, maintaining
-sphere/capsule query semantics.
+decoded source basis. Character collision accepts arbitrary rotation with
+uniform scale and no shear. A world-vertical capsule becomes an oriented
+source-local capsule for analytic queries, preserving world-Y gravity without
+rebaking the collision asset. Non-uniform scale remains unsupported.
 
 The experimental, pre-release Myth Collision Stream (MCS) extends this
 independent boundary rather than the Gaussian page model. Its schema, decoded

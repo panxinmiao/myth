@@ -36,7 +36,7 @@ use myth_resources::{
     MYTH_COLLISION_MAX_SNAPSHOT_DECODED_BYTES, MYTH_COLLISION_MAX_SNAPSHOT_PAGES,
     MYTH_COLLISION_MAX_SNAPSHOT_TILES, MythCollisionCoveragePlan, MythCollisionRayHit,
     MythCollisionSnapshot, MythCollisionSnapshotError, MythCollisionSourceGeneration,
-    VerticalCapsule,
+    OrientedCapsule, VerticalCapsule,
 };
 use parking_lot::Mutex;
 
@@ -329,6 +329,24 @@ impl MythCollisionRangeSnapshot {
 }
 
 impl CharacterCollisionQuery for MythCollisionRangeSnapshot {
+    fn oriented_capsule_overlap(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        self.snapshot.oriented_capsule_overlap(center, capsule)
+    }
+
+    fn oriented_capsule_cast(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        self.snapshot
+            .oriented_capsule_cast(center, capsule, displacement)
+    }
+
     fn vertical_capsule_overlap(
         &self,
         center: Vec3,

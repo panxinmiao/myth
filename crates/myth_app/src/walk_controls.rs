@@ -604,7 +604,7 @@ impl WalkControls {
             if !is_walkable(hit.normal, self.config) {
                 continue;
             }
-            let grounded = hit.center + hit.normal * contact_epsilon(capsule);
+            let grounded = hit.center + Vec3::Y * contact_epsilon(capsule);
             match collision.vertical_capsule_overlap(grounded, capsule) {
                 Ok(None) => return Ok(self.commit_grounded_spawn(grounded, hit.normal)),
                 Ok(Some(_))
@@ -824,7 +824,7 @@ impl WalkControls {
             if !is_walkable(hit.normal, self.config) {
                 continue;
             }
-            let grounded = hit.center + hit.normal * contact_epsilon(capsule);
+            let grounded = hit.center + Vec3::Y * contact_epsilon(capsule);
             if collision
                 .vertical_capsule_overlap(grounded, capsule)?
                 .is_some()
@@ -1235,7 +1235,9 @@ impl WalkControls {
                     if let Some(hit) = hit
                         && is_walkable(hit.normal, self.config)
                     {
-                        let candidate = hit.center + hit.normal * contact_epsilon(capsule);
+                        // Ground clearance follows world up. Repeated normal-
+                        // directed nudges drift sideways on a rotated floor.
+                        let candidate = hit.center + Vec3::Y * contact_epsilon(capsule);
                         if let Some((grounded, recoveries)) = settle_motion_position(
                             collision,
                             candidate,
@@ -1490,11 +1492,10 @@ fn find_nearby_voxel_spawn(
         maximum.max(lower.abs()).max(upper.abs())
     });
     let inflated = inflated_capsule(config);
-    let local_extent = Vec3::new(
-        inflated.radius / scale,
-        (inflated.half_height + inflated.radius) / scale,
-        inflated.radius / scale,
-    );
+    let local_extent = world_to_local
+        .transform_vector3(Vec3::Y * inflated.half_height)
+        .abs()
+        + Vec3::splat(inflated.radius / scale);
     let grid_size = grid.size();
     if (0..3).any(|axis| 2.0 * f64::from(local_extent[axis]) > f64::from(grid_size[axis])) {
         return Ok(None);
@@ -1505,7 +1506,7 @@ fn find_nearby_voxel_spawn(
     };
     let radius_squared = f64::from(policy.search_radius).powi(2);
     let step_squared = f64::from(world_resolution).powi(2);
-    let mut best: Option<(f64, Vec3)> = None;
+    let mut best: Option<(f64, Vec3, Vec3)> = None;
     let context = VoxelSpawnSearchContext {
         collision,
         local_to_world,
@@ -1523,7 +1524,7 @@ fn find_nearby_voxel_spawn(
 
     'shells: for shell in 0..=max_shell {
         let shell_distance = f64::from(shell) * f64::from(world_resolution);
-        if best.is_some_and(|(distance_squared, _)| {
+        if best.is_some_and(|(distance_squared, _, _)| {
             shell_distance * shell_distance >= distance_squared
         }) {
             break;
@@ -1549,7 +1550,7 @@ fn find_nearby_voxel_spawn(
                     let candidate_distance_squared =
                         delta.into_iter().map(|value| value * value).sum::<f64>() * step_squared;
                     if candidate_distance_squared > radius_squared
-                        || best.is_some_and(|(best_distance_squared, _)| {
+                        || best.is_some_and(|(best_distance_squared, _, _)| {
                             candidate_distance_squared >= best_distance_squared
                         })
                     {
@@ -1558,18 +1559,18 @@ fn find_nearby_voxel_spawn(
 
                     let candidate_eye_local =
                         origin_eye_local + Vec3::new(dx as f32, dy as f32, dz as f32) * resolution;
-                    let Some(position) =
+                    let Some((position, normal)) =
                         context.validate_candidate(candidate_eye_local, &mut budget)?
                     else {
                         continue;
                     };
-                    best = Some((candidate_distance_squared, position));
+                    best = Some((candidate_distance_squared, position, normal));
                 }
             }
         }
     }
 
-    Ok(best.map(|(_, position)| (position, Vec3::Y)))
+    Ok(best.map(|(_, position, normal)| (position, normal)))
 }
 
 #[cfg(feature = "3dgs-voxel")]
@@ -1578,7 +1579,7 @@ impl VoxelSpawnSearchContext<'_, '_> {
         &self,
         candidate_eye_local: Vec3,
         budget: &mut SpawnSearchBudget,
-    ) -> Result<Option<Vec3>, WalkControlsError> {
+    ) -> Result<Option<(Vec3, Vec3)>, WalkControlsError> {
         let asset = self.collision.local_query();
         let config = self.config;
         let scale = self.scale;
@@ -1610,7 +1611,14 @@ impl VoxelSpawnSearchContext<'_, '_> {
                     continue;
                 }
 
-                let ray_origin = candidate_eye_local + Vec3::new(x_offset, 0.0, z_offset);
+                // The support footprint is horizontal in world space, even
+                // when the voxel lattice itself is tilted.
+                let ray_origin = candidate_eye_local
+                    + self.world_to_local.transform_vector3(Vec3::new(
+                        x_offset * scale,
+                        0.0,
+                        z_offset * scale,
+                    ));
                 if !point_inside_half_open_bounds(ray_origin, grid) {
                     return Ok(None);
                 }
@@ -1648,12 +1656,21 @@ impl VoxelSpawnSearchContext<'_, '_> {
             return Ok(None);
         }
 
-        let grounded_local = self.world_to_local.transform_point3(grounded);
-        let local_extent = Vec3::new(
-            capsule.radius / scale,
-            capsule_vertical_extent / scale,
-            capsule.radius / scale,
-        );
+        // On a tilted lattice the centre ray's floor height does not include
+        // the bottom hemisphere's slope-dependent support offset. Start a
+        // bounded distance above it, then let the exact capsule find support.
+        let support_lift = if self.local_down.x == 0.0 && self.local_down.z == 0.0 {
+            0.0
+        } else {
+            support_tolerance
+        };
+        let cast_start = grounded + Vec3::Y * support_lift;
+        let grounded_local = self.world_to_local.transform_point3(cast_start);
+        let local_extent = self
+            .world_to_local
+            .transform_vector3(Vec3::Y * capsule.half_height)
+            .abs()
+            + Vec3::splat(capsule.radius / scale);
         if !(grounded_local - local_extent).cmpge(grid.min).all()
             || !(grounded_local + local_extent).cmple(grid.max).all()
         {
@@ -1661,12 +1678,36 @@ impl VoxelSpawnSearchContext<'_, '_> {
         }
         if self
             .collision
-            .vertical_capsule_overlap(grounded, capsule)?
+            .vertical_capsule_overlap(cast_start, capsule)?
             .is_some()
         {
             return Ok(None);
         }
-        Ok(Some(grounded))
+        // Rays only propose a conservative height. An actual world-vertical
+        // capsule cast establishes support and its walkable world-space normal.
+        let Some(hit) = self.collision.vertical_capsule_cast(
+            cast_start,
+            capsule,
+            Vec3::NEG_Y * (support_lift + support_tolerance + 2.0 * support_epsilon),
+        )?
+        else {
+            return Ok(None);
+        };
+        if !is_walkable(hit.normal, config) {
+            return Ok(None);
+        }
+        let supported = hit.center + Vec3::Y * contact_epsilon(capsule);
+        if self
+            .collision
+            .vertical_capsule_overlap(supported, capsule)?
+            .is_some()
+            || f64::from(
+                (supported + Vec3::Y * eye_offset(config)).distance_squared(self.origin_eye),
+            ) > f64::from(self.search_radius).powi(2)
+        {
+            return Ok(None);
+        }
+        Ok(Some((supported, hit.normal)))
     }
 }
 
@@ -2117,7 +2158,7 @@ fn try_step<Q: CharacterCollisionQuery + ?Sized>(
             } => (hit, recoveries),
             MotionCast::Complete { hit: None, .. } | MotionCast::Blocked => continue,
         };
-        let grounded_candidate = ground.center + ground.normal * contact_epsilon(capsule);
+        let grounded_candidate = ground.center + Vec3::Y * contact_epsilon(capsule);
         let Some((grounded, ground_recoveries)) = settle_motion_position(
             collision,
             grounded_candidate,
@@ -2255,7 +2296,10 @@ mod tests {
             let wall = x == 6 && y >= 1;
             floor || low_step || wall
         };
+        voxel_fixture(occupied)
+    }
 
+    fn voxel_fixture(occupied: impl Fn(u32, u32, u32) -> bool) -> VoxelCollisionAsset {
         let mut child_mask = 0u8;
         let mut children = Vec::new();
         let mut leaf_data = Vec::new();
@@ -2323,6 +2367,83 @@ mod tests {
             leaf_data.into_boxed_slice(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn tilted_source_frame_spawn_and_grounding_use_world_vertical() {
+        // A source-local X wall becomes a gently sloping world floor under the
+        // actual authored quaternion reported for the user scene. Local Y is
+        // about 80 degrees from world up, so a vertical-only query is invalid.
+        let asset = voxel_fixture(|x, _, _| x == 0);
+        let rotation = Quat::from_array([0.53653765, 0.71454096, 0.3590097, 0.2695748]).normalize();
+        let matrix =
+            Affine3A::from_scale_rotation_translation(Vec3::ONE, rotation, Vec3::new(3., 2., -4.));
+        let collision = TransformedCollision::new(&asset, matrix).unwrap();
+        let config = WalkControlsConfig {
+            capsule: VerticalCapsule {
+                radius: 0.15,
+                half_height: 0.3,
+            },
+            skin: 0.02,
+            eye_height: 0.8,
+            ground_snap: 0.25,
+            ..WalkControlsConfig::default()
+        };
+        let eye = matrix.transform_point3(Vec3::new(1.7, 2., 2.));
+        let target = eye + Vec3::NEG_Z;
+        let mut controls = WalkControls::try_with_config(eye, target, config).unwrap();
+        controls
+            .spawn_from_eye_candidates(&collision, [eye], 2.)
+            .unwrap();
+        let floor_normal = rotation * Vec3::X;
+        assert!(controls.ground_normal().dot(floor_normal) > 0.999);
+        assert!(controls.ground_normal().y >= config.min_ground_normal_y);
+        let spawned = controls.eye_position();
+        for _ in 0..120 {
+            controls
+                .advance(&collision, WalkCommand::default(), config.fixed_dt)
+                .unwrap();
+            assert_eq!(controls.mode(), WalkMode::Grounded);
+            assert!(controls.eye_position().distance(spawned) < 0.002);
+        }
+        for _ in 0..30 {
+            controls
+                .advance(
+                    &collision,
+                    WalkCommand {
+                        movement: Vec2::Y,
+                        speed_multiplier: 1.0,
+                        ..WalkCommand::default()
+                    },
+                    config.fixed_dt,
+                )
+                .unwrap();
+            assert_eq!(controls.mode(), WalkMode::Grounded);
+            assert!(
+                collision
+                    .vertical_capsule_overlap(controls.capsule_center(), inflated_capsule(config))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            controls.eye_position().distance(spawned) > 0.25,
+            "walking must commit real movement"
+        );
+        // Legacy near-spawn must project its footprint in world XZ and verify
+        // the real capsule support, instead of fabricating a local-Y floor.
+        let mut near =
+            WalkControls::try_with_config(spawned + Vec3::Y * 0.03, target, config).unwrap();
+        near.spawn_near_voxel(
+            &collision,
+            spawned + Vec3::Y * 0.03,
+            VoxelWalkSpawnPolicy {
+                search_radius: 0.6,
+                max_search_samples: 20_000,
+            },
+        )
+        .unwrap();
+        assert!(near.ground_normal().dot(floor_normal) > 0.999);
     }
 
     #[test]

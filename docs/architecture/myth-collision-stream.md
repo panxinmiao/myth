@@ -135,10 +135,13 @@ PlayCanvas 180-degree Y canonicalization is neither inferred nor composed for
 MCS. Scene/node transforms are applied after the companion transform exactly
 as they are for other package-local resources.
 
-The first runtime may retain the current character-query transform limits:
-finite non-zero uniform scale, no shear, and a local Y axis parallel to world
-Y. Supporting tilted gravity or non-uniformly transformed capsules is a
-separate query-model change, not an MCS transport feature.
+Character queries support arbitrary resource rotation with finite non-zero
+uniform scale and no shear. World gravity remains along negative Y: the
+world-vertical character capsule is inverse-transformed into an oriented
+source-local capsule, with analytic overlap and continuous sweep queries.
+Its full closed bounds participate in authenticated Page coverage; an absent
+Page still holds the entire movement transaction. Non-uniform scale and tilted
+gravity remain separate query-model changes, not MCS transport features.
 
 ## 5. Engine Boundaries
 

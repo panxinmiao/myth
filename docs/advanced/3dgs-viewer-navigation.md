@@ -98,7 +98,7 @@ walk.spawn_near_voxel(&world_query, eye, VoxelWalkSpawnPolicy::default())?;
 walk.update(camera_transform, &engine.input, &world_query, look_enabled, dt)?;
 ```
 
-`TransformedCollision` currently requires uniform scale, no shear, and local Y parallel to world Y. Character radius, eye height, step, skin, and movement speed are application policy rather than properties of the voxel file.
+`TransformedCollision` supports arbitrary resource rotation with uniform scale and no shear. It inverse-transforms the world-vertical capsule into a source-local oriented capsule; gravity and floor-normal classification stay in world space. Character radius, eye height, step, skin, and movement speed are application policy rather than properties of the voxel file.
 
 Free Flight can be constructed without a collision query:
 

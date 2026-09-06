@@ -22,6 +22,71 @@ pub struct VerticalCapsule {
     pub half_height: f32,
 }
 
+/// A capsule whose centre segment may have any direction in the query frame.
+/// `half_axis` points from the centre to either segment endpoint; negating it
+/// describes the same shape. The radius remains spherical (uniform scale only).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrientedCapsule {
+    pub radius: f32,
+    pub half_axis: Vec3,
+}
+
+impl From<VerticalCapsule> for OrientedCapsule {
+    fn from(value: VerticalCapsule) -> Self {
+        Self {
+            radius: value.radius,
+            half_axis: Vec3::Y * value.half_height,
+        }
+    }
+}
+
+impl OrientedCapsule {
+    /// Exact vertical specialization, including a sphere and a reversed axis.
+    pub fn vertical(self) -> Option<VerticalCapsule> {
+        (self.half_axis.x == 0.0 && self.half_axis.z == 0.0).then_some(VerticalCapsule {
+            radius: self.radius,
+            half_height: self.half_axis.y.abs(),
+        })
+    }
+
+    pub(crate) fn validate(
+        self,
+        center: Vec3,
+        displacement: Option<Vec3>,
+    ) -> Result<Vec3, CharacterCollisionQueryError> {
+        if !center.is_finite()
+            || !self.radius.is_finite()
+            || self.radius <= 0.0
+            || !self.half_axis.is_finite()
+        {
+            return Err(CharacterCollisionQueryError::InvalidInput);
+        }
+        let precise_extent =
+            self.half_axis.as_dvec3().abs() + glam::DVec3::splat(f64::from(self.radius));
+        let extent = Vec3::from_array(precise_extent.to_array().map(|value| {
+            let rounded = value as f32;
+            if f64::from(rounded) < value {
+                next_f32(rounded)
+            } else {
+                rounded
+            }
+        }));
+        if !extent.is_finite() || !(center - extent).is_finite() || !(center + extent).is_finite() {
+            return Err(CharacterCollisionQueryError::InvalidInput);
+        }
+        if let Some(displacement) = displacement {
+            let destination = center + displacement;
+            if displacement_length(displacement).is_err()
+                || !(destination - extent).is_finite()
+                || !(destination + extent).is_finite()
+            {
+                return Err(CharacterCollisionQueryError::InvalidInput);
+            }
+        }
+        Ok(extent)
+    }
+}
+
 /// A resolvable vertical-capsule overlap.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapsuleOverlap {
@@ -108,6 +173,25 @@ impl CharacterCollisionBounds {
         )
     }
 
+    /// Conservative closed bounds for a translated capsule in any orientation.
+    pub fn closed_oriented_capsule_sweep(
+        center: Vec3,
+        capsule: OrientedCapsule,
+        displacement: Vec3,
+    ) -> Result<Self, CharacterCollisionQueryError> {
+        capsule.validate(center, Some(displacement))?;
+        let origin = center.as_dvec3();
+        let destination = origin + displacement.as_dvec3();
+        let extent =
+            capsule.half_axis.as_dvec3().abs() + glam::DVec3::splat(f64::from(capsule.radius));
+        Self::new(
+            (origin.min(destination) - extent)
+                .as_vec3()
+                .map(previous_f32),
+            (origin.max(destination) + extent).as_vec3().map(next_f32),
+        )
+    }
+
     /// Returns the component-wise minimum.
     #[must_use]
     pub const fn min(self) -> Vec3 {
@@ -141,7 +225,7 @@ impl CharacterCollisionBounds {
     }
 }
 
-/// Why a transform cannot preserve the vertical capsule query contract.
+/// Why a transform cannot preserve a capsule's spherical cross-section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharacterCollisionTransformError {
     /// The affine transform or its inverse contains a non-finite value.
@@ -150,7 +234,7 @@ pub enum CharacterCollisionTransformError {
     InvalidUniformScale,
     /// Basis axes are not mutually orthogonal.
     Shear,
-    /// Local Y is not parallel or anti-parallel to world Y.
+    /// Reserved for callers which explicitly require a vertical-only mapping.
     TiltedVerticalAxis,
 }
 
@@ -169,7 +253,7 @@ impl fmt::Display for CharacterCollisionTransformError {
 
 impl Error for CharacterCollisionTransformError {}
 
-/// A validated affine mapping that preserves vertical-capsule query geometry.
+/// A validated similarity mapping that preserves capsule query geometry.
 #[derive(Debug, Clone, Copy)]
 pub struct CharacterCollisionTransform {
     local_to_world: Affine3A,
@@ -210,15 +294,6 @@ impl CharacterCollisionTransform {
             || basis[1].dot(basis[2]).abs() > orthogonality_tolerance
         {
             return Err(CharacterCollisionTransformError::Shear);
-        }
-
-        let local_y = basis[1] / scales[1];
-        let vertical_tolerance = 32.0 * f32::EPSILON;
-        if local_y.x.abs() > vertical_tolerance
-            || local_y.z.abs() > vertical_tolerance
-            || (local_y.y.abs() - 1.0).abs() > vertical_tolerance
-        {
-            return Err(CharacterCollisionTransformError::TiltedVerticalAxis);
         }
 
         let world_to_local = local_to_world.inverse();
@@ -283,9 +358,9 @@ impl CharacterCollisionTransform {
 
 /// A collision query explicitly mapped into a scene/world coordinate frame.
 ///
-/// Uniform scale and transforms that keep local Y parallel to world Y are
-/// accepted. Non-uniform scale, shear, or tilt are rejected because they turn
-/// spheres/vertical capsules into shapes this query interface does not model.
+/// Uniform scale and arbitrary rotation are accepted. World-vertical capsules
+/// become oriented capsules in the resource's local frame. Non-uniform scale
+/// and shear remain rejected: they do not preserve the spherical radius.
 #[derive(Debug, Clone, Copy)]
 pub struct TransformedCollision<'a, Q: ?Sized> {
     query: &'a Q,
@@ -326,7 +401,7 @@ impl<'a, Q: ?Sized> TransformedCollision<'a, Q> {
     ) -> Result<CharacterCollisionBounds, CharacterCollisionQueryError> {
         let (center, capsule, displacement) =
             self.local_query_parameters(world_center, world_capsule, world_displacement)?;
-        CharacterCollisionBounds::closed_vertical_capsule_sweep(center, capsule, displacement)
+        CharacterCollisionBounds::closed_oriented_capsule_sweep(center, capsule, displacement)
     }
 
     #[inline]
@@ -348,13 +423,15 @@ impl<'a, Q: ?Sized> TransformedCollision<'a, Q> {
         center: Vec3,
         capsule: VerticalCapsule,
         displacement: Vec3,
-    ) -> Result<(Vec3, VerticalCapsule, Vec3), CharacterCollisionQueryError> {
+    ) -> Result<(Vec3, OrientedCapsule, Vec3), CharacterCollisionQueryError> {
         validate_capsule_query(center, capsule, Some(displacement))?;
         Ok((
             self.world_to_local.transform_point3(center),
-            VerticalCapsule {
+            OrientedCapsule {
                 radius: capsule.radius / self.uniform_scale,
-                half_height: capsule.half_height / self.uniform_scale,
+                half_axis: self
+                    .world_to_local
+                    .transform_vector3(Vec3::Y * capsule.half_height),
             },
             self.world_to_local.transform_vector3(displacement),
         ))
@@ -370,6 +447,38 @@ impl<'a, Q: ?Sized> TransformedCollision<'a, Q> {
 /// finite separation remains `Unresolvable`; touching while moving into solid
 /// space produces a deterministic hit at fraction zero.
 pub trait CharacterCollisionQuery {
+    /// Capsule overlap in any local orientation. Vertical-only third-party
+    /// providers retain their implementation and explicitly reject other axes.
+    fn oriented_capsule_overlap(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        capsule.validate(center, None)?;
+        self.vertical_capsule_overlap(
+            center,
+            capsule
+                .vertical()
+                .ok_or(CharacterCollisionQueryError::InvalidInput)?,
+        )
+    }
+
+    fn oriented_capsule_cast(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        capsule.validate(center, Some(displacement))?;
+        self.vertical_capsule_cast(
+            center,
+            capsule
+                .vertical()
+                .ok_or(CharacterCollisionQueryError::InvalidInput)?,
+            displacement,
+        )
+    }
+
     /// Returns one deepest resolvable overlap for a vertical capsule.
     fn vertical_capsule_overlap(
         &self,
@@ -396,12 +505,30 @@ where
         capsule: VerticalCapsule,
     ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
         validate_capsule_query(center, capsule, None)?;
-        let local_capsule = VerticalCapsule {
+        self.oriented_capsule_overlap(center, capsule.into())
+    }
+    fn vertical_capsule_cast(
+        &self,
+        center: Vec3,
+        capsule: VerticalCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        validate_capsule_query(center, capsule, Some(displacement))?;
+        self.oriented_capsule_cast(center, capsule.into(), displacement)
+    }
+
+    fn oriented_capsule_overlap(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        capsule.validate(center, None)?;
+        let local_capsule = OrientedCapsule {
             radius: capsule.radius / self.uniform_scale,
-            half_height: capsule.half_height / self.uniform_scale,
+            half_axis: self.world_to_local.transform_vector3(capsule.half_axis),
         };
         self.query
-            .vertical_capsule_overlap(self.world_to_local.transform_point3(center), local_capsule)
+            .oriented_capsule_overlap(self.world_to_local.transform_point3(center), local_capsule)
             .and_then(|overlap| {
                 overlap
                     .map(|overlap| {
@@ -419,16 +546,21 @@ where
             })
     }
 
-    fn vertical_capsule_cast(
+    fn oriented_capsule_cast(
         &self,
         center: Vec3,
-        capsule: VerticalCapsule,
+        capsule: OrientedCapsule,
         displacement: Vec3,
     ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
-        let (local_center, local_capsule, local_displacement) =
-            self.local_query_parameters(center, capsule, displacement)?;
+        capsule.validate(center, Some(displacement))?;
+        let local_center = self.world_to_local.transform_point3(center);
+        let local_capsule = OrientedCapsule {
+            radius: capsule.radius / self.uniform_scale,
+            half_axis: self.world_to_local.transform_vector3(capsule.half_axis),
+        };
+        let local_displacement = self.world_to_local.transform_vector3(displacement);
         self.query
-            .vertical_capsule_cast(local_center, local_capsule, local_displacement)
+            .oriented_capsule_cast(local_center, local_capsule, local_displacement)
             .and_then(|hit| {
                 hit.map(|hit| {
                     let normal =
@@ -604,13 +736,14 @@ mod tests {
             local_capsule.radius + local_capsule.half_height,
             local_capsule.radius,
         );
-        assert_eq!(
-            bounds,
-            CharacterCollisionBounds::new(
-                local_center.min(local_center + local_displacement) - extent,
-                local_center.max(local_center + local_displacement) + extent,
+        assert!(
+            bounds.contains(
+                CharacterCollisionBounds::new(
+                    local_center.min(local_center + local_displacement) - extent,
+                    local_center.max(local_center + local_displacement) + extent,
+                )
+                .unwrap()
             )
-            .unwrap()
         );
 
         // These offsets remain exactly representable at this translation.
@@ -644,16 +777,13 @@ mod tests {
     }
 
     #[test]
-    fn transform_rejects_nonuniform_shear_tilt_and_nonfinite_inverse() {
+    fn transform_accepts_rotation_but_rejects_nonuniform_shear_and_nonfinite_inverse() {
         assert_eq!(
             CharacterCollisionTransform::new(Affine3A::from_scale(Vec3::new(1.0, 2.0, 1.0)))
                 .unwrap_err(),
             CharacterCollisionTransformError::InvalidUniformScale
         );
-        assert_eq!(
-            CharacterCollisionTransform::new(Affine3A::from_rotation_x(0.01)).unwrap_err(),
-            CharacterCollisionTransformError::TiltedVerticalAxis
-        );
+        assert!(CharacterCollisionTransform::new(Affine3A::from_rotation_x(0.01)).is_ok());
         let shear = Affine3A::from_cols(
             Vec3::X.into(),
             Vec3::new(0.5, 0.75_f32.sqrt(), 0.0).into(),

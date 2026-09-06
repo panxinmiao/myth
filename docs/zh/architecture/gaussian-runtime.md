@@ -157,8 +157,10 @@ PlayCanvas/SplatTransform voxel 1.1 companion，将其作为独立的
 PlayCanvas voxel 数据位于 PlayCanvas render frame。应用应按
 `Gaussian node transform * playcanvas_voxel_to_gaussian_render_local_transform()`
 的顺序组合变换；这个一次性的绕 Y 轴 180 度 companion adapter 直接进入与渲染共享的
-canonical render-local，不依赖资产解码时使用的 source basis。当前角色碰撞只接受
-uniform scale、无 shear 且保持竖直轴的变换，以维持 sphere/capsule query 语义。
+canonical render-local，不依赖资产解码时使用的 source basis。角色碰撞支持任意旋转、
+uniform scale 且无 shear 的变换。world-vertical capsule 逆变换成 source-local
+oriented capsule 后执行解析查询，无需重新生成碰撞资产，并保持 world-Y 重力。
+non-uniform scale 仍不受支持。
 
 实验性的预发布 Myth Collision Stream（MCS）扩展这条独立边界，而不是 Gaussian Page
 model。它的 Schema、decoded snapshot query、authenticated range manager、可 clone

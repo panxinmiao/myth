@@ -114,9 +114,11 @@ MCS 数据直接制作在 Myth Gaussian render-local 坐标中。Package compani
 canonicalization。scene/node transform 会像其他 package-local resource 一样，在
 companion transform 之后应用。
 
-首个 Runtime 可以继续采用当前角色查询的 transform 限制：finite non-zero uniform
-scale、无 shear，且 local Y 与 world Y 平行。tilted gravity 或 non-uniform transform
-下的 capsule 支持属于另一项 query-model 变更，不是 MCS transport 能力。
+角色查询支持任意资源旋转，以及有限、非零的 uniform scale，仍不接受 shear。
+世界重力保持沿负 Y：world-vertical 角色 capsule 通过逆变换成为 source-local 的
+oriented capsule，使用解析 overlap 和连续 sweep 查询。完整的闭合 capsule bounds
+参与认证 Page coverage，缺页仍会暂停整个移动事务。non-uniform scale 和 tilted
+gravity 仍属于独立的 query-model 变更，不是 MCS transport 能力。
 
 ## 5. Engine 边界
 

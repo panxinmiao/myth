@@ -11,8 +11,8 @@ use std::fmt;
 use glam::{Affine3A, Vec3};
 
 use crate::{
-    BoundingBox, CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery,
-    CharacterCollisionQueryError, VerticalCapsule,
+    BoundingBox, CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
+    CharacterCollisionQueryError, OrientedCapsule, VerticalCapsule,
 };
 
 /// The only PlayCanvas voxel format version accepted by this runtime.
@@ -636,9 +636,9 @@ impl VoxelCollisionAsset {
     fn scan_capsule_overlap(
         &self,
         center: Vec3,
-        capsule: VerticalCapsule,
+        capsule: OrientedCapsule,
     ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
-        let extent = validate_capsule_query(center, capsule, None)?;
+        let extent = capsule.validate(center, None)?;
 
         let bounds = self.descriptor.grid_bounds;
         let grid_extent = bounds.size();
@@ -648,8 +648,6 @@ impl VoxelCollisionAsset {
         let separation_slop =
             capsule_separation_slop(center, extent, self.descriptor.voxel_resolution);
 
-        let query_min = center - extent;
-        let query_max = center + extent;
         if let Some(boundary) = boundary_penetration(center, extent, bounds) {
             // Restore the finite-grid invariant before considering occupied
             // regions. This prevents an obstacle MTV from pushing farther out
@@ -663,9 +661,11 @@ impl VoxelCollisionAsset {
             }));
         }
 
+        let closed_bounds =
+            CharacterCollisionBounds::closed_oriented_capsule_sweep(center, capsule, Vec3::ZERO)?;
         let query_bounds = BoundingBox {
-            min: query_min,
-            max: query_max,
+            min: closed_bounds.min(),
+            max: closed_bounds.max(),
         };
         let mut deepest = None;
         let mut intersects_solid = false;
@@ -677,13 +677,19 @@ impl VoxelCollisionAsset {
                     return;
                 }
                 intersects_solid = true;
-                let penetration = vertical_capsule_aabb_penetration(
-                    center,
-                    capsule.half_height,
-                    capsule.radius,
-                    region,
-                    bounds,
-                );
+                let penetration = if let Some(vertical) = capsule.vertical() {
+                    vertical_capsule_aabb_penetration(
+                        center,
+                        vertical.half_height,
+                        vertical.radius,
+                        region,
+                        bounds,
+                    )
+                } else {
+                    crate::oriented_capsule::penetration(
+                        center, capsule, region.min, region.max, bounds.min, bounds.max,
+                    )
+                };
                 if let Some(penetration) = penetration {
                     keep_deepest(&mut deepest, penetration);
                 } else {
@@ -718,10 +724,10 @@ impl VoxelCollisionAsset {
     fn cast_capsule(
         &self,
         center: Vec3,
-        capsule: VerticalCapsule,
+        capsule: OrientedCapsule,
         displacement: Vec3,
     ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
-        let extent = validate_capsule_query(center, capsule, Some(displacement))?;
+        let extent = capsule.validate(center, Some(displacement))?;
         if self.scan_capsule_overlap(center, capsule)?.is_some() {
             return Err(CharacterCollisionQueryError::InitialOverlap);
         }
@@ -738,10 +744,11 @@ impl VoxelCollisionAsset {
             self.descriptor.grid_bounds,
             distance,
         );
-        let end = center + displacement;
+        let closed_bounds =
+            CharacterCollisionBounds::closed_oriented_capsule_sweep(center, capsule, displacement)?;
         let swept_bounds = BoundingBox {
-            min: center.min(end) - extent,
-            max: center.max(end) + extent,
+            min: closed_bounds.min(),
+            max: closed_bounds.max(),
         };
         self.for_each_occupied_region(
             |region| boxes_touch_or_overlap(swept_bounds, region),
@@ -774,7 +781,8 @@ impl VoxelCollisionAsset {
             VerticalCapsule {
                 radius,
                 half_height: segment_half_height,
-            },
+            }
+            .into(),
         )
         .ok()
         .flatten()
@@ -783,12 +791,29 @@ impl VoxelCollisionAsset {
 }
 
 impl CharacterCollisionQuery for VoxelCollisionAsset {
+    fn oriented_capsule_overlap(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        self.scan_capsule_overlap(center, capsule)
+    }
+    fn oriented_capsule_cast(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        self.cast_capsule(center, capsule, displacement)
+    }
+
     fn vertical_capsule_overlap(
         &self,
         center: Vec3,
         capsule: VerticalCapsule,
     ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
-        self.scan_capsule_overlap(center, capsule)
+        validate_capsule_query(center, capsule, None)?;
+        self.scan_capsule_overlap(center, capsule.into())
     }
 
     fn vertical_capsule_cast(
@@ -797,7 +822,8 @@ impl CharacterCollisionQuery for VoxelCollisionAsset {
         capsule: VerticalCapsule,
         displacement: Vec3,
     ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
-        self.cast_capsule(center, capsule, displacement)
+        validate_capsule_query(center, capsule, Some(displacement))?;
+        self.cast_capsule(center, capsule.into(), displacement)
     }
 }
 
@@ -883,7 +909,9 @@ impl TransformedCollision<'_, VoxelCollisionAsset> {
     }
 }
 
-impl<Q: CollisionQuery + ?Sized> CollisionQuery for TransformedCollision<'_, Q> {
+impl<Q: CollisionQuery + CharacterCollisionQuery + ?Sized> CollisionQuery
+    for TransformedCollision<'_, Q>
+{
     fn is_solid_at(&self, point: Vec3) -> bool {
         self.local_query()
             .is_solid_at(self.world_to_local().transform_point3(point))
@@ -919,13 +947,16 @@ impl<Q: CollisionQuery + ?Sized> CollisionQuery for TransformedCollision<'_, Q> 
         half_height: f32,
         radius: f32,
     ) -> Option<Vec3> {
-        self.local_query()
-            .vertical_capsule_penetration(
-                self.world_to_local().transform_point3(center),
-                half_height / self.uniform_scale(),
-                radius / self.uniform_scale(),
-            )
-            .map(|penetration| self.local_to_world().transform_vector3(penetration))
+        self.vertical_capsule_overlap(
+            center,
+            VerticalCapsule {
+                half_height,
+                radius,
+            },
+        )
+        .ok()
+        .flatten()
+        .map(|overlap| overlap.translation)
     }
 }
 
@@ -1271,9 +1302,12 @@ fn displacement_length(displacement: Vec3) -> Result<f32, CharacterCollisionQuer
 
 fn vertical_capsule_aabb_overlaps(
     center: Vec3,
-    capsule: VerticalCapsule,
+    capsule: OrientedCapsule,
     obstacle: BoundingBox,
 ) -> bool {
+    let Some(capsule) = capsule.vertical() else {
+        return crate::oriented_capsule::overlaps(center, capsule, obstacle.min, obstacle.max);
+    };
     let expanded = BoundingBox {
         min: Vec3::new(
             obstacle.min.x,
@@ -1372,10 +1406,19 @@ fn keep_first_cast_hit(
 
 fn sweep_vertical_capsule_aabb(
     center: Vec3,
-    capsule: VerticalCapsule,
+    capsule: OrientedCapsule,
     displacement: Vec3,
     obstacle: BoundingBox,
 ) -> Option<(f32, Vec3)> {
+    let Some(capsule) = capsule.vertical() else {
+        return crate::oriented_capsule::cast(
+            center,
+            capsule,
+            displacement,
+            obstacle.min,
+            obstacle.max,
+        );
+    };
     let expanded = BoundingBox {
         min: Vec3::new(
             obstacle.min.x,
@@ -1670,6 +1713,59 @@ mod tests {
         )
         .unwrap()
     }
+
+    #[test]
+    fn oriented_sweep_matches_vertical_analytic_solver_under_axis_permutations() {
+        // Independent existing vertical CCD is an exact oracle after a signed
+        // axis permutation, including rounded corners and endpoint contacts.
+        let min = Vec3::splat(-0.5);
+        let max = Vec3::splat(0.5);
+        let mut seed = 0x1234_5678_u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for _ in 0..1200 {
+            let center = Vec3::new(sample() * 6. - 3., sample() * 6. - 3., sample() * 6. - 3.);
+            let motion = Vec3::new(
+                sample() * 10. - 5.,
+                sample() * 10. - 5.,
+                sample() * 10. - 5.,
+            );
+            let vertical = VerticalCapsule {
+                radius: 0.05 + sample() * 0.5,
+                half_height: sample(),
+            };
+            let shape = OrientedCapsule::from(vertical);
+            let bounds = BoundingBox { min, max };
+            if vertical_capsule_aabb_overlaps(center, shape, bounds) {
+                continue;
+            }
+            let expected = sweep_vertical_capsule_aabb(center, shape, motion, bounds);
+            let swap = |v: Vec3| Vec3::new(v.y, v.z, v.x);
+            let actual = crate::oriented_capsule::cast(
+                swap(center),
+                OrientedCapsule {
+                    radius: vertical.radius,
+                    half_axis: Vec3::X * vertical.half_height,
+                },
+                swap(motion),
+                min,
+                max,
+            );
+            match (expected, actual) {
+                (Some((a, n)), Some((b, m))) => {
+                    assert!((a - b).abs() < 3e-5, "{center:?} {motion:?}: {a} {b}");
+                    assert!(swap(n).abs_diff_eq(m, 2e-4));
+                }
+                (None, None) => {}
+                other => {
+                    panic!("CCD disagreement at {center:?}, {motion:?}, {vertical:?}: {other:?}")
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn compressed_queries_and_transformed_view_preserve_the_contract() {

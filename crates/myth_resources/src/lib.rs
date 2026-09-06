@@ -36,6 +36,8 @@ pub mod material;
 pub mod mesh;
 #[cfg(feature = "3dgs")]
 pub mod myth_collision;
+#[cfg(feature = "3dgs")]
+mod oriented_capsule;
 pub mod primitives;
 pub mod ray;
 pub mod shader_defines;
@@ -84,7 +86,7 @@ pub use buffer::BufferRef;
 pub use character_collision::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
     CharacterCollisionQueryError, CharacterCollisionTransform, CharacterCollisionTransformError,
-    TransformedCollision, VerticalCapsule,
+    OrientedCapsule, TransformedCollision, VerticalCapsule,
 };
 pub use fxaa::{FxaaQuality, FxaaSettings};
 #[cfg(feature = "3dgs")]

@@ -24,7 +24,7 @@ use myth_gaussian::collision::{
 
 use crate::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
-    CharacterCollisionQueryError, VerticalCapsule,
+    CharacterCollisionQueryError, OrientedCapsule, VerticalCapsule,
 };
 
 /// Hard bound on the dense tile closure owned by one CPU-query snapshot.
@@ -982,10 +982,10 @@ impl MythCollisionSnapshot {
     fn scan_capsule_overlap(
         &self,
         center: Vec3,
-        capsule: VerticalCapsule,
+        capsule: OrientedCapsule,
     ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
         self.reset_svo_traversal_probe();
-        let extent = validate_capsule_query(center, capsule, None)?;
+        let extent = capsule.validate(center, None)?;
         self.begin_query()?;
         let result = self.scan_capsule_overlap_unchecked(center, capsule, extent);
         self.finish_query(result)
@@ -994,7 +994,7 @@ impl MythCollisionSnapshot {
     fn scan_capsule_overlap_unchecked(
         &self,
         center: Vec3,
-        capsule: VerticalCapsule,
+        capsule: OrientedCapsule,
         extent: Vec3,
     ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
         let grid = self.grid_bounds();
@@ -1002,9 +1002,11 @@ impl MythCollisionSnapshot {
         if (0..3).any(|axis| 2.0 * f64::from(extent[axis]) > f64::from(grid_extent[axis])) {
             return Err(CharacterCollisionQueryError::Unresolvable);
         }
+        let closed =
+            CharacterCollisionBounds::closed_oriented_capsule_sweep(center, capsule, Vec3::ZERO)?;
         let query_bounds = Aabb {
-            min: center - extent,
-            max: center + extent,
+            min: closed.min(),
+            max: closed.max(),
         };
         // Even when the known outside-grid boundary supplies a separation,
         // every in-grid tile touched by the shape remains part of the proof.
@@ -1083,11 +1085,11 @@ impl MythCollisionSnapshot {
     fn cast_capsule(
         &self,
         center: Vec3,
-        capsule: VerticalCapsule,
+        capsule: OrientedCapsule,
         displacement: Vec3,
     ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
         self.reset_svo_traversal_probe();
-        let extent = validate_capsule_query(center, capsule, Some(displacement))?;
+        let extent = capsule.validate(center, Some(displacement))?;
         self.begin_query()?;
         let result = self.cast_capsule_unchecked(center, capsule, extent, displacement);
         self.finish_query(result)
@@ -1096,7 +1098,7 @@ impl MythCollisionSnapshot {
     fn cast_capsule_unchecked(
         &self,
         center: Vec3,
-        capsule: VerticalCapsule,
+        capsule: OrientedCapsule,
         extent: Vec3,
         displacement: Vec3,
     ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
@@ -1112,10 +1114,11 @@ impl MythCollisionSnapshot {
         }
         let grid = self.grid_bounds();
         let mut best = cast_against_grid_boundary(center, extent, displacement, grid, distance);
-        let end = center + displacement;
+        let closed =
+            CharacterCollisionBounds::closed_oriented_capsule_sweep(center, capsule, displacement)?;
         let swept_bounds = Aabb {
-            min: center.min(end) - extent,
-            max: center.max(end) + extent,
+            min: closed.min(),
+            max: closed.max(),
         };
         self.for_each_tile_in_aabb(swept_bounds, true, |state, tile| {
             match state {
@@ -1267,12 +1270,29 @@ impl MythCollisionSnapshot {
 }
 
 impl CharacterCollisionQuery for MythCollisionSnapshot {
+    fn oriented_capsule_overlap(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+    ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
+        self.scan_capsule_overlap(center, capsule)
+    }
+    fn oriented_capsule_cast(
+        &self,
+        center: Vec3,
+        capsule: OrientedCapsule,
+        displacement: Vec3,
+    ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+        self.cast_capsule(center, capsule, displacement)
+    }
+
     fn vertical_capsule_overlap(
         &self,
         center: Vec3,
         capsule: VerticalCapsule,
     ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
-        self.scan_capsule_overlap(center, capsule)
+        validate_capsule_query(center, capsule, None)?;
+        self.scan_capsule_overlap(center, capsule.into())
     }
 
     fn vertical_capsule_cast(
@@ -1281,7 +1301,8 @@ impl CharacterCollisionQuery for MythCollisionSnapshot {
         capsule: VerticalCapsule,
         displacement: Vec3,
     ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
-        self.cast_capsule(center, capsule, displacement)
+        validate_capsule_query(center, capsule, Some(displacement))?;
+        self.cast_capsule(center, capsule.into(), displacement)
     }
 }
 
@@ -1665,7 +1686,10 @@ fn point_in_closed_box(point: Vec3, bounds: Aabb) -> bool {
     point.cmpge(bounds.min).all() && point.cmple(bounds.max).all()
 }
 
-fn vertical_capsule_aabb_overlaps(center: Vec3, capsule: VerticalCapsule, obstacle: Aabb) -> bool {
+fn vertical_capsule_aabb_overlaps(center: Vec3, capsule: OrientedCapsule, obstacle: Aabb) -> bool {
+    let Some(capsule) = capsule.vertical() else {
+        return crate::oriented_capsule::overlaps(center, capsule, obstacle.min, obstacle.max);
+    };
     let expanded = Aabb {
         min: Vec3::new(
             obstacle.min.x,
@@ -1685,10 +1709,20 @@ fn vertical_capsule_aabb_overlaps(center: Vec3, capsule: VerticalCapsule, obstac
 
 fn vertical_capsule_aabb_penetration(
     center: Vec3,
-    capsule: VerticalCapsule,
+    capsule: OrientedCapsule,
     obstacle: Aabb,
     grid: Aabb,
 ) -> Option<Vec3> {
+    let Some(capsule) = capsule.vertical() else {
+        return crate::oriented_capsule::penetration(
+            center,
+            capsule,
+            obstacle.min,
+            obstacle.max,
+            grid.min,
+            grid.max,
+        );
+    };
     let segment_bottom = center.y - capsule.half_height;
     let segment_top = center.y + capsule.half_height;
     let closest_x = center.x.clamp(obstacle.min.x, obstacle.max.x);
@@ -1858,10 +1892,19 @@ fn keep_first_cast_hit(
 
 fn sweep_vertical_capsule_aabb(
     center: Vec3,
-    capsule: VerticalCapsule,
+    capsule: OrientedCapsule,
     displacement: Vec3,
     obstacle: Aabb,
 ) -> Option<(f32, Vec3)> {
+    let Some(capsule) = capsule.vertical() else {
+        return crate::oriented_capsule::cast(
+            center,
+            capsule,
+            displacement,
+            obstacle.min,
+            obstacle.max,
+        );
+    };
     let expanded = Aabb {
         min: Vec3::new(
             obstacle.min.x,
@@ -2345,6 +2388,70 @@ mod tests {
             .unwrap();
         assert!((hit.distance - 0.5).abs() <= f32::EPSILON);
         assert_eq!(hit.position, Vec3::new(63.0, 0.5, 0.5));
+    }
+
+    #[test]
+    fn rotated_character_query_keeps_world_normals_and_oriented_missing_page_coverage() {
+        use crate::TransformedCollision;
+        use glam::{Affine3A, Quat};
+        let (solid, _) = snapshot(vec![TileState::Empty, TileState::Solid], 2);
+        let rotation = Quat::from_euler(glam::EulerRot::XYZ, 0.37, -0.52, 0.81);
+        let matrix = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(1.7),
+            rotation,
+            Vec3::new(4., -8., 12.),
+        );
+        let world = TransformedCollision::new(&solid, matrix).unwrap();
+        let capsule = VerticalCapsule {
+            radius: 0.25,
+            half_height: 0.65,
+        };
+        let local_axis = matrix
+            .inverse()
+            .transform_vector3(Vec3::Y * capsule.half_height);
+        let extent_x = local_axis.x.abs() + capsule.radius / 1.7;
+        let center = matrix.transform_point3(Vec3::new(62., 32., 32.));
+        let displacement = matrix.transform_vector3(Vec3::X * 3.);
+        let hit = world
+            .vertical_capsule_cast(center, capsule, displacement)
+            .unwrap()
+            .unwrap();
+        assert!((hit.fraction - (2. - extent_x) / 3.).abs() < 3e-5);
+        assert!(hit.normal.abs_diff_eq(rotation * Vec3::NEG_X, 3e-5));
+        assert!((hit.distance - displacement.length() * hit.fraction).abs() < 1e-5);
+        let overlap_center = center + displacement * (hit.fraction + 0.02);
+        let overlap = world
+            .vertical_capsule_overlap(overlap_center, capsule)
+            .unwrap()
+            .unwrap();
+        assert!(overlap.normal.dot(rotation * Vec3::NEG_X) > 0.999);
+        assert!(
+            world
+                .vertical_capsule_overlap(overlap_center + overlap.translation, capsule)
+                .unwrap()
+                .is_none()
+        );
+
+        let (missing, generation) = snapshot(vec![TileState::Empty, TileState::Missing], 2);
+        // The centre and sphere alone remain in tile 0. Only the sideways
+        // capsule segment reaches tile 1, which must still be authenticated.
+        let sideways = OrientedCapsule {
+            radius: 0.1,
+            half_axis: Vec3::new(0.8, 0.3, 0.2),
+        };
+        assert_eq!(
+            missing.oriented_capsule_overlap(Vec3::new(63.3, 32., 32.), sideways),
+            Err(CharacterCollisionQueryError::Unavailable)
+        );
+        assert_eq!(
+            missing.oriented_capsule_cast(Vec3::new(62., 32., 32.), sideways, Vec3::X * 1.1),
+            Err(CharacterCollisionQueryError::Unavailable)
+        );
+        generation.invalidate().unwrap();
+        assert_eq!(
+            missing.oriented_capsule_overlap(Vec3::splat(3.), sideways),
+            Err(CharacterCollisionQueryError::Unavailable)
+        );
     }
 
     #[test]

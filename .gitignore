@@ -4,6 +4,8 @@
 /dist
 node_modules
 /.local-notes/
+# Local acceptance evidence and temporary inputs; excluded from source bundles.
+/.data/
 docs/.vitepress/dist
 docs/.vitepress/cache
 
