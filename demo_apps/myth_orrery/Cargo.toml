@@ -1,0 +1,36 @@
+[package]
+name = "myth_orrery"
+description = "Myth Orrery, the original hero scene for Myth Engine."
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[package.metadata.gallery]
+name = "Myth Orrery"
+category = "Showcase Apps"
+description = "An original kinetic sculpture of porcelain, brass and crystal, with three lighting moods."
+instructions = "Drag to orbit, scroll to zoom. Change the light, pause the motion, or reset the view."
+order = 11
+
+[[bin]]
+name = "myth_orrery"
+path = "main.rs"
+
+[dependencies]
+myth = { workspace = true, features = ["gltf-meshopt"] }
+myth_dev_utils = { workspace = true }
+myth_resources = { workspace = true }
+
+log = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Document", "Element", "DomTokenList"] }
+
+[lints]
+workspace = true

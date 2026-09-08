@@ -8,7 +8,7 @@ hero:
   tagline: Lightweight and cross-platform. Powering real-time 3D and intelligent interactions.
   image:
     src: /images/hero.png
-    alt: Myth Engine
+    alt: Myth Orrery — an original scene rendered with Myth Engine
   actions:
     - theme: brand
       text: Quick Start

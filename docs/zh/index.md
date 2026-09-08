@@ -8,7 +8,7 @@ hero:
   tagline: 轻量且跨平台，为实时 3D 与智能交互提供纯粹动力。
   image:
     src: /images/hero.png
-    alt: Myth Engine
+    alt: 神话星仪 — Myth Engine 原创实时渲染场景
   actions:
     - theme: brand
       text: 快速开始

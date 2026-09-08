@@ -2175,6 +2175,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "myth_orrery"
+version = "0.3.0"
+dependencies = [
+ "log",
+ "myth-engine",
+ "myth_dev_utils",
+ "myth_resources",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "myth_render"
 version = "0.3.0"
 dependencies = [

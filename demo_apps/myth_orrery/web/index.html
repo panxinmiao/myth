@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#080d13">
+    <meta name="description" content="Myth Orrery — an original kinetic sculpture of porcelain, brass and light, rendered live with Myth Engine.">
+    <title>Myth Orrery — Myth Engine</title>
+    <style>
+        *, *::before, *::after { box-sizing: border-box; }
+        :root, #loading-overlay, .scene-dialog {
+            color-scheme: dark;
+            --paper: #f3eee4;
+            --muted: #b6b9bd;
+            --brass: #d7b780;
+            --border: rgba(231, 217, 193, 0.18);
+            --glass: rgba(13, 20, 27, 0.76);
+            --selected-text: #161b20;
+            --button-hover: rgba(255, 255, 255, 0.06);
+            --edge-shade: linear-gradient(180deg, rgba(6, 11, 17, 0.25), transparent 18%, transparent 72%, rgba(6, 11, 17, 0.55));
+        }
+        body[data-preset="1"], body[data-preset="2"] {
+            color-scheme: light;
+            --paper: #172630;
+            --muted: #354652;
+            --brass: #69502b;
+            --border: rgba(24, 41, 52, 0.2);
+            --glass: rgba(245, 248, 246, 0.82);
+            --selected-text: #f8f4ec;
+            --button-hover: rgba(24, 41, 52, 0.07);
+            --edge-shade: linear-gradient(180deg, rgba(244, 244, 236, 0.3), transparent 18%, transparent 72%, rgba(244, 244, 236, 0.45));
+        }
+        html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+        body {
+            background: #080d13; color: var(--paper);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }
+        button, a { -webkit-tap-highlight-color: transparent; }
+        button { font: inherit; }
+        a { color: inherit; text-decoration: none; }
+        button:focus-visible, a:focus-visible, canvas:focus-visible {
+            outline: 2px solid var(--brass); outline-offset: 5px;
+        }
+        svg { display: block; flex-shrink: 0; }
+        #myth-canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+        #myth-canvas:focus-visible { outline: 2px solid var(--brass); outline-offset: -2px; }
+        .edge-shade {
+            position: fixed; inset: 0; pointer-events: none;
+            background: var(--edge-shade);
+        }
+        .scene-ui { opacity: 0; visibility: hidden; transition: opacity 0.8s ease, visibility 0.8s; }
+        body.ready .scene-ui { opacity: 1; visibility: visible; }
+        /* The gallery provides its own identity, navigation and footer overlay. */
+        body.embedded .scene-caption, body.embedded .footer { display: none; }
+        body.embedded .brand { visibility: hidden; }
+        .top-bar {
+            position: fixed; top: 0; left: 0; right: 0; z-index: 20;
+            display: flex; align-items: center; justify-content: space-between;
+            padding: max(28px, env(safe-area-inset-top)) max(40px, env(safe-area-inset-right)) 0 max(40px, env(safe-area-inset-left));
+            pointer-events: none;
+        }
+        .top-bar > * { pointer-events: auto; }
+        .brand { display: inline-flex; align-items: center; gap: 12px; }
+        .brand-mark { color: var(--brass); font: 30px/1 Georgia, "Times New Roman", serif; }
+        .brand-name { font-size: 11px; font-weight: 600; letter-spacing: 0.2em; text-transform: uppercase; }
+        .top-actions { display: flex; align-items: center; gap: 22px; }
+        .text-link { font-size: 12px; color: var(--muted); transition: color 0.2s; }
+        .text-link:hover { color: var(--paper); }
+        .about-button {
+            display: grid; place-items: center; width: 36px; height: 36px;
+            border: 1px solid var(--border); border-radius: 50%;
+            color: var(--paper); background: var(--glass); cursor: pointer;
+        }
+        .scene-caption {
+            position: fixed; bottom: 93px; left: max(40px, env(safe-area-inset-left));
+            z-index: 10; max-width: 360px; pointer-events: none;
+        }
+        .eyebrow { margin: 0 0 14px; color: var(--brass); font-size: 10px; font-weight: 500; letter-spacing: 0.22em; text-transform: uppercase; }
+        h1 { margin: 0; font: 400 clamp(38px, 4.1vw, 68px)/1.05 Georgia, "Times New Roman", serif; letter-spacing: -0.045em; }
+        .scene-description { margin: 17px 0 0; max-width: 290px; font-size: 13px; line-height: 1.8; color: var(--muted); }
+        .controls {
+            position: fixed; bottom: 92px; right: max(40px, env(safe-area-inset-right));
+            z-index: 20; display: flex; flex-direction: column; align-items: flex-end; gap: 14px;
+        }
+        .control-label { color: var(--muted); font-size: 10px; letter-spacing: 0.17em; text-transform: uppercase; }
+        .presets {
+            display: flex; gap: 3px; padding: 5px; border: 1px solid var(--border); border-radius: 28px;
+            background: var(--glass); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+        }
+        .preset-btn {
+            border: 0; border-radius: 22px; background: transparent; color: var(--muted);
+            padding: 10px 19px; font-size: 12px; font-weight: 500; cursor: pointer;
+            transition: background 0.2s, color 0.2s;
+        }
+        .preset-btn:hover { background: var(--button-hover); color: var(--paper); }
+        .preset-btn[aria-pressed="true"] { color: var(--selected-text); background: var(--paper); }
+        .scene-actions { display: flex; gap: 19px; }
+        .action-btn {
+            display: inline-flex; align-items: center; gap: 7px; padding: 6px 1px;
+            border: 0; color: var(--muted); background: transparent; font-size: 11px; cursor: pointer;
+        }
+        .action-btn:hover { color: var(--paper); }
+        #motion-btn .play-icon { display: none; }
+        #motion-btn[aria-pressed="true"] .play-icon { display: block; }
+        #motion-btn[aria-pressed="true"] .pause-icon { display: none; }
+        .footer {
+            position: fixed; bottom: max(27px, env(safe-area-inset-bottom));
+            left: max(40px, env(safe-area-inset-left)); right: max(40px, env(safe-area-inset-right));
+            display: flex; align-items: center; justify-content: space-between; gap: 20px;
+            z-index: 10; color: var(--muted); font-size: 10px; letter-spacing: 0.04em; pointer-events: none;
+        }
+        .live-note { display: inline-flex; align-items: center; gap: 8px; }
+        .live-dot { width: 4px; height: 4px; border-radius: 50%; background: var(--brass); }
+        .interaction-hint { margin: 0; }
+        .mobile-hint { display: none; }
+        #loading-overlay {
+            position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column;
+            align-items: center; justify-content: center; gap: 22px; padding: 30px;
+            background: #080d13; color: var(--paper); transition: opacity 0.8s ease, visibility 0.8s;
+        }
+        #loading-overlay.fade-out { opacity: 0; visibility: hidden; pointer-events: none; }
+        .loader-orbit { width: 64px; height: 64px; position: relative; }
+        .loader-orbit::before, .loader-orbit::after {
+            content: ""; position: absolute; inset: 0; border: 1px solid var(--brass); border-radius: 50%;
+            animation: orbit 4s linear infinite;
+        }
+        .loader-orbit::after { inset: 10px; opacity: 0.45; animation-direction: reverse; animation-duration: 3s; }
+        .loader-core { position: absolute; inset: 28px; border-radius: 50%; background: var(--paper); }
+        @keyframes orbit { from { transform: rotate(0deg) scaleX(0.45); } to { transform: rotate(360deg) scaleX(0.45); } }
+        .loader-label { margin: 0; font: 26px Georgia, "Times New Roman", serif; }
+        .loader-detail { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.7; max-width: 350px; text-align: center; }
+        .retry-link { border-bottom: 1px solid var(--brass); color: var(--brass); font-size: 12px; padding-bottom: 3px; }
+        [hidden] { display: none !important; }
+        .scene-dialog {
+            width: min(440px, calc(100% - 40px)); max-height: calc(100% - 48px); padding: 36px;
+            border: 1px solid var(--border); border-radius: 12px; background: #101923; color: var(--paper);
+            box-shadow: 0 25px 90px rgba(0, 0, 0, 0.45);
+        }
+        .scene-dialog::backdrop { background: rgba(3, 8, 13, 0.6); backdrop-filter: blur(8px); }
+        .scene-dialog h2 { margin: 0 0 20px; font: 34px Georgia, "Times New Roman", serif; letter-spacing: -0.035em; }
+        .scene-dialog p:not(.eyebrow) { color: var(--muted); font-size: 13px; line-height: 1.85; }
+        .scene-dialog .material-note { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); }
+        .dialog-close {
+            position: absolute; top: 14px; right: 14px; width: 32px; height: 32px;
+            display: grid; place-items: center; border: 0; background: transparent; color: var(--muted); cursor: pointer;
+        }
+        .scene-dialog a { color: var(--brass); text-decoration: underline; text-underline-offset: 4px; }
+        @media (max-width: 850px) {
+            .top-bar { padding: max(22px, env(safe-area-inset-top)) 24px 0; }
+            .scene-caption { left: 24px; bottom: 166px; }
+            .scene-caption h1 { font-size: 42px; }
+            .scene-description { display: none; }
+            .eyebrow { margin-bottom: 10px; }
+            .controls { left: 24px; right: 24px; bottom: 58px; align-items: center; gap: 7px; }
+            .control-label { display: none; }
+            .footer { left: 24px; right: 24px; bottom: max(20px, env(safe-area-inset-bottom)); font-size: 9px; }
+        }
+        @media (max-width: 480px) {
+            .top-bar { padding-right: 20px; padding-left: 20px; }
+            .top-actions { gap: 17px; }
+            .brand-name { font-size: 10px; letter-spacing: 0.13em; }
+            .scene-caption { left: 20px; bottom: 165px; }
+            .scene-caption h1 { font-size: 35px; }
+            .scene-caption .eyebrow { font-size: 8px; }
+            .preset-btn { padding: 10px 20px; }
+            .footer { left: 20px; right: 20px; }
+            .footer .live-engine { display: none; }
+            .scene-dialog { padding: 30px 26px; }
+        }
+        @media (pointer: coarse) { .desktop-hint { display: none; } .mobile-hint { display: inline; } }
+        @media (max-height: 550px) and (min-width: 600px) {
+            .top-bar { padding-top: 16px; }
+            .scene-caption { bottom: 70px; }
+            .scene-caption h1 { font-size: 32px; }
+            .scene-description { display: none; }
+            .controls { left: auto; right: 24px; bottom: 54px; align-items: flex-end; }
+            .footer { bottom: 17px; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { animation: none !important; transition: none !important; }
+        }
+    </style>
+</head>
+<body data-preset="0">
+    <div id="loading-overlay" role="status" aria-live="polite">
+        <div class="loader-orbit" aria-hidden="true"><span class="loader-core"></span></div>
+        <p class="loader-label">Myth Orrery</p>
+        <p class="loader-detail" id="loading-detail">Preparing a small world of porcelain, brass and light.</p>
+        <a class="retry-link" href="" id="retry-link" hidden>Try again</a>
+    </div>
+
+    <canvas id="myth-canvas" tabindex="0" aria-label="Interactive Myth Orrery sculpture. Drag to orbit, scroll to zoom. Use the controls to change lighting or pause the animation."></canvas>
+    <div class="edge-shade scene-ui" aria-hidden="true"></div>
+
+    <header class="top-bar scene-ui" id="top-bar">
+        <a class="brand" href="../../" target="_top" aria-label="Myth Engine home">
+            <span class="brand-mark" aria-hidden="true">M</span>
+            <span class="brand-name">Myth Engine</span>
+        </a>
+        <nav class="top-actions" aria-label="Scene links">
+            <a class="text-link" href="../" target="_top">Gallery <span aria-hidden="true">↗</span></a>
+            <button type="button" class="about-button" id="info-btn" aria-label="About this scene" title="About this scene">
+                <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.5" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10.5v6M12 7v1"/></svg>
+            </button>
+        </nav>
+    </header>
+
+    <main class="scene-caption scene-ui">
+        <p class="eyebrow">An original Myth creation · 001</p>
+        <h1>Myth Orrery</h1>
+        <p class="scene-description">A quiet machine for impossible worlds.<br>Porcelain, brass, and a heart of light.</p>
+    </main>
+
+    <section class="controls scene-ui" id="controls" aria-label="Scene controls">
+        <span class="control-label" id="lighting-label">Choose a light</span>
+        <div class="presets" role="group" aria-labelledby="lighting-label">
+            <button type="button" class="preset-btn" data-preset="0" aria-pressed="true">Cinematic</button>
+            <button type="button" class="preset-btn" data-preset="1" aria-pressed="false">Studio</button>
+            <button type="button" class="preset-btn" data-preset="2" aria-pressed="false">Daylight</button>
+        </div>
+        <div class="scene-actions">
+            <button type="button" class="action-btn" id="motion-btn" aria-pressed="false" aria-label="Pause motion">
+                <svg class="pause-icon" width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 3h2v10H4zm6 0h2v10h-2z"/></svg>
+                <svg class="play-icon" width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="m5 2 8 6-8 6z"/></svg>
+                <span id="motion-label">Pause motion</span>
+            </button>
+            <button type="button" class="action-btn" id="reset-btn">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M2.5 6A5.5 5.5 0 1 1 3 11M2.5 2v4h4"/></svg>
+                Reset view
+            </button>
+        </div>
+    </section>
+
+    <footer class="footer scene-ui">
+        <span class="live-note"><span class="live-dot" aria-hidden="true"></span>Rendered live<span class="live-engine"> with Myth Engine</span></span>
+        <p class="interaction-hint" id="hint"><span class="desktop-hint">Drag to orbit &nbsp;·&nbsp; Scroll to explore</span><span class="mobile-hint">Drag to orbit &nbsp;·&nbsp; Pinch to explore</span></p>
+    </footer>
+
+    <dialog class="scene-dialog" id="scene-dialog" aria-labelledby="about-title">
+        <button type="button" class="dialog-close" id="close-info" aria-label="Close scene information">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+        <p class="eyebrow">The Myth collection · 001</p>
+        <h2 id="about-title">Myth Orrery</h2>
+        <p>A celestial instrument built around a suspended crystal. Porcelain shells open around intersecting brass orbits, tracing a small, impossible world.</p>
+        <p>Designed in Blender for Myth Engine. The sculpture and its studio environment are original assets created for this scene.</p>
+        <p class="material-note">Explore the surface of glazed porcelain, warm metal and blue crystal under three different lighting moods. Pause the motion to look a little closer.</p>
+        <p><a href="https://github.com/panxinmiao/myth" target="_blank" rel="noopener noreferrer">Explore Myth Engine <span aria-hidden="true">↗</span></a></p>
+    </dialog>
+
+    <script type="module">
+        document.body.classList.toggle('embedded', window.self !== window.top);
+        const overlay = document.getElementById('loading-overlay');
+        const presetButtons = [...document.querySelectorAll('.preset-btn')];
+        const motionButton = document.getElementById('motion-btn');
+        const motionLabel = document.getElementById('motion-label');
+        const dialog = document.getElementById('scene-dialog');
+        const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+        let engine;
+        let failed = false;
+        let ready = false;
+        let readinessWatchdog;
+
+        function clearStartupChecks() {
+            window.clearTimeout(readinessWatchdog);
+            window.removeEventListener('error', onStartupFailure);
+            window.removeEventListener('unhandledrejection', onStartupFailure);
+        }
+
+        function onStartupFailure() {
+            if (!ready && !failed) {
+                showError('The scene could not start. Please refresh, or try another browser with WebGPU enabled.');
+            }
+        }
+
+        function syncState({ paused, preset }) {
+            if (typeof paused === 'boolean') {
+                motionButton.setAttribute('aria-pressed', String(paused));
+                motionButton.setAttribute('aria-label', paused ? 'Resume motion' : 'Pause motion');
+                motionLabel.textContent = paused ? 'Resume motion' : 'Pause motion';
+            }
+            if (Number.isInteger(preset) && preset >= 0 && preset <= 2) {
+                document.body.dataset.preset = String(preset);
+                document.querySelector('meta[name="theme-color"]').setAttribute('content', preset === 0 ? '#080d13' : '#e8ebe6');
+                presetButtons.forEach(button => {
+                    button.setAttribute('aria-pressed', String(Number(button.dataset.preset) === preset));
+                });
+            }
+        }
+
+        function showError(message) {
+            if (failed) return;
+            failed = true;
+            clearStartupChecks();
+            document.body.classList.remove('ready');
+            overlay.classList.remove('fade-out');
+            document.querySelector('.loader-orbit').hidden = true;
+            document.querySelector('.loader-label').textContent = 'A moment out of orbit';
+            document.getElementById('loading-detail').textContent = message;
+            document.getElementById('retry-link').hidden = false;
+        }
+
+        // Register before initialization: the renderer can finish loading during init().
+        window.addEventListener('error', onStartupFailure);
+        window.addEventListener('unhandledrejection', onStartupFailure);
+        window.addEventListener('myth-showcase-state', event => syncState(event.detail ?? {}));
+        window.addEventListener('myth-showcase-error', event => {
+            showError(event.detail?.message || 'The scene could not load. Please refresh to try again.');
+        });
+        const reveal = () => {
+            if (!overlay.classList.contains('fade-out')) return;
+            if (failed) {
+                // A late renderer callback must not dismiss the retry message.
+                overlay.classList.remove('fade-out');
+                return;
+            }
+            ready = true;
+            clearStartupChecks();
+            document.body.classList.add('ready');
+            observer.disconnect();
+        };
+        const observer = new MutationObserver(reveal);
+        observer.observe(overlay, { attributes: true, attributeFilter: ['class'] });
+
+        document.getElementById('info-btn').addEventListener('click', () => dialog.showModal());
+        document.getElementById('close-info').addEventListener('click', () => dialog.close());
+        dialog.addEventListener('click', event => {
+            if (event.target !== dialog) return;
+            const bounds = dialog.getBoundingClientRect();
+            if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) dialog.close();
+        });
+        // Keep scene keyboard shortcuts from firing while reading the dialog.
+        dialog.addEventListener('keydown', event => event.stopPropagation());
+        dialog.addEventListener('keyup', event => event.stopPropagation());
+
+        async function run() {
+            try {
+                if (!navigator.gpu) {
+                    showError('This scene needs WebGPU. Open it in a browser with WebGPU enabled to explore.');
+                    return;
+                }
+                engine = await import('./pkg/myth_orrery.js');
+                if (failed) return;
+                await engine.default();
+                if (failed) return;
+                engine.set_motion_paused(reducedMotion.matches);
+                syncState({ paused: reducedMotion.matches, preset: 0 });
+                reveal();
+
+                presetButtons.forEach(button => button.addEventListener('click', () => {
+                    const preset = Number(button.dataset.preset);
+                    engine.switch_preset(preset);
+                    syncState({ preset });
+                }));
+                motionButton.addEventListener('click', () => {
+                    const paused = motionButton.getAttribute('aria-pressed') !== 'true';
+                    engine.set_motion_paused(paused);
+                    syncState({ paused });
+                });
+                document.getElementById('reset-btn').addEventListener('click', () => engine.reset_view());
+                reducedMotion.addEventListener('change', event => {
+                    engine.set_motion_paused(event.matches);
+                    syncState({ paused: event.matches });
+                });
+            } catch (error) {
+                console.error('[Myth Orrery] Unable to initialize scene:', error);
+                showError('The scene could not start. Please refresh, or try another browser with WebGPU enabled.');
+            }
+        }
+        readinessWatchdog = window.setTimeout(() => {
+            if (!ready && !failed) {
+                showError('The scene is taking longer than expected. Please refresh to try again.');
+            }
+        }, 90_000);
+        run();
+    </script>
+</body>
+</html>

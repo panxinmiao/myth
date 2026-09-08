@@ -1,0 +1,45 @@
+# Showcase media capture
+
+`build-hero-video.ps1` is the common render/encode entry point. Each supported scene owns a small Rust capture adapter beside its viewer; camera, lighting and post-processing come from that viewer's shared rig. Blender authoring and asset generation are a separate local workflow.
+
+## Generate a bundle
+
+Run from the repository root with Rust and FFmpeg installed:
+
+```powershell
+.\scripts\build-hero-video.ps1 -Scene myth_orrery -Preset cinematic
+```
+
+The script captures one complete animation loop, a poster and an opaque cover. Defaults are 1024-square capture, 30 FPS, 768-square WebM/PNG, and a poster at 1.5 seconds. The JPEG retains the capture resolution. The poster time is snapped to a captured frame; the cover uses that exact sampled pose.
+
+| Option | Purpose |
+| --- | --- |
+| `-Scene`, `-Preset` | Select a registered scene and its own lighting preset. Currently `myth_orrery` supports `cinematic`, `studio`, and `daylight`. |
+| `-Opaque` | Keep the scene background in the video and PNG. Useful when glass or architecture needs its surroundings. The default uses alpha. |
+| `-Size`, `-OutputSize`, `-Fps` | Set capture resolution, encoded WebM/PNG resolution and capture frame rate. |
+| `-PosterTime` | Select a time inside the scene loop. |
+| `-Warmup` | Number of GPU/history warmup frames; defaults to 16. |
+| `-CaptureDirectory` | Override raw captures, normally `target/showcase-captures/<Scene>/{frames,cover}`. |
+| `-OutputDirectory` | Override encoded bundle location, normally `target/showcase-media/<Scene>`. |
+| `-Homepage` | Explicitly replace `docs/public/media/demo.webm` and `docs/public/images/hero.{png,jpg}`. Cannot be combined with `-OutputDirectory`. |
+| `-Ffmpeg` | Executable name or full path when FFmpeg is absent from `PATH`. |
+| `-SkipRender` | Re-encode matching existing captures. |
+
+For example, replace the documentation homepage media:
+
+```powershell
+.\scripts\build-hero-video.ps1 -Scene myth_orrery -Homepage -Size 1024 -PosterTime 1.5
+```
+
+Use the same scene, preset, size, FPS, background, warmup and sampled poster time with `-SkipRender`. The encoder validates **both** `capture.json` manifests before replacing any outputs: schema, scene, settings, complete loop/frame inventory, and SHA-256 hashes of the capture code, adapter, shared rig and runtime assets. Changing only `-OutputSize` or the output destination does not require recapturing. Old manifests without this provenance are rejected. This check covers the listed capture inputs; after changes to engine internals, render fresh captures as well.
+
+Transparent output uses VP9 WebM alpha with a PNG fallback for reduced motion and browsers without suitable alpha playback. Opaque mode keeps the same container and file naming. No HEVC alpha encoding or external service is required. The scripts do not recursively delete capture directories; a failed capture removes its success manifest so a later encode cannot silently use a partial render.
+
+## Add a scene adapter
+
+1. Add `demo_apps/<scene>/capture.rs`, following [Myth Orrery's adapter](../demo_apps/myth_orrery/capture.rs). Reuse the live scene's rig and list every additional source file and runtime asset under `SOURCE_FILES` and `ASSET_FILES`.
+2. Implement `prepare`: load the assets with a bounded timeout, create the scene, apply its named preset/background, pose it at the requested time, and return the finite positive duration of its repeatable motion. Motion must advance deterministically through `Engine::update(dt)`; do not use wall-clock time.
+3. Register the module and its source-input/prepare branches in [hero_capture.rs](../examples/hero_capture.rs). Update its help/available-scenes text. No per-scene FFmpeg script is needed.
+4. Verify a small capture and encode using that scene's preset and background; inspect the first frame and confirm `-SkipRender` accepts the unchanged bundle and rejects changed settings. Use `-Homepage` only when that scene should become the site's hero.
+
+The compatibility command `cargo run --release --example hero_capture -- --scene myth_orrery ...` remains available for individual frames and non-square captures. `--help` describes its options; `HERO_SCENE` extends the existing `HERO_*` environment variable support. The original character showcase remains an independent viewer and does not currently register a headless capture adapter.

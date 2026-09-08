@@ -1,0 +1,19 @@
+{
+  "title": "Myth Orrery",
+  "authoring": "Original procedural Blender scene; editable project and generator retained locally, outside Git",
+  "blender": "5.2.1 LTS",
+  "license": "MIT OR Apache-2.0",
+  "external_assets": [],
+  "animation_seconds": 12,
+  "fps": 30,
+  "mesh_objects": 42,
+  "triangles": 119649,
+  "materials": 10,
+  "gltf_up_axis": "Y",
+  "artifact_center": [
+    0,
+    3,
+    0
+  ],
+  "glb_bytes": 4872076
+}

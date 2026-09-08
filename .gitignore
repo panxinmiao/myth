@@ -4,6 +4,8 @@
 /dist
 node_modules
 /.local-notes/
+# Local Blender projects and authoring scripts; ship exported runtime assets only.
+/.local-showcase/
 # Local acceptance evidence and temporary inputs; excluded from source bundles.
 /.data/
 docs/.vitepress/dist

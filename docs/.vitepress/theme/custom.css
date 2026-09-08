@@ -23,8 +23,7 @@
   --vp-c-brand-3: #3a6fd0;
 }
 
-/* Enlarge the square hero capture and disable the default blurred image
-   background (HeroVideo provides its own brand glow). */
+/* Keep the complete Orrery, including its plinth, inside the hero layout. */
 .VPHero.has-image .image-container {
   width: 100%;
   max-width: 560px;
@@ -44,46 +43,26 @@
 }
 
 @media (min-width: 960px) {
-  .VPHero.has-image .image {
-    width: 50%;
-    max-width: 100%;
+  .VPHero.has-image {
+    padding-top: calc(var(--vp-nav-height) + var(--vp-layout-top-height, 0px) + 24px);
+    padding-bottom: 48px;
   }
-  .VPHero.has-image .image-container {
-    max-width: 600px;
-  }
-}
-
-@media (min-width: 1280px) {
-  .VPHero.has-image .image-container {
-    max-width: 680px;
-  }
-}
-
-/* On desktop, lift the hero media OUT of the document flow so it no longer
-   reserves vertical space. The square video is taller than the hero copy, and
-   in normal flow that stretched the hero and left a large gap above the
-   feature grid. Now it floats like a background accent on the right while the
-   text + features stack up naturally; `pointer-events: none` keeps links
-   underneath clickable, and the transparent media simply overlays. */
-@media (min-width: 960px) {
-  .VPHero .container {
-    position: relative;
+  .VPHero.has-image .container {
+    align-items: center;
   }
   .VPHero.has-image .main {
-    position: relative;
-    z-index: 1;
+    width: 52%;
   }
   .VPHero.has-image .image {
-    position: absolute;
-    top: 60%;
-    right: 0;
-    bottom: auto;
-    margin: 0;
-    transform: translateY(-50%);
+    position: relative;
+    width: 48%;
+    max-width: 480px;
+    margin: 0 0 0 auto;
+    transform: none;
     pointer-events: none;
-    z-index: 0;
   }
   .VPHero.has-image .image-container {
+    max-width: 480px;
     transform: none;
   }
 }

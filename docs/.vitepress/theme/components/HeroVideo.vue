@@ -8,6 +8,7 @@ const videoSrcWebm = withBase('/media/demo.webm')
 const poster = withBase('/images/hero.png')
 
 const shouldAnimate = ref(false)
+const videoPlaying = ref(false)
 let motionPreference: MediaQueryList | null = null
 
 function supportsTransparentHeroVideo() {
@@ -19,6 +20,7 @@ function supportsTransparentHeroVideo() {
 }
 
 function updateMotionPreference() {
+  videoPlaying.value = false
   shouldAnimate.value = Boolean(
     motionPreference && !motionPreference.matches && supportsTransparentHeroVideo()
   )
@@ -40,6 +42,7 @@ onBeforeUnmount(() => {
   <div class="hero-video" aria-hidden="true">
     <div class="hero-video__glow"></div>
     <img
+      v-show="!shouldAnimate || !videoPlaying"
       class="hero-video__media hero-video__poster"
       :src="poster"
       alt=""
@@ -57,6 +60,8 @@ onBeforeUnmount(() => {
       loop
       playsinline
       preload="metadata"
+      @playing="videoPlaying = true"
+      @loadstart="videoPlaying = false"
       @error="shouldAnimate = false"
     >
       <source :src="videoSrcWebm" type='video/webm; codecs="vp9"'>
@@ -90,7 +95,7 @@ onBeforeUnmount(() => {
   z-index: 0;
 }
 
-/* Soft brand-colored aura behind the character, echoing the VitePress hero
+/* Soft brand-colored aura behind the Orrery, echoing the VitePress hero
    blur. Kept subtle so it reads well on both themes. */
 .hero-video__glow {
   position: absolute;
