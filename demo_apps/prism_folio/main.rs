@@ -120,8 +120,10 @@ fn orbit_controls(detail: bool) -> OrbitControls {
     let mut controls = OrbitControls::new(position, target);
     controls.min_distance = if detail { 5.5 } else { 9.0 };
     controls.max_distance = if detail { 10.0 } else { 19.0 };
-    controls.min_polar_angle = 1.08;
+    controls.min_polar_angle = 0.12;
     controls.max_polar_angle = 1.55;
+    controls.min_azimuth_angle = -1.2;
+    controls.max_azimuth_angle = 1.2;
     controls.enable_pan = false;
     controls.rotate_speed = 0.08;
     controls
@@ -290,22 +292,12 @@ impl AppHandler for FolioApp {
             folio::CAMERA_FOV
         };
         if let Some(node) = scene.node_mut(self.rig.camera) {
-            self.controls
-                .update(&mut node.transform, &engine.input, fov, frame.dt);
-            // Keep the optical backdrop behind the glass. OrbitControls limits
-            // polar angle/distance; constrain azimuth here without engine changes.
-            let target = self.controls.target();
-            let offset = node.transform.position - target;
-            let azimuth = offset.x.atan2(offset.z);
-            let clamped = azimuth.clamp(-0.30, 0.42);
-            if (azimuth - clamped).abs() > 0.0001 {
-                let radius = Vec2::new(offset.x, offset.z).length();
-                node.transform.position =
-                    target + Vec3::new(radius * clamped.sin(), offset.y, radius * clamped.cos());
-                node.transform.look_at(target, Vec3::Y);
-                self.controls
-                    .sync_pose(node.transform.position, target, Vec3::Y);
-            }
+            self.controls.update(
+                &mut node.transform,
+                &engine.input,
+                fov.to_radians(),
+                frame.dt,
+            );
         }
         if let Some(fps) = self.fps.update() {
             window.set_title(&format!("Prism Folio | {:?} | {:.0} FPS", self.preset, fps));

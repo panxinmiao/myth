@@ -14,7 +14,7 @@ From the repository root:
 cargo run -p prism_folio --release
 ```
 
-The web controls switch **Day / Dusk**, select a page pose, select **Look closer / Overview**, pause motion and reset the view. Expand **Inside the glass** to compare dispersion on and off. The viewer respects the browser's reduced-motion preference. Drag to orbit and scroll or pinch to zoom.
+The web controls switch **Day / Dusk**, select a page pose, select **Look closer / Overview**, pause motion and reset the view. Expand **Inside the glass** to compare dispersion on and off. The viewer respects the browser's reduced-motion preference. Drag to orbit and scroll or pinch to zoom. Orbit spans approximately ±69° horizontally and 1–83° above the stage, with stable stops at the viewing limits.
 
 | Key | Action |
 | --- | --- |
@@ -25,7 +25,7 @@ The web controls switch **Day / Dusk**, select a page pose, select **Look closer
 | V | Switch between detail and overview. |
 | R | Reset the camera, keeping the light and material settings. |
 
-This is a real-time glass scene. Refraction samples the visible opaque scene; it does not model projected caustics, offscreen geometry or multiple bounces through overlapping glass. The authored composition and camera limits keep the patterned stage behind the glass.
+This is a real-time glass scene. Refraction samples the visible opaque scene; it does not model projected caustics, offscreen geometry or multiple bounces through overlapping glass. The default and detail views place the patterned stage behind the glass; wider orbit angles expose these screen-space limitations.
 
 ## Build for the web
 

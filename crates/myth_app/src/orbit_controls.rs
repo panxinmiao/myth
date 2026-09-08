@@ -133,6 +133,12 @@ pub struct OrbitControls {
     pub min_polar_angle: f32,
     /// Maximum polar angle in radians (π = bottom-up view).
     pub max_polar_angle: f32,
+    /// Minimum azimuth in radians around the Orbit frame's up axis.
+    /// Zero faces the frame's +Z direction; defaults to negative infinity.
+    /// Bounds form a continuous, non-wrapping interval with minimum <= maximum.
+    pub min_azimuth_angle: f32,
+    /// Maximum azimuth in radians; defaults to positive infinity.
+    pub max_azimuth_angle: f32,
 
     // Internal state
     target: Vec3,
@@ -190,6 +196,8 @@ impl OrbitControls {
             max_distance: f32::INFINITY,
             min_polar_angle: 0.0,
             max_polar_angle: std::f32::consts::PI,
+            min_azimuth_angle: f32::NEG_INFINITY,
+            max_azimuth_angle: f32::INFINITY,
 
             target,
             orbit_up,
@@ -266,6 +274,16 @@ impl OrbitControls {
 
         // Apply rotation
         self.spherical.theta += self.spherical_delta.theta * time_scale;
+        self.spherical.theta = self
+            .spherical
+            .theta
+            .clamp(self.min_azimuth_angle, self.max_azimuth_angle);
+        // Discard momentum into a stop so reversing the drag responds immediately.
+        if (self.spherical.theta <= self.min_azimuth_angle && self.spherical_delta.theta < 0.0)
+            || (self.spherical.theta >= self.max_azimuth_angle && self.spherical_delta.theta > 0.0)
+        {
+            self.spherical_delta.theta = 0.0;
+        }
         self.spherical.phi += self.spherical_delta.phi * time_scale;
         let requested_phi = self.spherical.phi;
         self.spherical.phi = self
@@ -349,8 +367,13 @@ impl OrbitControls {
     /// [`set_position`](Self::set_position) intentionally resets zoom damping.
     pub fn rotate_azimuth(&mut self, radians: f32) {
         if radians.is_finite() {
+            let theta = self.spherical.theta + radians;
             self.spherical.theta =
-                (self.spherical.theta + radians).rem_euclid(std::f32::consts::TAU);
+                if self.min_azimuth_angle.is_finite() || self.max_azimuth_angle.is_finite() {
+                    theta.clamp(self.min_azimuth_angle, self.max_azimuth_angle)
+                } else {
+                    theta.rem_euclid(std::f32::consts::TAU)
+                };
         }
     }
 
