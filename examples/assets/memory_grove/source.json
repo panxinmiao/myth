@@ -1,0 +1,26 @@
+{
+  "title": "Memory Grove",
+  "author": "Myth Engine original showcase",
+  "license": "MIT OR Apache-2.0",
+  "origin": "Original procedural Blender meshes and offline samples of authored lenticular leaf surfaces; no scans or third-party models",
+  "blender_version": "5.2.1 LTS",
+  "generator_seed": 73129,
+  "solid_triangles": 20466,
+  "gaussian_splats": 39600,
+  "source_leaves": 2200,
+  "samples_per_leaf": 18,
+  "palette_color_space": "linear Rec.709, known source albedo; degree-zero SH is encoded by the runtime loader",
+  "surfels_format": "MGROVE1\\0, u32 count, u32 palette count, palette RGB f32 triples, then 44-byte records: position xyz, quaternion wxyz, scale xyz, palette u32. All little endian, canonical Myth Y-up.",
+  "gaussian_thin_axis": "+Z of each proper tangent frame; scales 0.0025 on normal axis",
+  "local_source": ".local-showcase/memory_grove/memory_grove.blend and build_memory_grove.py (Git ignored)",
+  "assets": {
+    "memory_grove.glb": {
+      "bytes": 2067360,
+      "sha256": "677971beb659e9ecb3f113db8c9dee4ccdcc98bc5b99da99cf1391cc4c45912f"
+    },
+    "canopy.surfels": {
+      "bytes": 1742488,
+      "sha256": "a91b3ed3d12d1f400c696ffcf4cc2a09c618754806d65f862211dc60f15989ae"
+    }
+  }
+}

@@ -6,6 +6,11 @@
 //! Options also accept HERO_* environment variables. Output frames are overwritten
 //! individually; this tool never recursively removes an existing output directory.
 
+#[path = "../demo_apps/lantern_court/capture.rs"]
+mod lantern_court;
+#[cfg(feature = "3dgs")]
+#[path = "../demo_apps/memory_grove/capture.rs"]
+mod memory_grove;
 #[path = "../demo_apps/myth_orrery/capture.rs"]
 mod myth_orrery;
 #[path = "../demo_apps/prism_folio/capture.rs"]
@@ -19,6 +24,24 @@ const ASSET_PATH: &str = match option_env!("MYTH_ASSET_PATH") {
     Some(path) => path,
     None => "examples/assets/",
 };
+
+type SceneUpdate = Box<dyn FnMut(&mut Engine, f32)>;
+
+/// Scene-owned procedural motion, evaluated at absolute capture time before
+/// the engine updates transforms, animation and rendering resources.
+pub struct CaptureScene {
+    pub duration: f32,
+    pub update: SceneUpdate,
+}
+
+impl CaptureScene {
+    fn animation(duration: f32) -> Self {
+        Self {
+            duration,
+            update: Box::new(|_, _| {}),
+        }
+    }
+}
 
 struct Options {
     scene: String,
@@ -48,7 +71,7 @@ impl Options {
             time: value("HERO_TIME", "0").parse()?,
             output: value("HERO_OUTPUT", "target/hero_frames").into(),
             transparent: value("HERO_TRANSPARENT", "true") != "false",
-            preset: value("HERO_PRESET", "cinematic"),
+            preset: value("HERO_PRESET", ""),
             warmup: value("HERO_WARMUP", "16").parse()?,
             timeout: value("HERO_TIMEOUT", "90").parse()?,
         };
@@ -56,7 +79,7 @@ impl Options {
         while let Some(arg) = args.next() {
             if arg == "--help" || arg == "-h" {
                 println!(
-                    "hero_capture [--scene myth_orrery|prism_folio] [--size N | --width W --height H] [--frames N] [--fps N]\n             [--time SECONDS] [--output DIR] [--transparent | --opaque]\n             [--preset NAME (Orrery: cinematic|studio|daylight; Folio: day|dusk)] [--warmup N] [--timeout SECONDS]\nEach scene has its own adapter and presets. Frames 0 captures one animation loop. Options also use HERO_* environment variables."
+                    "hero_capture [--scene myth_orrery|prism_folio|lantern_court|memory_grove] [--size N | --width W --height H] [--frames N] [--fps N]\n             [--time SECONDS] [--output DIR] [--transparent | --opaque]\n             [--preset NAME (Orrery: cinematic|studio|daylight; Folio: day|dusk; Court: night|dawn; Grove: canopy)] [--warmup N] [--timeout SECONDS]\nMemory Grove requires --features 3dgs when building. Each scene has its own adapter and presets. Frames 0 captures one animation loop. Options also use HERO_* environment variables."
                 );
                 return Ok(None);
             }
@@ -88,6 +111,15 @@ impl Options {
                 "--timeout" => options.timeout = next.parse()?,
                 _ => return Err(format!("Unknown option: {arg}").into()),
             }
+        }
+        if options.preset.is_empty() {
+            options.preset = match options.scene.as_str() {
+                "prism_folio" => "day",
+                "lantern_court" => "night",
+                "memory_grove" => "canopy",
+                _ => "cinematic",
+            }
+            .into();
         }
         // Normalize the original numeric preset aliases for capture provenance.
         if options.scene == "myth_orrery" {
@@ -122,9 +154,16 @@ fn source_inputs(options: &Options) -> Result<serde_json::Value, Box<dyn std::er
     let (sources, assets) = match options.scene.as_str() {
         "myth_orrery" => (myth_orrery::SOURCE_FILES, myth_orrery::ASSET_FILES),
         "prism_folio" => (prism_folio::SOURCE_FILES, prism_folio::ASSET_FILES),
+        "lantern_court" => (lantern_court::SOURCE_FILES, lantern_court::ASSET_FILES),
+        #[cfg(feature = "3dgs")]
+        "memory_grove" => (memory_grove::SOURCE_FILES, memory_grove::ASSET_FILES),
+        #[cfg(not(feature = "3dgs"))]
+        "memory_grove" => {
+            return Err("Memory Grove capture requires cargo build --release --example hero_capture --features 3dgs".into());
+        }
         _ => {
             return Err(format!(
-                "Unknown scene: {} (available: myth_orrery, prism_folio)",
+                "Unknown scene: {} (available: myth_orrery, prism_folio, lantern_court, memory_grove)",
                 options.scene
             )
             .into());
@@ -166,8 +205,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = Engine::default();
     pollster::block_on(engine.init_headless(options.width, options.height, None))?;
     println!("Loading showcase: {}", options.scene);
-    let duration = match options.scene.as_str() {
-        "myth_orrery" => myth_orrery::prepare(
+    let mut capture_scene = match options.scene.as_str() {
+        "myth_orrery" => CaptureScene::animation(myth_orrery::prepare(
+            &mut engine,
+            std::path::Path::new(ASSET_PATH),
+            options.width as f32 / options.height as f32,
+            &options.preset,
+            options.transparent,
+            options.time,
+            options.timeout,
+        )?),
+        "prism_folio" => CaptureScene::animation(prism_folio::prepare(
+            &mut engine,
+            std::path::Path::new(ASSET_PATH),
+            options.width as f32 / options.height as f32,
+            &options.preset,
+            options.transparent,
+            options.time,
+            options.timeout,
+        )?),
+        "lantern_court" => lantern_court::prepare(
             &mut engine,
             std::path::Path::new(ASSET_PATH),
             options.width as f32 / options.height as f32,
@@ -176,7 +233,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             options.time,
             options.timeout,
         )?,
-        "prism_folio" => prism_folio::prepare(
+        #[cfg(feature = "3dgs")]
+        "memory_grove" => memory_grove::prepare(
             &mut engine,
             std::path::Path::new(ASSET_PATH),
             options.width as f32 / options.height as f32,
@@ -187,6 +245,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?,
         _ => unreachable!("scene registry checked before initializing the GPU"),
     };
+    let duration = capture_scene.duration;
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err("Scene capture duration must be finite and positive".into());
+    }
     let loop_frames = (duration * options.fps).round().max(1.0) as usize;
     let frames = if options.frames == 0 {
         loop_frames
@@ -194,6 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options.frames.min(loop_frames)
     };
     // Let GPU uploads, PMREM and temporal history settle at the requested pose.
+    (capture_scene.update)(&mut engine, options.time);
     for _ in 0..options.warmup.max(1) {
         engine.update(0.0);
         engine.render_active_scene();
@@ -222,7 +285,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if (index + 1) % 30 == 0 {
             println!("  {}/{frames}", index + 1);
         }
-        engine.update(1.0 / options.fps);
+        if index + 1 < frames {
+            (capture_scene.update)(&mut engine, options.time + (index + 1) as f32 / options.fps);
+            engine.update(1.0 / options.fps);
+        }
     }
     if source_inputs(&options)? != inputs {
         return Err("Capture sources changed while rendering; rerender before encoding".into());

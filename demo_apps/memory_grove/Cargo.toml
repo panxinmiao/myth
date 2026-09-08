@@ -1,0 +1,36 @@
+[package]
+name = "memory_grove"
+description = "Memory Grove, an original mesh and Gaussian botanical showcase."
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[package.metadata.gallery]
+name = "Memory Grove"
+category = "Showcase Apps"
+description = "A sculpted tree remembers its canopy through oriented Gaussian leaves and native light."
+instructions = "Awaken the canopy, move the key light, compare points and formed leaves, or inspect each shadow direction."
+order = 14
+
+[[bin]]
+name = "memory_grove"
+path = "main.rs"
+
+[dependencies]
+myth = { workspace = true, features = ["gltf-meshopt", "3dgs"] }
+myth_dev_utils = { workspace = true }
+myth_resources = { workspace = true }
+half = { workspace = true }
+log = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Document", "Element", "DomTokenList"] }
+
+[lints]
+workspace = true

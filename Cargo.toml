@@ -20,6 +20,8 @@ members = [
     "demo_apps/showcase",
     "demo_apps/myth_orrery",
     "demo_apps/prism_folio",
+    "demo_apps/lantern_court",
+    "demo_apps/memory_grove",
     "demo_apps/gltf_viewer",
     "demo_apps/gltf_shower",
     "xtask",

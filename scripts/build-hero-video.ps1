@@ -10,7 +10,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[a-z][a-z0-9_]*$')][string]$Scene = 'myth_orrery',
-    [ValidatePattern('^[a-z][a-z0-9_]*$')][string]$Preset = 'cinematic',
+    [ValidatePattern('^([a-z][a-z0-9_]*)?$')][string]$Preset = '',
     [switch]$SkipRender,
     [switch]$Opaque,
     [switch]$Homepage,
@@ -26,6 +26,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $Preset) {
+    $Preset = switch ($Scene) {
+        'prism_folio' { 'day' }
+        'lantern_court' { 'night' }
+        'memory_grove' { 'canopy' }
+        default { 'cinematic' }
+    }
+}
 
 function Assert-Near($Actual, [double]$Expected, [string]$Label) {
     if ($null -eq $Actual -or ([double]::IsNaN([double]$Actual) -or [double]::IsInfinity([double]$Actual)) -or
@@ -80,7 +88,9 @@ try {
     $coverDir = Join-Path $CaptureDirectory 'cover'
 
     if (-not $SkipRender) {
-        cargo build --release --example hero_capture
+        $buildArguments = @('build', '--release', '--example', 'hero_capture')
+        if ($Scene -eq 'memory_grove') { $buildArguments += @('--features', '3dgs') }
+        cargo @buildArguments
         if ($LASTEXITCODE -ne 0) { throw 'hero_capture build failed' }
         $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Cargo target directory' }

@@ -14,7 +14,7 @@ The script captures one complete animation loop, a poster and an opaque cover. D
 
 | Option | Purpose |
 | --- | --- |
-| `-Scene`, `-Preset` | Select a registered scene and its own lighting preset. `myth_orrery`: `cinematic`, `studio`, `daylight`; `prism_folio`: `day`, `dusk`. Pass the Folio preset explicitly. |
+| `-Scene`, `-Preset` | Select a registered scene and its own lighting preset. `myth_orrery`: `cinematic`, `studio`, `daylight`; `prism_folio`: `day`, `dusk`; `lantern_court`: `night`, `dawn`; `memory_grove`: `canopy`. Omitting the preset selects the first listed preset for that scene. |
 | `-Opaque` | Keep the scene background in the video and PNG. Useful when glass or architecture needs its surroundings. The default uses alpha. |
 | `-Size`, `-OutputSize`, `-Fps` | Set capture resolution, encoded WebM/PNG resolution and capture frame rate. |
 | `-PosterTime` | Select a time inside the scene loop. |
@@ -31,6 +31,15 @@ Prism Folio uses an opaque optical stage so the glass has a backdrop to refract.
 .\scripts\build-hero-video.ps1 -Scene prism_folio -Preset day -Opaque -PosterTime 1.5
 ```
 
+Capture the architectural or hybrid Gaussian scene without replacing homepage media:
+
+```powershell
+.\scripts\build-hero-video.ps1 -Scene lantern_court -Opaque -PosterTime 6
+.\scripts\build-hero-video.ps1 -Scene memory_grove -Opaque -PosterTime 6
+```
+
+The script enables the `3dgs` Cargo feature automatically for Memory Grove. When invoking `hero_capture` directly, build or run it with `--features 3dgs`. Other scenes do not require Gaussian support.
+
 For example, replace the documentation homepage media:
 
 ```powershell
@@ -44,7 +53,7 @@ Transparent output uses VP9 WebM alpha with a PNG fallback for reduced motion an
 ## Add a scene adapter
 
 1. Add `demo_apps/<scene>/capture.rs`, following [Myth Orrery's adapter](../demo_apps/myth_orrery/capture.rs). Reuse the live scene's rig and list every additional source file and runtime asset under `SOURCE_FILES` and `ASSET_FILES`.
-2. Implement `prepare`: load the assets with a bounded timeout, create the scene, apply its named preset/background, pose it at the requested time, and return the finite positive duration of its repeatable motion. Motion must advance deterministically through `Engine::update(dt)`; do not use wall-clock time.
+2. Implement `prepare`: load the assets with a bounded timeout, create the scene, apply its named preset/background, and pose it at the requested time. Animation-only adapters may return the finite positive loop duration. Procedural adapters return a `CaptureScene` containing that duration and an `update` callback which applies absolute sample time. The capture driver calls this callback before `Engine::update(dt)`; warmup holds the starting pose. Do not use wall-clock time or advance motion inside rendering.
 3. Register the module and its source-input/prepare branches in [hero_capture.rs](../examples/hero_capture.rs). Update its help/available-scenes text. No per-scene FFmpeg script is needed.
 4. Verify a small capture and encode using that scene's preset and background; inspect the first frame and confirm `-SkipRender` accepts the unchanged bundle and rejects changed settings. Use `-Homepage` only when that scene should become the site's hero.
 
