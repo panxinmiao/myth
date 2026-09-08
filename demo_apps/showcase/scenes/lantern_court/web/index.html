@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#101923">
+    <meta name="description" content="Lantern Court — an original architectural study of a folded stair, warm light and a night archive, rendered live with Myth Engine.">
+    <title>Lantern Court — Myth Engine</title>
+    <style>
+        *, *::before, *::after { box-sizing: border-box; }
+        :root { color-scheme: dark; --ink:#ece5d7; --muted:#b2aaa0; --paper:#151d25; --panel:rgba(21,29,37,.94); --line:rgba(220,203,180,.23); --accent:#e9a05e; --selection:#deaa73; --selection-ink:#251c17; }
+        body[data-preset="1"] { color-scheme:light; --ink:#28292b; --muted:#595957; --paper:#e7e1d7; --panel:rgba(234,229,219,.94); --line:rgba(47,44,39,.23); --accent:#8e3d24; --selection:#823921; --selection-ink:#fff7e9; }
+        body[data-preset="1"] :is(.top-bar,.scene-title,.footer) { --ink:#f0e8dc;--muted:#d2c8b8;--accent:#f0bd86;--line:rgba(240,232,220,.32);color:var(--ink); }
+        html,body { width:100%;height:100%;margin:0;overflow:hidden; }
+        body { color:var(--ink);background:#101923;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased; }
+        button,a { -webkit-tap-highlight-color:transparent; }
+        button { font:inherit;color:inherit;cursor:pointer; }
+        a { color:inherit;text-decoration:none; }
+        button:focus-visible,a:focus-visible,summary:focus-visible { outline:2px solid var(--accent);outline-offset:4px; }
+        [hidden] { display:none!important; }
+        #myth-canvas { display:block;width:100%;height:100%;touch-action:none;outline:none; }
+        #myth-canvas:focus-visible { outline:2px solid var(--accent);outline-offset:-3px; }
+        .scene-ui { opacity:0;visibility:hidden;transition:opacity .65s ease,visibility .65s; }
+        body.ready .scene-ui { opacity:1;visibility:visible; }
+        .top-bar { position:fixed;z-index:10;top:max(26px,env(safe-area-inset-top));left:max(36px,env(safe-area-inset-left));right:max(36px,env(safe-area-inset-right));display:flex;align-items:center;justify-content:space-between;pointer-events:none; }
+        .top-bar>* { pointer-events:auto; }
+        .brand { display:inline-flex;align-items:center;gap:12px;font-size:10px;font-weight:650;letter-spacing:.17em;text-transform:uppercase; }
+        .brand-symbol { font:26px/1 Georgia,serif; }
+        .top-links { display:flex;align-items:center;gap:24px; }
+        .text-link { font-size:11px; }
+        .text-link:hover { color:var(--accent); }
+        .about-button { padding:8px 0;border:0;background:transparent; }
+        .scene-title { position:fixed;z-index:5;left:max(36px,env(safe-area-inset-left));top:110px;pointer-events:none; }
+        .eyebrow { margin:0;font:10px/1.5 "SFMono-Regular",Consolas,monospace;letter-spacing:.11em;text-transform:uppercase; }
+        .scene-title .eyebrow { display:flex;align-items:center;gap:11px; }
+        .index-mark { width:24px;height:1px;background:var(--accent); }
+        h1 { margin:24px 0 23px;font-size:clamp(45px,5.5vw,79px);font-weight:350;line-height:.90;letter-spacing:-.065em; }
+        h1 span { display:block; }
+        .description { max-width:185px;margin:0;font-size:12px;line-height:1.85; }
+        .title-rule { width:30px;height:2px;margin:27px 0 16px;background:var(--accent); }
+        .material-key { margin:0;color:var(--muted);font:9px/1.75 "SFMono-Regular",Consolas,monospace;letter-spacing:.05em; }
+        .control-dock { --dock-bottom:79px;position:fixed;z-index:15;right:max(36px,env(safe-area-inset-right));bottom:var(--dock-bottom);width:350px;max-height:calc(100dvh - var(--dock-bottom) - max(76px,calc(env(safe-area-inset-top) + 56px)));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;border:1px solid var(--line);background:var(--panel);box-shadow:0 10px 40px rgba(10,13,19,.12); }
+        .dock-heading { display:flex;align-items:center;justify-content:space-between;padding:15px 18px 12px;color:var(--muted); }
+        .dock-heading .eyebrow { font-size:9px; }
+        .live-note { display:flex;align-items:center;gap:6px;font-size:9px; }
+        .live-dot { width:4px;height:4px;border-radius:50%;background:var(--accent); }
+        .primary-controls { display:grid;grid-template-columns:1fr 1fr;gap:9px;padding:0 14px 14px; }
+        .presets { display:grid;grid-template-columns:1fr 1fr;padding:3px;border:1px solid var(--line); }
+        .preset-btn { min-height:35px;padding:7px;border:0;color:var(--muted);background:transparent;font-size:11px; }
+        .preset-btn[aria-pressed="true"] { background:var(--selection);color:var(--selection-ink); }
+        .guide-button { min-height:43px;padding:8px;border:1px solid var(--line);background:transparent;font-size:11px; }
+        .guide-button:hover,.utility-btn:hover,.dock-btn:hover { color:var(--accent);border-color:var(--accent); }
+        .camera-row { display:flex;gap:5px;padding:0 14px 14px; }
+        .dock-btn { flex:1;min-height:30px;font-size:10px;color:var(--muted);background:transparent;border:1px solid var(--line); }
+        .dock-btn[aria-pressed="true"] { border-color:var(--accent);color:var(--accent); }
+        .utility-row { display:flex;border-top:1px solid var(--line); }
+        .utility-btn { flex:1;padding:12px 8px;border:0;background:transparent;color:var(--muted);font-size:10px; }
+        .utility-btn+.utility-btn { border-left:1px solid var(--line); }
+        .utility-btn[aria-pressed="true"] { color:var(--accent); }
+        .light-controls { border-top:1px solid var(--line); }
+        .light-controls summary { display:flex;justify-content:space-between;padding:11px 18px;list-style:none;color:var(--muted);font-size:10px;cursor:pointer; }
+        .light-controls summary::-webkit-details-marker { display:none; }
+        .light-controls summary::after { content:"+";font-size:15px;line-height:1; }
+        .light-controls[open] summary::after { content:"−"; }
+        .light-body { padding:0 18px 16px; }
+        .light-body p { margin:0 0 12px;color:var(--muted);font-size:10px;line-height:1.8; }
+        .lights-btn { width:100%;display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--line);background:transparent;font-size:11px; }
+        .light-indicator { display:inline-flex;align-items:center;gap:8px;color:var(--muted);font:9px "SFMono-Regular",Consolas,monospace; }
+        .light-indicator::before { content:"";width:6px;height:6px;border:1px solid var(--muted);border-radius:50%; }
+        .lights-btn[aria-pressed="true"] .light-indicator::before { border-color:var(--accent);background:var(--accent); }
+        .footer { position:fixed;z-index:5;left:max(36px,env(safe-area-inset-left));right:max(36px,env(safe-area-inset-right));bottom:max(26px,env(safe-area-inset-bottom));display:flex;justify-content:space-between;gap:20px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:9px;pointer-events:none; }
+        .footer p { margin:0; }
+        .footer .eyebrow { font-size:8px; }
+        .touch-hint { display:none; }
+        body.embedded .scene-title,body.embedded .footer { display:none; }
+        body.embedded .brand { visibility:hidden; }
+        body.embedded .control-dock { --dock-bottom:78px; }
+        #loading-overlay { position:fixed;z-index:100;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:24px;padding:32px;color:#ece5d7;background:#101923;transition:opacity .65s ease,visibility .65s; }
+        #loading-overlay.fade-out { opacity:0;visibility:hidden;pointer-events:none; }
+        .loader-stair { display:flex;width:68px;height:48px;align-items:flex-end;gap:7px; }
+        .loader-stair span { width:18px;height:18px;border-top:1px solid #dba569;border-right:1px solid #dba569;animation:lighting 1.8s ease-in-out infinite alternate; }
+        .loader-stair span:nth-child(2) { height:32px;animation-delay:.3s; }
+        .loader-stair span:nth-child(3) { height:46px;animation-delay:.6s; }
+        @keyframes lighting { from{opacity:.3}to{opacity:1} }
+        .loader-title { margin:0;font-size:27px;font-weight:350;letter-spacing:-.06em; }
+        .loader-detail { margin:0;max-width:320px;color:#b2aaa0;font-size:12px;line-height:1.8;text-align:center; }
+        .retry-link { color:#e9a05e;border-bottom:1px solid currentColor;padding-bottom:3px;font-size:12px; }
+        .scene-dialog { position:relative;width:min(440px,calc(100% - 40px));max-height:calc(100% - 48px);padding:36px;color:var(--ink);background:var(--paper);border:1px solid var(--line);box-shadow:0 30px 100px rgba(8,12,18,.4); }
+        .scene-dialog::backdrop { background:rgba(10,16,24,.45);backdrop-filter:blur(6px); }
+        .scene-dialog h2 { margin:25px 0 20px;font-size:37px;font-weight:350;letter-spacing:-.06em; }
+        .scene-dialog p:not(.eyebrow) { color:var(--muted);font-size:12px;line-height:1.9; }
+        .scene-dialog .technical-note { margin-top:24px;padding-top:20px;border-top:1px solid var(--line); }
+        .scene-dialog a { color:var(--accent);text-decoration:underline;text-underline-offset:4px; }
+        .dialog-close { position:absolute;top:12px;right:12px;width:32px;height:32px;border:0;color:var(--muted);background:transparent;font-size:22px; }
+        @media(max-width:850px) {
+            .top-bar{top:max(20px,env(safe-area-inset-top));left:24px;right:24px}.scene-title{left:24px;top:92px}h1{font-size:53px;margin-top:18px}.description,.title-rule,.material-key{display:none}.scene-title .eyebrow{font-size:8px}.control-dock{--dock-bottom:71px;right:24px;width:324px}.footer{left:24px;right:24px;bottom:max(22px,env(safe-area-inset-bottom))}
+        }
+        @media(max-width:560px) {
+            .top-bar{left:20px;right:20px}.brand{gap:8px;font-size:9px}.top-links{gap:18px}.scene-title{left:20px;top:85px}h1{font-size:41px;line-height:.93;margin-top:15px}h1 span{display:inline}h1 span+span::before{content:" "}.scene-title .index-mark{width:17px}.control-dock{--dock-bottom:max(24px,env(safe-area-inset-bottom));left:20px;right:20px;width:auto}.dock-heading{padding-top:11px;padding-bottom:10px}.primary-controls,.camera-row{padding-bottom:10px}.light-controls summary{padding-top:9px;padding-bottom:9px}.footer{display:none}body.embedded .control-dock{--dock-bottom:69px}.scene-dialog{padding:31px 27px}
+        }
+        @media(max-height:550px) and (min-width:561px) {
+            .scene-title{top:80px}h1{font-size:44px;margin-top:14px}.description,.title-rule,.material-key{display:none}.control-dock{--dock-bottom:24px;right:24px;width:304px}.footer{display:none}body.embedded .control-dock{--dock-bottom:78px}.dock-heading{padding:10px 14px}.primary-controls,.camera-row{padding-bottom:8px}.utility-btn{padding:9px 8px}
+        }
+        @media(pointer:coarse) { .mouse-hint{display:none}.touch-hint{display:inline} }
+        @media(prefers-reduced-motion:reduce) { *,*::before,*::after{transition:none!important;animation:none!important} }
+    </style>
+</head>
+<body data-preset="0">
+    <div id="loading-overlay" role="status" aria-live="polite">
+        <div class="loader-stair" aria-hidden="true"><span></span><span></span><span></span></div>
+        <p class="loader-title">LANTERN COURT</p>
+        <p class="loader-detail" id="loading-detail">Opening the night archive.</p>
+        <a class="retry-link" id="retry-link" href="" hidden>Try again</a>
+    </div>
+    <canvas id="myth-canvas" tabindex="0" aria-label="Interactive Lantern Court architecture. Drag to orbit and scroll to zoom. Follow the light, visit three viewpoints and compare courtyard illumination."></canvas>
+    <header class="top-bar scene-ui">
+        <a class="brand" href="../../" target="_top" aria-label="Myth Engine home"><span class="brand-symbol" aria-hidden="true">M</span><span>Myth Engine</span></a>
+        <nav class="top-links" aria-label="Scene links"><a class="text-link" href="../" target="_top">Gallery ↗</a><button class="text-link about-button" id="about-btn" type="button">About the court</button></nav>
+    </header>
+    <main class="scene-title scene-ui">
+        <p class="eyebrow"><span class="index-mark" aria-hidden="true"></span>04 / Architectural study</p>
+        <h1><span>LANTERN</span><span>COURT</span></h1>
+        <p class="description">A warm line through stone.<br>An archive that stays awake.</p>
+        <div class="title-rule" aria-hidden="true"></div>
+        <p class="material-key">BASALT / BRONZE / VERMILION<br>THREE LEVELS · ONE PATH</p>
+    </main>
+    <section class="control-dock scene-ui" aria-label="Scene controls">
+        <div class="dock-heading"><span class="eyebrow">Explore the court</span><span class="live-note"><span class="live-dot" aria-hidden="true"></span>Live render</span></div>
+        <div class="primary-controls">
+            <div class="presets" role="group" aria-label="Lighting"><button class="preset-btn" type="button" data-preset="0" aria-pressed="true">Night</button><button class="preset-btn" type="button" data-preset="1" aria-pressed="false">Dawn</button></div>
+            <button class="guide-button" type="button" id="guide-btn">Follow the light ↗</button>
+        </div>
+        <div class="camera-row" role="group" aria-label="Viewpoints">
+            <button class="dock-btn" type="button" data-dock="0" aria-pressed="true">The court</button>
+            <button class="dock-btn" type="button" data-dock="1" aria-pressed="false">The threshold</button>
+            <button class="dock-btn" type="button" data-dock="2" aria-pressed="false">The lantern</button>
+        </div>
+        <div class="utility-row"><button class="utility-btn" type="button" id="motion-btn" aria-pressed="false" aria-label="Pause sequence"><span id="motion-label">Pause sequence</span></button><button class="utility-btn" type="button" id="reset-btn">Reset view</button></div>
+        <details class="light-controls"><summary>Where the light falls</summary><div class="light-body"><p>Switch the courtyard wall lights off. Their pools of warm light disappear; the stair and entrance keep their own illumination.</p><button class="lights-btn" type="button" id="lights-btn" aria-pressed="true"><span>Courtyard lights</span><span class="light-indicator" id="lights-label">ON</span></button></div></details>
+    </section>
+    <footer class="footer scene-ui"><p class="eyebrow">An original Myth creation / Rendered with Myth Engine</p><p><span class="mouse-hint">Drag to orbit · Scroll to explore</span><span class="touch-hint">Drag to orbit · Pinch to explore</span></p></footer>
+    <dialog class="scene-dialog" id="scene-dialog" aria-labelledby="about-title">
+        <button class="dialog-close" type="button" id="close-about" aria-label="Close scene information">×</button>
+        <p class="eyebrow">04 / Architectural study</p><h2 id="about-title">Lantern Court</h2>
+        <p>Two stone walls, a vermilion canopy and a stair folded between three levels. At the top, a small lantern room holds the last light of a working archive.</p>
+        <p>The architecture and basalt textures were created in Blender for Myth Engine. Follow the light to watch the stair illuminate from the threshold upward; it settles after one ascent.</p>
+        <p class="technical-note">Twenty-eight local lights illuminate nearby surfaces on desktop; mobile uses ten. Selected lights cast real shadows. The visible lamp glow adds no indirect illumination, and this scene does not simulate volumetric light or dynamic global illumination.</p>
+        <p><a href="https://github.com/panxinmiao/myth" target="_blank" rel="noopener noreferrer">Explore Myth Engine ↗</a></p>
+    </dialog>
+    <script type="module">
+        import { startShowcase, wireDialog } from './showcase-runtime.js';
+
+        const presetButtons=[...document.querySelectorAll('.preset-btn')];
+        const dockButtons=[...document.querySelectorAll('.dock-btn')];
+        const motionButton=document.getElementById('motion-btn');
+        const lightsButton=document.getElementById('lights-btn');
+
+        function syncState({paused,preset,courtyard,dock}) {
+            if(typeof paused==='boolean') {
+                const label=paused?'Resume sequence':'Pause sequence';
+                motionButton.setAttribute('aria-pressed',String(paused));motionButton.setAttribute('aria-label',label);document.getElementById('motion-label').textContent=label;
+            }
+            if(preset===0||preset===1) {
+                document.body.dataset.preset=String(preset);
+                document.querySelector('meta[name="theme-color"]').setAttribute('content',preset===0?'#101923':'#e7e1d7');
+                presetButtons.forEach(button=>button.setAttribute('aria-pressed',String(Number(button.dataset.preset)===preset)));
+            }
+            if(typeof courtyard==='boolean') {
+                lightsButton.setAttribute('aria-pressed',String(courtyard));document.getElementById('lights-label').textContent=courtyard?'ON':'OFF';
+            }
+            if(Number.isInteger(dock)&&dock>=0&&dock<3) dockButtons.forEach(button=>button.setAttribute('aria-pressed',String(Number(button.dataset.dock)===dock)));
+        }
+
+        wireDialog({
+            dialog: document.getElementById('scene-dialog'),
+            openButton: document.getElementById('about-btn'),
+            closeButton: document.getElementById('close-about'),
+        });
+        startShowcase({
+            name: 'Lantern Court',
+            load: () => import('./pkg/lantern_court.js'),
+            stateEvent: 'myth-court-state',
+            onState: syncState,
+            assetErrorEvent: 'myth-court-error',
+            messages: { assets: 'Some court assets could not be loaded. Check your connection and try again.' },
+            showError(message) {
+                document.querySelector('.loader-stair').hidden = true;
+                document.querySelector('.loader-title').textContent = 'Unable to open the court';
+                document.getElementById('loading-detail').textContent = message;
+                document.getElementById('retry-link').hidden = false;
+            },
+            onInitialized(engine) {
+                presetButtons.forEach(button=>button.addEventListener('click',()=>{const preset=Number(button.dataset.preset);engine.switch_preset(preset);syncState({preset});}));
+                dockButtons.forEach(button=>button.addEventListener('click',()=>{const dock=Number(button.dataset.dock);engine.select_view(dock);syncState({dock});}));
+                motionButton.addEventListener('click',()=>{const paused=motionButton.getAttribute('aria-pressed')!=='true';engine.set_motion_paused(paused);syncState({paused});});
+                lightsButton.addEventListener('click',()=>{const courtyard=lightsButton.getAttribute('aria-pressed')!=='true';engine.set_courtyard_lights(courtyard);syncState({courtyard});});
+                document.getElementById('guide-btn').addEventListener('click',()=>{engine.guide_light();syncState({paused:false});});
+                document.getElementById('reset-btn').addEventListener('click',()=>engine.reset_view());
+            },
+            onReducedMotion(engine, paused) {
+                engine.set_motion_paused(paused);
+                syncState({ paused });
+            },
+        });
+    </script>
+</body>
+</html>

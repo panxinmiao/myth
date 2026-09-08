@@ -1760,17 +1760,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lantern_court"
-version = "0.3.0"
-dependencies = [
- "log",
- "myth-engine",
- "myth_dev_utils",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
 name = "lasso"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1891,19 +1880,6 @@ name = "memo-map"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38d1115007560874e373613744c6fba374c17688327a71c1476d1a5954cc857b"
-
-[[package]]
-name = "memory_grove"
-version = "0.3.0"
-dependencies = [
- "half",
- "log",
- "myth-engine",
- "myth_dev_utils",
- "myth_resources",
- "wasm-bindgen",
- "web-sys",
-]
 
 [[package]]
 name = "meshopt"
@@ -2196,18 +2172,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "myth_orrery"
-version = "0.3.0"
-dependencies = [
- "log",
- "myth-engine",
- "myth_dev_utils",
- "myth_resources",
- "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
@@ -2917,18 +2881,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prism_folio"
-version = "0.3.0"
-dependencies = [
- "log",
- "myth-engine",
- "myth_dev_utils",
- "myth_resources",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3405,6 +3357,7 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 name = "showcase"
 version = "0.3.0"
 dependencies = [
+ "half",
  "log",
  "myth-engine",
  "myth_dev_utils",

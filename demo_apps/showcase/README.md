@@ -1,14 +1,27 @@
-# Character Showcase
+# Showcase collection
 
-The original Myth showcase is retained at its existing `showcase` package and URL. It presents the animated Cute Girl portrait with skin subsurface scattering, image-based lighting, color grading and Cinematic / Studio / Daylight presets. The viewer's About panel retains the model and environment credits.
+The `showcase` Cargo package contains five independently built viewers. Each scene keeps its own composition, controls, web page and gallery entry.
 
-From the repository root:
+| Scene | Binary / gallery ID | Local viewer |
+| --- | --- | --- |
+| [Character portrait](scenes/portrait/README.md) | `showcase` | `/gallery/showcase/` |
+| [Myth Orrery](scenes/myth_orrery/README.md) | `myth_orrery` | `/gallery/myth_orrery/` |
+| [Prism Folio](scenes/prism_folio/README.md) | `prism_folio` | `/gallery/prism_folio/` |
+| [Lantern Court](scenes/lantern_court/README.md) | `lantern_court` | `/gallery/lantern_court/` |
+| [Memory Grove](scenes/memory_grove/README.md) | `memory_grove` | `/gallery/memory_grove/` |
+
+Run commands from the repository root:
 
 ```powershell
-cargo run -p showcase --release
-cargo xtask build-app showcase --release
+cargo run -p showcase --bin myth_orrery --release
+cargo run -p showcase --bin memory_grove --release --features 3dgs
+cargo xtask build-app lantern_court --release
 ```
 
-Serve `dist` and open `/gallery/showcase/` to view the WebGPU version. Drag to orbit and use the lighting preset buttons to change the look.
+`cargo run -p showcase --release` still opens the portrait. `build-app <id>` keeps the existing scene IDs and URLs, builds the selected binary into its own WASM module, and enables `3dgs` automatically for Memory Grove. Other scene builds do not require Gaussian support. The full gallery build discovers all five entries from this package's [Cargo metadata](Cargo.toml).
 
-[Myth Orrery](../myth_orrery/README.md) is a separate original showcase at `/gallery/myth_orrery/`; it also supplies the current documentation homepage hero. The regular full gallery build discovers both applications from their Cargo metadata.
+Scene files live under `scenes/<scene>/`: `main.rs`, `web/` and `preview.jpg`. The four original scenes also keep their shared viewer/capture configuration in `rig.rs` and their headless adapter in `capture.rs`. Common Rust lifecycle code lives in `src/lib.rs` and `src/runtime.rs`; browser lifecycle code lives in `web/showcase-runtime.js`. Sharing these helpers does not combine the scenes into one runtime or one WASM download.
+
+Runtime assets remain in `examples/assets/<scene>/`, preserving the gallery's shared asset URLs. Editable `.blend` files, authoring scripts and intermediate images stay local in Git-ignored `.local-showcase/<scene>/`. Exported assets and provenance remain sufficient to run and capture the original scenes from a fresh checkout.
+
+The existing `hero_capture` example and [media script](../../scripts/README-showcase-media.md) continue to select scenes by ID. Moving adapters and rigs changes capture provenance: render fresh frames before using `-SkipRender` with an old capture directory. The portrait remains independently available, and Myth Orrery continues to supply the documentation homepage hero.

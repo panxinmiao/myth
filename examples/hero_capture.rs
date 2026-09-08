@@ -6,14 +6,14 @@
 //! Options also accept HERO_* environment variables. Output frames are overwritten
 //! individually; this tool never recursively removes an existing output directory.
 
-#[path = "../demo_apps/lantern_court/capture.rs"]
+#[path = "../demo_apps/showcase/scenes/lantern_court/capture.rs"]
 mod lantern_court;
 #[cfg(feature = "3dgs")]
-#[path = "../demo_apps/memory_grove/capture.rs"]
+#[path = "../demo_apps/showcase/scenes/memory_grove/capture.rs"]
 mod memory_grove;
-#[path = "../demo_apps/myth_orrery/capture.rs"]
+#[path = "../demo_apps/showcase/scenes/myth_orrery/capture.rs"]
 mod myth_orrery;
-#[path = "../demo_apps/prism_folio/capture.rs"]
+#[path = "../demo_apps/showcase/scenes/prism_folio/capture.rs"]
 mod prism_folio;
 
 use myth::prelude::*;

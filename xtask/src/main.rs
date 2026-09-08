@@ -110,7 +110,27 @@ struct ExampleGalleryMetadata {
 
 #[derive(Debug, Deserialize)]
 struct PackageMetadataDoc {
-    gallery: Option<DemoAppGalleryMetadata>,
+    gallery: Option<PackageGalleryMetadata>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PackageGalleryMetadata {
+    Collection {
+        apps: Vec<DemoAppMetadata>,
+        shared_web_dir: Option<String>,
+    },
+    Single(DemoAppGalleryMetadata),
+}
+
+#[derive(Debug, Deserialize)]
+struct DemoAppMetadata {
+    id: String,
+    bin: String,
+    web_dir: String,
+    preview: Option<String>,
+    #[serde(flatten)]
+    gallery: DemoAppGalleryMetadata,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -171,6 +191,7 @@ struct ExampleSpec {
 struct AppSpec {
     id: String,
     package_name: String,
+    target_name: String,
     name: String,
     category: String,
     description: String,
@@ -181,7 +202,9 @@ struct AppSpec {
     url: String,
     web_supported: bool,
     note: Option<String>,
-    manifest_dir: PathBuf,
+    web_dir: PathBuf,
+    shared_web_dir: Option<PathBuf>,
+    preview: Option<PathBuf>,
     features: Vec<String>,
     showcase: Vec<ShowcaseItem>,
 }
@@ -419,10 +442,7 @@ fn build_apps(
     let repo_url = repository_url(metadata)?;
     let mut apps = collect_demo_apps(workspace_root, metadata, config, &repo_url)?;
     if let Some(id) = selected {
-        apps.retain(|app| app.id == id || app.package_name == id);
-        if apps.is_empty() {
-            bail!("app '{id}' was not found in demo_apps metadata");
-        }
+        select_apps(&mut apps, id)?;
     }
 
     let dist_root = prepare_dist(&workspace_root.join(&config.dist_dir))?;
@@ -439,6 +459,23 @@ fn build_apps(
         )?;
     }
 
+    Ok(())
+}
+
+fn select_apps(apps: &mut Vec<AppSpec>, selected: &str) -> Result<()> {
+    // A collection can retain its former package name as one scene's public ID.
+    // Resolve that ID first, so `build-app showcase` builds only the portrait.
+    let exact_id = apps.iter().any(|app| app.id == selected);
+    apps.retain(|app| {
+        if exact_id {
+            app.id == selected
+        } else {
+            app.package_name == selected
+        }
+    });
+    if apps.is_empty() {
+        bail!("app '{selected}' was not found in demo_apps metadata");
+    }
     Ok(())
 }
 
@@ -537,54 +574,56 @@ fn collect_demo_apps(
             .context("package manifest has no parent directory")?
             .to_path_buf();
 
-        let source_path = package
-            .targets
-            .iter()
-            .find(|target| target.kind.iter().any(|kind| kind == &TargetKind::Bin))
-            .map(|target| target.src_path.as_std_path().to_path_buf())
-            .unwrap_or_else(|| manifest_dir.join("main.rs"));
-        let source_rel = normalize_path(source_path.strip_prefix(workspace_root)?);
-
-        //if gallery.showcase.is_empty() {
-        specs.push(AppSpec {
-            id: package.name.to_string(),
-            package_name: package.name.to_string(),
-            name: gallery.name,
-            category: gallery.category,
-            description: gallery.description,
-            instructions: gallery.instructions,
-            order: gallery.order.unwrap_or(0),
-            source_path: source_rel.clone(),
-            source_url: Some(source_url(repo_url, &source_rel)),
-            url: format!("./{}/index.html", package.name),
-            web_supported: gallery.web.unwrap_or(true),
-            note: gallery.note,
-            manifest_dir,
-            features: gallery.features.unwrap_or_default(),
-            showcase: gallery.showcase,
-        });
-        // } else {
-        //     for item in gallery.showcase {
-        //         let encoded_model_url = urlencoding::encode(&item.model);
-        //         specs.push(AppSpec {
-        //             id: format!("{}-{}", package.name, item.id),
-        //             package_name: package.name.to_string(),
-        //             name: item.name,
-        //             category: gallery.category.clone(),
-        //             description: item.description.unwrap_or(gallery.description.clone()),
-        //             order: item.order.unwrap_or(gallery.order.unwrap_or(0)),
-        //             source_path: source_rel.clone(),
-        //             source_url: Some(source_url(repo_url, &source_rel)),
-        //             url: format!("../{}/viewer.html?model={}", package.name, encoded_model_url),
-        //             web_supported: gallery.web.unwrap_or(true),
-        //             note: gallery.note.clone(),
-        //             manifest_dir: manifest_dir.clone(),
-        //             features: gallery.features.clone().unwrap_or_default(),
-        //         });
-        //     }
-        // }
+        let (apps, shared_web_dir) = match gallery {
+            PackageGalleryMetadata::Collection {
+                apps,
+                shared_web_dir,
+            } => {
+                if apps.is_empty() {
+                    bail!(
+                        "package {} has an empty gallery apps collection",
+                        package.name
+                    );
+                }
+                (apps, shared_web_dir)
+            }
+            PackageGalleryMetadata::Single(gallery) => {
+                let target = package
+                    .targets
+                    .iter()
+                    .find(|target| target.kind.contains(&TargetKind::Bin))
+                    .with_context(|| format!("gallery package {} has no binary", package.name))?;
+                (
+                    vec![DemoAppMetadata {
+                        id: package.name.to_string(),
+                        bin: target.name.clone(),
+                        web_dir: "web".to_string(),
+                        preview: None,
+                        gallery,
+                    }],
+                    None,
+                )
+            }
+        };
+        for app in apps {
+            specs.push(resolve_app_spec(
+                workspace_root,
+                repo_url,
+                package.name.as_str(),
+                &manifest_dir,
+                &package.targets,
+                app,
+                shared_web_dir.as_deref(),
+            )?);
+        }
     }
 
+    let mut ids = BTreeSet::new();
+    for spec in &specs {
+        if !ids.insert(&spec.id) {
+            bail!("duplicate gallery app id '{}'", spec.id);
+        }
+    }
     specs.sort_by(|left, right| {
         left.order
             .cmp(&right.order)
@@ -593,6 +632,77 @@ fn collect_demo_apps(
     });
 
     Ok(specs)
+}
+
+fn resolve_app_spec(
+    workspace_root: &Path,
+    repo_url: &str,
+    package_name: &str,
+    manifest_dir: &Path,
+    targets: &[Target],
+    app: DemoAppMetadata,
+    shared_web_dir: Option<&str>,
+) -> Result<AppSpec> {
+    if app.id.is_empty()
+        || !app
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        bail!("invalid gallery app id '{}' in {package_name}", app.id);
+    }
+    let target = targets
+        .iter()
+        .find(|target| target.name == app.bin && target.kind.contains(&TargetKind::Bin))
+        .with_context(|| {
+            format!(
+                "gallery app '{}' references missing binary '{}' in {package_name}",
+                app.id, app.bin
+            )
+        })?;
+    let source_rel = normalize_path(target.src_path.as_std_path().strip_prefix(workspace_root)?);
+    let mut features = app.gallery.features.unwrap_or_default();
+    features.extend(target.required_features.iter().cloned());
+    features.sort();
+    features.dedup();
+    Ok(AppSpec {
+        url: format!("./{}/index.html", app.id),
+        id: app.id,
+        package_name: package_name.to_string(),
+        target_name: target.name.clone(),
+        name: app.gallery.name,
+        category: app.gallery.category,
+        description: app.gallery.description,
+        instructions: app.gallery.instructions,
+        order: app.gallery.order.unwrap_or(0),
+        source_path: source_rel.clone(),
+        source_url: Some(source_url(repo_url, &source_rel)),
+        web_supported: app.gallery.web.unwrap_or(true),
+        note: app.gallery.note,
+        web_dir: package_resource_path(manifest_dir, &app.web_dir)?,
+        shared_web_dir: shared_web_dir
+            .map(|path| package_resource_path(manifest_dir, path))
+            .transpose()?,
+        preview: app
+            .preview
+            .as_deref()
+            .map(|path| package_resource_path(manifest_dir, path))
+            .transpose()?,
+        features,
+        showcase: app.gallery.showcase,
+    })
+}
+
+fn package_resource_path(manifest_dir: &Path, relative: &str) -> Result<PathBuf> {
+    let path = Path::new(relative);
+    if relative.is_empty()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        bail!("gallery resource path must stay inside its package: '{relative}'");
+    }
+    Ok(manifest_dir.join(path))
 }
 
 fn parse_example_metadata(source_path: &Path) -> Result<Option<ExampleGalleryMetadata>> {
@@ -964,6 +1074,34 @@ fn build_app_spec(
     dist_root: &Path,
     optimize_wasm_flag: bool,
 ) -> Result<()> {
+    let mut cargo = app_build_command(workspace_root, profile, features, spec);
+    run_command(&mut cargo, &format!("building app {}", spec.id))?;
+
+    let wasm_path = app_wasm_path(workspace_root, profile, spec);
+    let app_root = dist_root.join(&spec.id);
+    if let Some(shared_web_dir) = &spec.shared_web_dir {
+        replace_dir(shared_web_dir, &app_root)?;
+    }
+    replace_dir(&spec.web_dir, &app_root)?;
+    if let Some(preview) = &spec.preview {
+        copy_file(preview, &app_root.join("preview.jpg"))?;
+    }
+
+    let output_dir = prepare_clean_dir(&app_root.join("pkg"))?;
+    wasm_bindgen(&wasm_path, &output_dir)?;
+    validate_generated_snippet_references(
+        &output_dir,
+        &output_dir.join(format!("{}.js", spec.target_name)),
+    )?;
+    optimize_wasm(profile, &output_dir, &spec.target_name, optimize_wasm_flag)
+}
+
+fn app_build_command(
+    workspace_root: &Path,
+    profile: Profile,
+    features: Option<&str>,
+    spec: &AppSpec,
+) -> Command {
     let mut cargo = Command::new("cargo");
     cargo
         .current_dir(workspace_root)
@@ -972,6 +1110,8 @@ fn build_app_spec(
             "build",
             "--package",
             spec.package_name.as_str(),
+            "--bin",
+            spec.target_name.as_str(),
             "--target",
             "wasm32-unknown-unknown",
         ])
@@ -989,21 +1129,15 @@ fn build_app_spec(
         cargo.args(["--features", &all_features.join(",")]);
     }
 
-    run_command(&mut cargo, &format!("building app {}", spec.id))?;
+    cargo
+}
 
-    let wasm_path = workspace_root
+fn app_wasm_path(workspace_root: &Path, profile: Profile, spec: &AppSpec) -> PathBuf {
+    workspace_root
         .join("target")
         .join("wasm32-unknown-unknown")
         .join(profile.dir_name())
-        .join(format!("{}.wasm", spec.package_name));
-
-    let app_root = dist_root.join(&spec.id);
-    let web_source = spec.manifest_dir.join("web");
-    replace_dir(&web_source, &app_root)?;
-
-    let output_dir = prepare_clean_dir(&app_root.join("pkg"))?;
-    wasm_bindgen(&wasm_path, &output_dir)?;
-    optimize_wasm(profile, &output_dir, &spec.package_name, optimize_wasm_flag)
+        .join(format!("{}.wasm", spec.target_name))
 }
 
 fn wasm_bindgen(wasm_path: &Path, output_dir: &Path) -> Result<()> {
@@ -1118,4 +1252,219 @@ fn run_command(command: &mut Command, context_message: &str) -> Result<()> {
         bail!("command failed while {context_message}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn collection_fixture() -> (PathBuf, Vec<AppSpec>) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let manifest_dir = root.join("demo_apps/showcase");
+        let document: PackageMetadataDoc = serde_json::from_value(json!({
+            "gallery": {
+                "shared_web_dir": "web",
+                "apps": [
+                    {
+                        "id": "showcase", "bin": "showcase",
+                        "web_dir": "scenes/portrait/web",
+                        "name": "Portrait", "category": "Showcase Apps",
+                        "description": "Existing portrait"
+                    },
+                    {
+                        "id": "myth_orrery", "bin": "myth_orrery",
+                        "web_dir": "scenes/myth_orrery/web",
+                        "preview": "scenes/myth_orrery/preview.jpg",
+                        "name": "Myth Orrery", "category": "Showcase Apps",
+                        "description": "Kinetic sculpture"
+                    },
+                    {
+                        "id": "memory_grove", "bin": "memory_grove",
+                        "web_dir": "scenes/memory_grove/web",
+                        "name": "Memory Grove", "category": "Showcase Apps",
+                        "description": "Gaussian canopy", "features": ["3dgs"]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let Some(PackageGalleryMetadata::Collection {
+            apps,
+            shared_web_dir,
+        }) = document.gallery
+        else {
+            panic!("collection metadata was not recognized");
+        };
+        let targets: Vec<Target> = apps
+            .iter()
+            .map(|app| {
+                let scene = if app.id == "showcase" {
+                    "portrait"
+                } else {
+                    &app.id
+                };
+                serde_json::from_value(json!({
+                    "name": app.bin,
+                    "kind": ["bin"],
+                    "src_path": manifest_dir.join("scenes").join(scene).join("main.rs"),
+                    "required-features": if app.id == "memory_grove" {
+                        vec!["3dgs", "leaf-data"]
+                    } else {
+                        vec![]
+                    }
+                }))
+                .unwrap()
+            })
+            .collect();
+        let specs = apps
+            .into_iter()
+            .map(|app| {
+                resolve_app_spec(
+                    &root,
+                    "https://github.com/test/myth.git",
+                    "showcase",
+                    &manifest_dir,
+                    &targets,
+                    app,
+                    shared_web_dir.as_deref(),
+                )
+                .unwrap()
+            })
+            .collect();
+        (root, specs)
+    }
+
+    #[test]
+    fn collection_preserves_scene_urls_sources_and_feature_isolation() {
+        let (root, specs) = collection_fixture();
+        let portrait = &specs[0];
+        assert_eq!(portrait.id, "showcase");
+        assert_eq!(portrait.url, "./showcase/index.html");
+        assert_eq!(
+            portrait.source_path,
+            "demo_apps/showcase/scenes/portrait/main.rs"
+        );
+        let orrery = &specs[1];
+        assert_eq!(orrery.package_name, "showcase");
+        assert_eq!(orrery.target_name, "myth_orrery");
+        assert_eq!(orrery.url, "./myth_orrery/index.html");
+        assert_eq!(
+            orrery.source_url.as_deref(),
+            Some(
+                "https://github.com/test/myth/blob/main/demo_apps/showcase/scenes/myth_orrery/main.rs"
+            )
+        );
+        assert_eq!(
+            orrery.web_dir,
+            root.join("demo_apps/showcase/scenes/myth_orrery/web")
+        );
+        assert_eq!(
+            orrery.shared_web_dir,
+            Some(root.join("demo_apps/showcase/web"))
+        );
+        assert_eq!(
+            orrery.preview,
+            Some(root.join("demo_apps/showcase/scenes/myth_orrery/preview.jpg"))
+        );
+        assert!(portrait.features.is_empty());
+        assert!(orrery.features.is_empty());
+        assert_eq!(specs[2].features, ["3dgs", "leaf-data"]);
+        let entries = build_manifest_entries(&[], &specs);
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().any(|entry| {
+            entry.id == "memory_grove" && entry.url.as_deref() == Some("./memory_grove/index.html")
+        }));
+    }
+
+    #[test]
+    fn exact_app_id_wins_over_collection_package_name() {
+        let (_, specs) = collection_fixture();
+        let mut selected = specs.clone();
+        select_apps(&mut selected, "showcase").unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].target_name, "showcase");
+        let mut selected = specs.clone();
+        select_apps(&mut selected, "memory_grove").unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].target_name, "memory_grove");
+        let mut selected = specs;
+        for spec in &mut selected {
+            spec.package_name = "collection".to_string();
+        }
+        select_apps(&mut selected, "collection").unwrap();
+        assert_eq!(selected.len(), 3);
+        assert!(select_apps(&mut selected, "missing").is_err());
+    }
+
+    #[test]
+    fn build_selects_one_bin_and_uses_its_artifact_name() {
+        let (root, specs) = collection_fixture();
+        let orrery = &specs[1];
+        let command = app_build_command(&root, Profile::Release, None, orrery);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "build",
+                "--package",
+                "showcase",
+                "--bin",
+                "myth_orrery",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release"
+            ]
+        );
+        assert_eq!(
+            app_wasm_path(&root, Profile::Release, orrery),
+            root.join("target/wasm32-unknown-unknown/release/myth_orrery.wasm")
+        );
+        let command = app_build_command(&root, Profile::Debug, Some("extra"), &specs[2]);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--bin", "memory_grove"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--features", "extra,3dgs,leaf-data"])
+        );
+        assert!(!args.iter().any(|arg| arg == "--release"));
+    }
+
+    #[test]
+    fn legacy_viewer_metadata_retains_model_entries() {
+        let document: PackageMetadataDoc = serde_json::from_value(json!({
+            "gallery": {
+                "name": "Viewer", "category": "Apps", "description": "Model viewer",
+                "showcase": [{ "id": "helmet", "name": "Helmet", "model": "assets/helmet.glb" }]
+            }
+        }))
+        .unwrap();
+        let Some(PackageGalleryMetadata::Single(gallery)) = document.gallery else {
+            panic!("legacy metadata was not recognized");
+        };
+        assert_eq!(gallery.showcase.len(), 1);
+        assert_eq!(gallery.showcase[0].id, "helmet");
+        assert_eq!(gallery.showcase[0].model, "assets/helmet.glb");
+    }
+
+    #[test]
+    fn app_resources_cannot_escape_package_directory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(package_resource_path(root, "scenes/portrait/web").is_ok());
+        for invalid in ["", "../web", "scenes/../../web", "/outside"] {
+            assert!(package_resource_path(root, invalid).is_err(), "{invalid}");
+        }
+    }
 }

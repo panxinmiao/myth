@@ -1,8 +1,10 @@
 # Myth 原创 Showcase Collection · 设计与实现
 
-状态：**光的折页、灯火阶庭与记忆树均已完成首版实现。** 三者分别作为 [Prism Folio](../demo_apps/prism_folio/README.md)、[Lantern Court](../demo_apps/lantern_court/README.md)、[Memory Grove](../demo_apps/memory_grove/README.md) 独立示例加入画廊。下文区分首版落地与原始设计目标；性能预算仍是待实测目标，不代表已完成设备矩阵验收。文件保留在仓库 `design/`，不加入文档站导航。
+状态：**光的折页、灯火阶庭与记忆树均已完成首版实现。** 三者分别作为 [Prism Folio](../demo_apps/showcase/scenes/prism_folio/README.md)、[Lantern Court](../demo_apps/showcase/scenes/lantern_court/README.md)、[Memory Grove](../demo_apps/showcase/scenes/memory_grove/README.md) 独立示例加入画廊。下文区分首版落地与原始设计目标；性能预算仍是待实测目标，不代表已完成设备矩阵验收。文件保留在仓库 `design/`，不加入文档站导航。
 
 现有女孩头部 Showcase 保留，Myth Orrery 作为独立原创作品加入。后续作品各自拥有入口、镜头和封面，形成「人物肖像—机械装置—光学静物—建筑空间—混合表征」的展示系列。优先让观众记住一幅画面，再通过少量交互理解画面为何成立。
+
+五个场景统一放在 [showcase Cargo 包](../demo_apps/showcase/README.md)中，各自保留 `scenes/<scene>/` 下的入口、网页与封面，四个原创场景的 `rig.rs` 与 `capture.rs` 同目录维护。公共 Rust 与网页生命周期代码复用，每个场景仍单独编译二进制和 WASM，画廊 ID、页面 URL 与 `examples/assets/` 资源路径保持不变。只有记忆树需要 `3dgs` 特性；`build-app memory_grove` 根据元数据自动启用。迁移后的源码路径会使旧媒体捕获清单失效，应重新渲染后使用 `-SkipRender`，保留原有哈希校验。
 
 ## 01 · Prism Folio / 光的折页
 

@@ -1,6 +1,6 @@
 [package]
 name = "showcase"
-description = "Hero showcase application for Myth Engine."
+description = "Myth Engine showcase collection, with independent scene entry points."
 version.workspace = true
 rust-version.workspace = true
 edition.workspace = true
@@ -9,22 +9,95 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish = false
+autobins = false
+default-run = "showcase"
 
 [package.metadata.gallery]
+shared_web_dir = "web"
+
+[[package.metadata.gallery.apps]]
+id = "showcase"
+bin = "showcase"
+web_dir = "scenes/portrait/web"
 name = "Showcase"
 category = "Showcase Apps"
 description = "Cinematic hero demo with lighting presets, post-processing, and launch-ready presentation."
 order = 10
 
+[[package.metadata.gallery.apps]]
+id = "myth_orrery"
+bin = "myth_orrery"
+web_dir = "scenes/myth_orrery/web"
+name = "Myth Orrery"
+category = "Showcase Apps"
+description = "An original kinetic sculpture of porcelain, brass and crystal, with three lighting moods."
+instructions = "Drag to orbit, scroll to zoom. Change the light, pause the motion, or reset the view."
+order = 11
+
+[[package.metadata.gallery.apps]]
+id = "prism_folio"
+bin = "prism_folio"
+web_dir = "scenes/prism_folio/web"
+preview = "scenes/prism_folio/preview.jpg"
+name = "Prism Folio"
+category = "Showcase Apps"
+description = "Three folded glass pages reveal refraction, volume absorption and chromatic dispersion."
+instructions = "Drag to inspect, scroll to zoom. Compare dispersion, change the light, and select a page pose."
+order = 12
+
+[[package.metadata.gallery.apps]]
+id = "lantern_court"
+bin = "lantern_court"
+web_dir = "scenes/lantern_court/web"
+preview = "scenes/lantern_court/preview.jpg"
+name = "Lantern Court"
+category = "Showcase Apps"
+description = "A vermilion canopy, a folded stair and twenty-eight local lights in a nocturnal archive."
+instructions = "Drag to orbit, scroll to zoom. Follow the light, visit three viewpoints and compare courtyard illumination."
+order = 13
+
+[[package.metadata.gallery.apps]]
+id = "memory_grove"
+bin = "memory_grove"
+web_dir = "scenes/memory_grove/web"
+preview = "scenes/memory_grove/preview.jpg"
+name = "Memory Grove"
+category = "Showcase Apps"
+description = "A sculpted tree remembers its canopy through oriented Gaussian leaves and native light."
+instructions = "Awaken the canopy, move the key light, compare points and formed leaves, or inspect each shadow direction."
+order = 14
+features = ["3dgs"]
+
 [[bin]]
 name = "showcase"
-path = "main.rs"
+path = "scenes/portrait/main.rs"
+
+[[bin]]
+name = "myth_orrery"
+path = "scenes/myth_orrery/main.rs"
+
+[[bin]]
+name = "prism_folio"
+path = "scenes/prism_folio/main.rs"
+
+[[bin]]
+name = "lantern_court"
+path = "scenes/lantern_court/main.rs"
+
+[[bin]]
+name = "memory_grove"
+path = "scenes/memory_grove/main.rs"
+required-features = ["3dgs"]
+
+[features]
+default = []
+3dgs = ["myth/3dgs", "dep:half"]
 
 [dependencies]
 myth = { workspace = true, features = ["gltf-meshopt"] }
 myth_dev_utils = { workspace = true }
 myth_resources = { workspace = true }
-
+half = { workspace = true, optional = true }
 log = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
