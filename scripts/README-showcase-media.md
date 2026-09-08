@@ -14,7 +14,7 @@ The script captures one complete animation loop, a poster and an opaque cover. D
 
 | Option | Purpose |
 | --- | --- |
-| `-Scene`, `-Preset` | Select a registered scene and its own lighting preset. Currently `myth_orrery` supports `cinematic`, `studio`, and `daylight`. |
+| `-Scene`, `-Preset` | Select a registered scene and its own lighting preset. `myth_orrery`: `cinematic`, `studio`, `daylight`; `prism_folio`: `day`, `dusk`. Pass the Folio preset explicitly. |
 | `-Opaque` | Keep the scene background in the video and PNG. Useful when glass or architecture needs its surroundings. The default uses alpha. |
 | `-Size`, `-OutputSize`, `-Fps` | Set capture resolution, encoded WebM/PNG resolution and capture frame rate. |
 | `-PosterTime` | Select a time inside the scene loop. |
@@ -24,6 +24,12 @@ The script captures one complete animation loop, a poster and an opaque cover. D
 | `-Homepage` | Explicitly replace `docs/public/media/demo.webm` and `docs/public/images/hero.{png,jpg}`. Cannot be combined with `-OutputDirectory`. |
 | `-Ffmpeg` | Executable name or full path when FFmpeg is absent from `PATH`. |
 | `-SkipRender` | Re-encode matching existing captures. |
+
+Prism Folio uses an opaque optical stage so the glass has a backdrop to refract. Its bundle stays separate from the site's Orrery hero:
+
+```powershell
+.\scripts\build-hero-video.ps1 -Scene prism_folio -Preset day -Opaque -PosterTime 1.5
+```
 
 For example, replace the documentation homepage media:
 

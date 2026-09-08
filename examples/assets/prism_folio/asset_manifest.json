@@ -1,0 +1,14 @@
+{
+  "title": "Prism Folio",
+  "authoring": "Original local Blender project and procedural generator; excluded from Git",
+  "blender": "5.2.1 LTS",
+  "license": "MIT OR Apache-2.0",
+  "external_assets": [],
+  "environment": "Original Myth studio shared with Myth Orrery",
+  "animation_seconds": 10,
+  "fps": 30,
+  "mesh_objects": 24,
+  "triangles": 19126,
+  "glb_bytes": 1707416,
+  "gltf_up_axis": "Y"
+}

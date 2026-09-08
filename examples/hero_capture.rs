@@ -8,6 +8,8 @@
 
 #[path = "../demo_apps/myth_orrery/capture.rs"]
 mod myth_orrery;
+#[path = "../demo_apps/prism_folio/capture.rs"]
+mod prism_folio;
 
 use myth::prelude::*;
 use sha2::{Digest, Sha256};
@@ -54,7 +56,7 @@ impl Options {
         while let Some(arg) = args.next() {
             if arg == "--help" || arg == "-h" {
                 println!(
-                    "hero_capture [--scene myth_orrery] [--size N | --width W --height H] [--frames N] [--fps N]\n             [--time SECONDS] [--output DIR] [--transparent | --opaque]\n             [--preset cinematic|studio|daylight] [--warmup N] [--timeout SECONDS]\nEach scene has its own adapter and presets. Frames 0 captures one animation loop. Options also use HERO_* environment variables."
+                    "hero_capture [--scene myth_orrery|prism_folio] [--size N | --width W --height H] [--frames N] [--fps N]\n             [--time SECONDS] [--output DIR] [--transparent | --opaque]\n             [--preset NAME (Orrery: cinematic|studio|daylight; Folio: day|dusk)] [--warmup N] [--timeout SECONDS]\nEach scene has its own adapter and presets. Frames 0 captures one animation loop. Options also use HERO_* environment variables."
                 );
                 return Ok(None);
             }
@@ -119,10 +121,13 @@ impl Options {
 fn source_inputs(options: &Options) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let (sources, assets) = match options.scene.as_str() {
         "myth_orrery" => (myth_orrery::SOURCE_FILES, myth_orrery::ASSET_FILES),
+        "prism_folio" => (prism_folio::SOURCE_FILES, prism_folio::ASSET_FILES),
         _ => {
-            return Err(
-                format!("Unknown scene: {} (available: myth_orrery)", options.scene).into(),
-            );
+            return Err(format!(
+                "Unknown scene: {} (available: myth_orrery, prism_folio)",
+                options.scene
+            )
+            .into());
         }
     };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -163,6 +168,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Loading showcase: {}", options.scene);
     let duration = match options.scene.as_str() {
         "myth_orrery" => myth_orrery::prepare(
+            &mut engine,
+            std::path::Path::new(ASSET_PATH),
+            options.width as f32 / options.height as f32,
+            &options.preset,
+            options.transparent,
+            options.time,
+            options.timeout,
+        )?,
+        "prism_folio" => prism_folio::prepare(
             &mut engine,
             std::path::Path::new(ASSET_PATH),
             options.width as f32 / options.height as f32,

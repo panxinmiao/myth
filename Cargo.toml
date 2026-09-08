@@ -19,6 +19,7 @@ members = [
     "crates/myth_app",
     "demo_apps/showcase",
     "demo_apps/myth_orrery",
+    "demo_apps/prism_folio",
     "demo_apps/gltf_viewer",
     "demo_apps/gltf_shower",
     "xtask",

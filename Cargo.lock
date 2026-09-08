@@ -2893,6 +2893,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism_folio"
+version = "0.3.0"
+dependencies = [
+ "log",
+ "myth-engine",
+ "myth_dev_utils",
+ "myth_resources",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
