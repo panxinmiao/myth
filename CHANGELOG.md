@@ -355,10 +355,10 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   `gaussian_reveal_gallery`, `gaussian_cinematic_reveal`,
   `gaussian_recomposition`, `gaussian_lighting`, and
   `gaussian_lego_lighting` reference examples.
-- Added `demo_apps/mgs_host` as a loopback-by-default local publishing/viewer
-  prototype with validation, content-addressed storage, atomic catalog
-  publication, and ETag/HEAD/Range/CORS handling. It is a single-user
-  development prototype, not a production hosting service.
+- Removed the retired `demo_apps/mgs_host` local publishing prototype and its
+  `host:*` npm commands. Hosting and publication services now belong to the
+  independent `myth-gaussian-platform` repository; the Engine retains the
+  standalone `gaussian_splatting_viewer` example.
 - Isolated Gallery WebAssembly bundles per example to prevent generated
   `wasm-bindgen` snippet collisions, and suppressed localized MSVC linker noise
   in build diagnostics.
