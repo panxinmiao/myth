@@ -14,7 +14,7 @@ The script captures one complete animation loop, a poster and an opaque cover. D
 
 | Option | Purpose |
 | --- | --- |
-| `-Scene`, `-Preset` | Select a registered scene and its own lighting preset. `myth_orrery`: `cinematic`, `studio`, `daylight`; `prism_folio`: `day`, `dusk`; `lantern_court`: `night`, `dawn`; `memory_grove`: `canopy`. Omitting the preset selects the first listed preset for that scene. |
+| `-Scene`, `-Preset` | Select a registered scene and its own lighting preset. `myth_orrery`: `cinematic`, `studio`, `daylight`; `prism_folio`: `day`, `dusk`; `lantern_court`: `night`, `dawn`; `memory_grove`: `canopy`; `lumen_tides`: `tide`, `afterglow`, `tide_unlit`, `tide_no_bloom`. Omitting the preset selects the first listed preset for that scene. |
 | `-Opaque` | Keep the scene background in the video and PNG. Useful when glass or architecture needs its surroundings. The default uses alpha. |
 | `-Size`, `-OutputSize`, `-Fps` | Set capture resolution, encoded WebM/PNG resolution and capture frame rate. |
 | `-PosterTime` | Select a time inside the scene loop. |
@@ -36,9 +36,10 @@ Capture the architectural or hybrid Gaussian scene without replacing homepage me
 ```powershell
 .\scripts\build-hero-video.ps1 -Scene lantern_court -Opaque -PosterTime 6
 .\scripts\build-hero-video.ps1 -Scene memory_grove -Opaque -PosterTime 6
+.\scripts\build-hero-video.ps1 -Scene lumen_tides -Opaque -PosterTime 3
 ```
 
-The script enables the `3dgs` Cargo feature automatically for Memory Grove. When invoking `hero_capture` directly, build or run it with `--features 3dgs`. Other scenes do not require Gaussian support.
+The script enables the `3dgs` Cargo feature automatically for Memory Grove. When invoking `hero_capture` directly, build or run it with `--features 3dgs`. Lumen Tides automatically enables `gltf-meshopt`; pass `--features gltf-meshopt` when invoking its capture directly. Other scenes do not require Gaussian support.
 
 For example, replace the documentation homepage media:
 
@@ -55,7 +56,7 @@ Transparent output uses VP9 WebM alpha with a PNG fallback for reduced motion an
 ## Add a scene adapter
 
 1. Add `demo_apps/showcase/scenes/<scene>/capture.rs`, following [Myth Orrery's adapter](../demo_apps/showcase/scenes/myth_orrery/capture.rs). Reuse the adjacent `rig.rs` and list every additional source file under its current repository path in `SOURCE_FILES`; list runtime assets relative to `examples/assets/` in `ASSET_FILES`.
-2. Implement `prepare`: load the assets with a bounded timeout, create the scene, apply its named preset/background, and pose it at the requested time. Animation-only adapters may return the finite positive loop duration. Procedural adapters return a `CaptureScene` containing that duration and an `update` callback which applies absolute sample time. The capture driver calls this callback before `Engine::update(dt)`; warmup holds the starting pose. Do not use wall-clock time or advance motion inside rendering.
+2. Implement `prepare`: load the assets with a bounded timeout, create the scene, apply its named preset/background, and pose it at the requested time. Animation-only adapters may return the finite positive loop duration. Procedural adapters return a `CaptureScene` containing that duration and an `update` callback which applies absolute sample time. The capture driver calls this callback before `Engine::update(dt)`; warmup holds the starting pose. A GPU-driven scene can additionally supply `render: Some(...)` to run the same RDG injection as its viewer; `None` retains standard engine rendering. Do not use wall-clock time or advance motion inside rendering.
 3. Register the module and its source-input/prepare branches in [hero_capture.rs](../examples/hero_capture.rs). Update its help/available-scenes text and the script's default preset selection. Register the interactive binary and gallery entry in the [showcase package](../demo_apps/showcase/Cargo.toml), including any scene-specific feature requirement. No per-scene FFmpeg script is needed.
 4. Verify a small capture and encode using that scene's preset and background; inspect the first frame and confirm `-SkipRender` accepts the unchanged bundle and rejects changed settings. Use `-Homepage` only when that scene should become the site's hero.
 

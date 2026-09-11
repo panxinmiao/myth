@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#070e16">
+    <meta name="description" content="Lumen Tides — a river of living light beneath an ivory vault, rendered live with Myth Engine's GPU clustered lighting.">
+    <title>Lumen Tides — Myth Engine</title>
+    <style>
+        *,*::before,*::after { box-sizing:border-box; }
+        :root { color-scheme:dark;--ink:#f0eadc;--muted:#b3bcc5;--line:rgba(195,210,219,.22);--accent:#f1b674;--panel:rgba(8,17,26,.93); }
+        body[data-preset="1"] { --accent:#9ddde5; }
+        html,body { width:100%;height:100%;margin:0;overflow:hidden; }
+        body { background:#070e16;color:var(--ink);font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased; }
+        button,a,summary { -webkit-tap-highlight-color:transparent; }
+        button { font:inherit;color:inherit;cursor:pointer; }
+        a { color:inherit;text-decoration:none; }
+        button:focus-visible,a:focus-visible,summary:focus-visible { outline:2px solid var(--accent);outline-offset:3px; }
+        [hidden] { display:none!important; }
+        #myth-canvas { display:block;width:100%;height:100%;touch-action:none;outline:none; }
+        #myth-canvas:focus-visible { outline:2px solid var(--accent);outline-offset:-3px; }
+        .scene-ui { opacity:0;visibility:hidden;transition:opacity .7s ease,visibility .7s; }
+        body.ready .scene-ui { opacity:1;visibility:visible; }
+        .top-bar { position:fixed;z-index:10;top:max(27px,env(safe-area-inset-top));left:max(36px,env(safe-area-inset-left));right:max(36px,env(safe-area-inset-right));display:flex;align-items:center;justify-content:space-between;pointer-events:none; }
+        .top-bar>* { pointer-events:auto; }
+        .brand { display:inline-flex;align-items:center;gap:12px;font-size:10px;font-weight:650;letter-spacing:.16em;text-transform:uppercase; }
+        .brand-mark { font:26px/1 Georgia,serif; }
+        .gallery-link { padding:7px 0;font-size:11px; }
+        .gallery-link:hover { color:var(--accent); }
+        .scene-title { position:fixed;z-index:5;left:max(36px,env(safe-area-inset-left));bottom:max(99px,calc(env(safe-area-inset-bottom) + 76px));max-width:450px;pointer-events:none;text-shadow:0 2px 20px rgba(0,0,0,.3); }
+        .eyebrow { margin:0;font:9px/1.6 "SFMono-Regular",Consolas,monospace;letter-spacing:.15em;text-transform:uppercase; }
+        .scene-title .eyebrow { display:flex;gap:12px;align-items:center;color:var(--accent); }
+        .title-rule { width:24px;height:1px;background:currentColor; }
+        h1 { margin:20px 0 19px;font:400 clamp(50px,6.9vw,102px)/.86 Georgia,"Times New Roman",serif;letter-spacing:-.065em; }
+        h1 span { display:block; }
+        h1 span+span { margin-top:9px; }
+        .description { margin:0;color:var(--muted);font-size:12px;line-height:1.9; }
+        .control-dock { --dock-bottom:89px;position:fixed;z-index:15;right:max(36px,env(safe-area-inset-right));bottom:var(--dock-bottom);width:318px;max-height:calc(100dvh - var(--dock-bottom) - max(82px,calc(env(safe-area-inset-top) + 60px)));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;border:1px solid var(--line);background:var(--panel);box-shadow:0 12px 40px rgba(0,0,0,.2); }
+        .dock-heading { display:flex;align-items:center;justify-content:space-between;padding:16px 16px 13px; }
+        .dock-heading .eyebrow { font-size:8px;color:var(--muted); }
+        .live-note { display:flex;gap:6px;align-items:center;font-size:9px;color:var(--muted); }
+        .live-dot { width:4px;height:4px;border-radius:50%;background:var(--accent); }
+        .primary-controls { display:grid;grid-template-columns:1fr 82px;gap:8px;padding:0 12px 12px; }
+        .presets { display:grid;grid-template-columns:1fr 1fr;padding:3px;border:1px solid var(--line); }
+        .preset-btn { min-height:35px;padding:7px 5px;border:0;color:var(--muted);background:transparent;font-size:11px; }
+        .preset-btn[aria-pressed="true"] { color:#0b141e;background:var(--accent); }
+        .motion-btn { min-height:43px;padding:7px;border:1px solid var(--line);background:transparent;font-size:11px; }
+        .camera-row { display:flex;gap:5px;padding:0 12px 12px; }
+        .view-btn { flex:1;min-height:35px;padding:7px 3px;font-size:10px;color:var(--muted);background:transparent;border:1px solid var(--line); }
+        .view-btn[aria-pressed="true"] { color:var(--accent);border-color:var(--accent); }
+        .motion-btn:hover,.view-btn:hover,.compare-btn:hover,.reset-btn:hover { color:var(--accent); }
+        .compare-row { display:grid;grid-template-columns:1fr 1fr;border-top:1px solid var(--line); }
+        .compare-btn { display:flex;justify-content:space-between;align-items:center;gap:6px;min-height:44px;padding:11px 15px;border:0;background:transparent;font-size:10px; }
+        .compare-btn+.compare-btn { border-left:1px solid var(--line); }
+        .state-label { color:var(--muted);font:8px/1.5 "SFMono-Regular",Consolas,monospace;letter-spacing:.05em; }
+        .compare-btn[aria-pressed="true"] .state-label { color:var(--accent); }
+        .light-details { border-top:1px solid var(--line); }
+        .light-details summary { display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;list-style:none;color:var(--muted);font-size:10px;cursor:pointer; }
+        .light-details summary::-webkit-details-marker { display:none; }
+        .light-details summary::after { content:"+";color:var(--accent);font-size:15px;line-height:1; }
+        .light-details[open] summary::after { content:"−"; }
+        .detail-body { padding:0 16px 17px; }
+        .detail-body p { margin:0 0 12px;color:var(--muted);font-size:10px;line-height:1.85; }
+        .detail-body p:last-child { margin-bottom:0; }
+        .detail-body strong { color:var(--ink);font-weight:500; }
+        .detail-body .light-count { color:var(--accent); }
+        .reset-row { display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 16px 12px; }
+        .reset-btn { padding:4px 0;border:0;background:transparent;font-size:10px;color:var(--muted); }
+        .gesture-note { font-size:9px;color:var(--muted); }
+        .touch-hint { display:none; }
+        .footer { position:fixed;z-index:5;left:max(36px,env(safe-area-inset-left));right:max(36px,env(safe-area-inset-right));bottom:max(27px,env(safe-area-inset-bottom));display:flex;justify-content:space-between;gap:20px;padding-top:13px;border-top:1px solid var(--line);color:var(--muted);pointer-events:none; }
+        .footer p { margin:0;font-size:8px; }
+        .footer .signature { letter-spacing:.1em; }
+        body.embedded .scene-title,body.embedded .footer { display:none; }
+        body.embedded .brand { visibility:hidden; }
+        body.embedded .control-dock { --dock-bottom:78px; }
+        #loading-overlay { position:fixed;z-index:100;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:23px;padding:32px;background:#070e16;transition:opacity .7s ease,visibility .7s; }
+        #loading-overlay.fade-out { opacity:0;visibility:hidden;pointer-events:none; }
+        .loader-tide { width:77px;height:30px;display:flex;align-items:center;justify-content:space-between; }
+        .loader-tide span { width:4px;height:4px;border-radius:50%;background:#f1b674;animation:rise 2.2s ease-in-out infinite alternate; }
+        .loader-tide span:nth-child(2) { animation-delay:-.3s; }.loader-tide span:nth-child(3) { animation-delay:-.6s; }.loader-tide span:nth-child(4) { animation-delay:-.9s; }.loader-tide span:nth-child(5) { animation-delay:-1.2s; }
+        @keyframes rise { from{opacity:.25;transform:translateY(7px)}to{opacity:1;transform:translateY(-7px)} }
+        .loader-title { margin:0;font:32px/1.2 Georgia,"Times New Roman",serif;letter-spacing:-.045em; }
+        .loader-detail { max-width:320px;margin:0;color:var(--muted);font-size:12px;line-height:1.8;text-align:center; }
+        .retry-link { padding-bottom:3px;border-bottom:1px solid currentColor;color:var(--accent);font-size:12px; }
+        @media(max-width:900px) {
+            .top-bar{left:24px;right:24px;top:max(21px,env(safe-area-inset-top))}.scene-title{left:24px;bottom:100px}h1{font-size:65px}.description{max-width:220px;font-size:11px}.control-dock{right:24px;width:300px;--dock-bottom:86px}.footer{left:24px;right:24px;bottom:max(24px,env(safe-area-inset-bottom))}
+        }
+        @media(max-width:640px) {
+            .top-bar{left:20px;right:20px}.brand{gap:8px;font-size:9px}.scene-title{top:83px;bottom:auto;left:20px}.scene-title .eyebrow{font-size:8px}h1{font-size:44px;line-height:.95;margin:12px 0 0}h1 span{display:inline}h1 span+span::before{content:" "}.description{display:none}.control-dock{--dock-bottom:max(22px,env(safe-area-inset-bottom));left:20px;right:20px;width:auto;max-height:calc(100dvh - var(--dock-bottom) - 166px)}.dock-heading{padding-top:12px;padding-bottom:10px}.primary-controls,.camera-row{padding-bottom:10px}.footer{display:none}body.embedded .control-dock{--dock-bottom:69px;max-height:calc(100dvh - var(--dock-bottom) - 76px)}
+        }
+        @media(max-height:560px) and (min-width:641px) {
+            .scene-title{bottom:32px}h1{font-size:58px;margin-top:14px}.description,.footer{display:none}.control-dock{--dock-bottom:24px;right:24px;width:295px}.dock-heading{padding-top:10px;padding-bottom:9px}.primary-controls,.camera-row{padding-bottom:8px}.compare-btn{min-height:36px;padding-top:8px;padding-bottom:8px}body.embedded .control-dock{--dock-bottom:78px}
+        }
+        @media(pointer:coarse) { .mouse-hint{display:none}.touch-hint{display:inline} }
+        @media(prefers-reduced-motion:reduce) { *,*::before,*::after{transition:none!important;animation:none!important} }
+    </style>
+</head>
+<body data-preset="0">
+    <div id="loading-overlay" role="status" aria-live="polite">
+        <div class="loader-tide" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+        <p class="loader-title">Lumen Tides</p>
+        <p class="loader-detail" id="loading-detail">Gathering the first light.</p>
+        <a class="retry-link" id="retry-link" href="" hidden>Try again</a>
+    </div>
+    <canvas id="myth-canvas" tabindex="0" aria-label="Interactive Lumen Tides scene: a river of moving lights beneath an ivory vault. Drag to orbit and scroll to zoom. Scene controls change the lighting, pause motion and select viewpoints."></canvas>
+    <header class="top-bar scene-ui">
+        <a class="brand" href="../../" target="_top" aria-label="Myth Engine home"><span class="brand-mark" aria-hidden="true">M</span><span>Myth Engine</span></a>
+        <a class="gallery-link" href="../" target="_top">Gallery ↗</a>
+    </header>
+    <main class="scene-title scene-ui">
+        <p class="eyebrow"><span class="title-rule" aria-hidden="true"></span>06 / A study in living light</p>
+        <h1><span>Lumen</span><span>Tides</span></h1>
+        <p class="description">An ivory vault. A river without water.<br>Every light leaves a trace on the stone.</p>
+    </main>
+    <section class="control-dock scene-ui" aria-label="Scene controls">
+        <div class="dock-heading"><span class="eyebrow">Follow the current</span><span class="live-note"><span class="live-dot" aria-hidden="true"></span>Live render</span></div>
+        <div class="primary-controls">
+            <div class="presets" role="group" aria-label="Lighting mood"><button class="preset-btn" type="button" data-preset="0" aria-pressed="true">Tide</button><button class="preset-btn" type="button" data-preset="1" aria-pressed="false">Afterglow</button></div>
+            <button class="motion-btn" type="button" id="motion-btn" aria-pressed="false" aria-label="Pause motion">Pause</button>
+        </div>
+        <div class="camera-row" role="group" aria-label="Viewpoints">
+            <button class="view-btn" type="button" data-dock="0" aria-pressed="true">The nave</button>
+            <button class="view-btn" type="button" data-dock="1" aria-pressed="false">The current</button>
+            <button class="view-btn" type="button" data-dock="2" aria-pressed="false">The crown</button>
+        </div>
+        <div class="compare-row" role="group" aria-label="Lighting comparisons">
+            <button class="compare-btn" type="button" id="lights-btn" aria-pressed="true" aria-label="Local lights" aria-describedby="lights-explanation"><span>Local lights</span><span class="state-label" id="lights-label">ON</span></button>
+            <button class="compare-btn" type="button" id="bloom-btn" aria-pressed="true" aria-label="Bloom" aria-describedby="bloom-explanation"><span>Bloom</span><span class="state-label" id="bloom-label">ON</span></button>
+        </div>
+        <details class="light-details">
+            <summary>Behind the light</summary>
+            <div class="detail-body">
+                <p>A suspended path winds through a hall of ivory ribs. Warm lights gather along the current; cool lights hold the vault above it. Architecture created in Blender for Myth Engine.</p>
+                <p><strong><span class="light-count" id="light-count">2,048</span> dynamic local lights.</strong> A GPU compute pass generates their positions and colors. Myth's forward clustered renderer assigns lights to regions of the view, so each surface evaluates the lights that can reach it. Phones and compact views use 512 lights.</p>
+                <p id="lights-explanation"><strong>Local lights</strong> switches their illumination off while keeping the visible motes. Watch the color and pools of light disappear from the stone.</p>
+                <p id="bloom-explanation"><strong>Bloom</strong> changes the glow around bright pixels. It does not light the architecture. The moving local lights do not cast shadows; this scene does not simulate volumetric scattering or dynamic global illumination.</p>
+            </div>
+        </details>
+        <div class="reset-row"><button class="reset-btn" type="button" id="reset-btn">Reset view ↺</button><span class="gesture-note"><span class="mouse-hint">Drag · Scroll</span><span class="touch-hint">Drag · Pinch</span></span></div>
+    </section>
+    <footer class="footer scene-ui"><p class="eyebrow">An original Myth creation / Rendered with Myth Engine</p><p class="signature">LIGHT BECOMES PLACE</p></footer>
+    <script type="module">
+        import { startShowcase } from './showcase-runtime.js';
+
+        const presetButtons = [...document.querySelectorAll('.preset-btn')];
+        const viewButtons = [...document.querySelectorAll('.view-btn')];
+        const motionButton = document.getElementById('motion-btn');
+        const lightsButton = document.getElementById('lights-btn');
+        const bloomButton = document.getElementById('bloom-btn');
+
+        function syncState({ paused, preset, lights, bloom, dock, count }) {
+            if (typeof paused === 'boolean') {
+                motionButton.setAttribute('aria-pressed', String(paused));
+                motionButton.setAttribute('aria-label', paused ? 'Resume motion' : 'Pause motion');
+                motionButton.textContent = paused ? 'Resume' : 'Pause';
+            }
+            if (preset === 0 || preset === 1) {
+                document.body.dataset.preset = String(preset);
+                presetButtons.forEach(button => button.setAttribute('aria-pressed', String(Number(button.dataset.preset) === preset)));
+            }
+            if (typeof lights === 'boolean') {
+                lightsButton.setAttribute('aria-pressed', String(lights));
+                document.getElementById('lights-label').textContent = lights ? 'ON' : 'OFF';
+            }
+            if (typeof bloom === 'boolean') {
+                bloomButton.setAttribute('aria-pressed', String(bloom));
+                document.getElementById('bloom-label').textContent = bloom ? 'ON' : 'OFF';
+            }
+            if (Number.isInteger(dock) && dock >= 0 && dock < 3) {
+                viewButtons.forEach(button => button.setAttribute('aria-pressed', String(Number(button.dataset.dock) === dock)));
+            }
+            if (Number.isInteger(count) && count > 0) {
+                document.getElementById('light-count').textContent = count.toLocaleString('en-US');
+            }
+        }
+
+        startShowcase({
+            name: 'Lumen Tides',
+            load: () => import('./pkg/lumen_tides.js'),
+            stateEvent: 'myth-tides-state',
+            onState: syncState,
+            assetErrorEvent: 'myth-tides-error',
+            messages: { assets: 'Some Lumen Tides assets could not be loaded. Check your connection and try again.' },
+            showError(message) {
+                document.querySelector('.loader-tide').hidden = true;
+                document.querySelector('.loader-title').textContent = 'Unable to open Lumen Tides';
+                document.getElementById('loading-detail').textContent = message;
+                document.getElementById('retry-link').hidden = false;
+            },
+            onInitialized(engine) {
+                presetButtons.forEach(button => button.addEventListener('click', () => {
+                    const preset = Number(button.dataset.preset);
+                    engine.switch_preset(preset);
+                    syncState({ preset });
+                }));
+                viewButtons.forEach(button => button.addEventListener('click', () => {
+                    const dock = Number(button.dataset.dock);
+                    engine.select_view(dock);
+                    syncState({ dock });
+                }));
+                motionButton.addEventListener('click', () => {
+                    const paused = motionButton.getAttribute('aria-pressed') !== 'true';
+                    engine.set_motion_paused(paused);
+                    syncState({ paused });
+                });
+                lightsButton.addEventListener('click', () => {
+                    const lights = lightsButton.getAttribute('aria-pressed') !== 'true';
+                    engine.set_local_lights(lights);
+                    syncState({ lights });
+                });
+                bloomButton.addEventListener('click', () => {
+                    const bloom = bloomButton.getAttribute('aria-pressed') !== 'true';
+                    engine.set_bloom(bloom);
+                    syncState({ bloom });
+                });
+                document.getElementById('reset-btn').addEventListener('click', () => engine.reset_view());
+            },
+            onReducedMotion(engine, paused) {
+                engine.set_motion_paused(paused);
+                syncState({ paused });
+            },
+        });
+    </script>
+</body>
+</html>

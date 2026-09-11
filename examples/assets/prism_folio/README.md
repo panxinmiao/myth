@@ -14,4 +14,4 @@ The [shared Myth rig](../../../demo_apps/showcase/scenes/prism_folio/rig.rs) rep
 
 All geometry and the diagram are original. The assets use the repository's **MIT OR Apache-2.0** licensing; see [LICENSE-MIT](../../../LICENSE-MIT) and [LICENSE-APACHE](../../../LICENSE-APACHE). No external model, texture or environment download is needed.
 
-The `.blend`, procedural authoring script and intermediate textures are retained locally in Git-ignored `.local-showcase/prism_folio/`. They are deliberately absent from this runtime directory and from Git. A fresh checkout has everything needed to run and capture the scene. Runtime assets remain in `examples/assets/` for stable gallery URLs. See the [viewer instructions](../../../demo_apps/showcase/scenes/prism_folio/README.md).
+See the [viewer instructions](../../../demo_apps/showcase/scenes/prism_folio/README.md) for running the scene, exploring its optical materials and capturing images or video.

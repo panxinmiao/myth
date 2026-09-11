@@ -10,7 +10,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[a-z][a-z0-9_]*$')][string]$Scene = 'myth_orrery',
-    [ValidatePattern('^([a-z][a-z0-9_]*)?$')][string]$Preset = '',
+    [ValidatePattern('^([a-z][a-z0-9_-]*)?$')][string]$Preset = '',
     [switch]$SkipRender,
     [switch]$Opaque,
     [switch]$Homepage,
@@ -30,6 +30,7 @@ if (-not $Preset) {
     $Preset = switch ($Scene) {
         'prism_folio' { 'day' }
         'lantern_court' { 'night' }
+        'lumen_tides' { 'tide' }
         'memory_grove' { 'canopy' }
         default { 'cinematic' }
     }
@@ -90,6 +91,7 @@ try {
     if (-not $SkipRender) {
         $buildArguments = @('build', '--release', '--example', 'hero_capture')
         if ($Scene -eq 'memory_grove') { $buildArguments += @('--features', '3dgs') }
+        if ($Scene -eq 'lumen_tides') { $buildArguments += @('--features', 'gltf-meshopt') }
         cargo @buildArguments
         if ($LASTEXITCODE -ne 0) { throw 'hero_capture build failed' }
         $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json

@@ -68,6 +68,17 @@ instructions = "Awaken the canopy, move the key light, compare points and formed
 order = 14
 features = ["3dgs"]
 
+[[package.metadata.gallery.apps]]
+id = "lumen_tides"
+bin = "lumen_tides"
+web_dir = "scenes/lumen_tides/web"
+preview = "scenes/lumen_tides/preview.jpg"
+name = "Lumen Tides"
+category = "Showcase Apps"
+description = "A river of living light flows through an ivory nave, illuminated by GPU-generated clustered lights."
+instructions = "Drag to orbit, scroll to zoom. Change the tide, visit three viewpoints, and compare local lighting and bloom."
+order = 15
+
 [[bin]]
 name = "showcase"
 path = "scenes/portrait/main.rs"
@@ -89,16 +100,23 @@ name = "memory_grove"
 path = "scenes/memory_grove/main.rs"
 required-features = ["3dgs"]
 
+[[bin]]
+name = "lumen_tides"
+path = "scenes/lumen_tides/main.rs"
+
 [features]
 default = []
 3dgs = ["myth/3dgs", "dep:half"]
 
 [dependencies]
+bytemuck = { workspace = true }
 myth = { workspace = true, features = ["gltf-meshopt"] }
 myth_dev_utils = { workspace = true }
 myth_resources = { workspace = true }
 half = { workspace = true, optional = true }
 log = { workspace = true }
+parking_lot = { workspace = true }
+wgpu = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }

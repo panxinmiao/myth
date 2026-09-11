@@ -3357,13 +3357,16 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 name = "showcase"
 version = "0.3.0"
 dependencies = [
+ "bytemuck",
  "half",
  "log",
  "myth-engine",
  "myth_dev_utils",
  "myth_resources",
+ "parking_lot",
  "wasm-bindgen",
  "web-sys",
+ "wgpu",
 ]
 
 [[package]]

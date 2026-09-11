@@ -61,6 +61,7 @@ pub fn prepare(
     grove.capture_time(scene, time);
     Ok(crate::CaptureScene {
         duration: rig::LOOP_SECONDS,
+        render: None,
         update: Box::new(move |engine, time| {
             if let Some(scene) = engine.scene_manager.active_scene_mut() {
                 grove.capture_time(scene, time);

@@ -8,6 +8,8 @@
 
 #[path = "../demo_apps/showcase/scenes/lantern_court/capture.rs"]
 mod lantern_court;
+#[path = "../demo_apps/showcase/scenes/lumen_tides/capture.rs"]
+mod lumen_tides;
 #[cfg(feature = "3dgs")]
 #[path = "../demo_apps/showcase/scenes/memory_grove/capture.rs"]
 mod memory_grove;
@@ -26,12 +28,15 @@ const ASSET_PATH: &str = match option_env!("MYTH_ASSET_PATH") {
 };
 
 type SceneUpdate = Box<dyn FnMut(&mut Engine, f32)>;
+type SceneRender = Box<dyn FnMut(&mut Engine)>;
 
 /// Scene-owned procedural motion, evaluated at absolute capture time before
 /// the engine updates transforms, animation and rendering resources.
 pub struct CaptureScene {
     pub duration: f32,
     pub update: SceneUpdate,
+    /// Optional scene-owned RDG injection, shared with the interactive viewer.
+    pub render: Option<SceneRender>,
 }
 
 impl CaptureScene {
@@ -39,6 +44,15 @@ impl CaptureScene {
         Self {
             duration,
             update: Box::new(|_, _| {}),
+            render: None,
+        }
+    }
+
+    fn render(&mut self, engine: &mut Engine) {
+        if let Some(render) = self.render.as_mut() {
+            render(engine);
+        } else {
+            engine.render_active_scene();
         }
     }
 }
@@ -79,7 +93,7 @@ impl Options {
         while let Some(arg) = args.next() {
             if arg == "--help" || arg == "-h" {
                 println!(
-                    "hero_capture [--scene myth_orrery|prism_folio|lantern_court|memory_grove] [--size N | --width W --height H] [--frames N] [--fps N]\n             [--time SECONDS] [--output DIR] [--transparent | --opaque]\n             [--preset NAME (Orrery: cinematic|studio|daylight; Folio: day|dusk; Court: night|dawn; Grove: canopy)] [--warmup N] [--timeout SECONDS]\nMemory Grove requires --features 3dgs when building. Each scene has its own adapter and presets. Frames 0 captures one animation loop. Options also use HERO_* environment variables."
+                    "hero_capture [--scene myth_orrery|prism_folio|lantern_court|memory_grove|lumen_tides] [--size N | --width W --height H] [--frames N] [--fps N]\n             [--time SECONDS] [--output DIR] [--transparent | --opaque]\n             [--preset NAME (Orrery: cinematic|studio|daylight; Folio: day|dusk; Court: night|dawn; Grove: canopy; Tides: tide|afterglow|tide-unlit|tide-no-bloom)] [--warmup N] [--timeout SECONDS]\nMemory Grove requires --features 3dgs; Lumen Tides requires --features gltf-meshopt when building. Each scene has its own adapter and presets. Frames 0 captures one animation loop. Options also use HERO_* environment variables."
                 );
                 return Ok(None);
             }
@@ -116,6 +130,7 @@ impl Options {
             options.preset = match options.scene.as_str() {
                 "prism_folio" => "day",
                 "lantern_court" => "night",
+                "lumen_tides" => "tide",
                 "memory_grove" => "canopy",
                 _ => "cinematic",
             }
@@ -155,6 +170,7 @@ fn source_inputs(options: &Options) -> Result<serde_json::Value, Box<dyn std::er
         "myth_orrery" => (myth_orrery::SOURCE_FILES, myth_orrery::ASSET_FILES),
         "prism_folio" => (prism_folio::SOURCE_FILES, prism_folio::ASSET_FILES),
         "lantern_court" => (lantern_court::SOURCE_FILES, lantern_court::ASSET_FILES),
+        "lumen_tides" => (lumen_tides::SOURCE_FILES, lumen_tides::ASSET_FILES),
         #[cfg(feature = "3dgs")]
         "memory_grove" => (memory_grove::SOURCE_FILES, memory_grove::ASSET_FILES),
         #[cfg(not(feature = "3dgs"))]
@@ -163,7 +179,7 @@ fn source_inputs(options: &Options) -> Result<serde_json::Value, Box<dyn std::er
         }
         _ => {
             return Err(format!(
-                "Unknown scene: {} (available: myth_orrery, prism_folio, lantern_court, memory_grove)",
+                "Unknown scene: {} (available: myth_orrery, prism_folio, lantern_court, memory_grove, lumen_tides)",
                 options.scene
             )
             .into());
@@ -233,6 +249,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             options.time,
             options.timeout,
         )?,
+        "lumen_tides" => lumen_tides::prepare(
+            &mut engine,
+            std::path::Path::new(ASSET_PATH),
+            options.width as f32 / options.height as f32,
+            &options.preset,
+            options.transparent,
+            options.time,
+            options.timeout,
+        )?,
         #[cfg(feature = "3dgs")]
         "memory_grove" => memory_grove::prepare(
             &mut engine,
@@ -259,14 +284,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     (capture_scene.update)(&mut engine, options.time);
     for _ in 0..options.warmup.max(1) {
         engine.update(0.0);
-        engine.render_active_scene();
+        capture_scene.render(&mut engine);
     }
     println!(
         "Capturing {frames} frames, {}×{}, {} fps, start {:.3}s",
         options.width, options.height, options.fps, options.time
     );
     for index in 0..frames {
-        engine.render_active_scene();
+        capture_scene.render(&mut engine);
         let mut pixels = engine.readback_pixels()?;
         // An opaque export has no compositing coverage; remove rounding residue
         // from the render target's alpha channel before writing its RGBA image.

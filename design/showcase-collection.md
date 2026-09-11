@@ -4,7 +4,7 @@
 
 现有女孩头部 Showcase 保留，Myth Orrery 作为独立原创作品加入。后续作品各自拥有入口、镜头和封面，形成「人物肖像—机械装置—光学静物—建筑空间—混合表征」的展示系列。优先让观众记住一幅画面，再通过少量交互理解画面为何成立。
 
-五个场景统一放在 [showcase Cargo 包](../demo_apps/showcase/README.md)中，各自保留 `scenes/<scene>/` 下的入口、网页与封面，四个原创场景的 `rig.rs` 与 `capture.rs` 同目录维护。公共 Rust 与网页生命周期代码复用，每个场景仍单独编译二进制和 WASM，画廊 ID、页面 URL 与 `examples/assets/` 资源路径保持不变。只有记忆树需要 `3dgs` 特性；`build-app memory_grove` 根据元数据自动启用。迁移后的源码路径会使旧媒体捕获清单失效，应重新渲染后使用 `-SkipRender`，保留原有哈希校验。
+六个场景统一放在 [showcase Cargo 包](../demo_apps/showcase/README.md)中，各自保留 `scenes/<scene>/` 下的入口、网页与封面，五个原创场景的 `rig.rs` 与 `capture.rs` 同目录维护。公共 Rust 与网页生命周期代码复用，每个场景仍单独编译二进制和 WASM，画廊 ID、页面 URL 与 `examples/assets/` 资源路径保持不变。只有记忆树需要 `3dgs` 特性；`build-app memory_grove` 根据元数据自动启用。迁移后的源码路径会使旧媒体捕获清单失效，应重新渲染后使用 `-SkipRender`，保留原有哈希校验。
 
 ## 01 · Prism Folio / 光的折页
 
@@ -47,6 +47,16 @@
 **可落实的能力与制作路径。** [3DGS Mesh Occlusion](../examples/gaussian_splatting_mixed.rs) 已展示 Mesh/GS 深度混合；[3DGS Native Lighting](../examples/gaussian_lighting.rs) 使用程序化定向 Gaussian、原生直接光/IBL、Mesh→GS 与 GS→Mesh 阴影；[Recomposition](../examples/gaussian_recomposition.rs) 使用原生径向 reveal。首版在 Blender 用曲线生成主干和少量枝条，以实例化叶片制作三个可控冠层，再离线按原创叶面采样位置、颜色及切线坐标系，生成薄片状 Gaussian；树干、石盘导出 GLB。采样和打包脚本是本案新增工作，需先做一簇叶片的试件，验证覆盖率、法线与阴影后再扩展整冠。不需要借用扫描模型，也不依赖摄影训练流程。
 
 **边界与 v1 验收。** 这是原创几何生成的混合渲染作品，不宣称真实场景扫描。当前 [Gaussian native material](../crates/myth_scene/src/gaussian.rs) 是近似材质控制，普通训练 3DGS 的颜色并不自动等于物理分离的反照率。首版使用已知源颜色与有方向的 Gaussian，避免玻璃包裹树冠；不承诺叶片透射、完整 PBR 与 GS 的效果逐项等价、毛发模拟或大规模流式地形。验收时固定曝光、灯位与相机，分别验证前后遮挡、双向阴影和重照明；聚合前后不改动源资产且无明显包围盒裁切。先用有空隙的实体叶团式冠层控制法线稳定性，不以极稀薄烟雾状 splat 承担主要受光表面。
+
+## 04 · Lumen Tides / 光潮穹廊
+
+**首版落地。** [Lumen Tides](../demo_apps/showcase/scenes/lumen_tides/README.md) 以九道扭转的白瓷拱肋、起伏的 S 形珠母桥与尽端的残缺铜日轮构成开放穹廊。琥珀灯群沿桥面流动，青色灯带穿过拱顶，深色石地保留负空间。Blender 原创模型导出约 13.1 万三角形、1.94 MB 的 GLB；工程和制作脚本留在本地。
+
+**集群光照。** 桌面标准视窗使用 2,048 盏真实 GPU 局部灯：桥面 256、拱顶 1,536、外围 256。Compute shader 直接生成光源缓冲，接入引擎的视空间转换、集群剔除和 PBR 着色；CPU 只更新时间、配色与数量参数。可见灯珠共享同一份 WGSL 光场函数，合并为一个网格。移动设备与紧凑竖屏选用分布式 512 灯档，切换窗口时同步灯光、灯珠和界面计数。
+
+**交互与验证。** 提供冷暖两种光潮、暂停、三个固定视点与自由轨道。「Local lights」保留灯珠，仅关闭 GPU 局部照明，能直接观察桥面与拱肋光斑消失；「Bloom」单独比较后期辉光。相机裁剪深度随轨道更新，覆盖完整场景并减少空深度对 cluster 分配的浪费。12 秒周期由同一绝对时钟驱动网页与原生媒体捕获，最终封面使用 Myth 渲染。
+
+**能力边界。** 局部灯不逐灯生成阴影贴图，一盏方向光负责建筑阴影；没有体积雾、烘焙照明或自发光 GI。此作品展示大量动态局部灯的艺术组织及 GPU 集群路径，不将灯数或 CPU 几何容量采样当作帧率基准。真实移动设备性能矩阵仍待实测。
 
 ## 首版规模与交付门槛
 

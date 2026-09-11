@@ -12,11 +12,9 @@ All geometry, glyphs, materials and the studio HDR were authored procedurally in
 
 The current GLB is **4,872,076 bytes**, with **119,649 triangles, 42 mesh primitives and 10 materials**. `Orrery_Cycle` spans exactly **0–12 seconds**. At 30 fps, capture frames 0–359 for one loop; the exported endpoint at 12 seconds closes the animation. The artifact's center is `(0, 3, 0)` in Myth coordinates.
 
-## Authoring and runtime assets
+## Runtime details
 
-The editable `.blend`, Blender generator and authoring previews are retained locally in the Git-ignored `.local-showcase/myth_orrery/` directory. They are intentionally excluded from the engine repository and web asset directory. A fresh clone contains everything needed to run and capture the scene, but does not contain its Blender authoring project.
-
-This export was made with Blender 5.2.1. Geometry is grouped by material and animated parent, with UV coordinates for tangent-space anisotropy and triangulated faces. After local authoring, copy only the GLB, HDR and runtime manifest into this directory. Validate the final appearance with an actual Myth capture:
+This export was made with Blender 5.2.1. Geometry is grouped by material and animated parent, with UV coordinates for tangent-space anisotropy and triangulated faces. Capture the scene with Myth Engine:
 
 ```powershell
 cargo run --release --example hero_capture -- `

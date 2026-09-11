@@ -69,6 +69,7 @@ pub fn prepare(
     );
     Ok(crate::CaptureScene {
         duration: rig::DURATION,
+        render: None,
         update: Box::new(move |engine, time| {
             if let Some(scene) = engine.scene_manager.active_scene_mut() {
                 rig.animate(scene, preset, time, true);
