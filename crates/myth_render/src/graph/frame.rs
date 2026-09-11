@@ -2336,6 +2336,90 @@ impl RenderFrame {
 }
 
 #[cfg(test)]
+mod scene_feature_tests {
+    use super::*;
+    use glam::{Affine3A, Vec3};
+    use myth_scene::{Camera, Light};
+
+    fn resolve_clustered_feature(
+        frame: &mut RenderFrame,
+        assets: &AssetServer,
+        mode: ClusteredShadingMode,
+        local_light_count: usize,
+    ) -> bool {
+        let mut scene = Scene::new();
+        // A directional light does not satisfy the local-light threshold.
+        scene.add_light(Light::new_directional(Vec3::ONE, 1.0));
+        for _ in 0..local_light_count {
+            scene.add_light(Light::new_point(Vec3::ONE, 1.0, 2.0));
+        }
+        let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
+        scene.update_matrix_world();
+        frame.extracted_scene.extract_into(
+            &mut scene,
+            &camera.extract_render_camera(),
+            assets,
+            0.0,
+            64,
+            false,
+        );
+        assert_eq!(frame.extracted_scene.local_light_count(), local_light_count);
+        frame.resolve_scene_feature_variants(
+            &scene,
+            RenderFrameFeatureConfig {
+                clustered_shading: mode,
+                gpu_driven: GpuDrivenMode::Off,
+                render_path: RenderPath::HighFidelity,
+                msaa_samples: 1,
+            },
+        );
+        frame
+            .extracted_scene
+            .scene_variants
+            .contains(SceneFeatures::USE_CLUSTERED_SHADING)
+    }
+
+    #[test]
+    fn extracted_scene_cluster_feature_respects_policy_with_zero_cpu_local_lights() {
+        let assets = AssetServer::new();
+        let mut frame = RenderFrame::new();
+        // Reuse the frame to also cover removal of last frame's feature flag.
+        for (mode, expected) in [
+            (ClusteredShadingMode::ForceOn, true),
+            (ClusteredShadingMode::ForceOff, false),
+            (ClusteredShadingMode::Auto { threshold: 0 }, true),
+            (ClusteredShadingMode::Auto { threshold: 32 }, false),
+        ] {
+            assert_eq!(
+                resolve_clustered_feature(&mut frame, &assets, mode, 0),
+                expected,
+                "final scene feature for {mode:?} with zero CPU local lights"
+            );
+        }
+    }
+
+    #[test]
+    fn extracted_scene_cluster_feature_keeps_cpu_auto_threshold_and_force_modes() {
+        let assets = AssetServer::new();
+        let mut frame = RenderFrame::new();
+        for (mode, count, expected) in [
+            (ClusteredShadingMode::ForceOn, 1, true),
+            (ClusteredShadingMode::ForceOff, 32, false),
+            (ClusteredShadingMode::Auto { threshold: 32 }, 32, true),
+            (ClusteredShadingMode::Auto { threshold: 32 }, 31, false),
+            (ClusteredShadingMode::Auto { threshold: 32 }, 1, false),
+        ] {
+            assert_eq!(
+                resolve_clustered_feature(&mut frame, &assets, mode, count),
+                expected,
+                "final scene feature for {mode:?} with {count} CPU local lights"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod shadow_metadata_tests {
     use super::*;
     use glam::{Vec3, Vec4};
