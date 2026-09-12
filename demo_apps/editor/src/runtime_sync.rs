@@ -19,6 +19,21 @@ pub fn can_patch(before: &SceneDocument, after: &SceneDocument) -> bool {
     let mut remainder = after.clone();
     remainder.active_camera.clone_from(&before.active_camera);
     remainder.settings.clone_from(&before.settings);
+    if before.animation.morph_weights.len() != after.animation.morph_weights.len()
+        || before.animation.morph_weights.iter().any(|(id, weights)| {
+            after
+                .animation
+                .morph_weights
+                .get(id)
+                .is_none_or(|next| next.len() != weights.len())
+        })
+    {
+        return false;
+    }
+    remainder
+        .animation
+        .morph_weights
+        .clone_from(&before.animation.morph_weights);
     for ((old, new), remaining) in before
         .nodes
         .iter()
@@ -211,6 +226,25 @@ pub fn patch(
         }
     }
     let mut materials: Vec<(Arc<Material>, &MaterialDocument)> = Vec::new();
+    let mut morphs = Vec::new();
+    for (id, weights) in &after.animation.morph_weights {
+        if before.animation.morph_weights.get(id) == Some(weights) {
+            continue;
+        }
+        let node = loaded
+            .node(id)
+            .ok_or_else(|| invalid("missing morph node"))?;
+        if loaded
+            .scene
+            .morph_weights
+            .get(node)
+            .is_none_or(|current| current.len() != weights.len())
+        {
+            return Err(invalid("runtime morph weights do not match the document"));
+        }
+        validate_morph_meshes(loaded, node, weights.len())?;
+        morphs.push((node, weights.clone()));
+    }
     for (id, asset) in &after.assets {
         if before.assets.get(id) == Some(asset) {
             continue;
@@ -312,6 +346,9 @@ pub fn patch(
         loaded.scene.cameras.insert(handle, prepared);
     }
     loaded.scene.active_camera = active;
+    for (node, weights) in morphs {
+        loaded.scene.set_morph_weights(node, weights);
+    }
     for (material, document) in materials {
         apply_material(&material, document);
     }
@@ -338,6 +375,43 @@ pub fn patch(
         }
     }
     loaded.scene.prepare_render();
+    Ok(())
+}
+
+fn validate_morph_meshes(
+    loaded: &LoadedScene,
+    node: myth::prelude::NodeHandle,
+    count: usize,
+) -> Result<()> {
+    let meshes: Vec<_> = if let Some(mesh) = loaded.scene.mesh(node) {
+        vec![mesh]
+    } else {
+        loaded
+            .scene
+            .node(node)
+            .into_iter()
+            .flat_map(myth::scene::Node::children)
+            .filter(|child| loaded.scene.split_primitive_tags.contains_key(**child))
+            .filter_map(|child| loaded.scene.mesh(*child))
+            .collect()
+    };
+    if meshes.is_empty() {
+        return Err(invalid("runtime morph target has no mesh"));
+    }
+    for mesh in meshes {
+        let geometry = loaded
+            .assets
+            .geometries
+            .get(mesh.geometry)
+            .ok_or_else(|| invalid("runtime morph geometry is unavailable"))?;
+        if geometry.morph_target_count() as usize != count
+            || mesh.morph_target_influences().len() != count
+        {
+            return Err(invalid(
+                "runtime morph geometry does not match the document",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -548,5 +622,262 @@ mod tests {
             loaded.scene.environment.intensity,
             before.settings.environment.intensity
         );
+    }
+
+    struct MorphFixture {
+        base: std::path::PathBuf,
+        document: SceneDocument,
+    }
+
+    impl MorphFixture {
+        fn new() -> Self {
+            use myth::resources::{Attribute, Geometry, VertexFormat};
+            use myth::scene_io::{
+                AnimationActionDocument, AnimationClipDocument, AnimationInterpolation,
+                AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument,
+                AnimationValues,
+            };
+
+            let base =
+                std::env::temp_dir().join(format!("myth-editor-morph-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&base).unwrap();
+            let mut geometry = Geometry::new();
+            geometry.set_attribute(
+                "position",
+                Attribute::new_planar(
+                    &[[0.0_f32; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    VertexFormat::Float32x3,
+                ),
+            );
+            geometry.set_indices(&[0, 1, 2]);
+            geometry
+                .set_morph_storage_data(2, 3, Some(vec![0.1; 18]), None, None)
+                .unwrap();
+            geometry.compute_bounding_volume();
+            std::fs::write(
+                base.join("morph.myth-geometry"),
+                myth::assets::native_geometry::encode_geometry(&geometry).unwrap(),
+            )
+            .unwrap();
+            let mut document = document();
+            document.assets.insert(
+                "box".into(),
+                AssetDocument::Geometry(GeometryDocument::Native {
+                    uri: "morph.myth-geometry".into(),
+                    geometry_id: "morph".into(),
+                }),
+            );
+            document
+                .animation
+                .morph_weights
+                .insert("box".into(), vec![0.2, 0.3]);
+            document.animation.clips.insert(
+                "morph".into(),
+                AnimationClipDocument {
+                    name: "Morph".into(),
+                    duration: 1.0,
+                    tracks: vec![AnimationTrackDocument {
+                        property: AnimationProperty::Weights,
+                        source_path: vec!["box".into()],
+                        interpolation: AnimationInterpolation::Linear,
+                        times: vec![0.0, 1.0],
+                        values: AnimationValues::MorphWeights(vec![vec![0.0, 0.0], vec![1.0, 1.0]]),
+                    }],
+                    events: Vec::new(),
+                },
+            );
+            let mut player = AnimationPlayerDocument::default();
+            player.actions.insert(
+                "Morph".into(),
+                AnimationActionDocument::new("morph", vec!["box".into()]),
+            );
+            document.animation.players.insert("box".into(), player);
+            Self { base, document }
+        }
+    }
+
+    impl Drop for MorphFixture {
+        fn drop(&mut self) {
+            // Only these two exact paths are owned; no recursive cleanup.
+            let _ = std::fs::remove_file(self.base.join("morph.myth-geometry"));
+            let _ = std::fs::remove_dir(&self.base);
+        }
+    }
+
+    #[test]
+    fn morph_classifier_requires_the_same_nodes_and_target_counts() {
+        let mut before = document();
+        before
+            .animation
+            .morph_weights
+            .insert("box".into(), vec![0.0, 0.0]);
+        let mut after = before.clone();
+        after.animation.morph_weights.get_mut("box").unwrap()[1] = -0.5;
+        assert!(can_patch(&before, &after));
+        after.animation.morph_weights.get_mut("box").unwrap().pop();
+        assert!(!can_patch(&before, &after));
+        after.animation.morph_weights.clear();
+        after
+            .animation
+            .morph_weights
+            .insert("other".into(), vec![0.0, 0.0]);
+        assert!(!can_patch(&before, &after));
+    }
+
+    #[tokio::test]
+    async fn morph_patch_updates_mesh_and_retains_authored_snapshot_after_animation() {
+        let fixture = MorphFixture::new();
+        let before = &fixture.document;
+        let mut loaded = crate::workflow::instantiate_document(before, &fixture.base)
+            .await
+            .unwrap();
+        let node = loaded.node("box").unwrap();
+        let geometry = loaded.scene.mesh(node).unwrap().geometry;
+        let mut after = before.clone();
+        after
+            .animation
+            .morph_weights
+            .insert("box".into(), vec![0.7, -0.4]);
+        patch(&mut loaded, before, &after).unwrap();
+        assert_eq!(
+            loaded.scene.morph_weights(node),
+            Some([0.7, -0.4].as_slice())
+        );
+        assert_eq!(
+            loaded.scene.mesh(node).unwrap().morph_target_influences(),
+            &[0.7, -0.4]
+        );
+        assert_eq!(loaded.scene.mesh(node).unwrap().geometry, geometry);
+        assert_eq!(loaded.snapshot().unwrap(), after);
+        loaded.scene.update(&myth::resources::Input::default(), 0.5);
+        assert_eq!(
+            loaded.scene.morph_weights(node),
+            Some([0.5, 0.5].as_slice())
+        );
+        // The snapshot uses bindings' updated authoring defaults for animated
+        // targets, rather than persisting the sampled runtime pose.
+        assert_eq!(loaded.snapshot().unwrap(), after);
+    }
+
+    #[tokio::test]
+    async fn long_morph_drag_is_one_undo_and_preserves_earlier_history() {
+        use crate::session::EditorSession;
+
+        let fixture = MorphFixture::new();
+        let mut session = EditorSession::from_document(
+            fixture.document.clone(),
+            fixture.base.clone(),
+            Some(fixture.base.join("scene.myth-scene.json")),
+        )
+        .unwrap();
+        let mut loaded = crate::workflow::instantiate_document(&session.document, &fixture.base)
+            .await
+            .unwrap();
+        let node = loaded.node("box").unwrap();
+
+        let mut renamed = session.document.clone();
+        renamed.nodes[0].name = Some("Before dragging".into());
+        patch(&mut loaded, &session.document, &renamed).unwrap();
+        assert!(
+            session
+                .apply_document("Rename before Morph drag", renamed)
+                .unwrap()
+        );
+        let before_drag = session.document.clone();
+        assert!(session.begin_edit());
+        // More samples than the session's 64-command limit. Each sample must
+        // update rendering without consuming a history entry.
+        for frame in 1..=130 {
+            let previous = session.document.clone();
+            let mut next = previous.clone();
+            next.animation.morph_weights.get_mut("box").unwrap()[0] = 0.2 + frame as f32 / 100.0;
+            assert!(session.preview_document(next).unwrap());
+            patch(&mut loaded, &previous, &session.document).unwrap();
+            assert_eq!(
+                loaded.scene.mesh(node).unwrap().morph_target_influences(),
+                session.document.animation.morph_weights["box"].as_slice()
+            );
+        }
+        assert!(session.commit_edit("Change Morph default").unwrap());
+        let after_drag = session.document.clone();
+        assert_eq!(session.undo_label(), Some("Change Morph default"));
+        assert!(session.undo());
+        patch(&mut loaded, &after_drag, &session.document).unwrap();
+        assert_eq!(session.document, before_drag);
+        assert_eq!(loaded.snapshot().unwrap(), before_drag);
+        assert_eq!(session.undo_label(), Some("Rename before Morph drag"));
+
+        assert!(session.redo());
+        patch(&mut loaded, &before_drag, &session.document).unwrap();
+        assert_eq!(session.document, after_drag);
+        assert_eq!(loaded.snapshot().unwrap(), after_drag);
+        assert!(!session.can_redo());
+
+        // Only the gesture and the earlier rename exist in history, and the
+        // rename has survived every intermediate sample.
+        assert!(session.undo());
+        assert!(session.undo());
+        patch(&mut loaded, &after_drag, &session.document).unwrap();
+        assert_eq!(session.document, fixture.document);
+        assert_eq!(loaded.snapshot().unwrap(), fixture.document);
+        assert!(!session.can_undo());
+        assert!(!session.is_dirty());
+    }
+
+    #[tokio::test]
+    async fn mismatched_morph_runtime_rejects_before_node_settings_or_material_mutation() {
+        let fixture = MorphFixture::new();
+        let before = &fixture.document;
+        for mismatch_mesh in [false, true] {
+            let mut loaded = crate::workflow::instantiate_document(before, &fixture.base)
+                .await
+                .unwrap();
+            let node = loaded.node("box").unwrap();
+            if mismatch_mesh {
+                loaded
+                    .scene
+                    .mesh_mut(node)
+                    .unwrap()
+                    .init_morph_targets(1, 3);
+            } else {
+                loaded.scene.set_morph_weights(node, vec![0.9]);
+            }
+            let original_weights = loaded.scene.morph_weights(node).unwrap().to_vec();
+            let mut after = before.clone();
+            after.animation.morph_weights.get_mut("box").unwrap()[0] = 0.8;
+            after.nodes[0].transform.translation[0] = 7.0;
+            after.settings.environment.intensity = 8.0;
+            let AssetDocument::Material(MaterialDocument::Physical(material)) =
+                after.assets.get_mut("paint").unwrap()
+            else {
+                unreachable!();
+            };
+            material.data.parameters.roughness = 0.9;
+            assert!(patch(&mut loaded, before, &after).is_err());
+            assert_eq!(
+                loaded.scene.node(node).unwrap().transform.position,
+                Vec3::ZERO
+            );
+            assert_eq!(
+                loaded.scene.environment.intensity,
+                before.settings.environment.intensity
+            );
+            assert_eq!(
+                loaded.scene.morph_weights(node),
+                Some(original_weights.as_slice())
+            );
+            assert_eq!(loaded.bindings.animation, before.animation);
+            assert_eq!(
+                loaded
+                    .assets
+                    .materials
+                    .get(loaded.bindings.assets.materials["paint"])
+                    .unwrap()
+                    .as_physical()
+                    .unwrap()
+                    .roughness(),
+                0.5
+            );
+        }
     }
 }

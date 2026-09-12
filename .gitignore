@@ -8,6 +8,7 @@ node_modules
 /.local-showcase/
 # Local acceptance evidence and temporary inputs; excluded from source bundles.
 /.data/
+.myth-editor/
 docs/.vitepress/dist
 docs/.vitepress/cache
 

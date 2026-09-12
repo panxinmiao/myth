@@ -22,6 +22,10 @@ rfd = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt-multi-thread", "macros"] }
 uuid = { workspace = true }
 image = { workspace = true }
+# Behavior/custom codec Values participate in exact dirty-state comparisons.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde = { workspace = true }
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,6 +1,8 @@
 //! Render the actual editor UI and starter scene without creating a window.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
 
 use myth::gizmos::{GizmoMode, GizmoSpace};
 use myth::prelude::Engine;
@@ -9,9 +11,20 @@ use myth::renderer::graph::core::node::PassNode;
 use myth::renderer::graph::core::types::{RenderTargetOps, TextureNodeId};
 use myth::renderer::graph::core::{GraphBlackboard, HookStage};
 use myth_egui::{Renderer, RendererOptions, ScreenDescriptor};
+use myth_scene_io::{
+    AssetDocument, BehaviorDocument, DayNightCycleParams, DayNightCycleState, LightKindDocument,
+    LoadedScene, NodeId, SceneDocument, TextureColorSpace, TextureDocument, TransformDocument,
+    behavior_json_value,
+};
 
+use crate::animation_authoring::{self, KeyValue};
+use crate::animation_editor;
+use crate::animation_preview::{PreviewCommand, PreviewController};
+use crate::project_assets::{self, DependencyStatus, ScanLimits};
+use crate::project_panel::{ProjectUiState, ProjectView};
+use crate::recovery;
 use crate::session::EditorSession;
-use crate::ui::{self, UiInput, UiState};
+use crate::ui::{self, DockTab, InspectorTab, UiInput, UiState};
 use crate::viewport::Viewport;
 use crate::workflow;
 
@@ -20,10 +33,74 @@ const HEIGHT: u32 = 900;
 
 /// An opt-in GPU smoke test, using the same document, panels and viewport as
 /// the desktop application. The first three submitted frames warm up layout,
-/// fonts and scene pipelines; the fourth frame is read back as a PNG.
+/// fonts and scene pipelines for each panel configuration before PNG capture.
 pub fn run() -> myth::Result<()> {
     let base = std::env::current_dir().expect("editor smoke working directory");
-    let session = EditorSession::new(base.clone()).expect("valid editor starter scene");
+    let mut session = EditorSession::new(base.clone()).expect("valid editor starter scene");
+    let selected = session.selected.clone().expect("starter selection");
+    let mut document = animation_editor::create_rotation_clip(&session.document, &selected)
+        .expect("create smoke animation");
+    let action_name = document.animation.players[&selected]
+        .actions
+        .keys()
+        .next()
+        .expect("smoke action")
+        .clone();
+    document = animation_authoring::add_track(
+        &document,
+        &selected,
+        &action_name,
+        &selected,
+        myth_scene_io::AnimationProperty::Translation,
+    )
+    .expect("create authored translation track");
+    let clip_id = document.animation.players[&selected].actions[&action_name]
+        .clip
+        .clone();
+    document = animation_authoring::upsert_key(
+        &document,
+        &clip_id,
+        1,
+        2.0,
+        KeyValue::Vector3([-1.2, 1.8, 0.0]),
+    )
+    .expect("author motion apex");
+    document = animation_authoring::upsert_key(
+        &document,
+        &clip_id,
+        1,
+        4.0,
+        KeyValue::Vector3([-1.2, 0.5, 0.0]),
+    )
+    .expect("author motion endpoint");
+    let sun = document
+        .nodes
+        .iter()
+        .find(|node| {
+            node.light
+                .as_ref()
+                .is_some_and(|light| matches!(light.kind, LightKindDocument::Directional))
+        })
+        .expect("starter directional light")
+        .id
+        .clone();
+    document.behaviors.push(BehaviorDocument {
+        type_id: "myth.day-night-cycle".into(),
+        version: 1,
+        params: behavior_json_value(&DayNightCycleParams::default()).expect("day-night parameters"),
+        state: Some(
+            behavior_json_value(&DayNightCycleState {
+                time_of_day: 12.0,
+                day_count: 0.0,
+            })
+            .expect("day-night state"),
+        ),
+        node_refs: BTreeMap::from([("sun".into(), sun)]),
+        asset_refs: BTreeMap::new(),
+    });
+    session
+        .apply_document("Create animated smoke scene", document)
+        .expect("smoke document");
     let mut loaded = pollster::block_on(workflow::instantiate_document(
         &session.document,
         &session.asset_base,
@@ -36,6 +113,8 @@ pub fn run() -> myth::Result<()> {
     context.set_pixels_per_point(1.0);
     ui::configure_style(&context);
     let mut state = UiState::default();
+    state.inspector = InspectorTab::Material;
+    let mut controller = PreviewController::default();
     let mut viewport = Viewport::default();
     let mut ui_renderer = Renderer::new(
         engine.renderer.device().expect("headless device"),
@@ -51,9 +130,97 @@ pub fn run() -> myth::Result<()> {
     };
     let screen_rect =
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
-    let mut final_viewport = egui::Rect::NOTHING;
-
-    for frame_index in 0..4 {
+    let mut imported_playback = None;
+    let mut keyframe_viewport_width = None;
+    for frame_index in 0..124 {
+        let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
+        if frame_index == 4 {
+            loaded = pollster::block_on(workflow::instantiate_preview(
+                &session.document,
+                &session.asset_base,
+            ))
+            .expect("instantiate animation preview");
+            let action = session.document.animation.players[&selected]
+                .actions
+                .keys()
+                .next()
+                .expect("smoke action")
+                .clone();
+            controller
+                .apply(
+                    PreviewCommand::Seek {
+                        player: selected.clone(),
+                        action,
+                        time: 1.0,
+                    },
+                    &mut loaded,
+                    &myth::resources::Input::default(),
+                )
+                .expect("seek real preview animation");
+            state.inspector = InspectorTab::Logic;
+            state.dock = DockTab::Animation;
+        }
+        if frame_index == 8 {
+            controller
+                .apply(
+                    PreviewCommand::Resume,
+                    &mut loaded,
+                    &myth::resources::Input::default(),
+                )
+                .expect("resume smoke playback");
+        }
+        if frame_index == 56 {
+            assert!(
+                (controller.status(&loaded).actions[&selected][&action_name].time - 1.8).abs()
+                    < 1.0e-4,
+                "live timeline must advance across fractional display times"
+            );
+            loaded = pollster::block_on(workflow::instantiate_document(
+                &session.document,
+                &session.asset_base,
+            ))
+            .expect("restore authored smoke scene");
+            state.inspector = InspectorTab::Keyframes;
+        }
+        if frame_index == 60 {
+            let (imported_session, preview, checks) =
+                start_imported_playback(&session, &base, &mut controller, &mut viewport);
+            session = imported_session;
+            loaded = preview;
+            imported_playback = Some(checks);
+            // Clear prior panel selections while retaining the same egui
+            // context, renderer, viewport and GPU resource lifecycle.
+            state = UiState::default();
+            state.dock = DockTab::Animation;
+            state.inspector = InspectorTab::Object;
+        }
+        if frame_index == 108 {
+            let (long_name_session, preview, checks) =
+                start_long_name_playback(session, &mut controller, &mut viewport);
+            session = long_name_session;
+            loaded = preview;
+            imported_playback = Some(checks);
+            state = UiState::default();
+            state.dock = DockTab::Animation;
+            state.inspector = InspectorTab::Keyframes;
+        }
+        if frame_index == 112 {
+            loaded = pollster::block_on(workflow::instantiate_document(
+                &session.document,
+                &session.asset_base,
+            ))
+            .expect("restore authored scene for Project panels");
+            state = UiState::default();
+            state.dock = DockTab::Project;
+            state.project = project_smoke_state(&session, &base);
+        }
+        if frame_index == 116 {
+            state.project.view = ProjectView::Dependencies;
+        }
+        if frame_index == 120 {
+            prepare_recovery_smoke(&mut state.project, &base);
+        }
+        let preview = playing.then(|| controller.status(&loaded));
         engine.update(1.0 / 60.0);
         loaded.assets.process_loading_events();
         loaded.scene.update_matrix_world();
@@ -78,10 +245,11 @@ pub fn run() -> myth::Result<()> {
                         path: session.path.as_deref(),
                         dirty: session.is_dirty(),
                         busy: false,
-                        playing: false,
+                        playing,
                         can_undo: session.can_undo(),
                         can_redo: session.can_redo(),
                         error: None,
+                        preview: preview.as_ref(),
                     },
                 );
                 if first_pass.is_none() {
@@ -95,14 +263,52 @@ pub fn run() -> myth::Result<()> {
             ui_output.actions.is_empty(),
             "idle UI must not edit the document"
         );
-        final_viewport = ui_output.viewport;
+        assert!(
+            state.pending_panels().is_empty(),
+            "idle panels must not create unapplied drafts: {state:?}"
+        );
+        if (8..56).contains(&frame_index) || (60..112).contains(&frame_index) {
+            assert!(
+                !controller.status(&loaded).paused,
+                "idle timeline must not pause playback"
+            );
+            controller.advance(&mut loaded, &myth::resources::Input::default(), 1.0 / 60.0);
+        }
+        if frame_index == 107 {
+            imported_playback
+                .as_ref()
+                .expect("imported playback phase")
+                .verify(&session, &loaded, &controller, 48);
+        }
+        if frame_index == 111 {
+            imported_playback
+                .as_ref()
+                .expect("long-name imported playback phase")
+                .verify(&session, &loaded, &controller, 4);
+        }
+        let final_viewport = ui_output.viewport;
         assert!(
             final_viewport.width() >= 500.0 && final_viewport.height() >= 400.0,
             "editor panels left no usable viewport: {final_viewport:?}"
         );
+        if frame_index == 59 {
+            keyframe_viewport_width = Some(final_viewport.width());
+        }
+        if frame_index == 111 {
+            let baseline = keyframe_viewport_width.expect("short-name keyframe layout");
+            assert!(
+                final_viewport.width() >= baseline - 1.0,
+                "long clip/action/target names expanded panels: {} vs {baseline}",
+                final_viewport.width()
+            );
+        }
         viewport.update(
             &mut loaded,
-            session.selected.as_deref(),
+            if playing {
+                None
+            } else {
+                session.selected.as_deref()
+            },
             &session.document,
             &context,
             final_viewport,
@@ -152,8 +358,299 @@ pub fn run() -> myth::Result<()> {
         for id in &output.textures_delta.free {
             ui_renderer.free_texture(id);
         }
+        if [3, 7, 55, 59, 107, 111, 115, 119, 123].contains(&frame_index) {
+            let name = match frame_index {
+                3 => "editor-smoke.png",
+                7 => "editor-animation.png",
+                55 => "editor-playback.png",
+                59 => "editor-keyframes.png",
+                107 => "editor-imported-playback.png",
+                111 => "editor-long-names.png",
+                115 => "editor-project-assets.png",
+                119 => "editor-project-dependencies.png",
+                _ => "editor-recovery.png",
+            };
+            save_frame(&mut engine, &base, final_viewport, name)?;
+        }
     }
+    Ok(())
+}
 
+fn project_smoke_state(session: &EditorSession, base: &Path) -> ProjectUiState {
+    let root = base.join("examples/assets");
+    let index = project_assets::scan_project(&root, ScanLimits::default())
+        .expect("scan real example project assets");
+    assert!(
+        index
+            .assets
+            .iter()
+            .any(|asset| asset.relative_path == Path::new("Michelle.glb")),
+        "the project listing must contain the real imported GLB"
+    );
+    // Exercise the actual dependency checker without inserting an unresolved
+    // resource into the document used by either the author or the renderer.
+    let mut diagnostics = session.document.clone();
+    let missing_uri = format!(
+        "target/editor-smoke-project/missing-character-color-{}.png",
+        uuid::Uuid::new_v4()
+    );
+    diagnostics.assets.insert(
+        "smoke/missing-texture".into(),
+        AssetDocument::Texture(TextureDocument::Image {
+            uri: missing_uri.clone(),
+            color_space: TextureColorSpace::Srgb,
+            mipmaps: true,
+        }),
+    );
+    let dependencies = project_assets::scene_dependencies(&diagnostics, &session.asset_base);
+    assert!(dependencies.iter().any(|dependency| {
+        dependency.uri == missing_uri && dependency.status == DependencyStatus::Missing
+    }));
+    assert!(
+        dependencies
+            .iter()
+            .any(|dependency| dependency.status == DependencyStatus::Available)
+    );
+    assert!(
+        !session
+            .document
+            .assets
+            .contains_key("smoke/missing-texture")
+    );
+    let mut state = ProjectUiState::default();
+    state.root = root;
+    state.index = Some(Arc::new(index));
+    state.dependencies = Arc::new(dependencies);
+    state
+}
+
+fn prepare_recovery_smoke(state: &mut ProjectUiState, base: &Path) {
+    // This is the smoke fixture's own project. Never create recovery storage in
+    // the repository root or under the real example assets folder.
+    let root = base.join("target/editor-smoke-project");
+    std::fs::create_dir_all(&root).expect("create smoke-only recovery project");
+    let authoring = EditorSession::new(base.into()).expect("initial authored recovery scene");
+    let snapshot = pollster::block_on(recovery::create(&root, &authoring))
+        .expect("write real initial authoring recovery snapshot");
+    let snapshots = recovery::list(&root).expect("list completed recovery snapshots");
+    assert!(snapshot.scene_path().is_file());
+    assert!(
+        snapshots
+            .iter()
+            .any(|listed| listed.manifest.snapshot_id == snapshot.manifest.snapshot_id)
+    );
+    state.root = root;
+    state.recoveries = Arc::new(snapshots);
+    state.view = ProjectView::Recovery;
+}
+
+struct ImportedPlayback {
+    player: NodeId,
+    action: String,
+    document: SceneDocument,
+    initial_bones: BTreeMap<NodeId, TransformDocument>,
+    initial_cursor: f32,
+    duration: f32,
+}
+
+impl ImportedPlayback {
+    fn verify(
+        &self,
+        session: &EditorSession,
+        loaded: &LoadedScene,
+        controller: &PreviewController,
+        frames: u32,
+    ) {
+        let status = controller.status(loaded);
+        let action = &status.actions[&self.player][&self.action];
+        let expected = (self.initial_cursor + frames as f32 / 60.0).rem_euclid(self.duration);
+        assert!(!status.paused && action.enabled && !action.paused);
+        assert!(
+            (action.time - expected).abs() < 1.0e-4,
+            "imported action must advance for {frames} real UI/render frames: {} != {expected}",
+            action.time
+        );
+        assert!(
+            self.initial_bones.iter().any(|(id, before)| {
+                let handle = loaded.node(id).expect("imported bone binding");
+                let after = TransformDocument::from_runtime(
+                    &loaded.scene.node(handle).expect("imported bone").transform,
+                )
+                .expect("finite animated bone transform");
+                after != *before
+            }),
+            "selected action must change the imported skeleton pose"
+        );
+        assert_eq!(
+            session.document, self.document,
+            "preview must not change authoring"
+        );
+        assert_eq!(loaded.bindings.animation, self.document.animation);
+        assert!(
+            session.document.animation.players[&self.player]
+                .actions
+                .values()
+                .all(|action| !action.enabled),
+            "imported startup policy must remain disabled after selected-action preview"
+        );
+        eprintln!(
+            "Imported preview passed: {frames} frames, {:.3} s, animated skeleton, authored actions disabled. Action: {}",
+            action.time, self.action
+        );
+    }
+}
+
+fn start_imported_playback(
+    session: &EditorSession,
+    base: &Path,
+    controller: &mut PreviewController,
+    viewport: &mut Viewport,
+) -> (EditorSession, LoadedScene, ImportedPlayback) {
+    let (session, authored) = pollster::block_on(workflow::import(
+        session.clone(),
+        base.join("examples/assets/Michelle.glb"),
+    ))
+    .expect("import real Michelle GLB through the editor workflow");
+    drop(authored);
+    preview_imported_session(session, controller, viewport, "SambaDance")
+}
+
+/// Long names are authored only in this smoke fixture. The display code must
+/// keep both colliding captions selectable by their original action keys.
+fn start_long_name_playback(
+    mut session: EditorSession,
+    controller: &mut PreviewController,
+    viewport: &mut Viewport,
+) -> (EditorSession, LoadedScene, ImportedPlayback) {
+    let player = session.selected.as_ref().expect("imported root selection");
+    let mut document = session.document.clone();
+    let actions = &mut document
+        .animation
+        .players
+        .get_mut(player)
+        .expect("imported player")
+        .actions;
+    let original = actions
+        .remove("SambaDance")
+        .expect("original imported action");
+    let first = "Michelle_exported_animation_stack_with_a_very_long_name_FIRST_character_animation_layer_SambaDance";
+    let second = "Michelle_exported_animation_stack_with_a_very_long_name_SECOND_character_animation_layer_SambaDance";
+    assert_eq!(
+        crate::display_name::short_name(first),
+        crate::display_name::short_name(second)
+    );
+    actions.insert(first.into(), original.clone());
+    actions.insert(second.into(), original.clone());
+    document
+        .animation
+        .clips
+        .get_mut(&original.clip)
+        .expect("imported clip")
+        .name =
+        "Michelle_Imported_Animation_Clip_From_The_Character_Rig_Animation_Library_SambaDance"
+            .into();
+    for node in &mut document.nodes {
+        if node.id == *player || original.targets.contains(&node.id) {
+            node.name = Some(format!(
+                "Michelle_Character_Rig_Imported_Animation_Target_With_A_Long_Name_{}",
+                node.name.as_deref().unwrap_or(&node.id)
+            ));
+        }
+    }
+    session
+        .apply_document("Create long-name smoke fixture", document)
+        .expect("valid long-name fixture");
+    preview_imported_session(session, controller, viewport, first)
+}
+
+fn preview_imported_session(
+    session: EditorSession,
+    controller: &mut PreviewController,
+    viewport: &mut Viewport,
+    action_name: &str,
+) -> (EditorSession, LoadedScene, ImportedPlayback) {
+    let player = session.selected.clone().expect("import selected its root");
+    let authored_player = &session.document.animation.players[&player];
+    assert!(authored_player.actions.contains_key(action_name));
+    assert!(
+        authored_player
+            .actions
+            .values()
+            .all(|action| !action.enabled)
+    );
+    let mut loaded = pollster::block_on(workflow::instantiate_preview(
+        &session.document,
+        &session.asset_base,
+    ))
+    .expect("instantiate imported scene preview");
+    controller.reset();
+    assert!(
+        !controller.status(&loaded).actions[&player][action_name].enabled,
+        "scene preview alone must retain the imported action's disabled startup policy"
+    );
+    let prefix = format!("{player}/");
+    let initial_bones = session
+        .document
+        .animation
+        .skeletons
+        .values()
+        .flat_map(|skeleton| &skeleton.bones)
+        .filter(|id| id.starts_with(&prefix))
+        .map(|id| {
+            let handle = loaded.node(id).expect("imported skeleton bone binding");
+            (
+                id.clone(),
+                TransformDocument::from_runtime(
+                    &loaded
+                        .scene
+                        .node(handle)
+                        .expect("imported skeleton bone")
+                        .transform,
+                )
+                .expect("finite imported bone transform"),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert!(
+        !initial_bones.is_empty(),
+        "Michelle fixture must contain a skeleton"
+    );
+    let initial_status = controller.status(&loaded);
+    let initial = &initial_status.actions[&player][action_name];
+    let checks = ImportedPlayback {
+        player: player.clone(),
+        action: action_name.into(),
+        document: session.document.clone(),
+        initial_bones,
+        initial_cursor: initial.time,
+        duration: initial.duration,
+    };
+    controller
+        .apply(
+            PreviewCommand::PlayAction {
+                player: player.clone(),
+                action: action_name.into(),
+            },
+            &mut loaded,
+            &myth::resources::Input::default(),
+        )
+        .expect("Play selected must activate the disabled imported action");
+    loaded.scene.prepare_render();
+    let root = loaded.node(&player).expect("imported root binding");
+    let bounds = loaded
+        .scene
+        .subtree_world_bounds(root, &loaded.assets)
+        .expect("imported character bounds");
+    viewport.frame_bounds(&bounds);
+    (session, loaded, checks)
+}
+
+fn save_frame(
+    engine: &mut Engine,
+    base: &Path,
+    final_viewport: egui::Rect,
+    filename: &str,
+) -> myth::Result<()> {
     let pixels = engine.readback_pixels()?;
     assert_eq!(pixels.len(), (WIDTH * HEIGHT * 4) as usize);
     let colors: BTreeSet<[u8; 3]> = pixels
@@ -180,7 +677,7 @@ pub fn run() -> myth::Result<()> {
     );
     let directory = base.join("target");
     std::fs::create_dir_all(&directory).expect("create editor screenshot directory");
-    let path = directory.join("editor-smoke.png");
+    let path = directory.join(filename);
     image::save_buffer(&path, &pixels, WIDTH, HEIGHT, image::ColorType::Rgba8)
         .expect("save editor screenshot");
     println!(

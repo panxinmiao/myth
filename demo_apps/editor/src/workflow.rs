@@ -85,6 +85,68 @@ pub async fn import(
     Ok((session, loaded))
 }
 
+pub async fn import_texture(
+    mut session: EditorSession,
+    path: PathBuf,
+    hdr: bool,
+    environment: bool,
+) -> Result<(EditorSession, LoadedScene)> {
+    use myth::scene_io::{
+        AssetDocument, BackgroundDocument, BackgroundMappingDocument, TextureColorSpace,
+        TextureDocument,
+    };
+    let path = std::path::absolute(path)?;
+    let id = format!("texture-{}", uuid::Uuid::new_v4());
+    let mut document = session.document.clone();
+    let uri = path.to_string_lossy().replace('\\', "/");
+    let texture = if hdr {
+        TextureDocument::Hdr { uri }
+    } else {
+        TextureDocument::Image {
+            uri,
+            color_space: TextureColorSpace::Srgb,
+            mipmaps: true,
+        }
+    };
+    document
+        .assets
+        .insert(id.clone(), AssetDocument::Texture(texture));
+    if environment {
+        document.settings.environment.texture = Some(id.clone());
+        document.settings.background = BackgroundDocument::Texture {
+            texture: id,
+            rotation: 0.0,
+            intensity: 1.0,
+            mapping: BackgroundMappingDocument::Equirectangular,
+        };
+        document.settings.background_uniforms.rotation = 0.0;
+        document.settings.background_uniforms.intensity = 1.0;
+    }
+    document.rebase_assets(&session.asset_base, &session.asset_base)?;
+    let loaded = instantiate_document(&document, &session.asset_base).await?;
+    session.apply_document("Import texture", document)?;
+    Ok((session, loaded))
+}
+
+/// Replace one source URI everywhere it is referenced, retaining authored
+/// overrides and bindings. Loading must succeed before the undoable candidate
+/// session is returned to the frontend.
+pub async fn relink(
+    mut session: EditorSession,
+    uri: &str,
+    replacement: &Path,
+) -> Result<(EditorSession, LoadedScene)> {
+    let document = crate::project_assets::relink_document(
+        &session.document,
+        uri,
+        replacement,
+        &session.asset_base,
+    )?;
+    let loaded = instantiate_document(&document, &session.asset_base).await?;
+    session.apply_document("Replace resource path", document)?;
+    Ok((session, loaded))
+}
+
 /// Save an isolated authoring instance, never the running preview. Reusing the
 /// scene IO writer preserves its native sidecar and external-resource policy.
 /// The first editor milestone reloads resources here; a future asset cache can

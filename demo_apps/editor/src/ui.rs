@@ -12,6 +12,13 @@ use myth_scene_io::{
     TextureDocument,
 };
 
+use crate::animation_editor::{self, AnimationCommand, AnimationUiState};
+use crate::animation_preview::{PreviewCommand, PreviewStatus};
+use crate::display_name;
+use crate::keyframe_editor::{self, KeyframeCommand, KeyframeUiState};
+use crate::logic_editor::{self, LogicCommand, LogicUiState};
+use crate::material_editor::{self, MaterialCommand, MaterialUiState};
+use crate::project_panel::{self, ProjectCommand, ProjectUiState, ProjectView};
 use crate::session::AddKind;
 
 const ACCENT: Color32 = Color32::from_rgb(113, 189, 175);
@@ -32,12 +39,95 @@ pub enum TransformSpace {
     World,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockTab {
+    #[default]
+    Assets,
+    Project,
+    Animation,
+    Log,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    #[default]
+    Object,
+    Material,
+    Logic,
+    Keyframes,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
     pub mode: TransformMode,
     pub space: TransformSpace,
     hierarchy_search: String,
     asset_search: String,
+    pub dock: DockTab,
+    pub inspector: InspectorTab,
+    pub selected_asset: Option<String>,
+    pub project: ProjectUiState,
+    asset_list: bool,
+    animation: AnimationUiState,
+    material: MaterialUiState,
+    logic: LogicUiState,
+    keyframes: KeyframeUiState,
+    events: Vec<String>,
+    last_error: Option<String>,
+}
+
+impl UiState {
+    #[must_use]
+    pub fn pending_panels(&self) -> Vec<&'static str> {
+        let mut panels = Vec::new();
+        if self.material.has_pending_changes() {
+            panels.push("Material / Texture");
+        }
+        if self.animation.has_pending_changes() {
+            panels.push("Animation");
+        }
+        if self.logic.has_pending_changes() {
+            panels.push("SceneLogic");
+        }
+        if self.keyframes.has_pending_changes() {
+            panels.push("Keyframes");
+        }
+        panels
+    }
+    pub fn record_event(&mut self, message: impl Into<String>) {
+        if self.events.len() == 128 {
+            self.events.remove(0);
+        }
+        self.events.push(message.into());
+    }
+
+    pub fn observe_error(&mut self, error: Option<&str>) {
+        if self.last_error.as_deref() != error {
+            self.last_error = error.map(str::to_owned);
+            if let Some(error) = error {
+                self.record_event(format!("Error: {error}"));
+            }
+        }
+    }
+
+    pub fn inspect_node(&mut self) {
+        self.selected_asset = None;
+        self.inspector = InspectorTab::Object;
+    }
+
+    pub fn reconcile(&mut self, document: &SceneDocument) {
+        self.material.reconcile(document);
+        self.animation.reconcile(document);
+        self.logic.reconcile(document);
+        self.keyframes.reconcile(document);
+        if self
+            .selected_asset
+            .as_ref()
+            .is_some_and(|id| !document.assets.contains_key(id))
+        {
+            self.selected_asset = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -53,18 +143,30 @@ pub struct UiInput<'a> {
     pub can_undo: bool,
     pub can_redo: bool,
     pub error: Option<&'a str>,
+    pub preview: Option<&'a PreviewStatus>,
 }
 
 #[derive(Debug)]
 pub enum UiAction {
+    Project(ProjectCommand),
     New,
     Open,
     Save,
     SaveAs,
     ImportGltf,
+    ImportTexture {
+        hdr: bool,
+        environment: bool,
+    },
+    Preview(PreviewCommand),
     Add(AddKind),
     Select(Option<NodeId>),
     ReplaceDocument {
+        label: String,
+        document: Box<SceneDocument>,
+    },
+    /// A deliberate panel Apply or structural command, never a drag gesture.
+    ApplyDocument {
         label: String,
         document: Box<SceneDocument>,
     },
@@ -112,12 +214,34 @@ pub fn configure_style(ctx: &egui::Context) {
 pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutput {
     let mut actions = Vec::new();
     let editable = !input.busy && !input.playing;
+    let quick_editable = editable && state.pending_panels().is_empty();
+    // A structural command may already have selected an item in the candidate
+    // document. Busy frames still display the old document; don't reconcile
+    // that pending selection or its drafts until the transaction completes.
+    let pending_panels = input.busy.then(|| {
+        (
+            state.animation.clone(),
+            state.material.clone(),
+            state.logic.clone(),
+            state.keyframes.clone(),
+        )
+    });
 
     egui::Panel::top("editor_menu").show_inside(root_ui, |ui| menu_bar(ui, &input, &mut actions));
     egui::Panel::top("editor_toolbar").show_inside(root_ui, |ui| {
         toolbar(ui, state, &input, &mut actions);
     });
     egui::Panel::bottom("editor_status").show_inside(root_ui, |ui| {
+        let pending = state.pending_panels();
+        if !pending.is_empty() {
+            ui.colored_label(
+                Color32::from_rgb(236, 191, 105),
+                format!(
+                    "Unapplied changes: {}. Apply or revert them in the panel.",
+                    pending.join(", ")
+                ),
+            );
+        }
         if let Some(error) = input.error {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(Color32::from_rgb(242, 157, 137), error);
@@ -128,11 +252,26 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             ui.separator();
         }
         ui.horizontal(|ui| {
+            if !state.project.recoveries.is_empty()
+                && ui
+                    .small_button(format!("Recovery ({})", state.project.recoveries.len()))
+                    .clicked()
+            {
+                state.dock = DockTab::Project;
+                state.project.view = ProjectView::Recovery;
+            }
             if input.busy {
                 ui.spinner();
                 ui.label("Working...");
             } else if input.playing {
-                ui.colored_label(ACCENT, "Preview running");
+                ui.colored_label(
+                    ACCENT,
+                    if input.preview.is_some_and(|preview| preview.paused) {
+                        "Preview paused"
+                    } else {
+                        "Preview running"
+                    },
+                );
             } else {
                 ui.colored_label(ACCENT, "Ready");
             }
@@ -142,21 +281,153 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             } else {
                 "No pending changes"
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(format!(
-                    "{} nodes  /  {} assets",
-                    input.document.nodes.len(),
-                    input.document.assets.len()
-                ));
-            });
+            // Recovery discovery can insert a button earlier in this row.
+            let counts_id = ui.make_persistent_id("editor_status_counts");
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id(counts_id)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    ui.weak(format!(
+                        "{} nodes  /  {} assets",
+                        input.document.nodes.len(),
+                        input.document.assets.len()
+                    ));
+                },
+            );
         });
     });
+    egui::Panel::right("editor_inspector")
+        .resizable(true)
+        .default_size(350.0)
+        .size_range(280.0..=510.0)
+        .show_inside(root_ui, |ui| {
+            panel_heading(ui, "INSPECTOR");
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut state.inspector, InspectorTab::Object, "Object");
+                ui.selectable_value(&mut state.inspector, InspectorTab::Material, "Material / Texture");
+                ui.selectable_value(&mut state.inspector, InspectorTab::Logic, "SceneLogic");
+                ui.selectable_value(&mut state.inspector, InspectorTab::Keyframes, "Keyframes");
+            });
+            ui.separator();
+            if input.playing {
+                ui.weak("Stop preview to edit the scene.");
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("inspector_scroll")
+                .show(ui, |ui| {
+                    ui.scope(|ui| {
+                        match state.inspector {
+                            InspectorTab::Object => { ui.add_enabled_ui(quick_editable, |ui| inspector(ui, &input, &mut actions)); },
+                            InspectorTab::Material => {
+                                if let Some((id, asset)) = state.selected_asset.as_ref().and_then(|id| input.document.assets.get(id).map(|asset| (id, asset)))
+                                    && !matches!(asset, AssetDocument::Material(_) | AssetDocument::Texture(_)) {
+                                    let (kind, source) = asset_description(asset);
+                                    ui.heading(kind);
+                                    ui.label(id);
+                                    ui.label(source);
+                                    ui.weak("This resource is retained by Scene IO. Dedicated authoring tools will be added in a later milestone.");
+                                    return;
+                                }
+                                let commands = material_editor::draw(ui, &mut state.material, input.document,
+                                    input.selection, state.selected_asset.as_deref(), editable);
+                                for command in commands {
+                                    match command {
+                                        MaterialCommand::ReplaceDocument {label,document} => actions.push(UiAction::ApplyDocument {label,document}),
+                                        MaterialCommand::SelectAsset(id) => state.selected_asset = Some(id),
+                                        MaterialCommand::ImportTexture {hdr} => actions.push(UiAction::ImportTexture {hdr,environment:false}),
+                                    }
+                                }
+                            }
+                            InspectorTab::Logic => {
+                                for command in logic_editor::draw(ui, &mut state.logic, input.document, input.selection, editable) {
+                                    actions.push(match command {
+                                        LogicCommand::ReplaceDocument {label,document} => UiAction::ApplyDocument {label,document},
+                                        LogicCommand::Select(id) => UiAction::Select(Some(id)),
+                                    });
+                                }
+                            }
+                            InspectorTab::Keyframes => {
+                                let keyframes_editable = editable && !state.animation.has_pending_changes();
+                                for command in keyframe_editor::draw(ui, &mut state.keyframes, input.document, input.selection, keyframes_editable) {
+                                    actions.push(match command {
+                                        KeyframeCommand::Apply {label,document} => UiAction::ApplyDocument {label,document},
+                                        KeyframeCommand::Select(id) => UiAction::Select(Some(id)),
+                                    });
+                                }
+                            }
+                        }
+                    });
+                });
+        });
+
     egui::Panel::bottom("editor_assets")
         .resizable(true)
-        .default_size(160.0)
-        .size_range(85.0..=400.0)
+        .default_size(260.0)
+        .size_range(120.0..=480.0)
         .show_inside(root_ui, |ui| {
-            assets_panel(ui, state, input.document);
+            // Retain the chosen dock height when a short asset list is shown;
+            // switching to Animation must leave room for its transport row.
+            ui.set_min_height(ui.available_height());
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut state.dock, DockTab::Assets, "Content Browser");
+                ui.selectable_value(&mut state.dock, DockTab::Project, "Project");
+                ui.selectable_value(&mut state.dock, DockTab::Animation, "Animation");
+                ui.selectable_value(&mut state.dock, DockTab::Log, "Log");
+            });
+            ui.separator();
+            match state.dock {
+                DockTab::Project => {
+                    ui.add_enabled_ui(!input.busy, |ui| {
+                        actions.extend(
+                            project_panel::draw(ui, &mut state.project, quick_editable)
+                                .into_iter()
+                                .map(UiAction::Project),
+                        );
+                    });
+                }
+                DockTab::Assets => assets_panel(ui, state, input.document),
+                DockTab::Animation => {
+                    let commands = animation_editor::draw(
+                        ui,
+                        &mut state.animation,
+                        input.document,
+                        input.selection,
+                        input.preview,
+                        editable && !state.keyframes.has_pending_changes(),
+                    );
+                    for command in commands {
+                        actions.push(match command {
+                            AnimationCommand::ReplaceDocument { label, document } => {
+                                UiAction::ApplyDocument { label, document }
+                            }
+                            AnimationCommand::Select(id) => UiAction::Select(Some(id)),
+                            AnimationCommand::EditMorph { label, document } => {
+                                UiAction::ReplaceDocument { label, document }
+                            }
+                            AnimationCommand::Preview(command) => UiAction::Preview(command),
+                        });
+                    }
+                }
+                DockTab::Log => {
+                    ui.horizontal(|ui| {
+                        ui.weak("Editor operations and errors");
+                        if ui.small_button("Clear").clicked() {
+                            state.events.clear();
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for event in &state.events {
+                                ui.monospace(event);
+                            }
+                            if state.events.is_empty() {
+                                ui.weak("No events recorded.");
+                            }
+                        });
+                }
+            }
         });
     egui::Panel::left("editor_hierarchy")
         .resizable(true)
@@ -165,24 +436,6 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         .show_inside(root_ui, |ui| {
             hierarchy_panel(ui, state, &input, &mut actions);
         });
-    egui::Panel::right("editor_inspector")
-        .resizable(true)
-        .default_size(330.0)
-        .size_range(280.0..=510.0)
-        .show_inside(root_ui, |ui| {
-            panel_heading(ui, "INSPECTOR");
-            if input.playing {
-                ui.weak("Stop preview to edit the scene.");
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("inspector_scroll")
-                .show(ui, |ui| {
-                    ui.add_enabled_ui(editable, |ui| {
-                        inspector(ui, &input, &mut actions);
-                    });
-                });
-        });
-
     let central = egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show_inside(root_ui, |ui| {
@@ -210,6 +463,12 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             response
         });
     let response = central.inner;
+    if let Some((animation, material, logic, keyframes)) = pending_panels {
+        state.animation = animation;
+        state.material = material;
+        state.logic = logic;
+        state.keyframes = keyframes;
+    }
     UiOutput {
         actions,
         viewport: response.rect,
@@ -252,6 +511,20 @@ fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
             ui.menu_button("File", |ui| {
                 menu_item(ui, "New scene", "Ctrl+N", UiAction::New, actions);
                 menu_item(ui, "Open scene...", "Ctrl+O", UiAction::Open, actions);
+                menu_item(
+                    ui,
+                    "Choose project folder...",
+                    "",
+                    UiAction::Project(ProjectCommand::ChooseRoot),
+                    actions,
+                );
+                menu_item(
+                    ui,
+                    "Recovery snapshots...",
+                    "",
+                    UiAction::Project(ProjectCommand::ShowRecovery),
+                    actions,
+                );
                 ui.separator();
                 menu_item(ui, "Save", "Ctrl+S", UiAction::Save, actions);
                 menu_item(ui, "Save as...", "Ctrl+Shift+S", UiAction::SaveAs, actions);
@@ -261,6 +534,26 @@ fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                     "Import glTF / GLB...",
                     "",
                     UiAction::ImportGltf,
+                    actions,
+                );
+                menu_item(
+                    ui,
+                    "Import texture...",
+                    "",
+                    UiAction::ImportTexture {
+                        hdr: false,
+                        environment: false,
+                    },
+                    actions,
+                );
+                menu_item(
+                    ui,
+                    "Import HDR environment...",
+                    "",
+                    UiAction::ImportTexture {
+                        hdr: true,
+                        environment: true,
+                    },
                     actions,
                 );
             });
@@ -312,11 +605,33 @@ fn toolbar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut 
         if ui
             .add_enabled(
                 !input.busy,
-                egui::Button::new(if input.playing { "Stop" } else { "Play" }),
+                egui::Button::new(if input.playing { "Stop" } else { "Play scene" }),
             )
+            .on_hover_text("Run the scene using its startup configuration. Use Animation > Play selected to audition an imported clip.")
             .clicked()
         {
             actions.push(UiAction::PlayStop);
+        }
+        if let Some(preview) = input.preview {
+            if ui
+                .add_enabled(
+                    !input.busy,
+                    egui::Button::new(if preview.paused { "Resume" } else { "Pause" }),
+                )
+                .clicked()
+            {
+                actions.push(UiAction::Preview(if preview.paused {
+                    PreviewCommand::Resume
+                } else {
+                    PreviewCommand::Pause
+                }));
+            }
+            if ui
+                .add_enabled(!input.busy && preview.paused, egui::Button::new("Step"))
+                .clicked()
+            {
+                actions.push(UiAction::Preview(PreviewCommand::Step));
+            }
         }
         ui.separator();
         ui.add_enabled_ui(!input.busy && !input.playing, |ui| {
@@ -336,6 +651,30 @@ fn toolbar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut 
             .clicked()
         {
             actions.push(UiAction::FrameSelected);
+        }
+        ui.separator();
+        if ui.selectable_label(state.dock == DockTab::Project, "Project").clicked() {
+            state.dock = DockTab::Project;
+            state.project.view = ProjectView::Files;
+        }
+        if ui
+            .selectable_label(state.dock == DockTab::Animation, "Animation")
+            .clicked()
+        {
+            state.dock = DockTab::Animation;
+        }
+        if ui
+            .selectable_label(state.inspector == InspectorTab::Keyframes, "Keyframes")
+            .clicked()
+        {
+            state.inspector = InspectorTab::Keyframes;
+            state.dock = DockTab::Animation;
+        }
+        if ui
+            .selectable_label(state.inspector == InspectorTab::Logic, "SceneLogic")
+            .clicked()
+        {
+            state.inspector = InspectorTab::Logic;
         }
     });
 }
@@ -434,12 +773,15 @@ fn node_row(ui: &mut Ui, node: &NodeDocument, input: &UiInput<'_>, actions: &mut
             .as_deref()
             .filter(|name| !name.is_empty())
             .unwrap_or("Unnamed");
+        let short = display_name::short_name(name);
         let text = if node.visible {
-            RichText::new(name)
+            RichText::new(&short)
         } else {
-            RichText::new(name).color(MUTED)
+            RichText::new(&short).color(MUTED)
         };
-        let response = ui.selectable_label(input.selection == Some(node.id.as_str()), text);
+        let response = ui.add(
+            egui::Button::selectable(input.selection == Some(node.id.as_str()), text).truncate(),
+        );
         if response.clicked() {
             actions.push(UiAction::Select(Some(node.id.clone())));
         }
@@ -447,7 +789,7 @@ fn node_row(ui: &mut Ui, node: &NodeDocument, input: &UiInput<'_>, actions: &mut
             actions.push(UiAction::Select(Some(node.id.clone())));
             actions.push(UiAction::FrameSelected);
         }
-        response.on_hover_text(format!("{}\n{}", node_kind(node), node.id));
+        response.on_hover_text(format!("{name}\n{}\n{}", node_kind(node), node.id));
     });
 }
 
@@ -783,12 +1125,72 @@ fn scene_inspector(ui: &mut Ui, source: &SceneDocument, actions: &mut Vec<UiActi
                 changed = true;
             }
             changed |= color3_editor(ui, "Ambient", &mut settings.environment.ambient);
-            if let Some(texture) = &settings.environment.texture {
-                ui.label("Environment texture");
-                ui.add(egui::Label::new(RichText::new(texture).small().color(MUTED)).truncate())
-                    .on_hover_text(texture);
+            let before = settings.environment.texture.clone();
+            texture_choice(
+                ui,
+                "Environment map",
+                &mut settings.environment.texture,
+                source,
+                true,
+            );
+            changed |= before != settings.environment.texture;
+        });
+    let old_mode = match &settings.background {
+        BackgroundDocument::Color { .. } => 0,
+        BackgroundDocument::Gradient { .. } => 1,
+        BackgroundDocument::Procedural { .. } => 2,
+        BackgroundDocument::Texture { .. } => 3,
+    };
+    let mut mode = old_mode;
+    egui::ComboBox::from_id_salt("background_mode")
+        .selected_text(["Solid color", "Gradient", "Procedural sky", "Texture"][mode])
+        .show_ui(ui, |ui| {
+            for (index, name) in ["Solid color", "Gradient", "Procedural sky", "Texture"]
+                .into_iter()
+                .enumerate()
+            {
+                ui.add_enabled_ui(
+                    index != 3
+                        || source
+                            .assets
+                            .values()
+                            .any(|asset| matches!(asset, AssetDocument::Texture(_))),
+                    |ui| {
+                        ui.selectable_value(&mut mode, index, name);
+                    },
+                );
             }
         });
+    if mode != old_mode {
+        settings.background_uniforms.intensity = 1.0;
+        settings.background_uniforms.rotation = 0.0;
+        settings.background = match mode {
+            0 => BackgroundDocument::Color {
+                color: [0.04, 0.05, 0.07, 1.0],
+            },
+            1 => {
+                let top = [0.065, 0.085, 0.13, 1.0];
+                let bottom = [0.025, 0.03, 0.045, 1.0];
+                settings.background_uniforms.color_top = top;
+                settings.background_uniforms.color_bottom = bottom;
+                BackgroundDocument::Gradient { top, bottom }
+            }
+            2 => procedural_background(),
+            _ => BackgroundDocument::Texture {
+                texture: source
+                    .assets
+                    .iter()
+                    .find(|(_, asset)| matches!(asset, AssetDocument::Texture(_)))
+                    .expect("texture mode is enabled only with a texture")
+                    .0
+                    .clone(),
+                rotation: 0.0,
+                intensity: 1.0,
+                mapping: myth_scene_io::BackgroundMappingDocument::Equirectangular,
+            },
+        };
+        changed = true;
+    }
     let mut background_edits = Vec::new();
     egui::CollapsingHeader::new("Background")
         .default_open(true)
@@ -807,6 +1209,14 @@ fn scene_inspector(ui: &mut Ui, source: &SceneDocument, actions: &mut Vec<UiActi
                 }
             }
             BackgroundDocument::Texture { texture, .. } => {
+                let mut selected = Some(texture.clone());
+                texture_choice(ui, "Background image", &mut selected, source, false);
+                if let Some(selected) = selected
+                    && *texture != selected
+                {
+                    *texture = selected;
+                    changed = true;
+                }
                 ui.add(
                     egui::Label::new(RichText::new(texture.as_str()).small().color(MUTED))
                         .truncate(),
@@ -850,6 +1260,42 @@ fn scene_inspector(ui: &mut Ui, source: &SceneDocument, actions: &mut Vec<UiActi
             document: Box::new(document),
         });
     }
+}
+
+fn texture_choice(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut Option<String>,
+    document: &SceneDocument,
+    optional: bool,
+) {
+    let selected = value.as_deref().unwrap_or(label).to_owned();
+    display_name::combo_box(ui, label, &selected, |ui| {
+        if optional {
+            ui.selectable_value(value, None, "None");
+        }
+        for (id, asset) in &document.assets {
+            if matches!(asset, AssetDocument::Texture(_)) {
+                display_name::selectable_value(ui, value, Some(id.clone()), id, id);
+            }
+        }
+    });
+}
+
+fn procedural_background() -> BackgroundDocument {
+    let mut scene = myth::scene::Scene::new();
+    scene
+        .background
+        .set_mode(myth::scene::background::BackgroundMode::Procedural(
+            myth::scene::background::ProceduralSkyParams::default(),
+        ));
+    SceneSettingsDocument::capture(&scene, |_| {
+        Err(myth_scene_io::SceneIoError::Invalid(
+            "builtin sky has no texture references".into(),
+        ))
+    })
+    .expect("builtin procedural sky is valid")
+    .background
 }
 
 enum BackgroundEdit {
@@ -930,6 +1376,7 @@ fn number_editor(
             egui::DragValue::new(value)
                 .speed(speed)
                 .range(range)
+                .clamp_existing_to_range(false)
                 .max_decimals(3),
         )
         .changed()
@@ -940,7 +1387,12 @@ fn number_editor(
 fn color3_editor(ui: &mut Ui, label: &str, color: &mut [f32; 3]) -> bool {
     ui.horizontal(|ui| {
         ui.label(label);
-        ui.color_edit_button_rgb(color).changed()
+        let mut value = *color;
+        let changed = ui.color_edit_button_rgb(&mut value).changed();
+        if changed {
+            *color = value;
+        }
+        changed
     })
     .inner
 }
@@ -948,7 +1400,12 @@ fn color3_editor(ui: &mut Ui, label: &str, color: &mut [f32; 3]) -> bool {
 fn color4_editor(ui: &mut Ui, label: &str, color: &mut [f32; 4]) -> bool {
     ui.horizontal(|ui| {
         ui.label(label);
-        ui.color_edit_button_rgba_unmultiplied(color).changed()
+        let mut value = *color;
+        let changed = ui.color_edit_button_rgba_unmultiplied(&mut value).changed();
+        if changed {
+            *color = value;
+        }
+        changed
     })
     .inner
 }
@@ -968,9 +1425,82 @@ fn assets_panel(ui: &mut Ui, state: &mut UiState, document: &SceneDocument) {
                 .desired_width(230.0),
         );
         ui.weak(format!("{} resources", document.assets.len()));
+        ui.selectable_value(&mut state.asset_list, false, "Tiles");
+        ui.selectable_value(&mut state.asset_list, true, "List");
     });
     ui.separator();
     let query = state.asset_search.trim().to_lowercase();
+    if !state.asset_list {
+        egui::ScrollArea::vertical()
+            .id_salt("asset_tiles")
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (id, asset) in &document.assets {
+                        let (kind, source) = asset_description(asset);
+                        if !query.is_empty()
+                            && !id.to_lowercase().contains(&query)
+                            && !source.to_lowercase().contains(&query)
+                            && !kind.to_lowercase().contains(&query)
+                        {
+                            continue;
+                        }
+                        let selected = state.selected_asset.as_ref() == Some(id);
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(136.0, 110.0), egui::Sense::click());
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(
+                            rect,
+                            4.0,
+                            if selected {
+                                Color32::from_rgb(40, 77, 73)
+                            } else if response.hovered() {
+                                Color32::from_rgb(47, 55, 61)
+                            } else {
+                                Color32::from_rgb(35, 39, 44)
+                            },
+                        );
+                        let icon = rect.center_top() + egui::vec2(0.0, 30.0);
+                        if let Some(color) = material_swatch(asset) {
+                            painter.circle_filled(icon, 18.0, color);
+                            painter.circle_stroke(icon, 18.0, egui::Stroke::new(1.0_f32, ACCENT));
+                        } else {
+                            painter.text(
+                                icon,
+                                egui::Align2::CENTER_CENTER,
+                                kind,
+                                egui::FontId::proportional(13.0),
+                                ACCENT,
+                            );
+                        }
+                        let galley = egui::WidgetText::from(display_name::short_name(id))
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Truncate),
+                                120.0,
+                                egui::TextStyle::Body,
+                            );
+                        painter.galley(
+                            rect.min + egui::vec2(8.0, 62.0),
+                            galley,
+                            ui.visuals().text_color(),
+                        );
+                        painter.text(
+                            rect.min + egui::vec2(8.0, 84.0),
+                            egui::Align2::LEFT_TOP,
+                            kind,
+                            egui::FontId::proportional(11.0),
+                            MUTED,
+                        );
+                        if response.clicked() {
+                            state.selected_asset = Some(id.clone());
+                            state.inspector = InspectorTab::Material;
+                        }
+                        response.on_hover_text(format!("{id}\n{source}"));
+                    }
+                });
+            });
+        return;
+    }
     let content_width = ui.available_width();
     let asset_width = (content_width * 0.3).max(180.0);
     let type_width = 100.0;
@@ -1005,15 +1535,31 @@ fn assets_panel(ui: &mut Ui, state: &mut UiState, document: &SceneDocument) {
                         {
                             continue;
                         }
-                        ui.add_sized([asset_width, 20.0], egui::Label::new(id).truncate())
-                            .on_hover_text(id);
+                        if ui
+                            .add_sized(
+                                [asset_width, 20.0],
+                                egui::Button::selectable(
+                                    state.selected_asset.as_ref() == Some(id),
+                                    display_name::short_name(id),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(id)
+                            .clicked()
+                        {
+                            state.selected_asset = Some(id.clone());
+                            state.inspector = InspectorTab::Material;
+                        }
                         ui.add_sized(
                             [type_width, 20.0],
                             egui::Label::new(RichText::new(kind).color(ACCENT)).truncate(),
                         );
                         ui.add_sized(
                             [source_width, 20.0],
-                            egui::Label::new(RichText::new(&source).color(MUTED)).truncate(),
+                            egui::Label::new(
+                                RichText::new(display_name::compact_name(&source, 48)).color(MUTED),
+                            )
+                            .truncate(),
                         )
                         .on_hover_text(&source);
                         ui.end_row();
@@ -1023,6 +1569,26 @@ fn assets_panel(ui: &mut Ui, state: &mut UiState, document: &SceneDocument) {
                 ui.weak("No assets in this scene yet.");
             }
         });
+}
+
+fn material_swatch(asset: &AssetDocument) -> Option<Color32> {
+    let AssetDocument::Material(material) = asset else {
+        return None;
+    };
+    let material = match material {
+        MaterialDocument::Gltf {
+            overrides: Some(material),
+            ..
+        } => material,
+        material => material,
+    };
+    let color = match material {
+        MaterialDocument::Physical(material) => material.data.parameters.color,
+        MaterialDocument::Phong(material) => material.parameters.color,
+        MaterialDocument::Unlit(material) => material.parameters.color,
+        _ => return None,
+    };
+    Some(egui::Rgba::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]).into())
 }
 
 fn asset_description(asset: &AssetDocument) -> (&'static str, String) {
@@ -1207,6 +1773,7 @@ mod tests {
                             can_undo: false,
                             can_redo: false,
                             error: None,
+                            preview: None,
                         },
                     );
                     assert!(
@@ -1216,5 +1783,106 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn busy_old_document_does_not_reset_candidate_panel_selection_or_drafts() {
+        use myth_scene_io::{
+            AnimationPlayerDocument, BehaviorDocument, DayNightCycleParams, DayNightCycleState,
+            behavior_json_value,
+        };
+
+        fn frame(
+            context: &egui::Context,
+            state: &mut UiState,
+            document: &SceneDocument,
+            busy: bool,
+        ) {
+            let _ = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |root| {
+                    let output = draw(
+                        root,
+                        state,
+                        UiInput {
+                            document,
+                            selection: Some("player_b"),
+                            path: None,
+                            dirty: true,
+                            busy,
+                            playing: false,
+                            can_undo: false,
+                            can_redo: false,
+                            error: None,
+                            preview: None,
+                        },
+                    );
+                    assert!(output.actions.is_empty());
+                },
+            );
+        }
+
+        fn panel_state(state: &UiState) -> (String, String, String) {
+            (
+                format!("{:?}", state.animation),
+                format!("{:?}", state.material),
+                format!("{:?}", state.logic),
+            )
+        }
+
+        let mut original = SceneDocument::new();
+        for id in ["player_a", "player_b"] {
+            original.nodes.push(NodeDocument::new(id));
+            original.roots.push(id.into());
+        }
+        original
+            .animation
+            .players
+            .insert("player_a".into(), AnimationPlayerDocument::default());
+        let mut candidate = original.clone();
+        candidate
+            .animation
+            .players
+            .insert("player_b".into(), AnimationPlayerDocument::default());
+        candidate.behaviors.push(BehaviorDocument {
+            type_id: "myth.day-night-cycle".into(),
+            version: 1,
+            params: behavior_json_value(&DayNightCycleParams::default()).unwrap(),
+            state: Some(behavior_json_value(&DayNightCycleState::default()).unwrap()),
+            node_refs: BTreeMap::new(),
+            asset_refs: BTreeMap::new(),
+        });
+        original.validate().unwrap();
+        candidate.validate().unwrap();
+
+        let context = egui::Context::default();
+        let mut state = UiState {
+            dock: DockTab::Animation,
+            inspector: InspectorTab::Logic,
+            ..Default::default()
+        };
+        // A structural command has already selected the candidate's new player
+        // and behavior, but its runtime has not replaced the open document yet.
+        frame(&context, &mut state, &candidate, false);
+        let selected_candidate = panel_state(&state);
+        assert!(selected_candidate.0.contains("player: Some(\"player_b\")"));
+        assert!(selected_candidate.2.contains("selected: Some(0)"));
+        assert!(selected_candidate.2.contains("draft: Some("));
+
+        for _ in 0..3 {
+            frame(&context, &mut state, &original, true);
+            assert_eq!(panel_state(&state), selected_candidate);
+        }
+
+        state.reconcile(&candidate);
+        frame(&context, &mut state, &candidate, false);
+        assert_eq!(panel_state(&state), selected_candidate);
+        assert!(state.pending_panels().is_empty());
     }
 }
