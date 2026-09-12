@@ -58,6 +58,18 @@ pub struct Skeleton {
 }
 
 impl Skeleton {
+    /// Authored inverse-bind matrices in the same order as [`Self::bones`].
+    #[must_use]
+    pub fn inverse_bind_matrices(&self) -> &[Affine3A] {
+        &self.inverse_bind_matrices
+    }
+
+    /// Index of the authored root in the ordered joint list.
+    #[must_use]
+    pub fn root_bone_index(&self) -> usize {
+        self.root_bone_index
+    }
+
     #[must_use]
     pub fn new(
         name: &str,

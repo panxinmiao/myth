@@ -844,7 +844,7 @@ impl GltfLoader {
 
         self.load_textures_async(gltf, &logical_buffers).await?;
         self.load_materials(gltf)?;
-        let prefab = self.build_prefab(gltf, &logical_buffers);
+        let prefab = self.build_prefab(gltf, &logical_buffers)?;
         Ok(GltfLoadProduct {
             prefab: Arc::new(prefab),
         })
@@ -1423,7 +1423,7 @@ impl GltfLoader {
         Ok(())
     }
 
-    fn build_prefab(&mut self, gltf: &gltf::Gltf, buffers: &[Vec<u8>]) -> Prefab {
+    fn build_prefab(&mut self, gltf: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<Prefab> {
         for node in gltf.nodes() {
             let prefab_node = Self::create_prefab_node(&node);
             self.prefab_nodes.push(prefab_node);
@@ -1454,14 +1454,16 @@ impl GltfLoader {
         // Build node_index 鈫?relative-path map for animation track metadata.
         let node_paths = Self::build_node_paths(&self.prefab_nodes, &root_indices);
 
-        let animations = Self::load_animations(gltf, buffers, &node_paths);
+        let (animations, animation_target_nodes) =
+            Self::load_animations(gltf, buffers, &node_paths)?;
 
-        Prefab {
+        Ok(Prefab {
             nodes: std::mem::take(&mut self.prefab_nodes),
             root_indices,
             skeletons: std::mem::take(&mut self.prefab_skeletons),
             animations,
-        }
+            animation_target_nodes,
+        })
     }
 
     /// Computes a mapping from glTF node index to hierarchical path segments
@@ -2069,11 +2071,13 @@ impl GltfLoader {
         gltf: &gltf::Gltf,
         buffers: &[Vec<u8>],
         node_paths: &HashMap<usize, Vec<String>>,
-    ) -> Vec<AnimationClip> {
+    ) -> Result<(Vec<AnimationClip>, Vec<Vec<usize>>)> {
         let mut animations = Vec::new();
+        let mut animation_target_nodes = Vec::new();
 
         for anim in gltf.animations() {
             let mut tracks = Vec::new();
+            let mut target_nodes = Vec::new();
 
             for channel in anim.channels() {
                 let reader = channel.reader(|buffer| Some(&buffers[buffer.index()]));
@@ -2096,7 +2100,22 @@ impl GltfLoader {
                     vec![fallback]
                 };
 
-                let times: Vec<f32> = reader.read_inputs().unwrap().collect();
+                let times: Vec<f32> = reader
+                    .read_inputs()
+                    .ok_or_else(|| {
+                        Error::Asset(AssetError::Format(
+                            "animation has invalid input accessor".into(),
+                        ))
+                    })?
+                    .collect();
+                if times.is_empty()
+                    || times.iter().any(|v| !v.is_finite() || *v < 0.0)
+                    || times.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(Error::Asset(AssetError::Format(
+                        "animation keyframe times must be finite and strictly increasing".into(),
+                    )));
+                }
 
                 let interpolation = match channel.sampler().interpolation() {
                     gltf::animation::Interpolation::Linear => InterpolationMode::Linear,
@@ -2106,7 +2125,11 @@ impl GltfLoader {
 
                 let track = match target.property() {
                     gltf::animation::Property::Translation => {
-                        let outputs = match reader.read_outputs().unwrap() {
+                        let outputs = match reader.read_outputs().ok_or_else(|| {
+                            Error::Asset(AssetError::Format(
+                                "invalid animation output accessor".into(),
+                            ))
+                        })? {
                             gltf::animation::util::ReadOutputs::Translations(iter) => {
                                 iter.map(Vec3::from_array).collect::<Vec<_>>()
                             }
@@ -2126,7 +2149,11 @@ impl GltfLoader {
                         }
                     }
                     gltf::animation::Property::Rotation => {
-                        let outputs = match reader.read_outputs().unwrap() {
+                        let outputs = match reader.read_outputs().ok_or_else(|| {
+                            Error::Asset(AssetError::Format(
+                                "invalid animation output accessor".into(),
+                            ))
+                        })? {
                             gltf::animation::util::ReadOutputs::Rotations(iter) => {
                                 iter.into_f32().map(Quat::from_array).collect::<Vec<_>>()
                             }
@@ -2146,7 +2173,11 @@ impl GltfLoader {
                         }
                     }
                     gltf::animation::Property::Scale => {
-                        let outputs = match reader.read_outputs().unwrap() {
+                        let outputs = match reader.read_outputs().ok_or_else(|| {
+                            Error::Asset(AssetError::Format(
+                                "invalid animation output accessor".into(),
+                            ))
+                        })? {
                             gltf::animation::util::ReadOutputs::Scales(iter) => {
                                 iter.map(Vec3::from_array).collect::<Vec<_>>()
                             }
@@ -2166,27 +2197,28 @@ impl GltfLoader {
                         }
                     }
                     gltf::animation::Property::MorphTargetWeights => {
-                        let outputs: Vec<f32> = match reader.read_outputs().unwrap() {
+                        let outputs: Vec<f32> = match reader.read_outputs().ok_or_else(|| {
+                            Error::Asset(AssetError::Format(
+                                "invalid animation output accessor".into(),
+                            ))
+                        })? {
                             gltf::animation::util::ReadOutputs::MorphTargetWeights(iter) => {
                                 iter.into_f32().collect()
                             }
                             _ => continue,
                         };
 
-                        let weights_per_frame = if times.is_empty() {
-                            0
-                        } else {
-                            outputs.len() / times.len()
-                        };
-
-                        let mut pod_outputs = Vec::with_capacity(times.len());
-                        for i in 0..times.len() {
-                            let mut pod = MorphWeightData::default();
-                            let start = i * weights_per_frame;
-                            let end = start + weights_per_frame;
-                            pod.weights = SmallVec::from_slice(&outputs[start..end]);
-
-                            pod_outputs.push(pod);
+                        let pod_outputs =
+                            decode_morph_animation_values(&outputs, times.len(), interpolation)?;
+                        let target_count = gltf_node
+                            .mesh()
+                            .and_then(|mesh| mesh.primitives().next())
+                            .map(|primitive| primitive.morph_targets().count());
+                        if target_count != pod_outputs.first().map(|value| value.weights.len()) {
+                            return Err(Error::Asset(AssetError::Format(
+                                "morph animation weight count does not match target geometry"
+                                    .into(),
+                            )));
                         }
 
                         Track {
@@ -2203,18 +2235,117 @@ impl GltfLoader {
                     }
                 };
 
+                validate_gltf_animation_track(&track.data)?;
                 tracks.push(track);
+                target_nodes.push(gltf_node.index());
             }
 
             let clip = AnimationClip::new(anim.name().unwrap_or("anim").to_string(), tracks);
             animations.push(clip);
+            animation_target_nodes.push(target_nodes);
         }
 
-        animations
+        Ok((animations, animation_target_nodes))
     }
 }
 
+fn decode_morph_animation_values(
+    outputs: &[f32],
+    keyframes: usize,
+    interpolation: InterpolationMode,
+) -> Result<Vec<MorphWeightData>> {
+    let samples = keyframes
+        .checked_mul(if interpolation == InterpolationMode::CubicSpline {
+            3
+        } else {
+            1
+        })
+        .filter(|count| *count > 0)
+        .ok_or_else(|| {
+            Error::Asset(AssetError::Format(
+                "invalid morph animation keyframe count".into(),
+            ))
+        })?;
+    if outputs.is_empty()
+        || !outputs.len().is_multiple_of(samples)
+        || outputs.iter().any(|value| !value.is_finite())
+    {
+        return Err(Error::Asset(AssetError::Format(
+            "morph animation output count or values are invalid".into(),
+        )));
+    }
+    let weights_per_sample = outputs.len() / samples;
+    Ok(outputs
+        .chunks_exact(weights_per_sample)
+        .map(|weights| MorphWeightData {
+            weights: SmallVec::from_slice(weights),
+        })
+        .collect())
+}
+
+fn validate_gltf_animation_track(data: &TrackData) -> Result<()> {
+    macro_rules! validate {
+        ($track:expr, $finite:expr) => {{
+            let track = $track;
+            let count = track.times.len().checked_mul(
+                if track.interpolation == InterpolationMode::CubicSpline {
+                    3
+                } else {
+                    1
+                },
+            );
+            if count != Some(track.values.len()) || !track.values.iter().all($finite) {
+                return Err(Error::Asset(AssetError::Format(
+                    "animation output count or values are invalid".into(),
+                )));
+            }
+        }};
+    }
+    match data {
+        TrackData::Vector3(track) => validate!(track, |value: &Vec3| value.is_finite()),
+        TrackData::Quaternion(track) => validate!(track, |value: &Quat| value.is_finite()),
+        TrackData::Scalar(track) => validate!(track, |value: &f32| value.is_finite()),
+        TrackData::MorphWeights(track) => validate!(track, |value: &MorphWeightData| value
+            .weights
+            .iter()
+            .all(|weight| weight.is_finite())),
+    }
+    Ok(())
+}
+
 struct KhrMaterialsPbrSpecularGlossiness;
+
+#[cfg(test)]
+mod animation_decode_tests {
+    use super::*;
+
+    #[test]
+    fn cubic_morph_samples_keep_in_value_out_triplets_per_keyframe() {
+        let output = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let values =
+            decode_morph_animation_values(&output, 2, InterpolationMode::CubicSpline).unwrap();
+        assert_eq!(values.len(), 6);
+        assert!(values.iter().all(|value| value.weights.len() == 2));
+        let track = KeyframeTrack::new(vec![0.0, 1.0], values, InterpolationMode::CubicSpline);
+        assert_eq!(track.sample(0.0).weights.as_slice(), &[0.0, 1.0]);
+        assert_eq!(track.sample(0.5).weights.as_slice(), &[0.5, 0.5]);
+        assert_eq!(track.sample(1.0).weights.as_slice(), &[1.0, 0.0]);
+    }
+
+    #[test]
+    fn malformed_morph_data_is_rejected_and_linear_shape_is_unchanged() {
+        assert!(
+            decode_morph_animation_values(&[0.0; 11], 2, InterpolationMode::CubicSpline).is_err()
+        );
+        assert!(decode_morph_animation_values(&[], 0, InterpolationMode::Linear).is_err());
+        assert!(decode_morph_animation_values(&[f32::NAN], 1, InterpolationMode::Linear).is_err());
+        let values =
+            decode_morph_animation_values(&[0.0, 1.0, 1.0, 0.0], 2, InterpolationMode::Linear)
+                .unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0].weights.as_slice(), &[0.0, 1.0]);
+    }
+}
 
 impl GltfExtensionParser for KhrMaterialsPbrSpecularGlossiness {
     fn name(&self) -> &'static str {

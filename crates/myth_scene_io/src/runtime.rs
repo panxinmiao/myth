@@ -9,7 +9,7 @@ use myth_scene::Scene;
 use crate::{
     AssetDocument, AssetId, CameraDocument, LightDocument, MeshDocument, NodeDocument, NodeId,
     ResolvedAssets, Result, SceneDocument, SceneIoError, SceneSettingsDocument, TransformDocument,
-    resolve_assets, snapshot_assets,
+    resolve_assets_with_codecs, snapshot_assets_with_codecs,
 };
 
 /// Provenance needed to capture a running scene. Callers with existing runtime
@@ -21,6 +21,9 @@ pub struct SceneBindings {
     pub nodes: BTreeMap<NodeId, NodeHandle>,
     pub assets: ResolvedAssets,
     pub asset_documents: BTreeMap<AssetId, AssetDocument>,
+    /// Authoring defaults and action startup policy, separate from frame state.
+    pub animation: crate::AnimationDocument,
+    pub registries: crate::SceneRegistries,
 }
 
 /// A fully loaded, isolated scene plus source metadata for subsequent saves.
@@ -32,14 +35,25 @@ pub struct LoadedScene {
 }
 
 impl LoadedScene {
-    pub(crate) async fn instantiate(document: &SceneDocument, asset_base: &Path) -> Result<Self> {
+    pub(crate) async fn instantiate(
+        document: &SceneDocument,
+        asset_base: &Path,
+        registries: &crate::SceneRegistries,
+    ) -> Result<Self> {
         document.validate()?;
+        registries.behaviors.validate(&document.behaviors)?;
         #[cfg(not(target_arch = "wasm32"))]
         let asset_base = crate::file::absolute_directory(asset_base)?;
         #[cfg(target_arch = "wasm32")]
         let asset_base = asset_base.to_path_buf();
         let assets = AssetServer::new();
-        let resolved = resolve_assets(&document.assets, &asset_base, &assets).await?;
+        let resolved = resolve_assets_with_codecs(
+            &document.assets,
+            &asset_base,
+            &assets,
+            &registries.materials,
+        )
+        .await?;
         let mut scene = Scene::new();
         let mut nodes = BTreeMap::new();
         // Allocate every identity before resolving hierarchy/component references.
@@ -68,6 +82,12 @@ impl LoadedScene {
                 mesh.cast_shadows = data.cast_shadows;
                 mesh.receive_shadows = data.receive_shadows;
                 mesh.render_order = data.render_order;
+                if let Some(geometry) = assets.geometries.get(mesh.geometry) {
+                    mesh.init_morph_targets(
+                        geometry.morph_target_count(),
+                        geometry.morph_vertex_count(),
+                    );
+                }
                 scene.set_mesh(handle, mesh);
             }
             if let Some(data) = &item.camera {
@@ -99,6 +119,30 @@ impl LoadedScene {
                 .ok_or_else(|| SceneIoError::Asset(format!("missing texture {id}")))
         })?;
         scene.update_matrix_world();
+        document
+            .animation
+            .instantiate(&mut scene, &assets, &nodes)?;
+        scene.replace_world_marker_batches(
+            document
+                .world_markers
+                .iter()
+                .map(|batch| {
+                    batch.to_runtime(|id| {
+                        resolved.textures.get(id).copied().ok_or_else(|| {
+                            SceneIoError::Asset(format!("missing world-marker atlas {id}"))
+                        })
+                    })
+                })
+                .collect::<Result<_>>()?,
+        );
+        registries.behaviors.restore(
+            &document.behaviors,
+            &mut scene,
+            &nodes,
+            &resolved,
+            &assets,
+        )?;
+        scene.update_matrix_world();
         let scene_id = Some(scene.id());
         Ok(Self {
             scene,
@@ -109,6 +153,8 @@ impl LoadedScene {
                 nodes,
                 assets: resolved,
                 asset_documents: document.assets.clone(),
+                animation: document.animation.clone(),
+                registries: registries.clone(),
             },
         })
     }
@@ -201,7 +247,28 @@ pub fn capture_scene(
     };
     let mut document = SceneDocument::new();
     document.assets.clone_from(&bindings.asset_documents);
-    snapshot_assets(&mut document.assets, &bindings.assets, assets)?;
+    snapshot_assets_with_codecs(
+        &mut document.assets,
+        &bindings.assets,
+        assets,
+        &bindings.registries.materials,
+    )?;
+    document.animation =
+        crate::AnimationDocument::capture(scene, assets, &identities, Some(&bindings.animation))?;
+    document.behaviors =
+        bindings
+            .registries
+            .behaviors
+            .capture(scene, &identities, &bindings.assets, assets)?;
+    document.world_markers = scene
+        .world_marker_batches()
+        .iter()
+        .map(|batch| {
+            crate::WorldMarkerBatchDocument::capture(batch, |handle| {
+                asset_id(bindings.assets.texture_id(handle), "world-marker atlas")
+            })
+        })
+        .collect::<Result<_>>()?;
     document.settings = SceneSettingsDocument::capture(scene, |handle| {
         asset_id(bindings.assets.texture_id(handle), "texture")
     })?;
@@ -216,6 +283,9 @@ pub fn capture_scene(
         let mut item = NodeDocument::new(id_for(handle)?);
         item.name = scene.name(handle).map(str::to_owned);
         item.transform = TransformDocument::from_runtime(&node.transform)?;
+        if let Some(authored) = document.animation.authored_transform(&item.id) {
+            item.transform.clone_from(authored);
+        }
         item.visible = node.visible;
         item.children = node
             .children()
@@ -224,11 +294,6 @@ pub fn capture_scene(
             .collect::<Result<_>>()?;
         item.split_primitive = scene.split_primitive_tags.contains_key(handle);
         if let Some(mesh) = scene.mesh(handle) {
-            if !mesh.morph_target_influences().is_empty() {
-                return Err(SceneIoError::Unsupported(
-                    "mesh morph targets are not supported in scene version 1".into(),
-                ));
-            }
             item.mesh = Some(MeshDocument {
                 geometry: asset_id(bindings.assets.geometry_id(mesh.geometry), "geometry")?,
                 material: asset_id(bindings.assets.material_id(mesh.material), "material")?,
@@ -259,6 +324,9 @@ pub fn capture_scene(
     document.validate()?;
     // Commit identity changes only after the entire snapshot passes validation.
     bindings.nodes = identities;
+    // Newly registered players need an authoring baseline too. Subsequent
+    // playback (for example Once auto-pausing) must not rewrite startup policy.
+    bindings.animation.clone_from(&document.animation);
     bindings.scene_id = Some(scene.id());
     Ok(document)
 }
@@ -296,24 +364,6 @@ fn reject_unsupported(scene: &Scene) -> Result<()> {
     check_owners!(names, meshes, cameras, lights, split_primitive_tags);
     #[cfg(feature = "3dgs")]
     check_owners!(gaussian_instances);
-    if scene.has_logic() {
-        return Err(SceneIoError::Unsupported("SceneLogic callbacks cannot be serialized; detach executable behavior from authored content".into()));
-    }
-    if !scene.skins.is_empty()
-        || !scene.skeleton_pool.is_empty()
-        || !scene.animation_mixers.is_empty()
-        || !scene.morph_weights.is_empty()
-        || !scene.rest_transforms.is_empty()
-    {
-        return Err(SceneIoError::Unsupported(
-            "animation, skinning and morph data are not supported in scene version 1".into(),
-        ));
-    }
-    if !scene.world_marker_batches().is_empty() {
-        return Err(SceneIoError::Unsupported(
-            "world marker batches are not supported in scene version 1".into(),
-        ));
-    }
     // Helper batches are documented editor overlays, intentionally not authored scene data.
     Ok(())
 }

@@ -132,6 +132,12 @@ impl AnimationMixer {
         self.actions.get(handle)
     }
 
+    /// Enumerates registered authored actions, including disabled actions.
+    /// Runtime handles identify entries only within this mixer.
+    pub fn actions(&self) -> impl Iterator<Item = (ActionHandle, &AnimationAction)> {
+        self.actions.iter()
+    }
+
     /// Returns a chainable control wrapper for the named action.
     pub fn action(&mut self, name: &str) -> Option<ActionControl<'_>> {
         let handle = *self.name_map.get(name)?;
@@ -274,7 +280,9 @@ impl AnimationMixer {
         // Phase 2: Sample tracks and accumulate into blend buffer (O(1) per track)
         for &handle in &self.active_handles {
             let action = match self.actions.get_mut(handle) {
-                Some(a) if a.enabled && !a.paused && a.weight > 0.0 => a,
+                // Pausing freezes time; the current pose still contributes.
+                // Removing it would restore the rest pose on the next update.
+                Some(a) if a.enabled && a.weight > 0.0 => a,
                 _ => continue,
             };
 

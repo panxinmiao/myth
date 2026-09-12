@@ -12,12 +12,13 @@ use glam::{Vec2, Vec4};
 use myth_assets::{AssetServer, Prefab};
 use myth_resources::material::{MaterialSettings, PhongUniforms, PhysicalUniforms, UnlitUniforms};
 use myth_resources::{
-    AlphaMode, ColorSpace, GaussianAssetHandle, Geometry, GeometryHandle, Material, MaterialHandle,
-    MaterialType, PhongMaterial, PhysicalFeatures, PhysicalMaterial, Side, TextureHandle,
-    TextureSlot, TextureTransform, UnlitMaterial,
+    AlphaMode, ColorSpace, FeatureId, GaussianAssetHandle, Geometry, GeometryHandle, Material,
+    MaterialHandle, MaterialType, PhongMaterial, PhysicalFeatures, PhysicalMaterial, Side,
+    TextureHandle, TextureSlot, TextureTransform, UnlitMaterial,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::materials::{CustomMaterialDocument, MaterialCodecRegistry, SssProfileDocument};
 use crate::{AssetId, Result, SceneIoError};
 
 /// A logical asset record. Source URIs are relative to the scene document.
@@ -33,6 +34,7 @@ pub enum AssetDocument {
     Geometry(GeometryDocument),
     Material(MaterialDocument),
     Gaussian(GaussianSourceDocument),
+    SssProfile(SssProfileDocument),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,8 +299,11 @@ impl<P: Default> Default for MaterialData<P> {
 #[serde(default, deny_unknown_fields)]
 pub struct PhysicalMaterialDocument {
     pub data: MaterialData<PhysicalParameters>,
-    /// Known PhysicalFeatures bits; SSS/SSR registry bindings are not supported in v1.
+    /// Known PhysicalFeatures bits, independent of allocated registry slots.
     pub features: u32,
+    pub sss_profile: Option<AssetId>,
+    /// SSR currently uses an authored 8-bit channel, not an asset registry.
+    pub ssr_id: u8,
 }
 
 impl Default for PhysicalMaterialDocument {
@@ -306,6 +311,8 @@ impl Default for PhysicalMaterialDocument {
         Self {
             data: MaterialData::default(),
             features: PhysicalFeatures::default().bits(),
+            sss_profile: None,
+            ssr_id: 0,
         }
     }
 }
@@ -323,7 +330,8 @@ pub type PhongMaterialDocument = MaterialData<PhongParameters>;
 pub enum MaterialDocument {
     Unlit(UnlitMaterialDocument),
     Phong(PhongMaterialDocument),
-    Physical(PhysicalMaterialDocument),
+    Physical(Box<PhysicalMaterialDocument>),
+    Custom(Box<CustomMaterialDocument>),
     Gltf {
         uri: String,
         node_index: usize,
@@ -347,7 +355,7 @@ impl MaterialDocument {
         data.data.parameters.color = color;
         data.data.parameters.roughness = roughness;
         data.data.parameters.metalness = metalness;
-        Self::Physical(data)
+        Self::Physical(Box::new(data))
     }
 }
 
@@ -358,6 +366,7 @@ pub struct ResolvedAssets {
     pub materials: BTreeMap<AssetId, MaterialHandle>,
     pub textures: BTreeMap<AssetId, TextureHandle>,
     pub gaussians: BTreeMap<AssetId, GaussianAssetHandle>,
+    pub sss_profiles: BTreeMap<AssetId, FeatureId>,
     /// Cached imports are also available to the scene's static glTF import helper.
     pub prefabs: BTreeMap<String, Arc<Prefab>>,
     imported_textures: HashMap<TextureHandle, TextureDocument>,
@@ -382,6 +391,7 @@ impl ResolvedAssets {
     reverse_id!(material_id, materials, MaterialHandle);
     reverse_id!(texture_id, textures, TextureHandle);
     reverse_id!(gaussian_id, gaussians, GaussianAssetHandle);
+    reverse_id!(sss_profile_id, sss_profiles, FeatureId);
 }
 
 fn invalid(message: impl Into<String>) -> SceneIoError {
@@ -485,14 +495,25 @@ fn validate_material(
         MaterialDocument::Physical(data) => {
             data.data.parameters.validate()?;
             validate_material_matrices(&data.data, PHYSICAL_SLOTS)?;
-            let features = PhysicalFeatures::from_bits(data.features)
+            PhysicalFeatures::from_bits(data.features)
                 .ok_or_else(|| invalid("unknown physical material feature bits"))?;
-            if features.intersects(PhysicalFeatures::SSS | PhysicalFeatures::SSR) {
-                return Err(SceneIoError::Unsupported(
-                    "material SSS/SSR registry bindings are not serializable in v1".into(),
-                ));
+            if let Some(id) = &data.sss_profile
+                && !matches!(assets.get(id), Some(AssetDocument::SssProfile(_)))
+            {
+                return Err(invalid(format!("missing or wrong-kind SSS profile '{id}'")));
             }
             validate_slots(&data.data.textures, PHYSICAL_SLOTS, assets)
+        }
+        MaterialDocument::Custom(data) => {
+            data.validate()?;
+            for id in &data.texture_assets {
+                if !matches!(assets.get(id), Some(AssetDocument::Texture(_))) {
+                    return Err(invalid(format!(
+                        "missing or wrong-kind custom material texture '{id}'"
+                    )));
+                }
+            }
+            Ok(())
         }
         MaterialDocument::Gltf { uri, overrides, .. } => {
             validate_uri(uri)?;
@@ -525,6 +546,14 @@ fn validate_material_matrices<P: Default>(data: &MaterialData<P>, allowed: &[&st
 
 /// Validates types, ranges and references before any loading or allocations.
 pub fn validate_assets(assets: &BTreeMap<AssetId, AssetDocument>) -> Result<()> {
+    if assets
+        .values()
+        .filter(|asset| matches!(asset, AssetDocument::SssProfile(_)))
+        .count()
+        > 255
+    {
+        return Err(invalid("a scene can reference at most 255 SSS profiles"));
+    }
     for (id, asset) in assets {
         if id.trim().is_empty() {
             return Err(invalid("asset IDs must be nonempty"));
@@ -595,6 +624,7 @@ pub fn validate_assets(assets: &BTreeMap<AssetId, AssetDocument>) -> Result<()> 
                 }
             }
             AssetDocument::Material(material) => validate_material(material, assets)?,
+            AssetDocument::SssProfile(profile) => profile.validate()?,
         }
     }
     Ok(())
@@ -745,7 +775,11 @@ fn material_matrices(material: &Material) -> BTreeMap<String, [f32; 9]> {
     result
 }
 
-fn build_material(doc: &MaterialDocument, resolved: &ResolvedAssets) -> Result<Material> {
+fn build_material(
+    doc: &MaterialDocument,
+    resolved: &ResolvedAssets,
+    codecs: &MaterialCodecRegistry,
+) -> Result<Material> {
     match doc {
         MaterialDocument::Unlit(data) => {
             let mut value = UnlitMaterial::new(Vec4::ONE);
@@ -775,6 +809,22 @@ fn build_material(doc: &MaterialDocument, resolved: &ResolvedAssets) -> Result<M
             let data = &doc.data;
             let mut value = PhysicalMaterial::new(Vec4::ONE);
             data.parameters.apply(&mut value.uniforms_mut());
+            {
+                let mut uniforms = value.uniforms_mut();
+                uniforms.sss_id = doc
+                    .sss_profile
+                    .as_ref()
+                    .map(|id| {
+                        resolved
+                            .sss_profiles
+                            .get(id)
+                            .copied()
+                            .ok_or_else(|| invalid(format!("unresolved SSS profile '{id}'")))
+                    })
+                    .transpose()?
+                    .map_or(0, FeatureId::to_u32);
+                uniforms.ssr_id = u32::from(doc.ssr_id);
+            }
             *value.settings_mut() = (&data.settings).into();
             value.disable_feature(PhysicalFeatures::all());
             value.enable_feature(
@@ -792,25 +842,32 @@ fn build_material(doc: &MaterialDocument, resolved: &ResolvedAssets) -> Result<M
         MaterialDocument::Gltf { .. } => {
             Err(invalid("glTF material must be resolved through its source"))
         }
+        MaterialDocument::Custom(document) => codecs.restore(document, &mut |id| {
+            resolved
+                .textures
+                .get(id)
+                .copied()
+                .ok_or_else(|| invalid(format!("unresolved custom material texture '{id}'")))
+        }),
     }
 }
 
-/// Verifies the supported static import boundary instead of dropping animation,
-/// skinning or morph state during import/save.
+/// Validates prefab node references. Retained for compatibility with the first
+/// scene format; animation, skinning and morph content now has document codecs.
 pub fn validate_static_prefab(prefab: &Prefab) -> Result<()> {
-    if !prefab.skeletons.is_empty()
-        || !prefab.animations.is_empty()
-        || prefab
-            .nodes
+    if prefab.nodes.iter().any(|node| {
+        node.children_indices
             .iter()
-            .any(|node| node.skin_index.is_some() || node.morph_weights.is_some())
-    {
-        return Err(SceneIoError::Unsupported("v1 glTF scene import is static: animations, skins and morph targets need explicit codecs".into()));
+            .any(|&child| child >= prefab.nodes.len())
+    }) {
+        return Err(invalid(
+            "glTF prefab contains an invalid child node reference",
+        ));
     }
     Ok(())
 }
 
-/// Loads a static glTF/GLB completely, including decoded image dependencies.
+/// Loads glTF/GLB, including decoded image dependencies and animated content.
 #[cfg_attr(not(feature = "gltf"), allow(clippy::unused_async))]
 pub async fn load_static_gltf(uri: &str, base: &Path, server: &AssetServer) -> Result<Arc<Prefab>> {
     #[cfg(feature = "gltf")]
@@ -822,14 +879,9 @@ pub async fn load_static_gltf(uri: &str, base: &Path, server: &AssetServer) -> R
         validate_static_prefab(&prefab)?;
         for node in &prefab.nodes {
             if let Some(mesh) = &node.mesh {
-                let geometry = server.geometries.get(mesh.geometry).ok_or_else(|| {
+                server.geometries.get(mesh.geometry).ok_or_else(|| {
                     SceneIoError::Asset(format!("glTF '{uri}' has missing geometry"))
                 })?;
-                if geometry.has_morph_targets() {
-                    return Err(SceneIoError::Unsupported(
-                        "glTF morph geometry requires an explicit codec".into(),
-                    ));
-                }
                 let material = server.materials.get(mesh.material).ok_or_else(|| {
                     SceneIoError::Asset(format!("glTF '{uri}' has missing material"))
                 })?;
@@ -900,8 +952,44 @@ pub async fn resolve_assets(
     base: &Path,
     server: &AssetServer,
 ) -> Result<ResolvedAssets> {
+    resolve_assets_with_codecs(assets, base, server, &MaterialCodecRegistry::default()).await
+}
+
+/// Resolves resources using explicit application material codecs.
+pub async fn resolve_assets_with_codecs(
+    assets: &BTreeMap<AssetId, AssetDocument>,
+    base: &Path,
+    server: &AssetServer,
+    codecs: &MaterialCodecRegistry,
+) -> Result<ResolvedAssets> {
     validate_assets(assets)?;
+    for asset in assets.values() {
+        if let AssetDocument::Material(material) = asset {
+            match material {
+                MaterialDocument::Custom(document) => codecs.validate_document(document)?,
+                MaterialDocument::Gltf {
+                    overrides: Some(overrides),
+                    ..
+                } => {
+                    if let MaterialDocument::Custom(document) = overrides.as_ref() {
+                        codecs.validate_document(document)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut resolved = ResolvedAssets::default();
+    for (id, asset) in assets {
+        if let AssetDocument::SssProfile(profile) = asset {
+            let feature = server
+                .sss_registry
+                .write()
+                .add(&profile.to_runtime()?)
+                .ok_or_else(|| SceneIoError::Asset("SSS profile registry is full".into()))?;
+            resolved.sss_profiles.insert(id.clone(), feature);
+        }
+    }
     for uri in source_gltf_uris(assets) {
         let prefab = load_static_gltf(&uri, base, server).await?;
         for (node_index, node) in prefab.nodes.iter().enumerate() {
@@ -1026,12 +1114,12 @@ pub async fn resolve_assets(
                             SceneIoError::Asset(format!("material '{id}' is unavailable"))
                         })?;
                         if let Some(override_doc) = overrides {
-                            build_material(override_doc, &resolved)?
+                            build_material(override_doc, &resolved, codecs)?
                         } else {
                             clone_material(&source)?
                         }
                     }
-                    _ => build_material(material, &resolved)?,
+                    _ => build_material(material, &resolved, codecs)?,
                 };
                 // Reject unavailable registry/custom state before returning success.
                 validate_runtime_material(&runtime)?;
@@ -1072,7 +1160,7 @@ pub async fn resolve_assets(
                     ));
                 }
             }
-            AssetDocument::Texture(_) => {}
+            AssetDocument::Texture(_) | AssetDocument::SssProfile(_) => {}
         }
     }
     Ok(resolved)
@@ -1087,21 +1175,11 @@ fn validate_runtime_material(material: &Material) -> Result<()> {
     }
     if let Some(physical) = material.as_physical() {
         let uniforms = physical.uniforms();
-        if physical
-            .features()
-            .intersects(PhysicalFeatures::SSS | PhysicalFeatures::SSR)
-            || uniforms.sss_id != 0
-            || uniforms.ssr_id != 0
-        {
-            return Err(SceneIoError::Unsupported(
-                "material SSS/SSR registry bindings are not serializable in v1".into(),
+        if uniforms.sss_id > 255 || uniforms.ssr_id > 255 {
+            return Err(invalid(
+                "physical material feature IDs must be within 0..=255",
             ));
         }
-    }
-    if matches!(material.data, MaterialType::Custom(_)) {
-        return Err(SceneIoError::Unsupported(
-            "custom shader materials require an explicit scene codec".into(),
-        ));
     }
     Ok(())
 }
@@ -1148,7 +1226,18 @@ fn snapshot_material(
     material: &Material,
     resolved: &ResolvedAssets,
     generated: &mut BTreeMap<AssetId, AssetDocument>,
+    server: &AssetServer,
+    codecs: &MaterialCodecRegistry,
 ) -> Result<MaterialDocument> {
+    if matches!(material.data, MaterialType::Custom(_)) {
+        return codecs
+            .capture(material, &mut |handle| {
+                snapshot_slot(&TextureSlot::new(handle), resolved, generated)?
+                    .asset
+                    .ok_or_else(|| invalid("custom material texture lost its asset identity"))
+            })
+            .map(|document| MaterialDocument::Custom(Box::new(document)));
+    }
     let material = clone_material(material)?;
     validate_runtime_material(&material)?;
     let mut textures = BTreeMap::new();
@@ -1186,19 +1275,59 @@ fn snapshot_material(
             textures,
             texture_matrices,
         }),
-        MaterialType::Physical(value) => MaterialDocument::Physical(PhysicalMaterialDocument {
-            data: MaterialData {
-                name,
-                parameters: PhysicalParameters::from_uniforms(&value.uniforms()),
-                settings,
-                auto_sync_texture_to_uniforms,
-                textures,
-                texture_matrices,
-            },
-            features: value.features().bits(),
-        }),
+        MaterialType::Physical(value) => {
+            MaterialDocument::Physical(Box::new(PhysicalMaterialDocument {
+                data: MaterialData {
+                    name,
+                    parameters: PhysicalParameters::from_uniforms(&value.uniforms()),
+                    settings,
+                    auto_sync_texture_to_uniforms,
+                    textures,
+                    texture_matrices,
+                },
+                features: value.features().bits(),
+                sss_profile: snapshot_sss_profile(
+                    value.uniforms().sss_id,
+                    resolved,
+                    generated,
+                    server,
+                )?,
+                ssr_id: u8::try_from(value.uniforms().ssr_id)
+                    .map_err(|_| invalid("SSR channel exceeds 255"))?,
+            }))
+        }
         MaterialType::Custom(_) => unreachable!("clone_material rejects custom materials"),
     })
+}
+
+fn snapshot_sss_profile(
+    raw_id: u32,
+    resolved: &ResolvedAssets,
+    generated: &mut BTreeMap<AssetId, AssetDocument>,
+    server: &AssetServer,
+) -> Result<Option<AssetId>> {
+    if raw_id == 0 {
+        return Ok(None);
+    }
+    if raw_id > 255 {
+        return Err(invalid("SSS profile ID exceeds 255"));
+    }
+    let feature = FeatureId::from_u32(raw_id).expect("validated nonzero feature ID");
+    let profile = server
+        .sss_registry
+        .read()
+        .get(feature)
+        .ok_or_else(|| SceneIoError::Asset(format!("SSS profile {raw_id} is not allocated")))?;
+    let id = resolved.sss_profile_id(feature).cloned().ok_or_else(|| {
+        SceneIoError::Unsupported(format!(
+            "SSS profile {raw_id} has no registered logical asset/source description"
+        ))
+    })?;
+    generated.insert(
+        id.clone(),
+        AssetDocument::SssProfile(SssProfileDocument::from_runtime(profile)?),
+    );
+    Ok(Some(id))
 }
 
 /// Refreshes authored material edits and retains source metadata. Unsupported raw
@@ -1208,6 +1337,16 @@ pub fn snapshot_assets(
     assets: &mut BTreeMap<AssetId, AssetDocument>,
     resolved: &ResolvedAssets,
     server: &AssetServer,
+) -> Result<()> {
+    snapshot_assets_with_codecs(assets, resolved, server, &MaterialCodecRegistry::default())
+}
+
+/// Captures built-in and registered custom materials into portable asset records.
+pub fn snapshot_assets_with_codecs(
+    assets: &mut BTreeMap<AssetId, AssetDocument>,
+    resolved: &ResolvedAssets,
+    server: &AssetServer,
+    codecs: &MaterialCodecRegistry,
 ) -> Result<()> {
     for (id, handle) in &resolved.geometries {
         if server.geometries.get_version_and_identity(*handle)
@@ -1240,13 +1379,27 @@ pub fn snapshot_assets(
     }
 
     let mut candidate = assets.clone();
+    for (id, feature) in &resolved.sss_profiles {
+        if !matches!(candidate.get(id), Some(AssetDocument::SssProfile(_))) {
+            return Err(invalid(format!(
+                "SSS profile '{id}' lost its asset document"
+            )));
+        }
+        let profile = server.sss_registry.read().get(*feature).ok_or_else(|| {
+            SceneIoError::Asset(format!("SSS profile '{id}' is no longer allocated"))
+        })?;
+        candidate.insert(
+            id.clone(),
+            AssetDocument::SssProfile(SssProfileDocument::from_runtime(profile)?),
+        );
+    }
     let mut generated = BTreeMap::new();
     for (id, handle) in &resolved.materials {
         let material = server
             .materials
             .get(*handle)
             .ok_or_else(|| SceneIoError::Asset(format!("material '{id}' is unavailable")))?;
-        let current = snapshot_material(&material, resolved, &mut generated)?;
+        let current = snapshot_material(&material, resolved, &mut generated, server, codecs)?;
         let original = candidate
             .get_mut(id)
             .ok_or_else(|| invalid(format!("material '{id}' lost its asset document")))?;
@@ -1418,7 +1571,7 @@ mod tests {
             ),
             (
                 "surface".into(),
-                AssetDocument::Material(MaterialDocument::Physical(physical)),
+                AssetDocument::Material(MaterialDocument::Physical(Box::new(physical))),
             ),
             (
                 "box".into(),

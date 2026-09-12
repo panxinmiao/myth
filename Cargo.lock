@@ -2257,18 +2257,22 @@ dependencies = [
 name = "myth_scene_io"
 version = "0.3.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "image",
+ "myth_animation",
  "myth_assets",
  "myth_core",
  "myth_gaussian",
  "myth_resources",
  "myth_scene",
+ "parking_lot",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "uuid",
+ "wgpu",
 ]
 
 [[package]]

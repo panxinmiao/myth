@@ -2,9 +2,13 @@
 //!
 //! Documents contain authored values and portable asset references, never
 //! runtime slot handles or GPU caches. Loading builds a fresh scene and asset
-//! server before returning it. See the crate README for the version 1 contract.
+//! server before returning it. See the crate README for the version 2 contract
+//! and version 1 file migration.
 
+pub mod animation;
 pub mod assets;
+pub mod behavior;
+pub mod builtin_behaviors;
 pub mod components;
 mod document;
 #[cfg(not(target_arch = "wasm32"))]
@@ -13,14 +17,29 @@ mod file;
 pub mod gaussian;
 #[cfg(feature = "gltf")]
 mod import;
+pub mod materials;
 mod runtime;
+pub mod world_marker;
 
+pub use animation::*;
 pub use assets::*;
+pub use behavior::*;
+pub use builtin_behaviors::*;
 pub use components::*;
 pub use document::*;
 #[cfg(feature = "3dgs")]
 pub use gaussian::GaussianDocument;
+pub use materials::*;
 pub use runtime::*;
+pub use world_marker::*;
+
+/// Application-provided factories/codecs for executable behavior and custom
+/// Rust material types. Registry implementations are never stored in a scene.
+#[derive(Clone, Default)]
+pub struct SceneRegistries {
+    pub behaviors: BehaviorRegistry,
+    pub materials: MaterialCodecRegistry,
+}
 
 /// Logical identifiers are scoped to one scene document, independent of paths.
 pub type AssetId = String;

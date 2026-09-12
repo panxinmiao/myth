@@ -37,9 +37,18 @@ impl SceneDocument {
     /// Load into fresh scene/resource storage. An existing active scene is not
     /// involved until the caller decides to install the returned scene.
     pub async fn load_from_file(path: impl AsRef<Path>) -> Result<LoadedScene> {
+        Self::load_from_file_with_registries(path, &crate::SceneRegistries::default()).await
+    }
+
+    pub async fn load_from_file_with_registries(
+        path: impl AsRef<Path>,
+        registries: &crate::SceneRegistries,
+    ) -> Result<LoadedScene> {
         let path = path.as_ref();
         let document = Self::read_from_file(path)?;
-        document.instantiate(parent_directory(path)).await
+        document
+            .instantiate_with_registries(parent_directory(path), registries)
+            .await
     }
 
     /// Relocate source references without copying or repacking source assets.

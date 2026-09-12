@@ -37,8 +37,8 @@ impl Drop for Directory {
 #[test]
 fn duplicate_json_keys_are_rejected_before_map_entries_can_be_lost() {
     let original = SceneDocument::new().to_json().unwrap();
-    let duplicate_version =
-        original.replacen("\"version\": 1", "\"version\": 1, \"version\": 1", 1);
+    let version = format!("\"version\": {SCENE_VERSION}");
+    let duplicate_version = original.replacen(&version, &format!("{version}, {version}"), 1);
     assert_ne!(original, duplicate_version);
     assert!(
         SceneDocument::from_json(&duplicate_version)

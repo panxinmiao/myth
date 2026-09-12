@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 1;
+pub const SCENE_VERSION: u32 = 2;
 
 /// Local authored TRS. Quaternions use XYZW order, angles elsewhere use radians
 /// unless a field explicitly names degrees. Matrices and dirty state are rebuilt.
@@ -150,6 +150,12 @@ pub struct SceneDocument {
     pub roots: Vec<NodeId>,
     pub active_camera: Option<NodeId>,
     pub settings: SceneSettingsDocument,
+    #[serde(default)]
+    pub animation: crate::AnimationDocument,
+    #[serde(default)]
+    pub behaviors: Vec<crate::BehaviorDocument>,
+    #[serde(default)]
+    pub world_markers: Vec<crate::WorldMarkerBatchDocument>,
 }
 
 impl Default for SceneDocument {
@@ -162,6 +168,9 @@ impl Default for SceneDocument {
             roots: Vec::new(),
             active_camera: None,
             settings: SceneSettingsDocument::default(),
+            animation: crate::AnimationDocument::default(),
+            behaviors: Vec::new(),
+            world_markers: Vec::new(),
         }
     }
 }
@@ -176,7 +185,54 @@ impl SceneDocument {
         // serde maps otherwise accept duplicate keys with last-value wins,
         // potentially dropping an asset or authored property before validation.
         serde_json::from_str::<UniqueObjectKeys>(json)?;
-        let document: Self = serde_json::from_str(json)?;
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        // Version 1 had no dynamic components. Its authored values can be
+        // upgraded without loading assets or changing any logical identity.
+        if value.get("version").and_then(serde_json::Value::as_u64) == Some(1) {
+            if ["animation", "behaviors", "world_markers"]
+                .iter()
+                .any(|key| value.get(key).is_some())
+            {
+                return Err(SceneIoError::Invalid(
+                    "version 1 cannot contain version 2 components".into(),
+                ));
+            }
+            if let Some(assets) = value.get("assets").and_then(serde_json::Value::as_object) {
+                for asset in assets.values() {
+                    if asset.get("kind").and_then(serde_json::Value::as_str) == Some("sss_profile")
+                    {
+                        return Err(SceneIoError::Invalid(
+                            "SSS profile assets require scene version 2".into(),
+                        ));
+                    }
+                    if asset.get("kind").and_then(serde_json::Value::as_str) != Some("material") {
+                        continue;
+                    }
+                    let mut material = asset.get("data");
+                    while let Some(current) = material {
+                        let kind = current.get("type").and_then(serde_json::Value::as_str);
+                        if kind == Some("custom")
+                            || (kind == Some("physical")
+                                && current.get("data").is_some_and(|data| {
+                                    data.get("sss_profile").is_some()
+                                        || data.get("ssr_id").is_some()
+                                }))
+                        {
+                            return Err(SceneIoError::Invalid(
+                                "extended materials require scene version 2".into(),
+                            ));
+                        }
+                        material = if kind == Some("gltf") {
+                            current.get("data").and_then(|data| data.get("overrides"))
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+            value["version"] = serde_json::json!(SCENE_VERSION);
+        }
+        let document: Self = serde_json::from_value(value)?;
         document.validate()?;
         Ok(document)
     }
@@ -280,6 +336,16 @@ impl SceneDocument {
         for id in self.settings.texture_references() {
             self.require_asset(id, "texture")?;
         }
+        self.animation.validate(&self.nodes)?;
+        for behavior in &self.behaviors {
+            behavior.validate_references(&self.nodes, &self.assets)?;
+        }
+        for batch in &self.world_markers {
+            batch.validate()?;
+            if let Some(id) = &batch.atlas {
+                self.require_asset(id, "texture")?;
+            }
+        }
         Ok(())
     }
 
@@ -303,7 +369,17 @@ impl SceneDocument {
     /// Build an isolated runtime scene. The caller can install it only after
     /// success, so failed loads leave an existing active scene untouched.
     pub async fn instantiate(&self, asset_base: impl AsRef<Path>) -> Result<LoadedScene> {
-        LoadedScene::instantiate(self, asset_base.as_ref()).await
+        self.instantiate_with_registries(asset_base, &crate::SceneRegistries::default())
+            .await
+    }
+
+    /// Restore registered material and behavior types supplied by the host.
+    pub async fn instantiate_with_registries(
+        &self,
+        asset_base: impl AsRef<Path>,
+        registries: &crate::SceneRegistries,
+    ) -> Result<LoadedScene> {
+        LoadedScene::instantiate(self, asset_base.as_ref(), registries).await
     }
 }
 

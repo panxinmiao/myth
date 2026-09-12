@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 myth_core.workspace = true
+myth_animation.workspace = true
 myth_scene.workspace = true
 myth_resources.workspace = true
 myth_assets.workspace = true
@@ -19,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+wgpu.workspace = true
 
 [features]
 default = []
@@ -32,6 +34,8 @@ debug_view = ["myth_scene/debug_view"]
 # enabled by another consumer even when this crate's matching codecs are off.
 myth_scene = { workspace = true, features = ["3dgs", "debug_view"] }
 image.workspace = true
+bytemuck.workspace = true
+parking_lot.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

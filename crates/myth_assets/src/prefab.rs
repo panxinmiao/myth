@@ -71,6 +71,10 @@ pub struct Prefab {
     pub skeletons: Vec<PrefabSkeleton>,
     /// Animation data
     pub animations: Vec<AnimationClip>,
+    /// Source node index per animation track, parallel to `animations` and each
+    /// clip's tracks. Keeps imported bindings stable through node renaming and
+    /// duplicate names. Programmatic prefabs may leave this empty.
+    pub animation_target_nodes: Vec<Vec<usize>>,
 }
 
 impl Prefab {
@@ -81,6 +85,7 @@ impl Prefab {
             root_indices: Vec::new(),
             skeletons: Vec::new(),
             animations: Vec::new(),
+            animation_target_nodes: Vec::new(),
         }
     }
 }

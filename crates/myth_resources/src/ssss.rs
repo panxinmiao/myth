@@ -118,6 +118,15 @@ impl SssRegistry {
         }
     }
 
+    /// Returns an allocated profile without exposing allocator internals.
+    /// Removed or never allocated IDs have no profile, even if their buffer
+    /// entry contains the default GPU value.
+    #[must_use]
+    pub fn get(&self, id: FeatureId) -> Option<SssProfileData> {
+        let index = id.0.get();
+        (!self.free_list.contains(&index)).then(|| self.buffer_data[usize::from(index)])
+    }
+
     /// Updates an existing profile.
     pub fn update(&mut self, id: FeatureId, profile: &SssProfile) {
         self.buffer_data[id.0.get() as usize] = profile.to_gpu_data();

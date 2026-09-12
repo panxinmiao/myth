@@ -145,9 +145,7 @@ impl Interpolatable for MorphWeightData {
 
     fn interpolate_linear_into(start: &Self, end: &Self, t: f32, out: &mut Self) {
         let len = start.weights.len().min(end.weights.len());
-        if out.weights.len() < len {
-            out.weights.resize(len, 0.0);
-        }
+        out.weights.resize(len, 0.0);
         for i in 0..len {
             out.weights[i] = start.weights[i] + (end.weights[i] - start.weights[i]) * t;
         }
@@ -163,9 +161,7 @@ impl Interpolatable for MorphWeightData {
         out: &mut Self,
     ) {
         let len = v0.weights.len().min(v1.weights.len());
-        if out.weights.len() < len {
-            out.weights.resize(len, 0.0);
-        }
+        out.weights.resize(len, 0.0);
 
         let t2 = t * t;
         let t3 = t2 * t;
@@ -267,5 +263,47 @@ impl Interpolatable for Quat {
         let result = v0_v * s0 + m0_v * s1 + v1_v * s2 + m1_v * s3;
 
         Quat::from_vec4(result).normalize()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_morph_buffer_shrinks_between_independent_targets() {
+        let a = MorphWeightData {
+            weights: smallvec![0.0, 1.0, 0.5],
+        };
+        let b = MorphWeightData {
+            weights: smallvec![1.0, 0.0, 0.25],
+        };
+        let short = MorphWeightData {
+            weights: smallvec![0.5],
+        };
+        let mut output = MorphWeightData::default();
+        <MorphWeightData as Interpolatable>::interpolate_linear_into(&a, &b, 0.5, &mut output);
+        assert_eq!(output.weights.len(), 3);
+        <MorphWeightData as Interpolatable>::interpolate_linear_into(
+            &short,
+            &short,
+            0.5,
+            &mut output,
+        );
+        assert_eq!(output.weights.as_slice(), &[0.5]);
+        output.weights.resize(8, 1.0);
+        let zero = MorphWeightData {
+            weights: smallvec![0.0],
+        };
+        <MorphWeightData as Interpolatable>::interpolate_cubic_into(
+            &short,
+            &zero,
+            &zero,
+            &short,
+            0.5,
+            1.0,
+            &mut output,
+        );
+        assert_eq!(output.weights.as_slice(), &[0.5]);
     }
 }

@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -63,7 +64,7 @@ const SCENE_FRONTEND_AUTO_TRIM_IDLE_ACKNOWLEDGEMENTS: u16 = 300;
 ///     }
 /// }
 /// ```
-pub trait SceneLogic: Send + Sync + 'static {
+pub trait SceneLogic: Any + Send + Sync + 'static {
     /// Called each frame to update scene state.
     fn update(&mut self, scene: &mut Scene, input: &Input, dt: f32);
 }
@@ -1965,6 +1966,20 @@ impl Scene {
 
     pub fn add_logic<L: SceneLogic>(&mut self, logic: L) {
         self.logics.push(Box::new(logic));
+    }
+
+    /// Adds a logic instance created by an application-owned behavior factory.
+    /// Factories and persistence codecs remain outside the runtime scene crate.
+    pub fn add_boxed_logic(&mut self, logic: Box<dyn SceneLogic>) {
+        self.logics.push(logic);
+    }
+
+    /// Visits the actual current logic instances in their execution order.
+    ///
+    /// Application persistence adapters can upcast an instance to [`Any`] and
+    /// read its typed state. No executable callback is serialized automatically.
+    pub fn logic_instances(&self) -> impl ExactSizeIterator<Item = &dyn SceneLogic> {
+        self.logics.iter().map(std::convert::AsRef::as_ref)
     }
 
     /// Whether this scene owns runtime logic callbacks. Persistence adapters
