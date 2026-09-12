@@ -93,15 +93,27 @@ pub async fn import(
 }
 
 pub async fn import_texture(
-    mut session: EditorSession,
+    session: EditorSession,
     path: PathBuf,
     hdr: bool,
     environment: bool,
 ) -> Result<(EditorSession, LoadedScene)> {
-    use myth::scene_io::{
-        AssetDocument, BackgroundDocument, BackgroundMappingDocument, TextureColorSpace,
-        TextureDocument,
-    };
+    import_texture_with_target(
+        session,
+        path,
+        hdr,
+        environment.then_some(crate::render_settings::EnvironmentImportTarget::Both),
+    )
+    .await
+}
+
+pub async fn import_texture_with_target(
+    mut session: EditorSession,
+    path: PathBuf,
+    hdr: bool,
+    environment: Option<crate::render_settings::EnvironmentImportTarget>,
+) -> Result<(EditorSession, LoadedScene)> {
+    use myth::scene_io::{AssetDocument, TextureColorSpace, TextureDocument};
     let path = std::path::absolute(path)?;
     let id = format!("texture-{}", uuid::Uuid::new_v4());
     let mut document = session.document.clone();
@@ -118,16 +130,8 @@ pub async fn import_texture(
     document
         .assets
         .insert(id.clone(), AssetDocument::Texture(texture));
-    if environment {
-        document.settings.environment.texture = Some(id.clone());
-        document.settings.background = BackgroundDocument::Texture {
-            texture: id,
-            rotation: 0.0,
-            intensity: 1.0,
-            mapping: BackgroundMappingDocument::Equirectangular,
-        };
-        document.settings.background_uniforms.rotation = 0.0;
-        document.settings.background_uniforms.intensity = 1.0;
+    if let Some(target) = environment {
+        crate::render_settings::apply_environment_texture(&mut document.settings, id, target)?;
     }
     document.rebase_assets(&session.asset_base, &session.asset_base)?;
     let loaded = instantiate_document(&document, &session.asset_base).await?;

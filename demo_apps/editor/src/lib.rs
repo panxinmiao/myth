@@ -19,6 +19,7 @@ pub mod project_assets;
 pub mod project_config;
 pub mod project_panel;
 pub mod recovery;
+pub mod render_settings;
 pub mod reimport;
 pub mod review_panel;
 pub mod runtime_sync;

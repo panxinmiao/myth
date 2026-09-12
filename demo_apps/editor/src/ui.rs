@@ -7,10 +7,12 @@ use std::path::Path;
 use egui::{Color32, RichText, Ui};
 use glam::{EulerRot, Quat};
 use myth_scene_io::{
-    AssetDocument, BackgroundDocument, GeometryDocument, LightKindDocument, MaterialDocument,
-    NodeDocument, NodeId, ProjectionDocument, SceneDocument, SceneSettingsDocument,
+    AssetDocument, GeometryDocument, MaterialDocument,
+    NodeDocument, NodeId, ProjectionDocument, SceneDocument,
     TextureDocument,
 };
+#[cfg(test)]
+use myth_scene_io::BackgroundDocument;
 
 use crate::animation_editor::{self, AnimationCommand, AnimationUiState};
 use crate::animation_preview::{PreviewCommand, PreviewStatus};
@@ -60,6 +62,8 @@ pub enum InspectorTab {
     Material,
     Logic,
     Keyframes,
+    Environment,
+    Rendering,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -164,6 +168,7 @@ pub struct UiInput<'a> {
 
 #[derive(Debug)]
 pub enum UiAction {
+    ImportEnvironment(crate::render_settings::EnvironmentImportTarget),
     Workbench(WorkbenchCommand),
     EditPose { node: String, transform: myth_scene_io::TransformDocument },
     Project(ProjectCommand),
@@ -234,6 +239,7 @@ pub fn configure_style(ctx: &egui::Context) {
 
 pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutput {
     let mut actions = Vec::new();
+    let previous_inspector = state.inspector;
     let editable = !input.busy && !input.playing;
     let quick_editable = editable && state.pending_panels().is_empty();
     // A structural command may already have selected an item in the candidate
@@ -331,6 +337,8 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 ui.selectable_value(&mut state.inspector, InspectorTab::Material, "Material / Texture");
                 ui.selectable_value(&mut state.inspector, InspectorTab::Logic, "SceneLogic");
                 ui.selectable_value(&mut state.inspector, InspectorTab::Keyframes, "Keyframes");
+                ui.selectable_value(&mut state.inspector, InspectorTab::Environment, "Environment");
+                ui.selectable_value(&mut state.inspector, InspectorTab::Rendering, "Render");
             });
             ui.separator();
             if input.playing {
@@ -341,6 +349,14 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 .show(ui, |ui| {
                     ui.scope(|ui| {
                         match state.inspector {
+                            InspectorTab::Environment | InspectorTab::Rendering => {
+                                let section = if state.inspector == InspectorTab::Environment {
+                                    SceneSettingsSection::Environment
+                                } else { SceneSettingsSection::Rendering };
+                                ui.add_enabled_ui(quick_editable, |ui| {
+                                    scene_inspector(ui, input.document, &mut actions, section);
+                                });
+                            }
                             InspectorTab::Object => {
                                 ui.add_enabled_ui(quick_editable, |ui| {
                                     if let (Some(pose), Some(document)) = (&state.pose, &state.pose_document) {
@@ -574,6 +590,15 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         state.logic = logic;
         state.keyframes = keyframes;
     }
+    // Scene lighting must be previewed in the scene, not the independent
+    // material studio. A user tab switch closes only that temporary preview.
+    if state.inspector != previous_inspector
+        && matches!(state.inspector, InspectorTab::Environment | InspectorTab::Rendering)
+        && state.material_preview.is_some()
+        && !input.busy
+    {
+        actions.push(UiAction::CloseMaterialPreview);
+    }
     UiOutput {
         actions,
         viewport: response.rect,
@@ -700,6 +725,8 @@ fn add_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
         ("Camera", AddKind::Camera),
         ("Directional light", AddKind::DirectionalLight),
         ("Point light", AddKind::PointLight),
+        ("Spot light", AddKind::SpotLight),
+        ("Rectangle light", AddKind::RectAreaLight),
     ] {
         menu_item(ui, label, "", UiAction::Add(kind), actions);
     }
@@ -763,6 +790,12 @@ fn toolbar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut 
         if ui.selectable_label(state.dock == DockTab::Project, "Project").clicked() {
             state.dock = DockTab::Project;
             state.project.view = ProjectView::Files;
+        }
+        if ui.selectable_label(state.inspector == InspectorTab::Environment, "Environment").clicked() {
+            state.inspector = InspectorTab::Environment;
+        }
+        if ui.selectable_label(state.inspector == InspectorTab::Rendering, "Render").clicked() {
+            state.inspector = InspectorTab::Rendering;
         }
         if ui
             .selectable_label(state.dock == DockTab::Animation, "Animation")
@@ -1003,7 +1036,7 @@ fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
         .selection
         .and_then(|id| input.document.nodes.iter().position(|node| node.id == id))
     else {
-        scene_inspector(ui, input.document, actions);
+        scene_inspector(ui, input.document, actions, SceneSettingsSection::All);
         return;
     };
     let mut node = input.document.nodes[index].clone();
@@ -1142,61 +1175,15 @@ fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                         active_camera = true;
                     }
                     ui.weak("Camera aspect uses this lens ratio; Fit viewport adapts the preview without changing it.");
+                    ui.separator();
+                    ui.strong("Anti-aliasing");
+                    changed |= crate::render_settings::draw_camera_aa(ui, camera);
                 });
         }
         if let Some(light) = &mut node.light {
             egui::CollapsingHeader::new("Light")
                 .default_open(true)
-                .show(ui, |ui| {
-                    changed |= color3_editor(ui, "Color", &mut light.color);
-                    changed |=
-                        number_editor(ui, "Intensity", &mut light.intensity, 0.1, 0.0..=1.0e9);
-                    changed |= ui
-                        .checkbox(&mut light.cast_shadows, "Cast shadows")
-                        .changed();
-                    match &mut light.kind {
-                        LightKindDocument::Directional => {
-                            ui.weak("Directional light");
-                        }
-                        LightKindDocument::Point { range } => {
-                            changed |= number_editor(ui, "Range", range, 0.1, 0.0..=1.0e6);
-                        }
-                        LightKindDocument::Spot {
-                            range,
-                            inner_cone,
-                            outer_cone,
-                        } => {
-                            changed |= number_editor(ui, "Range", range, 0.1, 0.0..=1.0e6);
-                            let mut inner = inner_cone.to_degrees();
-                            let mut outer = outer_cone.to_degrees();
-                            if ui
-                                .add(egui::Slider::new(&mut outer, 0.1..=89.0).text("Outer cone"))
-                                .changed()
-                            {
-                                *outer_cone = outer.to_radians();
-                                *inner_cone = inner_cone.min(*outer_cone);
-                                inner = inner_cone.to_degrees();
-                                changed = true;
-                            }
-                            if ui
-                                .add(egui::Slider::new(&mut inner, 0.0..=outer).text("Inner cone"))
-                                .changed()
-                            {
-                                *inner_cone = inner.to_radians();
-                                changed = true;
-                            }
-                        }
-                        LightKindDocument::RectArea {
-                            width,
-                            height,
-                            range,
-                        } => {
-                            changed |= number_editor(ui, "Width", width, 0.1, 0.001..=1.0e6);
-                            changed |= number_editor(ui, "Height", height, 0.1, 0.001..=1.0e6);
-                            changed |= number_editor(ui, "Range", range, 0.1, 0.0..=1.0e6);
-                        }
-                    }
-                });
+                .show(ui, |ui| { changed |= crate::render_settings::draw_light(ui, light); });
         }
         if let Some(mesh) = &mut node.mesh {
             egui::CollapsingHeader::new("Mesh")
@@ -1324,154 +1311,25 @@ fn material_inspector(ui: &mut Ui, material: &mut MaterialDocument) -> bool {
     changed
 }
 
-fn scene_inspector(ui: &mut Ui, source: &SceneDocument, actions: &mut Vec<UiAction>) {
-    ui.heading("Scene");
-    ui.weak("Select an object in the hierarchy or viewport to edit it.");
-    ui.add_space(8.0);
+#[derive(Clone, Copy)]
+enum SceneSettingsSection { All, Environment, Rendering }
+
+fn scene_inspector(ui: &mut Ui, source: &SceneDocument, actions: &mut Vec<UiAction>, section: SceneSettingsSection) {
     let mut settings = source.settings.clone();
     let mut changed = false;
-    egui::CollapsingHeader::new("Environment")
-        .default_open(true)
-        .show(ui, |ui| {
-            changed |= number_editor(
-                ui,
-                "Intensity",
-                &mut settings.environment.intensity,
-                0.05,
-                0.0..=1.0e6,
-            );
-            let mut angle = settings.environment.rotation.to_degrees();
-            if number_editor(ui, "Rotation (degrees)", &mut angle, 0.5, -360.0..=360.0) {
-                settings.environment.rotation = angle.to_radians();
-                changed = true;
-            }
-            changed |= color3_editor(ui, "Ambient", &mut settings.environment.ambient);
-            let before = settings.environment.texture.clone();
-            texture_choice(
-                ui,
-                "Environment map",
-                &mut settings.environment.texture,
-                source,
-                true,
-            );
-            changed |= before != settings.environment.texture;
-        });
-    let old_mode = match &settings.background {
-        BackgroundDocument::Color { .. } => 0,
-        BackgroundDocument::Gradient { .. } => 1,
-        BackgroundDocument::Procedural { .. } => 2,
-        BackgroundDocument::Texture { .. } => 3,
-    };
-    let mut mode = old_mode;
-    egui::ComboBox::from_id_salt("background_mode")
-        .selected_text(["Solid color", "Gradient", "Procedural sky", "Texture"][mode])
-        .show_ui(ui, |ui| {
-            for (index, name) in ["Solid color", "Gradient", "Procedural sky", "Texture"]
-                .into_iter()
-                .enumerate()
-            {
-                ui.add_enabled_ui(
-                    index != 3
-                        || source
-                            .assets
-                            .values()
-                            .any(|asset| matches!(asset, AssetDocument::Texture(_))),
-                    |ui| {
-                        ui.selectable_value(&mut mode, index, name);
-                    },
-                );
-            }
-        });
-    if mode != old_mode {
-        settings.background_uniforms.intensity = 1.0;
-        settings.background_uniforms.rotation = 0.0;
-        settings.background = match mode {
-            0 => BackgroundDocument::Color {
-                color: [0.04, 0.05, 0.07, 1.0],
-            },
-            1 => {
-                let top = [0.065, 0.085, 0.13, 1.0];
-                let bottom = [0.025, 0.03, 0.045, 1.0];
-                settings.background_uniforms.color_top = top;
-                settings.background_uniforms.color_bottom = bottom;
-                BackgroundDocument::Gradient { top, bottom }
-            }
-            2 => procedural_background(),
-            _ => BackgroundDocument::Texture {
-                texture: source
-                    .assets
-                    .iter()
-                    .find(|(_, asset)| matches!(asset, AssetDocument::Texture(_)))
-                    .expect("texture mode is enabled only with a texture")
-                    .0
-                    .clone(),
-                rotation: 0.0,
-                intensity: 1.0,
-                mapping: myth_scene_io::BackgroundMappingDocument::Equirectangular,
-            },
-        };
-        changed = true;
+    if matches!(section, SceneSettingsSection::All | SceneSettingsSection::Environment) {
+        ui.strong("ENVIRONMENT");
+        let output = crate::render_settings::draw_environment(ui, &mut settings, &source.assets);
+        changed |= output.changed;
+        for action in output.actions {
+            let crate::render_settings::EnvironmentAction::ImportHdr(target) = action;
+            actions.push(UiAction::ImportEnvironment(target));
+        }
     }
-    let mut background_edits = Vec::new();
-    egui::CollapsingHeader::new("Background")
-        .default_open(true)
-        .show(ui, |ui| match &mut settings.background {
-            BackgroundDocument::Color { color } => {
-                changed |= color4_editor(ui, "Color", color);
-            }
-            BackgroundDocument::Gradient { .. } => {
-                let mut top = settings.background_uniforms.color_top;
-                let mut bottom = settings.background_uniforms.color_bottom;
-                if color4_editor(ui, "Top", &mut top) {
-                    background_edits.push(BackgroundEdit::TopColor(top));
-                }
-                if color4_editor(ui, "Bottom", &mut bottom) {
-                    background_edits.push(BackgroundEdit::BottomColor(bottom));
-                }
-            }
-            BackgroundDocument::Texture { texture, .. } => {
-                let mut selected = Some(texture.clone());
-                texture_choice(ui, "Background image", &mut selected, source, false);
-                if let Some(selected) = selected
-                    && *texture != selected
-                {
-                    *texture = selected;
-                    changed = true;
-                }
-                ui.add(
-                    egui::Label::new(RichText::new(texture.as_str()).small().color(MUTED))
-                        .truncate(),
-                )
-                .on_hover_text(texture.as_str());
-                let mut intensity = settings.background_uniforms.intensity;
-                if number_editor(ui, "Intensity", &mut intensity, 0.05, 0.0..=1.0e6) {
-                    background_edits.push(BackgroundEdit::Intensity(intensity));
-                }
-                let mut degrees = settings.background_uniforms.rotation.to_degrees();
-                if number_editor(ui, "Rotation (degrees)", &mut degrees, 0.5, -360.0..=360.0) {
-                    background_edits.push(BackgroundEdit::Rotation(degrees.to_radians()));
-                }
-            }
-            BackgroundDocument::Procedural { sky } => {
-                ui.weak("Procedural sky");
-                changed |= number_editor(
-                    ui,
-                    "Sun intensity",
-                    &mut sky.sun_intensity,
-                    0.1,
-                    0.0..=1.0e6,
-                );
-                changed |= number_editor(
-                    ui,
-                    "Moon intensity",
-                    &mut sky.moon_intensity,
-                    0.1,
-                    0.0..=1.0e6,
-                );
-            }
-        });
-    for edit in background_edits {
-        changed |= apply_background_edit(&mut settings, edit);
+    if matches!(section, SceneSettingsSection::All | SceneSettingsSection::Rendering) {
+        ui.separator();
+        ui.strong("SCENE RENDER SETTINGS");
+        changed |= crate::render_settings::draw_postprocess(ui, &mut settings, &source.assets);
     }
     if changed {
         let mut document = source.clone();
@@ -1483,74 +1341,6 @@ fn scene_inspector(ui: &mut Ui, source: &SceneDocument, actions: &mut Vec<UiActi
     }
 }
 
-fn texture_choice(
-    ui: &mut Ui,
-    label: &str,
-    value: &mut Option<String>,
-    document: &SceneDocument,
-    optional: bool,
-) {
-    let selected = value.as_deref().unwrap_or(label).to_owned();
-    display_name::combo_box(ui, label, &selected, |ui| {
-        if optional {
-            ui.selectable_value(value, None, "None");
-        }
-        for (id, asset) in &document.assets {
-            if matches!(asset, AssetDocument::Texture(_)) {
-                display_name::selectable_value(ui, value, Some(id.clone()), id, id);
-            }
-        }
-    });
-}
-
-fn procedural_background() -> BackgroundDocument {
-    let mut scene = myth::scene::Scene::new();
-    scene
-        .background
-        .set_mode(myth::scene::background::BackgroundMode::Procedural(
-            myth::scene::background::ProceduralSkyParams::default(),
-        ));
-    SceneSettingsDocument::capture(&scene, |_| {
-        Err(myth_scene_io::SceneIoError::Invalid(
-            "builtin sky has no texture references".into(),
-        ))
-    })
-    .expect("builtin procedural sky is valid")
-    .background
-}
-
-enum BackgroundEdit {
-    TopColor([f32; 4]),
-    BottomColor([f32; 4]),
-    Intensity(f32),
-    Rotation(f32),
-}
-
-/// Mode values and GPU uniforms are independently authorable in Scene IO. A
-/// control edits the value actually rendered and synchronizes just that field;
-/// inspecting a scene or editing its environment must not normalize the others.
-fn apply_background_edit(settings: &mut SceneSettingsDocument, edit: BackgroundEdit) -> bool {
-    match (&mut settings.background, edit) {
-        (BackgroundDocument::Gradient { top, .. }, BackgroundEdit::TopColor(value)) => {
-            *top = value;
-            settings.background_uniforms.color_top = value;
-        }
-        (BackgroundDocument::Gradient { bottom, .. }, BackgroundEdit::BottomColor(value)) => {
-            *bottom = value;
-            settings.background_uniforms.color_bottom = value;
-        }
-        (BackgroundDocument::Texture { intensity, .. }, BackgroundEdit::Intensity(value)) => {
-            *intensity = value;
-            settings.background_uniforms.intensity = value;
-        }
-        (BackgroundDocument::Texture { rotation, .. }, BackgroundEdit::Rotation(value)) => {
-            *rotation = value;
-            settings.background_uniforms.rotation = value;
-        }
-        _ => return false,
-    }
-    true
-}
 
 fn vec3_editor(ui: &mut Ui, label: &str, value: &mut [f32; 3], speed: f64) -> bool {
     ui.label(label);
@@ -1863,101 +1653,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edited_gradient_field_reaches_runtime_and_preserves_other_uniforms() {
-        let original_bottom = [0.1, 0.2, 0.3, 1.0];
-        let mut settings = SceneSettingsDocument {
-            background: BackgroundDocument::Gradient {
-                top: [1.0; 4],
-                bottom: original_bottom,
-            },
-            ..Default::default()
-        };
-        settings.background_uniforms.color_top = [0.0; 4];
-        settings.background_uniforms.color_bottom = [0.7, 0.6, 0.5, 1.0];
-        settings.background_uniforms.intensity = 4.0;
-        let original_uniforms = settings.background_uniforms.clone();
-        let edited_top = [0.2, 0.4, 0.6, 1.0];
-        assert!(apply_background_edit(
-            &mut settings,
-            BackgroundEdit::TopColor(edited_top)
-        ));
-        assert_eq!(
-            settings.background,
-            BackgroundDocument::Gradient {
-                top: edited_top,
-                bottom: original_bottom,
+    fn environment_tab_edits_scene_and_routes_import_without_changing_node_selection() {
+        use crate::render_settings::EnvironmentImportTarget;
+        fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() * 0.5),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, label)),
+                _ => None,
             }
-        );
-        assert_eq!(settings.background_uniforms.color_top, edited_top);
-        assert_eq!(
-            settings.background_uniforms.color_bottom,
-            original_uniforms.color_bottom
-        );
-        assert_eq!(
-            settings.background_uniforms.intensity,
-            original_uniforms.intensity
-        );
-
-        let mut scene = myth::prelude::Scene::new();
-        settings
-            .apply(&mut scene, |_| unreachable!("gradient has no texture"))
-            .unwrap();
-        let captured =
-            SceneSettingsDocument::capture(&scene, |_| unreachable!("gradient has no texture"))
-                .unwrap();
-        assert_eq!(captured.background, settings.background);
-        assert_eq!(captured.background_uniforms, settings.background_uniforms);
-    }
-
-    #[test]
-    fn texture_edits_sync_only_the_chosen_field() {
-        let mut settings = SceneSettingsDocument {
-            background: BackgroundDocument::Texture {
-                texture: "sky".into(),
-                intensity: 1.0,
-                rotation: 0.25,
-                mapping: myth_scene_io::BackgroundMappingDocument::Equirectangular,
-            },
-            ..Default::default()
-        };
-        settings.background_uniforms.intensity = 3.0;
-        settings.background_uniforms.rotation = 0.5;
-        let colors_before = (
-            settings.background_uniforms.color_top,
-            settings.background_uniforms.color_bottom,
-        );
-        assert!(apply_background_edit(
-            &mut settings,
-            BackgroundEdit::Intensity(5.0)
-        ));
-        let BackgroundDocument::Texture {
-            intensity,
-            rotation,
-            ..
-        } = settings.background
-        else {
-            panic!("texture mode changed")
-        };
-        assert_eq!(intensity, 5.0);
-        assert_eq!(settings.background_uniforms.intensity, 5.0);
-        assert_eq!(rotation, 0.25);
-        assert_eq!(settings.background_uniforms.rotation, 0.5);
-        assert!(apply_background_edit(
-            &mut settings,
-            BackgroundEdit::Rotation(1.0)
-        ));
-        let BackgroundDocument::Texture { rotation, .. } = settings.background else {
-            panic!("texture mode changed")
-        };
-        assert_eq!(rotation, 1.0);
-        assert_eq!(settings.background_uniforms.rotation, 1.0);
-        assert_eq!(
-            (
-                settings.background_uniforms.color_top,
-                settings.background_uniforms.color_bottom
-            ),
-            colors_before
-        );
+        }
+        let session = crate::session::EditorSession::new(".".into()).unwrap();
+        let source = &session.document;
+        for (label, target) in [
+            ("Clear ambient", None),
+            ("Import HDR for IBL...", Some(EnvironmentImportTarget::Ibl)),
+            ("Import HDR for IBL + background...", Some(EnvironmentImportTarget::Both)),
+            ("Environment", None),
+            ("Render", None),
+        ] {
+            let context = egui::Context::default();
+            let close_preview = matches!(label, "Environment" | "Render");
+            let mut state = UiState {
+                inspector: if close_preview { InspectorTab::Object } else { InspectorTab::Environment },
+                material_preview: close_preview.then(|| "preview-material".into()),
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut frame = |events| {
+                context.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1100.0))),
+                    events,
+                    ..Default::default()
+                }, |root| {
+                    actions.extend(draw(root, &mut state, UiInput {
+                        document: source, selection: session.selected.as_deref(), path: None,
+                        dirty: false, busy: false, playing: false, can_undo: false,
+                        can_redo: false, error: None, preview: None,
+                    }).actions);
+                })
+            };
+            frame(Vec::new());
+            let output = frame(Vec::new());
+            let pos = output.shapes.iter().find_map(|shape| text_position(&shape.shape, label)).expect(label);
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            assert_eq!(actions.len(), 1, "one scene operation, no selection changes: {label}");
+            match (&actions[0], target) {
+                (UiAction::CloseMaterialPreview, None) if close_preview => (),
+                (UiAction::ImportEnvironment(actual), Some(expected)) => assert_eq!(*actual, expected),
+                (UiAction::ReplaceDocument {document, ..}, None) => {
+                    let mut expected = source.clone();
+                    expected.settings.environment.ambient = [0.0; 3];
+                    assert_eq!(**document, expected);
+                }
+                _ => panic!("unexpected command from {label}"),
+            }
+        }
     }
 
     #[test]

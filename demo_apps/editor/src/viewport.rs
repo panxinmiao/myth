@@ -18,7 +18,7 @@ use myth::gizmos::{
 use myth::prelude::{Camera, NodeHandle, SceneRaycastOptions, Transform};
 use myth::resources::{AntiAliasingMode, BoundingBox, Ray3};
 use myth::scene::{Frustum, RenderCamera};
-use myth::scene_io::{LoadedScene, NodeId, SceneDocument, TransformDocument};
+use myth::scene_io::{CameraDocument, LoadedScene, NodeId, SceneDocument, TransformDocument};
 
 /// One gesture produces Begin, zero or more Update events, then Commit/Cancel.
 /// Only Commit should create an undo entry. Cancel has already restored runtime.
@@ -55,6 +55,23 @@ enum Navigation {
     Pan(PointerButton),
 }
 
+#[derive(PartialEq)]
+struct SceneCameraKey {
+    scene_id: u32,
+    node: NodeHandle,
+    settings: CameraDocument,
+    rect: Rect,
+    size: [u32; 2],
+    pixels_per_point: f32,
+}
+
+/// Temporal state belongs to the editor view, never the authored component.
+/// Reusing this camera also keeps extraction from consuming the source's cuts.
+struct SceneCameraPreview {
+    key: SceneCameraKey,
+    camera: Camera,
+}
+
 pub struct Viewport {
     camera: Camera,
     pose: Transform,
@@ -71,6 +88,7 @@ pub struct Viewport {
     camera_aspect: CameraAspect,
     content_rect: Option<Rect>,
     camera_status: Option<String>,
+    scene_camera: Option<SceneCameraPreview>,
 }
 
 impl Default for Viewport {
@@ -94,6 +112,7 @@ impl Default for Viewport {
             camera_aspect: CameraAspect::Fixed,
             content_rect: None,
             camera_status: None,
+            scene_camera: None,
         }
     }
 }
@@ -103,6 +122,7 @@ impl Viewport {
         if self.camera_view != view {
             self.camera_view = view;
             self.navigation = None;
+            self.scene_camera = None;
         }
     }
 
@@ -112,12 +132,26 @@ impl Viewport {
     }
 
     pub fn set_camera_aspect(&mut self, aspect: CameraAspect) {
-        self.camera_aspect = aspect;
+        if self.camera_aspect != aspect {
+            self.camera_aspect = aspect;
+            self.scene_camera = None;
+        }
     }
 
     #[must_use]
     pub fn camera_aspect(&self) -> CameraAspect {
         self.camera_aspect
+    }
+
+    /// Reject temporal history on the next scene-view update after a discrete
+    /// seek or authored edit. Keep the preview camera's identity and Halton
+    /// sequence; normal playback and paused redraws must not call this.
+    pub fn invalidate_scene_history(&mut self) {
+        if let Some(preview) = &mut self.scene_camera {
+            preview.camera.mark_camera_cut();
+        }
+        // A missing preview already requests a cut when initialized. The
+        // authored camera's pending cut and temporal state remain untouched.
     }
 
     #[must_use]
@@ -325,6 +359,8 @@ impl Viewport {
     }
 
     fn refresh_camera(&mut self, rect: Rect, size: [u32; 2], ppp: f32) {
+        // Returning to the scene view after a fallback must reject old history.
+        self.scene_camera = None;
         self.view = None;
         self.render_snapshot = None;
         self.content_rect = None;
@@ -371,48 +407,80 @@ impl Viewport {
         self.content_rect = None;
         loaded.scene.update_matrix_world();
         let handle = match &self.camera_view {
-            CameraView::Editor => return false,
+            CameraView::Editor => {
+                self.scene_camera = None;
+                return false;
+            }
             CameraView::ActiveScene => loaded.scene.active_camera,
             CameraView::Camera(id) => loaded.node(id),
         };
         let Some(handle) = handle else {
+            self.scene_camera = None;
             return false;
         };
-        let Some(mut camera) = loaded.scene.cameras.get(handle).cloned() else {
+        let Some(source) = loaded.scene.cameras.get(handle) else {
+            self.scene_camera = None;
             return false;
         };
         let Some(world) = crate::camera_editor::valid_camera_world(loaded, handle) else {
+            self.scene_camera = None;
             return false;
         };
         let Some(rect) = (match self.camera_aspect {
-            CameraAspect::Fixed => camera_rect(panel, camera.aspect()),
+            CameraAspect::Fixed => camera_rect(panel, source.aspect()),
             CameraAspect::Viewport => Some(panel),
         }) else {
+            self.scene_camera = None;
             return false;
         };
         let Some(mapping) = panel_clip_transform(rect, size, ppp) else {
+            self.scene_camera = None;
             return false;
         };
-        // The scene camera component remains untouched. This clean snapshot is
-        // updated from the runtime world transform after animation evaluation.
-        let aspect = camera.aspect();
-        camera.set_viewport_size(rect.width() * ppp, rect.height() * ppp);
-        if self.camera_aspect == CameraAspect::Fixed {
-            camera.set_aspect(aspect);
+        let Ok(settings) = CameraDocument::from_runtime(source) else {
+            self.scene_camera = None;
+            return false;
+        };
+        let key = SceneCameraKey {
+            scene_id: loaded.scene.id(),
+            node: handle,
+            settings,
+            rect,
+            size,
+            pixels_per_point: ppp,
+        };
+        if self
+            .scene_camera
+            .as_ref()
+            .is_none_or(|preview| preview.key != key)
+        {
+            let mut camera = source.clone();
+            camera.set_viewport_size(rect.width() * ppp, rect.height() * ppp);
+            if self.camera_aspect == CameraAspect::Fixed {
+                camera.set_aspect(source.aspect());
+            }
+            self.scene_camera = Some(SceneCameraPreview { key, camera });
         }
-        // Full-window jitter would be scaled by the panel mapping. Keep editor
-        // previews stable, preserving MSAA/FXAA settings that do not use jitter.
-        if camera.is_taa_enabled() {
-            camera.set_aa_mode(AntiAliasingMode::None);
-        }
+        let camera = &mut self
+            .scene_camera
+            .as_mut()
+            .expect("scene camera prepared")
+            .camera;
+        // Advance once per editor update, retaining the Halton sequence and
+        // previous world pose between frames. Configuration changes above are
+        // the only reason to reapply viewport/lens setters and request a cut.
+        camera.step_frame();
         camera.update_view_projection(&world);
         let mut snapshot = camera.extract_render_camera();
         snapshot.projection_matrix = mapping * snapshot.projection_matrix;
         snapshot.unjittered_projection = mapping * snapshot.unjittered_projection;
+        // The jitter was generated in panel pixels; the renderer consumes it
+        // in full-target NDC, just like the mapped rasterization projection.
+        snapshot.jitter *= Vec2::new(mapping.x_axis.x, mapping.y_axis.y);
         snapshot.view_projection_matrix = snapshot.projection_matrix * snapshot.view_matrix;
         snapshot.frustum = Frustum::from_matrix(snapshot.view_projection_matrix);
         self.view = HelperView::new(
-            snapshot.view_projection_matrix,
+            snapshot.unjittered_projection * snapshot.view_matrix,
             Vec2::new(size[0] as f32, size[1] as f32),
         );
         self.render_snapshot = Some(snapshot);
@@ -654,6 +722,245 @@ pub(crate) fn local_from_world(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn camera_scene(camera: &Camera) -> LoadedScene {
+        let mut node = myth::scene_io::NodeDocument::new("camera");
+        node.camera = Some(CameraDocument::from_runtime(camera).unwrap());
+        let document = SceneDocument {
+            nodes: vec![node],
+            roots: vec!["camera".into()],
+            active_camera: Some("camera".into()),
+            ..SceneDocument::default()
+        };
+        crate::workflow::instantiate_document(&document, std::path::Path::new("."))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scene_preview_advances_taa_history_with_correct_full_window_jitter_and_stable_picking()
+    {
+        for mut camera in [
+            Camera::new_perspective(60.0, 2.0, 0.1),
+            Camera::new_orthographic(2.0, 2.0, 0.1, 100.0),
+        ] {
+            camera.set_aa_mode(AntiAliasingMode::taa_fxaa());
+            let mut loaded = camera_scene(&camera).await;
+            let handle = loaded.node("camera").unwrap();
+            let untouched = format!("{:?}", loaded.scene.cameras[handle]);
+            let panel = Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 300.0));
+            let mut viewport = Viewport::default();
+            viewport.set_camera_view(CameraView::ActiveScene);
+            let mut previous_jitter = None;
+            let mut previous_ray: Option<myth::gizmos::HelperRay> = None;
+            let mut camera_id = None;
+            for frame in 0..6 {
+                assert!(viewport.refresh_scene_camera(&mut loaded, panel, [1200, 900], 1.5));
+                let snapshot = viewport.render_camera().unwrap();
+                assert_eq!(snapshot.camera_cut, u32::from(frame == 0));
+                assert!(snapshot.aa_mode.is_taa() && snapshot.aa_mode.is_fxaa());
+                if let Some(previous) = previous_jitter {
+                    assert_ne!(snapshot.jitter, previous);
+                }
+                previous_jitter = Some(snapshot.jitter);
+                if let Some(previous) = camera_id {
+                    assert_eq!(snapshot.camera_id, previous);
+                }
+                camera_id = Some(snapshot.camera_id);
+                // Projection and renderer jitter must use the same full-window
+                // coordinate system, including letterboxing and Retina scale.
+                let point = Vec4::new(0.3, -0.2, -5.0, 1.0);
+                let raster = snapshot.projection_matrix * point;
+                let clean = snapshot.unjittered_projection * point;
+                let observed = (raster / raster.w - clean / clean.w).truncate().truncate();
+                assert!(observed.abs_diff_eq(snapshot.jitter, 2.0e-7));
+                let pixel_jitter = snapshot.jitter * Vec2::new(1200.0, 900.0) * 0.5;
+                assert!(pixel_jitter.abs().cmple(Vec2::splat(0.5)).all());
+                let content = viewport.content_rect().unwrap();
+                let point = Vec2::new(content.center().x + 30.0, content.center().y) * 1.5;
+                let ray = viewport.view.unwrap().ray(point).unwrap();
+                if let Some(previous) = previous_ray {
+                    assert!(ray.origin.abs_diff_eq(previous.origin, 1.0e-6));
+                    assert!(ray.direction.abs_diff_eq(previous.direction, 1.0e-6));
+                }
+                previous_ray = Some(ray);
+            }
+            // Includes the source's private temporal/cut/matrix state as well
+            // as authored lens settings: editor extraction consumes none of it.
+            assert_eq!(format!("{:?}", loaded.scene.cameras[handle]), untouched);
+        }
+    }
+
+    #[tokio::test]
+    async fn scene_preview_resets_history_for_layout_lens_aa_and_camera_changes() {
+        let mut camera = Camera::new_perspective(60.0, 2.0, 0.1);
+        camera.set_aa_mode(AntiAliasingMode::taa());
+        let mut loaded = camera_scene(&camera).await;
+        let handle = loaded.node("camera").unwrap();
+        let panel = Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 300.0));
+        let mut viewport = Viewport::default();
+        viewport.set_camera_view(CameraView::ActiveScene);
+        let sample = |viewport: &mut Viewport, loaded: &mut LoadedScene, panel, size, ppp| {
+            assert!(viewport.refresh_scene_camera(loaded, panel, size, ppp));
+            viewport.render_camera().unwrap()
+        };
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, panel, [1200, 900], 1.5).camera_cut,
+            1
+        );
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, panel, [1200, 900], 1.5).camera_cut,
+            0
+        );
+        let moved = panel.translate(egui::vec2(10.0, 0.0));
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1200, 900], 1.5).camera_cut,
+            1
+        );
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1200, 900], 1.5).camera_cut,
+            0
+        );
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.5).camera_cut,
+            1
+        );
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_cut,
+            1
+        );
+        viewport.set_camera_aspect(CameraAspect::Viewport);
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_cut,
+            1
+        );
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_cut,
+            0
+        );
+        loaded
+            .scene
+            .cameras
+            .get_mut(handle)
+            .unwrap()
+            .set_fov(45.0_f32.to_radians());
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_cut,
+            1
+        );
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_cut,
+            0
+        );
+        for mode in [
+            AntiAliasingMode::msaa(),
+            AntiAliasingMode::fxaa(),
+            AntiAliasingMode::msaa_fxaa(),
+            AntiAliasingMode::taa_fxaa(),
+        ] {
+            loaded
+                .scene
+                .cameras
+                .get_mut(handle)
+                .unwrap()
+                .set_aa_mode(mode);
+            let snapshot = sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0);
+            assert_eq!(snapshot.camera_cut, 1);
+            assert_eq!(
+                snapshot.aa_mode.msaa_sample_count(),
+                mode.msaa_sample_count()
+            );
+            assert_eq!(snapshot.aa_mode.is_fxaa(), mode.is_fxaa());
+            assert_eq!(snapshot.aa_mode.is_taa(), mode.is_taa());
+            if !mode.is_taa() {
+                assert_eq!(snapshot.jitter, Vec2::ZERO);
+            }
+            assert_eq!(
+                sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_cut,
+                0
+            );
+        }
+        // Returning after editor view or temporarily missing cameras must not
+        // reuse a history that was rendered through another projection.
+        viewport.set_camera_view(CameraView::Editor);
+        viewport.set_camera_view(CameraView::ActiveScene);
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_cut,
+            1
+        );
+        viewport.set_camera_view(CameraView::Camera("missing".into()));
+        assert!(!viewport.refresh_scene_camera(&mut loaded, moved, [1400, 900], 1.0));
+        viewport.set_camera_view(CameraView::ActiveScene);
+        assert_eq!(
+            sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_cut,
+            1
+        );
+        let mut replacement = camera_scene(&camera).await;
+        let old_id = sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_id;
+        let snapshot = sample(&mut viewport, &mut replacement, moved, [1400, 900], 1.0);
+        assert_eq!(snapshot.camera_cut, 1);
+        assert_ne!(snapshot.camera_id, old_id);
+    }
+
+    #[tokio::test]
+    async fn explicit_seek_invalidation_cuts_once_without_changing_camera_identity_or_source() {
+        let mut camera = Camera::new_perspective(60.0, 2.0, 0.1);
+        camera.set_aa_mode(AntiAliasingMode::taa());
+        let mut loaded = camera_scene(&camera).await;
+        let handle = loaded.node("camera").unwrap();
+        let untouched = format!("{:?}", loaded.scene.cameras[handle]);
+        let authored_settings =
+            CameraDocument::from_runtime(&loaded.scene.cameras[handle]).unwrap();
+        let panel = Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 300.0));
+        let mut viewport = Viewport::default();
+        viewport.set_camera_view(CameraView::ActiveScene);
+        let sample = |viewport: &mut Viewport, loaded: &mut LoadedScene| {
+            assert!(viewport.refresh_scene_camera(loaded, panel, [1200, 900], 1.5));
+            assert_eq!(
+                CameraDocument::from_runtime(&loaded.scene.cameras[handle]).unwrap(),
+                authored_settings
+            );
+            viewport.render_camera().unwrap()
+        };
+        let first = sample(&mut viewport, &mut loaded);
+        assert_eq!(first.camera_cut, 1);
+        assert_eq!(sample(&mut viewport, &mut loaded).camera_cut, 0);
+
+        // A seek can change animated objects while this camera stays still.
+        viewport.invalidate_scene_history();
+        let static_seek = sample(&mut viewport, &mut loaded);
+        assert_eq!(static_seek.camera_cut, 1);
+        assert_eq!(static_seek.camera_id, first.camera_id);
+        assert_eq!(static_seek.view_matrix, first.view_matrix);
+        let settled = sample(&mut viewport, &mut loaded);
+        assert_eq!(settled.camera_cut, 0);
+        assert_ne!(settled.jitter, static_seek.jitter);
+        assert_eq!(format!("{:?}", loaded.scene.cameras[handle]), untouched);
+
+        // A discontinuous seek smaller than Camera's teleport threshold must
+        // also discard history. Ordinary small movements remain continuous.
+        loaded
+            .scene
+            .edit_node_transform(handle, |transform| transform.position.x = 0.1);
+        // Scene's transform synchronization updates the source camera's world
+        // matrices normally. Compare the fully synchronized source around only
+        // viewport refresh/invalidation, not around the deliberate scene edit.
+        loaded.scene.update_matrix_world();
+        let after_move = format!("{:?}", loaded.scene.cameras[handle]);
+        assert_eq!(sample(&mut viewport, &mut loaded).camera_cut, 0);
+        assert_eq!(format!("{:?}", loaded.scene.cameras[handle]), after_move);
+        loaded
+            .scene
+            .edit_node_transform(handle, |transform| transform.position.x = 0.2);
+        loaded.scene.update_matrix_world();
+        let after_seek = format!("{:?}", loaded.scene.cameras[handle]);
+        viewport.invalidate_scene_history();
+        let moved_seek = sample(&mut viewport, &mut loaded);
+        assert_eq!(moved_seek.camera_cut, 1);
+        assert_eq!(moved_seek.camera_id, first.camera_id);
+        assert_eq!(sample(&mut viewport, &mut loaded).camera_cut, 0);
+        assert_eq!(format!("{:?}", loaded.scene.cameras[handle]), after_seek);
+    }
 
     #[test]
     fn repeated_camera_view_selection_does_not_interrupt_editor_navigation() {

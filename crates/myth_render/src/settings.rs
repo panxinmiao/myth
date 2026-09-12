@@ -53,7 +53,7 @@ pub use myth_resources::AntiAliasingMode;
 /// is available.
 ///
 /// Anti-aliasing is configured **independently** via
-/// [`RendererSettings::aa_mode`], keeping rasterization state orthogonal
+/// [`myth_scene::Camera::aa_mode`], keeping rasterization state orthogonal
 /// to topology selection.
 ///
 /// # Path Comparison

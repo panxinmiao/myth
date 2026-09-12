@@ -29,6 +29,8 @@ pub enum AddKind {
     Camera,
     DirectionalLight,
     PointLight,
+    SpotLight,
+    RectAreaLight,
 }
 
 impl AddKind {
@@ -42,6 +44,8 @@ impl AddKind {
             Self::Camera => "Camera",
             Self::DirectionalLight => "Directional Light",
             Self::PointLight => "Point Light",
+            Self::SpotLight => "Spot Light",
+            Self::RectAreaLight => "Rectangle Light",
         }
     }
 }
@@ -403,6 +407,28 @@ impl EditorSession {
                     12.0,
                 ))?);
                 node.transform.translation = [0.0, 2.0, 0.0];
+            }
+            AddKind::SpotLight => {
+                node.light = Some(LightDocument::from_runtime(&Light::new_spot(
+                    Vec3::ONE,
+                    30.0,
+                    15.0,
+                    20.0_f32.to_radians(),
+                    35.0_f32.to_radians(),
+                ))?);
+                node.transform.translation = [0.0, 3.0, 2.0];
+                node.transform.rotation = Quat::from_rotation_x(-0.8).to_array();
+            }
+            AddKind::RectAreaLight => {
+                node.light = Some(LightDocument::from_runtime(&Light::new_rect_area(
+                    Vec3::ONE,
+                    10.0,
+                    2.0,
+                    1.0,
+                    15.0,
+                ))?);
+                node.transform.translation = [0.0, 3.0, 2.0];
+                node.transform.rotation = Quat::from_rotation_x(-0.8).to_array();
             }
             _ => {}
         }

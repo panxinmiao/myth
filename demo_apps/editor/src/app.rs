@@ -345,11 +345,17 @@ impl AppHandler for EditorApp {
         if let Some(preview) = &mut self.preview {
             preview.assets.process_loading_events();
             for command in self.pending_preview.drain(..) {
+                let discontinuity = matches!(
+                    command,
+                    PreviewCommand::Seek { .. } | PreviewCommand::PlayAction { .. }
+                );
                 if let Err(error) = self
                     .preview_controller
                     .apply(command, preview, &engine.input)
                 {
                     self.error = Some(error);
+                } else if discontinuity {
+                    self.viewport.invalidate_scene_history();
                 }
             }
         }
@@ -1051,6 +1057,7 @@ impl EditorApp {
                 | UiAction::Add(_)
                 | UiAction::ImportGltf
                 | UiAction::ImportTexture { .. }
+                | UiAction::ImportEnvironment(_)
                 | UiAction::PreviewMaterial(_)
                 | UiAction::AlignCameraToView(_)
                 | UiAction::ReplaceDocument { .. }
@@ -1083,6 +1090,7 @@ impl EditorApp {
             UiAction::SaveAs => self.save(true),
             UiAction::ImportGltf => self.import(None),
             UiAction::ImportTexture { hdr, environment } => self.import_texture(hdr, environment),
+            UiAction::ImportEnvironment(target) => self.import_texture_target(true, Some(target)),
             UiAction::PreviewMaterial(id) => self.start_material_preview(id),
             UiAction::CloseMaterialPreview => self.close_material_preview(),
             UiAction::AlignCameraToView(id) => {
@@ -1175,6 +1183,8 @@ impl EditorApp {
                     pose.session.playing = false;
                     if let Err(error) = pose.session.sample(&mut pose.loaded) {
                         self.error = Some(error);
+                    } else {
+                        self.viewport.invalidate_scene_history();
                     }
                 }
             }
@@ -1343,6 +1353,7 @@ impl EditorApp {
                     .expect("prepared pose scene unchanged");
             }
             self.session = candidate;
+            self.viewport.invalidate_scene_history();
             self.ui_state.pose_document = None;
             match (resume, &mut self.pose) {
                 (Some(mut session), Some(pose)) => {
@@ -1441,12 +1452,16 @@ impl EditorApp {
         ) {
             AuthoringRuntimeInstall::Animation => {
                 self.session = candidate;
+                self.viewport.invalidate_scene_history();
                 self.ui_state.reconcile(&self.session.document);
                 self.project_needs_refresh = true;
                 self.ui_state
                     .record_event("Animation edit applied without reloading scene assets.");
             }
-            AuthoringRuntimeInstall::Properties => self.session = candidate,
+            AuthoringRuntimeInstall::Properties => {
+                self.session = candidate;
+                self.viewport.invalidate_scene_history();
+            }
             AuthoringRuntimeInstall::Rebuild => self.rebuild(candidate),
         }
     }
@@ -1828,9 +1843,20 @@ impl EditorApp {
     }
 
     fn import_texture(&mut self, hdr: bool, environment: bool) {
+        self.import_texture_target(
+            hdr,
+            environment.then_some(crate::render_settings::EnvironmentImportTarget::Both),
+        );
+    }
+
+    fn import_texture_target(
+        &mut self,
+        hdr: bool,
+        environment: Option<crate::render_settings::EnvironmentImportTarget>,
+    ) {
         let session = self.session.clone();
         self.spawn(async move {
-            let dialog = rfd::AsyncFileDialog::new().set_title(if environment {
+            let dialog = rfd::AsyncFileDialog::new().set_title(if environment.is_some() {
                 "Import HDR environment"
             } else {
                 "Import texture"
@@ -1843,9 +1869,13 @@ impl EditorApp {
             let Some(file) = dialog.pick_file().await else {
                 return Ok(TaskResult::Cancelled);
             };
-            let (session, loaded) =
-                workflow::import_texture(session, file.path().to_path_buf(), hdr, environment)
-                    .await?;
+            let (session, loaded) = workflow::import_texture_with_target(
+                session,
+                file.path().to_path_buf(),
+                hdr,
+                environment,
+            )
+            .await?;
             Ok(TaskResult::Install {
                 session: Box::new(session),
                 loaded: Box::new(loaded),

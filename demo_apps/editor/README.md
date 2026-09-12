@@ -174,9 +174,40 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 
 通过 `File > Import texture...` 或材质面板导入图片，随后将其绑定到材质槽。普通图片默认 sRGB 并生成 mipmap；法线、粗糙度等数据贴图应在纹理检查器中切换为 Linear 后 Apply。同一纹理资源的颜色空间会影响全部引用它的槽；需要不同解释时应使用独立纹理资源。
 
-`File > Import HDR environment...` 同时设置环境贴图与全景背景；材质面板的 `Import HDR` 只导入资源。选中 `Scene settings` 可选择已有环境纹理、强度、旋转和环境光，或切换纯色、渐变、程序化天空、纹理背景。昼夜逻辑影响天空的效果需要程序化背景。
+`File > Import HDR environment...` 同时设置 IBL 与全景背景；材质面板的 `Import HDR` 只导入资源。顶部或 Inspector 的 **Environment** 打开独立环境设置，无需取消当前对象选择。切换到 Environment 或 Render 会退出材质球预览，以便在作者场景中观察设置效果。具体来源及导入范围见下节。
 
 已注册自定义材质可以检查参数及 Shader 合约，当前保持只读。其参数、uniform 字节和 Shader 合约必须由 codec 一致重建，不能把任意 JSON 修改当作有效的着色器编辑；通用编辑 API 属于后续阶段。
+
+## 灯光、环境与渲染设置
+
+这些控件修改作者场景，可撤销、重做并随场景保存；Play 期间只读。数值参数即时生效，调色板通过 `Apply color` 确认；仅打开调色板不会修改原始 HDR 颜色。已有材质、动画或逻辑草稿需要先 Apply 或 Revert。
+
+**Environment** 将三种来源分开展示：
+
+- **Ambient light**：固定基础环境光。编辑器初始场景显式设置 RGB `[0.2, 0.22, 0.28]`，因此关闭默认平行光后仍有照明；它不是隐藏灯光节点。点击 `Clear ambient` 归零，或编辑颜色和 HDR 数值。
+- **Image-based lighting (IBL)**：选择场景已有纹理，设置强度、旋转和烘焙尺寸；`Disable IBL` 将强度归零并保留来源，`Clear stored IBL map` 清除贴图引用。它们不改变 Ambient 或背景。
+- **Background**：纯色、渐变、纹理或程序化天空。贴图支持全景、Cubemap 或屏幕背景，按纹理维度筛选；程序化天空可设置日月方向、亮度、星图与大气参数。Day / Night 逻辑可在 Play 时更新天空。
+
+`Import HDR for IBL...` 只替换照明贴图，`Import HDR for background only...` 只替换可见背景，`Import HDR for IBL + background...` 同时替换两者。导入保留原强度、旋转和 Ambient；如果原 IBL 强度为零，需手动恢复强度。外部 HDR/EXR 继续按路径引用，不重写源文件。
+
+程序化天空会自动生成 IBL，优先于保存的环境贴图。此模式下禁用单独目标导入，避免意外改变另一种来源；可先切换背景模式，或明确导入到 IBL 和背景两者。普通颜色与贴图背景只负责显示，不会自动提供照明。
+
+**灯光**在对象 Inspector 中编辑，Add 菜单支持 Directional、Point、Spot 和 Rectangle。可设置类型、颜色、强度、距离、聚光锥角及矩形尺寸。`Cast shadows` 控制阴影；`Shadow settings` 提供贴图尺寸、Depth/Normal bias、PCF/PCSS、方向光级联数量/分割/距离，以及软阴影半径和采样数。关闭阴影保留原设置。矩形灯阴影使用当前渲染器的中心投影近似。
+
+**Render** 提供场景默认的曝光、色调映射、颜色调整、3D LUT、暗角、颗粒、Bloom、SSAO、SSGI、SSR 和 SSSS。质量预设会更新实际参数，手动修改后标为 Custom。当前所有镜头共享这些场景默认值；独立镜头后处理覆盖尚未实现。
+
+抗锯齿在每个相机 Inspector 的 **Anti-aliasing** 设置，支持 None、FXAA、MSAA、MSAA + FXAA、TAA、TAA + FXAA。镜头参数和 AA 随场景保存；切换到场景镜头预览才能查看该镜头配置。MSAA 目前提供附件格式共同保证的 1x/4x；大于 1x 时现有渲染管线停用 SSGI/SSR。FXAA、TAA 和后处理需要 High Fidelity 路径，编辑器默认使用该路径。
+
+参数归属与后续设计见[渲染设置设计](../../docs/editor-render-settings-design.md)：镜头保存投影和 AA，场景保存环境及默认后处理，项目负责将来的渲染器路径和设备配置；编辑器导航与辅助线不进入作者场景。
+
+Release GPU 回归命令：
+
+```powershell
+$env:CARGO_INCREMENTAL='0'
+cargo run -p myth_editor --release --example workbench_smoke
+```
+
+该回归比较无照明、Ambient、HDR IBL、阴影开关/撤销、曝光以及连续 TAA 镜头画面，截图输出到 `target/editor-workbench-*.png`。
 
 ## SceneLogic
 
@@ -216,7 +247,7 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 
 透视相机当前使用无限远投影，面板明确显示 `Infinite far clipping`；旧文档中的有限 `far` 值只读保留，不能据此期待远面裁剪。正交相机支持近、远裁剪。有限远透视需要同步完善视锥剔除及 TAA、SSR、SSGI 等深度重建，作为后续独立渲染节点处理。
 
-`Camera aspect` 按镜头宽高比留黑，`Fit viewport` 临时适配当前面板；两者都不改写保存的镜头参数。镜头预览期间不进行视口导航、拾取或 Gizmo 编辑；切回 `Editor camera` 可继续操作。场景镜头保留 MSAA/FXAA；当前面板预览暂停 TAA 类抖动，作者镜头的抗锯齿配置仍保持原样。
+`Camera aspect` 按镜头宽高比留黑，`Fit viewport` 临时适配当前面板；两者都不改写保存的镜头参数。镜头预览期间不进行视口导航、拾取或 Gizmo 编辑；切回 `Editor camera` 可继续操作。场景镜头预览支持 MSAA/FXAA/TAA；预览相机独立维护逐帧抖动和历史，切换镜头、调整镜头参数或视口大小时重置历史，不修改作者相机。
 
 ## 编辑、撤销与预览
 
@@ -249,7 +280,8 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 当前尚未提供：
 
 - Prefab、子场景、跨场景复制与复杂引用的通用重映射。
-- CubicSpline 切线/曲线手柄、自动录制、骨骼编辑、Morph 目标制作和可视化行为编排。
+- CubicSpline 图形切线/曲线手柄、自动录制、骨骼编辑、Morph 目标制作和可视化行为编排；已有 Cubic 数值切线编辑。
+- 独立镜头后处理覆盖、项目级 RendererSettings 持久化与适配器能力驱动的渲染选项。
 - 自定义 Shader 编辑器或自动生成的自定义材质 Inspector。
 - 未应用草稿的恢复、加载失败场景的缺失资源占位。
 - 持久化资源数据库、歧义来源身份的人工匹配、跨场景共享缓存、依赖打包及通用 GLB 导出。
@@ -268,6 +300,7 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 | `animation_runtime_sync.rs` | 动画事务准备与安装，保留已加载场景及资源 |
 | `material_editor.rs` / `material_assets.rs` | 内置材质参数、纹理、材质库与隔离预览 |
 | `logic_editor.rs` | SceneLogic 草稿、DayNight 表单及注册 codec 校验 |
+| `render_settings.rs` | 环境、IBL、灯光阴影、相机抗锯齿和场景后处理的文档编辑 |
 | `viewport.rs` / `camera_editor.rs` | 导航与场景镜头、镜头对齐、拾取、Gizmo 和视口交互 |
 | `runtime_sync.rs` | 将可直接同步的文档属性修改应用到运行时 |
 | `workflow.rs` | 后台加载、导入、保存和运行时重建流程 |
