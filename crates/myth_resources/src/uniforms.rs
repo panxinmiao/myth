@@ -371,6 +371,7 @@ pub struct GpuLightStorage {
     pub inner_cone_cos: f32,
     pub outer_cone_cos: f32,
 
+    /// 0 = directional, 1 = point, 2 = spot, 3 = rectangular area.
     pub light_type: u32,
     /// Bit flags for renderer-side light specialization.
     pub flags: u32,
@@ -390,6 +391,13 @@ pub struct GpuLightStorage {
 
     /// Shadow VP matrices: up to 4 cascades for directional, 1 for spot.
     pub shadow_matrices: UniformArray<Mat4, 4>,
+
+    /// RectArea world-space half-width axis (xyz); w is reserved and must be zero.
+    /// Together with the half-height axis this preserves scale, roll, and shear.
+    pub area_half_width: Vec4,
+    /// RectArea world-space half-height axis (xyz); w is reserved and must be zero.
+    /// The emitting normal is -normalize(cross(half_width, half_height)).
+    pub area_half_height: Vec4,
 }
 
 /// Scene light-list metadata shared by compute and fragment stages.
@@ -397,7 +405,7 @@ pub struct GpuLightStorage {
 pub struct LightBufferMetadata {
     /// Total number of lights stored in the bound light buffer.
     pub total_light_count: u32,
-    /// Number of local point/spot lights occupying the buffer head segment.
+    /// Number of local point/spot/area lights occupying the buffer head segment.
     pub active_local_light_count: u32,
     pub reserved_0: u32,
     pub reserved_1: u32,
@@ -533,5 +541,22 @@ mod tests {
         let light = GpuLightStorage::default();
         assert_eq!(light.shadow_layer_index, -1);
         assert_eq!(light.point_shadow_index, -1);
+    }
+
+    #[test]
+    fn rect_area_light_abi_appends_half_axes_without_moving_punctual_fields() {
+        assert_eq!(mem::offset_of!(GpuLightStorage, position), 16);
+        assert_eq!(mem::offset_of!(GpuLightStorage, direction), 32);
+        assert_eq!(mem::offset_of!(GpuLightStorage, light_type), 56);
+        assert_eq!(mem::offset_of!(GpuLightStorage, shadow_matrices), 112);
+        assert_eq!(mem::offset_of!(GpuLightStorage, area_half_width), 368);
+        assert_eq!(mem::offset_of!(GpuLightStorage, area_half_height), 384);
+        assert_eq!(mem::size_of::<GpuLightStorage>(), 400);
+        let light = GpuLightStorage::default();
+        assert_eq!(light.area_half_width, Vec4::ZERO);
+        assert_eq!(light.area_half_height, Vec4::ZERO);
+        let wgsl = scene_lighting_structs_wgsl();
+        assert!(wgsl.contains("area_half_width: vec4<f32>"));
+        assert!(wgsl.contains("area_half_height: vec4<f32>"));
     }
 }

@@ -1809,6 +1809,7 @@ pub fn build_screen_bind_group(
     let light_metadata =
         keyed_screen_buffer_binding(views, clustered.light_metadata, &sys.light_metadata);
     let light_storage = keyed_screen_buffer_binding(views, clustered.lights, &sys.light_storage);
+    let ltc_table = keyed_screen_buffer_binding(views, None, &sys.ltc_table);
     let atmosphere_bake_params = keyed_screen_buffer_binding(
         views,
         clustered.atmosphere_bake_params,
@@ -1816,9 +1817,9 @@ pub fn build_screen_bind_group(
     );
 
     let (entry_recipe_bytes, resource_word_count) = if use_clustered_layout {
-        (15, 33)
+        (16, 37)
     } else {
-        (12, 21)
+        (13, 25)
     };
     let mut key =
         BindGroupKey::with_capacities(layout.id(), entry_recipe_bytes, resource_word_count);
@@ -1834,6 +1835,7 @@ pub fn build_screen_bind_group(
     atmosphere_bake_params.push_key_entry(&mut key, 12);
     key.push_resource_entry(13, sys.blue_noise.id());
     key.push_resource_entry(14, sys.blue_noise_sampler.id());
+    ltc_table.push_key_entry(&mut key, 15);
 
     if !use_clustered_layout {
         let id = prepared.get_or_create(cache, key, || {
@@ -1888,6 +1890,10 @@ pub fn build_screen_bind_group(
                     wgpu::BindGroupEntry {
                         binding: 14,
                         resource: wgpu::BindingResource::Sampler(&sys.blue_noise_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: ltc_table.into_resource(),
                     },
                 ],
             })
@@ -1974,6 +1980,10 @@ pub fn build_screen_bind_group(
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: wgpu::BindingResource::Sampler(&sys.blue_noise_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: ltc_table.into_resource(),
                 },
             ],
         })

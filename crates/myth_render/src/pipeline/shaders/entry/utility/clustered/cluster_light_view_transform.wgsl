@@ -13,6 +13,7 @@
 const LIGHT_VIEW_TRANSFORM_WG_SIZE: u32 = 64u;
 const LIGHT_INTENSITY_CULL_THRESHOLD: f32 = 0.005;
 const SPOT_TIGHT_SPHERE_COS_THRESHOLD: f32 = 0.70710678;
+const MAX_FINITE_LIGHT_VALUE: f32 = 3.402823466e38;
 
 fn pow2(x: f32) -> f32 {
     return x * x;
@@ -65,6 +66,34 @@ fn build_spot_bounding_sphere(light: Struct_lights, effective_range: f32) -> vec
     return vec4<f32>(sphere_center_view, radius);
 }
 
+fn build_rect_area_bounding_sphere(light: Struct_lights) -> vec4<f32> {
+    let half_width = light.area_half_width.xyz;
+    let half_height = light.area_half_height.xyz;
+    let normal = cross(half_width, half_height);
+    let normal_length_sq = dot(normal, normal);
+    let axis_product = dot(half_width, half_width) * dot(half_height, half_height);
+    let range_squared = light.range * light.range;
+    let half_diagonal = max(length(half_width + half_height), length(half_width - half_height));
+    let radius = light.range + half_diagonal;
+    // The area integral uses surface radiance and nearest-panel distance.
+    // A point-light attenuation inverse is not conservative for this light.
+    // Comparisons also reject zero/degenerate, NaN, and infinite GPU inputs.
+    if (!(light.range > 0.0 && light.range <= MAX_FINITE_LIGHT_VALUE)
+        || !(light.intensity > 0.0 && light.intensity <= MAX_FINITE_LIGHT_VALUE)
+        || !(range_squared > 0.0 && range_squared <= MAX_FINITE_LIGHT_VALUE)
+        || !(axis_product <= MAX_FINITE_LIGHT_VALUE)
+        || !(normal_length_sq > max(axis_product * 1e-8, 1e-20)
+            && normal_length_sq <= MAX_FINITE_LIGHT_VALUE)
+        || !(radius > 0.0 && radius <= MAX_FINITE_LIGHT_VALUE)
+        || !all(abs(light.position) <= vec3<f32>(MAX_FINITE_LIGHT_VALUE))
+        || !all(abs(light.color) <= vec3<f32>(MAX_FINITE_LIGHT_VALUE))
+        || !all(abs(light.color * light.intensity) <= vec3<f32>(MAX_FINITE_LIGHT_VALUE))) {
+        return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+    }
+    let view_pos = (u_render_state.view_matrix * vec4<f32>(light.position, 1.0)).xyz;
+    return vec4<f32>(view_pos, radius);
+}
+
 @compute @workgroup_size(LIGHT_VIEW_TRANSFORM_WG_SIZE)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let light_index = global_id.x;
@@ -77,6 +106,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     let light = st_local_lights[light_index];
+    if (light.light_type == 3u) {
+        st_light_view_positions[light_index] = build_rect_area_bounding_sphere(light);
+        return;
+    }
     let effective_range = solve_effective_light_distance(light);
     if (effective_range <= 0.0) {
         st_light_view_positions[light_index] = vec4<f32>(0.0, 0.0, 0.0, -1.0);

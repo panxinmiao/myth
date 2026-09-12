@@ -973,6 +973,10 @@ fn build_example_target(
     // share a directory.
     let output_dir = prepare_clean_dir(&wasm_root.join(&spec.id))?;
     wasm_bindgen(&wasm_path, &output_dir)?;
+    copy_file(
+        &workspace_root.join("crates/myth_render/assets/ltc/LICENSE.txt"),
+        &output_dir.join("LTC-LICENSE.txt"),
+    )?;
     optimize_wasm(profile, &output_dir, &spec.target_name, optimize_wasm_flag)
 }
 
@@ -1100,6 +1104,10 @@ fn build_app_spec(
 
     let output_dir = prepare_clean_dir(&app_root.join("pkg"))?;
     wasm_bindgen(&wasm_path, &output_dir)?;
+    copy_file(
+        &workspace_root.join("crates/myth_render/assets/ltc/LICENSE.txt"),
+        &output_dir.join("LTC-LICENSE.txt"),
+    )?;
     validate_generated_snippet_references(
         &output_dir,
         &output_dir.join(format!("{}.js", spec.target_name)),

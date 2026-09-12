@@ -25,6 +25,10 @@ use super::shader_gen::{ShaderCompilationOptions, ShaderGenerator};
 
 pub static SHADER_ENV: OnceLock<Environment<'static>> = OnceLock::new();
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "ltc_shader_tests.rs"]
+mod ltc_shader_tests;
+
 #[derive(RustEmbed)]
 #[folder = "src/pipeline/shaders"]
 struct ShaderAssets;

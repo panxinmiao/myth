@@ -57,6 +57,7 @@ function sidebarEn() {
       items: [
         { text: 'PBR Materials', link: '/advanced/pbr-materials' },
         { text: 'GPU-Driven Clustered Lighting', link: '/advanced/clustered-shading' },
+        { text: 'Rectangular Area Lights', link: '/advanced/area-lights' },
         { text: 'Post-Processing & Screen-Space FX', link: '/advanced/post-processing' },
         { text: 'Procedural Sky & Atmosphere', link: '/advanced/procedural-sky' },
         { text: '3DGS Overview', link: '/advanced/3dgs-integration' },
@@ -101,6 +102,7 @@ function sidebarZh() {
       items: [
         { text: 'PBR 物理材质', link: '/zh/advanced/pbr-materials' },
         { text: 'GPU-Driven 与聚类光照', link: '/zh/advanced/clustered-shading' },
+        { text: '矩形区域光', link: '/zh/advanced/area-lights' },
         { text: '后处理与屏幕空间特效', link: '/zh/advanced/post-processing' },
         { text: '程序化天空与大气', link: '/zh/advanced/procedural-sky' },
         { text: '3DGS 概览', link: '/zh/advanced/3dgs-integration' },

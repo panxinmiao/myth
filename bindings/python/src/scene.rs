@@ -13,7 +13,9 @@ use myth_engine::scene::camera::Camera;
 
 use crate::animation::PyAnimationMixer;
 use crate::camera::{PyOrthographicCamera, PyPerspectiveCamera, get_camera_component};
-use crate::light::{PyDirectionalLight, PyPointLight, PySpotLight, get_light_component};
+use crate::light::{
+    PyDirectionalLight, PyPointLight, PyRectAreaLight, PySpotLight, get_light_component,
+};
 use crate::texture::PyTextureHandle;
 use crate::{extract_geometry_handle, extract_material_handle, with_active_scene, with_engine};
 
@@ -147,7 +149,7 @@ impl PyScene {
     /// Add a light to the scene.
     ///
     /// Args:
-    ///     light: A DirectionalLight, PointLight, or SpotLight.
+    ///     light: A DirectionalLight, PointLight, SpotLight, or RectAreaLight.
     fn add_light(&self, light: &Bound<'_, PyAny>) -> PyResult<PyObject3D> {
         if let Ok(dir) = light.extract::<PyDirectionalLight>() {
             let handle = with_active_scene(|scene| scene.add_light(dir.to_myth_light()))?;
@@ -161,8 +163,12 @@ impl PyScene {
             let handle = with_active_scene(|scene| scene.add_light(sp.to_myth_light()))?;
             return Ok(PyObject3D { handle });
         }
+        if let Ok(area) = light.extract::<PyRectAreaLight>() {
+            let handle = with_active_scene(|scene| scene.add_light(area.to_myth_light()))?;
+            return Ok(PyObject3D { handle });
+        }
         Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-            "Expected DirectionalLight, PointLight, or SpotLight",
+            "Expected DirectionalLight, PointLight, SpotLight, or RectAreaLight",
         ))
     }
 
@@ -879,7 +885,7 @@ impl PyObject3D {
     /// Access the light component on this node, if any.
     ///
     /// Returns a typed proxy (`DirectionalLightComponent`,
-    /// `PointLightComponent`, or `SpotLightComponent`) depending on the
+    /// `PointLightComponent`, `SpotLightComponent`, or `RectAreaLightComponent`) depending on the
     /// light kind, or `None` if this node has no light.
     #[getter]
     fn get_light(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {

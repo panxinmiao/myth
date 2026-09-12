@@ -4616,6 +4616,8 @@ fn gaussian_shadow_projection_plan(
             continue;
         }
         let (key, expected_target) = match light.kind {
+            // Area lights do not yet define a visibility/shadow projection.
+            LightKind::RectArea(_) => continue,
             LightKind::Directional(_) => (
                 GaussianShadowFamilyKey::Directional(light.id),
                 GaussianShadowTarget::D2,
@@ -18742,6 +18744,8 @@ mod tests {
             kind,
             position: Vec3::ZERO,
             direction: -Vec3::Z,
+            area_half_width: Vec3::ZERO,
+            area_half_height: Vec3::ZERO,
             shadow: None,
         }
     }
@@ -19561,6 +19565,33 @@ mod tests {
             source_to_world: Mat4::IDENTITY.to_cols_array(),
             node_model_signature: matrix_signature(Mat4::IDENTITY),
         }
+    }
+
+    #[test]
+    fn rect_area_lights_never_create_gaussian_shadow_candidates() {
+        let mut scene = ExtractedScene::default();
+        scene.lights.push(gaussian_shadow_test_light(
+            40,
+            LightKind::RectArea(myth_scene::RectAreaLight {
+                width: 4.0,
+                height: 2.0,
+                range: 10.0,
+            }),
+        ));
+        assert!(scene.lights[0].cast_shadows);
+        let d2 = gaussian_shadow_test_view(40, 0, 0, 0, false);
+        let cube = gaussian_shadow_test_view(40, 0, 0, 0, true);
+        let (families, views) = gaussian_shadow_projection_plan(
+            &scene,
+            Some(ShadowSnapshot {
+                d2_lights: &[d2],
+                cube_lights: &[cube],
+                shadow_2d_resolution: 64,
+                shadow_cube_resolution: 64,
+            }),
+        );
+        assert!(families.is_empty());
+        assert!(views.is_empty());
     }
 
     #[test]
@@ -21687,6 +21718,7 @@ mod tests {
 
     #[test]
     fn gaussian_native_deferred_actual_pipeline_matrix_compiles() {
+        use crate::core::gpu::SystemTextures;
         use crate::core::gpu::binding_layout::{
             depth_texture_2d, sampler, storage_buffer, texture, texture_2d, uniform_buffer,
         };
@@ -21699,6 +21731,7 @@ mod tests {
             None,
         ))
         .expect("headless GPU context required");
+        let system_textures = SystemTextures::new(&gpu.device, &gpu.queue);
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let global_binding_code = r"
             struct TestRenderState {
@@ -21792,49 +21825,15 @@ mod tests {
                             options.add_define("USE_ATMOSPHERE_TRANSMITTANCE", "1");
                         }
 
-                        let mut screen_entries = vec![
-                            sampler(1, fragment, wgpu::SamplerBindingType::Filtering),
-                            texture(
-                                3,
-                                fragment,
-                                wgpu::TextureSampleType::Depth,
-                                wgpu::TextureViewDimension::D2Array,
-                                false,
-                            ),
-                            texture(
-                                4,
-                                fragment,
-                                wgpu::TextureSampleType::Depth,
-                                wgpu::TextureViewDimension::CubeArray,
-                                false,
-                            ),
-                            sampler(5, fragment, wgpu::SamplerBindingType::Comparison),
-                            uniform_buffer(6, fragment),
-                            storage_buffer(7, fragment, true),
-                        ];
-                        if clustered {
-                            screen_entries.extend([
-                                uniform_buffer(8, fragment),
-                                storage_buffer(9, fragment, true),
-                                storage_buffer(10, fragment, true),
-                            ]);
-                        }
-                        if atmosphere {
-                            screen_entries.extend([
-                                texture_2d(
-                                    11,
-                                    fragment,
-                                    wgpu::TextureSampleType::Float { filterable: true },
-                                ),
-                                uniform_buffer(12, fragment),
-                            ]);
-                        }
-                        let screen_layout =
-                            gpu.device
-                                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                                    label: Some("GS Native Deferred Test Screen"),
-                                    entries: &screen_entries,
-                                });
+                        // Shared direct-light resources are present even when
+                        // no CPU light selects a feature. Keep this matrix tied
+                        // to the production Group 3 contract instead of copying
+                        // a subset that silently loses new bindings such as LTC.
+                        let screen_layout = if clustered {
+                            &system_textures.screen_layout_clustered
+                        } else {
+                            &system_textures.screen_layout
+                        };
                         let error_scope =
                             gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
                         let (module, _) = shaders.get_or_compile(&gpu.device, source, &options);
@@ -21846,7 +21845,7 @@ mod tests {
                                         Some(&global_layout),
                                         Some(&local_layout),
                                         None,
-                                        Some(&screen_layout),
+                                        Some(screen_layout),
                                     ],
                                     immediate_size: 0,
                                 });

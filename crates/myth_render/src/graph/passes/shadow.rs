@@ -911,6 +911,8 @@ mod tests {
             kind: LightKind::Point(PointLight { range: 10.0 }),
             position: glam::Vec3::ZERO,
             direction: glam::Vec3::NEG_Z,
+            area_half_width: glam::Vec3::ZERO,
+            area_half_height: glam::Vec3::ZERO,
             shadow: None,
         });
         let mut render_lists = RenderLists::new();

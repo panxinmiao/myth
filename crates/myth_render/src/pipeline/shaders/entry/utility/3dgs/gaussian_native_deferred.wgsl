@@ -20,7 +20,7 @@ $$ endif
 {$ include 'core/full_screen_vertex' $}
 {$ include 'entry/utility/3dgs/gaussian_resolve' $}
 {$ include 'core/common' $}
-{$ include 'modules/lighting/punctual' $}
+{$ include 'modules/lighting/direct' $}
 {$ include 'modules/bsdf/physical' $}
 
 struct GaussianNativeMaterial {
@@ -160,7 +160,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     material.specular_f90 = 1.0;
 
     var direct = empty_reflected_light();
-    evaluate_punctual_lights(
+    evaluate_direct_lights(
         geometry,
         material,
         &direct,

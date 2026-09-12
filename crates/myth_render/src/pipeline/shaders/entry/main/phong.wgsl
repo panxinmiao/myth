@@ -19,7 +19,7 @@ $$ endif
 {$ include 'modules/geometry/morphing' $}
 {$ include 'modules/geometry/skinning' $}
 {$ include 'core/common' $}
-{$ include 'modules/lighting/punctual' $}
+{$ include 'modules/lighting/direct' $}
 
 // ── Screen / Transient BindGroup (Group 3) ──────────────────────────
 @group(3) @binding(1) var s_screen_sampler: sampler;
@@ -203,7 +203,7 @@ fn fs_main(
 
     let material = build_phong_material(diffuse_color.rgb, u_material.specular.rgb, u_material.shininess, specular_strength);
 
-    evaluate_punctual_lights(geometry, material, &reflected_light, varyings.position, true);
+    evaluate_direct_lights(geometry, material, &reflected_light, varyings.position, true);
 
     // Indirect Diffuse Light
     let ambient_color = u_environment.ambient_light.rgb;

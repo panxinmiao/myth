@@ -340,7 +340,7 @@ Object3D 是场景节点句柄，包含变换助手和可选的类型化组件�
 
 | 属性 | 返回值 |
 | --- | --- |
-| light | DirectionalLightComponent | PointLightComponent | SpotLightComponent | None |
+| light | DirectionalLightComponent \| PointLightComponent \| SpotLightComponent \| RectAreaLightComponent \| None |
 | camera | PerspectiveCameraComponent | OrthographicCameraComponent | None |
 | mesh | MeshComponent | None |
 
@@ -374,8 +374,30 @@ Object3D 是场景节点句柄，包含变换助手和可选的类型化组件�
 - DirectionalLight
 - PointLight
 - SpotLight
+- RectAreaLight
 
 运行时创建节点后，可以通过 node.camera 与 node.light 继续调整对应组件。
+
+```python
+panel = scene.add_light(myth.RectAreaLight(
+    color=[1.0, 0.9, 0.8], intensity=12.0, width=3.0, height=2.0, range=15.0,
+))
+panel.position = [0, 4, 3]
+panel.look_at([0, 0, 0])
+panel.light.width = 4.0
+panel.light.intensity = 10.0
+```
+
+`RectAreaLight` 默认白色、强度 1、宽高各 1、范围 10。
+光源位于节点局部 XY 平面，沿局部 -Z 单面发光。`color * intensity` 表示
+线性表面辐亮度；增大宽高会增加总发光功率。宽高是局部空间的完整尺寸，
+`range` 是从灯板最近点开始计算的有限正数世界空间截断距离，不随节点缩放。
+无效的尺寸、范围、强度或退化变换会禁用光照，与 Rust API 一致。
+创建光源不会自动生成可见灯板网格。
+
+描述符和 `RectAreaLightComponent` 的 `color`、`intensity`、`width`、`height`、
+`range` 都可读写。`cast_shadows` 只读且始终为 `False`，当前不支持区域光阴影。
+`scene.add_light()` 会复制描述符；创建后请通过 `node.light` 实时修改场景中的灯光。
 
 ---
 

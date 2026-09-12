@@ -79,7 +79,9 @@ pub use gaussian::{
     GaussianRadialDualWave, GaussianRadialReveal, GaussianRadialRevealError,
     GaussianRadialRevealFinish, GaussianRadialRevealMode, GaussianRadialTintBlend, GaussianReveal,
 };
-pub use light::{DirectionalLight, Light, LightKind, PointLight, ShadowConfig, SpotLight};
+pub use light::{
+    DirectionalLight, Light, LightKind, PointLight, RectAreaLight, ShadowConfig, SpotLight,
+};
 pub use mutation::{
     SceneFullRebuildReasons, SceneMutation, SceneMutationBatch, SceneMutationCursor,
     SceneMutationFlags, SceneMutationJournalStats, SceneStorage,

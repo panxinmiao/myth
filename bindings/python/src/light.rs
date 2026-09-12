@@ -1,9 +1,9 @@
 //! Light descriptors and runtime component proxies.
 //!
-//! * **Descriptor types** (`DirectionalLight`, `PointLight`, `SpotLight`) —
+//! * **Descriptor types** (`DirectionalLight`, `PointLight`, `SpotLight`, `RectAreaLight`) —
 //!   plain-data objects used to *create* lights via `scene.add_light(desc)`.
 //! * **Component proxies** (`DirectionalLightComponent`, `PointLightComponent`,
-//!   `SpotLightComponent`) — lightweight handles that read/write the *live*
+//!   `SpotLightComponent`, `RectAreaLightComponent`) — handles that read/write the *live*
 //!   light component attached to a scene node via `node.light`.
 
 use myth_engine::NodeHandle;
@@ -185,6 +185,75 @@ impl PySpotLight {
     }
 }
 
+/// A single-sided rectangular emitter in local XY, facing local -Z.
+///
+/// ``color * intensity`` is linear emitted surface radiance. Increasing the
+/// panel size at fixed intensity increases total emitted energy. The node's
+/// transform changes the panel size and orientation, but not its range.
+/// Non-positive/non-finite dimensions, range or intensity disable the light.
+/// No visible mesh is created and area-light shadows are not supported.
+///
+/// Args:
+///     color: Linear light color as [r, g, b] (default: white).
+///     intensity: Emitted surface radiance multiplier (default: 1.0).
+///     width: Full local-space width (default: 1.0).
+///     height: Full local-space height (default: 1.0).
+///     range: Finite world-space cutoff from the nearest panel point (default: 10.0).
+#[pyclass(name = "RectAreaLight", from_py_object)]
+#[derive(Clone)]
+pub struct PyRectAreaLight {
+    #[pyo3(get, set)]
+    pub color: [f32; 3],
+    #[pyo3(get, set)]
+    pub intensity: f32,
+    #[pyo3(get, set)]
+    pub width: f32,
+    #[pyo3(get, set)]
+    pub height: f32,
+    #[pyo3(get, set)]
+    pub range: f32,
+}
+
+#[pymethods]
+impl PyRectAreaLight {
+    #[new]
+    #[pyo3(signature = (color=[1.0, 1.0, 1.0], intensity=1.0, width=1.0, height=1.0, range=10.0))]
+    fn new(color: [f32; 3], intensity: f32, width: f32, height: f32, range: f32) -> Self {
+        Self {
+            color,
+            intensity,
+            width,
+            height,
+            range,
+        }
+    }
+
+    /// Always False: area-light shadows are not supported.
+    #[getter]
+    fn get_cast_shadows(&self) -> bool {
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RectAreaLight(intensity={}, width={}, height={}, range={})",
+            self.intensity, self.width, self.height, self.range
+        )
+    }
+}
+
+impl PyRectAreaLight {
+    pub fn to_myth_light(&self) -> myth_engine::Light {
+        myth_engine::Light::new_rect_area(
+            Vec3::from(self.color),
+            self.intensity,
+            self.width,
+            self.height,
+            self.range,
+        )
+    }
+}
+
 // ============================================================================
 // Component Proxies — live access to a light on a scene node
 // ============================================================================
@@ -221,12 +290,7 @@ impl PyDirectionalLightComponent {
 
     #[getter]
     fn get_intensity(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|l| l.intensity)
-                .unwrap_or(1.0)
-        })
+        with_active_scene(|scene| scene.light(self.handle).map(|l| l.intensity).unwrap_or(1.0))
     }
 
     #[setter]
@@ -293,12 +357,7 @@ impl PyPointLightComponent {
 
     #[getter]
     fn get_intensity(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|l| l.intensity)
-                .unwrap_or(1.0)
-        })
+        with_active_scene(|scene| scene.light(self.handle).map(|l| l.intensity).unwrap_or(1.0))
     }
 
     #[setter]
@@ -389,12 +448,7 @@ impl PySpotLightComponent {
 
     #[getter]
     fn get_intensity(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|l| l.intensity)
-                .unwrap_or(1.0)
-        })
+        with_active_scene(|scene| scene.light(self.handle).map(|l| l.intensity).unwrap_or(1.0))
     }
 
     #[setter]
@@ -502,6 +556,138 @@ impl PySpotLightComponent {
     }
 }
 
+/// Runtime proxy for a single-sided rectangular area light.
+///
+/// Obtained via ``node.light``. Dimensions are full local-space extents;
+/// range is a world-space cutoff from the nearest point on the panel.
+#[pyclass(name = "RectAreaLightComponent")]
+pub struct PyRectAreaLightComponent {
+    pub(crate) handle: NodeHandle,
+}
+
+#[pymethods]
+impl PyRectAreaLightComponent {
+    #[getter]
+    fn get_color(&self) -> PyResult<[f32; 3]> {
+        with_active_scene(|scene| {
+            scene
+                .light(self.handle)
+                .map(|light| light.color.to_array())
+                .unwrap_or([1.0; 3])
+        })
+    }
+
+    #[setter]
+    fn set_color(&self, color: [f32; 3]) -> PyResult<()> {
+        with_active_scene(|scene| {
+            if let Some(light) = scene.light_mut(self.handle) {
+                light.color = Vec3::from(color);
+            }
+        })
+    }
+
+    #[getter]
+    fn get_intensity(&self) -> PyResult<f32> {
+        with_active_scene(|scene| {
+            scene
+                .light(self.handle)
+                .map(|light| light.intensity)
+                .unwrap_or(1.0)
+        })
+    }
+
+    #[setter]
+    fn set_intensity(&self, intensity: f32) -> PyResult<()> {
+        with_active_scene(|scene| {
+            if let Some(light) = scene.light_mut(self.handle) {
+                light.intensity = intensity;
+            }
+        })
+    }
+
+    #[getter]
+    fn get_width(&self) -> PyResult<f32> {
+        with_active_scene(|scene| {
+            scene
+                .light(self.handle)
+                .and_then(|light| match &light.kind {
+                    LightKind::RectArea(area) => Some(area.width),
+                    _ => None,
+                })
+                .unwrap_or(1.0)
+        })
+    }
+
+    #[setter]
+    fn set_width(&self, width: f32) -> PyResult<()> {
+        with_active_scene(|scene| {
+            if let Some(light) = scene.light_mut(self.handle)
+                && let LightKind::RectArea(ref mut area) = light.kind
+            {
+                area.width = width;
+            }
+        })
+    }
+
+    #[getter]
+    fn get_height(&self) -> PyResult<f32> {
+        with_active_scene(|scene| {
+            scene
+                .light(self.handle)
+                .and_then(|light| match &light.kind {
+                    LightKind::RectArea(area) => Some(area.height),
+                    _ => None,
+                })
+                .unwrap_or(1.0)
+        })
+    }
+
+    #[setter]
+    fn set_height(&self, height: f32) -> PyResult<()> {
+        with_active_scene(|scene| {
+            if let Some(light) = scene.light_mut(self.handle)
+                && let LightKind::RectArea(ref mut area) = light.kind
+            {
+                area.height = height;
+            }
+        })
+    }
+
+    #[getter]
+    fn get_range(&self) -> PyResult<f32> {
+        with_active_scene(|scene| {
+            scene
+                .light(self.handle)
+                .and_then(|light| match &light.kind {
+                    LightKind::RectArea(area) => Some(area.range),
+                    _ => None,
+                })
+                .unwrap_or(10.0)
+        })
+    }
+
+    #[setter]
+    fn set_range(&self, range: f32) -> PyResult<()> {
+        with_active_scene(|scene| {
+            if let Some(light) = scene.light_mut(self.handle)
+                && let LightKind::RectArea(ref mut area) = light.kind
+            {
+                area.range = range;
+            }
+        })
+    }
+
+    /// Always False: area-light shadows are not supported.
+    #[getter]
+    fn get_cast_shadows(&self) -> PyResult<bool> {
+        with_active_scene(|_| false)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("RectAreaLightComponent(handle={:?})", self.handle)
+    }
+}
+
 /// Inspect the light component on `handle` and return the appropriate typed
 /// proxy as a `PyAny`, or `None` if the node has no light.
 pub(crate) fn get_light_component(
@@ -513,6 +699,7 @@ pub(crate) fn get_light_component(
             LightKind::Directional(_) => 0u8,
             LightKind::Point(_) => 1,
             LightKind::Spot(_) => 2,
+            LightKind::RectArea(_) => 3,
         })
     })?;
 
@@ -531,6 +718,12 @@ pub(crate) fn get_light_component(
         )),
         Some(2) => Ok(Some(
             PySpotLightComponent { handle }
+                .into_pyobject(py)?
+                .into_any()
+                .unbind(),
+        )),
+        Some(3) => Ok(Some(
+            PyRectAreaLightComponent { handle }
                 .into_pyobject(py)?
                 .into_any()
                 .unbind(),

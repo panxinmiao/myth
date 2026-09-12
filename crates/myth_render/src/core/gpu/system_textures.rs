@@ -84,6 +84,11 @@ pub struct SystemTextures {
     /// Feature-gated system blue-noise texture used by stochastic passes.
     pub blue_noise: Tracked<wgpu::TextureView>,
 
+    /// Packed isotropic GGX LTC matrices and amplitudes (64 KiB).
+    /// A uniform preserves the sampled-texture budget of existing materials and
+    /// keeps GPU-only lights independent of CPU feature detection.
+    pub ltc_table: Tracked<wgpu::Buffer>,
+
     /// 1×1 Depth32Float D2Array — shadow map fallback.
     pub depth_d2array: Tracked<wgpu::TextureView>,
 
@@ -144,6 +149,7 @@ impl SystemTextures {
         let white_r8 = create_1x1_r8(device, queue, 255, "sys_white_r8");
         let black_hdr = create_1x1_hdr(device, "sys_black_hdr");
         let blue_noise = create_blue_noise_texture(device, queue);
+        let ltc_table = create_ltc_table(device, queue);
         let depth_d2array = create_1x1_depth_d2array(device, "sys_depth_d2array");
         let depth_cube_array = create_1x1_depth_cube_array(device, "sys_depth_cube_array");
         let clustered_params = create_default_clustered_params(device, queue);
@@ -202,6 +208,7 @@ impl SystemTextures {
             white_r8,
             black_hdr,
             blue_noise,
+            ltc_table,
             depth_d2array,
             depth_cube_array,
             clustered_params,
@@ -227,7 +234,7 @@ fn create_screen_bind_group_layout(
     device: &wgpu::Device,
     clustered: bool,
 ) -> Tracked<wgpu::BindGroupLayout> {
-    let mut entries = Vec::with_capacity(if clustered { 15 } else { 12 });
+    let mut entries = Vec::with_capacity(if clustered { 16 } else { 13 });
 
     entries.push(wgpu::BindGroupLayoutEntry {
         binding: 0,
@@ -372,6 +379,17 @@ fn create_screen_bind_group_layout(
         count: None,
     });
 
+    entries.push(wgpu::BindGroupLayoutEntry {
+        binding: 15,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(65536),
+        },
+        count: None,
+    });
+
     Tracked::new(
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(if clustered {
@@ -389,6 +407,76 @@ fn blue_noise_view_dimension() -> wgpu::TextureViewDimension {
         wgpu::TextureViewDimension::D2Array
     } else {
         wgpu::TextureViewDimension::D2
+    }
+}
+
+const LTC_MATRIX_BYTES: &[u8] = include_bytes!("../../../assets/ltc/ltc_1.dds");
+const LTC_AMPLITUDE_BYTES: &[u8] = include_bytes!("../../../assets/ltc/ltc_2.dds");
+const LTC_SIZE: u32 = 64;
+
+/// These fixed, vendored DDS files contain one uncompressed RGBA16F mip.
+/// Keep the source files byte-identical for provenance; no general DDS loader
+/// or optional float32-filtering device feature is required.
+fn ltc_texels(dds: &[u8]) -> &[u8] {
+    assert_eq!(dds.len(), 128 + (LTC_SIZE * LTC_SIZE * 8) as usize);
+    assert_eq!(&dds[..4], b"DDS ");
+    let word = |offset| u32::from_le_bytes(dds[offset..offset + 4].try_into().unwrap());
+    assert_eq!(word(4), 124);
+    assert_eq!(word(12), LTC_SIZE);
+    assert_eq!(word(16), LTC_SIZE);
+    assert_eq!(word(84), 113, "LTC DDS must use D3DFMT_A16B16G16R16F");
+    &dds[128..]
+}
+
+fn packed_ltc_table() -> Vec<u8> {
+    let mut packed = Vec::with_capacity(65536);
+    for (matrix, amplitude) in ltc_texels(LTC_MATRIX_BYTES)
+        .chunks_exact(8)
+        .zip(ltc_texels(LTC_AMPLITUDE_BYTES).chunks_exact(8))
+    {
+        packed.extend_from_slice(matrix);
+        packed.extend_from_slice(amplitude);
+    }
+    packed
+}
+
+fn create_ltc_table(device: &wgpu::Device, queue: &wgpu::Queue) -> Tracked<wgpu::Buffer> {
+    let data = packed_ltc_table();
+    // Exactly the WebGPU minimum maxUniformBufferBindingSize (64 KiB).
+    // Each entry is one vec4<u32>, containing eight half-float coefficients.
+    let buffer = Tracked::new(device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sys_ltc_table"),
+        size: data.len() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }));
+    queue.write_buffer(&buffer, 0, &data);
+    buffer
+}
+
+#[cfg(test)]
+mod ltc_table_tests {
+    use super::{LTC_AMPLITUDE_BYTES, LTC_MATRIX_BYTES, LTC_SIZE, ltc_texels};
+
+    #[test]
+    fn bundled_ltc_tables_are_finite_and_have_invertible_transforms() {
+        let unpack = |bytes| {
+            ltc_texels(bytes)
+                .chunks_exact(2)
+                .map(|v| half::f16::from_bits(u16::from_le_bytes([v[0], v[1]])).to_f32())
+                .collect::<Vec<_>>()
+        };
+        let matrices = unpack(LTC_MATRIX_BYTES);
+        let amplitudes = unpack(LTC_AMPLITUDE_BYTES);
+        assert_eq!(matrices.len(), (LTC_SIZE * LTC_SIZE * 4) as usize);
+        assert!(matrices.iter().chain(&amplitudes).all(|v| v.is_finite()));
+        for matrix in matrices.chunks_exact(4) {
+            assert!(matrix[0] * matrix[3] - matrix[1] * matrix[2] > 0.0);
+        }
+        for amplitude in amplitudes.chunks_exact(4) {
+            assert!((0.0..=1.01).contains(&amplitude[0]));
+            assert!((0.0..=amplitude[0] + 0.001).contains(&amplitude[1]));
+        }
     }
 }
 

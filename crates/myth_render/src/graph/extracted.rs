@@ -334,6 +334,9 @@ pub struct ExtractedLight {
     pub kind: LightKind,
     pub position: Vec3,
     pub direction: Vec3,
+    /// World-space panel half axes; zero for punctual lights.
+    pub area_half_width: Vec3,
+    pub area_half_height: Vec3,
     pub shadow: Option<ShadowConfig>,
 }
 
@@ -350,8 +353,16 @@ impl ExtractedLight {
         match &self.kind {
             LightKind::Point(point) => point.range,
             LightKind::Spot(spot) => spot.range,
+            LightKind::RectArea(area) => area.range,
             LightKind::Directional(_) => 0.0,
         }
+    }
+
+    /// Conservative influence radius including the transformed panel extent.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bounding_radius(&self) -> f32 {
+        extracted_light_radius(self)
     }
 }
 
@@ -1094,20 +1105,64 @@ impl ExtractedScene {
 
         for (light, world_matrix) in scene.iter_active_lights() {
             let position = world_matrix.translation.to_vec3();
-            let direction = world_matrix
+            let mut direction = world_matrix
                 .transform_vector3(-glam::Vec3::Z)
                 .normalize_or_zero();
+
+            let mut area_half_width = Vec3::ZERO;
+            let mut area_half_height = Vec3::ZERO;
+            let is_area = matches!(light.kind, LightKind::RectArea(_));
+            if let LightKind::RectArea(area) = &light.kind {
+                if !area.is_valid()
+                    || !position.is_finite()
+                    || !light.color.is_finite()
+                    || !light.intensity.is_finite()
+                    || light.intensity <= 0.0
+                    || !(light.color * light.intensity).is_finite()
+                {
+                    continue;
+                }
+                area_half_width = world_matrix.transform_vector3(Vec3::X) * (area.width * 0.5);
+                area_half_height = world_matrix.transform_vector3(Vec3::Y) * (area.height * 0.5);
+                if !area_half_width.is_finite() || !area_half_height.is_finite() {
+                    continue;
+                }
+                let normal = area_half_width.cross(area_half_height);
+                let area_squared = normal.length_squared();
+                let axis_product =
+                    area_half_width.length_squared() * area_half_height.length_squared();
+                let range_squared = area.range * area.range;
+                // Match both GPU consumers: reject nearly collinear panels
+                // before their Gram inverse becomes numerically unstable.
+                if !axis_product.is_finite()
+                    || !area_squared.is_finite()
+                    || area_squared <= (axis_product * 1e-8).max(1e-20)
+                    || !range_squared.is_finite()
+                    || range_squared <= 0.0
+                {
+                    continue;
+                }
+                // Mirrored winding deliberately flips a single-sided emitter.
+                direction = -normal / area_squared.sqrt();
+                let radius =
+                    rect_area_influence_radius(area_half_width, area_half_height, area.range);
+                if !radius.is_finite() {
+                    continue;
+                }
+            }
 
             let extracted_light = ExtractedLight {
                 id: light.id(),
                 color: light.color,
                 intensity: light.intensity,
                 flags: light.flags,
-                cast_shadows: light.cast_shadows,
+                cast_shadows: light.cast_shadows && !is_area,
                 kind: light.kind.clone(),
                 position,
                 direction,
-                shadow: light.shadow.clone(),
+                area_half_width,
+                area_half_height,
+                shadow: if is_area { None } else { light.shadow.clone() },
             };
 
             if !light_is_visible_for_camera(&extracted_light, camera) {
@@ -1755,6 +1810,12 @@ fn light_is_visible_for_camera(light: &ExtractedLight, camera: &RenderCamera) ->
                 .frustum
                 .intersects_sphere(sphere_center, sphere_radius)
         }
+        LightKind::RectArea(area) => {
+            area.is_valid()
+                && camera
+                    .frustum
+                    .intersects_sphere(light.position, light.bounding_radius())
+        }
     }
 }
 
@@ -1782,6 +1843,12 @@ fn extracted_light_to_gpu(light: &ExtractedLight) -> GpuLightStorage {
             gpu_light.range = spot.range;
             gpu_light.inner_cone_cos = spot.inner_cone.cos();
             gpu_light.outer_cone_cos = spot.outer_cone.cos();
+        }
+        LightKind::RectArea(area) => {
+            gpu_light.light_type = 3;
+            gpu_light.range = area.range;
+            gpu_light.area_half_width = light.area_half_width.extend(0.0);
+            gpu_light.area_half_height = light.area_half_height.extend(0.0);
         }
     }
 
@@ -1845,7 +1912,19 @@ fn extracted_light_radius(light: &ExtractedLight) -> f32 {
         LightKind::Directional(_) => 0.0,
         LightKind::Point(point) => point.range,
         LightKind::Spot(spot) => spot_bounding_sphere(light.position, light.direction, spot).1,
+        LightKind::RectArea(area) => {
+            rect_area_influence_radius(light.area_half_width, light.area_half_height, area.range)
+        }
     }
+}
+
+fn rect_area_influence_radius(half_width: Vec3, half_height: Vec3, range: f32) -> f32 {
+    // A sheared panel is a parallelogram, whose two diagonals may differ.
+    // Minkowski expansion by the finite cutoff encloses every illuminated point.
+    range
+        + (half_width + half_height)
+            .length()
+            .max((half_width - half_height).length())
 }
 
 fn spot_bounding_sphere(position: Vec3, direction: Vec3, spot: &SpotLight) -> (Vec3, f32) {
@@ -2016,6 +2095,196 @@ mod tests {
     ) -> super::RenderWorldSyncStats {
         scene.update_matrix_world();
         extracted.extract_into(scene, &test_camera(), assets, 0.0, 16, false)
+    }
+
+    #[test]
+    fn rect_area_extraction_preserves_shear_mirroring_and_surface_radiance() {
+        use glam::Quat;
+        use myth_scene::{Light, Node};
+
+        let assets = AssetServer::new();
+        for parent_x_scale in [2.0, -2.0] {
+            let mut scene = Scene::new();
+            let parent = scene.add_node(Node::new());
+            scene
+                .edit_node(parent)
+                .set_scale_xyz(parent_x_scale, 1.0, 1.0);
+            let mut light = Light::new_rect_area(Vec3::new(1.0, 0.5, 0.25), 2.0, 4.0, 2.0, 8.0);
+            light.cast_shadows = true;
+            light.shadow = Some(Default::default());
+            let node = scene.add_light_to_parent(light, parent);
+            scene
+                .edit_node(node)
+                .set_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4));
+            let mut extracted = ExtractedScene::new();
+            extract(&mut extracted, &mut scene, &assets);
+            assert_eq!(extracted.local_light_count(), 1);
+            assert_eq!(extracted.directional_light_count(), 0);
+            let light = &extracted.lights[0];
+            let sqrt_two = std::f32::consts::SQRT_2;
+            let expected_width = Vec3::new(parent_x_scale * sqrt_two, sqrt_two, 0.0);
+            let expected_height = Vec3::new(-parent_x_scale / sqrt_two, 1.0 / sqrt_two, 0.0);
+            assert!(light.area_half_width.abs_diff_eq(expected_width, 1e-5));
+            assert!(light.area_half_height.abs_diff_eq(expected_height, 1e-5));
+            assert!(
+                light.area_half_width.dot(light.area_half_height).abs() > 1.0,
+                "hierarchical scale and rotation must retain a sheared panel"
+            );
+            let expected_normal = if parent_x_scale > 0.0 {
+                -Vec3::Z
+            } else {
+                Vec3::Z
+            };
+            assert!(light.direction.abs_diff_eq(expected_normal, 1e-5));
+            assert!(!light.cast_shadows);
+            assert!(light.shadow.is_none());
+            assert!(
+                !extracted
+                    .scene_variants
+                    .contains(super::SceneFeatures::HAS_SHADOWS)
+            );
+
+            extracted.prepare_gpu_scene_inputs(0.0);
+            let storage = extracted.local_light_storage_buffer.read();
+            let gpu = &storage[0];
+            assert_eq!(gpu.light_type, 3);
+            assert!(
+                gpu.area_half_width
+                    .abs_diff_eq(expected_width.extend(0.0), 1e-5)
+            );
+            assert!(
+                gpu.area_half_height
+                    .abs_diff_eq(expected_height.extend(0.0), 1e-5)
+            );
+            assert_eq!(
+                gpu.intensity, 2.0,
+                "transforms must not renormalize surface radiance"
+            );
+            assert_eq!(
+                gpu.range, 8.0,
+                "panel scale must not change the world-space cutoff"
+            );
+            assert_eq!(gpu.shadow_layer_index, -1);
+            assert_eq!(gpu.point_shadow_index, -1);
+            assert_eq!(
+                extracted
+                    .local_light_metadata_buffer
+                    .read()
+                    .total_light_count,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn rect_area_invalid_inputs_and_collapsed_transforms_are_inert() {
+        use myth_scene::Light;
+
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        for (width, height, range) in [
+            (0.0, 2.0, 5.0),
+            (-1.0, 2.0, 5.0),
+            (f32::NAN, 2.0, 5.0),
+            (2.0, 0.0, 5.0),
+            (2.0, f32::INFINITY, 5.0),
+            (2.0, 2.0, 0.0),
+            (2.0, 2.0, -1.0),
+            (2.0, 2.0, f32::INFINITY),
+        ] {
+            scene.add_light(Light::new_rect_area(Vec3::ONE, 1.0, width, height, range));
+        }
+        for intensity in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            scene.add_light(Light::new_rect_area(Vec3::ONE, intensity, 2.0, 2.0, 5.0));
+        }
+        scene.add_light(Light::new_rect_area(
+            Vec3::splat(f32::NAN),
+            1.0,
+            2.0,
+            2.0,
+            5.0,
+        ));
+        scene.add_light(Light::new_rect_area(
+            Vec3::splat(2.0),
+            f32::MAX,
+            2.0,
+            2.0,
+            5.0,
+        ));
+        let collapsed = scene.add_light(Light::new_rect_area(Vec3::ONE, 1.0, 2.0, 2.0, 5.0));
+        scene.edit_node(collapsed).set_scale_xyz(0.0, 1.0, 1.0);
+        let non_finite = scene.add_light(Light::new_rect_area(Vec3::ONE, 1.0, 2.0, 2.0, 5.0));
+        scene
+            .edit_node(non_finite)
+            .set_position(f32::INFINITY, 0.0, 0.0);
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(extracted.local_light_count(), 0);
+        extracted.prepare_gpu_scene_inputs(0.0);
+        assert_eq!(
+            extracted
+                .local_light_metadata_buffer
+                .read()
+                .total_light_count,
+            0
+        );
+    }
+
+    #[test]
+    fn rect_area_frustum_culling_covers_the_panel_extent() {
+        use myth_scene::Light;
+
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        // Both centers are outside the view. Only the large panel reaches it.
+        let area = scene.add_light(Light::new_rect_area(Vec3::ONE, 1.0, 12.0, 2.0, 1.0));
+        scene.edit_node(area).set_position(7.0, 0.0, 0.0);
+        let point = scene.add_light(Light::new_point(Vec3::ONE, 1.0, 1.0));
+        scene.edit_node(point).set_position(7.0, 0.0, 0.0);
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(extracted.local_light_count(), 1);
+        assert!(matches!(extracted.lights[0].kind, LightKind::RectArea(_)));
+        assert!((extracted.lights[0].bounding_radius() - (1.0 + 37.0_f32.sqrt())).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rect_area_numerically_degenerate_shear_and_overflow_are_inert() {
+        use glam::Quat;
+        use myth_scene::{Light, Node};
+
+        let assets = AssetServer::new();
+        // Every panel has nonzero geometric area. The first remains stable;
+        // the others lose precision, overflow an intermediate, or underflow
+        // their cutoff square, matching the fragment and cluster contracts.
+        for (scale, range, expected_count) in [
+            (Vec3::new(1.0, 1e-3, 1.0), 5.0, 1),
+            (Vec3::new(1.0, 1e-5, 1.0), 5.0, 0),
+            (Vec3::new(1e10, 1.0, 1.0), 5.0, 0),
+            (Vec3::ONE, 2e20, 0),
+            (Vec3::ONE, 1e-30, 0),
+            (Vec3::splat(1e-6), 5.0, 0),
+        ] {
+            let mut scene = Scene::new();
+            let parent = scene.add_node(Node::new());
+            scene
+                .edit_node(parent)
+                .set_scale_xyz(scale.x, scale.y, scale.z);
+            let node = scene.add_light_to_parent(
+                Light::new_rect_area(Vec3::ONE, 1.0, 2.0, 2.0, range),
+                parent,
+            );
+            scene
+                .edit_node(node)
+                .set_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4));
+            let mut extracted = ExtractedScene::new();
+            extract(&mut extracted, &mut scene, &assets);
+            assert_eq!(
+                extracted.local_light_count(),
+                expected_count,
+                "scale={scale:?}, range={range}"
+            );
+        }
     }
 
     fn loaded_mesh_fixture() -> (AssetServer, Scene, myth_scene::NodeHandle) {
@@ -2767,6 +3036,8 @@ mod tests {
             kind: LightKind::Directional(DirectionalLight {}),
             position: Vec3::ZERO,
             direction: -Vec3::Z,
+            area_half_width: Vec3::ZERO,
+            area_half_height: Vec3::ZERO,
             shadow: None,
         }
     }
@@ -2781,6 +3052,8 @@ mod tests {
             kind: LightKind::Point(PointLight { range }),
             position,
             direction: -Vec3::Z,
+            area_half_width: Vec3::ZERO,
+            area_half_height: Vec3::ZERO,
             shadow: None,
         }
     }
@@ -2799,6 +3072,8 @@ mod tests {
             }),
             position,
             direction: -Vec3::Z,
+            area_half_width: Vec3::ZERO,
+            area_half_height: Vec3::ZERO,
             shadow: None,
         }
     }

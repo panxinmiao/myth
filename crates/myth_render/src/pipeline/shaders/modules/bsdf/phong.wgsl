@@ -68,3 +68,28 @@ fn RE_IndirectDiffuse(
     let indirect_diffuse = irradiance * BRDF_Lambert( material.diffuse_color );
     (*reflected_light).indirect_diffuse += indirect_diffuse;
 }
+
+// Rectangular sources use the same isotropic GGX LTC tables as PBR. Map
+// Blinn-Phong shininess to perceptual GGX roughness; this is an explicit
+// approximation for area specular, while the diffuse polygon integral is exact.
+fn RE_RectArea(
+    light: RectAreaSample,
+    geometry: GeometricContext,
+    material: SurfaceContext,
+    reflected_light: ptr<function, ReflectedLight>,
+) {
+    let roughness = clamp(pow(2.0 / (max(material.specular_shininess, 0.0) + 2.0), 0.25), 0.0, 1.0);
+    let identity = mat3x3<f32>(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
+    let diffuse_integral = ltc_polygon_integral(
+        geometry.normal, geometry.view_dir, geometry.position, identity, light.corners,
+    );
+    (*reflected_light).direct_diffuse += light.radiance * material.diffuse_color * diffuse_integral;
+    (*reflected_light).direct_specular += light.radiance * material.specular_strength * ltc_specular_integral(
+        geometry.normal, geometry.view_dir, geometry.position, light.corners,
+        roughness, material.specular_color, 1.0,
+    );
+}

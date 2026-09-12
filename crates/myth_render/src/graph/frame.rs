@@ -2120,6 +2120,9 @@ impl RenderFrame {
             let shadow_cfg = light.shadow.clone().unwrap_or_default();
 
             match &light.kind {
+                // Rectangular emitters currently provide unshadowed direct
+                // lighting, even when a caller manually enables this flag.
+                LightKind::RectArea(_) => continue,
                 LightKind::Directional(_) => {
                     let cam_far = if camera.far.is_finite() {
                         camera.far
@@ -2236,7 +2239,7 @@ impl RenderFrame {
             let mut d2_layer_counter = 0u32;
 
             for (light_buffer_index, light) in extracted_scene.lights.iter().enumerate() {
-                if !light.cast_shadows {
+                if !light.cast_shadows || matches!(light.kind, LightKind::RectArea(_)) {
                     continue;
                 }
                 let shadow_cfg = light.shadow.clone().unwrap_or_default();
@@ -2340,6 +2343,60 @@ mod shadow_metadata_tests {
     use super::*;
     use glam::{Vec3, Vec4};
     use myth_resources::{buffer::CpuBuffer, uniforms::GpuLightStorage};
+
+    #[test]
+    fn rect_area_lights_cannot_create_shadow_views_or_receive_shadow_metadata() {
+        use crate::core::view::RenderView;
+        use glam::Affine3A;
+        use myth_scene::{Camera, Light, LightKind, RectAreaLight};
+
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let mut light = Light::new_point(Vec3::ONE, 1.0, 10.0);
+        light.kind = LightKind::RectArea(RectAreaLight {
+            width: 4.0,
+            height: 2.0,
+            range: 10.0,
+        });
+        light.cast_shadows = true;
+        let light_id = light.id();
+        scene.add_light(light);
+        scene.update_matrix_world();
+        let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
+        let camera = camera.extract_render_camera();
+        let mut extracted = ExtractedScene::new();
+        extracted.extract_into(&mut scene, &camera, &assets, 0.0, 64, false);
+        assert_eq!(extracted.local_light_count(), 1);
+        extracted.prepare_gpu_scene_inputs(0.0);
+
+        // Bypass extraction's eligibility filter to exercise the shadow
+        // consumers themselves, including externally supplied stale views.
+        extracted.lights[0].cast_shadows = true;
+        let mut views = Vec::new();
+        RenderFrame::append_shadow_views(&extracted, &camera, &mut views);
+        assert!(
+            views.is_empty(),
+            "rectangular lights have no shadow projection"
+        );
+
+        let stale_view = RenderView::new_shadow(
+            light_id,
+            0,
+            0,
+            "UnsupportedAreaShadow",
+            Mat4::IDENTITY,
+            Frustum::default(),
+            (64, 64),
+            None,
+        );
+        RenderFrame::update_light_shadow_metadata(&[stale_view], &mut extracted);
+        let storage = extracted.local_light_storage_buffer.read();
+        assert_eq!(storage[0].light_type, 3);
+        assert_eq!(storage[0].shadow_layer_index, -1);
+        assert_eq!(storage[0].point_shadow_index, -1);
+        assert_eq!(storage[0].cascade_count, 0);
+    }
 
     fn seed_prior_shadow_metadata(buffer: &CpuBuffer<Vec<GpuLightStorage>>) {
         let mut lights = buffer.write();

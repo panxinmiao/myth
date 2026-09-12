@@ -209,6 +209,7 @@ fn myth_binding(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<light::PyDirectionalLight>()?;
     m.add_class::<light::PyPointLight>()?;
     m.add_class::<light::PySpotLight>()?;
+    m.add_class::<light::PyRectAreaLight>()?;
 
     // Component Proxies
     m.add_class::<camera::PyPerspectiveCameraComponent>()?;
@@ -216,6 +217,7 @@ fn myth_binding(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<light::PyDirectionalLightComponent>()?;
     m.add_class::<light::PyPointLightComponent>()?;
     m.add_class::<light::PySpotLightComponent>()?;
+    m.add_class::<light::PyRectAreaLightComponent>()?;
     m.add_class::<scene::PyMeshComponent>()?;
 
     // Texture

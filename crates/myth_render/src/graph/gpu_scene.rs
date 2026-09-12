@@ -4400,6 +4400,8 @@ mod tests {
             kind,
             position: Vec3::ZERO,
             direction: -Vec3::Z,
+            area_half_width: Vec3::ZERO,
+            area_half_height: Vec3::ZERO,
             shadow: None,
         }
     }

@@ -37,5 +37,6 @@ features = ["pyo3/extension-module"]
 module-name = "myth.myth_binding"
 # Include Python source (stubs, __init__.py)
 python-source = "."
+include = [{ path = "myth/third-party/ltc-LICENSE.txt", format = ["sdist", "wheel"] }]
 # Strip debug symbols for smaller wheel
 strip = true

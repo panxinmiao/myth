@@ -227,6 +227,7 @@ The examples directory reflects the current binding surface:
 | `examples/headless_stream_test.py` | Readback stream usage |
 | `examples/headless_readback_test.py` | Direct pixel readback |
 | `examples/headless_screen_space_test.py` | Headless SSGI/SSR smoke test |
+| `examples/headless_area_light_test.py` | Area-light descriptors, live components, and classic/clustered GPU rendering |
 
 ---
 
@@ -250,3 +251,9 @@ The examples directory reflects the current binding surface:
 - `FrameState` exposes both `delta_time` and the alias `dt`, plus `elapsed` and the alias `time`.
 - `TextureHandle.update_data(...)` only works for textures created through `create_dynamic_texture(...)`.
 - `Renderer.poll_device()` is part of the readback-stream workflow and should be called in headless streaming loops.
+
+## Third-party Notices
+
+The extension embeds the LTC lookup tables from [selfshadow/ltc_code](https://github.com/selfshadow/ltc_code)
+for rectangular area-light shading. Their full redistribution notice is included
+in every wheel at [myth/third-party/ltc-LICENSE.txt](myth/third-party/ltc-LICENSE.txt).

@@ -684,7 +684,7 @@ class Scene:
 
     def add_light(
         self,
-        light: Union[DirectionalLight, PointLight, SpotLight],
+        light: Union[DirectionalLight, PointLight, SpotLight, RectAreaLight],
     ) -> Object3D:
         """Add a light to the scene.
 
@@ -1014,8 +1014,37 @@ class SpotLightComponent:
     cast_shadows: bool
     """Whether this light casts shadows."""
 
+class RectAreaLightComponent:
+    """Runtime proxy for a rectangular area light, obtained via ``node.light``.
+
+    The local XY panel faces -Z. Node scaling affects its dimensions but not
+    its world-space range. Invalid dimensions/range/intensity disable lighting.
+    """
+
+    @property
+    def color(self) -> list[float]:
+        """Linear light color as ``[r, g, b]``."""
+        ...
+    @color.setter
+    def color(self, val: Sequence[float]) -> None: ...
+
+    intensity: float
+    """Emitted surface radiance multiplier, not total emitted power."""
+    width: float
+    """Full local-space width; must be finite and positive."""
+    height: float
+    """Full local-space height; must be finite and positive."""
+    range: float
+    """Finite positive world-space cutoff from the nearest panel point."""
+
+    @property
+    def cast_shadows(self) -> bool:
+        """Always False; area-light shadows are not supported (read-only)."""
+        ...
+
 AnyLightComponent = Union[
-    DirectionalLightComponent, PointLightComponent, SpotLightComponent
+    DirectionalLightComponent, PointLightComponent, SpotLightComponent,
+    RectAreaLightComponent,
 ]
 """Union of all light component proxy types."""
 
@@ -1129,7 +1158,8 @@ class Object3D:
         """Access the light component on this node.
 
         Returns a typed proxy (``DirectionalLightComponent``,
-        ``PointLightComponent``, or ``SpotLightComponent``) depending
+        ``PointLightComponent``, ``SpotLightComponent``, or
+        ``RectAreaLightComponent``) depending
         on the light kind, or ``None`` if this node has no light.
         """
         ...
@@ -1754,6 +1784,36 @@ class SpotLight:
         outer_cone: float = 0.5,
         cast_shadows: bool = False,
     ) -> None: ...
+
+class RectAreaLight:
+    """Single-sided rectangular emitter in local XY, facing local -Z.
+
+    ``color * intensity`` is linear emitted surface radiance. Enlarging the
+    panel at fixed intensity increases total power. Node transforms affect the
+    panel, while range remains a world-space cutoff from its nearest point.
+    Non-positive/non-finite dimensions, range or intensity disable lighting.
+    No visible mesh is created. Area-light shadows are not supported.
+    """
+
+    color: list[float]
+    intensity: float
+    width: float
+    height: float
+    range: float
+
+    def __init__(
+        self,
+        color: Sequence[float] = ...,
+        intensity: float = 1.0,
+        width: float = 1.0,
+        height: float = 1.0,
+        range: float = 10.0,
+    ) -> None: ...
+
+    @property
+    def cast_shadows(self) -> bool:
+        """Always False; area-light shadows are not supported (read-only)."""
+        ...
 
 # ============================================================================
 # Texture

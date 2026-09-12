@@ -20,7 +20,7 @@ $$ endif
 {$ include 'modules/geometry/morphing' $}
 {$ include 'modules/geometry/skinning' $}
 {$ include 'core/common' $}
-{$ include 'modules/lighting/punctual' $}
+{$ include 'modules/lighting/direct' $}
 {$ include 'modules/bsdf/physical' $}
 
 {$ include 'modules/lighting/iridescence' $}
@@ -283,7 +283,7 @@ fn fs_main(
         return pack_fragment_output(vec4<f32>(vec3<f32>(metalness_factor), 1.0));
     $$ endif
 
-    evaluate_punctual_lights(geometry, material, &reflected_light, varyings.position, true);
+    evaluate_direct_lights(geometry, material, &reflected_light, varyings.position, true);
 
     // Indirect Diffuse Light
     let ambient_color = u_environment.ambient_light.rgb;

@@ -101,6 +101,11 @@ jobs:
       - name: Run Gaussian SOG v2 conformance
         run: cargo test --locked -p myth_assets --no-default-features --features 3dgs-sog
 
+      # The Python bindings have their own workspace and are not covered by
+      # checks or tests run against the root Cargo workspace.
+      - name: Check Python bindings
+        run: cargo check --manifest-path bindings/python/Cargo.toml --target-dir target --all-targets --all-features
+
       - name: Run MGS codec and runtime conformance
         run: |
           cargo test --locked -p myth_gaussian --test codebook_q16_page_rans_target_matrix

@@ -312,6 +312,39 @@ fn RE_Direct(
     (*reflected_light).direct_diffuse += irradiance * BRDF_Lambert( material.diffuse_color );
 }
 
+// The shipped LTC tables fit isotropic GGX and Schlick Fresnel. Anisotropy
+// and thin-film iridescence retain their base GGX contribution here; neither
+// specialized lobe is fitted by these tables. Sheen retains base illumination
+// without a separate Charlie area lobe. Transmission keeps the existing
+// downstream compositing policy. Clearcoat has its own isotropic GGX integral.
+fn RE_RectArea(
+    light: RectAreaSample,
+    geometry: GeometricContext,
+    material: SurfaceContext,
+    reflected_light: ptr<function, ReflectedLight>,
+) {
+    let identity = mat3x3<f32>(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
+    let diffuse_integral = ltc_polygon_integral(
+        geometry.normal, geometry.view_dir, geometry.position, identity, light.corners,
+    );
+    // ltc_polygon_integral already includes the Lambert 1/pi normalization.
+    (*reflected_light).direct_diffuse += light.radiance * material.diffuse_color * diffuse_integral;
+    (*reflected_light).direct_specular += light.radiance * ltc_specular_integral(
+        geometry.normal, geometry.view_dir, geometry.position, light.corners,
+        material.roughness, material.specular_color, material.specular_f90,
+    );
+    $$ if USE_CLEARCOAT is defined
+        clearcoat_specular_direct += light.radiance * ltc_specular_integral(
+            geometry.clearcoat_normal, geometry.view_dir, geometry.position, light.corners,
+            material.clearcoat_roughness, material.clearcoat_f0, material.clearcoat_f90,
+        );
+    $$ endif
+}
+
 fn computeSpecularOcclusion(dot_nv: f32, ambient_occlusion: f32, roughness: f32) -> f32 {
     let ao_nv = dot_nv + ambient_occlusion;
     let ao_exp = exp2( -16.0 * roughness - 1.0 );

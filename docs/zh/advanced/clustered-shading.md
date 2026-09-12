@@ -6,7 +6,7 @@ Myth 同时支持 GPU compute 驱动的**聚类前向光照 (Clustered Forward L
 
 ## 1. 原理与优势
 
-聚类光照将相机视锥体划分为多个 3D Cluster。只有当 effective mode 启用 clustered shading 且 extracted scene 中存在 local light 时，引擎才会调度 compute work，记录影响各 Cluster 的光源。
+聚类光照将相机视锥体划分为多个 3D Cluster。当有效模式启用 clustered shading 时，引擎调度 compute work，记录影响各 Cluster 的局部光源；`ForceOn` 同样支持纯 GPU 光源和空列表。
 
 - **有界的逐像素灯光循环：** clustered 路径中，每个像素只遍历所属 Cluster 的紧凑 light list，而不是全部 local light；收益取决于场景空间分布与 Cluster 占用率。
 - **容量受控的剔除：** 保守 bounds 可减少遗漏相交，但 per-cluster 与全局 index capacity 仍是有限的。极端密集场景可能耗尽紧凑 index budget，因此该路径不承诺所有工作负载都无视觉瑕疵。
@@ -34,7 +34,11 @@ composer.inject_gpu_local_lights(move |ctx| {
 
 ```
 
-引擎会自动路由这些输入。纯 CPU 或纯 GPU 输入会绕过 merge Pass；两者同时存在时，图会显式添加 merge Pass 与 transient buffer，再送入当帧选定的 classic 或 clustered forward-lighting 路径。clustered selection 在 injection hook 之前根据 extracted scene 的 local-light count 决定，因此仅注入 GPU track 本身不会启用 clustered culling。
+引擎会自动路由这些输入。纯 CPU 或纯 GPU 输入会绕过 merge Pass；两者同时存在时，图会显式添加 merge Pass 与 transient buffer，再送入当帧选定的 classic 或 clustered forward-lighting 路径。`Auto` 在注入之前根据 CPU 提取的局部光源计数决定路径；纯 GPU 光源请使用 `ClusteredShadingMode::ForceOn`。
+
+Point、Spot 和[矩形区域光](/zh/advanced/area-lights)共用该局部光源列表。区域光的包围体包含变换后的面板尺寸和有限作用距离。GPU 生成器应使用自动生成的 WGSL 光源结构与 `size_of::<GpuLightStorage>()`，不要硬编码 stride；记录现在还包含两条世界空间面积半轴。
+
+纯 GPU 灯阵还应显式设置覆盖接收物体的有限相机远平面。无限远相机的 cluster 深度估计只读取 CPU 光源，否则使用有限默认区间，不会读取注入的 GPU 缓冲来推断范围。
 
 ## 下一步
 

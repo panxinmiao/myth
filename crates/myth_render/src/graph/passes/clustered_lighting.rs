@@ -423,6 +423,7 @@ fn estimate_cluster_light_max_depth(
         let range = match &light.kind {
             LightKind::Point(point) => point.range,
             LightKind::Spot(spot) => spot.range,
+            LightKind::RectArea(_) => light.bounding_radius(),
             LightKind::Directional(_) => 0.0,
         };
 
@@ -1208,5 +1209,72 @@ mod tests {
             final_lights_live_passes(false),
             ["Merge_Local_Lights", "Cluster_Test_Root"]
         );
+    }
+
+
+    #[test]
+    fn rect_area_cluster_depth_covers_both_sheared_diagonals_and_finite_cutoff() {
+        use glam::{Mat4, Vec3};
+        use myth_scene::RectAreaLight;
+
+        let light = ExtractedLight {
+            id: 1,
+            color: Vec3::ONE,
+            intensity: 0.00001,
+            flags: 0,
+            cast_shadows: false,
+            kind: LightKind::RectArea(RectAreaLight {
+                width: 2.0,
+                height: 2.0,
+                range: 6.0,
+            }),
+            position: Vec3::new(0.0, 0.0, -90.0),
+            direction: -Vec3::Z,
+            area_half_width: Vec3::new(3.0, 0.0, 2.0),
+            area_half_height: Vec3::new(-2.0, 4.0, -1.0),
+            shadow: None,
+        };
+        // The difference diagonal is longer for these negatively sheared axes.
+        let expected_radius = 6.0 + 50.0_f32.sqrt();
+        assert!((light.bounding_radius() - expected_radius).abs() < 1e-5);
+        for x in [-1.0, 1.0] {
+            for y in [-1.0, 1.0] {
+                let corner = light.area_half_width * x + light.area_half_height * y;
+                assert!(corner.length() + 6.0 <= light.bounding_radius() + 1e-5);
+            }
+        }
+        let estimated = estimate_cluster_light_max_depth(&[light], Mat4::IDENTITY).unwrap();
+        assert!((estimated - (90.0 + expected_radius)).abs() < 1e-5);
+        let far = resolve_cluster_far_depth(0.1, f32::INFINITY, Some(estimated));
+        assert!(
+            far >= estimated,
+            "infinite camera fallback must not trim the area light"
+        );
+    }
+
+    #[test]
+    fn rect_area_light_view_shader_validates_against_generated_light_abi() {
+        use myth_resources::uniforms::{RenderStateUniforms, WgslStruct};
+
+        let bindings = format!(
+            "{}\n@group(0) @binding(0) var<uniform> u_render_state: RenderStateUniforms;",
+            RenderStateUniforms::wgsl_struct_def("RenderStateUniforms"),
+        );
+        let source = include_str!(
+            "../../pipeline/shaders/entry/utility/clustered/cluster_light_view_transform.wgsl"
+        )
+        .replace("{{ binding_code }}", &bindings)
+        .replace(
+            "{{ scene_lighting_structs }}",
+            &scene_lighting_structs_wgsl(),
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
     }
 }

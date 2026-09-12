@@ -342,7 +342,7 @@ Supported SSGI/SSR quality strings:
 
 | Property | Returns |
 | --- | --- |
-| `light` | `DirectionalLightComponent | PointLightComponent | SpotLightComponent | None` |
+| `light` | `DirectionalLightComponent \| PointLightComponent \| SpotLightComponent \| RectAreaLightComponent \| None` |
 | `camera` | `PerspectiveCameraComponent | OrthographicCameraComponent | None` |
 | `mesh` | `MeshComponent | None` |
 
@@ -376,8 +376,32 @@ Use `PhysicalMaterial` for most PBR scenes. The bindings accept color strings su
 - `DirectionalLight`
 - `PointLight`
 - `SpotLight`
+- `RectAreaLight`
 
 The runtime node proxies expose their components through `node.camera` and `node.light`, so you can create a node first and tune the attached component later.
+
+```python
+panel = scene.add_light(myth.RectAreaLight(
+    color=[1.0, 0.9, 0.8], intensity=12.0, width=3.0, height=2.0, range=15.0,
+))
+panel.position = [0, 4, 3]
+panel.look_at([0, 0, 0])
+panel.light.width = 4.0
+panel.light.intensity = 10.0
+```
+
+`RectAreaLight` defaults to white, intensity 1, width/height 1, and range 10.
+It emits from its local XY plane toward local -Z. `color * intensity` is linear
+surface radiance: increasing width or height increases total emitted power.
+Width and height are full local-space extents; range is a finite positive
+world-space cutoff from the nearest point on the panel and is not scaled with
+the node. Invalid dimensions, range, intensity, or degenerate transforms disable
+the light, matching the Rust API. It does not create a visible mesh.
+
+Descriptors and `RectAreaLightComponent` expose mutable `color`, `intensity`,
+`width`, `height`, and `range`. `cast_shadows` is read-only and always `False`;
+area-light shadows are not supported. Changes to a descriptor after
+`scene.add_light()` do not affect the scene; use `node.light` for live edits.
 
 ---
 
