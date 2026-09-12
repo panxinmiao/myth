@@ -1,6 +1,6 @@
 # Myth scene persistence
 
-`myth_scene_io` implements version 3 of Myth's authored scene document, with version 1/2 file migration. It provides a CPU-side save/load boundary that applications and a future editor can share. It does not require a window, renderer or GPU.
+`myth_scene_io` implements version 4 of Myth's authored scene document, with version 1–3 file migration. Version 3 introduced native geometry/image files; version 4 adds native animation sample files. It provides a CPU-side save/load boundary shared by applications and the editor, without requiring a window, renderer or GPU.
 
 The umbrella crate exposes it as `myth::scene_io` when `scene-io` is enabled. The existing `gltf`, `3dgs`, `http` and `debug_view` features forward to the optional crate without enabling `scene-io` themselves. Direct users of `myth_scene_io` select those features on this crate; its default feature set is empty.
 
@@ -8,11 +8,11 @@ For source-file references, creating scenes from scratch and the difference betw
 
 ## Document and runtime
 
-`SceneDocument` contains `format: "myth-scene"`, `version: 3`, ordered nodes and roots, an active-camera ID, scene settings, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions; angles use radians unless explicitly named otherwise. Runtime node/resource handles and component UUIDs are reconstructed.
+`SceneDocument` contains `format: "myth-scene"`, `version: 4`, ordered nodes and roots, an active-camera ID, scene settings, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions; angles use radians unless explicitly named otherwise. Runtime node/resource handles and component UUIDs are reconstructed.
 
 `document.instantiate(asset_base).await` validates the document and returns an isolated `LoadedScene` containing `scene`, `assets` and `bindings`. Failure does not replace an application's active scene. Keep the returned scene, asset server and bindings together: handles belong to that resource storage, and bindings retain the source provenance needed for later saves.
 
-`loaded.snapshot()` captures current supported edits as a new document without writing files. New or edited raw CPU resources require `save_to_file` first. Existing node IDs survive; newly created ordinary nodes receive IDs. Shared logical material/geometry references remain shared. The document and runtime are not continuously synchronized; take a snapshot when the application needs one.
+`loaded.snapshot()` captures current supported edits as a new document without writing files. New or edited raw geometry/image resources require `save_to_file` first. Animation samples remain fully owned arrays in snapshots, including before their first file save. Existing node IDs survive; newly created ordinary nodes receive IDs. Shared logical material/geometry references remain shared. The document and runtime are not continuously synchronized; take a snapshot when the application needs one.
 
 ## Complete primitive example
 
@@ -109,13 +109,32 @@ Run the repository example to generate a minimal glTF + PLY scene and save/reloa
 cargo run -p myth_scene_io --example scene_roundtrip --features gltf,3dgs -- <output-dir> [model.glb] [gaussian.ply]
 ```
 
+## Animation samples on disk
+
+Both `SceneDocument::save_to_file` and `LoadedScene::save_to_file` default to native animation storage. Each nonempty clip writes an immutable `<scene filename>.assets/<sha256>.myth-animation` sample file. JSON retains clip names, durations, events, ordered track descriptions and player/action/node bindings. Identical sample payloads share a file without merging clip IDs or actions. Saving does not overwrite the original GLB or its animation data.
+
+`myth_assets::native_animation` stores times and values as unquantized little-endian f32. Translation, scale, quaternion and Morph samples preserve their bits, including signed zero; CubicSpline retains every in-tangent/value/out-tangent row. The file has an independent version and explicit shape/range checks. Limits are 512 MiB per file and per-clip decoded sample allocation, plus 1 GiB of cumulative animation data/allocation per scene; decoded accounting includes Morph row-vector overhead. Scene descriptions retain the 64 MiB file limit.
+
+In memory, `SceneDocument` always owns complete animation arrays. `to_json` / `from_json` remain pure, inline JSON conversion. They do not resolve native references. Use `SceneFileDocument::from_json` or `::read_from_file` to inspect a disk description, `animation_sources()` to enumerate clip IDs and URI/hash/length references, and `hydrate(base)` to read local samples into a full `SceneDocument`. `hydrate_async(base)` also supports sources accepted by the configured async asset reader. Missing/corrupt payloads fail before returning an authoring document.
+
+Inline file export is explicit and remains subject to the JSON file limit:
+
+```rust,ignore
+loaded.save_to_file_with_options("inline.myth-scene.json", &SceneSaveOptions {
+    animation_storage: AnimationStorage::Inline,
+})?;
+```
+
+The same options method is available on `SceneDocument`. Native storage reduces disk descriptions; it does not make in-memory clips lazy or change editor undo semantics.
+
 ## File operations and portability
 
-- `SceneDocument::from_json` / `to_json`: validate and decode/encode the document without loading source assets.
-- `SceneDocument::read_from_file`: native, synchronous document read and validation only.
+- `SceneDocument::from_json` / `to_json`: validate and decode/encode fully populated inline documents without source I/O.
+- `SceneFileDocument::from_json` / `read_from_file`: parse the disk description without reading native animation samples.
+- `SceneDocument::read_from_file`: native, synchronous document read, native animation hydration and validation; geometry/texture resources remain unloaded.
 - `SceneDocument::load_from_file`: native, async document and asset loading into a fresh `LoadedScene`.
-- `SceneDocument::save_to_file`: native, validates and writes the document as authored. Relative URIs are relative to the destination directory.
-- `LoadedScene::save_to_file`: writes new/edited/already native CPU resources, captures edits and rebases references for Save As. `rebase_assets(old_base, new_base)` exposes rebasing separately.
+- `SceneDocument::save_to_file`: native, validates and writes the document plus native animation files. Other relative URIs are interpreted at the destination directory.
+- `LoadedScene::save_to_file`: writes animation samples and new/edited/already native CPU resources, captures edits and rebases references for Save As. `rebase_assets(old_base, new_base)` exposes rebasing separately.
 
 Destination directories must already exist. The writer creates `<complete scene filename>.assets/` as needed and deduplicates native files by SHA-256 content. It completes encoding and validation, writes resource files, then atomically replaces JSON last and updates bindings. Failure preserves the previous scene and bindings, but may leave written unreferenced files; historical files are not garbage-collected. Corrupt or conflicting content-hash files fail rather than being overwritten. File reads/writes enforce a 64 MiB JSON limit.
 
@@ -123,7 +142,7 @@ Save As materializes native resources beside the new scene, keeps remaining refe
 
 ## Explicit boundaries
 
-Unknown document versions/fields, invalid references, malformed hierarchies, nonfinite authored values and unsupported content fail explicitly. `from_json`/`read_from_file` upgrade version 1/2 files to version 3 while preserving authored IDs and values.
+Unknown document versions/fields, invalid references, malformed hierarchies, nonfinite authored values and unsupported content fail explicitly. Supported readers upgrade version 1–3 documents to version 4 while preserving authored IDs and values. Pure `from_json` accepts inline animation; disk files containing native animation references use `SceneFileDocument` and hydration, or `read_from_file` / `load_from_file`.
 
 Custom Rust material and behavior implementations require application codecs registered in `SceneRegistries.materials` / `.behaviors`. Use `instantiate_with_registries(base, &registries)` or `load_from_file_with_registries(path, &registries)`; the loaded scene keeps cloned registries for snapshots. Unknown codecs/versions and arbitrary unregistered closures fail explicitly. Material codecs restore authored parameters and must reproduce the saved shader source/template, defines, uniforms and binding contract. Behavior codecs capture live typed state and map logical references using context helpers.
 

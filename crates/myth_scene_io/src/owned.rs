@@ -177,6 +177,24 @@ mod native {
         asset_base: impl AsRef<Path>,
         path: impl AsRef<Path>,
     ) -> Result<()> {
+        save_scene_to_file_with_options(
+            scene,
+            server,
+            bindings,
+            asset_base,
+            path,
+            &crate::SceneSaveOptions::default(),
+        )
+    }
+
+    pub fn save_scene_to_file_with_options(
+        scene: &myth_scene::Scene,
+        server: &AssetServer,
+        bindings: &mut SceneBindings,
+        asset_base: impl AsRef<Path>,
+        path: impl AsRef<Path>,
+        options: &crate::SceneSaveOptions,
+    ) -> Result<()> {
         let path = path.as_ref();
         let base = crate::file::absolute_directory(asset_base.as_ref())?;
         let destination = crate::file::absolute_directory(crate::file::parent_directory(path))?;
@@ -195,12 +213,13 @@ mod native {
         let mut document = capture_scene(scene, server, &mut staged)?;
         document.rebase_assets(&base, &destination)?;
         // Validate and size-check the final JSON before creating resource files.
-        let json = document.to_json()?;
-        if json.len() > 64 * 1024 * 1024 {
-            return Err(SceneIoError::Invalid(
-                "scene JSON exceeds the 64 MiB limit".into(),
-            ));
-        }
+        let stored = crate::animation_storage::stage_animation_document(
+            &document,
+            &directory,
+            &mut files,
+            options.animation_storage,
+        )?;
+        let json = stored.to_json()?;
         let mut committed = document.clone();
         committed.rebase_assets(&destination, &base)?;
         staged.asset_documents = committed.assets;
@@ -228,7 +247,7 @@ mod native {
         uri
     }
 
-    fn write_content_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn write_content_file(path: &Path, bytes: &[u8]) -> Result<()> {
         match std::fs::metadata(path) {
             Ok(metadata) => {
                 if !metadata.is_file()
@@ -409,7 +428,9 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::save_scene_to_file;
+pub(crate) use native::write_content_file;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{save_scene_to_file, save_scene_to_file_with_options};
 
 #[cfg(test)]
 mod tests {

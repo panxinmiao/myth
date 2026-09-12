@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 3;
+pub const SCENE_VERSION: u32 = 4;
 
 /// Local authored TRS. Quaternions use XYZW order, angles elsewhere use radians
 /// unless a field explicitly names degrees. Matrices and dirty state are rebuilt.
@@ -156,6 +156,11 @@ pub struct SceneDocument {
     pub behaviors: Vec<crate::BehaviorDocument>,
     #[serde(default)]
     pub world_markers: Vec<crate::WorldMarkerBatchDocument>,
+    /// Optional application-owned authoring provenance. Scene IO preserves this
+    /// opaque data across runtime snapshots; applications own its schema and
+    /// must store any paths independently of the scene's asset URI base.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub editor_metadata: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for SceneDocument {
@@ -171,6 +176,7 @@ impl Default for SceneDocument {
             animation: crate::AnimationDocument::default(),
             behaviors: Vec::new(),
             world_markers: Vec::new(),
+            editor_metadata: BTreeMap::new(),
         }
     }
 }
@@ -254,7 +260,7 @@ impl SceneDocument {
             }
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
-        if original_version == Some(2) {
+        if matches!(original_version, Some(2 | 3)) {
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
         let document: Self = serde_json::from_value(value)?;
@@ -410,7 +416,7 @@ impl SceneDocument {
 
 /// A lightweight first pass: inspect object keys, discard values, then let the
 /// typed decoder check the actual schema. serde_json retains its depth limit.
-struct UniqueObjectKeys;
+pub(crate) struct UniqueObjectKeys;
 
 impl<'de> Deserialize<'de> for UniqueObjectKeys {
     fn deserialize<D: serde::Deserializer<'de>>(

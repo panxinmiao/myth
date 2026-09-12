@@ -1,37 +1,52 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-use crate::{LoadedScene, Result, SceneDocument, SceneIoError, resolve_asset_uri};
-
-const MAX_SCENE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+use crate::{
+    LoadedScene, Result, SceneDocument, SceneFileDocument, SceneIoError, SceneSaveOptions,
+    resolve_asset_uri,
+};
 
 impl SceneDocument {
-    /// Read and validate a scene description without loading its external assets.
+    /// Read and validate authored data, including referenced native animation
+    /// arrays. Geometry and texture assets remain unloaded. For description-only
+    /// inspection use SceneFileDocument::read_from_file.
     pub fn read_from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let file = fs::File::open(path)?;
-        let mut json = String::new();
-        file.take(MAX_SCENE_FILE_BYTES + 1)
-            .read_to_string(&mut json)?;
-        if json.len() as u64 > MAX_SCENE_FILE_BYTES {
-            return Err(SceneIoError::Invalid(
-                "scene JSON exceeds the 64 MiB limit".into(),
-            ));
-        }
-        Self::from_json(&json)
+        let path = path.as_ref();
+        SceneFileDocument::read_from_file(path)?.hydrate(parent_directory(path))
     }
 
     /// Write this document as authored. Relative asset URIs are interpreted
     /// relative to the destination. For a loaded scene use LoadedScene's save
     /// method, which also rebases URIs when saving to a different directory.
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<()> {
-        let json = self.to_json()?;
-        if json.len() as u64 > MAX_SCENE_FILE_BYTES {
-            return Err(SceneIoError::Invalid(
-                "scene JSON exceeds the 64 MiB limit".into(),
-            ));
+        self.save_to_file_with_options(path, &SceneSaveOptions::default())
+    }
+
+    /// Native animation is the default. Inline is an explicit, self-contained
+    /// JSON export policy and remains subject to the description size limit.
+    pub fn save_to_file_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        options: &SceneSaveOptions,
+    ) -> Result<()> {
+        let path = path.as_ref();
+        let directory = native_asset_directory(path)?;
+        let mut files = std::collections::BTreeMap::new();
+        let stored = crate::animation_storage::stage_animation_document(
+            self,
+            &directory,
+            &mut files,
+            options.animation_storage,
+        )?;
+        let json = stored.to_json()?;
+        if !files.is_empty() {
+            fs::create_dir_all(&directory)?;
         }
-        atomic_write(path.as_ref(), json.as_bytes())
+        for (file, bytes) in files {
+            crate::owned::write_content_file(&file, &bytes)?;
+        }
+        atomic_write(path, json.as_bytes())
     }
 
     /// Load into fresh scene/resource storage. An existing active scene is not
@@ -45,7 +60,9 @@ impl SceneDocument {
         registries: &crate::SceneRegistries,
     ) -> Result<LoadedScene> {
         let path = path.as_ref();
-        let document = Self::read_from_file(path)?;
+        let document = SceneFileDocument::read_from_file(path)?
+            .hydrate_async(parent_directory(path))
+            .await?;
         document
             .instantiate_with_registries(parent_directory(path), registries)
             .await
@@ -88,14 +105,33 @@ impl LoadedScene {
     /// Save As adjusts references while retaining the source metadata used by
     /// this live scene, so repeated saves do not accumulate path drift.
     pub fn save_to_file(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        crate::save_scene_to_file(
+        self.save_to_file_with_options(path, &SceneSaveOptions::default())
+    }
+
+    pub fn save_to_file_with_options(
+        &mut self,
+        path: impl AsRef<Path>,
+        options: &SceneSaveOptions,
+    ) -> Result<()> {
+        crate::save_scene_to_file_with_options(
             &self.scene,
             &self.assets,
             &mut self.bindings,
             &self.asset_base,
             path,
+            options,
         )
     }
+}
+
+pub(crate) fn native_asset_directory(path: &Path) -> Result<PathBuf> {
+    let destination = absolute_directory(parent_directory(path))?;
+    let mut filename = path
+        .file_name()
+        .ok_or_else(|| SceneIoError::Invalid("scene destination has no filename".into()))?
+        .to_os_string();
+    filename.push(".assets");
+    Ok(destination.join(filename))
 }
 
 pub(crate) fn parent_directory(path: &Path) -> &Path {

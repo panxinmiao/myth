@@ -23,6 +23,7 @@ pub struct SceneBindings {
     pub asset_documents: BTreeMap<AssetId, AssetDocument>,
     /// Authoring defaults and action startup policy, separate from frame state.
     pub animation: crate::AnimationDocument,
+    pub editor_metadata: BTreeMap<String, serde_json::Value>,
     pub registries: crate::SceneRegistries,
 }
 
@@ -154,6 +155,7 @@ impl LoadedScene {
                 assets: resolved,
                 asset_documents: document.assets.clone(),
                 animation: document.animation.clone(),
+                editor_metadata: document.editor_metadata.clone(),
                 registries: registries.clone(),
             },
         })
@@ -254,6 +256,9 @@ pub fn capture_scene(
             .ok_or_else(|| SceneIoError::Invalid("dangling runtime node reference".into()))
     };
     let mut document = SceneDocument::new();
+    document
+        .editor_metadata
+        .clone_from(&bindings.editor_metadata);
     document.assets.clone_from(&bindings.asset_documents);
     snapshot_assets_with_codecs(
         &mut document.assets,

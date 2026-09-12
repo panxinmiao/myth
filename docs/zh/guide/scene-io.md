@@ -21,7 +21,7 @@
 | 外部图片、HDR | URI 和受支持的加载配置 |
 | 环境照明 | 贴图引用、强度、旋转、环境光及环境处理配置 |
 | 导入后的节点与材质编辑 | 层级、局部变换、可见性、材质参数、纹理槽和 UV 变换等覆盖值 |
-| 导入后的动画 | 转为原生场景数据的动画曲线、节点绑定和启动配置 |
+| 导入后的动画 | 可编辑曲线；保存时写入原生二进制样本，JSON 保留轨道描述、节点绑定和启动配置 |
 | Gaussian | PLY/MGS URI 和实例的显现、裁剪、LOD、表面及阴影配置 |
 
 环境贴图的预过滤结果、GPU 分配和时域历史属于派生数据，会在运行时重新生成。支持加载 HDR/环境贴图，不代表支持所有软件自定义的 `.env` 文件格式。
@@ -32,7 +32,7 @@
 
 ## 从空场景开始
 
-场景本身不需要对应的原始场景文件。节点、相机、灯光、内置材质参数、动画曲线等可以直接写入 JSON。Box、Sphere、Plane、棋盘纹理和程序天空等受支持的程序化内容，可以保存生成参数，加载时重新创建。
+场景本身不需要对应的原始场景文件。节点、相机、灯光、内置材质参数、动画曲线等可以直接在 `SceneDocument` 中创建。标准文件保存将描述写入 JSON，将密集动画样本写入原生文件。Box、Sphere、Plane、棋盘纹理和程序天空等受支持的程序化内容，可以保存生成参数，加载时重新创建。
 
 下面的例子从空文档创建一个立方体，修改位置，然后保存并使用全新资源存储重载。它不依赖任何模型或图片文件。
 
@@ -82,8 +82,9 @@ async fn main() -> Result<()> {
 | 生成配方 | 受支持的 Box/Sphere/Plane、棋盘纹理等 | 按 JSON 中的参数重新创建 |
 | `.myth-geometry` | 自创或修改后的 CPU 几何数据 | 读取原生几何文件 |
 | `.myth-image` | 自创或修改后的 CPU 图片数据 | 读取原生图片文件，并结合 JSON 中的纹理配置 |
+| `.myth-animation` | 导入或自创动画的时间与数值数组 | 读取无损样本，结合 JSON 中的片段/轨道描述与绑定 |
 
-几何文件保存顶点属性、索引、布局、拓扑、绘制范围和 Morph 数据。蒙皮所需的顶点属性随几何保存；骨骼关系、逆绑定矩阵、动画曲线和默认 Morph 权重仍属于场景文档。
+几何文件保存顶点属性、索引、布局、拓扑、绘制范围和 Morph 数据。蒙皮所需的顶点属性随几何保存；骨骼关系、逆绑定矩阵和默认 Morph 权重保留在 JSON 中。内存场景文档始终拥有完整动画曲线，磁盘保存默认使用原生动画样本文件。
 
 多个节点引用同一几何资源，以及单个几何资源内部的缓冲共享，都可以恢复。不同几何资源之间共用底层缓冲的关系，目前不做全局恢复。
 
@@ -127,7 +128,7 @@ async fn save_created_scene(geometry: Geometry, image: Image) -> Result<LoadedSc
 
 先登记纹理，再登记引用它的材质。`register_texture` 自动包含 Image 依赖，不需要另行登记像素资源。登记不会立即写文件，同一运行时资源句柄只需登记一次；多个节点共享它时复用该资源 ID。
 
-新登记或修改后的原始数据需要通过 `save_to_file` 落盘。`snapshot()` 不写文件，遇到这种待保存数据会报错；成功保存后，绑定信息更新，后续 `snapshot()` 可以返回包含原生文件引用的文档。
+新登记或修改后的原始几何/图片数据需要通过 `save_to_file` 落盘。`snapshot()` 不写文件，遇到这种待保存数据会报错；成功保存后，绑定信息更新，后续 `snapshot()` 可以返回包含原生文件引用的文档。动画数组已经由作者文档完整持有，其快照无需先保存文件。
 
 如果应用直接管理现有的 `Scene` 和 `AssetServer`，使用 `SceneBindings::register_geometry(id, handle, &assets)` 等对应入口，再调用 `save_scene_to_file(&scene, &assets, &mut bindings, asset_base, path)`。自定义材质仍需配置 codec；登记材质不会绕过其类型和引用校验。
 
@@ -166,15 +167,42 @@ let reopened = SceneDocument::load_from_file_with_registries(
 
 `materials` 和 `behaviors` 是应用事先配置的注册表。自定义材质恢复时还会校验着色器源码/模板、defines、uniform 数据和绑定契约。引擎自带的 `DayNightCycleCodec` 也需要显式注册；默认注册表为空。完整规则参见[场景持久化架构](/zh/architecture/scene-persistence#应用注册表)。
 
+## 动画文件与大型场景
+
+第四版将每个非空片段的时间、数值数组保存到 `<完整场景文件名>.assets/<内容哈希>.myth-animation`。片段名称、时长、事件、轨道顺序、目标属性、插值方式、来源名称，以及播放器/动作设置和稳定节点绑定仍保留在 JSON 中。原始 GLB 不会被修改；相同样本内容复用同一不可变文件，但不会合并独立的片段 ID。
+
+样本使用原始小端序 f32，不做量化或曲线简化。Translation/Scale、Quaternion、Morph，以及 CubicSpline 的入切线、值、出切线均完整保留。文件拥有独立版本、明确形状和内容哈希；缺失、截断、形状冲突或损坏的数据会明确报错。
+
+`SceneDocument` 在内存中仍包含全部可编辑数组。`to_json()` / `from_json()` 只进行内联文档转换，不执行文件 I/O；包含样本引用的磁盘描述应使用 `SceneFileDocument`：
+
+```rust,ignore
+let description = SceneFileDocument::read_from_file("scene.myth-scene.json")?;
+let animation_files = description.animation_sources(); // 片段 ID -> URI/哈希/长度
+let document = description.hydrate(std::path::Path::new("."))?;
+```
+
+`SceneDocument::read_from_file` 会自动完成上述样本读取。`hydrate_async(base)` 和 `load_from_file` 支持已配置的异步资源来源；同步 `hydrate` 只读取本地文件。仅检查描述的工具应使用 `SceneFileDocument`，依赖管理还需遍历 `animation_sources()`，不能只检查 `document.assets`。
+
+文档和运行时场景的标准保存均默认外置动画。如需显式内联文件：
+
+```rust,ignore
+loaded.save_to_file_with_options("inline.myth-scene.json", &SceneSaveOptions {
+    animation_storage: AnimationStorage::Inline,
+})?;
+```
+
+JSON 文件仍限制为 64 MiB。原生动画单文件及单片段的样本解码分配分别限制为 512 MiB；场景累计动画数据/解码分配限制为 1 GiB，并计算重复片段内容与 Morph 行向量的额外开销。这些预算分别校验。数组外置不会取消数据检查，也不会让内存动画变成按需加载；显式内联保存仍可能因 JSON 超限而失败。
+
 ## 保存、另存为与打包
 
 | 操作 | 用途 |
 | --- | --- |
-| `SceneDocument::from_json` / `to_json` | 解析或生成文档并校验，不加载外部资源 |
-| `SceneDocument::read_from_file` | 同步读取并校验文档，不实例化场景 |
+| `SceneDocument::from_json` / `to_json` | 解析或生成完整内联文档并校验，不执行文件 I/O |
+| `SceneFileDocument::from_json` / `read_from_file` | 检查磁盘描述，不读取动画样本文件 |
+| `SceneDocument::read_from_file` | 同步读取并校验文档及原生动画样本，不实例化场景 |
 | `SceneDocument::load_from_file` | 异步读取文档、解析资源并建立新的 `LoadedScene` |
-| `SceneDocument::save_to_file` | 按文档中的 URI 原样写入 JSON |
-| `LoadedScene::save_to_file` | 捕获运行时编辑，写入自有原生资源，再保存 JSON 并调整资源路径 |
+| `SceneDocument::save_to_file` | 写入 JSON 和原生动画样本，其他 URI 按文档保留 |
+| `LoadedScene::save_to_file` | 捕获运行时编辑，写入原生动画及自有资源，再保存 JSON 并调整资源路径 |
 | 资源打包 | 收集所有依赖以便分发；目前没有通用打包入口 |
 
 `LoadedScene::save_to_file` 的另存为会重新计算资源引用路径。同磁盘尽可能使用相对路径，跨磁盘使用绝对路径，HTTP URL 保持原样。`SceneDocument::save_to_file` 不会自动推断旧目录；手工移动文档时，可以先调用 `rebase_assets(old_base, new_base)`。
@@ -189,18 +217,19 @@ project/
   scene.myth-scene.json.assets/
     <内容哈希>.myth-geometry
     <内容哈希>.myth-image
+    <内容哈希>.myth-animation
   sources/
     chair.glb
     studio.hdr
 ```
 
-另存为会将已经使用的原生几何和图片也写入新场景对应的资源目录；未修改的外部源文件仍保持引用。若场景只使用内联数据、生成配方和这些原生资源，保持相对结构移动 JSON 与其资源目录即可；混合使用外部资源时，还必须带上那些依赖。
+另存为会将原生动画、几何和图片写入新场景对应的资源目录；未修改的外部源文件仍保持引用。若场景只使用内联数据、生成配方和这些原生资源，保持相对结构移动 JSON 与其资源目录即可；混合使用外部资源时，还必须带上那些依赖。
 
 资源文件使用 SHA-256 内容哈希命名，相同编码内容复用文件。文件去重与资源身份分开：两份独立可编辑资源即使字节相同，也不会仅因为共用文件就变成同一个运行时资源。
 
 保存先完成编码和校验，再写入资源文件，最后原子替换场景 JSON。失败时旧场景文件和绑定信息保留；已经写入但没有被引用的新资源可能留下。再次保存不会自动清理历史资源，也没有自动垃圾回收；不要仅凭当前场景没有引用就删除可能仍被其他场景使用的文件。
 
-文件保存和加载接口仅用于原生文件系统；文档解析和实例化可用于其他支持的平台。原生 JSON 读写限制为 64 MiB，目标目录需要预先存在，旁边的资源目录由保存器按需创建。当前写出场景格式 v3，读取时可以升级 v1/v2 文档；`.myth-geometry` 和 `.myth-image` 各自使用独立的资源格式版本。
+文件保存和加载接口仅用于原生文件系统；文档解析和实例化可用于其他支持的平台。目标目录需要预先存在，旁边的资源目录由保存器按需创建。当前写出场景格式 v4，读取时可以升级 v1–v3 文档。第三版引入原生几何/图片，第四版新增动画样本引用；`.myth-geometry`、`.myth-image` 和 `.myth-animation` 各自使用独立的资源格式版本。
 
 ## 场景文件与运行时检查点
 
@@ -222,6 +251,8 @@ GPU 历史、事件队列、流式页面驻留、渲染器设备配置、GUI 布
 | 图片或几何只有 GPU 数据 | 由应用先读回并构建受支持的 CPU 资源；渲染目标 attachment 不能直接持久化 |
 | 原生资源布局或大小不受支持 | 检查 CPU 数据长度、属性布局、图片基础层排列和每个文件的大小上限 |
 | 哈希命名的原生文件损坏或内容冲突 | 保存器会报错而非覆盖；恢复正确的资源文件后重试 |
+| 将原生动画引用交给 `SceneDocument::from_json` | 改用 `SceneFileDocument::from_json(...).hydrate(base)` 或文件加载入口 |
+| 内联动画使 JSON 超过 64 MiB | 使用默认的原生动画文件保存；与动画无关的超大元数据仍需另行处理 |
 | 引用、层级或数值非法 | 修正缺失/类型错误的 ID、循环层级、非有限浮点或非单位四元数 |
 | 未知文档版本或字段 | 使用匹配的引擎版本；读取器只接受已支持的版本和结构 |
 

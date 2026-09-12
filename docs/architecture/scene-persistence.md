@@ -6,7 +6,7 @@ Start with [Saving scenes and managing resources](/guide/scene-io) for source re
 
 ## Authoring document and runtime
 
-`SceneDocument` stores `format: "myth-scene"`, `version: 3`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, component UUIDs and derived render data are rebuilt during loading. `from_json` and `read_from_file` upgrade version 1/2 documents while retaining authored values and IDs; new saves use version 3.
+`SceneDocument` stores `format: "myth-scene"`, `version: 4`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, component UUIDs and derived render data are rebuilt during loading. Supported readers upgrade version 1–3 documents while retaining authored values and IDs. Version 3 introduced native geometry/images; version 4 adds native animation samples.
 
 ```text
 SceneDocument + external source assets
@@ -94,6 +94,20 @@ Use `resolve_assets` and retain its `ResolvedAssets` provenance when constructin
 
 Native images support RGBA8, RGBA16 float and R8, using tightly packed base-level CPU texels. Dimensions, array/3D layouts and texture views must agree. Dynamic images restore their current pixels and dynamic mode, without the application logic that produces later frames. Mip count and generation settings preserve allocation/generation intent; authored mip chains, padded layouts and automatic GPU readback are outside this version.
 
+## Animation sample storage
+
+The authoring representation remains fully hydrated: `AnimationClipDocument.tracks` owns every time/value array, and `snapshot()`, `to_json()` and `from_json()` perform no sample-file I/O. File storage is a separate `SceneFileDocument` representation. Native clips retain name, duration, events and ordered track descriptions (`property`, `interpolation`, `source_path`), with a `samples` reference containing `uri`, `sha256` and `byte_length`. Player/action settings and node-ID bindings remain in scene JSON.
+
+`SceneFileDocument::from_json` / `read_from_file` inspect a bounded description without accessing samples. `animation_sources()` exposes references for dependency and recovery tooling; they are not members of `SceneDocument.assets`. `hydrate(base)` verifies and reads local files into the existing authoring types. `hydrate_async(base)` uses the configured asset reader and supports HTTP when enabled. `SceneDocument::read_from_file` hydrates local samples automatically, while `load_from_file` uses asynchronous hydration before runtime instantiation. Parse an already verified JSON buffer once, then hydrate that same description when checksums or recovery validation matter.
+
+`myth_assets::native_animation` owns the independent `.myth-animation` codec, with no dependency on scene IO or editor types. Version 1 uses an eight-byte `MYTHANIM` magic, little-endian version, track count and total byte length (24-byte header), followed by 40-byte track records and contiguous raw f32 arrays. Records specify value kind, component width, key/value-row counts and offsets. Times and values are both externalized. The codec preserves float bits, including signed zero; TRS, Quaternion, Morph and CubicSpline tangent/value rows are not quantized or simplified. Scene IO validates property/interpolation agreement and quaternion value constraints after decoding.
+
+The binary decoder checks complete file length, canonical non-overlapping ranges, checked size arithmetic and sample shape before allocation. Per-file and per-clip decoded sample allocation limits are 512 MiB. A scene additionally limits cumulative animation data/allocation to 1 GiB, counting repeated clips and Morph vector overhead; the 64 MiB description limit remains separate. These limits bound input processing rather than enabling lazy playback or unlimited animation sizes.
+
+Both standard document and loaded-scene file saves use native samples by default. An immutable sample file is written per nonempty clip under `<scene filename>.assets/<sha256>.myth-animation`; equal payloads deduplicate without merging logical clip identities. Metadata-only changes do not rewrite numeric payloads, and empty clips need no file. `save_to_file_with_options(path, &SceneSaveOptions { animation_storage: AnimationStorage::Inline })` explicitly requests an inline file. Pure `to_json()` remains an inline authoring export and cannot be used to parse unresolved native references back through `SceneDocument::from_json`; use the disk-description API for those files.
+
+`owned.rs` stages animation with geometry and image files in the same save transaction. Save As rematerializes sample files beside the new JSON. In-memory history owns its samples, but stored scene/recovery dependencies must retain and validate native animation files. External GLB data is never overwritten by this process.
+
 ## Importing sources
 
 With `gltf`, add a model beneath a named document root:
@@ -114,7 +128,7 @@ cargo run -p myth_scene_io --example scene_roundtrip --features gltf,3dgs -- <ou
 
 ## Saving files and Save As
 
-`from_json` / `to_json` and native `read_from_file` validate document structure without loading external assets. Native async `load_from_file` additionally realizes a fresh scene and asset server. `SceneDocument::save_to_file` writes URIs as authored, relative to the destination directory, without exporting runtime resources. `LoadedScene::save_to_file` encodes new, edited and already native resources into `<complete scene filename>.assets/`, captures the scene and rebases references for Save As. `rebase_assets(old_base, new_base)` exposes rebasing separately.
+`SceneDocument::from_json` / `to_json` validate complete inline documents without file I/O. `SceneFileDocument` parses disk descriptions; native `SceneDocument::read_from_file` also reads animation samples but leaves geometry/images unloaded. Native async `load_from_file` additionally realizes a fresh scene and asset server. `SceneDocument::save_to_file` writes native animation plus JSON, retaining other URIs as authored relative to the destination directory. `LoadedScene::save_to_file` also encodes new, edited and already native runtime resources into `<complete scene filename>.assets/`, captures the scene and rebases references for Save As. `rebase_assets(old_base, new_base)` exposes rebasing separately for hydrated document asset references.
 
 Native file operations enforce a 64 MiB JSON limit. Saving encodes and validates first, writes resource files named by SHA-256 content hashes, then atomically replaces JSON using a same-directory temporary file. New bindings are committed only after success. File reuse does not merge logical identities; corrupt or conflicting content files are not overwritten. Failure preserves the previous scene and bindings but may leave written unreferenced files. Historical resources and failed-save leftovers are not automatically collected.
 
@@ -122,7 +136,7 @@ Destination directories must exist; the adjacent resource directory is created a
 
 ## Boundaries and acceptance
 
-Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1/2 files can be upgraded to version 3; arbitrary future versions are not accepted.
+Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1–3 files can be upgraded to version 4; arbitrary future versions are not accepted. Older files retain their inline animation semantics; native sample references require version 4.
 
 Custom material and behavior implementations are provided by the application; scene files persist their data. Unregistered Rust material types, arbitrary closures and unknown codec versions fail explicitly. Renderer device configuration, GUI layout, selection and undo history are outside the format.
 
@@ -142,4 +156,4 @@ For the engine's built-in day/night logic, explicitly register `DayNightCycleCod
 
 `MaterialCodec::validate_parameters` is an optional application schema preflight hook (default: accept). Strict codecs should validate typed payloads with unknown-field rejection and use checked JSON conversion such as `behavior_json_value` for nonfinite floats. Generic codec/version/contract/reference checks always run. See the crate's `material_codecs` and `behavior_roundtrip` integration tests for complete codecs.
 
-The implementation stages are static scene persistence (M1), dynamic glTF/native animation and deformation (M2), material/behavior registries plus world markers (M3), and native CPU geometry/image persistence with registration, edited-source copies, sharing and file deduplication (M4). Source reimport merging, exporting arbitrary raw Gaussian edits, interchange export, project packaging, automatic GPU readback and exact runtime checkpoints are separate work. Multiple animation players driving the same node property are rejected until explicit evaluation ordering is supported.
+The original implementation stages were static scene persistence (M1), dynamic glTF/native animation and deformation (M2), material/behavior registries plus world markers (M3), and native CPU geometry/image persistence with registration, edited-source copies, sharing and file deduplication (M4). Scene format version 4 extends that persistence boundary with lossless binary animation and a separate disk-description/hydration layer. Source reimport merging is an application/editor workflow; arbitrary raw Gaussian export, interchange export, project packaging, automatic GPU readback and exact runtime checkpoints remain separate work. Multiple animation players driving the same node property are rejected until explicit evaluation ordering is supported.

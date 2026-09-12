@@ -18,6 +18,7 @@ pub mod loaders;
 pub mod manager;
 #[cfg(feature = "3dgs")]
 pub mod mgs;
+pub mod native_animation;
 pub mod native_geometry;
 pub mod native_image;
 #[cfg(feature = "3dgs")]

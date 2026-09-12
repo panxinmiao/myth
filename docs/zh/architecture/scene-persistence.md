@@ -6,7 +6,7 @@ Myth 的 `myth_scene_io` 提供独立的场景文档层，供应用和未来的�
 
 ## 编辑文档与运行时
 
-`SceneDocument` 保存 `format: "myth-scene"`、`version: 3`、带类型的资源表、节点、有序根节点和子节点、活动相机 ID，以及场景设置、动画、行为和 world-marker。节点与资源使用文档范围内的字符串 ID；运行时句柄、组件 UUID 和派生渲染数据在加载时重新建立。`from_json` / `read_from_file` 将第一、二版文件升级到第三版，保留原有 ID 和作者参数；新保存的文件使用第三版。
+`SceneDocument` 保存 `format: "myth-scene"`、`version: 4`、带类型的资源表、节点、有序根节点和子节点、活动相机 ID，以及场景设置、动画、行为和 world-marker。节点与资源使用文档范围内的字符串 ID；运行时句柄、组件 UUID 和派生渲染数据在加载时重新建立。受支持的读取器将第一至三版文件升级到第四版，保留原有 ID 和作者参数。第三版引入原生几何/图片，第四版新增原生动画样本。
 
 ```text
 SceneDocument + 外部源资源
@@ -96,6 +96,20 @@ async fn main() -> Result<()> {
 
 原生图片当前支持 RGBA8、RGBA16 浮点、R8，以及紧密排列的基础层 CPU 像素。尺寸、数组/3D 布局和纹理视图需匹配。动态图片保存当前像素并以动态模式恢复，不包含生产后续帧的应用逻辑。mip 数量和生成设置是分配/生成意图，手工 mip 链、带行填充的布局和自动 GPU readback 不属于本版本。
 
+## 动画样本存储
+
+内存作者文档始终完整：`AnimationClipDocument.tracks` 拥有全部时间、数值数组，`snapshot()`、`to_json()`、`from_json()` 不访问样本文件。磁盘存储使用独立的 `SceneFileDocument` 表示。原生片段保留名称、时长、事件及有序轨道描述（`property`、`interpolation`、`source_path`），另以 `samples` 引用记录 `uri`、`sha256`、`byte_length`。播放器/动作参数和节点 ID 绑定继续写入场景 JSON。
+
+`SceneFileDocument::from_json` / `read_from_file` 只解析有大小限制的描述，不读取样本。`animation_sources()` 为依赖和恢复工具提供引用；这些引用不属于 `SceneDocument.assets`。`hydrate(base)` 校验并读取本地文件，返回已有的完整作者类型；`hydrate_async(base)` 使用配置好的资源读取器，启用 HTTP 功能后也支持 HTTP 来源。`SceneDocument::read_from_file` 自动读取本地样本，`load_from_file` 则在实例化运行时之前异步读取。涉及校验和或恢复验证时，应解析已经验证的 JSON 字节，再对同一个描述执行 hydration，避免重新读取另一份 JSON。
+
+`myth_assets::native_animation` 提供独立的 `.myth-animation` 编解码器，不依赖 Scene IO 或编辑器类型。资源格式第一版使用八字节 `MYTHANIM` 标记、小端序版本、轨道数量和完整文件长度组成 24 字节文件头，随后是每项 40 字节的轨道表及连续原始 f32 数组。轨道表记录数值类型、分量宽度、关键帧/数值行数量及偏移。时间与数值共同外置，逐位保留浮点数据及有符号零；TRS、Quaternion、Morph、CubicSpline 切线与数值行不做量化或简化。解码后由 Scene IO 检查目标属性、插值及四元数值约束。
+
+二进制解码器在分配前检查完整长度、连续且不重叠的范围、整数溢出和样本形状。单文件与单片段样本解码分配分别限制为 512 MiB；场景累计动画数据/解码分配限制为 1 GiB，计入重复片段和 Morph 行向量开销。JSON 描述的 64 MiB 限制独立保留。这些预算约束输入处理，并不表示动画已支持按需读取或无限大小。
+
+文档及运行时场景的标准文件保存均默认使用原生样本。每个非空片段写入 `<完整场景文件名>.assets/<sha256>.myth-animation`，相同样本去重而不合并片段 ID。只改名称等元数据不会改写数值文件，空片段无需额外文件。`save_to_file_with_options(path, &SceneSaveOptions { animation_storage: AnimationStorage::Inline })` 可以显式请求内联文件。纯 `to_json()` 仍导出内联作者数据；含未解析原生引用的磁盘 JSON 应使用磁盘描述 API，不能直接交给 `SceneDocument::from_json`。
+
+`owned.rs` 将动画、几何、图片放入同一保存事务。另存为在新 JSON 旁重新物化样本文件。内存撤销历史已经拥有样本，但已保存场景和恢复快照的依赖需要保留、验证对应文件。这一过程不会改写外部 GLB。
+
 ## 导入 glTF 与 Gaussian
 
 启用 `gltf` 后，可以把模型放到指定的文档根节点下：
@@ -118,9 +132,9 @@ cargo run -p myth_scene_io --example scene_roundtrip --features gltf,3dgs -- <ou
 
 ## 文件保存与另存为
 
-`from_json` / `to_json` 和原生 `read_from_file` 只处理文档解析与校验，不加载外部资源。原生异步 `load_from_file` 会进一步建立新的场景和资源服务器。
+`SceneDocument::from_json` / `to_json` 校验完整内联文档，不执行文件 I/O。`SceneFileDocument` 只解析磁盘描述；原生 `SceneDocument::read_from_file` 还会读取动画样本，但不加载几何/图片。原生异步 `load_from_file` 进一步建立新的场景和资源服务器。
 
-`SceneDocument::save_to_file` 按文档原样写入，资源相对路径以目标文件目录为基准，不导出运行时资源。`LoadedScene::save_to_file` 将新建、修改后及已有原生资源编码到 `<完整场景文件名>.assets/`，捕获场景并为另存为调整路径；也可以单独调用 `rebase_assets(old_base, new_base)`。
+`SceneDocument::save_to_file` 写入原生动画及 JSON，其他资源相对路径仍以目标文件目录为基准，不导出运行时几何/图片。`LoadedScene::save_to_file` 还将新建、修改后及已有原生资源编码到 `<完整场景文件名>.assets/`，捕获场景并为另存为调整路径；也可以单独调用 `rebase_assets(old_base, new_base)` 调整完整作者文档中的资源引用。
 
 原生文件读写限制 JSON 大小为 64 MiB。保存先完成编码与校验，再写入以 SHA-256 内容哈希命名的资源文件，最后使用同目录临时文件原子替换 JSON，成功后提交新绑定。资源复用不会改变逻辑身份；冲突或损坏的内容文件不会被覆盖。失败保留旧场景和绑定，但可能留下已写入的未引用资源。旧版本资源和失败后遗留文件不自动回收。
 
@@ -130,7 +144,7 @@ cargo run -p myth_scene_io --example scene_roundtrip --features gltf,3dgs -- <ou
 
 ## 明确的边界与验收
 
-未知版本/字段、非法层级、丢失或类型错误的引用，以及不支持的内容都会报错。兼容入口支持第一、二版到第三版的升级，不承诺任意未来版本可读。
+未知版本/字段、非法层级、丢失或类型错误的引用，以及不支持的内容都会报错。兼容入口支持第一至三版到第四版的升级，不承诺任意未来版本可读。旧文件保留内联动画语义，原生动画样本引用需要第四版。
 
 自定义材质和行为的代码由应用提供，文件保存可恢复的数据。未注册的 Rust 材质类型、任意闭包及未知编解码器版本会明确报错。渲染器设备配置、GUI 布局、选择状态和撤销历史不属于本格式。
 
@@ -174,4 +188,4 @@ SSS profile 是资源表中的独立记录，可以被多个 Physical 材质共�
 | M3 | SSS/SSR 材质数据、自定义材质编解码器、行为编解码器和 world-marker |
 | M4 | 自创 CPU 几何/图片的原生格式、运行时资源登记、修改源资源后的原生副本、资源共享与文件去重 |
 
-这些阶段完成的是可编辑场景及受支持 CPU 资源的持久化。外部源文件重新导入后的自动合并、任意 Gaussian 数据修改后的导出、glTF/GLB 通用导出、项目资源打包、自动 GPU readback 和精确运行时检查点属于独立工作。多个动画播放器同时驱动同一节点属性需要明确执行顺序，当前文档会拒绝此类歧义。
+上述原始阶段完成了可编辑场景及受支持 CPU 资源的持久化。场景格式第四版进一步加入无损二进制动画，以及独立的磁盘描述/样本读取层。源文件重新导入合并由应用/编辑器工作流负责；任意 Gaussian 数据修改后的导出、glTF/GLB 通用导出、项目资源打包、自动 GPU readback 和精确运行时检查点仍属于独立工作。多个动画播放器同时驱动同一节点属性需要明确执行顺序，当前文档会拒绝此类歧义。

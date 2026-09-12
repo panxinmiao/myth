@@ -21,7 +21,7 @@ For example, import `assets/chair.glb`, move the chair and change its material r
 | External images and HDR | URI and supported loading configuration |
 | Environment lighting | Texture reference, intensity, rotation, ambient light and environment processing configuration |
 | Edited imported nodes and materials | Hierarchy, local transforms, visibility, material values, texture slots and UV transforms |
-| Imported animation | Curves converted to native scene data, node bindings and startup policy |
+| Imported animation | Editable curves; native binary sample files on save, with track descriptions, node bindings and startup policy in JSON |
 | Gaussian content | PLY/MGS URI and instance reveal, clipping, LOD, surface and shadow settings |
 
 Prefiltered environment maps, GPU allocations and temporal history are derived data and are rebuilt at runtime. Support for HDR/environment sources does not imply support for every application's proprietary `.env` format.
@@ -32,7 +32,7 @@ Deleting or moving a source file can break loading. Editing it in another applic
 
 ## Starting from an empty scene
 
-A scene does not need an original scene file. Nodes, cameras, lights, built-in material values and animation curves can be written directly to JSON. Supported procedural content, such as boxes, spheres, planes, checkerboards and procedural skies, can store its recipe and be regenerated when loaded.
+A scene does not need an original scene file. Nodes, cameras, lights, material values and animation curves can be authored directly in `SceneDocument`. Standard file saves keep descriptions in JSON and dense animation samples in native files. Supported procedural content, such as boxes, spheres, planes, checkerboards and procedural skies, can store its recipe and be regenerated when loaded.
 
 This example creates a box from an empty document, edits its position, saves it and reloads it with fresh resource storage. It needs no model or image files.
 
@@ -82,8 +82,9 @@ Recipes suit resources that can be reproduced exactly. Arbitrary custom meshes, 
 | Generation recipe | Supported boxes, spheres, planes and checkerboards | Recreate from JSON parameters |
 | `.myth-geometry` | Created or edited CPU geometry | Read the native geometry file |
 | `.myth-image` | Created or edited CPU image data | Read the native image file and apply texture settings from JSON |
+| `.myth-animation` | Imported or authored animation times and values | Read lossless samples and combine them with clip/track descriptions and bindings from JSON |
 
-Geometry files preserve vertex attributes, indices, layout, topology, draw range and morph data. Vertex attributes used by skinning travel with geometry; bone relationships, inverse bind matrices, curves and default morph weights remain scene data.
+Geometry files preserve vertex attributes, indices, layout, topology, draw range and morph data. Vertex attributes used by skinning travel with geometry. Bone relationships, inverse bind matrices and default morph weights remain JSON data; animation curves are fully available in the in-memory document and use native sample files by default on disk.
 
 Nodes sharing one geometry resource, and buffers shared within that geometry, retain their sharing. Buffer aliases across distinct geometry resources are not reconstructed globally.
 
@@ -127,7 +128,7 @@ async fn save_created_scene(geometry: Geometry, image: Image) -> Result<LoadedSc
 
 Register textures before materials that reference them. `register_texture` automatically includes the image dependency; no separate pixel-resource registration is needed. Registration performs no disk writes. Register a runtime resource handle once and reuse its logical ID when several nodes share it.
 
-Newly registered or edited raw data must be written with `save_to_file`. `snapshot()` performs no file writes and reports an error while such data is pending. A successful save updates bindings, allowing later snapshots to return a document with native resource references.
+Newly registered or edited raw geometry/image data must be written with `save_to_file`. `snapshot()` performs no file writes and reports an error while such data is pending. A successful save updates bindings, allowing later snapshots to return a document with native resource references. Animation arrays are already owned by the authoring document, so their snapshots do not require a prior file save.
 
 Applications managing an existing `Scene` and `AssetServer` can use corresponding methods such as `SceneBindings::register_geometry(id, handle, &assets)`, then call `save_scene_to_file(&scene, &assets, &mut bindings, asset_base, path)`. Custom materials still need codecs; registration does not bypass type and reference validation.
 
@@ -166,15 +167,42 @@ let reopened = SceneDocument::load_from_file_with_registries(
 
 Here, `materials` and `behaviors` are registries configured by the application. Restoring a custom material also checks its shader source/template, defines, uniform data and binding contract. Even the built-in `DayNightCycleCodec` must be registered explicitly; default registries are empty. See [Scene persistence](/architecture/scene-persistence#animation-authoring-and-application-registries) for the full contract.
 
+## Animation files and large scenes
+
+Version 4 saves each nonempty clip's time/value arrays to `<scene filename>.assets/<content-hash>.myth-animation`. Clip names, durations, events, track order, properties, interpolation and source labels stay readable in JSON, together with player/action settings and stable node bindings. An imported GLB remains unchanged. Shared sample contents reuse the same immutable file without merging independently named clips.
+
+The sample format stores raw little-endian f32, without quantization or curve simplification. It preserves Translation/Scale, Quaternion and Morph values, including CubicSpline in-tangents, values and out-tangents. Files have independent versions, explicit shapes and content hashes. The reader rejects missing, truncated, inconsistent or corrupt samples.
+
+`SceneDocument` still contains complete editable arrays. `to_json()` and `from_json()` are pure inline conversions with no file access; a disk description containing sample references instead uses `SceneFileDocument`:
+
+```rust,ignore
+let description = SceneFileDocument::read_from_file("scene.myth-scene.json")?;
+let animation_files = description.animation_sources(); // clip ID -> URI/hash/length
+let document = description.hydrate(std::path::Path::new("."))?;
+```
+
+`SceneDocument::read_from_file` performs that hydration automatically. `hydrate_async(base)` and `load_from_file` support the configured asynchronous asset sources. Synchronous hydration reads local files only. Description-only tools should use `SceneFileDocument`, and dependency tools must include `animation_sources()` rather than only `document.assets`.
+
+Both document and loaded-scene saves default to native samples. To request an inline file explicitly:
+
+```rust,ignore
+loaded.save_to_file_with_options("inline.myth-scene.json", &SceneSaveOptions {
+    animation_storage: AnimationStorage::Inline,
+})?;
+```
+
+JSON files remain limited to 64 MiB. Each native animation file and its decoded sample allocation are limited to 512 MiB; cumulative scene animation data/allocation is limited to 1 GiB, including repeated clip contents and Morph row-vector overhead. These are separate budgets: moving arrays out of JSON does not remove validation or make in-memory animation lazy. Inline file export can still exceed the JSON limit and fail.
+
 ## Save, Save As and packaging
 
 | Operation | Purpose |
 | --- | --- |
-| `SceneDocument::from_json` / `to_json` | Parse or encode and validate a document, without loading external assets |
-| `SceneDocument::read_from_file` | Read and validate a document synchronously, without instantiating a scene |
+| `SceneDocument::from_json` / `to_json` | Parse or encode and validate complete inline documents, without file I/O |
+| `SceneFileDocument::from_json` / `read_from_file` | Inspect a disk description without loading animation sample files |
+| `SceneDocument::read_from_file` | Read and validate a document, including native animation samples, without instantiating a scene |
 | `SceneDocument::load_from_file` | Read the document and resolve assets asynchronously into a fresh `LoadedScene` |
-| `SceneDocument::save_to_file` | Write JSON with URIs exactly as authored |
-| `LoadedScene::save_to_file` | Capture runtime edits, write owned native resources, then save JSON and rebase paths |
+| `SceneDocument::save_to_file` | Write JSON and native animation samples, retaining other URIs as authored |
+| `LoadedScene::save_to_file` | Capture runtime edits, write native animation and owned resources, then save JSON and rebase paths |
 | Asset packaging | Collect every dependency for distribution; no general packaging entry point is provided yet |
 
 Save As through `LoadedScene::save_to_file` rebases resource references. Paths remain relative where possible, become absolute across volumes, and HTTP URLs stay unchanged. `SceneDocument::save_to_file` does not infer the previous base directory; call `rebase_assets(old_base, new_base)` when moving a document manually.
@@ -189,18 +217,19 @@ project/
   scene.myth-scene.json.assets/
     <content-hash>.myth-geometry
     <content-hash>.myth-image
+    <content-hash>.myth-animation
   sources/
     chair.glb
     studio.hdr
 ```
 
-Save As also writes already native geometry and images into the new scene's resource directory. Unmodified external sources remain references. If a scene uses only inline data, recipes and these native resources, moving its JSON and resource directory together while preserving relative paths is sufficient. Mixed scenes also need their external dependencies.
+Save As also writes native animation, geometry and images into the new scene's resource directory. Unmodified external sources remain references. If a scene uses only inline data, recipes and these native resources, moving its JSON and resource directory together while preserving relative paths is sufficient. Mixed scenes also need their external dependencies.
 
 Resource filenames use SHA-256 content hashes, allowing identical encodings to reuse files. File deduplication is separate from resource identity: two independently editable resources do not become one runtime resource merely because they share an identical file.
 
 Saving finishes encoding and validation, writes resources, then atomically replaces the scene JSON last. A failure preserves the previous scene file and bindings, but successfully written unreferenced files may remain. Later saves do not delete old resources, and there is no automatic garbage collection. A resource unreferenced by one scene may still be used by another.
 
-File APIs are for native filesystems; document parsing and instantiation can also be used on other supported platforms. Native JSON files are limited to 64 MiB. The destination directory must already exist; the adjacent resource directory is created as needed. New scenes use format v3; v1/v2 documents are upgraded when read. `.myth-geometry` and `.myth-image` have their own independent format versions.
+File APIs are for native filesystems; document parsing and instantiation can also be used on other supported platforms. The destination directory must already exist; the adjacent resource directory is created as needed. New scenes use format v4; v1–v3 documents are upgraded when read. Version 3 introduced native geometry/images, and version 4 adds animation sample references. `.myth-geometry`, `.myth-image` and `.myth-animation` each have an independent resource format version.
 
 ## Scene files and runtime checkpoints
 
@@ -222,6 +251,8 @@ GPU history, event queues, streaming page residency, renderer device configurati
 | Image or geometry exists only on the GPU | Read it back in the application and construct a supported CPU resource; render-target attachments cannot be persisted directly |
 | Unsupported native layout or size | Check CPU byte lengths, attribute layouts, base-level image packing and per-file limits |
 | Corrupt or conflicting content-hash file | Saving fails instead of overwriting it; restore the correct resource file before retrying |
+| Native animation references passed to `SceneDocument::from_json` | Use `SceneFileDocument::from_json(...).hydrate(base)` or a file-loading entry point |
+| Inline animation exceeds the 64 MiB JSON limit | Use the default native animation file save; unrelated oversized metadata still needs its own fix |
 | Invalid references, hierarchy or values | Fix missing/wrong-kind IDs, cyclic hierarchy, nonfinite floats or non-unit quaternions |
 | Unknown document version or field | Use a compatible engine; readers accept only supported versions and structures |
 
