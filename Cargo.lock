@@ -2131,6 +2131,7 @@ dependencies = [
 name = "myth_editor"
 version = "0.3.0"
 dependencies = [
+ "base64",
  "egui",
  "glam",
  "image",
@@ -2147,6 +2148,7 @@ dependencies = [
  "uuid",
  "wgpu",
  "winit",
+ "zstd",
 ]
 
 [[package]]

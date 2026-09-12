@@ -99,6 +99,8 @@ pub enum MaterialCommand {
         document: Box<SceneDocument>,
     },
     SelectAsset(String),
+    /// Render an isolated material sample without replacing authoring state.
+    PreviewMaterial(String),
     ImportTexture {
         hdr: bool,
     },
@@ -155,6 +157,38 @@ fn set_name(material: &mut MaterialDocument, name: String) {
             overrides: None, ..
         } => {}
     }
+}
+
+/// Authored display names never replace the stable scene asset ID.
+#[must_use]
+pub fn authored_name(material: &MaterialDocument) -> Option<&str> {
+    match material {
+        MaterialDocument::Physical(value) => value.data.name.as_deref(),
+        MaterialDocument::Phong(value) => value.name.as_deref(),
+        MaterialDocument::Unlit(value) => value.name.as_deref(),
+        MaterialDocument::Custom(value) => value.name.as_deref(),
+        MaterialDocument::Gltf { overrides, .. } => overrides.as_deref().and_then(authored_name),
+    }
+}
+
+/// Rename one shared scene asset while retaining its ID, bindings and source.
+pub fn rename_material(document: &SceneDocument, id: &str, name: &str) -> Result<SceneDocument> {
+    let mut candidate = document.clone();
+    let Some(AssetDocument::Material(material)) = candidate.assets.get_mut(id) else {
+        return Err(invalid("the selected asset is not a material"));
+    };
+    let name = (!name.is_empty()).then(|| name.to_owned());
+    match effective_material_mut(material)? {
+        MaterialDocument::Physical(value) => value.data.name = name,
+        MaterialDocument::Phong(value) => value.name = name,
+        MaterialDocument::Unlit(value) => value.name = name,
+        MaterialDocument::Custom(value) => value.name = name,
+        MaterialDocument::Gltf { .. } => {
+            return Err(invalid("nested glTF materials cannot be renamed"));
+        }
+    }
+    candidate.validate()?;
+    Ok(candidate)
 }
 
 fn assign_in_place(document: &mut SceneDocument, node: &str, asset: &str) -> Result<()> {
@@ -297,6 +331,28 @@ pub fn draw(
     selected_asset: Option<&str>,
     editable: bool,
 ) -> Vec<MaterialCommand> {
+    draw_with_permissions(
+        ui,
+        state,
+        document,
+        selected_node,
+        selected_asset,
+        editable,
+        editable,
+    )
+}
+
+/// Keep the material draft editable while another panel prevents structural
+/// scene commands. Deliberate Apply remains a separate document transaction.
+pub fn draw_with_permissions(
+    ui: &mut Ui,
+    state: &mut MaterialUiState,
+    document: &SceneDocument,
+    selected_node: Option<&str>,
+    selected_asset: Option<&str>,
+    editable: bool,
+    structural_editable: bool,
+) -> Vec<MaterialCommand> {
     state.reconcile(document);
     let mut commands = Vec::new();
     let pending = state.has_pending_changes();
@@ -317,7 +373,7 @@ pub fn draw(
             "Apply or revert material drafts before creating, copying, or assigning resources.",
         );
     }
-    ui.add_enabled_ui(editable && !pending, |ui| {
+    ui.add_enabled_ui(structural_editable && !pending, |ui| {
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("new_material_kind")
                 .selected_text(state.new_kind.label())
@@ -417,8 +473,11 @@ pub fn draw(
             .filter(|node| node.mesh.as_ref().is_some_and(|mesh| mesh.material == id))
             .count();
         ui.weak(format!("Shared by {uses} mesh instance(s)"));
-        ui.add_enabled_ui(editable && !pending, |ui| {
+        ui.add_enabled_ui(structural_editable && !pending, |ui| {
             ui.horizontal(|ui| {
+                if ui.button("Preview sphere").clicked() {
+                    commands.push(MaterialCommand::PreviewMaterial(id.into()));
+                }
                 if ui.button("Duplicate asset").clicked() {
                     queue_new(
                         state,
@@ -574,6 +633,7 @@ fn material_inspector(
             }
         }
         MaterialDocument::Custom(value) => {
+            material_name(ui, &mut value.name, "Registered material");
             display_name::label(
                 ui,
                 &format!("Registered material: {} v{}", value.codec, value.version),
@@ -947,19 +1007,8 @@ fn slot_label(name: &str) -> &str {
 }
 
 fn asset_label(assets: &BTreeMap<String, AssetDocument>, id: &str) -> String {
-    fn material_name(material: &MaterialDocument) -> Option<&str> {
-        match material {
-            MaterialDocument::Unlit(value) => value.name.as_deref(),
-            MaterialDocument::Phong(value) => value.name.as_deref(),
-            MaterialDocument::Physical(value) => value.data.name.as_deref(),
-            MaterialDocument::Custom(value) => value.name.as_deref(),
-            MaterialDocument::Gltf { overrides, .. } => {
-                overrides.as_deref().and_then(material_name)
-            }
-        }
-    }
     let name = match assets.get(id) {
-        Some(AssetDocument::Material(material)) => material_name(material),
+        Some(AssetDocument::Material(material)) => authored_name(material),
         _ => None,
     };
     display_name::node_name(name, id)

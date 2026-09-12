@@ -132,7 +132,9 @@ pub fn run() -> myth::Result<()> {
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
     let mut imported_playback = None;
     let mut keyframe_viewport_width = None;
-    for frame_index in 0..124 {
+    let mut reimport_review = None;
+    let mut cleanup_review = None;
+    for frame_index in 0..168 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -220,7 +222,29 @@ pub fn run() -> myth::Result<()> {
         if frame_index == 120 {
             prepare_recovery_smoke(&mut state.project, &base);
         }
+        if frame_index == 124 {
+            state.project.imports = Arc::new(crate::reimport::imports(&session.document));
+            state.project.view = ProjectView::Imports;
+        }
+        if frame_index == 128 {
+            reimport_review = Some(prepare_reimport_smoke(&base));
+        }
+        if frame_index == 148 {
+            reimport_review = None;
+            state.project.view = ProjectView::Recovery;
+            cleanup_review = Some(
+                recovery::plan_delete(
+                    &state.project.root,
+                    &session
+                        .recovery_protected_paths()
+                        .expect("protect smoke authoring"),
+                    &state.project.recoveries[0],
+                )
+                .expect("prepare actual cleanup review"),
+            );
+        }
         let preview = playing.then(|| controller.status(&loaded));
+        state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
         loaded.assets.process_loading_events();
         loaded.scene.update_matrix_world();
@@ -244,7 +268,7 @@ pub fn run() -> myth::Result<()> {
                         selection: session.selected.as_deref(),
                         path: session.path.as_deref(),
                         dirty: session.is_dirty(),
-                        busy: false,
+                        busy: reimport_review.is_some() || cleanup_review.is_some(),
                         playing,
                         can_undo: session.can_undo(),
                         can_redo: session.can_redo(),
@@ -252,6 +276,12 @@ pub fn run() -> myth::Result<()> {
                         preview: preview.as_ref(),
                     },
                 );
+                if let Some(plan) = &reimport_review {
+                    assert!(crate::review_panel::reimport_dialog(root.ctx(), plan).is_none());
+                }
+                if let Some(plan) = &cleanup_review {
+                    assert!(crate::review_panel::cleanup_dialog(root.ctx(), plan).is_none());
+                }
                 if first_pass.is_none() {
                     first_pass = Some((next_state, output));
                 }
@@ -358,7 +388,7 @@ pub fn run() -> myth::Result<()> {
         for id in &output.textures_delta.free {
             ui_renderer.free_texture(id);
         }
-        if [3, 7, 55, 59, 107, 111, 115, 119, 123].contains(&frame_index) {
+        if [3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167].contains(&frame_index) {
             let name = match frame_index {
                 3 => "editor-smoke.png",
                 7 => "editor-animation.png",
@@ -368,12 +398,36 @@ pub fn run() -> myth::Result<()> {
                 111 => "editor-long-names.png",
                 115 => "editor-project-assets.png",
                 119 => "editor-project-dependencies.png",
-                _ => "editor-recovery.png",
+                123 => "editor-recovery.png",
+                127 => "editor-model-imports.png",
+                147 => "editor-reimport-review.png",
+                _ => "editor-cleanup-review.png",
             };
             save_frame(&mut engine, &base, final_viewport, name)?;
         }
     }
     Ok(())
+}
+
+fn prepare_reimport_smoke(base: &Path) -> crate::reimport::ReimportPlan {
+    let root = base.join("target/editor-smoke-project");
+    std::fs::create_dir_all(&root).expect("create reimport smoke project");
+    let path = root.join("reimport-smoke.gltf");
+    let original = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Assembly","children":[1]},{"name":"OldPart"}]}"#;
+    std::fs::write(&path, original).expect("write original reimport fixture");
+    let initial = EditorSession::from_document(SceneDocument::new(), root.clone(), None)
+        .expect("empty import scene");
+    let (session, _) = pollster::block_on(workflow::import(initial, path.clone()))
+        .expect("record import baseline");
+    let id = session.selected.as_deref().expect("import root");
+    let updated = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Assembly","translation":[1,0,0],"children":[1]},{"name":"NewPart"}]}"#;
+    std::fs::write(&path, updated).expect("update source structure");
+    let (plan, loaded) = pollster::block_on(workflow::prepare_reimport(&session, id))
+        .expect("load reimport candidate");
+    assert!(plan.can_apply(), "reimport conflicts: {:?}", plan.conflicts);
+    assert!(loaded.is_some());
+    assert!(!plan.added_nodes.is_empty() && !plan.removed_nodes.is_empty());
+    plan
 }
 
 fn project_smoke_state(session: &EditorSession, base: &Path) -> ProjectUiState {

@@ -7,12 +7,14 @@ use egui::{Color32, Ui};
 use crate::display_name::{compact_name, short_name};
 use crate::project_assets::{DependencyStatus, ProjectAssetKind, ProjectIndex, SceneDependency};
 use crate::recovery::RecoverySnapshot;
+use crate::reimport::ImportSummary;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProjectView {
     #[default]
     Files,
     Dependencies,
+    Imports,
     Recovery,
 }
 
@@ -24,9 +26,13 @@ pub struct ProjectUiState {
     pub index: Option<Arc<ProjectIndex>>,
     pub dependencies: Arc<Vec<SceneDependency>>,
     pub recoveries: Arc<Vec<RecoverySnapshot>>,
+    pub imports: Arc<Vec<ImportSummary>>,
+    pub source_changes: Arc<Vec<crate::source_watch::SourceChange>>,
     pub scanning: bool,
     pub saving_recovery: bool,
     pub auto_recovery: bool,
+    pub recovery_keep: usize,
+    pub reviewing: bool,
     pub view: ProjectView,
     pub notice: Option<String>,
     search: String,
@@ -40,9 +46,13 @@ impl Default for ProjectUiState {
             index: None,
             dependencies: Arc::new(Vec::new()),
             recoveries: Arc::new(Vec::new()),
+            imports: Arc::new(Vec::new()),
+            source_changes: Arc::new(Vec::new()),
             scanning: false,
             saving_recovery: false,
             auto_recovery: true,
+            recovery_keep: 20,
+            reviewing: false,
             view: ProjectView::Files,
             notice: None,
             search: String::new(),
@@ -65,6 +75,10 @@ pub enum ProjectCommand {
     Relink(String),
     CreateRecovery,
     Restore(Box<RecoverySnapshot>),
+    PlanCleanup,
+    PlanDelete(Box<RecoverySnapshot>),
+    PlanReimport(String),
+    RelinkImport(String),
 }
 
 pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<ProjectCommand> {
@@ -85,6 +99,13 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
         if state.scanning {
             ui.spinner();
         }
+        if !state.source_changes.is_empty()
+            && ui
+                .button(format!("{} changed sources", state.source_changes.len()))
+                .clicked()
+        {
+            state.view = ProjectView::Dependencies;
+        }
     });
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut state.view, ProjectView::Files, "Files");
@@ -98,12 +119,13 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
             ProjectView::Dependencies,
             format!("Dependencies ({missing} issues)"),
         );
+        ui.selectable_value(&mut state.view, ProjectView::Imports, "Model imports");
         ui.selectable_value(
             &mut state.view,
             ProjectView::Recovery,
             format!("Recovery ({})", state.recoveries.len()),
         );
-        if state.view != ProjectView::Recovery {
+        if matches!(state.view, ProjectView::Files | ProjectView::Dependencies) {
             ui.add(
                 egui::TextEdit::singleline(&mut state.search)
                     .desired_width(180.0)
@@ -190,6 +212,9 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
                 });
         }
         ProjectView::Dependencies => {
+            if !state.source_changes.is_empty() {
+                ui.colored_label(Color32::from_rgb(237, 177, 99), "Source files changed. Reload resources or review model imports to update the scene.");
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut state.problems_only, "Issues only");
                 if ui.add_enabled(editable, egui::Button::new("Reload referenced resources")).on_hover_text("Read referenced files again while keeping authored nodes, animation and material overrides. Changed model hierarchy is not merged.").clicked() {
@@ -211,7 +236,10 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
                         let dep = rows[row];
                         ui.push_id(&dep.uri, |ui| {
                             ui.horizontal(|ui| {
-                                if ui
+                                let saved_animation = dep.assets.iter().all(|id| id.starts_with("saved-animation:"));
+                                if saved_animation {
+                                    ui.weak("Saved animation").on_hover_text("Decoded curves are already in this session. Save to write their native animation files again.");
+                                } else if ui
                                     .add_enabled(editable, egui::Button::new("Replace path..."))
                                     .clicked()
                                 {
@@ -241,7 +269,60 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
                                     dep.detail.as_deref().unwrap_or("")
                                 );
                                 ui.label(compact_name(&dep.uri, 48)).on_hover_text(details);
+                                if let Some(change) = state
+                                    .source_changes
+                                    .iter()
+                                    .find(|change| change.uri == dep.uri)
+                                {
+                                    ui.colored_label(Color32::from_rgb(237, 177, 99), "Changed")
+                                        .on_hover_text(format!(
+                                            "Before: {:?}\nNow: {:?}",
+                                            change.before, change.after
+                                        ));
+                                }
                             })
+                        });
+                    }
+                });
+        }
+        ProjectView::Imports => {
+            ui.weak(
+                "Compare a source model with its import baseline and preserve authored overrides.",
+            );
+            if state.imports.is_empty() {
+                ui.label("No tracked model imports. Import a GLB / glTF to record a baseline.");
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("project_imports")
+                .show(ui, |ui| {
+                    for import in state.imports.iter() {
+                        ui.push_id(&import.root, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        editable && import.unsupported_reason.is_none(),
+                                        egui::Button::new("Review reimport..."),
+                                    )
+                                    .clicked()
+                                {
+                                    commands
+                                        .push(ProjectCommand::PlanReimport(import.root.clone()));
+                                }
+                                if ui
+                                    .add_enabled(editable, egui::Button::new("Repair source..."))
+                                    .clicked()
+                                {
+                                    commands
+                                        .push(ProjectCommand::RelinkImport(import.root.clone()));
+                                }
+                                let source = import.source.display().to_string();
+                                ui.label(compact_name(&source, 48))
+                                    .on_hover_text(format!("{source}\nRoot: {}", import.root));
+                            });
+                            if let Some(reason) = &import.unsupported_reason {
+                                ui.add(egui::Label::new(reason).truncate())
+                                    .on_hover_text(reason);
+                            }
                         });
                     }
                 });
@@ -262,6 +343,21 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
                     ui.spinner();
                     ui.weak("Saving recovery snapshot...");
                 }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Keep latest per saved scene");
+                ui.add(egui::DragValue::new(&mut state.recovery_keep).range(1..=1000));
+                if ui
+                    .add_enabled(
+                        editable && !state.saving_recovery,
+                        egui::Button::new("Review cleanup..."),
+                    )
+                    .on_hover_text("Review old snapshots before deleting. Unsaved scenes and resources still used by this session or its history are protected.")
+                    .clicked()
+                {
+                    commands.push(ProjectCommand::PlanCleanup);
+                }
+                ui.weak("Settings are saved automatically.");
             });
             ui.weak("Snapshots contain applied authoring changes. Restore opens a dirty scene; Save updates the original file.");
             if state.recoveries.is_empty() {
@@ -284,6 +380,17 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
                                 {
                                     commands
                                         .push(ProjectCommand::Restore(Box::new(snapshot.clone())));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        editable && !state.saving_recovery,
+                                        egui::Button::new("Delete..."),
+                                    )
+                                    .clicked()
+                                {
+                                    commands.push(ProjectCommand::PlanDelete(Box::new(
+                                        snapshot.clone(),
+                                    )));
                                 }
                                 let name =
                                     snapshot.manifest.original_scene_path.as_ref().map_or_else(

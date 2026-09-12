@@ -9,7 +9,7 @@ use myth::resources::{ImageHandle, Texture};
 use myth_editor::animation_editor;
 use myth_editor::project_assets::{
     DependencyStatus, ProjectAssetKind, ScanLimits, relink_document, scan_project,
-    scene_dependencies,
+    scene_dependencies, scene_file_dependencies,
 };
 use myth_editor::session::EditorSession;
 use myth_scene_io::{
@@ -58,6 +58,44 @@ impl Drop for Directory {
     }
 }
 
+#[test]
+fn saved_animation_dependencies_report_missing_payload_without_losing_authored_curves() {
+    let directory = Directory::new();
+    let session = EditorSession::new(directory.0.clone()).unwrap();
+    let document = animation_editor::create_rotation_clip(
+        &session.document,
+        session.selected.as_deref().unwrap(),
+    )
+    .unwrap();
+    let path = directory.0.join("saved.myth-scene.json");
+    document.save_to_file(&path).unwrap();
+    let dependencies = scene_file_dependencies(&document, &directory.0, Some(&path)).unwrap();
+    let native = dependencies
+        .iter()
+        .find(|dependency| {
+            dependency
+                .assets
+                .iter()
+                .any(|id| id.starts_with("saved-animation:"))
+        })
+        .unwrap();
+    assert_eq!(native.status, DependencyStatus::Available);
+    let payload = native.path.as_ref().unwrap();
+    assert!(payload.starts_with(&directory.0));
+    std::fs::remove_file(payload).unwrap();
+    let missing = scene_file_dependencies(&document, &directory.0, Some(&path)).unwrap();
+    assert!(missing.iter().any(|dependency| {
+        dependency.path.as_ref() == Some(payload) && dependency.status == DependencyStatus::Missing
+    }));
+    assert!(SceneDocument::read_from_file(&path).is_err());
+    // Already hydrated authoring data can regenerate a missing saved payload.
+    document.save_to_file(&path).unwrap();
+    assert_eq!(
+        SceneDocument::read_from_file(&path).unwrap().animation,
+        document.animation
+    );
+}
+
 fn source_image(uri: &str) -> AssetDocument {
     AssetDocument::Texture(TextureDocument::Image {
         uri: uri.into(),
@@ -85,6 +123,10 @@ fn project_scan_classifies_assets_and_excludes_build_metadata_and_recovery_trees
         (
             "scene.assets/image.myth-image",
             ProjectAssetKind::NativeImage,
+        ),
+        (
+            "scene.assets/clip.myth-animation",
+            ProjectAssetKind::NativeAnimation,
         ),
         ("scans/capture.ply", ProjectAssetKind::Gaussian),
         ("scans/stream.mgs", ProjectAssetKind::Gaussian),

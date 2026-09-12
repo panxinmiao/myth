@@ -36,6 +36,7 @@ pub async fn instantiate_document(document: &SceneDocument, base: &Path) -> Resu
 }
 
 pub async fn instantiate_preview(document: &SceneDocument, base: &Path) -> Result<LoadedScene> {
+    crate::reimport::validate_source_layout(document)?;
     let mut loaded = document
         .instantiate_with_registries(base, &registries())
         .await?;
@@ -57,6 +58,7 @@ pub fn resolve_inspector_assets(
 pub async fn open(path: PathBuf) -> Result<(EditorSession, LoadedScene)> {
     let path = std::path::absolute(path)?;
     let mut document = SceneDocument::read_from_file(&path)?;
+    crate::reimport::compact_baselines(&mut document)?;
     let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut loaded = instantiate_document(&document, &base).await?;
     resolve_inspector_assets(&mut document, &mut loaded)?;
@@ -80,6 +82,11 @@ pub async fn import(
         .await?;
     let mut loaded = instantiate_document(&document, &session.asset_base).await?;
     resolve_inspector_assets(&mut document, &mut loaded)?;
+    crate::reimport::record_import(&mut document, &id, &path, &session.asset_base)?;
+    loaded
+        .bindings
+        .editor_metadata
+        .clone_from(&document.editor_metadata);
     session.apply_document("Import glTF", document)?;
     session.selected = Some(id);
     Ok((session, loaded))
@@ -136,14 +143,95 @@ pub async fn relink(
     uri: &str,
     replacement: &Path,
 ) -> Result<(EditorSession, LoadedScene)> {
-    let document = crate::project_assets::relink_document(
+    let replacement = crate::project_assets::ordinary_path(std::fs::canonicalize(replacement)?);
+    let dependencies =
+        crate::project_assets::scene_dependencies(&session.document, &session.asset_base);
+    if let Some(dependency) = dependencies.iter().find(|dep| dep.uri == uri)
+        && !dependency
+            .assets
+            .iter()
+            .any(|id| session.document.assets.contains_key(id))
+        && let Some(import) = crate::reimport::imports(&session.document)
+            .into_iter()
+            .find(|import| Some(&import.source) == dependency.path.as_ref())
+    {
+        return Box::pin(relink_import(session, &import.root, &replacement)).await;
+    }
+    let mut document = crate::project_assets::relink_document(
         &session.document,
         uri,
-        replacement,
+        &replacement,
+        &session.asset_base,
+    )?;
+    crate::reimport::relink_sources(&mut document, uri, &replacement, &session.asset_base)?;
+    let loaded = instantiate_document(&document, &session.asset_base).await?;
+    session.apply_document("Replace resource path", document)?;
+    Ok((session, loaded))
+}
+
+/// Prepare and load the complete candidate before presenting its change plan.
+/// Conflicts remain reviewable, with Apply disabled by the frontend.
+pub async fn prepare_reimport(
+    session: &EditorSession,
+    root: &str,
+) -> Result<(crate::reimport::ReimportPlan, Option<LoadedScene>)> {
+    let plan = crate::reimport::prepare(&session.document, root, &session.asset_base).await?;
+    let loaded = if plan.can_apply() {
+        let document = plan.apply(&session.document)?;
+        Some(instantiate_document(&document, &session.asset_base).await?)
+    } else {
+        None
+    };
+    Ok((plan, loaded))
+}
+
+/// Repair a tracked model source, including imports that contain hierarchy only.
+pub async fn relink_import(
+    mut session: EditorSession,
+    root: &str,
+    replacement: &Path,
+) -> Result<(EditorSession, LoadedScene)> {
+    let import = crate::reimport::imports(&session.document)
+        .into_iter()
+        .find(|import| import.root == root)
+        .ok_or_else(|| {
+            myth::scene_io::SceneIoError::Invalid("This model import is no longer tracked.".into())
+        })?;
+    let replacement = crate::project_assets::ordinary_path(std::fs::canonicalize(replacement)?);
+    let mut validation = SceneDocument::new();
+    validation
+        .import_gltf(
+            replacement.to_string_lossy().replace('\\', "/"),
+            &session.asset_base,
+            "validate-source",
+        )
+        .await?;
+    let mut document = session.document.clone();
+    for dependency in
+        crate::project_assets::scene_dependencies(&session.document, &session.asset_base)
+    {
+        if dependency.path.as_ref() == Some(&import.source)
+            && dependency
+                .assets
+                .iter()
+                .any(|id| session.document.assets.contains_key(id))
+        {
+            document = crate::project_assets::relink_document(
+                &document,
+                &dependency.uri,
+                &replacement,
+                &session.asset_base,
+            )?;
+        }
+    }
+    crate::reimport::relink_sources(
+        &mut document,
+        &import.source.to_string_lossy(),
+        &replacement,
         &session.asset_base,
     )?;
     let loaded = instantiate_document(&document, &session.asset_base).await?;
-    session.apply_document("Replace resource path", document)?;
+    session.apply_document("Repair model source", document)?;
     Ok((session, loaded))
 }
 
@@ -156,6 +244,7 @@ pub async fn save(
     path: PathBuf,
 ) -> Result<(EditorSession, LoadedScene)> {
     let path = std::path::absolute(path)?;
+    crate::reimport::compact_baselines(&mut session.document)?;
     let mut loaded = instantiate_document(&session.document, &session.asset_base).await?;
     loaded.save_to_file(&path)?;
     let document = SceneDocument::read_from_file(&path)?;

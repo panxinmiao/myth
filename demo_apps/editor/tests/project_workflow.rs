@@ -117,3 +117,43 @@ async fn invalid_replacement_leaves_the_callers_scene_and_source_files_unchanged
     );
     assert_eq!(std::fs::read(invalid).unwrap(), b"not a GLB");
 }
+
+#[tokio::test]
+async fn repairing_a_source_alias_then_repairing_again_updates_assets_and_baseline_together() {
+    let directory = Directory::new();
+    let (session, uri) = imported(&directory).await;
+    let root = session.selected.clone().unwrap();
+    let second = directory.0.join("second.glb");
+    let alias = directory.0.join("alias.glb");
+    let third = directory.0.join("third.glb");
+    std::fs::copy(directory.0.join("original.glb"), &second).unwrap();
+    std::fs::copy(&second, &third).unwrap();
+    #[cfg(windows)]
+    let link = std::os::windows::fs::symlink_file(&second, &alias);
+    #[cfg(unix)]
+    let link = std::os::unix::fs::symlink(&second, &alias);
+    if let Err(error) = link {
+        if error.raw_os_error() == Some(1314)
+            || error.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            return; // This host does not allow creating the link fixture.
+        }
+        panic!("source alias fixture failed: {error}");
+    }
+    let (repaired, _) = workflow::relink(session, &uri, &alias).await.unwrap();
+    let imports = myth_editor::reimport::imports(&repaired.document);
+    assert_eq!(imports[0].source, second);
+    let dependencies = project_assets::scene_dependencies(&repaired.document, &repaired.asset_base);
+    assert_eq!(dependencies.len(), 1);
+    assert_eq!(dependencies[0].path.as_ref(), Some(&second));
+    let (repaired, _) = workflow::relink_import(repaired, &root, &third)
+        .await
+        .unwrap();
+    assert_eq!(
+        myth_editor::reimport::imports(&repaired.document)[0].source,
+        third
+    );
+    let dependencies = project_assets::scene_dependencies(&repaired.document, &repaired.asset_base);
+    assert_eq!(dependencies.len(), 1);
+    assert_eq!(dependencies[0].path.as_ref(), Some(&third));
+}

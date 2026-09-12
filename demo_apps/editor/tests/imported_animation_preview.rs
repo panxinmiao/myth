@@ -257,3 +257,123 @@ async fn selecting_one_imported_clip_solos_its_player_and_scrubbing_can_resume()
     assert_eq!(loaded.bindings.animation, authored.animation);
     assert_eq!(session.document, authored);
 }
+
+/// User-provided models stay outside the repository. Run this opt-in regression
+/// with MYTH_EDITOR_REGRESSION_GLB pointing at a large animated GLB/glTF file.
+#[tokio::test]
+#[ignore = "requires MYTH_EDITOR_REGRESSION_GLB; exercises large-model save and recovery"]
+async fn large_local_import_saves_recovers_and_keeps_authoring_during_play() {
+    use myth_editor::recovery;
+    use sha2::{Digest, Sha256};
+
+    let source = PathBuf::from(
+        std::env::var_os("MYTH_EDITOR_REGRESSION_GLB")
+            .expect("set MYTH_EDITOR_REGRESSION_GLB to an animated GLB/glTF"),
+    );
+    let original_source = Sha256::digest(std::fs::read(&source).unwrap());
+    let directory = Directory::new();
+    let session = EditorSession::new(directory.0.clone()).unwrap();
+    let (mut session, mut authored_runtime) =
+        workflow::import(session, source.clone()).await.unwrap();
+    let player = session.selected.clone().unwrap();
+    let before_edit = session.document.clone();
+    let mut edited = before_edit.clone();
+    let node = edited
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == player)
+        .unwrap();
+    node.transform.translation = [10.0, 0.0, 0.0];
+    node.transform.scale = [3.0; 3];
+    session
+        .apply_document("Place imported model", edited)
+        .unwrap();
+    myth_editor::runtime_sync::patch(&mut authored_runtime, &before_edit, &session.document)
+        .unwrap();
+    let action = session.document.animation.players[&player]
+        .actions
+        .keys()
+        .next()
+        .expect("animated model")
+        .clone();
+    let authored = session.document.clone();
+    let poses_before = poses(&authored_runtime);
+    let bounds_before = authored_runtime
+        .scene
+        .subtree_world_bounds(
+            authored_runtime.bindings.nodes[&player],
+            &authored_runtime.assets,
+        )
+        .expect("import has geometry");
+    let scene_bytes = authored.to_json().unwrap().len();
+    assert!(
+        scene_bytes < 64 * 1024 * 1024,
+        "scene must fit the existing IO limit: {scene_bytes}"
+    );
+
+    // Keep authoring alive during the same edit -> scene Play -> selected Play
+    // transition as the desktop app; authoring and preview use separate storage.
+    let mut preview = workflow::instantiate_preview(&authored, &session.asset_base)
+        .await
+        .unwrap();
+    let mut controller = PreviewController::default();
+    controller.advance(&mut preview, &Input::default(), 1.0 / 60.0);
+    assert_eq!(poses(&preview), poses_before);
+    controller
+        .apply(
+            PreviewCommand::PlayAction {
+                player: player.clone(),
+                action: action.clone(),
+            },
+            &mut preview,
+            &Input::default(),
+        )
+        .unwrap();
+    for _ in 0..60 {
+        controller.advance(&mut preview, &Input::default(), 1.0 / 60.0);
+    }
+    preview.scene.prepare_render();
+    assert!(controller.status(&preview).actions[&player][&action].time > 0.0);
+    assert_ne!(poses(&preview), poses_before);
+    assert_eq!(poses(&authored_runtime), poses_before);
+    let bounds_after = authored_runtime
+        .scene
+        .subtree_world_bounds(
+            authored_runtime.bindings.nodes[&player],
+            &authored_runtime.assets,
+        )
+        .unwrap();
+    assert_eq!(bounds_after.min, bounds_before.min);
+    assert_eq!(bounds_after.max, bounds_before.max);
+
+    let snapshot = recovery::create(&directory.0, &session).await.unwrap();
+    assert_eq!(session.document, authored);
+    let (restored, _) = recovery::restore(&snapshot).await.unwrap();
+    assert_eq!(restored.document.animation, authored.animation);
+    assert_eq!(restored.document.editor_metadata, authored.editor_metadata);
+    assert_eq!(poses(&authored_runtime), poses_before);
+    let destination = directory.0.join("large-import.myth-scene.json");
+    workflow::save(session, destination.clone()).await.unwrap();
+    let stored = myth_scene_io::SceneFileDocument::read_from_file(&destination).unwrap();
+    let json_bytes = std::fs::metadata(&destination).unwrap().len();
+    let animation_bytes: u64 = stored
+        .animation_sources()
+        .values()
+        .map(|source| source.byte_length)
+        .sum();
+    println!(
+        "Large model scene description: {json_bytes} bytes; animation payloads: {animation_bytes} bytes"
+    );
+    assert!(
+        json_bytes < 2 * 1024 * 1024,
+        "dense samples must not remain in scene JSON or import metadata"
+    );
+    assert!(!stored.animation_sources().is_empty());
+    let (reopened, _) = workflow::open(destination).await.unwrap();
+    assert_eq!(reopened.document.animation, authored.animation);
+    assert_eq!(reopened.document.editor_metadata, authored.editor_metadata);
+    assert_eq!(
+        Sha256::digest(std::fs::read(source).unwrap()),
+        original_source
+    );
+}

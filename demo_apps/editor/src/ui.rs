@@ -14,9 +14,11 @@ use myth_scene_io::{
 
 use crate::animation_editor::{self, AnimationCommand, AnimationUiState};
 use crate::animation_preview::{PreviewCommand, PreviewStatus};
+use crate::camera_editor::{CameraAspect, CameraView};
 use crate::display_name;
 use crate::keyframe_editor::{self, KeyframeCommand, KeyframeUiState};
 use crate::logic_editor::{self, LogicCommand, LogicUiState};
+use crate::material_assets::{self, MaterialAssetsUiState};
 use crate::material_editor::{self, MaterialCommand, MaterialUiState};
 use crate::project_panel::{self, ProjectCommand, ProjectUiState, ProjectView};
 use crate::session::AddKind;
@@ -44,6 +46,7 @@ pub enum DockTab {
     #[default]
     Assets,
     Project,
+    Materials,
     Animation,
     Log,
 }
@@ -66,6 +69,13 @@ pub struct UiState {
     pub dock: DockTab,
     pub inspector: InspectorTab,
     pub selected_asset: Option<String>,
+    pub camera_view: CameraView,
+    pub camera_aspect: CameraAspect,
+    pub camera_status: Option<String>,
+    pub runtime_cameras: Option<crate::camera_editor::CameraUiSnapshot>,
+    pub material_preview: Option<String>,
+    pub material_preview_aspect: f32,
+    material_assets: MaterialAssetsUiState,
     pub project: ProjectUiState,
     asset_list: bool,
     animation: AnimationUiState,
@@ -159,6 +169,9 @@ pub enum UiAction {
         environment: bool,
     },
     Preview(PreviewCommand),
+    PreviewMaterial(String),
+    CloseMaterialPreview,
+    AlignCameraToView(String),
     Add(AddKind),
     Select(Option<NodeId>),
     ReplaceDocument {
@@ -260,7 +273,9 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 state.dock = DockTab::Project;
                 state.project.view = ProjectView::Recovery;
             }
-            if input.busy {
+            if state.project.reviewing {
+                ui.colored_label(ACCENT, "Review changes");
+            } else if input.busy {
                 ui.spinner();
                 ui.label("Working...");
             } else if input.playing {
@@ -329,13 +344,14 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                                     ui.weak("This resource is retained by Scene IO. Dedicated authoring tools will be added in a later milestone.");
                                     return;
                                 }
-                                let commands = material_editor::draw(ui, &mut state.material, input.document,
-                                    input.selection, state.selected_asset.as_deref(), editable);
+                                let commands = material_editor::draw_with_permissions(ui, &mut state.material, input.document,
+                                    input.selection, state.selected_asset.as_deref(), editable, quick_editable);
                                 for command in commands {
                                     match command {
                                         MaterialCommand::ReplaceDocument {label,document} => actions.push(UiAction::ApplyDocument {label,document}),
                                         MaterialCommand::SelectAsset(id) => state.selected_asset = Some(id),
                                         MaterialCommand::ImportTexture {hdr} => actions.push(UiAction::ImportTexture {hdr,environment:false}),
+                                        MaterialCommand::PreviewMaterial(id) => actions.push(UiAction::PreviewMaterial(id)),
                                     }
                                 }
                             }
@@ -372,6 +388,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut state.dock, DockTab::Assets, "Content Browser");
                 ui.selectable_value(&mut state.dock, DockTab::Project, "Project");
+                ui.selectable_value(&mut state.dock, DockTab::Materials, "Materials");
                 ui.selectable_value(&mut state.dock, DockTab::Animation, "Animation");
                 ui.selectable_value(&mut state.dock, DockTab::Log, "Log");
             });
@@ -409,6 +426,35 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                         });
                     }
                 }
+                DockTab::Materials => {
+                    for command in material_assets::draw(
+                        ui,
+                        &mut state.material_assets,
+                        input.document,
+                        state.selected_asset.as_deref(),
+                        input.selection,
+                        quick_editable,
+                    ) {
+                        match command {
+                            MaterialCommand::ReplaceDocument { label, document } => {
+                                actions.push(UiAction::ApplyDocument { label, document });
+                            }
+                            MaterialCommand::SelectAsset(id) => {
+                                state.selected_asset = Some(id);
+                                state.inspector = InspectorTab::Material;
+                            }
+                            MaterialCommand::ImportTexture { hdr } => {
+                                actions.push(UiAction::ImportTexture {
+                                    hdr,
+                                    environment: false,
+                                });
+                            }
+                            MaterialCommand::PreviewMaterial(id) => {
+                                actions.push(UiAction::PreviewMaterial(id));
+                            }
+                        }
+                    }
+                }
                 DockTab::Log => {
                     ui.horizontal(|ui| {
                         ui.weak("Editor operations and errors");
@@ -442,10 +488,36 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             let rect = ui.available_rect_before_wrap();
             let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
             let painter = ui.painter_at(rect);
+            let camera_id = match &state.camera_view {
+                CameraView::Editor => None,
+                CameraView::ActiveScene => state.runtime_cameras.as_ref()
+                    .map_or(input.document.active_camera.as_deref(), |runtime| runtime.active_camera.as_deref()),
+                CameraView::Camera(id) => Some(id.as_str()),
+            };
+            let aspect = if state.material_preview.is_some() {
+                    state.runtime_cameras.as_ref().map_or(Some(state.material_preview_aspect), |runtime|
+                        runtime.active_camera.as_ref().and_then(|id| runtime.aspects.get(id)).copied())
+                }
+                else if state.camera_aspect == CameraAspect::Fixed {
+                    camera_id.and_then(|id| state.runtime_cameras.as_ref().map_or_else(
+                        || input.document.nodes.iter().find(|node| node.id == id)
+                            .and_then(|node| node.camera.as_ref()).map(|camera| camera.aspect),
+                        |runtime| runtime.aspects.get(id).copied()))
+                } else { None };
+            if let Some(content) = aspect.and_then(|aspect| crate::camera_editor::camera_rect(rect, aspect)) {
+                for bar in [
+                    egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), content.top())),
+                    egui::Rect::from_min_max(egui::pos2(rect.left(), content.bottom()), rect.max),
+                    egui::Rect::from_min_max(egui::pos2(rect.left(), content.top()), egui::pos2(content.left(), content.bottom())),
+                    egui::Rect::from_min_max(egui::pos2(content.right(), content.top()), egui::pos2(rect.right(), content.bottom())),
+                ] { painter.rect_filled(bar, 0.0, Color32::BLACK); }
+            }
             painter.text(
                 rect.left_top() + egui::vec2(15.0, 14.0),
                 egui::Align2::LEFT_TOP,
-                if input.playing {
+                if state.material_preview.is_some() {
+                    "MATERIAL PREVIEW"
+                } else if input.playing {
                     "PREVIEW"
                 } else {
                     "SCENE VIEW"
@@ -456,7 +528,9 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             painter.text(
                 rect.left_bottom() + egui::vec2(15.0, -12.0),
                 egui::Align2::LEFT_BOTTOM,
-                "Alt + left-drag: orbit  |  Middle / right-drag: pan  |  Scroll: zoom  |  F: frame",
+                if state.material_preview.is_some() { "Material preview · Apply material changes to refresh" }
+                else if state.camera_view != CameraView::Editor { state.camera_status.as_deref().unwrap_or("Scene camera · Switch to Editor view to navigate") }
+                else { "Alt + left-drag: orbit  |  Middle / right-drag: pan  |  Scroll: zoom  |  F: frame" },
                 egui::FontId::proportional(11.0),
                 Color32::from_gray(178),
             );
@@ -645,7 +719,9 @@ fn toolbar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut 
         ui.separator();
         if ui
             .add_enabled(
-                !input.busy && input.selection.is_some(),
+                !input.busy && input.selection.is_some()
+                    && state.material_preview.is_none()
+                    && state.camera_view == CameraView::Editor,
                 egui::Button::new("Frame selected"),
             )
             .clicked()
@@ -676,6 +752,50 @@ fn toolbar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut 
         {
             state.inspector = InspectorTab::Logic;
         }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if let Some(id) = &state.material_preview {
+            ui.label(format!("Material: {}", display_name::short_name(id)));
+            if ui.add_enabled(!input.busy, egui::Button::new("Back to scene")).clicked() {
+                actions.push(UiAction::CloseMaterialPreview);
+            }
+            return;
+        }
+        ui.weak("View");
+        let label = match &state.camera_view {
+            CameraView::Editor => "Editor camera".to_owned(),
+            CameraView::ActiveScene => "Active scene camera".to_owned(),
+            CameraView::Camera(id) => input.document.nodes.iter().find(|node| &node.id == id)
+                .and_then(|node| node.name.clone()).unwrap_or_else(|| id.clone()),
+        };
+        ui.add_enabled_ui(!input.busy, |ui| {
+            egui::ComboBox::from_id_salt("viewport_camera")
+                .selected_text(display_name::short_name(&label)).width(175.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.camera_view, CameraView::Editor, "Editor camera");
+                    ui.selectable_value(&mut state.camera_view, CameraView::ActiveScene, "Active scene camera");
+                    for node in input.document.nodes.iter().filter(|node| node.camera.is_some()) {
+                        let name = node.name.as_deref().unwrap_or(&node.id);
+                        ui.selectable_value(&mut state.camera_view, CameraView::Camera(node.id.clone()), display_name::short_name(name))
+                            .on_hover_text(format!("{name}\n{}", node.id));
+                    }
+                });
+        });
+        if let Some(node) = input.selection.and_then(|id| input.document.nodes.iter().find(|node| node.id == id && node.camera.is_some())) {
+            if ui.add_enabled(!input.busy, egui::Button::new("Look through selected")).clicked() {
+                state.camera_view = CameraView::Camera(node.id.clone());
+            }
+            if ui.add_enabled(!input.busy && !input.playing && state.pending_panels().is_empty(), egui::Button::new("Align camera to editor view"))
+                .on_hover_text("Move the selected camera to the editor camera's pose; retain its lens settings.")
+                .clicked() {
+                actions.push(UiAction::AlignCameraToView(node.id.clone()));
+            }
+        }
+        if state.camera_view != CameraView::Editor {
+            ui.selectable_value(&mut state.camera_aspect, CameraAspect::Fixed, "Camera aspect");
+            ui.selectable_value(&mut state.camera_aspect, CameraAspect::Viewport, "Fit viewport");
+        }
+        if let Some(message) = &state.camera_status { ui.weak(message); }
     });
 }
 
@@ -877,8 +997,9 @@ fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                         });
                     if camera.projection != previous_projection {
                         camera.near = camera.near.max(0.001);
-                        if camera.projection == ProjectionDocument::Orthographic
-                            && camera.far.is_none()
+                        if camera.far.is_some_and(|far| far <= camera.near)
+                            || (camera.projection == ProjectionDocument::Orthographic
+                                && camera.far.is_none())
                         {
                             camera.far = Some(1000.0_f32.max(camera.near + 1.0));
                         }
@@ -901,26 +1022,55 @@ fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                         changed |=
                             number_editor(ui, "Size", &mut camera.ortho_size, 0.1, 0.001..=1.0e6);
                     }
-                    let near_max = camera.far.map_or(1.0e6, |far| far - 0.001);
+                    changed |= number_editor(
+                        ui,
+                        "Aspect (width / height)",
+                        &mut camera.aspect,
+                        0.01,
+                        0.001..=1000.0,
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, aspect) in [
+                            ("16:9", 16.0 / 9.0),
+                            ("4:3", 4.0 / 3.0),
+                            ("1:1", 1.0),
+                            ("9:16", 9.0 / 16.0),
+                        ] {
+                            if ui.small_button(label).clicked() {
+                                camera.aspect = aspect;
+                                changed = true;
+                            }
+                        }
+                    });
+                    // Adjacent representable values preserve near < far even
+                    // for large coordinates where adding 0.001 rounds away.
+                    let near_max = camera.far.map_or(1.0e6, f32::next_down);
+                    let near_min = if camera.projection == ProjectionDocument::Perspective {
+                        f32::MIN_POSITIVE.min(near_max)
+                    } else { (-1.0e9_f32).min(near_max) };
                     changed |= number_editor(
                         ui,
                         "Near",
                         &mut camera.near,
                         0.01,
-                        0.001..=near_max.max(0.001),
+                        near_min..=near_max,
                     );
-                    if let Some(far) = &mut camera.far {
-                        changed |=
-                            number_editor(ui, "Far", far, 1.0, (camera.near + 0.001)..=1.0e9);
-                    } else {
-                        ui.weak("Far: infinite");
+                    if camera.projection == ProjectionDocument::Perspective {
+                        ui.weak("Infinite far clipping");
+                        if let Some(far) = camera.far {
+                            ui.weak(format!("Stored far: {far}. This value is preserved; the current perspective projection does not use it."));
+                        }
+                    } else if let Some(far) = &mut camera.far {
+                        let far_min = camera.near.next_up();
+                        changed |= number_editor(ui, "Far", far, 1.0,
+                            far_min..=1.0e9_f32.max(far_min));
                     }
                     if input.document.active_camera.as_deref() == Some(&node.id) {
                         ui.colored_label(ACCENT, "Active scene camera");
                     } else if ui.button("Use as scene camera").clicked() {
                         active_camera = true;
                     }
-                    ui.weak("The editor uses a separate navigation camera.");
+                    ui.weak("Camera aspect uses this lens ratio; Fit viewport adapts the preview without changing it.");
                 });
         }
         if let Some(light) = &mut node.light {

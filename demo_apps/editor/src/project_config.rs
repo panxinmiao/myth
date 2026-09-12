@@ -1,0 +1,304 @@
+//! Versioned editor preferences stored only beneath a selected project or the
+//! startup working directory. Missing/broken preferences never block scene IO.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use myth_scene_io::{Result, SceneIoError};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const MIN_RECOVERY_KEEP: usize = 1;
+pub const MAX_RECOVERY_KEEP: usize = 1000;
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+const PROJECT_FILE: &str = "project.json";
+const WORKSPACE_FILE: &str = "workspace.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    pub schema_version: u32,
+    pub auto_recovery: bool,
+    pub recovery_keep: usize,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            auto_recovery: true,
+            recovery_keep: 20,
+        }
+    }
+}
+
+impl ProjectConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_version(self.schema_version)?;
+        if !(MIN_RECOVERY_KEEP..=MAX_RECOVERY_KEEP).contains(&self.recovery_keep) {
+            return Err(invalid(format!(
+                "snapshot retention must be within {MIN_RECOVERY_KEEP}..={MAX_RECOVERY_KEEP}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    pub schema_version: u32,
+    pub last_project: Option<PathBuf>,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            last_project: None,
+        }
+    }
+}
+
+impl WorkspaceConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_version(self.schema_version)?;
+        if let Some(path) = &self.last_project {
+            let text = path
+                .to_str()
+                .ok_or_else(|| invalid("remembered project path must be valid Unicode"))?;
+            if text.trim().is_empty() || text.contains('\0') {
+                return Err(invalid(
+                    "remembered project path must be nonempty and contain no NUL",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigLoad<T> {
+    pub config: T,
+    /// Missing configuration has no warning. Malformed or inaccessible data is
+    /// reported here while the application continues with default preferences.
+    pub warning: Option<String>,
+}
+
+fn invalid(message: impl Into<String>) -> SceneIoError {
+    let message = message.into();
+    SceneIoError::Invalid(format!("Editor configuration: {message}"))
+}
+
+fn check_version(version: u32) -> Result<()> {
+    if version != CONFIG_SCHEMA_VERSION {
+        return Err(SceneIoError::Unsupported(format!(
+            "editor configuration schema {version} is unsupported; expected {CONFIG_SCHEMA_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn ordinary_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+            return PathBuf::from(format!("\\\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix("\\\\?\\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn canonical_directory(path: &Path) -> Result<PathBuf> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link(&metadata) || !metadata.is_dir() {
+        return Err(invalid(
+            "configuration root must be a real directory, not a link or file",
+        ));
+    }
+    Ok(ordinary_path(fs::canonicalize(path)?))
+}
+
+fn config_path(root: &Path, name: &str, create: bool) -> Result<Option<PathBuf>> {
+    let root = canonical_directory(root)?;
+    let store = root.join(".myth-editor");
+    if create {
+        match fs::create_dir(&store) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let metadata = match fs::symlink_metadata(&store) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if is_link(&metadata) || !metadata.is_dir() {
+        return Err(invalid(
+            ".myth-editor must be a real directory, not a link or file",
+        ));
+    }
+    let actual = ordinary_path(fs::canonicalize(&store)?);
+    if !actual.starts_with(&root) || actual == root {
+        return Err(invalid("configuration directory resolves outside its root"));
+    }
+    let path = actual.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if is_link(&metadata) || !metadata.is_file() => {
+            return Err(invalid(
+                "configuration destination must be a regular file, not a link or directory",
+            ));
+        }
+        Ok(_) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(path))
+}
+
+fn read_config<T: DeserializeOwned>(root: &Path, name: &str) -> Result<Option<T>> {
+    let Some(path) = config_path(root, name, false)? else {
+        return Ok(None);
+    };
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(invalid("configuration exceeds the 64 KiB size limit"));
+    }
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn load<T: DeserializeOwned + Default>(
+    root: &Path,
+    name: &str,
+    validate: impl FnOnce(&mut T) -> Result<()>,
+) -> ConfigLoad<T> {
+    match read_config::<T>(root, name).and_then(|value| {
+        let mut value = value.unwrap_or_default();
+        validate(&mut value)?;
+        Ok(value)
+    }) {
+        Ok(config) => ConfigLoad {
+            config,
+            warning: None,
+        },
+        Err(error) => ConfigLoad {
+            config: T::default(),
+            warning: Some(format!(
+                "{}: {error}; using default editor preferences",
+                root.join(".myth-editor").join(name).display()
+            )),
+        },
+    }
+}
+
+/// Missing files return defaults without creating directories. Invalid files
+/// remain untouched so loading preferences cannot destroy recoverable settings.
+#[must_use]
+pub fn load_project(project_root: &Path) -> ConfigLoad<ProjectConfig> {
+    load(project_root, PROJECT_FILE, |config: &mut ProjectConfig| {
+        config.validate()
+    })
+}
+
+fn normalize_workspace(config: &mut WorkspaceConfig, startup_dir: &Path) -> Result<()> {
+    config.validate()?;
+    if let Some(project) = &config.last_project {
+        let path = if project.is_absolute() {
+            project.clone()
+        } else {
+            startup_dir.join(project)
+        };
+        config.last_project = Some(canonical_directory(&path)?);
+    }
+    Ok(())
+}
+
+/// A deleted or inaccessible remembered project produces a warning and None,
+/// allowing the caller to keep its startup scene and choose another project.
+#[must_use]
+pub fn load_workspace(startup_dir: &Path) -> ConfigLoad<WorkspaceConfig> {
+    load(startup_dir, WORKSPACE_FILE, |config| {
+        normalize_workspace(config, startup_dir)
+    })
+}
+
+fn write_config(root: &Path, name: &str, config: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(config)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(invalid("configuration exceeds the 64 KiB size limit"));
+    }
+    let path = config_path(root, name, true)?.expect("write requested a configuration directory");
+    let store = path
+        .parent()
+        .expect("configuration is inside its storage directory");
+    let temporary = store.join(format!(".{name}-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let outcome = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        // Recheck destination policy immediately before same-directory publish.
+        if config_path(root, name, false)?.as_ref() != Some(&path) {
+            return Err(invalid("configuration directory changed while saving"));
+        }
+        fs::rename(&temporary, &path)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    outcome
+}
+
+pub fn save_project(project_root: &Path, config: &ProjectConfig) -> Result<()> {
+    config.validate()?;
+    write_config(project_root, PROJECT_FILE, config)
+}
+
+pub fn save_workspace(startup_dir: &Path, config: &WorkspaceConfig) -> Result<()> {
+    let mut config = config.clone();
+    normalize_workspace(&mut config, startup_dir)?;
+    write_config(startup_dir, WORKSPACE_FILE, &config)
+}
+
+/// Remember an explicit project selection beneath the startup working directory.
+/// This API never writes platform-global user preferences or project resources.
+pub fn remember_project(startup_dir: &Path, project_root: Option<&Path>) -> Result<()> {
+    save_workspace(
+        startup_dir,
+        &WorkspaceConfig {
+            last_project: project_root.map(Path::to_owned),
+            ..WorkspaceConfig::default()
+        },
+    )
+}

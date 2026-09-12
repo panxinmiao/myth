@@ -148,10 +148,51 @@ impl EditorSession {
         self.redo.last().map(|entry| entry.label.as_str())
     }
 
+    /// Recovery cleanup must protect resources still reachable through Undo,
+    /// Redo or a pending property edit, as well as the displayed document.
+    pub fn recovery_protected_paths(&self) -> Result<Vec<PathBuf>> {
+        let documents = std::iter::once(&self.document)
+            .chain(self.saved_document.iter())
+            .chain(self.undo.iter().map(|entry| &entry.snapshot.document))
+            .chain(self.redo.iter().map(|entry| &entry.snapshot.document))
+            .chain(self.edit_start.iter().map(|snapshot| &snapshot.document));
+        let base = std::path::absolute(&self.asset_base)?;
+        let mut paths = BTreeSet::new();
+        if let Some(path) = &self.path {
+            paths.insert(std::path::absolute(path)?);
+            if path.is_file() {
+                let file = myth::scene_io::SceneFileDocument::read_from_file(path)?;
+                let base = path.parent().unwrap_or(&self.asset_base);
+                for source in file.animation_sources().values() {
+                    let uri = myth::scene_io::resolve_asset_uri(base, &source.uri)?;
+                    if !uri.starts_with("http://") && !uri.starts_with("https://") {
+                        paths.insert(PathBuf::from(uri));
+                    }
+                }
+            }
+        }
+        for document in documents {
+            let mut uris = BTreeSet::new();
+            for asset in document.assets.values() {
+                asset.clone().visit_uris_mut(&mut |uri| {
+                    uris.insert(uri.clone());
+                });
+            }
+            for uri in uris {
+                let source = myth::scene_io::resolve_asset_uri(&base, &uri)?;
+                if !source.starts_with("http://") && !source.starts_with("https://") {
+                    paths.insert(PathBuf::from(source));
+                }
+            }
+        }
+        Ok(paths.into_iter().collect())
+    }
+
     /// Validate before replacing anything; invalid edits leave history untouched.
     pub fn apply_document(&mut self, label: &str, mut document: SceneDocument) -> Result<bool> {
         self.require_idle_edit()?;
         sync_edited_rest_transforms(&self.document, &mut document);
+        crate::reimport::prune_missing_imports(&mut document)?;
         document.validate()?;
         if document == self.document {
             return Ok(false);
@@ -181,6 +222,7 @@ impl EditorSession {
             ));
         }
         sync_edited_rest_transforms(&self.document, &mut document);
+        crate::reimport::prune_missing_imports(&mut document)?;
         document.validate()?;
         if document == self.document {
             return Ok(false);
@@ -196,7 +238,9 @@ impl EditorSession {
             return Ok(false);
         };
         sync_edited_rest_transforms(&before.document, &mut self.document);
-        if let Err(error) = self.document.validate() {
+        if let Err(error) = crate::reimport::prune_missing_imports(&mut self.document)
+            .and_then(|()| self.document.validate())
+        {
             self.restore(before);
             return Err(error);
         }

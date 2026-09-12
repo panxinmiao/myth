@@ -15,11 +15,16 @@ use tokio::task::JoinHandle;
 use winit::event::WindowEvent;
 
 use crate::animation_preview::{PreviewCommand, PreviewController};
+use crate::camera_editor::{self, CameraView};
 use crate::project_assets::{self, ProjectAssetKind, ProjectIndex, ScanLimits, SceneDependency};
+use crate::project_config::{self, ProjectConfig};
 use crate::project_panel::{ProjectCommand, ProjectView};
 use crate::recovery::{self, RecoverySnapshot};
+use crate::reimport;
+use crate::review_panel::{self, ReviewChoice};
 use crate::runtime_sync;
 use crate::session::EditorSession;
+use crate::source_watch::{self, MetadataSnapshot, SourceChange};
 use crate::ui::{self, TransformMode, TransformSpace, UiAction, UiInput, UiState};
 use crate::viewport::Viewport;
 use crate::workflow;
@@ -34,7 +39,19 @@ enum Intent {
 
 enum TaskResult {
     Cancelled,
-    ProjectRoot(PathBuf),
+    Exit(Option<String>),
+    Notice(String),
+    ProjectRoot {
+        root: PathBuf,
+        config: ProjectConfig,
+        warning: Option<String>,
+    },
+    CleanupReview(Box<recovery::CleanupPlan>),
+    CleanupComplete(recovery::CleanupReport),
+    ReimportReview {
+        plan: Box<reimport::ReimportPlan>,
+        loaded: Option<Box<LoadedScene>>,
+    },
     Reload(Box<LoadedScene>),
     Install {
         session: Box<EditorSession>,
@@ -45,6 +62,10 @@ enum TaskResult {
         loaded: Box<LoadedScene>,
         controller: PreviewController,
     },
+    MaterialPreview {
+        id: String,
+        loaded: Box<LoadedScene>,
+    },
 }
 
 struct ProjectScan {
@@ -52,6 +73,16 @@ struct ProjectScan {
     dependencies: Vec<SceneDependency>,
     recoveries: Vec<RecoverySnapshot>,
     notice: Option<String>,
+    imports: Vec<reimport::ImportSummary>,
+    source_metadata: MetadataSnapshot,
+}
+
+enum Review {
+    Cleanup(Box<recovery::CleanupPlan>),
+    Reimport {
+        plan: Box<reimport::ReimportPlan>,
+        loaded: Option<Box<LoadedScene>>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -61,10 +92,16 @@ enum UnsavedChoice {
     Cancel,
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Refresh flags, editing and exit are independent states"
+)]
 pub struct EditorApp {
     session: EditorSession,
     loaded: LoadedScene,
     preview: Option<LoadedScene>,
+    material_preview: Option<LoadedScene>,
+    material_preview_dirty: bool,
     preview_controller: PreviewController,
     pending_preview: Vec<PreviewCommand>,
     ui_pass: UiPass,
@@ -76,6 +113,15 @@ pub struct EditorApp {
     recovery_task: Option<JoinHandle<IoResult<Option<RecoverySnapshot>>>>,
     last_recovery_check: Instant,
     last_recovery_fingerprint: Option<String>,
+    startup_dir: PathBuf,
+    saved_settings: ProjectConfig,
+    settings_task: Option<JoinHandle<IoResult<(PathBuf, ProjectConfig)>>>,
+    settings_changed_at: Instant,
+    next_settings_write: Instant,
+    review: Option<Review>,
+    source_metadata: Option<MetadataSnapshot>,
+    watch_task: Option<JoinHandle<(MetadataSnapshot, Vec<SourceChange>)>>,
+    last_watch_check: Instant,
     modal: Option<Intent>,
     after_save: Option<Intent>,
     error: Option<String>,
@@ -89,8 +135,16 @@ impl AppHandler for EditorApp {
         let gpu = engine.renderer.wgpu_ctx().expect("initialized renderer");
         let ui_pass = UiPass::new(&gpu.device, gpu.surface_view_format, native);
         ui::configure_style(ui_pass.context());
-        let session = EditorSession::new(std::env::current_dir().expect("working directory"))
-            .expect("valid built-in editor scene");
+        let startup_dir = std::env::current_dir().expect("working directory");
+        let workspace = project_config::load_workspace(&startup_dir);
+        let root = workspace
+            .config
+            .last_project
+            .clone()
+            .unwrap_or_else(|| startup_dir.clone());
+        let config = project_config::load_project(&root);
+        let warning = workspace.warning.or(config.warning);
+        let session = EditorSession::new(root.clone()).expect("valid built-in editor scene");
         let loaded = pollster::block_on(workflow::instantiate_document(
             &session.document,
             &session.asset_base,
@@ -100,6 +154,8 @@ impl AppHandler for EditorApp {
             session,
             loaded,
             preview: None,
+            material_preview: None,
+            material_preview_dirty: false,
             preview_controller: PreviewController::default(),
             pending_preview: Vec::new(),
             ui_pass,
@@ -111,6 +167,15 @@ impl AppHandler for EditorApp {
             recovery_task: None,
             last_recovery_check: Instant::now(),
             last_recovery_fingerprint: None,
+            startup_dir,
+            saved_settings: config.config.clone(),
+            settings_task: None,
+            settings_changed_at: Instant::now(),
+            next_settings_write: Instant::now(),
+            review: None,
+            source_metadata: None,
+            watch_task: None,
+            last_watch_check: Instant::now(),
             modal: None,
             after_save: None,
             error: None,
@@ -118,6 +183,11 @@ impl AppHandler for EditorApp {
             exit: false,
         };
         app.ui_state.project.root = app.session.asset_base.clone();
+        app.ui_state.project.auto_recovery = config.config.auto_recovery;
+        app.ui_state.project.recovery_keep = config.config.recovery_keep;
+        if let Some(warning) = warning {
+            app.error = Some(warning);
+        }
         if let Some(path) = std::env::args_os().nth(1) {
             app.perform(Intent::Open(Some(PathBuf::from(path))));
         }
@@ -156,14 +226,26 @@ impl AppHandler for EditorApp {
         if self.task.is_none() {
             self.ui_state.reconcile(&self.session.document);
         }
+        if let Some(preview) = &mut self.preview {
+            preview.assets.process_loading_events();
+            self.preview_controller
+                .advance(preview, &engine.input, frame.dt);
+        }
+        let visible = self
+            .material_preview
+            .as_ref()
+            .or(self.preview.as_ref())
+            .unwrap_or(&self.loaded);
+        self.ui_state.runtime_cameras = Some(camera_editor::camera_ui_snapshot(visible));
         let preview_status = self
             .preview
             .as_ref()
             .map(|loaded| self.preview_controller.status(loaded));
-        let busy = self.task.is_some() || self.viewport.is_dragging();
+        let busy = self.task.is_some() || self.viewport.is_dragging() || self.review.is_some();
+        self.ui_state.project.reviewing = self.review.is_some();
         let state_before = self.ui_state.clone();
         let ui_frame = self.ui_pass.begin_frame(native_window(window));
-        let ((state, output, choice), rendered) = ui_frame.run(|root| {
+        let ((state, output, choice, review_choice), rendered) = ui_frame.run(|root| {
             // Repeat layout from the same state on egui discard passes. Only
             // the first returned action list is executed after run completes.
             let mut state = state_before.clone();
@@ -184,15 +266,31 @@ impl AppHandler for EditorApp {
                 },
             );
             let choice = self.modal.as_ref().and_then(|_| unsaved_dialog(root.ctx()));
-            (state, output, choice)
+            let review_choice = self.review.as_ref().and_then(|review| match review {
+                Review::Cleanup(plan) => review_panel::cleanup_dialog(root.ctx(), plan),
+                Review::Reimport { plan, .. } => review_panel::reimport_dialog(root.ctx(), plan),
+            });
+            (state, output, choice, review_choice)
         });
         self.ui_pass.end_frame(native_window(window), rendered);
+        if state.project.auto_recovery != self.ui_state.project.auto_recovery
+            || state.project.recovery_keep != self.ui_state.project.recovery_keep
+        {
+            self.settings_changed_at = Instant::now();
+        }
         self.ui_state = state;
+        if let Some(choice) = review_choice {
+            self.resolve_review(choice);
+        }
         if let Some(choice) = choice {
             self.resolve_unsaved(choice);
         }
         let ctx = self.ui_pass.context().clone();
-        if self.modal.is_none() && self.task.is_none() && !self.viewport.is_dragging() {
+        if self.modal.is_none()
+            && self.review.is_none()
+            && self.task.is_none()
+            && !self.viewport.is_dragging()
+        {
             if self.inspector_edit && !output.inspector_editing {
                 self.finish_inspector();
             }
@@ -204,6 +302,9 @@ impl AppHandler for EditorApp {
             }
         }
         self.loaded.assets.process_loading_events();
+        if let Some(material) = &mut self.material_preview {
+            material.assets.process_loading_events();
+        }
         if let Some(preview) = &mut self.preview {
             preview.assets.process_loading_events();
             for command in self.pending_preview.drain(..) {
@@ -214,14 +315,29 @@ impl AppHandler for EditorApp {
                     self.error = Some(error);
                 }
             }
-            self.preview_controller
-                .advance(preview, &engine.input, frame.dt);
         }
         let playing = self.preview.is_some();
-        let selected = (!playing)
+        let material_preview_open = self.material_preview.is_some();
+        let selected = (!playing && !material_preview_open)
             .then_some(self.session.selected.as_deref())
             .flatten();
-        let visible = self.preview.as_mut().unwrap_or(&mut self.loaded);
+        self.viewport
+            .set_camera_view(if self.material_preview.is_some() {
+                CameraView::ActiveScene
+            } else {
+                self.ui_state.camera_view.clone()
+            });
+        self.viewport
+            .set_camera_aspect(if self.material_preview.is_some() {
+                camera_editor::CameraAspect::Fixed
+            } else {
+                self.ui_state.camera_aspect
+            });
+        let visible = self
+            .material_preview
+            .as_mut()
+            .or(self.preview.as_mut())
+            .unwrap_or(&mut self.loaded);
         let (width, height) = engine.size();
         let view = self.viewport.update(
             visible,
@@ -240,8 +356,10 @@ impl AppHandler for EditorApp {
                 TransformSpace::Local => GizmoSpace::Local,
                 TransformSpace::World => GizmoSpace::World,
             },
-            self.task.is_none()
+            !material_preview_open
+                && self.task.is_none()
                 && self.modal.is_none()
+                && self.review.is_none()
                 && !self.inspector_edit
                 && (output.viewport_interacting
                     || self.viewport.is_dragging()
@@ -249,7 +367,13 @@ impl AppHandler for EditorApp {
                         .pointer_position
                         .is_some_and(|point| output.viewport.contains(point))),
         );
-        if !playing && self.task.is_none() && self.modal.is_none() {
+        self.ui_state.camera_status = self.viewport.camera_status().map(str::to_owned);
+        if !playing
+            && self.material_preview.is_none()
+            && self.task.is_none()
+            && self.modal.is_none()
+            && self.review.is_none()
+        {
             if let Some(selection) = view.selection {
                 self.session.selected = selection;
                 self.ui_state.inspect_node();
@@ -307,7 +431,11 @@ impl AppHandler for EditorApp {
         let Some(camera) = self.viewport.render_camera() else {
             return;
         };
-        let loaded = self.preview.as_mut().unwrap_or(&mut self.loaded);
+        let loaded = self
+            .material_preview
+            .as_mut()
+            .or(self.preview.as_mut())
+            .unwrap_or(&mut self.loaded);
         loaded.scene.prepare_render();
         let time = engine.frame_time();
         let Some(composer) =
@@ -342,18 +470,89 @@ impl AppHandler for EditorApp {
 }
 
 impl EditorApp {
+    fn current_settings(&self) -> ProjectConfig {
+        ProjectConfig {
+            auto_recovery: self.ui_state.project.auto_recovery,
+            recovery_keep: self.ui_state.project.recovery_keep,
+            ..ProjectConfig::default()
+        }
+    }
+
     fn invalidate_project_dependencies(&mut self) {
         // A blocking scan may finish after its scene has been replaced. Drop
         // that result and its published URI rows before any relink is offered.
         if let Some(task) = self.project_task.take() {
             task.abort();
         }
+        if let Some(task) = self.watch_task.take() {
+            task.abort();
+        }
         self.ui_state.project.dependencies = Arc::new(Vec::new());
+        self.ui_state.project.imports = Arc::new(Vec::new());
         self.ui_state.project.scanning = false;
         self.project_needs_refresh = true;
     }
 
+    fn reset_source_watch(&mut self) {
+        if let Some(task) = self.watch_task.take() {
+            task.abort();
+        }
+        self.source_metadata = None;
+        self.ui_state.project.source_changes = Arc::new(Vec::new());
+        self.last_watch_check = Instant::now();
+    }
+
     fn background_work(&mut self) {
+        if self.material_preview_dirty
+            && self.task.is_none()
+            && !self.inspector_edit
+            && self.preview.is_none()
+        {
+            self.material_preview_dirty = false;
+            if let Some(id) = self.ui_state.material_preview.clone() {
+                if matches!(
+                    self.session.document.assets.get(&id),
+                    Some(myth::scene_io::AssetDocument::Material(_))
+                ) {
+                    self.start_material_preview(id);
+                } else {
+                    self.close_material_preview();
+                }
+            }
+        }
+        if self
+            .settings_task
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            let result = pollster::block_on(self.settings_task.take().expect("finished settings"));
+            match result {
+                Ok(Ok((root, config))) => {
+                    if root == self.ui_state.project.root {
+                        self.saved_settings = config;
+                    }
+                    self.next_settings_write = Instant::now();
+                }
+                Ok(Err(error)) => {
+                    self.error = Some(format!("Project settings were not saved: {error}"));
+                }
+                Err(error) => self.error = Some(format!("Project settings task failed: {error}")),
+            }
+        }
+        let config = self.current_settings();
+        if self.settings_task.is_none()
+            && self.task.is_none()
+            && config != self.saved_settings
+            && self.settings_changed_at.elapsed() >= Duration::from_millis(500)
+            && Instant::now() >= self.next_settings_write
+        {
+            let root = self.ui_state.project.root.clone();
+            self.next_settings_write = Instant::now() + Duration::from_secs(30);
+            self.settings_task = Some(tokio::task::spawn_blocking(move || {
+                project_config::save_project(&root, &config)?;
+                Ok((root, config))
+            }));
+        }
         if self
             .project_task
             .as_ref()
@@ -362,10 +561,29 @@ impl EditorApp {
             let result = pollster::block_on(self.project_task.take().expect("finished scan"));
             self.ui_state.project.scanning = false;
             match result {
-                Ok(Ok(scan)) => {
+                Ok(Ok(mut scan)) => {
+                    if let Some(previous) = &self.source_metadata {
+                        for (uri, current) in &mut scan.source_metadata.entries {
+                            if let Some(old) = previous
+                                .entries
+                                .get(uri)
+                                .filter(|old| old.path == current.path)
+                            {
+                                *current = old.clone();
+                            }
+                        }
+                    }
+                    Arc::make_mut(&mut self.ui_state.project.source_changes).retain(|change| {
+                        scan.source_metadata
+                            .entries
+                            .get(&change.uri)
+                            .is_some_and(|entry| entry.path == change.path)
+                    });
+                    self.source_metadata = Some(scan.source_metadata);
                     self.ui_state.project.index = Some(Arc::new(scan.index));
                     self.ui_state.project.dependencies = Arc::new(scan.dependencies);
                     self.ui_state.project.recoveries = Arc::new(scan.recoveries);
+                    self.ui_state.project.imports = Arc::new(scan.imports);
                     self.ui_state.project.notice = scan.notice;
                 }
                 Ok(Err(error)) => self.ui_state.project.notice = Some(error.to_string()),
@@ -402,15 +620,80 @@ impl EditorApp {
         }
         let idle = self.task.is_none()
             && self.modal.is_none()
+            && self.review.is_none()
             && !self.inspector_edit
             && !self.viewport.is_dragging();
+        if self
+            .watch_task
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            match pollster::block_on(self.watch_task.take().expect("finished source watch")) {
+                Ok((snapshot, changes)) => {
+                    self.source_metadata = Some(snapshot);
+                    if !changes.is_empty() {
+                        let pending = Arc::make_mut(&mut self.ui_state.project.source_changes);
+                        for change in changes {
+                            if let Some(dependency) =
+                                Arc::make_mut(&mut self.ui_state.project.dependencies)
+                                    .iter_mut()
+                                    .find(|dep| dep.uri == change.uri)
+                            {
+                                use project_assets::DependencyStatus;
+                                (dependency.status, dependency.detail) = match &change.after {
+                                    source_watch::SourceState::Available { .. } => {
+                                        (DependencyStatus::Available, None)
+                                    }
+                                    source_watch::SourceState::Missing => {
+                                        (DependencyStatus::Missing, None)
+                                    }
+                                    source_watch::SourceState::Inaccessible(reason) => {
+                                        (DependencyStatus::Inaccessible, Some(reason.clone()))
+                                    }
+                                };
+                            }
+                            if let Some(previous) = pending
+                                .iter_mut()
+                                .find(|previous| previous.uri == change.uri)
+                            {
+                                previous.after = change.after;
+                            } else {
+                                pending.push(change);
+                            }
+                        }
+                    }
+                }
+                Err(error) => self.error = Some(format!("Source change check failed: {error}")),
+            }
+        }
+        if idle
+            && self.watch_task.is_none()
+            && self.project_task.is_none()
+            && !self.project_needs_refresh
+            && self.last_watch_check.elapsed() >= Duration::from_secs(5)
+            && let Some(snapshot) = self.source_metadata.clone()
+        {
+            self.last_watch_check = Instant::now();
+            self.watch_task = Some(tokio::task::spawn_blocking(move || {
+                source_watch::poll(&snapshot)
+            }));
+        }
         if idle && self.project_needs_refresh && self.project_task.is_none() {
+            if let Some(task) = self.watch_task.take() {
+                task.abort();
+            }
             self.project_needs_refresh = false;
             self.ui_state.project.scanning = true;
             let root = self.ui_state.project.root.clone();
             let document = self.session.document.clone();
             let base = self.session.asset_base.clone();
+            let scene_path = self.session.path.clone();
             self.project_task = Some(tokio::task::spawn_blocking(move || {
+                let dependencies = project_assets::scene_file_dependencies(
+                    &document,
+                    &base,
+                    scene_path.as_deref(),
+                )?;
                 let (recoveries, notice) = match recovery::list(&root) {
                     Ok(snapshots) => (snapshots, None),
                     Err(error) => (
@@ -420,9 +703,11 @@ impl EditorApp {
                 };
                 Ok(ProjectScan {
                     index: project_assets::scan_project(&root, ScanLimits::default())?,
-                    dependencies: project_assets::scene_dependencies(&document, &base),
+                    source_metadata: source_watch::capture(&dependencies),
+                    dependencies,
                     recoveries,
                     notice,
+                    imports: reimport::imports(&document),
                 })
             }));
         }
@@ -472,16 +757,42 @@ impl EditorApp {
             }
             ProjectCommand::ChooseRoot => {
                 let root = self.ui_state.project.root.clone();
+                let startup = self.startup_dir.clone();
+                let settings = self.current_settings();
+                let changed = settings != self.saved_settings || self.settings_task.is_some();
+                let prior_write = self.settings_task.take();
                 self.spawn(async move {
+                    if let Some(write) = prior_write {
+                        let _ = write.await;
+                    }
+                    let mut warnings = Vec::new();
+                    if changed && let Err(error) = project_config::save_project(&root, &settings) {
+                        warnings.push(format!("Previous project settings were not saved: {error}"));
+                    }
                     let Some(folder) = rfd::AsyncFileDialog::new()
                         .set_title("Choose project folder")
                         .set_directory(root)
                         .pick_folder()
                         .await
                     else {
-                        return Ok(TaskResult::Cancelled);
+                        return Ok(if warnings.is_empty() {
+                            TaskResult::Cancelled
+                        } else {
+                            TaskResult::Notice(warnings.join("\n"))
+                        });
                     };
-                    Ok(TaskResult::ProjectRoot(folder.path().to_path_buf()))
+                    let root = folder.path().to_path_buf();
+                    let config = project_config::load_project(&root);
+                    warnings.extend(config.warning);
+                    if let Err(error) = project_config::remember_project(&startup, Some(&root)) {
+                        warnings.push(format!("Project selection was not saved: {error}"));
+                    }
+                    let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+                    Ok(TaskResult::ProjectRoot {
+                        root,
+                        config: config.config,
+                        warning,
+                    })
                 });
                 return;
             }
@@ -495,6 +806,57 @@ impl EditorApp {
             ProjectCommand::OpenScene(path) => self.request(Intent::Open(Some(path))),
             ProjectCommand::Restore(snapshot) => self.request(Intent::Restore(snapshot)),
             ProjectCommand::CreateRecovery => self.create_recovery(true),
+            ProjectCommand::PlanCleanup | ProjectCommand::PlanDelete(_) => {
+                if self.recovery_task.is_some() {
+                    self.error = Some(
+                        "Wait for the recovery snapshot to finish before cleaning history.".into(),
+                    );
+                    return;
+                }
+                let root = self.ui_state.project.root.clone();
+                let session = self.session.clone();
+                let keep = self.ui_state.project.recovery_keep;
+                self.spawn(async move {
+                    let paths = session.recovery_protected_paths()?;
+                    let plan = if let ProjectCommand::PlanDelete(snapshot) = command {
+                        recovery::plan_delete(&root, &paths, &snapshot)?
+                    } else {
+                        recovery::plan_keep_latest(&root, &paths, keep)?
+                    };
+                    Ok(TaskResult::CleanupReview(Box::new(plan)))
+                });
+            }
+            ProjectCommand::PlanReimport(root) => {
+                let session = self.session.clone();
+                self.spawn(async move {
+                    let (plan, loaded) = workflow::prepare_reimport(&session, &root).await?;
+                    Ok(TaskResult::ReimportReview {
+                        plan: Box::new(plan),
+                        loaded: loaded.map(Box::new),
+                    })
+                });
+            }
+            ProjectCommand::RelinkImport(root) => {
+                let session = self.session.clone();
+                self.spawn(async move {
+                    let Some(file) = rfd::AsyncFileDialog::new()
+                        .set_title("Repair model source")
+                        .add_filter("glTF / GLB", &["gltf", "glb"])
+                        .set_directory(&session.asset_base)
+                        .pick_file()
+                        .await
+                    else {
+                        return Ok(TaskResult::Cancelled);
+                    };
+                    let (session, loaded) =
+                        workflow::relink_import(session, &root, file.path()).await?;
+                    Ok(TaskResult::Install {
+                        session: Box::new(session),
+                        loaded: Box::new(loaded),
+                        saved: false,
+                    })
+                });
+            }
             ProjectCommand::Import {
                 path,
                 kind: ProjectAssetKind::Model,
@@ -564,13 +926,53 @@ impl EditorApp {
         }
     }
 
+    fn resolve_review(&mut self, choice: ReviewChoice) {
+        let Some(review) = self.review.take() else {
+            return;
+        };
+        if choice == ReviewChoice::Cancel {
+            return;
+        }
+        let mut session = self.session.clone();
+        match review {
+            Review::Cleanup(plan) => {
+                self.spawn(async move {
+                    let paths = session.recovery_protected_paths()?;
+                    let report = recovery::apply_cleanup(&plan, &paths)?;
+                    Ok(TaskResult::CleanupComplete(report))
+                });
+            }
+            Review::Reimport { plan, loaded } => {
+                self.spawn(async move {
+                    let document = plan.apply(&session.document)?;
+                    session.apply_document("Reimport model structure", document)?;
+                    let loaded = loaded.ok_or_else(|| {
+                        myth::scene_io::SceneIoError::Invalid(
+                            "The reimport candidate has not passed loading validation.".into(),
+                        )
+                    })?;
+                    Ok(TaskResult::Install {
+                        session: Box::new(session),
+                        loaded,
+                        saved: false,
+                    })
+                });
+            }
+        }
+    }
+
     fn action(&mut self, action: UiAction, editing: bool) {
         let editing = editing && !matches!(action, UiAction::ApplyDocument { .. });
         if matches!(action, UiAction::ClearError) {
             self.error = None;
             return;
         }
-        if self.task.is_some() || self.modal.is_some() {
+        if matches!(action, UiAction::FrameSelected)
+            && (self.material_preview.is_some() || self.ui_state.camera_view != CameraView::Editor)
+        {
+            return;
+        }
+        if self.task.is_some() || self.modal.is_some() || self.review.is_some() {
             return;
         }
         if let UiAction::Project(command) = action {
@@ -590,6 +992,8 @@ impl EditorApp {
                 | UiAction::Add(_)
                 | UiAction::ImportGltf
                 | UiAction::ImportTexture { .. }
+                | UiAction::PreviewMaterial(_)
+                | UiAction::AlignCameraToView(_)
                 | UiAction::ReplaceDocument { .. }
         ) && self.block_unapplied()
         {
@@ -617,6 +1021,24 @@ impl EditorApp {
             UiAction::SaveAs => self.save(true),
             UiAction::ImportGltf => self.import(None),
             UiAction::ImportTexture { hdr, environment } => self.import_texture(hdr, environment),
+            UiAction::PreviewMaterial(id) => self.start_material_preview(id),
+            UiAction::CloseMaterialPreview => self.close_material_preview(),
+            UiAction::AlignCameraToView(id) => {
+                match camera_editor::align_camera_to_view(
+                    &self.session.document,
+                    &id,
+                    self.viewport.editor_world_transform(),
+                ) {
+                    Ok(document) => {
+                        let mut candidate = self.session.clone();
+                        match candidate.apply_document("Align camera to editor view", document) {
+                            Ok(_) => self.install_candidate(candidate),
+                            Err(error) => self.error = Some(error.to_string()),
+                        }
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
             UiAction::Preview(command) => {
                 if self.preview.is_some() {
                     self.pending_preview.push(command);
@@ -634,6 +1056,7 @@ impl EditorApp {
                 if self.preview.take().is_none() {
                     self.start_preview(None);
                 } else {
+                    self.ui_state.camera_view = CameraView::Editor;
                     self.ui_state
                         .record_event("Preview stopped; authoring state restored.");
                 }
@@ -672,9 +1095,28 @@ impl EditorApp {
     }
 
     fn start_preview(&mut self, initial_command: Option<PreviewCommand>) {
+        self.close_material_preview();
         let document = self.session.document.clone();
         let base = self.session.asset_base.clone();
         self.spawn(async move { prepare_preview(&document, &base, initial_command).await });
+    }
+
+    fn close_material_preview(&mut self) {
+        self.material_preview = None;
+        self.material_preview_dirty = false;
+        self.ui_state.material_preview = None;
+    }
+
+    fn start_material_preview(&mut self, id: String) {
+        let document = self.session.document.clone();
+        let base = self.session.asset_base.clone();
+        self.spawn(async move {
+            let loaded = crate::material_assets::instantiate_preview(&document, &id, &base).await?;
+            Ok(TaskResult::MaterialPreview {
+                id,
+                loaded: Box::new(loaded),
+            })
+        });
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut EditorSession) -> IoResult<()>) {
@@ -686,6 +1128,7 @@ impl EditorApp {
     }
 
     fn install_candidate(&mut self, candidate: EditorSession) {
+        self.material_preview_dirty = self.ui_state.material_preview.is_some();
         if candidate.document.assets != self.session.document.assets {
             self.invalidate_project_dependencies();
         }
@@ -742,20 +1185,71 @@ impl EditorApp {
         }
         let result = pollster::block_on(self.task.take().expect("finished task"));
         match result {
-            Ok(Ok(TaskResult::ProjectRoot(root))) => {
+            Ok(Ok(TaskResult::Exit(warning))) => {
+                if let Some(warning) = warning {
+                    log::warn!("{warning}");
+                    self.ui_state.record_event(warning);
+                }
+                self.exit = true;
+            }
+            Ok(Ok(TaskResult::Notice(message))) => self.error = Some(message),
+            Ok(Ok(TaskResult::CleanupReview(plan))) => self.review = Some(Review::Cleanup(plan)),
+            Ok(Ok(TaskResult::ReimportReview { plan, loaded })) => {
+                self.review = Some(Review::Reimport { plan, loaded });
+            }
+            Ok(Ok(TaskResult::CleanupComplete(report))) => {
+                if self.ui_state.project.recoveries.iter().any(|snapshot| {
+                    report.deleted.contains(&snapshot.directory)
+                        && self.last_recovery_fingerprint.as_ref()
+                            == Some(&snapshot.manifest.authoring_fingerprint)
+                }) {
+                    self.last_recovery_fingerprint = None;
+                }
+                self.project_needs_refresh = true;
+                self.ui_state.record_event(format!(
+                    "Recovery cleanup: {} deleted, {} skipped.",
+                    report.deleted.len(),
+                    report.skipped.len()
+                ));
+                if let Some((_, reason)) = report.skipped.first() {
+                    self.error = Some(format!(
+                        "{} snapshots were not deleted. First reason: {reason}. Details are in Log.",
+                        report.skipped.len()
+                    ));
+                    for (path, reason) in &report.skipped {
+                        self.ui_state
+                            .record_event(format!("Cleanup skipped {}: {reason}", path.display()));
+                    }
+                }
+            }
+            Ok(Ok(TaskResult::ProjectRoot {
+                root,
+                config,
+                warning,
+            })) => {
                 self.invalidate_project_dependencies();
                 self.ui_state.project.root = root;
                 self.ui_state.project.index = None;
                 self.ui_state.project.dependencies = Arc::new(Vec::new());
                 self.ui_state.project.recoveries = Arc::new(Vec::new());
+                self.ui_state.project.auto_recovery = config.auto_recovery;
+                self.ui_state.project.recovery_keep = config.recovery_keep;
+                self.saved_settings = config;
+                self.next_settings_write = Instant::now();
+                if let Some(warning) = warning {
+                    self.error = Some(warning);
+                }
                 self.ui_state.dock = ui::DockTab::Project;
                 self.ui_state.project.view = ProjectView::Files;
                 self.last_recovery_fingerprint = None;
                 self.project_needs_refresh = true;
             }
             Ok(Ok(TaskResult::Reload(loaded))) => {
+                self.invalidate_project_dependencies();
+                self.reset_source_watch();
                 self.viewport.cancel(&mut self.loaded);
                 self.loaded = *loaded;
+                self.material_preview_dirty = self.ui_state.material_preview.is_some();
                 self.project_needs_refresh = true;
                 self.ui_state.record_event(
                     "Referenced resources reloaded; authored settings and history preserved.",
@@ -769,8 +1263,10 @@ impl EditorApp {
             })) => {
                 self.viewport.cancel(&mut self.loaded);
                 self.session = *session;
+                self.reset_source_watch();
                 self.invalidate_project_dependencies();
                 self.loaded = *loaded;
+                self.material_preview_dirty = self.ui_state.material_preview.is_some();
                 self.preview = None;
                 self.pending_preview.clear();
                 self.inspector_edit = false;
@@ -790,12 +1286,23 @@ impl EditorApp {
                 }
             }
             Ok(Ok(TaskResult::Preview { loaded, controller })) => {
+                self.ui_state.camera_view = CameraView::ActiveScene;
                 self.preview_controller = controller;
                 self.pending_preview.clear();
                 self.preview = Some(*loaded);
                 self.ui_state.dock = ui::DockTab::Animation;
                 self.ui_state
                     .record_event("Preview started in an isolated scene.");
+            }
+            Ok(Ok(TaskResult::MaterialPreview { id, loaded })) => {
+                self.ui_state.material_preview_aspect = loaded
+                    .scene
+                    .active_camera
+                    .and_then(|handle| loaded.scene.cameras.get(handle))
+                    .map_or(1.0, myth::Camera::aspect);
+                self.ui_state.material_preview = Some(id);
+                self.material_preview = Some(*loaded);
+                self.material_preview_dirty = false;
             }
             Ok(Err(error)) => {
                 self.error = Some(error.to_string());
@@ -809,6 +1316,10 @@ impl EditorApp {
     }
 
     fn request(&mut self, intent: Intent) {
+        if self.review.is_some() {
+            self.error = Some("Apply or cancel the open review before continuing.".into());
+            return;
+        }
         if self.block_unapplied() {
             return;
         }
@@ -826,8 +1337,31 @@ impl EditorApp {
     }
 
     fn perform(&mut self, intent: Intent) {
+        if matches!(&intent, Intent::New | Intent::Open(_) | Intent::Restore(_)) {
+            self.close_material_preview();
+        }
         match intent {
-            Intent::Exit => self.exit = true,
+            Intent::Exit => {
+                let root = self.ui_state.project.root.clone();
+                let settings = self.current_settings();
+                let changed = settings != self.saved_settings || self.settings_task.is_some();
+                let prior_write = self.settings_task.take();
+                self.spawn(async move {
+                    if let Some(write) = prior_write {
+                        let _ = write.await;
+                    }
+                    let warning = if changed {
+                        project_config::save_project(&root, &settings)
+                            .err()
+                            .map(|error| {
+                                format!("Project settings were not saved before exit: {error}")
+                            })
+                    } else {
+                        None
+                    };
+                    Ok(TaskResult::Exit(warning))
+                });
+            }
             Intent::New => {
                 let base = self.ui_state.project.root.clone();
                 self.spawn(async move {
@@ -924,7 +1458,11 @@ impl EditorApp {
         if self.block_unapplied() {
             return;
         }
-        if self.task.is_some() || self.preview.is_some() || self.modal.is_some() {
+        if self.task.is_some()
+            || self.preview.is_some()
+            || self.modal.is_some()
+            || self.review.is_some()
+        {
             return;
         }
         self.viewport.cancel(&mut self.loaded);

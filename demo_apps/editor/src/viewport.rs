@@ -8,11 +8,12 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use crate::camera_editor::{CameraAspect, CameraView, camera_rect};
 use egui::{Context, PointerButton, Rect};
 use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use myth::gizmos::{
     Gizmo, GizmoConfig, GizmoMode, GizmoPhase, GizmoSpace, GizmoStyle, GizmoTransform, HelperBatch,
-    HelperView,
+    HelperDepthMode, HelperView,
 };
 use myth::prelude::{Camera, NodeHandle, SceneRaycastOptions, Transform};
 use myth::resources::{AntiAliasingMode, BoundingBox, Ray3};
@@ -66,6 +67,10 @@ pub struct Viewport {
     gizmo: Option<Gizmo>,
     drag: Option<Drag>,
     navigation: Option<Navigation>,
+    camera_view: CameraView,
+    camera_aspect: CameraAspect,
+    content_rect: Option<Rect>,
+    camera_status: Option<String>,
 }
 
 impl Default for Viewport {
@@ -85,11 +90,62 @@ impl Default for Viewport {
             gizmo: None,
             drag: None,
             navigation: None,
+            camera_view: CameraView::Editor,
+            camera_aspect: CameraAspect::Fixed,
+            content_rect: None,
+            camera_status: None,
         }
     }
 }
 
 impl Viewport {
+    pub fn set_camera_view(&mut self, view: CameraView) {
+        if self.camera_view != view {
+            self.camera_view = view;
+            self.navigation = None;
+        }
+    }
+
+    #[must_use]
+    pub fn camera_view(&self) -> &CameraView {
+        &self.camera_view
+    }
+
+    pub fn set_camera_aspect(&mut self, aspect: CameraAspect) {
+        self.camera_aspect = aspect;
+    }
+
+    #[must_use]
+    pub fn camera_aspect(&self) -> CameraAspect {
+        self.camera_aspect
+    }
+
+    #[must_use]
+    pub fn content_rect(&self) -> Option<Rect> {
+        self.content_rect
+    }
+
+    #[must_use]
+    pub fn camera_status(&self) -> Option<&str> {
+        self.camera_status.as_deref()
+    }
+
+    /// Independent editor pose, retained while looking through a scene camera.
+    #[must_use]
+    pub fn editor_world_transform(&self) -> Mat4 {
+        let direction = Vec3::new(
+            self.yaw.sin() * self.pitch.cos(),
+            self.pitch.sin(),
+            self.yaw.cos() * self.pitch.cos(),
+        );
+        Mat4::look_at_rh(
+            self.target + direction * self.distance,
+            self.target,
+            Vec3::Y,
+        )
+        .inverse()
+    }
+
     pub fn render_camera(&mut self) -> Option<RenderCamera> {
         self.render_snapshot.take()
     }
@@ -158,6 +214,16 @@ impl Viewport {
         let primary_pressed = pointer.button_pressed(PointerButton::Primary);
         let primary_released = pointer.button_released(PointerButton::Primary);
 
+        self.camera_status = None;
+        if self.camera_view != CameraView::Editor {
+            output.transform = self.cancel(loaded);
+            loaded.scene.clear_helper_batches();
+            self.gizmo = None;
+            if self.refresh_scene_camera(loaded, rect, physical_size, pixels_per_point) {
+                return output;
+            }
+            self.camera_status = Some("Scene camera unavailable; showing the editor view.".into());
+        }
         self.refresh_camera(rect, physical_size, pixels_per_point);
         let invalid_drag = self.drag.as_ref().is_some_and(|drag| {
             selected != Some(drag.node.as_str())
@@ -261,6 +327,7 @@ impl Viewport {
     fn refresh_camera(&mut self, rect: Rect, size: [u32; 2], ppp: f32) {
         self.view = None;
         self.render_snapshot = None;
+        self.content_rect = None;
         let Some(mapping) = panel_clip_transform(rect, size, ppp) else {
             return;
         };
@@ -289,6 +356,68 @@ impl Viewport {
             Vec2::new(size[0] as f32, size[1] as f32),
         );
         self.render_snapshot = Some(snapshot);
+        self.content_rect = Some(rect);
+    }
+
+    fn refresh_scene_camera(
+        &mut self,
+        loaded: &mut LoadedScene,
+        panel: Rect,
+        size: [u32; 2],
+        ppp: f32,
+    ) -> bool {
+        self.view = None;
+        self.render_snapshot = None;
+        self.content_rect = None;
+        loaded.scene.update_matrix_world();
+        let handle = match &self.camera_view {
+            CameraView::Editor => return false,
+            CameraView::ActiveScene => loaded.scene.active_camera,
+            CameraView::Camera(id) => loaded.node(id),
+        };
+        let Some(handle) = handle else {
+            return false;
+        };
+        let Some(mut camera) = loaded.scene.cameras.get(handle).cloned() else {
+            return false;
+        };
+        let Some(world) = crate::camera_editor::valid_camera_world(loaded, handle) else {
+            return false;
+        };
+        let Some(rect) = (match self.camera_aspect {
+            CameraAspect::Fixed => camera_rect(panel, camera.aspect()),
+            CameraAspect::Viewport => Some(panel),
+        }) else {
+            return false;
+        };
+        let Some(mapping) = panel_clip_transform(rect, size, ppp) else {
+            return false;
+        };
+        // The scene camera component remains untouched. This clean snapshot is
+        // updated from the runtime world transform after animation evaluation.
+        let aspect = camera.aspect();
+        camera.set_viewport_size(rect.width() * ppp, rect.height() * ppp);
+        if self.camera_aspect == CameraAspect::Fixed {
+            camera.set_aspect(aspect);
+        }
+        // Full-window jitter would be scaled by the panel mapping. Keep editor
+        // previews stable, preserving MSAA/FXAA settings that do not use jitter.
+        if camera.is_taa_enabled() {
+            camera.set_aa_mode(AntiAliasingMode::None);
+        }
+        camera.update_view_projection(&world);
+        let mut snapshot = camera.extract_render_camera();
+        snapshot.projection_matrix = mapping * snapshot.projection_matrix;
+        snapshot.unjittered_projection = mapping * snapshot.unjittered_projection;
+        snapshot.view_projection_matrix = snapshot.projection_matrix * snapshot.view_matrix;
+        snapshot.frustum = Frustum::from_matrix(snapshot.view_projection_matrix);
+        self.view = HelperView::new(
+            snapshot.view_projection_matrix,
+            Vec2::new(size[0] as f32, size[1] as f32),
+        );
+        self.render_snapshot = Some(snapshot);
+        self.content_rect = Some(rect);
+        true
     }
 
     fn navigate(
@@ -406,14 +535,18 @@ impl Viewport {
     ) {
         loaded.scene.update_matrix_world();
         self.configure_gizmo(loaded, selected, ppp, mode, space);
-        let mut reference = HelperBatch::default();
-        reference.grid(
+        let mut grid = HelperBatch {
+            depth_mode: HelperDepthMode::Scene,
+            ..HelperBatch::default()
+        };
+        grid.grid(
             Mat4::IDENTITY,
             20,
             1.0,
             Vec4::new(0.25, 0.3, 0.36, 0.3),
             ppp,
         );
+        let mut reference = HelperBatch::default();
         if let Some(handle) = selected.and_then(|id| loaded.node(id))
             && let Some(bounds) = loaded.scene.subtree_world_bounds(handle, &loaded.assets)
             && bounds.is_finite()
@@ -426,7 +559,7 @@ impl Viewport {
                 1.5 * ppp,
             );
         }
-        let mut batches = vec![reference];
+        let mut batches = vec![grid, reference];
         if let (Some(gizmo), Some(view)) = (&self.gizmo, self.view) {
             let hover = pixel.and_then(|point| gizmo.hit_test(&view, point));
             batches.push(gizmo.draw(&view, hover));
@@ -506,7 +639,10 @@ fn strict_gizmo_transform(matrix: Mat4) -> Option<GizmoTransform> {
         .then_some(result)
 }
 
-fn local_from_world(parent_inverse: Mat4, desired_world: Mat4) -> Option<TransformDocument> {
+pub(crate) fn local_from_world(
+    parent_inverse: Mat4,
+    desired_world: Mat4,
+) -> Option<TransformDocument> {
     let local = strict_gizmo_transform(parent_inverse * desired_world)?;
     Some(TransformDocument {
         translation: local.translation.to_array(),
@@ -518,6 +654,151 @@ fn local_from_world(parent_inverse: Mat4, desired_world: Mat4) -> Option<Transfo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_camera_view_selection_does_not_interrupt_editor_navigation() {
+        let mut viewport = Viewport {
+            navigation: Some(Navigation::Orbit),
+            ..Viewport::default()
+        };
+        viewport.set_camera_view(CameraView::Editor);
+        assert!(matches!(viewport.navigation, Some(Navigation::Orbit)));
+        viewport.set_camera_view(CameraView::ActiveScene);
+        assert!(viewport.navigation.is_none());
+    }
+
+    #[tokio::test]
+    async fn scene_camera_tracks_runtime_parent_and_preserves_editor_pose_and_lens() {
+        use myth::scene_io::{CameraDocument, NodeDocument};
+        let mut document = SceneDocument::default();
+        let mut parent = NodeDocument::new("parent");
+        parent.children.push("camera".into());
+        let mut node = NodeDocument::new("camera");
+        node.transform.translation = [0.0, 0.0, 5.0];
+        node.camera =
+            Some(CameraDocument::from_runtime(&Camera::new_perspective(60.0, 2.0, 0.2)).unwrap());
+        document.nodes = vec![parent, node];
+        document.roots = vec!["parent".into()];
+        document.active_camera = Some("camera".into());
+        let mut loaded =
+            crate::workflow::instantiate_document(&document, std::path::Path::new("."))
+                .await
+                .unwrap();
+        let mut viewport = Viewport::default();
+        let original_pose = viewport.editor_world_transform();
+        let panel = Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(600.0, 600.0));
+        let ctx = Context::default();
+        viewport.set_camera_view(CameraView::ActiveScene);
+        let update = |viewport: &mut Viewport, loaded: &mut LoadedScene| {
+            viewport.update(
+                loaded,
+                Some("camera"),
+                &document,
+                &ctx,
+                panel,
+                [1600, 1600],
+                2.0,
+                GizmoMode::Translate,
+                GizmoSpace::World,
+                true,
+            )
+        };
+        let event = update(&mut viewport, &mut loaded);
+        assert!(event.transform.is_none() && event.selection.is_none());
+        assert!(loaded.scene.helper_batches().is_empty());
+        let first = viewport.render_camera().unwrap();
+        assert!(
+            first
+                .position
+                .abs_diff_eq(glam::Vec3A::new(0.0, 0.0, 5.0), 1.0e-5)
+        );
+        assert_eq!(
+            viewport.content_rect().unwrap().size(),
+            egui::vec2(600.0, 300.0)
+        );
+        let center = viewport.content_rect().unwrap().center();
+        let ray = viewport
+            .view
+            .unwrap()
+            .ray(Vec2::new(center.x, center.y) * 2.0)
+            .unwrap();
+        assert!(ray.direction.dot(-Vec3::Z) > 0.99999);
+        let parent = loaded.node("parent").unwrap();
+        loaded.scene.edit_node_transform(parent, |value| {
+            value.position.x = 7.0;
+        });
+        update(&mut viewport, &mut loaded);
+        let moved = viewport.render_camera().unwrap();
+        assert!(
+            moved
+                .position
+                .abs_diff_eq(glam::Vec3A::new(7.0, 0.0, 5.0), 1.0e-5)
+        );
+        let handle = loaded.node("camera").unwrap();
+        assert_eq!(
+            CameraDocument::from_runtime(&loaded.scene.cameras[handle]).unwrap(),
+            document.nodes[1].camera.clone().unwrap()
+        );
+        viewport.set_camera_aspect(CameraAspect::Viewport);
+        update(&mut viewport, &mut loaded);
+        assert_eq!(viewport.content_rect(), Some(panel));
+        viewport.set_camera_view(CameraView::Editor);
+        update(&mut viewport, &mut loaded);
+        assert!(
+            viewport
+                .editor_world_transform()
+                .abs_diff_eq(original_pose, 1.0e-5)
+        );
+        assert_eq!(
+            loaded.scene.helper_batches()[0].depth_mode,
+            HelperDepthMode::Scene
+        );
+        assert_eq!(
+            loaded.scene.helper_batches()[1].depth_mode,
+            HelperDepthMode::Overlay
+        );
+        viewport.set_camera_view(CameraView::Camera("missing".into()));
+        update(&mut viewport, &mut loaded);
+        assert!(viewport.camera_status().is_some());
+        assert!(viewport.render_camera().is_some());
+    }
+
+    #[tokio::test]
+    async fn orthographic_scene_camera_preview_preserves_parallel_rays_and_clipping_planes() {
+        use myth::scene_io::{CameraDocument, NodeDocument};
+        let mut document = SceneDocument::default();
+        let mut node = NodeDocument::new("camera");
+        node.transform.translation = [0.0, 0.0, 5.0];
+        node.camera = Some(
+            CameraDocument::from_runtime(&Camera::new_orthographic(2.0, 2.0, 0.25, 100.0)).unwrap(),
+        );
+        document.nodes.push(node);
+        document.roots.push("camera".into());
+        document.active_camera = Some("camera".into());
+        let mut loaded =
+            crate::workflow::instantiate_document(&document, std::path::Path::new("."))
+                .await
+                .unwrap();
+        let mut viewport = Viewport::default();
+        viewport.set_camera_view(CameraView::ActiveScene);
+        let panel = Rect::from_min_size(egui::pos2(80.0, 50.0), egui::vec2(600.0, 500.0));
+        assert!(viewport.refresh_scene_camera(&mut loaded, panel, [800, 700], 1.0));
+        let view = viewport.view.unwrap();
+        let content = viewport.content_rect().unwrap();
+        let center = Vec2::new(content.center().x, content.center().y);
+        let a = view.ray(center).unwrap();
+        let b = view.ray(center + Vec2::new(100.0, 0.0)).unwrap();
+        assert!(a.direction.abs_diff_eq(b.direction, 1.0e-5));
+        assert!((b.origin.x - a.origin.x).abs() > 0.1);
+        let snapshot = viewport.render_camera().unwrap();
+        assert!((snapshot.near - 0.25).abs() < f32::EPSILON);
+        assert!((snapshot.far - 100.0).abs() < f32::EPSILON);
+        assert!(
+            snapshot
+                .position
+                .abs_diff_eq(glam::Vec3A::new(0.0, 0.0, 5.0), 1.0e-5)
+        );
+    }
 
     #[test]
     fn panel_center_and_corners_map_to_physical_pixels() {

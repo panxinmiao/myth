@@ -19,6 +19,7 @@ pub enum ProjectAssetKind {
     Shader,
     NativeGeometry,
     NativeImage,
+    NativeAnimation,
     Gaussian,
 }
 
@@ -33,6 +34,7 @@ impl ProjectAssetKind {
             Self::Shader => "Shader",
             Self::NativeGeometry => "Native geometry",
             Self::NativeImage => "Native image",
+            Self::NativeAnimation => "Native animation",
             Self::Gaussian => "Gaussian",
         }
     }
@@ -115,7 +117,7 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn ordinary_path(path: PathBuf) -> PathBuf {
+pub(crate) fn ordinary_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(text) = path.to_str() {
@@ -166,6 +168,7 @@ fn classify(path: &Path) -> Option<ProjectAssetKind> {
         "myth-scene" | "mythscene" => Some(ProjectAssetKind::Scene),
         "myth-geometry" => Some(ProjectAssetKind::NativeGeometry),
         "myth-image" => Some(ProjectAssetKind::NativeImage),
+        "myth-animation" => Some(ProjectAssetKind::NativeAnimation),
         "ply" | "mgs" => Some(ProjectAssetKind::Gaussian),
         _ => None,
     }
@@ -412,10 +415,56 @@ pub fn scene_dependencies(document: &SceneDocument, asset_base: &Path) -> Vec<Sc
             sources.entry(uri.clone()).or_default().insert(id.clone());
         });
     }
-    sources
+    let mut dependencies: Vec<_> = sources
         .into_iter()
         .map(|(uri, assets)| dependency(uri, assets.into_iter().collect(), asset_base))
-        .collect()
+        .collect();
+    // A hierarchy-only import can have no geometry or texture asset URI.
+    // Its tracked source still needs diagnostics, repair and change detection.
+    for import in crate::reimport::imports(document) {
+        if let Some(existing) = dependencies
+            .iter_mut()
+            .find(|dep| dep.path.as_ref() == Some(&import.source))
+        {
+            existing.assets.push(format!("import:{}", import.root));
+        } else {
+            dependencies.push(dependency(
+                import.source.to_string_lossy().replace('\\', "/"),
+                vec![format!("import:{}", import.root)],
+                asset_base,
+            ));
+        }
+    }
+    dependencies.sort_by(|left, right| left.uri.cmp(&right.uri));
+    dependencies
+}
+
+/// Include the persisted description's animation payloads. The editor already
+/// owns decoded curves; saving regenerates these immutable files from that data.
+pub fn scene_file_dependencies(
+    document: &SceneDocument,
+    asset_base: &Path,
+    scene_path: Option<&Path>,
+) -> Result<Vec<SceneDependency>> {
+    let mut dependencies = scene_dependencies(document, asset_base);
+    if let Some(path) = scene_path.filter(|path| path.is_file()) {
+        let file = myth_scene_io::SceneFileDocument::read_from_file(path)?;
+        let base = path.parent().unwrap_or(asset_base);
+        let mut sources = BTreeMap::<String, Vec<String>>::new();
+        for (clip, source) in file.animation_sources() {
+            sources
+                .entry(source.uri)
+                .or_default()
+                .push(format!("saved-animation:{clip}"));
+        }
+        for (uri, clips) in sources {
+            let mut value = dependency(uri, clips, base);
+            value.detail = Some("Animation payload from the saved scene. Save regenerates it from the editor's fully loaded curves.".into());
+            dependencies.push(value);
+        }
+    }
+    dependencies.sort_by(|left, right| left.uri.cmp(&right.uri));
+    Ok(dependencies)
 }
 
 fn relative_source(source: &Path, base: &Path) -> PathBuf {
