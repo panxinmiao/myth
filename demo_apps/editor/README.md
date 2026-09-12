@@ -28,6 +28,15 @@ M3b2 增加 `target/editor-model-imports.png`、`target/editor-reimport-review.p
 
 材质球与镜头的 GPU 验证可运行 `cargo run -p myth_editor --example workbench_smoke`，生成五张 `target/editor-workbench-*.png`，并断言材质参数改变实际像素、作者场景保持隔离及横竖镜头比例正确。
 
+导入模型后出现播放或材质更新绘制异常时，可使用同一个渲染器反复切换作者场景与播放场景，保存对照截图并检查画面是否稳定。此项回归应使用 Release，以覆盖仅在关闭调试断言时出现的缓存问题：
+
+```powershell
+$env:CARGO_INCREMENTAL = '0'
+cargo run -p myth_editor --release --example recovery_render_diagnostic -- --import "D:/models/example.glb" --output-dir target/recovery-diagnostic --assert-stable
+```
+
+也可将 `--import` 替换为 `--scene`，指定已有 `.myth-scene.json` 或恢复快照。诊断在独立进程中加载资源，不改写输入场景；为比较相同静态画面，稳定性检查会暂时关闭诊断副本的动画启动配置。
+
 ## 基本工作流
 
 1. 使用 `File > New scene` 新建场景，或通过 `Open scene...` 打开 `.myth-scene.json`。
