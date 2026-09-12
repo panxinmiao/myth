@@ -1589,7 +1589,7 @@ mod tests {
             )
         };
         graph.add_pass("Inline_Texture_Skybox_Test_Root", |builder| {
-            builder.read_texture(output);
+            builder.read_texture(output.0);
             builder.mark_side_effect();
             (TestNode, ())
         });
@@ -1678,7 +1678,7 @@ mod tests {
             )
         };
         graph.add_pass("Inline_Skybox_Test_Root", |builder| {
-            builder.read_texture(output);
+            builder.read_texture(output.0);
             builder.mark_side_effect();
             (TestNode, ())
         });

@@ -25,13 +25,16 @@ pub enum HelperPrimitive {
     Quad { corners: [Vec3; 4], color: Vec4 },
 }
 
-/// Surface helpers use their own nearest-surface depth, never scene depth.
-/// Overlay keeps the existing always-visible lines and interactive handles.
+/// Depth policy for immediate primitives. Retained helper meshes keep their
+/// existing private-surface/overlay policy independently of this setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HelperDepthMode {
     #[default]
     Overlay,
     Surface,
+    /// Occlude immediate primitives using opaque scene depth (reverse Z).
+    /// Does not write scene depth or affect scene post-processing/history.
+    Scene,
 }
 
 #[derive(Debug, Clone, PartialEq)]

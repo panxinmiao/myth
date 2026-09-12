@@ -2726,6 +2726,10 @@ impl<'a> FrameComposer<'a> {
             // AfterPostProcess observes every updated slot. Each render path
             // overwrites the renderer-owned surface cursor after Present.
             let mut post_scene_blackboard;
+            // BasicForward keeps its public blackboard contract (no canonical
+            // single-sample depth), while native helpers can sample its 1x/MSAA
+            // attachment directly after presentation.
+            let helper_scene_depth;
 
             // Debug view: capture intermediate texture IDs for safe resolution.
             #[cfg(feature = "debug_view")]
@@ -3344,10 +3348,11 @@ impl<'a> FrameComposer<'a> {
                     surface_out: current_surface,
                     ..blackboard
                 };
+                helper_scene_depth = post_scene_blackboard.scene_depth;
             } else {
                 // BasicForward pipeline: single-pass LDR rendering.
 
-                let mut scene_color = graph_ctx.with_group("BasicForward", |c| {
+                let (mut scene_color, basic_depth) = graph_ctx.with_group("BasicForward", |c| {
                     let scene_lights = c.with_group("Scene_Lighting", |c| {
                         import_scene_lighting(c, self.ctx.extracted_scene)
                     });
@@ -3419,6 +3424,8 @@ impl<'a> FrameComposer<'a> {
                         scene_lighting,
                     )
                 });
+
+                helper_scene_depth = Some(basic_depth);
 
                 // BasicForward has no built-in post-processing chain, but its
                 // completed LDR scene is still the BeforePostProcess boundary.
@@ -3521,6 +3528,7 @@ impl<'a> FrameComposer<'a> {
                     &view,
                     self.ctx.scene.helper_batches(),
                     post_scene_blackboard.surface_out,
+                    helper_scene_depth,
                 );
             }
 

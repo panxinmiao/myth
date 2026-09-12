@@ -3902,6 +3902,87 @@ mod tests {
     }
 
     #[test]
+    fn scene_helpers_obey_reverse_z_and_msaa_without_changing_overlay_or_capture() {
+        use myth_gizmos::{HelperBatch, HelperDepthMode};
+        for path in [RenderPath::BasicForward, RenderPath::HighFidelity] {
+            for aa in [AntiAliasingMode::None, AntiAliasingMode::msaa()] {
+                let mut renderer = init_headless_gpu_renderer(path, GpuDrivenMode::Off);
+                let assets = AssetServer::new();
+                let mut scene = Scene::new();
+                scene.spawn_box(1.0, 1.0, 1.0, UnlitMaterial::new(Vec4::ONE), &assets);
+                let mut camera = make_camera();
+                camera.aa_mode = aa;
+                render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+                let baseline = renderer.readback_pixels().unwrap();
+                let center = (64 * 128 + 64) * 4;
+                let mut behind = HelperBatch {
+                    depth_mode: HelperDepthMode::Scene,
+                    ..Default::default()
+                };
+                behind.line(
+                    Vec3::new(-2.0, 0.0, -1.0),
+                    Vec3::new(2.0, 0.0, -1.0),
+                    Vec4::new(1.0, 0.0, 0.0, 1.0),
+                    8.0,
+                );
+                scene.replace_helper_batches(vec![behind.clone()]);
+                render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+                let hidden = renderer.readback_pixels().unwrap();
+                assert_eq!(
+                    &hidden[center..center + 4],
+                    &baseline[center..center + 4],
+                    "opaque cube must occlude rear helper in {path:?}/{aa:?}"
+                );
+                assert!(
+                    hidden
+                        .chunks_exact(4)
+                        .any(|pixel| pixel[0] > 220 && pixel[1] < 10 && pixel[2] < 10),
+                    "unobstructed portions of the rear line must still render"
+                );
+                let mut front = HelperBatch {
+                    depth_mode: HelperDepthMode::Scene,
+                    ..Default::default()
+                };
+                front.point(Vec3::new(0.0, 0.0, 2.0), Vec4::new(0.0, 1.0, 0.0, 1.0), 8.0);
+                scene.replace_helper_batches(vec![behind.clone(), front]);
+                render_frame(&mut renderer, &mut scene, camera, &assets, 2);
+                let near = renderer.readback_pixels().unwrap();
+                assert!(
+                    near[center + 1] > 220 && near[center] < 10,
+                    "near helper must pass reverse-Z comparison in {path:?}/{aa:?}"
+                );
+                let mut overlay = HelperBatch::default();
+                overlay.point(
+                    Vec3::new(0.0, 0.0, -3.0),
+                    Vec4::new(0.0, 0.0, 1.0, 1.0),
+                    8.0,
+                );
+                scene.replace_helper_batches(vec![overlay, behind]);
+                let request = renderer.request_frame_readback().unwrap();
+                render_frame(&mut renderer, &mut scene, camera, &assets, 3);
+                let presented = renderer.readback_pixels().unwrap();
+                assert!(
+                    presented[center + 2] > 220 && presented[center] < 10,
+                    "overlay handles must ignore opaque scene depth"
+                );
+                renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .wgpu_ctx
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                let clean = renderer.try_take_frame_readback(request).unwrap().unwrap();
+                assert_eq!(
+                    clean.pixels, baseline,
+                    "scene-depth helpers outside the cube and overlay handles must stay outside clean scene capture"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn helper_quad_is_double_sided_and_clips_across_eye_and_near_planes() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();

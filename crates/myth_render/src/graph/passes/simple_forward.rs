@@ -65,22 +65,14 @@ impl SimpleForwardFeature {
         // env_map_tex: Option<TextureNodeId>,
         pmrem_tex: Option<TextureNodeId>,
         scene_lighting: ClusteredScreenBindings,
-    ) -> TextureNodeId {
+    ) -> (TextureNodeId, TextureNodeId) {
         let fc = ctx.frame_config;
 
-        // let depth_desc = TextureDesc::new(
-        //     fc.width,
-        //     fc.height,
-        //     1,
-        //     1,
-        //     fc.msaa_samples,
-        //     wgpu::TextureDimension::D2,
-        //     fc.depth_format,
-        //     wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        // );
-
         let out_desc = fc.create_surface_desc(wgpu::TextureUsages::TEXTURE_BINDING);
-        let depth_desc = fc.create_depth_desc(wgpu::TextureUsages::TEXTURE_BINDING);
+        let mut depth_desc = fc.create_depth_desc(wgpu::TextureUsages::TEXTURE_BINDING);
+        // This is the forward attachment, not HighFidelity's canonical 1x
+        // prepass depth. It must match the optional MSAA color attachment.
+        depth_desc.sample_count = fc.msaa_samples;
         let transparent_submission = ctx
             .graph
             .reserve_scene_submission(SceneSubmissionKey::Transparent);
@@ -154,7 +146,7 @@ impl SimpleForwardFeature {
                 transparent_submission,
                 screen_bind_group: None,
             };
-            (node, out)
+            (node, (out, scene_depth))
         })
     }
 }

@@ -8,7 +8,8 @@
 //! Submit [`HelperBatch`] through `Scene::replace_helper_batches` to render in
 //! Myth's terminal editing overlay. Helpers are not scene assets and must not
 //! be included in export/capture. Overlay is always visible; Surface uses
-//! private nearest-helper depth. Neither claims physical/Gaussian occlusion.
+//! private nearest-helper depth. Scene primitives use opaque scene depth;
+//! helpers do not infer Gaussian occlusion or write into scene depth/history.
 
 mod draw;
 mod manipulate;

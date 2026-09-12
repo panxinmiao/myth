@@ -1,10 +1,10 @@
-//! Native always-visible editing helpers on the terminal presentation branch.
+//! Native editing helpers on the terminal presentation branch.
 //!
 //! CPU tessellation expands primitives into clip-space triangles using the
 //! current unjittered view and physical-pixel viewport. The pass loads the
-//! already presented image, alpha blends linear RGBA, and has no depth input
-//! from the scene. Optional surface batches share a private depth attachment
-//! to show only their nearest surface. This is NOT Gaussian/scene occlusion.
+//! already presented image and alpha blends linear RGBA. Scene batches sample
+//! opaque scene depth; surface batches share a private depth attachment and
+//! interactive overlays remain depth free. Gaussian occlusion is not inferred.
 //! It runs after temporal resolve, tone mapping, FXAA and the one-shot capture
 //! branch, before custom UI hooks. Direct headless presentation readback still
 //! includes helpers; callers must disable submission for clean direct export.
@@ -15,6 +15,7 @@ use myth_gizmos::{
 };
 use myth_resources::buffer::CpuBuffer;
 
+use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::Tracked;
 use crate::graph::composer::GraphBuilderContext;
 use crate::graph::core::{
@@ -34,6 +35,9 @@ pub(crate) struct HelperFeature {
     bind_group: Option<wgpu::BindGroup>,
     bound_buffer_id: Option<u64>,
     vertices: CpuBuffer<Vec<HelperVertex>>,
+    scene_layout: Option<Tracked<wgpu::BindGroupLayout>>,
+    scene_pipeline: Option<RenderPipelineId>,
+    scene_key: Option<(wgpu::TextureFormat, bool)>,
 }
 
 impl HelperFeature {
@@ -45,6 +49,9 @@ impl HelperFeature {
             layout: None,
             bind_group: None,
             bound_buffer_id: None,
+            scene_layout: None,
+            scene_pipeline: None,
+            scene_key: None,
             vertices: CpuBuffer::new(
                 Vec::new(),
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -61,6 +68,7 @@ impl HelperFeature {
         view: &HelperView,
         batches: &[HelperBatch],
         color: TextureNodeId,
+        scene_depth: Option<TextureNodeId>,
     ) -> TextureNodeId {
         if !batches
             .iter()
@@ -70,18 +78,31 @@ impl HelperFeature {
         }
         // Partition within ONE shared primitive ceiling. Preserve each layer's
         // order, keeping interactive overlays above surfaces and out of depth.
-        let mut layers = [HelperBatch::default(), HelperBatch::default()];
+        let mut layers = [
+            HelperBatch::default(),
+            HelperBatch::default(),
+            HelperBatch::default(),
+        ];
         let mut remaining = MAX_HELPER_PRIMITIVES;
         for batch in batches.iter().filter(|b| b.enabled) {
             let count = remaining.min(batch.primitives.len());
-            layers[usize::from(batch.depth_mode == HelperDepthMode::Overlay)]
+            let layer = match batch.depth_mode {
+                HelperDepthMode::Scene if scene_depth.is_some() => 0,
+                HelperDepthMode::Scene => continue,
+                HelperDepthMode::Surface => 1,
+                HelperDepthMode::Overlay => 2,
+            };
+            layers[layer]
                 .primitives
                 .extend_from_slice(&batch.primitives[..count]);
             remaining -= count;
         }
         let mut vertices = tessellate_helpers(view, &layers[..1]);
-        let surface_count = vertices.len() as u32;
-        vertices.extend(tessellate_helpers(view, &layers[1..]));
+        let scene_count = vertices.len() as u32;
+        vertices.extend(tessellate_helpers(view, &layers[1..2]));
+        let surface_end = vertices.len() as u32;
+        let surface_count = surface_end - scene_count;
+        vertices.extend(tessellate_helpers(view, &layers[2..]));
         if vertices.is_empty() {
             return color;
         }
@@ -94,7 +115,13 @@ impl HelperFeature {
             "helpers require the presentation target"
         );
         let vertices = ctx.graph.alloc_slice(&vertices);
+        let scene_depth = scene_depth.filter(|_| scene_count != 0);
+        let multisampled =
+            scene_depth.is_some_and(|id| ctx.graph.texture_desc(id).sample_count > 1);
         ctx.graph.add_pass("Helper_Overlay", |builder| {
+            if let Some(depth) = scene_depth {
+                builder.read_texture(depth);
+            }
             let output = builder.mutate_texture(color, "Helper_Overlay_Color");
             let depth = (surface_count != 0).then(|| {
                 builder.create_texture(
@@ -113,6 +140,10 @@ impl HelperFeature {
                     vertices,
                     vertex_count,
                     surface_count,
+                    scene_count,
+                    scene_depth,
+                    multisampled,
+                    scene_bind_group: None,
                     depth,
                     color_format: desc.format,
                     output,
@@ -270,6 +301,10 @@ struct HelperPassNode<'a> {
     vertices: &'a [HelperVertex],
     vertex_count: u32,
     surface_count: u32,
+    scene_count: u32,
+    scene_depth: Option<TextureNodeId>,
+    multisampled: bool,
+    scene_bind_group: Option<PreparedBindGroupId>,
     depth: Option<TextureNodeId>,
     color_format: wgpu::TextureFormat,
     output: TextureNodeId,
@@ -283,9 +318,90 @@ impl<'a> PassNode<'a> for HelperPassNode<'a> {
             self.color_format,
             self.surface_count != 0,
         );
+        if let Some(depth) = self.scene_depth {
+            let key = (self.color_format, self.multisampled);
+            if self.feature.scene_key != Some(key) {
+                let layout = Tracked::new(ctx.device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some("Helper Scene Depth Layout"),
+                        entries: &[wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: self.multisampled,
+                            },
+                            count: None,
+                        }],
+                    },
+                ));
+                let mut options = ShaderCompilationOptions::default();
+                options.add_define("HELPER_SCENE_DEPTH", "1");
+                if self.multisampled {
+                    options.add_define("HELPER_MULTISAMPLED_DEPTH", "1");
+                }
+                let (shader, hash) = ctx.shader_manager.get_or_compile(
+                    ctx.device,
+                    ShaderSource::File("entry/utility/helper"),
+                    &options,
+                );
+                let pipeline_layout =
+                    ctx.device
+                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("Helper Scene Pipeline Layout"),
+                            bind_group_layouts: &[self.feature.layout.as_deref(), Some(&layout)],
+                            immediate_size: 0,
+                        });
+                let target = ColorTargetKey::from(wgpu::ColorTargetState {
+                    format: self.color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                });
+                let pipeline_key =
+                    FullscreenPipelineKey::fullscreen(hash, smallvec::smallvec![target], None);
+                self.feature.scene_pipeline = Some(ctx.pipeline_cache.get_or_create_fullscreen(
+                    ctx.device,
+                    shader,
+                    &pipeline_layout,
+                    &pipeline_key,
+                    "Helper Scene Depth",
+                ));
+                self.feature.scene_layout = Some(layout);
+                self.feature.scene_key = Some(key);
+            }
+            let layout = self
+                .feature
+                .scene_layout
+                .as_ref()
+                .expect("helper scene layout prepared");
+            self.scene_bind_group = Some(
+                crate::myth_bind_group!(ctx, layout, Some("Helper Scene Depth"), [0 => depth,]),
+            );
+        }
     }
 
     fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(group) = self.scene_bind_group {
+            let color = ctx.get_color_attachment(self.output, RenderTargetOps::Load, None);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Helper Scene Depth"),
+                color_attachments: &[color],
+                ..Default::default()
+            });
+            pass.set_pipeline(
+                ctx.pipeline_cache.get_render_pipeline(
+                    self.feature.scene_pipeline.expect("scene helper pipeline"),
+                ),
+            );
+            pass.set_bind_group(
+                0,
+                self.feature.bind_group.as_ref().expect("helper vertices"),
+                &[],
+            );
+            pass.set_bind_group(1, ctx.resolve_prepared_bind_group(group), &[]);
+            pass.draw(0..self.scene_count, 0..1);
+        }
         if let Some(depth) = self.depth {
             let pipelines = self
                 .feature
@@ -325,10 +441,13 @@ impl<'a> PassNode<'a> for HelperPassNode<'a> {
                         .expect("helper bind group missing"),
                     &[],
                 );
-                pass.draw(0..self.surface_count, 0..1);
+                pass.draw(
+                    self.scene_count..self.scene_count + self.surface_count,
+                    0..1,
+                );
             }
         }
-        if self.surface_count == self.vertex_count {
+        if self.scene_count + self.surface_count == self.vertex_count {
             return;
         }
         let color = ctx.get_color_attachment(self.output, RenderTargetOps::Load, None);
@@ -353,6 +472,9 @@ impl<'a> PassNode<'a> for HelperPassNode<'a> {
                 .expect("helper bind group missing after prepare"),
             &[],
         );
-        pass.draw(self.surface_count..self.vertex_count, 0..1);
+        pass.draw(
+            self.scene_count + self.surface_count..self.vertex_count,
+            0..1,
+        );
     }
 }
