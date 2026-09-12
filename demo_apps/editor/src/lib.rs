@@ -1,5 +1,6 @@
 //! The editor is an application layer over Myth's public scene and IO APIs.
 pub mod animation_authoring;
+pub mod animation_curves;
 pub mod animation_editor;
 pub mod animation_pose;
 pub mod animation_preview;
@@ -9,6 +10,8 @@ pub mod app;
 pub mod camera_editor;
 pub mod display_name;
 pub mod keyframe_editor;
+pub mod keyframe_operations;
+pub mod keyframe_timeline;
 pub mod logic_editor;
 pub mod material_assets;
 pub mod material_editor;

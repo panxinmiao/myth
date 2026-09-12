@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use myth::prelude::{Camera, Light, Quat, Vec3};
 use myth::scene_io::{
@@ -13,6 +14,11 @@ use myth::scene_io::{
 };
 
 const HISTORY_LIMIT: usize = 64;
+static DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    DOCUMENT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddKind {
@@ -64,6 +70,7 @@ pub struct EditorSession {
     redo: Vec<HistoryEntry>,
     edit_start: Option<Snapshot>,
     next_id: u64,
+    revision: u64,
 }
 
 impl EditorSession {
@@ -120,12 +127,21 @@ impl EditorSession {
             redo: Vec::new(),
             edit_start: None,
             next_id: 1,
+            revision: next_revision(),
         })
     }
 
     #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.saved_document.as_ref() != Some(&self.document)
+    }
+
+    /// A process-local identity for the current authored document. Cloned
+    /// candidates keep it until edited; Undo/Redo receive fresh identities so
+    /// transient key selections cannot accidentally bind to reused indices.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     #[must_use]
@@ -199,6 +215,7 @@ impl EditorSession {
         }
         let before = self.snapshot();
         self.document = document;
+        self.revision = next_revision();
         self.retain_valid_selection();
         self.push_undo(label, before);
         Ok(true)
@@ -228,6 +245,7 @@ impl EditorSession {
             return Ok(false);
         }
         self.document = document;
+        self.revision = next_revision();
         self.retain_valid_selection();
         Ok(true)
     }
@@ -248,6 +266,7 @@ impl EditorSession {
         if self.document == before.document {
             return Ok(false);
         }
+        self.revision = next_revision();
         self.push_undo(label, before);
         Ok(true)
     }
@@ -312,6 +331,7 @@ impl EditorSession {
             }
         }
         self.document = rebased_document.clone();
+        self.revision = next_revision();
         self.saved_document = Some(rebased_document);
         self.path = Some(path);
         self.asset_base = asset_base;
@@ -494,6 +514,7 @@ impl EditorSession {
 
     fn restore(&mut self, snapshot: Snapshot) {
         self.document = snapshot.document;
+        self.revision = next_revision();
         self.selected = snapshot.selected;
         self.retain_valid_selection();
     }
@@ -639,6 +660,38 @@ fn unique_asset_id(document: &SceneDocument, preferred: &str) -> String {
 mod tests {
     use super::*;
     use myth::scene_io::{BehaviorDocument, TextureColorSpace, TextureDocument};
+
+    #[test]
+    fn document_revisions_reject_stale_key_selections_across_branches_and_undo() {
+        let mut session = empty_session();
+        let initial = session.revision();
+        assert!(
+            !session
+                .apply_document("No change", session.document.clone())
+                .unwrap()
+        );
+        assert_eq!(session.revision(), initial);
+        let mut first = session.clone();
+        let mut second = session.clone();
+        first.add(AddKind::Empty).unwrap();
+        second.add(AddKind::Empty).unwrap();
+        assert_ne!(first.revision(), initial);
+        assert_ne!(first.revision(), second.revision());
+        let edited = first.revision();
+        first.undo();
+        assert_ne!(first.revision(), initial);
+        assert_ne!(first.revision(), edited);
+        let undone = first.revision();
+        first.redo();
+        assert_ne!(first.revision(), undone);
+        first.begin_edit();
+        let mut document = first.document.clone();
+        document.nodes[0].name = Some("Preview".into());
+        first.preview_document(document).unwrap();
+        let preview = first.revision();
+        first.cancel_edit();
+        assert_ne!(first.revision(), preview);
+    }
 
     fn empty_session() -> EditorSession {
         EditorSession::from_document(

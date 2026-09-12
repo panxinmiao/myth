@@ -14,6 +14,7 @@ use myth_editor::animation_authoring::{self as authoring, TrsChannels};
 use myth_editor::animation_pose::{self, PoseSession};
 use myth_editor::animation_runtime_sync;
 use myth_editor::camera_editor::{self, CameraAspect, CameraView};
+use myth_editor::keyframe_operations::{self as keys, KeyRef};
 use myth_editor::session::EditorSession;
 use myth_editor::ui::{self, DockTab, InspectorTab, UiInput, UiState};
 use myth_editor::{viewport::Viewport, workflow};
@@ -232,10 +233,164 @@ fn main() -> Result<(), Box<dyn Error>> {
     let restored = capture.stage("undo-restored-4s", &author, &mut posed_runtime, Some(&pose))?;
     assert_pixels_changed(&frame_zero, &restored);
     assert_identities(&authored_runtime, &posed_runtime);
+
+    // M3c2 edits the same author and pose runtimes. Four keys move in one
+    // transaction; the original second shot now lands at 3 s instead of 2 s.
+    let selection = select_keys(&author.document, &clip_id, &[1, 2]);
+    let moved = keys::move_keys(&author.document, &camera, &action, &selection, 1.0)?;
+    let mut edited = author.clone();
+    edited.apply_document("Move camera TR keys", moved)?;
+    install_session(
+        &mut author,
+        edited,
+        &mut authored_runtime,
+        &mut posed_runtime,
+    )?;
+    assert!(
+        author.document.animation.clips[&clip_id]
+            .tracks
+            .iter()
+            .all(|track| track.times == [0.0, 3.0, 5.0])
+    );
+    pose.time = 2.0;
+    pose.sample(&mut posed_runtime)?;
+    let moved_frame = capture.stage(
+        "timeline-moved-2s",
+        &author,
+        &mut posed_runtime,
+        Some(&pose),
+    )?;
+    assert_pixels_changed(&frame_two, &moved_frame);
+    assert_identities(&authored_runtime, &posed_runtime);
+
+    let clipboard = keys::copy_keys(
+        &author.document,
+        &camera,
+        &action,
+        &select_keys(&author.document, &clip_id, &[1, 2]),
+    )?;
+    assert_eq!(clipboard.len(), 4);
+    let pasted = keys::paste_keys(&author.document, &camera, &action, &clipboard, 6.0)?;
+    let mut edited = author.clone();
+    edited.apply_document("Paste camera TR keys", pasted)?;
+    install_session(
+        &mut author,
+        edited,
+        &mut authored_runtime,
+        &mut posed_runtime,
+    )?;
+    let pasted_document = author.document.clone();
+    assert!(
+        author.document.animation.clips[&clip_id]
+            .tracks
+            .iter()
+            .all(|track| track.times == [0.0, 3.0, 5.0, 6.0, 8.0])
+    );
+    pose.time = 6.0;
+    pose.sample(&mut posed_runtime)?;
+    let pasted_pose = animation_pose::pose_document(&author.document, &posed_runtime);
+    let pasted_frame = capture.stage(
+        "timeline-pasted-6s",
+        &author,
+        &mut posed_runtime,
+        Some(&pose),
+    )?;
+    assert_pixels_changed(&frame_four, &pasted_frame);
+    assert_identities(&authored_runtime, &posed_runtime);
+
+    // Removing both channels at 6 s now holds the last shot through that time.
+    // Undo restores both together, and Redo removes both together again.
+    let deleted = keys::delete_keys(
+        &author.document,
+        &camera,
+        &action,
+        &select_keys(&author.document, &clip_id, &[3]),
+    )?;
+    let mut edited = author.clone();
+    edited.apply_document("Delete camera TR keys", deleted)?;
+    install_session(
+        &mut author,
+        edited,
+        &mut authored_runtime,
+        &mut posed_runtime,
+    )?;
+    let deleted_document = author.document.clone();
+    assert!(
+        author.document.animation.clips[&clip_id]
+            .tracks
+            .iter()
+            .all(|track| track.times == [0.0, 3.0, 5.0, 8.0])
+    );
+    pose.sample(&mut posed_runtime)?;
+    let deleted_pose = animation_pose::pose_document(&author.document, &posed_runtime);
+    assert!(
+        matrix(transform(&deleted_pose, &camera))
+            .abs_diff_eq(matrix(transform(&last_pose, &camera)), 1.0e-6)
+    );
+    let deleted_frame = capture.stage(
+        "timeline-deleted-6s",
+        &author,
+        &mut posed_runtime,
+        Some(&pose),
+    )?;
+    assert_pixels_changed(&pasted_frame, &deleted_frame);
+    assert_identities(&authored_runtime, &posed_runtime);
+
+    for (redo, label) in [
+        (false, "timeline-undo-6s"),
+        (true, "timeline-redo-6s"),
+        (false, "timeline-restored-6s"),
+    ] {
+        let mut edited = author.clone();
+        assert!(if redo { edited.redo() } else { edited.undo() });
+        install_session(
+            &mut author,
+            edited,
+            &mut authored_runtime,
+            &mut posed_runtime,
+        )?;
+        assert_eq!(
+            &author.document,
+            if redo {
+                &deleted_document
+            } else {
+                &pasted_document
+            }
+        );
+        pose.sample(&mut posed_runtime)?;
+        let restored_pose = animation_pose::pose_document(&author.document, &posed_runtime);
+        let expected_pose = if redo { &deleted_pose } else { &pasted_pose };
+        assert!(
+            matrix(transform(&restored_pose, &camera))
+                .abs_diff_eq(matrix(transform(expected_pose, &camera)), 1.0e-6)
+        );
+        let frame = capture.stage(label, &author, &mut posed_runtime, Some(&pose))?;
+        assert_pixels_changed(if redo { &pasted_frame } else { &deleted_frame }, &frame);
+        assert_identities(&authored_runtime, &posed_runtime);
+    }
+    assert_eq!(author.document.nodes, original_nodes);
+    assert_eq!(author.document.animation.rest_transforms, original_rest);
+    let defaults = animation_pose::pose_document(&author.document, &authored_runtime);
+    assert!(matrix(transform(&defaults, &camera)).abs_diff_eq(matrix(&original_camera), 1.0e-6));
     println!(
-        "Animation authoring GPU smoke passed: camera TR keys at 0/2/4 s, real camera-view pixel changes, hold beyond duration, author/rest isolation, delete/Undo/Redo and stable scene/material identities without asset reloads."
+        "Animation authoring GPU smoke passed: camera TR recording, multi-track move/copy/paste/delete/Undo/Redo, actual camera-view pixel changes, hold beyond duration, author/rest isolation and stable scene/material identities without asset reloads."
     );
     Ok(())
+}
+
+fn select_keys(document: &SceneDocument, clip: &str, indices: &[usize]) -> Vec<KeyRef> {
+    document.animation.clips[clip]
+        .tracks
+        .iter()
+        .enumerate()
+        .flat_map(|(track, value)| {
+            indices.iter().map(move |&key| KeyRef {
+                track,
+                key,
+                time: value.times[key],
+            })
+        })
+        .collect()
 }
 
 fn install_session(
@@ -326,6 +481,7 @@ impl Capture {
         loaded: &mut LoadedScene,
         pose: Option<&PoseSession>,
     ) -> Result<CapturedFrame, Box<dyn Error>> {
+        self.state.workbench.revision = session.revision();
         self.state.pose = pose.cloned();
         self.state.pose_document =
             pose.map(|_| Arc::new(animation_pose::pose_document(&session.document, loaded)));

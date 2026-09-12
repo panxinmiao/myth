@@ -280,11 +280,9 @@ pub fn draw(
         curve_plot(ui, track, clip.duration);
         let cubic = track.interpolation == AnimationInterpolation::CubicSpline;
         if cubic {
-            ui.weak(
-                "Cubic spline data is preserved. Tangent editing will follow in a later milestone.",
-            );
+            ui.weak("Cubic tangents are derivatives per second. Move/copy/delete full keys in the Animation timeline.");
         }
-        ui.add_enabled_ui(editable && !cubic, |ui| {
+        ui.add_enabled_ui(editable && uses <= 1, |ui| {
             let mut interpolation = track.interpolation;
             egui::ComboBox::from_id_salt("keyframe_interpolation")
                 .selected_text(format!("{interpolation:?}"))
@@ -295,9 +293,14 @@ pub fn draw(
                         "Linear",
                     );
                     ui.selectable_value(&mut interpolation, AnimationInterpolation::Step, "Step");
+                    ui.selectable_value(
+                        &mut interpolation,
+                        AnimationInterpolation::CubicSpline,
+                        "CubicSpline",
+                    );
                 });
             if interpolation != track.interpolation {
-                let result = edit::set_track_interpolation(
+                let result = crate::animation_curves::convert_interpolation(
                     &draft_doc,
                     &action.clip,
                     state.track,
@@ -306,6 +309,7 @@ pub fn draw(
                 accept(&mut draft_doc, &mut state.error, result);
             }
         });
+        ui.small("Converting to Cubic uses flat tangents; converting from Cubic removes them. Both change the motion between keys.");
         state.key = state.key.min(track.times.len().saturating_sub(1));
         ui.label(format!("{} keyframes", track.times.len()));
         egui::ScrollArea::vertical()
@@ -321,6 +325,34 @@ pub fn draw(
                 }
             });
         if let Some(&time) = track.times.get(state.key) {
+            if cubic {
+                ui.add_enabled_ui(editable && uses <= 1, |ui| {
+                    let mut incoming = raw_key_value(track, state.key * 3);
+                    let mut value = key_value(track, state.key);
+                    let mut outgoing = raw_key_value(track, state.key * 3 + 2);
+                    let mut changed = value_editor(ui, &mut value);
+                    changed |= raw_value_editor(ui, "Incoming tangent / s", &mut incoming);
+                    changed |= raw_value_editor(ui, "Outgoing tangent / s", &mut outgoing);
+                    if ui.button("Flatten selected tangents").clicked() {
+                        incoming = zero_value(&incoming);
+                        outgoing = zero_value(&outgoing);
+                        changed = true;
+                    }
+                    if changed {
+                        let result = crate::animation_curves::set_cubic_key(
+                            &draft_doc,
+                            &action.clip,
+                            state.track,
+                            state.key,
+                            time,
+                            value,
+                            incoming,
+                            outgoing,
+                        );
+                        accept(&mut draft_doc, &mut state.error, result);
+                    }
+                });
+            }
             ui.add_enabled_ui(editable && !cubic, |ui| {
                 let mut next_time = time;
                 ui.horizontal(|ui| {
@@ -536,6 +568,10 @@ fn key_value(track: &AnimationTrackDocument, key: usize) -> KeyValue {
     } else {
         key
     };
+    raw_key_value(track, index)
+}
+
+fn raw_key_value(track: &AnimationTrackDocument, index: usize) -> KeyValue {
     match &track.values {
         AnimationValues::Vector3(values) => KeyValue::Vector3(values[index]),
         AnimationValues::Quaternion(values) => KeyValue::Quaternion(values[index]),
@@ -544,10 +580,27 @@ fn key_value(track: &AnimationTrackDocument, key: usize) -> KeyValue {
 }
 
 fn value_editor(ui: &mut Ui, value: &mut KeyValue) -> bool {
-    let (label, values): (&str, &mut [f32]) = match value {
-        KeyValue::Vector3(value) => ("XYZ", value),
-        KeyValue::Quaternion(value) => ("Quaternion XYZW (normalized)", value),
-        KeyValue::Weights(value) => ("Morph weights", value.as_mut_slice()),
+    let label = match value {
+        KeyValue::Vector3(_) => "XYZ",
+        KeyValue::Quaternion(_) => "Quaternion XYZW (normalized)",
+        KeyValue::Weights(_) => "Morph weights",
+    };
+    raw_value_editor(ui, label, value)
+}
+
+fn zero_value(value: &KeyValue) -> KeyValue {
+    match value {
+        KeyValue::Vector3(_) => KeyValue::Vector3([0.0; 3]),
+        KeyValue::Quaternion(_) => KeyValue::Quaternion([0.0; 4]),
+        KeyValue::Weights(values) => KeyValue::Weights(vec![0.0; values.len()]),
+    }
+}
+
+fn raw_value_editor(ui: &mut Ui, label: &str, value: &mut KeyValue) -> bool {
+    let values: &mut [f32] = match value {
+        KeyValue::Vector3(values) => values,
+        KeyValue::Quaternion(values) => values,
+        KeyValue::Weights(values) => values,
     };
     ui.label(label);
     let mut changed = false;
@@ -672,8 +725,7 @@ fn build_curve_plot(track: &AnimationTrackDocument, duration: f32) -> CurvePlotD
         return result;
     }
 
-    // Extrema come from ALL actual keys, including keys omitted in the overview.
-    // Tangents are not key values and do not affect the Cubic point-only scale.
+    // Extrema include all actual keys and the displayed interpolated samples.
     for key in 0..track.times.len() {
         for channel in 0..count {
             let value = plot_key_component(track, key, channel);
@@ -692,46 +744,67 @@ fn build_curve_plot(track: &AnimationTrackDocument, duration: f32) -> CurvePlotD
             })
             .collect();
         let mut curve = Vec::new();
-        if !cubic {
-            if track.property == AnimationProperty::Rotation
-                && track.interpolation == AnimationInterpolation::Linear
-            {
-                // Include the actual key times as well as a smooth slerp sample
-                // grid; narrow rotation keys must not disappear between samples.
-                let mut times: Vec<_> = keys.iter().map(|key| key[0]).collect();
-                for pair in keys.windows(2) {
-                    for fraction in [0.25, 0.5, 0.75] {
-                        times.push(
-                            (f64::from(pair[0][0])
-                                + (f64::from(pair[1][0]) - f64::from(pair[0][0])) * fraction)
-                                as f32,
-                        );
-                    }
+        if cubic {
+            let mut times: Vec<_> = keys.iter().map(|key| key[0]).collect();
+            for pair in keys.windows(2) {
+                for step in 1..16 {
+                    times.push(
+                        (f64::from(pair[0][0])
+                            + (f64::from(pair[1][0]) - f64::from(pair[0][0])) * f64::from(step)
+                                / 16.0) as f32,
+                    );
                 }
-                times.extend(
-                    (0..=96).map(|index| (f64::from(duration) * f64::from(index) / 96.0) as f32),
-                );
-                times.sort_by(f32::total_cmp);
-                times.dedup();
-                curve = times
-                    .into_iter()
-                    .map(|time| [time, sample_quaternion_component(track, time, channel)])
-                    .collect();
-            } else {
-                // Exact knot-to-knot Linear segments, or a horizontal segment
-                // followed by a vertical jump at each actual Step timestamp.
-                curve.push([0.0, keys[0][1]]);
-                let mut previous = keys[0][1];
-                for &key in &keys {
-                    if track.interpolation == AnimationInterpolation::Step {
-                        curve.push([key[0], previous]);
-                    }
-                    curve.push(key);
-                    previous = key[1];
-                }
-                curve.push([duration, previous]);
-                curve.dedup();
             }
+            times.extend([0.0, duration]);
+            times.sort_by(f32::total_cmp);
+            times.dedup();
+            curve = times
+                .into_iter()
+                .map(|time| {
+                    [
+                        time,
+                        crate::animation_curves::cubic_component(track, time, channel),
+                    ]
+                })
+                .collect();
+        } else if track.property == AnimationProperty::Rotation
+            && track.interpolation == AnimationInterpolation::Linear
+        {
+            // Include the actual key times as well as a smooth slerp sample
+            // grid; narrow rotation keys must not disappear between samples.
+            let mut times: Vec<_> = keys.iter().map(|key| key[0]).collect();
+            for pair in keys.windows(2) {
+                for fraction in [0.25, 0.5, 0.75] {
+                    times.push(
+                        (f64::from(pair[0][0])
+                            + (f64::from(pair[1][0]) - f64::from(pair[0][0])) * fraction)
+                            as f32,
+                    );
+                }
+            }
+            times.extend(
+                (0..=96).map(|index| (f64::from(duration) * f64::from(index) / 96.0) as f32),
+            );
+            times.sort_by(f32::total_cmp);
+            times.dedup();
+            curve = times
+                .into_iter()
+                .map(|time| [time, sample_quaternion_component(track, time, channel)])
+                .collect();
+        } else {
+            // Exact knot-to-knot Linear segments, or a horizontal segment
+            // followed by a vertical jump at each actual Step timestamp.
+            curve.push([0.0, keys[0][1]]);
+            let mut previous = keys[0][1];
+            for &key in &keys {
+                if track.interpolation == AnimationInterpolation::Step {
+                    curve.push([key[0], previous]);
+                }
+                curve.push(key);
+                previous = key[1];
+            }
+            curve.push([duration, previous]);
+            curve.dedup();
         }
         for point in &curve {
             result.min = result.min.min(point[1]);
@@ -743,7 +816,7 @@ fn build_curve_plot(track: &AnimationTrackDocument, duration: f32) -> CurvePlotD
 }
 
 /// Bounded component graph. Large tracks use a labelled min/max overview;
-/// Cubic tracks display authored key values only until tangent tools exist.
+/// Cubic tracks include Hermite samples and normalized quaternion components.
 fn curve_plot(ui: &mut Ui, track: &AnimationTrackDocument, duration: f32) {
     let data = build_curve_plot(track, duration);
     let (rect, _) = ui.allocate_exact_size(
@@ -792,7 +865,7 @@ fn curve_plot(ui: &mut Ui, track: &AnimationTrackDocument, duration: f32) {
             "0 s -> {:.2} s | {}{}",
             data.duration,
             if data.cubic {
-                "key values only"
+                "Cubic sample preview"
             } else {
                 "first 4 components"
             },
@@ -921,7 +994,7 @@ mod plot_tests {
     }
 
     #[test]
-    fn cubic_scale_uses_real_values_and_never_draws_linear_or_step_curve() {
+    fn cubic_scale_includes_actual_hermite_overshoot_and_authored_keys() {
         let mut track = vector_track(
             vec![0.0, 0.001, 1.0],
             vec![0.0, 100.0, 0.0],
@@ -939,9 +1012,13 @@ mod plot_tests {
         track.interpolation = AnimationInterpolation::CubicSpline;
         track.validate().unwrap();
         let plot = build_curve_plot(&track, 1.0);
-        assert_eq!(plot.min, 0.0);
-        assert_eq!(plot.max, 100.0);
-        assert!(plot.channels.iter().all(|channel| channel.curve.is_empty()));
+        assert!(plot.min < 0.0);
+        assert!(plot.max >= 100.0);
+        assert!(
+            plot.channels
+                .iter()
+                .all(|channel| !channel.curve.is_empty())
+        );
         assert_eq!(
             plot.channels[0].keys,
             vec![[0.0, 0.0], [0.001, 100.0], [1.0, 0.0]]

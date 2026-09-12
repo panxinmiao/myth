@@ -261,14 +261,64 @@ impl Interpolatable for Quat {
         let m1_v = Vec4::from(*in_tangent1) * dt;
 
         let result = v0_v * s0 + m0_v * s1 + v1_v * s2 + m1_v * s3;
-
-        Quat::from_vec4(result).normalize()
+        let length_squared = result.length_squared();
+        if result.is_finite() && length_squared.is_finite() && length_squared > f32::MIN_POSITIVE {
+            return Quat::from_vec4(result).normalize();
+        }
+        // Finite authored tangents can overflow f32 during Hermite evaluation,
+        // and antipodal knots can cancel exactly. Avoid propagating an invalid
+        // rotation into node matrices, culling, and subsequent animation blends.
+        let t = f64::from(t);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let weights = [
+            1.0 + 2.0 * t3 - 3.0 * t2,
+            (t3 - 2.0 * t2 + t) * f64::from(dt),
+            (t3 - t2) * f64::from(dt),
+            -2.0 * t3 + 3.0 * t2,
+        ];
+        let inputs = [
+            v0.to_array(),
+            out_tangent0.to_array(),
+            in_tangent1.to_array(),
+            v1.to_array(),
+        ];
+        let result: [f64; 4] = std::array::from_fn(|channel| {
+            (0..4)
+                .map(|index| f64::from(inputs[index][channel]) * weights[index])
+                .sum()
+        });
+        let length = result.iter().map(|value| value * value).sum::<f64>().sqrt();
+        if length.is_finite() && length > 0.0 {
+            Quat::from_array(result.map(|value| (value / length) as f32))
+        } else {
+            v0.slerp(*v1, t as f32)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cubic_quaternion_cancellation_and_large_tangents_produce_finite_rotations() {
+        let zero = Quat::from_array([0.0; 4]);
+        let opposite = Quat::from_array([0.0, 0.0, 0.0, -1.0]);
+        let value = Quat::interpolate_cubic(&Quat::IDENTITY, &zero, &zero, &opposite, 0.5, 1.0);
+        assert!(value.is_finite() && value.dot(Quat::IDENTITY).abs() > 0.99999);
+        let large = Quat::from_array([f32::MAX; 4]);
+        let value = Quat::interpolate_cubic(
+            &Quat::IDENTITY,
+            &large,
+            &zero,
+            &Quat::IDENTITY,
+            0.5,
+            f32::MAX,
+        );
+        assert!(value.is_finite() && (value.length() - 1.0).abs() < 1.0e-6);
+        assert!(value.dot(Quat::from_array([0.5; 4])).abs() > 0.99999);
+    }
 
     #[test]
     fn reused_morph_buffer_shrinks_between_independent_targets() {

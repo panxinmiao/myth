@@ -393,10 +393,11 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 });
         });
 
-    egui::Panel::bottom("editor_assets")
+    let authoring_dock = state.dock == DockTab::Animation && state.animation_authoring && !input.playing;
+    egui::Panel::bottom(if authoring_dock { "editor_animation_authoring" } else { "editor_assets" })
         .resizable(true)
-        .default_size(260.0)
-        .size_range(120.0..=480.0)
+        .default_size(if authoring_dock { 400.0 } else { 260.0 })
+        .size_range(120.0..=540.0)
         .show_inside(root_ui, |ui| {
             // Retain the chosen dock height when a short asset list is shown;
             // switching to Animation must leave room for its transport row.

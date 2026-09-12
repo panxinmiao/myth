@@ -119,7 +119,17 @@ Play selected 只修改隔离预览：启用当前播放器与所选动作，在
 
 `Manage action / clip` 支持重命名 Action / Clip、复制独立动作，以及移除动作。副本拥有独立片段，默认不随场景启动，避免与原动作叠加播放。勾选 `Delete clip if no actions use it` 时，移除动作会同时删除已无引用的 Clip；其他动作仍引用它时保留。`Unbound clips` 可删除未被任何动作引用的片段。共享 Clip 录制前需 `Make unique`，避免修改其他实例。暂停制作时可删除关键帧或轨道；最后一帧和最后一条轨道通过移除整个动作处理。删除与复制均支持 Undo / Redo。
 
-本阶段支持局部 TRS 制作，旋转内部保留四元数；Morph 可预览并通过原关键帧面板编辑。CubicSpline 的已有数据只读保留，所选 Cubic 通道不能被 Capture 覆盖。自动录帧、拖动多选关键帧、曲线切线和 FOV 等镜头参数动画仍属后续阶段。
+本阶段支持局部 TRS 制作，旋转内部保留四元数；Morph 可预览并通过关键帧面板编辑。Capture 不覆盖 Cubic 通道；已有 Cubic 帧可以在时间轴移动、复制、删除，并在数值面板修改帧值和切线。自动录帧、图形切线手柄和 FOV 等镜头参数动画仍属后续阶段。
+
+### 多轨时间轴与批量关键帧（M3c2）
+
+Authoring 面板现在直接显示轨道行和菱形关键帧。点击时间尺或关键帧定位姿态；播放时定位会暂停。点击选择单帧，Ctrl 点击切换选择，Shift 点击选择范围；在轨道空白处拖动可框选多个轨道的帧。拖动已选关键帧时显示候选位置，松开后一次提交整组移动，Escape 取消。Undo / Redo 对应整个操作。
+
+`Copy` / `Paste` / `Delete` 操作当前选择；时间轴获得焦点时也可使用 Ctrl+C、Ctrl+V 和 Delete，不会同时删除场景对象。粘贴将最早复制的关键帧放在游标处，其余保留相对时间与轨道绑定。当前剪贴板限定原 Clip 和匹配的轨道/目标/插值类型；修改轨道结构后若身份不匹配，会拒绝粘贴。移动或粘贴遇到已有时间戳冲突会提示，不会覆盖其他帧；删除不能令轨道变为空。删除整个动画仍使用 `Manage action / clip → Remove action`。
+
+`Frames` 按所选 fps 吸附，`Seconds` 按秒间隔吸附，`Snap off` 保留连续时间。fps 只控制制作吸附和标尺显示，动画仍以秒保存。`Fit` 显示完整片段，`+` / `−` 或 Ctrl+滚轮缩放，中键拖动或 Shift+滚轮平移，普通滚轮浏览轨道。共享片段允许选择、复制与预览；修改前先 `Make unique`。
+
+右侧 `Keyframes` 数值面板支持 Linear / Step / CubicSpline 显式转换。转换到 Cubic 创建平坦切线，转换离开 Cubic 保留帧值并移除切线，因此会改变帧间运动。Cubic 帧可修改值及 Incoming / Outgoing 切线，`Flatten selected tangents` 将两端导数置零；切线单位为每秒，四元数切线不会被当作旋转归一化。曲线图使用引擎相同的 Hermite 插值，包含超出帧值范围的曲线变化。数值修改仍通过 `Apply clip changes` 一次提交，或用 `Revert clip draft` 放弃。
 
 无窗口 Release GPU 验收：
 
@@ -142,7 +152,7 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 
 面板支持 Translation、Rotation、Scale 和 Morph 权重关键帧。可修改选中帧的时间和值，插入、删除、调整片段名称/时长，并选择 Linear 或 Step 插值。时间变化会同步重排对应值；移到已有关键帧时间时，使用移动帧覆盖该时间的旧值。插入相同时间也会替换旧值。不会删除最后一帧，也不会通过缩短时长截掉已有关键帧、事件或动作起始位置；超出末尾的新关键帧会延长片段。
 
-旋转使用 XYZW 四元数并归一化；Morph 系数保持独立且维数固定。组件图显示前四个通道；四元数 Linear 轨道按球面插值显示，Step 显示阶梯。超过 4096 个关键帧的图使用保留极值的概览，并明确标注；这不会减少保存的关键帧。CubicSpline 的值和切线会完整保留，当前只读；切线手柄、图上拖动关键帧及完整曲线工具属于后续子里程碑。
+旋转使用 XYZW 四元数并归一化；Morph 系数保持独立且维数固定。组件图显示前四个通道；四元数 Linear 轨道按球面插值显示，Step 显示阶梯，Cubic 显示 Hermite 曲线预览。超过 4096 个关键帧的图使用保留极值的概览，并明确标注；这不会减少保存的关键帧。Cubic 数值与切线编辑和时间轴批量操作见上方 M3c2；图形切线手柄仍属后续阶段。
 
 `Record authored pose here` 在指定时间记录目标节点的作者 Transform 或 Morph 默认值。需要记录另一个姿态时，先 Apply 当前草稿，再调整目标对象并回到制作面板记录；它不会把运行时预览姿态当作作者输入，也不会自动连续录制 Gizmo 操作。
 
@@ -253,6 +263,8 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 | `animation_editor.rs` / `animation_preview.rs` | 动画配置、Morph/骨骼检查及隔离的预览控制 |
 | `animation_authoring.rs` / `keyframe_editor.rs` | 关键帧、轨道与片段操作、曲线显示及草稿事务 |
 | `animation_workbench.rs` / `animation_pose.rs` | 对象与相机录帧界面、隔离的制作姿态与动画采样 |
+| `keyframe_timeline.rs` / `keyframe_operations.rs` | 多轨时间轴、批量关键帧选择和原子编辑 |
+| `animation_curves.rs` | 插值转换、Cubic 帧值/切线编辑与曲线采样 |
 | `animation_runtime_sync.rs` | 动画事务准备与安装，保留已加载场景及资源 |
 | `material_editor.rs` / `material_assets.rs` | 内置材质参数、纹理、材质库与隔离预览 |
 | `logic_editor.rs` | SceneLogic 草稿、DayNight 表单及注册 codec 校验 |

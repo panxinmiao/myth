@@ -7,6 +7,8 @@ use myth_scene_io::{AnimationInterpolation, SceneDocument};
 
 #[derive(Clone, Debug)]
 pub struct WorkbenchState {
+    pub revision: u64,
+    pub timeline: crate::keyframe_timeline::KeyframeTimelineState,
     pub player: Option<String>,
     pub action: Option<String>,
     pub time: f32,
@@ -24,6 +26,8 @@ pub struct WorkbenchState {
 impl Default for WorkbenchState {
     fn default() -> Self {
         Self {
+            revision: 0,
+            timeline: crate::keyframe_timeline::KeyframeTimelineState::default(),
             player: None,
             action: None,
             time: 0.0,
@@ -348,6 +352,28 @@ fn action_panel(
         }
         if let Some(target) = selected { display_name::label(ui, &node_label(document, target)); }
     });
+    for command in crate::keyframe_timeline::draw(
+        ui,
+        &mut state.timeline,
+        crate::keyframe_timeline::TimelineInput {
+            document,
+            player,
+            action,
+            revision: state.revision,
+            time: state.time,
+            editable: structural,
+            seekable: editable,
+        },
+    ) {
+        match command {
+            crate::keyframe_timeline::TimelineCommand::Seek(time) => {
+                seek(state, commands, pose.is_some(), time);
+            }
+            crate::keyframe_timeline::TimelineCommand::Apply { label, document } => {
+                commands.push(WorkbenchCommand::Apply { label, document });
+            }
+        }
+    }
     ui.collapsing("Tracks and keys", |ui| {
         if state.track >= clip.tracks.len() {
             state.track = 0;

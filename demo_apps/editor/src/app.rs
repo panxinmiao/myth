@@ -254,6 +254,7 @@ impl AppHandler for EditorApp {
             }
         }
         self.ui_state.pose = self.pose.as_ref().map(|pose| pose.session.clone());
+        self.ui_state.workbench.revision = self.session.revision();
         if let Some(pose) = &self.pose {
             if let Some(document) = &mut self.ui_state.pose_document {
                 animation_pose::update_pose_document(Arc::make_mut(document), &pose.loaded);
@@ -2018,7 +2019,7 @@ fn unsaved_dialog(ctx: &egui::Context) -> Option<UnsavedChoice> {
 }
 
 fn shortcuts(ctx: &egui::Context, playing: bool, state: &mut UiState) -> Vec<UiAction> {
-    if ctx.egui_wants_keyboard_input() {
+    if ctx.text_edit_focused() {
         return Vec::new();
     }
     let mut actions = Vec::new();
@@ -2069,6 +2070,43 @@ pub fn smoke_test() -> myth::Result<()> {
 mod tests {
     use super::*;
     use myth::scene_io::{NodeDocument, SceneDocument};
+
+    #[test]
+    fn timeline_focus_keeps_global_undo_redo_and_save_shortcuts_available() {
+        let context = egui::Context::default();
+        let mut state = UiState::default();
+        for key in [Key::Z, Key::Y, Key::S] {
+            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                ui.allocate_response(egui::vec2(200.0, 80.0), egui::Sense::click_and_drag())
+                    .request_focus();
+            });
+            let mut actions = Vec::new();
+            let _ = context.run_ui(
+                egui::RawInput {
+                    modifiers: Modifiers::COMMAND,
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.allocate_response(egui::vec2(200.0, 80.0), egui::Sense::click_and_drag());
+                    assert!(!context.text_edit_focused());
+                    actions = shortcuts(&context, false, &mut state);
+                },
+            );
+            assert!(matches!(
+                (key, actions.as_slice()),
+                (Key::Z, [UiAction::Undo])
+                    | (Key::Y, [UiAction::Redo])
+                    | (Key::S, [UiAction::Save])
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn authoring_dispatch_keeps_recording_and_deleted_action_undo_in_place_without_pose() {
