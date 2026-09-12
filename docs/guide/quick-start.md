@@ -111,6 +111,9 @@ cargo run --example earth --release
 
 # Run a standalone app (e.g. the glTF Viewer)
 cargo run -p gltf_viewer --release
+
+# Run the native scene editor
+cargo run -p myth_editor --release
 ```
 
 For building Web/WASM examples, see the [myth xtask Guide](https://github.com/panxinmiao/myth/blob/main/xtask/README.md).

@@ -52,7 +52,10 @@ pub trait AppHandler: Sized + 'static {
     /// Access it via `event.downcast_ref::<winit::event::WindowEvent>()`.
     ///
     /// Return `true` to consume the event (preventing default input processing),
-    /// or `false` to allow normal engine input handling.
+    /// or `false` to allow normal engine input handling. In the winit backend,
+    /// consuming `CloseRequested` also defers closing the window. Return true
+    /// from [`should_exit`](Self::should_exit) after a save or confirmation to
+    /// complete that deferred close.
     #[allow(unused_variables)]
     fn on_event(
         &mut self,
@@ -87,6 +90,13 @@ pub trait AppHandler: Sized + 'static {
     /// animations, physics updates, etc.
     #[allow(unused_variables)]
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {}
+
+    /// Requests a graceful frontend exit, for example after an asynchronous
+    /// save prompted by a consumed window close event. The winit backend checks
+    /// this after event handling and updates. Custom frontends may opt in.
+    fn should_exit(&self) -> bool {
+        false
+    }
 
     /// Renders the current frame.
     ///

@@ -21,6 +21,7 @@ members = [
     "demo_apps/showcase",
     "demo_apps/gltf_viewer",
     "demo_apps/gltf_shower",
+    "demo_apps/editor",
     "xtask",
 ]
 

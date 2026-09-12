@@ -1,0 +1,27 @@
+[package]
+name = "myth_editor"
+description = "Native scene editor for Myth Engine."
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+myth = { workspace = true, features = ["scene-io", "gltf-meshopt", "3dgs"] }
+myth_scene_io = { workspace = true }
+myth_egui = { workspace = true }
+egui = { workspace = true }
+glam = { workspace = true }
+winit = { workspace = true }
+wgpu = { workspace = true }
+log = { workspace = true }
+pollster = { workspace = true }
+rfd = { workspace = true }
+tokio = { workspace = true, features = ["fs", "rt-multi-thread", "macros"] }
+uuid = { workspace = true }
+image = { workspace = true }
+
+[lints]
+workspace = true

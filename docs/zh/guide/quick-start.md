@@ -111,6 +111,9 @@ cargo run --example earth --release
 
 # 运行独立 App（如 glTF Viewer）
 cargo run -p gltf_viewer --release
+
+# 运行原生场景编辑器
+cargo run -p myth_editor --release
 ```
 
 关于 Web/WASM 示例的构建，请参考 [myth xtask 指南](https://github.com/panxinmiao/myth/blob/main/xtask/README.md)。

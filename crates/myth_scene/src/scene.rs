@@ -2015,7 +2015,18 @@ impl Scene {
             self.animation_mixers = mixers;
         }
 
-        // 3. Execute internal engine systems (Transform, Skeleton, Morph)
+        // 3. Refresh derived state consumed by rendering.
+        self.prepare_render();
+    }
+
+    /// Refreshes derived scene state without executing logic or advancing animation.
+    ///
+    /// Updates world transforms, skinning matrices, Morph buffers and cached
+    /// shader definitions after authored scene changes. Editors and headless
+    /// tools can call this before rendering without running gameplay callbacks
+    /// or evaluating animation mixers. [`Self::update`] already calls this after
+    /// its simulation step.
+    pub fn prepare_render(&mut self) {
         self.update_matrix_world();
         self.update_skeletons();
         self.sync_morph_weights();
@@ -2347,6 +2358,53 @@ mod tests {
     use super::*;
     use myth_resources::{GeometryHandle, MaterialHandle};
     use slotmap::KeyData;
+
+    #[test]
+    fn prepare_render_refreshes_world_transforms_without_executing_logic() {
+        let mut scene = Scene::new();
+        let parent = scene.add_node(Node::new());
+        let child = scene.add_to_parent(Node::new(), parent);
+        let calls = std::sync::Arc::new(AtomicU32::new(0));
+        let callback_calls = calls.clone();
+        scene.on_update(move |_, _, _| {
+            callback_calls.fetch_add(1, Ordering::Relaxed);
+        });
+        scene.edit_node(parent).set_position(3.0, 0.0, 0.0);
+        scene.edit_node(child).set_position(0.0, 2.0, 0.0);
+
+        scene.prepare_render();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let position = Vec3::from(scene.world_transform(child).unwrap().translation);
+        assert!(position.abs_diff_eq(Vec3::new(3.0, 2.0, 0.0), f32::EPSILON));
+
+        scene.edit_node(parent).set_position(5.0, 0.0, 0.0);
+        scene.prepare_render();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let position = Vec3::from(scene.world_transform(child).unwrap().translation);
+        assert!(position.abs_diff_eq(Vec3::new(5.0, 2.0, 0.0), f32::EPSILON));
+
+        // The normal simulation entry point still dispatches the callback.
+        scene.update(&Input::default(), 0.0);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prepare_render_tracks_environment_shader_define_presence() {
+        let mut scene = Scene::new();
+        let texture = myth_resources::TextureHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
+        scene.prepare_render();
+        assert!(!scene.shader_defines().contains("HAS_ENV_MAP"));
+
+        scene.environment.set_env_map(Some(texture));
+        scene.prepare_render();
+        assert!(scene.shader_defines().contains("HAS_ENV_MAP"));
+
+        scene
+            .environment
+            .set_env_map(None::<myth_resources::TextureHandle>);
+        scene.prepare_render();
+        assert!(!scene.shader_defines().contains("HAS_ENV_MAP"));
+    }
 
     #[test]
     fn feature_content_queries_are_available_for_empty_scenes() {

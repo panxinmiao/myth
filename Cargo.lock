@@ -2128,6 +2128,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "myth_editor"
+version = "0.3.0"
+dependencies = [
+ "egui",
+ "glam",
+ "image",
+ "log",
+ "myth-engine",
+ "myth_egui",
+ "myth_scene_io",
+ "pollster",
+ "rfd",
+ "tokio",
+ "uuid",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "myth_egui"
 version = "0.3.0"
 dependencies = [

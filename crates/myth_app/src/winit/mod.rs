@@ -1026,7 +1026,7 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested if !consumed => event_loop.exit(),
 
             WindowEvent::RedrawRequested => {
                 if self.lifecycle_state != AppLifecycleState::Active {
@@ -1060,6 +1060,13 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
             }
 
             _ => {}
+        }
+        if self
+            .user_state
+            .as_ref()
+            .is_some_and(AppHandler::should_exit)
+        {
+            event_loop.exit();
         }
     }
 
