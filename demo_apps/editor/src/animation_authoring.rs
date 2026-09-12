@@ -3,8 +3,71 @@
 
 use myth_scene_io::{
     AnimationActionDocument, AnimationClipDocument, AnimationInterpolation, AnimationProperty,
-    AnimationTrackDocument, AnimationValues, Result, SceneDocument, SceneIoError,
+    AnimationTrackDocument, AnimationValues, NodeId, Result, SceneDocument, SceneIoError,
+    TransformDocument,
 };
+
+/// Local transform channels recorded together in one document transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrsChannels {
+    pub translation: bool,
+    pub rotation: bool,
+    pub scale: bool,
+}
+
+impl TrsChannels {
+    pub const ALL: Self = Self {
+        translation: true,
+        rotation: true,
+        scale: true,
+    };
+    pub const TR: Self = Self {
+        translation: true,
+        rotation: true,
+        scale: false,
+    };
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.translation && !self.rotation && !self.scale
+    }
+
+    fn properties(self) -> impl Iterator<Item = AnimationProperty> {
+        [
+            (self.translation, AnimationProperty::Translation),
+            (self.rotation, AnimationProperty::Rotation),
+            (self.scale, AnimationProperty::Scale),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, property)| enabled.then_some(property))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipReference {
+    pub player: NodeId,
+    pub action: String,
+}
+
+/// Action references in stable player/name order. An absent clip has no uses.
+#[must_use]
+pub fn clip_references(document: &SceneDocument, clip: &str) -> Vec<ClipReference> {
+    document
+        .animation
+        .players
+        .iter()
+        .flat_map(|(player, value)| {
+            value
+                .actions
+                .iter()
+                .filter(move |(_, value)| value.clip == clip)
+                .map(move |(action, _)| ClipReference {
+                    player: player.clone(),
+                    action: action.clone(),
+                })
+        })
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum KeyValue {
@@ -129,6 +192,139 @@ pub fn make_clip_unique(
     Ok(candidate)
 }
 
+/// Rename the display name without changing the clip identity or its bindings.
+pub fn rename_clip(document: &SceneDocument, clip: &str, new_name: &str) -> Result<SceneDocument> {
+    if new_name.trim().is_empty() {
+        return Err(invalid("a clip needs a display name"));
+    }
+    edit_clip(document, clip, |value| {
+        value.name = new_name.into();
+        Ok(())
+    })
+}
+
+/// Change one action's name, preserving its private/shared clip and startup.
+pub fn rename_action(
+    document: &SceneDocument,
+    player: &str,
+    action: &str,
+    new_name: &str,
+) -> Result<SceneDocument> {
+    document.validate()?;
+    action_clip(document, player, action)?;
+    if new_name.trim().is_empty() {
+        return Err(invalid("an action needs a name"));
+    }
+    if action != new_name
+        && document.animation.players[player]
+            .actions
+            .contains_key(new_name)
+    {
+        return Err(invalid(format!("action '{new_name}' already exists")));
+    }
+    let mut candidate = document.clone();
+    let actions = &mut candidate
+        .animation
+        .players
+        .get_mut(player)
+        .expect("player was resolved")
+        .actions;
+    let value = actions.remove(action).expect("action was resolved");
+    actions.insert(new_name.into(), value);
+    validate_result(&candidate)?;
+    Ok(candidate)
+}
+
+fn unused_action_name(
+    actions: &std::collections::BTreeMap<String, AnimationActionDocument>,
+    preferred: &str,
+) -> String {
+    if !actions.contains_key(preferred) {
+        return preferred.into();
+    }
+    (2..=actions.len() + 2)
+        .map(|index| format!("{preferred} {index}"))
+        .find(|name| !actions.contains_key(name))
+        .expect("bounded names outnumber occupied names")
+}
+
+/// Duplicate an action with its own complete clip. The copy starts disabled so
+/// creating it cannot immediately blend a second motion into the original.
+pub fn duplicate_action(
+    document: &SceneDocument,
+    player: &str,
+    action: &str,
+) -> Result<SceneDocument> {
+    document.validate()?;
+    let source_id = action_clip(document, player, action)?;
+    let source = &document.animation.clips[source_id];
+    let id = format!("editor-clip-{}", uuid::Uuid::new_v4());
+    let name = if source.name.is_empty() {
+        "Animation (copy)".into()
+    } else {
+        format!("{} (copy)", source.name)
+    };
+    let mut candidate = duplicate_clip(document, source_id, &id, &name)?;
+    let actions = &mut candidate
+        .animation
+        .players
+        .get_mut(player)
+        .expect("player was resolved")
+        .actions;
+    let mut copied = actions[action].clone();
+    copied.clip = id;
+    copied.enabled = false;
+    let name = unused_action_name(actions, &format!("{action} (copy)"));
+    actions.insert(name, copied);
+    validate_result(&candidate)?;
+    Ok(candidate)
+}
+
+/// Remove one action. Optionally remove its clip only when this was its final
+/// reference. Keep empty players and rest defaults: their settings/defaults may
+/// be reused, and this operation does not garbage-collect other scene data.
+pub fn remove_action(
+    document: &SceneDocument,
+    player: &str,
+    action: &str,
+    remove_unused_clip: bool,
+) -> Result<SceneDocument> {
+    document.validate()?;
+    let clip = action_clip(document, player, action)?.to_owned();
+    let mut candidate = document.clone();
+    candidate
+        .animation
+        .players
+        .get_mut(player)
+        .expect("player was resolved")
+        .actions
+        .remove(action);
+    if remove_unused_clip && clip_references(&candidate, &clip).is_empty() {
+        candidate.animation.clips.remove(&clip);
+    }
+    validate_result(&candidate)?;
+    Ok(candidate)
+}
+
+/// Delete an unused clip. Referencing actions must first be removed or rebound.
+pub fn delete_clip(document: &SceneDocument, clip: &str) -> Result<SceneDocument> {
+    document.validate()?;
+    if !document.animation.clips.contains_key(clip) {
+        return Err(invalid(format!("clip '{clip}' does not exist")));
+    }
+    let uses = clip_references(document, clip);
+    if !uses.is_empty() {
+        return Err(invalid(format!(
+            "clip '{clip}' is still referenced by {} action(s); remove or rebind them first",
+            uses.len()
+        )));
+    }
+    let mut candidate = document.clone();
+    candidate.animation.clips.remove(clip);
+    validate_result(&candidate)?;
+    Ok(candidate)
+}
+
 pub fn set_clip_duration(
     document: &SceneDocument,
     clip: &str,
@@ -182,6 +378,22 @@ fn validate_time(time: f32) -> Result<()> {
     Ok(())
 }
 
+fn normalize_rotation(value: [f32; 4]) -> Result<[f32; 4]> {
+    if !value.iter().all(|v| v.is_finite()) {
+        return Err(invalid("quaternion key contains a nonfinite value"));
+    }
+    // Accumulate in f64 so finite large/subnormal input can be normalized.
+    let length = value
+        .iter()
+        .map(|v| f64::from(*v).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if length == 0.0 {
+        return Err(invalid("a rotation key cannot be a zero quaternion"));
+    }
+    Ok(value.map(|v| (f64::from(v) / length) as f32))
+}
+
 fn prepare_value(track: &AnimationTrackDocument, value: KeyValue) -> Result<KeyValue> {
     match (track.property, value) {
         (AnimationProperty::Translation | AnimationProperty::Scale, KeyValue::Vector3(value)) => {
@@ -191,22 +403,7 @@ fn prepare_value(track: &AnimationTrackDocument, value: KeyValue) -> Result<KeyV
             Ok(KeyValue::Vector3(value))
         }
         (AnimationProperty::Rotation, KeyValue::Quaternion(value)) => {
-            if !value.iter().all(|v| v.is_finite()) {
-                return Err(invalid("quaternion key contains a nonfinite value"));
-            }
-            // Accumulate in f64 so very large or subnormal finite inputs do not
-            // overflow or underflow the f32 normalization intermediate.
-            let length = value
-                .iter()
-                .map(|v| f64::from(*v).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            if length == 0.0 {
-                return Err(invalid("a rotation key cannot be a zero quaternion"));
-            }
-            Ok(KeyValue::Quaternion(
-                value.map(|v| (f64::from(v) / length) as f32),
-            ))
+            Ok(KeyValue::Quaternion(normalize_rotation(value)?))
         }
         (AnimationProperty::Weights, KeyValue::Weights(value)) => {
             let AnimationValues::MorphWeights(existing) = &track.values else {
@@ -452,6 +649,97 @@ pub fn record_node_pose_at_time(
     )
 }
 
+/// Record explicitly supplied local TRS into one action's private clip.
+///
+/// Matching channels are replaced/inserted at exactly `time`; unrelated keys,
+/// targets, events and channels retain their data. Missing tracks start with the
+/// node's authored pose at zero before the requested key is inserted. Existing
+/// default/rest transforms are never replaced by the recorded pose. A first
+/// animated target receives only a missing rest default from its authored TRS.
+pub fn record_transform(
+    document: &SceneDocument,
+    player: &str,
+    action: &str,
+    target: &str,
+    time: f32,
+    pose: &TransformDocument,
+    channels: TrsChannels,
+) -> Result<SceneDocument> {
+    document.validate()?;
+    validate_time(time)?;
+    if channels.is_empty() {
+        return Err(invalid("choose at least one transform channel to record"));
+    }
+    let mut pose = pose.clone();
+    pose.rotation = normalize_rotation(pose.rotation)?;
+    pose.validate()?;
+    if !document.nodes.iter().any(|node| node.id == target) {
+        return Err(invalid(format!("node '{target}' does not exist")));
+    }
+    let clip_id = exclusive_clip(document, player, action)?;
+    let source_clip = &document.animation.clips[&clip_id];
+    let source_action = &document.animation.players[player].actions[action];
+    let mut edits = Vec::new();
+    for property in channels.properties() {
+        let mut matching = source_clip
+            .tracks
+            .iter()
+            .zip(&source_action.targets)
+            .enumerate()
+            .filter(|(_, (track, id))| id.as_str() == target && track.property == property);
+        let existing = matching.next().map(|(index, _)| index);
+        if matching.next().is_some() {
+            return Err(invalid(format!(
+                "multiple {property:?} tracks target '{target}'; resolve their bindings before recording"
+            )));
+        }
+        if existing.is_some_and(|index| {
+            source_clip.tracks[index].interpolation == AnimationInterpolation::CubicSpline
+        }) {
+            return Err(readonly_cubic());
+        }
+        let value = match property {
+            AnimationProperty::Translation => KeyValue::Vector3(pose.translation),
+            AnimationProperty::Rotation => KeyValue::Quaternion(pose.rotation),
+            AnimationProperty::Scale => KeyValue::Vector3(pose.scale),
+            AnimationProperty::Weights => unreachable!("TRS channel list"),
+        };
+        edits.push((property, existing, value));
+    }
+
+    // Clone once for the complete pose rather than once for every channel.
+    let mut candidate = document.clone();
+    let animation = &mut candidate.animation;
+    let clip = animation
+        .clips
+        .get_mut(&clip_id)
+        .expect("clip was resolved");
+    let action = animation
+        .players
+        .get_mut(player)
+        .expect("player was resolved")
+        .actions
+        .get_mut(action)
+        .expect("action was resolved");
+    for (property, existing, value) in edits {
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            clip.tracks.push(pose_track(document, target, property)?);
+            action.targets.push(target.into());
+            clip.tracks.len() - 1
+        };
+        let track = &mut clip.tracks[index];
+        let mut values = keys(track)?;
+        insert_key(&mut values, time, prepare_value(track, value)?);
+        write_keys(track, values)?;
+    }
+    clip.duration = clip.duration.max(time);
+    retain_rest_pose(&mut candidate, target, AnimationProperty::Translation);
+    validate_result(&candidate)?;
+    Ok(candidate)
+}
+
 fn action_clip<'a>(document: &'a SceneDocument, player: &str, action: &str) -> Result<&'a str> {
     document
         .animation
@@ -642,6 +930,53 @@ pub fn create_clip_for_node(
         AnimationActionDocument::new(id, vec![node.into()]),
     );
     retain_rest_pose(&mut candidate, node, property);
+    validate_result(&candidate)?;
+    Ok(candidate)
+}
+
+/// Create one clip/action with all selected local channels and an initial pose
+/// at time zero. Callers normally choose TR for a camera and ALL for other nodes.
+pub fn create_transform_clip(
+    document: &SceneDocument,
+    node: &str,
+    channels: TrsChannels,
+) -> Result<SceneDocument> {
+    document.validate()?;
+    if channels.is_empty() {
+        return Err(invalid("choose at least one transform channel"));
+    }
+    let target = document
+        .nodes
+        .iter()
+        .find(|target| target.id == node)
+        .ok_or_else(|| invalid(format!("node '{node}' does not exist")))?;
+    let tracks = channels
+        .properties()
+        .map(|property| pose_track(document, node, property))
+        .collect::<Result<Vec<_>>>()?;
+    let targets = vec![node.into(); tracks.len()];
+    let name = if target.camera.is_some() {
+        "Camera motion"
+    } else {
+        "Transform"
+    };
+    let id = format!("editor-clip-{}", uuid::Uuid::new_v4());
+    let mut candidate = document.clone();
+    candidate.animation.clips.insert(
+        id.clone(),
+        AnimationClipDocument {
+            name: name.into(),
+            duration: 1.0,
+            tracks,
+            events: Vec::new(),
+        },
+    );
+    let player = candidate.animation.players.entry(node.into()).or_default();
+    let action_name = unused_action_name(&player.actions, name);
+    player
+        .actions
+        .insert(action_name, AnimationActionDocument::new(id, targets));
+    retain_rest_pose(&mut candidate, node, AnimationProperty::Translation);
     validate_result(&candidate)?;
     Ok(candidate)
 }
