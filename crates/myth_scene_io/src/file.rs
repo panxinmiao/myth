@@ -88,14 +88,17 @@ impl LoadedScene {
     /// Save As adjusts references while retaining the source metadata used by
     /// this live scene, so repeated saves do not accumulate path drift.
     pub fn save_to_file(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let mut document = self.snapshot()?;
-        document.rebase_assets(&self.asset_base, parent_directory(path))?;
-        document.save_to_file(path)
+        crate::save_scene_to_file(
+            &self.scene,
+            &self.assets,
+            &mut self.bindings,
+            &self.asset_base,
+            path,
+        )
     }
 }
 
-fn parent_directory(path: &Path) -> &Path {
+pub(crate) fn parent_directory(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
@@ -123,7 +126,7 @@ pub(crate) fn absolute_directory(path: &Path) -> Result<PathBuf> {
     Ok(absolute)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = parent_directory(path);
     let temp = parent.join(format!(".myth-scene-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = OpenOptions::new()

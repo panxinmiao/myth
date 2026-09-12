@@ -400,6 +400,66 @@ impl Geometry {
         &self.morph_target_names
     }
 
+    /// Assigns author-facing names to morph targets, in target order.
+    pub fn set_morph_target_names(&mut self, names: Vec<String>) {
+        self.morph_target_names = names;
+        self.data_version = self.data_version.wrapping_add(1);
+    }
+
+    /// Restores compact, target-major CPU morph data without rebuilding it from
+    /// vertex attributes. Each present stream contains three floats per vertex.
+    /// Validation completes before any existing data is replaced.
+    pub fn set_morph_storage_data(
+        &mut self,
+        target_count: u32,
+        vertex_count: u32,
+        positions: Option<Vec<f32>>,
+        normals: Option<Vec<f32>>,
+        tangents: Option<Vec<f32>>,
+    ) -> Result<(), &'static str> {
+        let expected = (target_count as usize)
+            .checked_mul(vertex_count as usize)
+            .and_then(|count| count.checked_mul(3))
+            .ok_or("morph storage size overflow")?;
+        if (target_count == 0) != (vertex_count == 0)
+            || (expected > 0 && positions.is_none())
+            || (expected == 0
+                && [positions.as_ref(), normals.as_ref(), tangents.as_ref()]
+                    .iter()
+                    .any(Option::is_some))
+        {
+            return Err("inconsistent morph storage counts or streams");
+        }
+        for data in [positions.as_ref(), normals.as_ref(), tangents.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if data.len() != expected || data.iter().any(|value| !value.is_finite()) {
+                return Err("invalid morph storage length or non-finite value");
+            }
+        }
+        let buffer = |data: &Option<Vec<f32>>, label| {
+            data.as_ref().map(|values| {
+                BufferRef::from_data(
+                    values,
+                    BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                    Some(label),
+                )
+            })
+        };
+        self.morph_position_buffer = buffer(&positions, "MorphPositionStorage");
+        self.morph_normal_buffer = buffer(&normals, "MorphNormalStorage");
+        self.morph_tangent_buffer = buffer(&tangents, "MorphTangentStorage");
+        self.morph_position_data = positions;
+        self.morph_normal_data = normals;
+        self.morph_tangent_data = tangents;
+        self.morph_target_count = target_count;
+        self.morph_vertex_count = vertex_count;
+        self.data_version = self.data_version.wrapping_add(1);
+        self.recompute_shader_defines();
+        Ok(())
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {

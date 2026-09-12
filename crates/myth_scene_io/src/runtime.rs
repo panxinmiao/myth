@@ -14,7 +14,7 @@ use crate::{
 
 /// Provenance needed to capture a running scene. Callers with existing runtime
 /// scenes can register source-described assets here; unknown handles are errors.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SceneBindings {
     /// Runtime scene scope. Set on first successful capture; never serialized.
     pub scene_id: Option<u32>,
@@ -185,6 +185,14 @@ pub fn capture_scene(
     assets: &AssetServer,
     bindings: &mut SceneBindings,
 ) -> Result<SceneDocument> {
+    if !bindings.assets.pending_geometries.is_empty()
+        || !bindings.assets.pending_textures.is_empty()
+    {
+        return Err(SceneIoError::Unsupported(
+            "new CPU resources must be written with save_to_file before a JSON-only snapshot"
+                .into(),
+        ));
+    }
     if bindings.scene_id.is_some_and(|id| id != scene.id()) {
         return Err(SceneIoError::Invalid(
             "bindings belong to another runtime scene".into(),

@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 2;
+pub const SCENE_VERSION: u32 = 3;
 
 /// Local authored TRS. Quaternions use XYZW order, angles elsewhere use radians
 /// unless a field explicitly names degrees. Matrices and dirty state are rebuilt.
@@ -186,6 +186,28 @@ impl SceneDocument {
         // potentially dropping an asset or authored property before validation.
         serde_json::from_str::<UniqueObjectKeys>(json)?;
         let mut value: serde_json::Value = serde_json::from_str(json)?;
+        let original_version = value.get("version").and_then(serde_json::Value::as_u64);
+        if matches!(original_version, Some(1 | 2))
+            && value
+                .get("assets")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|assets| {
+                    assets.values().any(|asset| {
+                        matches!(
+                            asset.get("kind").and_then(serde_json::Value::as_str),
+                            Some("geometry" | "texture")
+                        ) && asset
+                            .get("data")
+                            .and_then(|data| data.get("type"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("native")
+                    })
+                })
+        {
+            return Err(SceneIoError::Invalid(
+                "native resource files require scene version 3".into(),
+            ));
+        }
         // Version 1 had no dynamic components. Its authored values can be
         // upgraded without loading assets or changing any logical identity.
         if value.get("version").and_then(serde_json::Value::as_u64) == Some(1) {
@@ -230,6 +252,9 @@ impl SceneDocument {
                     }
                 }
             }
+            value["version"] = serde_json::json!(SCENE_VERSION);
+        }
+        if original_version == Some(2) {
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
         let document: Self = serde_json::from_value(value)?;

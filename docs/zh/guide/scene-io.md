@@ -1,0 +1,228 @@
+# 场景保存、加载与资源管理
+
+`myth_scene_io` 用于保存可编辑场景，并在下一次运行时重建它。启用总入口 crate 的 `scene-io` 功能后，通过 `myth::scene_io` 使用。读取 glTF/GLB、Gaussian 或 HTTP 资源时，还需启用对应的 `gltf`、`3dgs` 或 `http` 功能。
+
+场景文件使用 `.myth-scene.json`。它记录场景内容和资源关系；能否只移动这个文件就重开场景，取决于资源是否仍然可访问。
+
+## 保存场景时，原始文件会被修改吗？
+
+不会。保存场景不会覆盖导入的 GLB、图片、HDR、PLY 或 MGS 文件。场景中的节点位置、材质参数等编辑结果与原始文件分开保存。
+
+例如，导入 `assets/chair.glb`，移动椅子并修改材质粗糙度后保存：
+
+1. 原始 `chair.glb` 保持原样。
+2. 场景 JSON 保存模型的资源引用、节点的新位置和材质覆盖值。
+3. 重开场景时，加载器读取所引用的资源，再恢复保存的层级和作者参数。
+
+| 外部内容 | 场景保存的内容 |
+| --- | --- |
+| glTF/GLB 几何体 | 源文件 URI 和子资源定位信息 |
+| GLB 内嵌纹理 | GLB 的 URI 和纹理子资源定位信息，不要求先提取图片 |
+| 外部图片、HDR | URI 和受支持的加载配置 |
+| 环境照明 | 贴图引用、强度、旋转、环境光及环境处理配置 |
+| 导入后的节点与材质编辑 | 层级、局部变换、可见性、材质参数、纹理槽和 UV 变换等覆盖值 |
+| 导入后的动画 | 转为原生场景数据的动画曲线、节点绑定和启动配置 |
+| Gaussian | PLY/MGS URI 和实例的显现、裁剪、LOD、表面及阴影配置 |
+
+环境贴图的预过滤结果、GPU 分配和时域历史属于派生数据，会在运行时重新生成。支持加载 HDR/环境贴图，不代表支持所有软件自定义的 `.env` 文件格式。
+
+::: warning 外部引用不会冻结源文件
+删除或移动源文件会使重载失败；在其他软件中修改源文件，也可能改变下次加载的内容。glTF 子资源定位与源文件及导入器有关，目前没有自动重新导入合并或跨源文件修改的稳定子资源迁移。
+:::
+
+## 从空场景开始
+
+场景本身不需要对应的原始场景文件。节点、相机、灯光、内置材质参数、动画曲线等可以直接写入 JSON。Box、Sphere、Plane、棋盘纹理和程序天空等受支持的程序化内容，可以保存生成参数，加载时重新创建。
+
+下面的例子从空文档创建一个立方体，修改位置，然后保存并使用全新资源存储重载。它不依赖任何模型或图片文件。
+
+```rust
+use myth::scene_io::*;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut document = SceneDocument::new();
+    document.assets.insert(
+        "box-geometry".into(),
+        AssetDocument::Geometry(GeometryDocument::Box { size: [1.0; 3] }),
+    );
+    document.assets.insert(
+        "box-material".into(),
+        AssetDocument::Material(MaterialDocument::physical(
+            [0.3, 0.6, 0.9, 1.0], 0.4, 0.1,
+        )),
+    );
+
+    let mut object = NodeDocument::new("box");
+    object.mesh = Some(MeshDocument::new("box-geometry", "box-material"));
+    document.nodes.push(object);
+    document.roots.push("box".into());
+
+    let mut loaded = document.instantiate(".").await?;
+    let object = loaded.node("box").unwrap();
+    loaded.scene.edit_node(object).set_position(1.0, 0.0, 0.0);
+    loaded.save_to_file("scene.myth-scene.json")?;
+    drop(loaded);
+
+    let reopened = SceneDocument::load_from_file("scene.myth-scene.json").await?;
+    assert!(reopened.node("box").is_some());
+    Ok(())
+}
+```
+
+示例需要 Tokio 的 `macros` 和 `rt-multi-thread` 功能。原生异步资源加载需要 Tokio 运行时；场景 IO 本身不需要窗口或 GPU。例子没有添加相机和灯光；需要渲染时，请按[场景与节点系统](/zh/guide/scene-graph)设置它们。
+
+## 自创网格与像素数据
+
+生成参数适合能够准确重建的资源。任意自创网格、手工修改的顶点或程序生成的像素，使用原生资源文件保存实际 CPU 数据：
+
+| 存储方式 | 适用内容 | 重载方式 |
+| --- | --- | --- |
+| 外部引用 | 未修改的 GLB、图片、HDR、PLY/MGS 等 | 读取原始文件 |
+| 生成配方 | 受支持的 Box/Sphere/Plane、棋盘纹理等 | 按 JSON 中的参数重新创建 |
+| `.myth-geometry` | 自创或修改后的 CPU 几何数据 | 读取原生几何文件 |
+| `.myth-image` | 自创或修改后的 CPU 图片数据 | 读取原生图片文件，并结合 JSON 中的纹理配置 |
+
+几何文件保存顶点属性、索引、布局、拓扑、绘制范围和 Morph 数据。蒙皮所需的顶点属性随几何保存；骨骼关系、逆绑定矩阵、动画曲线和默认 Morph 权重仍属于场景文档。
+
+多个节点引用同一几何资源，以及单个几何资源内部的缓冲共享，都可以恢复。不同几何资源之间共用底层缓冲的关系，目前不做全局恢复。
+
+图片文件与纹理配置分离：多个 Texture 可以共享同一份 Image，同时使用各自的色彩空间、采样器、视图和 mipmap 生成配置。保存保持这些共享关系，不需要为每种采样方式复制一份像素。
+
+原生图片支持当前引擎的 RGBA8、RGBA16 浮点 HDR 和 R8 格式，以及紧密排列的 1D、2D、数组和 3D 基础层像素。动态 Image 保存当前像素并保留动态模式，重载不会恢复视频解码器、摄像头或继续生成内容的应用逻辑。纹理的数组/cube 视图配置可以保存，但必须与底层图片尺寸匹配。
+
+`mip_level_count` 保存分配意图，派生 mipmap 在渲染时重新生成。目前不保存手工提供的完整 mip 链或带行填充的像素布局。没有 CPU 数据的 GPU 资源需要应用先读回；保存器不会自动执行 GPU readback。每个原生几何或图片文件的上限为 512 MiB，包含文件头和元数据。
+
+### 登记并保存自创资源
+
+对于应用已经构建好的 `Geometry` 和二维 `Image`，可以这样创建、登记并保存一个带纹理的网格：
+
+```rust
+use myth::{
+    math::Vec4,
+    resources::{Geometry, Image, Material, Mesh, Texture, UnlitMaterial},
+    scene_io::{LoadedScene, Result, SceneDocument},
+};
+
+async fn save_created_scene(geometry: Geometry, image: Image) -> Result<LoadedScene> {
+    let mut loaded = SceneDocument::new().instantiate(".").await?;
+    let geometry = loaded.assets.geometries.add(geometry);
+    let image = loaded.assets.images.add(image);
+    let texture = loaded.assets.textures.add(Texture::new_2d(Some("paint"), image));
+
+    loaded.register_geometry("created-mesh", geometry)?;
+    loaded.register_texture("paint-texture", texture)?;
+
+    let mut unlit = UnlitMaterial::new(Vec4::ONE);
+    unlit.set_map(Some(texture));
+    let material = loaded.assets.materials.add(Material::from(unlit));
+    loaded.register_material("paint-material", material)?;
+    loaded.scene.add_mesh(Mesh::new(geometry, material));
+
+    loaded.save_to_file("created.myth-scene.json")?;
+    drop(loaded);
+    SceneDocument::load_from_file("created.myth-scene.json").await
+}
+```
+
+先登记纹理，再登记引用它的材质。`register_texture` 自动包含 Image 依赖，不需要另行登记像素资源。登记不会立即写文件，同一运行时资源句柄只需登记一次；多个节点共享它时复用该资源 ID。
+
+新登记或修改后的原始数据需要通过 `save_to_file` 落盘。`snapshot()` 不写文件，遇到这种待保存数据会报错；成功保存后，绑定信息更新，后续 `snapshot()` 可以返回包含原生文件引用的文档。
+
+如果应用直接管理现有的 `Scene` 和 `AssetServer`，使用 `SceneBindings::register_geometry(id, handle, &assets)` 等对应入口，再调用 `save_scene_to_file(&scene, &assets, &mut bindings, asset_base, path)`。自定义材质仍需配置 codec；登记材质不会绕过其类型和引用校验。
+
+### 编辑导入资源
+
+对于已经登记来源的几何或纹理，按资源存储提供的修改接口更新 CPU 数据后，`LoadedScene::save_to_file` 会保存新的原生副本，并更新该场景中的引用。原始 GLB、图片或 HDR 保持不变。
+
+未修改的外部资源继续引用源文件，因此编辑一个模型的部分资源，并不保证场景已经完全摆脱原始 GLB。动态图片保存的是当前帧；应在应用认为合适的编辑时点调用保存。
+
+## 保留绑定信息
+
+`LoadedScene` 包含 `scene`、`assets` 和 `bindings`，应一起保留。绑定信息连接文档中的逻辑 ID 与当前资源存储中的运行时句柄，并记录后续保存所需的资源描述。
+
+直接在运行时调用 `load_gltf`、创建资源句柄或 `scene.add_mesh`，并不会自动构建完整的场景持久化描述。对于外部模型，优先使用场景文档的导入入口：
+
+```rust
+document.import_gltf("assets/model.glb", std::path::Path::new("."), "model").await?;
+```
+
+调用 `snapshot()` 时，已知节点保留 ID，新建普通节点分配新的 ID。节点的名称可以修改；动画等场景内引用使用逻辑 ID。文档和运行时不会持续自动同步，快照用于捕获当前受支持的编辑结果。
+
+## 自定义材质与 SceneLogic
+
+内置 Unlit、Phong 和 Physical 材质的参数直接保存。SSS profile 使用独立的逻辑资源 ID，可以由多个材质共享；SSR 材质标记按值保存。
+
+自定义 Rust 材质和 SceneLogic 需要应用提供 codec。场景记录类型、版本、参数、可选状态和逻辑引用；加载它的应用仍需要注册对应实现。文件不会包含可自动执行的 Rust 代码或任意闭包。
+
+```rust,ignore
+let registries = SceneRegistries { materials, behaviors };
+let mut loaded = document.instantiate_with_registries(".", &registries).await?;
+loaded.save_to_file("scene.myth-scene.json")?;
+let reopened = SceneDocument::load_from_file_with_registries(
+    "scene.myth-scene.json", &registries,
+).await?;
+```
+
+`materials` 和 `behaviors` 是应用事先配置的注册表。自定义材质恢复时还会校验着色器源码/模板、defines、uniform 数据和绑定契约。引擎自带的 `DayNightCycleCodec` 也需要显式注册；默认注册表为空。完整规则参见[场景持久化架构](/zh/architecture/scene-persistence#应用注册表)。
+
+## 保存、另存为与打包
+
+| 操作 | 用途 |
+| --- | --- |
+| `SceneDocument::from_json` / `to_json` | 解析或生成文档并校验，不加载外部资源 |
+| `SceneDocument::read_from_file` | 同步读取并校验文档，不实例化场景 |
+| `SceneDocument::load_from_file` | 异步读取文档、解析资源并建立新的 `LoadedScene` |
+| `SceneDocument::save_to_file` | 按文档中的 URI 原样写入 JSON |
+| `LoadedScene::save_to_file` | 捕获运行时编辑，写入自有原生资源，再保存 JSON 并调整资源路径 |
+| 资源打包 | 收集所有依赖以便分发；目前没有通用打包入口 |
+
+`LoadedScene::save_to_file` 的另存为会重新计算资源引用路径。同磁盘尽可能使用相对路径，跨磁盘使用绝对路径，HTTP URL 保持原样。`SceneDocument::save_to_file` 不会自动推断旧目录；手工移动文档时，可以先调用 `rebase_assets(old_base, new_base)`。
+
+**另存为不等于打包。** 如果资源仍引用原始项目目录，删除该目录后，新位置的 JSON 也无法重新加载这些资源。分享项目时，应保留全部依赖和正确的相对目录关系。
+
+原生资源写入 `<完整场景文件名>.assets/`。例如：
+
+```text
+project/
+  scene.myth-scene.json
+  scene.myth-scene.json.assets/
+    <内容哈希>.myth-geometry
+    <内容哈希>.myth-image
+  sources/
+    chair.glb
+    studio.hdr
+```
+
+另存为会将已经使用的原生几何和图片也写入新场景对应的资源目录；未修改的外部源文件仍保持引用。若场景只使用内联数据、生成配方和这些原生资源，保持相对结构移动 JSON 与其资源目录即可；混合使用外部资源时，还必须带上那些依赖。
+
+资源文件使用 SHA-256 内容哈希命名，相同编码内容复用文件。文件去重与资源身份分开：两份独立可编辑资源即使字节相同，也不会仅因为共用文件就变成同一个运行时资源。
+
+保存先完成编码和校验，再写入资源文件，最后原子替换场景 JSON。失败时旧场景文件和绑定信息保留；已经写入但没有被引用的新资源可能留下。再次保存不会自动清理历史资源，也没有自动垃圾回收；不要仅凭当前场景没有引用就删除可能仍被其他场景使用的文件。
+
+文件保存和加载接口仅用于原生文件系统；文档解析和实例化可用于其他支持的平台。原生 JSON 读写限制为 64 MiB，目标目录需要预先存在，旁边的资源目录由保存器按需创建。当前写出场景格式 v3，读取时可以升级 v1/v2 文档；`.myth-geometry` 和 `.myth-image` 各自使用独立的资源格式版本。
+
+## 场景文件与运行时检查点
+
+普通保存保留可编辑的默认姿态、默认 Morph 权重、动画曲线和启动策略。它不是暂停在任意一帧的完整运行时快照。
+
+播放中的动画节点保存 rest pose，运行时可编辑的速度、权重和循环模式会被捕获。修改下一次加载时的初始时间、启用或暂停状态，应编辑 `LoadedScene.bindings.animation` 中的启动配置。一次性动画播完后的自动暂停不会改变下次打开场景的预期启动行为。
+
+GPU 历史、事件队列、流式页面驻留、渲染器设备配置、GUI 布局、选中状态和撤销历史不在普通场景文件中。通过行为 codec 显式保存的应用状态另行恢复。
+
+## 常见加载和保存失败
+
+| 情况 | 处理方式 |
+| --- | --- |
+| 外部文件找不到 | 检查 URI、场景文件目录，以及另存为后依赖文件是否仍在原处 |
+| 新资源句柄没有登记 | 为资源提供可持久化描述或使用受支持的登记入口，并保留 `SceneBindings` |
+| `snapshot()` 提示新资源或数据已改变 | 先通过 `LoadedScene::save_to_file` 写入原生资源，再获取纯文档快照 |
+| 自定义材质或行为无法恢复 | 在加载前注册相应 codec，并检查类型、版本、参数和材质契约 |
+| 内容尚未加载完成 | 等待必要的 CPU 资源就绪后再保存 |
+| 图片或几何只有 GPU 数据 | 由应用先读回并构建受支持的 CPU 资源；渲染目标 attachment 不能直接持久化 |
+| 原生资源布局或大小不受支持 | 检查 CPU 数据长度、属性布局、图片基础层排列和每个文件的大小上限 |
+| 哈希命名的原生文件损坏或内容冲突 | 保存器会报错而非覆盖；恢复正确的资源文件后重试 |
+| 引用、层级或数值非法 | 修正缺失/类型错误的 ID、循环层级、非有限浮点或非单位四元数 |
+| 未知文档版本或字段 | 使用匹配的引擎版本；读取器只接受已支持的版本和结构 |
+
+保存不会静默丢弃不支持的内容。通用 glTF/GLB 导出、项目资源打包、任意 Gaussian 原始数据修改后的导出以及精确运行时检查点，仍是独立能力。需要了解完整组件范围、底层校验和扩展接口，请继续阅读[场景保存与加载架构](/zh/architecture/scene-persistence)。

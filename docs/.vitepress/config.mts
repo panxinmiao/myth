@@ -37,6 +37,7 @@ function sidebarEn() {
         { text: 'Feature Overview', link: '/guide/features' },
         { text: 'Scene & Node System', link: '/guide/scene-graph' },
         { text: 'Assets, glTF & Animation', link: '/guide/assets-animation' },
+        { text: 'Saving Scenes & Resources', link: '/guide/scene-io' },
         { text: 'Python Bindings', link: '/guide/python' },
       ]
     },
@@ -84,6 +85,7 @@ function sidebarZh() {
         { text: '核心特性总览', link: '/zh/guide/features' },
         { text: '场景与节点系统', link: '/zh/guide/scene-graph' },
         { text: '资产、glTF 与动画', link: '/zh/guide/assets-animation' },
+        { text: '场景保存与资源管理', link: '/zh/guide/scene-io' },
         { text: 'Python 绑定', link: '/zh/guide/python' },
       ]
     },

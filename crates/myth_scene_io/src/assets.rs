@@ -56,6 +56,15 @@ impl From<TextureColorSpace> for ColorSpace {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TextureDocument {
+    /// Native CPU image file, with an independent texture view and sampler.
+    Native {
+        uri: String,
+        /// Shared CPU image identity, separate from byte deduplication on disk.
+        image_id: String,
+        /// Shared texture-view identity, independent of the image identity.
+        texture_id: String,
+        settings: myth_assets::native_image::NativeTextureSettings,
+    },
     Image {
         uri: String,
         color_space: TextureColorSpace,
@@ -79,6 +88,11 @@ pub enum TextureDocument {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GeometryDocument {
+    /// Native geometry file containing authored vertex/index and Morph buffers.
+    Native {
+        uri: String,
+        geometry_id: String,
+    },
     Box {
         size: [f32; 3],
     },
@@ -360,7 +374,7 @@ impl MaterialDocument {
 }
 
 /// Realized handles plus private source metadata used for safe snapshotting.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ResolvedAssets {
     pub geometries: BTreeMap<AssetId, GeometryHandle>,
     pub materials: BTreeMap<AssetId, MaterialHandle>,
@@ -369,9 +383,14 @@ pub struct ResolvedAssets {
     pub sss_profiles: BTreeMap<AssetId, FeatureId>,
     /// Cached imports are also available to the scene's static glTF import helper.
     pub prefabs: BTreeMap<String, Arc<Prefab>>,
-    imported_textures: HashMap<TextureHandle, TextureDocument>,
-    geometry_stamps: BTreeMap<AssetId, (u32, u64)>,
-    texture_stamps: HashMap<TextureHandle, TextureStamp>,
+    pub(crate) imported_textures: HashMap<TextureHandle, TextureDocument>,
+    pub(crate) geometry_stamps: BTreeMap<AssetId, (u32, u64)>,
+    pub(crate) texture_stamps: HashMap<TextureHandle, TextureStamp>,
+    pub(crate) pending_geometries: std::collections::BTreeSet<AssetId>,
+    pub(crate) pending_textures: std::collections::BTreeSet<AssetId>,
+    pub(crate) image_ids: HashMap<myth_resources::ImageHandle, String>,
+    pub(crate) native_geometry_ids: HashMap<GeometryHandle, String>,
+    pub(crate) native_texture_ids: HashMap<TextureHandle, String>,
     #[cfg(feature = "3dgs")]
     gaussian_stamps: BTreeMap<AssetId, (u32, u64)>,
 }
@@ -546,6 +565,9 @@ fn validate_material_matrices<P: Default>(data: &MaterialData<P>, allowed: &[&st
 
 /// Validates types, ranges and references before any loading or allocations.
 pub fn validate_assets(assets: &BTreeMap<AssetId, AssetDocument>) -> Result<()> {
+    let mut image_sources = BTreeMap::new();
+    let mut geometry_sources = BTreeMap::new();
+    let mut texture_sources = BTreeMap::new();
     if assets
         .values()
         .filter(|asset| matches!(asset, AssetDocument::SssProfile(_)))
@@ -583,6 +605,47 @@ pub fn validate_assets(assets: &BTreeMap<AssetId, AssetDocument>) -> Result<()> 
             )));
         }
         match asset {
+            AssetDocument::Texture(TextureDocument::Native {
+                uri,
+                image_id,
+                texture_id,
+                settings,
+            }) => {
+                validate_uri(uri)?;
+                crate::document::validate_id(image_id)?;
+                crate::document::validate_id(texture_id)?;
+                if image_sources
+                    .insert(image_id, uri)
+                    .is_some_and(|previous| previous != uri)
+                {
+                    return Err(invalid(
+                        "one native image identity refers to different files",
+                    ));
+                }
+                if texture_sources
+                    .insert(texture_id, (image_id, settings))
+                    .is_some_and(|previous| previous != (image_id, settings))
+                {
+                    return Err(invalid(
+                        "one native texture identity has conflicting image/view settings",
+                    ));
+                }
+                settings
+                    .validate()
+                    .map_err(|error| invalid(error.to_string()))?;
+            }
+            AssetDocument::Geometry(GeometryDocument::Native { uri, geometry_id }) => {
+                validate_uri(uri)?;
+                crate::document::validate_id(geometry_id)?;
+                if geometry_sources
+                    .insert(geometry_id, uri)
+                    .is_some_and(|previous| previous != uri)
+                {
+                    return Err(invalid(
+                        "one native geometry identity refers to different files",
+                    ));
+                }
+            }
             AssetDocument::Texture(
                 TextureDocument::Image { uri, .. }
                 | TextureDocument::Hdr { uri }
@@ -917,8 +980,8 @@ fn prefab_mesh<'a>(
         })
 }
 
-type TextureStamp = ((u32, u64), (u32, u64));
-fn texture_stamp(server: &AssetServer, handle: TextureHandle) -> Result<TextureStamp> {
+pub(crate) type TextureStamp = ((u32, u64), (u32, u64));
+pub(crate) fn texture_stamp(server: &AssetServer, handle: TextureHandle) -> Result<TextureStamp> {
     let (texture, version, identity) = server
         .textures
         .get_entry_with_identity(handle)
@@ -1016,10 +1079,59 @@ pub async fn resolve_assets_with_codecs(
         resolved.prefabs.insert(uri, prefab);
     }
 
+    let mut native_images = HashMap::new();
+    let mut native_geometries = HashMap::new();
+    let mut native_textures = HashMap::new();
     // Textures first; material references can then resolve without recursion.
     for (id, asset) in assets {
         if let AssetDocument::Texture(texture) = asset {
             let handle = match texture {
+                TextureDocument::Native {
+                    uri,
+                    image_id,
+                    texture_id,
+                    settings,
+                } => {
+                    if let Some(handle) = native_textures.get(texture_id) {
+                        resolved.textures.insert(id.clone(), *handle);
+                        continue;
+                    }
+                    let source = resolve_asset_uri(base, uri)?;
+                    let image = if let Some(handle) = native_images.get(image_id) {
+                        *handle
+                    } else {
+                        let bytes = read_native_source(
+                            &source,
+                            myth_assets::native_image::MAX_NATIVE_IMAGE_BYTES,
+                        )
+                        .await?;
+                        let image =
+                            myth_assets::native_image::decode_image(&bytes).map_err(|error| {
+                                SceneIoError::Asset(format!("image '{id}': {error}"))
+                            })?;
+                        let handle = server.images.add(image);
+                        native_images.insert(image_id.clone(), handle);
+                        resolved.image_ids.insert(handle, image_id.clone());
+                        handle
+                    };
+                    let data = server
+                        .images
+                        .get(image)
+                        .ok_or_else(|| invalid("native image unavailable"))?;
+                    settings
+                        .validate_image(&data)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    let handle = server.textures.add(
+                        settings
+                            .create_texture(image)
+                            .map_err(|error| invalid(error.to_string()))?,
+                    );
+                    native_textures.insert(texture_id.clone(), handle);
+                    resolved
+                        .native_texture_ids
+                        .insert(handle, texture_id.clone());
+                    handle
+                }
                 TextureDocument::Image {
                     uri,
                     color_space,
@@ -1070,6 +1182,33 @@ pub async fn resolve_assets_with_codecs(
         match asset {
             AssetDocument::Geometry(geometry) => {
                 let handle = match geometry {
+                    GeometryDocument::Native { uri, geometry_id } => {
+                        if let Some(handle) = native_geometries.get(geometry_id) {
+                            resolved.geometries.insert(id.clone(), *handle);
+                            let stamp = server
+                                .geometries
+                                .get_version_and_identity(*handle)
+                                .ok_or_else(|| invalid("native geometry unavailable"))?;
+                            resolved.geometry_stamps.insert(id.clone(), stamp);
+                            continue;
+                        }
+                        let source = resolve_asset_uri(base, uri)?;
+                        let bytes = read_native_source(
+                            &source,
+                            myth_assets::native_geometry::MAX_NATIVE_GEOMETRY_BYTES,
+                        )
+                        .await?;
+                        let geometry = myth_assets::native_geometry::decode_geometry(&bytes)
+                            .map_err(|error| {
+                                SceneIoError::Asset(format!("geometry '{id}': {error}"))
+                            })?;
+                        let handle = server.geometries.add(geometry);
+                        native_geometries.insert(geometry_id.clone(), handle);
+                        resolved
+                            .native_geometry_ids
+                            .insert(handle, geometry_id.clone());
+                        handle
+                    }
                     GeometryDocument::Box { size } => server
                         .geometries
                         .add(Geometry::new_box(size[0], size[1], size[2])),
@@ -1166,6 +1305,19 @@ pub async fn resolve_assets_with_codecs(
     Ok(resolved)
 }
 
+async fn read_native_source(source: &String, limit: u64) -> Result<Vec<u8>> {
+    use myth_assets::{AssetReaderVariant, AssetSource};
+    let filename = source
+        .filename()
+        .ok_or_else(|| invalid("native resource URI has no filename"))?;
+    let reader =
+        AssetReaderVariant::new(source).map_err(|error| SceneIoError::Asset(error.to_string()))?;
+    reader
+        .read_bytes_limited(&filename, limit)
+        .await
+        .map_err(|error| SceneIoError::Asset(error.to_string()))
+}
+
 fn validate_runtime_material(material: &Material) -> Result<()> {
     if material_matrices(material)
         .values()
@@ -1184,7 +1336,7 @@ fn validate_runtime_material(material: &Material) -> Result<()> {
     Ok(())
 }
 
-fn source_texture_id(source: &TextureDocument) -> Result<AssetId> {
+pub(crate) fn source_texture_id(source: &TextureDocument) -> Result<AssetId> {
     let bytes = serde_json::to_vec(source).map_err(|error| invalid(error.to_string()))?;
     Ok(format!(
         "imported-texture-{}",
@@ -1222,7 +1374,7 @@ fn snapshot_slot(
     })
 }
 
-fn snapshot_material(
+pub(crate) fn snapshot_material(
     material: &Material,
     resolved: &ResolvedAssets,
     generated: &mut BTreeMap<AssetId, AssetDocument>,
@@ -1330,8 +1482,8 @@ fn snapshot_sss_profile(
     Ok(Some(id))
 }
 
-/// Refreshes authored material edits and retains source metadata. Unsupported raw
-/// geometry/image mutations fail instead of silently reverting on the next load.
+/// Refreshes authored material edits and retains source metadata. Raw CPU edits
+/// need a file save before this JSON-only operation can reference their content.
 /// On error the supplied document map remains unchanged.
 pub fn snapshot_assets(
     assets: &mut BTreeMap<AssetId, AssetDocument>,
@@ -1353,14 +1505,14 @@ pub fn snapshot_assets_with_codecs(
             != resolved.geometry_stamps.get(id).copied()
         {
             return Err(SceneIoError::Unsupported(format!(
-                "geometry '{id}' changed; register a new portable geometry source before saving"
+                "geometry '{id}' changed; use save_to_file to persist native CPU data before a JSON-only snapshot"
             )));
         }
     }
     for (handle, expected) in &resolved.texture_stamps {
         if texture_stamp(server, *handle)? != *expected {
             return Err(SceneIoError::Unsupported(
-                "texture/image data changed; register a new portable texture source before saving"
+                "texture/image data changed; use save_to_file to persist native CPU data before a JSON-only snapshot"
                     .into(),
             ));
         }
@@ -1452,11 +1604,14 @@ impl AssetDocument {
     pub fn visit_uris_mut(&mut self, visitor: &mut impl FnMut(&mut String)) {
         match self {
             Self::Texture(
-                TextureDocument::Image { uri, .. }
+                TextureDocument::Native { uri, .. }
+                | TextureDocument::Image { uri, .. }
                 | TextureDocument::Hdr { uri }
                 | TextureDocument::Gltf { uri, .. },
             )
-            | Self::Geometry(GeometryDocument::GltfPrimitive { uri, .. })
+            | Self::Geometry(
+                GeometryDocument::GltfPrimitive { uri, .. } | GeometryDocument::Native { uri, .. },
+            )
             | Self::Gaussian(
                 GaussianSourceDocument::Ply { uri } | GaussianSourceDocument::Mgs { uri },
             )

@@ -2,8 +2,8 @@
 //!
 //! Documents contain authored values and portable asset references, never
 //! runtime slot handles or GPU caches. Loading builds a fresh scene and asset
-//! server before returning it. See the crate README for the version 2 contract
-//! and version 1 file migration.
+//! server before returning it. Version 3 adds native CPU resource files; version
+//! 1 and 2 documents are upgraded while retaining their authored identities.
 
 pub mod animation;
 pub mod assets;
@@ -18,6 +18,7 @@ pub mod gaussian;
 #[cfg(feature = "gltf")]
 mod import;
 pub mod materials;
+mod owned;
 mod runtime;
 pub mod world_marker;
 
@@ -30,6 +31,8 @@ pub use document::*;
 #[cfg(feature = "3dgs")]
 pub use gaussian::GaussianDocument;
 pub use materials::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use owned::save_scene_to_file;
 pub use runtime::*;
 pub use world_marker::*;
 

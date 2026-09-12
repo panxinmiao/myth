@@ -2,9 +2,11 @@
 
 `myth_scene_io` is an independent CPU-side document layer for applications and a future visual editor. Enable the umbrella crate's optional `scene-io` feature to use `myth::scene_io`. Existing `gltf`, `3dgs`, `http` and `debug_view` features forward to it when enabled; they do not enable scene persistence by themselves.
 
+Start with [Saving scenes and managing resources](/guide/scene-io) for source references, creating scenes from scratch, Save As and packaging. This page describes document structure, runtime bindings, validation and extension contracts.
+
 ## Authoring document and runtime
 
-`SceneDocument` stores `format: "myth-scene"`, `version: 2`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, component UUIDs and derived render data are rebuilt during loading. `from_json` and `read_from_file` upgrade version 1 documents while retaining authored values and IDs; new saves use version 2.
+`SceneDocument` stores `format: "myth-scene"`, `version: 3`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, component UUIDs and derived render data are rebuilt during loading. `from_json` and `read_from_file` upgrade version 1/2 documents while retaining authored values and IDs; new saves use version 3.
 
 ```text
 SceneDocument + external source assets
@@ -17,7 +19,7 @@ SceneDocument + external source assets
           SceneDocument JSON
 ```
 
-`instantiate(asset_base).await` returns a fresh `LoadedScene`; callers install it only after success. Keep its scene, asset server and bindings together. `snapshot()` captures supported runtime edits, preserves known node IDs and assigns IDs to newly created ordinary nodes. Bindings connect resource handles to their portable source descriptions. There is no automatic live synchronization between a document and its instantiated scene.
+`instantiate(asset_base).await` returns a fresh `LoadedScene`; callers install it only after success. Keep its scene, asset server and bindings together. `snapshot()` captures supported runtime edits, preserves known node IDs and assigns IDs to newly created ordinary nodes. It performs no file writes: new or edited raw geometry/image data must first be written with `save_to_file`. Bindings connect resource handles to persistent descriptions. There is no automatic live synchronization between a document and its instantiated scene.
 
 ## Minimal roundtrip
 
@@ -70,8 +72,8 @@ This compares authored state after rebuilding all runtime storage. It does not d
 | Hierarchy and meshes | Local TRS, names, visibility, ordered children/roots, shared geometry/material references, mesh render/shadow flags |
 | Cameras and lights | Projection, AA payload, optional debug views; all four light kinds and shadow settings |
 | Environment and effects | IBL source/configuration, color/gradient/texture/procedural sky, tone mapping/LUT, bloom, SSAO, SSGI, SSR and SSSS switch |
-| Geometry and materials | Box/sphere/plane recipes, glTF primitive locators; Unlit/Phong/Physical values, texture slots, UV transforms and imported material overrides |
-| Textures | Image/HDR sources, color-space/mipmap intent, checkerboards and glTF texture subresources |
+| Geometry and materials | Box/sphere/plane recipes, glTF primitive locators, native CPU geometry files; Unlit/Phong/Physical values, texture slots, UV transforms and imported material overrides |
+| Textures | Image/HDR sources, checkerboards and glTF subresources; native CPU images, shared image identities and independent complete texture settings |
 | Gaussian (`3dgs`) | PLY/MGS source, instance presentation/reveal, clipping, LOD constraints, native surface/material and shadow-casting state |
 | Animation and deformation | Native curves, stable target bindings, startup settings, rest poses, ordered bones, inverse bind matrices, skin binding modes and default morph weights |
 | Material extensions | Logical SSS profiles and material references, SSR flags; registered custom material versions, parameters and shader contracts |
@@ -80,7 +82,17 @@ This compares authored state after rebuilding all runtime storage. It does not d
 
 Transforms use unit XYZW quaternions. Camera `far: null` represents an infinite perspective far plane. Floating-point authoring values must otherwise be finite. Logical asset references are type-checked before loading.
 
-Built-in material changes are captured, including explicit UV-matrix overrides in manual texture-sync mode. Geometry/image/texture edits that cannot be reproduced from registered source descriptions fail capture; unregistered resource handles also fail. Use `resolve_assets` and retain its `ResolvedAssets` provenance when constructing custom `SceneBindings` for `capture_scene`.
+Built-in material changes are captured, including explicit UV-matrix overrides in manual texture-sync mode. Register created resources with `LoadedScene::register_geometry`, `register_texture` and `register_material`; textures include their image dependency automatically. File saves convert edits to source-described geometry/images/textures into native copies without changing the original source. Unregistered handles, unsupported CPU layouts and GPU-only data remain errors.
+
+Use `resolve_assets` and retain its `ResolvedAssets` provenance when constructing custom `SceneBindings`. The corresponding `SceneBindings::register_*` methods additionally take `&AssetServer`. `capture_scene` remains a document-only operation; use `save_scene_to_file(scene, assets, bindings, asset_base, path)` to write native resources.
+
+## Native resources and crate boundaries
+
+`myth_assets::native_geometry` and `myth_assets::native_image` provide CPU codecs independent of the scene format. `.myth-geometry` preserves attributes, buffer layouts and sharing, indices, instance attributes, topology, draw range, bounds and morph data. `.myth-image` preserves pixels, dimensions, format and dynamic mode. Each format has its own version and validation, with a 512 MiB per-file limit.
+
+`myth_scene_io` owns logical asset IDs, URIs, scene references and file-save transactions. `GeometryDocument::Native` contains a geometry URI and `geometry_id`. `TextureDocument::Native` contains an image URI, `image_id`, `texture_id` and `NativeTextureSettings`. Image identity is independent of texture identity, allowing different color spaces, samplers and views to share an image. Independent images with identical content also remain independent after file deduplication. Buffer sharing is preserved within a geometry file; aliases across distinct geometry resources are not reconstructed globally.
+
+Native images support RGBA8, RGBA16 float and R8, using tightly packed base-level CPU texels. Dimensions, array/3D layouts and texture views must agree. Dynamic images restore their current pixels and dynamic mode, without the application logic that produces later frames. Mip count and generation settings preserve allocation/generation intent; authored mip chains, padded layouts and automatic GPU readback are outside this version.
 
 ## Importing sources
 
@@ -102,13 +114,15 @@ cargo run -p myth_scene_io --example scene_roundtrip --features gltf,3dgs -- <ou
 
 ## Saving files and Save As
 
-`from_json` / `to_json` and native `read_from_file` validate document structure without loading external assets. Native async `load_from_file` additionally realizes a fresh scene and asset server. `SceneDocument::save_to_file` writes URIs as authored, relative to the destination directory. `LoadedScene::save_to_file` first snapshots changes and rebases references for Save As; `rebase_assets(old_base, new_base)` exposes that operation separately.
+`from_json` / `to_json` and native `read_from_file` validate document structure without loading external assets. Native async `load_from_file` additionally realizes a fresh scene and asset server. `SceneDocument::save_to_file` writes URIs as authored, relative to the destination directory, without exporting runtime resources. `LoadedScene::save_to_file` encodes new, edited and already native resources into `<complete scene filename>.assets/`, captures the scene and rebases references for Save As. `rebase_assets(old_base, new_base)` exposes rebasing separately.
 
-Native file operations enforce a 64 MiB JSON limit. Writes validate first, then write a temporary file beside the destination and replace it. Destination directories must exist. Save As retains relative references where possible, uses absolute paths for other volumes and keeps HTTP URLs unchanged. Source files remain external: there is no packaging, and moving the JSON alone does not guarantee portability.
+Native file operations enforce a 64 MiB JSON limit. Saving encodes and validates first, writes resource files named by SHA-256 content hashes, then atomically replaces JSON using a same-directory temporary file. New bindings are committed only after success. File reuse does not merge logical identities; corrupt or conflicting content files are not overwritten. Failure preserves the previous scene and bindings but may leave written unreferenced files. Historical resources and failed-save leftovers are not automatically collected.
+
+Destination directories must exist; the adjacent resource directory is created as needed. Save As retains relative references where possible, uses absolute paths for other volumes and keeps HTTP URLs unchanged. Already native resources are also materialized at the new destination; unmodified external sources are not copied. Native persistence is not project packaging: a native-only scene needs its resource directory, and a mixed scene also needs its external dependencies.
 
 ## Boundaries and acceptance
 
-Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1 files can be upgraded; arbitrary future versions are not accepted.
+Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1/2 files can be upgraded to version 3; arbitrary future versions are not accepted.
 
 Custom material and behavior implementations are provided by the application; scene files persist their data. Unregistered Rust material types, arbitrary closures and unknown codec versions fail explicitly. Renderer device configuration, GUI layout, selection and undo history are outside the format.
 
@@ -128,4 +142,4 @@ For the engine's built-in day/night logic, explicitly register `DayNightCycleCod
 
 `MaterialCodec::validate_parameters` is an optional application schema preflight hook (default: accept). Strict codecs should validate typed payloads with unknown-field rejection and use checked JSON conversion such as `behavior_json_value` for nonfinite floats. Generic codec/version/contract/reference checks always run. See the crate's `material_codecs` and `behavior_roundtrip` integration tests for complete codecs.
 
-The implementation stages are static scene persistence (M1), dynamic glTF/native animation and deformation (M2), and material/behavior registries plus world markers (M3). Source reimport merging, exporting arbitrary raw geometry/image edits, interchange export, project packaging and exact runtime checkpoints are separate work. Multiple animation players driving the same node property are rejected until explicit evaluation ordering is supported.
+The implementation stages are static scene persistence (M1), dynamic glTF/native animation and deformation (M2), material/behavior registries plus world markers (M3), and native CPU geometry/image persistence with registration, edited-source copies, sharing and file deduplication (M4). Source reimport merging, exporting arbitrary raw Gaussian edits, interchange export, project packaging, automatic GPU readback and exact runtime checkpoints are separate work. Multiple animation players driving the same node property are rejected until explicit evaluation ordering is supported.
