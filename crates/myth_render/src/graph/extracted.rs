@@ -1963,11 +1963,12 @@ fn spot_bounding_sphere(position: Vec3, direction: Vec3, spot: &SpotLight) -> (V
 #[cfg(test)]
 mod tests {
     use super::{
-        ExtractedScene, ItemShaderFeatures, RenderWorldFullRebuildReason,
-        SubmittedWorldHistoryMarker, sort_and_truncate_lights, spot_bounding_sphere,
+        ExtractedScene, ItemShaderFeatures, MaterialFactScratch, RenderWorldFullRebuildReason,
+        SubmittedWorldHistoryMarker, capture_coherent_material_facts, sort_and_truncate_lights,
+        spot_bounding_sphere,
     };
     use glam::{Affine3A, Vec3, Vec4};
-    use myth_assets::AssetServer;
+    use myth_assets::{AssetServer, MaterialHandle};
     #[cfg(feature = "3dgs")]
     use myth_resources::BoundingBox;
     #[cfg(feature = "3dgs")]
@@ -1975,7 +1976,7 @@ mod tests {
         GaussianAsset, GaussianAssetSettings, GaussianSourceBasis,
     };
     use myth_resources::geometry::Geometry;
-    use myth_resources::material::Material;
+    use myth_resources::material::{AlphaMode, Material};
     use myth_resources::mesh::Mesh;
     use myth_scene::Scene;
     use myth_scene::camera::{Camera, RenderCamera};
@@ -1993,6 +1994,98 @@ mod tests {
         let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
         camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
         camera.extract_render_camera()
+    }
+
+    fn densely_warmed_material_facts(
+        assets: &AssetServer,
+    ) -> (MaterialFactScratch, MaterialHandle) {
+        let handles: Vec<_> = (0..64)
+            .map(|_| assets.materials.add(Material::new_unlit(Vec4::ONE)))
+            .collect();
+        let mut scratch = MaterialFactScratch::default();
+        scratch.begin();
+        let materials = assets.materials.read_lock();
+        for &handle in &handles {
+            scratch
+                .capture(handle, materials.get_loaded(handle).unwrap(), false)
+                .expect("a published material must be captured");
+        }
+        assert!(scratch.touched.len() * 2 >= scratch.captures.capacity());
+        scratch.finish();
+        assert!(scratch.captures.is_empty());
+        assert!(scratch.captures.capacity() > 2);
+        (scratch, handles[0])
+    }
+
+    #[test]
+    fn material_fact_scratch_sparse_finish_recaptures_changed_material() {
+        let assets = AssetServer::new();
+        let (mut scratch, handle) = densely_warmed_material_facts(&assets);
+        let materials = assets.materials.read_lock();
+        let material = materials.get_loaded(handle).unwrap();
+
+        // One transform edit after a many-material scene uses sparse cleanup.
+        scratch.begin();
+        let before = scratch.capture(handle, material, false).unwrap();
+        assert!(scratch.touched.len() * 2 < scratch.captures.capacity());
+        scratch.finish();
+        material
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(AlphaMode::Blend);
+        let expected = capture_coherent_material_facts(material, false).unwrap();
+        assert_ne!(before.material_version, expected.material_version);
+        assert_ne!(before.classification, expected.classification);
+
+        // Idle frames must not preserve facts from the finished transaction.
+        scratch.note_idle();
+        scratch.begin();
+        let actual = scratch.capture(handle, material, false).unwrap();
+        assert_eq!(
+            actual, expected,
+            "a new extraction must see committed settings"
+        );
+        scratch.finish();
+    }
+
+    #[test]
+    fn material_fact_scratch_sparse_finish_recaptures_other_asset_server() {
+        let author = AssetServer::new();
+        let (mut scratch, author_handle) = densely_warmed_material_facts(&author);
+        let author_materials = author.materials.read_lock();
+        let author_material = author_materials.get_loaded(author_handle).unwrap();
+        scratch.begin();
+        let before = scratch
+            .capture(author_handle, author_material, false)
+            .unwrap();
+        assert!(scratch.touched.len() * 2 < scratch.captures.capacity());
+        scratch.finish();
+
+        // Preview/restoration owns a different storage, but its first material
+        // legitimately has the same slot handle as the authored scene.
+        let preview = AssetServer::new();
+        let replacement = Material::new_unlit(Vec4::ONE);
+        replacement
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(AlphaMode::Blend);
+        let preview_handle = preview.materials.add(replacement);
+        assert_eq!(preview_handle, author_handle);
+        let preview_materials = preview.materials.read_lock();
+        let preview_material = preview_materials.get_loaded(preview_handle).unwrap();
+        assert_ne!(preview_material.identity, author_material.identity);
+        let expected = capture_coherent_material_facts(preview_material, false).unwrap();
+        assert_ne!(before.material_version, expected.material_version);
+
+        scratch.begin();
+        let actual = scratch
+            .capture(preview_handle, preview_material, false)
+            .unwrap();
+        assert_eq!(
+            actual, expected,
+            "scene switching must not combine the new asset identity with old material facts"
+        );
+        scratch.finish();
     }
 
     #[test]
