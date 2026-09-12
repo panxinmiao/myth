@@ -1,6 +1,6 @@
 // Finite, single-sided rectangular area-light geometry and radiance.
 // Local XY half axes are stored in world space; emission faces local -Z.
-// No shadow query is made here, including when the receiving mesh has shadows.
+// Optional center-projected visibility modulates the integrated LTC radiance.
 
 {$ include 'modules/lighting/ltc' $}
 
@@ -113,8 +113,16 @@ fn evaluate_rect_area_light(
     geometry: GeometricContext,
     material: SurfaceContext,
     reflected_light: ptr<function, ReflectedLight>,
+    receive_shadows: bool,
 ) {
-    let sample = get_rect_area_sample(light, geometry.position);
+    var sample = get_rect_area_sample(light, geometry.position);
+    $$ if HAS_SHADOWS and RECEIVE_SHADOWS
+    if (sample.visible && receive_shadows && light.point_shadow_index >= 0) {
+        let receiver_normal = shadow_receiver_normal(geometry);
+        let position = geometry.position + receiver_normal * light.shadow_normal_bias;
+        sample.radiance *= sample_filtered_point_shadow(light, position, receiver_normal);
+    }
+    $$ endif
     if (sample.visible) {
         RE_RectArea(sample, geometry, material, reflected_light);
     }

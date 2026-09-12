@@ -120,17 +120,12 @@ fn evaluate_light_visibility(
 
     $$ if HAS_SHADOWS and RECEIVE_SHADOWS
     if (punctual_light.visible && receive_shadows) {
-        let shadow_pos = geometry.position + geometry.normal * light.shadow_normal_bias;
+        let receiver_normal = shadow_receiver_normal(geometry);
+        let shadow_pos = geometry.position + receiver_normal * light.shadow_normal_bias;
         var shadow = 1.0;
 
         if (light.light_type == 1u && light.point_shadow_index >= 0) {
-            shadow = sample_point_shadow(
-                light.position,
-                shadow_pos,
-                light.range,
-                light.point_shadow_index,
-                light.shadow_bias,
-            );
+            shadow = sample_filtered_point_shadow(light, shadow_pos, receiver_normal);
         } else if (light.shadow_layer_index >= 0) {
             if (light.light_type == 0u && light.cascade_count > 1u) {
                 let view_pos = u_render_state.view_matrix * vec4<f32>(geometry.position, 1.0);
@@ -145,16 +140,9 @@ fn evaluate_light_visibility(
                     cascade_idx = 2u;
                 }
 
-                let layer = light.shadow_layer_index + i32(cascade_idx);
-                let matrix = light.shadow_matrices[cascade_idx];
-                shadow = sample_shadow(matrix, layer, shadow_pos, light.shadow_bias);
+                shadow = sample_filtered_shadow(light, cascade_idx, shadow_pos, receiver_normal);
             } else {
-                shadow = sample_shadow(
-                    light.shadow_matrices[0],
-                    light.shadow_layer_index,
-                    shadow_pos,
-                    light.shadow_bias
-                );
+                shadow = sample_filtered_shadow(light, 0u, shadow_pos, receiver_normal);
             }
         }
 

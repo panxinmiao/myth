@@ -234,7 +234,20 @@ fn create_screen_bind_group_layout(
     device: &wgpu::Device,
     clustered: bool,
 ) -> Tracked<wgpu::BindGroupLayout> {
-    let mut entries = Vec::with_capacity(if clustered { 16 } else { 13 });
+    Tracked::new(
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(if clustered {
+                "Screen/Transient Clustered Layout (Group 3)"
+            } else {
+                "Screen/Transient Layout (Group 3)"
+            }),
+            entries: &screen_bind_group_layout_entries(clustered),
+        }),
+    )
+}
+
+fn screen_bind_group_layout_entries(clustered: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let mut entries = Vec::with_capacity(if clustered { 17 } else { 14 });
 
     entries.push(wgpu::BindGroupLayoutEntry {
         binding: 0,
@@ -390,16 +403,17 @@ fn create_screen_bind_group_layout(
         count: None,
     });
 
-    Tracked::new(
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(if clustered {
-                "Screen/Transient Clustered Layout (Group 3)"
-            } else {
-                "Screen/Transient Layout (Group 3)"
-            }),
-            entries: &entries,
-        }),
-    )
+    // Raw shadow depths must never be statically paired with a Filtering
+    // sampler. Dawn validates this pairing even for textureGather, whereas
+    // some native backends accept the incompatible combination.
+    entries.push(wgpu::BindGroupLayoutEntry {
+        binding: 16,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+        count: None,
+    });
+
+    entries
 }
 
 fn blue_noise_view_dimension() -> wgpu::TextureViewDimension {
@@ -452,6 +466,58 @@ fn create_ltc_table(device: &wgpu::Device, queue: &wgpu::Queue) -> Tracked<wgpu:
     }));
     queue.write_buffer(&buffer, 0, &data);
     buffer
+}
+
+#[cfg(test)]
+mod screen_layout_tests {
+    use super::screen_bind_group_layout_entries;
+
+    #[test]
+    fn pcss_depth_gather_sampler_is_nonfiltering_without_changing_screen_sampling() {
+        for clustered in [false, true] {
+            let entries = screen_bind_group_layout_entries(clustered);
+            let entry = |binding| {
+                entries
+                    .iter()
+                    .find(|entry| entry.binding == binding)
+                    .unwrap()
+            };
+            assert_eq!(
+                entry(1).ty,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+            );
+            assert_eq!(
+                entry(5).ty,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)
+            );
+            assert_eq!(
+                entry(16).ty,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering)
+            );
+            assert!(matches!(
+                entry(4).ty,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::CubeArray,
+                    ..
+                }
+            ));
+            let samplers = entries
+                .iter()
+                .filter(|entry| matches!(entry.ty, wgpu::BindingType::Sampler(_)))
+                .count();
+            let textures = entries
+                .iter()
+                .filter(|entry| matches!(entry.ty, wgpu::BindingType::Texture { .. }))
+                .count();
+            // On minimum WebGPU limits, the shared screen/global textures
+            // constrain material maps before the added raw sampler does.
+            let limits = wgpu::Limits::default();
+            let material_maps =
+                limits.max_sampled_textures_per_shader_stage as usize - textures - 1;
+            assert!(samplers + 1 + material_maps <= limits.max_samplers_per_shader_stage as usize);
+        }
+    }
 }
 
 #[cfg(test)]

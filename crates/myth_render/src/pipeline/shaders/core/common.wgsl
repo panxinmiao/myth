@@ -43,6 +43,8 @@ struct IncidentLight {
 struct GeometricContext {
     position: vec3<f32>,
     normal: vec3<f32>,
+    // Rasterized receiver plane, independent of smoothed/normal-map BRDF normals.
+    shadow_normal: vec3<f32>,
     view_dir: vec3<f32>,
     $$ if USE_CLEARCOAT is defined
     clearcoat_normal: vec3<f32>,

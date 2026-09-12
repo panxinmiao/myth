@@ -184,6 +184,16 @@ fn fs_main(
         surface_normal = surface_normal * face_direction;
     $$ endif
 
+    var receiver_normal = surface_normal;
+    $$ if HAS_SHADOWS and RECEIVE_SHADOWS
+        let receiver_plane = cross(dpdx(varyings.world_position), dpdy(varyings.world_position));
+        let plane_length_sq = dot(receiver_plane, receiver_plane);
+        if (plane_length_sq > 1e-20) {
+            receiver_normal = receiver_plane * inverseSqrt(plane_length_sq);
+            receiver_normal *= select(-1.0, 1.0, dot(receiver_normal, surface_normal) >= 0.0);
+        }
+    $$ endif
+
     var diffuse_color = u_material.color;
 
     $$ if HAS_COLOR
@@ -264,6 +274,7 @@ fn fs_main(
     var geometry: GeometricContext;
     geometry.position = varyings.world_position;
     geometry.normal = normal;
+    geometry.shadow_normal = receiver_normal;
     geometry.view_dir = view;
 
     $$ if USE_CLEARCOAT is defined

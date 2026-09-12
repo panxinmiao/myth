@@ -30,7 +30,8 @@ softbox.light.width = 4.0
 ```
 
 Python 组件的 `color`、`intensity`、`width`、`height` 和 `range` 可在运行时修改。
-`cast_shadows` 为只读属性，始终返回 `False`。
+`cast_shadows` 默认 `False`，设为 `True` 可启用主灯近似阴影。
+`shadow` 配置通过修改快照并赋回的方式更新。
 
 ## 尺寸、朝向与强度
 
@@ -87,9 +88,10 @@ LTC 是对 GGX BRDF 的近似，面板跨越表面地平线时进行显式多边
 
 ## 阴影与性能
 
-首版**不支持区域光阴影**。即使在 Rust 中设置 `cast_shadows`，也不会为矩形光源分配点光
-或聚光阴影。墙体和灯具网格不会阻挡其直接光照，需要据此布置场景；标准 Punctual
-光源继续使用现有阴影系统。
+区域光默认无阴影。由 CPU 管理的主灯可以选择中心投影的 PCF／PCSS 近似阴影，
+最多分配 4 个区域阴影立方体；GPU 生成的光源不会自行建立阴影视图。
+配置、预算及等面积圆形半影近似的边界，见 [PCF 与 PCSS 阴影](./soft-shadows)。
+可见灯具网格如果会遮住代表光源位置的灯板中心，应关闭该灯具的阴影投射。
 
 单盏区域光的着色成本高于点光，也可能覆盖更多 cluster。适合用少量区域主灯
 搭配 Punctual 辅助灯；现有 cluster 索引容量限制仍然适用。
@@ -100,6 +102,8 @@ LTC 是对 GGX BRDF 的近似，面板跨越表面地平线时进行显式多边
   对比 Punctual 光源与 clustered 开关。
 - **GPU Area Light Pavilion**（`gpu_area_lights`）：GPU 生成矩形灯阵，支持 CPU 混合
   光照和纯 GPU 模式。
+- **Soft Shadow Gallery**（`soft_shadows`）：比较 CPU 主灯的 PCF／PCSS，观察灯板尺寸、
+  遮挡物距离与区域光近似阴影。
 
 ```bash
 cargo run --example area_lights --features egui

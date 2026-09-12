@@ -216,6 +216,28 @@ if cube_node.mesh:
 
 This is the preferred way to inspect or tune an attached component after node creation.
 
+### Soft shadows
+
+PCF remains the default shadow filter. Enable PCSS per light for a penumbra
+that grows with blocker/receiver separation:
+
+```python
+settings = sun.light.shadow  # independent copy
+settings.filter = myth.ShadowFilter.PCSS
+settings.angular_radius = 0.00465  # radians, for directional lights
+sun.light.shadow = settings       # apply the edited copy
+sun.light.cast_shadows = True
+```
+
+For Point/Spot use `light_radius` in world units. RectAreaLight uses its world
+panel dimensions and accepts `cast_shadows=True, shadow=myth.ShadowConfig(
+filter=myth.ShadowFilter.PCSS, map_size=512)` at construction. Area shadows are
+an approximation limited to four CPU main lights. Assign `light.shadow=None`
+to reset configuration; set `cast_shadows=False` to disable shadows. See
+[shadow configuration](API.md#pcf-pcss-and-area-light-shadows) for all settings
+and the snapshot semantics.
+
+
 ---
 
 ## 5. Loading Assets
@@ -425,6 +447,7 @@ These examples match the current public binding surface best:
 | [../examples/video_texture.py](../examples/video_texture.py) | Dynamic texture updates |
 | [../examples/gaussian_splatting.py](../examples/gaussian_splatting.py) | Gaussian splatting |
 | [../examples/shadows.py](../examples/shadows.py) | Light setup and shadow toggles |
+| [../examples/headless_shadow_test.py](../examples/headless_shadow_test.py) | PCF/PCSS configuration and area-shadow rendering checks |
 | [../examples/gltf_viewer.py](../examples/gltf_viewer.py) | General GLB viewer |
 | [../examples/glfw_demo.py](../examples/glfw_demo.py) | External window integration |
 | [../examples/pyside_demo.py](../examples/pyside_demo.py) | Qt embedding |

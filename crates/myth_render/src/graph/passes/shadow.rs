@@ -39,6 +39,7 @@
 use std::sync::OnceLock;
 
 use glam::Mat4;
+#[cfg(test)]
 use myth_scene::light::LightKind;
 use smallvec::SmallVec;
 
@@ -177,9 +178,7 @@ impl ShadowFeature {
             let is_point = extracted_scene
                 .lights
                 .get(view.light_buffer_index)
-                .is_some_and(|light| {
-                    light.id == light_id && matches!(light.kind, LightKind::Point(_))
-                });
+                .is_some_and(|light| light.id == light_id && light.uses_cube_shadow());
             let (texture_layer_index, target) = if is_point {
                 shadow_cube_resolution = shadow_cube_resolution.max(view.viewport_size.0);
                 (cube_lights.len() as u32, &mut cube_lights)
@@ -953,6 +952,18 @@ mod tests {
             assert_eq!(light.texture_layer_index, index as u32);
             assert!(light.is_point);
         }
+
+        // Rectangular main lights reuse the same six-face allocation and
+        // texture-layer order as points, rather than entering the 2D array.
+        scene.lights[0].kind = LightKind::RectArea(myth_scene::RectAreaLight {
+            width: 2.0,
+            height: 2.0,
+            range: 10.0,
+        });
+        let area_snapshot = feature.extract(&render_lists, &scene, &arena);
+        assert_eq!(area_snapshot.d2_lights.len(), 2);
+        assert_eq!(area_snapshot.cube_lights.len(), 6);
+        assert!(area_snapshot.cube_lights.iter().all(|light| light.is_point));
     }
 
     #[test]

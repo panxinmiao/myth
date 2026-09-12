@@ -388,7 +388,7 @@ impl AppHandler for AreaLightAtelier {
                     ui.checkbox(&mut self.settings.animate, "Animate softboxes");
                     if ui.button("Reset study").clicked() { self.settings = AtelierSettings::default(); self.time = 0.0; }
                     ui.separator();
-                    ui.small("Larger panels emit more total light at the same radiance. No area-light shadows.");
+                    ui.small("Larger panels emit more total light at the same radiance. Shadows are disabled in this study; explore them in Soft Shadow Gallery.");
                     ui.small("Drag: orbit · Scroll: zoom · H: hide UI");
                 });
             }

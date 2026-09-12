@@ -398,6 +398,15 @@ pub struct GpuLightStorage {
     /// RectArea world-space half-height axis (xyz); w is reserved and must be zero.
     /// The emitting normal is -normalize(cross(half_width, half_height)).
     pub area_half_height: Vec4,
+
+    /// (filter: 0=PCF/1=PCSS, blocker samples, filter samples, reserved).
+    pub shadow_filter_params: UVec4,
+    /// (world emitter radius, directional angular radius, max radius in texels, reserved).
+    pub shadow_softness: Vec4,
+    /// Per cascade: (near, far, UV scale X, UV scale Y). UV scales are half the
+    /// absolute projection diagonal. Cube lights use entry zero with their
+    /// actual projection range, which includes the extent of area-light panels.
+    pub shadow_projection: UniformArray<Vec4, 4>,
 }
 
 /// Scene light-list metadata shared by compute and fragment stages.
@@ -551,12 +560,17 @@ mod tests {
         assert_eq!(mem::offset_of!(GpuLightStorage, shadow_matrices), 112);
         assert_eq!(mem::offset_of!(GpuLightStorage, area_half_width), 368);
         assert_eq!(mem::offset_of!(GpuLightStorage, area_half_height), 384);
-        assert_eq!(mem::size_of::<GpuLightStorage>(), 400);
+        assert_eq!(mem::offset_of!(GpuLightStorage, shadow_filter_params), 400);
+        assert_eq!(mem::offset_of!(GpuLightStorage, shadow_softness), 416);
+        assert_eq!(mem::offset_of!(GpuLightStorage, shadow_projection), 432);
+        assert_eq!(mem::size_of::<GpuLightStorage>(), 496);
         let light = GpuLightStorage::default();
         assert_eq!(light.area_half_width, Vec4::ZERO);
         assert_eq!(light.area_half_height, Vec4::ZERO);
         let wgsl = scene_lighting_structs_wgsl();
         assert!(wgsl.contains("area_half_width: vec4<f32>"));
         assert!(wgsl.contains("area_half_height: vec4<f32>"));
+        assert!(wgsl.contains("shadow_filter_params: vec4<u32>"));
+        assert!(wgsl.contains("shadow_projection: array<vec4<f32>, 4>"));
     }
 }

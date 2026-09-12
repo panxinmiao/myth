@@ -228,6 +228,7 @@ The examples directory reflects the current binding surface:
 | `examples/headless_readback_test.py` | Direct pixel readback |
 | `examples/headless_screen_space_test.py` | Headless SSGI/SSR smoke test |
 | `examples/headless_area_light_test.py` | Area-light descriptors, live components, and classic/clustered GPU rendering |
+| `examples/headless_shadow_test.py` | PCF/PCSS configuration and real area-shadow rendering in both lighting paths |
 
 ---
 

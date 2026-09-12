@@ -19,12 +19,11 @@ def assert_close(actual, expected):
 
 def assert_unshadowed(light):
     assert light.cast_shadows is False
-    try:
-        light.cast_shadows = True
-    except AttributeError:
-        pass
-    else:
-        raise AssertionError("Area-light shadows must not appear writable")
+    assert light.shadow.filter == myth.ShadowFilter.PCF
+    assert light.shadow.map_size == 512
+    light.cast_shadows = True
+    assert light.cast_shadows is True
+    light.cast_shadows = False
 
 
 def test_descriptors():
@@ -35,12 +34,9 @@ def test_descriptors():
     )
     assert "RectAreaLight" in repr(descriptor)
     assert_unshadowed(descriptor)
-    try:
-        myth.RectAreaLight(cast_shadows=True)
-    except TypeError:
-        pass
-    else:
-        raise AssertionError("Area-light constructor must not offer unsupported shadows")
+    shadowed = myth.RectAreaLight(cast_shadows=True)
+    assert shadowed.cast_shadows is True
+    assert shadowed.shadow.map_size == 512
 
 
 def test_live_rendering(mode):

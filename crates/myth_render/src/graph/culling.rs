@@ -13,7 +13,6 @@ use crate::graph::extracted::{ExtractedScene, MaterialClassification};
 use crate::graph::frame::{ExtractedSourceId, RenderIntent, RenderLists, ShadowRenderIntent};
 use crate::graph::gpu_driven_policy::GpuDrivenFamilyMask;
 use myth_scene::camera::RenderCamera;
-use myth_scene::light::LightKind;
 
 /// Collect CPU-only main-view and per-shadow-view draw intents.
 ///
@@ -230,10 +229,45 @@ fn gpu_shadow_family_for_view(
     if extracted_scene
         .lights
         .get(light_buffer_index)
-        .is_some_and(|light| light.id == light_id && matches!(light.kind, LightKind::Point(_)))
+        .is_some_and(|light| light.id == light_id && light.uses_cube_shadow())
     {
         GpuDrivenFamilyMask::SHADOW_CUBE
     } else {
         GpuDrivenFamilyMask::SHADOW_2D
     }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn rect_area_shadow_views_use_the_cube_culling_family() {
+        use crate::graph::extracted::{ExtractedLight, ExtractedScene};
+        use crate::graph::gpu_driven_policy::GpuDrivenFamilyMask;
+        use glam::Vec3;
+
+        let mut scene = ExtractedScene::new();
+        scene.lights.push(ExtractedLight {
+            id: 42,
+            color: Vec3::ONE,
+            intensity: 1.0,
+            flags: 0,
+            cast_shadows: true,
+            kind: myth_scene::Light::new_rect_area(Vec3::ONE, 1.0, 2.0, 2.0, 10.0).kind,
+            position: Vec3::ZERO,
+            direction: Vec3::NEG_Z,
+            area_half_width: Vec3::X,
+            area_half_height: Vec3::Y,
+            shadow: None,
+        });
+        assert_eq!(
+            super::gpu_shadow_family_for_view(&scene, 0, 42),
+            GpuDrivenFamilyMask::SHADOW_CUBE
+        );
+        assert_eq!(
+            super::gpu_shadow_family_for_view(&scene, 0, 99),
+            GpuDrivenFamilyMask::SHADOW_2D
+        );
+    }
+
 }

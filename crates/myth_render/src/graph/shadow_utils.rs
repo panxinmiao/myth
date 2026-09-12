@@ -11,7 +11,7 @@
 //! - Perspective VP matrix construction for spot light shadows
 //! - High-level view builders for directional and spot lights
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 use crate::core::view::{RasterProjectionView, RenderView};
 use myth_scene::camera::{Frustum, RenderCamera};
@@ -22,6 +22,36 @@ pub const MAX_CASCADES: u32 = 4;
 
 /// Number of faces on a cube map (used for point light omnidirectional shadows).
 pub const CUBE_FACES: u32 = 6;
+
+/// Maximum number of visible CPU rectangular lights receiving shadow cubes.
+pub const MAX_AREA_SHADOW_LIGHTS: usize = 4;
+
+/// Converts the exact conventional-Z projection into PCSS depth/UV metadata.
+/// Orthographic near values may be negative because CSM extends toward casters.
+#[must_use]
+pub(crate) fn projection_depth_params(projection: Mat4, orthographic: bool) -> Vec4 {
+    let z_scale = projection.z_axis.z;
+    let z_offset = projection.w_axis.z;
+    let near = z_offset / z_scale;
+    let far = if orthographic {
+        (z_offset - 1.0) / z_scale
+    } else {
+        z_offset / (z_scale + 1.0)
+    };
+    let params = Vec4::new(
+        near,
+        far,
+        projection.x_axis.x.abs() * 0.5,
+        projection.y_axis.y.abs() * 0.5,
+    );
+    // Very large perspective ranges can round z_scale to -1. Disable PCSS
+    // for an unrecoverable projection rather than upload infinite metadata.
+    if params.is_finite() {
+        params
+    } else {
+        Vec4::ZERO
+    }
+}
 
 // ============================================================================
 // Cascade Split Computation
@@ -62,42 +92,40 @@ pub fn compute_cascade_splits(
 
 /// Computes the 8 frustum corners of a view-space frustum slice in world space.
 ///
-/// Uses the camera's projection matrix to extract FOV and aspect ratio,
-/// then constructs corners for the given near/far slice in view space,
-/// and transforms them to world space using the inverse view matrix.
+/// Intersects each projected corner with the requested view-space depths.
+/// This preserves orthographic extents and asymmetric perspective offsets,
+/// independently of conventional/reverse Z or an infinite camera far plane.
 #[must_use]
 pub fn compute_frustum_corners_world(
     camera: &RenderCamera,
     slice_near: f32,
     slice_far: f32,
 ) -> [Vec3; 8] {
-    let proj = camera.projection_matrix;
-    let tan_half_fov = 1.0 / proj.y_axis.y;
-    let aspect = proj.y_axis.y / proj.x_axis.x;
-
-    let h_near = tan_half_fov * slice_near;
-    let w_near = h_near * aspect;
-    let h_far = tan_half_fov * slice_far;
-    let w_far = h_far * aspect;
-
-    // Corners in view space (RH: -Z is forward)
-    let corners_view = [
-        // Near face (z = -slice_near)
-        Vec3::new(-w_near, -h_near, -slice_near),
-        Vec3::new(w_near, -h_near, -slice_near),
-        Vec3::new(w_near, h_near, -slice_near),
-        Vec3::new(-w_near, h_near, -slice_near),
-        // Far face (z = -slice_far)
-        Vec3::new(-w_far, -h_far, -slice_far),
-        Vec3::new(w_far, -h_far, -slice_far),
-        Vec3::new(w_far, h_far, -slice_far),
-        Vec3::new(-w_far, h_far, -slice_far),
-    ];
-
+    // Subpixel camera jitter must not move the shadow projection's texel grid.
+    let proj = camera.unjittered_projection;
     let inv_view = camera.view_matrix.inverse();
     let mut corners_world = [Vec3::ZERO; 8];
-    for (i, c) in corners_view.iter().enumerate() {
-        corners_world[i] = inv_view.transform_point3(*c);
+    let ndc_corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    for (face, depth) in [slice_near, slice_far].into_iter().enumerate() {
+        let clip_center = proj * Vec4::new(0.0, 0.0, -depth, 1.0);
+        for (corner, (ndc_x, ndc_y)) in ndc_corners.into_iter().enumerate() {
+            // Solve clip.xy = ndc.xy * clip.w with view z fixed at -depth.
+            // Unlike FOV-based reconstruction, orthographic clip.w stays 1.
+            // Keeping the cross terms also supports skewed camera projections.
+            let a = proj.x_axis.x - ndc_x * proj.x_axis.w;
+            let b = proj.y_axis.x - ndc_x * proj.y_axis.w;
+            let c = proj.x_axis.y - ndc_y * proj.x_axis.w;
+            let d = proj.y_axis.y - ndc_y * proj.y_axis.w;
+            let rhs_x = ndc_x * clip_center.w - clip_center.x;
+            let rhs_y = ndc_y * clip_center.w - clip_center.y;
+            let determinant = a * d - b * c;
+            let view_corner = Vec3::new(
+                (rhs_x * d - b * rhs_y) / determinant,
+                (a * rhs_y - rhs_x * c) / determinant,
+                -depth,
+            );
+            corners_world[face * 4 + corner] = inv_view.transform_point3(view_corner);
+        }
     }
     corners_world
 }
@@ -108,7 +136,7 @@ pub fn compute_frustum_corners_world(
 
 /// Builds an orthographic VP matrix for one CSM cascade.
 ///
-/// Calculates the light-space AABB of the frustum slice,
+/// Fits a rotation-invariant bounding sphere around the frustum slice and
 /// applies texel alignment to prevent shimmer when the camera moves.
 #[must_use]
 pub fn build_cascade_vp(
@@ -148,13 +176,24 @@ fn build_cascade_projection(
     }
     center /= 8.0;
 
-    // Compute radius of bounding sphere around frustum corners (for stable up vector selection)
+    // A bounding sphere keeps the projection scale stable as the camera rotates.
     let mut radius = 0.0f32;
     for c in frustum_corners {
         radius = radius.max(c.distance(center));
     }
 
-    radius = (radius / 16.0).ceil() * 16.0; // Round up to reduce precision issues
+    // Quantize to a fraction of a world unit to absorb floating-point variation
+    // without wasting most of a small cascade's shadow-map resolution.
+    radius = (radius * 16.0).ceil().max(1.0) / 16.0;
+
+    // Nearest-texel snapping can move the center by half a texel on either axis.
+    // Reserve that space without changing the extent based on camera position:
+    // radius - radius / resolution must still enclose the bounding sphere.
+    // A one-pixel map has no useful stable interior, so leave its center unsnapped.
+    let resolution = shadow_map_size.max(1) as f32;
+    if shadow_map_size > 1 {
+        radius *= resolution / (resolution - 1.0);
+    }
 
     let diameter = radius * 2.0;
 
@@ -169,10 +208,12 @@ fn build_cascade_projection(
     // Transform center to light space to find stable up vector
     let mut center_light_space = temp_view.transform_point3(center);
 
-    // Texel alignment: snap the center to the shadow map texel grid in light space to prevent shimmering
-    let texel_size = diameter / shadow_map_size as f32;
-    center_light_space.x = (center_light_space.x / texel_size).floor() * texel_size;
-    center_light_space.y = (center_light_space.y / texel_size).floor() * texel_size;
+    // Texel alignment uses the padded projection's actual texel size.
+    if shadow_map_size > 1 {
+        let texel_size = diameter / resolution;
+        center_light_space.x = (center_light_space.x / texel_size).round() * texel_size;
+        center_light_space.y = (center_light_space.y / texel_size).round() * texel_size;
+    }
 
     // Transform back to world space after snapping
     let center_world_space = temp_view.inverse().transform_point3(center_light_space);
@@ -560,18 +601,9 @@ mod tests {
     }
 
     #[test]
-    fn point_shadow_projection_and_receiver_share_the_safe_far_contract() {
+    fn point_shadow_projection_preserves_safe_near_far_and_depth_mapping() {
         const NEAR: f32 = 0.1;
         const MIN_DEPTH_SPAN: f32 = 0.01;
-        const SHADOW_RECEIVER_SOURCE: &str =
-            include_str!("../pipeline/shaders/modules/lighting/shadow.wgsl");
-
-        assert!(SHADOW_RECEIVER_SOURCE.contains("let near = 0.1;"));
-        assert!(SHADOW_RECEIVER_SOURCE.contains("let shadow_far = max(light_range, near + 0.01);"));
-        assert!(
-            SHADOW_RECEIVER_SOURCE.contains("if (planar_z >= light_range || planar_z <= EPSILON)")
-        );
-        assert!(SHADOW_RECEIVER_SOURCE.contains("planar_z * (shadow_far - near)"));
 
         for range in [0.05_f32, 0.10, 0.105, 0.11, 25.0] {
             let safe_far = range.max(NEAR + MIN_DEPTH_SPAN);

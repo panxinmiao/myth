@@ -6,7 +6,7 @@ These stubs provide IDE autocompletion and type checking support.
 
 from __future__ import annotations
 
-from typing import Callable, Optional, Sequence, Union
+from typing import ClassVar, Callable, Optional, Sequence, Union
 
 # ============================================================================
 # Type Aliases
@@ -965,6 +965,15 @@ class DirectionalLightComponent:
     @color.setter
     def color(self, val: ColorInput) -> None: ...
 
+    @property
+    def shadow(self) -> ShadowConfig:
+        """Independent snapshot; assign the edited config back to apply changes."""
+        ...
+    @shadow.setter
+    def shadow(self, value: Optional[ShadowConfig]) -> None:
+        """None resets defaults. Use cast_shadows=False to disable shadows."""
+        ...
+
     intensity: float
     """Light intensity in lux."""
     cast_shadows: bool
@@ -982,6 +991,15 @@ class PointLightComponent:
         ...
     @color.setter
     def color(self, val: ColorInput) -> None: ...
+
+    @property
+    def shadow(self) -> ShadowConfig:
+        """Independent snapshot; assign the edited config back to apply changes."""
+        ...
+    @shadow.setter
+    def shadow(self, value: Optional[ShadowConfig]) -> None:
+        """None resets defaults. Use cast_shadows=False to disable shadows."""
+        ...
 
     intensity: float
     """Light intensity in candela."""
@@ -1002,6 +1020,15 @@ class SpotLightComponent:
         ...
     @color.setter
     def color(self, val: ColorInput) -> None: ...
+
+    @property
+    def shadow(self) -> ShadowConfig:
+        """Independent snapshot; assign the edited config back to apply changes."""
+        ...
+    @shadow.setter
+    def shadow(self, value: Optional[ShadowConfig]) -> None:
+        """None resets defaults. Use cast_shadows=False to disable shadows."""
+        ...
 
     intensity: float
     """Light intensity in candela."""
@@ -1028,6 +1055,15 @@ class RectAreaLightComponent:
     @color.setter
     def color(self, val: Sequence[float]) -> None: ...
 
+    @property
+    def shadow(self) -> ShadowConfig:
+        """Independent snapshot; assign the edited config back to apply changes."""
+        ...
+    @shadow.setter
+    def shadow(self, value: Optional[ShadowConfig]) -> None:
+        """None resets defaults. Use cast_shadows=False to disable shadows."""
+        ...
+
     intensity: float
     """Emitted surface radiance multiplier, not total emitted power."""
     width: float
@@ -1037,10 +1073,8 @@ class RectAreaLightComponent:
     range: float
     """Finite positive world-space cutoff from the nearest panel point."""
 
-    @property
-    def cast_shadows(self) -> bool:
-        """Always False; area-light shadows are not supported (read-only)."""
-        ...
+    cast_shadows: bool
+    """Opt-in approximate CPU area shadows (default False)."""
 
 AnyLightComponent = Union[
     DirectionalLightComponent, PointLightComponent, SpotLightComponent,
@@ -1713,6 +1747,54 @@ class OrthographicCamera:
 # Lights
 # ============================================================================
 
+class ShadowFilter:
+    """Per-light shadow filtering; PCSS adds variable penumbra to PCF."""
+
+    PCF: ClassVar[ShadowFilter]
+    PCSS: ClassVar[ShadowFilter]
+
+class ShadowConfig:
+    """Shared shadow settings. Light properties return an independent copy.
+
+    Assign an edited copy back to ``light.shadow`` to apply changes. Assigning
+    ``None`` resets the light kind's defaults; ``cast_shadows=False`` disables
+    shadows. RectAreaLight's implicit default uses map_size=512; this explicit
+    constructor defaults to map_size=2048.
+    """
+
+    filter: ShadowFilter
+    bias: float
+    normal_bias: float
+    map_size: int
+    cascade_count: int
+    cascade_split_lambda: float
+    max_shadow_distance: float
+    light_radius: float
+    """Effective PCSS source radius in world units for Point/Spot."""
+    angular_radius: float
+    """Effective PCSS source angular radius in radians for Directional."""
+    blocker_samples: int
+    filter_samples: int
+    max_filter_radius: float
+    """Maximum PCSS filter radius in shadow-map texels."""
+
+    def __init__(
+        self,
+        *,
+        filter: ShadowFilter = ShadowFilter.PCF,
+        bias: float = 0.0,
+        normal_bias: float = 0.02,
+        map_size: int = 2048,
+        cascade_count: int = 4,
+        cascade_split_lambda: float = 0.5,
+        max_shadow_distance: float = 100.0,
+        light_radius: float = 0.1,
+        angular_radius: float = 0.00465,
+        blocker_samples: int = 16,
+        filter_samples: int = 32,
+        max_filter_radius: float = 32.0,
+    ) -> None: ...
+
 class DirectionalLight:
     """A directional light (like the sun).
 
@@ -1720,17 +1802,29 @@ class DirectionalLight:
         color: Light color as ``[r, g, b]``.
         intensity: Light intensity multiplier.
         cast_shadows: Whether this light casts shadows.
+        shadow: Optional configuration; None uses this light kind's defaults.
     """
 
     color: list[float]
     intensity: float
     cast_shadows: bool
 
+    @property
+    def shadow(self) -> ShadowConfig:
+        """Independent snapshot; assign the edited config back to apply changes."""
+        ...
+    @shadow.setter
+    def shadow(self, value: Optional[ShadowConfig]) -> None:
+        """None resets defaults. Use cast_shadows=False to disable shadows."""
+        ...
+
     def __init__(
         self,
         color: list[float] = ...,
         intensity: float = 1.0,
         cast_shadows: bool = False,
+        *,
+        shadow: Optional[ShadowConfig] = None,
     ) -> None: ...
 
 class PointLight:
@@ -1741,6 +1835,7 @@ class PointLight:
         intensity: Light intensity.
         range: Maximum range (0 = infinite).
         cast_shadows: Whether this light casts shadows.
+        shadow: Optional configuration; None uses this light kind's defaults.
     """
 
     color: list[float]
@@ -1748,12 +1843,23 @@ class PointLight:
     range: float
     cast_shadows: bool
 
+    @property
+    def shadow(self) -> ShadowConfig:
+        """Independent snapshot; assign the edited config back to apply changes."""
+        ...
+    @shadow.setter
+    def shadow(self, value: Optional[ShadowConfig]) -> None:
+        """None resets defaults. Use cast_shadows=False to disable shadows."""
+        ...
+
     def __init__(
         self,
         color: list[float] = ...,
         intensity: float = 1.0,
         range: float = 10.0,
         cast_shadows: bool = False,
+        *,
+        shadow: Optional[ShadowConfig] = None,
     ) -> None: ...
 
 class SpotLight:
@@ -1766,6 +1872,7 @@ class SpotLight:
         inner_cone: Inner cone angle in radians.
         outer_cone: Outer cone angle in radians.
         cast_shadows: Whether this light casts shadows.
+        shadow: Optional configuration; None uses this light kind's defaults.
     """
 
     color: list[float]
@@ -1775,6 +1882,15 @@ class SpotLight:
     outer_cone: float
     cast_shadows: bool
 
+    @property
+    def shadow(self) -> ShadowConfig:
+        """Independent snapshot; assign the edited config back to apply changes."""
+        ...
+    @shadow.setter
+    def shadow(self, value: Optional[ShadowConfig]) -> None:
+        """None resets defaults. Use cast_shadows=False to disable shadows."""
+        ...
+
     def __init__(
         self,
         color: list[float] = ...,
@@ -1783,6 +1899,8 @@ class SpotLight:
         inner_cone: float = 0.3,
         outer_cone: float = 0.5,
         cast_shadows: bool = False,
+        *,
+        shadow: Optional[ShadowConfig] = None,
     ) -> None: ...
 
 class RectAreaLight:
@@ -1792,7 +1910,9 @@ class RectAreaLight:
     panel at fixed intensity increases total power. Node transforms affect the
     panel, while range remains a world-space cutoff from its nearest point.
     Non-positive/non-finite dimensions, range or intensity disable lighting.
-    No visible mesh is created. Area-light shadows are not supported.
+    No visible mesh is created. Optional shadows approximate visibility from
+    the panel center; PCSS softness follows world panel dimensions. At most
+    four CPU area lights cast shadows. Shadows default to disabled.
     """
 
     color: list[float]
@@ -1801,6 +1921,15 @@ class RectAreaLight:
     height: float
     range: float
 
+    @property
+    def shadow(self) -> ShadowConfig:
+        """Independent snapshot; assign the edited config back to apply changes."""
+        ...
+    @shadow.setter
+    def shadow(self, value: Optional[ShadowConfig]) -> None:
+        """None resets defaults. Use cast_shadows=False to disable shadows."""
+        ...
+
     def __init__(
         self,
         color: Sequence[float] = ...,
@@ -1808,12 +1937,12 @@ class RectAreaLight:
         width: float = 1.0,
         height: float = 1.0,
         range: float = 10.0,
+        *,
+        cast_shadows: bool = False,
+        shadow: Optional[ShadowConfig] = None,
     ) -> None: ...
 
-    @property
-    def cast_shadows(self) -> bool:
-        """Always False; area-light shadows are not supported (read-only)."""
-        ...
+    cast_shadows: bool
 
 # ============================================================================
 # Texture

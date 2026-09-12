@@ -4616,8 +4616,6 @@ fn gaussian_shadow_projection_plan(
             continue;
         }
         let (key, expected_target) = match light.kind {
-            // Area lights do not yet define a visibility/shadow projection.
-            LightKind::RectArea(_) => continue,
             LightKind::Directional(_) => (
                 GaussianShadowFamilyKey::Directional(light.id),
                 GaussianShadowTarget::D2,
@@ -4626,7 +4624,7 @@ fn gaussian_shadow_projection_plan(
                 GaussianShadowFamilyKey::Spot(light.id),
                 GaussianShadowTarget::D2,
             ),
-            LightKind::Point(_) => (
+            LightKind::Point(_) | LightKind::RectArea(_) => (
                 GaussianShadowFamilyKey::Point(light.id),
                 GaussianShadowTarget::Cube,
             ),
@@ -19568,7 +19566,7 @@ mod tests {
     }
 
     #[test]
-    fn rect_area_lights_never_create_gaussian_shadow_candidates() {
+    fn rect_area_lights_create_only_cube_gaussian_shadow_candidates_when_enabled() {
         let mut scene = ExtractedScene::default();
         scene.lights.push(gaussian_shadow_test_light(
             40,
@@ -19587,6 +19585,24 @@ mod tests {
                 d2_lights: &[d2],
                 cube_lights: &[cube],
                 shadow_2d_resolution: 64,
+                shadow_cube_resolution: 64,
+            }),
+        );
+        assert_eq!(families.len(), 1);
+        assert_eq!(families[0].key, GaussianShadowFamilyKey::Point(40));
+        assert_eq!(
+            views.len(),
+            1,
+            "the incorrectly typed 2D view must be ignored"
+        );
+
+        scene.lights[0].cast_shadows = false;
+        let (families, views) = gaussian_shadow_projection_plan(
+            &scene,
+            Some(ShadowSnapshot {
+                d2_lights: &[],
+                cube_lights: &[cube],
+                shadow_2d_resolution: 1,
                 shadow_cube_resolution: 64,
             }),
         );

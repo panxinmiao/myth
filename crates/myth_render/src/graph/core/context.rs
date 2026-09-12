@@ -1775,6 +1775,7 @@ pub fn build_screen_bind_group(
         prepared_bind_groups: prepared,
         device,
         system_textures: sys,
+        sampler_registry,
         ..
     } = ctx;
     let device = *device;
@@ -1810,6 +1811,7 @@ pub fn build_screen_bind_group(
         keyed_screen_buffer_binding(views, clustered.light_metadata, &sys.light_metadata);
     let light_storage = keyed_screen_buffer_binding(views, clustered.lights, &sys.light_storage);
     let ltc_table = keyed_screen_buffer_binding(views, None, &sys.ltc_table);
+    let shadow_raw_sampler = sampler_registry.get_common(CommonSampler::NearestClamp);
     let atmosphere_bake_params = keyed_screen_buffer_binding(
         views,
         clustered.atmosphere_bake_params,
@@ -1817,9 +1819,9 @@ pub fn build_screen_bind_group(
     );
 
     let (entry_recipe_bytes, resource_word_count) = if use_clustered_layout {
-        (16, 37)
+        (17, 38)
     } else {
-        (13, 25)
+        (14, 26)
     };
     let mut key =
         BindGroupKey::with_capacities(layout.id(), entry_recipe_bytes, resource_word_count);
@@ -1836,6 +1838,7 @@ pub fn build_screen_bind_group(
     key.push_resource_entry(13, sys.blue_noise.id());
     key.push_resource_entry(14, sys.blue_noise_sampler.id());
     ltc_table.push_key_entry(&mut key, 15);
+    key.push_resource_entry(16, common_sampler_resource_id(CommonSampler::NearestClamp));
 
     if !use_clustered_layout {
         let id = prepared.get_or_create(cache, key, || {
@@ -1894,6 +1897,10 @@ pub fn build_screen_bind_group(
                     wgpu::BindGroupEntry {
                         binding: 15,
                         resource: ltc_table.into_resource(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: wgpu::BindingResource::Sampler(shadow_raw_sampler),
                     },
                 ],
             })
@@ -1984,6 +1991,10 @@ pub fn build_screen_bind_group(
                 wgpu::BindGroupEntry {
                     binding: 15,
                     resource: ltc_table.into_resource(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: wgpu::BindingResource::Sampler(shadow_raw_sampler),
                 },
             ],
         })

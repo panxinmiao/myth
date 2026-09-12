@@ -139,7 +139,6 @@ use myth_resources::texture::TextureSource;
 use myth_scene::Scene;
 use myth_scene::background::BackgroundMapping;
 use myth_scene::camera::RenderCamera;
-use myth_scene::light::LightKind;
 use smallvec::SmallVec;
 
 use crate::core::frame_readback::FrameReadbackQueue;
@@ -768,7 +767,7 @@ fn gpu_scene_shadow_family_workload(
         let is_point = extracted_scene
             .lights
             .get(view.light_buffer_index)
-            .is_some_and(|light| light.id == light_id && matches!(light.kind, LightKind::Point(_)));
+            .is_some_and(|light| light.id == light_id && light.uses_cube_shadow());
         if is_point {
             workload.cube_view_count += 1;
         } else {
@@ -4946,6 +4945,45 @@ mod tests {
         require_before_post_process_scene_color,
     };
     use crate::graph::core::{GraphBlackboard, TextureNodeId};
+
+    #[test]
+    fn rect_area_shadow_views_count_against_the_cube_submission_budget() {
+        use crate::core::view::RenderView;
+        use crate::graph::extracted::{ExtractedLight, ExtractedScene};
+        use crate::graph::frame::RenderLists;
+        use glam::{Mat4, Vec3};
+
+        let mut scene = ExtractedScene::new();
+        scene.lights.push(ExtractedLight {
+            id: 42,
+            color: Vec3::ONE,
+            intensity: 1.0,
+            flags: 0,
+            cast_shadows: true,
+            kind: myth_scene::Light::new_rect_area(Vec3::ONE, 1.0, 2.0, 2.0, 10.0).kind,
+            position: Vec3::ZERO,
+            direction: Vec3::NEG_Z,
+            area_half_width: Vec3::X,
+            area_half_height: Vec3::Y,
+            shadow: None,
+        });
+        let mut lists = RenderLists::new();
+        for face in 0..6 {
+            lists.active_views.push(RenderView::new_shadow(
+                42,
+                face,
+                0,
+                "AreaShadow",
+                Mat4::IDENTITY,
+                myth_scene::camera::Frustum::default(),
+                (512, 512),
+                None,
+            ));
+        }
+        let workload = super::gpu_scene_shadow_family_workload(&lists, &scene);
+        assert_eq!(workload.cube_view_count, 6);
+        assert_eq!(workload.d2_view_count, 0);
+    }
 
     fn hook_cursor(
         scene_depth: Option<TextureNodeId>,

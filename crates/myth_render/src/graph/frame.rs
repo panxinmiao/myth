@@ -2112,17 +2112,48 @@ impl RenderFrame {
         let scene_caster_extent = max_distance.max(50.0);
 
         let shadow_view_start = active_views.len();
+        // A small, stable CPU main-light budget keeps six-face area shadows
+        // predictable. Light extraction sorts by camera score, so select by ID
+        // rather than list position to avoid changing owners during camera motion.
+        let mut area_shadow_ids: Vec<u64> = extracted_scene
+            .lights
+            .iter()
+            .filter(|light| light.cast_shadows && matches!(light.kind, LightKind::RectArea(_)))
+            .map(|light| light.id)
+            .collect();
+        area_shadow_ids.sort_unstable();
+        area_shadow_ids.truncate(shadow_utils::MAX_AREA_SHADOW_LIGHTS);
 
         for (light_buffer_index, light) in extracted_scene.lights.iter().enumerate() {
             if !light.cast_shadows {
                 continue;
             }
-            let shadow_cfg = light.shadow.clone().unwrap_or_default();
+            let shadow_cfg = light.effective_shadow_config();
 
             match &light.kind {
-                // Rectangular emitters currently provide unshadowed direct
-                // lighting, even when a caller manually enables this flag.
-                LightKind::RectArea(_) => continue,
+                LightKind::RectArea(_) => {
+                    if !area_shadow_ids.contains(&light.id) {
+                        continue;
+                    }
+                    // The cutoff starts at the nearest panel point. A cube
+                    // projection limited to range would miss receivers near
+                    // a large panel's edges, especially at grazing angles.
+                    let range = light.bounding_radius();
+                    if !camera.frustum.intersects_sphere(light.position, range) {
+                        continue;
+                    }
+                    let base_layer =
+                        u32::try_from(active_views.len() - shadow_view_start).unwrap_or(u32::MAX);
+                    shadow_utils::append_point_views(
+                        light.id,
+                        light_buffer_index,
+                        light.position,
+                        &myth_scene::light::PointLight { range },
+                        &shadow_cfg,
+                        base_layer,
+                        active_views,
+                    );
+                }
                 LightKind::Directional(_) => {
                     let cam_far = if camera.far.is_finite() {
                         camera.far
@@ -2216,6 +2247,9 @@ impl RenderFrame {
                 light.shadow_matrices.0 = [Mat4::IDENTITY; 4];
                 light.cascade_count = 0;
                 light.cascade_splits = Vec4::ZERO;
+                light.shadow_filter_params = glam::UVec4::ZERO;
+                light.shadow_softness = Vec4::ZERO;
+                light.shadow_projection.0 = [Vec4::ZERO; 4];
             }
 
             let mut directional_light_storage =
@@ -2226,6 +2260,9 @@ impl RenderFrame {
                 light.shadow_matrices.0 = [Mat4::IDENTITY; 4];
                 light.cascade_count = 0;
                 light.cascade_splits = Vec4::ZERO;
+                light.shadow_filter_params = glam::UVec4::ZERO;
+                light.shadow_softness = Vec4::ZERO;
+                light.shadow_projection.0 = [Vec4::ZERO; 4];
             }
         }
 
@@ -2239,16 +2276,36 @@ impl RenderFrame {
             let mut d2_layer_counter = 0u32;
 
             for (light_buffer_index, light) in extracted_scene.lights.iter().enumerate() {
-                if !light.cast_shadows || matches!(light.kind, LightKind::RectArea(_)) {
+                if !light.cast_shadows {
                     continue;
                 }
-                let shadow_cfg = light.shadow.clone().unwrap_or_default();
-                let is_point = matches!(light.kind, LightKind::Point(_));
+                let shadow_cfg = light.effective_shadow_config();
+                let is_point = light.uses_cube_shadow();
+                let light_radius = if matches!(light.kind, LightKind::RectArea(_)) {
+                    (4.0 * light.area_half_width.cross(light.area_half_height).length()
+                        / std::f32::consts::PI)
+                        .sqrt()
+                } else {
+                    shadow_cfg.light_radius
+                };
+                let filter_params = glam::UVec4::new(
+                    u32::from(shadow_cfg.filter == myth_scene::ShadowFilter::Pcss),
+                    shadow_cfg.blocker_samples,
+                    shadow_cfg.filter_samples,
+                    0,
+                );
+                let softness = Vec4::new(
+                    light_radius,
+                    shadow_cfg.angular_radius,
+                    shadow_cfg.max_filter_radius,
+                    0.0,
+                );
 
                 let mut base_layer = u32::MAX;
                 let mut view_count = 0u32;
                 let mut cascade_matrices = [Mat4::IDENTITY; MAX_CASCADES as usize];
                 let mut cascade_splits_arr = [0.0f32; MAX_CASCADES as usize];
+                let mut projections = [Vec4::ZERO; MAX_CASCADES as usize];
 
                 for view in active_views {
                     let ViewTarget::ShadowLight {
@@ -2279,6 +2336,10 @@ impl RenderFrame {
                         gpu_light.point_shadow_index = point_shadow_counter;
                         gpu_light.shadow_bias = shadow_cfg.bias;
                         gpu_light.shadow_normal_bias = shadow_cfg.normal_bias;
+                        gpu_light.shadow_filter_params = filter_params;
+                        gpu_light.shadow_softness = softness;
+                        gpu_light.shadow_projection.0[0] =
+                            Vec4::new(0.1, light.bounding_radius().max(0.11), 0.5, 0.5);
                     }
                     point_shadow_counter += 1;
                     continue;
@@ -2299,6 +2360,12 @@ impl RenderFrame {
                     let cascade_idx = (layer_index - base_layer) as usize;
                     if cascade_idx < MAX_CASCADES as usize {
                         cascade_matrices[cascade_idx] = view.view_projection;
+                        if let Some(raster) = view.raster_projection {
+                            projections[cascade_idx] = shadow_utils::projection_depth_params(
+                                raster.projection,
+                                light.is_directional(),
+                            );
+                        }
                         if let Some(split) = view.csm_split {
                             cascade_splits_arr[cascade_idx] = split;
                         }
@@ -2323,6 +2390,9 @@ impl RenderFrame {
                     );
                     gpu_light.shadow_bias = shadow_cfg.bias;
                     gpu_light.shadow_normal_bias = shadow_cfg.normal_bias;
+                    gpu_light.shadow_filter_params = filter_params;
+                    gpu_light.shadow_softness = softness;
+                    gpu_light.shadow_projection.0 = projections;
                 }
                 d2_layer_counter += view_count;
             }
@@ -2345,21 +2415,15 @@ mod shadow_metadata_tests {
     use myth_resources::{buffer::CpuBuffer, uniforms::GpuLightStorage};
 
     #[test]
-    fn rect_area_lights_cannot_create_shadow_views_or_receive_shadow_metadata() {
-        use crate::core::view::RenderView;
+    fn rect_area_shadows_are_opt_in_and_cover_the_complete_panel_influence() {
         use glam::Affine3A;
-        use myth_scene::{Camera, Light, LightKind, RectAreaLight};
+        use myth_scene::{Camera, Light, ShadowFilter};
 
         let assets = AssetServer::new();
         let mut scene = Scene::new();
-        let mut light = Light::new_point(Vec3::ONE, 1.0, 10.0);
-        light.kind = LightKind::RectArea(RectAreaLight {
-            width: 4.0,
-            height: 2.0,
-            range: 10.0,
-        });
-        light.cast_shadows = true;
-        let light_id = light.id();
+        let light = Light::new_rect_area(Vec3::ONE, 1.0, 4.0, 2.0, 10.0);
+        assert!(!light.cast_shadows);
+        assert_eq!(light.shadow.as_ref().unwrap().map_size, 512);
         scene.add_light(light);
         scene.update_matrix_world();
         let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
@@ -2370,32 +2434,133 @@ mod shadow_metadata_tests {
         assert_eq!(extracted.local_light_count(), 1);
         extracted.prepare_gpu_scene_inputs(0.0);
 
-        // Bypass extraction's eligibility filter to exercise the shadow
-        // consumers themselves, including externally supplied stale views.
-        extracted.lights[0].cast_shadows = true;
         let mut views = Vec::new();
         RenderFrame::append_shadow_views(&extracted, &camera, &mut views);
-        assert!(
-            views.is_empty(),
-            "rectangular lights have no shadow projection"
-        );
+        assert!(views.is_empty());
 
-        let stale_view = RenderView::new_shadow(
-            light_id,
-            0,
-            0,
-            "UnsupportedAreaShadow",
-            Mat4::IDENTITY,
-            Frustum::default(),
-            (64, 64),
-            None,
-        );
-        RenderFrame::update_light_shadow_metadata(&[stale_view], &mut extracted);
+        extracted.lights[0].shadow = None;
+        assert_eq!(extracted.lights[0].effective_shadow_config().map_size, 512);
+        extracted.lights[0].shadow = Some(extracted.lights[0].effective_shadow_config());
+        extracted.lights[0].cast_shadows = true;
+        extracted.lights[0].shadow.as_mut().unwrap().filter = ShadowFilter::Pcss;
+        RenderFrame::append_shadow_views(&extracted, &camera, &mut views);
+        assert_eq!(views.len(), 6);
+        assert!(views.iter().all(|view| view.viewport_size == (512, 512)));
+        RenderFrame::update_light_shadow_metadata(&views, &mut extracted);
         let storage = extracted.local_light_storage_buffer.read();
         assert_eq!(storage[0].light_type, 3);
         assert_eq!(storage[0].shadow_layer_index, -1);
-        assert_eq!(storage[0].point_shadow_index, -1);
+        assert_eq!(storage[0].point_shadow_index, 0);
         assert_eq!(storage[0].cascade_count, 0);
+        assert_eq!(storage[0].shadow_filter_params.x, 1);
+        let far = 10.0 + 5.0_f32.sqrt();
+        assert!((storage[0].shadow_projection.0[0].y - far).abs() < 1.0e-5);
+        assert!(
+            (storage[0].shadow_softness.x - (8.0 / std::f32::consts::PI).sqrt()).abs() < 1.0e-5
+        );
+        for view in &views {
+            let projection = view.raster_projection.unwrap().projection;
+            let depth = projection.project_point3(Vec3::new(0.0, 0.0, -far)).z;
+            assert!((depth - 1.0).abs() < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn rect_area_shadow_budget_is_stable_under_light_order_changes() {
+        use glam::Affine3A;
+        use myth_scene::{Camera, Light};
+
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        for _ in 0..6 {
+            let mut light = Light::new_rect_area(Vec3::ONE, 1.0, 4.0, 2.0, 10.0);
+            light.cast_shadows = true;
+            scene.add_light(light);
+        }
+        scene.update_matrix_world();
+        let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
+        let camera = camera.extract_render_camera();
+        let mut extracted = ExtractedScene::new();
+        extracted.extract_into(&mut scene, &camera, &assets, 0.0, 64, false);
+        let mut expected: Vec<_> = extracted.lights.iter().map(|light| light.id).collect();
+        expected.sort_unstable();
+        expected.truncate(4);
+
+        for _ in 0..2 {
+            extracted.prepare_gpu_scene_inputs(0.0);
+            let mut views = Vec::new();
+            RenderFrame::append_shadow_views(&extracted, &camera, &mut views);
+            assert_eq!(views.len(), 24);
+            let mut selected: Vec<_> = views
+                .iter()
+                .filter_map(|view| match view.target {
+                    crate::core::view::ViewTarget::ShadowLight { light_id, .. } => Some(light_id),
+                    crate::core::view::ViewTarget::MainCamera => None,
+                })
+                .collect();
+            selected.sort_unstable();
+            selected.dedup();
+            assert_eq!(selected, expected);
+            RenderFrame::update_light_shadow_metadata(&views, &mut extracted);
+            {
+                let storage = extracted.local_light_storage_buffer.read();
+                for (light, gpu) in extracted.lights.iter().zip(storage.iter()) {
+                    assert_eq!(gpu.point_shadow_index >= 0, expected.contains(&light.id));
+                }
+            }
+            extracted.lights.reverse();
+        }
+    }
+
+    #[test]
+    fn pcss_shadow_metadata_uses_sanitized_budgets_and_actual_cascade_projections() {
+        use glam::Affine3A;
+        use myth_scene::{Camera, Light, ShadowFilter};
+
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let mut light = Light::new_directional(Vec3::ONE, 1.0);
+        light.cast_shadows = true;
+        let shadow = light.shadow.as_mut().unwrap();
+        shadow.filter = ShadowFilter::Pcss;
+        shadow.angular_radius = f32::NAN;
+        shadow.light_radius = f32::INFINITY;
+        shadow.max_filter_radius = f32::INFINITY;
+        shadow.blocker_samples = u32::MAX;
+        shadow.filter_samples = 0;
+        scene.add_light(light);
+        scene.update_matrix_world();
+        let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
+        let camera = camera.extract_render_camera();
+        let mut extracted = ExtractedScene::new();
+        extracted.extract_into(&mut scene, &camera, &assets, 0.0, 64, false);
+        extracted.prepare_gpu_scene_inputs(0.0);
+        let mut views = Vec::new();
+        RenderFrame::append_shadow_views(&extracted, &camera, &mut views);
+        assert_eq!(views.len(), 4);
+        RenderFrame::update_light_shadow_metadata(&views, &mut extracted);
+        let storage = extracted.directional_light_storage_buffer.read();
+        let gpu = &storage[0];
+        assert_eq!(gpu.shadow_filter_params, glam::UVec4::new(1, 64, 1, 0));
+        assert!(gpu.shadow_softness.is_finite());
+        for (params, view) in gpu.shadow_projection.0.iter().zip(&views) {
+            assert!(params.is_finite());
+            assert!(params.x < 0.0 && params.y > 0.0);
+            let projection = view.raster_projection.unwrap().projection;
+            assert!(
+                projection
+                    .project_point3(Vec3::new(0.0, 0.0, -params.x))
+                    .z
+                    .abs()
+                    < 1.0e-5
+            );
+            assert!(
+                (projection.project_point3(Vec3::new(0.0, 0.0, -params.y)).z - 1.0).abs() < 1.0e-5
+            );
+            assert!((2.0 * params.z - projection.x_axis.x.abs()).abs() < 1.0e-6);
+        }
     }
 
     fn seed_prior_shadow_metadata(buffer: &CpuBuffer<Vec<GpuLightStorage>>) {

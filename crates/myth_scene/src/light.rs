@@ -7,6 +7,16 @@ pub const LIGHT_FLAG_IS_SUN: u32 = 1 << 0;
 /// Light flag marking a directional light as the moon.
 pub const LIGHT_FLAG_IS_MOON: u32 = 1 << 1;
 
+/// Shadow-map filtering, selected independently for each light.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowFilter {
+    /// Fixed-size percentage-closer filtering (the compatibility default).
+    #[default]
+    Pcf,
+    /// Contact-hardening percentage-closer soft shadows.
+    Pcss,
+}
+
 #[derive(Debug, Clone)]
 pub struct ShadowConfig {
     pub bias: f32,
@@ -20,6 +30,18 @@ pub struct ShadowConfig {
     /// Maximum shadow distance for directional lights (default 100.0).
     /// Beyond this distance, no shadow is rendered.
     pub max_shadow_distance: f32,
+    pub filter: ShadowFilter,
+    /// Effective world-space emitter radius for point/spot PCSS shadows.
+    /// Rectangular lights derive their emitter size from their transformed panel.
+    pub light_radius: f32,
+    /// Directional PCSS emitter angular radius in radians (default: solar disc).
+    pub angular_radius: f32,
+    /// PCSS blocker-search sample budget, clamped to 1..=64 by extraction.
+    pub blocker_samples: u32,
+    /// PCSS filtering sample budget, clamped to 1..=64 by extraction.
+    pub filter_samples: u32,
+    /// Maximum PCSS search/filter radius in shadow-map texels, clamped to 1..=64.
+    pub max_filter_radius: f32,
 }
 
 impl Default for ShadowConfig {
@@ -31,6 +53,58 @@ impl Default for ShadowConfig {
             cascade_count: 4,
             cascade_split_lambda: 0.5,
             max_shadow_distance: 100.0,
+            filter: ShadowFilter::Pcf,
+            light_radius: 0.1,
+            angular_radius: 0.00465,
+            blocker_samples: 16,
+            filter_samples: 32,
+            max_filter_radius: 32.0,
+        }
+    }
+}
+
+impl ShadowConfig {
+    /// Default budget for an optional rectangular main light (six 512px faces).
+    #[must_use]
+    pub fn for_rect_area() -> Self {
+        Self {
+            map_size: 512,
+            ..Self::default()
+        }
+    }
+
+    /// Returns finite, bounded settings for shadow allocation and GPU evaluation.
+    /// Authored values are retained on the scene component.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        fn finite(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
+            if value.is_finite() {
+                value.clamp(min, max)
+            } else {
+                fallback
+            }
+        }
+
+        let defaults = Self::default();
+        Self {
+            bias: finite(self.bias, defaults.bias, f32::MIN, f32::MAX),
+            normal_bias: finite(self.normal_bias, defaults.normal_bias, f32::MIN, f32::MAX),
+            map_size: self.map_size.max(1),
+            cascade_count: self.cascade_count.clamp(1, 4),
+            cascade_split_lambda: finite(self.cascade_split_lambda, 0.5, 0.0, 1.0),
+            max_shadow_distance: if self.max_shadow_distance.is_finite()
+                && self.max_shadow_distance > 0.0
+            {
+                self.max_shadow_distance
+            } else {
+                defaults.max_shadow_distance
+            },
+            filter: self.filter,
+            light_radius: finite(self.light_radius, defaults.light_radius, 0.0, 1.0e6),
+            angular_radius: finite(self.angular_radius, defaults.angular_radius, 0.0, 0.5),
+            blocker_samples: self.blocker_samples.clamp(1, 64),
+            filter_samples: self.filter_samples.clamp(1, 64),
+            max_filter_radius: finite(self.max_filter_radius, 32.0, 1.0, 64.0),
         }
     }
 }
@@ -60,7 +134,8 @@ pub struct SpotLight {
 /// emitting side, while mirroring both preserves it. Z scale alone has no effect.
 /// Numerically degenerate panels (including almost-collinear sheared axes) and
 /// parameters whose GPU distance/area calculations overflow are disabled.
-/// This light does not cast shadows.
+/// Optional shadows approximate the panel's visibility using a central cube map.
+/// At most four visible CPU rectangular lights cast shadows in a frame.
 #[derive(Debug, Clone)]
 pub struct RectAreaLight {
     /// Full local-space width. Must be finite and positive.
@@ -162,14 +237,16 @@ impl Light {
         }
     }
 
-    /// Creates a single-sided, unshadowed rectangular area light.
+    /// Creates a single-sided rectangular area light with shadows disabled.
     ///
     /// `color * intensity` is emitted surface radiance, so enlarging the panel
     /// increases total emitted energy without changing its surface brightness.
     /// The panel lies in local XY and faces -Z; see [`RectAreaLight`] for transform
     /// and range semantics. Non-positive/non-finite dimensions, range, intensity,
     /// non-finite color/position, or a degenerate world transform disable the light.
-    /// Enabling `cast_shadows` later has no effect for this light kind.
+    /// Enable `cast_shadows` for approximate central-cube visibility. Its default
+    /// shadow map is 512 pixels per face; choose [`ShadowFilter::Pcss`] for soft
+    /// shadows. The approximation does not integrate visibility across the panel.
     #[must_use]
     pub fn new_rect_area(color: Vec3, intensity: f32, width: f32, height: f32, range: f32) -> Self {
         let uuid = Uuid::new_v4();
@@ -185,7 +262,7 @@ impl Light {
                 range,
             }),
             cast_shadows: false,
-            shadow: None,
+            shadow: Some(ShadowConfig::for_rect_area()),
         }
     }
 
@@ -212,5 +289,63 @@ impl Light {
             cast_shadows: false,
             shadow: Some(ShadowConfig::default()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcss_settings_are_finite_bounded_and_preserve_pcf_defaults() {
+        let defaults = ShadowConfig::default();
+        assert_eq!(defaults.filter, ShadowFilter::Pcf);
+        let sanitized = defaults.sanitized();
+        assert_eq!(sanitized.map_size, 2048);
+        assert_eq!(sanitized.bias.to_bits(), defaults.bias.to_bits());
+        assert_eq!(
+            sanitized.normal_bias.to_bits(),
+            defaults.normal_bias.to_bits()
+        );
+        let authored = ShadowConfig {
+            map_size: 8192,
+            bias: -2.0,
+            normal_bias: -0.25,
+            max_shadow_distance: 2.0e6,
+            ..ShadowConfig::default()
+        };
+        let unchanged = authored.sanitized();
+        assert_eq!(unchanged.map_size, authored.map_size);
+        assert_eq!(unchanged.bias.to_bits(), authored.bias.to_bits());
+        assert_eq!(
+            unchanged.max_shadow_distance.to_bits(),
+            authored.max_shadow_distance.to_bits()
+        );
+        assert_eq!(
+            unchanged.normal_bias.to_bits(),
+            authored.normal_bias.to_bits()
+        );
+        let invalid = ShadowConfig {
+            filter: ShadowFilter::Pcss,
+            map_size: 0,
+            light_radius: f32::INFINITY,
+            angular_radius: f32::NAN,
+            blocker_samples: 0,
+            filter_samples: u32::MAX,
+            max_filter_radius: -10.0,
+            ..ShadowConfig::default()
+        };
+        let safe = invalid.sanitized();
+        assert_eq!(safe.filter, ShadowFilter::Pcss);
+        assert_eq!(safe.map_size, 1);
+        assert!(safe.light_radius.is_finite());
+        assert!(safe.angular_radius.is_finite());
+        assert_eq!(safe.blocker_samples, 1);
+        assert_eq!(safe.filter_samples, 64);
+        assert_eq!(safe.max_filter_radius.to_bits(), 1.0_f32.to_bits());
+        assert_eq!(
+            invalid.blocker_samples, 0,
+            "sanitization must not edit authored settings"
+        );
     }
 }

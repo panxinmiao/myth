@@ -347,6 +347,29 @@ impl ExtractedLight {
         matches!(self.kind, LightKind::Directional(_))
     }
 
+    /// Point lights and the central-projection area approximation share the
+    /// same cube shadow allocation, culling, and receiver depth contract.
+    #[inline]
+    #[must_use]
+    pub(crate) fn uses_cube_shadow(&self) -> bool {
+        matches!(self.kind, LightKind::Point(_) | LightKind::RectArea(_))
+    }
+
+    /// Resolve the kind-specific default before allocation and receiver packing.
+    #[must_use]
+    pub(crate) fn effective_shadow_config(&self) -> ShadowConfig {
+        self.shadow
+            .clone()
+            .unwrap_or_else(|| {
+                if matches!(self.kind, LightKind::RectArea(_)) {
+                    ShadowConfig::for_rect_area()
+                } else {
+                    ShadowConfig::default()
+                }
+            })
+            .sanitized()
+    }
+
     #[inline]
     #[must_use]
     pub fn local_range(&self) -> f32 {
@@ -1111,7 +1134,6 @@ impl ExtractedScene {
 
             let mut area_half_width = Vec3::ZERO;
             let mut area_half_height = Vec3::ZERO;
-            let is_area = matches!(light.kind, LightKind::RectArea(_));
             if let LightKind::RectArea(area) = &light.kind {
                 if !area.is_valid()
                     || !position.is_finite()
@@ -1156,13 +1178,13 @@ impl ExtractedScene {
                 color: light.color,
                 intensity: light.intensity,
                 flags: light.flags,
-                cast_shadows: light.cast_shadows && !is_area,
+                cast_shadows: light.cast_shadows,
                 kind: light.kind.clone(),
                 position,
                 direction,
                 area_half_width,
                 area_half_height,
-                shadow: if is_area { None } else { light.shadow.clone() },
+                shadow: light.shadow.as_ref().map(ShadowConfig::sanitized),
             };
 
             if !light_is_visible_for_camera(&extracted_light, camera) {
@@ -2136,10 +2158,10 @@ mod tests {
                 Vec3::Z
             };
             assert!(light.direction.abs_diff_eq(expected_normal, 1e-5));
-            assert!(!light.cast_shadows);
-            assert!(light.shadow.is_none());
+            assert!(light.cast_shadows);
+            assert!(light.shadow.is_some());
             assert!(
-                !extracted
+                extracted
                     .scene_variants
                     .contains(super::SceneFeatures::HAS_SHADOWS)
             );

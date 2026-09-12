@@ -80,7 +80,8 @@ pub use gaussian::{
     GaussianRadialRevealFinish, GaussianRadialRevealMode, GaussianRadialTintBlend, GaussianReveal,
 };
 pub use light::{
-    DirectionalLight, Light, LightKind, PointLight, RectAreaLight, ShadowConfig, SpotLight,
+    DirectionalLight, Light, LightKind, PointLight, RectAreaLight, ShadowConfig, ShadowFilter,
+    SpotLight,
 };
 pub use mutation::{
     SceneFullRebuildReasons, SceneMutation, SceneMutationBatch, SceneMutationCursor,

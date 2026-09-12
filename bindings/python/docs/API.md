@@ -377,6 +377,7 @@ Use `PhysicalMaterial` for most PBR scenes. The bindings accept color strings su
 - `PointLight`
 - `SpotLight`
 - `RectAreaLight`
+- `ShadowConfig` and `ShadowFilter`
 
 The runtime node proxies expose their components through `node.camera` and `node.light`, so you can create a node first and tune the attached component later.
 
@@ -399,9 +400,63 @@ the node. Invalid dimensions, range, intensity, or degenerate transforms disable
 the light, matching the Rust API. It does not create a visible mesh.
 
 Descriptors and `RectAreaLightComponent` expose mutable `color`, `intensity`,
-`width`, `height`, and `range`. `cast_shadows` is read-only and always `False`;
-area-light shadows are not supported. Changes to a descriptor after
+`width`, `height`, `range`, and `cast_shadows`. Changes to a descriptor after
 `scene.add_light()` do not affect the scene; use `node.light` for live edits.
+
+### PCF, PCSS, and area-light shadows
+
+All four light descriptors accept keyword-only `shadow=ShadowConfig(...)`.
+Existing positional arguments are unchanged; `RectAreaLight` also accepts
+keyword-only `cast_shadows=False`. Shadows remain opt-in for every light.
+
+```python
+panel = scene.add_light(myth.RectAreaLight(
+    intensity=12.0, width=2.0, height=1.0, range=15.0,
+    cast_shadows=True,
+    shadow=myth.ShadowConfig(filter=myth.ShadowFilter.PCSS, map_size=512),
+))
+panel.position = [0, 4, 3]
+panel.look_at([0, 0, 0])
+
+# shadow is a snapshot on both descriptors and live components.
+settings = panel.light.shadow
+settings.filter = myth.ShadowFilter.PCF
+panel.light.shadow = settings  # apply the modified copy
+panel.light.shadow = None      # restore RectAreaLight defaults (PCF, 512)
+panel.light.cast_shadows = False  # disable shadows
+```
+
+`ShadowFilter.PCF` preserves fixed-radius filtering and is the default.
+`ShadowFilter.PCSS` searches blockers, estimates the penumbra, then performs
+variable-radius PCF. Lights can use different filters in the same scene.
+
+| `ShadowConfig` field | Default | Meaning |
+| --- | --- | --- |
+| `filter` | `ShadowFilter.PCF` | Per-light shadow filtering |
+| `bias`, `normal_bias` | `0.0`, `0.02` | Shadow depth and world-space normal offsets |
+| `map_size` | `2048` | Shadow-map dimension per face; implicit Area default is `512` |
+| `cascade_count` | `4` | Directional cascade count |
+| `cascade_split_lambda` | `0.5` | Directional logarithmic/uniform split blend |
+| `max_shadow_distance` | `100.0` | Directional shadow distance |
+| `light_radius` | `0.1` | Point/Spot PCSS source radius in world units |
+| `angular_radius` | `0.00465` | Directional PCSS angular radius in radians |
+| `blocker_samples`, `filter_samples` | `16`, `32` | PCSS blocker-search and filtering budgets, clamped to 1–64 |
+| `max_filter_radius` | `32.0` | PCSS radius cap in shadow-map texels |
+
+Constructor `shadow=None` and assigning `light.shadow=None` restore per-kind
+defaults. The `.shadow` getter always returns an independent `ShadowConfig`:
+changing `light.shadow.filter` alone does not update the light. Assign the
+modified copy back. Runtime getters preserve the authored values; the renderer
+sanitizes unsupported numeric values before GPU use.
+
+Area-light shadows approximate visibility from the panel center and modulate
+the LTC lighting result using six shadow-map faces per light. PCSS softness uses the transformed panel dimensions;
+`light_radius` and `angular_radius` do not override it. This approximation does
+not integrate per-point visibility over the emitter and can miss partial
+occlusion of a rectangular highlight. At most four CPU area lights receive
+shadow maps; additional area lights remain illuminated without shadows.
+GPU-generated lights do not automatically allocate shadow maps. Enable area
+shadows for a small number of main lights and keep secondary lights unshadowed.
 
 ---
 

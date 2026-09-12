@@ -151,6 +151,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var geometry: GeometricContext;
     geometry.position = world_position;
     geometry.normal = normal;
+    // Native Gaussians provide an integrated surface normal, not a triangle plane.
+    geometry.shadow_normal = normal;
     geometry.view_dir = view;
 
     var material: SurfaceContext;

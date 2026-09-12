@@ -12,7 +12,7 @@ fn evaluate_direct_light(
     receive_shadows: bool,
 ) {
     if (light.light_type == 3u) {
-        evaluate_rect_area_light(light, geometry, material, reflected_light);
+        evaluate_rect_area_light(light, geometry, material, reflected_light, receive_shadows);
     } else if (light.light_type <= 2u) {
         let punctual_light = evaluate_light_visibility(light, geometry, receive_shadows);
         if (punctual_light.visible) {

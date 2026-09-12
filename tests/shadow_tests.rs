@@ -197,6 +197,83 @@ fn frustum_corners_symmetry() {
     );
 }
 
+#[test]
+fn orthographic_slices_keep_constant_extents_and_tight_shadow_coverage() {
+    let mut cam = make_render_camera(
+        Vec3::new(3.0, 4.0, 7.0),
+        Vec3::new(-0.3, -0.4, -1.0),
+        60.0,
+        1.0,
+        0.1,
+    );
+    // Shifted, reverse-Z orthographic bounds exercise both the projection
+    // type and its nonzero XY translation, which a FOV formula loses.
+    let projection = Mat4::orthographic_rh(-7.0, 3.0, -2.0, 6.0, 30.0, 0.1);
+    cam.projection_matrix = projection;
+    cam.unjittered_projection = projection;
+    cam.view_projection_matrix = projection * cam.view_matrix;
+    cam.far = 30.0;
+    let corners = compute_frustum_corners_world(&cam, 1.0, 15.0);
+    let expected_xy = [
+        Vec2::new(-7.0, -2.0),
+        Vec2::new(3.0, -2.0),
+        Vec2::new(3.0, 6.0),
+        Vec2::new(-7.0, 6.0),
+    ];
+    for (index, corner) in corners.iter().enumerate() {
+        let view_corner = cam.view_matrix.transform_point3(*corner);
+        assert!(
+            view_corner
+                .truncate()
+                .abs_diff_eq(expected_xy[index % 4], EPSILON)
+        );
+        assert!((view_corner.z + if index < 4 { 1.0 } else { 15.0 }).abs() < EPSILON);
+        let ndc = projection.project_point3(view_corner);
+        assert!((ndc.x.abs() - 1.0).abs() < EPSILON);
+        assert!((ndc.y.abs() - 1.0).abs() < EPSILON);
+    }
+
+    let vp = build_cascade_vp(Vec3::new(-0.3, -1.0, -0.5), &corners, 512, 20.0);
+    let projection_radius = vp.row(0).truncate().length().recip();
+    // The intended box has half-extents (5, 4, 7), irrespective of its
+    // distance from the camera. A radius near 10 must cover it, not near 100.
+    let intended_radius = Vec3::new(5.0, 4.0, 7.0).length();
+    assert!((intended_radius..intended_radius * 1.03).contains(&projection_radius));
+    for corner in corners {
+        let ndc = vp.project_point3(corner);
+        assert!(ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0);
+        assert!((0.0..=1.0).contains(&ndc.z));
+    }
+}
+
+#[test]
+fn asymmetric_perspective_slices_reproject_to_viewport_corners() {
+    let mut cam = make_render_camera(Vec3::ZERO, Vec3::NEG_Z, 60.0, 1.5, 0.1);
+    let mut projection = cam.unjittered_projection;
+    projection.z_axis.x = 0.23;
+    projection.z_axis.y = -0.17;
+    projection.y_axis.x = 0.08;
+    cam.projection_matrix = projection;
+    cam.unjittered_projection = projection;
+    let corners = compute_frustum_corners_world(&cam, 1.0, 15.0);
+    let expected_ndc = [
+        Vec2::new(-1.0, -1.0),
+        Vec2::new(1.0, -1.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(-1.0, 1.0),
+    ];
+    for (index, corner) in corners.iter().enumerate() {
+        let ndc = projection.project_point3(*corner);
+        assert!(ndc.truncate().abs_diff_eq(expected_ndc[index % 4], EPSILON));
+        assert!((corner.z + if index < 4 { 1.0 } else { 15.0 }).abs() < EPSILON);
+    }
+
+    // TAA modifies only the raster projection; the CSM must remain still.
+    cam.projection_matrix.z_axis.x += 0.001;
+    cam.projection_matrix.z_axis.y -= 0.002;
+    assert_eq!(corners, compute_frustum_corners_world(&cam, 1.0, 15.0));
+}
+
 // ============================================================================
 // build_cascade_vp Tests
 // ============================================================================
@@ -246,6 +323,90 @@ fn cascade_vp_frustum_center_inside() {
         ndc.x.abs() <= 1.5 && ndc.y.abs() <= 1.5,
         "Frustum center should project near NDC center, got {ndc:?}"
     );
+}
+
+#[test]
+fn cascade_projection_keeps_small_frusta_tight() {
+    let cam = make_render_camera(Vec3::ZERO, Vec3::NEG_Z, 60.0, 16.0 / 9.0, 0.1);
+    for far in [4.0, 8.0, 20.0] {
+        let corners = compute_frustum_corners_world(&cam, 0.1, far);
+        let center = corners.iter().copied().sum::<Vec3>() / 8.0;
+        let required_radius = corners
+            .iter()
+            .map(|corner| corner.distance(center))
+            .fold(0.0_f32, f32::max);
+        for direction in [Vec3::NEG_Y, Vec3::new(-0.3, -1.0, -0.6), Vec3::NEG_Z] {
+            let vp = build_cascade_vp(direction, &corners, 2048, 20.0);
+            let projection_radius = vp.row(0).truncate().length().recip();
+            assert!(projection_radius >= required_radius - EPSILON);
+            assert!(
+                projection_radius <= required_radius * 1.03,
+                "cascade far={far}: radius {projection_radius} wastes resolution around {required_radius}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cascade_snapping_preserves_frustum_corner_coverage() {
+    // A long, thin slice approaches the sphere's X boundary and makes clipping
+    // from center snapping observable even with a small map.
+    let corners = [
+        Vec3::new(-3.0, -0.1, -0.1),
+        Vec3::new(3.0, -0.1, -0.1),
+        Vec3::new(3.0, 0.1, -0.1),
+        Vec3::new(-3.0, 0.1, -0.1),
+        Vec3::new(-3.0, -0.1, 0.1),
+        Vec3::new(3.0, -0.1, 0.1),
+        Vec3::new(3.0, 0.1, 0.1),
+        Vec3::new(-3.0, 0.1, 0.1),
+    ];
+    for resolution in [1, 2, 16, 32, 512, 2048] {
+        let base_vp = build_cascade_vp(Vec3::NEG_Z, &corners, resolution, 20.0);
+        let texel_size = 2.0 / (base_vp.row(0).truncate().length() * resolution as f32);
+        for phase in [-1.49, -0.51, -0.49, 0.0, 0.49, 0.51, 1.49] {
+            let offset = Vec3::new(phase * texel_size, -phase * texel_size, 2.0);
+            let moved = corners.map(|corner| corner + offset);
+            let vp = build_cascade_vp(Vec3::NEG_Z, &moved, resolution, 20.0);
+            for corner in moved {
+                let ndc = vp.project_point3(corner);
+                assert!(
+                    ndc.x.abs() <= 1.0 + EPSILON
+                        && ndc.y.abs() <= 1.0 + EPSILON
+                        && (0.0..=1.0).contains(&ndc.z),
+                    "map={resolution}, phase={phase}: frustum corner clipped at {ndc:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cascade_translation_preserves_the_shadow_texel_grid() {
+    let cam = make_render_camera(Vec3::ZERO, Vec3::NEG_Z, 60.0, 16.0 / 9.0, 0.1);
+    let corners = compute_frustum_corners_world(&cam, 0.1, 8.0);
+    let resolution = 1024;
+    let base_vp = build_cascade_vp(Vec3::NEG_Z, &corners, resolution, 20.0);
+    let texel_size = 2.0 / (base_vp.row(0).truncate().length() * resolution as f32);
+    let world_point = Vec3::new(0.5, 0.2, -4.0);
+    let base_uv = base_vp.project_point3(world_point).truncate();
+
+    for texel_offset in [0.2, 1.2, 2.2, -1.2] {
+        let moved = corners
+            .map(|corner| corner + Vec3::new(texel_offset * texel_size, -0.3 * texel_size, 0.0));
+        let moved_vp = build_cascade_vp(Vec3::NEG_Z, &moved, resolution, 20.0);
+        let moved_uv = moved_vp.project_point3(world_point).truncate();
+        let pixel_delta = (moved_uv - base_uv) * (resolution as f32 * 0.5);
+        assert!(
+            (pixel_delta.x + texel_offset.round()).abs() < 0.002 && pixel_delta.y.abs() < 0.002,
+            "camera shift={texel_offset} texels moved the stationary receiver by {pixel_delta:?} pixels"
+        );
+        assert!(
+            (moved_vp.row(0).truncate().length() - base_vp.row(0).truncate().length()).abs()
+                < 1.0e-6,
+            "rigid camera translation changed cascade scale"
+        );
+    }
 }
 
 // ============================================================================

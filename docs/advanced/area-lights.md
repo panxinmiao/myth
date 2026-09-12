@@ -32,7 +32,9 @@ softbox.light.width = 4.0
 ```
 
 The Python component's `color`, `intensity`, `width`, `height` and `range` are
-editable at runtime. Its `cast_shadows` property is read-only and always `False`.
+editable at runtime. `cast_shadows` defaults to `False`; set it to `True` to opt
+into approximate main-light shadows. The `shadow` configuration is editable by
+assigning back a modified snapshot.
 
 ## Shape, orientation and intensity
 
@@ -103,10 +105,12 @@ area-light BTDF integral.
 
 ## Shadows and performance
 
-This version does **not** cast area-light shadows. Setting `cast_shadows` in Rust does
-not allocate a point or spot shadow for a rectangle. Visible walls and fixture
-meshes do not block its direct illumination. Use scene composition accordingly;
-punctual lights retain their existing shadow support.
+Area lights are unshadowed by default. CPU-managed main lights can opt into
+center-projected approximate shadows with PCF or PCSS. At most four area shadow
+cubes are allocated; GPU-generated lights do not create shadow views. See
+[PCF and PCSS shadows](./soft-shadows) for configuration, budgets and the limits
+of the equal-area circular penumbra approximation. Disable shadow casting on
+visible fixture meshes that would cover the light's representative center.
 
 An area light costs more to shade than a point light and can overlap more
 clusters. Prefer a modest number of area key lights with punctual accent lights.
@@ -118,6 +122,8 @@ The existing finite cluster index budget still applies.
   radiance and material roughness, with punctual and clustered comparisons.
 - **GPU Area Light Pavilion** (`gpu_area_lights`): a GPU-generated panel array with
   mixed CPU lighting and a GPU-only mode.
+- **Soft Shadow Gallery** (`soft_shadows`): CPU main-light PCF/PCSS comparisons,
+  panel size, caster separation and approximate area shadows.
 
 ```bash
 cargo run --example area_lights --features egui

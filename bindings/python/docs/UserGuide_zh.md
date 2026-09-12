@@ -216,6 +216,25 @@ if cube_node.mesh:
 
 这是在节点创建之后继续微调相机、灯光和网格组件的推荐方式。
 
+### 软阴影
+
+默认阴影过滤仍是 PCF。可以逐灯启用 PCSS，让半影随遮挡物与接收表面的距离变化：
+
+```python
+settings = sun.light.shadow  # 独立副本
+settings.filter = myth.ShadowFilter.PCSS
+settings.angular_radius = 0.00465  # 平行光使用弧度
+sun.light.shadow = settings       # 赋回后生效
+sun.light.cast_shadows = True
+```
+
+Point/Spot 使用世界单位的 `light_radius`，RectAreaLight 则直接使用变换后的灯板尺寸。
+区域光构造时可传入 `cast_shadows=True, shadow=myth.ShadowConfig(
+filter=myth.ShadowFilter.PCSS, map_size=512)`，目前为最多四盏 CPU 主灯提供近似阴影。
+`light.shadow=None` 用于重置配置；`cast_shadows=False` 用于关闭阴影。完整参数与快照语义
+见 [阴影配置](API_zh.md#pcfpcss-与区域光阴影)。
+
+
 ---
 
 ## 5. 资产加载
@@ -425,6 +444,7 @@ def on_update(ctx: myth.Engine, frame: myth.FrameState) -> None:
 | [../examples/video_texture.py](../examples/video_texture.py) | 动态纹理更新 |
 | [../examples/gaussian_splatting.py](../examples/gaussian_splatting.py) | Gaussian splatting |
 | [../examples/shadows.py](../examples/shadows.py) | 灯光与阴影开关 |
+| [../examples/headless_shadow_test.py](../examples/headless_shadow_test.py) | PCF/PCSS 配置与区域光阴影渲染验证 |
 | [../examples/gltf_viewer.py](../examples/gltf_viewer.py) | 通用 GLB 查看器 |
 | [../examples/glfw_demo.py](../examples/glfw_demo.py) | 外部窗口集成 |
 | [../examples/pyside_demo.py](../examples/pyside_demo.py) | Qt 嵌入 |

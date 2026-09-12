@@ -375,6 +375,7 @@ Object3D 是场景节点句柄，包含变换助手和可选的类型化组件�
 - PointLight
 - SpotLight
 - RectAreaLight
+- ShadowConfig 与 ShadowFilter
 
 运行时创建节点后，可以通过 node.camera 与 node.light 继续调整对应组件。
 
@@ -396,8 +397,57 @@ panel.light.intensity = 10.0
 创建光源不会自动生成可见灯板网格。
 
 描述符和 `RectAreaLightComponent` 的 `color`、`intensity`、`width`、`height`、
-`range` 都可读写。`cast_shadows` 只读且始终为 `False`，当前不支持区域光阴影。
-`scene.add_light()` 会复制描述符；创建后请通过 `node.light` 实时修改场景中的灯光。
+`range`、`cast_shadows` 都可读写。`scene.add_light()` 会复制描述符；创建后请通过
+`node.light` 实时修改场景中的灯光。
+
+### PCF、PCSS 与区域光阴影
+
+四种灯光描述符均接受仅限关键字的 `shadow=ShadowConfig(...)`，原有位置参数保持兼容。
+`RectAreaLight` 新增仅限关键字的 `cast_shadows=False`。所有灯光的阴影默认关闭。
+
+```python
+panel = scene.add_light(myth.RectAreaLight(
+    intensity=12.0, width=2.0, height=1.0, range=15.0,
+    cast_shadows=True,
+    shadow=myth.ShadowConfig(filter=myth.ShadowFilter.PCSS, map_size=512),
+))
+panel.position = [0, 4, 3]
+panel.look_at([0, 0, 0])
+
+# 描述符与实时组件的 shadow 都返回独立快照。
+settings = panel.light.shadow
+settings.filter = myth.ShadowFilter.PCF
+panel.light.shadow = settings  # 赋回后生效
+panel.light.shadow = None      # 重置区域光默认配置（PCF、512）
+panel.light.cast_shadows = False  # 关闭阴影
+```
+
+`ShadowFilter.PCF` 是默认模式，保留固定半径过滤。`ShadowFilter.PCSS` 先搜索遮挡物、
+估计半影，再进行可变半径 PCF。同一场景中可以按灯选择不同过滤方式。
+
+| `ShadowConfig` 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `filter` | `ShadowFilter.PCF` | 逐灯选择过滤方式 |
+| `bias`、`normal_bias` | `0.0`、`0.02` | 阴影深度偏移、世界空间法线偏移 |
+| `map_size` | `2048` | 每个阴影面的贴图边长；区域光的隐式默认值是 `512` |
+| `cascade_count` | `4` | 平行光级联数量 |
+| `cascade_split_lambda` | `0.5` | 平行光对数/均匀级联划分混合比例 |
+| `max_shadow_distance` | `100.0` | 平行光阴影距离 |
+| `light_radius` | `0.1` | Point/Spot 的 PCSS 光源半径，世界单位 |
+| `angular_radius` | `0.00465` | Directional 的 PCSS 角半径，弧度 |
+| `blocker_samples`、`filter_samples` | `16`、`32` | PCSS 遮挡搜索与过滤采样预算，限制在 1–64 |
+| `max_filter_radius` | `32.0` | PCSS 过滤半径上限，以阴影贴图 texel 为单位 |
+
+构造参数 `shadow=None` 与赋值 `light.shadow=None` 均恢复该灯种的默认配置。
+读取 `.shadow` 总会得到独立的 `ShadowConfig`；仅修改 `light.shadow.filter` 不会作用到
+灯光，必须将修改后的配置赋回。读取返回作者设置的值；渲染器在提交 GPU 前会对不支持的
+数值进行规范化。
+
+区域光阴影从灯板中心的六面阴影贴图近似估计可见性，再调制 LTC 光照结果。PCSS 软度取自变换后的灯板
+尺寸，`light_radius` 和 `angular_radius` 不会覆盖它。这并不积分灯板各点的实际可见性，
+无法准确表现矩形高光的局部遮挡。最多为四盏 CPU 区域光分配阴影贴图，超出预算的区域光
+继续照明但不投射阴影。GPU 生成的光源不会自动分配阴影贴图。建议仅为少量区域主灯启用
+阴影，辅助光保持无阴影。
 
 ---
 

@@ -206,6 +206,8 @@ fn myth_binding(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<camera::PyAntiAliasing>()?;
     m.add_class::<camera::PyPerspectiveCamera>()?;
     m.add_class::<camera::PyOrthographicCamera>()?;
+    m.add_class::<light::PyShadowFilter>()?;
+    m.add_class::<light::PyShadowConfig>()?;
     m.add_class::<light::PyDirectionalLight>()?;
     m.add_class::<light::PyPointLight>()?;
     m.add_class::<light::PySpotLight>()?;
