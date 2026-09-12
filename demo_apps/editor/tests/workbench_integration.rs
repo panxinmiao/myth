@@ -418,3 +418,50 @@ fn scene_and_material_camera_ui_black_bars_follow_runtime_aspect_without_idle_co
         assert_eq!(session.document, original);
     }
 }
+
+#[test]
+fn default_animation_dock_exposes_camera_capture_controls_without_scrolling() {
+    use myth_editor::animation_authoring::{self, TrsChannels};
+    use myth_editor::animation_pose::PoseSession;
+    use myth_editor::animation_workbench::WorkbenchCommand;
+
+    let mut session = EditorSession::new(std::env::temp_dir()).unwrap();
+    let camera = session.document.active_camera.clone().unwrap();
+    let document =
+        animation_authoring::create_transform_clip(&session.document, &camera, TrsChannels::TR)
+            .unwrap();
+    session
+        .apply_document("Create camera animation", document)
+        .unwrap();
+    session.selected = Some(camera.clone());
+    let action = session.document.animation.players[&camera]
+        .actions
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let original = session.document.clone();
+    let mut harness = Harness::new();
+    harness.state.dock = DockTab::Animation;
+    harness.state.animation_authoring = true;
+    harness.state.pose = Some(PoseSession::new(&camera, action, 2.0));
+    harness.state.pose_document = Some(std::sync::Arc::new(original.clone()));
+    harness.settle(&session);
+
+    let commands = harness.click_text(&session, "Capture TRS");
+    assert!(matches!(commands.as_slice(),
+        [UiAction::Workbench(WorkbenchCommand::Record { target, channels })]
+        if target == &camera && channels.translation && channels.rotation && !channels.scale));
+    let commands = harness.click_text(&session, "Capture editor view (TR)");
+    assert!(matches!(commands.as_slice(),
+        [UiAction::Workbench(WorkbenchCommand::RecordView { target })] if target == &camera));
+    let commands = harness.click_text(&session, "End pose");
+    assert!(matches!(
+        commands.as_slice(),
+        [UiAction::Workbench(WorkbenchCommand::End)]
+    ));
+    assert_eq!(
+        session.document, original,
+        "capture buttons must emit explicit transactions"
+    );
+}

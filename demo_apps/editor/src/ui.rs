@@ -14,6 +14,8 @@ use myth_scene_io::{
 
 use crate::animation_editor::{self, AnimationCommand, AnimationUiState};
 use crate::animation_preview::{PreviewCommand, PreviewStatus};
+use crate::animation_pose::PoseSession;
+use crate::animation_workbench::{self, WorkbenchCommand, WorkbenchState};
 use crate::camera_editor::{CameraAspect, CameraView};
 use crate::display_name;
 use crate::keyframe_editor::{self, KeyframeCommand, KeyframeUiState};
@@ -75,6 +77,10 @@ pub struct UiState {
     pub runtime_cameras: Option<crate::camera_editor::CameraUiSnapshot>,
     pub material_preview: Option<String>,
     pub material_preview_aspect: f32,
+    pub animation_authoring: bool,
+    pub workbench: WorkbenchState,
+    pub pose: Option<PoseSession>,
+    pub pose_document: Option<std::sync::Arc<SceneDocument>>,
     material_assets: MaterialAssetsUiState,
     pub project: ProjectUiState,
     asset_list: bool,
@@ -158,6 +164,8 @@ pub struct UiInput<'a> {
 
 #[derive(Debug)]
 pub enum UiAction {
+    Workbench(WorkbenchCommand),
+    EditPose { node: String, transform: myth_scene_io::TransformDocument },
     Project(ProjectCommand),
     New,
     Open,
@@ -333,7 +341,15 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 .show(ui, |ui| {
                     ui.scope(|ui| {
                         match state.inspector {
-                            InspectorTab::Object => { ui.add_enabled_ui(quick_editable, |ui| inspector(ui, &input, &mut actions)); },
+                            InspectorTab::Object => {
+                                ui.add_enabled_ui(quick_editable, |ui| {
+                                    if let (Some(pose), Some(document)) = (&state.pose, &state.pose_document) {
+                                        pose_inspector(ui, document, input.selection, pose, &mut actions);
+                                    } else {
+                                        inspector(ui, &input, &mut actions);
+                                    }
+                                });
+                            },
                             InspectorTab::Material => {
                                 if let Some((id, asset)) = state.selected_asset.as_ref().and_then(|id| input.document.assets.get(id).map(|asset| (id, asset)))
                                     && !matches!(asset, AssetDocument::Material(_) | AssetDocument::Texture(_)) {
@@ -391,6 +407,11 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 ui.selectable_value(&mut state.dock, DockTab::Materials, "Materials");
                 ui.selectable_value(&mut state.dock, DockTab::Animation, "Animation");
                 ui.selectable_value(&mut state.dock, DockTab::Log, "Log");
+                if state.dock == DockTab::Animation {
+                    ui.separator();
+                    ui.selectable_value(&mut state.animation_authoring, true, "Authoring");
+                    ui.selectable_value(&mut state.animation_authoring, false, "Playback / startup");
+                }
             });
             ui.separator();
             match state.dock {
@@ -405,6 +426,14 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 }
                 DockTab::Assets => assets_panel(ui, state, input.document),
                 DockTab::Animation => {
+                    if state.animation_authoring && !input.playing {
+                        egui::ScrollArea::vertical().id_salt("animation-authoring-scroll").show(ui, |ui| {
+                            actions.extend(animation_workbench::draw(
+                                ui, &mut state.workbench, input.document, input.selection,
+                                state.pose.as_ref(), quick_editable,
+                            ).into_iter().map(UiAction::Workbench));
+                        });
+                    } else {
                     let commands = animation_editor::draw(
                         ui,
                         &mut state.animation,
@@ -424,6 +453,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                             }
                             AnimationCommand::Preview(command) => UiAction::Preview(command),
                         });
+                    }
                     }
                 }
                 DockTab::Materials => {
@@ -739,6 +769,11 @@ fn toolbar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut 
         {
             state.dock = DockTab::Animation;
         }
+        if ui.selectable_label(state.animation_authoring && state.dock == DockTab::Animation, "Animate").clicked() {
+            state.dock = DockTab::Animation;
+            state.animation_authoring = true;
+            state.inspector = InspectorTab::Object;
+        }
         if ui
             .selectable_label(state.inspector == InspectorTab::Keyframes, "Keyframes")
             .clicked()
@@ -797,6 +832,41 @@ fn toolbar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut 
         }
         if let Some(message) = &state.camera_status { ui.weak(message); }
     });
+}
+
+fn pose_inspector(
+    ui: &mut Ui,
+    document: &SceneDocument,
+    selected: Option<&str>,
+    pose: &PoseSession,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.label(format!("Animation pose at {:.3} s", pose.time));
+    ui.weak("Adjust the pose, then Capture TRS in Animation. Scene defaults stay unchanged.");
+    let Some(node) = selected.and_then(|id| document.nodes.iter().find(|node| node.id == id)) else {
+        ui.weak("Select an object or camera to pose.");
+        return;
+    };
+    display_name::label(ui, node.name.as_deref().unwrap_or(&node.id));
+    let mut transform = node.transform.clone();
+    let mut changed = false;
+    ui.add_enabled_ui(!pose.playing, |ui| {
+        changed |= vec3_editor(ui, "Position", &mut transform.translation, 0.05);
+        let (x, y, z) = Quat::from_array(transform.rotation).to_euler(EulerRot::XYZ);
+        let mut angles = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
+        if vec3_editor(ui, "Rotation (degrees)", &mut angles, 0.5) {
+            transform.rotation = Quat::from_euler(EulerRot::XYZ,
+                angles[0].to_radians(), angles[1].to_radians(), angles[2].to_radians()).normalize().to_array();
+            changed = true;
+        }
+        changed |= vec3_editor(ui, "Scale", &mut transform.scale, 0.01);
+    });
+    if changed {
+        actions.push(UiAction::EditPose { node: node.id.clone(), transform });
+    }
+    if node.camera.is_some() {
+        ui.weak("Capture editor view records this camera's position and rotation at the cursor.");
+    }
 }
 
 fn hierarchy_panel(

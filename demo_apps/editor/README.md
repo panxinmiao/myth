@@ -2,7 +2,7 @@
 
 Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享 Cargo workspace。它使用引擎的公开接口和 `myth_scene_io`，为场景创建、属性编辑、预览及保存提供最小工作闭环。初期留在仓库内便于同步验证引擎变化；应用内部按编辑会话、界面、视口和运行时适配分层，后续可以整体迁移为独立项目。
 
-当前已接入 M3b3 与 M3d 基础闭环：动画二进制持久化、材质资产库与材质球预览、场景镜头预览，以及 Grid 深度遮挡。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，界面使用英文，避免依赖系统中文字体。后续制作工具和项目管理的范围见[开发阶段](ROADMAP.md)。
+当前已接入对象与相机 TRS 录帧工作区（M3c1），以及动画二进制持久化、材质资产库与材质球预览、场景镜头预览和 Grid 深度遮挡。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，界面使用英文，避免依赖系统中文字体。后续制作工具和项目管理的范围见[开发阶段](ROADMAP.md)。
 
 ## 启动
 
@@ -101,7 +101,36 @@ Play selected 只修改隔离预览：启用当前播放器与所选动作，在
 
 播放器支持添加/删除已有 clip 的动作，并显式选择轨道目标节点。`Tracks` 显示目标、插值及关键帧分布，`Clip library` 列出片段。时间显示的三位小数仅是显示精度，不会改写播放游标。
 
-## 关键帧制作（M3a）
+## 对象与相机录帧（M3c1）
+
+点击顶部 `Animate`，或在底部 `Animation` 选择 `Authoring`，打开制作工作区。`Playback / startup` 保留场景播放及启动配置；右侧 `Keyframes` 保留逐通道数值和曲线草稿编辑。
+
+制作相机运镜的完整流程：
+
+1. 在场景树选中相机，点击 `New TRS clip`。相机默认记录位置和旋转（T/R），普通对象默认 T/R/S；同一个 Clip 和 Action 中创建这些轨道，并自动进入制作模式。
+2. 将游标设为 `0 s`，在 `Editor camera` 下导航取景，点击 `Capture editor view (TR)`。它将编辑器视角换算为所选场景相机的局部位置和旋转，写入当前时刻。
+3. 将游标设为 `2 s`，重新取景并记录；再在 `4 s` 记录第三个机位。时间可以超过当前片段时长：视口暂时保持末帧，录制后自动延长片段。
+4. 拖动时间轴或点击 `Tracks and keys` 中的时间标记，视口立即采样对应姿态。制作区的 `Play` / `Pause` 只播放所选动画，不执行 SceneLogic。通过 `Look through selected` 检查相机运镜；切回 `Editor camera` 可以继续导航及使用 Gizmo。
+5. `End pose` 返回场景默认姿态；`Play scene` 使用正式启动配置及活动场景相机。保存并重新打开后，轨道、关键帧和启动配置保持不变。
+
+普通对象可在制作模式下用 Gizmo 或 Object 面板的局部位置、旋转角度、缩放调整姿态，再点击 `Capture TRS`。T/R/S 勾选决定本次记录的通道，缺失轨道及目标绑定会自动补齐；相同时间的关键帧被更新。录制一次对应一次 Undo，不要求逐帧 Apply。捕捉相机视角始终记录 T/R，保留缩放与镜头参数；父变换无法表示为有效局部 TRS 时会报错并保留原数据。
+
+制作姿态保存在独立运行时，调整姿态本身不会修改场景默认 Transform 或 rest pose。**只有 Capture 才写入关键帧**；Seek、播放、结束制作或切换场景会放弃尚未记录的临时姿态。保存只保存已记录的数据。动画更新先准备所有受影响播放器再安装，普通录帧不会重新读取 GLB、纹理或重建材质和骨骼资源。
+
+`Manage action / clip` 支持重命名 Action / Clip、复制独立动作，以及移除动作。副本拥有独立片段，默认不随场景启动，避免与原动作叠加播放。勾选 `Delete clip if no actions use it` 时，移除动作会同时删除已无引用的 Clip；其他动作仍引用它时保留。`Unbound clips` 可删除未被任何动作引用的片段。共享 Clip 录制前需 `Make unique`，避免修改其他实例。暂停制作时可删除关键帧或轨道；最后一帧和最后一条轨道通过移除整个动作处理。删除与复制均支持 Undo / Redo。
+
+本阶段支持局部 TRS 制作，旋转内部保留四元数；Morph 可预览并通过原关键帧面板编辑。CubicSpline 的已有数据只读保留，所选 Cubic 通道不能被 Capture 覆盖。自动录帧、拖动多选关键帧、曲线切线和 FOV 等镜头参数动画仍属后续阶段。
+
+无窗口 Release GPU 验收：
+
+```powershell
+$env:CARGO_INCREMENTAL = '0'
+cargo run -p myth_editor --release --example animation_authoring_smoke
+```
+
+输出 `target/editor-animation-authoring-*.png`，覆盖 0/2/4 秒镜头、返回默认姿态、删除和撤销恢复，并比较实际场景视口像素。
+
+## 关键帧数值与曲线编辑（M3a）
 
 顶部 `Keyframes` 打开右侧制作面板，同时显示底部播放面板。两处可分别选择播放器和动作；制作面板编辑片段草稿，底部面板控制隔离的运行时预览。
 
@@ -223,6 +252,8 @@ Play selected 只修改隔离预览：启用当前播放器与所选动作，在
 | `ui.rs` | 面板布局及基于文档的属性编辑；返回操作请求，不执行文件 I/O |
 | `animation_editor.rs` / `animation_preview.rs` | 动画配置、Morph/骨骼检查及隔离的预览控制 |
 | `animation_authoring.rs` / `keyframe_editor.rs` | 关键帧、轨道与片段操作、曲线显示及草稿事务 |
+| `animation_workbench.rs` / `animation_pose.rs` | 对象与相机录帧界面、隔离的制作姿态与动画采样 |
+| `animation_runtime_sync.rs` | 动画事务准备与安装，保留已加载场景及资源 |
 | `material_editor.rs` / `material_assets.rs` | 内置材质参数、纹理、材质库与隔离预览 |
 | `logic_editor.rs` | SceneLogic 草稿、DayNight 表单及注册 codec 校验 |
 | `viewport.rs` / `camera_editor.rs` | 导航与场景镜头、镜头对齐、拾取、Gizmo 和视口交互 |

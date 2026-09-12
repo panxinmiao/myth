@@ -14,7 +14,9 @@ use myth_egui::{UiPass, UiPassNode};
 use tokio::task::JoinHandle;
 use winit::event::WindowEvent;
 
+use crate::animation_pose::{self, PoseSession};
 use crate::animation_preview::{PreviewCommand, PreviewController};
+use crate::animation_workbench::WorkbenchCommand;
 use crate::camera_editor::{self, CameraView};
 use crate::project_assets::{self, ProjectAssetKind, ProjectIndex, ScanLimits, SceneDependency};
 use crate::project_config::{self, ProjectConfig};
@@ -66,6 +68,17 @@ enum TaskResult {
         id: String,
         loaded: Box<LoadedScene>,
     },
+    Pose(Box<PoseEditing>),
+    AnimationInstall {
+        session: Box<EditorSession>,
+        loaded: Box<LoadedScene>,
+        pose: Option<Box<PoseEditing>>,
+    },
+}
+
+struct PoseEditing {
+    loaded: LoadedScene,
+    session: PoseSession,
 }
 
 struct ProjectScan {
@@ -100,6 +113,7 @@ pub struct EditorApp {
     session: EditorSession,
     loaded: LoadedScene,
     preview: Option<LoadedScene>,
+    pose: Option<PoseEditing>,
     material_preview: Option<LoadedScene>,
     material_preview_dirty: bool,
     preview_controller: PreviewController,
@@ -154,6 +168,7 @@ impl AppHandler for EditorApp {
             session,
             loaded,
             preview: None,
+            pose: None,
             material_preview: None,
             material_preview_dirty: false,
             preview_controller: PreviewController::default(),
@@ -231,10 +246,31 @@ impl AppHandler for EditorApp {
             self.preview_controller
                 .advance(preview, &engine.input, frame.dt);
         }
+        if let Some(pose) = &mut self.pose {
+            pose.loaded.assets.process_loading_events();
+            if let Err(error) = pose.session.advance(&mut pose.loaded, frame.dt) {
+                pose.session.playing = false;
+                self.error = Some(error);
+            }
+        }
+        self.ui_state.pose = self.pose.as_ref().map(|pose| pose.session.clone());
+        if let Some(pose) = &self.pose {
+            if let Some(document) = &mut self.ui_state.pose_document {
+                animation_pose::update_pose_document(Arc::make_mut(document), &pose.loaded);
+            } else {
+                self.ui_state.pose_document = Some(Arc::new(animation_pose::pose_document(
+                    &self.session.document,
+                    &pose.loaded,
+                )));
+            }
+        } else {
+            self.ui_state.pose_document = None;
+        }
         let visible = self
             .material_preview
             .as_ref()
             .or(self.preview.as_ref())
+            .or(self.pose.as_ref().map(|pose| &pose.loaded))
             .unwrap_or(&self.loaded);
         self.ui_state.runtime_cameras = Some(camera_editor::camera_ui_snapshot(visible));
         let preview_status = self
@@ -333,16 +369,19 @@ impl AppHandler for EditorApp {
             } else {
                 self.ui_state.camera_aspect
             });
+        let pose_interactive = self.pose.as_ref().is_none_or(|pose| !pose.session.playing);
         let visible = self
             .material_preview
             .as_mut()
             .or(self.preview.as_mut())
+            .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
             .unwrap_or(&mut self.loaded);
+        let posed_document = self.ui_state.pose_document.clone();
         let (width, height) = engine.size();
         let view = self.viewport.update(
             visible,
             selected,
-            &self.session.document,
+            posed_document.as_deref().unwrap_or(&self.session.document),
             &ctx,
             output.viewport,
             [width, height],
@@ -361,6 +400,7 @@ impl AppHandler for EditorApp {
                 && self.modal.is_none()
                 && self.review.is_none()
                 && !self.inspector_edit
+                && pose_interactive
                 && (output.viewport_interacting
                     || self.viewport.is_dragging()
                     || !output
@@ -381,7 +421,7 @@ impl AppHandler for EditorApp {
             if let Some(edit) = view.transform {
                 // A drag previews runtime only; Commit stores exactly one
                 // authored document edit. Cancel is restored by Viewport.
-                if edit.phase == GizmoPhase::Commit {
+                if edit.phase == GizmoPhase::Commit && self.pose.is_none() {
                     if let Some(handle) = self.loaded.node(&edit.node)
                         && let Ok(before) = edit.before.to_runtime()
                     {
@@ -435,6 +475,7 @@ impl AppHandler for EditorApp {
             .material_preview
             .as_mut()
             .or(self.preview.as_mut())
+            .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
             .unwrap_or(&mut self.loaded);
         loaded.scene.prepare_render();
         let time = engine.frame_time();
@@ -975,6 +1016,23 @@ impl EditorApp {
         if self.task.is_some() || self.modal.is_some() || self.review.is_some() {
             return;
         }
+        if let UiAction::Workbench(command) = action {
+            if self.preview.is_none() && !self.block_unapplied() {
+                self.workbench_action(command);
+            }
+            return;
+        }
+        if let UiAction::EditPose { node, transform } = action {
+            if let Some(pose) = &mut self.pose {
+                pose.session.playing = false;
+                if let Err(error) =
+                    animation_pose::set_transform(&mut pose.loaded, &node, &transform)
+                {
+                    self.error = Some(error);
+                }
+            }
+            return;
+        }
         if let UiAction::Project(command) = action {
             self.project_action(command);
             return;
@@ -1014,6 +1072,9 @@ impl EditorApp {
             return;
         }
         match action {
+            UiAction::Workbench(_) | UiAction::EditPose { .. } => {
+                unreachable!("handled pose command")
+            }
             UiAction::Project(_) => unreachable!("handled project command"),
             UiAction::New => self.request(Intent::New),
             UiAction::Open => self.request(Intent::Open(None)),
@@ -1024,6 +1085,10 @@ impl EditorApp {
             UiAction::PreviewMaterial(id) => self.start_material_preview(id),
             UiAction::CloseMaterialPreview => self.close_material_preview(),
             UiAction::AlignCameraToView(id) => {
+                if self.pose.is_some() {
+                    self.align_pose_camera(&id);
+                    return;
+                }
                 match camera_editor::align_camera_to_view(
                     &self.session.document,
                     &id,
@@ -1094,7 +1159,232 @@ impl EditorApp {
         }
     }
 
+    fn workbench_action(&mut self, command: WorkbenchCommand) {
+        match command {
+            WorkbenchCommand::Begin {
+                player,
+                action,
+                time,
+            } => {
+                self.start_pose(PoseSession::new(player, action, time));
+            }
+            WorkbenchCommand::Seek(time) => {
+                if let Some(pose) = &mut self.pose {
+                    pose.session.time = time;
+                    pose.session.playing = false;
+                    if let Err(error) = pose.session.sample(&mut pose.loaded) {
+                        self.error = Some(error);
+                    }
+                }
+            }
+            WorkbenchCommand::TogglePlayback => {
+                if let Some(pose) = &mut self.pose {
+                    pose.session.playing = !pose.session.playing;
+                }
+            }
+            WorkbenchCommand::End => self.end_pose(),
+            WorkbenchCommand::Select(node) => {
+                self.session.selected = Some(node);
+                self.ui_state.inspect_node();
+            }
+            WorkbenchCommand::Record { target, channels } => {
+                self.record_pose(&target, channels, false);
+            }
+            WorkbenchCommand::RecordView { target } => {
+                self.record_pose(&target, crate::animation_authoring::TrsChannels::TR, true);
+            }
+            WorkbenchCommand::Apply { label, document } => {
+                let mut candidate = self.session.clone();
+                match candidate.apply_document(&label, *document) {
+                    Ok(true) => self.install_animation_candidate(candidate),
+                    Ok(false) => (),
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        }
+    }
+
+    fn start_pose(&mut self, mut session: PoseSession) {
+        self.close_material_preview();
+        let document = self.session.document.clone();
+        let base = self.session.asset_base.clone();
+        self.spawn(async move {
+            let mut loaded = workflow::instantiate_document(&document, &base).await?;
+            session
+                .sample(&mut loaded)
+                .map_err(myth::scene_io::SceneIoError::Invalid)?;
+            Ok(TaskResult::Pose(Box::new(PoseEditing { loaded, session })))
+        });
+    }
+
+    fn end_pose(&mut self) {
+        if let Some(mut pose) = self.pose.take() {
+            self.viewport.cancel(&mut pose.loaded);
+        }
+        self.ui_state.pose = None;
+        self.ui_state.pose_document = None;
+    }
+
+    fn align_pose_camera(&mut self, target: &str) {
+        let Some(pose) = &mut self.pose else {
+            return;
+        };
+        let document = animation_pose::pose_document(&self.session.document, &pose.loaded);
+        match camera_editor::align_camera_to_view(
+            &document,
+            target,
+            self.viewport.editor_world_transform(),
+        ) {
+            Ok(aligned) => {
+                let transform = &aligned
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == target)
+                    .expect("aligned camera")
+                    .transform;
+                pose.session.playing = false;
+                if let Err(error) =
+                    animation_pose::set_transform(&mut pose.loaded, target, transform)
+                {
+                    self.error = Some(error);
+                }
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn record_pose(
+        &mut self,
+        target: &str,
+        channels: crate::animation_authoring::TrsChannels,
+        from_view: bool,
+    ) {
+        let Some(pose) = &self.pose else {
+            return;
+        };
+        let mut document = animation_pose::pose_document(&self.session.document, &pose.loaded);
+        if from_view {
+            match camera_editor::align_camera_to_view(
+                &document,
+                target,
+                self.viewport.editor_world_transform(),
+            ) {
+                Ok(aligned) => document = aligned,
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    return;
+                }
+            }
+        }
+        let Some(node) = document.nodes.iter().find(|node| node.id == target) else {
+            return;
+        };
+        let result = crate::animation_authoring::record_transform(
+            &self.session.document,
+            &pose.session.player,
+            &pose.session.action,
+            target,
+            pose.session.time,
+            &node.transform,
+            channels,
+        );
+        match result {
+            Ok(document) => {
+                let mut candidate = self.session.clone();
+                match candidate.apply_document(
+                    if from_view {
+                        "Record camera view"
+                    } else {
+                        "Record TRS keyframes"
+                    },
+                    document,
+                ) {
+                    Ok(true) => self.install_animation_candidate(candidate),
+                    Ok(false) => (),
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn install_animation_candidate(&mut self, candidate: EditorSession) {
+        let resume = pose_after_animation_edit(
+            &self.session.document,
+            &candidate.document,
+            self.pose.as_ref().map(|pose| &pose.session),
+        );
+        let author_update = crate::animation_runtime_sync::prepare(
+            &self.session.document,
+            &candidate.document,
+            &self.loaded,
+        );
+        let pose_update = self
+            .pose
+            .as_ref()
+            .map(|pose| {
+                crate::animation_runtime_sync::prepare(
+                    &self.session.document,
+                    &candidate.document,
+                    &pose.loaded,
+                )
+            })
+            .transpose();
+        if let (Ok(author_update), Ok(pose_update)) = (author_update, pose_update) {
+            // Both complete CPU replacements are prepared before either runtime
+            // is touched. Their node identities cannot change in this UI turn.
+            author_update
+                .install(&mut self.loaded)
+                .expect("prepared author scene unchanged");
+            if let (Some(update), Some(pose)) = (pose_update, &mut self.pose) {
+                update
+                    .install(&mut pose.loaded)
+                    .expect("prepared pose scene unchanged");
+            }
+            self.session = candidate;
+            self.ui_state.pose_document = None;
+            match (resume, &mut self.pose) {
+                (Some(mut session), Some(pose)) => {
+                    if let Err(error) = session.sample(&mut pose.loaded) {
+                        self.error = Some(error);
+                        self.end_pose();
+                    } else {
+                        pose.session = session;
+                    }
+                }
+                (Some(session), None) => self.start_pose(session),
+                (None, _) => self.end_pose(),
+            }
+            self.ui_state.reconcile(&self.session.document);
+            self.project_needs_refresh = true;
+            self.ui_state
+                .record_event("Animation edit applied without reloading scene assets.");
+            return;
+        }
+        self.spawn(async move {
+            let loaded =
+                workflow::instantiate_document(&candidate.document, &candidate.asset_base).await?;
+            let pose = if let Some(mut session) = resume {
+                let mut loaded =
+                    workflow::instantiate_document(&candidate.document, &candidate.asset_base)
+                        .await?;
+                session
+                    .sample(&mut loaded)
+                    .map_err(myth::scene_io::SceneIoError::Invalid)?;
+                Some(Box::new(PoseEditing { loaded, session }))
+            } else {
+                None
+            };
+            Ok(TaskResult::AnimationInstall {
+                session: Box::new(candidate),
+                loaded: Box::new(loaded),
+                pose,
+            })
+        });
+    }
+
     fn start_preview(&mut self, initial_command: Option<PreviewCommand>) {
+        self.end_pose();
         self.close_material_preview();
         let document = self.session.document.clone();
         let base = self.session.asset_base.clone();
@@ -1108,6 +1398,7 @@ impl EditorApp {
     }
 
     fn start_material_preview(&mut self, id: String) {
+        self.end_pose();
         let document = self.session.document.clone();
         let base = self.session.asset_base.clone();
         self.spawn(async move {
@@ -1122,27 +1413,40 @@ impl EditorApp {
     fn edit(&mut self, edit: impl FnOnce(&mut EditorSession) -> IoResult<()>) {
         let mut candidate = self.session.clone();
         match edit(&mut candidate) {
-            Ok(()) => self.install_candidate(candidate),
+            Ok(()) => {
+                if self.pose.is_some() {
+                    self.install_animation_candidate(candidate);
+                } else {
+                    self.install_candidate(candidate);
+                }
+            }
             Err(error) => self.error = Some(error.to_string()),
         }
     }
 
     fn install_candidate(&mut self, candidate: EditorSession) {
+        if self.pose.is_some() {
+            self.install_animation_candidate(candidate);
+            return;
+        }
         self.material_preview_dirty = self.ui_state.material_preview.is_some();
         if candidate.document.assets != self.session.document.assets {
             self.invalidate_project_dependencies();
         }
-        if runtime_sync::can_patch(&self.session.document, &candidate.document) {
-            match runtime_sync::patch(
-                &mut self.loaded,
-                &self.session.document,
-                &candidate.document,
-            ) {
-                Ok(()) => self.session = candidate,
-                Err(_) => self.rebuild(candidate),
+        match install_authoring_runtime(
+            &self.session.document,
+            &candidate.document,
+            &mut self.loaded,
+        ) {
+            AuthoringRuntimeInstall::Animation => {
+                self.session = candidate;
+                self.ui_state.reconcile(&self.session.document);
+                self.project_needs_refresh = true;
+                self.ui_state
+                    .record_event("Animation edit applied without reloading scene assets.");
             }
-        } else {
-            self.rebuild(candidate);
+            AuthoringRuntimeInstall::Properties => self.session = candidate,
+            AuthoringRuntimeInstall::Rebuild => self.rebuild(candidate),
         }
     }
 
@@ -1185,6 +1489,35 @@ impl EditorApp {
         }
         let result = pollster::block_on(self.task.take().expect("finished task"));
         match result {
+            Ok(Ok(TaskResult::Pose(pose))) => {
+                self.end_pose();
+                self.close_material_preview();
+                self.pose = Some(*pose);
+                self.ui_state.animation_authoring = true;
+                self.ui_state.dock = ui::DockTab::Animation;
+                self.ui_state.inspector = ui::InspectorTab::Object;
+                self.ui_state
+                    .record_event("Animation pose editing started; Capture records keyframes.");
+            }
+            Ok(Ok(TaskResult::AnimationInstall {
+                session,
+                loaded,
+                pose,
+            })) => {
+                self.end_pose();
+                self.viewport.cancel(&mut self.loaded);
+                self.session = *session;
+                self.loaded = *loaded;
+                self.pose = pose.map(|pose| *pose);
+                if self.pose.is_some() {
+                    self.close_material_preview();
+                }
+                self.ui_state.reconcile(&self.session.document);
+                self.project_needs_refresh = true;
+                self.ui_state.record_event(
+                    "Animation edit applied; one Undo restores the previous document.",
+                );
+            }
             Ok(Ok(TaskResult::Exit(warning))) => {
                 if let Some(warning) = warning {
                     log::warn!("{warning}");
@@ -1261,6 +1594,7 @@ impl EditorApp {
                 loaded,
                 saved,
             })) => {
+                self.end_pose();
                 self.viewport.cancel(&mut self.loaded);
                 self.session = *session;
                 self.reset_source_watch();
@@ -1337,6 +1671,7 @@ impl EditorApp {
     }
 
     fn perform(&mut self, intent: Intent) {
+        self.end_pose();
         if matches!(&intent, Intent::New | Intent::Open(_) | Intent::Restore(_)) {
             self.close_material_preview();
         }
@@ -1531,7 +1866,11 @@ impl EditorApp {
     }
 
     fn frame_selected(&mut self) {
-        let scene = self.preview.as_ref().unwrap_or(&self.loaded);
+        let scene = self
+            .preview
+            .as_ref()
+            .or(self.pose.as_ref().map(|pose| &pose.loaded))
+            .unwrap_or(&self.loaded);
         if let Some(node) = self
             .session
             .selected
@@ -1549,6 +1888,81 @@ impl EditorApp {
             }
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AuthoringRuntimeInstall {
+    Animation,
+    Properties,
+    Rebuild,
+}
+
+/// Dispatch ordinary authoring edits, including Undo after pose mode has ended.
+/// This branch only updates the existing authoring runtime: restoring an action
+/// must not implicitly reopen pose mode or reload the scene's source resources.
+fn install_authoring_runtime(
+    before: &myth_scene_io::SceneDocument,
+    after: &myth_scene_io::SceneDocument,
+    loaded: &mut LoadedScene,
+) -> AuthoringRuntimeInstall {
+    if before.animation != after.animation
+        && let Ok(update) = crate::animation_runtime_sync::prepare(before, after, loaded)
+    {
+        return if update.install(loaded).is_ok() {
+            AuthoringRuntimeInstall::Animation
+        } else {
+            AuthoringRuntimeInstall::Rebuild
+        };
+    }
+    if runtime_sync::can_patch(before, after) && runtime_sync::patch(loaded, before, after).is_ok()
+    {
+        AuthoringRuntimeInstall::Properties
+    } else {
+        AuthoringRuntimeInstall::Rebuild
+    }
+}
+
+fn pose_after_animation_edit(
+    before: &myth_scene_io::SceneDocument,
+    after: &myth_scene_io::SceneDocument,
+    current: Option<&PoseSession>,
+) -> Option<PoseSession> {
+    // New and renamed actions have an explicit new key. Prefer it over the old
+    // pose selection, including an independent Duplicate made while paused.
+    let added = after
+        .animation
+        .players
+        .iter()
+        .find_map(|(player, settings)| {
+            settings
+                .actions
+                .keys()
+                .find(|action| {
+                    before
+                        .animation
+                        .players
+                        .get(player)
+                        .is_none_or(|old| !old.actions.contains_key(*action))
+                })
+                .map(|action| {
+                    PoseSession::new(
+                        player.clone(),
+                        action.clone(),
+                        current.map_or(0.0, |pose| pose.time),
+                    )
+                })
+        });
+    let mut pose = added.or_else(|| current.cloned())?;
+    if !after
+        .animation
+        .players
+        .get(&pose.player)
+        .is_some_and(|player| player.actions.contains_key(&pose.action))
+    {
+        return None;
+    }
+    pose.playing = false;
+    Some(pose)
 }
 
 /// Prepare the entire preview transaction before replacing the editing scene.
@@ -1655,6 +2069,194 @@ pub fn smoke_test() -> myth::Result<()> {
 mod tests {
     use super::*;
     use myth::scene_io::{NodeDocument, SceneDocument};
+
+    #[tokio::test]
+    async fn authoring_dispatch_keeps_recording_and_deleted_action_undo_in_place_without_pose() {
+        use crate::animation_authoring::{
+            TrsChannels, create_transform_clip, record_transform, remove_action,
+        };
+
+        let mut session = EditorSession::new(PathBuf::from(".")).unwrap();
+        let target = session
+            .document
+            .nodes
+            .iter()
+            .find(|node| node.name.as_deref() == Some("Box"))
+            .unwrap()
+            .id
+            .clone();
+        let document = create_transform_clip(&session.document, &target, TrsChannels::TR).unwrap();
+        session
+            .apply_document("Create animation", document)
+            .unwrap();
+        let action = session.document.animation.players[&target]
+            .actions
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let original = session.document.clone();
+        let mut loaded = workflow::instantiate_document(&session.document, &session.asset_base)
+            .await
+            .unwrap();
+        let scene_id = loaded.scene.id();
+        let nodes = loaded.bindings.nodes.clone();
+        let mesh = loaded.scene.mesh(nodes[&target]).unwrap();
+        let (geometry, material) = (mesh.geometry, mesh.material);
+        let geometry_identity = loaded
+            .assets
+            .geometries
+            .get_entry_with_identity(geometry)
+            .unwrap();
+        let material_identity = loaded
+            .assets
+            .materials
+            .get_entry_with_identity(material)
+            .unwrap();
+        let authored = original
+            .nodes
+            .iter()
+            .find(|node| node.id == target)
+            .unwrap()
+            .transform
+            .clone();
+
+        // This is the same no-pose dispatch called by EditorApp::install_candidate.
+        // It is synchronous and cannot create a new pose runtime or reopen assets.
+        let install = |before: &SceneDocument, after: &SceneDocument, loaded: &mut LoadedScene| {
+            assert_eq!(
+                install_authoring_runtime(before, after, loaded),
+                AuthoringRuntimeInstall::Animation
+            );
+            assert_eq!(loaded.bindings.animation, after.animation);
+            assert_eq!(loaded.scene.id(), scene_id);
+            assert_eq!(loaded.bindings.nodes, nodes);
+            let actual_geometry = loaded
+                .assets
+                .geometries
+                .get_entry_with_identity(geometry)
+                .unwrap();
+            let actual_material = loaded
+                .assets
+                .materials
+                .get_entry_with_identity(material)
+                .unwrap();
+            assert!(Arc::ptr_eq(&actual_geometry.0, &geometry_identity.0));
+            assert!(Arc::ptr_eq(&actual_material.0, &material_identity.0));
+            assert_eq!(
+                (actual_geometry.1, actual_geometry.2),
+                (geometry_identity.1, geometry_identity.2)
+            );
+            assert_eq!(
+                (actual_material.1, actual_material.2),
+                (material_identity.1, material_identity.2)
+            );
+            assert_eq!(
+                myth_scene_io::TransformDocument::from_runtime(
+                    &loaded.scene.node(nodes[&target]).unwrap().transform
+                )
+                .unwrap(),
+                authored,
+                "Undo must retain the authored pose rather than sample restored startup actions"
+            );
+        };
+
+        let mut recorded_pose = authored.clone();
+        recorded_pose.translation = [5.0, 2.0, 3.0];
+        let recorded = record_transform(
+            &original,
+            &target,
+            &action,
+            &target,
+            2.0,
+            &recorded_pose,
+            TrsChannels::TR,
+        )
+        .unwrap();
+        session
+            .apply_document("Record pose", recorded.clone())
+            .unwrap();
+        install(&original, &session.document, &mut loaded);
+
+        // End pose, then undo/redo a recorded frame through the ordinary path.
+        assert!(session.undo());
+        assert_eq!(session.document, original);
+        install(&recorded, &session.document, &mut loaded);
+        assert!(session.redo());
+        assert_eq!(session.document, recorded);
+        install(&original, &session.document, &mut loaded);
+
+        // Removing the active action ends pose mode. Undo must still use the
+        // animation update, despite no authoring pose remaining in the app.
+        let removed = remove_action(&recorded, &target, &action, true).unwrap();
+        session
+            .apply_document("Delete animation", removed.clone())
+            .unwrap();
+        install(&recorded, &session.document, &mut loaded);
+        assert!(
+            loaded.scene.animation_mixers[nodes[&target]]
+                .get_action(&action)
+                .is_none()
+        );
+        assert!(session.undo());
+        assert_eq!(session.document, recorded);
+        install(&removed, &session.document, &mut loaded);
+        assert!(
+            loaded.scene.animation_mixers[nodes[&target]]
+                .get_action(&action)
+                .is_some()
+        );
+        assert!(session.redo());
+        assert_eq!(session.document, removed);
+        install(&recorded, &session.document, &mut loaded);
+    }
+
+    #[tokio::test]
+    async fn authoring_dispatch_preserves_property_patch_and_structural_rebuild_paths() {
+        let before = disabled_animation();
+        let mut loaded = workflow::instantiate_document(&before, std::path::Path::new("."))
+            .await
+            .unwrap();
+        let mut renamed = before.clone();
+        renamed.nodes[0].name = Some("Camera target".into());
+        assert_eq!(
+            install_authoring_runtime(&before, &renamed, &mut loaded),
+            AuthoringRuntimeInstall::Properties
+        );
+        let current = animation_pose::pose_document(&renamed, &loaded);
+        let mut structural = renamed.clone();
+        structural.nodes.push(NodeDocument::new("new node"));
+        structural.roots.push("new node".into());
+        assert_eq!(
+            install_authoring_runtime(&renamed, &structural, &mut loaded),
+            AuthoringRuntimeInstall::Rebuild
+        );
+        assert_eq!(animation_pose::pose_document(&renamed, &loaded), current);
+    }
+
+    #[test]
+    fn pose_selection_follows_duplicate_and_rename_and_exits_after_removal() {
+        let source = disabled_animation();
+        let current = PoseSession::new("target", "Rotation", 2.0);
+        let renamed =
+            crate::animation_authoring::rename_action(&source, "target", "Rotation", "Camera move")
+                .unwrap();
+        let resumed = pose_after_animation_edit(&source, &renamed, Some(&current)).unwrap();
+        assert_eq!(resumed.action, "Camera move");
+        assert_eq!(resumed.time.to_bits(), current.time.to_bits());
+        let duplicated =
+            crate::animation_authoring::duplicate_action(&source, "target", "Rotation").unwrap();
+        let resumed = pose_after_animation_edit(&source, &duplicated, Some(&current)).unwrap();
+        assert_ne!(resumed.action, current.action);
+        assert_eq!(resumed.time.to_bits(), current.time.to_bits());
+        assert_ne!(
+            duplicated.animation.players["target"].actions[&resumed.action].clip,
+            source.animation.players["target"].actions["Rotation"].clip
+        );
+        let removed =
+            crate::animation_authoring::remove_action(&source, "target", "Rotation", true).unwrap();
+        assert!(pose_after_animation_edit(&source, &removed, Some(&current)).is_none());
+    }
 
     fn disabled_animation() -> SceneDocument {
         let mut document = SceneDocument::new();
