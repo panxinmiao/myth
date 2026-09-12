@@ -1,0 +1,319 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use myth_assets::AssetServer;
+use myth_core::NodeHandle;
+use myth_resources::Mesh;
+use myth_scene::Scene;
+
+use crate::{
+    AssetDocument, AssetId, CameraDocument, LightDocument, MeshDocument, NodeDocument, NodeId,
+    ResolvedAssets, Result, SceneDocument, SceneIoError, SceneSettingsDocument, TransformDocument,
+    resolve_assets, snapshot_assets,
+};
+
+/// Provenance needed to capture a running scene. Callers with existing runtime
+/// scenes can register source-described assets here; unknown handles are errors.
+#[derive(Default)]
+pub struct SceneBindings {
+    /// Runtime scene scope. Set on first successful capture; never serialized.
+    pub scene_id: Option<u32>,
+    pub nodes: BTreeMap<NodeId, NodeHandle>,
+    pub assets: ResolvedAssets,
+    pub asset_documents: BTreeMap<AssetId, AssetDocument>,
+}
+
+/// A fully loaded, isolated scene plus source metadata for subsequent saves.
+pub struct LoadedScene {
+    pub scene: Scene,
+    pub assets: AssetServer,
+    pub bindings: SceneBindings,
+    pub(crate) asset_base: PathBuf,
+}
+
+impl LoadedScene {
+    pub(crate) async fn instantiate(document: &SceneDocument, asset_base: &Path) -> Result<Self> {
+        document.validate()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let asset_base = crate::file::absolute_directory(asset_base)?;
+        #[cfg(target_arch = "wasm32")]
+        let asset_base = asset_base.to_path_buf();
+        let assets = AssetServer::new();
+        let resolved = resolve_assets(&document.assets, &asset_base, &assets).await?;
+        let mut scene = Scene::new();
+        let mut nodes = BTreeMap::new();
+        // Allocate every identity before resolving hierarchy/component references.
+        for item in &document.nodes {
+            let handle = scene.create_node();
+            if let Some(name) = &item.name {
+                scene.set_name(handle, name);
+            }
+            let authored = item.transform.to_runtime()?;
+            scene.edit_node_transform(handle, |transform| *transform = authored);
+            scene.edit_node(handle).set_visible(item.visible);
+            nodes.insert(item.id.clone(), handle);
+        }
+        for item in &document.nodes {
+            let handle = nodes[&item.id];
+            for child in &item.children {
+                scene.attach(nodes[child], handle);
+            }
+            if let Some(data) = &item.mesh {
+                let mut mesh = Mesh::new(
+                    resolved.geometries[&data.geometry],
+                    resolved.materials[&data.material],
+                );
+                mesh.name.clone_from(&data.name);
+                mesh.visible = data.visible;
+                mesh.cast_shadows = data.cast_shadows;
+                mesh.receive_shadows = data.receive_shadows;
+                mesh.render_order = data.render_order;
+                scene.set_mesh(handle, mesh);
+            }
+            if let Some(data) = &item.camera {
+                scene.set_camera(handle, data.to_runtime()?);
+            }
+            if let Some(data) = &item.light {
+                scene.set_light(handle, data.to_runtime()?);
+            }
+            if item.split_primitive {
+                scene.mark_as_split_primitive(handle);
+            }
+            #[cfg(feature = "3dgs")]
+            if let Some(data) = &item.gaussian {
+                scene.set_gaussian_instance(
+                    handle,
+                    data.to_runtime(resolved.gaussians[&data.asset])?,
+                );
+            }
+        }
+        for root in &document.roots {
+            scene.push_root_node(nodes[root]);
+        }
+        scene.active_camera = document.active_camera.as_ref().map(|id| nodes[id]);
+        document.settings.apply(&mut scene, |id| {
+            resolved
+                .textures
+                .get(id)
+                .copied()
+                .ok_or_else(|| SceneIoError::Asset(format!("missing texture {id}")))
+        })?;
+        scene.update_matrix_world();
+        let scene_id = Some(scene.id());
+        Ok(Self {
+            scene,
+            assets,
+            asset_base,
+            bindings: SceneBindings {
+                scene_id,
+                nodes,
+                assets: resolved,
+                asset_documents: document.assets.clone(),
+            },
+        })
+    }
+
+    pub fn node(&self, id: &str) -> Option<NodeHandle> {
+        self.bindings
+            .nodes
+            .get(id)
+            .copied()
+            .filter(|&handle| self.scene.node(handle).is_some())
+    }
+
+    pub fn asset_base(&self) -> &Path {
+        &self.asset_base
+    }
+
+    /// Capture current authored properties, including runtime edits and newly
+    /// added ordinary nodes. Existing IDs and resource sharing are preserved.
+    pub fn snapshot(&mut self) -> Result<SceneDocument> {
+        capture_scene(&self.scene, &self.assets, &mut self.bindings)
+    }
+}
+
+/// Capture an existing runtime scene using explicit resource provenance.
+/// No resource URI can be inferred reliably from a slot handle alone.
+pub fn capture_scene(
+    scene: &Scene,
+    assets: &AssetServer,
+    bindings: &mut SceneBindings,
+) -> Result<SceneDocument> {
+    if bindings.scene_id.is_some_and(|id| id != scene.id()) {
+        return Err(SceneIoError::Invalid(
+            "bindings belong to another runtime scene".into(),
+        ));
+    }
+    reject_unsupported(scene)?;
+    let mut identities = bindings.nodes.clone();
+    identities.retain(|_, handle| scene.node(*handle).is_some());
+    let mut reverse: HashMap<NodeHandle, String> = HashMap::new();
+    for (id, handle) in &identities {
+        crate::document::validate_id(id)?;
+        if reverse.insert(*handle, id.clone()).is_some() {
+            return Err(SceneIoError::Invalid(
+                "multiple persistent IDs refer to the same runtime node".into(),
+            ));
+        }
+    }
+    for (handle, _) in scene.nodes() {
+        if let std::collections::hash_map::Entry::Vacant(entry) = reverse.entry(handle) {
+            let id = uuid::Uuid::new_v4().to_string();
+            entry.insert(id.clone());
+            identities.insert(id, handle);
+        }
+    }
+    // Both hierarchy directions must agree; saving a corrupt graph must not
+    // accidentally repair it by discarding one side.
+    let root_handles: HashSet<_> = scene.root_nodes().iter().copied().collect();
+    for (handle, node) in scene.nodes() {
+        match node.parent() {
+            Some(parent) => {
+                if scene
+                    .node(parent)
+                    .is_none_or(|p| !p.children().contains(&handle))
+                {
+                    return Err(SceneIoError::Invalid(
+                        "inconsistent runtime parent/child links".into(),
+                    ));
+                }
+            }
+            None if !root_handles.contains(&handle) => {
+                return Err(SceneIoError::Invalid(
+                    "runtime node is missing from the root list".into(),
+                ));
+            }
+            None => {}
+        }
+        for &child in node.children() {
+            if scene.node(child).is_none_or(|c| c.parent() != Some(handle)) {
+                return Err(SceneIoError::Invalid(
+                    "inconsistent runtime child/parent links".into(),
+                ));
+            }
+        }
+    }
+    let id_for = |handle: NodeHandle| -> Result<String> {
+        reverse
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| SceneIoError::Invalid("dangling runtime node reference".into()))
+    };
+    let mut document = SceneDocument::new();
+    document.assets.clone_from(&bindings.asset_documents);
+    snapshot_assets(&mut document.assets, &bindings.assets, assets)?;
+    document.settings = SceneSettingsDocument::capture(scene, |handle| {
+        asset_id(bindings.assets.texture_id(handle), "texture")
+    })?;
+    document.roots = scene
+        .root_nodes()
+        .iter()
+        .map(|&h| id_for(h))
+        .collect::<Result<_>>()?;
+    document.active_camera = scene.active_camera.map(id_for).transpose()?;
+    // Slot allocation order survives loading; hierarchy order is explicit.
+    for (handle, node) in scene.nodes() {
+        let mut item = NodeDocument::new(id_for(handle)?);
+        item.name = scene.name(handle).map(str::to_owned);
+        item.transform = TransformDocument::from_runtime(&node.transform)?;
+        item.visible = node.visible;
+        item.children = node
+            .children()
+            .iter()
+            .map(|&h| id_for(h))
+            .collect::<Result<_>>()?;
+        item.split_primitive = scene.split_primitive_tags.contains_key(handle);
+        if let Some(mesh) = scene.mesh(handle) {
+            if !mesh.morph_target_influences().is_empty() {
+                return Err(SceneIoError::Unsupported(
+                    "mesh morph targets are not supported in scene version 1".into(),
+                ));
+            }
+            item.mesh = Some(MeshDocument {
+                geometry: asset_id(bindings.assets.geometry_id(mesh.geometry), "geometry")?,
+                material: asset_id(bindings.assets.material_id(mesh.material), "material")?,
+                name: mesh.name.clone(),
+                visible: mesh.visible,
+                cast_shadows: mesh.cast_shadows,
+                receive_shadows: mesh.receive_shadows,
+                render_order: mesh.render_order,
+            });
+        }
+        item.camera = scene
+            .camera(handle)
+            .map(CameraDocument::from_runtime)
+            .transpose()?;
+        item.light = scene
+            .light(handle)
+            .map(LightDocument::from_runtime)
+            .transpose()?;
+        #[cfg(feature = "3dgs")]
+        if let Some(instance) = scene.gaussian_instance(handle) {
+            item.gaussian = Some(crate::GaussianDocument::from_runtime(
+                instance,
+                asset_id(bindings.assets.gaussian_id(instance.asset), "Gaussian")?,
+            )?);
+        }
+        document.nodes.push(item);
+    }
+    document.validate()?;
+    // Commit identity changes only after the entire snapshot passes validation.
+    bindings.nodes = identities;
+    bindings.scene_id = Some(scene.id());
+    Ok(document)
+}
+
+fn asset_id(id: Option<&String>, kind: &str) -> Result<String> {
+    id.cloned().ok_or_else(|| {
+        SceneIoError::Unsupported(format!(
+            "{kind} handle has no registered source description"
+        ))
+    })
+}
+
+fn reject_unsupported(scene: &Scene) -> Result<()> {
+    // Dependency feature unification may enable runtime content without its
+    // corresponding document codec. Never silently omit that content.
+    #[cfg(not(feature = "3dgs"))]
+    if scene.has_gaussian_assets() {
+        return Err(SceneIoError::Unsupported(
+            "Gaussian components require the myth_scene_io '3dgs' feature".into(),
+        ));
+    }
+    #[cfg(not(feature = "debug_view"))]
+    if scene.has_debug_view_overrides() {
+        return Err(SceneIoError::Unsupported(
+            "camera debug view overrides require the myth_scene_io 'debug_view' feature".into(),
+        ));
+    }
+    macro_rules! check_owners {
+        ($($field:ident),+ $(,)?) => {$({
+            if scene.$field.iter().any(|(handle, _)| scene.node(handle).is_none()) {
+                return Err(SceneIoError::Invalid(concat!("orphaned runtime component in ", stringify!($field)).into()));
+            }
+        })+};
+    }
+    check_owners!(names, meshes, cameras, lights, split_primitive_tags);
+    #[cfg(feature = "3dgs")]
+    check_owners!(gaussian_instances);
+    if scene.has_logic() {
+        return Err(SceneIoError::Unsupported("SceneLogic callbacks cannot be serialized; detach executable behavior from authored content".into()));
+    }
+    if !scene.skins.is_empty()
+        || !scene.skeleton_pool.is_empty()
+        || !scene.animation_mixers.is_empty()
+        || !scene.morph_weights.is_empty()
+        || !scene.rest_transforms.is_empty()
+    {
+        return Err(SceneIoError::Unsupported(
+            "animation, skinning and morph data are not supported in scene version 1".into(),
+        ));
+    }
+    if !scene.world_marker_batches().is_empty() {
+        return Err(SceneIoError::Unsupported(
+            "world marker batches are not supported in scene version 1".into(),
+        ));
+    }
+    // Helper batches are documented editor overlays, intentionally not authored scene data.
+    Ok(())
+}

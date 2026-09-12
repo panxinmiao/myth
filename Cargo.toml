@@ -13,6 +13,7 @@ members = [
     "crates/myth_resources",
     "crates/myth_animation",
     "crates/myth_scene",
+    "crates/myth_scene_io",
     "crates/myth_assets",
     "crates/myth_gaussian",
     "crates/myth_render",
@@ -53,6 +54,7 @@ myth_macros    = { path = "crates/myth_macros", version = "0.3.0" }
 myth_resources = { path = "crates/myth_resources", version = "0.3.0" }
 myth_animation = { path = "crates/myth_animation", version = "0.3.0" }
 myth_scene     = { path = "crates/myth_scene", version = "0.3.0" }
+myth_scene_io  = { path = "crates/myth_scene_io", version = "0.3.0" }
 myth_assets    = { path = "crates/myth_assets", version = "0.3.0" }
 myth_gaussian = { path = "crates/myth_gaussian", version = "0.3.0" }
 myth_render    = { path = "crates/myth_render", version = "0.3.0", default-features = false }
@@ -200,6 +202,7 @@ myth_macros    = { workspace = true }
 myth_resources = { workspace = true }
 myth_animation = { workspace = true }
 myth_scene     = { workspace = true }
+myth_scene_io  = { workspace = true, optional = true }
 myth_assets    = { workspace = true }
 myth_gaussian = { workspace = true, optional = true }
 myth_render    = { workspace = true }
@@ -334,8 +337,10 @@ deadlock_detection = [
     "myth_render/deadlock_detection",
 ]
 winit = ["myth_app/winit"]
-gltf = ["myth_assets/gltf"]
+gltf = ["myth_assets/gltf", "myth_scene_io?/gltf"]
+scene-io = ["dep:myth_scene_io"]
 3dgs = [
+    "myth_scene_io?/3dgs",
     "dep:myth_gaussian",
     "myth_resources/3dgs",
     "myth_scene/3dgs",
@@ -362,9 +367,9 @@ gltf = ["myth_assets/gltf"]
 rdg_inspector = ["myth_render/rdg_inspector"]
 rdg_bench_support = ["myth_render/rdg_bench_support", "myth_assets/3dgs-validation"]
 egui = ["dep:myth_egui"]
-debug_view = ["myth_render/debug_view", "myth_scene/debug_view"]
+debug_view = ["myth_render/debug_view", "myth_scene/debug_view", "myth_scene_io?/debug_view"]
 gltf-meshopt = ["gltf", "myth_assets/gltf-meshopt"]
-http = ["myth_assets/http"]
+http = ["myth_assets/http", "myth_scene_io?/http"]
 advanced_noise = ["myth_render/advanced_noise", "myth_app/advanced_noise"]
 
 [profile.release.package.myth_assets]

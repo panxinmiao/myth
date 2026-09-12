@@ -52,6 +52,7 @@
 //! |---------|---------|-------------|
 //! | `winit` | **yes** | Window management via winit |
 //! | `gltf` | **yes** | glTF 2.0 model loading |
+//! | `scene-io` | no | Versioned scene documents and source-described save/load |
 //! | `http` | **yes** | HTTP asset loading |
 //! | `gltf-meshopt` | no | Meshopt decompression for glTF |
 //! | `egui` | no | Optional Myth-native egui integration |
@@ -75,6 +76,10 @@ pub mod errors {
 
 /// Scene graph – nodes, cameras, lights, transforms.
 pub use myth_scene as scene;
+
+/// Versioned scene documents, source-described assets, and save/load support.
+#[cfg(feature = "scene-io")]
+pub use myth_scene_io as scene_io;
 
 /// Native helper primitives and transactional transform/crop tools. Independent
 /// of scene format, windowing, Gaussian rendering and editor persistence.

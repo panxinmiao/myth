@@ -1,0 +1,42 @@
+[package]
+name = "myth_scene_io"
+description = "Versioned authoring documents and scene persistence for Myth."
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+myth_core.workspace = true
+myth_scene.workspace = true
+myth_resources.workspace = true
+myth_assets.workspace = true
+myth_gaussian = { workspace = true, optional = true }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[features]
+default = []
+gltf = ["myth_assets/gltf"]
+http = ["myth_assets/http"]
+3dgs = ["myth_scene/3dgs", "myth_resources/3dgs", "myth_assets/3dgs", "dep:myth_gaussian"]
+debug_view = ["myth_scene/debug_view"]
+
+[dev-dependencies]
+# Exercise the real Cargo feature-unification boundary: runtime features may be
+# enabled by another consumer even when this crate's matching codecs are off.
+myth_scene = { workspace = true, features = ["3dgs", "debug_view"] }
+image.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "scene_roundtrip"
+required-features = ["gltf", "3dgs"]

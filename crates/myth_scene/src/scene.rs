@@ -1453,11 +1453,22 @@ impl Scene {
         handle
     }
 
-    #[cfg(feature = "3dgs")]
     /// Returns `true` if the scene contains any Gaussian splatting assets.
+    ///
+    /// Available with every feature set; returns `false` without `3dgs`.
+    /// Downstream capability checks can therefore detect content even when
+    /// Cargo enables this crate's features through another dependency.
     #[inline]
+    #[must_use]
     pub fn has_gaussian_assets(&self) -> bool {
-        !self.gaussian_instances.is_empty()
+        #[cfg(feature = "3dgs")]
+        {
+            !self.gaussian_instances.is_empty()
+        }
+        #[cfg(not(feature = "3dgs"))]
+        {
+            false
+        }
     }
 
     /// Sets the Camera component for a node
@@ -1477,6 +1488,25 @@ impl Scene {
     /// when the node transform must be edited alongside the camera.
     pub fn camera_mut(&mut self, handle: NodeHandle) -> Option<&mut Camera> {
         self.cameras.get_mut(handle)
+    }
+
+    /// Returns whether any camera has nondefault debug visualization settings.
+    ///
+    /// Includes custom scale changes even when the selected mode is disabled.
+    /// Available with every feature set; returns `false` without `debug_view`.
+    #[must_use]
+    pub fn has_debug_view_overrides(&self) -> bool {
+        #[cfg(feature = "debug_view")]
+        {
+            let default = crate::camera::DebugViewSettings::default();
+            self.cameras
+                .iter()
+                .any(|(_, camera)| camera.debug_view != default)
+        }
+        #[cfg(not(feature = "debug_view"))]
+        {
+            false
+        }
     }
 
     /// Sets the Light component for a node
@@ -1937,6 +1967,13 @@ impl Scene {
         self.logics.push(Box::new(logic));
     }
 
+    /// Whether this scene owns runtime logic callbacks. Persistence adapters
+    /// use this to report unsupported executable state instead of dropping it.
+    #[must_use]
+    pub fn has_logic(&self) -> bool {
+        !self.logics.is_empty()
+    }
+
     /// Shortcut method: Add closure logic (for quick prototyping)
     pub fn on_update<F>(&mut self, f: F)
     where
@@ -2295,6 +2332,39 @@ mod tests {
     use super::*;
     use myth_resources::{GeometryHandle, MaterialHandle};
     use slotmap::KeyData;
+
+    #[test]
+    fn feature_content_queries_are_available_for_empty_scenes() {
+        let scene = Scene::new();
+        assert!(!scene.has_gaussian_assets());
+        assert!(!scene.has_debug_view_overrides());
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn gaussian_content_query_tracks_component_presence() {
+        let mut scene = Scene::new();
+        let node = scene.add_gaussian_asset("cloud", GaussianAssetHandle::default());
+        assert!(scene.has_gaussian_assets());
+        scene.remove_node(node);
+        assert!(!scene.has_gaussian_assets());
+    }
+
+    #[cfg(feature = "debug_view")]
+    #[test]
+    fn debug_view_content_query_detects_disabled_mode_with_custom_scale() {
+        let mut scene = Scene::new();
+        let node = scene.add_node(Node::new());
+        scene.set_camera(node, Camera::new_perspective(60.0, 1.0, 0.1));
+        assert!(!scene.has_debug_view_overrides());
+        scene.camera_mut(node).unwrap().debug_view.custom_scale = 42.0;
+        assert!(scene.has_debug_view_overrides());
+        scene.camera_mut(node).unwrap().debug_view = crate::camera::DebugViewSettings::default();
+        scene.camera_mut(node).unwrap().debug_view.mode = crate::camera::DebugViewMode::Depth;
+        assert!(scene.has_debug_view_overrides());
+        scene.remove_node(node);
+        assert!(!scene.has_debug_view_overrides());
+    }
 
     #[test]
     fn helper_batch_edits_leave_scene_mutation_authority_unchanged() {

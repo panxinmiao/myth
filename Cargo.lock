@@ -1960,6 +1960,7 @@ dependencies = [
  "myth_render",
  "myth_resources",
  "myth_scene",
+ "myth_scene_io",
  "parking_lot",
  "pollster",
  "rfd",
@@ -2250,6 +2251,24 @@ dependencies = [
  "slotmap",
  "uuid",
  "wgpu",
+]
+
+[[package]]
+name = "myth_scene_io"
+version = "0.3.0"
+dependencies = [
+ "glam",
+ "image",
+ "myth_assets",
+ "myth_core",
+ "myth_gaussian",
+ "myth_resources",
+ "myth_scene",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
