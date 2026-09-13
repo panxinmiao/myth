@@ -27,6 +27,8 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub renderer: crate::renderer_preferences::RendererPreferences,
     #[serde(default)]
+    pub viewport: crate::viewport_controls::ViewportPreferences,
+    #[serde(default)]
     pub recent_scenes: std::collections::BTreeMap<myth_project::ProjectId, myth_project::SceneId>,
 }
 
@@ -38,6 +40,7 @@ impl Default for ProjectConfig {
             recovery_keep: 20,
             editor_camera: crate::editor_camera::EditorCameraSettings::default(),
             renderer: crate::renderer_preferences::RendererPreferences::default(),
+            viewport: crate::viewport_controls::ViewportPreferences::default(),
             recent_scenes: std::collections::BTreeMap::new(),
         }
     }

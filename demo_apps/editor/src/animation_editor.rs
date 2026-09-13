@@ -9,12 +9,20 @@ use myth_scene_io::{
 };
 
 use crate::animation_preview::{PreviewCommand, PreviewStatus};
+use crate::animation_selection::AnimationSelection;
 use crate::display_name;
 
 #[derive(Clone, Debug, Default)]
 pub struct AnimationUiState {
     player: Option<NodeId>,
     action: Option<String>,
+    track: Option<usize>,
+    key: Option<usize>,
+    pub timeline: crate::keyframe_timeline::KeyframeTimelineState,
+    pub revision: u64,
+    /// The integrated editor already exposes scene Pause/Step in its toolbar.
+    /// Standalone panels retain these controls for previews and embedders.
+    pub scene_transport_in_toolbar: bool,
     draft: Option<PlayerDraft>,
     new_clip: String,
     new_action: String,
@@ -38,6 +46,46 @@ impl AnimationUiState {
             self.draft.as_ref().map(|draft| draft.value.clone()),
             self.has_pending_changes(),
         )
+    }
+
+    #[must_use]
+    pub fn selection(&self) -> Option<AnimationSelection> {
+        Some(AnimationSelection {
+            player: self.player.clone()?,
+            action: self.action.clone()?,
+            track: self.track,
+            key: self.key,
+        })
+    }
+
+    #[must_use]
+    pub fn can_adopt_selection(&self, selection: &AnimationSelection) -> bool {
+        !self.has_pending_changes()
+            || self
+                .selection()
+                .is_some_and(|current| current.same_action(selection))
+    }
+
+    pub fn adopt_selection(
+        &mut self,
+        selection: &AnimationSelection,
+        document: &SceneDocument,
+    ) -> bool {
+        if !self.can_adopt_selection(selection) || selection.clip(document).is_none() {
+            return false;
+        }
+        if self.selection().as_ref() != Some(selection) {
+            self.timeline
+                .set_inspector_selection(selection.track, selection.key);
+        }
+        if self.player.as_ref() != Some(&selection.player) {
+            self.draft = None;
+        }
+        self.player = Some(selection.player.clone());
+        self.action = Some(selection.action.clone());
+        self.track = selection.track;
+        self.key = selection.key;
+        true
     }
 
     #[must_use]
@@ -80,6 +128,8 @@ pub enum AnimationCommand {
     },
     Select(NodeId),
     Preview(PreviewCommand),
+    /// UI-only navigation, guarded against replacing an unapplied clip draft.
+    Inspect(AnimationSelection),
 }
 
 pub fn draw(
@@ -91,17 +141,13 @@ pub fn draw(
     editable: bool,
 ) -> Vec<AnimationCommand> {
     let mut commands = Vec::new();
-    ui.horizontal(|ui| {
-        ui.strong("ANIMATION").on_hover_text(
-            "Pause / Resume / Step control the whole scene preview, including SceneLogic.",
-        );
-        ui.weak(format!(
-            "{} clips / {} players",
-            document.animation.clips.len(),
-            document.animation.players.len()
-        ));
-        if let Some(preview) = preview {
-            let toggle = ui.button(if preview.paused { "Resume" } else { "Pause" });
+    if let Some(preview) = preview
+        && !state.scene_transport_in_toolbar
+    {
+        ui.horizontal(|ui| {
+            let toggle = ui
+                .button(if preview.paused { "Resume" } else { "Pause" })
+                .on_hover_text("Control the whole scene preview, including SceneLogic");
             #[cfg(test)]
             {
                 state.preview_toggle_rect = Some(toggle.rect);
@@ -119,10 +165,8 @@ pub fn draw(
             {
                 commands.push(AnimationCommand::Preview(PreviewCommand::Step));
             }
-        } else {
-            ui.weak("Choose an action below, then Play selected");
-        }
-    });
+        });
+    }
     if let Some(message) = state.message.as_ref() {
         ui.colored_label(Color32::from_rgb(231, 165, 102), message);
     }
@@ -162,77 +206,103 @@ pub fn draw(
         {
             commands.push(AnimationCommand::Select(player.clone()));
         }
-        if let Some(selected) = selected {
-            if ui
-                .add_enabled(
-                    editable
-                        && !state.has_pending_changes()
-                        && !document.animation.players.contains_key(selected),
-                    egui::Button::new("Add player to selection"),
-                )
-                .clicked()
-            {
-                let mut candidate = document.clone();
-                candidate
-                    .animation
-                    .players
-                    .insert(selected.into(), AnimationPlayerDocument::default());
-                state.player = Some(selected.into());
-                emit_document(state, &mut commands, "Add animation player", candidate);
-            }
-            if ui
-                .add_enabled(
-                    editable && !state.has_pending_changes(),
-                    egui::Button::new("Add rotation clip"),
-                )
-                .on_hover_text("Create a four-second authored turn on the selected node")
-                .clicked()
-            {
-                match create_rotation_clip(document, selected) {
-                    Ok(candidate) => {
-                        state.player = Some(selected.into());
-                        emit_document(state, &mut commands, "Add rotation clip", candidate);
+        ui.menu_button("Player tools", |ui| {
+            if let Some(selected) = selected {
+                if ui
+                    .add_enabled(
+                        editable
+                            && !state.has_pending_changes()
+                            && !document.animation.players.contains_key(selected),
+                        egui::Button::new("Add player to selection"),
+                    )
+                    .clicked()
+                {
+                    let mut candidate = document.clone();
+                    candidate
+                        .animation
+                        .players
+                        .insert(selected.into(), AnimationPlayerDocument::default());
+                    state.player = Some(selected.into());
+                    emit_document(state, &mut commands, "Add animation player", candidate);
+                }
+                if ui
+                    .add_enabled(
+                        editable && !state.has_pending_changes(),
+                        egui::Button::new("Add rotation clip"),
+                    )
+                    .on_hover_text("Create a four-second authored turn on the selected node")
+                    .clicked()
+                {
+                    match create_rotation_clip(document, selected) {
+                        Ok(candidate) => {
+                            state.player = Some(selected.into());
+                            emit_document(state, &mut commands, "Add rotation clip", candidate);
+                        }
+                        Err(error) => state.message = Some(error.to_string()),
                     }
-                    Err(error) => state.message = Some(error.to_string()),
                 }
             }
-        }
-    });
-    ui.separator();
-    egui::ScrollArea::vertical()
-        .id_salt("animation_contents")
-        .show(ui, |ui| {
-            if let Some(player) = state.player.clone() {
-                player_panel(
-                    ui,
-                    state,
-                    document,
-                    &player,
-                    preview,
-                    editable,
-                    &mut commands,
-                );
-            } else {
-                ui.label("Import an animated GLB/glTF, or select a node and add a rotation clip.");
-            }
-            ui.collapsing("Clip library", |ui| {
-                for (id, clip) in &document.animation.clips {
-                    ui.horizontal_wrapped(|ui| {
-                        display_name::label(ui, &display_name::node_name(Some(&clip.name), id));
-                        ui.weak(format!(
-                            "{:.3} s  |  {} tracks / {} events",
-                            clip.duration,
-                            clip.tracks.len(),
-                            clip.events.len()
-                        ));
-                    });
-                }
-                if document.animation.clips.is_empty() {
-                    ui.weak("No clips in this scene");
-                }
-            });
-            morph_and_skin(ui, state, document, selected, editable, &mut commands);
         });
+        ui.scope_builder(
+            egui::UiBuilder::new().id(egui::Id::new("animation-library-menu")),
+            |ui| {
+                egui::containers::menu::MenuButton::new("Library / morph")
+                    .config(
+                        egui::containers::menu::MenuConfig::new()
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                    )
+                    .ui(ui, |ui| {
+                        ui.set_max_width(400.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(500.0)
+                            .min_scrolled_height(280.0)
+                            .show(ui, |ui| {
+                                ui.collapsing("Clip library", |ui| {
+                                    for (id, clip) in &document.animation.clips {
+                                        ui.horizontal_wrapped(|ui| {
+                                            display_name::label(
+                                                ui,
+                                                &display_name::node_name(Some(&clip.name), id),
+                                            );
+                                            ui.weak(format!(
+                                                "{:.3} s  |  {} tracks / {} events",
+                                                clip.duration,
+                                                clip.tracks.len(),
+                                                clip.events.len()
+                                            ));
+                                        });
+                                    }
+                                    if document.animation.clips.is_empty() {
+                                        ui.weak("No clips in this scene");
+                                    }
+                                });
+                                morph_and_skin(
+                                    ui,
+                                    state,
+                                    document,
+                                    selected,
+                                    editable,
+                                    &mut commands,
+                                );
+                            });
+                    });
+            },
+        );
+    });
+    state.timeline.set_selected_target(selected);
+    if let Some(player) = state.player.clone() {
+        player_panel(
+            ui,
+            state,
+            document,
+            &player,
+            preview,
+            editable,
+            &mut commands,
+        );
+    } else {
+        ui.label("Import an animated GLB/glTF, or select a node and add a rotation clip.");
+    }
     commands
 }
 
@@ -267,43 +337,71 @@ fn player_panel(
         state.action = player.actions.keys().next().cloned();
     }
     ui.horizontal_wrapped(|ui| {
-        for name in player.actions.keys() {
-            display_name::selectable_value(
-                ui,
-                &mut state.action,
-                Some(name.clone()),
-                (player_id, name),
-                name,
-            );
+        ui.add_enabled_ui(!state.has_pending_changes(), |ui| {
+            let label = state.action.as_deref().unwrap_or("Choose action");
+            egui::ComboBox::from_id_salt("playback-action")
+                .selected_text(display_name::compact_name(label, 32))
+                .width(240.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for name in player.actions.keys() {
+                        if display_name::selectable_value(
+                            ui,
+                            &mut state.action,
+                            Some(name.clone()),
+                            (player_id, name),
+                            name,
+                        )
+                        .changed()
+                        {
+                            state.track = None;
+                            state.key = None;
+                        }
+                    }
+                });
+        });
+        ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new(("animation-startup-menu", player_id))), |ui| {
+        egui::containers::menu::MenuButton::new(
+            if state.has_pending_changes() {
+                "Startup / actions *"
+            } else {
+                "Startup / actions"
+            })
+            .config(egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+            .ui(ui, |ui| {
+                ui.set_max_width(370.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(500.0)
+                        .min_scrolled_height(280.0)
+                    .show(ui, |ui| {
+                        startup_panel(ui, state, document, player_id, editable, commands);
+                    });
+            },
+        );
+        });
+        if let Some(name) = &state.action
+            && let Some(action) = player.actions.get(name)
+            && let Some(clip) = document.animation.clips.get(&action.clip) {
+            let play = ui.add_enabled(!state.has_pending_changes() && (editable || preview.is_some()), egui::Button::new("Play selected"))
+                .on_hover_text(format!("Preview this action solo in its player. Startup settings remain unchanged.\n{}", clip.name));
+            #[cfg(test)] { state.selected_play_rect = Some(play.rect); }
+            if play.clicked() {
+                commands.push(AnimationCommand::Preview(PreviewCommand::PlayAction { player: player_id.into(), action: name.clone() }));
+            }
+            ui.weak(format!("{:.2} s", clip.duration)).on_hover_text(&clip.name);
         }
         if player.actions.is_empty() {
             ui.weak("This player has no actions");
         }
     });
-    if let Some(name) = &state.action
-        && let Some(action) = player.actions.get(name)
+    if let Some(name) = state.action.clone()
+        && let Some(action) = player.actions.get(&name)
         && let Some(clip) = document.animation.clips.get(&action.clip)
     {
-        let can_play_selected = !state.has_pending_changes() && (editable || preview.is_some());
-        ui.horizontal_wrapped(|ui| {
-            display_name::label(ui, &display_name::node_name(Some(&clip.name), &action.clip));
-            ui.weak(format!("{:.3} s", clip.duration));
-            let play = ui.add_enabled(can_play_selected, egui::Button::new("Play selected"))
-                .on_hover_text("Enable and preview this action solo in its player. This creates a preview if needed and keeps saved startup settings unchanged.");
-            #[cfg(test)]
-            {
-                state.selected_play_rect = Some(play.rect);
-            }
-            if play.clicked() {
-                commands.push(AnimationCommand::Preview(PreviewCommand::PlayAction {
-                    player: player_id.into(),
-                    action: name.clone(),
-                }));
-            }
-        });
         let status = preview
             .and_then(|status| status.actions.get(player_id))
-            .and_then(|actions| actions.get(name));
+            .and_then(|actions| actions.get(&name));
         if let Some(status) = status {
             ui.horizontal(|ui| {
                 let mut time = status.time;
@@ -343,7 +441,6 @@ fn player_panel(
                     }
                 ));
             });
-            ui.weak("Seeking pauses simulation and samples this action. Other active actions retain their blend influence.");
             if !status.enabled {
                 ui.weak("This action is disabled in the current preview. Use Play selected; enable its startup settings after stopping to save automatic playback.");
             } else if status.paused {
@@ -352,51 +449,61 @@ fn player_panel(
                 ui.weak("This action has zero playback speed. Use Play selected, or stop and edit its startup speed.");
             }
         }
-        ui.collapsing(
-            format!(
-                "Tracks ({}) and events ({})",
-                clip.tracks.len(),
-                clip.events.len()
-            ),
-            |ui| {
-                for (index, track) in clip.tracks.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let target = action
-                            .targets
-                            .get(index)
-                            .map_or("<missing>", String::as_str);
-                        if display_name::small_button(
-                            ui,
-                            ("track_target", player_id, name, index, target),
-                            &node_label(document, target),
-                        )
-                        .clicked()
-                        {
-                            commands.push(AnimationCommand::Select(target.into()));
-                        }
-                        ui.label(format!(
-                            "{:?}  |  {} keys  |  {:?}",
-                            track.property,
-                            track.times.len(),
-                            track.interpolation
-                        ));
-                    });
-                    draw_track_keys(
-                        ui,
-                        &track.times,
-                        clip.duration,
-                        status.map(|value| value.time),
-                    );
-                }
+        if !clip.events.is_empty() {
+            ui.menu_button(format!("Events ({})", clip.events.len()), |ui| {
                 for event in &clip.events {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("Event {:.3} s:", event.time));
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{:.3} s", event.time));
                         display_name::label(ui, &event.name);
                     });
                 }
+            });
+        }
+        for command in crate::keyframe_timeline::draw_preview(
+            ui,
+            &mut state.timeline,
+            crate::keyframe_timeline::TimelineInput {
+                document,
+                player: player_id,
+                action: &name,
+                revision: state.revision,
+                time: status.map_or(action.start_time, |status| status.time),
+                editable: false,
+                seekable: preview.is_some(),
             },
-        );
+        ) {
+            match command {
+                crate::keyframe_timeline::TimelineCommand::Select { track, key } => {
+                    state.track = Some(track);
+                    state.key = key;
+                    if let Some(selection) = state.selection() {
+                        commands.push(AnimationCommand::Inspect(selection));
+                    }
+                }
+                crate::keyframe_timeline::TimelineCommand::Seek(time) => {
+                    commands.push(AnimationCommand::Preview(PreviewCommand::Seek {
+                        player: player_id.into(),
+                        action: name.clone(),
+                        time,
+                    }));
+                }
+                crate::keyframe_timeline::TimelineCommand::Apply { .. } => {}
+            }
+        }
     }
+}
+
+fn startup_panel(
+    ui: &mut Ui,
+    state: &mut AnimationUiState,
+    document: &SceneDocument,
+    player_id: &str,
+    editable: bool,
+    commands: &mut Vec<AnimationCommand>,
+) {
+    let Some(player) = document.animation.players.get(player_id) else {
+        return;
+    };
     let mut apply = false;
     let mut reset = false;
     ui.collapsing("Startup configuration", |ui| {
@@ -705,39 +812,6 @@ fn morph_and_skin(
     }
 }
 
-fn draw_track_keys(ui: &mut Ui, keys: &[f32], duration: f32, time: Option<f32>) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().max(20.0), 14.0),
-        egui::Sense::hover(),
-    );
-    ui.painter().rect_filled(rect, 2.0, Color32::from_gray(30));
-    let x = |value: f32| {
-        rect.left()
-            + rect.width()
-                * if duration > 0.0 {
-                    (value / duration).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-    };
-    for key in keys {
-        ui.painter().circle_filled(
-            egui::pos2(x(*key), rect.center().y),
-            2.0,
-            Color32::from_rgb(113, 189, 175),
-        );
-    }
-    if let Some(time) = time {
-        ui.painter().line_segment(
-            [
-                egui::pos2(x(time), rect.top()),
-                egui::pos2(x(time), rect.bottom()),
-            ],
-            egui::Stroke::new(1.0_f32, Color32::WHITE),
-        );
-    }
-}
-
 fn node_label(document: &SceneDocument, id: &str) -> String {
     display_name::node_name(
         document
@@ -1012,6 +1086,106 @@ mod tests {
         source.animation.players.remove("target");
         state.reconcile(&source);
         assert!(state.draft.is_none());
+    }
+
+    #[test]
+    fn selection_sync_keeps_unapplied_startup_settings_on_their_action() {
+        let source = create_rotation_clip(&document(), "target").unwrap();
+        let document =
+            crate::animation_authoring::duplicate_action(&source, "target", "Rotation").unwrap();
+        let other_action = document.animation.players["target"]
+            .actions
+            .keys()
+            .find(|name| name.as_str() != "Rotation")
+            .unwrap()
+            .clone();
+        let selection = AnimationSelection {
+            player: "target".into(),
+            action: "Rotation".into(),
+            track: Some(0),
+            key: Some(0),
+        };
+        let source = document.animation.players["target"].clone();
+        let mut value = source.clone();
+        value.time_scale = 2.0;
+        let mut playback = AnimationUiState {
+            player: Some("target".into()),
+            action: Some("Rotation".into()),
+            track: Some(0),
+            key: Some(0),
+            draft: Some(PlayerDraft {
+                node: "target".into(),
+                source,
+                value: value.clone(),
+            }),
+            ..Default::default()
+        };
+        let mut workbench = crate::animation_workbench::WorkbenchState::default();
+        let mut inspector = crate::keyframe_editor::KeyframeUiState::default();
+        assert!(crate::animation_selection::synchronize(
+            &selection,
+            &mut workbench,
+            &mut playback,
+            &mut inspector,
+            &document
+        ));
+        let other = AnimationSelection {
+            action: other_action,
+            ..selection.clone()
+        };
+        inspector.adopt_selection(&other, &document);
+        assert!(!crate::animation_selection::synchronize(
+            &other,
+            &mut workbench,
+            &mut playback,
+            &mut inspector,
+            &document
+        ));
+        assert_eq!(inspector.selection(), Some(selection.clone()));
+        assert_eq!(workbench.selection(), Some(selection));
+        assert!(playback.has_pending_changes());
+        assert_eq!(playback.draft.as_ref().unwrap().value, value);
+    }
+
+    #[test]
+    fn empty_player_draft_still_blocks_navigation_to_another_player() {
+        let mut document = create_rotation_clip(&document(), "target").unwrap();
+        document.nodes.push(NodeDocument::new("empty"));
+        document.roots.push("empty".into());
+        let source = AnimationPlayerDocument::default();
+        document
+            .animation
+            .players
+            .insert("empty".into(), source.clone());
+        let mut value = source.clone();
+        value.enabled = !value.enabled;
+        let mut playback = AnimationUiState {
+            player: Some("empty".into()),
+            draft: Some(PlayerDraft {
+                node: "empty".into(),
+                source,
+                value: value.clone(),
+            }),
+            ..Default::default()
+        };
+        let mut workbench = crate::animation_workbench::WorkbenchState::default();
+        let mut inspector = crate::keyframe_editor::KeyframeUiState::default();
+        let requested = AnimationSelection {
+            player: "target".into(),
+            action: "Rotation".into(),
+            track: Some(0),
+            key: Some(0),
+        };
+        assert!(!crate::animation_selection::synchronize(
+            &requested,
+            &mut workbench,
+            &mut playback,
+            &mut inspector,
+            &document
+        ));
+        assert_eq!(playback.player.as_deref(), Some("empty"));
+        assert_eq!(playback.draft.as_ref().unwrap().value, value);
+        assert!(playback.has_pending_changes());
     }
 
     #[test]

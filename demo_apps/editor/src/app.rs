@@ -237,6 +237,7 @@ impl AppHandler for EditorApp {
         app.ui_state.project.recovery_keep = config.config.recovery_keep;
         app.ui_state.editor_camera = config.config.editor_camera.clone();
         app.ui_state.renderer = config.config.renderer.clone();
+        app.ui_state.viewport_preferences = config.config.viewport.clone();
         if let Some(warning) = warning {
             app.error = Some(warning);
         }
@@ -363,6 +364,7 @@ impl AppHandler for EditorApp {
             || state.project.recovery_keep != self.ui_state.project.recovery_keep
             || state.editor_camera != self.ui_state.editor_camera
             || state.renderer != self.ui_state.renderer
+            || state.viewport_preferences != self.ui_state.viewport_preferences
         {
             self.settings_changed_at = Instant::now();
         }
@@ -392,7 +394,9 @@ impl AppHandler for EditorApp {
             for action in output.actions {
                 self.action(action, output.inspector_editing);
             }
-            for action in shortcuts(&ctx, self.preview.is_some(), &mut self.ui_state) {
+            let viewport_shortcuts = output.viewport_hovered
+                && self.material_preview.is_none();
+            for action in shortcuts(&ctx, self.preview.is_some(), viewport_shortcuts, &mut self.ui_state) {
                 self.action(action, false);
             }
         }
@@ -446,6 +450,11 @@ impl AppHandler for EditorApp {
         self.viewport
             .set_editor_camera_settings(self.ui_state.editor_camera.clone());
         self.ui_state.renderer.apply(&mut engine.renderer);
+        self.viewport.set_helper_visibility(
+            !playing && !material_preview_open,
+            self.ui_state.viewport_preferences.show_grid,
+            self.ui_state.viewport_preferences.show_bounds,
+        );
         let view = self.viewport.update(
             visible,
             selected,
@@ -746,6 +755,7 @@ impl EditorApp {
             auto_recovery: self.ui_state.project.auto_recovery,
             recovery_keep: self.ui_state.project.recovery_keep,
             editor_camera: self.ui_state.editor_camera.clone(),
+            viewport: self.ui_state.viewport_preferences.clone(),
             // Formal projects own renderer settings; keep the legacy preference
             // available when a scene is edited without a manifest.
             renderer: if self.project.is_some() {
@@ -1434,6 +1444,7 @@ impl EditorApp {
 
     fn workbench_action(&mut self, command: WorkbenchCommand) {
         match command {
+            WorkbenchCommand::Inspect(_) => {}, // Consumed by the UI selection coordinator.
             WorkbenchCommand::Begin {
                 player,
                 action,
@@ -1791,6 +1802,7 @@ impl EditorApp {
                     self.ui_state.project.auto_recovery = config.config.auto_recovery;
                     self.ui_state.project.recovery_keep = config.config.recovery_keep;
                     self.ui_state.editor_camera = config.config.editor_camera.clone();
+                    self.ui_state.viewport_preferences = config.config.viewport.clone();
                     self.saved_settings = config.config;
                     if let Some(warning) = config.warning {
                         self.error = Some(warning);
@@ -1909,6 +1921,7 @@ impl EditorApp {
                 self.ui_state.project.recovery_keep = config.recovery_keep;
                 self.ui_state.editor_camera = config.editor_camera.clone();
                 self.ui_state.renderer = config.renderer.clone();
+                self.ui_state.viewport_preferences = config.viewport.clone();
                 self.saved_settings = config;
                 self.next_settings_write = Instant::now();
                 if let Some(warning) = warning {
@@ -2661,7 +2674,7 @@ fn unsaved_dialog(
     choice
 }
 
-fn shortcuts(ctx: &egui::Context, playing: bool, state: &mut UiState) -> Vec<UiAction> {
+fn shortcuts(ctx: &egui::Context, playing: bool, viewport_active: bool, state: &mut UiState) -> Vec<UiAction> {
     if ctx.text_edit_focused() {
         return Vec::new();
     }
@@ -2688,17 +2701,19 @@ fn shortcuts(ctx: &egui::Context, playing: bool, state: &mut UiState) -> Vec<UiA
                 }
             }
         }
-        if input.consume_key(Modifiers::NONE, Key::F) {
-            actions.push(UiAction::FrameSelected);
-        }
-        if input.consume_key(Modifiers::NONE, Key::W) {
-            state.mode = TransformMode::Translate;
-        }
-        if input.consume_key(Modifiers::NONE, Key::E) {
-            state.mode = TransformMode::Rotate;
-        }
-        if input.consume_key(Modifiers::NONE, Key::R) {
-            state.mode = TransformMode::Scale;
+        if !playing && viewport_active {
+            if input.consume_key(Modifiers::NONE, Key::F) {
+                actions.push(UiAction::FrameSelected);
+            }
+            if input.consume_key(Modifiers::NONE, Key::W) {
+                state.mode = TransformMode::Translate;
+            }
+            if input.consume_key(Modifiers::NONE, Key::E) {
+                state.mode = TransformMode::Rotate;
+            }
+            if input.consume_key(Modifiers::NONE, Key::R) {
+                state.mode = TransformMode::Scale;
+            }
         }
     });
     actions
@@ -2713,6 +2728,27 @@ pub fn smoke_test() -> myth::Result<()> {
 mod tests {
     use super::*;
     use myth::scene_io::{NodeDocument, SceneDocument};
+
+    #[test]
+    fn transform_shortcuts_require_an_editing_viewport() {
+        for (playing, viewport_active, changes) in [
+            (false, true, true), (false, false, false), (true, true, false),
+        ] {
+            let context = egui::Context::default();
+            let mut state = UiState::default();
+            let _ = context.run_ui(egui::RawInput {
+                events: [Key::E, Key::F].into_iter().map(|key| egui::Event::Key {
+                    key, physical_key: None, pressed: true, repeat: false,
+                    modifiers: Modifiers::NONE,
+                }).collect(),
+                ..Default::default()
+            }, |_| {
+                let actions = shortcuts(&context, playing, viewport_active, &mut state);
+                assert_eq!(state.mode == TransformMode::Rotate, changes);
+                assert_eq!(actions.iter().any(|action| matches!(action, UiAction::FrameSelected)), changes);
+            });
+        }
+    }
 
     #[test]
     fn timeline_focus_keeps_global_undo_redo_and_save_shortcuts_available() {
@@ -2739,7 +2775,7 @@ mod tests {
                 |ui| {
                     ui.allocate_response(egui::vec2(200.0, 80.0), egui::Sense::click_and_drag());
                     assert!(!context.text_edit_focused());
-                    actions = shortcuts(&context, false, &mut state);
+                    actions = shortcuts(&context, false, false, &mut state);
                 },
             );
             assert!(matches!(

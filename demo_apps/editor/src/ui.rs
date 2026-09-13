@@ -79,12 +79,16 @@ pub struct UiState {
     pub camera_aspect: CameraAspect,
     pub editor_camera: crate::editor_camera::EditorCameraSettings,
     pub renderer: crate::renderer_preferences::RendererPreferences,
+    pub viewport_preferences: crate::viewport_controls::ViewportPreferences,
     pub camera_status: Option<String>,
     pub runtime_cameras: Option<crate::camera_editor::CameraUiSnapshot>,
     pub material_preview: Option<String>,
     pub material_preview_aspect: f32,
     pub animation_authoring: bool,
+    pub animation_maximized: bool,
+    animation_layout_generation: u64,
     pub workbench: WorkbenchState,
+    pending_animation_selection: Option<crate::animation_selection::AnimationSelection>,
     pub pose: Option<PoseSession>,
     pub pose_document: Option<std::sync::Arc<SceneDocument>>,
     material_assets: MaterialAssetsUiState,
@@ -246,6 +250,16 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     let previous_inspector = state.inspector;
     let editable = !input.busy && !input.playing;
     let quick_editable = editable && state.pending_panels().is_empty();
+    state.animation.revision = state.workbench.revision;
+    state.animation.scene_transport_in_toolbar = true;
+    if !state.animation.has_pending_changes() && !state.keyframes.has_pending_changes() {
+        state.workbench.clear_selection_warning();
+    }
+    if !input.busy && let Some(selection) = state.pending_animation_selection.take()
+        && selection.clip(input.document).is_some() {
+        synchronize_animation(state, Some(selection), input.document);
+    }
+    let popup_was_open = egui::Popup::is_any_open(root_ui.ctx());
     // A structural command may already have selected an item in the candidate
     // document. Busy frames still display the old document; don't reconcile
     // that pending selection or its drafts until the transaction completes.
@@ -255,13 +269,11 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             state.material.clone(),
             state.logic.clone(),
             state.keyframes.clone(),
+            state.workbench.clone(),
         )
     });
 
-    egui::Panel::top("editor_menu").show_inside(root_ui, |ui| menu_bar(ui, &input, &mut actions));
-    egui::Panel::top("editor_toolbar").show_inside(root_ui, |ui| {
-        toolbar(ui, state, &input, &mut actions);
-    });
+    egui::Panel::top("editor_menu").show_inside(root_ui, |ui| menu_bar(ui, state, &input, &mut actions));
     egui::Panel::bottom("editor_status").show_inside(root_ui, |ui| {
         let pending = state.pending_panels();
         if !pending.is_empty() {
@@ -408,11 +420,16 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                             }
                             InspectorTab::Keyframes => {
                                 let keyframes_editable = editable && !state.animation.has_pending_changes();
+                                let before = state.keyframes.selection();
                                 for command in keyframe_editor::draw(ui, &mut state.keyframes, input.document, input.selection, keyframes_editable) {
                                     actions.push(match command {
                                         KeyframeCommand::Apply {label,document} => UiAction::ApplyDocument {label,document},
                                         KeyframeCommand::Select(id) => UiAction::Select(Some(id)),
                                     });
+                                }
+                                if state.keyframes.selection() != before {
+                                    let selection = state.keyframes.selection();
+                                    synchronize_animation(state, selection, input.document);
                                 }
                             }
                         }
@@ -421,10 +438,19 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         });
 
     let authoring_dock = state.dock == DockTab::Animation && state.animation_authoring && !input.playing;
-    egui::Panel::bottom(if authoring_dock { "editor_animation_authoring" } else { "editor_assets" })
-        .resizable(true)
-        .default_size(if authoring_dock { 400.0 } else { 260.0 })
-        .size_range(120.0..=540.0)
+    let maximized = state.dock == DockTab::Animation && state.animation_maximized;
+    let available_height = root_ui.available_height();
+    let maximum_height = (available_height - 150.0).max(120.0);
+    let animation_dock = state.dock == DockTab::Animation;
+    let panel_id = egui::Id::new((if authoring_dock { "editor_animation_authoring" }
+        else if animation_dock { "editor_animation_playback" } else { "editor_assets" }, state.animation_layout_generation, maximized));
+    let mut dock_panel = egui::Panel::bottom(panel_id)
+        .resizable(!maximized)
+        .default_size(if animation_dock { 330.0 } else { 230.0 })
+        .size_range(120.0..=maximum_height);
+    // Keep a compact viewport strip so its tools and editing/pose status remain visible.
+    if maximized { dock_panel = dock_panel.exact_size((available_height - 88.0).max(120.0)); }
+    dock_panel
         .show_inside(root_ui, |ui| {
             // Retain the chosen dock height when a short asset list is shown;
             // switching to Animation must leave room for its transport row.
@@ -436,9 +462,15 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 ui.selectable_value(&mut state.dock, DockTab::Animation, "Animation");
                 ui.selectable_value(&mut state.dock, DockTab::Log, "Log");
                 if state.dock == DockTab::Animation {
-                    ui.separator();
-                    ui.selectable_value(&mut state.animation_authoring, true, "Authoring");
-                    ui.selectable_value(&mut state.animation_authoring, false, "Playback / startup");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Reset layout").on_hover_text("Restore the default animation panel height.").clicked() {
+                            state.animation_maximized = false;
+                            state.animation_layout_generation = state.animation_layout_generation.wrapping_add(1);
+                        }
+                        if ui.small_button(if state.animation_maximized { "Restore" } else { "Maximize" }).clicked() {
+                            state.animation_maximized = !state.animation_maximized;
+                        }
+                    });
                 }
             });
             ui.separator();
@@ -454,14 +486,31 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 }
                 DockTab::Assets => assets_panel(ui, state, input.document),
                 DockTab::Animation => {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled_ui(!input.playing, |ui| ui.selectable_label(state.animation_authoring && !input.playing, "Authoring")).inner.clicked() {
+                            state.animation_authoring = true;
+                        }
+                        if ui.selectable_label(!state.animation_authoring || input.playing, "Playback / startup").clicked() {
+                            state.animation_authoring = false;
+                        }
+                    });
                     if state.animation_authoring && !input.playing {
-                        egui::ScrollArea::vertical().id_salt("animation-authoring-scroll").show(ui, |ui| {
-                            actions.extend(animation_workbench::draw(
-                                ui, &mut state.workbench, input.document, input.selection,
-                                state.pose.as_ref(), quick_editable,
-                            ).into_iter().map(UiAction::Workbench));
-                        });
+                        let before = state.workbench.selection();
+                        let commands = animation_workbench::draw(
+                            ui, &mut state.workbench, input.document, input.selection,
+                            state.pose.as_ref(), quick_editable,
+                        );
+                        if state.workbench.selection() != before {
+                            let selection = state.workbench.selection();
+                            synchronize_animation(state, selection, input.document);
+                        }
+                        for command in commands {
+                            if let WorkbenchCommand::Inspect(selection) = command {
+                                if synchronize_animation(state, Some(selection), input.document) { state.inspector = InspectorTab::Keyframes; }
+                            } else { actions.push(UiAction::Workbench(command)); }
+                        }
                     } else {
+                    let before = state.animation.selection();
                     let commands = animation_editor::draw(
                         ui,
                         &mut state.animation,
@@ -470,7 +519,15 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                         input.preview,
                         editable && !state.keyframes.has_pending_changes(),
                     );
+                    if state.animation.selection() != before {
+                        let selection = state.animation.selection();
+                        synchronize_animation(state, selection, input.document);
+                    }
                     for command in commands {
+                        if let AnimationCommand::Inspect(selection) = command {
+                            if synchronize_animation(state, Some(selection), input.document) { state.inspector = InspectorTab::Keyframes; }
+                            continue;
+                        }
                         actions.push(match command {
                             AnimationCommand::ReplaceDocument { label, document } => {
                                 UiAction::ApplyDocument { label, document }
@@ -480,6 +537,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                                 UiAction::ReplaceDocument { label, document }
                             }
                             AnimationCommand::Preview(command) => UiAction::Preview(command),
+                            AnimationCommand::Inspect(_) => unreachable!("handled above"),
                         });
                     }
                     }
@@ -571,14 +629,16 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 ] { painter.rect_filled(bar, 0.0, Color32::BLACK); }
             }
             painter.text(
-                rect.left_top() + egui::vec2(15.0, 14.0),
-                egui::Align2::LEFT_TOP,
+                rect.left_bottom() + egui::vec2(15.0, -33.0),
+                egui::Align2::LEFT_BOTTOM,
                 if state.material_preview.is_some() {
                     "MATERIAL PREVIEW"
                 } else if input.playing {
-                    "PREVIEW"
+                    if input.preview.is_some_and(|preview| preview.paused) { "PLAYBACK PAUSED" } else { "SCENE PLAYBACK" }
+                } else if state.pose.is_some() {
+                    "ANIMATION POSE"
                 } else {
-                    "SCENE VIEW"
+                    "SCENE EDITING"
                 },
                 egui::FontId::proportional(11.0),
                 Color32::from_gray(190),
@@ -592,14 +652,17 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 egui::FontId::proportional(11.0),
                 Color32::from_gray(178),
             );
-            response
+            let blocked = crate::viewport_controls::draw(ui, rect, state, &input, &mut actions);
+            (response, blocked)
         });
-    let response = central.inner;
-    if let Some((animation, material, logic, keyframes)) = pending_panels {
+    let (response, overlay_blocked) = central.inner;
+    let viewport_blocked = popup_was_open || overlay_blocked;
+    if let Some((animation, material, logic, keyframes, workbench)) = pending_panels {
         state.animation = animation;
         state.material = material;
         state.logic = logic;
         state.keyframes = keyframes;
+        state.workbench = workbench;
     }
     // Scene lighting must be previewed in the scene, not the independent
     // material studio. A user tab switch closes only that temporary preview.
@@ -613,13 +676,27 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     UiOutput {
         actions,
         viewport: response.rect,
-        viewport_hovered: response.hovered(),
-        viewport_interacting: response.hovered() || response.dragged(),
-        viewport_clicked: response.clicked_by(egui::PointerButton::Primary),
+        viewport_hovered: !viewport_blocked && response.hovered(),
+        viewport_interacting: !viewport_blocked && (response.hovered() || response.dragged()),
+        viewport_clicked: !viewport_blocked && response.clicked_by(egui::PointerButton::Primary),
         pointer_position: root_ui.ctx().pointer_hover_pos(),
         inspector_editing: root_ui.ctx().egui_wants_keyboard_input()
             || root_ui.input(|i| i.pointer.primary_down()),
     }
+}
+
+fn synchronize_animation(state: &mut UiState, selection: Option<crate::animation_selection::AnimationSelection>, document: &SceneDocument) -> bool {
+    selection.is_some_and(|selection| {
+        // Structural commands select a candidate action before installation.
+        // Publish that selection once the new document becomes visible.
+        if selection.clip(document).is_none() {
+            state.pending_animation_selection = Some(selection);
+            return false;
+        }
+        crate::animation_selection::synchronize(
+            &selection, &mut state.workbench, &mut state.animation, &mut state.keyframes, document,
+        )
+    })
 }
 
 fn panel_heading(ui: &mut Ui, title: &str) {
@@ -644,7 +721,7 @@ fn menu_item(
     }
 }
 
-fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
+fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
     egui::MenuBar::new().ui(ui, |ui| {
         ui.label(RichText::new("MYTH").strong().size(16.0).color(ACCENT));
         ui.add_space(8.0);
@@ -729,6 +806,20 @@ fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
             });
             ui.menu_button("Add", |ui| add_menu(ui, actions));
         });
+        ui.menu_button("Window", |ui| {
+            for (label, tab) in [("Content Browser", DockTab::Assets), ("Project", DockTab::Project),
+                ("Materials", DockTab::Materials), ("Animation", DockTab::Animation), ("Log", DockTab::Log)] {
+                if ui.selectable_label(state.dock == tab, label).clicked() { state.dock = tab; ui.close(); }
+            }
+            ui.separator();
+            for (label, tab) in [("Object Inspector", InspectorTab::Object), ("Material Inspector", InspectorTab::Material),
+                ("SceneLogic", InspectorTab::Logic), ("Keyframes", InspectorTab::Keyframes),
+                ("Environment", InspectorTab::Environment), ("Scene rendering", InspectorTab::Rendering)] {
+                if ui.selectable_label(state.inspector == tab, label).clicked() { state.inspector = tab; ui.close(); }
+            }
+        });
+        ui.separator();
+        scene_transport(ui, state, input, actions);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let title = input
                 .path
@@ -736,9 +827,13 @@ fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                 .and_then(|name| name.to_str())
                 .unwrap_or("Untitled scene");
             ui.label(
-                RichText::new(format!("{}{}", title, if input.dirty { " *" } else { "" }))
+                RichText::new(format!("{}{}", display_name::short_name(title), if input.dirty { " *" } else { "" }))
                     .color(MUTED),
-            );
+            ).on_hover_text(input.path.map_or_else(|| title.to_owned(), |path| path.display().to_string()));
+            if let Some(project) = &state.project.catalog.project {
+                ui.weak("/");
+                ui.label(display_name::short_name(&project.document().name)).on_hover_text(&project.document().name);
+            }
         });
     });
 }
@@ -759,140 +854,25 @@ fn add_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
     }
 }
 
-fn toolbar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                !input.busy,
-                egui::Button::new(if input.playing { "Stop" } else { "Play scene" }),
-            )
-            .on_hover_text("Run the scene using its startup configuration. Use Animation > Play selected to audition an imported clip.")
-            .clicked()
-        {
-            actions.push(UiAction::PlayStop);
+fn scene_transport(ui: &mut Ui, state: &UiState, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
+    if ui.add_enabled(!input.busy, egui::Button::new(if input.playing { "Stop" } else { "Play scene" }))
+        .on_hover_text("Run the scene using its startup animation configuration.").clicked() {
+        actions.push(UiAction::PlayStop);
+    }
+    if let Some(preview) = input.preview {
+        if ui.add_enabled(!input.busy, egui::Button::new(if preview.paused { "Resume" } else { "Pause" })).clicked() {
+            actions.push(UiAction::Preview(if preview.paused { PreviewCommand::Resume } else { PreviewCommand::Pause }));
         }
-        if let Some(preview) = input.preview {
-            if ui
-                .add_enabled(
-                    !input.busy,
-                    egui::Button::new(if preview.paused { "Resume" } else { "Pause" }),
-                )
-                .clicked()
-            {
-                actions.push(UiAction::Preview(if preview.paused {
-                    PreviewCommand::Resume
-                } else {
-                    PreviewCommand::Pause
-                }));
-            }
-            if ui
-                .add_enabled(!input.busy && preview.paused, egui::Button::new("Step"))
-                .clicked()
-            {
-                actions.push(UiAction::Preview(PreviewCommand::Step));
-            }
+        if ui.add_enabled(!input.busy && preview.paused, egui::Button::new("Step")).clicked() {
+            actions.push(UiAction::Preview(PreviewCommand::Step));
         }
-        ui.separator();
-        ui.add_enabled_ui(!input.busy && !input.playing, |ui| {
-            ui.selectable_value(&mut state.mode, TransformMode::Translate, "Move");
-            ui.selectable_value(&mut state.mode, TransformMode::Rotate, "Rotate");
-            ui.selectable_value(&mut state.mode, TransformMode::Scale, "Scale");
-            ui.separator();
-            ui.selectable_value(&mut state.space, TransformSpace::Local, "Local");
-            ui.selectable_value(&mut state.space, TransformSpace::World, "World");
-        });
-        ui.separator();
-        if ui
-            .add_enabled(
-                !input.busy && input.selection.is_some()
-                    && state.material_preview.is_none()
-                    && state.camera_view == CameraView::Editor,
-                egui::Button::new("Frame selected"),
-            )
-            .clicked()
-        {
-            actions.push(UiAction::FrameSelected);
-        }
-        ui.separator();
-        if ui.selectable_label(state.dock == DockTab::Project, "Project").clicked() {
-            state.dock = DockTab::Project;
-            state.project.view = ProjectView::Files;
-        }
-        if ui.selectable_label(state.inspector == InspectorTab::Environment, "Environment").clicked() {
-            state.inspector = InspectorTab::Environment;
-        }
-        if ui.selectable_label(state.inspector == InspectorTab::Rendering, "Render").clicked() {
-            state.inspector = InspectorTab::Rendering;
-        }
-        if ui
-            .selectable_label(state.dock == DockTab::Animation, "Animation")
-            .clicked()
-        {
-            state.dock = DockTab::Animation;
-        }
-        if ui.selectable_label(state.animation_authoring && state.dock == DockTab::Animation, "Animate").clicked() {
-            state.dock = DockTab::Animation;
-            state.animation_authoring = true;
-            state.inspector = InspectorTab::Object;
-        }
-        if ui
-            .selectable_label(state.inspector == InspectorTab::Keyframes, "Keyframes")
-            .clicked()
-        {
-            state.inspector = InspectorTab::Keyframes;
-            state.dock = DockTab::Animation;
-        }
-        if ui
-            .selectable_label(state.inspector == InspectorTab::Logic, "SceneLogic")
-            .clicked()
-        {
-            state.inspector = InspectorTab::Logic;
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        if let Some(id) = &state.material_preview {
-            ui.label(format!("Material: {}", display_name::short_name(id)));
-            if ui.add_enabled(!input.busy, egui::Button::new("Back to scene")).clicked() {
-                actions.push(UiAction::CloseMaterialPreview);
-            }
-            return;
-        }
-        ui.weak("View");
-        let label = match &state.camera_view {
-            CameraView::Editor => "Editor camera".to_owned(),
-            CameraView::ActiveScene => "Active scene camera".to_owned(),
-            CameraView::Camera(id) => input.document.nodes.iter().find(|node| &node.id == id)
-                .and_then(|node| node.name.clone()).unwrap_or_else(|| id.clone()),
-        };
-        ui.add_enabled_ui(!input.busy, |ui| {
-            egui::ComboBox::from_id_salt("viewport_camera")
-                .selected_text(display_name::short_name(&label)).width(175.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut state.camera_view, CameraView::Editor, "Editor camera");
-                    ui.selectable_value(&mut state.camera_view, CameraView::ActiveScene, "Active scene camera");
-                    for node in input.document.nodes.iter().filter(|node| node.camera.is_some()) {
-                        let name = node.name.as_deref().unwrap_or(&node.id);
-                        ui.selectable_value(&mut state.camera_view, CameraView::Camera(node.id.clone()), display_name::short_name(name))
-                            .on_hover_text(format!("{name}\n{}", node.id));
-                    }
-                });
-        });
-        if let Some(node) = input.selection.and_then(|id| input.document.nodes.iter().find(|node| node.id == id && node.camera.is_some())) {
-            if ui.add_enabled(!input.busy, egui::Button::new("Look through selected")).clicked() {
-                state.camera_view = CameraView::Camera(node.id.clone());
-            }
-            if ui.add_enabled(!input.busy && !input.playing && state.pending_panels().is_empty(), egui::Button::new("Align camera to editor view"))
-                .on_hover_text("Move the selected camera to the editor camera's pose; retain its lens settings.")
-                .clicked() {
-                actions.push(UiAction::AlignCameraToView(node.id.clone()));
-            }
-        }
-        if state.camera_view != CameraView::Editor {
-            ui.selectable_value(&mut state.camera_aspect, CameraAspect::Fixed, "Camera aspect");
-            ui.selectable_value(&mut state.camera_aspect, CameraAspect::Viewport, "Fit viewport");
-        }
-        if let Some(message) = &state.camera_status { ui.weak(message); }
-    });
+    }
+    ui.colored_label(ACCENT, if state.material_preview.is_some() { "Material preview" }
+        else if input.playing { if input.preview.is_some_and(|preview| preview.paused) { "Paused" } else { "Playing" } }
+        else if state.pose.is_some() { "Animation pose" } else { "Editing" });
+    if state.material_preview.is_some() && ui.add_enabled(!input.busy, egui::Button::new("Back to scene")).clicked() {
+        actions.push(UiAction::CloseMaterialPreview);
+    }
 }
 
 fn pose_inspector(

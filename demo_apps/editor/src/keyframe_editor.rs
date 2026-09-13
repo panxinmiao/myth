@@ -8,6 +8,7 @@ use myth_scene_io::{
 };
 
 use crate::animation_authoring::{self as edit, KeyValue};
+use crate::animation_selection::AnimationSelection;
 use crate::display_name;
 
 #[derive(Clone, Debug)]
@@ -28,9 +29,69 @@ pub struct KeyframeUiState {
     error: Option<String>,
     new_property: Option<AnimationProperty>,
     new_target: Option<String>,
+    external_selection: bool,
 }
 
 impl KeyframeUiState {
+    #[must_use]
+    pub fn selection(&self) -> Option<AnimationSelection> {
+        Some(AnimationSelection {
+            player: self.player.clone()?,
+            action: self.action.clone()?,
+            track: Some(self.track),
+            key: Some(self.key),
+        })
+    }
+
+    #[must_use]
+    pub fn can_adopt_selection(&self, _selection: &AnimationSelection) -> bool {
+        !self.has_pending_changes()
+    }
+
+    /// Preserve the requested key when the Inspector first creates its draft.
+    /// Hidden Inspectors only retain the small selection, avoiding copies of
+    /// dense animation tracks merely because the playback target changes.
+    pub fn adopt_selection(
+        &mut self,
+        selection: &AnimationSelection,
+        document: &SceneDocument,
+    ) -> bool {
+        let Some(clip_id) = selection.clip(document) else {
+            return false;
+        };
+        let Some(clip) = document.animation.clips.get(clip_id) else {
+            return false;
+        };
+        if !self.can_adopt_selection(selection) {
+            return false;
+        }
+        if self.draft.as_ref().is_some_and(|draft| draft.id != clip_id) {
+            self.draft = None;
+        }
+        self.player = Some(selection.player.clone());
+        self.action = Some(selection.action.clone());
+        self.track = selection
+            .track
+            .unwrap_or(0)
+            .min(clip.tracks.len().saturating_sub(1));
+        let track = self
+            .draft
+            .as_ref()
+            .map_or(clip, |draft| &draft.value)
+            .tracks
+            .get(self.track);
+        self.key = selection
+            .key
+            .unwrap_or(0)
+            .min(track.map_or(0, |track| track.times.len().saturating_sub(1)));
+        self.insert_time = track
+            .and_then(|track| track.times.get(self.key))
+            .copied()
+            .unwrap_or(0.0);
+        self.external_selection = true;
+        true
+    }
+
     #[must_use]
     pub fn has_pending_changes(&self) -> bool {
         self.draft
@@ -68,8 +129,9 @@ pub fn draw(
 ) -> Vec<KeyframeCommand> {
     state.reconcile(document);
     let mut commands = Vec::new();
-    ui.strong("KEYFRAME AUTHORING");
-    ui.small("Edit a clip draft, then Apply. Playback uses the Animation dock.");
+    ui.strong("KEYFRAME INSPECTOR").on_hover_text(
+        "Select a timeline key to edit its value. Apply commits this clip draft as one undo step.",
+    );
     let pending = state.has_pending_changes();
     if state
         .player
@@ -185,10 +247,13 @@ pub fn draw(
             source: source.clone(),
             value: source.clone(),
         });
-        state.track = 0;
-        state.key = 0;
+        if !state.external_selection {
+            state.track = 0;
+            state.key = 0;
+        }
         state.error = None;
     }
+    state.external_selection = false;
     let uses = document
         .animation
         .players
@@ -196,9 +261,15 @@ pub fn draw(
         .flat_map(|player| player.actions.values())
         .filter(|other| other.clip == action.clip)
         .count();
-    ui.weak(format!("Shared by {uses} action(s)"));
-    ui.add_enabled_ui(editable && !pending, |ui| {
-        if ui.button("Make clip unique for this action").clicked() {
+    if uses > 1 {
+        ui.weak(format!("Shared by {uses} actions"));
+        if ui
+            .add_enabled(
+                editable && !pending,
+                egui::Button::new("Make clip unique for this action"),
+            )
+            .clicked()
+        {
             emit(
                 &mut commands,
                 &mut state.error,
@@ -206,8 +277,6 @@ pub fn draw(
                 edit::make_clip_unique(document, &player_id, &action_name),
             );
         }
-    });
-    if uses > 1 {
         ui.small("Editing this clip changes every referencing action. Make it unique to edit one instance.");
     }
     let mut draft_doc = document.clone();
@@ -216,35 +285,37 @@ pub fn draw(
         state.draft.as_ref().expect("clip draft").value.clone(),
     );
     ui.separator();
-    ui.add_enabled_ui(editable, |ui| {
-        let mut name = draft_doc.animation.clips[&action.clip].name.clone();
-        ui.horizontal(|ui| {
-            ui.label("Clip name");
-            if ui.text_edit_singleline(&mut name).changed() {
-                draft_doc
-                    .animation
-                    .clips
-                    .get_mut(&action.clip)
-                    .expect("clip")
-                    .name = name;
-            }
-        });
-        let mut duration = draft_doc.animation.clips[&action.clip].duration;
-        ui.horizontal(|ui| {
-            ui.label("Duration");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut duration)
-                        .speed(0.02)
-                        .suffix(" s")
-                        .range(0.0..=f32::MAX)
-                        .clamp_existing_to_range(false),
-                )
-                .changed()
-            {
-                let candidate = edit::set_clip_duration(&draft_doc, &action.clip, duration);
-                accept(&mut draft_doc, &mut state.error, candidate);
-            }
+    ui.collapsing("Clip properties", |ui| {
+        ui.add_enabled_ui(editable, |ui| {
+            let mut name = draft_doc.animation.clips[&action.clip].name.clone();
+            ui.horizontal(|ui| {
+                ui.label("Clip name");
+                if ui.text_edit_singleline(&mut name).changed() {
+                    draft_doc
+                        .animation
+                        .clips
+                        .get_mut(&action.clip)
+                        .expect("clip")
+                        .name = name;
+                }
+            });
+            let mut duration = draft_doc.animation.clips[&action.clip].duration;
+            ui.horizontal(|ui| {
+                ui.label("Duration");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut duration)
+                            .speed(0.02)
+                            .suffix(" s")
+                            .range(0.0..=f32::MAX)
+                            .clamp_existing_to_range(false),
+                    )
+                    .changed()
+                {
+                    let candidate = edit::set_clip_duration(&draft_doc, &action.clip, duration);
+                    accept(&mut draft_doc, &mut state.error, candidate);
+                }
+            });
         });
     });
 
@@ -277,7 +348,7 @@ pub fn draw(
         commands.push(KeyframeCommand::Select(target.into()));
     }
     if let Some(track) = clip.tracks.get(state.track) {
-        curve_plot(ui, track, clip.duration);
+        ui.collapsing("Curve preview", |ui| curve_plot(ui, track, clip.duration));
         let cubic = track.interpolation == AnimationInterpolation::CubicSpline;
         if cubic {
             ui.weak("Cubic tangents are derivatives per second. Move/copy/delete full keys in the Animation timeline.");
@@ -309,21 +380,22 @@ pub fn draw(
                 accept(&mut draft_doc, &mut state.error, result);
             }
         });
-        ui.small("Converting to Cubic uses flat tangents; converting from Cubic removes them. Both change the motion between keys.");
         state.key = state.key.min(track.times.len().saturating_sub(1));
-        ui.label(format!("{} keyframes", track.times.len()));
-        egui::ScrollArea::vertical()
-            .id_salt("keyframe_rows")
-            .max_height(130.0)
-            .show_rows(ui, 25.0, track.times.len(), |ui, range| {
-                for index in range {
-                    let text = format!("{index:03}   {:.3} s", track.times[index]);
-                    if ui.selectable_label(state.key == index, text).clicked() {
-                        state.key = index;
-                        state.insert_time = track.times[index];
+        ui.collapsing(format!("All {} keys", track.times.len()), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("keyframe_rows")
+                .max_height(130.0)
+                .show_rows(ui, 25.0, track.times.len(), |ui, range| {
+                    for index in range {
+                        let text = format!("{index:03}   {:.3} s", track.times[index]);
+                        if ui.selectable_label(state.key == index, text).clicked() {
+                            state.key = index;
+                            state.insert_time = track.times[index];
+                        }
                     }
-                }
-            });
+                });
+        });
+        ui.strong(format!("Key {}", state.key + 1));
         if let Some(&time) = track.times.get(state.key) {
             if cubic {
                 ui.add_enabled_ui(editable && uses <= 1, |ui| {
@@ -1060,6 +1132,152 @@ mod tests {
         document.nodes.push(node);
         document.roots.push("animated".into());
         edit::create_clip_for_node(&document, "animated", AnimationProperty::Translation).unwrap()
+    }
+
+    #[test]
+    fn selection_sync_preserves_dirty_clip_and_rejects_another_action() {
+        let source = source();
+        let action = source.animation.players["animated"]
+            .actions
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let document = edit::duplicate_action(&source, "animated", &action).unwrap();
+        let other_action = document.animation.players["animated"]
+            .actions
+            .keys()
+            .find(|name| **name != action)
+            .unwrap()
+            .clone();
+        let selection = AnimationSelection {
+            player: "animated".into(),
+            action,
+            track: Some(0),
+            key: Some(0),
+        };
+        let mut inspector = KeyframeUiState::default();
+        let mut workbench = crate::animation_workbench::WorkbenchState::default();
+        let mut playback = crate::animation_editor::AnimationUiState::default();
+        assert!(crate::animation_selection::synchronize(
+            &selection,
+            &mut workbench,
+            &mut playback,
+            &mut inspector,
+            &document
+        ));
+        assert!(
+            inspector.draft.is_none(),
+            "hidden Inspector does not copy clip data"
+        );
+        let _ = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            assert!(draw(ui, &mut inspector, &document, None, true).is_empty());
+        });
+        let draft = inspector.draft.as_mut().unwrap();
+        draft.value.name = "Unsaved clip name".into();
+        let unapplied = draft.value.clone();
+
+        let other = AnimationSelection {
+            action: other_action,
+            ..selection.clone()
+        };
+        workbench.adopt_selection(&other, &document);
+        assert!(!crate::animation_selection::synchronize(
+            &other,
+            &mut workbench,
+            &mut playback,
+            &mut inspector,
+            &document
+        ));
+        assert!(workbench.selection().unwrap().same_action(&selection));
+        assert!(playback.selection().unwrap().same_action(&selection));
+        assert_eq!(workbench.selection().unwrap().key, None);
+        assert_eq!(playback.selection().unwrap().key, None);
+        assert_eq!(inspector.draft.as_ref().unwrap().value, unapplied);
+        assert!(inspector.has_pending_changes());
+        assert!(!crate::animation_selection::synchronize(
+            &selection,
+            &mut workbench,
+            &mut playback,
+            &mut inspector,
+            &document
+        ));
+        assert_eq!(inspector.draft.as_ref().unwrap().value, unapplied);
+    }
+
+    #[test]
+    fn draft_key_index_changes_never_retarget_source_timeline_selections() {
+        let mut document = source();
+        let action = document.animation.players["animated"]
+            .actions
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let clip_id = document.animation.players["animated"].actions[&action]
+            .clip
+            .clone();
+        for time in [1.0, 2.0] {
+            document = edit::upsert_key(&document, &clip_id, 0, time, KeyValue::Vector3([time; 3]))
+                .unwrap();
+        }
+        let source_selection = AnimationSelection {
+            player: "animated".into(),
+            action,
+            track: Some(0),
+            key: Some(2),
+        };
+        let mut inspector = KeyframeUiState::default();
+        let mut workbench = crate::animation_workbench::WorkbenchState::default();
+        let mut playback = crate::animation_editor::AnimationUiState::default();
+        assert!(crate::animation_selection::synchronize(
+            &source_selection,
+            &mut workbench,
+            &mut playback,
+            &mut inspector,
+            &document
+        ));
+        let deleted = edit::delete_key(&document, &clip_id, 0, 0, 0.0).unwrap();
+        inspector.draft = Some(ClipDraft {
+            id: clip_id.clone(),
+            source: document.animation.clips[&clip_id].clone(),
+            value: deleted.animation.clips[&clip_id].clone(),
+        });
+        inspector.key = 1; // The 2-second key moved from source index 2 to draft index 1.
+        let source_one_second = AnimationSelection {
+            key: Some(1),
+            ..source_selection.clone()
+        };
+        assert!(!crate::animation_selection::synchronize(
+            &source_one_second,
+            &mut workbench,
+            &mut playback,
+            &mut inspector,
+            &document
+        ));
+        assert_eq!(inspector.key, 1);
+        assert_eq!(
+            inspector.draft.as_ref().unwrap().value.tracks[0].times[inspector.key].to_bits(),
+            2.0_f32.to_bits()
+        );
+
+        // A user may still select another key within the Inspector's own draft,
+        // but its new index must not select a different source timeline key.
+        inspector.key = 0;
+        let draft_one_second = inspector.selection().unwrap();
+        assert!(!crate::animation_selection::synchronize(
+            &draft_one_second,
+            &mut workbench,
+            &mut playback,
+            &mut inspector,
+            &document
+        ));
+        assert_eq!(workbench.selection(), Some(source_selection));
+        assert_eq!(
+            inspector.draft.as_ref().unwrap().value,
+            deleted.animation.clips[&clip_id]
+        );
+        assert!(inspector.has_pending_changes());
     }
 
     #[test]

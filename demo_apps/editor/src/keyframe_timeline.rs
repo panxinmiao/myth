@@ -1,7 +1,10 @@
 //! A virtualized keyframe timeline. Pointer gestures preview only their time
 //! offset; releasing a drag produces one atomic document edit.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use egui::{
     Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2,
@@ -13,7 +16,9 @@ use crate::{
     keyframe_operations::{self as operations, KeyClipboard, KeyRef},
 };
 
-const LABEL_WIDTH: f32 = 170.0;
+const LABEL_WIDTH: f32 = 200.0;
+const SCROLLBAR_HEIGHT: f32 = 16.0;
+const MIN_ZOOM: f32 = 0.001;
 const RULER_HEIGHT: f32 = 23.0;
 const ROW_HEIGHT: f32 = 25.0;
 const KEY_RADIUS: f32 = 4.5;
@@ -46,6 +51,25 @@ enum Gesture {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowFilter {
+    search: String,
+    only_selected: bool,
+    group_by_target: bool,
+    selected_target: Option<String>,
+    collapsed_targets: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+enum VisibleRow {
+    Track(usize),
+    Group {
+        target: String,
+        name: String,
+        count: usize,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct KeyframeTimelineState {
     pub snap: TimelineSnap,
@@ -53,7 +77,21 @@ pub struct KeyframeTimelineState {
     pub frames_per_second: f32,
     pub view_start: f32,
     pub pixels_per_second: f32,
+    pub label_width: f32,
+    pub search: String,
+    pub only_selected: bool,
+    pub group_by_target: bool,
+    selected_target: Option<String>,
+    collapsed_targets: BTreeSet<String>,
+    rows: Arc<Vec<VisibleRow>>,
+    row_filter: Option<RowFilter>,
+    scrollbar: Rect,
+    scrollbar_thumb: Rect,
+    scrollbar_drag: Option<(f32, f32)>,
+    label_drag: Option<(f32, f32)>,
     selection: Arc<Vec<KeyRef>>,
+    selected_track: Option<usize>,
+    inspector_selection: Option<(Option<usize>, Option<usize>)>,
     clipboard: Option<Arc<KeyClipboard>>,
     source: Option<(u64, String, String, String)>,
     anchor: Option<KeyRef>,
@@ -74,7 +112,21 @@ impl Default for KeyframeTimelineState {
             frames_per_second: 30.0,
             view_start: 0.0,
             pixels_per_second: 100.0,
+            label_width: LABEL_WIDTH,
+            search: String::new(),
+            only_selected: false,
+            group_by_target: false,
+            selected_target: None,
+            collapsed_targets: BTreeSet::new(),
+            rows: Arc::default(),
+            row_filter: None,
+            scrollbar: Rect::NOTHING,
+            scrollbar_thumb: Rect::NOTHING,
+            scrollbar_drag: None,
+            label_drag: None,
             selection: Arc::default(),
+            selected_track: None,
+            inspector_selection: None,
             clipboard: None,
             source: None,
             anchor: None,
@@ -103,39 +155,80 @@ impl KeyframeTimelineState {
         self.canvas
     }
 
+    /// Supply the current scene selection without changing track selection.
+    pub fn set_selected_target(&mut self, target: Option<&str>) {
+        if self.selected_target.as_deref() != target {
+            self.selected_target = target.map(str::to_owned);
+            if self.only_selected {
+                self.first_track = 0;
+            }
+        }
+    }
+
+    /// Call when the Inspector selection changes, not every frame: this preserves
+    /// the timeline's additive selection while synchronizing explicit Inspector changes.
+    pub fn set_inspector_selection(&mut self, track: Option<usize>, key: Option<usize>) {
+        self.inspector_selection = Some((track, key));
+    }
+
+    #[must_use]
+    pub fn scrollbar_rect(&self) -> Rect {
+        self.scrollbar
+    }
+
+    #[must_use]
+    pub fn scrollbar_thumb_rect(&self) -> Rect {
+        self.scrollbar_thumb
+    }
+
     /// The position of a visible source key, before a pending drag is applied.
     #[must_use]
     pub fn key_position(&self, key: KeyRef) -> Option<Pos2> {
-        (key.track >= self.first_track && key.track < self.first_track + self.visible_rows)
-            .then(|| Pos2::new(self.time_x(key.time), self.row_y(key.track)))
+        self.track_row(key.track)
+            .map(|row| Pos2::new(self.time_x(key.time), self.row_y(row)))
             .filter(|point| self.data_rect().contains(*point))
+    }
+
+    #[must_use]
+    pub fn track_label_position(&self, track: usize) -> Option<Pos2> {
+        self.track_row(track)
+            .map(|row| Pos2::new(self.canvas.left() + self.label_width * 0.5, self.row_y(row)))
     }
 
     #[must_use]
     pub fn ruler_position(&self, time: f32) -> Option<Pos2> {
         let point = Pos2::new(self.time_x(time), self.canvas.top() + RULER_HEIGHT * 0.5);
-        self.canvas.contains(point).then_some(point)
+        (point.x >= self.data_rect().left() && self.canvas.contains(point)).then_some(point)
+    }
+
+    fn track_row(&self, track: usize) -> Option<usize> {
+        self.visible_row_range()
+            .find(|row| matches!(self.rows[*row], VisibleRow::Track(index) if index == track))
+    }
+
+    fn visible_row_range(&self) -> std::ops::Range<usize> {
+        self.first_track..(self.first_track + self.visible_rows).min(self.rows.len())
     }
 
     fn data_rect(&self) -> Rect {
         Rect::from_min_max(
-            self.canvas.min + Vec2::new(LABEL_WIDTH, RULER_HEIGHT),
+            self.canvas.min + Vec2::new(self.label_width, RULER_HEIGHT),
             self.canvas.max,
         )
     }
 
     fn time_x(&self, time: f32) -> f32 {
-        self.canvas.left() + LABEL_WIDTH + (time - self.view_start) * self.pixels_per_second
+        self.canvas.left() + self.label_width + (time - self.view_start) * self.pixels_per_second
     }
 
     fn pointer_time(&self, point: Pos2) -> f32 {
-        self.view_start + (point.x - self.canvas.left() - LABEL_WIDTH) / self.pixels_per_second
+        self.view_start + (point.x - self.canvas.left() - self.label_width) / self.pixels_per_second
     }
 
-    fn row_y(&self, track: usize) -> f32 {
+    fn row_y(&self, row: usize) -> f32 {
         self.canvas.top()
             + RULER_HEIGHT
-            + (track - self.first_track) as f32 * ROW_HEIGHT
+            + (row - self.first_track) as f32 * ROW_HEIGHT
             + ROW_HEIGHT * 0.5
     }
 
@@ -174,6 +267,11 @@ pub struct TimelineInput<'a> {
 
 #[derive(Debug)]
 pub enum TimelineCommand {
+    /// Indices address the original clip, including when tracks are filtered.
+    Select {
+        track: usize,
+        key: Option<usize>,
+    },
     Seek(f32),
     Apply {
         label: String,
@@ -193,6 +291,25 @@ pub fn draw(
     ui: &mut Ui,
     state: &mut KeyframeTimelineState,
     input: TimelineInput<'_>,
+) -> Vec<TimelineCommand> {
+    draw_impl(ui, state, input, false)
+}
+
+/// Navigation and selection without key mutation controls.
+pub fn draw_preview(
+    ui: &mut Ui,
+    state: &mut KeyframeTimelineState,
+    mut input: TimelineInput<'_>,
+) -> Vec<TimelineCommand> {
+    input.editable = false;
+    draw_impl(ui, state, input, true)
+}
+
+fn draw_impl(
+    ui: &mut Ui,
+    state: &mut KeyframeTimelineState,
+    input: TimelineInput<'_>,
+    preview: bool,
 ) -> Vec<TimelineCommand> {
     let mut commands = Vec::new();
     let Some(action) = input
@@ -219,6 +336,7 @@ pub fn draw(
             .as_ref()
             .is_none_or(|old| old.1 != source.1 || old.2 != source.2 || old.3 != source.3);
         state.selection = Arc::default();
+        state.selected_track = None;
         state.anchor = None;
         state.gesture = None;
         state.error = None;
@@ -227,25 +345,55 @@ pub fn draw(
             state.view_start = 0.0;
         }
         state.source = Some(source);
+        state.row_filter = None;
+        state.scrollbar_drag = None;
+        state.label_drag = None;
+    }
+    if let Some((track, key)) = state.inspector_selection.take() {
+        state.selected_track = track.filter(|track| *track < clip.tracks.len());
+        state.anchor = track.zip(key).and_then(|(track, key)| {
+            clip.tracks.get(track)?.times.get(key).map(|time| KeyRef {
+                track,
+                key,
+                time: *time,
+            })
+        });
+        state.selection = Arc::new(state.anchor.into_iter().collect());
     }
     let exclusive = animation_authoring::clip_references(input.document, &action.clip).len() == 1;
     let editable = input.editable && exclusive;
     let mut requested = RequestedEdits::default();
-    toolbar(ui, state, clip, editable, &mut requested);
+    toolbar(
+        ui,
+        state,
+        clip,
+        editable,
+        input.time,
+        preview,
+        &mut requested,
+    );
+    rebuild_rows(state, clip, &action.targets, input.document);
 
-    let height = ui.available_height().clamp(
-        RULER_HEIGHT + ROW_HEIGHT * 2.0,
-        RULER_HEIGHT + ROW_HEIGHT * 5.0,
-    );
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(LABEL_WIDTH + 60.0), height),
-        Sense::click_and_drag(),
-    );
+    let footer = if !exclusive && !preview { 22.0 } else { 0.0 }
+        + if state.error.is_some() { 22.0 } else { 0.0 };
+    // Fill the height allocated by the parent; do not cap long track lists at five rows.
+    let available = ui.available_height();
+    let height = if available.is_finite() {
+        (available - SCROLLBAR_HEIGHT - ui.spacing().item_spacing.y - footer)
+            .max(RULER_HEIGHT + ROW_HEIGHT)
+    } else {
+        RULER_HEIGHT + ROW_HEIGHT * 8.0
+    };
+    let width = ui.available_width().max(140.0);
+    state.label_width = state.label_width.clamp(80.0, (width - 60.0).max(80.0));
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     state.canvas = rect;
     state.visible_rows = ((height - RULER_HEIGHT) / ROW_HEIGHT).floor() as usize;
     state.first_track = state
         .first_track
-        .min(clip.tracks.len().saturating_sub(state.visible_rows));
+        .min(state.rows.len().saturating_sub(state.visible_rows));
+    resize_label_column(ui, state, &response);
     let hovered = response.hovered();
     let pointer = ui.input(|i| i.pointer.interact_pos());
     if hovered {
@@ -261,7 +409,7 @@ pub fn draw(
                 (state.view_start - (scroll.x + scroll.y) / state.pixels_per_second).max(0.0);
             ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
         } else if scroll.y.abs() > 0.1 {
-            let maximum = clip.tracks.len().saturating_sub(state.visible_rows);
+            let maximum = state.rows.len().saturating_sub(state.visible_rows);
             state.first_track = if scroll.y > 0.0 {
                 state.first_track.saturating_sub(1)
             } else {
@@ -282,7 +430,7 @@ pub fn draw(
                     i.modifiers,
                 )
             });
-        if hovered && (primary_pressed || middle_pressed) {
+        if hovered && state.label_drag.is_none() && (primary_pressed || middle_pressed) {
             response.request_focus();
             if middle_pressed {
                 state.gesture = Some(Gesture::Pan {
@@ -299,6 +447,10 @@ pub fn draw(
             } else if state.data_rect().contains(point) {
                 if let Some(key) = hit_key(state, clip, point) {
                     select_key(state, clip, key, modifiers);
+                    commands.push(TimelineCommand::Select {
+                        track: key.track,
+                        key: Some(key.key),
+                    });
                     if input.seekable {
                         commands.push(TimelineCommand::Seek(key.time));
                     }
@@ -323,6 +475,23 @@ pub fn draw(
                         additive: modifiers.shift || modifiers.ctrl || modifiers.command,
                     });
                 }
+            } else if point.y >= state.data_rect().top() && point.x < state.data_rect().left() {
+                let row =
+                    state.first_track + ((point.y - state.data_rect().top()) / ROW_HEIGHT) as usize;
+                if let Some(visible) = state.rows.get(row).cloned() {
+                    match visible {
+                        VisibleRow::Track(track) => {
+                            state.selected_track = Some(track);
+                            commands.push(TimelineCommand::Select { track, key: None });
+                        }
+                        VisibleRow::Group { target, .. } => {
+                            if !state.collapsed_targets.remove(&target) {
+                                state.collapsed_targets.insert(target);
+                            }
+                        }
+                    }
+                }
+                state.gesture = None;
             }
         }
         if let Some(gesture) = state.gesture.clone() {
@@ -408,14 +577,17 @@ pub fn draw(
             state.gesture = None;
         }
     }
+    horizontal_scrollbar(ui, state, clip.duration.max(input.time));
     paint(ui, state, clip, &action.targets, input.document, input.time);
-    for track in state.first_track..(state.first_track + state.visible_rows).min(clip.tracks.len())
-    {
+    for row in state.visible_row_range() {
+        let VisibleRow::Track(track) = state.rows[row] else {
+            continue;
+        };
         let target = &action.targets[track];
         let source = &clip.tracks[track];
         let label_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + LABEL_WIDTH * 0.5, state.row_y(track)),
-            Vec2::new(LABEL_WIDTH, ROW_HEIGHT),
+            Pos2::new(rect.left() + state.label_width * 0.5, state.row_y(row)),
+            Vec2::new(state.label_width - 6.0, ROW_HEIGHT),
         );
         let name = input
             .document
@@ -446,7 +618,7 @@ pub fn draw(
     if let Some(error) = &state.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
-    if !exclusive {
+    if !exclusive && !preview {
         ui.weak("Shared clip: select, copy and preview; Make unique before editing keys.");
     }
     commands
@@ -457,39 +629,276 @@ fn toolbar(
     state: &mut KeyframeTimelineState,
     clip: &AnimationClipDocument,
     editable: bool,
+    time: f32,
+    preview: bool,
     requested: &mut RequestedEdits,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("Keys");
-        requested.copy = ui.add_enabled(!state.selection.is_empty(), egui::Button::new("Copy")).on_hover_text("Copy selected keys (Ctrl+C while the timeline has focus)").clicked();
-        requested.paste = ui.add_enabled(editable && state.clipboard.as_ref().is_some_and(|value| !value.is_empty()), egui::Button::new("Paste")).on_hover_text("Paste at the playhead. Existing keys are never overwritten. Ctrl+V").clicked();
-        requested.delete = ui.add_enabled(editable && !state.selection.is_empty(), egui::Button::new("Delete keys")).on_hover_text("Delete selection (Delete). Each track must retain at least one key.").clicked();
-        ui.separator();
-        egui::ComboBox::from_id_salt("timeline-snap").selected_text(match state.snap { TimelineSnap::Off => "Snap off", TimelineSnap::Seconds => "Seconds", TimelineSnap::Frames => "Frames" }).width(85.0).show_ui(ui, |ui| {
-            ui.selectable_value(&mut state.snap, TimelineSnap::Off, "Snap off");
-            ui.selectable_value(&mut state.snap, TimelineSnap::Seconds, "Seconds");
-            ui.selectable_value(&mut state.snap, TimelineSnap::Frames, "Frames");
+    if !preview {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Keys");
+            requested.copy = ui
+                .add_enabled(!state.selection.is_empty(), egui::Button::new("Copy"))
+                .on_hover_text("Copy selected keys (Ctrl+C while the timeline has focus)")
+                .clicked();
+            requested.paste = ui
+                .add_enabled(
+                    editable
+                        && state
+                            .clipboard
+                            .as_ref()
+                            .is_some_and(|value| !value.is_empty()),
+                    egui::Button::new("Paste"),
+                )
+                .on_hover_text("Paste at the playhead. Existing keys are never overwritten. Ctrl+V")
+                .clicked();
+            requested.delete = ui
+                .add_enabled(
+                    editable && !state.selection.is_empty(),
+                    egui::Button::new("Delete keys"),
+                )
+                .on_hover_text(
+                    "Delete selection (Delete). Each track must retain at least one key.",
+                )
+                .clicked();
+            ui.separator();
+            egui::ComboBox::from_id_salt("timeline-snap")
+                .selected_text(match state.snap {
+                    TimelineSnap::Off => "Snap off",
+                    TimelineSnap::Seconds => "Seconds",
+                    TimelineSnap::Frames => "Frames",
+                })
+                .width(85.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.snap, TimelineSnap::Off, "Snap off");
+                    ui.selectable_value(&mut state.snap, TimelineSnap::Seconds, "Seconds");
+                    ui.selectable_value(&mut state.snap, TimelineSnap::Frames, "Frames");
+                });
+            match state.snap {
+                TimelineSnap::Off => {}
+                TimelineSnap::Seconds => {
+                    ui.add(
+                        egui::DragValue::new(&mut state.seconds_step)
+                            .range(0.001..=60.0)
+                            .speed(0.01)
+                            .suffix(" s"),
+                    );
+                }
+                TimelineSnap::Frames => {
+                    ui.add(
+                        egui::DragValue::new(&mut state.frames_per_second)
+                            .range(1.0..=240.0)
+                            .speed(1.0)
+                            .suffix(" fps"),
+                    );
+                }
+            }
+            ui.weak(format!("{} selected", state.selection.len()))
+                .on_hover_text(
+                    "Click: select · Ctrl: toggle · Shift: range · drag empty space: box select",
+                );
         });
-        match state.snap {
-            TimelineSnap::Off => {},
-            TimelineSnap::Seconds => { ui.add(egui::DragValue::new(&mut state.seconds_step).range(0.001..=60.0).speed(0.01).suffix(" s")); },
-            TimelineSnap::Frames => { ui.add(egui::DragValue::new(&mut state.frames_per_second).range(1.0..=240.0).speed(1.0).suffix(" fps")); },
+    }
+    ui.horizontal_wrapped(|ui| {
+        let width = (ui.available_width() - state.label_width - 12.0).max(40.0);
+        if ui
+            .small_button("−")
+            .on_hover_text("Zoom out; Ctrl + wheel also zooms")
+            .clicked()
+        {
+            zoom(state, 0.8, state.view_start);
         }
-        if ui.small_button("−").on_hover_text("Zoom out; Ctrl + wheel also zooms").clicked() { zoom(state, 0.8, state.view_start); }
-        if ui.small_button("+").on_hover_text("Zoom in").clicked() { zoom(state, 1.25, state.view_start); }
-        if ui.small_button("Fit").clicked() {
+        if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+            zoom(state, 1.25, state.view_start);
+        }
+        if ui
+            .small_button("Fit clip")
+            .on_hover_text("Show the entire clip, including its first and last keys")
+            .clicked()
+        {
             state.view_start = 0.0;
-            state.pixels_per_second = ((ui.max_rect().width() - LABEL_WIDTH - 20.0) / clip.duration.max(1.0)).clamp(10.0, 2000.0);
+            state.pixels_per_second = (width / clip.duration.max(0.1)).clamp(MIN_ZOOM, 2000.0);
         }
-        ui.label("Start");
-        ui.add(egui::DragValue::new(&mut state.view_start).range(0.0..=1_000_000.0).speed(0.02).suffix(" s")).on_hover_text("Visible time origin. Middle-drag or Shift + wheel pans.");
-        ui.weak(format!("{} selected", state.selection.len())).on_hover_text("Click: select · Ctrl: toggle · Shift: range · drag empty space: box select · wheel: tracks");
+        if ui
+            .small_button("Playhead")
+            .on_hover_text("Bring the current time into view without seeking or pausing")
+            .clicked()
+        {
+            state.view_start = (time - width / state.pixels_per_second * 0.5).max(0.0);
+        }
+        ui.separator();
+        ui.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .desired_width(125.0)
+                .hint_text("Find tracks…"),
+        );
+        ui.checkbox(&mut state.only_selected, "Selected object")
+            .on_hover_text("Only show tracks targeting the selected scene object");
+        ui.checkbox(&mut state.group_by_target, "Group by object");
     });
+}
+
+fn rebuild_rows(
+    state: &mut KeyframeTimelineState,
+    clip: &AnimationClipDocument,
+    targets: &[String],
+    document: &SceneDocument,
+) {
+    let filter = RowFilter {
+        search: state.search.to_lowercase(),
+        only_selected: state.only_selected,
+        group_by_target: state.group_by_target,
+        selected_target: state.selected_target.clone(),
+        collapsed_targets: state.collapsed_targets.clone(),
+    };
+    if state.row_filter.as_ref() == Some(&filter) {
+        return;
+    }
+    if state.row_filter.is_some() {
+        state.first_track = 0;
+    }
+    let mut rows = Vec::new();
+    let names: BTreeMap<_, _> = document
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node.name.as_deref().unwrap_or(&node.id)))
+        .collect();
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (track, source) in clip.tracks.iter().enumerate() {
+        let target = targets.get(track).map_or("?", String::as_str);
+        if filter.only_selected && filter.selected_target.as_deref() != Some(target) {
+            continue;
+        }
+        let name = names.get(target).copied().unwrap_or(target);
+        if !filter.search.is_empty()
+            && !format!(
+                "{name} {target} {:?} {}",
+                source.property,
+                source.source_path.join("/")
+            )
+            .to_lowercase()
+            .contains(&filter.search)
+        {
+            continue;
+        }
+        if filter.group_by_target {
+            groups.entry(target).or_default().push(track);
+        } else {
+            rows.push(VisibleRow::Track(track));
+        }
+    }
+    for (target, tracks) in groups {
+        rows.push(VisibleRow::Group {
+            target: target.to_owned(),
+            name: names.get(target).copied().unwrap_or(target).to_owned(),
+            count: tracks.len(),
+        });
+        if !state.collapsed_targets.contains(target) {
+            rows.extend(tracks.into_iter().map(VisibleRow::Track));
+        }
+    }
+    state.rows = Arc::new(rows);
+    state.row_filter = Some(filter);
+}
+
+fn resize_label_column(ui: &Ui, state: &mut KeyframeTimelineState, response: &egui::Response) {
+    let divider = Rect::from_min_max(
+        Pos2::new(state.data_rect().left() - 3.0, state.canvas.top()),
+        Pos2::new(state.data_rect().left() + 3.0, state.canvas.bottom()),
+    );
+    let pointer = ui.input(|input| input.pointer.interact_pos());
+    let hovered = pointer.is_some_and(|point| divider.contains(point)) && response.hovered();
+    if hovered || state.label_drag.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if let Some(point) = pointer {
+        if hovered && ui.input(|input| input.pointer.primary_pressed()) {
+            state.label_drag = Some((point.x, state.label_width));
+            state.gesture = None;
+        }
+        if let Some((origin, width)) = state.label_drag
+            && ui.input(|input| input.pointer.primary_down() || input.pointer.primary_released())
+        {
+            state.label_width =
+                (width + point.x - origin).clamp(80.0, (state.canvas.width() - 60.0).max(80.0));
+        }
+    }
+    if !ui.input(|input| input.pointer.primary_down()) {
+        state.label_drag = None;
+    }
+}
+
+fn horizontal_scrollbar(ui: &mut Ui, state: &mut KeyframeTimelineState, duration: f32) {
+    let (area, _) = ui.allocate_exact_size(
+        Vec2::new(state.canvas.width(), SCROLLBAR_HEIGHT),
+        Sense::hover(),
+    );
+    let bar = Rect::from_min_max(Pos2::new(state.data_rect().left(), area.top()), area.max)
+        .shrink2(Vec2::new(0.0, 2.0));
+    state.scrollbar = bar;
+    let span = state.data_rect().width() / state.pixels_per_second;
+    // A little trailing space keeps the final key away from the viewport edge.
+    let total = duration.max(span) + span * 0.1;
+    let maximum = (total - span).max(0.0);
+    state.view_start = state.view_start.clamp(0.0, maximum);
+    let thumb_width = (bar.width() * span / total).clamp(24.0_f32.min(bar.width()), bar.width());
+    let travel = (bar.width() - thumb_width).max(0.0);
+    let thumb_at = |start: f32| {
+        Rect::from_min_size(
+            Pos2::new(
+                bar.left()
+                    + if maximum > 0.0 {
+                        start / maximum * travel
+                    } else {
+                        0.0
+                    },
+                bar.top(),
+            ),
+            Vec2::new(thumb_width, bar.height()),
+        )
+    };
+    let response = ui.interact(
+        bar,
+        ui.id().with("timeline-horizontal-scrollbar"),
+        Sense::click_and_drag(),
+    );
+    if let Some(point) = ui.input(|input| input.pointer.interact_pos()) {
+        if response.hovered() && ui.input(|input| input.pointer.primary_pressed()) {
+            if !thumb_at(state.view_start).contains(point) && travel > 0.0 {
+                state.view_start = ((point.x - bar.left() - thumb_width * 0.5) / travel * maximum)
+                    .clamp(0.0, maximum);
+            }
+            state.scrollbar_drag = Some((point.x, state.view_start));
+            state.gesture = None;
+        }
+        if let Some((origin, start)) = state.scrollbar_drag
+            && ui.input(|input| input.pointer.primary_down() || input.pointer.primary_released())
+            && travel > 0.0
+        {
+            state.view_start = (start + (point.x - origin) / travel * maximum).clamp(0.0, maximum);
+        }
+    }
+    if !ui.input(|input| input.pointer.primary_down()) {
+        state.scrollbar_drag = None;
+    }
+    state.scrollbar_thumb = thumb_at(state.view_start);
+    let painter = ui.painter();
+    painter.rect_filled(bar, 3.0, ui.visuals().extreme_bg_color);
+    let color = if state.scrollbar_drag.is_some() {
+        ui.visuals().widgets.active.bg_fill
+    } else if response.hovered() {
+        ui.visuals().widgets.hovered.bg_fill
+    } else {
+        ui.visuals().widgets.inactive.bg_fill
+    };
+    painter.rect_filled(state.scrollbar_thumb, 3.0, color);
+    response.on_hover_text(
+        "Drag to scroll time · Shift + wheel or middle-drag also pans · Ctrl + wheel zooms",
+    );
 }
 
 fn zoom(state: &mut KeyframeTimelineState, factor: f32, anchor: f32) {
     let previous = state.pixels_per_second;
-    state.pixels_per_second = (previous * factor).clamp(10.0, 2000.0);
+    state.pixels_per_second = (previous * factor).clamp(MIN_ZOOM, 2000.0);
     state.view_start =
         (anchor - (anchor - state.view_start) * previous / state.pixels_per_second).max(0.0);
 }
@@ -502,7 +911,10 @@ fn hit_key(
     if !state.data_rect().contains(point) {
         return None;
     }
-    let track = state.first_track + ((point.y - state.data_rect().top()) / ROW_HEIGHT) as usize;
+    let row = state.first_track + ((point.y - state.data_rect().top()) / ROW_HEIGHT) as usize;
+    let VisibleRow::Track(track) = *state.rows.get(row)? else {
+        return None;
+    };
     let source = clip.tracks.get(track)?;
     let time = state.pointer_time(point);
     let index = source.times.partition_point(|candidate| *candidate < time);
@@ -554,6 +966,7 @@ fn select_key(
     selection.sort_unstable_by_key(|key| (key.track, key.key));
     selection.dedup_by_key(|key| (key.track, key.key));
     state.anchor = Some(key);
+    state.selected_track = Some(key.track);
     state.error = None;
 }
 
@@ -565,9 +978,11 @@ fn select_rect(
 ) {
     let start_time = state.pointer_time(rect.min);
     let end_time = state.pointer_time(rect.max);
-    for track in state.first_track..(state.first_track + state.visible_rows).min(clip.tracks.len())
-    {
-        if state.row_y(track) < rect.top() || state.row_y(track) > rect.bottom() {
+    for row in state.visible_row_range() {
+        let VisibleRow::Track(track) = state.rows[row] else {
+            continue;
+        };
+        if state.row_y(row) < rect.top() || state.row_y(row) > rect.bottom() {
             continue;
         }
         let source = &clip.tracks[track];
@@ -701,9 +1116,9 @@ fn paint(
         Align2::LEFT_TOP,
         format!(
             "Tracks {}–{} / {}",
-            state.first_track + usize::from(!clip.tracks.is_empty()),
-            (state.first_track + state.visible_rows).min(clip.tracks.len()),
-            clip.tracks.len()
+            state.first_track + usize::from(!state.rows.is_empty()),
+            (state.first_track + state.visible_rows).min(state.rows.len()),
+            state.rows.len()
         ),
         FontId::proportional(11.0),
         muted,
@@ -745,9 +1160,53 @@ fn paint(
         );
     }
     let keys = painter.with_clip_rect(state.data_rect());
-    for track in state.first_track..(state.first_track + state.visible_rows).min(clip.tracks.len())
-    {
-        let y = state.row_y(track);
+    if state.rows.is_empty() {
+        keys.text(
+            state.data_rect().min + Vec2::new(8.0, 8.0),
+            Align2::LEFT_TOP,
+            if clip.tracks.is_empty() {
+                "This clip has no tracks."
+            } else {
+                "No tracks match the current filter."
+            },
+            FontId::proportional(11.0),
+            muted,
+        );
+    }
+    let labels = painter.with_clip_rect(Rect::from_min_max(
+        state.canvas.min,
+        Pos2::new(state.data_rect().left() - 4.0, state.canvas.bottom()),
+    ));
+    for row in state.visible_row_range() {
+        let y = state.row_y(row);
+        let track = match &state.rows[row] {
+            VisibleRow::Track(track) => *track,
+            VisibleRow::Group {
+                target,
+                name,
+                count,
+            } => {
+                let marker = if state.collapsed_targets.contains(target) {
+                    "▶"
+                } else {
+                    "▼"
+                };
+                labels.text(
+                    Pos2::new(state.canvas.left() + 6.0, y),
+                    Align2::LEFT_CENTER,
+                    format!(
+                        "{marker} {} ({count})",
+                        display_name::compact_name(
+                            name,
+                            ((state.label_width - 55.0) / 6.0).max(3.0) as usize
+                        )
+                    ),
+                    FontId::proportional(11.0),
+                    ui.visuals().text_color(),
+                );
+                continue;
+            }
+        };
         let source = &clip.tracks[track];
         let target = targets.get(track).map_or("?", String::as_str);
         let node_name = document
@@ -756,22 +1215,35 @@ fn paint(
             .find(|node| node.id == target)
             .and_then(|node| node.name.as_deref())
             .unwrap_or(target);
-        painter
-            .with_clip_rect(Rect::from_min_max(
-                state.canvas.min,
-                Pos2::new(state.data_rect().left(), state.canvas.bottom()),
-            ))
-            .text(
-                Pos2::new(state.canvas.left() + 6.0, y),
-                Align2::LEFT_CENTER,
-                format!(
-                    "{:?} · {}",
-                    source.property,
-                    display_name::compact_name(node_name, 15)
+        if state.selected_track == Some(track) {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(state.canvas.left(), y - ROW_HEIGHT * 0.5),
+                    Pos2::new(state.canvas.right(), y + ROW_HEIGHT * 0.5),
                 ),
-                FontId::proportional(11.0),
-                muted,
+                0.0,
+                ui.visuals().selection.bg_fill.gamma_multiply(0.18),
             );
+        }
+        let name = if state.group_by_target {
+            format!("    {:?}", source.property)
+        } else {
+            format!(
+                "{:?} · {}",
+                source.property,
+                display_name::compact_name(
+                    node_name,
+                    ((state.label_width - 85.0) / 6.0).max(3.0) as usize
+                )
+            )
+        };
+        labels.text(
+            Pos2::new(state.canvas.left() + 6.0, y),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(11.0),
+            muted,
+        );
         painter.line_segment(
             [
                 Pos2::new(state.data_rect().left(), y),
@@ -815,6 +1287,13 @@ fn paint(
             egui::StrokeKind::Inside,
         );
     }
+    painter.line_segment(
+        [
+            Pos2::new(state.data_rect().left(), state.canvas.top()),
+            Pos2::new(state.data_rect().left(), state.canvas.bottom()),
+        ],
+        Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
+    );
     let x = state.time_x(time);
     if x >= state.data_rect().left() && x <= state.canvas.right() {
         painter.line_segment(
@@ -834,7 +1313,10 @@ fn paint_selection(
     color: Color32,
 ) {
     let end_time = state.view_start + state.data_rect().width() / state.pixels_per_second;
-    for track in state.first_track..state.first_track + state.visible_rows {
+    for row in state.visible_row_range() {
+        let VisibleRow::Track(track) = state.rows[row] else {
+            continue;
+        };
         let first = state.selection.partition_point(|key| {
             key.track < track || (key.track == track && key.time + delta < state.view_start)
         });
@@ -846,7 +1328,7 @@ fn paint_selection(
             let key = state.selection[index];
             diamond(
                 painter,
-                Pos2::new(state.time_x(key.time + delta), state.row_y(track)),
+                Pos2::new(state.time_x(key.time + delta), state.row_y(row)),
                 color,
             );
             index += 1 + state.selection[index + 1..end]

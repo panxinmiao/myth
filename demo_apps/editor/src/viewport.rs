@@ -92,6 +92,9 @@ pub struct Viewport {
     editor_settings: crate::editor_camera::EditorCameraSettings,
     editor_configuration: Option<(u32, CameraDocument)>,
     editor_layout: Option<(Rect, [u32; 2], f32)>,
+    helpers_visible: bool,
+    show_grid: bool,
+    show_bounds: bool,
 }
 
 impl Default for Viewport {
@@ -119,11 +122,22 @@ impl Default for Viewport {
             editor_settings: crate::editor_camera::EditorCameraSettings::default(),
             editor_configuration: None,
             editor_layout: None,
+            helpers_visible: true,
+            show_grid: true,
+            show_bounds: true,
         }
     }
 }
 
 impl Viewport {
+    /// Presentation preferences are independent of the authored scene and its
+    /// camera. Play and material previews temporarily hide all editing helpers.
+    pub fn set_helper_visibility(&mut self, visible: bool, grid: bool, bounds: bool) {
+        self.helpers_visible = visible;
+        self.show_grid = grid;
+        self.show_bounds = bounds;
+    }
+
     pub fn set_camera_view(&mut self, view: CameraView) {
         if self.camera_view != view {
             self.camera_view = view;
@@ -654,21 +668,29 @@ impl Viewport {
         mode: GizmoMode,
         space: GizmoSpace,
     ) {
+        if !self.helpers_visible {
+            loaded.scene.clear_helper_batches();
+            self.gizmo = None;
+            return;
+        }
         loaded.scene.update_matrix_world();
         self.configure_gizmo(loaded, selected, ppp, mode, space);
         let mut grid = HelperBatch {
             depth_mode: HelperDepthMode::Scene,
             ..HelperBatch::default()
         };
-        grid.grid(
-            Mat4::IDENTITY,
-            20,
-            1.0,
-            Vec4::new(0.25, 0.3, 0.36, 0.3),
-            ppp,
-        );
+        if self.show_grid {
+            grid.grid(
+                Mat4::IDENTITY,
+                20,
+                1.0,
+                Vec4::new(0.25, 0.3, 0.36, 0.3),
+                ppp,
+            );
+        }
         let mut reference = HelperBatch::default();
-        if let Some(handle) = selected.and_then(|id| loaded.node(id))
+        if self.show_bounds
+            && let Some(handle) = selected.and_then(|id| loaded.node(id))
             && let Some(bounds) = loaded.scene.subtree_world_bounds(handle, &loaded.assets)
             && bounds.is_finite()
         {
@@ -775,6 +797,62 @@ pub(crate) fn local_from_world(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn helper_visibility_is_reversible_and_does_not_edit_the_scene() {
+        let session = crate::session::EditorSession::new(std::path::PathBuf::from(".")).unwrap();
+        let document = session.document;
+        let mut loaded =
+            crate::workflow::instantiate_document(&document, std::path::Path::new("."))
+                .await
+                .unwrap();
+        let selected = document
+            .nodes
+            .iter()
+            .find(|node| node.name.as_deref() == Some("Box"))
+            .map(|node| node.id.as_str())
+            .unwrap();
+        let mut viewport = Viewport::default();
+        let context = Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for (visible, grid, bounds) in [
+            (true, true, true),
+            (true, false, true),
+            (true, true, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            viewport.set_helper_visibility(visible, grid, bounds);
+            viewport.update(
+                &mut loaded,
+                Some(selected),
+                &document,
+                &context,
+                rect,
+                [800, 600],
+                1.0,
+                GizmoMode::Translate,
+                GizmoSpace::World,
+                false,
+            );
+            let batches = loaded.scene.helper_batches();
+            if visible {
+                assert_eq!(!batches[0].primitives.is_empty(), grid);
+                assert_eq!(batches[0].depth_mode, HelperDepthMode::Scene);
+                assert_eq!(!batches[1].primitives.is_empty(), bounds);
+                assert!(
+                    batches.len() > 2,
+                    "helper toggles must keep the transform gizmo"
+                );
+            } else {
+                assert!(
+                    batches.is_empty(),
+                    "Play must clear previously rendered helpers"
+                );
+            }
+            assert_eq!(loaded.snapshot().unwrap(), document);
+        }
+    }
 
     #[tokio::test]
     async fn editor_camera_inherits_aa_with_independent_pose_and_continuous_taa() {

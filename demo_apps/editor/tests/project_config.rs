@@ -225,6 +225,10 @@ fn project_preferences_replace_atomically_and_remain_project_local() {
     let expected = ProjectConfig {
         auto_recovery: false,
         recovery_keep: 7,
+        viewport: myth_editor::viewport_controls::ViewportPreferences {
+            show_grid: false,
+            show_bounds: false,
+        },
         ..ProjectConfig::default()
     };
     save_project(&project_a, &expected).unwrap();

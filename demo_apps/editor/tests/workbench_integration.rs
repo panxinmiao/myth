@@ -43,6 +43,7 @@ struct Harness {
     state: UiState,
     frame: u32,
     shapes: Vec<egui::epaint::ClippedShape>,
+    busy: bool,
 }
 
 impl Harness {
@@ -54,10 +55,12 @@ impl Harness {
             state: UiState::default(),
             frame: 0,
             shapes: Vec::new(),
+            busy: false,
         }
     }
 
     fn frame(&mut self, session: &EditorSession, events: Vec<Event>) -> UiOutput {
+        self.state.workbench.revision = session.revision();
         let before = self.state.clone();
         let mut first = None;
         let output = self.context.run_ui(
@@ -78,7 +81,7 @@ impl Harness {
                         selection: session.selected.as_deref(),
                         path: session.path.as_deref(),
                         dirty: session.is_dirty(),
-                        busy: false,
+                        busy: self.busy,
                         playing: false,
                         can_undo: session.can_undo(),
                         can_redo: session.can_redo(),
@@ -99,7 +102,9 @@ impl Harness {
     }
 
     fn settle(&mut self, session: &EditorSession) -> UiOutput {
-        for _ in 0..2 {
+        // Let popup placement and expanding sections reach their final height
+        // before targeting controls near the bottom of an animated section.
+        for _ in 0..12 {
             assert!(self.frame(session, Vec::new()).actions.is_empty());
         }
         self.frame(session, Vec::new())
@@ -124,10 +129,24 @@ impl Harness {
 
     fn text_position(&self, text: &str) -> Pos2 {
         let positions = self.text_positions(text);
+        let mut visible = Vec::new();
+        if positions.len() != 1 {
+            for clipped in &self.shapes {
+                visit_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(value) = shape
+                        && clipped
+                            .clip_rect
+                            .contains(value.pos + value.galley.rect.center().to_vec2())
+                    {
+                        visible.push(value.galley.job.text.clone());
+                    }
+                });
+            }
+        }
         assert_eq!(
             positions.len(),
             1,
-            "expected one visible widget with text '{text}', got {positions:?}"
+            "expected one visible widget with text '{text}', got {positions:?}; visible: {visible:?}"
         );
         positions[0]
     }
@@ -238,6 +257,10 @@ async fn unbound_material_ui_apply_is_independent_of_animation_draft_and_survive
     let mut harness = Harness::new();
     harness.state.dock = DockTab::Materials;
     harness.settle(&session);
+    // Compact docks scroll resource lists; find the authored asset through the
+    // real search control instead of assuming every material fits at once.
+    harness.replace_text(&session, "Search name or asset ID", &material_id);
+    harness.settle(&session);
     let row = myth_editor::display_name::short_name(&myth_editor::display_name::node_name(
         Some("Editable enamel"),
         &material_id,
@@ -258,6 +281,8 @@ async fn unbound_material_ui_apply_is_independent_of_animation_draft_and_survive
     // exposing or fabricating nested UiState internals in an integration test.
     harness.state.dock = DockTab::Animation;
     harness.settle(&session);
+    assert!(harness.click_text(&session, "Startup / actions").is_empty());
+    harness.settle(&session);
     assert!(
         harness
             .click_text(&session, "Startup configuration")
@@ -266,6 +291,28 @@ async fn unbound_material_ui_apply_is_independent_of_animation_draft_and_survive
     harness.settle(&session);
     assert!(harness.click_text(&session, "Player enabled").is_empty());
     assert_eq!(harness.state.pending_panels(), vec!["Animation"]);
+    harness.settle(&session);
+    assert!(
+        egui::Popup::is_any_open(&harness.context),
+        "editing startup settings keeps the form open"
+    );
+    assert_eq!(harness.text_positions("Player enabled").len(), 1);
+    assert!(
+        harness
+            .frame(
+                &session,
+                vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]
+            )
+            .actions
+            .is_empty()
+    );
+    harness.settle(&session);
     harness.state.dock = DockTab::Materials;
     harness.settle(&session);
     let new_buttons = harness.text_positions("New material");
@@ -323,6 +370,20 @@ async fn unbound_material_ui_apply_is_independent_of_animation_draft_and_survive
     assert!(harness.click_text(&session, "Duplicate").is_empty());
     harness.state.dock = DockTab::Animation;
     harness.settle(&session);
+    assert!(
+        harness
+            .click_text(&session, "Startup / actions *")
+            .is_empty()
+    );
+    harness.settle(&session);
+    if harness.text_positions("Reset draft").is_empty() {
+        assert!(
+            harness
+                .click_text(&session, "Startup configuration")
+                .is_empty()
+        );
+        harness.settle(&session);
+    }
     assert!(harness.click_text(&session, "Reset draft").is_empty());
     assert!(harness.state.pending_panels().is_empty());
 
@@ -464,4 +525,136 @@ fn default_animation_dock_exposes_camera_capture_controls_without_scrolling() {
         session.document, original,
         "capture buttons must emit explicit transactions"
     );
+}
+
+#[test]
+fn timeline_key_opens_matching_inspector_and_survives_playback_tab_switch() {
+    use myth_editor::animation_authoring::{self as authoring, TrsChannels};
+    use myth_editor::animation_workbench::WorkbenchCommand;
+    use myth_editor::keyframe_operations::KeyRef;
+
+    let mut session = EditorSession::new(std::env::temp_dir()).unwrap();
+    let camera = session.document.active_camera.clone().unwrap();
+    let mut document =
+        authoring::create_transform_clip(&session.document, &camera, TrsChannels::ALL).unwrap();
+    let action = document.animation.players[&camera]
+        .actions
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let transform = document
+        .nodes
+        .iter()
+        .find(|node| node.id == camera)
+        .unwrap()
+        .transform
+        .clone();
+    for time in [1.0, 2.0] {
+        document = authoring::record_transform(
+            &document,
+            &camera,
+            &action,
+            &camera,
+            time,
+            &transform,
+            TrsChannels::ALL,
+        )
+        .unwrap();
+    }
+    session
+        .apply_document("Camera animation", document)
+        .unwrap();
+    session.selected = Some(camera.clone());
+    let original = session.document.clone();
+    let mut harness = Harness::new();
+    harness.state.dock = DockTab::Animation;
+    harness.state.animation_authoring = true;
+    harness.settle(&session);
+    let key = KeyRef {
+        track: 2,
+        key: 2,
+        time: 2.0,
+    };
+    let point = harness
+        .state
+        .workbench
+        .timeline
+        .key_position(key)
+        .expect("third track's key is visible in the default dock");
+    let commands = harness.click(&session, point);
+    assert!(
+        matches!(commands.as_slice(), [UiAction::Workbench(WorkbenchCommand::Begin { player, action: requested_action, time })]
+        if player == &camera && requested_action == &action && time.to_bits() == 2.0_f32.to_bits()),
+        "clicking the key samples its exact time without applying authored changes: {commands:?}"
+    );
+    assert_eq!(harness.state.inspector, InspectorTab::Keyframes);
+    harness.settle(&session);
+    assert!(
+        !harness.text_positions("Key 3").is_empty(),
+        "Inspector must show the clicked key on its first draw"
+    );
+    let selected = harness.state.workbench.selection().unwrap();
+    assert_eq!(selected.track, Some(2));
+    assert_eq!(selected.key, Some(2));
+    for authoring in [false, true] {
+        harness.state.animation_authoring = authoring;
+        harness.settle(&session);
+        assert_eq!(harness.state.workbench.selection(), Some(selected.clone()));
+        assert!(harness.state.pending_panels().is_empty());
+    }
+    assert_eq!(session.document, original);
+}
+
+#[test]
+fn new_clip_selection_survives_busy_old_document_until_installation() {
+    use myth_editor::animation_authoring::{self as authoring, TrsChannels};
+    use myth_editor::animation_workbench::WorkbenchCommand;
+
+    let mut session = EditorSession::new(std::env::temp_dir()).unwrap();
+    let camera = session.document.active_camera.clone().unwrap();
+    let document =
+        authoring::create_transform_clip(&session.document, &camera, TrsChannels::TR).unwrap();
+    session
+        .apply_document("Existing camera animation", document)
+        .unwrap();
+    session.selected = Some(camera);
+    let mut harness = Harness::new();
+    harness.state.dock = DockTab::Animation;
+    harness.state.animation_authoring = true;
+    harness.state.inspector = InspectorTab::Keyframes;
+    harness.settle(&session);
+    let old = harness.state.workbench.selection().unwrap();
+    let commands = harness.click_text(&session, "New TRS clip");
+    let mut candidates = commands.into_iter();
+    let Some(UiAction::Workbench(WorkbenchCommand::Apply { label, document })) = candidates.next()
+    else {
+        panic!("New clip emits one explicit authoring transaction");
+    };
+    assert!(candidates.next().is_none());
+    let pending = harness.state.workbench.selection().unwrap();
+    assert!(!pending.same_action(&old));
+    assert!(pending.clip(&session.document).is_none());
+    harness.busy = true;
+    harness.settle(&session);
+    assert_eq!(harness.state.workbench.selection(), Some(pending.clone()));
+
+    session.apply_document(&label, *document).unwrap();
+    harness.state.reconcile(&session.document);
+    harness.busy = false;
+    harness.settle(&session);
+    assert_eq!(harness.state.workbench.selection(), Some(pending.clone()));
+    assert!(harness.state.pending_panels().is_empty());
+    let action_label = myth_editor::display_name::short_name(&pending.action);
+    assert!(
+        harness.text_positions(&action_label).len() >= 2,
+        "Workbench and Inspector must both display the newly installed action"
+    );
+    harness.state.animation_authoring = false;
+    harness.settle(&session);
+    assert!(
+        harness.text_positions(&action_label).len() >= 2,
+        "Playback and Inspector must retain the same newly installed action"
+    );
+    assert_eq!(harness.state.workbench.selection(), Some(pending));
 }

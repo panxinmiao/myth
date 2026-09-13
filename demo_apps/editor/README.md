@@ -50,6 +50,10 @@ cargo run -p myth_editor --release --example recovery_render_diagnostic -- --imp
 
 底部包含 `Content Browser`、`Project`、`Materials`、`Animation` 和 `Log`。Content Browser 是**当前场景的资源列表**，支持卡片/列表切换及名称、类型、来源过滤；点击材质或纹理可在右侧检查和编辑。卡片显示类型、ID 和材质色块，尚不是渲染缩略图。Materials 集中管理场景材质；Project 管理工程场景清单，并浏览磁盘文件、场景依赖和恢复快照。日志记录编辑器操作与错误，不接管引擎的完整日志输出。
 
+顶栏保留全局菜单、项目/场景上下文和场景播放控制，`Window` 提供各工作区入口。移动、旋转、缩放和 Local/World 放在视口左上；相机、比例及辅助显示收进右上相机图标菜单。`Editing`、`Animation pose`、`Playing` / `Paused` 区分当前模式。编辑工具仅在场景编辑和姿态制作时显示。
+
+Animation 标题栏的 `Maximize` 扩大时间轴工作区，`Restore` 返回原面板高度；`Reset layout` 恢复动画面板默认高度。面板高度、时间轴列宽及筛选属于会话布局，不写入场景文件。数值和曲线编辑集中在右侧 Inspector。
+
 动画、轨道、节点和资源引用的名称默认最多显示 32 个字符，长名保留首尾并以 `…` 省略中间；较窄的控件还会按宽度截断。悬停查看完整名称及 ID。实际名称、搜索内容、动画绑定和保存数据保持完整；名称输入框仍编辑完整内容。路径列使用稍长的显示预算，避免挤压其他操作。
 
 ## 项目与多场景（M6a）
@@ -127,7 +131,7 @@ Undo 恢复作者文档，不会回滚外部 glTF/GLB 的文件字节。若恢�
 
 ## 动画、骨骼与 Morph
 
-1. 导入含动画的 glTF/GLB，打开底部 `Animation`；也可选中普通节点，点击 `Add rotation clip` 创建四秒旋转动作。
+1. 导入含动画的 glTF/GLB，打开底部 `Animation`；也可选中普通节点，通过 `Player tools > Add rotation clip` 创建四秒旋转动作。
 2. 选择播放器及动作，点击 **Play selected** 即可自动创建预览并播放。已进入预览时，也可以选择另一个动作再点击此按钮。
 3. 使用 Pause、Resume 控制整个预览场景，暂停后可单步推进 `1/60 s`。拖动时间滑块定位当前动作会自动暂停模拟；定位仅计算动画，不执行 SceneLogic。已启用动作可用 Resume 继续；尚未启用的动作使用 Play selected 开始播放。
 4. 点击 `Stop` 恢复编辑状态，然后保存。预览时刻、模拟后的变换和逻辑时钟不会写回初始配置。
@@ -136,27 +140,27 @@ glTF/GLB 导入会注册全部动画，**动作默认不启用**，由场景作�
 
 Play selected 只修改隔离预览：启用当前播放器与所选动作，在该播放器内停止其他动作的混合，并将所选权重设为 1。其他播放器继续按原有状态运行，场景逻辑也参与预览。它沿用非零播放速度，零速度临时恢复为 1，保留当前时间；已结束的 Once 动作会按播放方向重新开始。Stop 后全部恢复作者配置。
 
-要让整个场景或保存后重新加载的场景自动播放，在停止预览后打开 `Startup configuration`，启用 `Player enabled` 和所需的 `Action enabled`，关闭 `Start paused`，设置非零播放器/动作速度及合适的权重，点击 **Apply startup settings**，再保存。顶部 Play scene 始终遵循这些启动配置。
+要让整个场景或保存后重新加载的场景自动播放，在停止预览后打开 `Startup / actions > Startup configuration`，启用 `Player enabled` 和所需的 `Action enabled`，关闭 `Start paused`，设置非零播放器/动作速度及合适的权重，点击 **Apply startup settings**，再保存。顶部 Play scene 始终遵循这些启动配置。
 
-播放器支持添加/删除已有 clip 的动作，并显式选择轨道目标节点。`Tracks` 显示目标、插值及关键帧分布，`Clip library` 列出片段。时间显示的三位小数仅是显示精度，不会改写播放游标。
+播放器支持添加/删除已有 clip 的动作，并显式选择轨道目标节点。时间轴显示目标及关键帧分布，悬停查看插值和完整来源；`Library / morph > Clip library` 列出片段。时间显示的三位小数仅是显示精度，不会改写播放游标。
 
 ## 对象与相机录帧（M3c1）
 
-点击顶部 `Animate`，或在底部 `Animation` 选择 `Authoring`，打开制作工作区。`Playback / startup` 保留场景播放及启动配置；右侧 `Keyframes` 保留逐通道数值和曲线草稿编辑。
+在底部 `Animation` 选择 `Authoring`，打开制作工作区。`Playback / startup` 保留场景播放及启动配置；右侧 `Keyframes` 提供逐通道数值和曲线草稿编辑。两个动画页共用单行轨道布局，左侧是对象与通道，右侧是关键帧和统一时间尺。
 
 制作相机运镜的完整流程：
 
 1. 在场景树选中相机，点击 `New TRS clip`。相机默认记录位置和旋转（T/R），普通对象默认 T/R/S；同一个 Clip 和 Action 中创建这些轨道，并自动进入制作模式。
 2. 将游标设为 `0 s`，在 `Editor camera` 下导航取景，点击 `Capture editor view (TR)`。它将编辑器视角换算为所选场景相机的局部位置和旋转，写入当前时刻。
 3. 将游标设为 `2 s`，重新取景并记录；再在 `4 s` 记录第三个机位。时间可以超过当前片段时长：视口暂时保持末帧，录制后自动延长片段。
-4. 拖动时间轴或点击 `Tracks and keys` 中的时间标记，视口立即采样对应姿态。制作区的 `Play` / `Pause` 只播放所选动画，不执行 SceneLogic。通过 `Look through selected` 检查相机运镜；切回 `Editor camera` 可以继续导航及使用 Gizmo。
+4. 点击时间尺或关键帧，视口立即采样对应姿态。制作区的 `Play` / `Pause` 只播放所选动画，不执行 SceneLogic。通过视口相机菜单的 `Look through selected` 检查相机运镜；切回 `Editor camera` 可以继续导航及使用 Gizmo。
 5. `End pose` 返回场景默认姿态；`Play scene` 使用正式启动配置及活动场景相机。保存并重新打开后，轨道、关键帧和启动配置保持不变。
 
 普通对象可在制作模式下用 Gizmo 或 Object 面板的局部位置、旋转角度、缩放调整姿态，再点击 `Capture TRS`。T/R/S 勾选决定本次记录的通道，缺失轨道及目标绑定会自动补齐；相同时间的关键帧被更新。录制一次对应一次 Undo，不要求逐帧 Apply。捕捉相机视角始终记录 T/R，保留缩放与镜头参数；父变换无法表示为有效局部 TRS 时会报错并保留原数据。
 
 制作姿态保存在独立运行时，调整姿态本身不会修改场景默认 Transform 或 rest pose。**只有 Capture 才写入关键帧**；Seek、播放、结束制作或切换场景会放弃尚未记录的临时姿态。保存只保存已记录的数据。动画更新先准备所有受影响播放器再安装，普通录帧不会重新读取 GLB、纹理或重建材质和骨骼资源。
 
-`Manage action / clip` 支持重命名 Action / Clip、复制独立动作，以及移除动作。副本拥有独立片段，默认不随场景启动，避免与原动作叠加播放。勾选 `Delete clip if no actions use it` 时，移除动作会同时删除已无引用的 Clip；其他动作仍引用它时保留。`Unbound clips` 可删除未被任何动作引用的片段。共享 Clip 录制前需 `Make unique`，避免修改其他实例。暂停制作时可删除关键帧或轨道；最后一帧和最后一条轨道通过移除整个动作处理。删除与复制均支持 Undo / Redo。
+`Clips` 菜单中的 `Manage action / clip` 支持重命名 Action / Clip、复制独立动作，以及移除动作。副本拥有独立片段，默认不随场景启动，避免与原动作叠加播放。勾选 `Delete clip if no actions use it` 时，移除动作会同时删除已无引用的 Clip；其他动作仍引用它时保留。同一菜单的 `Unbound clips` 可删除未被任何动作引用的片段。共享 Clip 录制前需 `Make unique`，避免修改其他实例。暂停制作时可删除关键帧或轨道；最后一帧和最后一条轨道通过移除整个动作处理。删除与复制均支持 Undo / Redo。
 
 本阶段支持局部 TRS 制作，旋转内部保留四元数；Morph 可预览并通过关键帧面板编辑。Capture 不覆盖 Cubic 通道；已有 Cubic 帧可以在时间轴移动、复制、删除，并在数值面板修改帧值和切线。自动录帧、图形切线手柄和 FOV 等镜头参数动画仍属后续阶段。
 
@@ -166,7 +170,13 @@ Authoring 面板现在直接显示轨道行和菱形关键帧。点击时间尺�
 
 `Copy` / `Paste` / `Delete` 操作当前选择；时间轴获得焦点时也可使用 Ctrl+C、Ctrl+V 和 Delete，不会同时删除场景对象。粘贴将最早复制的关键帧放在游标处，其余保留相对时间与轨道绑定。当前剪贴板限定原 Clip 和匹配的轨道/目标/插值类型；修改轨道结构后若身份不匹配，会拒绝粘贴。移动或粘贴遇到已有时间戳冲突会提示，不会覆盖其他帧；删除不能令轨道变为空。删除整个动画仍使用 `Manage action / clip → Remove action`。
 
-`Frames` 按所选 fps 吸附，`Seconds` 按秒间隔吸附，`Snap off` 保留连续时间。fps 只控制制作吸附和标尺显示，动画仍以秒保存。`Fit` 显示完整片段，`+` / `−` 或 Ctrl+滚轮缩放，中键拖动或 Shift+滚轮平移，普通滚轮浏览轨道。共享片段允许选择、复制与预览；修改前先 `Make unique`。
+`Frames` 按所选 fps 吸附，`Seconds` 按秒间隔吸附，`Snap off` 保留连续时间。fps 只控制制作吸附和标尺显示，动画仍以秒保存。共享片段允许选择、复制与预览；修改前先 `Make unique`。
+
+长动画可直接拖动轨道底部的水平滚动条，或使用 Shift+滚轮、中键拖动。`Fit clip` 将整个片段缩放到可见范围；`+` / `−` 或 Ctrl+滚轮缩放；`Playhead` 将当前播放时间带回可见范围。这些导航操作不修改关键帧，也不会暂停或定位播放。普通滚轮上下浏览轨道，轨道区域使用面板剩余高度，不再限制最多五行。
+
+`Find tracks…` 搜索对象、通道和来源路径；`Selected object` 只显示场景选中对象的轨道；`Group by object` 按目标对象分组并可折叠。拖动名称列与时间区域之间的分隔线可调整列宽，悬停查看完整名称。点击关键帧会同步右侧 `Keyframes` 的播放器、动作、轨道和帧；跨动作切换若涉及未提交草稿，需要先 Apply 或 Revert，切换面板不会丢弃草稿。
+
+Keyframes 有未提交草稿时，暂时停止跨面板关键帧联动，仍可在 Inspector 内继续编辑。Apply 或 Revert 后恢复联动，避免插入、删除或移动草稿帧后误用源片段的帧索引。
 
 右侧 `Keyframes` 数值面板支持 Linear / Step / CubicSpline 显式转换。转换到 Cubic 创建平坦切线，转换离开 Cubic 保留帧值并移除切线，因此会改变帧间运动。Cubic 帧可修改值及 Incoming / Outgoing 切线，`Flatten selected tangents` 将两端导数置零；切线单位为每秒，四元数切线不会被当作旋转归一化。曲线图使用引擎相同的 Hermite 插值，包含超出帧值范围的曲线变化。数值修改仍通过 `Apply clip changes` 一次提交，或用 `Revert clip draft` 放弃。
 
@@ -181,7 +191,7 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 
 ## 关键帧数值与曲线编辑（M3a）
 
-顶部 `Keyframes` 打开右侧制作面板，同时显示底部播放面板。两处可分别选择播放器和动作；制作面板编辑片段草稿，底部面板控制隔离的运行时预览。
+点击时间轴关键帧可打开右侧 `Keyframes`，也可直接选择 Inspector 的同名页。制作、播放和数值面板同步选择目标；数值面板编辑片段草稿，底部面板控制隔离的运行时预览。
 
 一个无需外部模型的制作流程：
 
@@ -290,8 +300,8 @@ cargo run -p myth_editor --release --example showcase_parity
 | 平移视图 | 中键或右键拖动 |
 | 缩放视图 | 鼠标滚轮 |
 | 聚焦选中对象 | `F`，或 `Frame selected` |
-| 移动 / 旋转 / 缩放 Gizmo | `W` / `E` / `R`，或顶部工具栏 |
-| 切换操作坐标系 | 工具栏 `Local` / `World` |
+| 移动 / 旋转 / 缩放 Gizmo | `W` / `E` / `R`，或视口左上图标 |
+| 切换操作坐标系 | 视口工具栏 `Local` / `World` |
 | 新建 / 打开 | `Ctrl+N` / `Ctrl+O` |
 | 保存 / 另存为 | `Ctrl+S` / `Ctrl+Shift+S` |
 | 撤销 | `Ctrl+Z` |
@@ -299,13 +309,13 @@ cargo run -p myth_editor --release --example showcase_parity
 | 复制所选子树 | `Ctrl+D` |
 | 删除所选子树 | `Delete` |
 
-在文本输入框中编辑时，文字输入优先于视口快捷键。
+W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中编辑时，文字输入优先；Ctrl+S、Undo/Redo 等全局操作仍可在时间轴获得焦点时使用。
 
-地面 Grid 使用场景不透明深度判断遮挡，支持逆 Z 与 MSAA；选中框和变换手柄继续置顶显示。Grid 不写入场景，也不进入无辅助线的渲染捕获。
+视口辅助显示菜单可开关地面 Grid 和选中框。Grid 使用场景不透明深度判断遮挡，支持逆 Z 与 MSAA；选中框和变换手柄继续置顶显示。辅助显示偏好保存在 `.myth-editor/project.json`，不修改场景；Play 和材质预览暂时隐藏编辑辅助线，返回编辑后恢复偏好。
 
 ## 场景相机与镜头
 
-`Play scene` 默认通过活动场景相机预览。顶部 `View` 可以切换编辑器相机、活动场景相机或某个指定镜头；运行时使用相机实际的世界变换，因此动画或 SceneLogic 对镜头的修改也会显示。没有可用相机时会提示并回退到编辑器相机。Stop 返回编辑器视角，保留原导航姿态。
+`Play scene` 默认通过活动场景相机预览。视口右上相机菜单可以切换编辑器相机、活动场景相机或某个指定镜头；运行时使用相机实际的世界变换，因此动画或 SceneLogic 对镜头的修改也会显示。没有可用相机时会提示并回退到编辑器相机。Stop 返回编辑器视角，保留原导航姿态。
 
 选中相机后，在 Inspector 设置透视/正交投影、FOV/正交尺寸、宽高比与裁剪距离，并用 `Use as scene camera` 指定活动镜头。`Look through selected` 直接查看该镜头；`Align camera to editor view` 将选中相机对齐到当前编辑器视角，保留镜头参数，形成一次可撤销编辑。父节点的变换会参与局部姿态计算，无法用有效 TRS 表达时显示错误并保留原数据。
 
@@ -360,6 +370,8 @@ cargo run -p myth_editor --release --example showcase_parity
 | `animation_authoring.rs` / `keyframe_editor.rs` | 关键帧、轨道与片段操作、曲线显示及草稿事务 |
 | `animation_workbench.rs` / `animation_pose.rs` | 对象与相机录帧界面、隔离的制作姿态与动画采样 |
 | `keyframe_timeline.rs` / `keyframe_operations.rs` | 多轨时间轴、批量关键帧选择和原子编辑 |
+| `animation_selection.rs` | 动画面板选择联动与未提交草稿保护 |
+| `viewport_controls.rs` | 视口工具图标、相机/辅助显示菜单和输入隔离 |
 | `animation_curves.rs` | 插值转换、Cubic 帧值/切线编辑与曲线采样 |
 | `animation_runtime_sync.rs` | 动画事务准备与安装，保留已加载场景及资源 |
 | `material_editor.rs` / `material_assets.rs` | 内置材质参数、纹理、材质库与隔离预览 |

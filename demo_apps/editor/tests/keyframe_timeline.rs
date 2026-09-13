@@ -27,6 +27,7 @@ struct Harness {
     seekable: bool,
     shapes: Vec<egui::epaint::ClippedShape>,
     text: String,
+    size: Vec2,
 }
 
 impl Harness {
@@ -80,6 +81,7 @@ impl Harness {
             seekable: true,
             shapes: Vec::new(),
             text: String::new(),
+            size: Vec2::new(1000.0, 340.0),
         }
     }
 
@@ -88,7 +90,7 @@ impl Harness {
         let mut first = None;
         let output = self.context.run_ui(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 260.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(f64::from(self.frame) / 60.0),
                 focused: true,
                 modifiers,
@@ -97,17 +99,23 @@ impl Harness {
             },
             |ui| {
                 let mut state = before.clone();
-                let commands = keyframe_timeline::draw(
-                    ui,
-                    &mut state,
-                    TimelineInput {
-                        document: &self.document,
-                        player: &self.player,
-                        action: &self.action,
-                        revision: self.revision,
-                        time: self.time,
-                        editable: self.editable,
-                        seekable: self.seekable,
+                let mut commands = Vec::new();
+                ui.allocate_ui(
+                    Vec2::new(ui.available_width(), ui.available_height() - 30.0),
+                    |ui| {
+                        commands = keyframe_timeline::draw(
+                            ui,
+                            &mut state,
+                            TimelineInput {
+                                document: &self.document,
+                                player: &self.player,
+                                action: &self.action,
+                                revision: self.revision,
+                                time: self.time,
+                                editable: self.editable,
+                                seekable: self.seekable,
+                            },
+                        );
                     },
                 );
                 ui.text_edit_singleline(&mut self.text);
@@ -208,7 +216,7 @@ impl Harness {
     fn install(&mut self, commands: Vec<TimelineCommand>) {
         let mut candidates = commands.into_iter().filter_map(|command| match command {
             TimelineCommand::Apply { document, .. } => Some(*document),
-            TimelineCommand::Seek(_) => None,
+            TimelineCommand::Seek(_) | TimelineCommand::Select { .. } => None,
         });
         self.document = candidates.next().expect("one committed transaction");
         assert!(candidates.next().is_none());
@@ -282,7 +290,10 @@ fn group_drag_previews_without_writing_and_commits_once_on_release() {
     assert!(
         h.pointer(start, true, Modifiers::NONE)
             .iter()
-            .all(|command| matches!(command, TimelineCommand::Seek(_)))
+            .all(|command| matches!(
+                command,
+                TimelineCommand::Seek(_) | TimelineCommand::Select { .. }
+            ))
     );
     for offset in [10.0, 25.0, 50.0] {
         assert!(
@@ -399,7 +410,7 @@ fn seconds_snapping_zoom_fit_and_middle_pan_are_interactive() {
         }],
         Modifiers::NONE,
     );
-    let fit = h.button("Fit");
+    let fit = h.button("Fit clip");
     h.click(fit, Modifiers::NONE);
     assert_eq!(h.state.view_start, 0.0);
     assert!(h.state.pixels_per_second > 200.0);
@@ -418,7 +429,16 @@ fn shared_clip_allows_copy_and_seek_but_no_mutation_and_text_focus_blocks_shortc
         .insert("Second use".into(), action);
     h.settle();
     let commands = h.click(h.point(0, 1), Modifiers::NONE);
-    assert!(matches!(commands.as_slice(), [TimelineCommand::Seek(1.0)]));
+    assert!(matches!(
+        commands.as_slice(),
+        [
+            TimelineCommand::Select {
+                track: 0,
+                key: Some(1)
+            },
+            TimelineCommand::Seek(1.0)
+        ]
+    ));
     assert!(h.key(Key::C, Modifiers::COMMAND).is_empty());
     h.time = 4.0;
     assert!(h.key(Key::V, Modifiers::COMMAND).is_empty());
@@ -435,9 +455,235 @@ fn shared_clip_allows_copy_and_seek_but_no_mutation_and_text_focus_blocks_shortc
     h.revision += 1;
     h.settle();
     h.click(h.point(0, 1), Modifiers::NONE);
-    let text_position = Pos2::new(30.0, h.state.canvas_rect().bottom() + 12.0);
+    let text_position = Pos2::new(30.0, h.state.scrollbar_rect().bottom() + 16.0);
     h.click(text_position, Modifiers::NONE);
     assert!(h.context.text_edit_focused());
     assert!(h.key(Key::Delete, Modifiers::NONE).is_empty());
     assert_eq!(h.state.selection().len(), 1);
+}
+
+#[test]
+fn horizontal_scrollbar_reaches_both_ends_without_seeking_or_editing() {
+    let mut h = Harness::new();
+    let clip = h.document.animation.players[&h.player].actions[&h.action]
+        .clip
+        .clone();
+    let clip = h.document.animation.clips.get_mut(&clip).unwrap();
+    clip.duration = 120.0;
+    for track in &mut clip.tracks {
+        *track.times.last_mut().unwrap() = 120.0;
+    }
+    h.settle();
+    h.click(h.point(0, 1), Modifiers::NONE);
+    let before = h.document.clone();
+    let selection = h.state.selection().to_vec();
+    assert!(
+        h.state
+            .key_position(KeyRef {
+                track: 0,
+                key: 3,
+                time: 120.0
+            })
+            .is_none()
+    );
+    let start = h.state.scrollbar_thumb_rect().center();
+    let end = Pos2::new(h.state.scrollbar_rect().right(), start.y);
+    assert!(h.pointer(start, true, Modifiers::NONE).is_empty());
+    assert!(
+        h.frame(vec![Event::PointerMoved(end)], Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(h.pointer(end, false, Modifiers::NONE).is_empty());
+    assert!(h.state.view_start > 110.0);
+    assert!(
+        h.state
+            .key_position(KeyRef {
+                track: 0,
+                key: 3,
+                time: 120.0
+            })
+            .is_some()
+    );
+    let start = h.state.scrollbar_thumb_rect().center();
+    let end = Pos2::new(h.state.scrollbar_rect().left(), start.y);
+    assert!(h.pointer(start, true, Modifiers::NONE).is_empty());
+    assert!(
+        h.frame(vec![Event::PointerMoved(end)], Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(h.pointer(end, false, Modifiers::NONE).is_empty());
+    assert_eq!(h.state.view_start, 0.0);
+    assert_eq!(h.state.selection(), selection);
+    assert_eq!(h.document, before);
+    assert!(
+        h.state
+            .key_position(KeyRef {
+                track: 0,
+                key: 0,
+                time: 0.0
+            })
+            .is_some()
+    );
+}
+
+#[test]
+fn fit_long_clip_and_locate_playhead_are_navigation_only() {
+    let mut h = Harness::new();
+    let clip = h.document.animation.players[&h.player].actions[&h.action]
+        .clip
+        .clone();
+    h.document.animation.clips.get_mut(&clip).unwrap().duration = 3600.0;
+    h.settle();
+    let fit = h.button("Fit clip");
+    assert!(h.click(fit, Modifiers::NONE).is_empty());
+    assert!(h.state.ruler_position(0.0).is_some());
+    assert!(h.state.ruler_position(3600.0).is_some());
+    assert!(h.state.pixels_per_second < 1.0);
+    h.state.pixels_per_second = 100.0;
+    h.time = 3000.0;
+    h.settle();
+    let locate = h.button("Playhead");
+    assert!(h.click(locate, Modifiers::NONE).is_empty());
+    assert!(h.state.ruler_position(3000.0).is_some());
+}
+
+#[test]
+fn filtered_tracks_keep_original_indices_and_object_groups_can_collapse() {
+    let mut h = Harness::new();
+    let other = h
+        .document
+        .nodes
+        .iter()
+        .find(|node| node.id != h.player)
+        .unwrap()
+        .id
+        .clone();
+    let action = h
+        .document
+        .animation
+        .players
+        .get_mut(&h.player)
+        .unwrap()
+        .actions
+        .get_mut(&h.action)
+        .unwrap();
+    let clip = h.document.animation.clips.get_mut(&action.clip).unwrap();
+    clip.tracks.extend(clip.tracks.clone());
+    action.targets.extend([other.clone(), other.clone()]);
+    h.state.search = "Rotation".into();
+    h.settle();
+    let commands = h.click(h.point(3, 1), Modifiers::NONE);
+    assert!(matches!(
+        commands.first(),
+        Some(TimelineCommand::Select {
+            track: 3,
+            key: Some(1)
+        })
+    ));
+    assert_eq!(h.state.selection()[0].track, 3);
+    let commands = h.click(h.state.track_label_position(3).unwrap(), Modifiers::NONE);
+    assert!(matches!(
+        commands.as_slice(),
+        [TimelineCommand::Select {
+            track: 3,
+            key: None
+        }]
+    ));
+    h.state.search.clear();
+    h.state.only_selected = true;
+    h.state.set_selected_target(Some(&other));
+    h.state.group_by_target = true;
+    h.settle();
+    assert!(h.state.track_label_position(0).is_none());
+    assert!(h.state.track_label_position(2).is_some());
+    let header = Pos2::new(
+        h.state.canvas_rect().left() + 50.0,
+        h.state.track_label_position(2).unwrap().y - 25.0,
+    );
+    assert!(h.click(header, Modifiers::NONE).is_empty());
+    h.settle();
+    assert!(h.state.track_label_position(2).is_none());
+    assert!(h.click(header, Modifiers::NONE).is_empty());
+    h.settle();
+    assert!(h.state.track_label_position(2).is_some());
+}
+
+#[test]
+fn label_column_resizes_without_key_edits_and_tall_panel_uses_available_rows() {
+    let mut h = Harness::new();
+    let action = h
+        .document
+        .animation
+        .players
+        .get_mut(&h.player)
+        .unwrap()
+        .actions
+        .get_mut(&h.action)
+        .unwrap();
+    let clip = h.document.animation.clips.get_mut(&action.clip).unwrap();
+    for _ in 0..8 {
+        clip.tracks.push(clip.tracks[0].clone());
+        action.targets.push(h.player.clone());
+    }
+    h.size.y = 700.0;
+    h.settle();
+    assert!(h.state.track_label_position(9).is_some());
+    let width = h.state.label_width;
+    let start = Pos2::new(
+        h.state.canvas_rect().left() + width,
+        h.state.canvas_rect().top() + 8.0,
+    );
+    let end = start + Vec2::new(90.0, 0.0);
+    assert!(h.pointer(start, true, Modifiers::NONE).is_empty());
+    assert!(
+        h.frame(vec![Event::PointerMoved(end)], Modifiers::NONE)
+            .is_empty()
+    );
+    assert!(h.pointer(end, false, Modifiers::NONE).is_empty());
+    assert_eq!(h.state.label_width, width + 90.0);
+}
+
+#[test]
+fn dense_filtered_track_hits_the_exact_source_key_after_horizontal_navigation() {
+    let mut h = Harness::new();
+    let clip = h.document.animation.players[&h.player].actions[&h.action]
+        .clip
+        .clone();
+    let clip = h.document.animation.clips.get_mut(&clip).unwrap();
+    clip.duration = 100.0;
+    let track = &mut clip.tracks[1];
+    track.times = (0..=100_000).map(|key| key as f32 / 1000.0).collect();
+    track.values = myth_scene_io::AnimationValues::Quaternion(vec![[0.0, 0.0, 0.0, 1.0]; 100_001]);
+    h.state.search = "Rotation".into();
+    h.state.snap = TimelineSnap::Off;
+    h.settle();
+    h.state.view_start = 30.0;
+    h.settle();
+    let commands = h.click(h.point(1, 32_001), Modifiers::NONE);
+    assert!(matches!(
+        commands.first(),
+        Some(TimelineCommand::Select {
+            track: 1,
+            key: Some(32_001)
+        })
+    ));
+    assert_eq!(h.state.selection()[0].key, 32_001);
+}
+
+#[test]
+fn inspector_selection_survives_first_source_sync_and_restores_track_highlight() {
+    let mut h = Harness::new();
+    h.state.set_inspector_selection(Some(1), Some(2));
+    h.settle();
+    assert_eq!(
+        h.state.selection(),
+        [KeyRef {
+            track: 1,
+            key: 2,
+            time: 2.0
+        }]
+    );
+    h.state.set_inspector_selection(Some(0), None);
+    h.settle();
+    assert!(h.state.selection().is_empty());
 }

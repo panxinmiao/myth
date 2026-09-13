@@ -3,7 +3,9 @@
 pub use crate::animation_authoring::TrsChannels;
 use crate::{animation_authoring as authoring, animation_pose::PoseSession, display_name};
 use egui::Ui;
-use myth_scene_io::{AnimationInterpolation, SceneDocument};
+use myth_scene_io::SceneDocument;
+
+use crate::animation_selection::AnimationSelection;
 
 #[derive(Clone, Debug)]
 pub struct WorkbenchState {
@@ -44,6 +46,50 @@ impl Default for WorkbenchState {
     }
 }
 
+impl WorkbenchState {
+    #[must_use]
+    pub fn selection(&self) -> Option<AnimationSelection> {
+        Some(AnimationSelection {
+            player: self.player.clone()?,
+            action: self.action.clone()?,
+            track: Some(self.track),
+            key: self.key,
+        })
+    }
+
+    pub fn adopt_selection(&mut self, selection: &AnimationSelection, document: &SceneDocument) {
+        if selection.clip(document).is_none() {
+            return;
+        }
+        self.error = None;
+        if self.selection().as_ref() != Some(selection) {
+            self.timeline
+                .set_inspector_selection(selection.track, selection.key);
+        }
+        let changed = self.player.as_ref() != Some(&selection.player)
+            || self.action.as_ref() != Some(&selection.action);
+        self.player = Some(selection.player.clone());
+        self.action = Some(selection.action.clone());
+        self.track = selection.track.unwrap_or(0);
+        self.key = selection.key;
+        if changed {
+            self.time = 0.0;
+        }
+    }
+
+    pub(crate) fn selection_blocked(&mut self) {
+        self.error = Some(SELECTION_WARNING.into());
+    }
+
+    pub(crate) fn clear_selection_warning(&mut self) {
+        if self.error.as_deref() == Some(SELECTION_WARNING) {
+            self.error = None;
+        }
+    }
+}
+
+const SELECTION_WARNING: &str = "Apply or revert the animation draft before linking timeline selections. Draft keys remain editable in the Inspector.";
+
 #[derive(Debug)]
 pub enum WorkbenchCommand {
     Begin {
@@ -66,6 +112,8 @@ pub enum WorkbenchCommand {
         document: Box<SceneDocument>,
     },
     Select(String),
+    /// UI-only navigation; the host opens the key Inspector after draft guards.
+    Inspect(AnimationSelection),
 }
 
 pub fn draw(
@@ -117,31 +165,39 @@ pub fn draw(
         }
     }
     ui.horizontal_wrapped(|ui| {
-        ui.strong("ANIMATION WORKBENCH");
-        if pose.is_some()
-            && ui
-                .button("End pose")
-                .on_hover_text("Return to the authored scene; unrecorded pose edits are discarded")
-                .clicked()
-        {
-            commands.push(WorkbenchCommand::End);
-        }
         ui.add_enabled_ui(structural, |ui| {
-            if ui
-                .button("New TRS clip")
-                .on_hover_text("Create tracks on the selected node at time 0")
-                .clicked()
-            {
+            let label = state.player.as_deref()
+                .map_or_else(|| "Choose player".into(), |id| node_label(document, id));
+            egui::ComboBox::from_id_salt("workbench-player")
+                .selected_text(display_name::compact_name(&label, 24))
+                .width(175.0).truncate().show_ui(ui, |ui| {
+                    for id in document.animation.players.keys() {
+                        if display_name::selectable_value(ui, &mut state.player, Some(id.clone()), id, &node_label(document, id)).changed() {
+                            state.action = None; state.time = 0.0; state.track = 0; state.key = None;
+                        }
+                    }
+                }).response.on_hover_text(label);
+            if let Some(player) = state.player.as_ref().and_then(|id| document.animation.players.get(id)) {
+                if state.action.as_ref().is_none_or(|name| !player.actions.contains_key(name)) {
+                    state.action = player.actions.keys().next().cloned();
+                }
+                let label = state.action.clone().unwrap_or_else(|| "Choose action".into());
+                egui::ComboBox::from_id_salt("workbench-action")
+                    .selected_text(display_name::compact_name(&label, 24))
+                    .width(175.0).truncate().show_ui(ui, |ui| {
+                        for name in player.actions.keys() {
+                            if display_name::selectable_value(ui, &mut state.action, Some(name.clone()), name, name).changed() {
+                                state.time = 0.0; state.track = 0; state.key = None;
+                            }
+                        }
+                    }).response.on_hover_text(label);
+            }
+            if ui.button("New TRS clip").on_hover_text("Create tracks on the selected node at time 0, using the enabled T/R/S channels").clicked() {
                 if let Some(target) = selected {
                     match authoring::create_transform_clip(document, target, state.channels) {
                         Ok(candidate) => {
                             select_added_action(state, document, &candidate);
-                            emit(
-                                state,
-                                &mut commands,
-                                "Create transform animation",
-                                Ok(candidate),
-                            );
+                            emit(state, &mut commands, "Create transform animation", Ok(candidate));
                         }
                         Err(error) => state.error = Some(error.to_string()),
                     }
@@ -150,65 +206,26 @@ pub fn draw(
                 }
             }
         });
-        ui.checkbox(&mut state.channels.translation, "T");
-        ui.checkbox(&mut state.channels.rotation, "R");
-        ui.checkbox(&mut state.channels.scale, "S");
-    });
-    ui.add_enabled_ui(structural, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Player");
-            let label = state
-                .player
-                .as_deref()
-                .map_or_else(|| "Choose player".into(), |id| node_label(document, id));
-            display_name::combo_box(ui, "workbench-player", &label, |ui| {
-                for id in document.animation.players.keys() {
-                    if display_name::selectable_value(
-                        ui,
-                        &mut state.player,
-                        Some(id.clone()),
-                        id,
-                        &node_label(document, id),
-                    )
-                    .changed()
-                    {
-                        state.action = None;
-                        state.time = 0.0;
-                        state.track = 0;
-                        state.key = None;
-                    }
-                }
-            });
-            if let Some(player) = state
-                .player
-                .as_ref()
-                .and_then(|id| document.animation.players.get(id))
-            {
-                ui.label("Action");
-                let label = state
-                    .action
-                    .clone()
-                    .unwrap_or_else(|| "Choose action".into());
-                display_name::combo_box(ui, "workbench-action", &label, |ui| {
-                    for name in player.actions.keys() {
-                        if display_name::selectable_value(
-                            ui,
-                            &mut state.action,
-                            Some(name.clone()),
-                            name,
-                            name,
-                        )
-                        .changed()
-                        {
-                            state.time = 0.0;
-                            state.track = 0;
-                            state.key = None;
-                        }
-                    }
-                });
+        ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("workbench-clips-menu")), |ui| {
+        egui::containers::menu::MenuButton::new("Clips")
+            .config(egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+            .ui(ui, |ui| {
+            ui.set_max_width(400.0);
+            egui::ScrollArea::vertical().max_height(500.0).min_scrolled_height(280.0).show(ui, |ui| {
+            if let (Some(player), Some(action)) = (state.player.clone(), state.action.clone())
+                && let Some(binding) = document.animation.players.get(&player).and_then(|player| player.actions.get(&action)) {
+                management(ui, state, document, &player, &action, &binding.clip,
+                    editable && pose.is_none_or(|pose| !pose.playing), &mut commands);
             }
+            unbound_clips(ui, state, document, structural, &mut commands);
+            });
+        });
         });
     });
+    if let Some(error) = &state.error {
+        ui.colored_label(egui::Color32::from_rgb(231, 165, 102), error);
+    }
     if let (Some(player), Some(action)) = (state.player.clone(), state.action.clone()) {
         action_panel(
             ui,
@@ -222,8 +239,23 @@ pub fn draw(
             &mut commands,
         );
     } else {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut state.channels.translation, "T");
+            ui.checkbox(&mut state.channels.rotation, "R");
+            ui.checkbox(&mut state.channels.scale, "S");
+        });
         ui.weak("Select a node and create a TRS clip, or choose an existing action.");
     }
+    commands
+}
+
+fn unbound_clips(
+    ui: &mut Ui,
+    state: &mut WorkbenchState,
+    document: &SceneDocument,
+    editable: bool,
+    commands: &mut Vec<WorkbenchCommand>,
+) {
     ui.collapsing("Unbound clips", |ui| {
         let mut count = 0;
         for (id, clip) in &document.animation.clips {
@@ -235,12 +267,12 @@ pub fn draw(
                 ui.horizontal(|ui| {
                     display_name::label(ui, &display_name::node_name(Some(&clip.name), id));
                     if ui
-                        .add_enabled(structural, egui::Button::new("Delete clip"))
+                        .add_enabled(editable, egui::Button::new("Delete clip"))
                         .clicked()
                     {
                         emit(
                             state,
-                            &mut commands,
+                            commands,
                             "Delete unbound clip",
                             authoring::delete_clip(document, id),
                         );
@@ -252,10 +284,6 @@ pub fn draw(
             ui.weak("No unbound clips.");
         }
     });
-    if let Some(error) = &state.error {
-        ui.colored_label(egui::Color32::from_rgb(231, 165, 102), error);
-    }
-    commands
 }
 
 fn node_label(document: &SceneDocument, id: &str) -> String {
@@ -294,64 +322,40 @@ fn action_panel(
     let structural = editable && pose.is_none_or(|pose| !pose.playing);
     let unique = references.len() <= 1;
     ui.horizontal_wrapped(|ui| {
-        display_name::label(
-            ui,
-            &display_name::node_name(Some(&clip.name), &binding.clip),
-        );
-        ui.weak(format!(
-            "{} tracks · {:.3} s · {} action(s)",
-            clip.tracks.len(),
-            clip.duration,
-            references.len()
-        ));
-        if ui.small_button("Select player").clicked() {
-            commands.push(WorkbenchCommand::Select(player.into()));
-        }
-        if !unique
-            && ui
-                .add_enabled(structural, egui::Button::new("Make unique"))
-                .clicked()
-        {
-            emit(
-                state,
-                commands,
-                "Make animation clip unique",
-                authoring::make_clip_unique(document, player, action),
-            );
-        }
-    });
-    if !unique {
-        ui.weak("Shared clip: Make unique before recording or deleting keys.");
-    }
-    ui.horizontal_wrapped(|ui| {
         let mut cursor = state.time;
-        let maximum = clip.duration.max(cursor).max(1.0);
-        let slider = ui.add_enabled(editable, egui::Slider::new(&mut cursor, 0.0..=maximum)
-            .clamping(egui::SliderClamping::Edits).show_value(false));
         let number = ui.add_enabled(editable, egui::DragValue::new(&mut cursor)
             .speed(0.05).range(0.0..=f32::MAX).clamp_existing_to_range(false).suffix(" s"))
-            .on_hover_text("Enter 0, 2, 4… seconds to record poses. Beyond the clip end, sampling holds the last pose; recording extends the clip.");
-        if (slider.changed() || number.changed()) && cursor.is_finite() && cursor >= 0.0 {
+            .on_hover_text("Enter an exact time. Recording past the clip end extends it.");
+        if number.changed() && cursor.is_finite() && cursor >= 0.0 {
             seek(state, commands, pose.is_some(), cursor);
         }
         if ui.add_enabled(editable, egui::Button::new(if pose.is_some_and(|pose| pose.playing) { "Pause" } else if pose.is_some() { "Play" } else { "Edit pose" })).clicked() {
             if pose.is_some() { commands.push(WorkbenchCommand::TogglePlayback); }
             else { commands.push(WorkbenchCommand::Begin { player: player.into(), action: action.into(), time: state.time }); }
         }
-    });
-    ui.horizontal_wrapped(|ui| {
+        if pose.is_some() && ui.button("End pose").on_hover_text("Return to the authored scene; unrecorded pose edits are discarded").clicked() {
+            commands.push(WorkbenchCommand::End);
+        }
+        ui.separator();
+        ui.checkbox(&mut state.channels.translation, "T").on_hover_text("Capture translation");
+        ui.checkbox(&mut state.channels.rotation, "R").on_hover_text("Capture rotation");
+        ui.checkbox(&mut state.channels.scale, "S").on_hover_text("Capture scale");
         let can_record = editable && pose.is_some_and(|pose| !pose.playing) && unique;
         if ui.add_enabled(can_record && selected.is_some() && !state.channels.is_empty(), egui::Button::new("Capture TRS")).clicked()
             && let Some(target) = selected {
             commands.push(WorkbenchCommand::Record { target: target.into(), channels: state.channels });
         }
         let camera = selected.and_then(|id| document.nodes.iter().find(|node| node.id == id)).filter(|node| node.camera.is_some());
-        if ui.add_enabled(can_record && camera.is_some(), egui::Button::new("Capture editor view (TR)")).on_hover_text("Record the editor navigation camera's position and rotation on the selected scene camera").clicked()
-            && let Some(camera) = camera {
+        if let Some(camera) = camera
+            && ui.add_enabled(can_record, egui::Button::new("Capture editor view (TR)")).on_hover_text("Record the editor navigation camera's position and rotation on the selected scene camera").clicked() {
             commands.push(WorkbenchCommand::RecordView { target: camera.id.clone() });
         }
-        if let Some(target) = selected { display_name::label(ui, &node_label(document, target)); }
+        ui.weak(format!("{:.2} s · {} tracks", clip.duration, clip.tracks.len())).on_hover_text(&clip.name);
+        if !unique && ui.add_enabled(structural, egui::Button::new("Make unique")).on_hover_text("Duplicate this shared clip before editing its keys").clicked() {
+            emit(state, commands, "Make animation clip unique", authoring::make_clip_unique(document, player, action));
+        }
     });
+    state.timeline.set_selected_target(selected);
     for command in crate::keyframe_timeline::draw(
         ui,
         &mut state.timeline,
@@ -372,135 +376,15 @@ fn action_panel(
             crate::keyframe_timeline::TimelineCommand::Apply { label, document } => {
                 commands.push(WorkbenchCommand::Apply { label, document });
             }
+            crate::keyframe_timeline::TimelineCommand::Select { track, key } => {
+                state.track = track;
+                state.key = key;
+                if let Some(selection) = state.selection() {
+                    commands.push(WorkbenchCommand::Inspect(selection));
+                }
+            }
         }
     }
-    ui.collapsing("Tracks and keys", |ui| {
-        if state.track >= clip.tracks.len() {
-            state.track = 0;
-            state.key = None;
-        }
-        let selected_label = clip.tracks.get(state.track).map_or_else(
-            || "No track".into(),
-            |track| {
-                format!(
-                    "{} · {}",
-                    property_label(track.property),
-                    binding
-                        .targets
-                        .get(state.track)
-                        .map_or_else(String::new, |target| node_label(document, target))
-                )
-            },
-        );
-        display_name::combo_box(ui, "workbench-track", &selected_label, |ui| {
-            for (index, track) in clip.tracks.iter().enumerate() {
-                let label = format!(
-                    "{} · {}",
-                    property_label(track.property),
-                    binding
-                        .targets
-                        .get(index)
-                        .map_or_else(String::new, |id| node_label(document, id))
-                );
-                if display_name::selectable_value(
-                    ui,
-                    &mut state.track,
-                    index,
-                    ("track", index),
-                    &label,
-                )
-                .changed()
-                {
-                    state.key = None;
-                }
-            }
-        });
-        if let Some(track) = clip.tracks.get(state.track) {
-            egui::ScrollArea::horizontal()
-                .id_salt("workbench-key-times")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for (index, &time) in track.times.iter().enumerate().take(1024) {
-                            if display_name::small_button(
-                                ui,
-                                ("key", state.track, index, time.to_bits()),
-                                &format!("{time:.3} s"),
-                            )
-                            .clicked()
-                                && editable
-                            {
-                                state.key = Some(index);
-                                seek(state, commands, pose.is_some(), time);
-                            }
-                        }
-                    });
-                });
-            if track.times.len() > 1024 {
-                ui.weak("First 1024 key markers shown; enter an exact time to seek further.");
-            }
-            let mutable =
-                structural && unique && track.interpolation != AnimationInterpolation::CubicSpline;
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        mutable
-                            && track.times.len() > 1
-                            && state.key.is_some_and(|key| key < track.times.len()),
-                        egui::Button::new("Delete selected key"),
-                    )
-                    .clicked()
-                    && let Some(key) = state.key
-                {
-                    emit(
-                        state,
-                        commands,
-                        "Delete animation key",
-                        authoring::delete_key(
-                            document,
-                            &binding.clip,
-                            state.track,
-                            key,
-                            track.times[key],
-                        ),
-                    );
-                    state.key = None;
-                }
-                if ui
-                    .add_enabled(
-                        structural && unique && clip.tracks.len() > 1,
-                        egui::Button::new("Remove track"),
-                    )
-                    .clicked()
-                {
-                    emit(
-                        state,
-                        commands,
-                        "Remove animation track",
-                        authoring::remove_track(document, player, action, state.track),
-                    );
-                    state.key = None;
-                }
-            });
-            if track.times.len() == 1 || clip.tracks.len() == 1 {
-                ui.weak(
-                    "Keep the last key/track, or use Remove action below to remove the animation.",
-                );
-            }
-            if track.interpolation == AnimationInterpolation::CubicSpline {
-                ui.weak("CubicSpline key values and tangents are read only.");
-            }
-        }
-    });
-    management(
-        ui,
-        state,
-        document,
-        player,
-        action,
-        &binding.clip,
-        structural,
-        commands,
-    );
 }
 
 fn seek(state: &mut WorkbenchState, commands: &mut Vec<WorkbenchCommand>, posing: bool, time: f32) {
@@ -513,16 +397,6 @@ fn seek(state: &mut WorkbenchState, commands: &mut Vec<WorkbenchCommand>, posing
             action: action.clone(),
             time,
         });
-    }
-}
-
-fn property_label(property: myth_scene_io::AnimationProperty) -> &'static str {
-    use myth_scene_io::AnimationProperty;
-    match property {
-        AnimationProperty::Translation => "Translation",
-        AnimationProperty::Rotation => "Rotation",
-        AnimationProperty::Scale => "Scale",
-        AnimationProperty::Weights => "Morph weights",
     }
 }
 
@@ -588,7 +462,9 @@ fn management(
         state.clip_name.clone_from(&clip.name);
         state.name_source = Some(source);
     }
-    ui.collapsing("Manage action / clip", |ui| {
+    ui.group(|ui| {
+        ui.set_max_width(320.0);
+        ui.strong("Action / clip");
         ui.add_enabled_ui(editable, |ui| {
             ui.label("Action name");
             ui.add(egui::TextEdit::singleline(&mut state.action_name).desired_width(f32::INFINITY))

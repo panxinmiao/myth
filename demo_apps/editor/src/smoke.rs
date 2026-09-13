@@ -134,7 +134,7 @@ pub fn run() -> myth::Result<()> {
     let mut keyframe_viewport_width = None;
     let mut reimport_review = None;
     let mut cleanup_review = None;
-    for frame_index in 0..168 {
+    for frame_index in 0..176 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -243,6 +243,23 @@ pub fn run() -> myth::Result<()> {
                 .expect("prepare actual cleanup review"),
             );
         }
+        if frame_index == 168 {
+            cleanup_review = None;
+            session = long_timeline_scene(&base);
+            loaded = pollster::block_on(workflow::instantiate_document(
+                &session.document,
+                &session.asset_base,
+            ))
+            .expect("instantiate long-timeline authoring scene");
+            state = UiState::default();
+            state.dock = DockTab::Animation;
+            state.animation_authoring = true;
+            state.inspector = InspectorTab::Keyframes;
+        }
+        if frame_index == 172 {
+            state.workbench.timeline.view_start = 80.0;
+            state.workbench.timeline.pixels_per_second = 12.0;
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -318,7 +335,8 @@ pub fn run() -> myth::Result<()> {
         }
         let final_viewport = ui_output.viewport;
         assert!(
-            final_viewport.width() >= 500.0 && final_viewport.height() >= 400.0,
+            final_viewport.width() >= 500.0
+                && final_viewport.height() >= if frame_index >= 168 { 300.0 } else { 400.0 },
             "editor panels left no usable viewport: {final_viewport:?}"
         );
         if frame_index == 59 {
@@ -332,6 +350,11 @@ pub fn run() -> myth::Result<()> {
                 final_viewport.width()
             );
         }
+        viewport.set_helper_visibility(
+            !playing,
+            state.viewport_preferences.show_grid,
+            state.viewport_preferences.show_bounds,
+        );
         viewport.update(
             &mut loaded,
             if playing {
@@ -388,7 +411,11 @@ pub fn run() -> myth::Result<()> {
         for id in &output.textures_delta.free {
             ui_renderer.free_texture(id);
         }
-        if [3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167].contains(&frame_index) {
+        if [
+            3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175,
+        ]
+        .contains(&frame_index)
+        {
             let name = match frame_index {
                 3 => "editor-smoke.png",
                 7 => "editor-animation.png",
@@ -401,12 +428,80 @@ pub fn run() -> myth::Result<()> {
                 123 => "editor-recovery.png",
                 127 => "editor-model-imports.png",
                 147 => "editor-reimport-review.png",
-                _ => "editor-cleanup-review.png",
+                167 => "editor-cleanup-review.png",
+                171 => "editor-animation-authoring.png",
+                _ => "editor-animation-scrolled.png",
             };
             save_frame(&mut engine, &base, final_viewport, name)?;
         }
     }
     Ok(())
+}
+
+fn long_timeline_scene(base: &Path) -> EditorSession {
+    use myth_scene_io::AnimationProperty;
+    let mut session = EditorSession::new(base.to_path_buf()).unwrap();
+    let player = session
+        .document
+        .nodes
+        .iter()
+        .find(|node| node.name.as_deref() == Some("Box"))
+        .unwrap()
+        .id
+        .clone();
+    let mut document = animation_authoring::create_transform_clip(
+        &session.document,
+        &player,
+        animation_authoring::TrsChannels::ALL,
+    )
+    .unwrap();
+    let (action, binding) = document.animation.players[&player]
+        .actions
+        .iter()
+        .next()
+        .unwrap();
+    let action = action.clone();
+    let clip_id = binding.clip.clone();
+    let targets: Vec<_> = document
+        .nodes
+        .iter()
+        .filter(|node| node.camera.is_some() || node.light.is_some())
+        .map(|node| node.id.clone())
+        .collect();
+    for target in targets {
+        for property in [
+            AnimationProperty::Translation,
+            AnimationProperty::Rotation,
+            AnimationProperty::Scale,
+        ] {
+            document =
+                animation_authoring::add_track(&document, &player, &action, &target, property)
+                    .unwrap();
+        }
+    }
+    // Three minutes with widely separated keys exposes the scrollbar and the
+    // shared ruler while retaining a small, deterministic smoke document.
+    document = animation_authoring::upsert_key(
+        &document,
+        &clip_id,
+        0,
+        90.0,
+        KeyValue::Vector3([-1.2, 1.8, 0.0]),
+    )
+    .unwrap();
+    document = animation_authoring::upsert_key(
+        &document,
+        &clip_id,
+        0,
+        180.0,
+        KeyValue::Vector3([-1.2, 0.5, 0.0]),
+    )
+    .unwrap();
+    session
+        .apply_document("Create long authoring timeline", document)
+        .unwrap();
+    session.selected = Some(player);
+    session
 }
 
 fn prepare_reimport_smoke(base: &Path) -> crate::reimport::ReimportPlan {
