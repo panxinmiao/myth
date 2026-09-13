@@ -14,6 +14,7 @@ members = [
     "crates/myth_animation",
     "crates/myth_scene",
     "crates/myth_scene_io",
+    "crates/myth_project",
     "crates/myth_assets",
     "crates/myth_gaussian",
     "crates/myth_render",
@@ -56,6 +57,7 @@ myth_resources = { path = "crates/myth_resources", version = "0.3.0" }
 myth_animation = { path = "crates/myth_animation", version = "0.3.0" }
 myth_scene     = { path = "crates/myth_scene", version = "0.3.0" }
 myth_scene_io  = { path = "crates/myth_scene_io", version = "0.3.0" }
+myth_project   = { path = "crates/myth_project", version = "0.3.0" }
 myth_assets    = { path = "crates/myth_assets", version = "0.3.0" }
 myth_gaussian = { path = "crates/myth_gaussian", version = "0.3.0" }
 myth_render    = { path = "crates/myth_render", version = "0.3.0", default-features = false }

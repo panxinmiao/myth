@@ -2222,6 +2222,7 @@ dependencies = [
  "log",
  "myth-engine",
  "myth_egui",
+ "myth_project",
  "myth_scene_io",
  "pollster",
  "rfd",
@@ -2283,6 +2284,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "myth_project"
+version = "0.3.0"
+dependencies = [
+ "same-file",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]

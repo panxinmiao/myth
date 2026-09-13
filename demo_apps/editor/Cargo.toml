@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 myth = { workspace = true, features = ["scene-io", "gltf-meshopt", "3dgs"] }
 myth_scene_io = { workspace = true }
+myth_project = { workspace = true }
 showcase = { path = "../showcase" }
 myth_egui = { workspace = true }
 egui = { workspace = true }
