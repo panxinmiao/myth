@@ -4,13 +4,15 @@
 //! runtime slot handles or GPU caches. Loading builds a fresh scene and asset
 //! server before returning it. Version 3 added native CPU geometry/image files;
 //! version 4 added lossless native animation samples, and version 5 adds external
-//! 3D LUT sources. Versions 1 through 4 are upgraded while retaining their
+//! 3D LUT sources. Version 6 gives behaviors stable identities, node ownership,
+//! enable state and selectable execution phases. Versions 1 through 5 are upgraded while retaining their
 //! authored identities, values and animation sample references.
 
 pub mod animation;
 pub mod animation_storage;
 pub mod assets;
 pub mod behavior;
+pub mod behavior_catalog;
 pub mod builtin_behaviors;
 pub mod components;
 mod document;
@@ -29,6 +31,7 @@ pub use animation::*;
 pub use animation_storage::*;
 pub use assets::*;
 pub use behavior::*;
+pub use behavior_catalog::*;
 pub use builtin_behaviors::*;
 pub use components::*;
 pub use document::*;

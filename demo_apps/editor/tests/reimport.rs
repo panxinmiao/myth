@@ -230,6 +230,10 @@ fn source_removes_unchanged_nodes_but_external_references_and_authored_edits_blo
     assert_eq!(plan.removed_nodes, vec![b.clone()]);
     let mut external = current.clone();
     external.behaviors.push(BehaviorDocument {
+        id: "reimport-behavior-1".into(),
+        owner: myth_scene_io::BehaviorOwner::default(),
+        enabled: true,
+        phase: myth_scene_io::BehaviorPhase::default(),
         type_id: "app.follow".into(),
         version: 1,
         params: serde_json::json!({}),

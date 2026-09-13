@@ -39,6 +39,39 @@ pub struct BehaviorAssetReference {
     pub kind: BehaviorAssetKind,
 }
 
+/// Logical ownership; runtime node handles never appear in a scene file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BehaviorOwner {
+    #[default]
+    Scene,
+    Node(NodeId),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BehaviorPhase {
+    #[default]
+    BeforeAnimation,
+    AfterAnimation,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BehaviorLoadPolicy {
+    #[default]
+    Strict,
+    /// Retain unavailable implementations as data while editing. Their factories
+    /// are never invoked; this does not grant permission to execute catalog metadata.
+    PreserveUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviorDiagnostic {
+    pub id: String,
+    pub type_id: String,
+    pub message: String,
+}
+
 /// One executable behavior's data, in scene execution order.
 ///
 /// `type_id` is a stable application name, not a Rust type name or `TypeId`.
@@ -48,6 +81,10 @@ pub struct BehaviorAssetReference {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BehaviorDocument {
+    pub id: String,
+    pub owner: BehaviorOwner,
+    pub enabled: bool,
+    pub phase: BehaviorPhase,
     pub type_id: String,
     pub version: u32,
     pub params: Value,
@@ -115,7 +152,27 @@ fn validate_json(value: &Value) -> Result<()> {
 }
 
 impl BehaviorDocument {
+    #[must_use]
+    pub fn new(type_id: impl Into<String>, version: u32, params: Value) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            owner: BehaviorOwner::Scene,
+            enabled: true,
+            phase: BehaviorPhase::BeforeAnimation,
+            type_id: type_id.into(),
+            version,
+            params,
+            state: None,
+            node_refs: BTreeMap::new(),
+            asset_refs: BTreeMap::new(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        valid_id(&self.id, "behavior instance ID")?;
+        if let BehaviorOwner::Node(id) = &self.owner {
+            valid_id(id, "behavior owner node ID")?;
+        }
         valid_id(&self.type_id, "behavior type ID")?;
         if self.version == 0 {
             return Err(SceneIoError::Invalid(
@@ -151,6 +208,14 @@ impl BehaviorDocument {
     ) -> Result<()> {
         self.validate()?;
         let ids: BTreeSet<_> = nodes.iter().map(|node| node.id.as_str()).collect();
+        if let BehaviorOwner::Node(id) = &self.owner
+            && !ids.contains(id.as_str())
+        {
+            return Err(SceneIoError::Invalid(format!(
+                "behavior '{}' owner points to missing node '{id}'",
+                self.id
+            )));
+        }
         for (name, id) in &self.node_refs {
             if !ids.contains(id.as_str()) {
                 return Err(SceneIoError::Invalid(format!(
@@ -194,6 +259,18 @@ impl BehaviorDocument {
 pub trait BehaviorCodec: Send + Sync + 'static {
     type Logic: SceneLogic;
 
+    fn descriptor(&self) -> Option<crate::BehaviorTypeDescriptor> {
+        None
+    }
+
+    /// Explicit, opt-in codec migration. Ordinary loading requires an exact
+    /// registered version and never guesses at application schema changes.
+    fn migrate(&self, _document: &BehaviorDocument, _to_version: u32) -> Result<BehaviorDocument> {
+        Err(SceneIoError::Unsupported(
+            "behavior codec does not provide migration".into(),
+        ))
+    }
+
     fn validate(&self, document: &BehaviorDocument) -> Result<()>;
     fn restore(
         &self,
@@ -208,6 +285,7 @@ pub trait BehaviorCodec: Send + Sync + 'static {
 }
 
 trait ErasedCodec: Send + Sync {
+    fn migrate(&self, document: &BehaviorDocument, to_version: u32) -> Result<BehaviorDocument>;
     fn validate(&self, document: &BehaviorDocument) -> Result<()>;
     fn restore(
         &self,
@@ -224,6 +302,9 @@ trait ErasedCodec: Send + Sync {
 struct TypedCodec<C>(C);
 
 impl<C: BehaviorCodec> ErasedCodec for TypedCodec<C> {
+    fn migrate(&self, document: &BehaviorDocument, to_version: u32) -> Result<BehaviorDocument> {
+        self.0.migrate(document, to_version)
+    }
     fn validate(&self, document: &BehaviorDocument) -> Result<()> {
         self.0.validate(document)
     }
@@ -254,6 +335,7 @@ impl<C: BehaviorCodec> ErasedCodec for TypedCodec<C> {
 #[derive(Clone)]
 struct CodecEntry {
     version: u32,
+    descriptor: crate::BehaviorTypeDescriptor,
     codec: Arc<dyn ErasedCodec>,
 }
 
@@ -285,6 +367,28 @@ impl BehaviorRegistry {
         codec: C,
     ) -> Result<()> {
         let type_id = type_id.into();
+        let mut descriptor = codec
+            .descriptor()
+            .unwrap_or_else(|| crate::BehaviorTypeDescriptor::opaque(&type_id, version));
+        descriptor.type_id.clone_from(&type_id);
+        descriptor.version = version;
+        self.register_with_descriptor(type_id, version, codec, descriptor)
+    }
+
+    pub fn register_with_descriptor<C: BehaviorCodec>(
+        &mut self,
+        type_id: impl Into<String>,
+        version: u32,
+        codec: C,
+        descriptor: crate::BehaviorTypeDescriptor,
+    ) -> Result<()> {
+        let type_id = type_id.into();
+        descriptor.validate()?;
+        if descriptor.type_id != type_id || descriptor.version != version {
+            return Err(SceneIoError::Invalid(
+                "behavior registration descriptor identity mismatch".into(),
+            ));
+        }
         valid_id(&type_id, "behavior type ID")?;
         if version == 0 {
             return Err(SceneIoError::Invalid(
@@ -302,10 +406,53 @@ impl BehaviorRegistry {
             type_id,
             CodecEntry {
                 version,
+                descriptor,
                 codec: Arc::new(TypedCodec(codec)),
             },
         );
         Ok(())
+    }
+
+    #[must_use]
+    pub fn catalog(&self) -> crate::BehaviorCatalog {
+        crate::BehaviorCatalog {
+            schema_version: crate::BEHAVIOR_CATALOG_VERSION,
+            types: self
+                .entries
+                .values()
+                .map(|entry| entry.descriptor.clone())
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_registered(&self, type_id: &str, version: u32) -> bool {
+        self.entries
+            .get(type_id)
+            .is_some_and(|entry| entry.version == version)
+    }
+
+    pub fn migrate_document(&self, document: &BehaviorDocument) -> Result<BehaviorDocument> {
+        let entry = self.entries.get(&document.type_id).ok_or_else(|| {
+            SceneIoError::Unsupported(format!("unregistered behavior type '{}'", document.type_id))
+        })?;
+        let migrated = if document.version == entry.version {
+            document.clone()
+        } else {
+            entry.codec.migrate(document, entry.version)?
+        };
+        if migrated.id != document.id
+            || migrated.type_id != document.type_id
+            || migrated.version != entry.version
+        {
+            return Err(SceneIoError::Invalid(
+                "behavior migration changed identity or returned the wrong version".into(),
+            ));
+        }
+        migrated.validate()?;
+        entry.descriptor.validate_document(&migrated)?;
+        entry.codec.validate(&migrated)?;
+        Ok(migrated)
     }
 
     #[must_use]
@@ -333,17 +480,45 @@ impl BehaviorRegistry {
 
     /// Admit every codec identity and schema before any external asset I/O.
     pub fn validate(&self, documents: &[BehaviorDocument]) -> Result<()> {
-        for document in documents {
-            document.validate()?;
-            self.entry(document)?.codec.validate(document)?;
-        }
-        Ok(())
+        self.validate_with_policy(documents, BehaviorLoadPolicy::Strict)
+            .map(|_| ())
     }
 
-    /// Stage all restored instances, then append them in document order. A
-    /// missing reference or failing factory leaves the scene's logic unchanged.
-    /// Factories borrow the scene immutably. Side effects through the shared
-    /// asset server or application-owned state remain the codec's responsibility.
+    pub fn validate_with_policy(
+        &self,
+        documents: &[BehaviorDocument],
+        policy: BehaviorLoadPolicy,
+    ) -> Result<Vec<BehaviorDiagnostic>> {
+        let mut diagnostics = Vec::new();
+        let mut ids = BTreeSet::new();
+        for document in documents {
+            document.validate()?;
+            if !ids.insert(&document.id) {
+                return Err(SceneIoError::Invalid(format!(
+                    "duplicate behavior instance ID '{}'",
+                    document.id
+                )));
+            }
+            match self.entry(document) {
+                Ok(entry) => {
+                    entry.descriptor.validate_document(document)?;
+                    entry.codec.validate(document)?;
+                }
+                Err(error) if policy == BehaviorLoadPolicy::PreserveUnknown => {
+                    diagnostics.push(BehaviorDiagnostic {
+                        id: document.id.clone(),
+                        type_id: document.type_id.clone(),
+                        message: error.to_string(),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(diagnostics)
+    }
+
+    /// Stage all factories before appending. Restore never invokes a start or
+    /// update callback, including disabled behaviors.
     pub fn restore(
         &self,
         documents: &[BehaviorDocument],
@@ -352,8 +527,38 @@ impl BehaviorRegistry {
         assets: &ResolvedAssets,
         server: &AssetServer,
     ) -> Result<()> {
-        self.validate(documents)?;
+        self.restore_with_policy(
+            documents,
+            scene,
+            nodes,
+            assets,
+            server,
+            BehaviorLoadPolicy::Strict,
+        )
+        .map(|_| ())
+    }
+
+    pub fn restore_with_policy(
+        &self,
+        documents: &[BehaviorDocument],
+        scene: &mut Scene,
+        nodes: &BTreeMap<NodeId, NodeHandle>,
+        assets: &ResolvedAssets,
+        server: &AssetServer,
+        policy: BehaviorLoadPolicy,
+    ) -> Result<Vec<BehaviorDiagnostic>> {
+        let diagnostics = self.validate_with_policy(documents, policy)?;
+        let existing: BTreeSet<_> = scene
+            .behavior_instances()
+            .map(|instance| instance.metadata().id.as_str())
+            .collect();
         for document in documents {
+            if existing.contains(document.id.as_str()) {
+                return Err(SceneIoError::Invalid(format!(
+                    "behavior instance '{}' already exists",
+                    document.id
+                )));
+            }
             BehaviorLoadContext {
                 document,
                 scene,
@@ -363,23 +568,40 @@ impl BehaviorRegistry {
             }
             .validate_references()?;
         }
-        let instances = documents
-            .iter()
-            .map(|document| {
-                let context = BehaviorLoadContext {
-                    document,
-                    scene,
-                    nodes,
-                    assets,
-                    server,
-                };
-                self.entry(document)?.codec.restore(document, &context)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for logic in instances {
-            scene.add_boxed_logic(logic);
+        let mut instances = Vec::new();
+        for document in documents {
+            let Ok(entry) = self.entry(document) else {
+                continue;
+            };
+            let context = BehaviorLoadContext {
+                document,
+                scene,
+                nodes,
+                assets,
+                server,
+            };
+            let owner = match &document.owner {
+                BehaviorOwner::Scene => myth_scene::BehaviorOwner::Scene,
+                BehaviorOwner::Node(_) => myth_scene::BehaviorOwner::Node(context.owner_node()?),
+            };
+            let metadata = myth_scene::BehaviorMetadata {
+                id: document.id.clone(),
+                type_id: Some(document.type_id.clone()),
+                owner,
+                enabled: document.enabled,
+                phase: match document.phase {
+                    BehaviorPhase::BeforeAnimation => myth_scene::BehaviorPhase::BeforeAnimation,
+                    BehaviorPhase::AfterAnimation => myth_scene::BehaviorPhase::AfterAnimation,
+                },
+            };
+            instances.push((metadata, entry.codec.restore(document, &context)?));
         }
-        Ok(())
+        for (metadata, logic) in instances {
+            scene
+                .add_boxed_behavior(metadata, logic)
+                .map_err(|error| SceneIoError::Invalid(error.to_string()))?;
+        }
+        Ok(diagnostics)
     }
 
     /// Read every current logic instance through its registered typed codec.
@@ -391,23 +613,50 @@ impl BehaviorRegistry {
         assets: &ResolvedAssets,
         server: &AssetServer,
     ) -> Result<Vec<BehaviorDocument>> {
-        let context = BehaviorCaptureContext {
-            scene,
-            nodes,
-            assets,
-            server,
-        };
-        let mut documents = Vec::with_capacity(scene.logic_instances().len());
-        for (index, logic) in scene.logic_instances().enumerate() {
+        let mut documents = Vec::with_capacity(scene.behavior_instances().len());
+        for (index, instance) in scene.behavior_instances().enumerate() {
+            let logic = instance.logic();
+            let metadata = instance.metadata();
+            let context = BehaviorCaptureContext {
+                scene,
+                nodes,
+                assets,
+                server,
+                owner: match metadata.owner {
+                    myth_scene::BehaviorOwner::Scene => None,
+                    myth_scene::BehaviorOwner::Node(handle) => Some(handle),
+                },
+            };
             let any: &dyn Any = logic;
             let type_id = self.rust_types.get(&any.type_id()).ok_or_else(|| {
                 SceneIoError::Unsupported(format!(
                     "scene callback or logic at index {index} has no registered behavior codec"
                 ))
             })?;
+            if metadata
+                .type_id
+                .as_ref()
+                .is_some_and(|registered| registered != type_id)
+            {
+                return Err(SceneIoError::Invalid(
+                    "behavior runtime metadata and codec type disagree".into(),
+                ));
+            }
             let entry = &self.entries[type_id];
             let payload = entry.codec.capture(logic, &context)?;
             let document = BehaviorDocument {
+                id: metadata.id.clone(),
+                owner: match metadata.owner {
+                    myth_scene::BehaviorOwner::Scene => BehaviorOwner::Scene,
+                    myth_scene::BehaviorOwner::Node(handle) => {
+                        BehaviorOwner::Node(context.node_id(handle)?)
+                    }
+                },
+                enabled: metadata.enabled,
+                phase: match metadata.phase {
+                    myth_scene::BehaviorPhase::BeforeAnimation => BehaviorPhase::BeforeAnimation,
+                    myth_scene::BehaviorPhase::AfterAnimation => BehaviorPhase::AfterAnimation,
+                },
                 type_id: type_id.clone(),
                 version: entry.version,
                 params: payload.params,
@@ -416,6 +665,7 @@ impl BehaviorRegistry {
                 asset_refs: payload.asset_refs,
             };
             document.validate()?;
+            entry.descriptor.validate_document(&document)?;
             entry.codec.validate(&document)?;
             BehaviorLoadContext {
                 document: &document,
@@ -444,6 +694,19 @@ impl BehaviorLoadContext<'_> {
     #[must_use]
     pub fn scene(&self) -> &Scene {
         self.scene
+    }
+
+    pub fn owner_node(&self) -> Result<NodeHandle> {
+        let BehaviorOwner::Node(id) = &self.document.owner else {
+            return Err(SceneIoError::Invalid(
+                "behavior requires a node owner".into(),
+            ));
+        };
+        self.nodes
+            .get(id)
+            .copied()
+            .filter(|handle| self.scene.node(*handle).is_some())
+            .ok_or_else(|| SceneIoError::Invalid(format!("behavior owner node '{id}' is missing")))
     }
 
     #[must_use]
@@ -529,6 +792,9 @@ impl BehaviorLoadContext<'_> {
     }
 
     fn validate_references(&self) -> Result<()> {
+        if matches!(self.document.owner, BehaviorOwner::Node(_)) {
+            self.owner_node()?;
+        }
         for name in self.document.node_refs.keys() {
             self.node(name)?;
         }
@@ -560,6 +826,7 @@ fn missing_asset(id: &str) -> SceneIoError {
 
 /// Resolve a live logic's actual handles back to persistent logical references.
 pub struct BehaviorCaptureContext<'a> {
+    owner: Option<NodeHandle>,
     scene: &'a Scene,
     nodes: &'a BTreeMap<NodeId, NodeHandle>,
     assets: &'a ResolvedAssets,
@@ -567,6 +834,11 @@ pub struct BehaviorCaptureContext<'a> {
 }
 
 impl BehaviorCaptureContext<'_> {
+    pub fn owner_node(&self) -> Result<NodeHandle> {
+        self.owner
+            .filter(|handle| self.scene.node(*handle).is_some())
+            .ok_or_else(|| SceneIoError::Invalid("behavior requires a live node owner".into()))
+    }
     #[must_use]
     pub fn scene(&self) -> &Scene {
         self.scene

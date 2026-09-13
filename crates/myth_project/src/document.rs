@@ -120,6 +120,46 @@ pub struct ProjectDocument {
     pub scenes: Vec<ProjectScene>,
     #[serde(default)]
     pub renderer: ProjectRendererSettings,
+    /// Project-owned Rust executable implementing the Myth preview protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust: Option<ProjectRustSettings>,
+}
+
+/// Portable build configuration. The editor invokes Cargo directly, never a shell.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRustSettings {
+    pub manifest: PathBuf,
+    pub package: String,
+    pub bin: String,
+}
+
+impl ProjectRustSettings {
+    pub fn validate(&self) -> Result<()> {
+        crate::file::validate_relative_path(&self.manifest)?;
+        if self
+            .manifest
+            .file_name()
+            .is_none_or(|name| name != "Cargo.toml")
+        {
+            return Err(invalid(
+                "Rust manifest must name a Cargo.toml inside the project",
+            ));
+        }
+        for name in [&self.package, &self.bin] {
+            if name.is_empty()
+                || name.len() > 128
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            {
+                return Err(invalid(
+                    "Rust package and binary names must contain letters, digits, '-' or '_'",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ProjectDocument {
@@ -132,6 +172,7 @@ impl ProjectDocument {
             startup_scene: None,
             scenes: Vec::new(),
             renderer: ProjectRendererSettings::default(),
+            rust: None,
         }
     }
 
@@ -157,6 +198,9 @@ impl ProjectDocument {
         }
         validate_name(&self.name, "project")?;
         self.renderer.validate()?;
+        if let Some(rust) = &self.rust {
+            rust.validate()?;
+        }
         if self.scenes.len() > MAX_SCENES {
             return Err(invalid(format!(
                 "scene catalog exceeds {MAX_SCENES} entries"
@@ -196,4 +240,33 @@ fn validate_name(name: &str, kind: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rust_project_tests {
+    use super::*;
+
+    #[test]
+    fn rust_build_configuration_is_optional_and_portable() {
+        let document = ProjectDocument::new("Legacy project");
+        let json = serde_json::to_value(&document).unwrap();
+        assert!(json.get("rust").is_none());
+        assert!(
+            serde_json::from_value::<ProjectDocument>(json)
+                .unwrap()
+                .rust
+                .is_none()
+        );
+        let mut settings = ProjectRustSettings {
+            manifest: "code/Cargo.toml".into(),
+            package: "project-host".into(),
+            bin: "project-host".into(),
+        };
+        settings.validate().unwrap();
+        settings.manifest = "../Cargo.toml".into();
+        assert!(settings.validate().is_err());
+        settings.manifest = "code/Cargo.toml".into();
+        settings.bin = "host --release".into();
+        assert!(settings.validate().is_err());
+    }
 }

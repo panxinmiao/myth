@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use myth::prelude::{Camera, Light, Quat, Vec3};
 use myth::scene_io::{
-    AssetDocument, BackgroundDocument, CameraDocument, GeometryDocument, LightDocument,
-    MaterialDocument, MeshDocument, NodeDocument, NodeId, Result, SceneDocument, SceneIoError,
+    AssetDocument, BackgroundDocument, BehaviorOwner, CameraDocument, GeometryDocument,
+    LightDocument, MaterialDocument, MeshDocument, NodeDocument, NodeId, Result, SceneDocument,
+    SceneIoError,
 };
 
 const HISTORY_LIMIT: usize = 64;
@@ -439,8 +440,9 @@ impl EditorSession {
         Ok(id)
     }
 
-    /// Copy a static subtree with fresh node IDs and shared geometry/materials.
-    /// Animated or behavior-bound subtrees need a richer reference remapper.
+    /// Copy a static subtree with fresh node/behavior IDs and shared assets.
+    /// Owned behaviors follow their nodes; references outside the copied subtree
+    /// retain their original targets. External behavior references are protected.
     pub fn duplicate_selected(&mut self) -> Result<Option<NodeId>> {
         self.require_idle_edit()?;
         let Some(selected) = self.selected.clone() else {
@@ -471,6 +473,23 @@ impl EditorSession {
                 original.name.as_deref().unwrap_or("Object"),
             ));
             document.nodes.push(copy);
+        }
+        for original in &self.document.behaviors {
+            let BehaviorOwner::Node(owner) = &original.owner else {
+                continue;
+            };
+            let Some(new_owner) = mapping.get(owner) else {
+                continue;
+            };
+            let mut copy = original.clone();
+            copy.id = uuid::Uuid::new_v4().to_string();
+            copy.owner = BehaviorOwner::Node(new_owner.clone());
+            for target in copy.node_refs.values_mut() {
+                if let Some(mapped) = mapping.get(target) {
+                    target.clone_from(mapped);
+                }
+            }
+            document.behaviors.push(copy);
         }
         if let Some(parent) = document
             .nodes
@@ -506,6 +525,9 @@ impl EditorSession {
         self.document.validate()?;
         let subtree = self.subtree(&selected)?;
         let mut document = self.document.clone();
+        // Ownership is explicit. A reference alone never authorizes deleting
+        // another node's behavior or a scene-owned behavior.
+        document.behaviors.retain(|behavior| !matches!(&behavior.owner, BehaviorOwner::Node(owner) if subtree.contains(owner)));
         document.nodes.retain(|node| !subtree.contains(&node.id));
         document.roots.retain(|id| !subtree.contains(id));
         for node in &mut document.nodes {
@@ -518,7 +540,7 @@ impl EditorSession {
         {
             document.active_camera = None;
         }
-        // Animation/skin/behavior references are never implicitly discarded.
+        // Remaining animation/skin/behavior references must still be valid.
         self.apply_document("Delete subtree", document)
     }
 
@@ -617,15 +639,14 @@ impl EditorSession {
                     .values()
                     .any(|action| action.targets.iter().any(|id| subtree.contains(id)))
             });
-        let behavior_bound = self
-            .document
-            .behaviors
-            .iter()
-            .any(|behavior| behavior.node_refs.values().any(|id| subtree.contains(id)));
+        let behavior_bound = self.document.behaviors.iter().any(|behavior| {
+            !matches!(&behavior.owner, BehaviorOwner::Node(owner) if subtree.contains(owner))
+                && behavior.node_refs.values().any(|id| subtree.contains(id))
+        });
         if animated || behavior_bound {
             return Err(SceneIoError::Unsupported(
-                "duplicating a subtree referenced by animation, skinning, Morph or SceneLogic \
-                 requires reference remapping; this editor milestone supports static subtrees"
+                "duplicating a subtree referenced by animation, skinning, Morph or an external \
+                 SceneLogic requires explicit reference remapping"
                     .into(),
             ));
         }
@@ -907,6 +928,10 @@ mod tests {
         let mut session = empty_session();
         let id = session.add(AddKind::Empty).unwrap();
         session.document.behaviors.push(BehaviorDocument {
+            id: uuid::Uuid::new_v4().to_string(),
+            owner: BehaviorOwner::Scene,
+            enabled: true,
+            phase: myth_scene_io::BehaviorPhase::BeforeAnimation,
             type_id: "test.follow".into(),
             version: 1,
             params: Default::default(),
@@ -920,6 +945,108 @@ mod tests {
         assert!(session.duplicate_selected().is_err());
         assert_eq!(session.document, before);
         assert_eq!(session.undo_label(), Some("Add Empty"));
+    }
+
+    #[test]
+    fn copying_owned_behaviors_remaps_internal_nodes_and_retains_external_assets_and_nodes() {
+        let mut session = empty_session();
+        let root = session.add(AddKind::Empty).unwrap();
+        let child = session.add(AddKind::Empty).unwrap();
+        let outside = session.add(AddKind::Box).unwrap();
+        session.document.roots.retain(|id| id != &child);
+        session
+            .document
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == root)
+            .unwrap()
+            .children
+            .push(child.clone());
+        let mut behavior =
+            BehaviorDocument::new("project.follow", 1, serde_json::json!({"speed": 2.0}));
+        behavior.owner = BehaviorOwner::Node(root.clone());
+        behavior.phase = myth_scene_io::BehaviorPhase::AfterAnimation;
+        let geometry = session
+            .document
+            .nodes
+            .iter()
+            .find(|node| node.id == outside)
+            .unwrap()
+            .mesh
+            .as_ref()
+            .unwrap()
+            .geometry
+            .clone();
+        behavior.asset_refs.insert(
+            "geometry".into(),
+            myth_scene_io::BehaviorAssetReference {
+                asset: geometry,
+                kind: myth_scene_io::BehaviorAssetKind::Geometry,
+            },
+        );
+        behavior.node_refs = [("child".into(), child.clone()), ("outside".into(), outside)].into();
+        session.document.behaviors.push(behavior.clone());
+        session.selected = Some(root.clone());
+        let before = session.document.clone();
+        let copied_root = session.duplicate_selected().unwrap().unwrap();
+        let copied = session.document.behaviors.last().unwrap();
+        let copied_child = &session
+            .document
+            .nodes
+            .iter()
+            .find(|node| node.id == copied_root)
+            .unwrap()
+            .children[0];
+        assert_ne!(copied.id, behavior.id);
+        assert_eq!(copied.owner, BehaviorOwner::Node(copied_root));
+        assert_eq!(&copied.node_refs["child"], copied_child);
+        assert_eq!(copied.node_refs["outside"], behavior.node_refs["outside"]);
+        assert_eq!(copied.params, behavior.params);
+        assert_eq!(copied.asset_refs, behavior.asset_refs);
+        assert_eq!(copied.enabled, behavior.enabled);
+        assert_eq!(copied.phase, behavior.phase);
+        assert!(session.undo());
+        assert_eq!(session.document, before);
+        assert!(session.redo());
+        assert_eq!(session.document.behaviors.len(), 2);
+    }
+
+    #[test]
+    fn deleting_owned_subtree_removes_only_owned_behaviors_and_undo_restores_ids() {
+        let mut session = empty_session();
+        let owner = session.add(AddKind::Empty).unwrap();
+        let outside = session.add(AddKind::Empty).unwrap();
+        let mut component = BehaviorDocument::new("project.owned", 1, serde_json::json!({}));
+        component.owner = BehaviorOwner::Node(owner.clone());
+        component.node_refs.insert("target".into(), outside.clone());
+        let scene_owned = BehaviorDocument::new("project.scene", 1, serde_json::json!({}));
+        session
+            .document
+            .behaviors
+            .extend([component, scene_owned.clone()]);
+        session.selected = Some(owner);
+        let before = session.document.clone();
+        assert!(session.delete_selected().unwrap());
+        assert_eq!(session.document.behaviors, vec![scene_owned]);
+        assert!(session.document.nodes.iter().any(|node| node.id == outside));
+        assert!(session.undo());
+        assert_eq!(session.document, before);
+    }
+
+    #[test]
+    fn external_owned_reference_blocks_subtree_delete_without_removing_its_behaviors() {
+        let mut session = empty_session();
+        let target = session.add(AddKind::Empty).unwrap();
+        let outside = session.add(AddKind::Empty).unwrap();
+        let mut behavior = BehaviorDocument::new("project.external", 1, serde_json::json!({}));
+        behavior.owner = BehaviorOwner::Node(outside);
+        behavior.node_refs.insert("target".into(), target.clone());
+        session.document.behaviors.push(behavior);
+        session.selected = Some(target);
+        let before = session.document.clone();
+        assert!(session.delete_selected().is_err());
+        assert!(session.duplicate_selected().is_err());
+        assert_eq!(session.document, before);
     }
 
     #[test]

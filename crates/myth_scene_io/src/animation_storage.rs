@@ -135,6 +135,10 @@ impl SceneFileDocument {
                     .map(|(id, clip)| (id.clone(), StoredClip::Inline(clip.clone())))
                     .collect(),
             )
+        } else if matches!(version, 4 | 5) {
+            let mut value: serde_json::Value = serde_json::from_str(json)?;
+            crate::document::upgrade_legacy_behaviors(&mut value)?;
+            serde_json::from_value(value)?
         } else {
             serde_json::from_str(json)?
         };
@@ -149,6 +153,9 @@ impl SceneFileDocument {
             }) {
                 return Err(invalid("external LUT textures require scene version 5"));
             }
+            stored.version = SCENE_VERSION;
+        }
+        if version == 5 {
             stored.version = SCENE_VERSION;
         }
         stored.validate_description()?;

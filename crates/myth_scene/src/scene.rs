@@ -65,8 +65,22 @@ const SCENE_FRONTEND_AUTO_TRIM_IDLE_ACKNOWLEDGEMENTS: u16 = 300;
 /// }
 /// ```
 pub trait SceneLogic: Any + Send + Sync + 'static {
-    /// Called each frame to update scene state.
-    fn update(&mut self, scene: &mut Scene, input: &Input, dt: f32);
+    /// Compatibility update hook. New behaviors can implement `update_context`.
+    fn update(&mut self, _scene: &mut Scene, _input: &Input, _dt: f32) {}
+
+    /// Runs immediately before the first simulation update of an activation.
+    fn on_start(&mut self, _context: &mut crate::BehaviorContext<'_>) -> crate::BehaviorResult { Ok(()) }
+
+    /// Context-aware simulation hook; existing implementations of `update`
+    /// continue working unchanged through this default adapter.
+    fn update_context(&mut self, context: &mut crate::BehaviorContext<'_>) -> crate::BehaviorResult {
+        context.update_legacy(self);
+        Ok(())
+    }
+
+    /// Explicit teardown on disable/removal/shutdown. Rendering and Drop never
+    /// execute this hook implicitly.
+    fn on_stop(&mut self, _context: &mut crate::BehaviorContext<'_>) -> crate::BehaviorResult { Ok(()) }
 }
 
 /// Syntactic sugar: allows using closures directly as scene logic.
@@ -494,7 +508,7 @@ pub struct Scene {
     last_transform_update_stats: transform_system::TransformUpdateStats,
 
     // === Scene Logic System ===
-    pub(crate) logics: Vec<Box<dyn SceneLogic>>,
+    pub(crate) behaviors: crate::behavior::BehaviorStorage,
 }
 
 impl Default for Scene {
@@ -556,7 +570,7 @@ impl Scene {
             ),
             last_transform_update_stats: transform_system::TransformUpdateStats::default(),
 
-            logics: Vec::new(),
+            behaviors: crate::behavior::BehaviorStorage::default(),
         }
     }
 
@@ -826,7 +840,7 @@ impl Scene {
         }
 
         // 3. Remove all nodes and their components
-        for node_handle in to_remove {
+        for &node_handle in &to_remove {
             self.transform_update_state.remove_handle(node_handle);
             self.meshes.inner_mut_for(self.id).remove(node_handle);
             self.cameras.remove(node_handle);
@@ -850,6 +864,7 @@ impl Scene {
                     | SceneMutationFlags::REMOVED,
             );
         }
+        self.remove_owned_behaviors(&to_remove);
     }
 
     /// Collects all nodes in a subtree (depth-first).
@@ -1732,6 +1747,15 @@ impl Scene {
         stats
     }
 
+    /// Behavior queries are inside one simulation tick, not another previous-
+    /// transform settlement boundary. Keep their work in the extraction sample.
+    pub(crate) fn refresh_behavior_world_matrices(&mut self) {
+        let stats = self.update_matrix_world_impl(false);
+        self.pending_render_transform_update_stats.merge(stats);
+        self.pending_render_transform_update_stats.retained_bytes = stats.retained_bytes;
+        self.last_transform_update_stats = stats;
+    }
+
     /// Materializes transform mutations before a renderer extracts the Scene.
     ///
     /// Unlike the simulation update, this does not consume compatibility
@@ -1965,13 +1989,13 @@ impl Scene {
     // ========================================================================
 
     pub fn add_logic<L: SceneLogic>(&mut self, logic: L) {
-        self.logics.push(Box::new(logic));
+        self.add_legacy_behavior(Box::new(logic));
     }
 
     /// Adds a logic instance created by an application-owned behavior factory.
     /// Factories and persistence codecs remain outside the runtime scene crate.
     pub fn add_boxed_logic(&mut self, logic: Box<dyn SceneLogic>) {
-        self.logics.push(logic);
+        self.add_legacy_behavior(logic);
     }
 
     /// Visits the actual current logic instances in their execution order.
@@ -1979,14 +2003,14 @@ impl Scene {
     /// Application persistence adapters can upcast an instance to [`Any`] and
     /// read its typed state. No executable callback is serialized automatically.
     pub fn logic_instances(&self) -> impl ExactSizeIterator<Item = &dyn SceneLogic> {
-        self.logics.iter().map(std::convert::AsRef::as_ref)
+        self.behavior_instances().map(crate::BehaviorInstance::logic)
     }
 
     /// Whether this scene owns runtime logic callbacks. Persistence adapters
     /// use this to report unsupported executable state instead of dropping it.
     #[must_use]
     pub fn has_logic(&self) -> bool {
-        !self.logics.is_empty()
+        self.behavior_instances().len() != 0
     }
 
     /// Shortcut method: Add closure logic (for quick prototyping)
@@ -1999,12 +2023,14 @@ impl Scene {
 
     /// Updates scene state (called every frame)
     pub fn update(&mut self, input: &Input, dt: f32) {
-        // 1. Execute user scripts (Gameplay)
-        let mut logics = std::mem::take(&mut self.logics);
-        for logic in &mut logics {
-            logic.update(self, input, dt);
+        if self.behavior_tick_active() {
+            log::warn!("Ignoring recursive scene simulation update from a behavior callback");
+            return;
         }
-        self.logics.append(&mut logics);
+        self.update_matrix_world();
+        // 1. Execute native behaviors before animation in authored order.
+        let mut behaviors = self.begin_behavior_tick();
+        self.run_behavior_phase(&mut behaviors, crate::BehaviorPhase::BeforeAnimation, input, dt);
 
         // 2. Animation system update (modifies node Transform)
         {
@@ -2015,8 +2041,15 @@ impl Scene {
             self.animation_mixers = mixers;
         }
 
-        // 3. Refresh derived state consumed by rendering.
-        self.prepare_render();
+        // 3. Late behaviors observe animated poses and can apply final adjustments.
+        self.run_behavior_phase(&mut behaviors, crate::BehaviorPhase::AfterAnimation, input, dt);
+        self.finish_behavior_tick(behaviors, input);
+
+        // 4. Refresh derived state consumed by rendering.
+        self.refresh_behavior_world_matrices();
+        self.update_skeletons();
+        self.sync_morph_weights();
+        self.sync_shader_defines();
     }
 
     /// Refreshes derived scene state without executing logic or advancing animation.
@@ -2024,8 +2057,9 @@ impl Scene {
     /// Updates world transforms, skinning matrices, Morph buffers and cached
     /// shader definitions after authored scene changes. Editors and headless
     /// tools can call this before rendering without running gameplay callbacks
-    /// or evaluating animation mixers. [`Self::update`] already calls this after
-    /// its simulation step.
+    /// or evaluating animation mixers. [`Self::update`] performs the same refresh
+    /// after simulation, keeping behavior queries within one previous-transform
+    /// settlement boundary.
     pub fn prepare_render(&mut self) {
         self.update_matrix_world();
         self.update_skeletons();

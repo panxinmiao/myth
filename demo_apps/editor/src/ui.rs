@@ -93,6 +93,7 @@ pub struct UiState {
     pub pose_document: Option<std::sync::Arc<SceneDocument>>,
     material_assets: MaterialAssetsUiState,
     pub project: ProjectUiState,
+    pub runtime: crate::project_runtime::RuntimeUiState,
     asset_list: bool,
     animation: AnimationUiState,
     material: MaterialUiState,
@@ -103,6 +104,10 @@ pub struct UiState {
 }
 
 impl UiState {
+    pub fn set_behavior_catalog(&mut self, catalog: myth_scene_io::BehaviorCatalog) -> myth_scene_io::Result<()> {
+        self.logic.set_catalog(catalog)
+    }
+    pub fn reset_behavior_catalog(&mut self) { self.logic.reset_catalog(); }
     #[must_use]
     pub fn pending_panels(&self) -> Vec<&'static str> {
         let mut panels = Vec::new();
@@ -174,6 +179,7 @@ pub struct UiInput<'a> {
 
 #[derive(Debug)]
 pub enum UiAction {
+    Runtime(crate::project_runtime::RuntimeCommand),
     NewShowcase(crate::showcase_scenes::ShowcasePreset),
     ImportLut,
     ImportEnvironment(crate::render_settings::EnvironmentImportTarget),
@@ -655,6 +661,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             let blocked = crate::viewport_controls::draw(ui, rect, state, &input, &mut actions);
             (response, blocked)
         });
+    actions.extend(crate::project_runtime::draw_settings(root_ui.ctx(), &mut state.runtime, state.project.catalog.project.is_some()).into_iter().map(UiAction::Runtime));
     let (response, overlay_blocked) = central.inner;
     let viewport_blocked = popup_was_open || overlay_blocked;
     if let Some((animation, material, logic, keyframes, workbench)) = pending_panels {
@@ -855,9 +862,23 @@ fn add_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
 }
 
 fn scene_transport(ui: &mut Ui, state: &UiState, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
-    if ui.add_enabled(!input.busy, egui::Button::new(if input.playing { "Stop" } else { "Play scene" }))
-        .on_hover_text("Run the scene using its startup animation configuration.").clicked() {
+    use crate::project_runtime::RuntimeCommand;
+    let external = state.runtime.running || state.runtime.building;
+    if (state.runtime.configured || external)
+        && ui.add_enabled(!input.busy || external, egui::Button::new(if external { "Stop project" } else { "Play project" }))
+            .on_hover_text("Build the project Rust host and run the current scene snapshot in a separate window.").clicked() {
+            actions.push(UiAction::Runtime(if external { RuntimeCommand::Stop } else { RuntimeCommand::Play }));
+    }
+    if ui.add_enabled(!input.busy, egui::Button::new(if input.playing { "Stop viewport" } else { "Viewport preview" }))
+        .on_hover_text("Quick preview of animation and editor-registered behaviors. Project Rust behaviors require Play project.").clicked() {
         actions.push(UiAction::PlayStop);
+    }
+    if ui.small_button("Run settings").clicked() { actions.push(UiAction::Runtime(RuntimeCommand::Configure)); }
+    if state.runtime.running {
+        if ui.button(if state.runtime.paused { "Resume project" } else { "Pause project" }).clicked() {
+            actions.push(UiAction::Runtime(if state.runtime.paused { RuntimeCommand::Resume } else { RuntimeCommand::Pause }));
+        }
+        if ui.add_enabled(state.runtime.paused, egui::Button::new("Step project")).clicked() { actions.push(UiAction::Runtime(RuntimeCommand::Step)); }
     }
     if let Some(preview) = input.preview {
         if ui.add_enabled(!input.busy, egui::Button::new(if preview.paused { "Resume" } else { "Pause" })).clicked() {
@@ -867,7 +888,7 @@ fn scene_transport(ui: &mut Ui, state: &UiState, input: &UiInput<'_>, actions: &
             actions.push(UiAction::Preview(PreviewCommand::Step));
         }
     }
-    ui.colored_label(ACCENT, if state.material_preview.is_some() { "Material preview" }
+    ui.colored_label(ACCENT, if external { &state.runtime.status } else if state.material_preview.is_some() { "Material preview" }
         else if input.playing { if input.preview.is_some_and(|preview| preview.paused) { "Paused" } else { "Playing" } }
         else if state.pose.is_some() { "Animation pose" } else { "Editing" });
     if state.material_preview.is_some() && ui.add_enabled(!input.busy, egui::Button::new("Back to scene")).clicked() {
@@ -1837,6 +1858,10 @@ mod tests {
             .players
             .insert("player_b".into(), AnimationPlayerDocument::default());
         candidate.behaviors.push(BehaviorDocument {
+            id: "ui-test-day-night".into(),
+            owner: myth_scene_io::BehaviorOwner::Scene,
+            enabled: true,
+            phase: myth_scene_io::BehaviorPhase::BeforeAnimation,
             type_id: "myth.day-night-cycle".into(),
             version: 1,
             params: behavior_json_value(&DayNightCycleParams::default()).unwrap(),
@@ -1858,7 +1883,7 @@ mod tests {
         frame(&context, &mut state, &candidate, false);
         let selected_candidate = panel_state(&state);
         assert_eq!(selected_candidate.0.0.as_deref(), Some("player_b"));
-        assert_eq!(selected_candidate.2.0, Some(0));
+        assert_eq!(selected_candidate.2.0.as_deref(), Some("ui-test-day-night"));
         assert!(selected_candidate.2.1.is_some());
         assert!(selected_candidate.2.2.is_some());
 

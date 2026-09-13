@@ -112,6 +112,11 @@ struct PoseEditing {
     session: PoseSession,
 }
 
+enum DeferredPreview {
+    Scene(Option<PreviewCommand>),
+    Pose(Box<PoseSession>),
+}
+
 struct ProjectScan {
     index: ProjectIndex,
     dependencies: Vec<SceneDependency>,
@@ -141,6 +146,9 @@ enum UnsavedChoice {
     reason = "Refresh flags, editing and exit are independent states"
 )]
 pub struct EditorApp {
+    project_runtime: crate::project_runtime::ProjectRuntime,
+    runtime_project: Option<(PathBuf, Option<myth_project::ProjectRustSettings>)>,
+    deferred_viewport: Option<(DeferredPreview, u64)>,
     project: Option<ProjectSession>,
     active_project_scene: Option<SceneId>,
     session: EditorSession,
@@ -198,6 +206,9 @@ impl AppHandler for EditorApp {
         ))
         .expect("instantiate built-in editor scene");
         let mut app = Self {
+            project_runtime: crate::project_runtime::ProjectRuntime::default(),
+            runtime_project: None,
+            deferred_viewport: None,
             project: None,
             active_project_scene: None,
             session,
@@ -277,6 +288,7 @@ impl AppHandler for EditorApp {
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         self.poll_task();
+        self.poll_project_runtime();
         self.background_work();
         self.ui_state.observe_error(self.error.as_deref());
         if self.task.is_none() {
@@ -286,6 +298,9 @@ impl AppHandler for EditorApp {
             preview.assets.process_loading_events();
             self.preview_controller
                 .advance(preview, &engine.input, frame.dt);
+            for diagnostic in preview.scene.drain_behavior_diagnostics() {
+                self.ui_state.record_event(format!("Behavior {}: {}", diagnostic.id, diagnostic.message));
+            }
         }
         if let Some(pose) = &mut self.pose {
             pose.loaded.assets.process_loading_events();
@@ -383,6 +398,12 @@ impl AppHandler for EditorApp {
             self.resolve_unsaved(choice);
         }
         let ctx = self.ui_pass.context().clone();
+        let mut authoring_actions = Vec::new();
+        for action in output.actions {
+            if let UiAction::Runtime(command) = action {
+                self.runtime_action(command);
+            } else { authoring_actions.push(action); }
+        }
         if self.modal.is_none()
             && self.review.is_none()
             && self.task.is_none()
@@ -391,7 +412,7 @@ impl AppHandler for EditorApp {
             if self.inspector_edit && !output.inspector_editing {
                 self.finish_inspector();
             }
-            for action in output.actions {
+            for action in authoring_actions {
                 self.action(action, output.inspector_editing);
             }
             let viewport_shortcuts = output.viewport_hovered
@@ -594,7 +615,110 @@ impl AppHandler for EditorApp {
     }
 }
 
+impl Drop for EditorApp {
+    fn drop(&mut self) {
+        self.stop_viewport_preview();
+    }
+}
+
 impl EditorApp {
+    fn poll_project_runtime(&mut self) {
+        let identity = self.project.as_ref().map(|project| (project.path().to_path_buf(), project.document().rust.clone()));
+        if identity != self.runtime_project {
+            self.project_runtime = crate::project_runtime::ProjectRuntime::default();
+            self.deferred_viewport = None;
+            self.ui_state.runtime.running = false;
+            self.ui_state.runtime.building = false;
+            self.ui_state.runtime.paused = false;
+            self.ui_state.runtime.set_configuration(identity.as_ref().and_then(|(_, settings)| settings.as_ref()));
+            self.ui_state.reset_behavior_catalog();
+            self.runtime_project = identity;
+        }
+        if let Some(catalog) = self.project_runtime.poll(&mut self.ui_state.runtime)
+            && let Err(error) = self.ui_state.set_behavior_catalog(catalog) {
+            self.error = Some(error.to_string());
+        }
+        if !self.project_runtime.active() && self.task.is_none()
+            && let Some((command, revision)) = self.deferred_viewport.take() {
+                if revision == self.session.revision() && self.modal.is_none() && self.review.is_none() && self.ui_state.pending_panels().is_empty() {
+                    match command {
+                        DeferredPreview::Scene(command) => self.start_preview(command),
+                        DeferredPreview::Pose(session) => self.start_pose(*session),
+                    }
+                } else {
+                    self.ui_state.record_event("Queued viewport preview cancelled because the authoring scene or pending edits changed.");
+                }
+        }
+    }
+
+    fn runtime_action(&mut self, command: crate::project_runtime::RuntimeCommand) {
+        use crate::project_runtime::RuntimeCommand;
+        use myth_preview::HostCommand;
+        match command {
+            RuntimeCommand::Configure => { self.ui_state.runtime.settings_open = true; return; }
+            RuntimeCommand::Stop => { self.deferred_viewport = None; self.project_runtime.stop(&mut self.ui_state.runtime); return; }
+            RuntimeCommand::Pause | RuntimeCommand::Resume | RuntimeCommand::Step => {
+                let command = match command { RuntimeCommand::Pause => HostCommand::Pause, RuntimeCommand::Resume => HostCommand::Resume, _ => HostCommand::Step };
+                if let Err(error) = self.project_runtime.control(command) { self.error = Some(error); }
+                return;
+            }
+            _ => (),
+        }
+        if self.task.is_some() || self.review.is_some() || self.modal.is_some() || self.viewport.is_dragging() || self.block_unapplied() { return; }
+        self.finish_inspector();
+        let Some(project) = self.project.as_ref() else {
+            self.error = Some("Create or open a project before configuring a Rust host.".into());
+            return;
+        };
+        match command {
+            RuntimeCommand::Initialize | RuntimeCommand::ApplyConfiguration => {
+                if self.project_runtime.active() { self.error = Some("Stop the project build / preview before changing its configuration.".into()); return; }
+                let result = if matches!(command, RuntimeCommand::Initialize) {
+                    crate::project_runtime::initialize(project, std::path::Path::new(&self.ui_state.runtime.sdk_root))
+                } else { self.ui_state.runtime.configuration() };
+                match result {
+                    Ok(settings) => {
+                        self.edit_project(|document| document.rust = Some(settings));
+                        self.poll_project_runtime();
+                        self.ui_state.runtime.status = "Rust host configured. Build to discover project behaviors.".into();
+                        self.ui_state.record_event("Rust project configured; save the project manifest to retain this configuration.");
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            RuntimeCommand::Build | RuntimeCommand::Play => {
+                let project = project.clone();
+                if self.project_runtime.active() { self.error = Some("Stop the current project build / preview before starting another.".into()); return; }
+                let snapshot = if matches!(command, RuntimeCommand::Play) {
+                    self.stop_viewport_preview();
+                    self.end_pose();
+                    self.close_material_preview();
+                    let (scale, rotation, translation) = self.viewport.editor_world_transform().to_scale_rotation_translation();
+                    let fallback = myth_scene_io::TransformDocument { translation: translation.to_array(), rotation: rotation.to_array(), scale: scale.to_array() };
+                    let request = myth_preview::PreviewRequest {
+                        protocol_version: myth_preview::PROTOCOL_VERSION,
+                        scene: project.root().join("pending.mythscene"),
+                        asset_base: self.session.asset_base.clone(),
+                        title: format!("Myth Project — {}", project.document().name),
+                        renderer: myth_project::ProjectRendererSettings { anisotropy_clamp: self.ui_state.renderer.anisotropy_clamp },
+                        fallback_camera: Some((self.ui_state.editor_camera.effective(None), fallback)),
+                    };
+                    Some((self.session.document.clone(), request))
+                } else { None };
+                if let Err(error) = self.project_runtime.build(&project, snapshot, &mut self.ui_state.runtime) { self.error = Some(error); }
+            }
+            _ => (),
+        }
+    }
+
+    fn stop_viewport_preview(&mut self) {
+        if let Some(mut preview) = self.preview.take() {
+            preview.scene.shutdown_behaviors(&Input::default());
+            self.ui_state.camera_view = CameraView::Editor;
+        }
+        self.pending_preview.clear();
+    }
+
     fn catalog_action(&mut self, command: CatalogCommand) {
         if self.preview.is_some() || self.task.is_some() || self.block_unapplied() {
             return;
@@ -711,7 +835,7 @@ impl EditorApp {
         self.invalidate_project_dependencies();
         self.loaded = loaded;
         self.material_preview_dirty = self.ui_state.material_preview.is_some();
-        self.preview = None;
+        self.stop_viewport_preview();
         self.pending_preview.clear();
         self.inspector_edit = false;
         self.last_recovery_fingerprint = None;
@@ -1277,6 +1401,15 @@ impl EditorApp {
 
     fn action(&mut self, action: UiAction, editing: bool) {
         let editing = editing && !matches!(action, UiAction::ApplyDocument { .. });
+        if let UiAction::Runtime(command) = action {
+            self.runtime_action(command);
+            return;
+        }
+        if matches!(action, UiAction::PlayStop) && self.preview.is_some() {
+            self.stop_viewport_preview();
+            self.ui_state.record_event("Viewport preview stopped; authoring state restored.");
+            return;
+        }
         if matches!(action, UiAction::ClearError) {
             self.error = None;
             return;
@@ -1348,6 +1481,7 @@ impl EditorApp {
             return;
         }
         match action {
+            UiAction::Runtime(_) => unreachable!("handled runtime command"),
             UiAction::Workbench(_) | UiAction::EditPose { .. } => {
                 unreachable!("handled pose command")
             }
@@ -1401,10 +1535,10 @@ impl EditorApp {
             UiAction::FrameSelected => self.frame_selected(),
             UiAction::PlayStop => {
                 self.pending_preview.clear();
-                if self.preview.take().is_none() {
+                if self.preview.is_none() {
                     self.start_preview(None);
                 } else {
-                    self.ui_state.camera_view = CameraView::Editor;
+                    self.stop_viewport_preview();
                     self.ui_state
                         .record_event("Preview stopped; authoring state restored.");
                 }
@@ -1491,6 +1625,11 @@ impl EditorApp {
     }
 
     fn start_pose(&mut self, mut session: PoseSession) {
+        if self.project_runtime.active() {
+            self.project_runtime.stop(&mut self.ui_state.runtime);
+            self.deferred_viewport = Some((DeferredPreview::Pose(Box::new(session)), self.session.revision()));
+            return;
+        }
         self.close_material_preview();
         let document = self.session.document.clone();
         let base = self.session.asset_base.clone();
@@ -1671,6 +1810,11 @@ impl EditorApp {
     }
 
     fn start_preview(&mut self, initial_command: Option<PreviewCommand>) {
+        if self.project_runtime.active() {
+            self.project_runtime.stop(&mut self.ui_state.runtime);
+            self.deferred_viewport = Some((DeferredPreview::Scene(initial_command), self.session.revision()));
+            return;
+        }
         self.end_pose();
         self.close_material_preview();
         let document = self.session.document.clone();
@@ -1958,6 +2102,10 @@ impl EditorApp {
                 self.install_scene(*session, *loaded, saved);
             }
             Ok(Ok(TaskResult::Preview { loaded, controller })) => {
+                if !loaded.behavior_diagnostics.is_empty() {
+                    let missing = loaded.behavior_diagnostics.iter().map(|diagnostic| diagnostic.type_id.as_str()).collect::<Vec<_>>().join(", ");
+                    self.error = Some(format!("Viewport preview skips unavailable project behaviors: {missing}. Use Play project for complete behavior execution."));
+                }
                 self.ui_state.camera_view = CameraView::ActiveScene;
                 self.preview_controller = controller;
                 self.pending_preview.clear();

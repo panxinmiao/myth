@@ -574,6 +574,10 @@ mod tests {
         document.nodes.clear();
         document.roots.clear();
         document.behaviors.push(BehaviorDocument {
+        id: "material_assets-behavior-1".into(),
+        owner: myth_scene_io::BehaviorOwner::default(),
+        enabled: true,
+        phase: myth_scene_io::BehaviorPhase::default(),
             type_id: "test.material-consumer".into(),
             version: 1,
             params: serde_json::json!({}),

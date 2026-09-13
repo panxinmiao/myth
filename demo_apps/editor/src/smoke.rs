@@ -85,6 +85,10 @@ pub fn run() -> myth::Result<()> {
         .id
         .clone();
     document.behaviors.push(BehaviorDocument {
+        id: "smoke-behavior-1".into(),
+        owner: myth_scene_io::BehaviorOwner::default(),
+        enabled: true,
+        phase: myth_scene_io::BehaviorPhase::default(),
         type_id: "myth.day-night-cycle".into(),
         version: 1,
         params: behavior_json_value(&DayNightCycleParams::default()).expect("day-night parameters"),

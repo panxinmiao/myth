@@ -7,6 +7,7 @@
 //! environment/post-processing settings, and GPU synchronisation buffers.
 
 pub mod background;
+pub mod behavior;
 pub mod camera;
 pub mod day_night;
 pub mod environment;
@@ -65,6 +66,10 @@ pub trait GeometryQuery {
 
 // Re-exports from this crate
 pub use background::{BackgroundMapping, BackgroundMode, BackgroundSettings, ProceduralSkyParams};
+pub use behavior::{
+    BehaviorContext, BehaviorDiagnostic, BehaviorError, BehaviorId, BehaviorInstance,
+    BehaviorMetadata, BehaviorOwner, BehaviorPhase, BehaviorResult, BehaviorStage,
+};
 pub use camera::{Camera, Frustum, ProjectionType, RenderCamera};
 #[cfg(feature = "debug_view")]
 pub use camera::{DebugViewMode, DebugViewSettings};

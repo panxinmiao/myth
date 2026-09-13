@@ -68,6 +68,34 @@ fn scene() -> SceneDocument {
     document
 }
 
+#[test]
+fn version_five_native_scene_upgrades_behavior_identity_without_rewriting_samples() {
+    let directory = Directory::new();
+    let path = directory.0.join("legacy.mythscene");
+    let mut document = scene();
+    document.behaviors.push(BehaviorDocument::new(
+        "project.unavailable",
+        1,
+        serde_json::json!({"keep": true}),
+    ));
+    document.save_to_file(&path).unwrap();
+    let stored = SceneFileDocument::read_from_file(&path).unwrap();
+    let sources = stored.animation_sources();
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["version"] = 5.into();
+    for key in ["id", "owner", "enabled", "phase"] {
+        value["behaviors"][0].as_object_mut().unwrap().remove(key);
+    }
+    let upgraded = SceneFileDocument::from_json(&value.to_string()).unwrap();
+    assert_eq!(upgraded.animation_sources(), sources);
+    let hydrated = upgraded.hydrate(&directory.0).unwrap();
+    assert_eq!(hydrated.version, SCENE_VERSION);
+    assert_eq!(hydrated.animation, document.animation);
+    assert_eq!(hydrated.behaviors[0].id, "legacy/behavior/0");
+    assert_eq!(hydrated.behaviors[0].params, document.behaviors[0].params);
+}
+
 fn add_sample_variants(document: &mut SceneDocument) {
     let mut tracks = Vec::new();
     for interpolation in [

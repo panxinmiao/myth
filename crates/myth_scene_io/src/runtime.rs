@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use myth_assets::AssetServer;
@@ -23,6 +23,11 @@ pub struct SceneBindings {
     pub asset_documents: BTreeMap<AssetId, AssetDocument>,
     /// Authoring defaults and action startup policy, separate from frame state.
     pub animation: crate::AnimationDocument,
+    /// Original behavior data, including implementations unavailable to this host.
+    pub behaviors: Vec<crate::BehaviorDocument>,
+    /// Instances deliberately kept as data during this load. Registering a codec
+    /// later does not silently discard them; reload explicitly to activate it.
+    pub preserved_behavior_ids: BTreeSet<String>,
     pub editor_metadata: BTreeMap<String, serde_json::Value>,
     pub registries: crate::SceneRegistries,
 }
@@ -32,6 +37,7 @@ pub struct LoadedScene {
     pub scene: Scene,
     pub assets: AssetServer,
     pub bindings: SceneBindings,
+    pub behavior_diagnostics: Vec<crate::BehaviorDiagnostic>,
     pub(crate) asset_base: PathBuf,
 }
 
@@ -41,8 +47,25 @@ impl LoadedScene {
         asset_base: &Path,
         registries: &crate::SceneRegistries,
     ) -> Result<Self> {
+        Self::instantiate_with_policy(
+            document,
+            asset_base,
+            registries,
+            crate::BehaviorLoadPolicy::Strict,
+        )
+        .await
+    }
+
+    pub(crate) async fn instantiate_with_policy(
+        document: &SceneDocument,
+        asset_base: &Path,
+        registries: &crate::SceneRegistries,
+        policy: crate::BehaviorLoadPolicy,
+    ) -> Result<Self> {
         document.validate()?;
-        registries.behaviors.validate(&document.behaviors)?;
+        registries
+            .behaviors
+            .validate_with_policy(&document.behaviors, policy)?;
         #[cfg(not(target_arch = "wasm32"))]
         let asset_base = crate::file::absolute_directory(asset_base)?;
         #[cfg(target_arch = "wasm32")]
@@ -136,25 +159,33 @@ impl LoadedScene {
                 })
                 .collect::<Result<_>>()?,
         );
-        registries.behaviors.restore(
+        let behavior_diagnostics = registries.behaviors.restore_with_policy(
             &document.behaviors,
             &mut scene,
             &nodes,
             &resolved,
             &assets,
+            policy,
         )?;
         scene.update_matrix_world();
         let scene_id = Some(scene.id());
+        let preserved_behavior_ids = behavior_diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.id.clone())
+            .collect();
         Ok(Self {
             scene,
             assets,
             asset_base,
+            behavior_diagnostics,
             bindings: SceneBindings {
                 scene_id,
                 nodes,
                 assets: resolved,
                 asset_documents: document.assets.clone(),
                 animation: document.animation.clone(),
+                behaviors: document.behaviors.clone(),
+                preserved_behavior_ids,
                 editor_metadata: document.editor_metadata.clone(),
                 registries: registries.clone(),
             },
@@ -273,6 +304,37 @@ pub fn capture_scene(
             .registries
             .behaviors
             .capture(scene, &identities, &bindings.assets, assets)?;
+    // Unavailable factories have no runtime instance. Retain their original data
+    // by stable ID, preserving their slots while respecting live instance order.
+    let captured_ids: HashSet<_> = document
+        .behaviors
+        .iter()
+        .map(|behavior| behavior.id.clone())
+        .collect();
+    for (index, original) in bindings.behaviors.iter().enumerate() {
+        if !captured_ids.contains(&original.id)
+            && (bindings.preserved_behavior_ids.contains(&original.id)
+                || !bindings
+                    .registries
+                    .behaviors
+                    .is_registered(&original.type_id, original.version))
+        {
+            // A missing implementation still belongs to its owner. Deleting
+            // that node removes the component just as Scene::remove_node does
+            // for instantiated behaviors. Only a previously bound, now removed
+            // owner authorizes removal; other dangling references must fail
+            // document validation instead of silently discarding their users.
+            if let crate::BehaviorOwner::Node(owner) = &original.owner
+                && bindings.nodes.contains_key(owner)
+                && !identities.contains_key(owner)
+            {
+                continue;
+            }
+            document
+                .behaviors
+                .insert(index.min(document.behaviors.len()), original.clone());
+        }
+    }
     document.world_markers = scene
         .world_marker_batches()
         .iter()
@@ -340,6 +402,10 @@ pub fn capture_scene(
     // Newly registered players need an authoring baseline too. Subsequent
     // playback (for example Once auto-pausing) must not rewrite startup policy.
     bindings.animation.clone_from(&document.animation);
+    bindings.behaviors.clone_from(&document.behaviors);
+    bindings.preserved_behavior_ids.retain(|id| {
+        !captured_ids.contains(id) && document.behaviors.iter().any(|behavior| behavior.id == *id)
+    });
     bindings.scene_id = Some(scene.id());
     Ok(document)
 }

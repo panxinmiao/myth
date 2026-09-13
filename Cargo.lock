@@ -2222,6 +2222,7 @@ dependencies = [
  "log",
  "myth-engine",
  "myth_egui",
+ "myth_preview",
  "myth_project",
  "myth_scene_io",
  "pollster",
@@ -2285,6 +2286,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "myth_preview"
+version = "0.3.0"
+dependencies = [
+ "log",
+ "myth-engine",
+ "myth_project",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

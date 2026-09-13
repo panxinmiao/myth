@@ -1,17 +1,14 @@
 //! Isolated document transactions. A failed load never replaces the open scene.
 use std::path::{Path, PathBuf};
 
-use myth::scene_io::{DayNightCycleCodec, LoadedScene, Result, SceneDocument, SceneRegistries};
+use myth::scene_io::{LoadedScene, Result, SceneDocument, SceneRegistries, register_standard_behaviors};
 
 use crate::session::EditorSession;
 
 #[must_use]
 pub fn registries() -> SceneRegistries {
     let mut registry = SceneRegistries::default();
-    registry
-        .behaviors
-        .register("myth.day-night-cycle", 1, DayNightCycleCodec)
-        .expect("unique built-in editor codec");
+    register_standard_behaviors(&mut registry.behaviors).expect("unique built-in editor codecs");
     registry
 }
 
@@ -38,7 +35,7 @@ pub async fn instantiate_document(document: &SceneDocument, base: &Path) -> Resu
 pub async fn instantiate_preview(document: &SceneDocument, base: &Path) -> Result<LoadedScene> {
     crate::reimport::validate_source_layout(document)?;
     let mut loaded = document
-        .instantiate_with_registries(base, &registries())
+        .instantiate_for_editing(base, &registries())
         .await?;
     loaded.scene.prepare_render();
     Ok(loaded)

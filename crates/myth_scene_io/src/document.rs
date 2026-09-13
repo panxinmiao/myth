@@ -11,7 +11,40 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 5;
+pub const SCENE_VERSION: u32 = 6;
+
+/// Legacy entries have no instance identity. Their position is the only stable
+/// discriminator (identical type/config instances were legal). Upgrade once to
+/// deterministic scene-local IDs; every subsequent save writes those IDs.
+pub(crate) fn upgrade_legacy_behaviors(value: &mut serde_json::Value) -> Result<()> {
+    if let Some(behaviors) = value
+        .get_mut("behaviors")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (index, behavior) in behaviors.iter_mut().enumerate() {
+            let Some(fields) = behavior.as_object_mut() else {
+                continue;
+            };
+            if ["id", "owner", "enabled", "phase"]
+                .iter()
+                .any(|key| fields.contains_key(*key))
+            {
+                return Err(SceneIoError::Invalid(
+                    "behavior identities, owners and execution settings require scene version 6"
+                        .into(),
+                ));
+            }
+            fields.insert(
+                "id".into(),
+                serde_json::json!(format!("legacy/behavior/{index}")),
+            );
+            fields.insert("owner".into(), serde_json::json!("scene"));
+            fields.insert("enabled".into(), serde_json::json!(true));
+            fields.insert("phase".into(), serde_json::json!("before_animation"));
+        }
+    }
+    Ok(())
+}
 
 /// Local authored TRS. Quaternions use XYZW order, angles elsewhere use radians
 /// unless a field explicitly names degrees. Matrices and dirty state are rebuilt.
@@ -279,8 +312,11 @@ impl SceneDocument {
             }
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
-        if matches!(original_version, Some(2..=4)) {
+        if matches!(original_version, Some(2..=5)) {
             value["version"] = serde_json::json!(SCENE_VERSION);
+        }
+        if matches!(original_version, Some(1..=5)) {
+            upgrade_legacy_behaviors(&mut value)?;
         }
         let document: Self = serde_json::from_value(value)?;
         document.validate()?;
@@ -388,7 +424,14 @@ impl SceneDocument {
         }
         self.validate_settings_texture_dimensions()?;
         self.animation.validate(&self.nodes)?;
+        let mut behavior_ids = BTreeSet::new();
         for behavior in &self.behaviors {
+            if !behavior_ids.insert(&behavior.id) {
+                return Err(SceneIoError::Invalid(format!(
+                    "duplicate behavior instance ID '{}'",
+                    behavior.id
+                )));
+            }
             behavior.validate_references(&self.nodes, &self.assets)?;
         }
         for batch in &self.world_markers {
@@ -486,6 +529,22 @@ impl SceneDocument {
         registries: &crate::SceneRegistries,
     ) -> Result<LoadedScene> {
         LoadedScene::instantiate(self, asset_base.as_ref(), registries).await
+    }
+
+    /// Load an editable scene while retaining unavailable behavior implementations
+    /// as data. Strict runtime loading remains instantiate_with_registries.
+    pub async fn instantiate_for_editing(
+        &self,
+        asset_base: impl AsRef<Path>,
+        registries: &crate::SceneRegistries,
+    ) -> Result<LoadedScene> {
+        LoadedScene::instantiate_with_policy(
+            self,
+            asset_base.as_ref(),
+            registries,
+            crate::BehaviorLoadPolicy::PreserveUnknown,
+        )
+        .await
     }
 }
 

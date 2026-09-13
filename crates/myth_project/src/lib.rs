@@ -10,8 +10,8 @@ mod file;
 mod session;
 
 pub use document::{
-    PROJECT_SCHEMA_VERSION, ProjectDocument, ProjectId, ProjectRendererSettings, ProjectScene,
-    SceneId,
+    PROJECT_SCHEMA_VERSION, ProjectDocument, ProjectId, ProjectRendererSettings,
+    ProjectRustSettings, ProjectScene, SceneId,
 };
 pub use session::ProjectSession;
 

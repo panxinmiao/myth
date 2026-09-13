@@ -1,0 +1,992 @@
+//! Native scene behavior instances and their simulation lifecycle.
+//!
+//! Runtime identities do not depend on an IO format. Structural requests made
+//! by callbacks are committed in request order at the end of a simulation tick;
+//! newly added instances first run on the next tick. Rendering never starts them.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use glam::Affine3A;
+use myth_core::{NodeHandle, Transform};
+use myth_resources::Input;
+
+use crate::{Scene, SceneLogic};
+
+pub type BehaviorId = String;
+pub type BehaviorResult<T = ()> = Result<T, BehaviorError>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BehaviorOwner {
+    #[default]
+    Scene,
+    Node(NodeHandle),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BehaviorPhase {
+    #[default]
+    BeforeAnimation,
+    AfterAnimation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorMetadata {
+    pub id: BehaviorId,
+    /// Stable application codec identity. Legacy callbacks may leave this unset.
+    pub type_id: Option<String>,
+    pub owner: BehaviorOwner,
+    pub enabled: bool,
+    pub phase: BehaviorPhase,
+}
+
+impl BehaviorMetadata {
+    #[must_use]
+    pub fn new(id: impl Into<BehaviorId>) -> Self {
+        Self {
+            id: id.into(),
+            type_id: None,
+            owner: BehaviorOwner::Scene,
+            enabled: true,
+            phase: BehaviorPhase::BeforeAnimation,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorError(pub String);
+
+impl fmt::Display for BehaviorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+impl std::error::Error for BehaviorError {}
+impl From<String> for BehaviorError {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+impl From<&str> for BehaviorError {
+    fn from(value: &str) -> Self {
+        Self(value.into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorStage {
+    Start,
+    Update,
+    Stop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorDiagnostic {
+    pub id: BehaviorId,
+    pub type_id: Option<String>,
+    pub stage: BehaviorStage,
+    pub message: String,
+}
+
+/// One identity and activation lifecycle, independent of its concrete Rust type.
+pub struct BehaviorInstance {
+    metadata: BehaviorMetadata,
+    logic: Box<dyn SceneLogic>,
+    started: bool,
+}
+
+impl BehaviorInstance {
+    #[must_use]
+    pub fn metadata(&self) -> &BehaviorMetadata {
+        &self.metadata
+    }
+    #[must_use]
+    pub fn logic(&self) -> &dyn SceneLogic {
+        self.logic.as_ref()
+    }
+    #[must_use]
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+}
+
+/// Callback services. Prefer tracked transform edits and `world_transform` when
+/// reading after an edit; the latter refreshes derived matrices before reading.
+pub struct BehaviorContext<'a> {
+    scene: &'a mut Scene,
+    input: &'a Input,
+    metadata: &'a BehaviorMetadata,
+    dt: f32,
+}
+
+impl BehaviorContext<'_> {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.metadata.id
+    }
+    #[must_use]
+    pub fn owner(&self) -> BehaviorOwner {
+        self.metadata.owner
+    }
+    #[must_use]
+    pub fn metadata(&self) -> &BehaviorMetadata {
+        self.metadata
+    }
+    #[must_use]
+    pub fn input(&self) -> &Input {
+        self.input
+    }
+    #[must_use]
+    pub fn dt(&self) -> f32 {
+        self.dt
+    }
+    #[must_use]
+    pub fn scene(&self) -> &Scene {
+        self.scene
+    }
+    pub fn scene_mut(&mut self) -> &mut Scene {
+        self.scene
+    }
+
+    pub fn edit_transform<R>(
+        &mut self,
+        node: NodeHandle,
+        edit: impl FnOnce(&mut Transform) -> R,
+    ) -> Option<R> {
+        self.scene.edit_node_transform(node, edit)
+    }
+
+    pub fn world_transform(&mut self, node: NodeHandle) -> Option<Affine3A> {
+        self.scene.refresh_behavior_world_matrices();
+        self.scene.world_transform(node)
+    }
+
+    pub(crate) fn update_legacy(&mut self, logic: &mut (impl SceneLogic + ?Sized)) {
+        logic.update(self.scene, self.input, self.dt);
+    }
+}
+
+enum BehaviorCommand {
+    Add(BehaviorInstance),
+    Remove(BehaviorId),
+    Enable(BehaviorId, bool),
+    Shutdown,
+}
+
+#[derive(Default)]
+pub(crate) struct BehaviorStorage {
+    instances: Vec<BehaviorInstance>,
+    active: Option<Vec<BehaviorMetadata>>,
+    pending: VecDeque<BehaviorCommand>,
+    diagnostics: Vec<BehaviorDiagnostic>,
+}
+
+impl BehaviorStorage {
+    fn contains(&self, id: &str) -> bool {
+        self.instances.iter().any(|instance| instance.metadata.id == id)
+            || self.active.as_ref().is_some_and(|active| active.iter().any(|metadata| metadata.id == id))
+            || self.pending.iter().any(|command| matches!(command, BehaviorCommand::Add(instance) if instance.metadata.id == id))
+    }
+    fn suppresses(&self, id: &str) -> bool {
+        self.pending.iter().any(|command| match command {
+            BehaviorCommand::Remove(target) | BehaviorCommand::Enable(target, false) => {
+                target == id
+            }
+            BehaviorCommand::Shutdown => true,
+            _ => false,
+        })
+    }
+}
+
+impl Scene {
+    /// Register an already constructed native instance. Construction and adding
+    /// it do not execute lifecycle callbacks. Duplicate identities are rejected.
+    pub fn add_behavior<L: SceneLogic>(
+        &mut self,
+        metadata: BehaviorMetadata,
+        logic: L,
+    ) -> BehaviorResult<BehaviorId> {
+        self.add_boxed_behavior(metadata, Box::new(logic))
+    }
+
+    pub fn add_boxed_behavior(
+        &mut self,
+        metadata: BehaviorMetadata,
+        logic: Box<dyn SceneLogic>,
+    ) -> BehaviorResult<BehaviorId> {
+        validate_identity(&metadata.id)?;
+        if let Some(type_id) = &metadata.type_id {
+            validate_identity(type_id)?;
+        }
+        if self.behaviors.contains(&metadata.id) {
+            return Err(BehaviorError(format!(
+                "duplicate behavior identity '{}'",
+                metadata.id
+            )));
+        }
+        if !self.behavior_owner_exists(metadata.owner) {
+            return Err(BehaviorError(
+                "behavior owner is not a live scene node".into(),
+            ));
+        }
+        let id = metadata.id.clone();
+        let instance = BehaviorInstance {
+            metadata,
+            logic,
+            started: false,
+        };
+        if self.behaviors.active.is_some() {
+            self.behaviors
+                .pending
+                .push_back(BehaviorCommand::Add(instance));
+        } else {
+            self.behaviors.instances.push(instance);
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn add_legacy_behavior(&mut self, logic: Box<dyn SceneLogic>) {
+        let mut id = uuid::Uuid::new_v4().to_string();
+        while self.behaviors.contains(&id) {
+            id = uuid::Uuid::new_v4().to_string();
+        }
+        self.add_boxed_behavior(BehaviorMetadata::new(id), logic)
+            .expect("fresh legacy behavior identity and scene owner");
+    }
+
+    /// Idle-time inspection for typed persistence codecs and editor diagnostics.
+    /// The active callback batch is temporarily borrowed by the scheduler.
+    pub fn behavior_instances(&self) -> impl ExactSizeIterator<Item = &BehaviorInstance> {
+        self.behaviors.instances.iter()
+    }
+
+    pub fn remove_behavior(&mut self, id: &str) -> bool {
+        if !self.behaviors.contains(id) {
+            return false;
+        }
+        self.behaviors
+            .pending
+            .push_back(BehaviorCommand::Remove(id.into()));
+        self.flush_behavior_commands();
+        true
+    }
+
+    /// Disabling stops an active instance. Enabling starts it on its next
+    /// simulation update, never during an Inspector or rendering operation.
+    pub fn set_behavior_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        if !self.behaviors.contains(id) {
+            return false;
+        }
+        self.behaviors
+            .pending
+            .push_back(BehaviorCommand::Enable(id.into(), enabled));
+        self.flush_behavior_commands();
+        true
+    }
+
+    /// Explicitly end the current activation of all instances. Authored enabled
+    /// flags remain intact, so another simulation update begins a fresh session.
+    /// Drop itself never executes arbitrary application code.
+    pub fn shutdown_behaviors(&mut self, input: &Input) {
+        self.behaviors.pending.push_back(BehaviorCommand::Shutdown);
+        if self.behaviors.active.is_none() {
+            let instances = self.begin_behavior_tick();
+            self.finish_behavior_tick(instances, input);
+        }
+    }
+
+    #[must_use]
+    pub fn behavior_diagnostics(&self) -> &[BehaviorDiagnostic] {
+        &self.behaviors.diagnostics
+    }
+
+    pub fn drain_behavior_diagnostics(&mut self) -> Vec<BehaviorDiagnostic> {
+        std::mem::take(&mut self.behaviors.diagnostics)
+    }
+
+    fn flush_behavior_commands(&mut self) {
+        if self.behaviors.active.is_none() {
+            let instances = self.begin_behavior_tick();
+            self.finish_behavior_tick(instances, &Input::default());
+        }
+    }
+
+    pub(crate) fn behavior_tick_active(&self) -> bool {
+        self.behaviors.active.is_some()
+    }
+
+    pub(crate) fn begin_behavior_tick(&mut self) -> Vec<BehaviorInstance> {
+        let instances = std::mem::take(&mut self.behaviors.instances);
+        self.behaviors.active = Some(
+            instances
+                .iter()
+                .map(|instance| instance.metadata.clone())
+                .collect(),
+        );
+        instances
+    }
+
+    pub(crate) fn run_behavior_phase(
+        &mut self,
+        instances: &mut [BehaviorInstance],
+        phase: BehaviorPhase,
+        input: &Input,
+        dt: f32,
+    ) {
+        for instance in instances {
+            if instance.metadata.phase != phase
+                || !instance.metadata.enabled
+                || self.behaviors.suppresses(&instance.metadata.id)
+                || !self.behavior_owner_exists(instance.metadata.owner)
+            {
+                continue;
+            }
+            // A preceding behavior may have changed a parent transform.
+            self.refresh_behavior_world_matrices();
+            if !instance.started {
+                instance.started = true;
+                if !self.invoke_behavior(instance, BehaviorStage::Start, input, dt) {
+                    self.stop_behavior(instance, input);
+                    continue;
+                }
+            }
+            if self.behaviors.suppresses(&instance.metadata.id)
+                || !self.behavior_owner_exists(instance.metadata.owner)
+            {
+                continue;
+            }
+            self.refresh_behavior_world_matrices();
+            if !self.invoke_behavior(instance, BehaviorStage::Update, input, dt) {
+                self.stop_behavior(instance, input);
+            }
+        }
+    }
+
+    pub(crate) fn finish_behavior_tick(
+        &mut self,
+        mut instances: Vec<BehaviorInstance>,
+        input: &Input,
+    ) {
+        loop {
+            while let Some(command) = self.behaviors.pending.pop_front() {
+                match command {
+                    BehaviorCommand::Add(instance) => {
+                        if self.behavior_owner_exists(instance.metadata.owner) {
+                            instances.push(instance);
+                        }
+                    }
+                    BehaviorCommand::Remove(id) => {
+                        if let Some(index) = instances
+                            .iter()
+                            .position(|instance| instance.metadata.id == id)
+                        {
+                            let mut removed = instances.remove(index);
+                            self.stop_behavior(&mut removed, input);
+                        }
+                    }
+                    BehaviorCommand::Enable(id, enabled) => {
+                        if let Some(instance) = instances
+                            .iter_mut()
+                            .find(|instance| instance.metadata.id == id)
+                        {
+                            instance.metadata.enabled = enabled;
+                            if !enabled {
+                                self.stop_behavior(instance, input);
+                            }
+                        }
+                    }
+                    BehaviorCommand::Shutdown => {
+                        for phase in [
+                            BehaviorPhase::AfterAnimation,
+                            BehaviorPhase::BeforeAnimation,
+                        ] {
+                            for instance in instances
+                                .iter_mut()
+                                .rev()
+                                .filter(|instance| instance.metadata.phase == phase)
+                            {
+                                self.stop_behavior(instance, input);
+                            }
+                        }
+                    }
+                }
+                self.behaviors.active = Some(
+                    instances
+                        .iter()
+                        .map(|instance| instance.metadata.clone())
+                        .collect(),
+                );
+            }
+            let mut index = 0;
+            while index < instances.len() {
+                if self.behavior_owner_exists(instances[index].metadata.owner) {
+                    index += 1;
+                } else {
+                    let mut removed = instances.remove(index);
+                    self.stop_behavior(&mut removed, input);
+                }
+            }
+            if self.behaviors.pending.is_empty() {
+                break;
+            }
+        }
+        self.behaviors.instances = instances;
+        self.behaviors.active = None;
+    }
+
+    pub(crate) fn remove_owned_behaviors(&mut self, nodes: &[NodeHandle]) {
+        let owns = |metadata: &BehaviorMetadata| matches!(metadata.owner, BehaviorOwner::Node(node) if nodes.contains(&node));
+        let mut ids: Vec<_> = self
+            .behaviors
+            .instances
+            .iter()
+            .map(|instance| &instance.metadata)
+            .chain(self.behaviors.active.iter().flatten())
+            .filter(|metadata| owns(metadata))
+            .map(|metadata| metadata.id.clone())
+            .collect();
+        ids.extend(
+            self.behaviors
+                .pending
+                .iter()
+                .filter_map(|command| match command {
+                    BehaviorCommand::Add(instance) if owns(&instance.metadata) => {
+                        Some(instance.metadata.id.clone())
+                    }
+                    _ => None,
+                }),
+        );
+        for id in ids {
+            self.behaviors
+                .pending
+                .push_back(BehaviorCommand::Remove(id));
+        }
+        self.flush_behavior_commands();
+    }
+
+    fn behavior_owner_exists(&self, owner: BehaviorOwner) -> bool {
+        match owner {
+            BehaviorOwner::Scene => true,
+            BehaviorOwner::Node(node) => self.node(node).is_some(),
+        }
+    }
+
+    fn stop_behavior(&mut self, instance: &mut BehaviorInstance, input: &Input) {
+        if instance.started {
+            // Stop is attempted once even when application teardown fails.
+            instance.started = false;
+            self.refresh_behavior_world_matrices();
+            self.invoke_behavior(instance, BehaviorStage::Stop, input, 0.0);
+        }
+    }
+
+    fn invoke_behavior(
+        &mut self,
+        instance: &mut BehaviorInstance,
+        stage: BehaviorStage,
+        input: &Input,
+        dt: f32,
+    ) -> bool {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut context = BehaviorContext {
+                scene: self,
+                input,
+                metadata: &instance.metadata,
+                dt,
+            };
+            match stage {
+                BehaviorStage::Start => instance.logic.on_start(&mut context),
+                BehaviorStage::Update => instance.logic.update_context(&mut context),
+                BehaviorStage::Stop => instance.logic.on_stop(&mut context),
+            }
+        }));
+        let error = match outcome {
+            Ok(Ok(())) => return true,
+            Ok(Err(error)) => error.0,
+            Err(payload) => payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|message| (*message).into())
+                })
+                .map_or_else(
+                    || "native behavior panicked".into(),
+                    |message| format!("native behavior panicked: {message}"),
+                ),
+        };
+        // Native callbacks may already have changed scene/application state.
+        // Containment disables this instance; it is not a transaction rollback.
+        instance.metadata.enabled = false;
+        self.behaviors
+            .pending
+            .push_back(BehaviorCommand::Enable(instance.metadata.id.clone(), false));
+        log::error!("Behavior '{}' {stage:?}: {error}", instance.metadata.id);
+        self.behaviors.diagnostics.push(BehaviorDiagnostic {
+            id: instance.metadata.id.clone(),
+            type_id: instance.metadata.type_id.clone(),
+            stage,
+            message: error,
+        });
+        false
+    }
+}
+
+fn validate_identity(id: &str) -> BehaviorResult {
+    if id.trim().is_empty() || id.len() > 1024 || id.chars().any(char::is_control) {
+        Err(BehaviorError(
+            "behavior identity must contain 1..=1024 bytes without control characters".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Node;
+    use glam::Vec3;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    type Events = Arc<Mutex<Vec<String>>>;
+
+    struct Probe(Events);
+    impl SceneLogic for Probe {
+        fn on_start(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            self.0.lock().push(format!("start:{}", context.id()));
+            Ok(())
+        }
+        fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            self.0.lock().push(format!("update:{}", context.id()));
+            Ok(())
+        }
+        fn on_stop(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            self.0.lock().push(format!("stop:{}", context.id()));
+            Ok(())
+        }
+    }
+
+    fn events() -> Events {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
+    #[test]
+    fn construction_and_rendering_do_not_start_behaviors_and_activation_has_exact_teardown() {
+        let mut scene = Scene::new();
+        let log = events();
+        let mut metadata = BehaviorMetadata::new("probe");
+        metadata.type_id = Some("tests.probe".into());
+        scene
+            .add_behavior(metadata.clone(), Probe(Arc::clone(&log)))
+            .unwrap();
+        assert!(
+            scene
+                .add_behavior(metadata, Probe(Arc::clone(&log)))
+                .is_err()
+        );
+        scene.prepare_render();
+        scene.prepare_render();
+        assert!(log.lock().is_empty());
+        scene.update(&Input::default(), 0.1);
+        scene.update(&Input::default(), 0.1);
+        assert_eq!(*log.lock(), ["start:probe", "update:probe", "update:probe"]);
+        assert!(scene.set_behavior_enabled("probe", false));
+        scene.update(&Input::default(), 0.1);
+        assert_eq!(log.lock().last().unwrap(), "stop:probe");
+        assert_eq!(log.lock().len(), 4);
+        assert!(scene.set_behavior_enabled("probe", true));
+        scene.prepare_render();
+        assert_eq!(log.lock().len(), 4);
+        scene.update(&Input::default(), 0.1);
+        assert_eq!(log.lock().len(), 6);
+        scene.shutdown_behaviors(&Input::default());
+        scene.shutdown_behaviors(&Input::default());
+        assert_eq!(log.lock().len(), 7);
+        assert!(
+            scene
+                .behavior_instances()
+                .next()
+                .unwrap()
+                .metadata()
+                .enabled
+        );
+        assert!(!scene.behavior_instances().next().unwrap().is_started());
+        assert!(scene.remove_behavior("probe"));
+        assert!(!scene.remove_behavior("probe"));
+        assert_eq!(log.lock().len(), 7);
+    }
+
+    #[test]
+    fn legacy_callbacks_have_stable_independent_identities_and_keep_working() {
+        let mut scene = Scene::new();
+        let log = events();
+        for label in ["first", "second"] {
+            let log = Arc::clone(&log);
+            scene.on_update(move |_, _, _| log.lock().push(label.into()));
+        }
+        let ids: Vec<_> = scene
+            .behavior_instances()
+            .map(|instance| instance.metadata().id.clone())
+            .collect();
+        assert_ne!(ids[0], ids[1]);
+        scene.update(&Input::default(), 0.0);
+        assert_eq!(*log.lock(), ["first", "second"]);
+        assert_eq!(
+            ids,
+            scene
+                .behavior_instances()
+                .map(|instance| instance.metadata().id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(scene.logic_instances().len(), 2);
+        assert!(
+            scene
+                .behavior_instances()
+                .all(|instance| instance.metadata().type_id.is_none())
+        );
+    }
+
+    struct PoseWriter {
+        parent: NodeHandle,
+        child: NodeHandle,
+        observed: Arc<Mutex<Vec<Vec3>>>,
+    }
+    impl SceneLogic for PoseWriter {
+        fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            assert_eq!(context.owner(), BehaviorOwner::Node(self.child));
+            if context.id() == "before" {
+                context.edit_transform(self.parent, |transform| transform.position.x = 2.0);
+            } else {
+                self.observed.lock().push(Vec3::from(
+                    context.world_transform(self.child).unwrap().translation,
+                ));
+                context.edit_transform(self.child, |transform| transform.position.z = 3.0);
+            }
+            self.observed.lock().push(Vec3::from(
+                context.world_transform(self.child).unwrap().translation,
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn phases_surround_real_animation_and_context_reads_fresh_tracked_world_transforms() {
+        use myth_animation::{
+            AnimationAction, AnimationClip, AnimationMixer, ClipBinding, InterpolationMode,
+            KeyframeTrack, Rig, TargetPath, Track, TrackBinding, TrackData, TrackMeta,
+        };
+        let mut scene = Scene::new();
+        let parent = scene.add_node(Node::new());
+        let child = scene.add_to_parent(Node::new(), parent);
+        let clip = Arc::new(AnimationClip::new(
+            "move".into(),
+            vec![Track {
+                meta: TrackMeta {
+                    path: vec!["child".into()],
+                    target: TargetPath::Translation,
+                },
+                data: TrackData::Vector3(KeyframeTrack::new(
+                    vec![0.0, 1.0],
+                    vec![Vec3::ZERO, Vec3::Y * 10.0],
+                    InterpolationMode::Linear,
+                )),
+            }],
+        ));
+        let mut action = AnimationAction::new(clip);
+        action.clip_binding = ClipBinding {
+            bindings: vec![TrackBinding {
+                track_index: 0,
+                bone_index: 0,
+                target: TargetPath::Translation,
+            }],
+        };
+        let mut mixer = AnimationMixer::new();
+        mixer.set_rig(Rig {
+            bones: vec![child],
+            bone_paths: vec![vec!["child".into()]],
+        });
+        mixer.add_action(action);
+        mixer.play("move");
+        scene.animation_mixers.insert(child, mixer);
+        scene.prepare_render();
+        let cursor = scene.render_mutations().cursor;
+        assert!(scene.acknowledge_render_mutations(cursor));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        // Register late behavior first: phase order still puts it after animation.
+        for (id, phase) in [
+            ("after", BehaviorPhase::AfterAnimation),
+            ("before", BehaviorPhase::BeforeAnimation),
+        ] {
+            let mut metadata = BehaviorMetadata::new(id);
+            metadata.owner = BehaviorOwner::Node(child);
+            metadata.phase = phase;
+            scene
+                .add_behavior(
+                    metadata,
+                    PoseWriter {
+                        parent,
+                        child,
+                        observed: Arc::clone(&observed),
+                    },
+                )
+                .unwrap();
+        }
+        scene.update(&Input::default(), 0.5);
+        let observed = observed.lock();
+        assert_eq!(observed.len(), 3);
+        assert!(observed[0].abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), f32::EPSILON));
+        assert!(observed[1].abs_diff_eq(Vec3::new(2.0, 5.0, 0.0), f32::EPSILON));
+        assert!(observed[2].abs_diff_eq(Vec3::new(2.0, 5.0, 3.0), f32::EPSILON));
+        assert!(
+            Vec3::from(scene.world_transform(child).unwrap().translation)
+                .abs_diff_eq(observed[2], f32::EPSILON)
+        );
+        assert!(scene.render_mutations().entries.iter().any(|mutation| {
+            mutation
+                .flags
+                .contains(crate::SceneMutationFlags::TRANSFORM)
+        }));
+    }
+
+    struct QueueChanges(Events);
+    impl SceneLogic for QueueChanges {
+        fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            for id in ["new-first", "new-second"] {
+                context
+                    .scene_mut()
+                    .add_behavior(BehaviorMetadata::new(id), Probe(Arc::clone(&self.0)))?;
+            }
+            assert!(context.scene_mut().remove_behavior("victim"));
+            assert!(context.scene_mut().remove_behavior("controller"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn queued_additions_start_next_tick_after_survivors_and_removals_suppress_later_callbacks() {
+        let mut scene = Scene::new();
+        let log = events();
+        scene
+            .add_behavior(
+                BehaviorMetadata::new("controller"),
+                QueueChanges(Arc::clone(&log)),
+            )
+            .unwrap();
+        for id in ["victim", "keeper"] {
+            scene
+                .add_behavior(BehaviorMetadata::new(id), Probe(Arc::clone(&log)))
+                .unwrap();
+        }
+        scene.update(&Input::default(), 0.0);
+        assert_eq!(*log.lock(), ["start:keeper", "update:keeper"]);
+        assert_eq!(
+            scene
+                .behavior_instances()
+                .map(|instance| instance.metadata().id.as_str())
+                .collect::<Vec<_>>(),
+            ["keeper", "new-first", "new-second"]
+        );
+        log.lock().clear();
+        scene.update(&Input::default(), 0.0);
+        assert_eq!(
+            *log.lock(),
+            [
+                "update:keeper",
+                "start:new-first",
+                "update:new-first",
+                "start:new-second",
+                "update:new-second"
+            ]
+        );
+    }
+
+    #[test]
+    fn deleting_owner_subtree_cleans_all_owned_instances_and_rejects_dangling_owners() {
+        let mut scene = Scene::new();
+        let parent = scene.add_node(Node::new());
+        let child = scene.add_to_parent(Node::new(), parent);
+        let log = events();
+        for (id, owner) in [
+            ("scene", BehaviorOwner::Scene),
+            ("parent", BehaviorOwner::Node(parent)),
+            ("child", BehaviorOwner::Node(child)),
+        ] {
+            let mut metadata = BehaviorMetadata::new(id);
+            metadata.owner = owner;
+            scene
+                .add_behavior(metadata, Probe(Arc::clone(&log)))
+                .unwrap();
+        }
+        scene.update(&Input::default(), 0.0);
+        log.lock().clear();
+        scene.remove_node(parent);
+        assert_eq!(scene.behavior_instances().len(), 1);
+        assert_eq!(*log.lock(), ["stop:parent", "stop:child"]);
+        let mut invalid = BehaviorMetadata::new("invalid");
+        invalid.owner = BehaviorOwner::Node(child);
+        assert!(
+            scene
+                .add_behavior(invalid, Probe(Arc::clone(&log)))
+                .is_err()
+        );
+        scene.update(&Input::default(), 0.0);
+        assert_eq!(log.lock().last().unwrap(), "update:scene");
+    }
+
+    struct DeleteOwner {
+        node: NodeHandle,
+        log: Events,
+    }
+    impl SceneLogic for DeleteOwner {
+        fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            let mut metadata = BehaviorMetadata::new("new-owned");
+            metadata.owner = BehaviorOwner::Node(self.node);
+            context
+                .scene_mut()
+                .add_behavior(metadata, Probe(Arc::clone(&self.log)))?;
+            context.scene_mut().remove_node(self.node);
+            context.scene_mut().remove_behavior("delete-owner");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deleting_owner_during_tick_also_removes_pending_owned_additions() {
+        let mut scene = Scene::new();
+        let node = scene.add_node(Node::new());
+        let log = events();
+        scene
+            .add_behavior(
+                BehaviorMetadata::new("delete-owner"),
+                DeleteOwner {
+                    node,
+                    log: Arc::clone(&log),
+                },
+            )
+            .unwrap();
+        let mut metadata = BehaviorMetadata::new("old-owned");
+        metadata.owner = BehaviorOwner::Node(node);
+        scene
+            .add_behavior(metadata, Probe(Arc::clone(&log)))
+            .unwrap();
+        scene.update(&Input::default(), 0.0);
+        assert!(log.lock().is_empty());
+        assert_eq!(scene.behavior_instances().len(), 0);
+    }
+
+    struct Fails {
+        stage: BehaviorStage,
+        log: Events,
+    }
+    impl SceneLogic for Fails {
+        fn on_start(&mut self, _: &mut BehaviorContext<'_>) -> BehaviorResult {
+            if self.stage == BehaviorStage::Start {
+                return Err("start failed".into());
+            }
+            Ok(())
+        }
+        fn update_context(&mut self, _: &mut BehaviorContext<'_>) -> BehaviorResult {
+            if self.stage == BehaviorStage::Update {
+                return Err("update failed".into());
+            }
+            Ok(())
+        }
+        fn on_stop(&mut self, _: &mut BehaviorContext<'_>) -> BehaviorResult {
+            self.log.lock().push("stop".into());
+            if self.stage == BehaviorStage::Stop {
+                return Err("stop failed".into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lifecycle_errors_disable_only_the_failed_instance_and_teardown_runs_once() {
+        for stage in [
+            BehaviorStage::Start,
+            BehaviorStage::Update,
+            BehaviorStage::Stop,
+        ] {
+            let mut scene = Scene::new();
+            let log = events();
+            scene
+                .add_behavior(
+                    BehaviorMetadata::new("fails"),
+                    Fails {
+                        stage,
+                        log: Arc::clone(&log),
+                    },
+                )
+                .unwrap();
+            let survivors = events();
+            scene
+                .add_behavior(
+                    BehaviorMetadata::new("survivor"),
+                    Probe(Arc::clone(&survivors)),
+                )
+                .unwrap();
+            scene.update(&Input::default(), 0.0);
+            scene.update(&Input::default(), 0.0);
+            scene.shutdown_behaviors(&Input::default());
+            scene.shutdown_behaviors(&Input::default());
+            assert_eq!(*log.lock(), ["stop"]);
+            assert!(
+                !scene
+                    .behavior_instances()
+                    .next()
+                    .unwrap()
+                    .metadata()
+                    .enabled
+            );
+            let diagnostics = scene.drain_behavior_diagnostics();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].id, "fails");
+            assert_eq!(diagnostics[0].stage, stage);
+            assert!(!diagnostics[0].message.is_empty());
+            assert!(scene.behavior_diagnostics().is_empty());
+            assert_eq!(
+                *survivors.lock(),
+                [
+                    "start:survivor",
+                    "update:survivor",
+                    "update:survivor",
+                    "stop:survivor"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn native_unwind_is_diagnosed_without_claiming_to_undo_prior_mutations() {
+        let mut scene = Scene::new();
+        let target = scene.add_node(Node::new());
+        scene.on_update(move |scene, _, _| {
+            scene.edit_node_transform(target, |transform| transform.position.x = 7.0);
+            panic!("test native failure");
+        });
+        let log = events();
+        scene
+            .add_behavior(BehaviorMetadata::new("survivor"), Probe(Arc::clone(&log)))
+            .unwrap();
+        scene.update(&Input::default(), 0.0);
+        scene.update(&Input::default(), 0.0);
+        assert_eq!(scene.behavior_diagnostics().len(), 1);
+        assert!(
+            scene.behavior_diagnostics()[0]
+                .message
+                .contains("test native failure")
+        );
+        assert!(
+            Vec3::from(scene.world_transform(target).unwrap().translation)
+                .abs_diff_eq(Vec3::X * 7.0, f32::EPSILON)
+        );
+        assert_eq!(
+            *log.lock(),
+            ["start:survivor", "update:survivor", "update:survivor"]
+        );
+    }
+}

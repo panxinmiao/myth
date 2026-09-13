@@ -89,6 +89,10 @@ fn add_day_night(document: &mut SceneDocument) {
         ..Default::default()
     };
     document.behaviors.push(BehaviorDocument {
+        id: "milestone_two-behavior-1".into(),
+        owner: myth_scene_io::BehaviorOwner::default(),
+        enabled: true,
+        phase: myth_scene_io::BehaviorPhase::default(),
         type_id: "myth.day-night-cycle".into(),
         version: 1,
         params: behavior_json_value(&params).unwrap(),

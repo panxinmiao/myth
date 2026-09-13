@@ -1,0 +1,21 @@
+[package]
+name = "myth_preview"
+description = "Project-owned native preview host and editor protocol for Myth."
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+myth = { workspace = true, features = ["scene-io", "gltf-meshopt", "3dgs"] }
+myth_project.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+pollster.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true
