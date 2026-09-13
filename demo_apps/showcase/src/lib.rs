@@ -2,6 +2,7 @@
 
 pub mod runtime;
 
+#[path = "../scenes/portrait/rig.rs"]
 pub mod portrait;
 
 #[path = "../scenes/myth_orrery/rig.rs"]

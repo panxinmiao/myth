@@ -15,7 +15,7 @@ Showcase 是编辑器的真实内容验收集。目标是把模型、材质、�
 
 示例资源默认来自仓库 `examples/assets`。保存时仍引用原 GLB / HDR / LUT 文件，路径按场景文件所在目录重定位。原美术资源不会被覆盖；动画密集数据由普通场景保存流程写入原生动画侧文件。迁移到另一台机器时，需要一并携带场景、原生资源目录及引用的外部文件；Project 面板可查看和修复依赖路径，目前没有自动打包功能。
 
-这些模板复用原 viewer 的 Rust 构建代码：Portrait 的预设、镜头和皮肤绑定位于 [`showcase/src/portrait.rs`](../demo_apps/showcase/src/portrait.rs)，原 Portrait 应用和编辑器同时调用；Myth Orrery 继续复用原 [`rig.rs`](../demo_apps/showcase/scenes/myth_orrery/rig.rs)。编辑器的 [`showcase_scenes.rs`](../demo_apps/editor/src/showcase_scenes.rs) 只负责资源来源、持久 ID、动画启动策略及普通场景文档转换。修改示例艺术参数时，修改共享 rig 即可，避免维护另一份编辑器参数表。
+这些模板复用原 viewer 的 Rust 构建代码：Portrait 的预设、镜头和皮肤绑定位于 [`scenes/portrait/rig.rs`](../demo_apps/showcase/scenes/portrait/rig.rs)，原 Portrait 应用和编辑器通过 `showcase::portrait` 同时调用；Myth Orrery 继续复用原 [`rig.rs`](../demo_apps/showcase/scenes/myth_orrery/rig.rs)。编辑器的 [`showcase_scenes.rs`](../demo_apps/editor/src/showcase_scenes.rs) 只负责资源来源、持久 ID、动画启动策略及普通场景文档转换。修改示例艺术参数时，修改共享 rig 即可，避免维护另一份编辑器参数表。
 
 ## 一致性的边界
 

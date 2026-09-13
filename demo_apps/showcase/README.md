@@ -21,7 +21,7 @@ cargo xtask build-app lantern_court --release
 
 `cargo run -p showcase --release` still opens the portrait. `build-app <id>` keeps the existing scene IDs and URLs, builds the selected binary into its own WASM module, and enables `3dgs` automatically for Memory Grove. Other scene builds do not require Gaussian support. The full gallery build discovers all six entries from this package's [Cargo metadata](Cargo.toml).
 
-Scene files live under `scenes/<scene>/`: `main.rs`, `web/` and `preview.jpg`. The five original scenes also keep their shared viewer/capture configuration in `rig.rs` and their headless adapter in `capture.rs`. Common Rust lifecycle code lives in `src/lib.rs` and `src/runtime.rs`; browser lifecycle code lives in `web/showcase-runtime.js`. Sharing these helpers does not combine the scenes into one runtime or one WASM download.
+Scene files live under `scenes/<scene>/`: `main.rs`, `web/` and `preview.jpg`. Each scene keeps its composition in `rig.rs`; Portrait and Myth Orrery also expose that rig through `showcase::portrait` and `showcase::orrery` for editor templates. The five original scenes keep their headless adapter in `capture.rs`. Common Rust lifecycle code lives in `src/lib.rs` and `src/runtime.rs`; browser lifecycle code lives in `web/showcase-runtime.js`. Sharing these helpers does not combine the scenes into one runtime or one WASM download.
 
 Runtime assets remain in `examples/assets/<scene>/`, preserving the gallery's shared asset URLs. Editable `.blend` files, authoring scripts and intermediate images stay local in Git-ignored `.local-showcase/<scene>/`. Exported assets and provenance remain sufficient to run and capture the original scenes from a fresh checkout.
 
