@@ -44,7 +44,7 @@ cargo run -p myth_editor --release --example recovery_render_diagnostic -- --imp
 2. 使用 `Add` 创建空节点、Box、Sphere、Plane、相机或灯光；使用 `Import glTF / GLB...` 导入模型。
 3. 在左侧 `Hierarchy` 中选中节点，或在视口中点击可拾取的对象。搜索框按节点名称和 ID 过滤结果。
 4. 使用视口 Gizmo 或右侧 `Inspector` 修改对象。`Object`、`Material / Texture` 和 `SceneLogic` 标签分别提供对象属性、资源编辑及场景逻辑。
-5. 点击 `Play scene` 按启动配置运行场景，或在动画面板点击 `Play selected` 预览所选动作；点击 `Stop` 返回编辑，最后用 `Save` 或 `Save scene to new location...`（Save As）保存。
+5. 使用 `Viewport preview` 快速检查动画和内置行为，或用 `Play project` 在独立窗口运行项目 Rust 行为；动画面板的 `Play selected` 播放所选动作。停止预览后用 `Save` 或 `Save scene to new location...`（Save As）保存。项目运行配置见下文 Run settings。
 
 节点属性面板支持名称、可见性和局部位置、旋转、缩放。相机面板提供投影、视场角、裁剪距离等参数，并可指定场景相机。灯光面板提供颜色、强度、阴影开关及对应类型的基础参数。网格面板提供渲染和阴影开关；内置材质面板提供基础颜色，以及 Physical 材质的粗糙度、金属度等参数。
 
@@ -81,7 +81,7 @@ Animation 标题栏的 `Maximize` 扩大时间轴工作区，`Restore` 返回原
 
 **Create Portrait project...** 在所选清单目录下生成 `scenes/cinematic.mythscene`、`studio.mythscene`、`daylight.mythscene`，复用 Showcase 的 Portrait rig 与资源来源。三份场景各自保存光照、环境和镜头配置，可以逐个打开、修改、保存与重新加载；GLB/HDR/LUT 沿用相同来源，不复制三份源文件。该模板需要仓库中的 Showcase 资源可用，资源缺失时报告错误。它不建立场景继承关系，修改一份场景不会自动修改另外两份。
 
-首版的 **Play scene 仍只预览当前编辑场景**。启动场景用于打开工程时的默认选择；Play Project、脚本驱动切换、同时运行多个场景和项目全局状态属于后续阶段。现有独立场景工作流继续可用，不要求先创建工程。
+**Viewport preview 和 Play project 都使用当前编辑场景**：前者在编辑器内预览已注册行为，后者编译并启动项目独立宿主。启动场景目前用于打开工程时的默认选择，尚未实现按启动项执行多场景流程、脚本切换、同时运行多个场景或项目全局状态。独立场景仍可直接打开，不要求创建工程；项目 Rust 构建需要工程上下文。
 
 也可无窗口生成并逐个重开验证 Portrait 工程：
 
@@ -136,11 +136,11 @@ Undo 恢复作者文档，不会回滚外部 glTF/GLB 的文件字节。若恢�
 3. 使用 Pause、Resume 控制整个预览场景，暂停后可单步推进 `1/60 s`。拖动时间滑块定位当前动作会自动暂停模拟；定位仅计算动画，不执行 SceneLogic。已启用动作可用 Resume 继续；尚未启用的动作使用 Play selected 开始播放。
 4. 点击 `Stop` 恢复编辑状态，然后保存。预览时刻、模拟后的变换和逻辑时钟不会写回初始配置。
 
-glTF/GLB 导入会注册全部动画，**动作默认不启用**，由场景作者决定哪些动作自动播放。因此，仅点击顶部 `Play scene` 可能看到静止模型；拖动时间轴仍可以采样禁用动作。Play selected 为这个流程提供显式播放入口，已有场景无需重新导入。
+glTF/GLB 导入会注册全部动画，**动作默认不启用**，由场景作者决定哪些动作自动播放。因此，仅点击顶部 `Viewport preview` 可能看到静止模型；拖动时间轴仍可以采样禁用动作。Play selected 为这个流程提供显式播放入口，已有场景无需重新导入。
 
 Play selected 只修改隔离预览：启用当前播放器与所选动作，在该播放器内停止其他动作的混合，并将所选权重设为 1。其他播放器继续按原有状态运行，场景逻辑也参与预览。它沿用非零播放速度，零速度临时恢复为 1，保留当前时间；已结束的 Once 动作会按播放方向重新开始。Stop 后全部恢复作者配置。
 
-要让整个场景或保存后重新加载的场景自动播放，在停止预览后打开 `Startup / actions > Startup configuration`，启用 `Player enabled` 和所需的 `Action enabled`，关闭 `Start paused`，设置非零播放器/动作速度及合适的权重，点击 **Apply startup settings**，再保存。顶部 Play scene 始终遵循这些启动配置。
+要让整个场景或保存后重新加载的场景自动播放，在停止预览后打开 `Startup / actions > Startup configuration`，启用 `Player enabled` 和所需的 `Action enabled`，关闭 `Start paused`，设置非零播放器/动作速度及合适的权重，点击 **Apply startup settings**，再保存。顶部 Viewport preview 始终遵循这些启动配置。
 
 播放器支持添加/删除已有 clip 的动作，并显式选择轨道目标节点。时间轴显示目标及关键帧分布，悬停查看插值和完整来源；`Library / morph > Clip library` 列出片段。时间显示的三位小数仅是显示精度，不会改写播放游标。
 
@@ -154,7 +154,7 @@ Play selected 只修改隔离预览：启用当前播放器与所选动作，在
 2. 将游标设为 `0 s`，在 `Editor camera` 下导航取景，点击 `Capture editor view (TR)`。它将编辑器视角换算为所选场景相机的局部位置和旋转，写入当前时刻。
 3. 将游标设为 `2 s`，重新取景并记录；再在 `4 s` 记录第三个机位。时间可以超过当前片段时长：视口暂时保持末帧，录制后自动延长片段。
 4. 点击时间尺或关键帧，视口立即采样对应姿态。制作区的 `Play` / `Pause` 只播放所选动画，不执行 SceneLogic。通过视口相机菜单的 `Look through selected` 检查相机运镜；切回 `Editor camera` 可以继续导航及使用 Gizmo。
-5. `End pose` 返回场景默认姿态；`Play scene` 使用正式启动配置及活动场景相机。保存并重新打开后，轨道、关键帧和启动配置保持不变。
+5. `End pose` 返回场景默认姿态；`Viewport preview` 使用正式启动配置及活动场景相机。保存并重新打开后，轨道、关键帧和启动配置保持不变。
 
 普通对象可在制作模式下用 Gizmo 或 Object 面板的局部位置、旋转角度、缩放调整姿态，再点击 `Capture TRS`。T/R/S 勾选决定本次记录的通道，缺失轨道及目标绑定会自动补齐；相同时间的关键帧被更新。录制一次对应一次 Undo，不要求逐帧 Apply。捕捉相机视角始终记录 T/R，保留缩放与镜头参数；父变换无法表示为有效局部 TRS 时会报错并保留原数据。
 
@@ -281,15 +281,43 @@ cargo run -p myth_editor --release --example showcase_parity
 
 此回归对六套预设的 0 秒和 1 秒，比较原 showcase、编辑器场景相机、保存重开三者的 GPU 图像，并验证自由相机继承 TAA 与独立 MSAA 的连续帧。输出到 `target/editor-showcase-parity`。其余四个 showcase 的动态灯光、自定义材质和 Gaussian 行为尚未接入模板；范围、验收结果和后续差距见 [Showcase 复现说明](../../docs/editor-showcase-parity.md)。
 
-## SceneLogic
+## SceneLogic 与行为组件
 
-右侧 `SceneLogic` 支持查看全部场景逻辑，或仅查看引用所选节点的逻辑。SceneLogic 属于场景，引用某个节点不表示它成为该节点的组件。
+右侧 `SceneLogic` 可以查看全部实例，或过滤与所选节点关联的行为。每个实例有稳定 ID、Scene / Node owner、Enabled 和 BeforeAnimation / AfterAnimation 阶段。同一个节点可挂载多个同类型实例；owner 与 target 等声明引用分别保存。
 
-点击 `+ Day / Night Cycle` 添加内置昼夜循环，编辑初始时刻、累计天数、纬度、速度、太阳/月亮方向光引用与光强，点击 **Apply**，再通过 Play 观察。`Advance clock during Play` 仅控制时钟推进；关闭后逻辑仍会更新绑定光源及程序化天空。太阳/月亮必须引用方向光，不能让多个昼夜角色同时控制同一灯光。
+在 **Add behavior** 选择类型，设置 owner 和必填引用后 **Add instance**；选中实例后编辑参数并 **Apply**。类型描述支持 bool、数值、字符串、枚举、向量/颜色和节点/资产引用表单，必要时仍可编辑 JSON 草稿。Duplicate 分配新实例 ID；Remove、参数修改、启用/阶段调整和顺序操作均进入撤销历史。Move earlier / Move later 调整阶段内执行顺序，阶段优先于列表顺序。
 
-已注册的其他逻辑可通过原始 JSON 编辑参数、状态和声明引用；类型和版本固定。Apply 会先验证数据与 codec，再恢复到隔离运行时；失败保留当前场景。默认只注册内置 `DayNightCycle`，其他业务逻辑需要在 `workflow::registries()` 中注册。编辑模式不执行 SceneLogic。
+编辑器注册内置 **Day / Night Cycle、Rotator、Follow Camera**。昼夜循环提供初始时刻、累计天数、纬度、速度、太阳/月亮方向光与光强；关闭时钟推进仍会更新绑定光源和天空。Rotator 按局部轴与角度/秒旋转节点。Follow Camera 以相机为 owner，绑定另一个目标节点及世界偏移，默认在动画之后读取目标姿态并跟随，尊重父节点变换。
 
-多场景工程清单已接入；可编程脚本与项目运行器仍待后续实现。本次保持 SceneLogic 在动画之前执行。后续脚本倾向使用一个 update 加 BeforeAnimation / AfterAnimation 阶段：动画控制在前，镜头跟随或最终姿态修正在后，阶段间刷新世界矩阵，不要求每个脚本实现额外的 late_update。具体生命周期、引用、状态和场景切换方案见[工程与脚本设计](../../docs/editor-project-scripting-design.md)。
+动画播放/停止/速度控制通常选择 BeforeAnimation，镜头跟随和最终姿态修正选择 AfterAnimation。每个回调前刷新世界矩阵，无需额外 late_update。编辑模式、姿态采样和渲染不执行生命周期；模拟时首次更新前 on_start，禁用/删除/正常关闭后 on_stop。原生 callback 的错误会停用出错实例并记录诊断，已发生的原生修改不会事务回滚。
+
+项目自定义行为的目录通过构建宿主取得；编辑器加载其元数据生成表单，不在自身进程加载项目 Rust 类型。未知或版本不匹配的行为保留原始数据，仍可打开和保存；Viewport preview 明确提示并跳过缺失实现，完整执行使用 Play project。自定义材质的 codec 加载规则没有改为宽松。
+
+保存使用场景 **v6**，持久保存实例 ID、owner、enabled、phase 及原有 params / state / refs。旧场景为行为生成确定性 `legacy/behavior/{index}`，默认 Scene / enabled / BeforeAnimation，首次保存后固定 ID；原生动画侧文件保持既有引用。详细契约见[行为组件指南](../../docs/behavior-components.md)。
+
+## 项目 Rust 与独立运行
+
+1. 新建或打开工程，点击顶栏 **Run settings**。
+2. 核对 **Myth SDK root**，点击 **Create Rust project template**，生成 `code/Cargo.toml`、`code/src/main.rs`、`code/src/behaviors.rs`。已有 `code/` 会拒绝覆盖；已有代码可填写 Manifest / Package / Binary 后 **Apply build configuration**。
+3. 保存工程清单以保留 `rust: { manifest, package, bin }` 配置。manifest 相对工程目录，必须指向工程内的 Cargo.toml。模板通过本地 path 依赖 Myth SDK，迁移机器后需修正 `code/Cargo.toml` 的依赖路径。
+4. 点击 **Build / refresh behaviors**。构建成功后，宿主 `--describe` 导出类型目录；在 SceneLogic 给 Box 添加 **Project Spinner**，Apply 后点击 **Play project**。
+5. 在独立窗口观察场景，使用 **Pause project / Resume project / Step project / Stop project** 控制；Step 在暂停时推进 `1/60 s`。
+6. 修改 `code/src/behaviors.rs`，停止旧宿主并重新 Build / Play。只重建、重启项目宿主，无需重启编辑器；当前没有运行中热重载。
+
+Play project 会先为**当前已 Apply 但可以未保存的场景**创建临时快照，再构建并启动项目程序。源资源仍按原场景目录解析，原始场景文件不因 Play 被覆盖。宿主使用实际 codec 严格校验类型、版本和引用；失败保留作者状态，构建与运行诊断显示在 Run settings。运行中变化不会自动写回作者场景，Stop 后保留未保存标记和撤销历史。
+
+打开工程不会自动运行 Cargo 或项目代码。Build 会显式运行 Cargo 和独立宿主的描述入口；元数据是数据，原生项目程序仍可使用普通 Rust / 系统 API，独立进程不等于沙箱。Stop 先请求正常退出，超时后终止子进程。
+
+`Viewport preview` 是原有 Play scene 的编辑器内入口，只执行编辑器自身注册的行为；若项目类型缺失，会显示跳过提示。动画动作仍按 Startup / actions 配置启用。项目主机使用活动场景相机，没有活动相机时使用本次请求携带的编辑器相机后备值。
+
+可以生成真实测试工程：
+
+```powershell
+$env:CARGO_INCREMENTAL = '0'
+cargo run -j 1 -p myth_editor --example behavior_project
+```
+
+打开 `target/behavior-project/behavior.myth-project.json` 后 Build / Play，修改模板中的旋转逻辑再重建检查效果。完整验收流程、schema 与生命周期见[行为组件指南](../../docs/behavior-components.md)，后续多场景运行与脚本后端边界见[项目与执行设计](../../docs/editor-project-scripting-design.md)。
 
 ## 视口与快捷键
 
@@ -315,7 +343,7 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 ## 场景相机与镜头
 
-`Play scene` 默认通过活动场景相机预览。视口右上相机菜单可以切换编辑器相机、活动场景相机或某个指定镜头；运行时使用相机实际的世界变换，因此动画或 SceneLogic 对镜头的修改也会显示。没有可用相机时会提示并回退到编辑器相机。Stop 返回编辑器视角，保留原导航姿态。
+`Viewport preview` 默认通过活动场景相机预览。视口右上相机菜单可以切换编辑器相机、活动场景相机或某个指定镜头；运行时使用相机实际的世界变换，因此动画或 SceneLogic 对镜头的修改也会显示。没有可用相机时会提示并回退到编辑器相机。Stop 返回编辑器视角，保留原导航姿态。
 
 选中相机后，在 Inspector 设置透视/正交投影、FOV/正交尺寸、宽高比与裁剪距离，并用 `Use as scene camera` 指定活动镜头。`Look through selected` 直接查看该镜头；`Align camera to editor view` 将选中相机对齐到当前编辑器视角，保留镜头参数，形成一次可撤销编辑。父节点的变换会参与局部姿态计算，无法用有效 TRS 表达时显示错误并保留原数据。
 
@@ -329,7 +357,7 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 材质/纹理、动画启动配置和 SceneLogic 的草稿需先 Apply；每次 Apply 产生一条独立撤销事务。未应用草稿会在状态栏提示，保存、预览、撤销及切换场景等操作要求先 Apply 或恢复草稿，避免修改被遗漏。面板切换保留草稿；草稿本身不属于场景文件。对象 Inspector 的基础参数仍即时生效。
 
-`Play` 使用独立的运行时场景执行动画和行为，原始编辑文档保留不变。`Stop` 返回编辑状态。预览中的运行时变化不会自动应用回文档。编辑器的导航相机与场景相机分离，保存时不会把编辑器相机加入场景。
+`Viewport preview` 使用独立的内存场景执行动画与已注册行为；`Play project` 使用临时快照与独立进程。原始编辑文档保留不变，Stop 后运行时变化不会自动应用回文档。编辑器的导航相机与场景相机分离，保存时不会把编辑器相机加入场景。
 
 撤销目前采用文档快照，不是适用于超大场景的细粒度命令系统。复制、删除会检查场景引用；涉及骨骼、动画目标、行为等复杂引用的操作可能被明确拒绝，错误会显示在状态区域。当前不承诺对任意关联子树自动重映射全部引用。
 
@@ -349,10 +377,11 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 编辑器可以加载和保留 Scene IO 支持的骨骼、蒙皮、Morph、动画、world-marker 等数据。动画、Morph 和蒙皮已有上述面板；world-marker 仍由 Scene IO 保留，尚无专用制作工具。能够往返保存某种数据，不代表界面已经提供完整制作能力。
 
-自定义材质和 SceneLogic 必须由应用注册对应 codec。首版默认注册内置 `DayNightCycle`；其他自定义内容需要扩展注册表后才能加载。遇到未知 codec 时，加载会明确失败并保留当前场景，不会删除未知内容后继续保存。
+自定义材质仍需要编辑器实际注册其 codec 才能加载。行为允许编辑时保留未知实现，按稳定实例 ID 往返保存；项目原生行为由独立宿主注册并严格执行，编辑器内预览会提示跳过。默认 Scene IO 注册表为空，编辑器显式注册 DayNightCycle、Rotator 和 FollowCamera。
 
 当前尚未提供：
 
+- 运行时跨场景切换、项目全局状态、原生热重载、脚本 VM 和宿主画面嵌入编辑器。
 - Prefab、子场景、跨场景复制与复杂引用的通用重映射。
 - CubicSpline 图形切线/曲线手柄、自动录制、骨骼编辑、Morph 目标制作和可视化行为编排；已有 Cubic 数值切线编辑。
 - 独立镜头后处理覆盖、其余项目级 RendererSettings 持久化与适配器能力驱动的渲染选项；当前已保存各向异性过滤和编辑器相机偏好。
@@ -377,7 +406,9 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 | `material_editor.rs` / `material_assets.rs` | 内置材质参数、纹理、材质库与隔离预览 |
 | `sss_profiles.rs` | SSS profile 资产、散射参数、材质绑定与引用保护 |
 | `showcase_scenes.rs` | 复用 Showcase rig 创建可保存的示例场景 |
-| `logic_editor.rs` | SceneLogic 草稿、DayNight 表单及注册 codec 校验 |
+| `logic_editor.rs` / `behavior_inspector.rs` | 行为组件、schema 表单、稳定选择与草稿事务 |
+| `project_runtime.rs` | Rust 工程模板、Cargo 构建、目录刷新和独立宿主控制 |
+| `myth_preview` crate | 项目链接的运行宿主、严格加载、渲染与控制协议 |
 | `render_settings.rs` | 环境、IBL、灯光阴影、相机抗锯齿和场景后处理的文档编辑 |
 | `viewport.rs` / `camera_editor.rs` | 导航与场景镜头、镜头对齐、拾取、Gizmo 和视口交互 |
 | `editor_camera.rs` / `renderer_preferences.rs` | 项目内编辑器相机 AA/镜头偏好与全局过滤设置 |

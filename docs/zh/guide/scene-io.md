@@ -157,7 +157,7 @@ document.import_gltf("assets/model.glb", std::path::Path::new("."), "model").awa
 
 内置 Unlit、Phong 和 Physical 材质的参数直接保存。SSS profile 使用独立的逻辑资源 ID，可以由多个材质共享；SSR 材质标记按值保存。
 
-自定义 Rust 材质和 SceneLogic 需要应用提供 codec。场景记录类型、版本、参数、可选状态和逻辑引用；加载它的应用仍需要注册对应实现。文件不会包含可自动执行的 Rust 代码或任意闭包。
+自定义 Rust 材质和 SceneLogic 需要应用提供 codec。场景记录类型、版本、参数、可选状态和逻辑引用；执行它的应用仍需要注册对应实现。文件不会包含可自动执行的 Rust 代码或任意闭包。
 
 ```rust,ignore
 let registries = SceneRegistries { materials, behaviors };
@@ -168,7 +168,24 @@ let reopened = SceneDocument::load_from_file_with_registries(
 ).await?;
 ```
 
-`materials` 和 `behaviors` 是应用事先配置的注册表。自定义材质恢复时还会校验着色器源码/模板、defines、uniform 数据和绑定契约。引擎自带的 `DayNightCycleCodec` 也需要显式注册；默认注册表为空。完整规则参见[场景持久化架构](/zh/architecture/scene-persistence#应用注册表)。
+`materials` 和 `behaviors` 是应用事先配置的注册表。自定义材质恢复时还会校验着色器源码/模板、defines、uniform 数据和绑定契约。默认行为注册表为空；可以只注册 `DayNightCycleCodec`，也可以调用 `register_standard_behaviors(&mut registries.behaviors)` 一次注册 DayNightCycle、Rotator 和 FollowCamera。完整规则参见[场景持久化架构](/zh/architecture/scene-persistence#应用注册表)。
+
+### v6 行为组件
+
+`BehaviorDocument` 保留原有的 `type_id`、`version`、`params`、`state`、`node_refs` 和 `asset_refs`，并为每个实例保存以下字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `id` | 场景内唯一、保存后稳定的实例 ID；同一类型可以拥有多个实例 |
+| `owner` | `"scene"` 表示场景行为，`{ "node": "节点 ID" }` 表示挂载到节点 |
+| `enabled` | 是否执行；禁用实例的配置和状态仍可保存 |
+| `phase` | `"before_animation"` 或 `"after_animation"`，决定在动画求值前还是之后执行 |
+
+节点所有者和命名节点引用均使用 `NodeId`；资源引用使用 `AssetId` 与资源类型，不保存运行时句柄。删除所有者节点会一并移除它的组件，包括尚无实现的组件；其他仍存在的组件若引用被删除节点，保存会因悬空引用报错。实例 ID 的范围是单个场景：复制整份场景可以保留 ID，在同一场景中复制组件则应分配新 ID。
+
+需要编辑尚未安装实现的场景时，使用 `document.instantiate_for_editing(base, &registries)`。未知类型或版本的原始行为文档按 ID 保留，缺失诊断位于 `LoadedScene::behavior_diagnostics`，这些组件不会执行；后续快照和保存不会丢弃它们。`instantiate_with_registries`、严格文件加载和项目宿主仍要求实际注册的 codec，缺失实现时拒绝启动。仅导入类型目录只能生成编辑表单，不能代替可执行实现；自定义材质的加载仍按原有严格规则处理。
+
+读取 v2–v5 旧行为时，加载器按原数组位置生成确定性的 `legacy/behavior/{index}`，默认所有者为 Scene、启用为 true、执行阶段为 BeforeAnimation；v1 原本没有行为。首次保存为 v6 后显式记录这些 ID，重排实例不改变身份。场景格式升级不会自动升级自定义 codec 的数据版本；codec 迁移需应用显式提供。编辑器操作、Rust 项目宿主、生命周期及完整数据契约参见[行为组件与项目 Rust 逻辑](../../behavior-components.md)。
 
 ## 动画文件与大型场景
 
@@ -232,7 +249,7 @@ project/
 
 保存先完成编码和校验，再写入资源文件，最后原子替换场景 JSON。失败时旧场景文件和绑定信息保留；已经写入但没有被引用的新资源可能留下。再次保存不会自动清理历史资源，也没有自动垃圾回收；不要仅凭当前场景没有引用就删除可能仍被其他场景使用的文件。
 
-文件保存和加载接口仅用于原生文件系统；文档解析和实例化可用于其他支持的平台。目标目录需要预先存在，旁边的资源目录由保存器按需创建。当前写出场景格式 v5，读取时可以升级 v1–v4 文档，并保留已有原生动画引用。第三版引入原生几何/图片，第四版新增动画样本引用，第五版新增外部 LUT 来源；`.myth-geometry`、`.myth-image` 和 `.myth-animation` 各自使用独立的资源格式版本。
+文件保存和加载接口仅用于原生文件系统；文档解析和实例化可用于其他支持的平台。目标目录需要预先存在，旁边的资源目录由保存器按需创建。当前写出场景格式 v6，读取时可以升级 v1–v5 文档，并保留已有原生动画引用。第三版引入原生几何/图片，第四版新增动画样本引用，第五版新增外部 LUT 来源，第六版新增行为实例身份、所有者、启用状态和执行阶段；`.myth-geometry`、`.myth-image` 和 `.myth-animation` 各自使用独立的资源格式版本。
 
 ## 场景文件与运行时检查点
 

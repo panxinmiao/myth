@@ -1,184 +1,127 @@
-# 项目、多场景与可编程脚本设计
+# 项目、多场景与行为执行设计
 
-状态：M6a 工程清单与多场景编辑基础于 2026-09-14 接入代码；脚本 VM、执行阶段扩展与项目运行器仍为后续设计。本文区分本次实现的内容组织能力与后续运行调度，不以启动场景字段代表已经实现 Play Project。
+状态：工程与多场景编辑基础、原生行为组件、可选择执行阶段、项目 Rust 独立宿主已接入。当前可编程入口是项目自己的 Rust 源文件；尚未引入脚本 VM、运行中热重载或跨场景运行调度。具体操作与 API 见[行为组件与项目 Rust 运行指南](behavior-components.md)。
 
-建议顺序：工程文件与多场景管理 → 单场景脚本 → 项目运行与场景切换 → 热重载和更高级的制作工具。脚本应扩展现有原生 SceneLogic；项目负责内容组织和运行入口。
+## 当前分层
 
-## 当前基础与缺口
-
-| 当前实现 | 已有能力 | 需要补充 |
+| 层 | 已实现职责 | 当前边界 |
 | --- | --- | --- |
-| `myth_scene::SceneLogic` | `update(&mut Scene, &Input, dt)`，支持 Rust 类型和闭包 | 可编程源文件、实例身份、生命周期、参数 schema、错误诊断 |
-| `BehaviorDocument` / codec | 稳定类型/版本、参数、可选状态、显式节点/资产引用 | 脚本模块引用、实例 ID、启用状态、项目引用 |
-| `SceneManager` | 运行时 Scene 容器、活动句柄、创建/删除/切换活动项 | 文件清单、持久 SceneId、异步加载与完整资源上下文安装 |
-| `myth_project` / `.myth-project.json` | 独立版本、持久 ProjectId/SceneId、场景目录、启动项和共享过滤配置 | 脚本模块、项目运行器、可移植打包 |
-| `.myth-editor/project.json` | 恢复策略、编辑器相机、按工程记录的最近场景、旧目录模式过滤偏好 | 更多工作区布局偏好 |
-| Project 面板 | 工程清单操作、场景切换、目录扫描、依赖诊断和重定位 | 运行时场景调度、多标签与场景叠加 |
+| `myth_project` | 持久 ProjectId / SceneId、场景清单、启动项、共享渲染设置、可选 Rust 构建配置 | 不持有运行时 Scene 或 GPU 资源 |
+| `myth_scene` | `SceneLogic`、行为实例身份与所有者、启用状态、前后阶段、生命周期和错误诊断 | 原生 Rust API；没有脚本执行预算或事务回滚 |
+| `myth_scene_io` | 场景 v6、强类型行为 codec、可序列化类型目录和参数描述、未知行为保留 | 文档与目录不包含可执行 Rust 代码 |
+| `myth_preview` | 项目链接的独立宿主，严格加载场景，执行并渲染，接收 Pause / Step / Stop | 单个运行场景，画面显示在独立窗口 |
+| Editor | 场景与行为制作、构建配置、Cargo 结果与日志、目录导入、运行快照和进程控制 | 不把项目 Rust 类型动态装入编辑器进程 |
 
-当前没有 `SceneLogicContext`。`Scene::update` 的实际顺序为 SceneLogic → AnimationMixer → prepare_render；动画可能覆盖脚本对同一 TRS 的写入。`Engine::update` 只更新活动场景。这些约束需要在脚本 SDK 和调度中明确处理。
+原生 `SceneLogic` 仍是引擎扩展入口。现有 `update(&mut Scene, &Input, dt)` 实现继续工作；新实现可使用 `update_context(&mut BehaviorContext) -> BehaviorResult` 和 `on_start` / `on_stop`。每个实例选择 `BeforeAnimation` 或 `AfterAnimation`，不要求再实现一个 `late_update`。
 
-相关源码：[SceneLogic 与更新顺序](../crates/myth_scene/src/scene.rs)、[SceneManager](../crates/myth_assets/src/manager.rs)、[行为持久化](../crates/myth_scene_io/src/behavior.rs)、[LoadedScene](../crates/myth_scene_io/src/runtime.rs)、[编辑器偏好](../demo_apps/editor/src/project_config.rs)。
+## 项目、场景与工作区
 
-## 项目、场景、工作区分开
+**项目**定义内容目录与构建入口。清单版本独立于 Scene IO：项目清单当前为 schema 1，新增的 `rust` 是可选字段，旧工程无需迁移即可打开。
 
-**项目**是内容清单和运行入口，包括稳定 ProjectId、场景目录、启动 SceneId、共享渲染配置，后续再加入脚本模块与项目入口逻辑。项目清单使用自己的版本号，不复用 Scene IO 的版本号。
+**场景**保存节点、资产、镜头、灯光、环境、动画、行为参数与显式初始状态。Portrait 的三种光照是同一工程中的三个普通场景，共享源 GLB/HDR/LUT，各自保存作者设置；它们没有自动继承或同步修改关系。
 
-**场景**继续保存节点、相机、灯光、环境、材质、动画和行为。Portrait 的 Cinematic、Studio、Daylight 可成为同一项目的三个独立场景，共享 GLB/HDR/LUT 来源，各自保存灯光与镜头覆盖。后续若需要同时更新三者的结构，可再设计 Scene Variant/Prefab 的继承覆盖关系；第一版不必引入。
-
-**编辑器工作区**保留 `.myth-editor/`：当前保存导航相机/AA 覆盖、最近打开场景和恢复策略，面板布局持久化后续扩展。正式工程的各向异性过滤读取清单；旧目录模式继续读取原偏好，新建工程承接当前设置。编辑器相机姿态不会变成场景相机姿态。
-
-文件结构示意；`assets/` 可以自行组织，普通保存不会自动把外部资源复制到这里：
+**工作区**使用 `.myth-editor/`，保存导航相机和辅助显示偏好、最近场景、恢复信息及临时预览。编辑器相机姿态和运行快照不属于作者场景。
 
 ```text
-PortraitProject/
-  portrait.myth-project.json
+MyProject/
+  project.myth-project.json
   scenes/
-    cinematic.mythscene
+    main.mythscene
     studio.mythscene
-    daylight.mythscene
-  assets/
-    models/
-    environments/
-    luts/
-  scripts/                    # 脚本阶段加入
-  .myth-editor/               # 本机工作区，不是项目定义
+  code/
+    Cargo.toml
+    Cargo.lock
+    src/main.rs
+    src/behaviors.rs
+  .myth-editor/
+    preview/<unique-session>/  # 临时运行快照
 ```
 
-最小清单示意；示例 ID 是便于阅读的占位值，实际创建使用持久唯一 ID：
+清单中的可选构建配置：
 
 ```json
-{
-  "schema_version": 1,
-  "project_id": "portrait-project-id",
-  "name": "Portrait",
-  "startup_scene": "portrait-cinematic-id",
-  "scenes": [
-    { "id": "portrait-cinematic-id", "name": "Cinematic", "path": "scenes/cinematic.mythscene" },
-    { "id": "portrait-studio-id", "name": "Studio", "path": "scenes/studio.mythscene" },
-    { "id": "portrait-daylight-id", "name": "Daylight", "path": "scenes/daylight.mythscene" }
-  ],
-  "renderer": { "anisotropy_clamp": 4 }
+"rust": {
+  "manifest": "code/Cargo.toml",
+  "package": "myth_project_host",
+  "bin": "myth_project_host"
 }
 ```
 
-M6a 提供 New/Open/Save Project，场景新建、加入、重命名、复制、从清单移除及启动场景选择；从清单移除不删除场景文件。一次编辑一个场景，沿用未保存修改保护；项目清单与当前场景分别维护修改状态。`Save project` 只保存清单，`Save` / Ctrl+S 保存当前场景并提交当前待保存的清单修改；新建/加入/复制场景及场景 Save As 同样在目标场景准备成功后提交清单。
+`manifest` 相对工程目录，必须指向工程内的 Cargo.toml；package / bin 是 Cargo 名称，不是 shell 命令。创建模板时在该 Cargo.toml 中写入所选 Myth SDK 的本地 path 依赖。复制工程到其他机器后需修正这个依赖位置；清单的相对路径并不自动使 SDK 依赖可移植。
 
-打开工程时优先恢复工作区记住的有效 SceneId，否则打开启动场景。空工程可以继续新建或加入场景。`Play scene` 仍只预览当前编辑场景；启动项不是这一按钮的运行目标，Play Project 与运行时切换留给 M6c。`Create Portrait project...` 生成 Cinematic、Studio、Daylight 三个普通可编辑场景，并复用原 Showcase 参数代码与资源来源。
+打开工程只读取内容和配置。用户明确点击 Build / Play 后才运行 Cargo 和项目宿主。初始化模板遇到已有 `code/` 会拒绝覆盖；已有代码可通过 Run settings 绑定其 manifest / package / bin。
 
-### 身份、路径与保存
+### 身份与保存边界
 
-- ProjectId、SceneId 和后续 ScriptId 持久保存；重命名或搬移保持 ID，复制为新场景分配新 ID。`SceneHandle`、`Scene::id()`、NodeHandle 和注册表槽位只属于某次运行。
-- NodeId / AssetId 当前只在单份 SceneDocument 内有意义。项目层引用必须带所属 SceneId；初版跨场景通信使用事件和纯数据，不保存另一场景的运行时句柄。
-- 清单中的场景路径相对清单所在目录；**场景里的资源 URI 继续相对场景文件目录**。不能加入工程后就改成从工程根目录解析。
-- 清单内场景限定在工程目录内，校验重复 ID、重复文件、路径逃逸和无效启动项。项目之外的现有场景可独立打开，或通过明确的加入/复制流程带入项目。
-- 外部模型、HDR、LUT 沿用现有来源政策，跨盘引用可以保留绝对路径。普通保存不复制或改写它们；可移植打包单独实现。
-- “保存当前场景到新位置”和“复制为新场景”在 UI 上区分。场景 Save As 保持 SceneId 并改变条目路径，Duplicate active 为当前作者内容分配新 SceneId；两者都保留源场景文件。先完成目标场景和原生侧文件保存、URI 重定位，再原子更新清单；清单提交失败时保留旧条目和打开状态，产生的新文件会报告为未加入项目的文件。
-- 项目 Save As 应提供明确的工程复制/依赖处理规则。第一阶段仅保存原位置清单，不提供语义不完整的“复制一个清单到任意目录”。
+- ProjectId / SceneId 持久保存；改名和场景另存位置保留 SceneId，复制为新场景生成新 SceneId。
+- NodeId、AssetId、行为实例 id 作用域都是单份场景。它们不能代替另一个场景的运行时 NodeHandle。
+- 清单中的场景路径相对清单目录；资源 URI 继续相对各场景文件目录。加入工程不会改变资源解析基准。
+- 场景清单检查重复 ID、重复文件、路径逃逸与启动项有效性。移除清单项不删除源文件。
+- 先保存目标场景与原生侧文件，再原子更新清单；源 GLB、HDR、纹理和 LUT 不因普通保存被重写。
+- 工程与场景分别记录未保存状态。Save project 保存清单；保存当前工程内场景时也会提交待保存的清单修改。
+- 一次编辑一个场景。打开工程优先恢复有效最近场景，否则选择启动项；当前 Play project 使用正在编辑的场景快照，尚不根据启动项运行完整工程流程。
 
-加入脚本后，同工程复制场景继续引用既有脚本和其他场景；复制操作明确标注并重映射指向原 SceneId 的自引用到新 SceneId。跨工程复制带 project_refs 的场景需要显式依赖导入和引用映射，不能按文件同名、显示名或未经核对的 ID 自动绑定。第一版未提供依赖映射时拒绝直接加入可运行清单，仍可独立查看文档和诊断缺失引用。
+每个 `LoadedScene` 持有配套 Scene、AssetServer 和 SceneBindings。独立宿主使用该资产上下文渲染；不能仅把 Scene 移交给 SceneManager 后继续使用另一份 engine.assets。
 
-共享源文件不等于共享可变运行时状态。三个 Portrait 场景可以引用同一 GLB，但各自的材质覆盖、SSS 和脚本变量应独立。第一版保持隔离加载，后续再共享不可变源缓存；共享可变资产需要实例化或 copy-on-write 语义。
+## 行为组件与持久化
 
-## 脚本机制
+场景 v6 为每个 `BehaviorDocument` 增加稳定 `id`、`owner`、`enabled` 和 `phase`。owner 可以是整个场景，或一个稳定 NodeId；它与可选的目标引用是不同概念。一个节点可以挂载多个同类型实例，每个实例拥有独立身份和运行状态。
 
-### 原生逻辑与脚本适配器
+原有 type_id / version / params / state / node_refs / asset_refs 保持原用途。可编程类型的源文件放在项目代码中，场景只保存数据与注册类型身份。将 DLL 路径、Rust 类型名或 NodeHandle 写进 JSON 不能使其成为可加载行为。
 
-保留现有 Rust SceneLogic，用于内置逻辑、重计算和引擎扩展；新增通用 `ScriptLogic`，供用户编写模型控制、镜头跟随、灯光变化和场景流程。GPU pass、定制渲染管线等仍由原生扩展提供，脚本调用其参数/API。
+- `BehaviorRegistry` 将稳定类型 ID 与一个强类型 `BehaviorCodec::Logic` 关联，承担 validate / restore / capture。
+- `BehaviorTypeDescriptor` 提供显示名、所有者策略、默认参数/状态、默认阶段、字段类型和类型化引用；`BehaviorCatalog` 可导出为 JSON。
+- 字段支持 bool、浮点、整数、字符串、枚举、Vec3、RGB / RGBA 颜色；节点和资产引用有独立字段与必填标记。
+- 目录校验只检查元数据及参数描述。Rust codec 继续校验业务语义；元数据匹配不意味着编辑器拥有该行为的实现。
+- 同一 Rust Logic 类型只注册一个类型 ID。自定义新类型使用新 Rust 类型；一个类型可产生任意多个场景实例。
 
-拟设 `myth_script`，负责 VM、模块加载、编译缓存、宿主 API、运行实例和 codec。它可以依赖 `myth_scene_io` 提供适配器；`myth_scene` 与 `myth_scene_io` 不反向依赖某个脚本语言。工程模型已放入小型 `myth_project`，不依赖 GPU 或场景加载器，可由编辑器和运行应用共同使用；编辑器 UI 留在 `demo_apps/editor`。
+旧 v2–v5 行为没有实例 ID，按原数组位置迁移为确定性的场景局部 `legacy/behavior/{index}`，缺省 Scene / enabled / BeforeAnimation。相同内容的多个实例不会合并。保存为 v6 后显式固定 ID；重排不再改变身份。v4/v5 原生动画侧文件的 URI 与摘要在迁移时保留。旧 v1 无行为数据，沿现有规则升级。
 
-当前 BehaviorRegistry 对同一种 Rust Logic 类型只允许一个注册 ID。因此使用一个通用 codec（例如 `myth.script.rhai`），每个文件是一个模块，多次使用产生多个独立实例，不为每份脚本文件重复注册 Rust 类型。
+严格加载要求精确注册类型及 codec 版本。版本变化由应用显式调用 `BehaviorRegistry::migrate_document`；没有迁移实现时拒绝，不自动猜测参数含义。编辑器使用 `instantiate_for_editing` 保留缺失或版本不匹配的实现，提供诊断、允许保存；它们没有运行实例，不参与执行。capture 按 ID 合并已运行实例与保留的原始数据，禁用实例也不会丢失。
 
-### 第一候选语言：Rhai，先做小型验证
-
-倾向先用 Rhai 验证，因为本项目以 Rust 为主；其 `sync` 特性可让 Engine/Scope/AST 满足现有 SceneLogic 的 `Send + Sync` 约束，也支持 WASM 构建。这是基于集成边界的初步选择，尚未引入依赖或固定 SDK。[Rhai 特性说明](https://rhai.rs/book/start/features.html)、[WASM 支持](https://rhai.rs/book/start/builds/wasm.html)。
-
-初始候选配置使用 `sync + no_closure`，不暴露共享可变 userdata。Rhai 的 sync 闭包捕获值具有共享锁语义，重入访问可能阻塞，操作数预算不能打断锁等待；语言验证须包括此类输入的拒绝。需要闭包能力时，再单独设计状态和重入边界。[Rhai 闭包约束](https://rhai.rs/book/language/fn-closure.html)。
-
-Lua 是另一候选，尤其适合希望使用协程表达剧情等待/顺序流程的场景；官方语言提供 coroutine。若选择它，需要同时验证 Rust 绑定的线程约束与桌面/Web 构建。[Lua 协程](https://www.lua.org/manual/5.4/manual.html#2.6)。第一版只实现一种后端，模块和稳定引用模型保持独立。
-
-验证内容包括：桌面与浏览器运行同一脚本、现有线程约束、函数调用和参数绑定、编译行列错误、无限循环中断、稳定引用恢复，以及实际帧成本。Rhai 在 WASM 中的文件/模块加载受限，因此源文件由项目资源加载器提供，不能依赖 VM 直接访问文件系统。
-
-### 模块与实例持久化
-
-项目脚本模块记录稳定 ScriptId、源码路径、语言/宿主 API 版本和参数 schema。编译产物按源码及依赖内容摘要缓存；不把 VM 字节码或 AST 作为场景存档格式。源码是项目内可编辑文本文件，场景保存不会覆盖它。
-
-场景脚本实例需要稳定 BehaviorInstanceId、ScriptId、enabled、执行阶段与阶段内顺序、作者参数以及声明引用；一份源码可以用于多对象、多场景，各实例有独立运行状态。首版先支持场景级行为和明确的 target 节点引用；对象附着脚本需另定义 owner 销毁语义，再提供“Add Script”组件式体验。
-
-现有 BehaviorDocument 尚无实例 ID、enabled 或项目引用。建议演进通用行为描述：保留 params/state/node_refs/asset_refs，新增兼容默认值的实例字段及类型化 project_refs，至少区分 ScriptId 与目标 SceneId。脚本引用必须参与项目依赖验证、重命名/移动、清单维护和后续打包，不能仅将文件路径藏在 params 的任意字符串里。新场景格式需版本迁移，并在写盘时固定旧行为分配的实例 ID。
-
-依赖项目脚本的场景由宿主提供项目解析上下文。缺上下文或缺源码时保留文档并报告依赖，Play 不静默跳过行为。原生/无脚本场景继续支持独立加载；未来导出独立场景包时显式携带脚本依赖。
-
-参数 schema 首版采用模块描述中的静态 JSON 元数据，支持 bool、整数/浮点、枚举、向量/颜色和节点/资产/场景引用，包含默认值、范围和单位。Inspector 据此生成表单，不需要为了显示属性而执行脚本。后续再增加注解语法和更好的语言工具。
-
-### 生命周期、动画顺序与状态
-
-编辑状态只读取源码、校验和编译，不执行模块顶层副作用或生命周期。codec restore 只构造实例，因为编辑场景同样调用 instantiate。Play/Stop 由运行会话显式启动和销毁实例。
-
-Rhai 的 Full 优化可在编译时调用具有常量参数的宿主函数，因此编辑态编译使用没有副作用宿主函数的独立 Engine，并限定 Simple/None 优化。不能仅凭调用 compile 而不是 eval 就认定没有执行副作用。[编译期副作用](https://rhai.rs/book/engine/optimize/side-effects.html)。
-
-本次保持原生 SceneLogic → 动画 → prepare_render 的既有执行顺序。把全部逻辑移到动画之后在技术上可行，但逻辑本帧发出的 play/stop/seek/速度/权重修改要到下一次动画求值才反映到姿态；同一 TRS 的最终写入者也从动画变成逻辑。仅交换两个循环还不能让相机读到本帧目标的缓存世界矩阵。因此不以全局调换顺序替代明确的依赖关系。
-
-M6b 倾向提供 `on_start`、一个 `on_update`、`on_event`、`on_stop`，并为每个实例声明 `BeforeAnimation` 或 `AfterAnimation` 阶段。动画控制选择前阶段，跟随动画目标的镜头和最终姿态修正选择后阶段；不要求每个脚本同时编写 update 与 late_update。底层仍保留动画前后的两个调度位置。它们均不是当前已有 API；第一版不引入协程恢复、任意脚本时间轴回放或网络同步。
+## 执行阶段与生命周期
 
 ```text
-输入 / 已排队事件
-  → BeforeAnimation 实例的 update（旧原生逻辑保持此默认值）
-  → 提交该阶段有效命令
-  → 动画求值
-  → 更新世界矩阵
-  → AfterAnimation 实例的 update（例如跟随已动画化目标的相机）
-  → 提交命令 / prepare_render
-  → 宿主帧边界处理场景切换完成事件
+输入与本帧时间
+  → 更新模拟帧的变换边界
+  → BeforeAnimation：按实例顺序 on_start（首次）→ update
+  → AnimationMixer 求值
+  → AfterAnimation：按实例顺序 on_start（首次）→ update
+  → 提交行为增删、启用与关闭请求
+  → 刷新最终世界矩阵、骨骼、Morph 和渲染派生状态
 ```
 
-具体 trait 方法与脚本元数据签名在 M6b 确定；旧行为缺省为 BeforeAnimation，阶段内保持文档顺序，作者选择的阶段必须持久化。多个实例写同一属性按顺序处理并可诊断。单个实例需要同时控制动画和修正姿态时，可先分成协作实例；是否再加入第二个可选回调由实际案例决定。
+同阶段保持作者文档顺序。每个回调前刷新世界矩阵，使后续行为能观察前一个行为与动画的修改。回调内部“修改后立即读取世界变换”应使用 `BehaviorContext::world_transform`；直接读取 scene 缓存不隐含一次刷新。
 
-阶段间先刷新世界矩阵，帧末再刷新最终世界矩阵、蒙皮与 Morph 等派生数据；世界空间修改必须使用有效父变换，拒绝无法表达的 TRS。同阶段前一个实例修改父节点后，后一个实例的世界查询也需要明确定义刷新时点，不能直接暴露过期缓存。矩阵刷新还需保留模拟/渲染历史的正确边界。后阶段动画事件可读取当前求值结果；不要用重复 `mixer.update(0)` 模拟命令提交，因为它会重新清空事件并求值姿态。
+动画播放、停止、速度和权重控制通常选择 BeforeAnimation；镜头跟随、最终姿态修正选择 AfterAnimation。不同阶段的先后优先于列表位置。多个行为写同一属性时后写覆盖，当前没有自动冲突求解。
 
-普通场景保存仅保存作者配置和初始状态；Play 中的变量、变换和材质修改随 Stop 丢弃。游戏存档/checkpoint 是另一项显式能力，只保存脚本声明的可序列化状态和版本，不保存 VM 堆、闭包、协程栈或引擎句柄。当前动画 Seek 继续只求值动画；脚本运行仅随 Play/Step 推进。
+restore、添加实例和 `prepare_render` 均不触发生命周期。第一次模拟更新前调用 on_start；暂停不重启实例，单步推进固定时间；禁用或移除已启动实例调用 on_stop，重新启用后在下一次更新重新 on_start。节点所有者删除时移除其行为；场景行为不会因某个被引用节点删除而自动变成节点组件。
 
-### 宿主 API 与错误边界
+在回调里请求新增的行为从下一 tick 开始运行；移除或禁用请求会抑制其本 tick 尚未执行的回调，实际容器变更在 tick 末完成。递归 Scene::update 不会重入本次调度。宿主正常 Stop 明确关闭生命周期；一般对象 Drop 不隐含任意用户回调。
 
-第一版开放稳定节点引用的 TRS、相机、灯光强度/颜色、已有材质参数、动画动作控制、输入、时间和日志。通过既有 Scene 编辑接口提交变更，维护 dirty 标记和渲染缓存；不把 `&mut Scene`、资产仓库或 GPU handle 暴露为任意可写对象。
+### 原生错误隔离的实际契约
 
-回调读取已声明对象的视图，写入暂存在命令队列和局部覆盖中；成功返回后校验并提交。一个回调失败则丢弃该回调尚未提交的状态和命令、停用该实例并显示文件/行列/实例/调用栈，保留其他实例。错误不是整个帧的回滚。构建、打开或编译错误不丢失作者文档；首版在 Play 前完整预检失败时整体拒绝启动。
+返回错误或可展开的 panic 会产生带实例、类型、生命周期阶段的诊断，停用该实例并尝试停止，其他实例继续。**原生回调不是事务**：错误前的场景修改、实例内部状态和已经排队的请求不会回滚。
 
-上述回调隔离要求运行状态是宿主管理的有界值数据，回调用独立副本或覆盖层；浅复制 Scope/共享 Dynamic 不构成回滚。首版不允许跨回调保存闭包、宿主句柄或任意共享可变对象。命令整批完成验证后才提交，提交过程不得再调用脚本或进行可能失败的资源 I/O，避免只应用一半。原生扩展若不能提供此契约，不进入首版事务 API。
+项目代码在独立进程运行，使宿主退出与编辑器作者文档隔离；这不是 Rust 沙箱。原生代码可以调用系统 API，也可能阻塞、耗尽资源或终止自身进程；当前没有指令预算。Stop 先请求宿主退出，超时后终止该进程。因此恢复后的运行变量、全局副作用或 SaveGame 均不属于本里程碑的保证。
 
-需要配置执行操作数、调用深度、字符串/集合大小和输出频率限制，防止用户误写循环冻结编辑器。Rhai 的操作计数可以限制脚本求值，但不等于实际耗时预算；宿主函数自身也须有界，加载和场景切换不能在回调里阻塞等待。保持检查开启。[Rhai 操作数限制](https://rhai.rs/book/safety/max-operations.html)。
+## 编辑器与独立宿主流程
 
-第一版不开放任意文件、网络、系统命令或原生库调用；资源访问通过声明依赖的宿主接口。工程导入/浏览不会自动执行代码，进入 Play 才运行项目脚本。后续扩展能力时单独定义宿主权限，不依赖“脚本语言天然安全”的假设。
+1. Run settings 初始化 Rust 模板或应用已有 Cargo 配置，保存工程清单。
+2. Build / refresh behaviors 编译项目，再启动其 `--describe` 入口取得并校验目录。协议入口不加载场景或调用行为生命周期；导出过程仍是在独立进程运行项目的 Rust main / 注册代码。
+3. SceneLogic 使用目录生成属性表单，作者选择 owner、参数、引用、启用状态及阶段，再显式 Apply。
+4. Play project 为当前已应用但可未保存的作者场景创建临时快照，保留原资源解析基准，构建并启动独立窗口；所有行为均由项目宿主的实际注册表严格预检。
+5. Pause / Resume / Step / Stop 控制该宿主。Stop 后作者场景、撤销历史和未保存状态保留，运行中修改不自动写回。
 
-编辑器首版提供新建模板、外部编辑器打开、保存后重新编译、行列错误跳转、日志和参数/引用表单。先支持停止后重新运行；运行中热重载后续采用“候选编译成功再替换”，状态显式迁移或重置，失败保留旧运行模块。
+Viewport preview 是编辑器内部的快速动画和内置行为预览。缺失项目实现时显示明确提示并跳过这些行为；完整项目行为应使用 Play project。动画姿态制作/Seek 只采样动画，不执行行为。
 
-## 项目运行与场景切换
+修改 `code/src/behaviors.rs` 后，停止旧宿主并重新 Build / Play 即可；编辑器无需重启。当前不在运行中替换代码，不迁移活动 Rust 对象，也不把独立窗口图像嵌入编辑器视口。
 
-本节为 M6c 设计，M6a 没有引入 ProjectRunner 或 Play Project。
+## 后续阶段
 
-`ProjectRunner` 管理启动场景、项目级逻辑、加载任务和活动运行场景。项目级逻辑在 Play Project 期间驻留，适合剧情流程和全局变量；场景级实例随场景进入/退出创建销毁。Play Scene 只运行当前场景；Stop 销毁模拟会话并回到作者状态。
+1. **项目运行与场景切换**：增加驻留项目状态、启动项运行语义、SceneId 引用和调度 API；候选 Scene / AssetServer / bindings 完整准备后，在帧边界整体切换。失败保留旧活动场景；过期异步结果不能覆盖新请求。
+2. **代码工具与重载**：源码导航、构建诊断跳转、构建缓存；随后再设计停止重建或候选替换与状态迁移。现有行为 state 不是整个 Rust 堆的存档。
+3. **可选脚本后端**：在同一 owner / phase / refs / catalog 边界上增加 VM 适配器，再选择语言并验证操作预算与宿主权限。此前 Rhai-first 只是候选方案，本次没有选定或实现 Rhai / Lua。
+4. **共享资产与打包**：独立场景之间共享不可变资源缓存、可移植依赖包、Prefab / Variant / 叠加场景。共享源文件不等于共享可变材质与行为状态。
 
-脚本 API 示意：`ctx.request_scene("next_scene")`，其中 `next_scene` 是 Inspector 绑定的稳定 SceneId 槽名。它只发出请求。宿主在帧边界异步加载候选目标及资源、校验脚本；目标进入回调在隔离候选上成功完成后，再退出旧场景、整体安装候选并发布就绪事件、重置相机历史。失败则保留当前场景并发送失败事件。候选初始化对项目全局变量、事件和后续切换请求的改动同样缓冲，失败一并丢弃；旧场景退出回调的错误仅作清理诊断，不让已准备好的切换悬置。
-
-首版一次只更新一个活动场景；未激活的场景不自动运行。加载期间合并相同目标请求，其他请求返回 Busy；显式取消后可开始新请求，过时任务结果不得覆盖当前会话。持久全局变量属于项目运行状态，跨场景节点通过事件或重新解析引用访问。叠加场景、预加载池和流式关卡以后扩展。
-
-**必须同时切换正确的资产上下文。** 当前 LoadedScene 持有 Scene、AssetServer、SceneBindings，instantiate 每次新建 AssetServer；不能只取出 Scene 交给 SceneManager 后继续使用 engine.assets。建议先定义运行场景记录，保留整个加载结果；集成 SceneManager 时添加安装/取出接口，Scene 由 manager 唯一拥有，其配套资产、bindings 和生命周期状态按同一 SceneHandle 管理。提交时原子更新两者，避免两个结构同时拥有或复制一份运行 Scene。
-
-这项集成由宿主负责，SceneLogic 不直接取得 SceneManager 的可变访问。共享资产池优化在隔离切换验收后再做，避免某个播放场景的材质或 SSS 修改污染编辑场景。
-
-## 实施与验收
-
-| 阶段 | 交付与验收 |
-| --- | --- |
-| M6a 工程基础（已接入代码） | 一个 Portrait 工程含三份场景；新建/加入/重命名/复制/移除/设启动场景，保存重开；源资源共享但光照独立；旧独立场景可用，路径重定位和写盘失败保留原状态 |
-| M6b 脚本基础（后续） | 完成语言小型验证；ScriptLogic codec、模块/实例/静态参数表单、稳定引用和诊断；转台、灯光变化、AfterAnimation 跟随相机及 BeforeAnimation 当帧控制；Play/Stop/Save/Open、编译错误、无限循环及丢失目标回归 |
-| M6c 工程运行 | Play Project 从启动场景运行，工程脚本按键或定时切换 Portrait 三种光照；正确资产上下文、生命周期和全局状态；失败/重复/取消请求保护，Stop 回到作者场景 |
-| M6d 制作增强 | 安全热重载、状态迁移、对象附着脚本、事件轨和更完善的编辑工具；再评估不可变资源缓存与 Scene Variant |
-
-这三个核心阶段分别解决“内容在哪里”“行为如何编写”“运行如何组织”。先让一个真实多场景 Portrait 工程贯通，再用 Lantern Court 的动态灯光/材质验证脚本 API；Gaussian Reveal 和 GPU 光注入继续通过原生扩展加参数接口接入。
-
-## Showcase 目录约定
-
-场景专属代码位于 `demo_apps/showcase/scenes/<name>/`：`main.rs` 负责应用入口与交互，`rig.rs` 负责镜头、灯光、材质和预设，已有 `capture.rs` 的场景保留自己的捕获适配。`src/runtime.rs` 仅承载共用运行辅助，`src/lib.rs` 导出需要复用的场景模块。
-
-Portrait 已迁至 `scenes/portrait/rig.rs`，与 Orrery 一样由 `src/lib.rs` 使用路径声明导出，公共名称仍为 `showcase::portrait`。编辑器和原示例复用同一个 rig，代码整理不改变现有场景文件或预设参数。
+运行时场景切换尚未开放 `request_scene` 等 API；也没有 on_event、协程恢复、SaveGame、脚本反向时间播放或网络同步。相关能力必须在实现时补齐版本、生命周期和失败恢复契约。
