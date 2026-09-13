@@ -26,6 +26,8 @@ pub struct ProjectConfig {
     pub editor_camera: crate::editor_camera::EditorCameraSettings,
     #[serde(default)]
     pub renderer: crate::renderer_preferences::RendererPreferences,
+    #[serde(default)]
+    pub recent_scenes: std::collections::BTreeMap<myth_project::ProjectId, myth_project::SceneId>,
 }
 
 impl Default for ProjectConfig {
@@ -36,6 +38,7 @@ impl Default for ProjectConfig {
             recovery_keep: 20,
             editor_camera: crate::editor_camera::EditorCameraSettings::default(),
             renderer: crate::renderer_preferences::RendererPreferences::default(),
+            recent_scenes: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -59,6 +62,8 @@ impl ProjectConfig {
 pub struct WorkspaceConfig {
     pub schema_version: u32,
     pub last_project: Option<PathBuf>,
+    #[serde(default)]
+    pub last_manifest: Option<PathBuf>,
 }
 
 impl Default for WorkspaceConfig {
@@ -66,6 +71,7 @@ impl Default for WorkspaceConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             last_project: None,
+            last_manifest: None,
         }
     }
 }
@@ -73,7 +79,7 @@ impl Default for WorkspaceConfig {
 impl WorkspaceConfig {
     pub fn validate(&self) -> Result<()> {
         check_version(self.schema_version)?;
-        if let Some(path) = &self.last_project {
+        for path in self.last_project.iter().chain(self.last_manifest.iter()) {
             let text = path
                 .to_str()
                 .ok_or_else(|| invalid("remembered project path must be valid Unicode"))?;
@@ -245,6 +251,13 @@ fn normalize_workspace(config: &mut WorkspaceConfig, startup_dir: &Path) -> Resu
         };
         config.last_project = Some(canonical_directory(&path)?);
     }
+    if let Some(path) = &config.last_manifest {
+        config.last_manifest = Some(std::path::absolute(if path.is_absolute() {
+            path.clone()
+        } else {
+            startup_dir.join(path)
+        })?);
+    }
     Ok(())
 }
 
@@ -306,6 +319,18 @@ pub fn remember_project(startup_dir: &Path, project_root: Option<&Path>) -> Resu
         startup_dir,
         &WorkspaceConfig {
             last_project: project_root.map(Path::to_owned),
+            ..WorkspaceConfig::default()
+        },
+    )
+}
+
+/// Remember a formal project separately from the legacy browser folder.
+pub fn remember_manifest(startup_dir: &Path, manifest: Option<&Path>, root: &Path) -> Result<()> {
+    save_workspace(
+        startup_dir,
+        &WorkspaceConfig {
+            last_project: Some(root.to_path_buf()),
+            last_manifest: manifest.map(Path::to_path_buf),
             ..WorkspaceConfig::default()
         },
     )

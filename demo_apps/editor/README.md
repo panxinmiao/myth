@@ -2,7 +2,7 @@
 
 Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享 Cargo workspace。它使用引擎的公开接口和 `myth_scene_io`，为场景创建、属性编辑、预览及保存提供最小工作闭环。初期留在仓库内便于同步验证引擎变化；应用内部按编辑会话、界面、视口和运行时适配分层，后续可以整体迁移为独立项目。
 
-当前已接入对象与相机 TRS 录帧工作区（M3c1），以及动画二进制持久化、材质资产库与材质球预览、场景镜头预览和 Grid 深度遮挡。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，界面使用英文，避免依赖系统中文字体。后续制作工具和项目管理的范围见[开发阶段](ROADMAP.md)。
+当前支持项目清单与多场景编辑（M6a），以及对象/相机动画制作、灯光环境和渲染配置、SSS 资产、材质球预览、场景镜头预览和 Grid 深度遮挡。Portrait 和 Myth Orrery 可从 Showcase 预设创建普通可保存场景；Portrait 还可以直接创建包含三种光照场景的工程。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，界面使用英文，避免依赖系统中文字体。后续脚本与工程运行的范围见[开发阶段](ROADMAP.md)。
 
 ## 启动
 
@@ -12,10 +12,11 @@ Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享
 cargo run -p myth_editor --release
 ```
 
-应用会创建一个可直接编辑的示例场景。也可以指定已有的 Myth 场景文件：
+应用优先恢复记住的工程；没有工程记录时创建一个可直接编辑的示例场景。也可以指定已有场景或工程清单：
 
 ```powershell
-cargo run -p myth_editor --release -- "D:/my-project/scenes/example.myth-scene.json"
+cargo run -p myth_editor --release -- "D:/my-project/scenes/example.mythscene"
+cargo run -p myth_editor --release -- "D:/my-project/portrait.myth-project.json"
 ```
 
 首次编译会构建引擎和图形依赖，耗时长于后续启动。
@@ -39,21 +40,59 @@ cargo run -p myth_editor --release --example recovery_render_diagnostic -- --imp
 
 ## 基本工作流
 
-1. 使用 `File > New scene` 新建场景，或通过 `Open scene...` 打开 `.myth-scene.json`。
+1. 使用 `File > New scene` 新建场景，或通过 `Open scene...` 打开 `.mythscene`（兼容旧 `.myth-scene.json`）。要组织多个场景，先在 `Project > Scenes` 新建或打开工程。
 2. 使用 `Add` 创建空节点、Box、Sphere、Plane、相机或灯光；使用 `Import glTF / GLB...` 导入模型。
 3. 在左侧 `Hierarchy` 中选中节点，或在视口中点击可拾取的对象。搜索框按节点名称和 ID 过滤结果。
 4. 使用视口 Gizmo 或右侧 `Inspector` 修改对象。`Object`、`Material / Texture` 和 `SceneLogic` 标签分别提供对象属性、资源编辑及场景逻辑。
-5. 点击 `Play scene` 按启动配置运行场景，或在动画面板点击 `Play selected` 预览所选动作；点击 `Stop` 返回编辑，最后用 `Save` 或 `Save as...` 保存。
+5. 点击 `Play scene` 按启动配置运行场景，或在动画面板点击 `Play selected` 预览所选动作；点击 `Stop` 返回编辑，最后用 `Save` 或 `Save scene to new location...`（Save As）保存。
 
 节点属性面板支持名称、可见性和局部位置、旋转、缩放。相机面板提供投影、视场角、裁剪距离等参数，并可指定场景相机。灯光面板提供颜色、强度、阴影开关及对应类型的基础参数。网格面板提供渲染和阴影开关；内置材质面板提供基础颜色，以及 Physical 材质的粗糙度、金属度等参数。
 
-底部包含 `Content Browser`、`Project`、`Materials`、`Animation` 和 `Log`。Content Browser 是**当前场景的资源列表**，支持卡片/列表切换及名称、类型、来源过滤；点击材质或纹理可在右侧检查和编辑。卡片显示类型、ID 和材质色块，尚不是渲染缩略图。Materials 集中管理场景材质；Project 浏览磁盘文件、场景依赖和恢复快照。日志记录编辑器操作与错误，不接管引擎的完整日志输出。
+底部包含 `Content Browser`、`Project`、`Materials`、`Animation` 和 `Log`。Content Browser 是**当前场景的资源列表**，支持卡片/列表切换及名称、类型、来源过滤；点击材质或纹理可在右侧检查和编辑。卡片显示类型、ID 和材质色块，尚不是渲染缩略图。Materials 集中管理场景材质；Project 管理工程场景清单，并浏览磁盘文件、场景依赖和恢复快照。日志记录编辑器操作与错误，不接管引擎的完整日志输出。
 
 动画、轨道、节点和资源引用的名称默认最多显示 32 个字符，长名保留首尾并以 `…` 省略中间；较窄的控件还会按宽度截断。悬停查看完整名称及 ID。实际名称、搜索内容、动画绑定和保存数据保持完整；名称输入框仍编辑完整内容。路径列使用稍长的显示预算，避免挤压其他操作。
 
+## 项目与多场景（M6a）
+
+工程清单 `.myth-project.json` 保存工程名称、持久 ProjectId、场景条目及其 SceneId、启动场景和项目渲染配置。每份 `.mythscene` 继续保存自己的对象、动画、材质、灯光、环境和镜头。`.myth-editor/` 是本机编辑器工作区，保存导航相机/AA 偏好、最近场景与恢复设置。
+
+在底部 **Project > Scenes** 使用以下操作：
+
+- **New project... / Open project...**：创建工程或打开已有清单。新工程同时创建并保存 `scenes/main.mythscene`。创建目标不能覆盖已有工程或场景文件。
+- **New scene... / Add existing...**：创建工程内场景，或加入已有文件。工程目录内的场景直接登记；目录外的场景需要明确选择工程内新位置，按场景保存流程复制并重定位资源 URI。
+- **Open scene**：先选择清单条目，再打开。一次只编辑一个场景；切换沿用未保存场景修改保护，目标完整加载成功后才替换当前场景及资产上下文。
+- **Scene name / Apply name**：修改条目显示名，保留 SceneId 和文件路径。名称显示会省略，悬停查看全名、路径与 ID；输入框编辑完整名称。
+- **Duplicate active...**：将当前活动场景的作者内容复制为新文件，分配新 SceneId，原文件保留。新副本开始自己的撤销历史。
+- **Set startup**：指定工程默认打开的场景。重新打开工程优先恢复工作区记住的有效最近场景，没有有效记录时使用启动项。列表分别标记 `Active` 和 `Startup`。
+- **Remove from project**：只移除清单条目，**不删除场景文件或资源**。移除启动项后以剩余首项作为启动项；可以移除至空清单。
+- **Project name / Apply name、Save project、Close project**：编辑工程名称、保存清单或结束工程编辑。
+
+**工程与场景有独立的修改状态。** `Save project` 只写清单，不替代场景 `Save` / Ctrl+S；在已打开工程内保存场景时，也会提交当前待保存的清单修改。项目名称、启动项和项目渲染配置的修改显示为 `Unsaved project`。新建、加入、复制和移除条目的文件操作同样会提交相应清单；场景 `Save scene to new location...`（Save As）会在新位置保存成功后更新条目路径并保持 SceneId。要保留两份可独立管理的场景，应使用 Duplicate active。首版不提供 Project Save As；工程复制与依赖打包后续单独设计。
+
+清单内场景必须位于工程目录内，使用相对清单目录的路径；场景自己的模型、图片、HDR、LUT 等 URI **仍相对该场景文件所在目录**。这些资源可以在工程外，跨盘可保持绝对路径。普通保存不会重写源 GLB、贴图或环境文件；程序化数据和动画二进制等由现有 Scene IO 原生资源流程保存。复制场景共享源文件，不共享可变的材质覆盖或运行时状态。
+
+保存目标场景及原生侧文件后才提交清单。加载或清单提交失败时保留当前可用会话并显示错误；若目标场景已经写成但清单写入失败，该新文件可能留在目标位置，可独立打开。场景 Save As 保留原文件，不会把目录移动操作混入场景保存。
+
+工程打开期间也可以编辑独立场景，保存后不会自动登记到清单；需要时使用 Add existing。独立场景另存为不能覆盖工程清单或已登记的另一场景；应先打开对应清单项进行编辑。若场景已经保存而清单写入失败，错误会明确报告这一部分完成的状态，内存中的原会话仍保留，磁盘场景不会自动回滚。
+
+**Create Portrait project...** 在所选清单目录下生成 `scenes/cinematic.mythscene`、`studio.mythscene`、`daylight.mythscene`，复用 Showcase 的 Portrait rig 与资源来源。三份场景各自保存光照、环境和镜头配置，可以逐个打开、修改、保存与重新加载；GLB/HDR/LUT 沿用相同来源，不复制三份源文件。该模板需要仓库中的 Showcase 资源可用，资源缺失时报告错误。它不建立场景继承关系，修改一份场景不会自动修改另外两份。
+
+首版的 **Play scene 仍只预览当前编辑场景**。启动场景用于打开工程时的默认选择；Play Project、脚本驱动切换、同时运行多个场景和项目全局状态属于后续阶段。现有独立场景工作流继续可用，不要求先创建工程。
+
+也可无窗口生成并逐个重开验证 Portrait 工程：
+
+```powershell
+$env:CARGO_INCREMENTAL = '0'
+cargo run -j 1 -p myth_editor --release --example project_portrait
+```
+
+默认输出 `target/m6a-portrait-project/portrait.myth-project.json`；使用 `-- "D:/MyPortrait"` 可指定新目录。若清单已经存在，只打开并验证，不覆盖已有修改。验证会检查三份场景的资源可用性；完成后在编辑器中使用 Open project 打开清单。
+
 ## 项目资源、重新导入与恢复（M3b2）
 
-`File > Choose project folder...` 或 Project 面板的 `Choose folder...` 选择项目目录。新建场景以所选项目作为资源基目录，已打开场景保持自己的资源解析基目录。启动工作目录的 `.myth-editor/workspace.json` 记住上次项目位置；项目自己的 `.myth-editor/project.json` 保存自动快照开关和保留数量。设置修改后在后台保存，正常退出时写完最新设置。换一个工作目录启动时使用该目录自己的项目记录。配置损坏或项目已不存在时回退到默认设置并显示原因，不阻止场景工作。
+旧目录模式通过 `File > Choose asset folder...` 或 Project 面板的同名按钮选择资源浏览与恢复目录；它本身不创建工程清单。打开正式工程后使用清单所在目录；要另选资源目录，先 Close project。新建独立场景以所选目录作为资源基目录，已打开场景保持自己的资源解析基目录。
+
+启动工作目录的 `.myth-editor/workspace.json` 记住上次目录/工程清单；工程目录下的 `.myth-editor/project.json` 保存导航相机、恢复策略和按 ProjectId 区分的最近场景。同目录的多个清单不会按场景显示名猜测最近项。设置修改后在后台保存，正常退出时写完最新设置。正式工程的各向异性过滤以清单为准，旧目录模式仍读取原偏好。换一个工作目录启动时使用该目录自己的项目记录。配置损坏或项目已不存在时显示原因并保留可用的独立场景入口。
 
 **Files** 按相对路径列出模型、图片、环境贴图、场景及 Shader 等文件，可搜索并直接打开场景或导入支持的模型/图片。Shader、原生侧车文件等类型当前用于浏览。Refresh 重新扫描磁盘。索引跳过 `.git`、`target`、`node_modules`、`.myth-editor`、符号链接及 Windows junction；默认最多列出 10,000 个资源、检查 50,000 个目录项、深入 32 层，达到限制或遇到访问错误时会提示。
 
@@ -200,7 +239,7 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 
 **Render → Editor camera** 默认继承活动场景相机的 AA，保留独立的导航姿态、FOV 和近裁剪面，因此自由观察场景时也能预览抗锯齿。取消 `Inherit AA from active scene camera` 可以单独配置；`Copy AA to editor override` 以当前场景 AA 作为覆盖的起点。没有活动相机时使用编辑器自己的配置，默认 FXAA Medium。精确复现构图、投影和镜头动画时，仍应使用场景相机视图。
 
-编辑器相机设置和 **Project rendering → Anisotropic texture filtering** 存在 `.myth-editor/project.json`，不修改作者场景或撤销历史。各向异性过滤默认 4x，与桌面 showcase 一致；RenderPath、设备选择等其他全局策略尚未提供项目面板。曝光、环境和后处理仍由场景共享。
+编辑器相机设置保存在 `.myth-editor/project.json`，不修改作者场景或撤销历史。**Project rendering → Anisotropic texture filtering** 在正式工程中保存在 `.myth-project.json` 清单，旧目录模式继续保存在编辑器偏好；默认 4x，与桌面 showcase 一致。RenderPath、设备选择等其他全局策略尚未提供项目面板。曝光、环境和后处理仍由场景共享。
 
 **SSSS 注册表**通过场景资产管理：在 **Materials → SSS profiles** 创建、复制或使用 Portrait skin 预设，选中后在 Inspector 编辑散射颜色、半径和显示名，再 `Apply changes`。将 profile 绑定到所选 PBR 材质，并启用材质 SSS 功能和 Render 中的 SSSS。共享 profile 会影响所有引用材质；被引用的 profile 不能直接删除。文件保存稳定资产 ID，加载时重新注册运行时槽位，无需手动维护注册表索引。
 
@@ -240,7 +279,7 @@ cargo run -p myth_editor --release --example showcase_parity
 
 已注册的其他逻辑可通过原始 JSON 编辑参数、状态和声明引用；类型和版本固定。Apply 会先验证数据与 codec，再恢复到隔离运行时；失败保留当前场景。默认只注册内置 `DayNightCycle`，其他业务逻辑需要在 `workflow::registries()` 中注册。编辑模式不执行 SceneLogic。
 
-可编程脚本、多场景工程文件与项目运行器尚未实现。下一阶段将区分工程清单、场景文档与本机编辑器偏好，并在原生 SceneLogic 之外增加脚本适配器；具体生命周期、引用、状态和场景切换方案见[工程与脚本设计](../../docs/editor-project-scripting-design.md)。
+多场景工程清单已接入；可编程脚本与项目运行器仍待后续实现。本次保持 SceneLogic 在动画之前执行。后续脚本倾向使用一个 update 加 BeforeAnimation / AfterAnimation 阶段：动画控制在前，镜头跟随或最终姿态修正在后，阶段间刷新世界矩阵，不要求每个脚本实现额外的 late_update。具体生命周期、引用、状态和场景切换方案见[工程与脚本设计](../../docs/editor-project-scripting-design.md)。
 
 ## 视口与快捷键
 
@@ -334,6 +373,8 @@ cargo run -p myth_editor --release --example showcase_parity
 | `workflow.rs` | 后台加载、导入、保存和运行时重建流程 |
 | `display_name.rs` | 显示名称省略、完整提示与稳定的选择标识 |
 | `project_assets.rs` / `project_panel.rs` | 磁盘索引、依赖诊断、路径替换与项目面板 |
+| `project_catalog.rs` / `project_workspace.rs` | 工程场景清单界面、隔离加载与场景/清单文件事务 |
+| `myth_project` crate | 独立版本的工程清单、稳定 ID、路径边界和原子保存 |
 | `project_config.rs` / `source_watch.rs` | 项目设置持久化及来源文件变化检测 |
 | `reimport.rs` / `review_panel.rs` | 导入基线、三方合并与变更/清理审查 |
 | `recovery.rs` | 作者快照、完整性验证、发现、恢复及受保护的历史清理 |

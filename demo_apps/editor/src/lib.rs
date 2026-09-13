@@ -18,6 +18,8 @@ pub mod material_assets;
 pub mod material_editor;
 pub mod project_assets;
 pub mod project_config;
+pub mod project_catalog;
+pub mod project_workspace;
 pub mod project_panel;
 pub mod recovery;
 pub mod render_settings;

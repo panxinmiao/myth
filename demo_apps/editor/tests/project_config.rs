@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use myth_editor::project_config::{
     CONFIG_SCHEMA_VERSION, MAX_RECOVERY_KEEP, ProjectConfig, WorkspaceConfig, load_project,
-    load_workspace, remember_project, save_project, save_workspace,
+    load_workspace, remember_manifest, remember_project, save_project, save_workspace,
 };
 
 struct Directory(PathBuf);
@@ -72,6 +72,142 @@ fn missing_preferences_use_defaults_without_creating_storage() {
     assert_eq!(workspace.config, WorkspaceConfig::default());
     assert!(workspace.warning.is_none());
     assert!(fs::read_dir(&directory.0).unwrap().next().is_none());
+}
+
+#[test]
+fn legacy_preferences_default_manifest_and_recent_scene_fields_without_rewriting() {
+    let directory = Directory::new();
+    let selected = directory.folder("selected");
+    let workspace_bytes = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "last_project": selected,
+    }))
+    .unwrap();
+    let workspace_path = directory.file(".myth-editor/workspace.json", &workspace_bytes);
+    let project_bytes = br#"{"schema_version":1,"auto_recovery":false,"recovery_keep":7}"#;
+    let project_path = directory.file("selected/.myth-editor/project.json", project_bytes);
+    let workspace = load_workspace(&directory.0);
+    assert!(workspace.warning.is_none());
+    assert!(workspace.config.last_manifest.is_none());
+    assert_eq!(
+        fs::canonicalize(workspace.config.last_project.unwrap()).unwrap(),
+        fs::canonicalize(&selected).unwrap()
+    );
+    let project = load_project(&selected);
+    assert!(project.warning.is_none());
+    assert_eq!(
+        project.config,
+        ProjectConfig {
+            auto_recovery: false,
+            recovery_keep: 7,
+            ..ProjectConfig::default()
+        }
+    );
+    assert!(project.config.recent_scenes.is_empty());
+    assert_eq!(fs::read(workspace_path).unwrap(), workspace_bytes);
+    assert_eq!(fs::read(project_path).unwrap(), project_bytes);
+}
+
+#[test]
+fn remembering_a_manifest_keeps_its_legacy_root_and_can_return_to_folder_mode() {
+    let directory = Directory::new();
+    let startup = directory.folder("workspace");
+    let project_root = directory.folder("workspace/项目 A");
+    let manifest = directory.file(
+        "workspace/项目 A/portrait.myth-project.json",
+        b"original project manifest",
+    );
+    remember_manifest(
+        &startup,
+        Some(Path::new("项目 A/portrait.myth-project.json")),
+        Path::new("项目 A"),
+    )
+    .unwrap();
+    let loaded = load_workspace(&startup);
+    assert!(loaded.warning.is_none());
+    assert_eq!(
+        fs::canonicalize(loaded.config.last_project.unwrap()).unwrap(),
+        fs::canonicalize(&project_root).unwrap()
+    );
+    let remembered = loaded.config.last_manifest.unwrap();
+    assert!(remembered.is_absolute());
+    assert_eq!(
+        fs::canonicalize(remembered).unwrap(),
+        fs::canonicalize(&manifest).unwrap()
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), b"original project manifest");
+    assert!(!project_root.join(".myth-editor").exists());
+    remember_manifest(&startup, None, &project_root).unwrap();
+    let folder_mode = load_workspace(&startup);
+    assert!(folder_mode.warning.is_none());
+    assert!(folder_mode.config.last_manifest.is_none());
+    assert_eq!(
+        fs::canonicalize(folder_mode.config.last_project.unwrap()).unwrap(),
+        fs::canonicalize(&project_root).unwrap()
+    );
+    assert_no_temporary_files(&startup);
+}
+
+#[test]
+fn recent_scenes_are_scoped_by_project_id_when_manifests_share_a_directory() {
+    use myth_project::{ProjectDocument, ProjectScene, ProjectSession};
+
+    let directory = Directory::new();
+    let project_root = directory.folder("projects");
+    let source = directory.file("projects/source.glb", b"unchanged shared source");
+    let mut identities = Vec::new();
+    let mut originals = vec![(source.clone(), fs::read(source).unwrap())];
+    for name in ["first", "second"] {
+        let scene_path = project_root.join(format!("{name}.mythscene"));
+        myth_scene_io::SceneDocument::new()
+            .save_to_file(&scene_path)
+            .unwrap();
+        let mut document = ProjectDocument::new(name);
+        let entry = ProjectScene::new(name, format!("{name}.mythscene"));
+        identities.push((document.project_id, entry.id));
+        document.startup_scene = Some(entry.id);
+        document.scenes.push(entry);
+        let manifest = project_root.join(format!("{name}.myth-project.json"));
+        let mut project = ProjectSession::create(&manifest, document).unwrap();
+        project.save().unwrap();
+        originals.push((manifest.clone(), fs::read(manifest).unwrap()));
+        originals.push((scene_path.clone(), fs::read(scene_path).unwrap()));
+    }
+    let mut config = ProjectConfig::default();
+    config.recent_scenes.extend(identities.iter().copied());
+    save_project(&project_root, &config).unwrap();
+    let first_load = load_project(&project_root);
+    assert!(first_load.warning.is_none());
+    assert_eq!(first_load.config.recent_scenes.len(), 2);
+    assert_eq!(
+        first_load.config.recent_scenes[&identities[0].0],
+        identities[0].1
+    );
+    assert_eq!(
+        first_load.config.recent_scenes[&identities[1].0],
+        identities[1].1
+    );
+
+    let mut changed = first_load.config;
+    let next_scene = myth_project::SceneId::new();
+    changed.recent_scenes.insert(identities[0].0, next_scene);
+    save_project(&project_root, &changed).unwrap();
+    let reloaded = load_project(&project_root);
+    assert!(reloaded.warning.is_none());
+    assert_eq!(reloaded.config, changed);
+    assert_eq!(
+        reloaded.config.recent_scenes[&identities[1].0],
+        identities[1].1
+    );
+    for (path, bytes) in originals {
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "preferences rewrote {}",
+            path.display()
+        );
+    }
+    assert_no_temporary_files(&project_root);
 }
 
 #[test]

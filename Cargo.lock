@@ -2226,6 +2226,7 @@ dependencies = [
  "myth_scene_io",
  "pollster",
  "rfd",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

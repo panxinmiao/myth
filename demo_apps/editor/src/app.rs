@@ -19,8 +19,10 @@ use crate::animation_preview::{PreviewCommand, PreviewController};
 use crate::animation_workbench::WorkbenchCommand;
 use crate::camera_editor::{self, CameraView};
 use crate::project_assets::{self, ProjectAssetKind, ProjectIndex, ScanLimits, SceneDependency};
+use crate::project_catalog::CatalogCommand;
 use crate::project_config::{self, ProjectConfig};
 use crate::project_panel::{ProjectCommand, ProjectView};
+use crate::project_workspace::{self, WorkspaceInstall};
 use crate::recovery::{self, RecoverySnapshot};
 use crate::reimport;
 use crate::review_panel::{self, ReviewChoice};
@@ -30,9 +32,16 @@ use crate::source_watch::{self, MetadataSnapshot, SourceChange};
 use crate::ui::{self, TransformMode, TransformSpace, UiAction, UiInput, UiState};
 use crate::viewport::Viewport;
 use crate::workflow;
+use myth_project::{ProjectSession, SceneId};
 
 #[derive(Clone)]
 enum Intent {
+    NewProject(bool),
+    OpenProject(Option<PathBuf>),
+    CloseProject,
+    ProjectScene(SceneId),
+    NewProjectScene,
+    AddProjectScene,
     New,
     Showcase(crate::showcase_scenes::ShowcasePreset),
     Open(Option<PathBuf>),
@@ -40,7 +49,28 @@ enum Intent {
     Exit,
 }
 
+impl Intent {
+    fn leaves_project(&self) -> bool {
+        matches!(
+            self,
+            Self::NewProject(_) | Self::OpenProject(_) | Self::CloseProject | Self::Exit
+        )
+    }
+    fn replaces_scene(&self) -> bool {
+        !matches!(self, Self::CloseProject)
+    }
+}
+
 enum TaskResult {
+    Workspace {
+        install: Box<WorkspaceInstall>,
+        saved: bool,
+    },
+    ProjectSaved {
+        project: Box<ProjectSession>,
+        removed: Option<SceneId>,
+    },
+    ProjectClosed,
     Cancelled,
     Exit(Option<String>),
     Notice(String),
@@ -111,6 +141,8 @@ enum UnsavedChoice {
     reason = "Refresh flags, editing and exit are independent states"
 )]
 pub struct EditorApp {
+    project: Option<ProjectSession>,
+    active_project_scene: Option<SceneId>,
     session: EditorSession,
     loaded: LoadedScene,
     preview: Option<LoadedScene>,
@@ -166,6 +198,8 @@ impl AppHandler for EditorApp {
         ))
         .expect("instantiate built-in editor scene");
         let mut app = Self {
+            project: None,
+            active_project_scene: None,
             session,
             loaded,
             preview: None,
@@ -207,7 +241,10 @@ impl AppHandler for EditorApp {
             app.error = Some(warning);
         }
         if let Some(path) = std::env::args_os().nth(1) {
-            app.perform(Intent::Open(Some(PathBuf::from(path))));
+            let path = PathBuf::from(path);
+            app.perform(open_intent(path));
+        } else if let Some(path) = workspace.config.last_manifest {
+            app.perform(Intent::OpenProject(Some(path)));
         }
         app
     }
@@ -230,7 +267,7 @@ impl AppHandler for EditorApp {
             }) {
                 self.import(Some(path.clone()));
             } else {
-                self.request(Intent::Open(Some(path.clone())));
+                self.request(open_intent(path.clone()));
             }
             return true;
         }
@@ -283,6 +320,8 @@ impl AppHandler for EditorApp {
             .map(|loaded| self.preview_controller.status(loaded));
         let busy = self.task.is_some() || self.viewport.is_dragging() || self.review.is_some();
         self.ui_state.project.reviewing = self.review.is_some();
+        self.ui_state.project.catalog.project = self.project.clone();
+        self.ui_state.project.catalog.active_scene = self.active_project_scene;
         let state_before = self.ui_state.clone();
         let ui_frame = self.ui_pass.begin_frame(native_window(window));
         let ((state, output, choice, review_choice), rendered) = ui_frame.run(|root| {
@@ -305,7 +344,14 @@ impl AppHandler for EditorApp {
                     preview: preview_status.as_ref(),
                 },
             );
-            let choice = self.modal.as_ref().and_then(|_| unsaved_dialog(root.ctx()));
+            let choice = self.modal.as_ref().and_then(|intent| {
+                unsaved_dialog(
+                    root.ctx(),
+                    intent.replaces_scene() && self.session.is_dirty(),
+                    intent.leaves_project()
+                        && self.project.as_ref().is_some_and(ProjectSession::is_dirty),
+                )
+            });
             let review_choice = self.review.as_ref().and_then(|review| match review {
                 Review::Cleanup(plan) => review_panel::cleanup_dialog(root.ctx(), plan),
                 Review::Reimport { plan, .. } => review_panel::reimport_dialog(root.ctx(), plan),
@@ -321,6 +367,13 @@ impl AppHandler for EditorApp {
             self.settings_changed_at = Instant::now();
         }
         self.ui_state = state;
+        if let Some(project) = &mut self.project
+            && project.document().renderer.anisotropy_clamp
+                != self.ui_state.renderer.anisotropy_clamp
+        {
+            project.document_mut().renderer.anisotropy_clamp =
+                self.ui_state.renderer.anisotropy_clamp;
+        }
         if let Some(choice) = review_choice {
             self.resolve_review(choice);
         }
@@ -470,9 +523,16 @@ impl AppHandler for EditorApp {
                 |name| name.to_string_lossy().into_owned(),
             );
         window.set_title(&format!(
-            "{}{} - Myth Editor{}",
+            "{}{}{} - Myth Editor{}",
             name,
             if self.session.is_dirty() { " *" } else { "" },
+            self.project
+                .as_ref()
+                .map_or_else(String::new, |project| format!(
+                    " · {}{}",
+                    project.document().name,
+                    if project.is_dirty() { " *" } else { "" }
+                )),
             if playing { " [Preview]" } else { "" }
         ));
     }
@@ -526,12 +586,174 @@ impl AppHandler for EditorApp {
 }
 
 impl EditorApp {
+    fn catalog_action(&mut self, command: CatalogCommand) {
+        if self.preview.is_some() || self.task.is_some() || self.block_unapplied() {
+            return;
+        }
+        self.finish_inspector();
+        match command {
+            CatalogCommand::NewProject => self.request(Intent::NewProject(false)),
+            CatalogCommand::CreatePortrait => self.request(Intent::NewProject(true)),
+            CatalogCommand::OpenProject => self.request(Intent::OpenProject(None)),
+            CatalogCommand::CloseProject => self.request(Intent::CloseProject),
+            CatalogCommand::OpenScene(id) => self.request(Intent::ProjectScene(id)),
+            CatalogCommand::NewScene => self.request(Intent::NewProjectScene),
+            CatalogCommand::AddScene => self.request(Intent::AddProjectScene),
+            CatalogCommand::SaveProject => self.save_project(),
+            CatalogCommand::DuplicateScene => {
+                let Some(project) = self.project.clone() else {
+                    return;
+                };
+                let session = self.session.clone();
+                self.spawn(async move {
+                    let Some(path) = project_scene_destination(
+                        &project,
+                        "Duplicate current scene",
+                        "copy.mythscene",
+                    )
+                    .await
+                    else {
+                        return Ok(TaskResult::Cancelled);
+                    };
+                    let name = scene_display_name(&path);
+                    let install =
+                        project_workspace::duplicate_scene(project, session, name, path).await?;
+                    Ok(TaskResult::Workspace {
+                        install: Box::new(install),
+                        saved: false,
+                    })
+                });
+            }
+            CatalogCommand::RemoveScene(id) => {
+                let Some(project) = self.project.clone() else {
+                    return;
+                };
+                self.spawn(async move {
+                    let project = project_workspace::remove_catalog_scene(project, id)?;
+                    Ok(TaskResult::ProjectSaved {
+                        project: Box::new(project),
+                        removed: Some(id),
+                    })
+                });
+            }
+            CatalogCommand::RenameScene(id, name) => self.edit_project(|document| {
+                if let Some(scene) = document.scene_mut(id) {
+                    scene.name = name;
+                }
+            }),
+            CatalogCommand::RenameProject(name) => {
+                self.edit_project(|document| document.name = name);
+            }
+            CatalogCommand::SetStartup(id) => {
+                self.edit_project(|document| document.startup_scene = Some(id));
+            }
+        }
+    }
+
+    fn edit_project(&mut self, edit: impl FnOnce(&mut myth_project::ProjectDocument)) {
+        let Some(mut project) = self.project.clone() else {
+            return;
+        };
+        edit(project.document_mut());
+        match project.document().validate() {
+            Ok(()) => self.project = Some(project),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn save_project(&mut self) {
+        let Some(mut project) = self.project.clone() else {
+            return;
+        };
+        self.spawn(async move {
+            project.save().map_err(project_error)?;
+            Ok(TaskResult::ProjectSaved {
+                project: Box::new(project),
+                removed: None,
+            })
+        });
+    }
+
+    fn remember_manifest(&mut self, manifest: Option<&std::path::Path>) {
+        if let Err(error) = project_config::remember_manifest(
+            &self.startup_dir,
+            manifest,
+            &self.ui_state.project.root,
+        ) {
+            self.error = Some(format!("Workspace selection was not saved: {error}"));
+        }
+    }
+
+    fn install_scene(&mut self, session: EditorSession, loaded: LoadedScene, saved: bool) {
+        if !saved
+            && !session.can_undo()
+            && session
+                .document
+                .editor_metadata
+                .contains_key("myth.editor.showcase.v1")
+        {
+            self.ui_state.camera_view = CameraView::ActiveScene;
+            self.ui_state.camera_aspect = camera_editor::CameraAspect::Fixed;
+        }
+        self.end_pose();
+        self.viewport.cancel(&mut self.loaded);
+        self.session = session;
+        self.reset_source_watch();
+        self.invalidate_project_dependencies();
+        self.loaded = loaded;
+        self.material_preview_dirty = self.ui_state.material_preview.is_some();
+        self.preview = None;
+        self.pending_preview.clear();
+        self.inspector_edit = false;
+        self.last_recovery_fingerprint = None;
+        self.settings_changed_at = Instant::now();
+        self.ui_state.record_event(if saved {
+            format!(
+                "Saved {}",
+                self.session
+                    .path
+                    .as_deref()
+                    .map_or_else(|| "scene".into(), |p| p.display().to_string())
+            )
+        } else {
+            "Scene transaction completed.".into()
+        });
+        if saved && let Some(intent) = self.after_save.take() {
+            self.perform(intent);
+        }
+    }
+
+    /// Finish the previous workspace write before changing its root. Failures
+    /// leave the current editing session installed and remain actionable.
+    fn flush_preferences(&mut self) -> impl Future<Output = IoResult<()>> + Send + 'static {
+        let root = self.ui_state.project.root.clone();
+        let config = self.current_settings();
+        let prior = self.settings_task.take();
+        async move {
+            if let Some(write) = prior {
+                let _ = write.await;
+            }
+            project_config::save_project(&root, &config)
+        }
+    }
+
     fn current_settings(&self) -> ProjectConfig {
+        let mut recent_scenes = self.saved_settings.recent_scenes.clone();
+        if let (Some(project), Some(scene)) = (&self.project, self.active_project_scene) {
+            recent_scenes.insert(project.document().project_id, scene);
+        }
         ProjectConfig {
             auto_recovery: self.ui_state.project.auto_recovery,
             recovery_keep: self.ui_state.project.recovery_keep,
             editor_camera: self.ui_state.editor_camera.clone(),
-            renderer: self.ui_state.renderer.clone(),
+            // Formal projects own renderer settings; keep the legacy preference
+            // available when a scene is edited without a manifest.
+            renderer: if self.project.is_some() {
+                self.saved_settings.renderer.clone()
+            } else {
+                self.ui_state.renderer.clone()
+            },
+            recent_scenes,
             ..ProjectConfig::default()
         }
     }
@@ -661,6 +883,8 @@ impl EditorApp {
                 Ok(Ok(Some(snapshot))) => {
                     if self.ui_state.project.root.canonicalize().ok().as_ref()
                         == Some(&snapshot.manifest.project_root)
+                        && snapshot.manifest.original_scene_path == self.session.path
+                        && snapshot.manifest.original_asset_base == self.session.asset_base
                     {
                         self.last_recovery_fingerprint =
                             Some(snapshot.manifest.authoring_fingerprint.clone());
@@ -803,6 +1027,10 @@ impl EditorApp {
 
     fn project_action(&mut self, command: ProjectCommand) {
         match command {
+            ProjectCommand::Catalog(command) => {
+                self.catalog_action(command);
+                return;
+            }
             ProjectCommand::ShowRecovery => {
                 self.ui_state.dock = ui::DockTab::Project;
                 self.ui_state.project.view = ProjectView::Recovery;
@@ -814,6 +1042,10 @@ impl EditorApp {
                 return;
             }
             ProjectCommand::ChooseRoot => {
+                if self.project.is_some() {
+                    self.error = Some("Close the current project before choosing a different asset folder. Project scenes resolve assets from their own directories.".into());
+                    return;
+                }
                 let root = self.ui_state.project.root.clone();
                 let startup = self.startup_dir.clone();
                 let settings = self.current_settings();
@@ -1110,7 +1342,11 @@ impl EditorApp {
                 unreachable!("handled pose command")
             }
             UiAction::Project(_) => unreachable!("handled project command"),
-            UiAction::New => self.request(Intent::New),
+            UiAction::New => self.request(if self.project.is_some() {
+                Intent::NewProjectScene
+            } else {
+                Intent::New
+            }),
             UiAction::NewShowcase(preset) => self.request(Intent::Showcase(preset)),
             UiAction::ImportLut => self.import_lut(),
             UiAction::Open => self.request(Intent::Open(None)),
@@ -1533,6 +1769,66 @@ impl EditorApp {
         }
         let result = pollster::block_on(self.task.take().expect("finished task"));
         match result {
+            Ok(Ok(TaskResult::Workspace { install, saved })) => {
+                if !saved {
+                    self.close_material_preview();
+                }
+                let WorkspaceInstall {
+                    project,
+                    active_scene,
+                    session,
+                    loaded,
+                } = *install;
+                let changed_project = self
+                    .project
+                    .as_ref()
+                    .is_none_or(|old| old.path() != project.path());
+                if changed_project {
+                    let config = project_config::load_project(project.root());
+                    self.ui_state.project.root = project.root().to_path_buf();
+                    self.ui_state.project.index = None;
+                    self.ui_state.project.recoveries = Arc::new(Vec::new());
+                    self.ui_state.project.auto_recovery = config.config.auto_recovery;
+                    self.ui_state.project.recovery_keep = config.config.recovery_keep;
+                    self.ui_state.editor_camera = config.config.editor_camera.clone();
+                    self.saved_settings = config.config;
+                    if let Some(warning) = config.warning {
+                        self.error = Some(warning);
+                    }
+                    self.remember_manifest(Some(project.path()));
+                }
+                self.ui_state.renderer.anisotropy_clamp =
+                    project.document().renderer.anisotropy_clamp;
+                self.project = Some(project);
+                self.active_project_scene = active_scene;
+                self.ui_state.dock = ui::DockTab::Project;
+                self.ui_state.project.view = ProjectView::Scenes;
+                self.install_scene(session, loaded, saved);
+            }
+            Ok(Ok(TaskResult::ProjectSaved { project, removed })) => {
+                self.project = Some(*project);
+                if removed.is_some() && removed == self.active_project_scene {
+                    self.active_project_scene = None;
+                }
+                self.project_needs_refresh = true;
+                self.ui_state.record_event(if removed.is_some() {
+                    "Scene removed from project; its file and open authoring state were kept."
+                } else {
+                    "Project manifest saved; scene files were not changed."
+                });
+                if let Some(intent) = self.after_save.take() {
+                    self.perform(intent);
+                }
+            }
+            Ok(Ok(TaskResult::ProjectClosed)) => {
+                self.saved_settings = self.current_settings();
+                self.project = None;
+                self.active_project_scene = None;
+                self.ui_state.renderer = self.saved_settings.renderer.clone();
+                self.remember_manifest(None);
+                self.ui_state
+                    .record_event("Project closed; the current scene remains open independently.");
+            }
             Ok(Ok(TaskResult::Pose(pose))) => {
                 self.end_pose();
                 self.close_material_preview();
@@ -1640,40 +1936,13 @@ impl EditorApp {
                 loaded,
                 saved,
             })) => {
-                if !saved
-                    && !session.can_undo()
-                    && session
-                        .document
-                        .editor_metadata
-                        .contains_key("myth.editor.showcase.v1")
-                {
-                    self.ui_state.camera_view = CameraView::ActiveScene;
-                    self.ui_state.camera_aspect = camera_editor::CameraAspect::Fixed;
-                }
-                self.end_pose();
-                self.viewport.cancel(&mut self.loaded);
-                self.session = *session;
-                self.reset_source_watch();
-                self.invalidate_project_dependencies();
-                self.loaded = *loaded;
-                self.material_preview_dirty = self.ui_state.material_preview.is_some();
-                self.preview = None;
-                self.pending_preview.clear();
-                self.inspector_edit = false;
-                self.ui_state.record_event(if saved {
-                    format!(
-                        "Saved {}",
-                        self.session
-                            .path
-                            .as_deref()
-                            .map_or_else(|| "scene".into(), |p| p.display().to_string())
-                    )
-                } else {
-                    "Scene transaction completed.".into()
+                self.active_project_scene = self.project.as_ref().and_then(|project| {
+                    session
+                        .path
+                        .as_deref()
+                        .and_then(|path| catalog_scene_for_path(project, path))
                 });
-                if saved && let Some(intent) = self.after_save.take() {
-                    self.perform(intent);
-                }
+                self.install_scene(*session, *loaded, saved);
             }
             Ok(Ok(TaskResult::Preview { loaded, controller })) => {
                 self.ui_state.camera_view = CameraView::ActiveScene;
@@ -1719,7 +1988,10 @@ impl EditorApp {
         }
         self.viewport.cancel(&mut self.loaded);
         self.finish_inspector();
-        if self.session.is_dirty() {
+        if (intent.replaces_scene() && self.session.is_dirty())
+            || (intent.leaves_project()
+                && self.project.as_ref().is_some_and(ProjectSession::is_dirty))
+        {
             self.modal = Some(intent);
         } else {
             self.perform(intent);
@@ -1735,6 +2007,160 @@ impl EditorApp {
             self.close_material_preview();
         }
         match intent {
+            Intent::NewProject(portrait) => {
+                let flush = self.flush_preferences();
+                let root = self.ui_state.project.root.clone();
+                let renderer = myth_project::ProjectRendererSettings {
+                    anisotropy_clamp: self.ui_state.renderer.anisotropy_clamp,
+                };
+                self.spawn(async move {
+                    let Some(file) = rfd::AsyncFileDialog::new()
+                        .set_title(if portrait {
+                            "Create Portrait project in a new folder"
+                        } else {
+                            "Create Myth project"
+                        })
+                        .set_directory(root)
+                        .set_file_name(if portrait {
+                            "portrait.myth-project.json"
+                        } else {
+                            "project.myth-project.json"
+                        })
+                        .add_filter("Myth project", &["json"])
+                        .save_file()
+                        .await
+                    else {
+                        return Ok(TaskResult::Cancelled);
+                    };
+                    flush.await?;
+                    let path = file.path().to_path_buf();
+                    let install = if portrait {
+                        Box::pin(project_workspace::create_portrait_project(
+                            path,
+                            crate::showcase_scenes::bundled_asset_root(),
+                            renderer,
+                        ))
+                        .await?
+                    } else {
+                        let name = scene_display_name(&path);
+                        project_workspace::create_project(path, name, renderer).await?
+                    };
+                    Ok(TaskResult::Workspace {
+                        install: Box::new(install),
+                        saved: false,
+                    })
+                });
+            }
+            Intent::OpenProject(path) => {
+                let flush = self.flush_preferences();
+                self.spawn(async move {
+                    let path = if let Some(path) = path {
+                        path
+                    } else {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_title("Open Myth project")
+                            .add_filter("Myth project", &["json"])
+                            .pick_file()
+                            .await
+                        else {
+                            return Ok(TaskResult::Cancelled);
+                        };
+                        file.path().to_path_buf()
+                    };
+                    flush.await?;
+                    let project = ProjectSession::open(&path).map_err(project_error)?;
+                    let config = project_config::load_project(project.root());
+                    let recent = config
+                        .config
+                        .recent_scenes
+                        .get(&project.document().project_id)
+                        .copied();
+                    let install = project_workspace::open_project(path, recent).await?;
+                    Ok(TaskResult::Workspace {
+                        install: Box::new(install),
+                        saved: false,
+                    })
+                });
+            }
+            Intent::CloseProject => {
+                let flush = self.flush_preferences();
+                self.spawn(async move {
+                    flush.await?;
+                    Ok(TaskResult::ProjectClosed)
+                });
+            }
+            Intent::ProjectScene(id) => {
+                let Some(project) = self.project.clone() else {
+                    return;
+                };
+                self.spawn(async move {
+                    let install = project_workspace::open_scene(project, id).await?;
+                    Ok(TaskResult::Workspace {
+                        install: Box::new(install),
+                        saved: false,
+                    })
+                });
+            }
+            Intent::NewProjectScene => {
+                let Some(project) = self.project.clone() else {
+                    return;
+                };
+                self.spawn(async move {
+                    let Some(path) = project_scene_destination(
+                        &project,
+                        "Create scene in project",
+                        "new.mythscene",
+                    )
+                    .await
+                    else {
+                        return Ok(TaskResult::Cancelled);
+                    };
+                    let name = scene_display_name(&path);
+                    let install = project_workspace::create_scene(project, name, path).await?;
+                    Ok(TaskResult::Workspace {
+                        install: Box::new(install),
+                        saved: false,
+                    })
+                });
+            }
+            Intent::AddProjectScene => {
+                let Some(project) = self.project.clone() else {
+                    return;
+                };
+                self.spawn(async move {
+                    let Some(file) = rfd::AsyncFileDialog::new()
+                        .set_title("Add existing scene to project")
+                        .set_directory(project.root())
+                        .add_filter("Myth scene", &["mythscene", "json"])
+                        .pick_file()
+                        .await
+                    else {
+                        return Ok(TaskResult::Cancelled);
+                    };
+                    let source = file.path().to_path_buf();
+                    let destination = if project.relative_scene_path(&source).is_ok() {
+                        None
+                    } else {
+                        let Some(path) = project_scene_destination(
+                            &project,
+                            "Copy external scene into project",
+                            "imported.mythscene",
+                        )
+                        .await
+                        else {
+                            return Ok(TaskResult::Cancelled);
+                        };
+                        Some(path)
+                    };
+                    let name = scene_display_name(destination.as_deref().unwrap_or(&source));
+                    let install =
+                        project_workspace::add_scene(project, source, destination, name).await?;
+                    Ok(TaskResult::Workspace {
+                        install: Box::new(install),
+                        saved: false,
+                    })
+                });
+            }
             Intent::Exit => {
                 let root = self.ui_state.project.root.clone();
                 let settings = self.current_settings();
@@ -1806,7 +2232,7 @@ impl EditorApp {
                     } else {
                         let Some(file) = rfd::AsyncFileDialog::new()
                             .set_title("Open Myth scene")
-                            .add_filter("Myth scene", &["json"])
+                            .add_filter("Myth scene", &["mythscene", "json"])
                             .pick_file()
                             .await
                         else {
@@ -1833,14 +2259,21 @@ impl EditorApp {
             UnsavedChoice::Cancel => (),
             UnsavedChoice::Discard => self.perform(intent),
             UnsavedChoice::Save => {
+                let save_scene = intent.replaces_scene() && self.session.is_dirty();
                 self.after_save = Some(intent);
-                self.save(false);
+                if save_scene {
+                    self.save(false);
+                } else {
+                    self.save_project();
+                }
             }
         }
     }
 
     fn save(&mut self, save_as: bool) {
         let session = self.session.clone();
+        let project = self.project.clone();
+        let active_scene = self.active_project_scene;
         self.spawn(async move {
             let path = if save_as { None } else { session.path.clone() };
             let path = if let Some(path) = path {
@@ -1848,9 +2281,14 @@ impl EditorApp {
             } else {
                 let Some(file) = rfd::AsyncFileDialog::new()
                     .set_title("Save Myth scene")
-                    .set_directory(&session.asset_base)
-                    .set_file_name("untitled.myth-scene.json")
-                    .add_filter("Myth scene", &["json"])
+                    .set_directory(
+                        project
+                            .as_ref()
+                            .filter(|_| active_scene.is_some())
+                            .map_or(session.asset_base.as_path(), ProjectSession::root),
+                    )
+                    .set_file_name("untitled.mythscene")
+                    .add_filter("Myth scene", &["mythscene", "json"])
                     .save_file()
                     .await
                 else {
@@ -1858,6 +2296,27 @@ impl EditorApp {
                 };
                 file.path().to_path_buf()
             };
+            if is_project_path(&path) {
+                return Err(project_error(
+                    "A scene cannot be saved over a project manifest. Choose a .mythscene file.",
+                ));
+            }
+            if let Some(project) = project {
+                if active_scene.is_some() {
+                    let install =
+                        project_workspace::save_scene(project, active_scene, session, path).await?;
+                    return Ok(TaskResult::Workspace {
+                        install: Box::new(install),
+                        saved: true,
+                    });
+                }
+                let install =
+                    project_workspace::save_standalone_scene(project, session, path).await?;
+                return Ok(TaskResult::Workspace {
+                    install: Box::new(install),
+                    saved: true,
+                });
+            }
             let (session, loaded) = workflow::save(session, path).await?;
             Ok(TaskResult::Install {
                 session: Box::new(session),
@@ -2107,10 +2566,81 @@ fn native_window(window: &dyn Window) -> &winit::window::Window {
         .expect("editor requires native winit backend")
 }
 
-fn unsaved_dialog(ctx: &egui::Context) -> Option<UnsavedChoice> {
+fn project_error(error: impl std::fmt::Display) -> myth_scene_io::SceneIoError {
+    myth_scene_io::SceneIoError::Invalid(format!("Project: {error}"))
+}
+
+fn open_intent(path: PathBuf) -> Intent {
+    if is_project_path(&path) {
+        Intent::OpenProject(Some(path))
+    } else {
+        Intent::Open(Some(path))
+    }
+}
+
+fn is_project_path(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".myth-project.json")
+    })
+}
+
+fn catalog_scene_for_path(project: &ProjectSession, path: &std::path::Path) -> Option<SceneId> {
+    project_workspace::find_scene(project, path)
+}
+
+fn scene_display_name(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .map_or_else(|| "Scene".into(), |name| name.to_string_lossy());
+    for suffix in [
+        ".myth-project.json",
+        ".myth-scene.json",
+        ".mythscene.json",
+        ".mythscene",
+        ".scene.json",
+        ".json",
+    ] {
+        if let Some(stem) = name.strip_suffix(suffix) {
+            return stem.to_owned();
+        }
+    }
+    name.into_owned()
+}
+
+async fn project_scene_destination(
+    project: &ProjectSession,
+    title: &str,
+    name: &str,
+) -> Option<PathBuf> {
+    let scenes = project.root().join("scenes");
+    rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .set_directory(if scenes.is_dir() {
+            scenes.as_path()
+        } else {
+            project.root()
+        })
+        .set_file_name(name)
+        .add_filter("Myth scene", &["mythscene", "json"])
+        .save_file()
+        .await
+        .map(|file| file.path().to_path_buf())
+}
+
+fn unsaved_dialog(
+    ctx: &egui::Context,
+    scene_dirty: bool,
+    project_dirty: bool,
+) -> Option<UnsavedChoice> {
     let mut choice = None;
     egui::Modal::new(egui::Id::new("unsaved_scene")).show(ctx, |ui| {
-        ui.heading("Save changes to this scene?");
+        ui.heading(match (scene_dirty, project_dirty) {
+            (true, true) => "Save changes to the scene and project?",
+            (false, true) => "Save changes to this project?",
+            _ => "Save changes to this scene?",
+        });
         ui.label("Your changes will be lost if you discard them.");
         ui.add_space(12.0);
         ui.horizontal(|ui| {

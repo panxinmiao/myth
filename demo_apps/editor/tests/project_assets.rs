@@ -115,6 +115,8 @@ fn project_scan_classifies_assets_and_excludes_build_metadata_and_recovery_trees
         ("lighting/studio.hdr", ProjectAssetKind::Environment),
         ("scenes/main.myth-scene.json", ProjectAssetKind::Scene),
         ("scenes/alternate.scene.json", ProjectAssetKind::Scene),
+        ("scenes/catalog-main.mythscene", ProjectAssetKind::Scene),
+        ("scenes/目录场景.MyThScEnE", ProjectAssetKind::Scene),
         ("shaders/material.wgsl", ProjectAssetKind::Shader),
         (
             "scene.assets/geometry.myth-geometry",
@@ -140,6 +142,8 @@ fn project_scan_classifies_assets_and_excludes_build_metadata_and_recovery_trees
         }
     }
     directory.file("project/package.json", b"{}");
+    directory.file("project/example.myth-project.json", b"{}");
+    directory.file("project/scenes/old.mythscene.bak", b"backup");
     directory.file("project/readme.md", b"notes");
     let index = scan_project(&project, ScanLimits::default()).unwrap();
     assert_eq!(index.assets.len(), expected.len());

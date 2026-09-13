@@ -355,8 +355,10 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                         match state.inspector {
                             InspectorTab::Environment | InspectorTab::Rendering => {
                                 if state.inspector == InspectorTab::Rendering {
-                                    crate::editor_camera::draw(ui, &mut state.editor_camera, input.document);
-                                    crate::renderer_preferences::draw(ui, &mut state.renderer);
+                                    ui.add_enabled_ui(!input.busy, |ui| {
+                                        crate::editor_camera::draw(ui, &mut state.editor_camera, input.document);
+                                        crate::renderer_preferences::draw(ui, &mut state.renderer);
+                                    });
                                     ui.separator();
                                 }
                                 let section = if state.inspector == InspectorTab::Environment {
@@ -648,6 +650,16 @@ fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
         ui.add_space(8.0);
         ui.add_enabled_ui(!input.busy && !input.playing, |ui| {
             ui.menu_button("File", |ui| {
+                for (label, command) in [
+                    ("New project...", crate::project_catalog::CatalogCommand::NewProject),
+                    ("Open project...", crate::project_catalog::CatalogCommand::OpenProject),
+                    ("Save project", crate::project_catalog::CatalogCommand::SaveProject),
+                    ("Create Portrait project...", crate::project_catalog::CatalogCommand::CreatePortrait),
+                    ("Close project", crate::project_catalog::CatalogCommand::CloseProject),
+                ] {
+                    menu_item(ui, label, "", UiAction::Project(ProjectCommand::Catalog(command)), actions);
+                }
+                ui.separator();
                 menu_item(ui, "New scene", "Ctrl+N", UiAction::New, actions);
                 ui.menu_button("New showcase scene", |ui| {
                     for preset in crate::showcase_scenes::ShowcasePreset::ALL {
@@ -657,7 +669,7 @@ fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                 menu_item(ui, "Open scene...", "Ctrl+O", UiAction::Open, actions);
                 menu_item(
                     ui,
-                    "Choose project folder...",
+                    "Choose asset folder...",
                     "",
                     UiAction::Project(ProjectCommand::ChooseRoot),
                     actions,
@@ -671,7 +683,7 @@ fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                 );
                 ui.separator();
                 menu_item(ui, "Save", "Ctrl+S", UiAction::Save, actions);
-                menu_item(ui, "Save as...", "Ctrl+Shift+S", UiAction::SaveAs, actions);
+                menu_item(ui, "Save scene to new location...", "Ctrl+Shift+S", UiAction::SaveAs, actions);
                 menu_item(ui, "Import and apply color LUT...", "", UiAction::ImportLut, actions);
                 ui.separator();
                 menu_item(

@@ -11,6 +11,7 @@ use crate::reimport::ImportSummary;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProjectView {
+    Scenes,
     #[default]
     Files,
     Dependencies,
@@ -22,6 +23,7 @@ pub enum ProjectView {
 // Independent task flags, a user preference and a filter are not one state machine.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ProjectUiState {
+    pub catalog: crate::project_catalog::CatalogUiState,
     pub root: PathBuf,
     pub index: Option<Arc<ProjectIndex>>,
     pub dependencies: Arc<Vec<SceneDependency>>,
@@ -42,6 +44,7 @@ pub struct ProjectUiState {
 impl Default for ProjectUiState {
     fn default() -> Self {
         Self {
+            catalog: crate::project_catalog::CatalogUiState::default(),
             root: PathBuf::new(),
             index: None,
             dependencies: Arc::new(Vec::new()),
@@ -63,6 +66,7 @@ impl Default for ProjectUiState {
 
 #[derive(Clone, Debug)]
 pub enum ProjectCommand {
+    Catalog(crate::project_catalog::CatalogCommand),
     ShowRecovery,
     ChooseRoot,
     Refresh,
@@ -87,7 +91,13 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
         ui.strong("PROJECT");
         let root = state.root.display().to_string();
         ui.label(compact_name(&root, 48)).on_hover_text(root);
-        if ui.button("Choose folder...").clicked() {
+        if ui
+            .add_enabled(
+                state.catalog.project.is_none(),
+                egui::Button::new("Choose asset folder..."),
+            )
+            .clicked()
+        {
             commands.push(ProjectCommand::ChooseRoot);
         }
         if ui
@@ -108,6 +118,7 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
         }
     });
     ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut state.view, ProjectView::Scenes, "Scenes");
         ui.selectable_value(&mut state.view, ProjectView::Files, "Files");
         let missing = state
             .dependencies
@@ -139,6 +150,17 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
     }
     let query = state.search.to_lowercase();
     match state.view {
+        ProjectView::Scenes => {
+            egui::ScrollArea::vertical()
+                .id_salt("project-scenes-panel")
+                .show(ui, |ui| {
+                    commands.extend(
+                        crate::project_catalog::draw(ui, &mut state.catalog, editable)
+                            .into_iter()
+                            .map(ProjectCommand::Catalog),
+                    );
+                });
+        }
         ProjectView::Files => {
             let Some(index) = &state.index else {
                 ui.weak("Choose a project folder or refresh to list resources.");
@@ -333,7 +355,10 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
         }
         ProjectView::Recovery => {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut state.auto_recovery, "Automatic snapshots (60 s)");
+                ui.add_enabled(
+                    editable,
+                    egui::Checkbox::new(&mut state.auto_recovery, "Automatic snapshots (60 s)"),
+                );
                 if ui
                     .add_enabled(
                         editable && !state.saving_recovery,
@@ -350,7 +375,7 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Keep latest per saved scene");
-                ui.add(egui::DragValue::new(&mut state.recovery_keep).range(1..=1000));
+                ui.add_enabled(editable, egui::DragValue::new(&mut state.recovery_keep).range(1..=1000));
                 if ui
                     .add_enabled(
                         editable && !state.saving_recovery,

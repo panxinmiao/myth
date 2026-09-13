@@ -158,6 +158,7 @@ fn classify(path: &Path) -> Option<ProjectAssetKind> {
         || name.ends_with(".scene.json")
         || name.ends_with(".myth-scene.json")
         || name.ends_with(".mythscene.json")
+        || name.ends_with(".mythscene")
     {
         return Some(ProjectAssetKind::Scene);
     }

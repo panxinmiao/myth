@@ -1,0 +1,428 @@
+//! Project catalog transactions around the existing isolated scene workflows.
+//!
+//! A caller installs a returned candidate only after its scene and catalog have
+//! both succeeded. Scene resource URIs retain their own file-directory base.
+
+use std::path::{Path, PathBuf};
+
+use myth_project::{
+    ProjectDocument, ProjectRendererSettings, ProjectScene, ProjectSession, SceneId,
+};
+use myth_scene_io::{LoadedScene, Result, SceneIoError};
+
+use crate::session::EditorSession;
+use crate::showcase_scenes::{self, ShowcasePreset};
+use crate::workflow;
+
+pub struct WorkspaceInstall {
+    pub project: ProjectSession,
+    pub active_scene: Option<SceneId>,
+    pub session: EditorSession,
+    pub loaded: LoadedScene,
+}
+
+fn project_error(error: impl std::fmt::Display) -> SceneIoError {
+    SceneIoError::Invalid(format!("Project: {error}"))
+}
+
+fn require_new_file(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(project_error(format!(
+            "{} already exists. Choose a new file for this operation.",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn create_candidate(
+    path: &Path,
+    name: String,
+    renderer: ProjectRendererSettings,
+) -> Result<ProjectSession> {
+    let path = std::path::absolute(path)?;
+    require_new_file(&path)?;
+    let root = path
+        .parent()
+        .ok_or_else(|| project_error("The project file needs a parent directory."))?;
+    std::fs::create_dir_all(root)?;
+    let mut document = ProjectDocument::new(name);
+    document.renderer = renderer;
+    ProjectSession::create(path, document).map_err(project_error)
+}
+
+fn target_path(project: &ProjectSession, path: &Path) -> Result<PathBuf> {
+    let relative = project.relative_scene_path(path).map_err(project_error)?;
+    project
+        .resolve_scene_path(&relative, false)
+        .map_err(project_error)
+}
+
+fn add_entry(project: &mut ProjectSession, name: String, path: &Path) -> Result<SceneId> {
+    let relative = project.relative_scene_path(path).map_err(project_error)?;
+    let entry = ProjectScene::new(name, relative);
+    let id = entry.id;
+    let document = project.document_mut();
+    document.scenes.push(entry);
+    if document.startup_scene.is_none() {
+        document.startup_scene = Some(id);
+    }
+    project.validate_for_save().map_err(project_error)?;
+    Ok(id)
+}
+
+fn make_scene_directory(project: &ProjectSession, path: &Path) -> Result<()> {
+    // Validate again after creating parents: a missing subdirectory must not
+    // bypass the core's canonical path/reparse-point checks.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = target_path(project, path)?;
+    Ok(())
+}
+
+fn commit_catalog(project: &mut ProjectSession, written_scene: Option<&Path>) -> Result<()> {
+    project.save().map_err(|error| {
+        if let Some(path) = written_scene {
+            project_error(format!(
+                "The scene was saved to {}, but its catalog could not be saved: {error}. \
+                 The current workspace was kept; the saved file may be opened independently.",
+                path.display()
+            ))
+        } else {
+            project_error(error)
+        }
+    })
+}
+
+fn protect_standalone_destination(project: &ProjectSession, path: &Path) -> Result<()> {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.trim_end_matches(['.', ' '])
+                .to_ascii_lowercase()
+                .ends_with(".myth-project.json")
+        })
+    {
+        return Err(project_error(
+            "A project manifest cannot be used as a scene destination.",
+        ));
+    }
+    let mut protected = Vec::with_capacity(project.document().scenes.len() + 1);
+    protected.push(project.path().to_path_buf());
+    for entry in &project.document().scenes {
+        protected.push(
+            project
+                .resolve_scene_path(&entry.path, false)
+                .map_err(project_error)?,
+        );
+    }
+    for existing in protected {
+        let same = if paths_equal(path, &existing) {
+            true
+        } else {
+            match same_file::is_same_file(path, &existing) {
+                Ok(same) => same,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        if same {
+            return Err(project_error(format!(
+                "{} belongs to the open project's manifest or scene catalog. \
+                 Choose a new scene file, or open that catalog scene before editing it.",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Save a scene independently while a project is open. A standalone Save As
+/// cannot replace the project manifest or silently assume another scene's ID.
+/// New project-local files remain standalone until explicitly added to its catalog.
+pub async fn save_standalone_scene(
+    mut project: ProjectSession,
+    session: EditorSession,
+    path: PathBuf,
+) -> Result<WorkspaceInstall> {
+    let path = std::path::absolute(path)?;
+    protect_standalone_destination(&project, &path)?;
+    if project.is_dirty() {
+        project.validate().map_err(project_error)?;
+    }
+    let (session, loaded) = workflow::save(session, path.clone()).await?;
+    if project.is_dirty() {
+        commit_catalog(&mut project, Some(&path))?;
+    }
+    Ok(WorkspaceInstall {
+        project,
+        active_scene: None,
+        session,
+        loaded,
+    })
+}
+
+/// Create a project with a saved procedural starter scene and startup entry.
+pub async fn create_project(
+    path: PathBuf,
+    name: String,
+    renderer: ProjectRendererSettings,
+) -> Result<WorkspaceInstall> {
+    let project = create_candidate(&path, name, renderer)?;
+    let scene_path = project.root().join("scenes/main.mythscene");
+    create_scene(project, "Main".into(), scene_path).await
+}
+
+/// Reopen a project, restoring a valid workspace selection or its startup scene.
+/// An empty catalog opens a standalone unsaved starter within the project root.
+pub async fn open_project(path: PathBuf, last_scene: Option<SceneId>) -> Result<WorkspaceInstall> {
+    let project = ProjectSession::open(path).map_err(project_error)?;
+    let scene = last_scene
+        .filter(|id| project.document().scene(*id).is_some())
+        .or(project.document().startup_scene);
+    if let Some(id) = scene {
+        return open_scene(project, id).await;
+    }
+    let session = EditorSession::new(project.root().to_path_buf())?;
+    let loaded = workflow::instantiate_document(&session.document, &session.asset_base).await?;
+    Ok(WorkspaceInstall {
+        project,
+        active_scene: None,
+        session,
+        loaded,
+    })
+}
+
+/// Load the complete scene/asset context before replacing the active workspace.
+pub async fn open_scene(project: ProjectSession, id: SceneId) -> Result<WorkspaceInstall> {
+    let path = project.resolve_scene(id).map_err(project_error)?;
+    let (session, loaded) = workflow::open(path).await?;
+    Ok(WorkspaceInstall {
+        project,
+        active_scene: Some(id),
+        session,
+        loaded,
+    })
+}
+
+/// Find an existing catalog entry by its canonical file, including path aliases.
+#[must_use]
+pub fn find_scene(project: &ProjectSession, path: &Path) -> Option<SceneId> {
+    let path = std::fs::canonicalize(path).ok()?;
+    project.document().scenes.iter().find_map(|entry| {
+        let entry_path = project.resolve_scene(entry.id).ok()?;
+        let entry_path = std::fs::canonicalize(entry_path).ok()?;
+        paths_equal(&entry_path, &path).then_some(entry.id)
+    })
+}
+
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
+/// Create a new saved scene. An existing file is never overwritten by creation.
+pub async fn create_scene(
+    mut project: ProjectSession,
+    name: String,
+    path: PathBuf,
+) -> Result<WorkspaceInstall> {
+    let path = target_path(&project, &path)?;
+    require_new_file(&path)?;
+    let id = add_entry(&mut project, name, &path)?;
+    make_scene_directory(&project, &path)?;
+    let session = EditorSession::new(path.parent().unwrap().to_path_buf())?;
+    let (session, loaded) = workflow::save(session, path.clone()).await?;
+    commit_catalog(&mut project, Some(&path))?;
+    Ok(WorkspaceInstall {
+        project,
+        active_scene: Some(id),
+        session,
+        loaded,
+    })
+}
+
+/// Register a project-local scene without rewriting it, or explicitly copy an
+/// external scene to a new project-local destination using ordinary Scene IO.
+pub async fn add_scene(
+    mut project: ProjectSession,
+    source: PathBuf,
+    destination: Option<PathBuf>,
+    name: String,
+) -> Result<WorkspaceInstall> {
+    if let Some(destination) = destination {
+        let path = target_path(&project, &destination)?;
+        require_new_file(&path)?;
+        let id = add_entry(&mut project, name, &path)?;
+        let (source_session, _) = workflow::open(source).await?;
+        make_scene_directory(&project, &path)?;
+        let (session, loaded) = workflow::save(source_session, path.clone()).await?;
+        commit_catalog(&mut project, Some(&path))?;
+        Ok(WorkspaceInstall {
+            project,
+            active_scene: Some(id),
+            session,
+            loaded,
+        })
+    } else {
+        let path = target_path(&project, &source)?;
+        let id = add_entry(&mut project, name, &path)?;
+        let (session, loaded) = workflow::open(path).await?;
+        commit_catalog(&mut project, None)?;
+        Ok(WorkspaceInstall {
+            project,
+            active_scene: Some(id),
+            session,
+            loaded,
+        })
+    }
+}
+
+/// Duplicate the current authoring state, including unsaved edits, with a fresh
+/// persistent catalog ID. Its source scene and external resources stay intact.
+pub async fn duplicate_scene(
+    mut project: ProjectSession,
+    session: EditorSession,
+    name: String,
+    path: PathBuf,
+) -> Result<WorkspaceInstall> {
+    let path = target_path(&project, &path)?;
+    require_new_file(&path)?;
+    let id = add_entry(&mut project, name, &path)?;
+    make_scene_directory(&project, &path)?;
+    // A duplicate begins its own history. Undo must not bring back the source
+    // file identity or edits made before this scene was created.
+    let session = EditorSession::from_document(session.document, session.asset_base, None)?;
+    let (session, loaded) = workflow::save(session, path.clone()).await?;
+    commit_catalog(&mut project, Some(&path))?;
+    Ok(WorkspaceInstall {
+        project,
+        active_scene: Some(id),
+        session,
+        loaded,
+    })
+}
+
+/// Save an active catalog scene, retaining its ID when its file location changes.
+/// A `None` ID explicitly adds a new entry for a previously unsaved scene.
+pub async fn save_scene(
+    mut project: ProjectSession,
+    active_scene: Option<SceneId>,
+    session: EditorSession,
+    path: PathBuf,
+) -> Result<WorkspaceInstall> {
+    let path = target_path(&project, &path)?;
+    let id = if let Some(id) = active_scene {
+        let previous = project
+            .document()
+            .scene(id)
+            .ok_or_else(|| project_error("The active scene is no longer in the project."))?;
+        let previous = project
+            .resolve_scene_path(&previous.path, false)
+            .map_err(project_error)?;
+        if !paths_equal(&previous, &path) {
+            require_new_file(&path)?;
+        }
+        let relative = project.relative_scene_path(&path).map_err(project_error)?;
+        project
+            .document_mut()
+            .scene_mut(id)
+            .ok_or_else(|| project_error("The active scene is no longer in the project."))?
+            .path = relative;
+        project.validate_for_save().map_err(project_error)?;
+        id
+    } else {
+        require_new_file(&path)?;
+        let name = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Scene")
+            .to_owned();
+        add_entry(&mut project, name, &path)?
+    };
+    make_scene_directory(&project, &path)?;
+    let (session, loaded) = workflow::save(session, path.clone()).await?;
+    commit_catalog(&mut project, Some(&path))?;
+    Ok(WorkspaceInstall {
+        project,
+        active_scene: Some(id),
+        session,
+        loaded,
+    })
+}
+
+/// Remove only the catalog entry. The caller can keep editing an active removed
+/// scene independently; neither its scene file nor sidecars are deleted.
+pub fn remove_catalog_scene(mut project: ProjectSession, id: SceneId) -> Result<ProjectSession> {
+    if project.document().scene(id).is_none() {
+        return Err(project_error("The scene is no longer in the project."));
+    }
+    let document = project.document_mut();
+    document.scenes.retain(|scene| scene.id != id);
+    if document.startup_scene == Some(id) {
+        document.startup_scene = document.scenes.first().map(|scene| scene.id);
+    }
+    commit_catalog(&mut project, None)?;
+    Ok(project)
+}
+
+/// Build the three showcase Portrait lighting variants as ordinary project
+/// scenes. Source GLB/HDR/LUT files are shared by URI and are never copied.
+pub async fn create_portrait_project(
+    path: PathBuf,
+    asset_root: PathBuf,
+    renderer: ProjectRendererSettings,
+) -> Result<WorkspaceInstall> {
+    let mut project = create_candidate(&path, "Portrait".into(), renderer)?;
+    let presets = [
+        ("Cinematic", "cinematic", ShowcasePreset::PortraitCinematic),
+        ("Studio", "studio", ShowcasePreset::PortraitStudio),
+        ("Daylight", "daylight", ShowcasePreset::PortraitDaylight),
+    ];
+    // Reject all target collisions before writing the first scene.
+    let mut planned = Vec::new();
+    for (name, stem, preset) in presets {
+        let path = target_path(
+            &project,
+            &project.root().join(format!("scenes/{stem}.mythscene")),
+        )?;
+        require_new_file(&path)?;
+        let id = add_entry(&mut project, name.into(), &path)?;
+        planned.push((id, path, preset));
+    }
+    let mut first = None;
+    for (id, path, preset) in planned {
+        let result: Result<_> = async {
+            let document = showcase_scenes::build(&asset_root, preset).await?;
+            let session = EditorSession::from_document(document, asset_root.clone(), None)?;
+            make_scene_directory(&project, &path)?;
+            workflow::save(session, path).await
+        }
+        .await;
+        let (session, loaded) = result.map_err(|error| {
+            project_error(format!(
+                "Portrait project creation did not complete: {error}. No project catalog was \
+                 published. Any completed scene files remain in {}.",
+                project.root().display()
+            ))
+        })?;
+        if first.is_none() {
+            first = Some((id, session, loaded));
+        }
+    }
+    let (id, session, loaded) = first.expect("Portrait always has three scenes");
+    commit_catalog(&mut project, session.path.as_deref())?;
+    Ok(WorkspaceInstall {
+        project,
+        active_scene: Some(id),
+        session,
+        loaded,
+    })
+}

@@ -145,15 +145,17 @@ Materials 库管理已绑定和未绑定的场景材质，支持搜索、重命�
 
 **后续示例阶段**：Prism 的共享玻璃材质和交互状态，Lantern 的动态灯光/材质，Grove 的 Gaussian Reveal，Lumen 的自定义材质和 GPU 光注入。逐个补齐数据描述或运行时 codec、编辑入口和动态验收。
 
-## M6：工程、多场景与可编程脚本（设计提案）
+## M6：工程、多场景与可编程脚本
 
-先建立可分发的 ProjectDocument，将场景清单、持久 SceneId、启动场景和共享渲染配置与 `.myth-editor` 偏好分开；Portrait 三种光照作为同一工程的三个独立场景，继续共享外部模型来源。
+**M6a：工程基础（已接入代码）**。`myth_project` 提供可分发的 ProjectDocument、持久 ProjectId/SceneId、场景目录、启动项和共享渲染配置，与 `.myth-editor` 偏好分开。编辑器支持 New/Open/Save/Close Project、场景新建/加入/重命名/复制/移除/设启动；一次编辑一个场景，工程清单与场景分别维护修改状态。Create Portrait project 生成 Cinematic、Studio、Daylight 三份普通场景，共享外部资源来源并保留独立配置。
 
-随后增加通用 ScriptLogic 适配器、源模块/实例、静态参数 schema 和稳定引用。语言首先验证 Rhai 的 Rust/WASM 集成及执行边界，尚未引入 VM 依赖。保留原生 SceneLogic，并明确动画之前的 update 与之后的 late-update；编辑态不执行，Play 的状态与作者文档隔离。
+场景路径相对清单、资源 URI 相对场景文件；加入工程不改变资源解析基目录。Save As 保持 SceneId，Duplicate 分配新 ID，移除条目不删除文件，普通保存不重写外部 GLB/贴图/HDR。目标场景准备并保存成功后才提交清单；失败保留当前会话。工程重新打开时恢复有效的最近场景，否则使用启动项；Play scene 仍运行当前编辑场景。Project Save As、运行时场景切换、多标签、叠加场景及可移植资源打包不属于 M6a。
 
-工程运行器在帧边界处理脚本发出的场景切换请求，异步加载成功后连同正确 AssetServer 和 bindings 一起提交。后续再加入热重载、状态迁移和共享不可变资源缓存。当前 SceneManager 不等于已实现文件场景调度。
+**M6b：脚本基础（后续）**。增加通用 ScriptLogic 适配器、源模块/实例、静态参数 schema 和稳定引用。语言首先验证 Rhai 的 Rust/WASM 集成及执行边界，尚未引入 VM 依赖。M6a 保留 SceneLogic 的既有顺序；脚本阶段倾向一个 update 加 BeforeAnimation / AfterAnimation，旧逻辑默认在动画前，镜头跟随在动画后，阶段间刷新世界矩阵。无需强制第二个 late_update 回调，但保留底层两个调度位置；编辑态不执行，Play 状态与作者文档隔离。
 
-阶段范围、存档政策和验收见[工程与脚本设计](../../docs/editor-project-scripting-design.md)。以上能力尚未实现。
+**M6c：工程运行（后续）**。Play Project 使用启动场景，运行器在帧边界处理脚本发出的场景切换请求，异步加载成功后连同正确 AssetServer 和 bindings 一起提交；覆盖失败/重复/取消请求、生命周期和项目全局状态。当前 SceneManager 不等于已实现文件场景调度。
+
+**M6d：制作增强（后续）**。热重载、状态迁移、对象附着脚本、事件轨及共享不可变资源缓存。阶段范围、存档政策和验收目标见[工程与脚本设计](../../docs/editor-project-scripting-design.md)。
 
 ## M7：可扩展内容制作
 
