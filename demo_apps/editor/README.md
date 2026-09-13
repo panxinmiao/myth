@@ -240,6 +240,8 @@ cargo run -p myth_editor --release --example showcase_parity
 
 已注册的其他逻辑可通过原始 JSON 编辑参数、状态和声明引用；类型和版本固定。Apply 会先验证数据与 codec，再恢复到隔离运行时；失败保留当前场景。默认只注册内置 `DayNightCycle`，其他业务逻辑需要在 `workflow::registries()` 中注册。编辑模式不执行 SceneLogic。
 
+可编程脚本、多场景工程文件与项目运行器尚未实现。下一阶段将区分工程清单、场景文档与本机编辑器偏好，并在原生 SceneLogic 之外增加脚本适配器；具体生命周期、引用、状态和场景切换方案见[工程与脚本设计](../../docs/editor-project-scripting-design.md)。
+
 ## 视口与快捷键
 
 | 操作 | 输入 |
