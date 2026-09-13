@@ -16,12 +16,16 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const PROJECT_FILE: &str = "project.json";
 const WORKSPACE_FILE: &str = "workspace.json";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub schema_version: u32,
     pub auto_recovery: bool,
     pub recovery_keep: usize,
+    #[serde(default)]
+    pub editor_camera: crate::editor_camera::EditorCameraSettings,
+    #[serde(default)]
+    pub renderer: crate::renderer_preferences::RendererPreferences,
 }
 
 impl Default for ProjectConfig {
@@ -30,6 +34,8 @@ impl Default for ProjectConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             auto_recovery: true,
             recovery_keep: 20,
+            editor_camera: crate::editor_camera::EditorCameraSettings::default(),
+            renderer: crate::renderer_preferences::RendererPreferences::default(),
         }
     }
 }
@@ -37,6 +43,8 @@ impl Default for ProjectConfig {
 impl ProjectConfig {
     pub fn validate(&self) -> Result<()> {
         check_version(self.schema_version)?;
+        self.editor_camera.validate()?;
+        self.renderer.validate()?;
         if !(MIN_RECOVERY_KEEP..=MAX_RECOVERY_KEEP).contains(&self.recovery_keep) {
             return Err(invalid(format!(
                 "snapshot retention must be within {MIN_RECOVERY_KEEP}..={MAX_RECOVERY_KEEP}"

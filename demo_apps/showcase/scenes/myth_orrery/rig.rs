@@ -11,6 +11,7 @@ pub const CAMERA_TARGET: Vec3 = Vec3::new(0.0, 2.6, 0.0);
 pub const CAMERA_FOV: f32 = 34.0;
 
 /// Preserve the square composition's width when a phone viewport is narrower.
+#[must_use]
 pub fn camera_fov(aspect: f32) -> f32 {
     (2.0 * ((CAMERA_FOV.to_radians() * 0.5).tan() / aspect.clamp(0.1, 1.0)).atan()).to_degrees()
 }
@@ -22,6 +23,7 @@ pub enum VisualPreset {
     Daylight,
 }
 impl VisualPreset {
+    #[must_use]
     pub const fn from_index(index: u32) -> Self {
         match index {
             0 => Self::Cinematic,
@@ -33,6 +35,7 @@ impl VisualPreset {
         dead_code,
         reason = "Used by the browser UI and capture metadata, not the native viewer"
     )]
+    #[must_use]
     pub const fn index(self) -> u32 {
         match self {
             Self::Cinematic => 0,
@@ -49,7 +52,7 @@ pub struct OrreryRig {
         reason = "The live viewer uses this handle; headless capture only builds the rig"
     )]
     pub camera: NodeHandle,
-    lights: [NodeHandle; 3],
+    pub lights: [NodeHandle; 3],
     environment: TextureHandle,
     mobile: bool,
 }

@@ -25,6 +25,7 @@ pub struct MaterialAssetsUiState {
     search: String,
     new_kind: MaterialKind,
     error: Option<String>,
+    profiles: crate::sss_profiles::ProfileBrowserState,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -273,6 +274,18 @@ pub fn draw(
     if !editable {
         ui.weak("Finish pending edits or the current operation before managing materials.");
     }
+    egui::CollapsingHeader::new("SSS profiles")
+        .id_salt("scene_sss_profiles")
+        .show(ui, |ui| {
+            commands.extend(crate::sss_profiles::draw_browser(
+                ui,
+                &mut state.profiles,
+                document,
+                selected_asset,
+                selected_node,
+                editable,
+            ));
+        });
     let query = state.search.to_lowercase();
     let rows: Vec<_> = document
         .assets

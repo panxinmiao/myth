@@ -196,9 +196,17 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 
 **Render** 提供场景默认的曝光、色调映射、颜色调整、3D LUT、暗角、颗粒、Bloom、SSAO、SSGI、SSR 和 SSSS。质量预设会更新实际参数，手动修改后标为 Custom。当前所有镜头共享这些场景默认值；独立镜头后处理覆盖尚未实现。
 
-抗锯齿在每个相机 Inspector 的 **Anti-aliasing** 设置，支持 None、FXAA、MSAA、MSAA + FXAA、TAA、TAA + FXAA。镜头参数和 AA 随场景保存；切换到场景镜头预览才能查看该镜头配置。MSAA 目前提供附件格式共同保证的 1x/4x；大于 1x 时现有渲染管线停用 SSGI/SSR。FXAA、TAA 和后处理需要 High Fidelity 路径，编辑器默认使用该路径。
+抗锯齿在每个相机 Inspector 的 **Anti-aliasing** 设置，支持 None、FXAA、MSAA、MSAA + FXAA、TAA、TAA + FXAA。镜头参数和 AA 随场景保存。MSAA 目前提供附件格式共同保证的 1x/4x；大于 1x 时现有渲染管线停用 SSGI/SSR。FXAA、TAA 和后处理需要 High Fidelity 路径，编辑器默认使用该路径。
 
-参数归属与后续设计见[渲染设置设计](../../docs/editor-render-settings-design.md)：镜头保存投影和 AA，场景保存环境及默认后处理，项目负责将来的渲染器路径和设备配置；编辑器导航与辅助线不进入作者场景。
+**Render → Editor camera** 默认继承活动场景相机的 AA，保留独立的导航姿态、FOV 和近裁剪面，因此自由观察场景时也能预览抗锯齿。取消 `Inherit AA from active scene camera` 可以单独配置；`Copy AA to editor override` 以当前场景 AA 作为覆盖的起点。没有活动相机时使用编辑器自己的配置，默认 FXAA Medium。精确复现构图、投影和镜头动画时，仍应使用场景相机视图。
+
+编辑器相机设置和 **Project rendering → Anisotropic texture filtering** 存在 `.myth-editor/project.json`，不修改作者场景或撤销历史。各向异性过滤默认 4x，与桌面 showcase 一致；RenderPath、设备选择等其他全局策略尚未提供项目面板。曝光、环境和后处理仍由场景共享。
+
+**SSSS 注册表**通过场景资产管理：在 **Materials → SSS profiles** 创建、复制或使用 Portrait skin 预设，选中后在 Inspector 编辑散射颜色、半径和显示名，再 `Apply changes`。将 profile 绑定到所选 PBR 材质，并启用材质 SSS 功能和 Render 中的 SSSS。共享 profile 会影响所有引用材质；被引用的 profile 不能直接删除。文件保存稳定资产 ID，加载时重新注册运行时槽位，无需手动维护注册表索引。
+
+`File → Import and apply color LUT...` 接受 `.cube` / `.bin` 三维调色文件，也可从 Render 面板导入。导入成功后应用到场景调色，可撤销；贡献比例保留原值，可在 Render 中调整。Project 面板识别 `.cube` 和 `luts` 目录内的 `.bin`；其他位置的二进制 LUT 使用文件菜单。源文件按路径引用，保存及另存为不重写源文件。Scene IO v5 支持此类型并兼容 v1–v4 场景，包括原生动画 sidecar。
+
+参数归属与后续设计见[渲染设置设计](../../docs/editor-render-settings-design.md)。
 
 Release GPU 回归命令：
 
@@ -208,6 +216,21 @@ cargo run -p myth_editor --release --example workbench_smoke
 ```
 
 该回归比较无照明、Ambient、HDR IBL、阴影开关/撤销、曝光以及连续 TAA 镜头画面，截图输出到 `target/editor-workbench-*.png`。
+
+## 从 Showcase 创建可编辑场景
+
+`File → New showcase scene` 提供 **Portrait** 和 **Myth Orrery**，各含 Cinematic、Studio、Daylight 三套预设。需要仓库 `examples/assets` 中的模型、HDR 和 LUT；缺失资源会报告错误并保留当前场景。新建采用通常的未保存修改保护，并切到场景相机的固定画幅。
+
+这些场景与原 showcase 共用镜头、灯光、环境、后处理和预设代码，模型动画来自 GLB。可以在编辑器中调整材质、SSS、镜头和灯光，然后 Save、Open、Play。静止编辑模式显示作者姿态；查看与运行中 showcase 相同的动画姿态时使用 Play 或动画时间轴。外部模型、HDR、LUT 保留来源，场景保存作者覆盖和动画数据。
+
+`cute_girl.glb` 中的量化 Morph 现已正确解码，保留全部 152 个表情目标；可通过普通 glTF 导入流程使用。Portrait 模板另外配置了 showcase 的皮肤材质、SSS、光照和调色，单独导入 GLB 不会自动带上这些应用配置。
+
+```powershell
+$env:CARGO_INCREMENTAL='0'
+cargo run -p myth_editor --release --example showcase_parity
+```
+
+此回归对六套预设的 0 秒和 1 秒，比较原 showcase、编辑器场景相机、保存重开三者的 GPU 图像，并验证自由相机继承 TAA 与独立 MSAA 的连续帧。输出到 `target/editor-showcase-parity`。其余四个 showcase 的动态灯光、自定义材质和 Gaussian 行为尚未接入模板；范围、验收结果和后续差距见 [Showcase 复现说明](../../docs/editor-showcase-parity.md)。
 
 ## SceneLogic
 
@@ -281,7 +304,7 @@ cargo run -p myth_editor --release --example workbench_smoke
 
 - Prefab、子场景、跨场景复制与复杂引用的通用重映射。
 - CubicSpline 图形切线/曲线手柄、自动录制、骨骼编辑、Morph 目标制作和可视化行为编排；已有 Cubic 数值切线编辑。
-- 独立镜头后处理覆盖、项目级 RendererSettings 持久化与适配器能力驱动的渲染选项。
+- 独立镜头后处理覆盖、其余项目级 RendererSettings 持久化与适配器能力驱动的渲染选项；当前已保存各向异性过滤和编辑器相机偏好。
 - 自定义 Shader 编辑器或自动生成的自定义材质 Inspector。
 - 未应用草稿的恢复、加载失败场景的缺失资源占位。
 - 持久化资源数据库、歧义来源身份的人工匹配、跨场景共享缓存、依赖打包及通用 GLB 导出。
@@ -299,9 +322,12 @@ cargo run -p myth_editor --release --example workbench_smoke
 | `animation_curves.rs` | 插值转换、Cubic 帧值/切线编辑与曲线采样 |
 | `animation_runtime_sync.rs` | 动画事务准备与安装，保留已加载场景及资源 |
 | `material_editor.rs` / `material_assets.rs` | 内置材质参数、纹理、材质库与隔离预览 |
+| `sss_profiles.rs` | SSS profile 资产、散射参数、材质绑定与引用保护 |
+| `showcase_scenes.rs` | 复用 Showcase rig 创建可保存的示例场景 |
 | `logic_editor.rs` | SceneLogic 草稿、DayNight 表单及注册 codec 校验 |
 | `render_settings.rs` | 环境、IBL、灯光阴影、相机抗锯齿和场景后处理的文档编辑 |
 | `viewport.rs` / `camera_editor.rs` | 导航与场景镜头、镜头对齐、拾取、Gizmo 和视口交互 |
+| `editor_camera.rs` / `renderer_preferences.rs` | 项目内编辑器相机 AA/镜头偏好与全局过滤设置 |
 | `runtime_sync.rs` | 将可直接同步的文档属性修改应用到运行时 |
 | `workflow.rs` | 后台加载、导入、保存和运行时重建流程 |
 | `display_name.rs` | 显示名称省略、完整提示与稳定的选择标识 |

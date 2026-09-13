@@ -34,6 +34,7 @@ use crate::workflow;
 #[derive(Clone)]
 enum Intent {
     New,
+    Showcase(crate::showcase_scenes::ShowcasePreset),
     Open(Option<PathBuf>),
     Restore(Box<RecoverySnapshot>),
     Exit,
@@ -200,6 +201,8 @@ impl AppHandler for EditorApp {
         app.ui_state.project.root = app.session.asset_base.clone();
         app.ui_state.project.auto_recovery = config.config.auto_recovery;
         app.ui_state.project.recovery_keep = config.config.recovery_keep;
+        app.ui_state.editor_camera = config.config.editor_camera.clone();
+        app.ui_state.renderer = config.config.renderer.clone();
         if let Some(warning) = warning {
             app.error = Some(warning);
         }
@@ -312,6 +315,8 @@ impl AppHandler for EditorApp {
         self.ui_pass.end_frame(native_window(window), rendered);
         if state.project.auto_recovery != self.ui_state.project.auto_recovery
             || state.project.recovery_keep != self.ui_state.project.recovery_keep
+            || state.editor_camera != self.ui_state.editor_camera
+            || state.renderer != self.ui_state.renderer
         {
             self.settings_changed_at = Instant::now();
         }
@@ -385,6 +390,9 @@ impl AppHandler for EditorApp {
             .unwrap_or(&mut self.loaded);
         let posed_document = self.ui_state.pose_document.clone();
         let (width, height) = engine.size();
+        self.viewport
+            .set_editor_camera_settings(self.ui_state.editor_camera.clone());
+        self.ui_state.renderer.apply(&mut engine.renderer);
         let view = self.viewport.update(
             visible,
             selected,
@@ -522,6 +530,8 @@ impl EditorApp {
         ProjectConfig {
             auto_recovery: self.ui_state.project.auto_recovery,
             recovery_keep: self.ui_state.project.recovery_keep,
+            editor_camera: self.ui_state.editor_camera.clone(),
+            renderer: self.ui_state.renderer.clone(),
             ..ProjectConfig::default()
         }
     }
@@ -911,6 +921,20 @@ impl EditorApp {
             } => self.import(Some(path)),
             ProjectCommand::Import {
                 path,
+                kind: ProjectAssetKind::Lut,
+            } => {
+                let session = self.session.clone();
+                self.spawn(async move {
+                    let (session, loaded) = workflow::import_lut(session, path).await?;
+                    Ok(TaskResult::Install {
+                        session: Box::new(session),
+                        loaded: Box::new(loaded),
+                        saved: false,
+                    })
+                });
+            }
+            ProjectCommand::Import {
+                path,
                 kind: ProjectAssetKind::Image | ProjectAssetKind::Environment,
             } => {
                 let hdr = matches!(
@@ -1058,6 +1082,8 @@ impl EditorApp {
                 | UiAction::ImportGltf
                 | UiAction::ImportTexture { .. }
                 | UiAction::ImportEnvironment(_)
+                | UiAction::ImportLut
+                | UiAction::NewShowcase(_)
                 | UiAction::PreviewMaterial(_)
                 | UiAction::AlignCameraToView(_)
                 | UiAction::ReplaceDocument { .. }
@@ -1085,6 +1111,8 @@ impl EditorApp {
             }
             UiAction::Project(_) => unreachable!("handled project command"),
             UiAction::New => self.request(Intent::New),
+            UiAction::NewShowcase(preset) => self.request(Intent::Showcase(preset)),
+            UiAction::ImportLut => self.import_lut(),
             UiAction::Open => self.request(Intent::Open(None)),
             UiAction::Save => self.save(false),
             UiAction::SaveAs => self.save(true),
@@ -1583,6 +1611,8 @@ impl EditorApp {
                 self.ui_state.project.recoveries = Arc::new(Vec::new());
                 self.ui_state.project.auto_recovery = config.auto_recovery;
                 self.ui_state.project.recovery_keep = config.recovery_keep;
+                self.ui_state.editor_camera = config.editor_camera.clone();
+                self.ui_state.renderer = config.renderer.clone();
                 self.saved_settings = config;
                 self.next_settings_write = Instant::now();
                 if let Some(warning) = warning {
@@ -1610,6 +1640,16 @@ impl EditorApp {
                 loaded,
                 saved,
             })) => {
+                if !saved
+                    && !session.can_undo()
+                    && session
+                        .document
+                        .editor_metadata
+                        .contains_key("myth.editor.showcase.v1")
+                {
+                    self.ui_state.camera_view = CameraView::ActiveScene;
+                    self.ui_state.camera_aspect = camera_editor::CameraAspect::Fixed;
+                }
                 self.end_pose();
                 self.viewport.cancel(&mut self.loaded);
                 self.session = *session;
@@ -1688,7 +1728,10 @@ impl EditorApp {
 
     fn perform(&mut self, intent: Intent) {
         self.end_pose();
-        if matches!(&intent, Intent::New | Intent::Open(_) | Intent::Restore(_)) {
+        if matches!(
+            &intent,
+            Intent::New | Intent::Showcase(_) | Intent::Open(_) | Intent::Restore(_)
+        ) {
             self.close_material_preview();
         }
         match intent {
@@ -1711,6 +1754,25 @@ impl EditorApp {
                         None
                     };
                     Ok(TaskResult::Exit(warning))
+                });
+            }
+            Intent::Showcase(preset) => {
+                let base = self.ui_state.project.root.clone();
+                self.spawn(async move {
+                    let document = crate::showcase_scenes::build(
+                        &crate::showcase_scenes::bundled_asset_root(),
+                        preset,
+                    )
+                    .await?;
+                    let session = EditorSession::from_document(document, base, None)?;
+                    let loaded =
+                        workflow::instantiate_document(&session.document, &session.asset_base)
+                            .await?;
+                    Ok(TaskResult::Install {
+                        session: Box::new(session),
+                        loaded: Box::new(loaded),
+                        saved: false,
+                    })
                 });
             }
             Intent::New => {
@@ -1847,6 +1909,27 @@ impl EditorApp {
             hdr,
             environment.then_some(crate::render_settings::EnvironmentImportTarget::Both),
         );
+    }
+
+    fn import_lut(&mut self) {
+        let session = self.session.clone();
+        self.spawn(async move {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .set_title("Import and apply color LUT")
+                .add_filter("3D color LUT", &["cube", "bin"])
+                .pick_file()
+                .await
+            else {
+                return Ok(TaskResult::Cancelled);
+            };
+            let (session, loaded) =
+                workflow::import_lut(session, file.path().to_path_buf()).await?;
+            Ok(TaskResult::Install {
+                session: Box::new(session),
+                loaded: Box::new(loaded),
+                saved: false,
+            })
+        });
     }
 
     fn import_texture_target(

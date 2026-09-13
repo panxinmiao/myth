@@ -6,7 +6,7 @@ Scenes use `.myth-scene.json` files. A scene document records authored content a
 
 ## Does saving modify the original files?
 
-No. Saving a scene does not overwrite imported GLB, image, HDR, PLY or MGS files. Scene edits, such as object transforms and material values, are stored separately from their sources.
+No. Saving a scene does not overwrite imported GLB, image, HDR, LUT, PLY or MGS files. Scene edits, such as object transforms and material values, are stored separately from their sources.
 
 For example, import `assets/chair.glb`, move the chair and change its material roughness, then save:
 
@@ -19,12 +19,15 @@ For example, import `assets/chair.glb`, move the chair and change its material r
 | glTF/GLB geometry | Source URI and subresource locator |
 | Embedded GLB textures | GLB URI and texture locator, without requiring image extraction |
 | External images and HDR | URI and supported loading configuration |
+| Color grading LUT (`.cube` / engine `.bin`) | External URI, tone-mapping texture reference and contribution |
 | Environment lighting | Texture reference, intensity, rotation, ambient light and environment processing configuration |
 | Edited imported nodes and materials | Hierarchy, local transforms, visibility, material values, texture slots and UV transforms |
 | Imported animation | Editable curves; native binary sample files on save, with track descriptions, node bindings and startup policy in JSON |
 | Gaussian content | PLY/MGS URI and instance reveal, clipping, LOD, surface and shadow settings |
 
 Prefiltered environment maps, GPU allocations and temporal history are derived data and are rebuilt at runtime. Support for HDR/environment sources does not imply support for every application's proprietary `.env` format.
+
+For color grading, add `AssetDocument::Texture(TextureDocument::Lut { uri })`, then assign its logical ID to `settings.tone_mapping.lut_texture`. The source loader creates a linear 3D texture; saving keeps the original file and rebases its reference during Save As. Built-in material slots require 2D textures, environment sources accept 2D or cube views, and the color grading slot requires 3D. Incompatible assignments fail validation before loading assets. Generated 3D LUT pixels can instead use native image storage.
 
 ::: warning References do not freeze external content
 Deleting or moving a source file can break loading. Editing it in another application can change the next load. glTF locators depend on the source and importer; automatic reimport merging and stable subresource migration across source edits are not implemented.
@@ -78,7 +81,7 @@ Recipes suit resources that can be reproduced exactly. Arbitrary custom meshes, 
 
 | Storage | Appropriate content | Reload behavior |
 | --- | --- | --- |
-| External reference | Unmodified GLB, image, HDR, PLY/MGS sources | Read the original file |
+| External reference | Unmodified GLB, image, HDR, LUT, PLY/MGS sources | Read the original file |
 | Generation recipe | Supported boxes, spheres, planes and checkerboards | Recreate from JSON parameters |
 | `.myth-geometry` | Created or edited CPU geometry | Read the native geometry file |
 | `.myth-image` | Created or edited CPU image data | Read the native image file and apply texture settings from JSON |
@@ -229,7 +232,7 @@ Resource filenames use SHA-256 content hashes, allowing identical encodings to r
 
 Saving finishes encoding and validation, writes resources, then atomically replaces the scene JSON last. A failure preserves the previous scene file and bindings, but successfully written unreferenced files may remain. Later saves do not delete old resources, and there is no automatic garbage collection. A resource unreferenced by one scene may still be used by another.
 
-File APIs are for native filesystems; document parsing and instantiation can also be used on other supported platforms. The destination directory must already exist; the adjacent resource directory is created as needed. New scenes use format v4; v1–v3 documents are upgraded when read. Version 3 introduced native geometry/images, and version 4 adds animation sample references. `.myth-geometry`, `.myth-image` and `.myth-animation` each have an independent resource format version.
+File APIs are for native filesystems; document parsing and instantiation can also be used on other supported platforms. The destination directory must already exist; the adjacent resource directory is created as needed. New scenes use format v5; v1–v4 documents are upgraded when read, including existing native animation references. Version 3 introduced native geometry/images, version 4 added animation sample references, and version 5 adds external LUT sources. `.myth-geometry`, `.myth-image` and `.myth-animation` each have an independent resource format version.
 
 ## Scene files and runtime checkpoints
 

@@ -2144,6 +2144,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "showcase",
  "tokio",
  "uuid",
  "wgpu",

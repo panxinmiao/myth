@@ -184,6 +184,7 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
                                         | ProjectAssetKind::Model
                                         | ProjectAssetKind::Image
                                         | ProjectAssetKind::Environment
+                                        | ProjectAssetKind::Lut
                                 );
                                 if ui
                                     .add_enabled(editable && can_import, egui::Button::new(label))
@@ -201,11 +202,14 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
                                 let full = asset.relative_path.to_string_lossy();
                                 ui.label(compact_name(&full, 56))
                                     .on_hover_text(asset.path.display().to_string());
-                                ui.weak(format!(
+                                let kind_label = ui.weak(format!(
                                     "{} · {} KiB",
                                     asset.kind.label(),
                                     asset.bytes / 1024
                                 ));
+                                if asset.kind == ProjectAssetKind::Lut {
+                                    kind_label.on_hover_text("3D color-grading LUT. Project discovery recognizes .cube anywhere and .bin directly inside luts directories. File → Import LUT also supports binary LUTs at other paths.");
+                                }
                             })
                         });
                     }

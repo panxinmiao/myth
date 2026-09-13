@@ -124,7 +124,7 @@ impl SceneFileDocument {
         }
         serde_json::from_str::<crate::document::UniqueObjectKeys>(json)?;
         let version = serde_json::from_str::<Version>(json)?.version;
-        let stored = if matches!(version, 1..=3) {
+        let mut stored: Self = if matches!(version, 1..=3) {
             let document = SceneDocument::from_json(json)?;
             Self::with_clips(
                 &document,
@@ -138,6 +138,19 @@ impl SceneFileDocument {
         } else {
             serde_json::from_str(json)?
         };
+        // Version 4 introduced native animation sidecars. Upgrade the description
+        // directly so those samples are still hydrated through their stored URI.
+        if version == 4 {
+            if stored.assets.values().any(|asset| {
+                matches!(
+                    asset,
+                    AssetDocument::Texture(crate::TextureDocument::Lut { .. })
+                )
+            }) {
+                return Err(invalid("external LUT textures require scene version 5"));
+            }
+            stored.version = SCENE_VERSION;
+        }
         stored.validate_description()?;
         Ok(stored)
     }

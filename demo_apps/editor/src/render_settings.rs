@@ -797,7 +797,7 @@ pub fn draw_postprocess(
                     true,
                 );
                 ui.weak(
-                    "Color grading uses native 3D LUT textures; ordinary 2D images are not LUTs.",
+                    "Color grading accepts external .cube/.bin LUTs and native 3D textures.",
                 );
                 changed |= number(
                     ui,
@@ -1076,6 +1076,7 @@ enum TexturePurpose {
 
 fn texture_dimension(asset: &AssetDocument) -> Option<wgpu::TextureViewDimension> {
     match asset {
+        AssetDocument::Texture(TextureDocument::Lut { .. }) => Some(wgpu::TextureViewDimension::D3),
         AssetDocument::Texture(TextureDocument::Native { settings, .. }) => {
             Some(settings.view_dimension.into())
         }
@@ -1111,6 +1112,7 @@ fn texture_name<'a>(id: &'a str, assets: &'a BTreeMap<String, AssetDocument>) ->
         Some(AssetDocument::Texture(
             TextureDocument::Image { uri, .. }
             | TextureDocument::Hdr { uri }
+            | TextureDocument::Lut { uri }
             | TextureDocument::Gltf { uri, .. }
             | TextureDocument::Native { uri, .. },
         )) => uri.rsplit(['/', '\\']).next().unwrap_or(uri),

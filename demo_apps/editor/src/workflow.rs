@@ -107,6 +107,29 @@ pub async fn import_texture(
     .await
 }
 
+/// Import an external 3D color LUT and apply it to scene color grading. Loading
+/// and format validation finish before the caller's authoring session is replaced.
+pub async fn import_lut(
+    mut session: EditorSession,
+    path: PathBuf,
+) -> Result<(EditorSession, LoadedScene)> {
+    use myth::scene_io::{AssetDocument, TextureDocument};
+    let path = std::path::absolute(path)?;
+    let id = format!("lut-{}", uuid::Uuid::new_v4());
+    let mut document = session.document.clone();
+    document.assets.insert(
+        id.clone(),
+        AssetDocument::Texture(TextureDocument::Lut {
+            uri: path.to_string_lossy().replace('\\', "/"),
+        }),
+    );
+    document.settings.tone_mapping.lut_texture = Some(id);
+    document.rebase_assets(&session.asset_base, &session.asset_base)?;
+    let loaded = instantiate_document(&document, &session.asset_base).await?;
+    session.apply_document("Import color LUT", document)?;
+    Ok((session, loaded))
+}
+
 pub async fn import_texture_with_target(
     mut session: EditorSession,
     path: PathBuf,

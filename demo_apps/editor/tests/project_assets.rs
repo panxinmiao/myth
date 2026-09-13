@@ -170,6 +170,47 @@ fn project_scan_classifies_assets_and_excludes_build_metadata_and_recovery_trees
 }
 
 #[test]
+fn lut_discovery_keeps_generic_binary_buffers_out_of_the_import_list() {
+    let directory = Directory::new();
+    let recognized = [
+        "grading/film.CUBE",
+        "luts/neutral.bin",
+        "lighting/LUTS/portrait.BIN",
+    ];
+    let ignored = [
+        "models/buffer.bin",
+        "models/character/glTF.BIN",
+        "grading/arbitrary.bin",
+        "luts/nested/buffer.bin",
+        "not-luts/lookup.bin",
+    ];
+    for path in recognized.into_iter().chain(ignored) {
+        directory.file(
+            path,
+            b"source bytes are not parsed or rewritten while scanning",
+        );
+    }
+    let index = scan_project(&directory.0, ScanLimits::default()).unwrap();
+    assert!(!index.truncated);
+    assert!(index.errors.is_empty());
+    assert_eq!(index.assets.len(), recognized.len());
+    for path in recognized {
+        let asset = index
+            .assets
+            .iter()
+            .find(|asset| asset.relative_path == Path::new(path))
+            .unwrap();
+        assert_eq!(asset.kind, ProjectAssetKind::Lut);
+    }
+    for path in recognized.into_iter().chain(ignored) {
+        assert_eq!(
+            std::fs::read(directory.0.join(path)).unwrap(),
+            b"source bytes are not parsed or rewritten while scanning"
+        );
+    }
+}
+
+#[test]
 fn scan_budgets_bound_work_and_report_incomplete_depth_or_entry_results() {
     let directory = Directory::new();
     for path in [

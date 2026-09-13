@@ -15,6 +15,7 @@ pub enum ProjectAssetKind {
     Model,
     Image,
     Environment,
+    Lut,
     Scene,
     Shader,
     NativeGeometry,
@@ -30,6 +31,7 @@ impl ProjectAssetKind {
             Self::Model => "Model",
             Self::Image => "Image",
             Self::Environment => "Environment",
+            Self::Lut => "3D LUT",
             Self::Scene => "Scene",
             Self::Shader => "Shader",
             Self::NativeGeometry => "Native geometry",
@@ -164,6 +166,19 @@ fn classify(path: &Path) -> Option<ProjectAssetKind> {
         "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" | "gif" | "tif" | "tiff" | "dds"
         | "ktx" | "ktx2" => Some(ProjectAssetKind::Image),
         "hdr" | "exr" => Some(ProjectAssetKind::Environment),
+        "cube" => Some(ProjectAssetKind::Lut),
+        // Binary LUTs share .bin with glTF buffers and arbitrary data. Only
+        // discover them beneath a direct parent named luts; File → Import LUT
+        // remains available for explicitly selected binary LUTs elsewhere.
+        "bin"
+            if path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("luts")) =>
+        {
+            Some(ProjectAssetKind::Lut)
+        }
         "wgsl" => Some(ProjectAssetKind::Shader),
         "myth-scene" | "mythscene" => Some(ProjectAssetKind::Scene),
         "myth-geometry" => Some(ProjectAssetKind::NativeGeometry),
@@ -177,6 +192,8 @@ fn classify(path: &Path) -> Option<ProjectAssetKind> {
 /// Build a bounded metadata index. File contents and source assets are untouched.
 /// Results use stable relative-path ordering; classification does not guarantee
 /// that an optional format is supported by this particular engine build.
+/// LUT discovery recognizes .cube anywhere and .bin only in a directory named
+/// luts (case insensitive), so ordinary glTF binary buffers remain unclassified.
 pub fn scan_project(root: &Path, limits: ScanLimits) -> Result<ProjectIndex> {
     if limits.max_entries == 0 || limits.max_visited == 0 {
         return Err(invalid("scan entry and visit limits must be positive"));

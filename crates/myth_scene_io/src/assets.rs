@@ -73,6 +73,10 @@ pub enum TextureDocument {
     Hdr {
         uri: String,
     },
+    /// External 3D color grading LUT in the engine's .cube or .bin format.
+    Lut {
+        uri: String,
+    },
     Checkerboard {
         size: u32,
         squares: u32,
@@ -83,6 +87,21 @@ pub enum TextureDocument {
         node_index: usize,
         slot: String,
     },
+}
+
+impl TextureDocument {
+    /// The shader-visible view shape, available before loading source bytes.
+    #[must_use]
+    pub fn view_dimension(&self) -> wgpu::TextureViewDimension {
+        match self {
+            Self::Native { settings, .. } => settings.view_dimension.into(),
+            Self::Lut { .. } => wgpu::TextureViewDimension::D3,
+            Self::Image { .. }
+            | Self::Hdr { .. }
+            | Self::Checkerboard { .. }
+            | Self::Gltf { .. } => wgpu::TextureViewDimension::D2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -485,12 +504,18 @@ fn validate_slots(
                 "v1 supports texture UV channels 0 and 1".into(),
             ));
         }
-        if let Some(id) = &slot.asset
-            && !matches!(assets.get(id), Some(AssetDocument::Texture(_)))
-        {
-            return Err(invalid(format!(
-                "texture slot '{name}' references missing/non-texture asset '{id}'"
-            )));
+        if let Some(id) = &slot.asset {
+            let Some(AssetDocument::Texture(texture)) = assets.get(id) else {
+                return Err(invalid(format!(
+                    "texture slot '{name}' references missing/non-texture asset '{id}'"
+                )));
+            };
+            if texture.view_dimension() != wgpu::TextureViewDimension::D2 {
+                return Err(invalid(format!(
+                    "material texture slot '{name}' requires a 2D texture; '{id}' has {:?} view",
+                    texture.view_dimension()
+                )));
+            }
         }
     }
     Ok(())
@@ -649,6 +674,7 @@ pub fn validate_assets(assets: &BTreeMap<AssetId, AssetDocument>) -> Result<()> 
             AssetDocument::Texture(
                 TextureDocument::Image { uri, .. }
                 | TextureDocument::Hdr { uri }
+                | TextureDocument::Lut { uri }
                 | TextureDocument::Gltf { uri, .. },
             )
             | AssetDocument::Geometry(GeometryDocument::GltfPrimitive { uri, .. })
@@ -1148,6 +1174,10 @@ pub async fn resolve_assets_with_codecs(
                     .load_hdr_texture_async(resolve_asset_uri(base, uri)?)
                     .await
                     .map_err(|error| SceneIoError::Asset(format!("HDR texture '{id}': {error}")))?,
+                TextureDocument::Lut { uri } => server
+                    .load_lut_texture_async(resolve_asset_uri(base, uri)?)
+                    .await
+                    .map_err(|error| SceneIoError::Asset(format!("LUT texture '{id}': {error}")))?,
                 TextureDocument::Checkerboard { size, squares } => {
                     server.checkerboard(*size, *squares)
                 }
@@ -1607,6 +1637,7 @@ impl AssetDocument {
                 TextureDocument::Native { uri, .. }
                 | TextureDocument::Image { uri, .. }
                 | TextureDocument::Hdr { uri }
+                | TextureDocument::Lut { uri }
                 | TextureDocument::Gltf { uri, .. },
             )
             | Self::Geometry(

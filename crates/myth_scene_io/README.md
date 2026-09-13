@@ -1,6 +1,6 @@
 # Myth scene persistence
 
-`myth_scene_io` implements version 4 of Myth's authored scene document, with version 1–3 file migration. Version 3 introduced native geometry/image files; version 4 adds native animation sample files. It provides a CPU-side save/load boundary shared by applications and the editor, without requiring a window, renderer or GPU.
+`myth_scene_io` implements version 5 of Myth's authored scene document, with version 1–4 file migration. Version 3 introduced native geometry/image files; version 4 added native animation sample files; version 5 adds external 3D LUT references. It provides a CPU-side save/load boundary shared by applications and the editor, without requiring a window, renderer or GPU.
 
 The umbrella crate exposes it as `myth::scene_io` when `scene-io` is enabled. The existing `gltf`, `3dgs`, `http` and `debug_view` features forward to the optional crate without enabling `scene-io` themselves. Direct users of `myth_scene_io` select those features on this crate; its default feature set is empty.
 
@@ -8,7 +8,7 @@ For source-file references, creating scenes from scratch and the difference betw
 
 ## Document and runtime
 
-`SceneDocument` contains `format: "myth-scene"`, `version: 4`, ordered nodes and roots, an active-camera ID, scene settings, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions; angles use radians unless explicitly named otherwise. Runtime node/resource handles and component UUIDs are reconstructed.
+`SceneDocument` contains `format: "myth-scene"`, `version: 5`, ordered nodes and roots, an active-camera ID, scene settings, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions; angles use radians unless explicitly named otherwise. Runtime node/resource handles and component UUIDs are reconstructed.
 
 `document.instantiate(asset_base).await` validates the document and returns an isolated `LoadedScene` containing `scene`, `assets` and `bindings`. Failure does not replace an application's active scene. Keep the returned scene, asset server and bindings together: handles belong to that resource storage, and bindings retain the source provenance needed for later saves.
 
@@ -142,7 +142,9 @@ Save As materializes native resources beside the new scene, keeps remaining refe
 
 ## Explicit boundaries
 
-Unknown document versions/fields, invalid references, malformed hierarchies, nonfinite authored values and unsupported content fail explicitly. Supported readers upgrade version 1–3 documents to version 4 while preserving authored IDs and values. Pure `from_json` accepts inline animation; disk files containing native animation references use `SceneFileDocument` and hydration, or `read_from_file` / `load_from_file`.
+Unknown document versions/fields, invalid references, malformed hierarchies, nonfinite authored values and unsupported content fail explicitly. Supported readers upgrade version 1–4 documents to version 5 while preserving authored IDs, values and native animation references. Pure `from_json` accepts inline animation; disk files containing native animation references use `SceneFileDocument` and hydration, or `read_from_file` / `load_from_file`.
+
+`TextureDocument::Lut { uri }` loads external `.cube` or engine baked `.bin` color grading tables as linear 3D textures. Bind its logical ID to `settings.tone_mapping.lut_texture`; contribution remains an independent authored value. Snapshot/Save As preserve and rebase the source URI without rewriting the LUT. Built-in material slots and marker atlases require 2D textures, environment/star sources accept 2D or cube views, and tone mapping requires a 3D LUT; mismatched bindings fail before source loading. Custom material codecs keep their own shader binding contract.
 
 Custom Rust material and behavior implementations require application codecs registered in `SceneRegistries.materials` / `.behaviors`. Use `instantiate_with_registries(base, &registries)` or `load_from_file_with_registries(path, &registries)`; the loaded scene keeps cloned registries for snapshots. Unknown codecs/versions and arbitrary unregistered closures fail explicitly. Material codecs restore authored parameters and must reproduce the saved shader source/template, defines, uniforms and binding contract. Behavior codecs capture live typed state and map logical references using context helpers.
 

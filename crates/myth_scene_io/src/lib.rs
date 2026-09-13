@@ -3,8 +3,9 @@
 //! Documents contain authored values and portable asset references, never
 //! runtime slot handles or GPU caches. Loading builds a fresh scene and asset
 //! server before returning it. Version 3 added native CPU geometry/image files;
-//! version 4 adds lossless native animation samples. Versions 1 through 3 are
-//! upgraded while retaining their authored identities and values.
+//! version 4 added lossless native animation samples, and version 5 adds external
+//! 3D LUT sources. Versions 1 through 4 are upgraded while retaining their
+//! authored identities, values and animation sample references.
 
 pub mod animation;
 pub mod animation_storage;

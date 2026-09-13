@@ -246,7 +246,7 @@ fn inline_export_and_legacy_files_remain_supported_without_sidecar_io() {
     );
     assert_eq!(SceneDocument::from_json(&json).unwrap(), document);
     assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
-    for version in [2, 3] {
+    for version in [2, 3, 4] {
         let legacy = json.replace(
             &format!("\"version\": {SCENE_VERSION}"),
             &format!("\"version\": {version}"),
@@ -275,6 +275,22 @@ fn inline_export_and_legacy_files_remain_supported_without_sidecar_io() {
         SceneDocument::from_json(&document.to_json().unwrap()).unwrap(),
         document
     );
+}
+
+#[test]
+fn version_four_native_animation_descriptions_upgrade_without_losing_sidecars() {
+    let directory = Directory::new();
+    let document = scene();
+    let path = directory.0.join("native-v4.json");
+    document.save_to_file(&path).unwrap();
+    let current = SceneFileDocument::read_from_file(&path).unwrap();
+    let sources = current.animation_sources();
+    assert!(!sources.is_empty());
+    let mut legacy: serde_json::Value = serde_json::from_str(&current.to_json().unwrap()).unwrap();
+    legacy["version"] = 4.into();
+    let migrated = SceneFileDocument::from_json(&legacy.to_string()).unwrap();
+    assert_eq!(migrated.animation_sources(), sources);
+    assert_eq!(migrated.hydrate(&directory.0).unwrap(), document);
 }
 
 #[tokio::test]

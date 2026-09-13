@@ -77,6 +77,8 @@ pub struct UiState {
     pub selected_asset: Option<String>,
     pub camera_view: CameraView,
     pub camera_aspect: CameraAspect,
+    pub editor_camera: crate::editor_camera::EditorCameraSettings,
+    pub renderer: crate::renderer_preferences::RendererPreferences,
     pub camera_status: Option<String>,
     pub runtime_cameras: Option<crate::camera_editor::CameraUiSnapshot>,
     pub material_preview: Option<String>,
@@ -168,6 +170,8 @@ pub struct UiInput<'a> {
 
 #[derive(Debug)]
 pub enum UiAction {
+    NewShowcase(crate::showcase_scenes::ShowcasePreset),
+    ImportLut,
     ImportEnvironment(crate::render_settings::EnvironmentImportTarget),
     Workbench(WorkbenchCommand),
     EditPose { node: String, transform: myth_scene_io::TransformDocument },
@@ -350,6 +354,11 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                     ui.scope(|ui| {
                         match state.inspector {
                             InspectorTab::Environment | InspectorTab::Rendering => {
+                                if state.inspector == InspectorTab::Rendering {
+                                    crate::editor_camera::draw(ui, &mut state.editor_camera, input.document);
+                                    crate::renderer_preferences::draw(ui, &mut state.renderer);
+                                    ui.separator();
+                                }
                                 let section = if state.inspector == InspectorTab::Environment {
                                     SceneSettingsSection::Environment
                                 } else { SceneSettingsSection::Rendering };
@@ -368,7 +377,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                             },
                             InspectorTab::Material => {
                                 if let Some((id, asset)) = state.selected_asset.as_ref().and_then(|id| input.document.assets.get(id).map(|asset| (id, asset)))
-                                    && !matches!(asset, AssetDocument::Material(_) | AssetDocument::Texture(_)) {
+                                    && !matches!(asset, AssetDocument::Material(_) | AssetDocument::Texture(_) | AssetDocument::SssProfile(_)) {
                                     let (kind, source) = asset_description(asset);
                                     ui.heading(kind);
                                     ui.label(id);
@@ -640,6 +649,11 @@ fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
         ui.add_enabled_ui(!input.busy && !input.playing, |ui| {
             ui.menu_button("File", |ui| {
                 menu_item(ui, "New scene", "Ctrl+N", UiAction::New, actions);
+                ui.menu_button("New showcase scene", |ui| {
+                    for preset in crate::showcase_scenes::ShowcasePreset::ALL {
+                        menu_item(ui, preset.label(), "", UiAction::NewShowcase(preset), actions);
+                    }
+                });
                 menu_item(ui, "Open scene...", "Ctrl+O", UiAction::Open, actions);
                 menu_item(
                     ui,
@@ -658,6 +672,7 @@ fn menu_bar(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                 ui.separator();
                 menu_item(ui, "Save", "Ctrl+S", UiAction::Save, actions);
                 menu_item(ui, "Save as...", "Ctrl+Shift+S", UiAction::SaveAs, actions);
+                menu_item(ui, "Import and apply color LUT...", "", UiAction::ImportLut, actions);
                 ui.separator();
                 menu_item(
                     ui,
@@ -1329,6 +1344,9 @@ fn scene_inspector(ui: &mut Ui, source: &SceneDocument, actions: &mut Vec<UiActi
     if matches!(section, SceneSettingsSection::All | SceneSettingsSection::Rendering) {
         ui.separator();
         ui.strong("SCENE RENDER SETTINGS");
+        if ui.button("Import and apply color LUT...").clicked() {
+            actions.push(UiAction::ImportLut);
+        }
         changed |= crate::render_settings::draw_postprocess(ui, &mut settings, &source.assets);
     }
     if changed {
@@ -1606,6 +1624,7 @@ fn asset_description(asset: &AssetDocument) -> (&'static str, String) {
     match asset {
         AssetDocument::Texture(texture) => match texture {
             TextureDocument::Native { uri, .. } => ("Texture", format!("Native · {uri}")),
+            TextureDocument::Lut { uri } => ("Color LUT", uri.clone()),
             TextureDocument::Image { uri, .. } | TextureDocument::Hdr { uri } => {
                 ("Texture", uri.clone())
             }

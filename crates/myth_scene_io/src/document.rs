@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 4;
+pub const SCENE_VERSION: u32 = 5;
 
 /// Local authored TRS. Quaternions use XYZW order, angles elsewhere use radians
 /// unless a field explicitly names degrees. Matrices and dirty state are rebuilt.
@@ -193,6 +193,25 @@ impl SceneDocument {
         serde_json::from_str::<UniqueObjectKeys>(json)?;
         let mut value: serde_json::Value = serde_json::from_str(json)?;
         let original_version = value.get("version").and_then(serde_json::Value::as_u64);
+        if matches!(original_version, Some(1..=4))
+            && value
+                .get("assets")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|assets| {
+                    assets.values().any(|asset| {
+                        asset.get("kind").and_then(serde_json::Value::as_str) == Some("texture")
+                            && asset
+                                .get("data")
+                                .and_then(|data| data.get("type"))
+                                .and_then(serde_json::Value::as_str)
+                                == Some("lut")
+                    })
+                })
+        {
+            return Err(SceneIoError::Invalid(
+                "external LUT textures require scene version 5".into(),
+            ));
+        }
         if matches!(original_version, Some(1 | 2))
             && value
                 .get("assets")
@@ -260,7 +279,7 @@ impl SceneDocument {
             }
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
-        if matches!(original_version, Some(2 | 3)) {
+        if matches!(original_version, Some(2..=4)) {
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
         let document: Self = serde_json::from_value(value)?;
@@ -367,6 +386,7 @@ impl SceneDocument {
         for id in self.settings.texture_references() {
             self.require_asset(id, "texture")?;
         }
+        self.validate_settings_texture_dimensions()?;
         self.animation.validate(&self.nodes)?;
         for behavior in &self.behaviors {
             behavior.validate_references(&self.nodes, &self.assets)?;
@@ -374,8 +394,63 @@ impl SceneDocument {
         for batch in &self.world_markers {
             batch.validate()?;
             if let Some(id) = &batch.atlas {
-                self.require_asset(id, "texture")?;
+                self.require_texture_dimension(
+                    id,
+                    "world-marker atlas",
+                    &[wgpu::TextureViewDimension::D2],
+                )?;
             }
+        }
+        Ok(())
+    }
+
+    fn validate_settings_texture_dimensions(&self) -> Result<()> {
+        use wgpu::TextureViewDimension::{Cube, D2, D3};
+        if let Some(id) = &self.settings.environment.texture {
+            self.require_texture_dimension(id, "IBL environment", &[D2, Cube])?;
+        }
+        if let Some(id) = &self.settings.tone_mapping.lut_texture {
+            self.require_texture_dimension(id, "color grading LUT", &[D3])?;
+        }
+        match &self.settings.background {
+            crate::BackgroundDocument::Texture {
+                texture, mapping, ..
+            } => {
+                let dimensions: &[_] = match mapping {
+                    crate::BackgroundMappingDocument::Cube => &[Cube],
+                    crate::BackgroundMappingDocument::Equirectangular
+                    | crate::BackgroundMappingDocument::Planar => &[D2],
+                };
+                self.require_texture_dimension(texture, "background", dimensions)?;
+            }
+            crate::BackgroundDocument::Procedural { sky } => {
+                if let Some(id) = &sky.moon_albedo_texture {
+                    self.require_texture_dimension(id, "moon albedo", &[D2])?;
+                }
+                if let Some(id) = &sky.starbox_texture {
+                    self.require_texture_dimension(id, "star background", &[D2, Cube])?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn require_texture_dimension(
+        &self,
+        id: &str,
+        purpose: &str,
+        allowed: &[wgpu::TextureViewDimension],
+    ) -> Result<()> {
+        self.require_asset(id, "texture")?;
+        let AssetDocument::Texture(texture) = &self.assets[id] else {
+            unreachable!("texture kind checked above");
+        };
+        if !allowed.contains(&texture.view_dimension()) {
+            return Err(SceneIoError::Invalid(format!(
+                "{purpose} requires texture view {allowed:?}; '{id}' has {:?} view",
+                texture.view_dimension()
+            )));
         }
         Ok(())
     }

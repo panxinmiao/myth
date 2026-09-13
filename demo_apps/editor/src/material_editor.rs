@@ -60,6 +60,7 @@ pub struct MaterialUiState {
     new_kind: MaterialKind,
     error: Option<String>,
     drafts: BTreeMap<String, AssetDraft>,
+    profiles: crate::sss_profiles::ProfileInspectorState,
 }
 
 #[derive(Clone, Debug)]
@@ -74,11 +75,13 @@ impl MaterialUiState {
         self.drafts
             .values()
             .any(|draft| draft.source != draft.edited)
+            || self.profiles.has_pending_changes()
     }
 
     /// Reconcile every cached draft after a document is installed, including
     /// drafts whose Inspector is currently hidden. Unrelated drafts survive.
     pub fn reconcile(&mut self, document: &SceneDocument) {
+        self.profiles.reconcile(document);
         self.drafts.retain(|id, draft| {
             let Some(source) = document.assets.get(id) else {
                 return false;
@@ -269,6 +272,11 @@ pub fn assign_texture(
     slot: &str,
     texture: Option<&str>,
 ) -> Result<SceneDocument> {
+    if let Some(id) = texture
+        && !document.assets.get(id).is_some_and(is_material_texture)
+    {
+        return Err(invalid("material texture slots require a 2D texture asset"));
+    }
     let mut candidate = document.clone();
     let Some(AssetDocument::Material(material)) = candidate.assets.get_mut(material) else {
         return Err(invalid("the selected asset is not a material"));
@@ -442,6 +450,13 @@ pub fn draw_with_permissions(
     });
 
     if let Some(id) = selected_asset
+        && matches!(document.assets.get(id), Some(AssetDocument::SssProfile(_)))
+    {
+        ui.separator();
+        commands.extend(crate::sss_profiles::draw_inspector(
+            ui, &mut state.profiles, document, id, editable,
+        ));
+    } else if let Some(id) = selected_asset
         && let Some(AssetDocument::Texture(texture)) = document.assets.get(id)
     {
         ui.separator();
@@ -501,7 +516,7 @@ pub fn draw_with_permissions(
         let source = AssetDocument::Material(material.clone());
         let applied = edit_asset(ui, state, id, &source, editable, |ui, asset| {
             if let AssetDocument::Material(material) = asset {
-                material_inspector(ui, material, &document.assets);
+                material_inspector(ui, material, document);
             }
         });
         if let Some(edited) = applied
@@ -513,7 +528,7 @@ pub fn draw_with_permissions(
             queue_result(state, &mut commands, result, "Edit material");
         }
     } else {
-        ui.weak("Select a mesh, material, or texture in the content browser.");
+        ui.weak("Select a mesh, material, texture, or SSS profile in the content browser.");
     }
     if let Some(error) = &state.error {
         ui.colored_label(egui::Color32::LIGHT_RED, error);
@@ -572,8 +587,9 @@ fn edit_asset(
 fn material_inspector(
     ui: &mut Ui,
     material: &mut MaterialDocument,
-    assets: &BTreeMap<String, AssetDocument>,
+    document: &SceneDocument,
 ) {
+    let assets = &document.assets;
     match material {
         MaterialDocument::Unlit(value) => {
             material_name(ui, &mut value.name, "Unlit");
@@ -616,7 +632,7 @@ fn material_inspector(
         }
         MaterialDocument::Physical(value) => {
             material_name(ui, &mut value.data.name, "Physical / PBR");
-            physical_parameters(ui, value, assets);
+            physical_parameters(ui, value, document);
             common_data(ui, &mut value.data, PHYSICAL_SLOTS, assets);
         }
         MaterialDocument::Gltf {
@@ -627,7 +643,7 @@ fn material_inspector(
             display_name::label(ui, &format!("glTF source: {uri}"));
             ui.weak(format!("Primitive {node_index}"));
             if let Some(value) = overrides {
-                material_inspector(ui, value, assets);
+                material_inspector(ui, value, document);
             } else {
                 ui.weak("Source material is preserved. Reopen the scene to resolve editable properties.");
             }
@@ -698,8 +714,9 @@ pub fn set_feature(bits: &mut u32, flag: PhysicalFeatures, enabled: bool) {
 fn physical_parameters(
     ui: &mut Ui,
     material: &mut PhysicalMaterialDocument,
-    assets: &BTreeMap<String, AssetDocument>,
+    document: &SceneDocument,
 ) {
+    let assets = &document.assets;
     let value = &mut material.data.parameters;
     color4(ui, "Base color", &mut value.color);
     scalar(ui, "Roughness", &mut value.roughness, 0.0..=1.0);
@@ -828,11 +845,10 @@ fn physical_parameters(
             PhysicalFeatures::SSS,
             "Subsurface scattering",
         ) {
-            let full = material
-                .sss_profile
-                .as_deref()
-                .unwrap_or("No profile")
-                .to_owned();
+            let full = material.sss_profile.as_deref().map_or_else(
+                || "No profile".into(),
+                |id| crate::sss_profiles::profile_label(document, id),
+            );
             display_name::combo_box(ui, "sss_profile", &full, |ui| {
                 display_name::selectable_value(
                     ui,
@@ -848,11 +864,12 @@ fn physical_parameters(
                             &mut material.sss_profile,
                             Some(id.clone()),
                             Some(id),
-                            id,
+                            &crate::sss_profiles::profile_label(document, id),
                         );
                     }
                 }
             });
+            ui.weak("Manage shared profiles in Materials → SSS profiles.");
         }
         if feature(
             ui,
@@ -935,7 +952,7 @@ fn common_data<P: Default>(
                                     "None",
                                 );
                                 for (id, asset) in assets {
-                                    if matches!(asset, AssetDocument::Texture(_)) {
+                                    if is_material_texture(asset) {
                                         display_name::selectable_value(
                                             ui,
                                             &mut slot.asset,
@@ -1014,6 +1031,17 @@ fn asset_label(assets: &BTreeMap<String, AssetDocument>, id: &str) -> String {
     display_name::node_name(name, id)
 }
 
+fn is_material_texture(asset: &AssetDocument) -> bool {
+    let AssetDocument::Texture(texture) = asset else { return false; };
+    match texture {
+        TextureDocument::Lut { .. } => false,
+        TextureDocument::Native { settings, .. } => {
+            wgpu::TextureViewDimension::from(settings.view_dimension) == wgpu::TextureViewDimension::D2
+        }
+        _ => true,
+    }
+}
+
 /// Display source and sampler intent without claiming to have loaded GPU pixels.
 pub fn texture_metadata(ui: &mut Ui, texture: &TextureDocument) {
     match texture {
@@ -1031,6 +1059,11 @@ pub fn texture_metadata(ui: &mut Ui, texture: &TextureDocument) {
         TextureDocument::Hdr { uri } => {
             display_name::label(ui, uri);
             ui.weak("HDR · linear color · environment source");
+        }
+        TextureDocument::Lut { uri } => {
+            display_name::label(ui, uri);
+            ui.weak("External 3D color-grading LUT · linear color");
+            ui.weak("Assign in Render → Tone mapping / color grading.");
         }
         TextureDocument::Gltf {
             uri,
