@@ -336,6 +336,7 @@ impl<C: BehaviorCodec> ErasedCodec for TypedCodec<C> {
 struct CodecEntry {
     version: u32,
     descriptor: crate::BehaviorTypeDescriptor,
+    source: Option<crate::BehaviorSource>,
     codec: Arc<dyn ErasedCodec>,
 }
 
@@ -407,9 +408,23 @@ impl BehaviorRegistry {
             CodecEntry {
                 version,
                 descriptor,
+                source: None,
                 codec: Arc::new(TypedCodec(codec)),
             },
         );
+        Ok(())
+    }
+
+    /// Attach optional source navigation metadata to an already registered type.
+    /// The path is relative to the project's Cargo manifest and is not opened here.
+    pub fn set_source(&mut self, type_id: &str, source: crate::BehaviorSource) -> Result<()> {
+        source.validate()?;
+        let entry = self.entries.get_mut(type_id).ok_or_else(|| {
+            SceneIoError::Invalid(format!(
+                "cannot bind source to unregistered behavior type '{type_id}'"
+            ))
+        })?;
+        entry.source = Some(source);
         Ok(())
     }
 
@@ -421,6 +436,13 @@ impl BehaviorRegistry {
                 .entries
                 .values()
                 .map(|entry| entry.descriptor.clone())
+                .collect(),
+            sources: self
+                .entries
+                .iter()
+                .filter_map(|(type_id, entry)| {
+                    entry.source.clone().map(|source| (type_id.clone(), source))
+                })
                 .collect(),
         }
     }

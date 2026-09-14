@@ -285,7 +285,13 @@ cargo run -p myth_editor --release --example showcase_parity
 
 右侧 `SceneLogic` 可以查看全部实例，或过滤与所选节点关联的行为。每个实例有稳定 ID、Scene / Node owner、Enabled 和 BeforeAnimation / AfterAnimation 阶段。同一个节点可挂载多个同类型实例；owner 与 target 等声明引用分别保存。
 
-在 **Add behavior** 选择类型，设置 owner 和必填引用后 **Add instance**；选中实例后编辑参数并 **Apply**。类型描述支持 bool、数值、字符串、枚举、向量/颜色和节点/资产引用表单，必要时仍可编辑 JSON 草稿。Duplicate 分配新实例 ID；Remove、参数修改、启用/阶段调整和顺序操作均进入撤销历史。Move earlier / Move later 调整阶段内执行顺序，阶段优先于列表顺序。
+在默认展开的 **Add behavior instance** 选择类型，设置 owner 和必填引用后 **Add instance**；选中实例后编辑参数并 **Apply**。类型描述支持 bool、数值、字符串、枚举、向量/颜色和节点/资产引用表单，必要时仍可编辑 JSON 草稿。Duplicate 分配新实例 ID；Remove、参数修改、启用/阶段调整和顺序操作均进入撤销历史。Move earlier / Move later 调整阶段内执行顺序，阶段优先于列表顺序。
+
+顶部 **New Rust behavior...** 用于创建新的项目类型：填写 **Module / file name**、**Stable type ID**、**Display name**，选择 **Owner** 为 Node 或 Scene，点击 **Create source**。默认工程生成 `code/src/behaviors/<module>.rs`，由 `code/src/generated_behaviors.rs` 汇总注册，随后需要 **Build / refresh behaviors** 才能在类型下拉框中添加实例。未配置 Rust 时按 Run settings 的 SDK 路径初始化代码；已有同名文件不会覆盖，创建源码不自动编译。未修改的旧模板入口可自动接入注册，手动修改过的 `main.rs` 则按创建结果中的片段手动接入。
+
+不同逻辑分别创建并注册不同类型；同一逻辑要用于多个对象时，重复 **Add instance** 并分别设置 owner 和参数即可，不需要复制源码。删除场景中的实例不会删除项目类型。
+
+实例类型旁与添加区域均有 **View source**，可在编辑器的只读 **Behavior source** 窗口直接查看 Rust，使用 **Reload from disk / Open externally / Copy code / Copy path**，或 **Build / refresh behaviors**。尚未构建、类型目录不完整时，顶部 **Project code** 可查看项目注册或入口文件。查看代码不会提交参数草稿或改变场景。
 
 编辑器注册内置 **Day / Night Cycle、Rotator、Follow Camera**。昼夜循环提供初始时刻、累计天数、纬度、速度、太阳/月亮方向光与光强；关闭时钟推进仍会更新绑定光源和天空。Rotator 按局部轴与角度/秒旋转节点。Follow Camera 以相机为 owner，绑定另一个目标节点及世界偏移，默认在动画之后读取目标姿态并跟随，尊重父节点变换。
 
@@ -302,7 +308,7 @@ cargo run -p myth_editor --release --example showcase_parity
 3. 保存工程清单以保留 `rust: { manifest, package, bin }` 配置。manifest 相对工程目录，必须指向工程内的 Cargo.toml。模板通过本地 path 依赖 Myth SDK，迁移机器后需修正 `code/Cargo.toml` 的依赖路径。
 4. 点击 **Build / refresh behaviors**。构建成功后，宿主 `--describe` 导出类型目录；在 SceneLogic 给 Box 添加 **Project Spinner**，Apply 后点击 **Play project**。
 5. 在独立窗口观察场景，使用 **Pause project / Resume project / Step project / Stop project** 控制；Step 在暂停时推进 `1/60 s`。
-6. 修改 `code/src/behaviors.rs`，停止旧宿主并重新 Build / Play。只重建、重启项目宿主，无需重启编辑器；当前没有运行中热重载。
+6. 从 **View source → Open externally** 修改对应 Rust 文件，停止旧宿主并重新 Build / Play。只重建、重启项目宿主，无需重启编辑器；当前没有运行中热重载。
 
 Play project 会先为**当前已 Apply 但可以未保存的场景**创建临时快照，再构建并启动项目程序。源资源仍按原场景目录解析，原始场景文件不因 Play 被覆盖。宿主使用实际 codec 严格校验类型、版本和引用；失败保留作者状态，构建与运行诊断显示在 Run settings。运行中变化不会自动写回作者场景，Stop 后保留未保存标记和撤销历史。
 

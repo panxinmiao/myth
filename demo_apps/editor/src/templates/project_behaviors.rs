@@ -59,5 +59,6 @@ pub fn registries() -> Result<SceneRegistries> {
         }],
         node_refs: vec![], asset_refs: vec![],
     })?;
+    registries.behaviors.set_source("project.spinner", BehaviorSource::new("src/behaviors.rs"))?;
     Ok(registries)
 }

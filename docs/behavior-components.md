@@ -17,10 +17,10 @@ Play project 运行**当前正在编辑的场景**，包括已 Apply、但还没
 1. 新建或打开工程，在场景中准备 Box 和活动场景相机。
 2. 打开顶栏 **Run settings**。创建新代码时核对 **Myth SDK root**，它应包含 `crates/myth_preview/Cargo.toml`。
 3. 点击 **Create Rust project template**。它生成 `code/Cargo.toml`、`code/src/main.rs` 和 `code/src/behaviors.rs`；若 `code/` 已存在则拒绝覆盖。配置加入当前工程后，保存工程清单以保留设置。
-4. 点击 **Build / refresh behaviors**，等待构建成功与目录刷新。在 SceneLogic 的 **Add behavior** 中选择 **Project Spinner**，指定 Box 为 owner，然后 **Add instance**。
+4. 点击 **Build / refresh behaviors**，等待构建成功与目录刷新。在 SceneLogic 的 **Add behavior instance** 中选择 **Project Spinner**，指定 Box 为 owner，然后 **Add instance**。
 5. 编辑 Speed、Enabled、执行阶段等属性，点击 **Apply**。模板的 Speed 使用弧度/秒；内置 Rotator 使用角度/秒，两者标签不同。
 6. 点击 **Play project**。在独立窗口观察 Box 旋转，使用 **Pause project**、**Step project**、**Resume project**、**Stop project**。Step 仅在暂停时推进 `1/60 s`。
-7. 用文本编辑器修改 `code/src/behaviors.rs`，停止旧宿主，再 Build / Play。只需重建项目程序，无需重启 Myth Editor；目前没有运行中热重载。
+7. 在实例类型旁点击 **View source**，用 **Open externally** 打开源码并修改，停止旧宿主，再 Build / Play。内置源码窗口提供只读查看和 **Reload from disk**；只需重建项目程序，无需重启 Myth Editor，目前没有运行中热重载。
 8. 保存场景和工程，重新打开。行为的 id、owner、参数和阶段应保留。首次打开不会自动编译或执行项目代码；需要再次 Build 刷新项目类型目录，再运行。
 
 可生成带 `project.spinner` 的验收工程：
@@ -55,6 +55,38 @@ Build 会运行 Cargo，然后启动构建出的程序执行 `--describe`，导�
 ## SceneLogic 制作界面
 
 SceneLogic 可显示全部实例，或过滤与所选节点关联的实例。列表以稳定 id 关联草稿，重排不使草稿指向另一实例。
+
+面板顶部的 **New Rust behavior...** 用于创建项目里的 Rust **类型**；默认展开的 **Add behavior instance** 用于把已经注册的类型挂到场景或节点。二者独立：生成源码不会直接给场景添加组件，删除实例也不会删除源码文件。**Run settings** 中也提供 **New Rust behavior...** 和 **Project code** 入口。
+
+### 添加多个自定义行为
+
+- **多个不同的逻辑**：分别创建类型，例如 `project.camera_follow`、`project.light_pulse` 和 `project.scene_flow`。每个类型有自己的源码、稳定 type ID、参数描述和 codec，并由项目宿主注册。一次 Build 后，它们都出现在类型下拉列表中，可以一起使用。
+- **同一逻辑作用于多个对象**：只需要一个类型，多次点击 **Add instance**，分别选择 owner 和参数即可。每次添加产生独立实例 ID 与运行时实例；同一节点也可以有多个行为。
+- **整个场景的逻辑**：创建类型时选择 **Scene** 归属，再添加场景实例。场景级行为仍可通过声明的节点引用访问相机、灯光等对象。
+
+创建一个新的项目类型：
+
+1. 打开工程后，在 SceneLogic 或 Run settings 点击 **New Rust behavior...**，打开创建窗口。
+2. 填写 **Module / file name**、**Stable type ID**、**Display name**，并选择 **Owner** 为 **Node** 或 **Scene**。模块名决定 Rust 源文件名称；type ID 写入场景文件，已有场景引用后应保持稳定。
+3. 点击 **Create source**，查看生成的行为、codec 与注册代码。尚未配置 Rust 的工程会在此时按 Run settings 中的 Myth SDK root 初始化项目代码，已有代码不会被覆盖。需要时用 **Open externally** 继续编写业务逻辑；节点模板初始为绕 Y 轴旋转，场景模板初始为累积时间，需要按实际用途修改。
+4. 在 **Run settings** 点击 **Build / refresh behaviors**。构建成功且注册生效后，在 **Add behavior instance** 选择新类型并 **Add instance**。
+5. 编辑参数并 **Apply**，点击 **Play project** 执行。继续修改 Rust 时停止旧宿主、重新 Build / Play。
+
+以模块名 `camera_follow` 为例，默认项目会生成 `code/src/behaviors/camera_follow.rs`，通过 `code/src/generated_behaviors.rs` 汇总注册，并在 `code/.myth-behaviors.json` 记录类型与源文件的映射。创建源码本身不会自动运行 Cargo。
+
+汇总注册文件和映射文件由生成器维护，业务代码写在各个 `src/behaviors/*.rs` 中。手动修改汇总文件后，编辑器会保留修改并拒绝继续自动追加类型，直到恢复对应的生成内容；Windows 换行转换不影响追加。
+
+项目里可同时保留手写行为和编辑器生成的行为，原有 `code/src/behaviors.rs` 会保留。创建过程不会覆盖已有同名源文件。编辑器只能为识别出的未修改旧模板自动接入生成的注册模块；如果 `main.rs` 已有自行编写的入口逻辑，按创建结果提供的接入片段手动添加模块与注册调用，再 Build。不要覆盖原有注册函数，否则已有类型会从宿主目录中消失。
+
+### 从编辑器查看代码
+
+**View source** 同时位于所选实例的 type ID 旁和添加区域的类型选择旁，因此不需要先创建实例。它打开编辑器内的 **Behavior source** 只读窗口，显示文件路径，提供 **Reload from disk**、**Open externally**、**Copy code** 和 **Copy path**。外部修改后 Reload from disk 更新文字内容，窗口里的 **Build / refresh behaviors** 可重新构建；需要重启播放会话才能运行新代码。
+
+**Open externally** 使用系统的 `.rs` 文件关联打开代码，需要在系统中关联您使用的代码编辑器。内置查看支持不超过 1 MiB 的 UTF-8 源码；超出范围的文件仍可通过外部打开入口查看。
+
+尚未 Build、目录中还没有项目类型时，可用顶部 **Project code** 查看项目代码：优先打开 `src/behaviors.rs`，不存在时依次尝试 `src/main.rs` 和 `Cargo.toml`。源码查看不提交未 Apply 的参数草稿，也不修改场景或撤销历史。类型未提供源码位置、文件已移动或路径不能解析时，界面会说明原因；可以从项目代码入口检查注册。
+
+### 编辑实例
 
 - **Owner** 决定组件属于整个场景还是某个节点；它与跟随目标、太阳/月亮等引用不同。
 - **Enabled** 决定是否参加模拟。禁用实例仍可编辑、复制和保存。
@@ -130,6 +162,17 @@ Scene IO 当前格式为 v6。读取 v2–v5 时，旧行为按数组位置获�
 
 可用 `BehaviorCodec::descriptor()` 为常规 register 提供描述，或使用 `register_with_descriptor` 显式注册。旧 register 仍支持无描述 codec，其目录保留通用 JSON 编辑入口；一份目录本身不能注册或执行代码。默认 SceneRegistries 为空，可按需调用 `register_standard_behaviors`，也可只注册 DayNightCycleCodec。
 
+手写类型可以在注册后附加源码位置，让编辑器的 View source 精确定位文件：
+
+```rust
+registries.behaviors.set_source(
+    "project.camera_follow",
+    myth_preview::scene_io::BehaviorSource::new("src/behaviors/camera_follow.rs"),
+)?;
+```
+
+路径相对项目 Cargo manifest 所在目录，使用 `/`，也可设置从 1 开始的可选 `line`。目录的 `sources` 映射只是导航元数据；它不会加载或执行源码，也不会改变场景实例格式。编辑器生成的类型会自动附带该信息，既有自定义类型未设置时可通过 Project code 查看入口并补充映射。
+
 `BehaviorLoadContext::owner_node()` 恢复挂载节点；`node("target")` 和对应 asset 方法解析声明引用。capture 使用 `BehaviorCaptureContext` 把实际句柄映射回逻辑 ID。对参数和状态使用 `BehaviorPayload::from_params` / `with_state`，它们拒绝非有限浮点，避免普通 JSON 转换把 NaN/Infinity 变成 null。
 
 类型目录为 schema 1，支持 Bool、Float、Int、String、Enum、Vec3、Color3、Color4，以及独立的必填/可选节点和资产引用。`catalog.validate()` 校验描述，`descriptor.validate_document()` 校验实例与描述的一致性，codec 再验证语义，例如“owner 必须是相机”。目录既不替代 codec，也不提供脚本权限。
@@ -158,7 +201,7 @@ Scene IO 当前格式为 v6。读取 v2–v5 时，旧行为按数组位置获�
 
 ## 开发者自动回归
 
-`verify_native_behaviors` 使用同一个长时间存活的编辑会话，实际生成并构建项目、读取类型目录、执行原生行为，再修改生成的 Rust 源码并验证新逻辑生效。它还检查作者文档和 Undo 历史保留，故意制造编译错误、验证错误日志，最后恢复源码并重新构建。此验证使用无窗口模拟。
+`verify_native_behaviors` 使用同一个长时间存活的编辑会话，实际生成并构建项目、读取类型目录、执行原生行为，再修改生成的 Rust 源码并验证新逻辑生效。它还检查作者文档和 Undo 历史保留，故意制造编译错误、验证错误日志，恢复源码并重新构建；随后连续创建两个节点类型和一个场景类型，验证源码定位、原文件保留，以及同类型多个实例使用独立参数共同执行。此验证使用无窗口模拟。
 
 在仓库根目录先单独构建验证程序，等待 Cargo 完成：
 

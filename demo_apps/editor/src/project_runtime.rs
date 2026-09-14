@@ -25,6 +25,8 @@ const BUILD_DROP_TIMEOUT: Duration = Duration::from_millis(500);
 #[derive(Clone, Copy, Debug)]
 pub enum RuntimeCommand {
     Configure,
+    NewBehavior,
+    ViewProjectCode,
     Initialize,
     ApplyConfiguration,
     Build,
@@ -801,6 +803,10 @@ pub fn draw_settings(
     let mut open = ui_state.settings_open;
     egui::Window::new("Project Rust host").open(&mut open).default_width(560.0).show(ctx, |ui| {
         ui.label("Rust code runs in a separate project window. The editor stays open.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("New Rust behavior...").clicked() { commands.push(RuntimeCommand::NewBehavior); }
+            if ui.add_enabled(has_project && ui_state.configured, egui::Button::new("Project code")).clicked() { commands.push(RuntimeCommand::ViewProjectCode); }
+        });
         ui.add_enabled_ui(has_project && !ui_state.building && !ui_state.running, |ui| {
             ui.label("Myth SDK root (for creating project code)");
             ui.text_edit_singleline(&mut ui_state.sdk_root);

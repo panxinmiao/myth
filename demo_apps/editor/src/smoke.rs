@@ -34,6 +34,7 @@ const HEIGHT: u32 = 900;
 /// An opt-in GPU smoke test, using the same document, panels and viewport as
 /// the desktop application. The first three submitted frames warm up layout,
 /// fonts and scene pipelines for each panel configuration before PNG capture.
+/// New floating windows receive 24 frames to settle layout and finish fading in.
 pub fn run() -> myth::Result<()> {
     let base = std::env::current_dir().expect("editor smoke working directory");
     let mut session = EditorSession::new(base.clone()).expect("valid editor starter scene");
@@ -138,7 +139,8 @@ pub fn run() -> myth::Result<()> {
     let mut keyframe_viewport_width = None;
     let mut reimport_review = None;
     let mut cleanup_review = None;
-    for frame_index in 0..176 {
+    let mut source_authoring_document = None;
+    for frame_index in 0..224 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -264,6 +266,56 @@ pub fn run() -> myth::Result<()> {
             state.workbench.timeline.view_start = 80.0;
             state.workbench.timeline.pixels_per_second = 12.0;
         }
+        if frame_index == 176 {
+            source_authoring_document = Some(session.document.clone());
+            state = UiState::default();
+            state.inspector = InspectorTab::Logic;
+            let settings = myth_project::ProjectRustSettings {
+                manifest: "code/Cargo.toml".into(),
+                package: "editor_smoke_host".into(),
+                bin: "editor_smoke_host".into(),
+            };
+            let mut project = myth_project::ProjectDocument::new("Behavior authoring smoke");
+            project.rust = Some(settings.clone());
+            // This session is never saved and no source is generated or built.
+            // A unique manifest name allows repeated smoke runs in the same root.
+            state.project.catalog.project = Some(
+                myth_project::ProjectSession::create(
+                    base.join("target/editor-smoke-project").join(format!(
+                        "behavior-ui-{}.myth-project.json",
+                        uuid::Uuid::new_v4()
+                    )),
+                    project,
+                )
+                .expect("prepare source UI smoke project"),
+            );
+            state.runtime.set_configuration(Some(&settings));
+            state.behavior_code.creator_open = true;
+            state.behavior_code.spec = crate::behavior_sources::NewBehaviorSpec {
+                module: "orbit_camera".into(),
+                type_id: "project.orbit_camera".into(),
+                display_name: "Orbit camera".into(),
+                owner: myth_scene_io::BehaviorOwnerPolicy::Node,
+            };
+        }
+        if frame_index == 200 {
+            state.behavior_code.creator_open = false;
+            state.behavior_code.viewer_open = true;
+            state.behavior_code.source = Some(crate::behavior_code_editor::SourceView {
+                path: base.join("target/editor-smoke-project/code/src/behaviors/orbit_camera.rs"),
+                title: "Orbit camera · project.orbit_camera".into(),
+                unavailable: None,
+                text: include_str!("templates/node_behavior.rs")
+                    .replace("__TYPE_ID__", "\"project.orbit_camera\"")
+                    .replace("__DISPLAY_NAME__", "\"Orbit camera\"")
+                    .replace("__SOURCE_PATH__", "\"src/behaviors/orbit_camera.rs\"")
+                    .into(),
+                note: Some(
+                    "Source preview fixture. Build / refresh behaviors before adding an instance."
+                        .into(),
+                ),
+            });
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -318,6 +370,16 @@ pub fn run() -> myth::Result<()> {
             state.pending_panels().is_empty(),
             "idle panels must not create unapplied drafts: {state:?}"
         );
+        if let Some(original) = &source_authoring_document {
+            assert_eq!(
+                &session.document, original,
+                "source authoring windows must preserve the author document"
+            );
+            assert!(
+                !state.runtime.building && !state.runtime.running,
+                "viewing source must not implicitly start a project build or host"
+            );
+        }
         if (8..56).contains(&frame_index) || (60..112).contains(&frame_index) {
             assert!(
                 !controller.status(&loaded).paused,
@@ -416,7 +478,7 @@ pub fn run() -> myth::Result<()> {
             ui_renderer.free_texture(id);
         }
         if [
-            3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175,
+            3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223,
         ]
         .contains(&frame_index)
         {
@@ -434,8 +496,25 @@ pub fn run() -> myth::Result<()> {
                 147 => "editor-reimport-review.png",
                 167 => "editor-cleanup-review.png",
                 171 => "editor-animation-authoring.png",
-                _ => "editor-animation-scrolled.png",
+                175 => "editor-animation-scrolled.png",
+                199 => "editor-new-behavior.png",
+                _ => "editor-behavior-source.png",
             };
+            if frame_index >= 199 {
+                let title = if frame_index == 199 {
+                    "New Rust behavior"
+                } else {
+                    "Behavior source"
+                };
+                let window = context
+                    .memory(|memory| memory.area_rect(egui::Id::new(title)))
+                    .expect("source authoring window has a settled area");
+                println!("Editor source UI layout: {title} {window:?}, screen {screen_rect:?}");
+                assert!(
+                    screen_rect.expand(1.0).contains_rect(window),
+                    "settled source authoring window must stay inside the screen: {title} {window:?}"
+                );
+            }
             save_frame(&mut engine, &base, final_viewport, name)?;
         }
     }

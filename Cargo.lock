@@ -2233,6 +2233,7 @@ dependencies = [
  "sha2",
  "showcase",
  "tokio",
+ "toml",
  "uuid",
  "wgpu",
  "winit",

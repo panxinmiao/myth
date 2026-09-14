@@ -138,6 +138,9 @@ impl LogicDraft {
 
 #[derive(Debug)]
 pub enum LogicCommand {
+    CreateType,
+    ProjectCode,
+    ViewSource(String),
     ReplaceDocument {
         label: String,
         document: Box<SceneDocument>,
@@ -160,6 +163,24 @@ pub fn draw(
     let mut commands = Vec::new();
     ui.label(RichText::new("SCENE LOGIC").strong());
     ui.small("Behavior configuration is authored here. Code runs during Play.");
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("New Rust behavior...")
+            .on_hover_text(
+                "Create a project Rust behavior type, then Build to make it available below",
+            )
+            .clicked()
+        {
+            commands.push(LogicCommand::CreateType);
+        }
+        if ui
+            .button("Project code")
+            .on_hover_text("View the project's entry point and behavior registration code")
+            .clicked()
+        {
+            commands.push(LogicCommand::ProjectCode);
+        }
+    });
     ui.add_enabled_ui(!pending, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut state.associated_only, false, "All behaviors");
@@ -263,10 +284,19 @@ pub fn draw(
             state.draft = Some(LogicDraft::new(source));
         }
         let draft = state.draft.as_mut().expect("selected behavior draft");
-        display_name::label(ui, &source.type_id).on_hover_text(format!(
-            "Instance {} · codec version {}",
-            source.id, source.version
-        ));
+        ui.horizontal_wrapped(|ui| {
+            display_name::label(ui, &source.type_id).on_hover_text(format!(
+                "Instance {} · codec version {}",
+                source.id, source.version
+            ));
+            if ui
+                .button("View source")
+                .on_hover_text("View the source for this behavior type without applying its draft")
+                .clicked()
+            {
+                commands.push(LogicCommand::ViewSource(source.type_id.clone()));
+            }
+        });
         if let Some(descriptor) = descriptor {
             ui.small(&descriptor.description);
             if find_descriptor(&crate::workflow::registries().behaviors.catalog(), source).is_none()
@@ -406,28 +436,28 @@ fn add_panel(
     commands: &mut Vec<LogicCommand>,
 ) {
     let catalog = Arc::clone(&state.catalog);
-    egui::CollapsingHeader::new("Add behavior")
-        .default_open(document.behaviors.is_empty())
+    egui::CollapsingHeader::new("Add behavior instance")
+        .default_open(true)
         .show(ui, |ui| {
-            ui.add_enabled_ui(editable, |ui| {
-                if state.new_type.as_ref().is_none_or(|id| {
-                    !catalog
-                        .types
-                        .iter()
-                        .any(|descriptor| &descriptor.type_id == id)
-                }) {
-                    state.new_type = catalog
-                        .types
-                        .first()
-                        .map(|descriptor| descriptor.type_id.clone());
-                    state.new_behavior = None;
-                }
-                let old = state.new_type.clone();
-                let label = catalog
+            if state.new_type.as_ref().is_none_or(|id| {
+                !catalog
                     .types
                     .iter()
-                    .find(|descriptor| Some(&descriptor.type_id) == state.new_type.as_ref())
-                    .map_or("No registered types", |descriptor| descriptor.name.as_str());
+                    .any(|descriptor| &descriptor.type_id == id)
+            }) {
+                state.new_type = catalog
+                    .types
+                    .first()
+                    .map(|descriptor| descriptor.type_id.clone());
+                state.new_behavior = None;
+            }
+            let old = state.new_type.clone();
+            let label = catalog
+                .types
+                .iter()
+                .find(|descriptor| Some(&descriptor.type_id) == state.new_type.as_ref())
+                .map_or("No registered types", |descriptor| descriptor.name.as_str());
+            ui.horizontal_wrapped(|ui| {
                 display_name::combo_box(ui, "new_behavior_type", label, |ui| {
                     for descriptor in &catalog.types {
                         display_name::selectable_value(
@@ -439,16 +469,26 @@ fn add_panel(
                         );
                     }
                 });
-                if state.new_type != old {
-                    state.new_behavior = None;
+                if let Some(type_id) = &state.new_type
+                    && ui
+                        .button("View source")
+                        .on_hover_text("View this type's source before adding an instance")
+                        .clicked()
+                {
+                    commands.push(LogicCommand::ViewSource(type_id.clone()));
                 }
-                let Some(descriptor) = catalog
-                    .types
-                    .iter()
-                    .find(|descriptor| Some(&descriptor.type_id) == state.new_type.as_ref())
-                else {
-                    return;
-                };
+            });
+            if state.new_type != old {
+                state.new_behavior = None;
+            }
+            let Some(descriptor) = catalog
+                .types
+                .iter()
+                .find(|descriptor| Some(&descriptor.type_id) == state.new_type.as_ref())
+            else {
+                return;
+            };
+            ui.add_enabled_ui(editable, |ui| {
                 if state.new_behavior.is_none() {
                     let node = selected_node
                         .or_else(|| document.nodes.first().map(|node| node.id.as_str()));
@@ -1176,6 +1216,7 @@ mod tests {
         context: egui::Context,
         state: LogicUiState,
         shapes: Vec<egui::epaint::ClippedShape>,
+        editable: bool,
     }
 
     impl LogicHarness {
@@ -1198,7 +1239,7 @@ mod tests {
                 },
                 |ui| {
                     let mut state = before.clone();
-                    let commands = draw(ui, &mut state, document, Some("sun"), true);
+                    let commands = draw(ui, &mut state, document, Some("sun"), self.editable);
                     if first.is_none() {
                         first = Some((state, commands));
                     }
@@ -1211,6 +1252,10 @@ mod tests {
         }
 
         fn text_point(&self, text: &str) -> egui::Pos2 {
+            self.text_point_n(text, 0)
+        }
+
+        fn text_point_n(&self, text: &str, index: usize) -> egui::Pos2 {
             fn point(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
                 match shape {
                     egui::Shape::Text(value) if value.galley.job.text == text => {
@@ -1222,14 +1267,23 @@ mod tests {
             }
             self.shapes
                 .iter()
-                .find_map(|shape| {
+                .filter_map(|shape| {
                     point(&shape.shape, text).filter(|point| shape.clip_rect.contains(*point))
                 })
+                .nth(index)
                 .unwrap_or_else(|| panic!("visible widget '{text}'"))
         }
 
         fn click(&mut self, document: &SceneDocument, text: &str) -> Vec<LogicCommand> {
             let position = self.text_point(text);
+            self.click_at(document, position)
+        }
+
+        fn click_at(
+            &mut self,
+            document: &SceneDocument,
+            position: egui::Pos2,
+        ) -> Vec<LogicCommand> {
             let mut commands = Vec::new();
             for pressed in [true, false] {
                 commands.extend(self.frame(
@@ -1264,6 +1318,7 @@ mod tests {
             context: egui::Context::default(),
             state,
             shapes: Vec::new(),
+            editable: true,
         };
         for _ in 0..3 {
             assert!(harness.frame(&document, Vec::new()).is_empty());
@@ -1313,6 +1368,7 @@ mod tests {
             context: egui::Context::default(),
             state,
             shapes: Vec::new(),
+            editable: true,
         };
         for _ in 0..3 {
             assert!(harness.frame(&document, Vec::new()).is_empty());
@@ -1325,6 +1381,82 @@ mod tests {
             harness.state.draft.as_ref().unwrap().source,
             document.behaviors[0]
         );
+    }
+
+    #[test]
+    fn source_entry_points_work_before_instances_exist_in_read_only_scene() {
+        let document = scene_with_lights();
+        let original = document.clone();
+        let mut state = LogicUiState::default();
+        state
+            .set_catalog(BehaviorCatalog {
+                types: vec![project_descriptor()],
+                ..BehaviorCatalog::default()
+            })
+            .unwrap();
+        let mut harness = LogicHarness {
+            context: egui::Context::default(),
+            state,
+            shapes: Vec::new(),
+            editable: false,
+        };
+        for _ in 0..3 {
+            assert!(harness.frame(&document, Vec::new()).is_empty());
+        }
+        harness.text_point("Add behavior instance");
+        assert!(matches!(
+            harness.click(&document, "New Rust behavior...").as_slice(),
+            [LogicCommand::CreateType]
+        ));
+        assert!(matches!(
+            harness.click(&document, "Project code").as_slice(),
+            [LogicCommand::ProjectCode]
+        ));
+        assert!(matches!(
+            harness.click(&document, "View source").as_slice(),
+            [LogicCommand::ViewSource(type_id)] if type_id == "project.camera-tool"
+        ));
+        assert_eq!(document, original);
+        assert!(harness.state.draft.is_none());
+        assert!(!harness.state.has_pending_changes());
+    }
+
+    #[test]
+    fn viewing_selected_behavior_source_preserves_invalid_draft_and_author_document() {
+        let (document, catalog) = project_document();
+        let original = document.clone();
+        let mut state = LogicUiState::default();
+        state.set_catalog(catalog).unwrap();
+        state.selected = Some(document.behaviors[0].id.clone());
+        let mut draft = LogicDraft::new(&document.behaviors[0]);
+        draft.raw = true;
+        draft.json = "{".into();
+        state.draft = Some(draft);
+        let mut harness = LogicHarness {
+            context: egui::Context::default(),
+            state,
+            shapes: Vec::new(),
+            editable: false,
+        };
+        for _ in 0..3 {
+            assert!(harness.frame(&document, Vec::new()).is_empty());
+        }
+        let source_position = harness.text_point_n("View source", 1);
+        assert!(matches!(
+            harness.click_at(&document, source_position).as_slice(),
+            [LogicCommand::ViewSource(type_id)] if type_id == "project.camera-tool"
+        ));
+        assert!(matches!(
+            harness.click(&document, "New Rust behavior...").as_slice(),
+            [LogicCommand::CreateType]
+        ));
+        assert!(harness.state.has_pending_changes());
+        assert_eq!(harness.state.draft.as_ref().unwrap().json, "{");
+        assert_eq!(
+            harness.state.draft.as_ref().unwrap().source,
+            document.behaviors[0]
+        );
+        assert_eq!(document, original);
     }
 
     #[tokio::test]

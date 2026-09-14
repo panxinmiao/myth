@@ -1,6 +1,7 @@
 //! Portable authoring metadata. A catalog describes forms, never executable code.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,6 +11,72 @@ use crate::{
 };
 
 pub const BEHAVIOR_CATALOG_VERSION: u32 = 1;
+
+/// Location of a behavior implementation, relative to its Cargo manifest.
+/// This is navigation metadata only; catalogs never execute or read source files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BehaviorSource {
+    /// Portable UTF-8 path using forward slashes, for example `src/behaviors/orbit.rs`.
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+impl BehaviorSource {
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            line: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let Some(path) = self.path.to_str() else {
+            return Err(invalid("behavior source path must be UTF-8"));
+        };
+        if path.is_empty()
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+            || path.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+            || path.split('/').any(|part| {
+                part.is_empty()
+                    || matches!(part, "." | "..")
+                    || part.ends_with(['.', ' '])
+                    || is_windows_device_name(part)
+            })
+            || Path::new(path).extension().is_none_or(|ext| ext != "rs")
+        {
+            return Err(invalid(
+                "behavior source must be a portable relative .rs path using forward slashes",
+            ));
+        }
+        if self.line == Some(0) {
+            return Err(invalid("behavior source line must be positive"));
+        }
+        Ok(())
+    }
+}
+
+fn is_windows_device_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or_default();
+    let stem = stem.to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .is_some_and(is_windows_device_digit)
+        || stem
+            .strip_prefix("LPT")
+            .is_some_and(is_windows_device_digit)
+}
+
+fn is_windows_device_digit(suffix: &str) -> bool {
+    matches!(
+        suffix,
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+    )
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +156,8 @@ pub struct BehaviorTypeDescriptor {
 pub struct BehaviorCatalog {
     pub schema_version: u32,
     pub types: Vec<BehaviorTypeDescriptor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, BehaviorSource>,
 }
 
 impl Default for BehaviorCatalog {
@@ -96,6 +165,7 @@ impl Default for BehaviorCatalog {
         Self {
             schema_version: BEHAVIOR_CATALOG_VERSION,
             types: Vec::new(),
+            sources: BTreeMap::new(),
         }
     }
 }
@@ -113,6 +183,14 @@ impl BehaviorCatalog {
                 return Err(invalid("duplicate catalog type ID"));
             }
             descriptor.validate()?;
+        }
+        for (type_id, source) in &self.sources {
+            if !ids.contains(type_id) {
+                return Err(invalid(format!(
+                    "source points to unknown behavior type '{type_id}'"
+                )));
+            }
+            source.validate()?;
         }
         Ok(())
     }

@@ -94,6 +94,7 @@ pub struct UiState {
     material_assets: MaterialAssetsUiState,
     pub project: ProjectUiState,
     pub runtime: crate::project_runtime::RuntimeUiState,
+    pub behavior_code: crate::behavior_code_editor::BehaviorCodeUiState,
     asset_list: bool,
     animation: AnimationUiState,
     material: MaterialUiState,
@@ -108,6 +109,8 @@ impl UiState {
         self.logic.set_catalog(catalog)
     }
     pub fn reset_behavior_catalog(&mut self) { self.logic.reset_catalog(); }
+    #[must_use]
+    pub fn behavior_catalog(&self) -> &myth_scene_io::BehaviorCatalog { self.logic.catalog() }
     #[must_use]
     pub fn pending_panels(&self) -> Vec<&'static str> {
         let mut panels = Vec::new();
@@ -179,6 +182,7 @@ pub struct UiInput<'a> {
 
 #[derive(Debug)]
 pub enum UiAction {
+    BehaviorCode(crate::behavior_code_editor::BehaviorCodeCommand),
     Runtime(crate::project_runtime::RuntimeCommand),
     NewShowcase(crate::showcase_scenes::ShowcasePreset),
     ImportLut,
@@ -421,6 +425,9 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                                     actions.push(match command {
                                         LogicCommand::ReplaceDocument {label,document} => UiAction::ApplyDocument {label,document},
                                         LogicCommand::Select(id) => UiAction::Select(Some(id)),
+                                        LogicCommand::CreateType => UiAction::BehaviorCode(crate::behavior_code_editor::BehaviorCodeCommand::New),
+                                        LogicCommand::ProjectCode => UiAction::BehaviorCode(crate::behavior_code_editor::BehaviorCodeCommand::ProjectCode),
+                                        LogicCommand::ViewSource(id) => UiAction::BehaviorCode(crate::behavior_code_editor::BehaviorCodeCommand::ViewType(id)),
                                     });
                                 }
                             }
@@ -662,6 +669,10 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             (response, blocked)
         });
     actions.extend(crate::project_runtime::draw_settings(root_ui.ctx(), &mut state.runtime, state.project.catalog.project.is_some()).into_iter().map(UiAction::Runtime));
+    actions.extend(crate::behavior_code_editor::draw(root_ui.ctx(), &mut state.behavior_code,
+        state.project.catalog.project.is_some(), state.runtime.configured,
+        input.busy || state.runtime.building || state.runtime.running || input.playing)
+        .into_iter().map(UiAction::BehaviorCode));
     let (response, overlay_blocked) = central.inner;
     let viewport_blocked = popup_was_open || overlay_blocked;
     if let Some((animation, material, logic, keyframes, workbench)) = pending_panels {

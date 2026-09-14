@@ -2,10 +2,11 @@
 //! Commands are inspected at the app boundary; no build or executable is started.
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use myth_editor::behavior_code_editor::{BehaviorCodeCommand, SourceView};
 use myth_editor::project_runtime::RuntimeCommand;
 use myth_editor::ui::{self, UiAction, UiInput, UiOutput, UiState};
 use myth_project::{ProjectDocument, ProjectRustSettings, ProjectSession};
-use myth_scene_io::{NodeDocument, SceneDocument};
+use myth_scene_io::{BehaviorOwnerPolicy, NodeDocument, SceneDocument};
 
 struct Harness {
     context: egui::Context,
@@ -137,6 +138,10 @@ impl Harness {
         let positions = self.text_positions(text);
         assert_eq!(positions.len(), 1, "expected one visible widget: {text}");
         let position = positions[0];
+        self.click_at(position)
+    }
+
+    fn click_at(&mut self, position: Pos2) -> Vec<UiAction> {
         let mut actions = self
             .frame(vec![Event::PointerMoved(position), pointer(position, true)])
             .actions;
@@ -145,7 +150,13 @@ impl Harness {
     }
 
     fn replace_text(&mut self, old: &str, new: &str) {
-        assert!(self.click_text(old).is_empty());
+        let positions = self.text_positions(old);
+        assert_eq!(positions.len(), 1, "expected one visible text field: {old}");
+        self.replace_text_at(positions[0], new);
+    }
+
+    fn replace_text_at(&mut self, position: Pos2, new: &str) {
+        assert!(self.click_at(position).is_empty());
         let modifiers = Modifiers {
             ctrl: true,
             command: true,
@@ -212,6 +223,17 @@ fn assert_runtime(actions: &[UiAction], expected: RuntimeCommand) {
     assert_eq!(
         std::mem::discriminant(actual),
         std::mem::discriminant(&expected)
+    );
+}
+
+fn assert_behavior_code(actions: &[UiAction], expected: &BehaviorCodeCommand) {
+    assert_eq!(actions.len(), 1, "expected only {expected:?}: {actions:?}");
+    let UiAction::BehaviorCode(actual) = &actions[0] else {
+        panic!("expected source command {expected:?}, got {actions:?}");
+    };
+    assert_eq!(
+        std::mem::discriminant(actual),
+        std::mem::discriminant(expected)
     );
 }
 
@@ -396,4 +418,192 @@ fn opening_existing_run_settings_preserves_custom_configuration() {
             .is_empty()
     );
     assert_eq!(harness.state.runtime.configuration().unwrap(), configured);
+}
+
+#[test]
+fn run_settings_exposes_source_creation_and_project_code_commands() {
+    let mut harness = Harness::with_project();
+    let original = harness.document.clone();
+    harness.warm();
+    harness.open_settings();
+    assert_runtime(
+        &harness.click_text("New Rust behavior..."),
+        RuntimeCommand::NewBehavior,
+    );
+    assert!(harness.click_text("Project code").is_empty());
+    assert!(!harness.state.behavior_code.creator_open);
+    assert!(!harness.state.behavior_code.viewer_open);
+    harness.configure();
+    harness.warm();
+    assert_runtime(
+        &harness.click_text("Project code"),
+        RuntimeCommand::ViewProjectCode,
+    );
+    harness.state.runtime.running = true;
+    harness.warm();
+    assert_runtime(
+        &harness.click_text("Project code"),
+        RuntimeCommand::ViewProjectCode,
+    );
+    assert_eq!(harness.document, original);
+}
+
+#[test]
+fn new_behavior_form_edits_type_draft_then_emits_explicit_source_creation() {
+    let mut harness = Harness::with_project();
+    let original = harness.document.clone();
+    let original_project = harness.state.project.catalog.project.clone().unwrap();
+    harness.state.behavior_code.creator_open = true;
+    harness.warm();
+    for label in [
+        "New Rust behavior",
+        "Module / file name",
+        "Stable type ID",
+        "Display name",
+        "Owner",
+    ] {
+        assert!(harness.has_text(label), "missing form label {label}");
+    }
+    harness.replace_text("my_behavior", "camera_follow");
+    assert_eq!(harness.state.behavior_code.spec.module, "camera_follow");
+    assert_eq!(
+        harness.state.behavior_code.spec.type_id,
+        "project.camera_follow"
+    );
+    assert_eq!(
+        harness.state.behavior_code.spec.display_name,
+        "Camera follow"
+    );
+    harness.replace_text("project.camera_follow", "project.camera_rig");
+    harness.replace_text("Camera follow", "Camera rig");
+    // The creator is rendered after the workbench, so its owner choice is the
+    // last matching Scene label even if the workspace also exposes a Scene tab.
+    let scene_choice = *harness.text_positions("Scene").last().unwrap();
+    assert!(harness.click_at(scene_choice).is_empty());
+    assert_eq!(
+        harness.state.behavior_code.spec.owner,
+        BehaviorOwnerPolicy::Scene
+    );
+    harness.replace_text("camera_follow", "camera_rig");
+    assert_eq!(
+        harness.state.behavior_code.spec.type_id,
+        "project.camera_rig"
+    );
+    assert_eq!(harness.state.behavior_code.spec.display_name, "Camera rig");
+    assert_behavior_code(
+        &harness.click_text("Create source"),
+        &BehaviorCodeCommand::Create,
+    );
+    assert!(harness.state.behavior_code.creator_open);
+    assert!(harness.state.behavior_code.source.is_none());
+    assert!(harness.document.behaviors.is_empty());
+    assert_eq!(harness.document, original);
+    assert_eq!(
+        harness
+            .state
+            .project
+            .catalog
+            .project
+            .as_ref()
+            .unwrap()
+            .document(),
+        original_project.document()
+    );
+}
+
+#[test]
+fn source_creation_rejects_invalid_module_and_waits_until_simulation_and_build_are_idle() {
+    let mut harness = Harness::with_project();
+    let original = harness.document.clone();
+    harness.configure();
+    harness.state.behavior_code.creator_open = true;
+    harness.warm();
+    harness.replace_text("my_behavior", "../outside");
+    assert!(harness.state.behavior_code.spec.validate().is_err());
+    assert!(harness.click_text("Create source").is_empty());
+    // Invalid module text also propagates to the display-name draft. Target
+    // the uppermost matching field, which is Module / file name, explicitly.
+    let invalid_fields = harness.text_positions("../outside");
+    assert_eq!(invalid_fields.len(), 2);
+    let module_field = invalid_fields
+        .into_iter()
+        .min_by(|left, right| left.y.total_cmp(&right.y))
+        .unwrap();
+    harness.replace_text_at(module_field, "camera_rig");
+    assert_eq!(harness.state.behavior_code.spec.module, "camera_rig");
+    assert!(harness.state.behavior_code.spec.validate().is_ok());
+    harness.busy = true;
+    harness.warm();
+    assert!(harness.click_text("Create source").is_empty());
+    harness.busy = false;
+    harness.state.runtime.building = true;
+    harness.warm();
+    assert!(harness.click_text("Create source").is_empty());
+    harness.state.runtime.building = false;
+    harness.state.runtime.running = true;
+    harness.warm();
+    assert!(harness.click_text("Create source").is_empty());
+    harness.state.runtime.running = false;
+    harness.playing = true;
+    harness.warm();
+    assert!(harness.click_text("Create source").is_empty());
+    harness.playing = false;
+    harness.warm();
+    assert_behavior_code(
+        &harness.click_text("Create source"),
+        &BehaviorCodeCommand::Create,
+    );
+    assert_eq!(harness.document, original);
+}
+
+#[test]
+fn source_viewer_routes_actions_and_keeps_code_and_scene_read_only() {
+    let mut harness = Harness::with_project();
+    harness.configure();
+    let original = harness.document.clone();
+    let code = "fn custom_behavior() { /* source fixture */ }";
+    let path = std::env::temp_dir().join("myth-source-ui.rs");
+    harness.state.behavior_code.viewer_open = true;
+    harness.state.behavior_code.source = Some(SourceView {
+        path: path.clone(),
+        title: "Custom behavior source fixture".into(),
+        unavailable: None,
+        text: code.into(),
+        note: Some("Type registered by the project host".into()),
+    });
+    harness.warm();
+    assert!(harness.has_text("Behavior source"));
+    assert!(harness.has_text("Custom behavior source fixture"));
+    assert!(harness.has_text("Type registered by the project host"));
+    assert_behavior_code(
+        &harness.click_text("Reload from disk"),
+        &BehaviorCodeCommand::Reload,
+    );
+    assert_behavior_code(
+        &harness.click_text("Open externally"),
+        &BehaviorCodeCommand::OpenExternally,
+    );
+    assert_behavior_code(
+        &harness.click_text("Build / refresh behaviors"),
+        &BehaviorCodeCommand::Build,
+    );
+    for button in ["Copy code", "Copy path"] {
+        assert!(harness.click_text(button).is_empty());
+    }
+    harness.replace_text(code, "fn changed_by_typing() {}");
+    let source = harness.state.behavior_code.source.as_ref().unwrap();
+    assert_eq!(&*source.text, code);
+    assert_eq!(source.path, path);
+    assert_eq!(harness.document, original);
+    harness.state.runtime.building = true;
+    harness.warm();
+    assert!(harness.click_text("Build / refresh behaviors").is_empty());
+    assert_behavior_code(
+        &harness.click_text("Reload from disk"),
+        &BehaviorCodeCommand::Reload,
+    );
+    assert_behavior_code(
+        &harness.click_text("Open externally"),
+        &BehaviorCodeCommand::OpenExternally,
+    );
 }

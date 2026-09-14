@@ -5,11 +5,12 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use myth_editor::behavior_sources::{self, NewBehaviorSpec};
 use myth_editor::project_runtime::{self, ProjectRuntime, RuntimeUiState, Snapshot};
 use myth_editor::session::EditorSession;
 use myth_preview::{PROTOCOL_VERSION, PreviewRequest};
 use myth_project::{ProjectDocument, ProjectSession};
-use myth_scene_io::{BehaviorCatalog, BehaviorOwner};
+use myth_scene_io::{BehaviorCatalog, BehaviorOwner, BehaviorOwnerPolicy};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -142,13 +143,92 @@ fn main() -> Result<()> {
             .any(|line| line.contains("acceptance compiler error"))
     );
     assert_eq!(editor.document, authored);
-    std::fs::write(&source, original_source)?;
+    std::fs::write(&source, &original_source)?;
     build(&mut runtime, &project, &mut ui)?;
     assert_eq!(editor.document, authored);
     assert!(editor.undo());
     assert!(editor.document.behaviors.is_empty());
     println!(
         "PASS: compiler errors preserve author data; rebuilding recovers and existing undo remains valid."
+    );
+    for (module, owner) in [
+        ("orbit_a", BehaviorOwnerPolicy::Node),
+        ("orbit_b", BehaviorOwnerPolicy::Node),
+        ("scene_clock", BehaviorOwnerPolicy::Scene),
+    ] {
+        let spec = NewBehaviorSpec {
+            module: module.into(),
+            type_id: format!("project.{module}"),
+            display_name: module.replace('_', " "),
+            owner,
+        };
+        let created = behavior_sources::create(&project, &spec, &catalog)?;
+        assert!(
+            created.integration.is_none(),
+            "template must integrate automatically"
+        );
+        assert_eq!(
+            behavior_sources::source_for(&project, &spec.type_id, &catalog)?.canonicalize()?,
+            created.path.canonicalize()?
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&source)?, original_source);
+    let catalog = build(&mut runtime, &project, &mut ui)?;
+    let mut document = editor.document.clone();
+    for type_id in [
+        "project.orbit_a",
+        "project.orbit_a",
+        "project.orbit_b",
+        "project.scene_clock",
+    ] {
+        let descriptor = catalog
+            .types
+            .iter()
+            .find(|value| value.type_id == type_id)
+            .ok_or("created type missing after project build")?;
+        let owner = if descriptor.owner == BehaviorOwnerPolicy::Scene {
+            BehaviorOwner::Scene
+        } else {
+            BehaviorOwner::Node(owner.clone())
+        };
+        let mut instance = descriptor.create_document(owner)?;
+        // Two instances of one type retain independent parameters.
+        if document.behaviors.len() == 1 {
+            instance.params["speed"] = serde_json::json!(2.0);
+        }
+        document.behaviors.push(instance);
+        let path = behavior_sources::source_for(&project, type_id, &catalog)?;
+        assert!(path.is_file());
+        assert!(catalog.sources.contains_key(type_id));
+    }
+    let ids = document
+        .behaviors
+        .iter()
+        .map(|value| &value.id)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids.len(), 4);
+    editor.apply_document("Add multiple compiled behavior instances", document)?;
+    let authored = editor.document.clone();
+    let request = PreviewRequest {
+        protocol_version: PROTOCOL_VERSION,
+        scene: root.join("multiple.mythscene"),
+        asset_base: root.clone(),
+        title: "Multiple behaviors".into(),
+        renderer: myth_project::ProjectRendererSettings::default(),
+        fallback_camera: None,
+    };
+    let multiple = Snapshot::create(&root, &authored, request)?;
+    let result = simulate(&runtime, &project, &multiple)?;
+    let y = result["nodes"][&owner]["rotation"][1].as_f64().unwrap();
+    assert!(
+        (y - 2.0_f64.sin()).abs() < 0.0001,
+        "all three node instances must run: {result}"
+    );
+    assert_eq!(editor.document, authored);
+    assert!(editor.undo());
+    assert!(editor.document.behaviors.is_empty());
+    println!(
+        "PASS: three new Rust types compile together; repeated node instances use independent parameters alongside a scene behavior, without rewriting existing source."
     );
     println!("Verified project: {}", project.path().display());
     Ok(())

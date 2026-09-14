@@ -402,6 +402,8 @@ impl AppHandler for EditorApp {
         for action in output.actions {
             if let UiAction::Runtime(command) = action {
                 self.runtime_action(command);
+            } else if let UiAction::BehaviorCode(command) = action {
+                self.behavior_code_action(command);
             } else { authoring_actions.push(action); }
         }
         if self.modal.is_none()
@@ -625,6 +627,9 @@ impl EditorApp {
     fn poll_project_runtime(&mut self) {
         let identity = self.project.as_ref().map(|project| (project.path().to_path_buf(), project.document().rust.clone()));
         if identity != self.runtime_project {
+            if identity.as_ref().map(|(path, _)| path) != self.runtime_project.as_ref().map(|(path, _)| path) {
+                self.ui_state.behavior_code = crate::behavior_code_editor::BehaviorCodeUiState::default();
+            }
             self.project_runtime = crate::project_runtime::ProjectRuntime::default();
             self.deferred_viewport = None;
             self.ui_state.runtime.running = false;
@@ -656,6 +661,8 @@ impl EditorApp {
         use myth_preview::HostCommand;
         match command {
             RuntimeCommand::Configure => { self.ui_state.runtime.settings_open = true; return; }
+            RuntimeCommand::NewBehavior => { self.behavior_code_action(crate::behavior_code_editor::BehaviorCodeCommand::New); return; }
+            RuntimeCommand::ViewProjectCode => { self.behavior_code_action(crate::behavior_code_editor::BehaviorCodeCommand::ProjectCode); return; }
             RuntimeCommand::Stop => { self.deferred_viewport = None; self.project_runtime.stop(&mut self.ui_state.runtime); return; }
             RuntimeCommand::Pause | RuntimeCommand::Resume | RuntimeCommand::Step => {
                 let command = match command { RuntimeCommand::Pause => HostCommand::Pause, RuntimeCommand::Resume => HostCommand::Resume, _ => HostCommand::Step };
@@ -717,6 +724,93 @@ impl EditorApp {
             self.ui_state.camera_view = CameraView::Editor;
         }
         self.pending_preview.clear();
+    }
+
+    fn behavior_code_action(&mut self, command: crate::behavior_code_editor::BehaviorCodeCommand) {
+        use crate::behavior_code_editor::BehaviorCodeCommand;
+        match command {
+            BehaviorCodeCommand::New => {
+                self.ui_state.behavior_code.creator_open = true;
+                self.ui_state.behavior_code.error = None;
+                return;
+            }
+            BehaviorCodeCommand::Build => {
+                self.runtime_action(crate::project_runtime::RuntimeCommand::Build);
+                return;
+            }
+            BehaviorCodeCommand::Configure => {
+                self.runtime_action(crate::project_runtime::RuntimeCommand::Configure);
+                return;
+            }
+            _ => (),
+        }
+        let result = self.run_behavior_code_command(command);
+        if let Err(error) = result {
+            self.ui_state.behavior_code.error = Some(error.clone());
+            self.error = Some(error);
+        } else {
+            self.ui_state.behavior_code.error = None;
+        }
+        // Viewing source and creating types do not apply a scene draft or add an
+        // instance; their file transactions remain separate from document Undo.
+    }
+
+    fn run_behavior_code_command(&mut self, command: crate::behavior_code_editor::BehaviorCodeCommand) -> Result<(), String> {
+        use crate::behavior_code_editor::{self, BehaviorCodeCommand};
+        let mut project = self.project.clone().ok_or("Create or open a project before working with Rust sources")?;
+        match command {
+            BehaviorCodeCommand::Create => {
+                if self.task.is_some() || self.modal.is_some() || self.review.is_some()
+                    || self.project_runtime.active() || self.preview.is_some() {
+                    return Err("Stop the active preview or build before creating source files".into());
+                }
+                let spec = self.ui_state.behavior_code.spec.clone();
+                spec.validate()?;
+                if project.document().rust.is_none() {
+                    let settings = crate::project_runtime::initialize(&project, std::path::Path::new(&self.ui_state.runtime.sdk_root))?;
+                    self.edit_project(|document| document.rust = Some(settings));
+                    self.poll_project_runtime();
+                    project = self.project.clone().expect("configured project");
+                    self.ui_state.record_event("Rust host initialized; save the project manifest to retain its configuration.");
+                }
+                let created = crate::behavior_sources::create(&project, &spec, self.ui_state.behavior_catalog())?;
+                let mut source = behavior_code_editor::read_source(&project, &created.path, spec.display_name)?;
+                source.note = Some(created.integration.unwrap_or_else(||
+                    "Source created and registered. Build / refresh behaviors, then use Add behavior instance in SceneLogic. Save the project if its Rust host was just initialized.".into()));
+                self.ui_state.behavior_code.source = Some(source);
+                self.ui_state.behavior_code.creator_open = false;
+                self.ui_state.behavior_code.viewer_open = true;
+                self.ui_state.runtime.status = format!("Created {}. Build to discover the new type.", spec.type_id);
+                self.ui_state.record_event(format!("Created Rust behavior source: {}", created.path.display()));
+            }
+            BehaviorCodeCommand::ViewType(type_id) => {
+                self.ui_state.behavior_code.viewer_open = true;
+                self.ui_state.behavior_code.source = None;
+                let path = crate::behavior_sources::source_for(&project, &type_id, self.ui_state.behavior_catalog())?;
+                self.ui_state.behavior_code.source = Some(behavior_code_editor::view_source(&project, &path, type_id)?);
+            }
+            BehaviorCodeCommand::ProjectCode => {
+                self.ui_state.behavior_code.viewer_open = true;
+                self.ui_state.behavior_code.source = None;
+                let directory = crate::behavior_sources::project_code(&project)?;
+                let path = [directory.join("src/behaviors.rs"), directory.join("src/main.rs"), directory.join("Cargo.toml")]
+                    .into_iter().find(|path| path.is_file()).ok_or("Project registration source is missing")?;
+                self.ui_state.behavior_code.source = Some(behavior_code_editor::view_source(&project, &path, "Project registration code".into())?);
+            }
+            BehaviorCodeCommand::Reload => {
+                let current = self.ui_state.behavior_code.source.as_ref().ok_or("No source file is open")?;
+                let mut source = behavior_code_editor::view_source(&project, &current.path, current.title.clone())?;
+                source.note.clone_from(&current.note);
+                self.ui_state.behavior_code.source = Some(source);
+            }
+            BehaviorCodeCommand::OpenExternally => {
+                let current = self.ui_state.behavior_code.source.as_ref().ok_or("No source file is open")?;
+                behavior_code_editor::open_externally(&project, &current.path)?;
+                self.ui_state.record_event("Requested source opening through the system file association.");
+            }
+            BehaviorCodeCommand::New | BehaviorCodeCommand::Build | BehaviorCodeCommand::Configure => unreachable!("handled source command"),
+        }
+        Ok(())
     }
 
     fn catalog_action(&mut self, command: CatalogCommand) {
@@ -1405,6 +1499,10 @@ impl EditorApp {
             self.runtime_action(command);
             return;
         }
+        if let UiAction::BehaviorCode(command) = action {
+            self.behavior_code_action(command);
+            return;
+        }
         if matches!(action, UiAction::PlayStop) && self.preview.is_some() {
             self.stop_viewport_preview();
             self.ui_state.record_event("Viewport preview stopped; authoring state restored.");
@@ -1482,6 +1580,7 @@ impl EditorApp {
         }
         match action {
             UiAction::Runtime(_) => unreachable!("handled runtime command"),
+            UiAction::BehaviorCode(_) => unreachable!("handled source command"),
             UiAction::Workbench(_) | UiAction::EditPose { .. } => {
                 unreachable!("handled pose command")
             }

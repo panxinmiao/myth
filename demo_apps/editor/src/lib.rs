@@ -7,6 +7,8 @@ pub mod animation_preview;
 pub mod animation_runtime_sync;
 pub mod animation_selection;
 pub mod behavior_inspector;
+pub mod behavior_code_editor;
+pub mod behavior_sources;
 pub mod animation_workbench;
 pub mod app;
 pub mod camera_editor;
