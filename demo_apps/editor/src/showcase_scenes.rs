@@ -154,10 +154,11 @@ impl ShowcaseProject {
 
     #[must_use]
     pub const fn presets(self) -> &'static [ShowcasePreset] {
-        use ShowcasePreset::{PortraitCinematic, PortraitStudio, PortraitDaylight,
-            OrreryCinematic, OrreryStudio, OrreryDaylight, PrismDay, PrismDusk,
-            LanternNight, LanternDawn, GroveAwaken, GroveFormed, GrovePoints,
-            LumenTide, LumenAfterglow, LumenUnlit, LumenNoBloom};
+        use ShowcasePreset::{
+            GroveAwaken, GroveFormed, GrovePoints, LanternDawn, LanternNight, LumenAfterglow,
+            LumenNoBloom, LumenTide, LumenUnlit, OrreryCinematic, OrreryDaylight, OrreryStudio,
+            PortraitCinematic, PortraitDaylight, PortraitStudio, PrismDay, PrismDusk,
+        };
         match self {
             Self::Portrait => &[PortraitCinematic, PortraitStudio, PortraitDaylight],
             Self::Orrery => &[OrreryCinematic, OrreryStudio, OrreryDaylight],
@@ -185,6 +186,7 @@ pub async fn build(asset_root: &Path, preset: ShowcasePreset) -> Result<SceneDoc
         "myth.editor.showcase.v1".into(),
         serde_json::json!({"preset": preset.slug()}),
     );
+    add_viewer_controls(&mut document, preset)?;
     Ok(document)
 }
 
@@ -270,6 +272,153 @@ fn build_preset(
             false,
         )),
     }
+}
+
+/// Viewer interaction is authored using the same standard behavior that a user
+/// can add to any camera. The low-level rig builders stay useful for render
+/// comparisons; public editor templates include the complete playback controls.
+fn add_viewer_controls(document: &mut SceneDocument, preset: ShowcasePreset) -> Result<()> {
+    if matches!(
+        preset,
+        ShowcasePreset::LumenTide
+            | ShowcasePreset::LumenAfterglow
+            | ShowcasePreset::LumenUnlit
+            | ShowcasePreset::LumenNoBloom
+    ) {
+        let source = document
+            .nodes
+            .iter()
+            .find(|node| node.id == "showcase/camera")
+            .ok_or_else(|| myth_scene_io::SceneIoError::Invalid("Lumen camera missing".into()))?
+            .clone();
+        for (dock, label) in [(1, "Aisle"), (2, "Upper gallery")] {
+            let mut camera = source.clone();
+            camera.id = format!("showcase/camera/dock/{dock}");
+            camera.name = Some(format!("Lumen Tides / {label} camera"));
+            camera.children.clear();
+            let (position, target) = showcase::lumen::camera_dock(dock);
+            let mut transform = myth::prelude::Transform::new();
+            transform.position = position;
+            transform.look_at(target, myth::prelude::Vec3::Y);
+            camera.transform = myth_scene_io::TransformDocument::from_runtime(&transform)?;
+            let runtime = camera.camera.as_ref().expect("source is a camera");
+            let mut runtime = runtime.to_runtime()?;
+            showcase::lumen::fit_depth_range(
+                &mut runtime,
+                position,
+                (target - position).normalize(),
+            );
+            camera.camera = Some(myth_scene_io::CameraDocument::from_runtime(&runtime)?);
+            document.roots.push(camera.id.clone());
+            document.nodes.push(camera);
+        }
+    }
+    let cameras: Vec<_> = document
+        .nodes
+        .iter()
+        .filter(|node| node.camera.is_some() && node.id.starts_with("showcase/camera"))
+        .map(|node| node.id.clone())
+        .collect();
+    for camera in cameras {
+        let mut behavior = myth_scene_io::create_orbit_camera_behavior(document, &camera, None)?;
+        behavior.id = format!("{camera}/orbit");
+        let mut params = myth_scene_io::OrbitCameraParams::default();
+        let target = match preset {
+            ShowcasePreset::PortraitCinematic
+            | ShowcasePreset::PortraitStudio
+            | ShowcasePreset::PortraitDaylight => {
+                params.min_distance = 0.1;
+                params.max_distance = 20.0;
+                params.min_polar_degrees = 54.0;
+                params.max_polar_degrees = 126.0;
+                portrait::CAMERA_TARGET
+            }
+            ShowcasePreset::OrreryCinematic
+            | ShowcasePreset::OrreryStudio
+            | ShowcasePreset::OrreryDaylight => {
+                params.min_distance = 6.5;
+                params.max_distance = 24.0;
+                params.min_polar_degrees = 0.25_f32.to_degrees();
+                params.max_polar_degrees = (std::f32::consts::FRAC_PI_2 + 0.15).to_degrees();
+                params.pan_speed = 0.5;
+                orrery::CAMERA_TARGET
+            }
+            ShowcasePreset::PrismDay | ShowcasePreset::PrismDusk => {
+                let detail = camera.ends_with("/detail");
+                params.min_distance = if detail { 5.5 } else { 9.0 };
+                params.max_distance = if detail { 10.0 } else { 19.0 };
+                params.min_polar_degrees = 0.12_f32.to_degrees();
+                params.max_polar_degrees = 1.55_f32.to_degrees();
+                params.limit_azimuth = true;
+                params.min_azimuth_degrees = (-1.2_f32).to_degrees();
+                params.max_azimuth_degrees = 1.2_f32.to_degrees();
+                params.enable_pan = false;
+                params.rotate_speed = 0.08;
+                if detail {
+                    showcase::prism::DETAIL_TARGET
+                } else {
+                    showcase::prism::CAMERA_TARGET
+                }
+            }
+            ShowcasePreset::LanternNight | ShowcasePreset::LanternDawn => {
+                let dock = if camera.ends_with("/1") {
+                    1
+                } else if camera.ends_with("/2") {
+                    2
+                } else {
+                    0
+                };
+                params.min_distance = if dock == 0 { 13.0 } else { 8.0 };
+                params.max_distance = 28.0;
+                params.min_polar_degrees = 0.20_f32.to_degrees();
+                params.max_polar_degrees = 1.53_f32.to_degrees();
+                params.limit_azimuth = true;
+                params.min_azimuth_degrees = (-0.22_f32).to_degrees();
+                params.max_azimuth_degrees = 1.48_f32.to_degrees();
+                params.enable_pan = false;
+                params.rotate_speed = 0.08;
+                showcase::lantern::camera_dock(dock).1
+            }
+            ShowcasePreset::GroveAwaken
+            | ShowcasePreset::GroveFormed
+            | ShowcasePreset::GrovePoints => {
+                params.min_distance = 8.0;
+                params.max_distance = 23.0;
+                params.min_polar_degrees = 0.15_f32.to_degrees();
+                params.max_polar_degrees = 1.53_f32.to_degrees();
+                params.limit_azimuth = true;
+                params.min_azimuth_degrees = (-1.3_f32).to_degrees();
+                params.max_azimuth_degrees = 1.3_f32.to_degrees();
+                params.enable_pan = false;
+                params.rotate_speed = 0.10;
+                showcase::grove::CAMERA_TARGET
+            }
+            ShowcasePreset::LumenTide
+            | ShowcasePreset::LumenAfterglow
+            | ShowcasePreset::LumenUnlit
+            | ShowcasePreset::LumenNoBloom => {
+                let dock = if camera.ends_with("/1") {
+                    1
+                } else if camera.ends_with("/2") {
+                    2
+                } else {
+                    0
+                };
+                params.min_distance = 8.0;
+                params.max_distance = 36.0;
+                params.min_polar_degrees = 0.15_f32.to_degrees();
+                params.max_polar_degrees = 1.48_f32.to_degrees();
+                params.enable_pan = false;
+                params.rotate_speed = 0.08;
+                showcase::lumen::camera_dock(dock).1
+            }
+        };
+        params.target = target.to_array();
+        params.validate()?;
+        behavior.params = serde_json::to_value(params)?;
+        document.behaviors.push(behavior);
+    }
+    document.validate()
 }
 
 pub(super) fn uri(root: &Path, relative: &str) -> String {
@@ -442,7 +591,7 @@ fn mark_preset(loaded: &mut LoadedScene, preset: ShowcasePreset) {
 }
 
 /// Advance imported animation using the engine's ordinary scene update path.
-/// The templates contain authored startup policies, not executable viewer input.
+/// No pointer input is injected; authored controllers keep their original view.
 pub fn advance_reference(scene: &mut Scene, seconds: f32) {
     scene.update(&myth::resources::Input::default(), seconds);
     scene.prepare_render();

@@ -185,7 +185,7 @@ fn classify(path: &Path) -> Option<ProjectAssetKind> {
         "myth-geometry" => Some(ProjectAssetKind::NativeGeometry),
         "myth-image" => Some(ProjectAssetKind::NativeImage),
         "myth-animation" => Some(ProjectAssetKind::NativeAnimation),
-        "ply" | "mgs" | "myth-gaussian" => Some(ProjectAssetKind::Gaussian),
+        "ply" | "mgs" | "myth-gaussian" | "surfels" => Some(ProjectAssetKind::Gaussian),
         _ => None,
     }
 }
@@ -384,7 +384,7 @@ pub(crate) fn canonicalize_existing_ancestor(path: PathBuf) -> PathBuf {
     path
 }
 
-fn normalize_absolute(path: &Path) -> PathBuf {
+pub(crate) fn normalize_absolute(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -477,6 +477,17 @@ pub fn scene_dependencies(document: &SceneDocument, asset_base: &Path) -> Vec<Sc
             ));
         }
     }
+    for (key, uri) in crate::content_library::model_sources(document).unwrap_or_default() {
+        let value = dependency(uri, vec![key.clone()], asset_base);
+        if let Some(existing) = dependencies
+            .iter_mut()
+            .find(|dep| dep.uri == value.uri || (value.path.is_some() && dep.path == value.path))
+        {
+            existing.assets.push(key);
+        } else {
+            dependencies.push(value);
+        }
+    }
     dependencies.sort_by(|left, right| left.uri.cmp(&right.uri));
     dependencies
 }
@@ -509,7 +520,7 @@ pub fn scene_file_dependencies(
     Ok(dependencies)
 }
 
-fn relative_source(source: &Path, base: &Path) -> PathBuf {
+pub(crate) fn relative_source(source: &Path, base: &Path) -> PathBuf {
     let source_parts: Vec<_> = source.components().collect();
     let base_parts: Vec<_> = base.components().collect();
     if source_parts.first() != base_parts.first() {
@@ -557,7 +568,12 @@ pub fn relink_document(
         .ok_or_else(|| invalid("replacement path is not valid Unicode"))?
         .replace('\\', "/");
     let mut candidate = document.clone();
-    let mut count = 0_usize;
+    let mut count = crate::content_library::relink_sources(
+        &mut candidate,
+        old_uri,
+        Path::new(&replacement),
+        &base,
+    )?;
     for asset in candidate.assets.values_mut() {
         asset.map_uris(|uri| {
             if uri == old_uri {

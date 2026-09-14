@@ -230,15 +230,31 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
 
 /// Create a new saved scene. An existing file is never overwritten by creation.
 pub async fn create_scene(
+    project: ProjectSession,
+    name: String,
+    path: PathBuf,
+) -> Result<WorkspaceInstall> {
+    create_scene_with_template(project, name, path, false).await
+}
+
+/// Start authoring without inherited cameras, environment or demo objects.
+pub async fn create_empty_scene(project: ProjectSession, name: String, path: PathBuf) -> Result<WorkspaceInstall> {
+    create_scene_with_template(project, name, path, true).await
+}
+
+async fn create_scene_with_template(
     mut project: ProjectSession,
     name: String,
     path: PathBuf,
+    empty: bool,
 ) -> Result<WorkspaceInstall> {
     let path = target_path(&project, &path)?;
     require_new_file(&path)?;
     let id = add_entry(&mut project, name, &path)?;
     make_scene_directory(&project, &path)?;
-    let session = EditorSession::new(path.parent().unwrap().to_path_buf())?;
+    let base = path.parent().unwrap().to_path_buf();
+    let session = if empty { EditorSession::from_document(myth_scene_io::SceneDocument::new(), base, None)? }
+        else { EditorSession::new(base)? };
     let (session, loaded) = workflow::save(session, path.clone()).await?;
     commit_catalog(&mut project, Some(&path))?;
     Ok(WorkspaceInstall {

@@ -48,13 +48,31 @@ cargo run -p myth_editor --release --example recovery_render_diagnostic -- --imp
 
 节点属性面板支持名称、可见性和局部位置、旋转、缩放。相机面板提供投影、视场角、裁剪距离等参数，并可指定场景相机。灯光面板提供颜色、强度、阴影开关及对应类型的基础参数。网格面板提供渲染和阴影开关；内置材质面板提供基础颜色，以及 Physical 材质的粗糙度、金属度等参数。
 
-底部包含 `Content Browser`、`Project`、`Materials`、`Animation` 和 `Log`。Content Browser 是**当前场景的资源列表**，支持卡片/列表切换及名称、类型、来源过滤；点击材质或纹理可在右侧检查和编辑。卡片显示类型、ID 和材质色块，尚不是渲染缩略图。Materials 集中管理场景材质；Project 管理工程场景清单，并浏览磁盘文件、场景依赖和恢复快照。日志记录编辑器操作与错误，不接管引擎的完整日志输出。
+底部包含 `Content Browser`、`Project`、`Materials`、`Animation` 和 `Log`。Content Browser 提供 **Scene library / Project files** 两种视图，按类型过滤，并按类型、源文件或集合/文件夹分组，支持搜索及 List / Tiles。模型和 3D Gaussian 与材质、纹理等子资源分别列出；选择后可 `Place in scene` 重复放置，或定位现有实例。场景资产的 Collection 是持久化的逻辑分类，不移动磁盘文件，支持 Undo / Redo。Project files 使用实际目录分组，支持刷新及导入/打开；Materials 继续集中管理和预览材质。日志记录编辑器操作与错误，不接管引擎的完整日志输出。
 
 顶栏保留全局菜单、项目/场景上下文和场景播放控制，`Window` 提供各工作区入口。移动、旋转、缩放和 Local/World 放在视口左上；相机、比例及辅助显示收进右上相机图标菜单。`Editing`、`Animation pose`、`Playing` / `Paused` 区分当前模式。编辑工具仅在场景编辑和姿态制作时显示。
 
 Animation 标题栏的 `Maximize` 扩大时间轴工作区，`Restore` 返回原面板高度；`Reset layout` 恢复动画面板默认高度。面板高度、时间轴列宽及筛选属于会话布局，不写入场景文件。数值和曲线编辑集中在右侧 Inspector。
 
 动画、轨道、节点和资源引用的名称默认最多显示 32 个字符，长名保留首尾并以 `…` 省略中间；较窄的控件还会按宽度截断。悬停查看完整名称及 ID。实际名称、搜索内容、动画绑定和保存数据保持完整；名称输入框仍编辑完整内容。路径列使用稍长的显示预算，避免挤压其他操作。
+
+## 从空场景制作：资源、控制器与 GPU 灯场
+
+`File > New empty scene` 创建真正没有模型、相机或灯光的场景；若当前已有工程，新场景直接加入工程。通过 `Add` 逐项创建所需内容，保存和撤销使用普通编辑事务。
+
+六个示例的源文件、制作顺序、镜头、材质和灯光参数见[从空场景制作 Showcase](../../docs/editor-showcase-authoring.md)。该指南使用空场景和公开编辑入口；完整演示工程仍用于效果参考和配置对照。
+
+- **3DGS**：`File > Import 3D Gaussian...`、Content Browser 的 Import 或拖入文件，支持 `.ply`、`.mgs`、`.myth-gaussian` 和 Memory Grove `.surfels`。重命名为 `.bin` 的 Grove 源需显式选择 `Import Memory Grove surfels...`，避免误认 glTF buffer。选择 Gaussian 节点后在 Object 中编辑显示、照明和阴影属性。
+- **资源复用**：Models 表示原始 GLB/glTF 源。`Place in scene` 重新实例化源模型，生成独立的动画、骨骼和节点绑定；已编辑实例的覆盖不会自动成为新实例默认值。3D Gaussian 重复放置共享资源，各节点保留独立组件参数；原生快照和外部引用的区别见下文。删除场景实例不会同时删除库中的源。这是源资产实例化，尚未提供完整的 prefab 覆盖继承、层级模板保存或更新传播。
+- **对象组件配方**：选中导入模型根节点，在 `Add > Showcase components for selection` 创建 Prism 玻璃材质与光学行为，或 Lantern 的 28 盏灯、24 个发光材质与时序绑定。配方只处理所选子树及其组件；相机、环境、动画启动和全局渲染设置由用户继续制作。缺失或重名节点会使整次操作失败，不修改场景。
+- **Orbit 相机**：选择 Camera，在 Object 相机属性中 `Add Orbit controller`，再用 `Edit Orbit controller` 调整目标、旋转/平移/缩放、阻尼和角度/距离限制。左拖旋转、右拖平移、滚轮缩放；控制器作为 `myth.orbit-camera` Behavior 保存。两种播放都支持；暂停冻结控制器，停止恢复作者姿态。编辑器内播放仅把场景画面的输入传入行为，面板、弹窗、文字编辑和相机黑边不会开始导航。查看指定镜头时，输入作用于当前查看的镜头。
+- **GPU 灯场**：`Add > GPU lights` 创建 Grid、Volume，或原始 Lumen Tides 编排。Object 面板提供分布、数量、颜色、强度、范围、尺寸、运动和显示设置，`Apply field` 一次提交。场景内的节点 TRS 控制灯场位置和方向；删除节点移除灯场。Grid / Volume 支持 1–2048 个 GPU 局部光源，Lumen 保留原示例的 512 / 2048 档。当前每个场景只允许一个 GPU 光源生成器，不能混合多个灯场；仍可叠加普通 CPU 灯光。GPU 灯场目前不产生阴影。
+
+PLY / MGS 外部源继续按 URI 引用，保存不重写源文件。原生 `.myth-gaussian` 导入时保留内容快照，Grove surfels 则转换为无损原生 Gaussian；两者保存后写入 `<场景文件名>.assets` 目录，密集数据不会塞入 JSON。原始路径作为导入来源记录，正常重载使用已保存的原生二进制；再次导入同一原生来源且内容未变时复用资产，源内容改变时创建独立资产。Content Browser 悬停信息分别显示当前 URI 与原始导入路径，原生快照的原始文件不再是加载依赖。
+
+库中保留的模型来源同样参与 Dependencies 和 `Replace path...`，即使场景内已没有实例。Save As、撤销历史和 Recovery 会同步重定位库 URI；在同一卷内保存时优先使用相对场景目录的路径。搬迁工程需保持这些路径关系并携带源模型及其侧文件，跨盘绝对路径或缺失来源应通过依赖面板修复；该流程不会自动复制外部资源。
+
+新生成的普通项目宿主和演示项目宿主提供相同的内置行为与渲染扩展；普通项目仍保留 Project Spinner 示例。已自行编写或早期生成的宿主不会被覆盖：应在其注册表中调用 `showcase::editor_support::register`，并保留 Lumen 渲染适配器；通用 GPU 灯场由新版 `myth_preview` 自动注册并渲染。更新 SDK 后重新 Build，只有播放宿主重启。
 
 ## 项目与多场景（M6a）
 
@@ -368,9 +386,9 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 选中相机后，在 Inspector 设置透视/正交投影、FOV/正交尺寸、宽高比与裁剪距离，并用 `Use as scene camera` 指定活动镜头。`Look through selected` 直接查看该镜头；`Align camera to editor view` 将选中相机对齐到当前编辑器视角，保留镜头参数，形成一次可撤销编辑。父节点的变换会参与局部姿态计算，无法用有效 TRS 表达时显示错误并保留原数据。
 
-透视相机当前使用无限远投影，面板明确显示 `Infinite far clipping`；旧文档中的有限 `far` 值只读保留，不能据此期待远面裁剪。正交相机支持近、远裁剪。有限远透视需要同步完善视锥剔除及 TAA、SSR、SSGI 等深度重建，作为后续独立渲染节点处理。
+透视相机当前使用无限远投影。`Finite lighting depth range` 开启后可以编辑 `Lighting far`，控制聚类灯光深度范围和方向光阴影覆盖；取消后使用引擎自动照明深度范围。该值沿用场景相机的 `far` 字段保存，支持 Undo/Redo 和两种预览；几何体及 Gaussian 仍保持无限远裁剪。正交相机支持近、远裁剪。有限远透视需要同步完善视锥剔除及 TAA、SSR、SSGI 等深度重建，作为后续独立渲染节点处理。
 
-`Camera aspect` 按镜头宽高比留黑，`Fit viewport` 临时适配当前面板；两者都不改写保存的镜头参数。镜头预览期间不进行视口导航、拾取或 Gizmo 编辑；切回 `Editor camera` 可继续操作。场景镜头预览支持 MSAA/FXAA/TAA；预览相机独立维护逐帧抖动和历史，切换镜头、调整镜头参数或视口大小时重置历史，不修改作者相机。
+`Camera aspect` 按镜头宽高比留黑，`Fit viewport` 临时适配当前面板；两者都不改写保存的镜头参数。编辑状态下查看场景镜头时不进行视口导航、拾取或 Gizmo 编辑；切回 `Editor camera` 可继续操作。播放状态下，装有 Orbit 的场景镜头支持鼠标导航。场景镜头预览支持 MSAA/FXAA/TAA；预览相机独立维护逐帧抖动和历史，切换镜头、调整镜头参数或视口大小时重置历史，不修改作者相机。
 
 ## 编辑、撤销与预览
 
@@ -398,7 +416,7 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 编辑器可以加载和保留 Scene IO 支持的骨骼、蒙皮、Morph、动画、world-marker 等数据。动画、Morph 和蒙皮已有上述面板；Gaussian 具有 LOD、原生表面照明与阴影、径向/网格显现及点显示参数面板，修改支持即时预览和撤销。Memory Grove 行为负责的属性会提示到 SceneLogic 调整，禁用该行为后可制作静态 Gaussian 表面。world-marker 仍由 Scene IO 保留，尚无专用制作工具。能够往返保存某种数据，不代表界面已经提供完整制作能力。
 
-自定义材质仍需要编辑器实际注册其 codec 才能加载。行为允许编辑时保留未知实现，按稳定实例 ID 往返保存；项目原生行为由独立宿主注册并严格执行，编辑器内预览会提示跳过。默认 Scene IO 注册表为空，编辑器显式注册 DayNightCycle、Rotator、FollowCamera 及四种 Showcase 行为，并注册 Lumen 的自定义发光体材质。
+自定义材质仍需要编辑器实际注册其 codec 才能加载。行为允许编辑时保留未知实现，按稳定实例 ID 往返保存；项目原生行为由独立宿主注册并严格执行，编辑器内预览会提示跳过。默认 Scene IO 注册表为空，编辑器显式注册 DayNightCycle、Rotator、FollowCamera、Orbit camera、通用 GPU 灯场及四种 Showcase 行为，并注册 GPU 发光体所需的自定义材质。
 
 当前尚未提供：
 

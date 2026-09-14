@@ -190,6 +190,7 @@ pub struct Input {
     pressed_mouse: FxHashSet<MouseButton>,
     just_pressed_mouse: FxHashSet<MouseButton>,
     just_released_mouse: FxHashSet<MouseButton>,
+    mouse_press_positions: FxHashMap<MouseButton, Vec2>,
 
     // Mouse position and movement
     mouse_position: Vec2,
@@ -219,6 +220,7 @@ impl Input {
             pressed_mouse: FxHashSet::default(),
             just_pressed_mouse: FxHashSet::default(),
             just_released_mouse: FxHashSet::default(),
+            mouse_press_positions: FxHashMap::default(),
             mouse_position: Vec2::ZERO,
             mouse_delta: Vec2::ZERO,
             relative_mouse_delta: Vec2::ZERO,
@@ -237,6 +239,8 @@ impl Input {
 
     /// Clears transient state at the start of each frame (JustPressed/JustReleased/Delta)
     pub fn start_frame(&mut self) {
+        self.mouse_press_positions
+            .retain(|button, _| self.pressed_mouse.contains(button));
         self.just_pressed_keys.clear();
         self.just_released_keys.clear();
         self.just_pressed_mouse.clear();
@@ -271,6 +275,8 @@ impl Input {
             ButtonState::Pressed => {
                 if self.pressed_mouse.insert(button) {
                     self.just_pressed_mouse.insert(button);
+                    self.mouse_press_positions
+                        .insert(button, self.mouse_position);
                 }
             }
             ButtonState::Released => {
@@ -333,6 +339,7 @@ impl Input {
     pub fn release_all_mouse_buttons(&mut self) {
         self.just_pressed_mouse.clear();
         self.just_released_mouse.extend(self.pressed_mouse.drain());
+        self.mouse_press_positions.clear();
     }
 
     /// Releases every held key, mouse button, and touch without changing focus.
@@ -520,6 +527,61 @@ impl Input {
     #[must_use]
     pub fn mouse_position(&self) -> Vec2 {
         self.mouse_position
+    }
+
+    /// The cursor position where a held or just released gesture began, even when several
+    /// cursor moves and the press arrive in the same application frame.
+    #[must_use]
+    pub fn mouse_button_press_position(&self, button: MouseButton) -> Option<Vec2> {
+        self.mouse_press_positions.get(&button).copied()
+    }
+
+    /// Express cursor/touch positions relative to a viewport origin without
+    /// introducing artificial movement or clearing button/key edge events.
+    pub fn rebase_pointer(&mut self, origin: Vec2) {
+        self.mouse_position -= origin;
+        for position in self.mouse_press_positions.values_mut() {
+            *position -= origin;
+        }
+        for position in self.touches.values_mut() {
+            *position -= origin;
+        }
+        if let Some(gesture) = &mut self.primary_touch_gesture {
+            gesture.origin -= origin;
+        }
+        if let Some(tap) = &mut self.touch_tap {
+            tap.position -= origin;
+        }
+    }
+
+    /// Remove buttons routed to another consumer, including their edge events.
+    /// This performs no synthetic presses/releases. A router can forward its
+    /// previous frame's releases separately when capture is cancelled.
+    pub fn restrict_buttons(&mut self, keyboard: bool, mouse: impl Fn(MouseButton) -> bool) {
+        if !keyboard {
+            self.pressed_keys.clear();
+            self.just_pressed_keys.clear();
+            self.just_released_keys.clear();
+        }
+        self.pressed_mouse.retain(|button| mouse(*button));
+        self.just_pressed_mouse.retain(|button| mouse(*button));
+        self.just_released_mouse.retain(|button| mouse(*button));
+        self.mouse_press_positions
+            .retain(|button, _| mouse(*button));
+    }
+
+    /// Clear pointer motion and wheel events routed to another surface, while
+    /// retaining key/button states and their press/release edges.
+    pub fn clear_pointer_motion(&mut self) {
+        self.mouse_delta = Vec2::ZERO;
+        self.relative_mouse_delta = Vec2::ZERO;
+        self.scroll_delta = Vec2::ZERO;
+    }
+
+    /// Start absolute-cursor motion at a gesture boundary. Hover movement that
+    /// preceded a press in the same frame must not become a drag delta.
+    pub fn start_pointer_motion_at(&mut self, origin: Vec2) {
+        self.mouse_delta = self.mouse_position - origin;
     }
 
     /// Returns the mouse movement delta for this frame

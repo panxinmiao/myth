@@ -41,8 +41,10 @@ enum Intent {
     CloseProject,
     ProjectScene(SceneId),
     NewProjectScene,
+    NewEmptyProjectScene,
     AddProjectScene,
     New,
+    NewEmpty,
     Showcase(crate::showcase_scenes::ShowcasePreset),
     Open(Option<PathBuf>),
     Restore(Box<RecoverySnapshot>),
@@ -147,6 +149,8 @@ enum UnsavedChoice {
 )]
 pub struct EditorApp {
     showcase_renderer: showcase::editor_support::lumen::LumenRenderer,
+    gpu_lights: myth_gpu_lights::GpuLightRenderer,
+    render_error_scene: Scene,
     project_runtime: crate::project_runtime::ProjectRuntime,
     runtime_project: Option<(PathBuf, Option<myth_project::ProjectRustSettings>)>,
     deferred_viewport: Option<(DeferredPreview, u64)>,
@@ -160,6 +164,8 @@ pub struct EditorApp {
     material_preview_dirty: bool,
     preview_controller: PreviewController,
     pending_preview: Vec<PreviewCommand>,
+    raw_preview_input: Input,
+    preview_input_router: crate::preview_input::PreviewInputRouter,
     ui_pass: UiPass,
     ui_state: UiState,
     viewport: Viewport,
@@ -208,6 +214,8 @@ impl AppHandler for EditorApp {
         .expect("instantiate built-in editor scene");
         let mut app = Self {
             showcase_renderer: showcase::editor_support::lumen::LumenRenderer::default(),
+            gpu_lights: myth_gpu_lights::GpuLightRenderer::default(),
+            render_error_scene: Scene::new(),
             project_runtime: crate::project_runtime::ProjectRuntime::default(),
             runtime_project: None,
             deferred_viewport: None,
@@ -221,6 +229,8 @@ impl AppHandler for EditorApp {
             material_preview_dirty: false,
             preview_controller: PreviewController::default(),
             pending_preview: Vec::new(),
+            raw_preview_input: Input::default(),
+            preview_input_router: crate::preview_input::PreviewInputRouter::default(),
             ui_pass,
             ui_state: UiState::default(),
             viewport: Viewport::default(),
@@ -280,11 +290,16 @@ impl AppHandler for EditorApp {
                 ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
             }) {
                 self.import(Some(path.clone()));
+            } else if crate::gaussian_import::GaussianImportFormat::detect(path).is_some() {
+                self.import_gaussian(Some(path.clone()), crate::gaussian_import::GaussianImportFormat::Auto);
             } else {
                 self.request(open_intent(path.clone()));
             }
             return true;
         }
+        // egui consumes viewport clicks too. Keep an independent raw stream;
+        // PreviewInputRouter grants only gestures owned by the scene image.
+        crate::preview_input::process_window_event(&mut self.raw_preview_input, event);
         self.ui_pass.handle_input(native_window(window), event)
     }
 
@@ -295,14 +310,6 @@ impl AppHandler for EditorApp {
         self.ui_state.observe_error(self.error.as_deref());
         if self.task.is_none() {
             self.ui_state.reconcile(&self.session.document);
-        }
-        if let Some(preview) = &mut self.preview {
-            preview.assets.process_loading_events();
-            self.preview_controller
-                .advance(preview, &engine.input, frame.dt);
-            for diagnostic in preview.scene.drain_behavior_diagnostics() {
-                self.ui_state.record_event(format!("Behavior {}: {}", diagnostic.id, diagnostic.message));
-            }
         }
         if let Some(pose) = &mut self.pose {
             pose.loaded.assets.process_loading_events();
@@ -431,6 +438,12 @@ impl AppHandler for EditorApp {
         }
         if let Some(preview) = &mut self.preview {
             preview.assets.process_loading_events();
+            let routed = self.preview_input_router.route(&self.raw_preview_input, &ctx, output.viewport,
+                output.viewport_interacting, &self.ui_state.camera_view, self.ui_state.camera_aspect, preview,
+                self.task.is_some() || self.modal.is_some() || self.review.is_some() || self.material_preview.is_some());
+            let active_camera = preview.scene.active_camera;
+            if let Some(camera) = routed.camera { preview.scene.active_camera = Some(camera); }
+            self.preview_controller.advance(preview, &routed.input, frame.dt);
             for command in self.pending_preview.drain(..) {
                 let discontinuity = matches!(
                     command,
@@ -438,14 +451,23 @@ impl AppHandler for EditorApp {
                 );
                 if let Err(error) = self
                     .preview_controller
-                    .apply(command, preview, &engine.input)
+                    .apply(command, preview, &routed.input)
                 {
                     self.error = Some(error);
                 } else if discontinuity {
                     self.viewport.invalidate_scene_history();
                 }
             }
+            if matches!(self.ui_state.camera_view, CameraView::Camera(_)) && preview.scene.active_camera == routed.camera {
+                preview.scene.active_camera = active_camera;
+            }
+            for diagnostic in preview.scene.drain_behavior_diagnostics() {
+                self.ui_state.record_event(format!("Behavior {}: {}", diagnostic.id, diagnostic.message));
+            }
+        } else {
+            self.preview_input_router.reset();
         }
+        self.raw_preview_input.start_frame();
         let playing = self.preview.is_some();
         let material_preview_open = self.material_preview.is_some();
         let selected = (!playing && !material_preview_open)
@@ -587,18 +609,31 @@ impl AppHandler for EditorApp {
             .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
             .unwrap_or(&mut self.loaded);
         loaded.scene.prepare_render();
-        if let Err(error) = self.showcase_renderer.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets) {
+        // Release the previous producer's renderer settings before activating
+        // the next one; otherwise leaving Lumen could turn off Grid clustering.
+        let result = if myth_gpu_lights::field_count(&loaded.scene) > 0 {
+            self.showcase_renderer.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)
+                .and_then(|()| self.gpu_lights.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets))
+        } else {
+            self.gpu_lights.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)
+                .and_then(|()| self.showcase_renderer.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets))
+        };
+        let render_failed = result.is_err();
+        if let Err(error) = result {
             self.error = Some(format!("Scene render extension: {error}"));
         }
+        // Keep the error UI and Undo usable even if a runtime behavior corrupts
+        // its renderer bindings. No failed or stale producer is injected.
+        let scene = if render_failed { &mut self.render_error_scene } else { &mut loaded.scene };
         let time = engine.frame_time();
         let Some(composer) =
             engine
                 .renderer
-                .begin_frame(&mut loaded.scene, camera, &loaded.assets, time)
+                .begin_frame(scene, camera, &loaded.assets, time)
         else {
             return;
         };
-        let composer = self.showcase_renderer.inject(composer);
+        let composer = if render_failed { composer } else { self.showcase_renderer.inject(self.gpu_lights.inject(composer)) };
         self.ui_pass
             .resolve_textures(composer.device(), composer.resource_manager());
         let ui_pass = &mut self.ui_pass;
@@ -1385,6 +1420,7 @@ impl EditorApp {
                 path,
                 kind: ProjectAssetKind::Model,
             } => self.import(Some(path)),
+            ProjectCommand::Import { path, kind: ProjectAssetKind::Gaussian } => self.import_gaussian(Some(path), crate::gaussian_import::GaussianImportFormat::Auto),
             ProjectCommand::Import {
                 path,
                 kind: ProjectAssetKind::Lut,
@@ -1547,6 +1583,14 @@ impl EditorApp {
             self.project_action(command);
             return;
         }
+        if let UiAction::Content(command) = action {
+            self.content_action(command);
+            return;
+        }
+        if let UiAction::InspectBehavior(id) = action {
+            if !self.block_unapplied() { self.ui_state.inspect_behavior(&id); }
+            return;
+        }
         if matches!(
             action,
             UiAction::Save
@@ -1558,6 +1602,10 @@ impl EditorApp {
                 | UiAction::Delete
                 | UiAction::Duplicate
                 | UiAction::Add(_)
+                | UiAction::AddOrbit(_)
+                | UiAction::AddGpuField(_)
+                | UiAction::AddShowcaseComponents(_)
+                | UiAction::ImportGaussian(_)
                 | UiAction::ImportGltf
                 | UiAction::ImportTexture { .. }
                 | UiAction::ImportEnvironment(_)
@@ -1585,6 +1633,47 @@ impl EditorApp {
             return;
         }
         match action {
+            UiAction::Content(_) | UiAction::InspectBehavior(_) => unreachable!("handled content command"),
+            UiAction::ImportGaussian(format) => self.import_gaussian(None, format),
+            UiAction::AddShowcaseComponents(kind) => {
+                let Some(root) = self.session.selected.clone() else {
+                    self.error = Some("Select the imported model root first; components bind only within that subtree.".into());
+                    return;
+                };
+                let session = self.session.clone();
+                self.spawn(async move {
+                    let (session, loaded) = crate::showcase_authoring::add_components(session, &root, kind).await?;
+                    Ok(TaskResult::Install { session: Box::new(session), loaded: Box::new(loaded), saved: false })
+                });
+            }
+            UiAction::AddOrbit(camera) => {
+                let mut document = self.session.document.clone();
+                match myth_scene_io::create_orbit_camera_behavior(&document, &camera, None) {
+                    Ok(behavior) => {
+                        let id = behavior.id.clone();
+                        document.behaviors.push(behavior);
+                        self.edit(|session| session.apply_document("Add Orbit controller", document).map(|_| ()));
+                        self.ui_state.inspect_behavior(&id);
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+            UiAction::AddGpuField(kind) => {
+                use crate::gpu_lights::FieldKind;
+                let result = match kind {
+                    FieldKind::LumenTides => crate::gpu_lights::create_lumen(&self.session.document, &showcase::editor_support::lumen::LumenParameters::default()),
+                    FieldKind::Grid | FieldKind::Volume => crate::gpu_lights::create(&self.session.document, &myth_gpu_lights::Parameters {
+                        pattern: if kind == FieldKind::Grid { myth_gpu_lights::Pattern::Grid } else { myth_gpu_lights::Pattern::Volume }, ..Default::default()
+                    }),
+                };
+                match result {
+                    Ok((document, node)) => {
+                        self.edit(|session| { session.apply_document("Add GPU light field", document)?; session.selected = Some(node); Ok(()) });
+                        self.ui_state.inspect_node();
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
             UiAction::Runtime(_) => unreachable!("handled runtime command"),
             UiAction::BehaviorCode(_) => unreachable!("handled source command"),
             UiAction::Workbench(_) | UiAction::EditPose { .. } => {
@@ -1596,6 +1685,7 @@ impl EditorApp {
             } else {
                 Intent::New
             }),
+            UiAction::NewEmpty => self.request(if self.project.is_some() { Intent::NewEmptyProjectScene } else { Intent::NewEmpty }),
             UiAction::NewShowcase(preset) => self.request(Intent::Showcase(preset)),
             UiAction::ImportLut => self.import_lut(),
             UiAction::Open => self.request(Intent::Open(None)),
@@ -2268,7 +2358,7 @@ impl EditorApp {
         self.end_pose();
         if matches!(
             &intent,
-            Intent::New | Intent::Showcase(_) | Intent::Open(_) | Intent::Restore(_)
+            Intent::New | Intent::NewEmpty | Intent::Showcase(_) | Intent::Open(_) | Intent::Restore(_)
         ) {
             self.close_material_preview();
         }
@@ -2360,7 +2450,8 @@ impl EditorApp {
                     })
                 });
             }
-            Intent::NewProjectScene => {
+            Intent::NewProjectScene | Intent::NewEmptyProjectScene => {
+                let empty = matches!(intent, Intent::NewEmptyProjectScene);
                 let Some(project) = self.project.clone() else {
                     return;
                 };
@@ -2375,7 +2466,8 @@ impl EditorApp {
                         return Ok(TaskResult::Cancelled);
                     };
                     let name = scene_display_name(&path);
-                    let install = project_workspace::create_scene(project, name, path).await?;
+                    let install = if empty { project_workspace::create_empty_scene(project, name, path).await? }
+                        else { project_workspace::create_scene(project, name, path).await? };
                     Ok(TaskResult::Workspace {
                         install: Box::new(install),
                         saved: false,
@@ -2460,10 +2552,12 @@ impl EditorApp {
                     })
                 });
             }
-            Intent::New => {
+            Intent::New | Intent::NewEmpty => {
+                let empty = matches!(intent, Intent::NewEmpty);
                 let base = self.ui_state.project.root.clone();
                 self.spawn(async move {
-                    let session = EditorSession::new(base)?;
+                    let session = if empty { EditorSession::from_document(myth_scene_io::SceneDocument::new(), base, None)? }
+                        else { EditorSession::new(base)? };
                     let loaded =
                         workflow::instantiate_document(&session.document, &session.asset_base)
                             .await?;
@@ -2582,6 +2676,64 @@ impl EditorApp {
                 loaded: Box::new(loaded),
                 saved: true,
             })
+        });
+    }
+
+    fn content_action(&mut self, command: crate::content_library::Command) {
+        use crate::content_library::Command;
+        match command {
+            Command::Project(command) => self.project_action(command),
+            Command::ImportModel => self.import(None),
+            Command::ImportGaussian => self.import_gaussian(None, crate::gaussian_import::GaussianImportFormat::Auto),
+            Command::SelectNode(node) => { self.session.selected = Some(node); self.ui_state.inspect_node(); }
+            Command::Inspect(id) => {
+                if self.block_unapplied() { return; }
+                if let Some(node) = self.session.document.nodes.iter().find(|node| node.gaussian.as_ref().is_some_and(|g| g.asset == id)) {
+                    self.session.selected = Some(node.id.clone()); self.ui_state.inspect_node();
+                } else {
+                    self.ui_state.selected_asset = Some(id); self.ui_state.inspector = ui::InspectorTab::Material;
+                }
+            }
+            Command::MoveToFolder { key, folder } => {
+                if self.preview.is_some() || self.block_unapplied() { return; }
+                match crate::content_library::move_to_folder(&self.session.document, &key, &folder) {
+                    Ok(document) => self.edit(|session| session.apply_document("Move asset to collection", document).map(|_| ())),
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+            Command::PlaceModel(_) | Command::PlaceGaussian(_) => {
+                if self.preview.is_some() || self.block_unapplied() { return; }
+                self.finish_inspector();
+                self.viewport.cancel(&mut self.loaded);
+                let session = self.session.clone();
+                self.spawn(async move {
+                    let (session, loaded) = match command {
+                        Command::PlaceModel(key) => crate::content_library::place_model(session, &key).await?,
+                        Command::PlaceGaussian(id) => crate::gaussian_import::instantiate_asset(session, &id).await?,
+                        _ => unreachable!(),
+                    };
+                    Ok(TaskResult::Install { session: Box::new(session), loaded: Box::new(loaded), saved: false })
+                });
+            }
+        }
+    }
+
+    fn import_gaussian(&mut self, path: Option<PathBuf>, format: crate::gaussian_import::GaussianImportFormat) {
+        if self.block_unapplied() || self.task.is_some() || self.preview.is_some() || self.modal.is_some() || self.review.is_some() { return; }
+        self.viewport.cancel(&mut self.loaded);
+        self.finish_inspector();
+        let session = self.session.clone();
+        self.spawn(async move {
+            let path = if let Some(path) = path { path } else {
+                let dialog = rfd::AsyncFileDialog::new().set_title("Import 3D Gaussian asset");
+                let dialog = if format == crate::gaussian_import::GaussianImportFormat::MemoryGroveSurfels {
+                    dialog.add_filter("Memory Grove surfels", &["surfels", "bin"])
+                } else { dialog.add_filter("3D Gaussian", &["ply", "mgs", "myth-gaussian", "surfels"]) };
+                let Some(file) = dialog.pick_file().await else { return Ok(TaskResult::Cancelled); };
+                file.path().to_path_buf()
+            };
+            let (session, loaded) = crate::gaussian_import::import(session, path, format).await?;
+            Ok(TaskResult::Install { session: Box::new(session), loaded: Box::new(loaded), saved: false })
         });
     }
 

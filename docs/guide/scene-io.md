@@ -153,6 +153,24 @@ document.import_gltf("assets/model.glb", std::path::Path::new("."), "model").awa
 
 `snapshot()` preserves known node IDs and assigns IDs to newly created ordinary nodes. Node names remain editable; animation and other scene references use logical IDs. Documents and runtime scenes are not continuously synchronized; a snapshot captures current supported edits when requested.
 
+## Reusable camera and GPU-field behaviors
+
+`register_standard_behaviors` includes `myth.orbit-camera`. Use
+`create_orbit_camera_behavior(&document, camera_id, optional_target_id)` to
+prepare a node-owned behavior, then add it to `document.behaviors`. Parameters
+cover target/up, rotate/pan/zoom, damping, distances and angle limits. The default
+phase is AfterAnimation; only the active camera responds. Runtime snapshots
+retain damping state, while ordinary editor saves retain authoring defaults.
+A host must provide input in the camera viewport's pixel coordinates and size.
+
+GPU Grid/Volume fields use the separate `myth_gpu_lights` crate. Register its
+behavior and material codecs before restoring a document, and install its
+`GpuLightRenderer` in the rendering host. `myth_preview` does both automatically.
+Only parameters and ordinary resource references are serialized; GPU buffers
+are rebuilt. The current composer supports one GPU local-light producer per
+scene. Scene IO preserves these registered components without making GPU passes
+part of the file format.
+
 ## Custom materials and SceneLogic
 
 Built-in Unlit, Phong and Physical material values are stored directly. SSS profiles have independent logical asset IDs and can be shared by several materials. SSR material markers are preserved by value.

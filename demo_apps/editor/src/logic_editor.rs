@@ -53,6 +53,12 @@ impl LogicUiState {
         )
     }
 
+    pub fn select_behavior(&mut self, id: &str) {
+        self.selected = Some(id.into());
+        self.associated_only = false;
+        self.draft = None;
+    }
+
     #[must_use]
     pub fn has_pending_changes(&self) -> bool {
         self.draft.as_ref().is_some_and(LogicDraft::changed)

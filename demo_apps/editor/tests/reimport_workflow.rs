@@ -1,7 +1,7 @@
 //! Baselines must survive real editor saves and recovery, and remain undoable.
 use std::path::PathBuf;
 
-use myth_editor::{recovery, reimport, session::EditorSession, workflow};
+use myth_editor::{content_library, recovery, reimport, session::EditorSession, workflow};
 use myth_scene_io::SceneDocument;
 
 const ORIGINAL: &str = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,2]}],"nodes":[{"name":"Assembly","children":[1]},{"name":"Wheel"},{"name":"Flag"}]}"#;
@@ -69,13 +69,22 @@ async fn save_as_reopen_reimport_retains_ids_overrides_and_one_undo_step() {
     session
         .apply_document("Edit imported wheel", authored)
         .unwrap();
-    let baseline = session.document.editor_metadata.clone();
+    let mut expected_metadata = session.document.editor_metadata.clone();
+    let model_key = content_library::entries(&session.document).unwrap()[0]
+        .key
+        .clone();
+    // The reimport baseline stays byte-for-byte equivalent. Only the retained
+    // library locator changes because this scene is saved one directory deeper.
+    expected_metadata
+        .get_mut("myth.editor.content-library.v1")
+        .unwrap()["models"][&model_key]["source"] =
+        serde_json::Value::String("../model.gltf".into());
     let saved_dir = directory.0.join("scenes");
     std::fs::create_dir(&saved_dir).unwrap();
     let destination = saved_dir.join("scene.myth-scene.json");
     workflow::save(session, destination.clone()).await.unwrap();
     let (mut reopened, _) = workflow::open(destination).await.unwrap();
-    assert_eq!(reopened.document.editor_metadata, baseline);
+    assert_eq!(reopened.document.editor_metadata, expected_metadata);
     let before = reopened.document.clone();
     std::fs::write(directory.source(), UPDATED).unwrap();
     let (plan, loaded) = workflow::prepare_reimport(&reopened, &root).await.unwrap();
@@ -162,15 +171,26 @@ async fn changed_source_after_review_or_failed_preparation_preserves_session() {
 }
 
 #[tokio::test]
-async fn deleting_an_import_root_removes_source_tracking_and_undo_restores_it() {
+async fn deleting_an_import_root_removes_baseline_but_retains_library_source_and_undo_restores_it()
+{
     let directory = Directory::new();
     let mut session = imported(&directory).await;
     let before = session.document.clone();
+    let source_key = content_library::entries(&before).unwrap()[0].key.clone();
     session.delete_selected().unwrap();
     assert!(reimport::imports(&session.document).is_empty());
-    assert!(
-        myth_editor::project_assets::scene_dependencies(&session.document, &session.asset_base)
-            .is_empty()
+    let sources = content_library::entries(&session.document).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].key, source_key);
+    assert!(sources[0].instances.is_empty());
+    let dependencies =
+        myth_editor::project_assets::scene_dependencies(&session.document, &session.asset_base);
+    assert_eq!(dependencies.len(), 1);
+    assert_eq!(dependencies[0].path, Some(directory.source()));
+    assert_eq!(dependencies[0].assets, [source_key]);
+    assert_eq!(
+        dependencies[0].status,
+        myth_editor::project_assets::DependencyStatus::Available
     );
     workflow::instantiate_document(&session.document, &session.asset_base)
         .await

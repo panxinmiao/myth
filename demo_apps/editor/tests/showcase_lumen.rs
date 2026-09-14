@@ -95,7 +95,14 @@ async fn original_presets_keep_gpu_field_and_exact_rig_settings() {
         assert_eq!(logic.parameters.local_lights, local_lights);
         assert_eq!(logic.parameters.preset.index(), preset.index());
         assert_eq!(logic.parameters.time, 0.0);
-        assert_eq!(document.behaviors.len(), 1);
+        assert_eq!(
+            document
+                .behaviors
+                .iter()
+                .filter(|behavior| behavior.type_id == TYPE_ID)
+                .count(),
+            1
+        );
         assert_eq!(document.behaviors[0].type_id, TYPE_ID);
         assert_eq!(
             document

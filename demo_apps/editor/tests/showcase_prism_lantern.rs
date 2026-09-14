@@ -42,9 +42,14 @@ impl Drop for Directory {
 fn tick(loaded: &mut LoadedScene, dt: f32) {
     loaded.scene.update(&Input::default(), dt);
     loaded.scene.prepare_render();
-    assert!(loaded.scene.behavior_diagnostics().is_empty());
+    assert!(
+        loaded.scene.behavior_diagnostics().is_empty(),
+        "dt={dt}: {:?}",
+        loaded.scene.behavior_diagnostics()
+    );
     assert!(loaded.behavior_diagnostics.is_empty());
-    assert_eq!(loaded.scene.behavior_instances().len(), 1);
+    let camera_count = loaded.scene.cameras.len();
+    assert_eq!(loaded.scene.behavior_instances().len(), 1 + camera_count);
 }
 
 fn physical<'a>(

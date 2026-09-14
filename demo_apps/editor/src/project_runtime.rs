@@ -781,8 +781,8 @@ pub fn initialize(project: &ProjectSession, sdk_root: &Path) -> Result<ProjectRu
     initialize_template(project, sdk_root, false)
 }
 
-/// A demo host includes the shared scene codecs and Lumen's GPU light passes.
-/// New project behaviors are added beside this adapter without replacing it.
+/// A demo host omits the sample Spinner; both templates expose the same built-in
+/// scene codecs and renderer capabilities as the editor.
 pub fn initialize_showcase(
     project: &ProjectSession,
     sdk_root: &Path,
@@ -801,7 +801,7 @@ fn initialize_template(
         return Err("SDK root must contain crates/myth_preview/Cargo.toml".into());
     }
     let showcase_root = sdk_root.join("demo_apps/showcase");
-    if showcase && !showcase_root.join("Cargo.toml").is_file() {
+    if !showcase_root.join("Cargo.toml").is_file() {
         return Err("Showcase SDK root must contain demo_apps/showcase/Cargo.toml".into());
     }
     let directory = project.root().join("code");
@@ -815,12 +815,10 @@ fn initialize_template(
     };
     let dependency = serde_json::to_string(&sdk.to_string_lossy().replace('\\', "/"))
         .map_err(|error| error.to_string())?;
-    let showcase_dependency = if showcase {
+    let showcase_dependency = {
         let path = serde_json::to_string(&showcase_root.to_string_lossy().replace('\\', "/"))
             .map_err(|error| error.to_string())?;
         format!("showcase = {{ path = {path}, features = [\"editor-support\"] }}\n")
-    } else {
-        String::new()
     };
     let manifest = format!(
         "[package]\nname = \"myth_project_host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nmyth_preview = {{ path = {dependency} }}\n{showcase_dependency}serde_json = \"1.0\"\n\n[profile.dev]\ndebug = 0\n"
@@ -828,11 +826,7 @@ fn initialize_template(
     std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
     std::fs::create_dir(directory.join("src")).map_err(|error| error.to_string())?;
     std::fs::write(directory.join("Cargo.toml"), manifest).map_err(|error| error.to_string())?;
-    let main = if showcase {
-        "mod behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    behaviors::run(behaviors::registries()?)\n}\n"
-    } else {
-        "mod behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    myth_preview::run(behaviors::registries()?)\n}\n"
-    };
+    let main = "mod behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    behaviors::run(behaviors::registries()?)\n}\n";
     std::fs::write(directory.join("src/main.rs"), main).map_err(|error| error.to_string())?;
     std::fs::write(
         directory.join("src/behaviors.rs"),

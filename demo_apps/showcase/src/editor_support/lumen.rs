@@ -121,7 +121,7 @@ impl BehaviorCodec for LumenCodec {
             version: 1,
             name: "Lumen Tides GPU field".into(),
             description: "A twelve-second GPU light sculpture. One field per scene; Bloom and architecture lighting remain ordinary scene settings.".into(),
-            owner: BehaviorOwnerPolicy::Scene,
+            owner: BehaviorOwnerPolicy::Any,
             default_phase: BehaviorPhase::AfterAnimation,
             defaults: behavior_json_value(&LumenParameters::default()).expect("finite defaults"),
             default_state: None,
@@ -155,7 +155,11 @@ impl BehaviorCodec for LumenCodec {
         document.validate()?;
         let parameters: LumenParameters = serde_json::from_value(document.params.clone())?;
         parameters.validate()?;
-        if document.owner != BehaviorOwner::Scene
+        let owner_matches = match &document.owner {
+            BehaviorOwner::Scene => true,
+            BehaviorOwner::Node(owner) => document.node_refs.get("emitters") == Some(owner),
+        };
+        if !owner_matches
             || document.state.is_some()
             || document.node_refs.len() != 1
             || !document.node_refs.contains_key("emitters")
@@ -167,7 +171,7 @@ impl BehaviorCodec for LumenCodec {
                 != Some(BehaviorAssetKind::Material)
         {
             return Err(invalid(
-                "Lumen Tides requires a scene owner and 'emitters' node and material references",
+                "Lumen Tides requires a scene or emitter-node owner and 'emitters' node and material references",
             ));
         }
         Ok(())
@@ -362,6 +366,16 @@ impl LumenRenderer {
         {
             self.restore_clustered_mode(renderer);
             return Err(error);
+        }
+        // Meshes and CPU lights use node-local visibility in Myth. Match that
+        // policy so the emitter geometry and its illumination remain aligned.
+        if !scene
+            .node(logic.emitters)
+            .ok_or_else(|| invalid("Lumen emitter node is unavailable"))?
+            .visible
+        {
+            self.restore_clustered_mode(renderer);
+            return Ok(());
         }
         // begin_frame chooses clustering from CPU scene lights before its GPU
         // injection callback runs. Retain efficient clustering for the field,

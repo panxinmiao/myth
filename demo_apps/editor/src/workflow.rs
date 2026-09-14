@@ -1,7 +1,9 @@
 //! Isolated document transactions. A failed load never replaces the open scene.
 use std::path::{Path, PathBuf};
 
-use myth::scene_io::{LoadedScene, Result, SceneDocument, SceneRegistries, register_standard_behaviors};
+use myth::scene_io::{
+    LoadedScene, Result, SceneDocument, SceneRegistries, register_standard_behaviors,
+};
 
 use crate::session::EditorSession;
 
@@ -10,6 +12,7 @@ pub fn registries() -> SceneRegistries {
     let mut registry = SceneRegistries::default();
     register_standard_behaviors(&mut registry.behaviors).expect("unique built-in editor codecs");
     showcase::editor_support::register(&mut registry).expect("unique built-in showcase codecs");
+    myth_gpu_lights::register(&mut registry).expect("unique GPU light codecs");
     registry
 }
 
@@ -34,6 +37,7 @@ pub async fn instantiate_document(document: &SceneDocument, base: &Path) -> Resu
 }
 
 pub async fn instantiate_preview(document: &SceneDocument, base: &Path) -> Result<LoadedScene> {
+    crate::gpu_lights::validate_field_count(document)?;
     crate::reimport::validate_source_layout(document)?;
     let mut loaded = document
         .instantiate_for_editing(base, &registries())
@@ -56,8 +60,9 @@ pub fn resolve_inspector_assets(
 pub async fn open(path: PathBuf) -> Result<(EditorSession, LoadedScene)> {
     let path = std::path::absolute(path)?;
     let mut document = SceneDocument::read_from_file(&path)?;
-    crate::reimport::compact_baselines(&mut document)?;
     let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    crate::content_library::synchronize_import_sources(&mut document, &base)?;
+    crate::reimport::compact_baselines(&mut document)?;
     let mut loaded = instantiate_document(&document, &base).await?;
     resolve_inspector_assets(&mut document, &mut loaded)?;
     let session =
@@ -81,6 +86,7 @@ pub async fn import(
     let mut loaded = instantiate_document(&document, &session.asset_base).await?;
     resolve_inspector_assets(&mut document, &mut loaded)?;
     crate::reimport::record_import(&mut document, &id, &path, &session.asset_base)?;
+    crate::content_library::record_model(&mut document, &path, &session.asset_base)?;
     loaded
         .bindings
         .editor_metadata
@@ -171,6 +177,18 @@ pub async fn relink(
     let replacement = crate::project_assets::ordinary_path(std::fs::canonicalize(replacement)?);
     let dependencies =
         crate::project_assets::scene_dependencies(&session.document, &session.asset_base);
+    if dependencies.iter().any(|dependency| {
+        dependency.uri == uri && dependency.assets.iter().any(|id| id.starts_with("model:"))
+    }) {
+        let mut validation = SceneDocument::new();
+        validation
+            .import_gltf(
+                replacement.to_string_lossy().replace('\\', "/"),
+                &session.asset_base,
+                "validate-library-source",
+            )
+            .await?;
+    }
     if let Some(dependency) = dependencies.iter().find(|dep| dep.uri == uri)
         && !dependency
             .assets
@@ -232,6 +250,12 @@ pub async fn relink_import(
         )
         .await?;
     let mut document = session.document.clone();
+    crate::content_library::relink_sources(
+        &mut document,
+        &import.source.to_string_lossy(),
+        &replacement,
+        &session.asset_base,
+    )?;
     for dependency in
         crate::project_assets::scene_dependencies(&session.document, &session.asset_base)
     {
@@ -271,9 +295,14 @@ pub async fn save(
     let path = std::path::absolute(path)?;
     crate::reimport::compact_baselines(&mut session.document)?;
     let mut loaded = instantiate_document(&session.document, &session.asset_base).await?;
+    let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    crate::content_library::rebase_sources(&mut session.document, &session.asset_base, &base)?;
+    loaded
+        .bindings
+        .editor_metadata
+        .clone_from(&session.document.editor_metadata);
     loaded.save_to_file(&path)?;
     let document = SceneDocument::read_from_file(&path)?;
-    let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     // Keep the saved authoring document active even if source files disappear
     // immediately after the successful write: reuse the already loaded assets.
     // Its original bindings/base remain valid; future saves start from session.

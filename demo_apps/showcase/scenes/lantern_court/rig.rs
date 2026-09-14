@@ -88,6 +88,28 @@ pub struct CourtRig {
     materials: CourtMaterials,
     mobile: bool,
 }
+
+/// One original fixture, shared by the viewer and the editor's component
+/// authoring tool. It creates no camera, environment or unrelated scene nodes.
+#[must_use]
+pub fn fixture_light(index: usize, mobile: bool) -> Option<Light> {
+    if index >= 28 {
+        return None;
+    }
+    let color = Vec3::new(1.0, 0.47, 0.17);
+    let mut light = if index == 22 {
+        Light::new_spot(color, 8.0, 8.5, 0.48, 1.0)
+    } else {
+        Light::new_point(color, 1.0, if index < 20 { 1.65 } else { 3.1 })
+    };
+    if let Some(shadow) = light.shadow.as_mut() {
+        shadow.map_size = if mobile { 512 } else { 1024 };
+        shadow.normal_bias = 0.006;
+        shadow.max_shadow_distance = 12.0;
+    }
+    Some(light)
+}
+
 impl CourtRig {
     pub fn new(
         scene: &mut Scene,
@@ -104,18 +126,10 @@ impl CourtRig {
         let lights = selected
             .into_iter()
             .map(|index| {
-                let color = Vec3::new(1.0, 0.47, 0.17);
-                let mut light = if index == 22 {
-                    Light::new_spot(color, 8.0, 8.5, 0.48, 1.0)
-                } else {
-                    Light::new_point(color, 1.0, if index < 20 { 1.65 } else { 3.1 })
-                };
-                if let Some(shadow) = light.shadow.as_mut() {
-                    shadow.map_size = if mobile { 512 } else { 1024 };
-                    shadow.normal_bias = 0.006;
-                    shadow.max_shadow_distance = 12.0;
-                }
-                (index, scene.add_light(light))
+                (
+                    index,
+                    scene.add_light(fixture_light(index, mobile).expect("fixture index in range")),
+                )
             })
             .collect();
         let mut sun_light = Light::new_directional(Vec3::ONE, 1.0);

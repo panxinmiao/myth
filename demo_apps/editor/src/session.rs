@@ -329,6 +329,11 @@ impl EditorSession {
         let mut redo = self.redo.clone();
         if self.asset_base != asset_base {
             for entry in undo.iter_mut().chain(redo.iter_mut()) {
+                crate::content_library::rebase_sources(
+                    &mut entry.snapshot.document,
+                    &self.asset_base,
+                    &asset_base,
+                )?;
                 entry
                     .snapshot
                     .document

@@ -360,6 +360,11 @@ pub fn list(project_root: &Path) -> Result<Vec<RecoverySnapshot>> {
 pub async fn restore(snapshot: &RecoverySnapshot) -> Result<(EditorSession, LoadedScene)> {
     // Re-read disk instead of trusting potentially stale UI list metadata.
     let (snapshot, mut document) = read_snapshot(&snapshot.directory, None)?;
+    crate::content_library::rebase_sources(
+        &mut document,
+        &snapshot.directory,
+        &snapshot.manifest.original_asset_base,
+    )?;
     document.rebase_assets(&snapshot.directory, &snapshot.manifest.original_asset_base)?;
     let loaded =
         workflow::instantiate_document(&document, &snapshot.manifest.original_asset_base).await?;

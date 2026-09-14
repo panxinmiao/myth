@@ -71,7 +71,7 @@ pub struct UiState {
     pub mode: TransformMode,
     pub space: TransformSpace,
     hierarchy_search: String,
-    asset_search: String,
+    pub content: crate::content_library::BrowserState,
     pub dock: DockTab,
     pub inspector: InspectorTab,
     pub selected_asset: Option<String>,
@@ -95,7 +95,7 @@ pub struct UiState {
     pub project: ProjectUiState,
     pub runtime: crate::project_runtime::RuntimeUiState,
     pub behavior_code: crate::behavior_code_editor::BehaviorCodeUiState,
-    asset_list: bool,
+    gpu_lights: crate::gpu_lights::GpuLightsUiState,
     animation: AnimationUiState,
     material: MaterialUiState,
     logic: LogicUiState,
@@ -109,11 +109,16 @@ impl UiState {
         self.logic.set_catalog(catalog)
     }
     pub fn reset_behavior_catalog(&mut self) { self.logic.reset_catalog(); }
+    pub fn inspect_behavior(&mut self, id: &str) {
+        self.logic.select_behavior(id);
+        self.inspector = InspectorTab::Logic;
+    }
     #[must_use]
     pub fn behavior_catalog(&self) -> &myth_scene_io::BehaviorCatalog { self.logic.catalog() }
     #[must_use]
     pub fn pending_panels(&self) -> Vec<&'static str> {
         let mut panels = Vec::new();
+        if self.gpu_lights.has_pending_changes() { panels.push("GPU lights"); }
         if self.material.has_pending_changes() {
             panels.push("Material / Texture");
         }
@@ -154,6 +159,7 @@ impl UiState {
         self.animation.reconcile(document);
         self.logic.reconcile(document);
         self.keyframes.reconcile(document);
+        self.gpu_lights.reconcile(document);
         if self
             .selected_asset
             .as_ref()
@@ -182,6 +188,12 @@ pub struct UiInput<'a> {
 
 #[derive(Debug)]
 pub enum UiAction {
+    Content(crate::content_library::Command),
+    ImportGaussian(crate::gaussian_import::GaussianImportFormat),
+    AddOrbit(String),
+    InspectBehavior(String),
+    AddGpuField(crate::gpu_lights::FieldKind),
+    AddShowcaseComponents(crate::showcase_authoring::ComponentKind),
     BehaviorCode(crate::behavior_code_editor::BehaviorCodeCommand),
     Runtime(crate::project_runtime::RuntimeCommand),
     NewShowcase(crate::showcase_scenes::ShowcasePreset),
@@ -191,6 +203,7 @@ pub enum UiAction {
     EditPose { node: String, transform: myth_scene_io::TransformDocument },
     Project(ProjectCommand),
     New,
+    NewEmpty,
     Open,
     Save,
     SaveAs,
@@ -280,6 +293,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             state.logic.clone(),
             state.keyframes.clone(),
             state.workbench.clone(),
+            state.gpu_lights.clone(),
         )
     });
 
@@ -398,6 +412,15 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                                         inspector(ui, &input, &mut actions);
                                     }
                                 });
+                                if state.pose.is_none() && (state.gpu_lights.has_pending_changes()
+                                    || input.selection.is_some_and(|id| crate::gpu_lights::field_for_node(input.document, id).is_some())) {
+                                    for command in crate::gpu_lights::draw(ui, &mut state.gpu_lights, input.document, input.selection, editable) {
+                                        actions.push(match command {
+                                            crate::gpu_lights::Command::ReplaceDocument { label, document } => UiAction::ApplyDocument { label, document },
+                                            crate::gpu_lights::Command::SelectNode(id) => UiAction::Select(Some(id)),
+                                        });
+                                    }
+                                }
                             },
                             InspectorTab::Material => {
                                 if let Some((id, asset)) = state.selected_asset.as_ref().and_then(|id| input.document.assets.get(id).map(|asset| (id, asset)))
@@ -497,7 +520,8 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                         );
                     });
                 }
-                DockTab::Assets => assets_panel(ui, state, input.document),
+                DockTab::Assets => actions.extend(crate::content_library::draw(ui, &mut state.content,
+                    input.document, &state.project, editable).into_iter().map(UiAction::Content)),
                 DockTab::Animation => {
                     ui.horizontal(|ui| {
                         if ui.add_enabled_ui(!input.playing, |ui| ui.selectable_label(state.animation_authoring && !input.playing, "Authoring")).inner.clicked() {
@@ -660,7 +684,8 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 rect.left_bottom() + egui::vec2(15.0, -12.0),
                 egui::Align2::LEFT_BOTTOM,
                 if state.material_preview.is_some() { "Material preview · Apply material changes to refresh" }
-                else if state.camera_view != CameraView::Editor { state.camera_status.as_deref().unwrap_or("Scene camera · Switch to Editor view to navigate") }
+                else if input.playing && state.camera_view != CameraView::Editor { "Orbit controller: left-drag rotate / right-drag pan / scroll zoom" }
+                else if state.camera_view != CameraView::Editor { state.camera_status.as_deref().unwrap_or("Scene camera · Add Orbit controller for navigation during Play") }
                 else { "Alt + left-drag: orbit  |  Middle / right-drag: pan  |  Scroll: zoom  |  F: frame" },
                 egui::FontId::proportional(11.0),
                 Color32::from_gray(178),
@@ -675,12 +700,13 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         .into_iter().map(UiAction::BehaviorCode));
     let (response, overlay_blocked) = central.inner;
     let viewport_blocked = popup_was_open || overlay_blocked;
-    if let Some((animation, material, logic, keyframes, workbench)) = pending_panels {
+    if let Some((animation, material, logic, keyframes, workbench, gpu_lights)) = pending_panels {
         state.animation = animation;
         state.material = material;
         state.logic = logic;
         state.keyframes = keyframes;
         state.workbench = workbench;
+        state.gpu_lights = gpu_lights;
     }
     // Scene lighting must be previewed in the scene, not the independent
     // material studio. A user tab switch closes only that temporary preview.
@@ -762,6 +788,7 @@ fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut
                 });
                 ui.separator();
                 menu_item(ui, "New scene", "Ctrl+N", UiAction::New, actions);
+                menu_item(ui, "New empty scene", "", UiAction::NewEmpty, actions);
                 ui.menu_button("New showcase scene", |ui| {
                     for template in crate::showcase_scenes::ShowcaseProject::ALL {
                         ui.menu_button(template.label(), |ui| {
@@ -798,6 +825,8 @@ fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut
                     UiAction::ImportGltf,
                     actions,
                 );
+                menu_item(ui, "Import 3D Gaussian...", "", UiAction::ImportGaussian(crate::gaussian_import::GaussianImportFormat::Auto), actions);
+                menu_item(ui, "Import Memory Grove surfels...", "", UiAction::ImportGaussian(crate::gaussian_import::GaussianImportFormat::MemoryGroveSurfels), actions);
                 menu_item(
                     ui,
                     "Import texture...",
@@ -867,6 +896,16 @@ fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut
 }
 
 fn add_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
+    ui.menu_button("Showcase components for selection", |ui| {
+        for kind in [crate::showcase_authoring::ComponentKind::PrismOptics, crate::showcase_authoring::ComponentKind::LanternLighting] {
+            menu_item(ui, kind.label(), "", UiAction::AddShowcaseComponents(kind), actions);
+        }
+    });
+    ui.menu_button("GPU lights", |ui| {
+        for kind in [crate::gpu_lights::FieldKind::Grid, crate::gpu_lights::FieldKind::Volume, crate::gpu_lights::FieldKind::LumenTides] {
+            menu_item(ui, kind.label(), "", UiAction::AddGpuField(kind), actions);
+        }
+    });
     for (label, kind) in [
         ("Empty node", AddKind::Empty),
         ("Box", AddKind::Box),
@@ -1209,10 +1248,19 @@ fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                         near_min..=near_max,
                     );
                     if camera.projection == ProjectionDocument::Perspective {
-                        ui.weak("Infinite far clipping");
-                        if let Some(far) = camera.far {
-                            ui.weak(format!("Stored far: {far}. This value is preserved; the current perspective projection does not use it."));
+                        let mut finite = camera.far.is_some();
+                        if ui.checkbox(&mut finite, "Finite lighting depth range")
+                            .on_hover_text("Sets clustered-light depth and limits directional shadow reach. Perspective geometry, including Gaussian splats, keeps infinite far clipping. Uncheck for automatic lighting depth.")
+                            .changed() {
+                            camera.far = finite.then(|| 1000.0_f32.max(camera.near.next_up()));
+                            changed = true;
                         }
+                        if let Some(far) = &mut camera.far {
+                            let far_min = camera.near.next_up();
+                            changed |= number_editor(ui, "Lighting far", far, 1.0,
+                                far_min..=1.0e9_f32.max(far_min));
+                        }
+                        ui.weak("Geometry keeps infinite far clipping.");
                     } else if let Some(far) = &mut camera.far {
                         let far_min = camera.near.next_up();
                         changed |= number_editor(ui, "Far", far, 1.0,
@@ -1227,6 +1275,14 @@ fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                     ui.separator();
                     ui.strong("Anti-aliasing");
                     changed |= crate::render_settings::draw_camera_aa(ui, camera);
+                    ui.separator();
+                    if let Some(behavior) = input.document.behaviors.iter().find(|behavior|
+                        behavior.type_id == myth_scene_io::ORBIT_CAMERA_TYPE
+                        && matches!(&behavior.owner, myth_scene_io::BehaviorOwner::Node(id) if id == &node.id)) {
+                        if ui.button("Edit Orbit controller").clicked() { actions.push(UiAction::InspectBehavior(behavior.id.clone())); }
+                    } else if ui.button("Add Orbit controller").on_hover_text("Control this camera during Play. Edit target, pan, zoom, damping and limits in SceneLogic.").clicked() {
+                        actions.push(UiAction::AddOrbit(node.id.clone()));
+                    }
                 });
         }
         if let Some(light) = &mut node.light {
@@ -1280,6 +1336,14 @@ fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
             }
         }
         if let Some(gaussian) = &mut node.gaussian {
+            if let Some(source) = crate::gaussian_import::source_info(input.document, &gaussian.asset) {
+                ui.add(egui::Label::new(format!("Imported from: {}", display_name::short_name(&source.name))).truncate())
+                    .on_hover_text(source.original_source.display().to_string());
+            }
+            if let Some(asset) = input.document.assets.get(&gaussian.asset) {
+                let (_, source) = asset_description(asset);
+                ui.add(egui::Label::new(format!("Current asset: {}", display_name::compact_name(&source, 42))).truncate()).on_hover_text(source);
+            }
             let managed = crate::gaussian_editor::behavior_controls_component(input.document, &node.id);
             changed |= crate::gaussian_editor::draw(ui, gaussian, managed);
         }
@@ -1471,187 +1535,6 @@ fn color4_editor(ui: &mut Ui, label: &str, color: &mut [f32; 4]) -> bool {
         changed
     })
     .inner
-}
-
-fn assets_panel(ui: &mut Ui, state: &mut UiState, document: &SceneDocument) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("SCENE ASSETS")
-                .size(11.0)
-                .strong()
-                .color(MUTED),
-        );
-        ui.separator();
-        ui.add(
-            egui::TextEdit::singleline(&mut state.asset_search)
-                .hint_text("Filter assets...")
-                .desired_width(230.0),
-        );
-        ui.weak(format!("{} resources", document.assets.len()));
-        ui.selectable_value(&mut state.asset_list, false, "Tiles");
-        ui.selectable_value(&mut state.asset_list, true, "List");
-    });
-    ui.separator();
-    let query = state.asset_search.trim().to_lowercase();
-    if !state.asset_list {
-        egui::ScrollArea::vertical()
-            .id_salt("asset_tiles")
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (id, asset) in &document.assets {
-                        let (kind, source) = asset_description(asset);
-                        if !query.is_empty()
-                            && !id.to_lowercase().contains(&query)
-                            && !source.to_lowercase().contains(&query)
-                            && !kind.to_lowercase().contains(&query)
-                        {
-                            continue;
-                        }
-                        let selected = state.selected_asset.as_ref() == Some(id);
-                        let (rect, response) =
-                            ui.allocate_exact_size(egui::vec2(136.0, 110.0), egui::Sense::click());
-                        let painter = ui.painter_at(rect);
-                        painter.rect_filled(
-                            rect,
-                            4.0,
-                            if selected {
-                                Color32::from_rgb(40, 77, 73)
-                            } else if response.hovered() {
-                                Color32::from_rgb(47, 55, 61)
-                            } else {
-                                Color32::from_rgb(35, 39, 44)
-                            },
-                        );
-                        let icon = rect.center_top() + egui::vec2(0.0, 30.0);
-                        if let Some(color) = material_swatch(asset) {
-                            painter.circle_filled(icon, 18.0, color);
-                            painter.circle_stroke(icon, 18.0, egui::Stroke::new(1.0_f32, ACCENT));
-                        } else {
-                            painter.text(
-                                icon,
-                                egui::Align2::CENTER_CENTER,
-                                kind,
-                                egui::FontId::proportional(13.0),
-                                ACCENT,
-                            );
-                        }
-                        let galley = egui::WidgetText::from(display_name::short_name(id))
-                            .into_galley(
-                                ui,
-                                Some(egui::TextWrapMode::Truncate),
-                                120.0,
-                                egui::TextStyle::Body,
-                            );
-                        painter.galley(
-                            rect.min + egui::vec2(8.0, 62.0),
-                            galley,
-                            ui.visuals().text_color(),
-                        );
-                        painter.text(
-                            rect.min + egui::vec2(8.0, 84.0),
-                            egui::Align2::LEFT_TOP,
-                            kind,
-                            egui::FontId::proportional(11.0),
-                            MUTED,
-                        );
-                        if response.clicked() {
-                            state.selected_asset = Some(id.clone());
-                            state.inspector = InspectorTab::Material;
-                        }
-                        response.on_hover_text(format!("{id}\n{source}"));
-                    }
-                });
-            });
-        return;
-    }
-    let content_width = ui.available_width();
-    let asset_width = (content_width * 0.3).max(180.0);
-    let type_width = 100.0;
-    let source_width = (content_width - asset_width - type_width - 48.0).max(100.0);
-    egui::ScrollArea::both()
-        .id_salt("asset_scroll")
-        .show(ui, |ui| {
-            egui::Grid::new("asset_rows")
-                .num_columns(3)
-                .striped(true)
-                .spacing([24.0, 6.0])
-                .show(ui, |ui| {
-                    ui.add_sized(
-                        [asset_width, 20.0],
-                        egui::Label::new(RichText::new("ASSET").color(MUTED)).truncate(),
-                    );
-                    ui.add_sized(
-                        [type_width, 20.0],
-                        egui::Label::new(RichText::new("TYPE").color(MUTED)).truncate(),
-                    );
-                    ui.add_sized(
-                        [source_width, 20.0],
-                        egui::Label::new(RichText::new("SOURCE").color(MUTED)).truncate(),
-                    );
-                    ui.end_row();
-                    for (id, asset) in &document.assets {
-                        let (kind, source) = asset_description(asset);
-                        if !query.is_empty()
-                            && !id.to_lowercase().contains(&query)
-                            && !source.to_lowercase().contains(&query)
-                            && !kind.to_lowercase().contains(&query)
-                        {
-                            continue;
-                        }
-                        if ui
-                            .add_sized(
-                                [asset_width, 20.0],
-                                egui::Button::selectable(
-                                    state.selected_asset.as_ref() == Some(id),
-                                    display_name::short_name(id),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(id)
-                            .clicked()
-                        {
-                            state.selected_asset = Some(id.clone());
-                            state.inspector = InspectorTab::Material;
-                        }
-                        ui.add_sized(
-                            [type_width, 20.0],
-                            egui::Label::new(RichText::new(kind).color(ACCENT)).truncate(),
-                        );
-                        ui.add_sized(
-                            [source_width, 20.0],
-                            egui::Label::new(
-                                RichText::new(display_name::compact_name(&source, 48)).color(MUTED),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&source);
-                        ui.end_row();
-                    }
-                });
-            if document.assets.is_empty() {
-                ui.weak("No assets in this scene yet.");
-            }
-        });
-}
-
-fn material_swatch(asset: &AssetDocument) -> Option<Color32> {
-    let AssetDocument::Material(material) = asset else {
-        return None;
-    };
-    let material = match material {
-        MaterialDocument::Gltf {
-            overrides: Some(material),
-            ..
-        } => material,
-        material => material,
-    };
-    let color = match material {
-        MaterialDocument::Physical(material) => material.data.parameters.color,
-        MaterialDocument::Phong(material) => material.parameters.color,
-        MaterialDocument::Unlit(material) => material.parameters.color,
-        _ => return None,
-    };
-    Some(egui::Rgba::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]).into())
 }
 
 fn asset_description(asset: &AssetDocument) -> (&'static str, String) {
