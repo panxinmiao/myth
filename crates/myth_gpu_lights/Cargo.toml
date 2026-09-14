@@ -1,0 +1,21 @@
+[package]
+name = "myth_gpu_lights"
+description = "Reusable authored GPU light fields for Myth scenes."
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+myth = { workspace = true, features = ["scene-io"] }
+myth_resources.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+parking_lot.workspace = true
+
+[lints]
+workspace = true

@@ -2222,6 +2222,7 @@ dependencies = [
  "log",
  "myth-engine",
  "myth_egui",
+ "myth_gpu_lights",
  "myth_preview",
  "myth_project",
  "myth_scene_io",
@@ -2281,6 +2282,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "myth_gpu_lights"
+version = "0.3.0"
+dependencies = [
+ "bytemuck",
+ "myth-engine",
+ "myth_resources",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "myth_macros"
 version = "0.3.0"
 dependencies = [
@@ -2295,6 +2309,7 @@ version = "0.3.0"
 dependencies = [
  "log",
  "myth-engine",
+ "myth_gpu_lights",
  "myth_project",
  "pollster",
  "serde",

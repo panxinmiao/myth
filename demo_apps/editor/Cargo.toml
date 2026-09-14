@@ -13,6 +13,7 @@ myth = { workspace = true, features = ["scene-io", "gltf-meshopt", "3dgs"] }
 myth_scene_io = { workspace = true }
 myth_project = { workspace = true }
 myth_preview = { workspace = true }
+myth_gpu_lights = { workspace = true }
 showcase = { path = "../showcase", features = ["editor-support"] }
 myth_egui = { workspace = true }
 egui = { workspace = true }

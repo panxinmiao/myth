@@ -16,6 +16,7 @@ members = [
     "crates/myth_scene_io",
     "crates/myth_project",
     "crates/myth_preview",
+    "crates/myth_gpu_lights",
     "crates/myth_assets",
     "crates/myth_gaussian",
     "crates/myth_render",
@@ -60,6 +61,7 @@ myth_scene     = { path = "crates/myth_scene", version = "0.3.0" }
 myth_scene_io  = { path = "crates/myth_scene_io", version = "0.3.0" }
 myth_project   = { path = "crates/myth_project", version = "0.3.0" }
 myth_preview   = { path = "crates/myth_preview", version = "0.3.0" }
+myth_gpu_lights = { path = "crates/myth_gpu_lights", version = "0.3.0" }
 myth_assets    = { path = "crates/myth_assets", version = "0.3.0" }
 myth_gaussian = { path = "crates/myth_gaussian", version = "0.3.0" }
 myth_render    = { path = "crates/myth_render", version = "0.3.0", default-features = false }

@@ -71,10 +71,16 @@ pub fn run_with_args(
 
 #[allow(clippy::needless_pass_by_value)]
 pub fn run_with_args_and_extension(
-    registries: SceneRegistries,
+    mut registries: SceneRegistries,
     args: impl IntoIterator<Item = OsString>,
     render_extension: impl crate::PreviewRenderExtension + 'static,
 ) -> Result<()> {
+    if !registries
+        .behaviors
+        .is_registered(myth_gpu_lights::TYPE_ID, 1)
+    {
+        myth_gpu_lights::register(&mut registries)?;
+    }
     let mut args = args.into_iter();
     let mut request_path = None;
     let mut controlled = false;
@@ -191,6 +197,7 @@ fn simulate(scene: &mut Scene, bindings: &SceneBindings, frames: u32) -> Result<
 }
 
 struct HostApp {
+    gpu_lights: myth_gpu_lights::GpuLightRenderer,
     loaded: LoadedScene,
     controls: Option<Receiver<HostCommand>>,
     paused: bool,
@@ -210,9 +217,27 @@ impl HostApp {
 
     fn prepare_render_extension(&mut self, renderer: &mut myth::Renderer) -> bool {
         self.loaded.scene.prepare_render();
+        // A leaving extension restores its renderer settings before the next
+        // producer activates its own. This matters when switching Lumen/Grid.
+        if myth_gpu_lights::field_count(&self.loaded.scene) > 0
+            && let Err(error) =
+                self.render_extension
+                    .prepare(renderer, &self.loaded.scene, &self.loaded.assets)
+        {
+            self.fail(format!("Project render extension failed: {error}"));
+            return false;
+        }
         if let Err(error) =
-            self.render_extension
+            self.gpu_lights
                 .prepare(renderer, &self.loaded.scene, &self.loaded.assets)
+        {
+            self.fail(format!("GPU light field failed: {error}"));
+            return false;
+        }
+        if myth_gpu_lights::field_count(&self.loaded.scene) == 0
+            && let Err(error) =
+                self.render_extension
+                    .prepare(renderer, &self.loaded.scene, &self.loaded.assets)
         {
             self.fail(format!("Project render extension failed: {error}"));
             false
@@ -254,6 +279,7 @@ impl AppHandler for HostApp {
         });
         Self {
             loaded: prepared.loaded,
+            gpu_lights: myth_gpu_lights::GpuLightRenderer::default(),
             controls,
             paused: false,
             exit: false,
@@ -336,7 +362,7 @@ impl AppHandler for HostApp {
                 .renderer
                 .begin_frame(scene, camera.camera, &self.loaded.assets, time)
         {
-            let frame = self.render_extension.inject(frame);
+            let frame = self.render_extension.inject(self.gpu_lights.inject(frame));
             if let Some(pipeline) = pipeline {
                 frame
                     .add_custom_pass(HookStage::AfterPostProcess, move |graph, blackboard| {
@@ -466,6 +492,7 @@ mod tests {
         let outcome = HostOutcome::default();
         let preparations = Arc::new(AtomicUsize::new(0));
         let mut host = HostApp {
+            gpu_lights: myth_gpu_lights::GpuLightRenderer::default(),
             loaded,
             controls: None,
             paused: false,
