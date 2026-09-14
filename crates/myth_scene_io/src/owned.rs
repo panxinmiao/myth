@@ -8,6 +8,32 @@ use myth_resources::{GeometryHandle, MaterialHandle, TextureHandle};
 use crate::{AssetDocument, AssetId, LoadedScene, Result, SceneBindings, SceneIoError};
 
 impl SceneBindings {
+    /// Register resident packed Gaussian data for native persistence on save.
+    #[cfg(feature = "3dgs")]
+    pub fn register_gaussian(
+        &mut self,
+        id: impl Into<AssetId>,
+        handle: myth_resources::GaussianAssetHandle,
+        server: &AssetServer,
+    ) -> Result<()> {
+        let id = id.into();
+        self.check_new_asset_id(&id)?;
+        if self.assets.gaussian_id(handle).is_some() {
+            return Err(SceneIoError::Invalid(
+                "Gaussian handle is already registered; reuse its asset ID".into(),
+            ));
+        }
+        let asset = server
+            .gaussian_assets
+            .get(handle)
+            .ok_or_else(|| SceneIoError::Asset("Gaussian asset is unavailable".into()))?;
+        myth_assets::native_gaussian::encode_gaussian(&asset)
+            .map_err(|error| SceneIoError::Unsupported(error.to_string()))?;
+        self.assets.pending_gaussians.insert(id.clone());
+        self.assets.gaussians.insert(id, handle);
+        Ok(())
+    }
+
     fn check_new_asset_id(&self, id: &str) -> Result<()> {
         crate::document::validate_id(id)?;
         if self.asset_documents.contains_key(id)
@@ -105,6 +131,7 @@ impl SceneBindings {
             if generated_id == &id
                 || self.assets.pending_geometries.contains(generated_id)
                 || self.assets.pending_textures.contains(generated_id)
+                || self.assets.gaussians.contains_key(generated_id)
                 || (!registered_profile_update
                     && self
                         .asset_documents
@@ -125,6 +152,15 @@ impl SceneBindings {
 }
 
 impl LoadedScene {
+    #[cfg(feature = "3dgs")]
+    pub fn register_gaussian(
+        &mut self,
+        id: impl Into<AssetId>,
+        handle: myth_resources::GaussianAssetHandle,
+    ) -> Result<()> {
+        self.bindings.register_gaussian(id, handle, &self.assets)
+    }
+
     pub fn register_geometry(
         &mut self,
         id: impl Into<AssetId>,
@@ -208,6 +244,11 @@ mod native {
         let mut files = BTreeMap::new();
         stage_geometry(server, &mut staged, &directory, &mut files)?;
         stage_textures(server, &mut staged, &directory, &mut files)?;
+        #[cfg(feature = "3dgs")]
+        {
+            stage_gaussians(server, &mut staged, &directory, &mut files)?;
+            staged.assets.pending_gaussians.clear();
+        }
         staged.assets.pending_geometries.clear();
         staged.assets.pending_textures.clear();
         let mut document = capture_scene(scene, server, &mut staged)?;
@@ -305,6 +346,43 @@ mod native {
                     AssetDocument::Geometry(GeometryDocument::Native { uri, geometry_id }),
                 );
                 bindings.assets.geometry_stamps.insert(id.clone(), stamp);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "3dgs")]
+    fn stage_gaussians(
+        server: &AssetServer,
+        bindings: &mut SceneBindings,
+        directory: &Path,
+        files: &mut BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<()> {
+        for (id, handle) in &bindings.assets.gaussians {
+            let stamp = server
+                .gaussian_assets
+                .get_version_and_identity(*handle)
+                .ok_or_else(|| SceneIoError::Asset(format!("Gaussian '{id}' is unavailable")))?;
+            let native = matches!(
+                bindings.asset_documents.get(id),
+                Some(AssetDocument::Gaussian(
+                    crate::GaussianSourceDocument::Native { .. }
+                ))
+            );
+            if native || bindings.assets.pending_gaussians.contains(id) {
+                let asset = server.gaussian_assets.get(*handle).ok_or_else(|| {
+                    SceneIoError::Asset(format!("Gaussian '{id}' is unavailable"))
+                })?;
+                let bytes =
+                    myth_assets::native_gaussian::encode_gaussian(&asset).map_err(|error| {
+                        SceneIoError::Unsupported(format!("Gaussian '{id}': {error}"))
+                    })?;
+                let uri = content_file(directory, "myth-gaussian", bytes, files);
+                bindings.asset_documents.insert(
+                    id.clone(),
+                    AssetDocument::Gaussian(crate::GaussianSourceDocument::Native { uri }),
+                );
+                bindings.assets.gaussian_stamps.insert(id.clone(), stamp);
             }
         }
         Ok(())

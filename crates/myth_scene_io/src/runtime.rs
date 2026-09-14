@@ -218,6 +218,12 @@ pub fn capture_scene(
     assets: &AssetServer,
     bindings: &mut SceneBindings,
 ) -> Result<SceneDocument> {
+    #[cfg(feature = "3dgs")]
+    if !bindings.assets.pending_gaussians.is_empty() {
+        return Err(SceneIoError::Unsupported(
+            "new Gaussian resources must be written with save_to_file before a JSON-only snapshot".into(),
+        ));
+    }
     if !bindings.assets.pending_geometries.is_empty()
         || !bindings.assets.pending_textures.is_empty()
     {

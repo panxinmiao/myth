@@ -132,6 +132,10 @@ pub enum GeometryDocument {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GaussianSourceDocument {
+    /// Lossless resident packed pages, shared SH, basis and appearance settings.
+    Native {
+        uri: String,
+    },
     Ply {
         uri: String,
     },
@@ -407,11 +411,13 @@ pub struct ResolvedAssets {
     pub(crate) texture_stamps: HashMap<TextureHandle, TextureStamp>,
     pub(crate) pending_geometries: std::collections::BTreeSet<AssetId>,
     pub(crate) pending_textures: std::collections::BTreeSet<AssetId>,
+    #[cfg(feature = "3dgs")]
+    pub(crate) pending_gaussians: std::collections::BTreeSet<AssetId>,
     pub(crate) image_ids: HashMap<myth_resources::ImageHandle, String>,
     pub(crate) native_geometry_ids: HashMap<GeometryHandle, String>,
     pub(crate) native_texture_ids: HashMap<TextureHandle, String>,
     #[cfg(feature = "3dgs")]
-    gaussian_stamps: BTreeMap<AssetId, (u32, u64)>,
+    pub(crate) gaussian_stamps: BTreeMap<AssetId, (u32, u64)>,
 }
 
 macro_rules! reverse_id {
@@ -679,7 +685,9 @@ pub fn validate_assets(assets: &BTreeMap<AssetId, AssetDocument>) -> Result<()> 
             )
             | AssetDocument::Geometry(GeometryDocument::GltfPrimitive { uri, .. })
             | AssetDocument::Gaussian(
-                GaussianSourceDocument::Ply { uri } | GaussianSourceDocument::Mgs { uri },
+                GaussianSourceDocument::Ply { uri }
+                | GaussianSourceDocument::Mgs { uri }
+                | GaussianSourceDocument::Native { uri },
             ) => validate_uri(uri)?,
             AssetDocument::Texture(TextureDocument::Checkerboard { size, squares }) => {
                 if *size == 0 || *size > 8192 || *squares == 0 || *squares > *size {
@@ -1300,6 +1308,18 @@ pub async fn resolve_assets_with_codecs(
                 #[cfg(feature = "3dgs")]
                 {
                     let handle = match gaussian {
+                        GaussianSourceDocument::Native { uri } => {
+                            let bytes = read_native_source(
+                                &resolve_asset_uri(base, uri)?,
+                                myth_assets::native_gaussian::MAX_NATIVE_GAUSSIAN_BYTES,
+                            )
+                            .await?;
+                            let asset = myth_assets::native_gaussian::decode_gaussian(&bytes)
+                                .map_err(|error| {
+                                    SceneIoError::Asset(format!("Gaussian '{id}': {error}"))
+                                })?;
+                            Ok(server.gaussian_assets.add(asset))
+                        }
                         GaussianSourceDocument::Ply { uri } => {
                             server
                                 .load_gaussian_ply_async(resolve_asset_uri(base, uri)?)
@@ -1555,7 +1575,7 @@ pub fn snapshot_assets_with_codecs(
             != resolved.gaussian_stamps.get(id).copied()
         {
             return Err(SceneIoError::Unsupported(format!(
-                "Gaussian '{id}' changed; register a new portable Gaussian source before saving"
+                "Gaussian '{id}' changed; save native packed data with save_to_file or register a new portable external source before a JSON-only snapshot"
             )));
         }
     }
@@ -1644,7 +1664,9 @@ impl AssetDocument {
                 GeometryDocument::GltfPrimitive { uri, .. } | GeometryDocument::Native { uri, .. },
             )
             | Self::Gaussian(
-                GaussianSourceDocument::Ply { uri } | GaussianSourceDocument::Mgs { uri },
+                GaussianSourceDocument::Ply { uri }
+                | GaussianSourceDocument::Mgs { uri }
+                | GaussianSourceDocument::Native { uri },
             )
             | Self::Material(MaterialDocument::Gltf { uri, .. }) => visitor(uri),
             _ => {}
