@@ -270,7 +270,10 @@ impl SceneLogic for OrbitCamera {
             .x
             .max(self.params.min_distance);
         let pan_fov = ortho_size.map_or(fov, |half_height| 2.0 * (half_height / old_radius).atan());
-        controls.update(&mut pose, context.input(), pan_fov, dt);
+        // Pointer deltas describe one observed gesture, not all the time a
+        // suspended host missed. Bound its integration so dt * 60 and pending
+        // damping cannot overflow after a long frame; scene clocks keep dt.
+        controls.update(&mut pose, context.input(), pan_fov, dt.min(1.0));
         let new_ortho_size =
             ortho_size.map(|size| size * controls.snapshot().spherical.x / old_radius);
         let local_position = inverse.transform_point3(pose.position);

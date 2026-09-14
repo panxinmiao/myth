@@ -105,6 +105,43 @@ async fn damping_snapshot_continues_without_a_jump_and_inactive_cameras_are_iner
 }
 
 #[tokio::test]
+async fn suspended_frame_keeps_idle_and_moving_controllers_finite_and_interactive() {
+    let mut doc = camera_document();
+    doc.behaviors[0].params["enable_damping"] = serde_json::json!(true);
+    let mut loaded = doc
+        .instantiate_with_registries(".", &registries())
+        .await
+        .unwrap();
+    for moving in [false, true] {
+        if moving {
+            loaded
+                .scene
+                .update(&pointer(MouseButton::Left, Vec2::new(30.0, -10.0)), DT);
+        }
+        loaded.scene.update(&Input::default(), f32::MAX);
+        let snapshot = loaded.snapshot().unwrap();
+        let state: OrbitCameraState =
+            serde_json::from_value(snapshot.behaviors[0].state.clone().unwrap()).unwrap();
+        state.validate().unwrap();
+        let before = world(&mut loaded, "camera");
+        assert!(before.is_finite());
+        for dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            loaded.scene.update(&Input::default(), dt);
+            assert_eq!(loaded.snapshot().unwrap().behaviors, snapshot.behaviors);
+        }
+        loaded
+            .scene
+            .update(&pointer(MouseButton::Left, Vec2::new(30.0, 0.0)), DT);
+        assert!(!world(&mut loaded, "camera").abs_diff_eq(before, 1.0e-6));
+        assert!(
+            loaded.scene.behavior_diagnostics().is_empty(),
+            "{:?}",
+            loaded.scene.behavior_diagnostics()
+        );
+    }
+}
+
+#[tokio::test]
 async fn camera_parent_rotation_and_scale_preserve_world_orbit_and_local_scale() {
     let mut doc = camera_document();
     let mut parent = NodeDocument::new("parent");
@@ -137,8 +174,8 @@ async fn camera_parent_rotation_and_scale_preserve_world_orbit_and_local_scale()
             .find(|node| node.id == "camera")
             .unwrap()
             .transform
-            .scale,
-        [1.0; 3]
+            .scale.map(f32::to_bits),
+        [1.0_f32.to_bits(); 3]
     );
 }
 
