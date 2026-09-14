@@ -6,7 +6,7 @@ Start with [Saving scenes and managing resources](/guide/scene-io) for source re
 
 ## Authoring document and runtime
 
-`SceneDocument` stores `format: "myth-scene"`, `version: 4`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, component UUIDs and derived render data are rebuilt during loading. Supported readers upgrade version 1–3 documents while retaining authored values and IDs. Version 3 introduced native geometry/images; version 4 adds native animation samples.
+`SceneDocument` stores `format: "myth-scene"`, `version: 7`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, component UUIDs and derived render data are rebuilt during loading. Supported readers upgrade version 1–6 documents while retaining authored values and IDs. Version 3 introduced native geometry/images; version 4 added native animation samples, version 5 external LUT sources, version 6 explicit behavior identities and execution settings, and version 7 native resident Gaussian sources.
 
 ```text
 SceneDocument + external source assets
@@ -74,7 +74,7 @@ This compares authored state after rebuilding all runtime storage. It does not d
 | Environment and effects | IBL source/configuration, color/gradient/texture/procedural sky, tone mapping/LUT, bloom, SSAO, SSGI, SSR and SSSS switch |
 | Geometry and materials | Box/sphere/plane recipes, glTF primitive locators, native CPU geometry files; Unlit/Phong/Physical values, texture slots, UV transforms and imported material overrides |
 | Textures | Image/HDR sources, checkerboards and glTF subresources; native CPU images, shared image identities and independent complete texture settings |
-| Gaussian (`3dgs`) | PLY/MGS source, instance presentation/reveal, clipping, LOD constraints, native surface/material and shadow-casting state |
+| Gaussian (`3dgs`) | External PLY/MGS or native resident source, instance presentation/reveal, clipping, LOD constraints, native surface/material and shadow-casting state |
 | Animation and deformation | Native curves, stable target bindings, startup settings, rest poses, ordered bones, inverse bind matrices, skin binding modes and default morph weights |
 | Material extensions | Logical SSS profiles and material references, SSR flags; registered custom material versions, parameters and shader contracts |
 | SceneLogic | Registered behavior types/versions, parameters, optional state and logical node/asset references in execution order |
@@ -82,13 +82,15 @@ This compares authored state after rebuilding all runtime storage. It does not d
 
 Transforms use unit XYZW quaternions. Camera `far: null` represents an infinite perspective far plane. Floating-point authoring values must otherwise be finite. Logical asset references are type-checked before loading.
 
-Built-in material changes are captured, including explicit UV-matrix overrides in manual texture-sync mode. Register created resources with `LoadedScene::register_geometry`, `register_texture` and `register_material`; textures include their image dependency automatically. File saves convert edits to source-described geometry/images/textures into native copies without changing the original source. Unregistered handles, unsupported CPU layouts and GPU-only data remain errors.
+Built-in material changes are captured, including explicit UV-matrix overrides in manual texture-sync mode. Register created resources with `LoadedScene::register_geometry`, `register_texture`, `register_material` and, with `3dgs`, `register_gaussian`; textures include their image dependency automatically. File saves convert edits to source-described geometry/images/textures into native copies without changing the original source. Registered resident Gaussian data and changes to native Gaussian assets are saved as native copies; external PLY/MGS files retain their original references and are never rewritten. Unregistered handles, unsupported CPU layouts and GPU-only data remain errors.
 
 Use `resolve_assets` and retain its `ResolvedAssets` provenance when constructing custom `SceneBindings`. The corresponding `SceneBindings::register_*` methods additionally take `&AssetServer`. `capture_scene` remains a document-only operation; use `save_scene_to_file(scene, assets, bindings, asset_base, path)` to write native resources.
 
 ## Native resources and crate boundaries
 
 `myth_assets::native_geometry` and `myth_assets::native_image` provide CPU codecs independent of the scene format. `.myth-geometry` preserves attributes, buffer layouts and sharing, indices, instance attributes, topology, draw range, bounds and morph data. `.myth-image` preserves pixels, dimensions, format and dynamic mode. Each format has its own version and validation, with a 512 MiB per-file limit.
+
+With `3dgs`, `myth_assets::native_gaussian` provides the independent `.myth-gaussian` codec for fully resident `MythPackedV1` assets. It preserves raw packed words, shared SH tables and indices, bounds, LOD, source basis, color space and mip-splatting settings without quantization. The decoder validates lengths and counts before allocation, finite values, table indices and runtime constraints, with a 512 MiB per-file limit. Streaming metadata and other page encodings remain unsupported for native export. `GaussianSourceDocument::Native` requires scene version 7; its resource format version is independent.
 
 `myth_scene_io` owns logical asset IDs, URIs, scene references and file-save transactions. `GeometryDocument::Native` contains a geometry URI and `geometry_id`. `TextureDocument::Native` contains an image URI, `image_id`, `texture_id` and `NativeTextureSettings`. Image identity is independent of texture identity, allowing different color spaces, samplers and views to share an image. Independent images with identical content also remain independent after file deduplication. Buffer sharing is preserved within a geometry file; aliases across distinct geometry resources are not reconstructed globally.
 
@@ -136,7 +138,7 @@ Destination directories must exist; the adjacent resource directory is created a
 
 ## Boundaries and acceptance
 
-Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1–3 files can be upgraded to version 4; arbitrary future versions are not accepted. Older files retain their inline animation semantics; native sample references require version 4.
+Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1–6 files can be upgraded to version 7; arbitrary future versions are not accepted. Older files retain their inline animation semantics; native sample references require version 4, external LUT sources version 5, and native Gaussian sources version 7. Both inline and file-description readers check resource introduction versions before upgrading. Version 6 behavior IDs, ownership, enabled states and phases are preserved exactly; only version 2–5 behaviors receive deterministic legacy identities.
 
 Custom material and behavior implementations are provided by the application; scene files persist their data. Unregistered Rust material types, arbitrary closures and unknown codec versions fail explicitly. Renderer device configuration, GUI layout, selection and undo history are outside the format.
 
@@ -156,4 +158,4 @@ For the engine's built-in day/night logic, explicitly register `DayNightCycleCod
 
 `MaterialCodec::validate_parameters` is an optional application schema preflight hook (default: accept). Strict codecs should validate typed payloads with unknown-field rejection and use checked JSON conversion such as `behavior_json_value` for nonfinite floats. Generic codec/version/contract/reference checks always run. See the crate's `material_codecs` and `behavior_roundtrip` integration tests for complete codecs.
 
-The original implementation stages were static scene persistence (M1), dynamic glTF/native animation and deformation (M2), material/behavior registries plus world markers (M3), and native CPU geometry/image persistence with registration, edited-source copies, sharing and file deduplication (M4). Scene format version 4 extends that persistence boundary with lossless binary animation and a separate disk-description/hydration layer. Source reimport merging is an application/editor workflow; arbitrary raw Gaussian export, interchange export, project packaging, automatic GPU readback and exact runtime checkpoints remain separate work. Multiple animation players driving the same node property are rejected until explicit evaluation ordering is supported.
+The original implementation stages were static scene persistence (M1), dynamic glTF/native animation and deformation (M2), material/behavior registries plus world markers (M3), and native CPU geometry/image persistence with registration, edited-source copies, sharing and file deduplication (M4). Scene format version 4 added lossless binary animation and a separate disk-description/hydration layer; version 7 adds lossless resident Gaussian persistence. Source reimport merging is an application/editor workflow; streaming Gaussian export, interchange export, project packaging, automatic GPU readback and exact runtime checkpoints remain separate work. Multiple animation players driving the same node property are rejected until explicit evaluation ordering is supported.

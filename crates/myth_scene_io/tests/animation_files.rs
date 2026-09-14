@@ -96,6 +96,35 @@ fn version_five_native_scene_upgrades_behavior_identity_without_rewriting_sample
     assert_eq!(hydrated.behaviors[0].params, document.behaviors[0].params);
 }
 
+#[test]
+fn version_six_native_scene_preserves_samples_and_explicit_behavior_identity() {
+    let directory = Directory::new();
+    let path = directory.0.join("version-six.mythscene");
+    let mut document = scene();
+    let mut behavior =
+        BehaviorDocument::new("project.unavailable", 3, serde_json::json!({"keep": true}));
+    behavior.id = "authored/animation-controller".into();
+    behavior.owner = BehaviorOwner::Node("root".into());
+    behavior.enabled = false;
+    behavior.phase = BehaviorPhase::AfterAnimation;
+    behavior.state = Some(serde_json::json!({"elapsed": 0.25}));
+    behavior.node_refs.insert("target".into(), "root".into());
+    document.behaviors.push(behavior);
+    document.save_to_file(&path).unwrap();
+    let stored = SceneFileDocument::read_from_file(&path).unwrap();
+    let sources = stored.animation_sources();
+    assert_eq!(sources.len(), 1);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["version"] = 6.into();
+    let upgraded = SceneFileDocument::from_json(&value.to_string()).unwrap();
+    assert_eq!(upgraded.animation_sources(), sources);
+    let hydrated = upgraded.hydrate(&directory.0).unwrap();
+    assert_eq!(hydrated.version, SCENE_VERSION);
+    assert_eq!(hydrated.animation, document.animation);
+    assert_eq!(hydrated.behaviors, document.behaviors);
+}
+
 fn add_sample_variants(document: &mut SceneDocument) {
     let mut tracks = Vec::new();
     for interpolation in [

@@ -5,8 +5,9 @@
 //! server before returning it. Version 3 added native CPU geometry/image files;
 //! version 4 added lossless native animation samples, and version 5 adds external
 //! 3D LUT sources. Version 6 gives behaviors stable identities, node ownership,
-//! enable state and selectable execution phases. Versions 1 through 5 are upgraded while retaining their
-//! authored identities, values and animation sample references.
+//! enable state and selectable execution phases. Version 7 adds native resident
+//! Gaussian sources. Versions 1 through 6 are upgraded while retaining authored
+//! identities, values and animation sample references; v6 behavior IDs stay intact.
 
 pub mod animation;
 pub mod animation_storage;

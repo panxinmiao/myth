@@ -124,7 +124,7 @@ impl SceneFileDocument {
         }
         serde_json::from_str::<crate::document::UniqueObjectKeys>(json)?;
         let version = serde_json::from_str::<Version>(json)?.version;
-        let mut stored: Self = if matches!(version, 1..=3) {
+        let stored: Self = if matches!(version, 1..=3) {
             let document = SceneDocument::from_json(json)?;
             Self::with_clips(
                 &document,
@@ -135,29 +135,19 @@ impl SceneFileDocument {
                     .map(|(id, clip)| (id.clone(), StoredClip::Inline(clip.clone())))
                     .collect(),
             )
-        } else if matches!(version, 4 | 5) {
+        } else if matches!(version, 4..=6) {
             let mut value: serde_json::Value = serde_json::from_str(json)?;
-            crate::document::upgrade_legacy_behaviors(&mut value)?;
+            crate::document::validate_asset_source_versions(&value, u64::from(version))?;
+            if version <= 5 {
+                crate::document::upgrade_legacy_behaviors(&mut value)?;
+            }
+            // Preserve native animation URIs and v6's explicit behavior IDs,
+            // ownership and execution settings while upgrading the description.
+            value["version"] = serde_json::json!(SCENE_VERSION);
             serde_json::from_value(value)?
         } else {
             serde_json::from_str(json)?
         };
-        // Version 4 introduced native animation sidecars. Upgrade the description
-        // directly so those samples are still hydrated through their stored URI.
-        if version == 4 {
-            if stored.assets.values().any(|asset| {
-                matches!(
-                    asset,
-                    AssetDocument::Texture(crate::TextureDocument::Lut { .. })
-                )
-            }) {
-                return Err(invalid("external LUT textures require scene version 5"));
-            }
-            stored.version = SCENE_VERSION;
-        }
-        if version == 5 {
-            stored.version = SCENE_VERSION;
-        }
         stored.validate_description()?;
         Ok(stored)
     }

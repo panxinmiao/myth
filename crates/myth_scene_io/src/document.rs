@@ -11,7 +11,41 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 6;
+pub const SCENE_VERSION: u32 = 7;
+
+/// Check wire-format feature introductions before an old document's version is
+/// upgraded. Both inline and file-description readers use the same contract.
+pub(crate) fn validate_asset_source_versions(
+    value: &serde_json::Value,
+    original_version: u64,
+) -> Result<()> {
+    let Some(assets) = value.get("assets").and_then(serde_json::Value::as_object) else {
+        return Ok(());
+    };
+    for asset in assets.values() {
+        let kind = asset.get("kind").and_then(serde_json::Value::as_str);
+        let source = asset
+            .get("data")
+            .and_then(|data| data.get("type"))
+            .and_then(serde_json::Value::as_str);
+        let unsupported = match (kind, source) {
+            (Some("gaussian"), Some("native")) if matches!(original_version, 1..=6) => {
+                Some("native Gaussian resources require scene version 7")
+            }
+            (Some("texture"), Some("lut")) if matches!(original_version, 1..=4) => {
+                Some("external LUT textures require scene version 5")
+            }
+            (Some("geometry" | "texture"), Some("native")) if matches!(original_version, 1 | 2) => {
+                Some("native resource files require scene version 3")
+            }
+            _ => None,
+        };
+        if let Some(message) = unsupported {
+            return Err(SceneIoError::Invalid(message.into()));
+        }
+    }
+    Ok(())
+}
 
 /// Legacy entries have no instance identity. Their position is the only stable
 /// discriminator (identical type/config instances were legal). Upgrade once to
@@ -226,45 +260,8 @@ impl SceneDocument {
         serde_json::from_str::<UniqueObjectKeys>(json)?;
         let mut value: serde_json::Value = serde_json::from_str(json)?;
         let original_version = value.get("version").and_then(serde_json::Value::as_u64);
-        if matches!(original_version, Some(1..=4))
-            && value
-                .get("assets")
-                .and_then(serde_json::Value::as_object)
-                .is_some_and(|assets| {
-                    assets.values().any(|asset| {
-                        asset.get("kind").and_then(serde_json::Value::as_str) == Some("texture")
-                            && asset
-                                .get("data")
-                                .and_then(|data| data.get("type"))
-                                .and_then(serde_json::Value::as_str)
-                                == Some("lut")
-                    })
-                })
-        {
-            return Err(SceneIoError::Invalid(
-                "external LUT textures require scene version 5".into(),
-            ));
-        }
-        if matches!(original_version, Some(1 | 2))
-            && value
-                .get("assets")
-                .and_then(serde_json::Value::as_object)
-                .is_some_and(|assets| {
-                    assets.values().any(|asset| {
-                        matches!(
-                            asset.get("kind").and_then(serde_json::Value::as_str),
-                            Some("geometry" | "texture")
-                        ) && asset
-                            .get("data")
-                            .and_then(|data| data.get("type"))
-                            .and_then(serde_json::Value::as_str)
-                            == Some("native")
-                    })
-                })
-        {
-            return Err(SceneIoError::Invalid(
-                "native resource files require scene version 3".into(),
-            ));
+        if let Some(version) = original_version {
+            validate_asset_source_versions(&value, version)?;
         }
         // Version 1 had no dynamic components. Its authored values can be
         // upgraded without loading assets or changing any logical identity.
@@ -312,7 +309,7 @@ impl SceneDocument {
             }
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
-        if matches!(original_version, Some(2..=5)) {
+        if matches!(original_version, Some(2..=6)) {
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
         if matches!(original_version, Some(1..=5)) {
