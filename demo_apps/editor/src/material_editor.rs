@@ -490,7 +490,9 @@ pub fn draw_with_permissions(
         ui.weak(format!("Shared by {uses} mesh instance(s)"));
         ui.add_enabled_ui(structural_editable && !pending, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Preview sphere").clicked() {
+                let unavailable = crate::material_assets::sphere_preview_unavailable(document, id);
+                if ui.add_enabled(unavailable.is_none(), egui::Button::new("Preview sphere"))
+                    .on_disabled_hover_text(unavailable.unwrap_or_default()).clicked() {
                     commands.push(MaterialCommand::PreviewMaterial(id.into()));
                 }
                 if ui.button("Duplicate asset").clicked() {

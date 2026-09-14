@@ -14,6 +14,7 @@ pub mod app;
 pub mod camera_editor;
 pub mod display_name;
 pub mod editor_camera;
+pub mod gaussian_editor;
 pub mod keyframe_editor;
 pub mod keyframe_operations;
 pub mod keyframe_timeline;

@@ -36,7 +36,7 @@ use myth_project::{ProjectSession, SceneId};
 
 #[derive(Clone)]
 enum Intent {
-    NewProject(bool),
+    NewProject(Option<crate::showcase_scenes::ShowcaseProject>),
     OpenProject(Option<PathBuf>),
     CloseProject,
     ProjectScene(SceneId),
@@ -146,6 +146,7 @@ enum UnsavedChoice {
     reason = "Refresh flags, editing and exit are independent states"
 )]
 pub struct EditorApp {
+    showcase_renderer: showcase::editor_support::lumen::LumenRenderer,
     project_runtime: crate::project_runtime::ProjectRuntime,
     runtime_project: Option<(PathBuf, Option<myth_project::ProjectRustSettings>)>,
     deferred_viewport: Option<(DeferredPreview, u64)>,
@@ -206,6 +207,7 @@ impl AppHandler for EditorApp {
         ))
         .expect("instantiate built-in editor scene");
         let mut app = Self {
+            showcase_renderer: showcase::editor_support::lumen::LumenRenderer::default(),
             project_runtime: crate::project_runtime::ProjectRuntime::default(),
             runtime_project: None,
             deferred_viewport: None,
@@ -585,6 +587,9 @@ impl AppHandler for EditorApp {
             .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
             .unwrap_or(&mut self.loaded);
         loaded.scene.prepare_render();
+        if let Err(error) = self.showcase_renderer.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets) {
+            self.error = Some(format!("Scene render extension: {error}"));
+        }
         let time = engine.frame_time();
         let Some(composer) =
             engine
@@ -593,6 +598,7 @@ impl AppHandler for EditorApp {
         else {
             return;
         };
+        let composer = self.showcase_renderer.inject(composer);
         self.ui_pass
             .resolve_textures(composer.device(), composer.resource_manager());
         let ui_pass = &mut self.ui_pass;
@@ -819,8 +825,8 @@ impl EditorApp {
         }
         self.finish_inspector();
         match command {
-            CatalogCommand::NewProject => self.request(Intent::NewProject(false)),
-            CatalogCommand::CreatePortrait => self.request(Intent::NewProject(true)),
+            CatalogCommand::NewProject => self.request(Intent::NewProject(None)),
+            CatalogCommand::CreateShowcase(template) => self.request(Intent::NewProject(Some(template))),
             CatalogCommand::OpenProject => self.request(Intent::OpenProject(None)),
             CatalogCommand::CloseProject => self.request(Intent::CloseProject),
             CatalogCommand::OpenScene(id) => self.request(Intent::ProjectScene(id)),
@@ -2267,7 +2273,7 @@ impl EditorApp {
             self.close_material_preview();
         }
         match intent {
-            Intent::NewProject(portrait) => {
+            Intent::NewProject(template) => {
                 let flush = self.flush_preferences();
                 let root = self.ui_state.project.root.clone();
                 let renderer = myth_project::ProjectRendererSettings {
@@ -2275,17 +2281,9 @@ impl EditorApp {
                 };
                 self.spawn(async move {
                     let Some(file) = rfd::AsyncFileDialog::new()
-                        .set_title(if portrait {
-                            "Create Portrait project in a new folder"
-                        } else {
-                            "Create Myth project"
-                        })
+                        .set_title(template.map_or_else(|| "Create Myth project".into(), |template| format!("Create {} demo project in a new folder", template.label())))
                         .set_directory(root)
-                        .set_file_name(if portrait {
-                            "portrait.myth-project.json"
-                        } else {
-                            "project.myth-project.json"
-                        })
+                        .set_file_name(template.map_or_else(|| "project.myth-project.json".into(), |template| format!("{}.myth-project.json", template.slug())))
                         .add_filter("Myth project", &["json"])
                         .save_file()
                         .await
@@ -2294,10 +2292,11 @@ impl EditorApp {
                     };
                     flush.await?;
                     let path = file.path().to_path_buf();
-                    let install = if portrait {
-                        Box::pin(project_workspace::create_portrait_project(
+                    let install = if let Some(template) = template {
+                        Box::pin(project_workspace::create_showcase_project(
                             path,
                             crate::showcase_scenes::bundled_asset_root(),
+                            template,
                             renderer,
                         ))
                         .await?

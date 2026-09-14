@@ -4,7 +4,7 @@ use myth::prelude::*;
 use myth::renderer::{
     core::gpu::Tracked,
     graph::{
-        composer::GpuLightBuffers,
+        composer::{FrameComposer, GpuLightBuffers},
         core::{BufferDesc, ComputePassBuilder, TemplateComputePass},
     },
     pipeline::ShaderCompilationOptions,
@@ -19,6 +19,7 @@ pub const MOBILE_LIGHT_COUNT: u32 = 512;
 
 /// Cluster tiles use physical surface pixels, so small desktop render targets
 /// need the same compact field as portrait/mobile views.
+#[must_use]
 pub fn select_light_count(width: u32, height: u32, mobile: bool) -> u32 {
     if mobile || width.min(height) < 640 || u64::from(width) * 4 < u64::from(height) * 3 {
         MOBILE_LIGHT_COUNT
@@ -37,7 +38,7 @@ const EMITTER_TEMPLATE: &str = concat!(
 const COMPUTE_TEMPLATE: &str = r"
 {{ scene_lighting_structs }}
 {{ tide_field }}
-struct TideParams { time: f32, preset: u32, count: u32, _pad: u32 };
+struct TideParams { time: f32, preset: u32, count: u32, _pad: u32, field_world: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> u_params: TideParams;
 @group(0) @binding(1) var<storage, read_write> metadata: LightBufferMetadata;
 @group(0) @binding(2) var<storage, read_write> lights: array<Struct_lights>;
@@ -58,8 +59,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var light: Struct_lights;
     light.color = sample.color;
     light.intensity = sample.intensity;
-    light.position = sample.position;
-    light.range = sample.range;
+    light.position = (u_params.field_world * vec4<f32>(sample.position, 1.0)).xyz;
+    let world_scale = max(length(u_params.field_world[0].xyz), max(length(u_params.field_world[1].xyz), length(u_params.field_world[2].xyz)));
+    light.range = sample.range * world_scale;
     light.direction = vec3<f32>(0.0, -1.0, 0.0);
     light.decay = 2.0;
     light.light_type = 1u;
@@ -83,6 +85,7 @@ struct TideParams {
     preset: u32,
     count: u32,
     pad: u32,
+    field_world: [[f32; 4]; 4],
 }
 
 pub struct GpuLightField {
@@ -92,10 +95,31 @@ pub struct GpuLightField {
     pub count: u32,
     time: f32,
     preset: u32,
+    world: Mat4,
 }
 
 impl GpuLightField {
     pub fn new(engine: &mut Engine, count: u32) -> Self {
+        let geometry = engine
+            .assets
+            .geometries
+            .add(emitter_geometry(DESKTOP_LIGHT_COUNT));
+        let material = engine.assets.materials.add(emitter_material(count));
+        let scene = engine
+            .scene_manager
+            .active_scene_mut()
+            .expect("active showcase scene");
+        let emitters = scene.add_mesh(Mesh::new(geometry, material));
+        scene.edit_node(emitters).set_shadows(false, false);
+        Self::for_material(&mut engine.renderer, material, count)
+    }
+
+    /// Build GPU resources around an already loaded, persistent emitter asset.
+    pub fn for_material(
+        renderer: &mut myth::Renderer,
+        material: MaterialHandle,
+        count: u32,
+    ) -> Self {
         assert!(matches!(count, DESKTOP_LIGHT_COUNT | MOBILE_LIGHT_COUNT));
         let mut options = ShaderCompilationOptions::default();
         options.inject_code("scene_lighting_structs", scene_lighting_structs_wgsl());
@@ -107,36 +131,14 @@ impl GpuLightField {
             .bind_storage_buffer(0, 1, wgpu::ShaderStages::COMPUTE, false)
             .bind_storage_buffer(0, 2, wgpu::ShaderStages::COMPUTE, false)
             .bind_storage_buffer(0, 3, wgpu::ShaderStages::COMPUTE, false)
-            .build(&mut engine.renderer);
-        let context = engine
-            .renderer
-            .wgpu_ctx()
-            .expect("initialized showcase renderer");
+            .build(renderer);
+        let context = renderer.wgpu_ctx().expect("initialized showcase renderer");
         let params = Tracked::new(context.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Lumen Tide Params"),
             size: std::mem::size_of::<TideParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        // Keep one geometry across responsive tier changes. The vertex shader
-        // clips unselected IDs using the same interleaved map as the producer.
-        let geometry = engine
-            .assets
-            .geometries
-            .add(emitter_geometry(DESKTOP_LIGHT_COUNT));
-        let material = engine.assets.materials.add(Material::new_custom(
-            EmitterMaterial::default()
-                .with_field(Vec4::new(0.0, 0.0, count as f32, 0.0))
-                .with_alpha_mode(AlphaMode::Blend)
-                .with_depth_write(false)
-                .with_side(Side::Double),
-        ));
-        let scene = engine
-            .scene_manager
-            .active_scene_mut()
-            .expect("active showcase scene");
-        let emitters = scene.add_mesh(Mesh::new(geometry, material));
-        scene.edit_node(emitters).set_shadows(false, false);
         Self {
             pass,
             params,
@@ -144,6 +146,7 @@ impl GpuLightField {
             count,
             time: 0.0,
             preset: 0,
+            world: Mat4::IDENTITY,
         }
     }
 
@@ -156,17 +159,39 @@ impl GpuLightField {
     }
 
     pub fn update(&mut self, engine: &mut Engine, time: f32, preset: u32) {
+        self.update_assets(&engine.assets, time, preset);
+    }
+
+    pub fn update_assets(&mut self, assets: &myth::assets::AssetServer, time: f32, preset: u32) {
         self.time = time.rem_euclid(12.0);
         self.preset = preset;
-        if let Some(material) = engine.assets.materials.get(self.material)
+        if let Some(material) = assets.materials.get(self.material)
             && let Some(material) = material.as_custom::<EmitterMaterial>()
         {
             material.set_field(Vec4::new(self.time, preset as f32, self.count as f32, 0.0));
         }
     }
 
+    /// Keep light positions/ranges aligned with the visible emitter node.
+    #[allow(
+        dead_code,
+        reason = "Standalone showcase keeps an identity field; editor instances can transform it"
+    )]
+    pub fn set_world_transform(&mut self, world: Mat4) {
+        self.world = world;
+    }
+
     pub fn render(&self, engine: &mut Engine, enabled: bool) {
-        if let Some(context) = engine.renderer.wgpu_ctx() {
+        self.upload(&engine.renderer);
+        let Some(composer) = engine.compose_frame() else {
+            return;
+        };
+        self.inject(composer, enabled).render();
+    }
+
+    /// Upload before borrowing the renderer for frame composition.
+    pub fn upload(&self, renderer: &myth::Renderer) {
+        if let Some(context) = renderer.wgpu_ctx() {
             context.queue.write_buffer(
                 &self.params,
                 0,
@@ -175,68 +200,72 @@ impl GpuLightField {
                     preset: self.preset,
                     count: self.count,
                     pad: 0,
+                    field_world: self.world.to_cols_array_2d(),
                 }),
             );
         }
-        let Some(composer) = engine.compose_frame() else {
-            return;
-        };
+    }
+
+    /// Retain the host's existing post-processing and terminal UI pass chain.
+    #[must_use]
+    pub fn inject<'a>(&'a self, composer: FrameComposer<'a>, enabled: bool) -> FrameComposer<'a> {
         let pass = &self.pass;
         let params = &self.params;
         let count = self.count;
-        composer
-            .inject_gpu_local_lights(move |ctx| {
-                if !enabled {
-                    return None;
-                }
-                Some(ctx.with_group("Lumen_Tide_Lights", |ctx| {
-                    ctx.graph.add_pass("Lumen_Tide_Light_Generate", |builder| {
-                        let metadata = builder.create_buffer(
-                            "Lumen_Tide_Metadata",
-                            BufferDesc::new(
-                                std::mem::size_of::<LightBufferMetadata>() as u64,
-                                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
-                            ),
-                        );
-                        let lights = builder.create_buffer(
-                            "Lumen_Tide_Lights",
-                            BufferDesc::new(
-                                u64::from(count) * std::mem::size_of::<GpuLightStorage>() as u64,
-                                wgpu::BufferUsages::STORAGE,
-                            ),
-                        );
-                        let indirect = builder.create_buffer(
-                            "Lumen_Tide_Count",
-                            BufferDesc::new(4, wgpu::BufferUsages::STORAGE),
-                        );
-                        let node = pass.build_node(
-                            builder,
-                            "Lumen Tide Generate",
-                            [count.div_ceil(WORKGROUP_SIZE), 1, 1],
-                            Some("Lumen Tide BG"),
-                            |bindings| {
-                                bindings.bind_tracked_buffer(0, 0, params);
-                                bindings.bind_buffer(0, 1, metadata);
-                                bindings.bind_buffer(0, 2, lights);
-                                bindings.bind_buffer(0, 3, indirect);
-                            },
-                        );
-                        (
-                            node,
-                            GpuLightBuffers {
-                                light_metadata: metadata,
-                                light_storage: lights,
-                                indirect_count_buffer: Some(indirect),
-                            },
-                        )
-                    })
-                }))
-            })
-            .render();
+        composer.inject_gpu_local_lights(move |ctx| {
+            if !enabled {
+                return None;
+            }
+            Some(ctx.with_group("Lumen_Tide_Lights", |ctx| {
+                ctx.graph.add_pass("Lumen_Tide_Light_Generate", |builder| {
+                    let metadata = builder.create_buffer(
+                        "Lumen_Tide_Metadata",
+                        BufferDesc::new(
+                            std::mem::size_of::<LightBufferMetadata>() as u64,
+                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
+                        ),
+                    );
+                    let lights = builder.create_buffer(
+                        "Lumen_Tide_Lights",
+                        BufferDesc::new(
+                            u64::from(count) * std::mem::size_of::<GpuLightStorage>() as u64,
+                            wgpu::BufferUsages::STORAGE,
+                        ),
+                    );
+                    let indirect = builder.create_buffer(
+                        "Lumen_Tide_Count",
+                        BufferDesc::new(4, wgpu::BufferUsages::STORAGE),
+                    );
+                    let node = pass.build_node(
+                        builder,
+                        "Lumen Tide Generate",
+                        [count.div_ceil(WORKGROUP_SIZE), 1, 1],
+                        Some("Lumen Tide BG"),
+                        |bindings| {
+                            bindings.bind_tracked_buffer(0, 0, params);
+                            bindings.bind_buffer(0, 1, metadata);
+                            bindings.bind_buffer(0, 2, lights);
+                            bindings.bind_buffer(0, 3, indirect);
+                        },
+                    );
+                    (
+                        node,
+                        GpuLightBuffers {
+                            light_metadata: metadata,
+                            light_storage: lights,
+                            indirect_count_buffer: Some(indirect),
+                        },
+                    )
+                })
+            }))
+        })
     }
 }
 
-fn emitter_geometry(count: u32) -> Geometry {
+/// Keep one geometry across responsive tier changes. The vertex shader clips
+/// unselected IDs using the same interleaved map as the compute producer.
+#[must_use]
+pub fn emitter_geometry(count: u32) -> Geometry {
     let corners: [[f32; 3]; 6] = [
         [1.0, 0.0, 0.0],
         [-1.0, 0.0, 0.0],
@@ -274,4 +303,15 @@ fn emitter_geometry(count: u32) -> Geometry {
         max: Vec3::new(7.0, 9.0, 12.0),
     });
     geometry
+}
+
+#[must_use]
+pub fn emitter_material(count: u32) -> Material {
+    Material::new_custom(
+        EmitterMaterial::default()
+            .with_field(Vec4::new(0.0, 0.0, count as f32, 0.0))
+            .with_alpha_mode(AlphaMode::Blend)
+            .with_depth_write(false)
+            .with_side(Side::Double),
+    )
 }

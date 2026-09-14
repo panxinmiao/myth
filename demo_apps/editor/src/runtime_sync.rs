@@ -57,6 +57,11 @@ pub fn can_patch(before: &SceneDocument, after: &SceneDocument) -> bool {
             new_mesh.cast_shadows = old_mesh.cast_shadows;
             new_mesh.receive_shadows = old_mesh.receive_shadows;
         }
+        if let (Some(old_gaussian), Some(new_gaussian)) = (&old.gaussian, &new.gaussian)
+            && old_gaussian.asset == new_gaussian.asset
+        {
+            remaining.gaussian.clone_from(&old.gaussian);
+        }
         // Animated nodes have two authored representations; accept the paired
         // edit, but never quietly overwrite a different explicitly edited rest.
         if old.transform != new.transform
@@ -173,6 +178,7 @@ pub fn patch(
     }
     let mut cameras = Vec::new();
     let mut lights = Vec::new();
+    let mut gaussians = Vec::new();
     let mut changed_nodes = Vec::new();
     for (old, new) in before.nodes.iter().zip(&after.nodes) {
         let handle = loaded
@@ -182,6 +188,7 @@ pub fn patch(
             || new.camera.is_some() != loaded.scene.cameras.contains_key(handle)
             || new.light.is_some() != loaded.scene.lights.contains_key(handle)
             || new.mesh.is_some() != loaded.scene.mesh(handle).is_some()
+            || new.gaussian.is_some() != loaded.scene.gaussian_instance(handle).is_some()
         {
             return Err(invalid(
                 "runtime node components no longer match the document",
@@ -199,6 +206,24 @@ pub fn patch(
             && let Some(light) = &new.light
         {
             lights.push((handle, light.to_runtime()?));
+        }
+        if old.gaussian != new.gaussian
+            && let Some(gaussian) = &new.gaussian
+        {
+            let asset = *loaded
+                .bindings
+                .assets
+                .gaussians
+                .get(&gaussian.asset)
+                .ok_or_else(|| invalid("missing Gaussian asset binding"))?;
+            if loaded.assets.gaussian_assets.get(asset).is_none()
+                || loaded.scene.gaussian_asset(handle) != Some(asset)
+            {
+                return Err(invalid(
+                    "runtime Gaussian asset no longer matches the document",
+                ));
+            }
+            gaussians.push((handle, gaussian.to_runtime(asset)?));
         }
     }
     let active = after
@@ -344,6 +369,12 @@ pub fn patch(
     }
     for (handle, prepared) in cameras {
         loaded.scene.cameras.insert(handle, prepared);
+    }
+    for (handle, prepared) in gaussians {
+        loaded
+            .scene
+            .edit_gaussian_instance(handle, |instance| *instance = prepared)
+            .expect("preflight Gaussian instance");
     }
     loaded.scene.active_camera = active;
     for (node, weights) in morphs {

@@ -10,11 +10,13 @@ pub const CAMERA_FOV: f32 = 43.0;
 pub const CAMERA_POSITION: Vec3 = Vec3::new(12.3, 8.3, 16.3);
 pub const CAMERA_TARGET: Vec3 = Vec3::new(0.0, 2.55, 0.0);
 
+#[must_use]
 pub fn camera_fov(aspect: f32) -> f32 {
     (2.0 * ((CAMERA_FOV.to_radians() * 0.5).tan() / aspect.clamp(0.1, 1.0)).atan()).to_degrees()
 }
 
 #[allow(dead_code, reason = "Interactive camera docks are not used by capture")]
+#[must_use]
 pub fn camera_dock(index: u32) -> (Vec3, Vec3) {
     match index {
         1 => (Vec3::new(8.8, 4.1, 10.1), Vec3::new(0.2, 1.9, 0.8)),
@@ -29,11 +31,13 @@ pub enum VisualPreset {
     Dawn,
 }
 impl VisualPreset {
+    #[must_use]
     pub const fn from_index(index: u32) -> Self {
         if index == 0 { Self::Night } else { Self::Dawn }
     }
 
     #[allow(dead_code, reason = "Browser bridge reads this value")]
+    #[must_use]
     pub const fn index(self) -> u32 {
         match self {
             Self::Night => 0,
@@ -44,17 +48,33 @@ impl VisualPreset {
 
 /// Shared diffuser materials keep each frame allocation-free. Their glow marks
 /// the fixtures; only the corresponding finite-range lights illuminate surfaces.
+#[derive(Clone, Copy)]
 pub struct CourtMaterials([MaterialHandle; 24]);
 impl CourtMaterials {
     pub fn new(engine: &mut Engine) -> Self {
+        Self::from_assets(&engine.assets)
+    }
+
+    #[must_use]
+    pub fn from_assets(assets: &myth::assets::AssetServer) -> Self {
         Self(std::array::from_fn(|index| {
             let level = index as f32 / 23.0;
-            engine.assets.materials.add(
+            assets.materials.add(
                 PhysicalMaterial::new(Vec4::new(0.24, 0.12, 0.035, 1.0))
                     .with_roughness(0.4)
                     .with_emissive(Vec3::new(1.0, 0.47, 0.12), level * 3.5),
             )
         }))
+    }
+
+    #[must_use]
+    pub const fn handles(&self) -> [MaterialHandle; 24] {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn from_handles(handles: [MaterialHandle; 24]) -> Self {
+        Self(handles)
     }
 }
 
@@ -63,7 +83,7 @@ pub struct CourtRig {
     pub camera: NodeHandle,
     environment: TextureHandle,
     lights: Vec<(usize, NodeHandle)>,
-    sun: NodeHandle,
+    pub sun: NodeHandle,
     lenses: Vec<NodeHandle>,
     materials: CourtMaterials,
     mobile: bool,
@@ -230,40 +250,86 @@ impl CourtRig {
     /// Absolute-time lighting: the interactive guide stops at 6 seconds; capture
     /// continues through a slow fade to make the full 12-second sequence loop.
     pub fn animate(&self, scene: &mut Scene, preset: VisualPreset, time: f32, courtyard: bool) {
-        let phase = time.rem_euclid(DURATION);
-        let night = preset == VisualPreset::Night;
-        for &(index, handle) in &self.lights {
-            if let Some(light) = scene.light_mut(handle) {
-                let level = fixture_level(index, phase, courtyard);
-                let intensity = match index {
-                    0..20 => {
-                        if self.mobile {
-                            4.0
-                        } else {
-                            1.65
-                        }
-                    }
-                    20..23 => 7.0,
-                    23 => 6.0,
-                    _ => 3.7,
-                };
-                light.intensity = intensity * level * if night { 1.0 } else { 0.35 };
-                light.cast_shadows = night && (index == 22 || (index == 23 && !self.mobile));
-            }
-        }
-        for (index, &node) in self.lenses.iter().enumerate() {
+        animate_bound(
+            scene,
+            &self.lights,
+            &self.lenses,
+            self.materials,
+            self.mobile,
+            CourtFrame {
+                preset,
+                time,
+                courtyard,
+            },
+        );
+    }
+
+    #[must_use]
+    pub fn lights(&self) -> &[(usize, NodeHandle)] {
+        &self.lights
+    }
+
+    #[must_use]
+    pub fn lenses(&self) -> &[NodeHandle] {
+        &self.lenses
+    }
+}
+
+/// A frame of the original court sequence, also evaluated by persisted behaviors.
+#[derive(Clone, Copy)]
+pub struct CourtFrame {
+    pub preset: VisualPreset,
+    pub time: f32,
+    pub courtyard: bool,
+}
+
+/// Animate restored bindings with the exact same fixture curves as the viewer.
+pub fn animate_bound(
+    scene: &mut Scene,
+    lights: &[(usize, NodeHandle)],
+    lenses: &[NodeHandle],
+    materials: CourtMaterials,
+    mobile: bool,
+    frame: CourtFrame,
+) {
+    let CourtFrame {
+        preset,
+        time,
+        courtyard,
+    } = frame;
+    let phase = time.rem_euclid(DURATION);
+    let night = preset == VisualPreset::Night;
+    for &(index, handle) in lights {
+        if let Some(light) = scene.light_mut(handle) {
             let level = fixture_level(index, phase, courtyard);
-            let step = (level * 23.0).round().clamp(0.0, 23.0) as usize;
-            let material = self.materials.0[step];
-            // Keep the settled scene's renderable cache intact. An escaping
-            // mutable mesh reference would mark it dirty even if unchanged.
-            if scene
-                .mesh(node)
-                .is_some_and(|mesh| mesh.material != material)
-                && let Some(mesh) = scene.mesh_mut(node)
-            {
-                mesh.material = material;
-            }
+            let intensity = match index {
+                0..20 => {
+                    if mobile {
+                        4.0
+                    } else {
+                        1.65
+                    }
+                }
+                20..23 => 7.0,
+                23 => 6.0,
+                _ => 3.7,
+            };
+            light.intensity = intensity * level * if night { 1.0 } else { 0.35 };
+            light.cast_shadows = night && (index == 22 || (index == 23 && !mobile));
+        }
+    }
+    for (index, &node) in lenses.iter().enumerate() {
+        let level = fixture_level(index, phase, courtyard);
+        let step = (level * 23.0).round().clamp(0.0, 23.0) as usize;
+        let material = materials.0[step];
+        // Keep the settled scene's renderable cache intact. An escaping
+        // mutable mesh reference would mark it dirty even if unchanged.
+        if scene
+            .mesh(node)
+            .is_some_and(|mesh| mesh.material != material)
+            && let Some(mesh) = scene.mesh_mut(node)
+        {
+            mesh.material = material;
         }
     }
 }
@@ -286,6 +352,10 @@ fn fixture_level(index: usize, phase: f32, courtyard: bool) -> f32 {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::float_cmp,
+    reason = "Test exact clamped endpoints and unchanged levels when toggling an unrelated lamp group"
+)]
 mod tests {
     use super::*;
 

@@ -11,7 +11,7 @@ pub enum CatalogCommand {
     OpenProject,
     SaveProject,
     CloseProject,
-    CreatePortrait,
+    CreateShowcase(crate::showcase_scenes::ShowcaseProject),
     OpenScene(SceneId),
     NewScene,
     AddScene,
@@ -40,12 +40,21 @@ pub fn draw(ui: &mut Ui, state: &mut CatalogUiState, editable: bool) -> Vec<Cata
         for (label, command) in [
             ("New project...", CatalogCommand::NewProject),
             ("Open project...", CatalogCommand::OpenProject),
-            ("Create Portrait project...", CatalogCommand::CreatePortrait),
         ] {
             if ui.add_enabled(editable, Button::new(label)).clicked() {
                 commands.push(command);
             }
         }
+        ui.add_enabled_ui(editable, |ui| {
+            ui.menu_button("Create demo project", |ui| {
+                for template in crate::showcase_scenes::ShowcaseProject::ALL {
+                    if ui.button(template.label()).clicked() {
+                        commands.push(CatalogCommand::CreateShowcase(template));
+                        ui.close();
+                    }
+                }
+            });
+        });
     });
 
     let Some(project) = state.project.clone() else {

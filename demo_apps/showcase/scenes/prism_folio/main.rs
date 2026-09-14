@@ -4,8 +4,7 @@
 //! Web: cargo xtask build-app prism_folio
 //! Keys: 1/2 day/dusk, Space pause, D dispersion, V detail, F page pose, R reset.
 
-#[path = "rig.rs"]
-mod folio;
+use showcase::prism as folio;
 
 use folio::{FolioRig, GlassMaterials, VisualPreset};
 use myth::prelude::*;

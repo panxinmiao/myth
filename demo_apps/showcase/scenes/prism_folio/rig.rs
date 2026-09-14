@@ -20,6 +20,7 @@ pub const DETAIL_POSITION: Vec3 = Vec3::new(3.2, 3.0, 7.8);
 pub const DETAIL_TARGET: Vec3 = Vec3::new(2.3, 2.2, 0.0);
 pub const CAMERA_FOV: f32 = 43.0;
 
+#[must_use]
 pub fn camera_fov(aspect: f32) -> f32 {
     (2.0 * ((CAMERA_FOV.to_radians() * 0.5).tan() / aspect.clamp(0.1, 1.0)).atan()).to_degrees()
 }
@@ -30,11 +31,13 @@ pub enum VisualPreset {
     Dusk,
 }
 impl VisualPreset {
+    #[must_use]
     pub const fn from_index(index: u32) -> Self {
         if index == 0 { Self::Day } else { Self::Dusk }
     }
 
     #[allow(dead_code, reason = "The browser bridge uses this value")]
+    #[must_use]
     pub const fn index(self) -> u32 {
         match self {
             Self::Day => 0,
@@ -45,12 +48,19 @@ impl VisualPreset {
 
 /// Both variants have identical IOR, volume and absorption; only dispersion
 /// differs. Swapping handles exercises the actual material/shader feature.
+#[derive(Clone, Copy)]
 pub struct GlassMaterials {
     on: [MaterialHandle; 3],
     off: [MaterialHandle; 3],
 }
 impl GlassMaterials {
     pub fn new(engine: &mut Engine) -> Self {
+        Self::from_assets(&engine.assets)
+    }
+
+    /// Create the same optical assets without requiring a window or renderer.
+    #[must_use]
+    pub fn from_assets(assets: &myth::assets::AssetServer) -> Self {
         let make = |dispersion: bool| {
             std::array::from_fn(|index| {
                 let (ior, roughness, thickness, distance, absorption, spread) = match index {
@@ -63,7 +73,7 @@ impl GlassMaterials {
                     .with_ior(ior)
                     .with_roughness(roughness)
                     .with_transmission(1.0, thickness, distance, absorption);
-                engine.assets.materials.add(if dispersion && spread > 0.0 {
+                assets.materials.add(if dispersion && spread > 0.0 {
                     material.with_dispersion(spread)
                 } else {
                     material
@@ -76,24 +86,48 @@ impl GlassMaterials {
         }
     }
 
-    pub fn apply(&self, scene: &mut Scene, dispersion: bool) -> Result<(), String> {
-        let materials = if dispersion { self.on } else { self.off };
-        for (index, name) in ["Glass_Clear", "Glass_Violet", "Glass_Amber"]
-            .iter()
-            .enumerate()
-        {
-            let handle = scene
-                .find_node_by_name(name)
-                .ok_or_else(|| format!("Prism Folio is missing its {name} node"))?;
-            let mesh = scene
-                .mesh_mut(handle)
-                .ok_or_else(|| format!("Prism Folio node {name} has no single-primitive mesh"))?;
-            mesh.material = materials[index];
-            // The shadow map does not model colored light transmitted by glass.
-            // Only the opaque plinth, bindings and stage cast conventional shadows.
+    #[must_use]
+    pub const fn handles(&self, dispersion: bool) -> [MaterialHandle; 3] {
+        if dispersion { self.on } else { self.off }
+    }
+
+    #[must_use]
+    pub const fn from_handles(on: [MaterialHandle; 3], off: [MaterialHandle; 3]) -> Self {
+        Self { on, off }
+    }
+
+    /// Persistent behavior bindings use handles rather than repeated name lookup.
+    pub fn apply_nodes(
+        &self,
+        scene: &mut Scene,
+        nodes: [NodeHandle; 3],
+        dispersion: bool,
+    ) -> Result<(), String> {
+        if nodes.iter().any(|&node| scene.mesh(node).is_none()) {
+            return Err("Prism Folio page has no mesh".into());
+        }
+        for (node, material) in nodes.into_iter().zip(self.handles(dispersion)) {
+            let mesh = scene.mesh_mut(node).expect("preflight page mesh");
+            mesh.material = material;
             mesh.cast_shadows = false;
         }
         Ok(())
+    }
+
+    pub fn apply(&self, scene: &mut Scene, dispersion: bool) -> Result<(), String> {
+        let find = |name: &str| {
+            scene
+                .find_node_by_name(name)
+                .ok_or_else(|| format!("Prism Folio is missing its {name} node"))
+        };
+        let nodes = [
+            find("Glass_Clear")?,
+            find("Glass_Violet")?,
+            find("Glass_Amber")?,
+        ];
+        // The shadow map does not model colored transmission through glass.
+        // Only the opaque plinth, bindings and stage cast conventional shadows.
+        self.apply_nodes(scene, nodes, dispersion)
     }
 }
 
@@ -104,7 +138,7 @@ pub struct FolioRig {
     )]
     pub camera: NodeHandle,
     environment: TextureHandle,
-    lights: [NodeHandle; 3],
+    pub lights: [NodeHandle; 3],
     mobile: bool,
 }
 impl FolioRig {
@@ -219,4 +253,30 @@ pub fn play_animation(scene: &mut Scene, root: NodeHandle, time: f32) -> Result<
         action.set_time(time.rem_euclid(duration));
     }
     Ok(duration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_later_page_never_partially_changes_materials_or_shadows() {
+        let assets = myth::assets::AssetServer::new();
+        let glass = GlassMaterials::from_assets(&assets);
+        for missing in [1, 2] {
+            let mut scene = Scene::new();
+            let pages = glass
+                .handles(false)
+                .map(|material| scene.add_mesh(Mesh::new(GeometryHandle::default(), material)));
+            scene.remove_node(pages[missing]);
+            assert!(glass.apply_nodes(&mut scene, pages, true).is_err());
+            for (index, page) in pages.into_iter().enumerate() {
+                if index != missing {
+                    let mesh = scene.mesh(page).unwrap();
+                    assert_eq!(mesh.material, glass.handles(false)[index]);
+                    assert!(mesh.cast_shadows);
+                }
+            }
+        }
+    }
 }

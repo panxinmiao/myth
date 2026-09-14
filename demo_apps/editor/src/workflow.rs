@@ -9,6 +9,7 @@ use crate::session::EditorSession;
 pub fn registries() -> SceneRegistries {
     let mut registry = SceneRegistries::default();
     register_standard_behaviors(&mut registry.behaviors).expect("unique built-in editor codecs");
+    showcase::editor_support::register(&mut registry).expect("unique built-in showcase codecs");
     registry
 }
 

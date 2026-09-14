@@ -107,12 +107,16 @@ path = "scenes/lumen_tides/main.rs"
 [features]
 default = []
 3dgs = ["myth/3dgs", "dep:half"]
+editor-support = ["3dgs", "myth/scene-io", "dep:myth_scene_io", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 bytemuck = { workspace = true }
 myth = { workspace = true, features = ["gltf-meshopt"] }
 myth_dev_utils = { workspace = true }
 myth_resources = { workspace = true }
+myth_scene_io = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 half = { workspace = true, optional = true }
 log = { workspace = true }
 parking_lot = { workspace = true }

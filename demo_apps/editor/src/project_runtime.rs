@@ -235,6 +235,7 @@ struct RunningHost {
     output: Receiver<String>,
     _snapshot: Snapshot,
     stopping: Option<Instant>,
+    exited: Option<(String, Instant)>,
 }
 
 #[derive(Default)]
@@ -350,7 +351,16 @@ impl ProjectRuntime {
         }
         let mut exited = None;
         if let Some(host) = &mut self.host {
-            for line in host.output.try_iter().take(256) {
+            let mut output_closed = false;
+            for _ in 0..256 {
+                let line = match host.output.try_recv() {
+                    Ok(line) => line,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        output_closed = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                };
                 if let Ok(event) = serde_json::from_str::<HostEvent>(&line) {
                     match event {
                         HostEvent::Ready {
@@ -372,22 +382,31 @@ impl ProjectRuntime {
                     ui.log(line);
                 }
             }
-            if host
-                .stopping
-                .is_some_and(|time| time.elapsed() > Duration::from_secs(3))
+            if host.exited.is_none()
+                && host
+                    .stopping
+                    .is_some_and(|time| time.elapsed() > Duration::from_secs(3))
             {
                 let _ = host.child.kill();
             }
-            match host.child.try_wait() {
-                Ok(Some(status)) => {
-                    exited = Some(if status.success() {
+            if host.exited.is_none() {
+                let message = match host.child.try_wait() {
+                    Ok(Some(status)) => Some(if status.success() {
                         "Project preview stopped; authoring state preserved".into()
                     } else {
                         format!("Project preview exited with {status}; see build/runtime log")
-                    });
-                }
-                Err(error) => exited = Some(format!("Project process error: {error}")),
-                Ok(None) => (),
+                    }),
+                    Err(error) => Some(format!("Project process error: {error}")),
+                    Ok(None) => None,
+                };
+                host.exited = message.map(|message| (message, Instant::now()));
+            }
+            // Process exit can precede the stdout/stderr readers' last send.
+            // Drain across UI frames, bounded even if a descendant holds a pipe.
+            if let Some((message, observed)) = &host.exited
+                && (output_closed || observed.elapsed() >= PIPE_DRAIN_TIMEOUT)
+            {
+                exited = Some(message.clone());
             }
         }
         if let Some(message) = exited {
@@ -430,6 +449,7 @@ impl ProjectRuntime {
             output,
             _snapshot: snapshot,
             stopping: None,
+            exited: None,
         });
         Ok(())
     }
@@ -758,10 +778,31 @@ fn ordinary_absolute(path: &Path) -> Result<PathBuf> {
 /// Create a small, independent Cargo workspace. Existing project code is never
 /// overwritten; use configuration to attach an existing preview executable.
 pub fn initialize(project: &ProjectSession, sdk_root: &Path) -> Result<ProjectRustSettings> {
+    initialize_template(project, sdk_root, false)
+}
+
+/// A demo host includes the shared scene codecs and Lumen's GPU light passes.
+/// New project behaviors are added beside this adapter without replacing it.
+pub fn initialize_showcase(
+    project: &ProjectSession,
+    sdk_root: &Path,
+) -> Result<ProjectRustSettings> {
+    initialize_template(project, sdk_root, true)
+}
+
+fn initialize_template(
+    project: &ProjectSession,
+    sdk_root: &Path,
+    showcase: bool,
+) -> Result<ProjectRustSettings> {
     let sdk_root = ordinary_absolute(sdk_root)?;
     let sdk = sdk_root.join("crates/myth_preview");
     if !sdk.join("Cargo.toml").is_file() {
         return Err("SDK root must contain crates/myth_preview/Cargo.toml".into());
+    }
+    let showcase_root = sdk_root.join("demo_apps/showcase");
+    if showcase && !showcase_root.join("Cargo.toml").is_file() {
+        return Err("Showcase SDK root must contain demo_apps/showcase/Cargo.toml".into());
     }
     let directory = project.root().join("code");
     if directory.exists() {
@@ -774,16 +815,32 @@ pub fn initialize(project: &ProjectSession, sdk_root: &Path) -> Result<ProjectRu
     };
     let dependency = serde_json::to_string(&sdk.to_string_lossy().replace('\\', "/"))
         .map_err(|error| error.to_string())?;
+    let showcase_dependency = if showcase {
+        let path = serde_json::to_string(&showcase_root.to_string_lossy().replace('\\', "/"))
+            .map_err(|error| error.to_string())?;
+        format!("showcase = {{ path = {path}, features = [\"editor-support\"] }}\n")
+    } else {
+        String::new()
+    };
     let manifest = format!(
-        "[package]\nname = \"myth_project_host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nmyth_preview = {{ path = {dependency} }}\nserde_json = \"1.0\"\n\n[profile.dev]\ndebug = 0\n"
+        "[package]\nname = \"myth_project_host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nmyth_preview = {{ path = {dependency} }}\n{showcase_dependency}serde_json = \"1.0\"\n\n[profile.dev]\ndebug = 0\n"
     );
     std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
     std::fs::create_dir(directory.join("src")).map_err(|error| error.to_string())?;
     std::fs::write(directory.join("Cargo.toml"), manifest).map_err(|error| error.to_string())?;
-    std::fs::write(directory.join("src/main.rs"), "mod behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    myth_preview::run(behaviors::registries()?)\n}\n").map_err(|error| error.to_string())?;
+    let main = if showcase {
+        "mod behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    behaviors::run(behaviors::registries()?)\n}\n"
+    } else {
+        "mod behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    myth_preview::run(behaviors::registries()?)\n}\n"
+    };
+    std::fs::write(directory.join("src/main.rs"), main).map_err(|error| error.to_string())?;
     std::fs::write(
         directory.join("src/behaviors.rs"),
-        include_str!("templates/project_behaviors.rs"),
+        if showcase {
+            include_str!("templates/showcase_behaviors.rs")
+        } else {
+            include_str!("templates/project_behaviors.rs")
+        },
     )
     .map_err(|error| error.to_string())?;
     // Seed known SDK dependency resolutions, while Cargo adds this project entry.
@@ -840,6 +897,94 @@ mod tests {
     use super::*;
     use myth_project::{ProjectDocument, ProjectRendererSettings};
     use myth_scene_io::{AssetDocument, TextureDocument};
+
+    #[test]
+    fn exited_host_keeps_late_diagnostics_without_waiting_on_inherited_pipes() {
+        for leave_pipe_open in [false, true] {
+            let root =
+                std::env::temp_dir().join(format!("myth-host-tail-{}", uuid::Uuid::new_v4()));
+            let snapshot = Snapshot::create(
+                &root,
+                &SceneDocument::new(),
+                PreviewRequest {
+                    protocol_version: myth_preview::PROTOCOL_VERSION,
+                    scene: root.join("pending.mythscene"),
+                    asset_base: root.clone(),
+                    title: "Output drain test".into(),
+                    renderer: ProjectRendererSettings::default(),
+                    fallback_camera: None,
+                },
+            )
+            .unwrap();
+            // Reuse the test executable's list-only mode as a portable child
+            // that exits without invoking any tests, renderer, or project code.
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--list")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            hide_console(&mut command);
+            let mut child = command.spawn().unwrap();
+            assert!(child.wait().unwrap().success());
+            let (sender, output) = sync_channel(8);
+            let (input, _controls) = sync_channel(1);
+            let mut runtime = ProjectRuntime {
+                host: Some(RunningHost {
+                    child,
+                    input,
+                    output,
+                    _snapshot: snapshot,
+                    stopping: None,
+                    exited: None,
+                }),
+                build: None,
+                executable: None,
+            };
+            let mut ui = RuntimeUiState {
+                running: true,
+                ..RuntimeUiState::default()
+            };
+            runtime.poll(&mut ui);
+            assert!(
+                runtime.active(),
+                "process exit must not discard a still-open diagnostic pipe"
+            );
+            let diagnostic = HostEvent::Diagnostic {
+                message: "late fatal renderer diagnostic".into(),
+            };
+            sender
+                .send(serde_json::to_string(&diagnostic).unwrap())
+                .unwrap();
+            if leave_pipe_open {
+                // Simulate an inherited pipe staying open beyond the already
+                // established timeout without blocking the UI thread to wait.
+                runtime.host.as_mut().unwrap().exited.as_mut().unwrap().1 = Instant::now()
+                    .checked_sub(PIPE_DRAIN_TIMEOUT + Duration::from_secs(1))
+                    .unwrap();
+            } else {
+                drop(sender);
+            }
+            let start = Instant::now();
+            runtime.poll(&mut ui);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(!runtime.active());
+            assert!(!ui.running);
+            assert!(
+                ui.logs
+                    .iter()
+                    .any(|line| line == "late fatal renderer diagnostic")
+            );
+            assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+            assert!(
+                root.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("myth-host-tail-")
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     #[test]
     fn inherited_output_reader_does_not_defeat_timeout_or_cancellation() {
@@ -1043,6 +1188,54 @@ mod tests {
         std::fs::write(&source, "user changes").unwrap();
         assert!(initialize(&project, &sdk).is_err());
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "user changes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn showcase_template_registers_demo_codecs_and_keeps_gpu_extension_when_adding_types() {
+        let root = temporary_directory();
+        let mut project = ProjectSession::create(
+            root.join("showcase.myth-project.json"),
+            ProjectDocument::new("Showcase"),
+        )
+        .unwrap();
+        let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let settings = initialize_showcase(&project, &sdk).unwrap();
+        let mut document = project.document().clone();
+        document.rust = Some(settings);
+        project =
+            ProjectSession::create(root.join("configured.myth-project.json"), document).unwrap();
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join("code/Cargo.toml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest["dependencies"]["showcase"]["features"][0].as_str(),
+            Some("editor-support")
+        );
+        let path = root.join("code/src/behaviors.rs");
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert!(source.contains("showcase::editor_support::register(&mut registries)?"));
+        assert!(source.contains("run_with_extension(registries, ShowcaseRenderer::default())"));
+        assert!(source.contains("self.0.inject(frame)"));
+        let created = crate::behavior_sources::create(
+            &project,
+            &crate::behavior_sources::NewBehaviorSpec {
+                module: "demo_director".into(),
+                type_id: "project.demo_director".into(),
+                display_name: "Demo director".into(),
+                owner: myth_scene_io::BehaviorOwnerPolicy::Scene,
+            },
+            &BehaviorCatalog::default(),
+        )
+        .unwrap();
+        assert!(created.integration.is_none());
+        let main = std::fs::read_to_string(root.join("code/src/main.rs")).unwrap();
+        assert!(main.contains("generated_behaviors::register(&mut registries.behaviors)?"));
+        assert!(main.contains("behaviors::run(registries)"));
+        assert!(!main.contains("myth_preview::run(registries)"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert!(initialize_showcase(&project, &sdk).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         std::fs::remove_dir_all(root).unwrap();
     }
 

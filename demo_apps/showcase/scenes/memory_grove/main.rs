@@ -1,7 +1,6 @@
 //! Memory Grove — solid roots, an oriented Gaussian crown, and native light.
 //! Keys: A awaken, L move light, P points, Space pause, 1–4 shadows, R reset.
-#[path = "rig.rs"]
-mod grove;
+use showcase::grove;
 
 use grove::{GroveRig, ShadowMode};
 use myth::prelude::*;

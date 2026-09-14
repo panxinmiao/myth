@@ -2,13 +2,18 @@
 //!
 //! Assets retain their external source paths. Camera, light, material, skinning,
 //! animation startup, environment and post-processing become ordinary scene
-//! document data; no showcase-specific runtime behavior is required to reopen.
+//! document data. Dynamic examples use shared, registered showcase behaviors.
 
 use std::path::{Path, PathBuf};
 
 use myth::prelude::{NodeHandle, Scene};
 use myth_scene_io::{AssetDocument, LoadedScene, Result, SceneDocument, TextureDocument};
 use showcase::{orrery, portrait};
+
+pub mod grove;
+pub mod lantern;
+pub mod lumen;
+pub mod prism;
 
 /// Fixed desktop presets exposed as separate, fully editable new scenes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,16 +24,38 @@ pub enum ShowcasePreset {
     OrreryCinematic,
     OrreryStudio,
     OrreryDaylight,
+    PrismDay,
+    PrismDusk,
+    LanternNight,
+    LanternDawn,
+    GroveAwaken,
+    GroveFormed,
+    GrovePoints,
+    LumenTide,
+    LumenAfterglow,
+    LumenUnlit,
+    LumenNoBloom,
 }
 
 impl ShowcasePreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 17] = [
         Self::PortraitCinematic,
         Self::PortraitStudio,
         Self::PortraitDaylight,
         Self::OrreryCinematic,
         Self::OrreryStudio,
         Self::OrreryDaylight,
+        Self::PrismDay,
+        Self::PrismDusk,
+        Self::LanternNight,
+        Self::LanternDawn,
+        Self::GroveAwaken,
+        Self::GroveFormed,
+        Self::GrovePoints,
+        Self::LumenTide,
+        Self::LumenAfterglow,
+        Self::LumenUnlit,
+        Self::LumenNoBloom,
     ];
 
     #[must_use]
@@ -40,6 +67,17 @@ impl ShowcasePreset {
             Self::OrreryCinematic => "Myth Orrery / Cinematic",
             Self::OrreryStudio => "Myth Orrery / Studio",
             Self::OrreryDaylight => "Myth Orrery / Daylight",
+            Self::PrismDay => "Prism Folio / Day",
+            Self::PrismDusk => "Prism Folio / Dusk",
+            Self::LanternNight => "Lantern Court / Night",
+            Self::LanternDawn => "Lantern Court / Dawn",
+            Self::GroveAwaken => "Memory Grove / Awaken",
+            Self::GroveFormed => "Memory Grove / Formed",
+            Self::GrovePoints => "Memory Grove / Points",
+            Self::LumenTide => "Lumen Tides / Tide",
+            Self::LumenAfterglow => "Lumen Tides / Afterglow",
+            Self::LumenUnlit => "Lumen Tides / Local lights off",
+            Self::LumenNoBloom => "Lumen Tides / Bloom off",
         }
     }
 
@@ -52,6 +90,79 @@ impl ShowcasePreset {
             Self::OrreryCinematic => "orrery-cinematic",
             Self::OrreryStudio => "orrery-studio",
             Self::OrreryDaylight => "orrery-daylight",
+            Self::PrismDay => "prism-day",
+            Self::PrismDusk => "prism-dusk",
+            Self::LanternNight => "lantern-night",
+            Self::LanternDawn => "lantern-dawn",
+            Self::GroveAwaken => "grove-awaken",
+            Self::GroveFormed => "grove-formed",
+            Self::GrovePoints => "grove-points",
+            Self::LumenTide => "lumen-tide",
+            Self::LumenAfterglow => "lumen-afterglow",
+            Self::LumenUnlit => "lumen-unlit",
+            Self::LumenNoBloom => "lumen-no-bloom",
+        }
+    }
+}
+
+/// Built-in examples are ordinary projects with separate scene variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowcaseProject {
+    Portrait,
+    Orrery,
+    Prism,
+    Lantern,
+    Grove,
+    Lumen,
+}
+
+impl ShowcaseProject {
+    pub const ALL: [Self; 6] = [
+        Self::Portrait,
+        Self::Orrery,
+        Self::Prism,
+        Self::Lantern,
+        Self::Grove,
+        Self::Lumen,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Portrait => "Portrait",
+            Self::Orrery => "Myth Orrery",
+            Self::Prism => "Prism Folio",
+            Self::Lantern => "Lantern Court",
+            Self::Grove => "Memory Grove",
+            Self::Lumen => "Lumen Tides",
+        }
+    }
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Portrait => "portrait",
+            Self::Orrery => "orrery",
+            Self::Prism => "prism",
+            Self::Lantern => "lantern",
+            Self::Grove => "grove",
+            Self::Lumen => "lumen",
+        }
+    }
+
+    #[must_use]
+    pub const fn presets(self) -> &'static [ShowcasePreset] {
+        use ShowcasePreset::{PortraitCinematic, PortraitStudio, PortraitDaylight,
+            OrreryCinematic, OrreryStudio, OrreryDaylight, PrismDay, PrismDusk,
+            LanternNight, LanternDawn, GroveAwaken, GroveFormed, GrovePoints,
+            LumenTide, LumenAfterglow, LumenUnlit, LumenNoBloom};
+        match self {
+            Self::Portrait => &[PortraitCinematic, PortraitStudio, PortraitDaylight],
+            Self::Orrery => &[OrreryCinematic, OrreryStudio, OrreryDaylight],
+            Self::Prism => &[PrismDay, PrismDusk],
+            Self::Lantern => &[LanternNight, LanternDawn],
+            Self::Grove => &[GroveAwaken, GroveFormed, GrovePoints],
+            Self::Lumen => &[LumenTide, LumenAfterglow, LumenUnlit, LumenNoBloom],
         }
     }
 }
@@ -67,7 +178,7 @@ pub fn bundled_asset_root() -> PathBuf {
 /// File save rebases those paths using the regular editor/scene IO workflow.
 pub async fn build(asset_root: &Path, preset: ShowcasePreset) -> Result<SceneDocument> {
     let asset_root = std::path::absolute(asset_root)?;
-    match preset {
+    let mut document = match preset {
         ShowcasePreset::PortraitCinematic => {
             build_portrait(&asset_root, portrait::VisualPreset::Cinematic).await
         }
@@ -86,14 +197,75 @@ pub async fn build(asset_root: &Path, preset: ShowcasePreset) -> Result<SceneDoc
         ShowcasePreset::OrreryDaylight => {
             build_orrery(&asset_root, orrery::VisualPreset::Daylight).await
         }
-    }
+        ShowcasePreset::PrismDay => {
+            prism::build(&asset_root, showcase::prism::VisualPreset::Day).await
+        }
+        ShowcasePreset::PrismDusk => {
+            prism::build(&asset_root, showcase::prism::VisualPreset::Dusk).await
+        }
+        ShowcasePreset::LanternNight => {
+            lantern::build(&asset_root, showcase::lantern::VisualPreset::Night).await
+        }
+        ShowcasePreset::LanternDawn => {
+            lantern::build(&asset_root, showcase::lantern::VisualPreset::Dawn).await
+        }
+        ShowcasePreset::GroveAwaken | ShowcasePreset::GroveFormed | ShowcasePreset::GrovePoints => {
+            let mut document = grove::build(&asset_root).await?;
+            if preset != ShowcasePreset::GroveAwaken {
+                grove::configure(
+                    &mut document,
+                    &showcase::editor_support::grove::GroveParams {
+                        reveal: false,
+                        points: preset == ShowcasePreset::GrovePoints,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(document)
+        }
+        ShowcasePreset::LumenTide => {
+            lumen::build(&asset_root, showcase::lumen::VisualPreset::Tide, true, true).await
+        }
+        ShowcasePreset::LumenAfterglow => {
+            lumen::build(
+                &asset_root,
+                showcase::lumen::VisualPreset::Afterglow,
+                true,
+                true,
+            )
+            .await
+        }
+        ShowcasePreset::LumenUnlit => {
+            lumen::build(
+                &asset_root,
+                showcase::lumen::VisualPreset::Tide,
+                false,
+                true,
+            )
+            .await
+        }
+        ShowcasePreset::LumenNoBloom => {
+            lumen::build(
+                &asset_root,
+                showcase::lumen::VisualPreset::Tide,
+                true,
+                false,
+            )
+            .await
+        }
+    }?;
+    document.editor_metadata.insert(
+        "myth.editor.showcase.v1".into(),
+        serde_json::json!({"preset": preset.slug()}),
+    );
+    Ok(document)
 }
 
-fn uri(root: &Path, relative: &str) -> String {
+pub(super) fn uri(root: &Path, relative: &str) -> String {
     root.join(relative).to_string_lossy().replace('\\', "/")
 }
 
-async fn import_model(root: &Path, relative: &str) -> Result<SceneDocument> {
+pub(super) async fn import_model(root: &Path, relative: &str) -> Result<SceneDocument> {
     let mut document = SceneDocument::new();
     document
         .import_gltf(uri(root, relative), root, "showcase/model")
@@ -101,7 +273,11 @@ async fn import_model(root: &Path, relative: &str) -> Result<SceneDocument> {
     Ok(document)
 }
 
-async fn load_source(mut document: SceneDocument, root: &Path, model: &str) -> Result<LoadedScene> {
+pub(super) async fn load_source(
+    mut document: SceneDocument,
+    root: &Path,
+    model: &str,
+) -> Result<LoadedScene> {
     let mut loaded = crate::workflow::instantiate_document(&document, root).await?;
     crate::workflow::resolve_inspector_assets(&mut document, &mut loaded)?;
     crate::reimport::record_import(&mut document, "showcase/model", &root.join(model), root)?;
@@ -109,7 +285,7 @@ async fn load_source(mut document: SceneDocument, root: &Path, model: &str) -> R
     Ok(loaded)
 }
 
-fn name_rig(loaded: &mut LoadedScene, camera: NodeHandle, lights: [NodeHandle; 3]) {
+pub(super) fn name_rig(loaded: &mut LoadedScene, camera: NodeHandle, lights: [NodeHandle; 3]) {
     loaded
         .bindings
         .nodes
@@ -123,7 +299,7 @@ fn name_rig(loaded: &mut LoadedScene, camera: NodeHandle, lights: [NodeHandle; 3
     }
 }
 
-fn enable_startup(loaded: &mut LoadedScene, action: Option<&str>) {
+pub(super) fn enable_startup(loaded: &mut LoadedScene, action: Option<&str>) {
     if let Some(player) = loaded.bindings.animation.players.get_mut("showcase/model") {
         player.enabled = true;
         for (name, state) in &mut player.actions {

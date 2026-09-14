@@ -749,16 +749,26 @@ fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut
                     ("New project...", crate::project_catalog::CatalogCommand::NewProject),
                     ("Open project...", crate::project_catalog::CatalogCommand::OpenProject),
                     ("Save project", crate::project_catalog::CatalogCommand::SaveProject),
-                    ("Create Portrait project...", crate::project_catalog::CatalogCommand::CreatePortrait),
                     ("Close project", crate::project_catalog::CatalogCommand::CloseProject),
                 ] {
                     menu_item(ui, label, "", UiAction::Project(ProjectCommand::Catalog(command)), actions);
                 }
+                ui.menu_button("Create demo project", |ui| {
+                    for template in crate::showcase_scenes::ShowcaseProject::ALL {
+                        menu_item(ui, template.label(), "", UiAction::Project(ProjectCommand::Catalog(
+                            crate::project_catalog::CatalogCommand::CreateShowcase(template)
+                        )), actions);
+                    }
+                });
                 ui.separator();
                 menu_item(ui, "New scene", "Ctrl+N", UiAction::New, actions);
                 ui.menu_button("New showcase scene", |ui| {
-                    for preset in crate::showcase_scenes::ShowcasePreset::ALL {
-                        menu_item(ui, preset.label(), "", UiAction::NewShowcase(preset), actions);
+                    for template in crate::showcase_scenes::ShowcaseProject::ALL {
+                        ui.menu_button(template.label(), |ui| {
+                            for &preset in template.presets() {
+                                menu_item(ui, preset.label().split_once(" / ").map_or(preset.label(), |(_, name)| name), "", UiAction::NewShowcase(preset), actions);
+                            }
+                        });
                     }
                 });
                 menu_item(ui, "Open scene...", "Ctrl+O", UiAction::Open, actions);
@@ -1269,9 +1279,9 @@ fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
                     });
             }
         }
-        if node.gaussian.is_some() {
-            ui.separator();
-            ui.weak("Gaussian component is preserved. Component controls are not yet available.");
+        if let Some(gaussian) = &mut node.gaussian {
+            let managed = crate::gaussian_editor::behavior_controls_component(input.document, &node.id);
+            changed |= crate::gaussian_editor::draw(ui, gaussian, managed);
         }
         ui.separator();
         ui.add(egui::Label::new(RichText::new(&node.id).small().color(MUTED)).truncate())
@@ -1681,6 +1691,7 @@ fn asset_description(asset: &AssetDocument) -> (&'static str, String) {
             "Gaussian",
             match source {
                 myth_scene_io::GaussianSourceDocument::Ply { uri }
+                | myth_scene_io::GaussianSourceDocument::Native { uri }
                 | myth_scene_io::GaussianSourceDocument::Mgs { uri } => uri.clone(),
             },
         ),

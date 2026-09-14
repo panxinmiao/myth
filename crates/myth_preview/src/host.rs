@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::BufRead;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, sync_channel};
 
 use myth::prelude::*;
@@ -20,6 +21,28 @@ struct Prepared {
     loaded: LoadedScene,
     request: PreviewRequest,
     controlled: bool,
+    render_extension: Box<dyn crate::PreviewRenderExtension>,
+    outcome: HostOutcome,
+}
+
+/// Share the first fatal runtime diagnostic with the caller of App::run. A
+/// normal window close is successful; requesting exit after a failure is not.
+#[derive(Clone, Default)]
+struct HostOutcome(Rc<RefCell<Option<String>>>);
+
+impl HostOutcome {
+    fn fail(&self, message: &str) {
+        self.0
+            .borrow_mut()
+            .get_or_insert_with(|| message.to_owned());
+    }
+
+    fn result(&self) -> Result<()> {
+        match self.0.borrow().as_ref() {
+            Some(message) => Err(message.clone().into()),
+            None => Ok(()),
+        }
+    }
 }
 
 /// CLI: `--describe`, or `--request <file> [--controlled] [--simulate <frames>]`.
@@ -28,12 +51,29 @@ pub fn run(registries: SceneRegistries) -> Result<()> {
     run_with_args(registries, std::env::args_os().skip(1))
 }
 
+/// Run a project with optional GPU passes, composed with the normal preview UI.
+pub fn run_with_extension(
+    registries: SceneRegistries,
+    extension: impl crate::PreviewRenderExtension + 'static,
+) -> Result<()> {
+    run_with_args_and_extension(registries, std::env::args_os().skip(1), extension)
+}
+
 // A project transfers its registry to the host entry point for this run; keep
 // ownership consistent with `run` even though loading currently borrows it.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run_with_args(
     registries: SceneRegistries,
     args: impl IntoIterator<Item = OsString>,
+) -> Result<()> {
+    run_with_args_and_extension(registries, args, crate::render_extension::NoRenderExtension)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+pub fn run_with_args_and_extension(
+    registries: SceneRegistries,
+    args: impl IntoIterator<Item = OsString>,
+    render_extension: impl crate::PreviewRenderExtension + 'static,
 ) -> Result<()> {
     let mut args = args.into_iter();
     let mut request_path = None;
@@ -106,11 +146,14 @@ pub fn run_with_args(
         vsync: true,
         ..Default::default()
     };
+    let outcome = HostOutcome::default();
     PREPARED.with(|slot| {
         *slot.borrow_mut() = Some(Prepared {
             loaded,
             request,
             controlled,
+            render_extension: Box::new(render_extension),
+            outcome: outcome.clone(),
         });
     });
     App::new()
@@ -118,7 +161,7 @@ pub fn run_with_args(
         .with_inner_size(1280, 720)
         .with_settings(settings)
         .run::<HostApp>()?;
-    Ok(())
+    outcome.result()
 }
 
 fn simulate(scene: &mut Scene, bindings: &SceneBindings, frames: u32) -> Result<serde_json::Value> {
@@ -154,6 +197,29 @@ struct HostApp {
     exit: bool,
     camera: PreviewCamera,
     letterbox: LetterboxRenderer,
+    render_extension: Box<dyn crate::PreviewRenderExtension>,
+    outcome: HostOutcome,
+}
+
+impl HostApp {
+    fn fail(&mut self, message: String) {
+        self.outcome.fail(&message);
+        emit(&HostEvent::Diagnostic { message });
+        self.exit = true;
+    }
+
+    fn prepare_render_extension(&mut self, renderer: &mut myth::Renderer) -> bool {
+        self.loaded.scene.prepare_render();
+        if let Err(error) =
+            self.render_extension
+                .prepare(renderer, &self.loaded.scene, &self.loaded.assets)
+        {
+            self.fail(format!("Project render extension failed: {error}"));
+            false
+        } else {
+            true
+        }
+    }
 }
 
 impl AppHandler for HostApp {
@@ -193,6 +259,8 @@ impl AppHandler for HostApp {
             exit: false,
             camera: PreviewCamera::default(),
             letterbox: LetterboxRenderer::default(),
+            render_extension: prepared.render_extension,
+            outcome: prepared.outcome,
         }
     }
 
@@ -233,12 +301,14 @@ impl AppHandler for HostApp {
         if self.exit {
             return;
         }
+        if !self.prepare_render_extension(&mut engine.renderer) {
+            return;
+        }
         let scene = &mut self.loaded.scene;
         let (width, height) = engine.size();
         if width == 0 || height == 0 {
             return;
         }
-        scene.prepare_render();
         let camera = match self.camera.snapshot(
             scene,
             [width, height],
@@ -246,8 +316,7 @@ impl AppHandler for HostApp {
         ) {
             Ok(camera) => camera,
             Err(message) => {
-                emit(&HostEvent::Diagnostic { message });
-                self.exit = true;
+                self.fail(message);
                 return;
             }
         };
@@ -267,6 +336,7 @@ impl AppHandler for HostApp {
                 .renderer
                 .begin_frame(scene, camera.camera, &self.loaded.assets, time)
         {
+            let frame = self.render_extension.inject(frame);
             if let Some(pipeline) = pipeline {
                 frame
                     .add_custom_pass(HookStage::AfterPostProcess, move |graph, blackboard| {
@@ -347,6 +417,81 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn render_extension_failure_survives_host_teardown_as_an_error_result() {
+        struct FailingExtension(Arc<AtomicUsize>);
+        impl crate::PreviewRenderExtension for FailingExtension {
+            fn prepare(
+                &mut self,
+                renderer: &mut myth::Renderer,
+                _scene: &Scene,
+                _assets: &myth::assets::AssetServer,
+            ) -> Result<()> {
+                assert!(
+                    renderer.device().is_none(),
+                    "this test must not initialize a GPU"
+                );
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err("duplicate GPU field configuration".into())
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let document = SceneDocument::new();
+        let mut loaded = runtime
+            .block_on(
+                document
+                    .instantiate_with_registries(std::env::temp_dir(), &SceneRegistries::default()),
+            )
+            .unwrap();
+        let stops = Arc::new(AtomicUsize::new(0));
+        loaded
+            .scene
+            .add_behavior(
+                BehaviorMetadata::new("teardown probe"),
+                SimulationProbe {
+                    remove: None,
+                    stops: Arc::clone(&stops),
+                    fail_update: false,
+                    fail_stop: true,
+                },
+            )
+            .unwrap();
+        loaded.scene.update(&Input::default(), 0.0);
+        let outcome = HostOutcome::default();
+        let preparations = Arc::new(AtomicUsize::new(0));
+        let mut host = HostApp {
+            loaded,
+            controls: None,
+            paused: false,
+            exit: false,
+            camera: PreviewCamera::default(),
+            letterbox: LetterboxRenderer::default(),
+            render_extension: Box::new(FailingExtension(Arc::clone(&preparations))),
+            outcome: outcome.clone(),
+        };
+        let mut engine = Engine::new(RendererInitConfig::default(), RendererSettings::default());
+        assert!(!host.prepare_render_extension(&mut engine.renderer));
+        assert!(host.should_exit());
+        assert_eq!(preparations.load(Ordering::SeqCst), 1);
+        drop(host);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        let error = outcome.result().unwrap_err().to_string();
+        assert!(error.contains("Project render extension failed"));
+        assert!(error.contains("duplicate GPU field configuration"));
+        assert!(
+            !error.contains("simulation teardown failure"),
+            "teardown must not replace the original fatal diagnostic"
+        );
+        assert!(
+            HostOutcome::default().result().is_ok(),
+            "a later preview must start with a fresh outcome"
+        );
     }
 
     #[test]

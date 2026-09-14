@@ -2,8 +2,7 @@
 //! Native: cargo run -p showcase --bin lantern_court --release
 //! Keys: 1/2 night/dawn, Space pause, G guide, V dock, L courtyard lights, R reset.
 
-#[path = "rig.rs"]
-mod court;
+use showcase::lantern as court;
 
 use court::{CourtMaterials, CourtRig, VisualPreset};
 use myth::prelude::*;

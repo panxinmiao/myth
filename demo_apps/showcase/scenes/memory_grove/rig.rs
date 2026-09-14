@@ -27,6 +27,7 @@ pub const LOOP_SECONDS: f32 = 12.0;
 pub const CANOPY_BYTES: &[u8] =
     include_bytes!("../../../../examples/assets/memory_grove/canopy.surfels");
 
+#[must_use]
 pub fn camera_fov(aspect: f32) -> f32 {
     (2.0 * ((CAMERA_FOV.to_radians() * 0.5).tan() / aspect.clamp(0.1, 1.0)).atan()).to_degrees()
 }
@@ -134,6 +135,7 @@ pub enum ShadowMode {
 }
 impl ShadowMode {
     #[allow(dead_code, reason = "Interactive selection uses numeric keys")]
+    #[must_use]
     pub const fn from_index(index: u32) -> Self {
         match index {
             1 => Self::Off,
@@ -143,6 +145,7 @@ impl ShadowMode {
         }
     }
     #[allow(dead_code, reason = "The browser bridge uses this value")]
+    #[must_use]
     pub const fn index(self) -> u32 {
         match self {
             Self::Natural => 0,
@@ -157,10 +160,27 @@ pub struct GroveRig {
     #[allow(dead_code, reason = "Capture uses the authored camera without input")]
     pub camera: NodeHandle,
     pub canopy: NodeHandle,
-    key: NodeHandle,
+    pub key: NodeHandle,
     mobile: bool,
 }
 impl GroveRig {
+    /// Rebind the shared presentation rig to an already loaded editable scene.
+    /// Construction does not mutate the scene or reset playback state.
+    #[must_use]
+    pub const fn from_nodes(
+        camera: NodeHandle,
+        canopy: NodeHandle,
+        key: NodeHandle,
+        mobile: bool,
+    ) -> Self {
+        Self {
+            camera,
+            canopy,
+            key,
+            mobile,
+        }
+    }
+
     pub fn new(
         scene: &mut Scene,
         environment: TextureHandle,
@@ -232,20 +252,34 @@ impl GroveRig {
     /// Every A/B selection freezes this same key pose. Exposure, fill and
     /// source albedo stay constant; only casting/receiving roles change.
     pub fn apply_shadows(&self, scene: &mut Scene, mode: ShadowMode) {
+        let meshes: Vec<_> = scene.meshes.iter().map(|(handle, _)| handle).collect();
+        let stage = scene.find_node_by_name("Stage");
+        self.apply_shadows_to(scene, mode, &meshes, stage);
+    }
+
+    /// Apply the same reference lighting to one explicit model. Editor behaviors
+    /// use this scoped entry point so multiple groves never change each other's
+    /// shadow flags or a newly authored mesh elsewhere in the scene.
+    pub fn apply_shadows_to(
+        &self,
+        scene: &mut Scene,
+        mode: ShadowMode,
+        meshes: &[NodeHandle],
+        stage: Option<NodeHandle>,
+    ) {
         let mesh_cast = matches!(mode, ShadowMode::Natural | ShadowMode::MeshToLeaves);
         let mesh_receive = matches!(mode, ShadowMode::Natural | ShadowMode::LeavesToMesh);
         let gs_cast =
             matches!(mode, ShadowMode::Natural | ShadowMode::LeavesToMesh) && !self.mobile;
         let gs_receive = matches!(mode, ShadowMode::Natural | ShadowMode::MeshToLeaves);
-        let handles: Vec<_> = scene.meshes.iter().map(|(handle, _)| handle).collect();
-        for handle in handles {
+        for &handle in meshes {
             scene
                 .edit_node(handle)
                 .set_cast_shadows(mesh_cast)
                 .set_receive_shadows(mesh_receive);
         }
         // The oversized backdrop is a receiver, never an occluder.
-        if let Some(stage) = scene.find_node_by_name("Stage") {
+        if let Some(stage) = stage {
             scene.edit_node(stage).set_cast_shadows(false);
         }
         let mut native = GaussianNativeSurfaceSettings::max_density_plane();
@@ -282,6 +316,12 @@ impl GroveRig {
     }
 
     pub fn present(&self, scene: &mut Scene, progress: f32, points: bool) {
+        scene.set_gaussian_presentation(self.canopy, Self::presentation(progress, points));
+    }
+
+    /// Pure authored snapshot, also used for editor scene variants before Play.
+    #[must_use]
+    pub fn presentation(progress: f32, points: bool) -> GaussianPresentation {
         // Centre well below the plinth makes the radial front read as a
         // nearly vertical upward scan over the small tree's canopy.
         let mut reveal = GaussianRadialReveal::delayed_dual_wave(Vec3::new(0.0, -20.0, 0.0), 27.0)
@@ -324,10 +364,7 @@ impl GroveRig {
             .set_progress(p)
             .expect("clamped presentation progress");
         reveal.set_finish(GaussianRadialRevealFinish::RestoreBaseline);
-        scene.set_gaussian_presentation(
-            self.canopy,
-            GaussianPresentation::new(GaussianReveal::Radial(reveal)),
-        );
+        GaussianPresentation::new(GaussianReveal::Radial(reveal))
     }
 
     #[allow(

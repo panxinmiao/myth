@@ -185,7 +185,7 @@ fn classify(path: &Path) -> Option<ProjectAssetKind> {
         "myth-geometry" => Some(ProjectAssetKind::NativeGeometry),
         "myth-image" => Some(ProjectAssetKind::NativeImage),
         "myth-animation" => Some(ProjectAssetKind::NativeAnimation),
-        "ply" | "mgs" => Some(ProjectAssetKind::Gaussian),
+        "ply" | "mgs" | "myth-gaussian" => Some(ProjectAssetKind::Gaussian),
         _ => None,
     }
 }

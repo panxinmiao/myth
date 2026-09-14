@@ -46,7 +46,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         |_| {},
     );
-    for preset in ShowcasePreset::ALL {
+    for &preset in myth_editor::showcase_scenes::ShowcaseProject::Portrait
+        .presets()
+        .iter()
+        .chain(myth_editor::showcase_scenes::ShowcaseProject::Orrery.presets())
+    {
         println!("Preparing {}", preset.label());
         let (mut native, assets) = pollster::block_on(native_scene(&root, preset))?;
         let document = pollster::block_on(showcase_scenes::build(&root, preset))?;
@@ -472,6 +476,7 @@ async fn native_scene(
             scene.update_subtree(model);
             orrery::play_animation(&mut scene, model).ok_or("Orrery animation is absent")?;
         }
+        _ => return Err("Use showcase_remaining_parity for this preset".into()),
     }
     scene.prepare_render();
     Ok((scene, assets))

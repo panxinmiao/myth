@@ -11,7 +11,7 @@ use myth_project::{
 use myth_scene_io::{LoadedScene, Result, SceneIoError};
 
 use crate::session::EditorSession;
-use crate::showcase_scenes::{self, ShowcasePreset};
+use crate::showcase_scenes::{self, ShowcaseProject};
 use crate::workflow;
 
 pub struct WorkspaceInstall {
@@ -380,15 +380,24 @@ pub async fn create_portrait_project(
     asset_root: PathBuf,
     renderer: ProjectRendererSettings,
 ) -> Result<WorkspaceInstall> {
-    let mut project = create_candidate(&path, "Portrait".into(), renderer)?;
-    let presets = [
-        ("Cinematic", "cinematic", ShowcasePreset::PortraitCinematic),
-        ("Studio", "studio", ShowcasePreset::PortraitStudio),
-        ("Daylight", "daylight", ShowcasePreset::PortraitDaylight),
-    ];
+    Box::pin(create_showcase_project(path, asset_root, ShowcaseProject::Portrait, renderer)).await
+}
+
+/// Create an editable multi-scene example, including its native preview host.
+/// External source assets remain shared; generated assets are saved beside scenes.
+pub async fn create_showcase_project(
+    path: PathBuf,
+    asset_root: PathBuf,
+    template: ShowcaseProject,
+    renderer: ProjectRendererSettings,
+) -> Result<WorkspaceInstall> {
+    let mut project = create_candidate(&path, template.label().into(), renderer)?;
+    require_new_file(&project.root().join("code"))?;
     // Reject all target collisions before writing the first scene.
     let mut planned = Vec::new();
-    for (name, stem, preset) in presets {
+    for &preset in template.presets() {
+        let name = preset.label().split_once(" / ").expect("preset label").1;
+        let stem = preset.slug().split_once('-').expect("preset slug").1;
         let path = target_path(
             &project,
             &project.root().join(format!("scenes/{stem}.mythscene")),
@@ -408,7 +417,7 @@ pub async fn create_portrait_project(
         .await;
         let (session, loaded) = result.map_err(|error| {
             project_error(format!(
-                "Portrait project creation did not complete: {error}. No project catalog was \
+                "Demo project creation did not complete: {error}. No project catalog was \
                  published. Any completed scene files remain in {}.",
                 project.root().display()
             ))
@@ -417,7 +426,16 @@ pub async fn create_portrait_project(
             first = Some((id, session, loaded));
         }
     }
-    let (id, session, loaded) = first.expect("Portrait always has three scenes");
+    let (id, session, loaded) = first.expect("Every demo has scenes");
+    let settings = crate::project_runtime::initialize_showcase(
+        &project,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    )
+    .map_err(|error| project_error(format!(
+        "Demo preview host creation did not complete: {error}. No project catalog was published. \
+         Completed scenes and any generated code remain in {}.", project.root().display()
+    )))?;
+    project.document_mut().rust = Some(settings);
     commit_catalog(&mut project, session.path.as_deref())?;
     Ok(WorkspaceInstall {
         project,

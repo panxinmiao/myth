@@ -213,7 +213,8 @@ pub fn draw(
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(editable, |ui| {
                 if ui
-                    .button("Preview sphere")
+                    .add_enabled(sphere_preview_unavailable(document, id).is_none(), egui::Button::new("Preview sphere"))
+                    .on_disabled_hover_text(sphere_preview_unavailable(document, id).unwrap_or_default())
                     .on_hover_text(
                         "Render this applied material on an isolated sphere in the viewport",
                     )
@@ -359,6 +360,21 @@ fn material_dependencies(material: &MaterialDocument, required: &mut BTreeSet<St
     }
 }
 
+/// Some registered shaders require their authored geometry and have no sphere sample.
+#[must_use]
+pub fn sphere_preview_unavailable(document: &SceneDocument, material_id: &str) -> Option<&'static str> {
+    let Some(AssetDocument::Material(material)) = document.assets.get(material_id) else { return None };
+    let material = match material {
+        MaterialDocument::Gltf { overrides: Some(material), .. } => material.as_ref(),
+        material => material,
+    };
+    if matches!(material, MaterialDocument::Custom(custom) if custom.codec == showcase::editor_support::lumen::MATERIAL_CODEC_ID) {
+        Some("This material requires Lumen emitter geometry. Use Viewport preview to inspect it in the scene.")
+    } else {
+        None
+    }
+}
+
 fn preview_asset_id(document: &SceneDocument, name: &str) -> String {
     (0..=document.assets.len())
         .map(|index| format!("material-preview/{name}/{index}"))
@@ -377,6 +393,9 @@ fn pose_towards(position: Vec3, target: Vec3) -> Result<TransformDocument> {
 /// Only material dependencies and an optional scene environment are copied;
 /// animation, logic, source-layout metadata and authored nodes are excluded.
 pub fn preview_document(document: &SceneDocument, material_id: &str) -> Result<SceneDocument> {
+    if let Some(reason) = sphere_preview_unavailable(document, material_id) {
+        return Err(invalid(reason));
+    }
     let Some(AssetDocument::Material(material)) = document.assets.get(material_id) else {
         return Err(invalid(
             "select a scene material before opening its preview",

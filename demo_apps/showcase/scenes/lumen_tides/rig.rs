@@ -8,6 +8,7 @@ pub const ENV_FILE: &str = "myth_orrery/studio.hdr";
 pub const DURATION: f32 = 12.0;
 pub const CAMERA_FOV: f32 = 48.0;
 
+#[must_use]
 pub fn camera_fov(aspect: f32) -> f32 {
     (2.0 * ((CAMERA_FOV.to_radians() * 0.5).tan() / aspect.clamp(0.1, 1.0)).atan()).to_degrees()
 }
@@ -38,6 +39,7 @@ pub fn fit_depth_range(camera: &mut Camera, position: Vec3, forward: Vec3) {
     }
 }
 
+#[must_use]
 pub fn camera_dock(index: u32) -> (Vec3, Vec3) {
     match index {
         1 => (Vec3::new(3.0, 2.6, 10.0), Vec3::new(0.0, 3.0, -8.0)),
@@ -56,6 +58,7 @@ impl VisualPreset {
         dead_code,
         reason = "Interactive preset selection is absent in capture"
     )]
+    #[must_use]
     pub const fn from_index(index: u32) -> Self {
         if index == 0 {
             Self::Tide
@@ -63,6 +66,7 @@ impl VisualPreset {
             Self::Afterglow
         }
     }
+    #[must_use]
     pub const fn index(self) -> u32 {
         match self {
             Self::Tide => 0,
@@ -74,7 +78,7 @@ impl VisualPreset {
 pub struct LumenRig {
     #[allow(dead_code, reason = "Headless adapter has a fixed camera")]
     pub camera: NodeHandle,
-    sun: NodeHandle,
+    pub sun: NodeHandle,
     environment: TextureHandle,
     mobile: bool,
 }

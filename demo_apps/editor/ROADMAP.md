@@ -143,7 +143,7 @@ Materials 库管理已绑定和未绑定的场景材质，支持搜索、重命�
 
 **M5c：两套示例、六种预设（已接入）**。Portrait 和 Myth Orrery 与原 showcase 共用参数代码，从 File 菜单创建普通可编辑场景，支持保存重开与原生模型动画。验收通过 CPU 配置/注册表/动画对比，以及六套预设在 0/1 秒的原 showcase、编辑器和重开场景 GPU 比较。细节见 [Showcase 复现说明](../../docs/editor-showcase-parity.md)。
 
-**后续示例阶段**：Prism 的共享玻璃材质和交互状态，Lantern 的动态灯光/材质，Grove 的 Gaussian Reveal，Lumen 的自定义材质和 GPU 光注入。逐个补齐数据描述或运行时 codec、编辑入口和动态验收。
+**M5d：完整演示工程（已接入）**。六个工程模板共十七个场景，新增 Prism 的共享玻璃材质、Lantern 的灯光引导、Grove 的 Gaussian Reveal 和 Lumen 的自定义材质及 GPU 光源。演示行为使用共享 rig 和可序列化 codec；工程自动生成支持这些行为与 GPU 扩展的 Rust 预览宿主。Scene IO v7 增加驻留 Gaussian 原生二进制，编辑器补齐 Gaussian 属性编辑和专用材质预览限制。验收覆盖工程创建、编辑/撤销、保存重开、原始示例画面对比与独立宿主，具体结果见 [Showcase 复现说明](../../docs/editor-showcase-parity.md)。
 
 ## M6：工程、多场景与可编程脚本
 
@@ -151,7 +151,7 @@ Materials 库管理已绑定和未绑定的场景材质，支持搜索、重命�
 
 场景路径相对清单、资源 URI 相对场景文件；加入工程不改变资源解析基目录。Save As 保持 SceneId，Duplicate 分配新 ID，移除条目不删除文件，普通保存不重写外部 GLB/贴图/HDR。目标场景准备并保存成功后才提交清单；失败保留当前会话。工程重新打开时恢复有效的最近场景，否则使用启动项；Play scene 仍运行当前编辑场景。Project Save As、运行时场景切换、多标签、叠加场景及可移植资源打包不属于 M6a。
 
-**M6b：脚本基础（后续）**。增加通用 ScriptLogic 适配器、源模块/实例、静态参数 schema 和稳定引用。语言首先验证 Rhai 的 Rust/WASM 集成及执行边界，尚未引入 VM 依赖。M6a 保留 SceneLogic 的既有顺序；脚本阶段倾向一个 update 加 BeforeAnimation / AfterAnimation，旧逻辑默认在动画前，镜头跟随在动画后，阶段间刷新世界矩阵。无需强制第二个 late_update 回调，但保留底层两个调度位置；编辑态不执行，Play 状态与作者文档隔离。
+**M6b：行为组件与 Rust 项目宿主（已接入）**。行为拥有稳定实例 ID、节点归属、参数 schema、显式引用、启用状态与 BeforeAnimation / AfterAnimation 执行阶段。Rust 编译型行为通过项目注册表成为可创建的组件；编辑器支持生成行为源码、查看/编辑代码、构建并发现类型，以及多个类型和实例。独立播放会话支持暂停、单步和停止，修改 Rust 后重建并重新启动该会话；编辑器内预览继续用于动画和已有 codec。解释型脚本、动态库热替换及通用状态迁移尚未实现。使用方法见[行为组件说明](../../docs/behavior-components.md)。
 
 **M6c：工程运行（后续）**。Play Project 使用启动场景，运行器在帧边界处理脚本发出的场景切换请求，异步加载成功后连同正确 AssetServer 和 bindings 一起提交；覆盖失败/重复/取消请求、生命周期和项目全局状态。当前 SceneManager 不等于已实现文件场景调度。
 

@@ -143,7 +143,7 @@ Runtime snapshot 可通过 codec 捕获活实例的当前参数/状态；Editor 
 
 ### v6 迁移与缺失实现
 
-Scene IO 当前格式为 v6。读取 v2–v5 时，旧行为按数组位置获得确定性的 `legacy/behavior/{index}`，默认 owner 为 Scene、enabled 为 true、阶段为 BeforeAnimation；同内容多个实例仍有独立 ID。保存为 v6 后这些 ID 显式写入文件，后续重排不改变身份。v1 原本没有行为数据。
+Scene IO 当前格式为 v7，行为身份契约自 v6 引入。读取 v2–v5 时，旧行为按数组位置获得确定性的 `legacy/behavior/{index}`，默认 owner 为 Scene、enabled 为 true、阶段为 BeforeAnimation；同内容多个实例仍有独立 ID。保存为当前版本后这些 ID 显式写入文件，后续重排不改变身份。读取 v6 时保留已有身份及执行设置；v1 原本没有行为数据。
 
 原生动画侧文件的 URI、内容摘要和数据在升级时保留。格式版本和 codec 版本是两件事：codec 版本变化需应用显式提供迁移，`BehaviorRegistry::migrate_document` 默认拒绝未实现的迁移。
 
@@ -198,6 +198,12 @@ registries.behaviors.set_source(
 - 正常暂停、单步、继续和停止；修改源码再次构建，无需重启编辑器。
 
 当前未提供运行中热重载、宿主画面嵌入编辑器、项目全局脚本、跨场景切换、脚本语言 VM、SaveGame 或执行时间预算。下一阶段需在这些能力上分别定义状态迁移、资源上下文和失败恢复规则，见[项目与执行设计](editor-project-scripting-design.md)。
+
+## 带 GPU 扩展的项目
+
+需要计算着色器或自定义渲染 pass 的行为，仍把可编辑参数、节点与资产引用保存在普通 Behavior 中；GPU buffer、pipeline 和逐帧资源由预览宿主管理。`myth_preview::PreviewRenderExtension` 提供 `prepare(renderer, scene, assets)` 与 `inject(FrameComposer)`，通过 `run_with_extension` 接入宿主，保留相机、黑边和最终输出链。类型目录导出与 `--simulate` 不初始化 GPU，也不调用这两个渲染方法。
+
+编辑器生成的演示工程在 `code/src/behaviors.rs` 中示范这一模式：注册共享 Showcase codec，用 `LumenRenderer` 为 Lumen Tides 注入 GPU 灯光。main 调用 `behaviors::run`；新增 Rust Behavior 会保留这个入口。手工修改入口时也应保留 adapter，否则 CPU 行为虽能运行，GPU 专有效果却不会渲染。GPU 扩展目前需要宿主显式编译接入，不通过场景 JSON 加载可执行模块。
 
 ## 开发者自动回归
 

@@ -20,7 +20,9 @@ const GENERATED_FILE: &str = "src/generated_behaviors.rs";
 const MAX_MAP_BYTES: u64 = 1024 * 1024;
 const LEGACY_MAIN: &str = "mod behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    myth_preview::run(behaviors::registries()?)\n}\n";
 const GENERATED_MAIN: &str = "mod behaviors;\nmod generated_behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    let mut registries = behaviors::registries()?;\n    generated_behaviors::register(&mut registries.behaviors)?;\n    myth_preview::run(registries)\n}\n";
-const INTEGRATION: &str = "Add `mod generated_behaviors;` to your binary module. After constructing your SceneRegistries and before myth_preview::run(registries), call:\n\n    generated_behaviors::register(&mut registries.behaviors)?;\n\nThe generated file is src/generated_behaviors.rs relative to the configured Cargo.toml. Your custom main.rs was preserved. If your binary is outside src/main.rs, reference the generated module with an appropriate #[path = \"...\"] attribute.";
+const DEMO_MAIN: &str = "mod behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    behaviors::run(behaviors::registries()?)\n}\n";
+const GENERATED_DEMO_MAIN: &str = "mod behaviors;\nmod generated_behaviors;\n\nfn main() -> myth_preview::Result<()> {\n    let mut registries = behaviors::registries()?;\n    generated_behaviors::register(&mut registries.behaviors)?;\n    behaviors::run(registries)\n}\n";
+const INTEGRATION: &str = "Add `mod generated_behaviors;` to your binary module. After constructing your SceneRegistries and before launching the preview, call:\n\n    generated_behaviors::register(&mut registries.behaviors)?;\n\nKeep your existing preview entry point, including behaviors::run(registries) if it supplies custom renderer passes. The generated file is src/generated_behaviors.rs relative to the configured Cargo.toml. Your custom main.rs was preserved. If your binary is outside src/main.rs, reference the generated module with an appropriate #[path = \"...\"] attribute.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,13 +208,24 @@ pub fn create(
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .map(|text| text.replace("\r\n", "\n"));
     let uses_main = configured_binary_uses_main(project, &code)?;
-    let upgrade_main = uses_main && known_main.as_deref() == Some(LEGACY_MAIN);
-    let integration =
-        if uses_main && (upgrade_main || known_main.as_deref() == Some(GENERATED_MAIN)) {
-            None
-        } else {
-            Some(INTEGRATION.into())
-        };
+    let upgrade_main = if uses_main {
+        match known_main.as_deref() {
+            Some(LEGACY_MAIN) => Some(GENERATED_MAIN),
+            Some(DEMO_MAIN) => Some(GENERATED_DEMO_MAIN),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let already_integrated = matches!(
+        known_main.as_deref(),
+        Some(GENERATED_MAIN | GENERATED_DEMO_MAIN)
+    );
+    let integration = if uses_main && (upgrade_main.is_some() || already_integrated) {
+        None
+    } else {
+        Some(INTEGRATION.into())
+    };
     map.behaviors.push(spec.clone());
     map.behaviors
         .sort_by(|left, right| left.module.cmp(&right.module));
@@ -238,11 +251,11 @@ pub fn create(
             after: next_map,
         },
     ];
-    if upgrade_main {
+    if let Some(upgraded_main) = upgrade_main {
         changes.push(FileChange {
             path: main_path,
             before: main_bytes,
-            after: GENERATED_MAIN.as_bytes().to_vec(),
+            after: upgraded_main.as_bytes().to_vec(),
         });
     }
     let mut created_directories = Vec::new();
@@ -800,6 +813,56 @@ mod tests {
             )
             .unwrap(),
             first.path
+        );
+    }
+
+    #[test]
+    fn showcase_main_keeps_the_renderer_adapter_through_repeated_additions() {
+        for main in [DEMO_MAIN.to_string(), DEMO_MAIN.replace('\n', "\r\n")] {
+            let fixture = Fixture::new(Some(&main));
+            let source = fs::read(fixture.code().join("src/behaviors.rs")).unwrap();
+            for module in ["tour", "camera_tracking"] {
+                let created = create(
+                    &fixture.project,
+                    &spec(module, BehaviorOwnerPolicy::Scene),
+                    &BehaviorCatalog::default(),
+                )
+                .unwrap();
+                assert!(created.integration.is_none());
+                assert_eq!(
+                    fs::read_to_string(fixture.code().join("src/main.rs")).unwrap(),
+                    GENERATED_DEMO_MAIN
+                );
+                assert_eq!(
+                    fs::read(fixture.code().join("src/behaviors.rs")).unwrap(),
+                    source
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn customized_showcase_entry_point_is_preserved_with_adapter_integration_hint() {
+        let main = DEMO_MAIN.replace(
+            "behaviors::run(behaviors::registries()?)",
+            "// User-specific launch behavior\n    behaviors::run(behaviors::registries()?)",
+        );
+        let fixture = Fixture::new(Some(&main));
+        let created = create(
+            &fixture.project,
+            &spec("tour", BehaviorOwnerPolicy::Scene),
+            &BehaviorCatalog::default(),
+        )
+        .unwrap();
+        assert!(
+            created
+                .integration
+                .unwrap()
+                .contains("Keep your existing preview entry point")
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.code().join("src/main.rs")).unwrap(),
+            main
         );
     }
 

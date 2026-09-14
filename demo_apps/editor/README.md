@@ -2,7 +2,7 @@
 
 Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享 Cargo workspace。它使用引擎的公开接口和 `myth_scene_io`，为场景创建、属性编辑、预览及保存提供最小工作闭环。初期留在仓库内便于同步验证引擎变化；应用内部按编辑会话、界面、视口和运行时适配分层，后续可以整体迁移为独立项目。
 
-当前支持项目清单与多场景编辑（M6a），以及对象/相机动画制作、灯光环境和渲染配置、SSS 资产、材质球预览、场景镜头预览和 Grid 深度遮挡。Portrait 和 Myth Orrery 可从 Showcase 预设创建普通可保存场景；Portrait 还可以直接创建包含三种光照场景的工程。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，界面使用英文，避免依赖系统中文字体。后续脚本与工程运行的范围见[开发阶段](ROADMAP.md)。
+当前支持项目清单与多场景编辑，以及对象/相机动画制作、灯光环境和渲染配置、SSS 资产、材质球预览、场景镜头预览和 Grid 深度遮挡。六个 Showcase 均提供内置演示工程，共 17 个场景变体，支持保存、重载及两种预览模式。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，界面使用英文，避免依赖系统中文字体。后续脚本与工程运行的范围见[开发阶段](ROADMAP.md)。
 
 ## 启动
 
@@ -79,7 +79,20 @@ Animation 标题栏的 `Maximize` 扩大时间轴工作区，`Restore` 返回原
 
 工程打开期间也可以编辑独立场景，保存后不会自动登记到清单；需要时使用 Add existing。独立场景另存为不能覆盖工程清单或已登记的另一场景；应先打开对应清单项进行编辑。若场景已经保存而清单写入失败，错误会明确报告这一部分完成的状态，内存中的原会话仍保留，磁盘场景不会自动回滚。
 
-**Create Portrait project...** 在所选清单目录下生成 `scenes/cinematic.mythscene`、`studio.mythscene`、`daylight.mythscene`，复用 Showcase 的 Portrait rig 与资源来源。三份场景各自保存光照、环境和镜头配置，可以逐个打开、修改、保存与重新加载；GLB/HDR/LUT 沿用相同来源，不复制三份源文件。该模板需要仓库中的 Showcase 资源可用，资源缺失时报告错误。它不建立场景继承关系，修改一份场景不会自动修改另外两份。
+**File > Create demo project** 或 **Project > Scenes > Create demo project** 在所选的新目录中生成普通工程、`scenes/` 下的场景变体和 `code/` 下的 Rust 预览宿主。六个入口分别为 Portrait、Myth Orrery、Prism Folio、Lantern Court、Memory Grove 和 Lumen Tides；现有目录中的工程、场景及代码不会被覆盖。只需单个示例时，可用 **File > New showcase scene** 的分类菜单。
+
+| 演示工程 | 场景变体 | 主要编辑入口 |
+| --- | --- | --- |
+| Portrait | Cinematic / Studio / Daylight | SSS profile、皮肤材质、灯光、环境、LUT |
+| Myth Orrery | Cinematic / Studio / Daylight | 动画、材质、环境及后处理 |
+| Prism Folio | Day / Dusk | Folio_Cycle 动画、玻璃材质、SceneLogic 色散开关、场景相机 |
+| Lantern Court | Night / Dawn | 灯光与发光材质、SceneLogic 引导时序和院灯开关、多个镜头 |
+| Memory Grove | Awaken / Formed / Points | Gaussian 属性、SceneLogic 展开、点模式、运动光源与阴影对照 |
+| Lumen Tides | Tide / Afterglow / Local lights off / Bloom off | SceneLogic GPU 灯场参数、发光体节点变换、场景 Bloom |
+
+每份场景各自保存配置，可逐个打开、修改、保存与重载。变体之间没有继承关系，修改一份不会修改其余场景。GLB/HDR/LUT 使用仓库内的外部源文件；Gaussian 和程序化发光体几何保存为场景旁的原生二进制。模板要求仓库中的 Showcase 资源可用，生成的 Rust 工程也使用当前 SDK 路径；迁移工程时需一起处理这些外部依赖。
+
+新演示工程的 **Play project** 可以直接构建运行；**New Rust behavior...** 会向同一宿主增加自定义行为，并保留演示所需的 codec 与 GPU 渲染扩展。Viewport preview 同样支持这四种演示内置行为。Lantern 默认从完全点亮的 6 秒状态开始，可在 SceneLogic 将 `start_time` 设为 0 查看引导动画，`loop_sequence` 启用循环；预览时 G 重播、L 切换院灯。Grove 的展开/点模式等由其行为控制，需在 SceneLogic 中调整。Lumen 当前每个场景支持一个 GPU 灯场，可选择 512 或 2048 盏灯；GPU 分配只存在于预览会话，不写入 JSON。完整控制和对照步骤见[Showcase 对齐记录](../../docs/editor-showcase-parity.md)。
 
 **Viewport preview 和 Play project 都使用当前编辑场景**：前者在编辑器内预览已注册行为，后者编译并启动项目独立宿主。启动场景目前用于打开工程时的默认选择，尚未实现按启动项执行多场景流程、脚本切换、同时运行多个场景或项目全局状态。独立场景仍可直接打开，不要求创建工程；项目 Rust 构建需要工程上下文。
 
@@ -91,6 +104,8 @@ cargo run -j 1 -p myth_editor --release --example project_portrait
 ```
 
 默认输出 `target/m6a-portrait-project/portrait.myth-project.json`；使用 `-- "D:/MyPortrait"` 可指定新目录。若清单已经存在，只打开并验证，不覆盖已有修改。验证会检查三份场景的资源可用性；完成后在编辑器中使用 Open project 打开清单。
+
+生成全部六个演示工程并逐场景检查资源，可运行 `cargo run -j 1 -p myth_editor --example showcase_projects -- "D:/MythDemos"`。已有清单只会打开验证。画面对照分别使用 `showcase_parity`（Portrait / Orrery）与 `showcase_remaining_parity`（其余四项）示例；后者默认将原生、编辑器场景镜头与保存重载的截图写入 `target/editor-showcase-remaining-parity/`。
 
 ## 项目资源、重新导入与恢复（M3b2）
 
@@ -299,7 +314,7 @@ cargo run -p myth_editor --release --example showcase_parity
 
 项目自定义行为的目录通过构建宿主取得；编辑器加载其元数据生成表单，不在自身进程加载项目 Rust 类型。未知或版本不匹配的行为保留原始数据，仍可打开和保存；Viewport preview 明确提示并跳过缺失实现，完整执行使用 Play project。自定义材质的 codec 加载规则没有改为宽松。
 
-保存使用场景 **v6**，持久保存实例 ID、owner、enabled、phase 及原有 params / state / refs。旧场景为行为生成确定性 `legacy/behavior/{index}`，默认 Scene / enabled / BeforeAnimation，首次保存后固定 ID；原生动画侧文件保持既有引用。详细契约见[行为组件指南](../../docs/behavior-components.md)。
+保存使用场景 **v7**，保留 v6 引入的实例 ID、owner、enabled、phase 及原有 params / state / refs。v2–v5 旧场景为行为生成确定性 `legacy/behavior/{index}`，默认 Scene / enabled / BeforeAnimation，首次保存后固定 ID；v6 已有身份及原生动画侧文件引用保持不变。详细契约见[行为组件指南](../../docs/behavior-components.md)。
 
 ## 项目 Rust 与独立运行
 
@@ -381,9 +396,9 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 ## 已支持数据与当前边界
 
-编辑器可以加载和保留 Scene IO 支持的骨骼、蒙皮、Morph、动画、world-marker 等数据。动画、Morph 和蒙皮已有上述面板；world-marker 仍由 Scene IO 保留，尚无专用制作工具。能够往返保存某种数据，不代表界面已经提供完整制作能力。
+编辑器可以加载和保留 Scene IO 支持的骨骼、蒙皮、Morph、动画、world-marker 等数据。动画、Morph 和蒙皮已有上述面板；Gaussian 具有 LOD、原生表面照明与阴影、径向/网格显现及点显示参数面板，修改支持即时预览和撤销。Memory Grove 行为负责的属性会提示到 SceneLogic 调整，禁用该行为后可制作静态 Gaussian 表面。world-marker 仍由 Scene IO 保留，尚无专用制作工具。能够往返保存某种数据，不代表界面已经提供完整制作能力。
 
-自定义材质仍需要编辑器实际注册其 codec 才能加载。行为允许编辑时保留未知实现，按稳定实例 ID 往返保存；项目原生行为由独立宿主注册并严格执行，编辑器内预览会提示跳过。默认 Scene IO 注册表为空，编辑器显式注册 DayNightCycle、Rotator 和 FollowCamera。
+自定义材质仍需要编辑器实际注册其 codec 才能加载。行为允许编辑时保留未知实现，按稳定实例 ID 往返保存；项目原生行为由独立宿主注册并严格执行，编辑器内预览会提示跳过。默认 Scene IO 注册表为空，编辑器显式注册 DayNightCycle、Rotator、FollowCamera 及四种 Showcase 行为，并注册 Lumen 的自定义发光体材质。
 
 当前尚未提供：
 

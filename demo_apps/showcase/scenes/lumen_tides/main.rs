@@ -1,6 +1,5 @@
 //! Lumen Tides — an original light sculpture driven by GPU clustered illumination.
-mod gpu_lights;
-mod rig;
+use showcase::{lumen as rig, lumen_gpu as gpu_lights};
 
 use gpu_lights::GpuLightField;
 use myth::prelude::*;

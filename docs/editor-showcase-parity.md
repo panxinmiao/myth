@@ -1,66 +1,65 @@
-# Showcase 场景与编辑器的一致性基准
+# 编辑器演示工程与 Showcase 对照
 
-Showcase 是编辑器的真实内容验收集。目标是把模型、材质、相机、灯光、环境及动画转为可编辑的场景资产，经过 Save / Open 后仍保持相同参数和播放效果。只导入示例的 GLB 不等于导入完整示例：示例程序还会设置 HDR、LUT、SSS profile、灯光和镜头。
+编辑器内置演示以普通 Myth 项目生成到用户选择的目录。场景、材质、动画、行为组件与渲染配置使用正常保存和加载流程；生成后可以编辑、复制场景、切换启动场景，也可以继续添加自己的 Rust Behavior。
 
-## 当前入口
+## 演示内容
 
-在编辑器选择 **File → New showcase scene**，可以创建以下六个可编辑场景：
-
-| 示例 | 预设 | 覆盖能力 |
+| 工程 | 场景 | 可验证的能力 |
 | --- | --- | --- |
-| Portrait | Cinematic / Studio / Daylight | GLB 蒙皮、Morph 与动画；Object_9 皮肤材质和 SSS profile；HDR IBL；独立背景；3D LUT；后处理；场景相机和 AA |
-| Myth Orrery | Cinematic / Studio / Daylight | GLB 层级、共享物理材质、持续循环动画；HDR；三点灯光、阴影；镜头与后处理 |
+| Portrait | Cinematic、Studio、Daylight | 导入角色、骨骼动画、皮肤 SSS 注册表、LUT、环境与相机设置 |
+| Myth Orrery | Cinematic、Studio、Daylight | 导入动画、玻璃和金属材质、三种灯光环境 |
+| Prism Folio | Day、Dusk | 三片折叠玻璃的姿态与循环、透射、体积吸收和色散对照 |
+| Lantern Court | Night、Dawn | 28 盏局部灯、灯罩发光材质、单次引导点亮、庭院壁灯开关 |
+| Memory Grove | Awaken、Formed、Points | 39,600 个定向 Gaussian surfel、四秒单次显现、移动主灯、点与叶片、四种阴影对照 |
+| Lumen Tides | Tide、Afterglow、Local lights off、Bloom off | 自定义材质及 WGSL、GPU 生成局部光源、光点动画、照明与 Bloom 独立对照 |
 
-新建示例和重新打开示例场景时，编辑器采用活动场景镜头取景。可以切换回 Editor camera 自由检查场景，也可以编辑镜头、材质、灯光和动画，然后保存为普通 `.mythscene` 文件。
+共六个工程模板、十七个场景。四个新增工程沿用对应 Showcase 的共享 rig、资源和着色器；动态控制由可序列化的 SceneLogic/Behavior 组件提供。工程中的各场景拥有自己的相机、灯光、材质参数与行为数据。
 
-示例资源默认来自仓库 `examples/assets`。保存时仍引用原 GLB / HDR / LUT 文件，路径按场景文件所在目录重定位。原美术资源不会被覆盖；动画密集数据由普通场景保存流程写入原生动画侧文件。迁移到另一台机器时，需要一并携带场景、原生资源目录及引用的外部文件；Project 面板可查看和修复依赖路径，目前没有自动打包功能。
+## 使用与预览
 
-这些模板复用原 viewer 的 Rust 构建代码：Portrait 的预设、镜头和皮肤绑定位于 [`scenes/portrait/rig.rs`](../demo_apps/showcase/scenes/portrait/rig.rs)，原 Portrait 应用和编辑器通过 `showcase::portrait` 同时调用；Myth Orrery 继续复用原 [`rig.rs`](../demo_apps/showcase/scenes/myth_orrery/rig.rs)。编辑器的 [`showcase_scenes.rs`](../demo_apps/editor/src/showcase_scenes.rs) 只负责资源来源、持久 ID、动画启动策略及普通场景文档转换。修改示例艺术参数时，修改共享 rig 即可，避免维护另一份编辑器参数表。
+1. 在编辑器的演示工程入口选择模板，为新的 `.myth-project.json` 选择一个新目录。
+2. 在 Project 场景列表切换不同配置。修改场景后使用普通 Save；修改启动场景等项目配置后保存项目。
+3. 在 SceneLogic 中选择演示行为，编辑可见参数与节点/材质引用。编辑器内预览使用场景模拟时间，暂停时动态逻辑随模拟一起停止。
+4. 使用 Viewport preview 检查场景内动画与内置演示行为。使用 Play project 检查真实项目宿主及自己添加的 Rust 行为。
+5. 使用 New Rust behavior 创建自己的类型，Build 后添加实例；修改 Rust 源码后重新构建并重启播放会话。
 
-## 一致性的边界
+每个演示项目均自动生成 `code/Cargo.toml`、`code/src/main.rs` 和 `code/src/behaviors.rs`。宿主显式注册 Showcase 行为与自定义材质；保留 `behaviors::run` 提供的渲染扩展，Lumen Tides 的 GPU 光源才能参与渲染。编辑器生成的新行为模块与原注册文件分开存放。
 
-| 数据 | 保存位置 / 运行方式 |
-| --- | --- |
-| 镜头姿态、透视参数、AA | 场景的 Camera 节点；编辑器 Look Through 使用同一设置并拥有自己的渲染历史 |
-| 灯光、阴影、背景、Ambient、IBL、后处理 | 普通场景设置和 Light 节点 |
-| 物理材质、SSS profile、HDR 与 3D LUT | 场景资产表；材质引用持久 profile ID，加载时分配实际注册表槽位 |
-| 模型动画、蒙皮、Morph | 场景动画与资源数据；启动动作在 Play 时按保存的策略运行 |
-| 各向异性过滤 | 渲染器 / 编辑器项目设置；桌面 Showcase 使用 4，场景文件不冒充保存此全局选项 |
-| Web 按钮、OrbitControls 输入、Portrait 60 秒后自动绕镜 | 原 viewer 的交互行为；不写成隐藏的场景脚本，编辑器使用自己的导航和播放控制 |
+## 重点对照
 
-基准采用桌面配置、固定 16:9 画幅和固定动画采样时间。原网页为了小屏幕调整视场角或关闭部分效果的设备策略，不是另一套待保存的场景内容。Cinematic 的胶片颗粒等效果及 GPU 浮点计算也意味着跨设备不要求 PNG 字节完全相同；验收同时检查参数和画面差异。
+**Prism Folio**：在同一灯光、相机和时间下比较色散开关，再暂停并调整玻璃页姿态。保存后重开应保持配置。折射仍遵循引擎现有的屏幕空间实现，视野外物体、投射焦散和多次折射不属于本示例新增能力。
 
-## 自动验收
+**Lantern Court**：检查 Night/Dawn 的光照和阴影设置。单次 Follow the light 在六秒处停留；暂停应同时冻结灯光强度与灯罩材质。庭院开关只影响对应壁灯，不应改变整个场景的环境、曝光或其它灯具。
 
-在仓库根目录运行（PowerShell）：
+**Memory Grove**：Awaken 在播放时执行一次四秒显现，然后保持完整叶片；Formed 和 Points 的编辑态也应分别显示完整叶片与点。行为参数可以启用移动主灯，并选择 Natural、Off、Mesh to leaves、Leaves to mesh。阴影角色仅应用到行为引用的模型，不应修改其它实例。保存运行快照会保留独立的显现和光照时钟。
 
-```powershell
-$env:CARGO_INCREMENTAL = '0'
-cargo test -p myth_editor --test showcase_scenes
-cargo run -p myth_editor --release --example showcase_parity
+**Lumen Tides**：比较局部光源开关时光点仍应存在；比较 Bloom 时真实局部照明仍应存在。运行宿主通过 GPU 渲染扩展生成光源，而不是用发光材质或少量 CPU 灯光替代。自定义渲染宿主必须同时安装注册表和该渲染扩展。
+
+## 资源与持久化
+
+- 原始 GLB、HDR 等外部文件仍按来源引用，不会因保存演示场景而改写。移动工程到其它机器时仍需提供这些外部依赖；生成演示工程并非自动制作完全独立的资源发布包。
+- 新生成的 CPU 几何、纹理和原生 Gaussian 数据通过普通 Save 写入 `<场景文件名>.assets/`，场景内采用相对路径和按内容命名的文件。保存完成后的生成资产不依赖模板构建时的临时缓存。
+- Memory Grove 使用 `.myth-gaussian` 二进制保存几何 packed words、共享 SH 表和索引、页面边界、坐标基底、颜色空间及抗锯齿相关设置。39,600 个 surfel 的密集数据不会嵌入 JSON。
+- 原生 Gaussian 格式第一版支持完整驻留的 `MythPackedV1` 页面。流式 MGS 和其它编码继续引用其原始可移植来源；不会静默降级为 PLY，也不会隐式转码改变精度。
+- 行为文件只保存类型 ID、版本、参数、状态和声明的节点/资产引用。运行时句柄、GPU 缓冲区和外部可执行代码不写进场景文档。
+
+## 验收方法
+
+自动化覆盖分为两层：`showcase_projects` 测试创建工程、相对场景路径、切换、保存重开、宿主注册和冲突保护；各场景独立测试检查共享 rig 对照、动画时钟、材质、灯光和生成资产。其中 Memory Grove 还验证原始 canopy 与二进制重载结果逐字节一致，并在删除私有临时源、移动场景目录后重新打开。
+
+视觉验收使用相同桌面质量设置、场景相机、宽高比与模拟时间，对比原 Showcase、编辑器预览和保存重开。不要使用不同的编辑器导航姿态判断场景相机的一致性。
+
+2026-09-14 的 Windows Release GPU 验收通过了十一种新增配置在 0/1 秒的三方对比，并额外验证 Lumen 发光节点移动、旋转和缩放后的灯光与几何一致性，共生成 69 张 1280×720 图像。各次对比的平均 RGB 误差均小于 0.00001/255；动态配置还通过实际画面变化断言。切入 Lumen 时启用 GPU 聚类照明，离开后恢复此前渲染设置。图像及完整指标位于运行目录 `target/editor-showcase-remaining-parity/` 和 `target/showcase-gpu-parity.log`。
+
+生成的 Rust 宿主已完成真实构建，导出包含四个演示行为在内的七种行为类型，并对全部十七个保存场景执行 120 帧模拟。Prism、Grove、Lumen 的独立窗口通过渲染、暂停、单步、恢复和停止确认；故意添加第二个 Lumen 灯场时，宿主报告具体诊断并返回非零退出状态。编辑器保留退出前的尾部日志，失败不会伪装成正常停止。记录位于 `target/showcase-native-host-verification.log` 和 `target/showcase-host-verification/`。
+
+最后一轮回归通过 156 项编辑器单元测试、10 项宿主单元测试和 35 项格式/迁移测试；各新增场景、项目生成、Gaussian 编辑与原生二进制测试亦已通过。严格 Clippy 检查覆盖 `myth_scene_io`、`myth_preview`、`showcase`、`myth_editor` 的全部 targets，使用 `--no-deps -- -D warnings`。
+
+可用以下命令重复生成工程及画面对照。已有工程清单会被重开验证，不会覆盖重建。
+
+```sh
+cargo run -p myth_editor --release --example showcase_projects
+cargo run -p myth_editor --release --example showcase_remaining_parity -- all
 ```
 
-CPU 测试检查六个预设的资源、材质/profile、相机、启动动画、完整保存重开数据及源 GLB 不被改写。GPU 示例对每个预设在 0 秒和 1 秒分别生成：
-
-1. 原生 glTF 加载器与原 Showcase 共享 rig 的参考画面。
-2. 普通编辑器场景的 `Viewport::ActiveScene` 画面。
-3. 通过正常 Save / Open 后，在同一个视口流程中的画面。
-
-三者使用同样的 960 × 540 画幅、4 级各向异性过滤、镜头 AA 和渲染管线；检查图像包含实际内容，并比较 RGB 平均误差与明显变化的像素比例。结果及可直接在编辑器打开的六份场景位于 `target/editor-showcase-parity/`。这个基准使用真实相机预览通路，后续增加相机、材质或 IO 能力时可重跑。
-
-另外使用独立几何场景验证 Editor camera：继承活动场景 TAA 与本地 MSAA 4 覆盖各连续渲染八帧，检查相机身份、抖动与 Camera Cut，并确认作者相机未被修改。六个示例也检查 0/1 秒之间存在实际动画变化；灯光按 rig 角色对应，不依赖组件容器迭代顺序。
-
-2026-09-13 本机 Release 验收通过：六预设 × 两个时间点，共 24 次画面对比的 RGB 平均误差均为 0；自由相机两组验收通过。编辑器 CPU 回归合计 262 项通过、1 项可选外部模型测试跳过，Scene IO 77 项通过，量化/稀疏 Morph 专项 6 项通过。编辑器全部目标、Scene IO、Morph loader 以及两个原 Showcase 应用通过严格 Clippy 检查。像素结果描述本机固定配置，不承诺不同 GPU 或分辨率之间逐字节一致。
-
-## 后续场景应补充的能力
-
-剩余示例继续按完整场景行为纳入，不以静态截图或单帧导出代替其交互和运动语义。
-
-| 示例 | 已有可复用数据 | 纳入一致性基准前需要补充 |
-| --- | --- | --- |
-| Prism Folio | HDR、镜头、灯光、Folio_Cycle；物理透射、IOR、厚度、吸收与色散均已有场景数据表示 | 共享玻璃材质的创建/注册，三块玻璃节点覆盖与阴影约定；将两种光照、色散开关和页面姿态作为显式可编辑状态；加入透射画面回归 |
-| Lantern Court | GLB、28 盏局部灯光、阴影、24 个发光材质、背景/HDR | `CourtRig::animate` 随时间改变灯光强度并切换材质；需要可序列化的灯光/材质动画属性或注册的 SceneLogic codec，保留时序、courtyard 开关和停止位置 |
-| Memory Grove | GLB、原生受光 Gaussian 材质/阴影、径向 Reveal 表现参数 | 自定义 `.bin` 树冠数据源的可持久加载描述，或可靠原生 Gaussian 资产导出；四秒 Reveal 和移动主灯的可保存时间/行为；验证 Gaussian 与网格双向投射/接收阴影 |
-| Lumen Tides | 建筑 GLB、HDR、相机与后处理 | `GpuLightField` 的自定义发光材质 codec、程序几何资产，以及每帧 GPU 灯光缓冲生成/渲染图注入的显式宿主能力；保存数量/预设/时间等参数并由注册代码重建，不能把 GPU handle 写入 JSON |
-
-推进顺序建议为 Prism Folio → Lantern Court → Memory Grove → Lumen Tides。前两项扩展常规材质和动画/SceneLogic 工作流，后两项再验证自定义资源源描述及 GPU 渲染扩展的生命周期。
+桌面演示工程采用明确的桌面配置；浏览器版的触摸交互、页面按钮、设备自动降级和无障碍媒体偏好不作为场景内容复制。编辑器提供对应的场景、行为和预览控制。演示源码当前通过 SDK 路径依赖构建，复制项目到另一台机器后需要配置可用的 Myth SDK 与 Rust 工具链。
