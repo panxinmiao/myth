@@ -1,4 +1,4 @@
-//! Headless GPU acceptance for fields authored through the ordinary editor API.
+//! Headless GPU acceptance for code-authored fixtures and compatibility adapters.
 //! No showcase models or HDRs are loaded. Optional argument: output directory.
 
 use std::error::Error;
@@ -7,13 +7,15 @@ use std::path::Path;
 use myth::prelude::*;
 use myth::render::ClusteredShadingMode;
 use myth::resources::Input;
-use myth_editor::{gpu_lights, session::EditorSession, workflow};
-use myth_gpu_lights::{GpuLightRenderer, Parameters, Pattern};
+use myth_editor::demo_support::{PreviewAdapter, gpu_fields as gpu_lights};
+use myth_editor::{session::EditorSession, workflow};
+use myth_gpu_lights::{Parameters, Pattern};
+use myth_preview::PreviewRenderExtension;
 use myth_scene_io::{
     AssetDocument, BackgroundDocument, CameraDocument, GeometryDocument, LoadedScene,
     MaterialDocument, MeshDocument, NodeDocument, SceneDocument, TransformDocument,
 };
-use showcase::editor_support::lumen::{LumenParameters, LumenRenderer};
+use showcase::editor_support::lumen::LumenParameters;
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
 const WIDTH: u32 = 800;
@@ -38,11 +40,10 @@ fn main() -> Outcome<()> {
     );
     pollster::block_on(engine.init_headless(WIDTH, HEIGHT, None))?;
     let original_clustered_mode = engine.renderer.settings().clustered_shading;
-    let mut generic = GpuLightRenderer::default();
-    let mut lumen = LumenRenderer::default();
+    let mut adapter = PreviewAdapter::default();
     let base = receiver_scene()?;
     let mut ordinary = load(&base, &destination)?;
-    let dark = capture(&mut engine, &mut ordinary, &mut generic, &mut lumen)?;
+    let dark = capture(&mut engine, &mut ordinary, &mut adapter)?;
     save(&destination, "ordinary", &dark)?;
     assert_eq!(
         engine.renderer.settings().clustered_shading,
@@ -60,7 +61,7 @@ fn main() -> Outcome<()> {
         };
         let (document, node) = gpu_lights::create(&base, &parameters)?;
         let mut loaded = load(&document, &destination)?;
-        let initial = capture(&mut engine, &mut loaded, &mut generic, &mut lumen)?;
+        let initial = capture(&mut engine, &mut loaded, &mut adapter)?;
         assert_eq!(
             engine.renderer.settings().clustered_shading,
             ClusteredShadingMode::ForceOn
@@ -75,14 +76,14 @@ fn main() -> Outcome<()> {
         let path = destination.join(format!("{pattern:?}.mythscene"));
         pollster::block_on(workflow::save(session, path.clone()))?;
         let (_, mut reopened) = pollster::block_on(workflow::open(path))?;
-        let reopened_pixels = capture(&mut engine, &mut reopened, &mut generic, &mut lumen)?;
+        let reopened_pixels = capture(&mut engine, &mut reopened, &mut adapter)?;
         same(
             &format!("{pattern:?} save/reopen"),
             &initial,
             &reopened_pixels,
         )?;
         loaded.scene.update(&Input::default(), 1.0);
-        let animated = capture(&mut engine, &mut loaded, &mut generic, &mut lumen)?;
+        let animated = capture(&mut engine, &mut loaded, &mut adapter)?;
         different(&format!("{pattern:?} GPU motion"), &initial, &animated)?;
         let behavior = document
             .behaviors
@@ -91,7 +92,7 @@ fn main() -> Outcome<()> {
             .unwrap();
         assert!(loaded.scene.set_behavior_enabled(&behavior.id, false));
         loaded.scene.update(&Input::default(), 1.0);
-        let frozen = capture(&mut engine, &mut loaded, &mut generic, &mut lumen)?;
+        let frozen = capture(&mut engine, &mut loaded, &mut adapter)?;
         same(
             &format!("{pattern:?} disabled behavior freezes current field"),
             &animated,
@@ -99,7 +100,7 @@ fn main() -> Outcome<()> {
         )?;
         let handle = loaded.bindings.nodes[&node];
         loaded.scene.edit_node(handle).set_visible(false);
-        let hidden = capture(&mut engine, &mut loaded, &mut generic, &mut lumen)?;
+        let hidden = capture(&mut engine, &mut loaded, &mut adapter)?;
         same(
             &format!("{pattern:?} hidden node emits no light"),
             &dark,
@@ -121,7 +122,7 @@ fn main() -> Outcome<()> {
         same(
             &format!("{pattern:?} local illumination disabled"),
             &dark,
-            &capture(&mut engine, &mut off, &mut generic, &mut lumen)?,
+            &capture(&mut engine, &mut off, &mut adapter)?,
         )?;
         let changed = gpu_lights::update(
             &document,
@@ -136,7 +137,7 @@ fn main() -> Outcome<()> {
         different(
             &format!("{pattern:?} editable intensity and range"),
             &initial,
-            &capture(&mut engine, &mut changed, &mut generic, &mut lumen)?,
+            &capture(&mut engine, &mut changed, &mut adapter)?,
         )?;
         let markers = gpu_lights::update(
             &document,
@@ -148,7 +149,7 @@ fn main() -> Outcome<()> {
             },
         )?;
         let mut markers = load(&markers, &destination)?;
-        let marker_pixels = capture(&mut engine, &mut markers, &mut generic, &mut lumen)?;
+        let marker_pixels = capture(&mut engine, &mut markers, &mut adapter)?;
         different(
             &format!("{pattern:?} visible marker vertex shader"),
             &dark,
@@ -165,7 +166,7 @@ fn main() -> Outcome<()> {
             .set_visible(true)
             .set_position(2.0, 0.5, -1.0)
             .set_scale(0.6);
-        let transformed = capture(&mut engine, &mut loaded, &mut generic, &mut lumen)?;
+        let transformed = capture(&mut engine, &mut loaded, &mut adapter)?;
         different(
             &format!("{pattern:?} transformed illumination"),
             &animated,
@@ -177,8 +178,8 @@ fn main() -> Outcome<()> {
             &transformed,
         )?;
     }
-    // Exercise both adapters against one actual Renderer. The departing adapter
-    // restores its previous cluster mode before the incoming producer enables it.
+    // Exercise the editor's actual compatibility adapter against one Renderer.
+    // It must restore the departing producer before enabling the incoming one.
     let (mut lumen_document, lumen_node) =
         gpu_lights::create_lumen(&base, &LumenParameters::default())?;
     let mut parent = NodeDocument::new("lumen-field-parent");
@@ -188,7 +189,7 @@ fn main() -> Outcome<()> {
     lumen_document.roots.push("lumen-field-parent".into());
     let (grid_document, _) = gpu_lights::create(&base, &Parameters::default())?;
     let mut lumen_scene = load(&lumen_document, &destination)?;
-    let first_lumen = capture(&mut engine, &mut lumen_scene, &mut generic, &mut lumen)?;
+    let first_lumen = capture(&mut engine, &mut lumen_scene, &mut adapter)?;
     assert_eq!(
         engine.renderer.settings().clustered_shading,
         ClusteredShadingMode::ForceOn
@@ -198,7 +199,7 @@ fn main() -> Outcome<()> {
     same(
         "Lumen hidden node stops light and markers",
         &dark,
-        &capture(&mut engine, &mut lumen_scene, &mut generic, &mut lumen)?,
+        &capture(&mut engine, &mut lumen_scene, &mut adapter)?,
     )?;
     assert_eq!(
         engine.renderer.settings().clustered_shading,
@@ -210,16 +211,16 @@ fn main() -> Outcome<()> {
     same(
         "Lumen ancestor visibility follows the engine's node-local policy",
         &first_lumen,
-        &capture(&mut engine, &mut lumen_scene, &mut generic, &mut lumen)?,
+        &capture(&mut engine, &mut lumen_scene, &mut adapter)?,
     )?;
     lumen_scene.scene.edit_node(parent).set_visible(true);
     same(
         "Lumen visibility restores field",
         &first_lumen,
-        &capture(&mut engine, &mut lumen_scene, &mut generic, &mut lumen)?,
+        &capture(&mut engine, &mut lumen_scene, &mut adapter)?,
     )?;
     let mut grid = load(&grid_document, &destination)?;
-    let grid_pixels = capture(&mut engine, &mut grid, &mut generic, &mut lumen)?;
+    let grid_pixels = capture(&mut engine, &mut grid, &mut adapter)?;
     assert_eq!(
         engine.renderer.settings().clustered_shading,
         ClusteredShadingMode::ForceOn
@@ -229,13 +230,13 @@ fn main() -> Outcome<()> {
         &first_lumen,
         &grid_pixels,
     )?;
-    let returned = capture(&mut engine, &mut lumen_scene, &mut generic, &mut lumen)?;
+    let returned = capture(&mut engine, &mut lumen_scene, &mut adapter)?;
     same("Lumen to Grid to Lumen", &first_lumen, &returned)?;
     assert_eq!(
         engine.renderer.settings().clustered_shading,
         ClusteredShadingMode::ForceOn
     );
-    let final_ordinary = capture(&mut engine, &mut ordinary, &mut generic, &mut lumen)?;
+    let final_ordinary = capture(&mut engine, &mut ordinary, &mut adapter)?;
     same(
         "departing Lumen leaves ordinary scene unchanged",
         &dark,
@@ -307,20 +308,15 @@ fn load(document: &SceneDocument, base: &Path) -> Outcome<LoadedScene> {
 fn capture(
     engine: &mut Engine,
     loaded: &mut LoadedScene,
-    generic: &mut GpuLightRenderer,
-    lumen: &mut LumenRenderer,
+    adapter: &mut PreviewAdapter,
 ) -> Outcome<Vec<u8>> {
     let camera = loaded.scene.active_camera.ok_or("acceptance camera")?;
     for _ in 0..4 {
         loaded.assets.process_loading_events();
         loaded.scene.prepare_render();
-        if myth_gpu_lights::field_count(&loaded.scene) > 0 {
-            lumen.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)?;
-            generic.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)?;
-        } else {
-            generic.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)?;
-            lumen.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)?;
-        }
+        adapter
+            .prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)
+            .map_err(|error| error.to_string())?;
         let camera = loaded
             .scene
             .cameras
@@ -334,7 +330,7 @@ fn capture(
             .renderer
             .begin_frame(&mut loaded.scene, camera, &loaded.assets, time)
             .ok_or("acceptance frame")?;
-        lumen.inject(generic.inject(frame)).render();
+        adapter.inject(frame).render();
     }
     Ok(engine.readback_pixels()?)
 }

@@ -11,9 +11,45 @@ use crate::session::EditorSession;
 pub fn registries() -> SceneRegistries {
     let mut registry = SceneRegistries::default();
     register_standard_behaviors(&mut registry.behaviors).expect("unique built-in editor codecs");
-    showcase::editor_support::register(&mut registry).expect("unique built-in showcase codecs");
-    myth_gpu_lights::register(&mut registry).expect("unique GPU light codecs");
+    crate::demo_support::register_compatibility(&mut registry)
+        .expect("unique bundled compatibility codecs");
     registry
+}
+
+/// Creation choices are standard behaviors plus metadata explicitly supplied by
+/// the current project host. Loading an old scene must not add global tools.
+#[must_use]
+pub fn builtin_behavior_catalog() -> myth_scene_io::BehaviorCatalog {
+    let mut registry = myth_scene_io::BehaviorRegistry::default();
+    register_standard_behaviors(&mut registry).expect("unique standard behaviors");
+    registry.catalog()
+}
+
+/// Augment inspection only for implementations already present in the document.
+/// Project metadata takes precedence; the creation catalog remains unchanged.
+#[must_use]
+pub fn inspection_behavior_catalog(
+    document: &SceneDocument,
+    creation: &myth_scene_io::BehaviorCatalog,
+) -> myth_scene_io::BehaviorCatalog {
+    let mut catalog = creation.clone();
+    let local = registries().behaviors.catalog();
+    for behavior in &document.behaviors {
+        if !catalog.types.iter().any(|descriptor| {
+            descriptor.type_id == behavior.type_id && descriptor.version == behavior.version
+        }) && let Some(descriptor) = local.types.iter().find(|descriptor| {
+            descriptor.type_id == behavior.type_id && descriptor.version == behavior.version
+        }) {
+            catalog.types.push(descriptor.clone());
+            if let Some(source) = local.sources.get(&behavior.type_id) {
+                catalog
+                    .sources
+                    .entry(behavior.type_id.clone())
+                    .or_insert_with(|| source.clone());
+            }
+        }
+    }
+    catalog
 }
 
 pub async fn instantiate_document(document: &SceneDocument, base: &Path) -> Result<LoadedScene> {
@@ -37,7 +73,7 @@ pub async fn instantiate_document(document: &SceneDocument, base: &Path) -> Resu
 }
 
 pub async fn instantiate_preview(document: &SceneDocument, base: &Path) -> Result<LoadedScene> {
-    crate::gpu_lights::validate_field_count(document)?;
+    crate::demo_support::validate_document(document)?;
     crate::reimport::validate_source_layout(document)?;
     let mut loaded = document
         .instantiate_for_editing(base, &registries())

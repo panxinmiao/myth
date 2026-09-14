@@ -71,16 +71,10 @@ pub fn run_with_args(
 
 #[allow(clippy::needless_pass_by_value)]
 pub fn run_with_args_and_extension(
-    mut registries: SceneRegistries,
+    registries: SceneRegistries,
     args: impl IntoIterator<Item = OsString>,
     render_extension: impl crate::PreviewRenderExtension + 'static,
 ) -> Result<()> {
-    if !registries
-        .behaviors
-        .is_registered(myth_gpu_lights::TYPE_ID, 1)
-    {
-        myth_gpu_lights::register(&mut registries)?;
-    }
     let mut args = args.into_iter();
     let mut request_path = None;
     let mut controlled = false;
@@ -197,7 +191,6 @@ fn simulate(scene: &mut Scene, bindings: &SceneBindings, frames: u32) -> Result<
 }
 
 struct HostApp {
-    gpu_lights: myth_gpu_lights::GpuLightRenderer,
     loaded: LoadedScene,
     controls: Option<Receiver<HostCommand>>,
     paused: bool,
@@ -217,27 +210,9 @@ impl HostApp {
 
     fn prepare_render_extension(&mut self, renderer: &mut myth::Renderer) -> bool {
         self.loaded.scene.prepare_render();
-        // A leaving extension restores its renderer settings before the next
-        // producer activates its own. This matters when switching Lumen/Grid.
-        if myth_gpu_lights::field_count(&self.loaded.scene) > 0
-            && let Err(error) =
-                self.render_extension
-                    .prepare(renderer, &self.loaded.scene, &self.loaded.assets)
-        {
-            self.fail(format!("Project render extension failed: {error}"));
-            return false;
-        }
         if let Err(error) =
-            self.gpu_lights
+            self.render_extension
                 .prepare(renderer, &self.loaded.scene, &self.loaded.assets)
-        {
-            self.fail(format!("GPU light field failed: {error}"));
-            return false;
-        }
-        if myth_gpu_lights::field_count(&self.loaded.scene) == 0
-            && let Err(error) =
-                self.render_extension
-                    .prepare(renderer, &self.loaded.scene, &self.loaded.assets)
         {
             self.fail(format!("Project render extension failed: {error}"));
             false
@@ -279,7 +254,6 @@ impl AppHandler for HostApp {
         });
         Self {
             loaded: prepared.loaded,
-            gpu_lights: myth_gpu_lights::GpuLightRenderer::default(),
             controls,
             paused: false,
             exit: false,
@@ -362,7 +336,7 @@ impl AppHandler for HostApp {
                 .renderer
                 .begin_frame(scene, camera.camera, &self.loaded.assets, time)
         {
-            let frame = self.render_extension.inject(self.gpu_lights.inject(frame));
+            let frame = self.render_extension.inject(frame);
             if let Some(pipeline) = pipeline {
                 frame
                     .add_custom_pass(HookStage::AfterPostProcess, move |graph, blackboard| {
@@ -446,6 +420,72 @@ mod tests {
     }
 
     #[test]
+    fn preview_requires_project_registration_and_describe_never_prepares_gpu_work() {
+        struct RejectPreparation;
+        impl crate::PreviewRenderExtension for RejectPreparation {
+            fn prepare(
+                &mut self,
+                _renderer: &mut myth::Renderer,
+                _scene: &Scene,
+                _assets: &myth::assets::AssetServer,
+            ) -> Result<()> {
+                panic!("describe and failed scene loading must not prepare GPU work");
+            }
+        }
+        run_with_args_and_extension(
+            SceneRegistries::default(),
+            [OsString::from("--describe")],
+            RejectPreparation,
+        )
+        .unwrap();
+
+        // This legacy component used to be silently added by the host. A scene
+        // may retain its data, but only the project may supply its implementation.
+        let behavior =
+            myth::scene_io::BehaviorDocument::new("myth.gpu-light-field", 1, serde_json::json!({}));
+        let directory = std::env::temp_dir().join(format!("myth-preview-explicit-{}", behavior.id));
+        std::fs::create_dir(&directory).unwrap();
+        let mut document = SceneDocument::new();
+        document.behaviors.push(behavior);
+        let scene = directory.join("scene.mythscene");
+        document.save_to_file(&scene).unwrap();
+        let request = PreviewRequest {
+            protocol_version: PROTOCOL_VERSION,
+            scene,
+            asset_base: directory.clone(),
+            title: "Explicit project behavior".into(),
+            renderer: myth_project::ProjectRendererSettings::default(),
+            fallback_camera: None,
+        };
+        let path = directory.join("request.json");
+        std::fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
+        let result = run_with_args_and_extension(
+            SceneRegistries::default(),
+            [
+                OsString::from("--request"),
+                path.into_os_string(),
+                OsString::from("--simulate"),
+                OsString::from("1"),
+            ],
+            RejectPreparation,
+        );
+        assert_eq!(directory.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(
+            directory
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("myth-preview-explicit-")
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("unregistered behavior type 'myth.gpu-light-field'"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn render_extension_failure_survives_host_teardown_as_an_error_result() {
         struct FailingExtension(Arc<AtomicUsize>);
         impl crate::PreviewRenderExtension for FailingExtension {
@@ -492,7 +532,6 @@ mod tests {
         let outcome = HostOutcome::default();
         let preparations = Arc::new(AtomicUsize::new(0));
         let mut host = HostApp {
-            gpu_lights: myth_gpu_lights::GpuLightRenderer::default(),
             loaded,
             controls: None,
             paused: false,

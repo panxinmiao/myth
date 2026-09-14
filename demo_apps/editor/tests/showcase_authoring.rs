@@ -1,10 +1,10 @@
-//! Component tools operate on user-built subtrees, not on loaded demo templates.
+//! Code-only showcase recipes preserve their original component bindings.
 #![allow(clippy::float_cmp)]
 
 use std::path::PathBuf;
 
 use myth::prelude::{Camera, Quat, Vec3};
-use myth_editor::showcase_authoring::{self, ComponentKind};
+use myth_editor::demo_support::showcase_authoring::{self, ComponentKind};
 use myth_editor::{session::EditorSession, workflow};
 use myth_scene_io::{
     AssetDocument, CameraDocument, GeometryDocument, MaterialDocument, MeshDocument, NodeDocument,

@@ -781,8 +781,8 @@ pub fn initialize(project: &ProjectSession, sdk_root: &Path) -> Result<ProjectRu
     initialize_template(project, sdk_root, false)
 }
 
-/// A demo host omits the sample Spinner; both templates expose the same built-in
-/// scene codecs and renderer capabilities as the editor.
+/// A demo project explicitly depends on showcase codecs and its renderer adapter.
+/// Ordinary projects start with the standard behaviors and a small Rust example.
 pub fn initialize_showcase(
     project: &ProjectSession,
     sdk_root: &Path,
@@ -801,7 +801,7 @@ fn initialize_template(
         return Err("SDK root must contain crates/myth_preview/Cargo.toml".into());
     }
     let showcase_root = sdk_root.join("demo_apps/showcase");
-    if !showcase_root.join("Cargo.toml").is_file() {
+    if showcase && !showcase_root.join("Cargo.toml").is_file() {
         return Err("Showcase SDK root must contain demo_apps/showcase/Cargo.toml".into());
     }
     let directory = project.root().join("code");
@@ -815,10 +815,12 @@ fn initialize_template(
     };
     let dependency = serde_json::to_string(&sdk.to_string_lossy().replace('\\', "/"))
         .map_err(|error| error.to_string())?;
-    let showcase_dependency = {
+    let showcase_dependency = if showcase {
         let path = serde_json::to_string(&showcase_root.to_string_lossy().replace('\\', "/"))
             .map_err(|error| error.to_string())?;
         format!("showcase = {{ path = {path}, features = [\"editor-support\"] }}\n")
+    } else {
+        String::new()
     };
     let manifest = format!(
         "[package]\nname = \"myth_project_host\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nmyth_preview = {{ path = {dependency} }}\n{showcase_dependency}serde_json = \"1.0\"\n\n[profile.dev]\ndebug = 0\n"
@@ -885,6 +887,12 @@ pub fn draw_settings(
     ui_state.settings_open = open;
     commands
 }
+
+// Compile the exact source shipped to new projects in addition to inspecting
+// its generated manifest. It must remain usable without demo registrations.
+#[cfg(test)]
+#[path = "templates/project_behaviors.rs"]
+mod default_project_template;
 
 #[cfg(test)]
 mod tests {
@@ -1182,6 +1190,60 @@ mod tests {
         std::fs::write(&source, "user changes").unwrap();
         assert!(initialize(&project, &sdk).is_err());
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "user changes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ordinary_project_template_needs_no_showcase_sdk_or_gpu_extension() {
+        let root = temporary_directory();
+        let sdk = root.join("sdk");
+        std::fs::create_dir_all(sdk.join("crates/myth_preview")).unwrap();
+        std::fs::write(
+            sdk.join("crates/myth_preview/Cargo.toml"),
+            "[package]\nname = \"myth_preview\"\n",
+        )
+        .unwrap();
+        let project = ProjectSession::create(
+            root.join("ordinary.myth-project.json"),
+            ProjectDocument::new("Ordinary"),
+        )
+        .unwrap();
+        assert!(!sdk.join("demo_apps/showcase").exists());
+        initialize(&project, &sdk).unwrap();
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root.join("code/Cargo.toml")).unwrap())
+                .unwrap();
+        let dependencies = manifest["dependencies"].as_table().unwrap();
+        assert_eq!(dependencies.len(), 2);
+        assert!(dependencies.contains_key("myth_preview"));
+        assert!(dependencies.contains_key("serde_json"));
+        let source = std::fs::read_to_string(root.join("code/src/behaviors.rs")).unwrap();
+        assert!(!source.contains("showcase::"));
+        assert!(!source.contains("myth_gpu_lights"));
+        assert!(source.contains("myth_preview::run(registries)"));
+
+        let registry = default_project_template::registries().unwrap();
+        assert!(
+            registry
+                .behaviors
+                .is_registered(myth_scene_io::ORBIT_CAMERA_TYPE, 1)
+        );
+        assert!(registry.behaviors.is_registered("project.spinner", 1));
+        let mut standard = myth_scene_io::BehaviorRegistry::default();
+        myth_scene_io::register_standard_behaviors(&mut standard).unwrap();
+        assert_eq!(registry.behaviors.len(), standard.len() + 1);
+        assert!(
+            registry
+                .behaviors
+                .catalog()
+                .types
+                .iter()
+                .all(|entry| !entry.type_id.starts_with("showcase.")
+                    && entry.type_id != "myth.gpu-light-field")
+        );
+        // Keep the shipped entry point type checked without opening a window.
+        let _: fn(myth_scene_io::SceneRegistries) -> myth_preview::Result<()> =
+            default_project_template::run;
         std::fs::remove_dir_all(root).unwrap();
     }
 

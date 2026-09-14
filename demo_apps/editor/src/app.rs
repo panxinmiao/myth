@@ -148,8 +148,7 @@ enum UnsavedChoice {
     reason = "Refresh flags, editing and exit are independent states"
 )]
 pub struct EditorApp {
-    showcase_renderer: showcase::editor_support::lumen::LumenRenderer,
-    gpu_lights: myth_gpu_lights::GpuLightRenderer,
+    render_extension: Box<dyn myth_preview::PreviewRenderExtension>,
     render_error_scene: Scene,
     project_runtime: crate::project_runtime::ProjectRuntime,
     runtime_project: Option<(PathBuf, Option<myth_project::ProjectRustSettings>)>,
@@ -213,8 +212,7 @@ impl AppHandler for EditorApp {
         ))
         .expect("instantiate built-in editor scene");
         let mut app = Self {
-            showcase_renderer: showcase::editor_support::lumen::LumenRenderer::default(),
-            gpu_lights: myth_gpu_lights::GpuLightRenderer::default(),
+            render_extension: Box::<crate::demo_support::PreviewAdapter>::default(),
             render_error_scene: Scene::new(),
             project_runtime: crate::project_runtime::ProjectRuntime::default(),
             runtime_project: None,
@@ -609,15 +607,7 @@ impl AppHandler for EditorApp {
             .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
             .unwrap_or(&mut self.loaded);
         loaded.scene.prepare_render();
-        // Release the previous producer's renderer settings before activating
-        // the next one; otherwise leaving Lumen could turn off Grid clustering.
-        let result = if myth_gpu_lights::field_count(&loaded.scene) > 0 {
-            self.showcase_renderer.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)
-                .and_then(|()| self.gpu_lights.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets))
-        } else {
-            self.gpu_lights.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)
-                .and_then(|()| self.showcase_renderer.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets))
-        };
+        let result = self.render_extension.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets);
         let render_failed = result.is_err();
         if let Err(error) = result {
             self.error = Some(format!("Scene render extension: {error}"));
@@ -633,7 +623,7 @@ impl AppHandler for EditorApp {
         else {
             return;
         };
-        let composer = if render_failed { composer } else { self.showcase_renderer.inject(self.gpu_lights.inject(composer)) };
+        let composer = if render_failed { composer } else { self.render_extension.inject(composer) };
         self.ui_pass
             .resolve_textures(composer.device(), composer.resource_manager());
         let ui_pass = &mut self.ui_pass;
@@ -1603,8 +1593,6 @@ impl EditorApp {
                 | UiAction::Duplicate
                 | UiAction::Add(_)
                 | UiAction::AddOrbit(_)
-                | UiAction::AddGpuField(_)
-                | UiAction::AddShowcaseComponents(_)
                 | UiAction::ImportGaussian(_)
                 | UiAction::ImportGltf
                 | UiAction::ImportTexture { .. }
@@ -1635,17 +1623,6 @@ impl EditorApp {
         match action {
             UiAction::Content(_) | UiAction::InspectBehavior(_) => unreachable!("handled content command"),
             UiAction::ImportGaussian(format) => self.import_gaussian(None, format),
-            UiAction::AddShowcaseComponents(kind) => {
-                let Some(root) = self.session.selected.clone() else {
-                    self.error = Some("Select the imported model root first; components bind only within that subtree.".into());
-                    return;
-                };
-                let session = self.session.clone();
-                self.spawn(async move {
-                    let (session, loaded) = crate::showcase_authoring::add_components(session, &root, kind).await?;
-                    Ok(TaskResult::Install { session: Box::new(session), loaded: Box::new(loaded), saved: false })
-                });
-            }
             UiAction::AddOrbit(camera) => {
                 let mut document = self.session.document.clone();
                 match myth_scene_io::create_orbit_camera_behavior(&document, &camera, None) {
@@ -1654,22 +1631,6 @@ impl EditorApp {
                         document.behaviors.push(behavior);
                         self.edit(|session| session.apply_document("Add Orbit controller", document).map(|_| ()));
                         self.ui_state.inspect_behavior(&id);
-                    }
-                    Err(error) => self.error = Some(error.to_string()),
-                }
-            }
-            UiAction::AddGpuField(kind) => {
-                use crate::gpu_lights::FieldKind;
-                let result = match kind {
-                    FieldKind::LumenTides => crate::gpu_lights::create_lumen(&self.session.document, &showcase::editor_support::lumen::LumenParameters::default()),
-                    FieldKind::Grid | FieldKind::Volume => crate::gpu_lights::create(&self.session.document, &myth_gpu_lights::Parameters {
-                        pattern: if kind == FieldKind::Grid { myth_gpu_lights::Pattern::Grid } else { myth_gpu_lights::Pattern::Volume }, ..Default::default()
-                    }),
-                };
-                match result {
-                    Ok((document, node)) => {
-                        self.edit(|session| { session.apply_document("Add GPU light field", document)?; session.selected = Some(node); Ok(()) });
-                        self.ui_state.inspect_node();
                     }
                     Err(error) => self.error = Some(error.to_string()),
                 }

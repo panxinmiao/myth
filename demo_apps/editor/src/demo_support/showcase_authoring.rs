@@ -1,5 +1,6 @@
-//! Component recipes for already authored/imported model subtrees. These tools
-//! create editable resources and behavior bindings, never a complete demo scene.
+//! Code-only component recipes for reproducing showcase model subtrees.
+//! They retain the fixed demonstration bindings without adding editor commands
+//! or defining a general material/light authoring model.
 
 use std::collections::{BTreeMap, BTreeSet};
 

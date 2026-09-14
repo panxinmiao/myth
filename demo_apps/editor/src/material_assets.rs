@@ -368,7 +368,7 @@ pub fn sphere_preview_unavailable(document: &SceneDocument, material_id: &str) -
         MaterialDocument::Gltf { overrides: Some(material), .. } => material.as_ref(),
         material => material,
     };
-    if matches!(material, MaterialDocument::Custom(custom) if custom.codec == showcase::editor_support::lumen::MATERIAL_CODEC_ID || custom.codec == myth_gpu_lights::MATERIAL_CODEC_ID) {
+    if crate::demo_support::requires_emitter_geometry(material) {
         Some("This material requires GPU light emitter geometry. Use Viewport preview to inspect it in the scene.")
     } else {
         None

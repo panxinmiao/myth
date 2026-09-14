@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use myth::prelude::*;
 use myth::resources::Input;
-use myth_editor::gpu_lights;
+use myth_editor::demo_support::gpu_fields as gpu_lights;
 use myth_editor::session::EditorSession;
 use myth_editor::workflow;
 use myth_gpu_lights::{FieldLogic, Palette, Parameters, Pattern};

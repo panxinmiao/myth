@@ -1,8 +1,17 @@
-# 从空场景制作 Showcase
+# Showcase 制作能力与参数参考
 
-本文以 **File → New empty scene** 为起点，使用仓库提供的原始模型、贴图和独立组件搭建六个 Showcase。这里的“从零”指从空白场景完成资源导入、材质、灯光、相机、行为和渲染设置；原始模型仍由 DCC 工具制作。步骤不需要打开或复制内置演示工程，也不调用完整场景模板。
+本文列出六个 Showcase 的源资源与场景参数，并区分当前通用编辑器能制作的内容和需要项目代码的内容。**File → New empty scene** 可用于资源导入、材质、普通灯光、相机、动画及渲染设置；原始模型仍由 DCC 工具制作。从空场景复刻示例用于发现通用能力缺口，当前不承诺所有代码示例都能仅通过 UI 完整重建。
 
-`Add → Showcase components for selection` 是作用于选中模型子树的组件工具：Prism 工具建立玻璃材质和引用，Lantern 工具建立灯具、发光材质和引用。它们保留当前相机、环境、背景、动画及全局渲染设置。生成的内容随后都可以独立编辑、撤销和保存。
+普通 Add 菜单不提供 GPU 固定模式或 Prism/Lantern 对象配方，Object 不提供专用 GPU 制作面板。对应工厂、codec 与渲染兼容集中在 [`myth_editor::demo_support`](../demo_apps/editor/src/demo_support/mod.rs)，作为代码和演示支持；工厂分别位于 [`demo_support::showcase_authoring`](../demo_apps/editor/src/demo_support/showcase_authoring.rs) 和 [`demo_support::gpu_fields`](../demo_apps/editor/src/demo_support/gpu_fields.rs)。File 的演示模板可以打开参考内容，但不等同于从空场景完成制作。
+
+| 示例 | 通用 UI 可制作的部分 | 代码或演示适配要求 |
+| --- | --- | --- |
+| Portrait | 导入、蒙皮动画、SSS 材质、镜头、灯光、HDR、LUT | 原始模型资源 |
+| Orrery | 导入机械动画、材质、镜头、普通灯光和环境 | 原 Viewer 快捷键逻辑 |
+| Prism | 导入翻页动画，手工制作和应用玻璃材质 | 动态光学对照行为及专用批量配方 |
+| Lantern | 手工添加 CPU 灯光、发光材质、镜头和环境 | 灯组批量配方与引导时序行为 |
+| Grove | 导入 Gaussian，编辑静态表面、灯光、阴影与镜头 | 叶片展开和运动光源行为 |
+| Lumen | 导入建筑、创建镜头、Sun、环境和后处理 | GPU 灯场及对应发光几何由代码创建和渲染 |
 
 ## 1. 通用工作流程
 
@@ -13,9 +22,11 @@
 5. 在 **Environment** 中导入 HDR、设置 IBL 强度和背景，在 **Scene rendering** 中设置色调映射、Bloom、SSAO 和 SSSS。
 6. 对有导入动画的模型，在 Animation 面板选择模型的 action，启用 **Enabled at startup**，确认 player 也处于启用状态。Play Scene 才会从该启动策略播放；拖动时间轴只是在编辑动画。
 7. 设置场景主相机，并选择场景相机预览。需要鼠标导航时，在该相机 Inspector 中点击 **Add Orbit controller**，然后到 Scene Logic 设置 Target、距离和角度限制。
-8. 保存场景，关闭后重开，再用内部 Play Scene 和独立项目预览分别检查。新建普通项目的宿主包含编辑器内置行为和 GPU 渲染扩展；修改项目 Rust 行为后重新 Build，再启动新的预览会话。
+8. 保存场景，关闭后重开，再用内部 Play Scene 和独立项目预览分别检查。普通新项目宿主只含标准行为和项目代码；自定义行为及 GPU 渲染扩展需要项目显式接入。修改 Rust 后重新 Build，再启动新的预览会话。
 
 文中的内部 Play 对应工具栏 **Viewport preview**，独立预览对应 **Play project**。先完成一个基础场景，再用 **Project → Scenes → Duplicate active...** 创建光照变体；工程内 Save As 更新当前场景条目的路径，不会同时保留两个场景条目。
+
+SceneLogic 默认新建目录仅包含标准通用类型。已有演示和旧 GPU 组件通过兼容层及通用 schema 表单继续查看、编辑、保存；要在普通项目中创建相应类型，应在项目代码中注册它，再 **Build / refresh behaviors** 导入类型目录。需要渲染扩展的组件还须接入宿主适配器，类型目录本身不包含可执行代码。演示项目模板显式接入这些依赖，编辑器不会重写已有用户项目。
 
 | 场景 | 原始模型 | 额外源资源 |
 | --- | --- | --- |
@@ -24,7 +35,7 @@
 | Prism Folio | `examples/assets/prism_folio/prism_folio.glb` | `examples/assets/prism_folio/studio.hdr` |
 | Lantern Court | `examples/assets/lantern_court/lantern_court.glb` | `examples/assets/myth_orrery/studio.hdr` |
 | Memory Grove | `examples/assets/memory_grove/memory_grove.glb` | `examples/assets/memory_grove/canopy.surfels`、`examples/assets/myth_orrery/studio.hdr` |
-| Lumen Tides | `examples/assets/lumen_tides/lumen_tides.glb` | `examples/assets/myth_orrery/studio.hdr`；GPU 光场由编辑器创建 |
+| Lumen Tides | `examples/assets/lumen_tides/lumen_tides.glb` | `examples/assets/myth_orrery/studio.hdr`；GPU 光场由项目代码或演示支持创建 |
 
 ### 内容库与文件浏览
 
@@ -120,10 +131,10 @@ Orrery 的机械运动来自 GLB 中的 **Orrery_Cycle**，无需再编写旋转
 ## 4. Prism Folio：玻璃光学与材料对照
 
 1. 导入 `prism_folio.glb`，选中此次导入的最外层根节点。
-2. 选择 **Add → Showcase components for selection → Prism glass materials and optics**。工具要求该子树内各有一个 `Glass_Clear`、`Glass_Violet`、`Glass_Amber` 网格。它创建六个 Physical 材质、绑定三片玻璃、关闭玻璃的普通阴影，并添加 **Prism Folio · Optical comparison** 行为。
-3. 在材质 Inspector 中仍可逐项编辑 IOR、Transmission、Thickness、Attenuation、Roughness 和 Dispersion。也可以完全手工创建以下材质并应用到相同网格。
-4. 启用导入的 **Folio_Cycle** action。玻璃翻页来自普通动画；Optical comparison 行为只在 Play 时选择对应材质集合。
-5. 创建相机、三盏 Directional light 和 IBL，按下列参数完成场景。组件工具不会代做这些设置。
+2. 在 Materials 中手工创建以下 Physical 材质，分别应用到 `Glass_Clear`、`Glass_Violet`、`Glass_Amber`；关闭三个玻璃网格的普通阴影。
+3. 在材质 Inspector 中编辑 IOR、Transmission、Thickness、Attenuation、Roughness 和 Dispersion。静态对照可以直接切换网格的材质引用，或保存为不同场景。
+4. 启用导入的 **Folio_Cycle** action。玻璃翻页来自普通动画。动态 **Prism Folio · Optical comparison** 是项目代码组件：项目注册并 Build 后可通过 SceneLogic 创建；已有演示实例可直接查看参数和引用。
+5. 创建相机、三盏 Directional light 和 IBL，按下列参数完成场景。
 
 所有玻璃的 Base color 为白色、Transmission 为 `1`。每种建立 `on` / `off` 两个变体；仅 Amber 的 on 变体有非零色散。
 
@@ -133,7 +144,7 @@ Orrery 的机械运动来自 GLB 中的 **Orrery_Cycle**，无需再编写旋转
 | Violet | 1.48 | 0.240 | 0.50 | 1.3 | `(0.62,0.38,0.95)` | `0 / 0` |
 | Amber | 1.65 | 0.025 | 0.85 | 2 | `(1,0.72,0.38)` | `2.5 / 0` |
 
-手工添加 Optical comparison 时，`clear / violet / amber` 引用三个网格；六个材质引用分别绑定 `clear_on/off`、`violet_on/off`、`amber_on/off`。这六个引用是普通材质资产，不是 shader 源文件。
+项目已提供 Optical comparison 类型时，`clear / violet / amber` 引用三个网格；六个材质引用分别绑定 `clear_on/off`、`violet_on/off`、`amber_on/off`。这六个引用是普通材质资产，不是 shader 源文件。`demo_support` 保留按这些特定节点名生成组件的代码工厂，但普通 Add 菜单不提供该配方。
 
 | 灯 | Position | XYZ Rotation（度） | Day RGB / intensity | Dusk RGB / intensity |
 | --- | --- | --- | --- | --- |
@@ -150,18 +161,18 @@ Orrery 的机械运动来自 GLB 中的 **Orrery_Cycle**，无需再编写旋转
 
 共用 Ambient `(0.015,0.015,0.015)`，AgX / None、Contrast `1.02`、Saturation `1`，SSAO radius `0.18`、intensity `0.9`；关闭 Bloom、SSSS、暗角、色差和颗粒。环境是 `prism_folio/studio.hdr`。
 
-原始参数与光学变体：[Prism rig](../demo_apps/showcase/scenes/prism_folio/rig.rs)。再次给同一子树添加组件会提示编辑现有行为；不同导入实例可以各自拥有独立光学组件。
+原始参数与光学变体：[Prism rig](../demo_apps/showcase/scenes/prism_folio/rig.rs)。不同导入实例使用独立的节点引用；是否共享材质由其资产绑定决定。
 
-## 5. Lantern Court：灯具定位、批量生成与动态发光
+## 5. Lantern Court：普通灯具与代码时序
 
 1. 导入 `lantern_court.glb`，选中导入根节点。
-2. 选择 **Add → Showcase components for selection → Lantern fixture lights and sequence**。
-3. 工具检查 `LampAnchor_00` 至 `LampAnchor_27` 和对应的 `LampLens_00` 至 `LampLens_27`。缺失、重名或把 Lens 错设为空节点时，整个操作失败并保留当前场景。
-4. 生成的 28 盏灯作为各自 Anchor 的子节点；移动模型或 Locator 时灯光随之移动。24 个发光材质、56 个节点引用和24 个材质引用一次绑定，避免手工填写大量引用。
-5. Scene Logic 中的 **Lantern Court · Lighting sequence** 默认 Start time `6`，呈现稳定点亮状态。设为 `0` 可以从最早的导光过程开始；Loop the full sequence 开启后循环完整的 12 秒。`G` 重新开始导光，`L` 切换四盏 courtyard lamps。
+2. 静态灯光可使用普通 Add 菜单逐盏创建，按下表配置。`LampAnchor_00` 至 `LampAnchor_27` 是模型的灯具定位节点，`LampLens_00` 至 `LampLens_27` 是对应的发光网格。
+3. 将每盏灯作为对应 Anchor 的子节点，局部位置为零，使模型或 Locator 移动时灯光跟随；Spot 的朝向见下文。静态场景可以为 Lens 绑定完全点亮的发光材质。
+4. 原始动态效果需要 **Lantern Court · Lighting sequence** 代码组件及完整引用：28 盏灯、28 个 Lens、24 个发光等级材质。项目注册并 Build 后可以在通用 SceneLogic 表单创建和绑定；大量灯具及引用也可以直接由项目代码构造。`demo_support` 中保留专用批量工厂，不提供普通 Add 配方。
+5. 已有 Lighting sequence 实例默认 Start time `6`，呈现稳定点亮状态。设为 `0` 可以从最早的导光过程开始；Loop the full sequence 开启后循环完整的 12 秒。其代码支持 `G` 重新开始导光、`L` 切换四盏 courtyard lamps。
 6. 创建主相机、独立 Directional sun 和 HDR 环境。Night / Dawn 需要同时切换下表中的场景参数和行为的 **Night lamp levels**；只改行为不会改变环境、Sun 或背景。
 
-灯具组件的固定规格来自共享 `fixture_light` 和 `animate_bound`：
+以下是该示例的规格，来自共享 `fixture_light` 和 `animate_bound`，不是编辑器内置灯光模式：
 
 | 索引 | 类型 | Range | 完全点亮时 Night intensity |
 | --- | --- | ---: | ---: |
@@ -186,7 +197,7 @@ Sun 位置 `(7,12,5)`、目标 `(0,2,0)`、Rotation `(-63.435,32.051,46.704)`；
 
 共用 `myth_orrery/studio.hdr`、Ambient `(0.005,0.005,0.005)`、AgX / None、Contrast `1.04`、Saturation `1.03`、Bloom radius `0.005`、SSAO radius `0.16` / intensity `0.8`；关闭 SSSS、暗角、色差和颗粒。
 
-参数来源：[Lantern rig](../demo_apps/showcase/scenes/lantern_court/rig.rs)。灯具可以来自手工搭建的同名节点，工具并不要求必须来自特定 GLB 文件。
+参数来源：[Lantern rig](../demo_apps/showcase/scenes/lantern_court/rig.rs)。普通灯光和材质参数可以手工编辑；引导曲线与快捷键仍由项目行为代码负责。
 
 ## 6. Memory Grove：独立 Gaussian 源与行为
 
@@ -194,7 +205,7 @@ Sun 位置 `(7,12,5)`、目标 `(0,2,0)`、Rotation `(-63.435,32.051,46.704)`；
 2. `.surfels` 是具有 `MGROVE1` 文件头的专用叶片表面格式。编辑器使用原始解码器生成39,600个 surfel，转为无损 `.myth-gaussian`，不经 PLY 转换。若同格式文件改名为 `.bin`，必须使用 **Import Memory Grove surfels...** 显式选择格式；普通 `.bin` 不会被猜测为 Gaussian。
 3. 导入同时创建一个 Gaussian 节点。Native lighting 自动使用 Max density plane；材质 Roughness `0.68`、Metalness `0`、Baked radiance `0`、Direct strength `1`、IBL strength `0.55`、Ambient strength `1`，Cast / Receive shadows 开启。源数据是已知线性反照率，因此不能当作已经烘焙光照的扫描照片。
 4. 创建相机、Key、Rim 和环境，按下列参数配置。Gaussian 与模型均保持原始坐标，先完成同一构图再调整整体布局。
-5. 到 Scene Logic 添加 **Memory Grove / Canopy and light**，Owner 为 Scene、阶段为 After animation。绑定下列引用，再 Add instance。
+5. 若需原始动态效果，项目代码应注册 **Memory Grove / Canopy and light** 并 Build 导入类型目录，再到 SceneLogic 创建实例，Owner 为 Scene、阶段为 After animation。绑定下列引用，再 Add instance。普通项目默认目录不提供此演示类型；已有演示实例可通过通用表单编辑。
 
 | 引用 | 绑定对象 |
 | --- | --- |
@@ -222,13 +233,13 @@ Key 的完整位置公式是 `(sin(-0.55) × 7.5, 8, cos(-0.55) × 7.5)`。环�
 
 参考：[Grove rig](../demo_apps/showcase/scenes/memory_grove/rig.rs)、[Grove behavior](../demo_apps/showcase/src/editor_support/grove.rs)、[Scene IO 用户文档](zh/guide/scene-io.md)。
 
-## 7. Lumen Tides：GPU 光场与独立场景布置
+## 7. Lumen Tides：代码 GPU 光场与场景布置
 
 1. 导入 `lumen_tides.glb`。
-2. 选择 **Add → GPU lights → Lumen Tides choreography**。它只创建光场的发光几何体、自定义材质、节点和行为，不导入建筑，不创建相机、环境或 Sun。
-3. 选择光场节点，在 GPU lights 面板修改并 **Apply field**。原始桌面设置为 Preset `Tide`、Count `2048`、Loop time `0`、Speed `1`、Pause motion 关闭、Local illumination 开启。Count `512` 是移动端档位。
-4. 在 Inspector 中修改光场节点的 Transform，可同时移动、旋转、缩放真实 GPU 灯与可见发光标记。若先移动了建筑，应对光场采用匹配的坐标变换。
-5. 创建相机、Sun、HDR 和渲染设置，按下面配置。需要普通自定义布局时可以改用 **GPU Grid light field** 或 **GPU Volume light field**，分别编辑 Count、Dimensions、颜色、Intensity、Range、Motion、Marker size 等；它们是通用光场，不会自动变成 Lumen 的河流与拱顶轨迹。
+2. GPU 灯场由项目代码创建：构造发光几何、自定义材质、节点和行为，注册对应 codec，并在宿主中显式接入 Lumen 渲染适配器。可以参考共享 Lumen 实现及 `myth_editor::demo_support` 的代码工厂；普通 Add 和 Object 不提供 Lumen/Grid/Volume 创作入口。直接打开 File 演示模板可以查看效果，但不能作为此步骤已经由用户从零完成的证明。
+3. 原始桌面代码参数为 Preset `Tide`、Count `2048`、Loop time `0`、Speed `1`、Pause motion 关闭、Local illumination 开启。Count `512` 是移动端档位。已有组件可通过通用 SceneLogic schema 查看和修改暴露的参数；新的生成逻辑和渲染行为仍由代码定义。
+4. 在 Inspector 中修改已有光场节点的 Transform，可同时移动、旋转、缩放该实现的 GPU 灯与可见发光标记。若先移动了建筑，应对光场采用匹配的坐标变换。
+5. 创建相机、Sun、HDR 和渲染设置，按下面配置。`myth_gpu_lights` 的 Grid/Volume 是另行提供的代码组件，不是编辑器的固定 GPU 模式；如何显式接入这类组件可参考 [GPU 代码宿主示例](../demo_apps/editor/examples/gpu_field_host.rs)。Lumen 的河流与拱顶编排使用自己的实现。
 
 Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴影开启，map size `2048`、cascade `1`、normal bias `0.008`、max distance `75`。
 
@@ -248,16 +259,26 @@ Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴
 
 ## 8. 验收范围与仍需补齐的能力
 
-完成上述步骤后，应逐项验证：
+通用编辑能力与代码组件兼容需要分别验证：
 
 - 关闭再打开项目时，原始资源条目、Collection、材质名称和场景节点仍在；再次 Place 源模型时不会串用另一个实例的动画或骨骼。
-- Prism / Lantern 组件创建可以整体 Undo；对选错的子树、重名节点或缺失源资源，场景保持原状。
-- 保存、加载、内部 Play、独立 Preview 中的相机和行为配置一致；场景主相机装有 Orbit 时可以导航。
-- Grove 保存后的 Native Gaussian 由场景 sidecar 提供；Lumen GPU 光源与标记位置相符；关闭局部光照可以验证发光外观和真实照明的区别。
+- 常规 Add 和 Object 不包含固定 GPU 模式或特定 Showcase 配方；普通新项目不隐式依赖演示代码。项目 Build 导入的行为类型仍可以创建。
+- 已有演示和旧 GPU 组件通过兼容层读取、编辑参数、保存和预览；独立宿主必须显式提供所需 codec 和渲染适配器。场景主相机装有 Orbit 时可以导航。
+- Grove 保存后的 Native Gaussian 由场景 sidecar 提供；Lumen 代码实现的光源与标记位置相符。代码组件的画面对照不能替代编辑器 UI 制作能力的验证。
 
-自动回归入口：[`gaussian_import`](../demo_apps/editor/tests/gaussian_import.rs)、[`content_library`](../demo_apps/editor/tests/content_library.rs)、[`showcase_authoring`](../demo_apps/editor/tests/showcase_authoring.rs)。这些测试从空文档导入源文件或创建节点，再调用与 UI 相同的命令；不以打开完整演示工程作为“从零制作”的验收替代。本文描述的是工作流程与参数，具体测试执行结果应以本次构建日志为准。
+资源回归入口包括 [`gaussian_import`](../demo_apps/editor/tests/gaussian_import.rs) 和 [`content_library`](../demo_apps/editor/tests/content_library.rs)。[`showcase_authoring`](../demo_apps/editor/tests/showcase_authoring.rs) 验证的是演示支持中的代码工厂；它从空文档构造对象，但不再代表普通 UI 有这些专用入口。本轮具体测试结果以对应构建日志为准。
 
-2026-09-14 在 Windows / MSVC 上完成了以下验证：
+### 当前验证：2026-09-15 的编辑器与项目扩展边界
+
+Windows / MSVC 上，编辑器与预览宿主的 168 项单元测试通过；23 项集成测试通过，覆盖真实 egui 菜单、通用行为表单、项目目录优先级、旧 GPU 场景保存重载、代码工厂及演示工程。默认创建列表仅含标准行为，打开旧组件不扩大该列表；项目显式提供的类型仍可创建。普通项目模板在没有 Showcase SDK 目录的情况下也能生成，其实际源码在测试中参与编译。
+
+Release 的代码灯场验收通过 24 项实际 GPU 图像比较，使用编辑器当前的 `PreviewAdapter` 检查保存重开、运动、可见性、变换以及 Lumen / Grid 交接和离场恢复；预期相同的画面逐像素一致。`myth_editor`、`myth_preview`、`myth_gpu_lights` 的所有 targets 通过严格 Clippy，Release 编辑器和显式 GPU 宿主示例构建成功。
+
+新普通项目完成独立 Cargo 构建，导出 4 个标准行为加项目 Spinner；显式 GPU 示例宿主导出同样的标准行为加 GPU 组件，均不含 Showcase 类型。普通项目 Spinner、代码宿主 Grid / Volume 分别通过 120 帧模拟、窗口渲染和暂停 / 单步 / 继续 / 停止控制验证。
+
+### 历史验证：2026-09-14 的专用制作工具阶段
+
+以下为当时 Windows / MSVC 上的验证记录，保留用于追踪回归。**它们不是本轮场景无关编辑器边界的最新验收**：当时存在的 GPU/Prism/Lantern 专用菜单和 GPU 面板现已移除，普通宿主也不再自动包含下表中的演示及 GPU 类型。
 
 | 验证对象 | 结果 |
 | --- | --- |
@@ -269,21 +290,23 @@ Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴
 | GPU 灯场 | 3 项制作流程测试通过；Debug、Release 各 24 项实际 GPU 图像比较通过，覆盖参数、变换、可见性、保存重开、切换生成器和离场恢复 |
 | 新建普通项目宿主 | 实际 Cargo 构建成功，目录包含 10 个行为类型；项目 Spinner、Grid、Volume、Prism、Grove、Lumen 均通过 120 帧模拟和窗口渲染，暂停/单步/继续/停止均有确认 |
 
-资源恢复、重新导入、项目场景管理及现有 Showcase 回归通过。`myth_scene_io`、`myth_gpu_lights`、`myth_preview`、`showcase` 和 `myth_editor` 的所有 targets 通过严格 Clippy 检查。实际 GPU 验证可运行：
+该历史版本的资源恢复、重新导入、项目场景管理及 Showcase 回归通过，`myth_scene_io`、`myth_gpu_lights`、`myth_preview`、`showcase` 和 `myth_editor` 的所有 targets 通过严格 Clippy。其 GPU 回归程序保留为代码组件验证，可运行：
 
 ```sh
 cargo run -p myth_editor --example gpu_field_authoring -j 1
 cargo run -p myth_editor --release --example gpu_field_authoring -j 1
 ```
 
-该程序只从普通 Box 接收体、相机和新建灯场构造测试场景，不加载 Showcase 模型或 HDR；输出位于 `target/gpu-field-authoring`。保存重开、停止照明与生成器往返的预期相同画面均逐像素一致。
+该程序通过代码从普通 Box 接收体、相机和灯场构造测试场景，不加载 Showcase 模型或 HDR；输出位于 `target/gpu-field-authoring`。历史运行中，保存重开、停止照明与生成器往返的预期相同画面逐像素一致。这证明对应代码路径的渲染行为，不证明存在通用 GPU 可视化创作工具。
+
+### 当前制作边界
 
 仍需明确区分以下边界：
 
 1. **源模型实例与完整 Prefab 系统不同。** 当前已有可复用源条目和独立实例；尚未提供 Prefab 变体、覆盖继承、嵌套及更新传播。
-2. **当前每场景只有一个 GPU producer。** Grid、Volume 和 Lumen choreography 共享这个限制。多个 CPU Point / Spot / Directional light 可以与其共存；GPU 光场不生成逐灯阴影。
+2. **GPU 内容暂由代码制作。** 编辑器不提供固定布局菜单或任意 GPU 行为的可视化创作。当前兼容的 Grid/Volume/Lumen 实现仍受单个 GPU producer 的限制，不生成逐灯阴影；它们可与普通 CPU 灯光共存。这是这些代码实现的边界，不是编辑器组件类型体系。
 3. **Showcase 的所有快捷键和前端控件尚未变成通用输入事件图。** Orbit、导入动画、已登记行为和场景配置可以组合；原 Viewer 的数字键切换整套灯光、Prism 的 D/V/F、Grove 的 A/P 等仍不能仅靠通用可视化事件映射完整重建。需要这种运行时交互时，应编写项目 Rust 行为并启动独立 Preview。Lantern 行为已包含 G/L，不代表其他 Viewer 快捷键自动存在。独立预览窗口目前仍可在镜头黑边区域触发鼠标导航，操作速度也按窗口尺寸计算；后续应统一为编辑器视口已经使用的镜头画面输入范围。
 4. **相机镜头切换与场景资源预设不是同一件事。** 可以创建多个相机与多个场景；通用运行时快捷键调度、相机过渡和按场景包围盒自动拟合裁剪范围仍需继续抽象。
 5. **资源库不等于打包导出。** GLB、图片、HDR、PLY、MGS 默认仍引用外部文件；本地生成的原生资源在 Save 时落 sidecar。移动项目时必须携带所有外部依赖，必要时手工归档并修复引用；编辑器当前没有一键项目打包入口。
 
-后续新增能力继续以“用户能从空场景找到入口、完成配置、验证效果、保存重开”为验收标准。组件配方应保持对象级组合能力，避免将整套场景状态隐含在一个无法拆分的生成按钮中。
+后续使用 Showcase 检查通用资源、属性、引用和持久化能力；需要代码的组件保持显式代码路径，不以更多专用按钮或新的复杂系统替代这个边界。

@@ -153,7 +153,7 @@ document.import_gltf("assets/model.glb", std::path::Path::new("."), "model").awa
 
 `snapshot()` preserves known node IDs and assigns IDs to newly created ordinary nodes. Node names remain editable; animation and other scene references use logical IDs. Documents and runtime scenes are not continuously synchronized; a snapshot captures current supported edits when requested.
 
-## Reusable camera and GPU-field behaviors
+## Standard cameras and application code components
 
 `register_standard_behaviors` includes `myth.orbit-camera`. Use
 `create_orbit_camera_behavior(&document, camera_id, optional_target_id)` to
@@ -163,13 +163,22 @@ phase is AfterAnimation; only the active camera responds. Runtime snapshots
 retain damping state, while ordinary editor saves retain authoring defaults.
 A host must provide input in the camera viewport's pixel coordinates and size.
 
-GPU Grid/Volume fields use the separate `myth_gpu_lights` crate. Register its
-behavior and material codecs before restoring a document, and install its
-`GpuLightRenderer` in the rendering host. `myth_preview` does both automatically.
-Only parameters and ordinary resource references are serialized; GPU buffers
-are rebuilt. The current composer supports one GPU local-light producer per
-scene. Scene IO preserves these registered components without making GPU passes
-part of the file format.
+GPU content is authored in application code. For example, the Grid/Volume code
+examples in `myth_gpu_lights` require explicit registration of behavior and
+material codecs, plus a host render extension that installs `GpuLightRenderer`.
+`myth_preview` does not automatically register or select a GPU implementation.
+Showcase hosts explicitly install their demonstration adapters. New ordinary
+project hosts contain standard behaviors and project code; existing user
+projects are not rewritten.
+
+Only component parameters and ordinary resource references are serialized; the
+registered code rebuilds GPU buffers at runtime. The editor's explicit demo
+compatibility layer preserves loading, saving and previewing existing scenes.
+Generic SceneLogic schema forms can edit existing component parameters, and a
+project's Build-exported catalog can expose project component types for creation.
+These capabilities do not provide fixed GPU mode menus or visual authoring of
+arbitrary GPU logic. Scene IO preserves registered components without making
+GPU passes part of the file format.
 
 ## Custom materials and SceneLogic
 

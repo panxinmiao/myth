@@ -56,23 +56,26 @@ Animation 标题栏的 `Maximize` 扩大时间轴工作区，`Restore` 返回原
 
 动画、轨道、节点和资源引用的名称默认最多显示 32 个字符，长名保留首尾并以 `…` 省略中间；较窄的控件还会按宽度截断。悬停查看完整名称及 ID。实际名称、搜索内容、动画绑定和保存数据保持完整；名称输入框仍编辑完整内容。路径列使用稍长的显示预算，避免挤压其他操作。
 
-## 从空场景制作：资源、控制器与 GPU 灯场
+## 从空场景制作：资源、控制器与代码组件
 
 `File > New empty scene` 创建真正没有模型、相机或灯光的场景；若当前已有工程，新场景直接加入工程。通过 `Add` 逐项创建所需内容，保存和撤销使用普通编辑事务。
 
-六个示例的源文件、制作顺序、镜头、材质和灯光参数见[从空场景制作 Showcase](../../docs/editor-showcase-authoring.md)。该指南使用空场景和公开编辑入口；完整演示工程仍用于效果参考和配置对照。
+六个示例的源文件、镜头、材质、灯光参数及制作边界见[Showcase 制作能力与参数参考](../../docs/editor-showcase-authoring.md)。从空场景复刻示例用于发现通用编辑能力的缺口；当前不承诺所有代码示例都能仅通过 UI 制作。完整演示工程用于效果和配置对照。
 
 - **3DGS**：`File > Import 3D Gaussian...`、Content Browser 的 Import 或拖入文件，支持 `.ply`、`.mgs`、`.myth-gaussian` 和 Memory Grove `.surfels`。重命名为 `.bin` 的 Grove 源需显式选择 `Import Memory Grove surfels...`，避免误认 glTF buffer。选择 Gaussian 节点后在 Object 中编辑显示、照明和阴影属性。
 - **资源复用**：Models 表示原始 GLB/glTF 源。`Place in scene` 重新实例化源模型，生成独立的动画、骨骼和节点绑定；已编辑实例的覆盖不会自动成为新实例默认值。3D Gaussian 重复放置共享资源，各节点保留独立组件参数；原生快照和外部引用的区别见下文。删除场景实例不会同时删除库中的源。这是源资产实例化，尚未提供完整的 prefab 覆盖继承、层级模板保存或更新传播。
-- **对象组件配方**：选中导入模型根节点，在 `Add > Showcase components for selection` 创建 Prism 玻璃材质与光学行为，或 Lantern 的 28 盏灯、24 个发光材质与时序绑定。配方只处理所选子树及其组件；相机、环境、动画启动和全局渲染设置由用户继续制作。缺失或重名节点会使整次操作失败，不修改场景。
 - **Orbit 相机**：选择 Camera，在 Object 相机属性中 `Add Orbit controller`，再用 `Edit Orbit controller` 调整目标、旋转/平移/缩放、阻尼和角度/距离限制。左拖旋转、右拖平移、滚轮缩放；控制器作为 `myth.orbit-camera` Behavior 保存。两种播放都支持；暂停冻结控制器，停止恢复作者姿态。编辑器内播放仅把场景画面的输入传入行为，面板、弹窗、文字编辑和相机黑边不会开始导航。查看指定镜头时，输入作用于当前查看的镜头。
-- **GPU 灯场**：`Add > GPU lights` 创建 Grid、Volume，或原始 Lumen Tides 编排。Object 面板提供分布、数量、颜色、强度、范围、尺寸、运动和显示设置，`Apply field` 一次提交。场景内的节点 TRS 控制灯场位置和方向；删除节点移除灯场。Grid / Volume 支持 1–2048 个 GPU 局部光源，Lumen 保留原示例的 512 / 2048 档。当前每个场景只允许一个 GPU 光源生成器，不能混合多个灯场；仍可叠加普通 CPU 灯光。GPU 灯场目前不产生阴影。
+- **代码组件与演示内容**：GPU 灯光目前由项目代码创建，并由宿主显式注册 codec 和渲染扩展。普通 Add 菜单不提供固定 GPU 模式、Prism 或 Lantern 配方，Object 也没有专用 GPU 制作面板。旧场景和演示组件通过 `demo_support` 兼容层继续读取、保存和预览；已有组件的参数可在通用 SceneLogic schema 表单中查看、编辑。Prism / Lantern 的组合工厂保留为代码和演示支持，不属于普通场景编辑操作。
 
 PLY / MGS 外部源继续按 URI 引用，保存不重写源文件。原生 `.myth-gaussian` 导入时保留内容快照，Grove surfels 则转换为无损原生 Gaussian；两者保存后写入 `<场景文件名>.assets` 目录，密集数据不会塞入 JSON。原始路径作为导入来源记录，正常重载使用已保存的原生二进制；再次导入同一原生来源且内容未变时复用资产，源内容改变时创建独立资产。Content Browser 悬停信息分别显示当前 URI 与原始导入路径，原生快照的原始文件不再是加载依赖。
 
 库中保留的模型来源同样参与 Dependencies 和 `Replace path...`，即使场景内已没有实例。Save As、撤销历史和 Recovery 会同步重定位库 URI；在同一卷内保存时优先使用相对场景目录的路径。搬迁工程需保持这些路径关系并携带源模型及其侧文件，跨盘绝对路径或缺失来源应通过依赖面板修复；该流程不会自动复制外部资源。
 
-新生成的普通项目宿主和演示项目宿主提供相同的内置行为与渲染扩展；普通项目仍保留 Project Spinner 示例。已自行编写或早期生成的宿主不会被覆盖：应在其注册表中调用 `showcase::editor_support::register`，并保留 Lumen 渲染适配器；通用 GPU 灯场由新版 `myth_preview` 自动注册并渲染。更新 SDK 后重新 Build，只有播放宿主重启。
+新生成的普通项目宿主只注册标准行为和项目自己的示例行为，不依赖 GPU 灯场或 Showcase。演示项目模板显式注册 Showcase codec 和渲染适配器。`myth_preview` 不自动注册 GPU 实现；需要它的项目应在源码中显式接入。已有用户项目的代码不会被重写，更新依赖后的适配由项目代码管理。
+
+若旧宿主依赖历史版本自动注入 Grid/Volume GPU 实现，升级后应在项目代码中补充注册和适配器。可参考[纯代码 GPU 预览宿主](examples/gpu_field_host.rs)：它显式注册 `myth_gpu_lights`，并通过 `PreviewRenderExtension` 接入渲染。该示例支持 `--describe` 导出目录，以及 `--request <preview-request.json>` 启动已保存的代码组件场景；它不是一个新的编辑器制作模式。
+
+SceneLogic 默认新建目录只包含标准通用类型。项目 **Build / refresh behaviors** 导出的类型目录仍可补充项目组件并创建实例；兼容层能识别已有演示组件，不代表这些类型自动加入普通项目的新建目录。修改项目 Rust 后重新 Build 并启动播放会话，无需重启编辑器。
 
 ## 项目与多场景（M6a）
 
@@ -110,7 +113,7 @@ PLY / MGS 外部源继续按 URI 引用，保存不重写源文件。原生 `.my
 
 每份场景各自保存配置，可逐个打开、修改、保存与重载。变体之间没有继承关系，修改一份不会修改其余场景。GLB/HDR/LUT 使用仓库内的外部源文件；Gaussian 和程序化发光体几何保存为场景旁的原生二进制。模板要求仓库中的 Showcase 资源可用，生成的 Rust 工程也使用当前 SDK 路径；迁移工程时需一起处理这些外部依赖。
 
-新演示工程的 **Play project** 可以直接构建运行；**New Rust behavior...** 会向同一宿主增加自定义行为，并保留演示所需的 codec 与 GPU 渲染扩展。Viewport preview 同样支持这四种演示内置行为。Lantern 默认从完全点亮的 6 秒状态开始，可在 SceneLogic 将 `start_time` 设为 0 查看引导动画，`loop_sequence` 启用循环；预览时 G 重播、L 切换院灯。Grove 的展开/点模式等由其行为控制，需在 SceneLogic 中调整。Lumen 当前每个场景支持一个 GPU 灯场，可选择 512 或 2048 盏灯；GPU 分配只存在于预览会话，不写入 JSON。完整控制和对照步骤见[Showcase 对齐记录](../../docs/editor-showcase-parity.md)。
+新演示工程的 **Play project** 可以直接构建运行；**New Rust behavior...** 会向同一宿主增加自定义行为，并保留模板显式接入的 codec 与 GPU 渲染扩展。Viewport preview 通过演示兼容层支持这些组件，File 的模板入口只用于创建示例内容。Lantern 默认从完全点亮的 6 秒状态开始，可在通用 SceneLogic 表单将 `start_time` 设为 0 查看引导动画，`loop_sequence` 启用循环；预览时 G 重播、L 切换院灯。Grove 的展开/点模式等同样由已有行为控制。Lumen 的 512 / 2048 档属于该代码示例的参数，不是编辑器的通用 GPU 灯光模式；GPU 分配只存在于预览会话，不写入 JSON。历史画面对照见[Showcase 对齐记录](../../docs/editor-showcase-parity.md)。
 
 **Viewport preview 和 Play project 都使用当前编辑场景**：前者在编辑器内预览已注册行为，后者编译并启动项目独立宿主。启动场景目前用于打开工程时的默认选择，尚未实现按启动项执行多场景流程、脚本切换、同时运行多个场景或项目全局状态。独立场景仍可直接打开，不要求创建工程；项目 Rust 构建需要工程上下文。
 
@@ -312,7 +315,7 @@ $env:CARGO_INCREMENTAL='0'
 cargo run -p myth_editor --release --example showcase_parity
 ```
 
-此回归对六套预设的 0 秒和 1 秒，比较原 showcase、编辑器场景相机、保存重开三者的 GPU 图像，并验证自由相机继承 TAA 与独立 MSAA 的连续帧。输出到 `target/editor-showcase-parity`。其余四个 showcase 的动态灯光、自定义材质和 Gaussian 行为尚未接入模板；范围、验收结果和后续差距见 [Showcase 复现说明](../../docs/editor-showcase-parity.md)。
+此回归对 Portrait / Orrery 六套预设的 0 秒和 1 秒，比较原 showcase、编辑器场景相机、保存重开三者的 GPU 图像，并验证自由相机继承 TAA 与独立 MSAA 的连续帧。输出到 `target/editor-showcase-parity`。其余四个示例现由独立的演示支持层加载；模板画面验证不代表具备相应的纯 UI 制作入口。历史结果见 [Showcase 复现说明](../../docs/editor-showcase-parity.md)。
 
 ## SceneLogic 与行为组件
 
@@ -416,7 +419,7 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 编辑器可以加载和保留 Scene IO 支持的骨骼、蒙皮、Morph、动画、world-marker 等数据。动画、Morph 和蒙皮已有上述面板；Gaussian 具有 LOD、原生表面照明与阴影、径向/网格显现及点显示参数面板，修改支持即时预览和撤销。Memory Grove 行为负责的属性会提示到 SceneLogic 调整，禁用该行为后可制作静态 Gaussian 表面。world-marker 仍由 Scene IO 保留，尚无专用制作工具。能够往返保存某种数据，不代表界面已经提供完整制作能力。
 
-自定义材质仍需要编辑器实际注册其 codec 才能加载。行为允许编辑时保留未知实现，按稳定实例 ID 往返保存；项目原生行为由独立宿主注册并严格执行，编辑器内预览会提示跳过。默认 Scene IO 注册表为空，编辑器显式注册 DayNightCycle、Rotator、FollowCamera、Orbit camera、通用 GPU 灯场及四种 Showcase 行为，并注册 GPU 发光体所需的自定义材质。
+自定义材质仍需要编辑器实际注册其 codec 才能加载。行为允许编辑时保留未知实现，按稳定实例 ID 往返保存；项目原生行为由独立宿主注册并严格执行，编辑器内预览会提示跳过。默认 Scene IO 注册表为空。普通编辑器行为目录包含 DayNightCycle、Rotator、FollowCamera 和 Orbit camera；`demo_support` 为已有演示及旧 GPU 场景提供显式 codec 与渲染兼容，App 通过通用 `PreviewRenderExtension` 接口调用，专用模式不进入常规创作 UI。
 
 当前尚未提供：
 
@@ -445,6 +448,7 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 | `material_editor.rs` / `material_assets.rs` | 内置材质参数、纹理、材质库与隔离预览 |
 | `sss_profiles.rs` | SSS profile 资产、散射参数、材质绑定与引用保护 |
 | `showcase_scenes.rs` | 复用 Showcase rig 创建可保存的示例场景 |
+| `demo_support/` | 显式演示/旧场景 codec 与渲染兼容、纯代码示例工厂 |
 | `logic_editor.rs` / `behavior_inspector.rs` | 行为组件、schema 表单、稳定选择与草稿事务 |
 | `project_runtime.rs` | Rust 工程模板、Cargo 构建、目录刷新和独立宿主控制 |
 | `myth_preview` crate | 项目链接的运行宿主、严格加载、渲染与控制协议 |

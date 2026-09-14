@@ -95,7 +95,6 @@ pub struct UiState {
     pub project: ProjectUiState,
     pub runtime: crate::project_runtime::RuntimeUiState,
     pub behavior_code: crate::behavior_code_editor::BehaviorCodeUiState,
-    gpu_lights: crate::gpu_lights::GpuLightsUiState,
     animation: AnimationUiState,
     material: MaterialUiState,
     logic: LogicUiState,
@@ -118,7 +117,6 @@ impl UiState {
     #[must_use]
     pub fn pending_panels(&self) -> Vec<&'static str> {
         let mut panels = Vec::new();
-        if self.gpu_lights.has_pending_changes() { panels.push("GPU lights"); }
         if self.material.has_pending_changes() {
             panels.push("Material / Texture");
         }
@@ -159,7 +157,6 @@ impl UiState {
         self.animation.reconcile(document);
         self.logic.reconcile(document);
         self.keyframes.reconcile(document);
-        self.gpu_lights.reconcile(document);
         if self
             .selected_asset
             .as_ref()
@@ -192,8 +189,6 @@ pub enum UiAction {
     ImportGaussian(crate::gaussian_import::GaussianImportFormat),
     AddOrbit(String),
     InspectBehavior(String),
-    AddGpuField(crate::gpu_lights::FieldKind),
-    AddShowcaseComponents(crate::showcase_authoring::ComponentKind),
     BehaviorCode(crate::behavior_code_editor::BehaviorCodeCommand),
     Runtime(crate::project_runtime::RuntimeCommand),
     NewShowcase(crate::showcase_scenes::ShowcasePreset),
@@ -293,7 +288,6 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             state.logic.clone(),
             state.keyframes.clone(),
             state.workbench.clone(),
-            state.gpu_lights.clone(),
         )
     });
 
@@ -412,15 +406,6 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                                         inspector(ui, &input, &mut actions);
                                     }
                                 });
-                                if state.pose.is_none() && (state.gpu_lights.has_pending_changes()
-                                    || input.selection.is_some_and(|id| crate::gpu_lights::field_for_node(input.document, id).is_some())) {
-                                    for command in crate::gpu_lights::draw(ui, &mut state.gpu_lights, input.document, input.selection, editable) {
-                                        actions.push(match command {
-                                            crate::gpu_lights::Command::ReplaceDocument { label, document } => UiAction::ApplyDocument { label, document },
-                                            crate::gpu_lights::Command::SelectNode(id) => UiAction::Select(Some(id)),
-                                        });
-                                    }
-                                }
                             },
                             InspectorTab::Material => {
                                 if let Some((id, asset)) = state.selected_asset.as_ref().and_then(|id| input.document.assets.get(id).map(|asset| (id, asset)))
@@ -700,13 +685,12 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         .into_iter().map(UiAction::BehaviorCode));
     let (response, overlay_blocked) = central.inner;
     let viewport_blocked = popup_was_open || overlay_blocked;
-    if let Some((animation, material, logic, keyframes, workbench, gpu_lights)) = pending_panels {
+    if let Some((animation, material, logic, keyframes, workbench)) = pending_panels {
         state.animation = animation;
         state.material = material;
         state.logic = logic;
         state.keyframes = keyframes;
         state.workbench = workbench;
-        state.gpu_lights = gpu_lights;
     }
     // Scene lighting must be previewed in the scene, not the independent
     // material studio. A user tab switch closes only that temporary preview.
@@ -896,16 +880,6 @@ fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut
 }
 
 fn add_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
-    ui.menu_button("Showcase components for selection", |ui| {
-        for kind in [crate::showcase_authoring::ComponentKind::PrismOptics, crate::showcase_authoring::ComponentKind::LanternLighting] {
-            menu_item(ui, kind.label(), "", UiAction::AddShowcaseComponents(kind), actions);
-        }
-    });
-    ui.menu_button("GPU lights", |ui| {
-        for kind in [crate::gpu_lights::FieldKind::Grid, crate::gpu_lights::FieldKind::Volume, crate::gpu_lights::FieldKind::LumenTides] {
-            menu_item(ui, kind.label(), "", UiAction::AddGpuField(kind), actions);
-        }
-    });
     for (label, kind) in [
         ("Empty node", AddKind::Empty),
         ("Box", AddKind::Box),

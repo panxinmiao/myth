@@ -2309,7 +2309,6 @@ version = "0.3.0"
 dependencies = [
  "log",
  "myth-engine",
- "myth_gpu_lights",
  "myth_project",
  "pollster",
  "serde",

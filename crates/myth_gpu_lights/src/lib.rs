@@ -1,6 +1,7 @@
-//! Authored procedural light fields using Myth's GPU local-light injection API.
+//! Fixed Grid/Volume examples using Myth's GPU local-light injection API.
 //!
-//! Grid and Volume are general distributions, independent of any showcase scene.
+//! These two code-authored patterns are not a general light-authoring model or
+//! a particle system. Applications explicitly register and compose the example.
 //! A field consists of a mesh, a registered material and a node-owned behavior.
 //! Rendering hosts own the compute resources; scene files contain only parameters
 //! and ordinary native geometry. The current composer permits one GPU producer

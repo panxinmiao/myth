@@ -33,7 +33,7 @@ impl Default for LogicUiState {
             associated_only: false,
             draft: None,
             error: None,
-            catalog: Arc::new(crate::workflow::registries().behaviors.catalog()),
+            catalog: Arc::new(crate::workflow::builtin_behavior_catalog()),
             new_type: None,
             new_behavior: None,
         }
@@ -75,7 +75,7 @@ impl LogicUiState {
     }
 
     pub fn reset_catalog(&mut self) {
-        self.catalog = Arc::new(crate::workflow::registries().behaviors.catalog());
+        self.catalog = Arc::new(crate::workflow::builtin_behavior_catalog());
         self.new_type = None;
         self.new_behavior = None;
     }
@@ -165,7 +165,7 @@ pub fn draw(
 ) -> Vec<LogicCommand> {
     state.reconcile(document);
     let pending = state.has_pending_changes();
-    let catalog = Arc::clone(&state.catalog);
+    let catalog = Arc::new(crate::workflow::inspection_behavior_catalog(document, &state.catalog));
     let mut commands = Vec::new();
     ui.label(RichText::new("SCENE LOGIC").strong());
     ui.small("Behavior configuration is authored here. Code runs during Play.");

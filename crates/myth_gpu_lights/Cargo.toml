@@ -1,6 +1,6 @@
 [package]
 name = "myth_gpu_lights"
-description = "Reusable authored GPU light fields for Myth scenes."
+description = "Code examples of fixed GPU light fields and scene persistence for Myth."
 version.workspace = true
 rust-version.workspace = true
 edition.workspace = true

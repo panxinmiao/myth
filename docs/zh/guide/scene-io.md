@@ -158,11 +158,13 @@ document.import_gltf("assets/model.glb", std::path::Path::new("."), "model").awa
 
 调用 `snapshot()` 时，已知节点保留 ID，新建普通节点分配新的 ID。节点的名称可以修改；动画等场景内引用使用逻辑 ID。文档和运行时不会持续自动同步，快照用于捕获当前受支持的编辑结果。
 
-## 可复用相机与 GPU 灯场行为
+## 标准相机与应用代码组件
 
 `register_standard_behaviors` 包含 `myth.orbit-camera`。调用 `create_orbit_camera_behavior(&document, camera_id, optional_target_id)` 得到节点拥有的行为，再加入 `document.behaviors`。参数包括目标/up、旋转/平移/缩放、阻尼、距离及角度限制。默认在动画之后执行，只有活动相机响应输入；运行快照保留阻尼状态，编辑器普通保存保留作者设置。宿主需要传入相机视口内的像素坐标及尺寸。
 
-通用 GPU Grid/Volume 灯场位于独立 `myth_gpu_lights` crate。加载前注册行为和材质 codec，渲染宿主接入 `GpuLightRenderer`；`myth_preview` 已自动完成这两步。文件只保存参数和普通资源引用，GPU 缓冲区在运行时重新构建。当前每个场景支持一个 GPU 局部光源生成器。这些组件遵循注册资源持久化协议，不把渲染 pass 写入场景格式。
+GPU 内容由应用代码创建。以 `myth_gpu_lights` 中的 Grid/Volume 代码示例为例，应用需要显式注册行为和材质 codec，并通过宿主的渲染扩展接入 `GpuLightRenderer`；`myth_preview` 不自动注册或选择任何 GPU 实现。Showcase 的专用效果同样由演示宿主显式接入适配器。普通新项目只含标准行为和项目代码，已有用户项目不会被编辑器改写。
+
+文件只保存组件参数和普通资源引用，GPU 缓冲区由已注册的代码在运行时重新构建。编辑器通过显式演示兼容层保留已有场景的读取、保存及预览，通用 SceneLogic schema 可以编辑已有组件参数；这不代表提供固定 GPU 模式菜单或任意 GPU 逻辑的可视化创作。项目 Build 导出的类型目录仍可供编辑器创建项目组件。这些组件遵循注册资源持久化协议，不把渲染 pass 写入场景格式。
 
 ## 自定义材质与 SceneLogic
 
@@ -179,7 +181,7 @@ let reopened = SceneDocument::load_from_file_with_registries(
 ).await?;
 ```
 
-`materials` 和 `behaviors` 是应用事先配置的注册表。自定义材质恢复时还会校验着色器源码/模板、defines、uniform 数据和绑定契约。默认行为注册表为空；可以只注册 `DayNightCycleCodec`，也可以调用 `register_standard_behaviors(&mut registries.behaviors)` 一次注册 DayNightCycle、Rotator 和 FollowCamera。完整规则参见[场景持久化架构](/zh/architecture/scene-persistence#应用注册表)。
+`materials` 和 `behaviors` 是应用事先配置的注册表。自定义材质恢复时还会校验着色器源码/模板、defines、uniform 数据和绑定契约。默认行为注册表为空；可以只注册 `DayNightCycleCodec`，也可以调用 `register_standard_behaviors(&mut registries.behaviors)` 一次注册 DayNightCycle、Rotator、FollowCamera 和 Orbit camera。完整规则参见[场景持久化架构](/zh/architecture/scene-persistence#应用注册表)。
 
 ### v6 行为组件
 

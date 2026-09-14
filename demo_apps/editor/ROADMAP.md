@@ -167,15 +167,17 @@ Materials 库管理已绑定和未绑定的场景材质，支持搜索、重命�
 
 制作/播放/Keyframes 面板同步选择，关键帧点击打开对应数值 Inspector，切换目标时保护未提交草稿。验证覆盖长动画首尾导航、密集过滤轨道命中、批量编辑、辅助工具输入隔离、播放模式、偏好兼容和真实 GPU 界面。该阶段不引入新的场景数据格式或脚本执行阶段。
 
-### A1：从空场景制作与资产复用
+### A1：场景无关的制作入口与资产复用
 
-验收方向从“内置模板与 Showcase 相同”扩展为“用户经公开编辑操作可以自行搭建”。新增空场景入口、PLY/MGS/原生 Gaussian/Grove surfels 导入、可创建和编辑的 GPU Grid/Volume/Lumen 灯场，以及可序列化 Orbit 相机控制器。Prism 光学与 Lantern 灯组提供选中模型子树的组件配方，生成普通材质、灯与显式行为绑定，不替换整个场景。
+从空场景复刻 Showcase 用于发现通用制作能力的缺口，不意味着把每个示例的专用逻辑做成编辑器菜单。当前保留空场景入口、PLY/MGS/原生 Gaussian/Grove surfels 资源导入、内容库及可序列化 Orbit 控制器。普通 Add 菜单不提供固定 GPU 模式和 Prism/Lantern 配方，Object 不提供专用 GPU 面板；GPU 内容暂由代码创建。
 
 Content Browser 将源模型和 Gaussian 作为可重复放置的资产列出，并按类型、来源和逻辑集合分类；项目文件视图使用真实目录。导入源与运行时实例分开，重复 GLB 放置生成新的动画/骨骼绑定。集合、属性修改、组件创建、保存和撤销继续使用统一文档事务；尚未实现完整 Prefab 的覆盖继承和更新传播。
 
 保留的模型来源参与依赖诊断与修复，库 URI 随 Save As、Undo/Redo、Recovery 重定位，并支持保持目录关系的工程搬迁。PLY/MGS 保留外部引用，原生 Gaussian 与转换后的 Grove surfels 导入为不可变快照并在保存时写入场景侧文件。此阶段不提供外部资源自动归档或项目一键打包。
 
-新普通项目宿主与编辑器具有相同内置能力。通用 GPU 灯场属于独立 myth_gpu_lights crate，场景逻辑不包含 GPU 分配；标准 Orbit 属于引擎行为，视口输入隔离属于编辑器。边界与逐项搭建步骤见[从空场景制作 Showcase](../../docs/editor-showcase-authoring.md)。后续继续补充通用输入/事件映射、Prefab 制作、镜头自动裁剪拟合及多 GPU 光源生成器，而不是为每个演示隐藏一套专用编辑入口。
+新普通项目宿主只包含标准行为和项目代码；演示模板显式接入 Showcase codec 与渲染适配器，已有用户项目不自动重写。`myth_preview` 通过显式渲染扩展支持项目需求，不自动选择 GPU 实现。编辑器的兼容 codec、渲染调度和示例工厂集中于 `demo_support`，App 使用通用 `PreviewRenderExtension`；File 演示模板属于示例内容入口。
+
+默认 SceneLogic 新建目录仅含标准类型。已有演示和旧 GPU 组件继续通过通用 schema 查看、编辑和保存；项目 Build 导出的类型目录仍可用于创建项目组件。原 GPU/Prism/Lantern 专用 UI 阶段的验证记录保留为历史证据，不作为现行制作入口的验收。可制作范围及参数见[Showcase 制作能力与参数参考](../../docs/editor-showcase-authoring.md)。本轮不引入新的 GPU 可视化创作系统。
 
 ### 后续内容工具
 
