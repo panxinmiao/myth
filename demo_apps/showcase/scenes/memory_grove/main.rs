@@ -33,7 +33,7 @@ enum Command {
     Pause(bool),
     Shadows(ShadowMode),
     Reset,
-    #[allow(dead_code, reason = "Browser media preference changes after startup")]
+    #[cfg(target_arch = "wasm32")]
     Reduced(bool),
 }
 thread_local! {
@@ -183,6 +183,7 @@ impl GroveApp {
                 self.shadows = ShadowMode::Natural;
                 self.rig.apply_shadows(scene, self.shadows);
             }
+            #[cfg(target_arch = "wasm32")]
             Command::Reduced(reduced) => {
                 self.reduced = reduced;
                 self.paused = reduced;

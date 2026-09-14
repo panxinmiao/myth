@@ -80,10 +80,7 @@ impl GlassMaterials {
                 })
             })
         };
-        Self {
-            on: make(true),
-            off: make(false),
-        }
+        Self::from_handles(make(true), make(false))
     }
 
     #[must_use]

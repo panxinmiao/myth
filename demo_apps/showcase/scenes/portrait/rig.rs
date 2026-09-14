@@ -31,12 +31,9 @@ struct LightConfig {
 
 /// How the background should be rendered for a given preset.
 #[derive(Clone)]
-#[allow(dead_code)]
 enum PresetBackground {
     /// Solid fill color.
     Color(Vec4),
-    /// Top-to-bottom gradient.
-    Gradient { top: Vec4, bottom: Vec4 },
     /// HDR equirectangular skybox. Falls back to a gradient when the HDR
     /// texture has not finished loading.
     Skybox {
@@ -324,12 +321,6 @@ impl PortraitRig {
         match &p.background {
             PresetBackground::Color(c) => {
                 scene.background.set_mode(BackgroundMode::Color(*c));
-            }
-            PresetBackground::Gradient { top, bottom } => {
-                scene.background.set_mode(BackgroundMode::Gradient {
-                    top: *top,
-                    bottom: *bottom,
-                });
             }
             PresetBackground::Skybox {
                 intensity,

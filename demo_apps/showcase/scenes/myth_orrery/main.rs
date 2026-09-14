@@ -4,8 +4,7 @@
 //! Web: cargo xtask build-app myth_orrery
 //! Controls: drag / scroll to orbit, Space to pause, R to reset, 1–3 for lighting.
 
-#[path = "rig.rs"]
-mod myth_orrery;
+use showcase::orrery as myth_orrery;
 
 use myth::prelude::*;
 use myth::resources::Key;

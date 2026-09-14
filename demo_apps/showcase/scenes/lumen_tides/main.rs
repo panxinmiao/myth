@@ -36,7 +36,7 @@ extern "C" {
 #[derive(Clone, Copy)]
 enum Command {
     Preset(u32),
-    #[allow(dead_code, reason = "The browser bridge sets an explicit pause state")]
+    #[cfg(target_arch = "wasm32")]
     Pause(bool),
     ToggleMotion,
     Lights(bool),
@@ -136,6 +136,7 @@ impl LumenApp {
                 self.preset = VisualPreset::from_index(index);
                 self.rig.apply(scene, self.preset, false, self.bloom);
             }
+            #[cfg(target_arch = "wasm32")]
             Command::Pause(paused) => self.paused = paused,
             Command::ToggleMotion => self.paused = !self.paused,
             Command::Lights(enabled) => self.lights = enabled,

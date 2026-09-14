@@ -237,12 +237,7 @@ impl GroveRig {
             .edit_node(camera)
             .set_position_vec(CAMERA_POSITION)
             .look_at(CAMERA_TARGET);
-        let rig = Self {
-            camera,
-            canopy,
-            key,
-            mobile,
-        };
+        let rig = Self::from_nodes(camera, canopy, key, mobile);
         rig.set_light(scene, 0.0);
         rig.apply_shadows(scene, ShadowMode::Natural);
         rig.present(scene, 1.0, false);

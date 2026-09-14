@@ -57,7 +57,7 @@ impl CourtMaterials {
 
     #[must_use]
     pub fn from_assets(assets: &myth::assets::AssetServer) -> Self {
-        Self(std::array::from_fn(|index| {
+        Self::from_handles(std::array::from_fn(|index| {
             let level = index as f32 / 23.0;
             assets.materials.add(
                 PhysicalMaterial::new(Vec4::new(0.24, 0.12, 0.035, 1.0))
@@ -266,8 +266,8 @@ impl CourtRig {
     pub fn animate(&self, scene: &mut Scene, preset: VisualPreset, time: f32, courtyard: bool) {
         animate_bound(
             scene,
-            &self.lights,
-            &self.lenses,
+            self.lights(),
+            self.lenses(),
             self.materials,
             self.mobile,
             CourtFrame {
@@ -332,10 +332,11 @@ pub fn animate_bound(
             light.cast_shadows = night && (index == 22 || (index == 23 && !mobile));
         }
     }
+    let materials = materials.handles();
     for (index, &node) in lenses.iter().enumerate() {
         let level = fixture_level(index, phase, courtyard);
         let step = (level * 23.0).round().clamp(0.0, 23.0) as usize;
-        let material = materials.0[step];
+        let material = materials[step];
         // Keep the settled scene's renderable cache intact. An escaping
         // mutable mesh reference would mark it dirty even if unchanged.
         if scene
