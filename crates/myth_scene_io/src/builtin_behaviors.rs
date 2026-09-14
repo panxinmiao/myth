@@ -304,6 +304,7 @@ pub fn register_standard_behaviors(registry: &mut crate::BehaviorRegistry) -> Re
     staged.register("myth.day-night-cycle", 1, DayNightCycleCodec)?;
     staged.register("myth.rotator", 1, RotatorCodec)?;
     staged.register("myth.follow-camera", 1, FollowCameraCodec)?;
+    staged.register(crate::ORBIT_CAMERA_TYPE, 1, crate::OrbitCameraCodec)?;
     *registry = staged;
     Ok(())
 }
