@@ -12,7 +12,10 @@ use myth::resources::{
     GaussianPackedV1Page, GaussianPackedV1Splat, GaussianPage, GaussianPageEncoding,
     GaussianPageId, GaussianShTable, GaussianSourceBasis,
 };
-use myth_editor::{gaussian_editor, runtime_sync, session::EditorSession, workflow};
+use myth_editor::assets::gaussian::editor as gaussian_editor;
+use myth_editor::scene::runtime_sync;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::gaussian::{
     GaussianClipDocument, GaussianDotShapeDocument, GaussianLodDocument,
     GaussianNativeSurfaceModeDocument, GaussianRevealDocument,

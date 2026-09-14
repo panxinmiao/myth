@@ -12,14 +12,22 @@ use myth::renderer::graph::core::node::PassNode;
 use myth::renderer::graph::core::types::{RenderTargetOps, TextureNodeId};
 use myth::renderer::graph::core::{GraphBlackboard, HookStage};
 use myth::renderer::settings::RenderPath;
-use myth_editor::camera_editor::{CameraAspect, CameraView};
-use myth_editor::material_assets;
-use myth_editor::material_editor::{self, MaterialKind};
-use myth_editor::render_settings::{self, EnvironmentImportTarget};
-use myth_editor::session::EditorSession;
-use myth_editor::ui::{self, DockTab, InspectorTab, UiInput, UiState};
-use myth_editor::viewport::Viewport;
-use myth_editor::{runtime_sync, workflow};
+use myth_editor::viewport::camera::CameraAspect;
+use myth_editor::viewport::camera::CameraView;
+use myth_editor::assets::materials::library as material_assets;
+use myth_editor::assets::materials::editor as material_editor;
+use myth_editor::assets::materials::editor::MaterialKind;
+use myth_editor::ui::render_settings;
+use myth_editor::ui::render_settings::EnvironmentImportTarget;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::ui;
+use myth_editor::ui::DockTab;
+use myth_editor::ui::InspectorTab;
+use myth_editor::ui::UiInput;
+use myth_editor::ui::UiState;
+use myth_editor::viewport::controller::Viewport;
+use myth_editor::scene::runtime_sync;
+use myth_editor::scene::workflow;
 use myth_egui::{Renderer, RendererOptions, ScreenDescriptor};
 use myth_scene_io::{
     AntiAliasingDocument, AssetDocument, BackgroundDocument, LoadedScene, MaterialDocument,
@@ -63,7 +71,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .material
         .clone();
     let original = author.document.clone();
-    let original_fingerprint = myth_editor::recovery::fingerprint(&author)?;
+    let original_fingerprint = myth_editor::scene::recovery::fingerprint(&author)?;
     let mut author_loaded =
         pollster::block_on(workflow::instantiate_document(&author.document, &base))?;
     let mut capture = Capture::new()?;
@@ -106,7 +114,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "isolated sample authoring must not replace the real session"
     );
     assert_eq!(
-        myth_editor::recovery::fingerprint(&author)?,
+        myth_editor::scene::recovery::fingerprint(&author)?,
         original_fingerprint
     );
     assert_eq!(

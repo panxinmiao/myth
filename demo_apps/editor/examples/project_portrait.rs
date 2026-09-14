@@ -7,7 +7,9 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use myth_editor::{project_assets, project_workspace, showcase_scenes};
+use myth_editor::project::assets as project_assets;
+use myth_editor::project::workspace as project_workspace;
+use myth_editor::demo_support::scenes as showcase_scenes;
 use myth_project::{ProjectRendererSettings, ProjectSession};
 
 #[tokio::main]

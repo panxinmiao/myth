@@ -3,9 +3,10 @@
 
 use std::path::PathBuf;
 
-use myth_editor::session::EditorSession;
-use myth_editor::showcase_scenes::{self, ShowcasePreset};
-use myth_editor::workflow;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::demo_support::scenes as showcase_scenes;
+use myth_editor::demo_support::scenes::ShowcasePreset;
+use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, MaterialDocument, TextureDocument};
 
 struct Directory(PathBuf);

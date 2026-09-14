@@ -2,10 +2,9 @@
 
 use myth::prelude::Vec3;
 use myth::resources::{ButtonState, Input, MouseButton};
-use myth_editor::{
-    showcase_scenes::{self, ShowcasePreset},
-    workflow,
-};
+use myth_editor::demo_support::scenes as showcase_scenes;
+use myth_editor::demo_support::scenes::ShowcasePreset;
+use myth_editor::scene::workflow;
 use myth_scene_io::{BehaviorOwner, BehaviorPhase, ORBIT_CAMERA_TYPE, OrbitCameraParams};
 
 #[tokio::test]

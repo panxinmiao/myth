@@ -6,13 +6,21 @@
 use std::path::PathBuf;
 
 use myth::resources::Input;
-use myth_editor::animation_authoring::{
-    KeyValue, add_track, delete_key, duplicate_clip, make_clip_unique, move_key,
-    record_node_pose_at_time, remove_track, set_clip_duration, set_track_interpolation, upsert_key,
-};
-use myth_editor::animation_preview::{PreviewCommand, PreviewController};
-use myth_editor::session::EditorSession;
-use myth_editor::workflow;
+use myth_editor::animation::authoring::KeyValue;
+use myth_editor::animation::authoring::add_track;
+use myth_editor::animation::authoring::delete_key;
+use myth_editor::animation::authoring::duplicate_clip;
+use myth_editor::animation::authoring::make_clip_unique;
+use myth_editor::animation::authoring::move_key;
+use myth_editor::animation::authoring::record_node_pose_at_time;
+use myth_editor::animation::authoring::remove_track;
+use myth_editor::animation::authoring::set_clip_duration;
+use myth_editor::animation::authoring::set_track_interpolation;
+use myth_editor::animation::authoring::upsert_key;
+use myth_editor::animation::preview::PreviewCommand;
+use myth_editor::animation::preview::PreviewController;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{
     AnimationActionDocument, AnimationClipDocument, AnimationEventDocument, AnimationInterpolation,
     AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument, AnimationValues,

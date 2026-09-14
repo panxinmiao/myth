@@ -4,14 +4,15 @@
 #![allow(clippy::float_cmp)]
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
-use myth_editor::{
-    animation_authoring::{self as authoring, TrsChannels},
-    keyframe_operations::KeyRef,
-    keyframe_timeline::{
-        self, KeyframeTimelineState, TimelineCommand, TimelineInput, TimelineSnap,
-    },
-    session::EditorSession,
-};
+use myth_editor::animation::authoring as authoring;
+use myth_editor::animation::authoring::TrsChannels;
+use myth_editor::animation::keyframes::operations::KeyRef;
+use myth_editor::animation::keyframes::timeline as keyframe_timeline;
+use myth_editor::animation::keyframes::timeline::KeyframeTimelineState;
+use myth_editor::animation::keyframes::timeline::TimelineCommand;
+use myth_editor::animation::keyframes::timeline::TimelineInput;
+use myth_editor::animation::keyframes::timeline::TimelineSnap;
+use myth_editor::scene::session::EditorSession;
 use myth_scene_io::SceneDocument;
 
 struct Harness {

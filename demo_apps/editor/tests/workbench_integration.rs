@@ -3,12 +3,22 @@
 use std::path::PathBuf;
 
 use egui::{Color32, Event, Key, Modifiers, PointerButton, Pos2, Rect};
-use myth_editor::camera_editor::{CameraAspect, CameraUiSnapshot, CameraView, camera_rect};
-use myth_editor::material_assets;
-use myth_editor::material_editor::{self, MaterialKind};
-use myth_editor::session::EditorSession;
-use myth_editor::ui::{self, DockTab, InspectorTab, UiAction, UiInput, UiOutput, UiState};
-use myth_editor::workflow;
+use myth_editor::viewport::camera::CameraAspect;
+use myth_editor::viewport::camera::CameraUiSnapshot;
+use myth_editor::viewport::camera::CameraView;
+use myth_editor::viewport::camera::camera_rect;
+use myth_editor::assets::materials::library as material_assets;
+use myth_editor::assets::materials::editor as material_editor;
+use myth_editor::assets::materials::editor::MaterialKind;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::ui;
+use myth_editor::ui::DockTab;
+use myth_editor::ui::InspectorTab;
+use myth_editor::ui::UiAction;
+use myth_editor::ui::UiInput;
+use myth_editor::ui::UiOutput;
+use myth_editor::ui::UiState;
+use myth_editor::scene::workflow;
 use myth_scene_io::AnimationPlayerDocument;
 
 struct Directory(PathBuf);
@@ -261,7 +271,7 @@ async fn unbound_material_ui_apply_is_independent_of_animation_draft_and_survive
     // real search control instead of assuming every material fits at once.
     harness.replace_text(&session, "Search name or asset ID", &material_id);
     harness.settle(&session);
-    let row = myth_editor::display_name::short_name(&myth_editor::display_name::node_name(
+    let row = myth_editor::ui::display_name::short_name(&myth_editor::ui::display_name::node_name(
         Some("Editable enamel"),
         &material_id,
     ));
@@ -482,9 +492,10 @@ fn scene_and_material_camera_ui_black_bars_follow_runtime_aspect_without_idle_co
 
 #[test]
 fn default_animation_dock_exposes_camera_capture_controls_without_scrolling() {
-    use myth_editor::animation_authoring::{self, TrsChannels};
-    use myth_editor::animation_pose::PoseSession;
-    use myth_editor::animation_workbench::WorkbenchCommand;
+    use myth_editor::animation::authoring as animation_authoring;
+    use myth_editor::animation::authoring::TrsChannels;
+    use myth_editor::animation::pose::PoseSession;
+    use myth_editor::animation::workbench::WorkbenchCommand;
 
     let mut session = EditorSession::new(std::env::temp_dir()).unwrap();
     let camera = session.document.active_camera.clone().unwrap();
@@ -529,9 +540,10 @@ fn default_animation_dock_exposes_camera_capture_controls_without_scrolling() {
 
 #[test]
 fn timeline_key_opens_matching_inspector_and_survives_playback_tab_switch() {
-    use myth_editor::animation_authoring::{self as authoring, TrsChannels};
-    use myth_editor::animation_workbench::WorkbenchCommand;
-    use myth_editor::keyframe_operations::KeyRef;
+    use myth_editor::animation::authoring as authoring;
+    use myth_editor::animation::authoring::TrsChannels;
+    use myth_editor::animation::workbench::WorkbenchCommand;
+    use myth_editor::animation::keyframes::operations::KeyRef;
 
     let mut session = EditorSession::new(std::env::temp_dir()).unwrap();
     let camera = session.document.active_camera.clone().unwrap();
@@ -608,8 +620,9 @@ fn timeline_key_opens_matching_inspector_and_survives_playback_tab_switch() {
 
 #[test]
 fn new_clip_selection_survives_busy_old_document_until_installation() {
-    use myth_editor::animation_authoring::{self as authoring, TrsChannels};
-    use myth_editor::animation_workbench::WorkbenchCommand;
+    use myth_editor::animation::authoring as authoring;
+    use myth_editor::animation::authoring::TrsChannels;
+    use myth_editor::animation::workbench::WorkbenchCommand;
 
     let mut session = EditorSession::new(std::env::temp_dir()).unwrap();
     let camera = session.document.active_camera.clone().unwrap();
@@ -645,7 +658,7 @@ fn new_clip_selection_survives_busy_old_document_until_installation() {
     harness.settle(&session);
     assert_eq!(harness.state.workbench.selection(), Some(pending.clone()));
     assert!(harness.state.pending_panels().is_empty());
-    let action_label = myth_editor::display_name::short_name(&pending.action);
+    let action_label = myth_editor::ui::display_name::short_name(&pending.action);
     assert!(
         harness.text_positions(&action_label).len() >= 2,
         "Workbench and Inspector must both display the newly installed action"

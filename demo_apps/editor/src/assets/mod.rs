@@ -1,0 +1,6 @@
+//! Scene asset authoring, browsing and source reimport.
+
+pub mod browser;
+pub mod gaussian;
+pub mod materials;
+pub mod reimport;

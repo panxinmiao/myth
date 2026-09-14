@@ -5,9 +5,13 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use myth_editor::behavior_sources::{self, NewBehaviorSpec};
-use myth_editor::project_runtime::{self, ProjectRuntime, RuntimeUiState, Snapshot};
-use myth_editor::session::EditorSession;
+use myth_editor::behavior::sources as behavior_sources;
+use myth_editor::behavior::sources::NewBehaviorSpec;
+use myth_editor::project::runtime as project_runtime;
+use myth_editor::project::runtime::ProjectRuntime;
+use myth_editor::project::runtime::RuntimeUiState;
+use myth_editor::project::runtime::Snapshot;
+use myth_editor::scene::session::EditorSession;
 use myth_preview::{PROTOCOL_VERSION, PreviewRequest};
 use myth_project::{ProjectDocument, ProjectSession};
 use myth_scene_io::{BehaviorCatalog, BehaviorOwner, BehaviorOwnerPolicy};

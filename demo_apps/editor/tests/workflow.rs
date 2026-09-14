@@ -13,9 +13,10 @@ use myth::scene_io::{
     AssetDocument, GeometryDocument, MaterialDocument, SceneDocument, TextureColorSpace,
     TextureDocument,
 };
-use myth_editor::session::EditorSession;
-use myth_editor::workflow::instantiate_document;
-use myth_editor::{runtime_sync, workflow};
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow::instantiate_document;
+use myth_editor::scene::runtime_sync;
+use myth_editor::scene::workflow;
 
 struct Directory(PathBuf);
 
@@ -204,7 +205,7 @@ async fn play_copy_advances_animation_without_mutating_edit_scene_or_document() 
         .unwrap();
     let edit_before = editing.snapshot().unwrap();
     let mut playing =
-        myth_editor::workflow::instantiate_preview(&session.document, &session.asset_base)
+        myth_editor::scene::workflow::instantiate_preview(&session.document, &session.asset_base)
             .await
             .unwrap();
     let play_node = playing.node(&animated).unwrap();

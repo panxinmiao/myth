@@ -4,6 +4,24 @@
 
 参考界面的主要工作区对应为：左侧场景层级，中央实时视口，右侧分组属性检查器，底部资源与动画等面板。布局服务于实际操作，按阶段补齐功能，避免出现仅有外观的按钮。
 
+## 代码组织与扩展落点
+
+源代码已按 9 个职责域组织；后续里程碑沿用以下归属，具体文件及 `app` / `ui` 内部分工见[编辑器架构](ARCHITECTURE.md)。
+
+| 模块 | 后续能力的归属 |
+| --- | --- |
+| [`app`](src/app/mod.rs) | 生命周期、命令执行和跨领域工作流协调 |
+| [`ui`](src/ui/mod.rs) | 菜单、停靠布局、通用 Inspector 和界面状态 |
+| [`scene`](src/scene/mod.rs) | 文档事务、撤销恢复、加载保存与运行时同步 |
+| [`project`](src/project/mod.rs) | 多场景、资产诊断、构建与宿主进程 |
+| [`assets`](src/assets/mod.rs) | 导入、内容资产、材质与来源更新 |
+| [`animation`](src/animation/mod.rs) | 动画制作、关键帧、曲线与预览 |
+| [`behavior`](src/behavior/mod.rs) | 可扩展行为实例、参数表单与项目源码 |
+| [`viewport`](src/viewport/mod.rs) | 相机、编辑交互、工具和预览输入 |
+| [`demo_support`](src/demo_support/mod.rs) | 显式演示内容、兼容适配器和代码示例 |
+
+原平铺模块的公开 Rust 路径随之迁移，不在 crate 根保留旧 `pub use` 别名。此次整理不改变场景格式或行为 type ID，也不迁移已有用户项目的 `code/src` 文件。Grid/Volume 示例属于编辑器私有的 [`myth_editor_gpu_lights`](crates/gpu_lights/README.md)（`publish = false`），不进入引擎通用制作 API；引擎 crate 不依赖它。
+
 ## M1：静态场景编辑闭环
 
 已建立场景树、对象属性、实时视口、拾取与变换工具，支持基本对象创建、复制和删除，以及撤销重做、新建、打开、保存、另存为和 glTF 导入。

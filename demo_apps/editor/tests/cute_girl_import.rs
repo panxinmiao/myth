@@ -5,8 +5,10 @@
 use std::path::PathBuf;
 
 use myth::resources::Input;
-use myth_editor::animation_preview::{PreviewCommand, PreviewController};
-use myth_editor::{session::EditorSession, workflow};
+use myth_editor::animation::preview::PreviewCommand;
+use myth_editor::animation::preview::PreviewController;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, GeometryDocument, LoadedScene};
 
 fn verify_morph_geometry(loaded: &LoadedScene) {

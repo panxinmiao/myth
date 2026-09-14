@@ -20,11 +20,15 @@ use myth::renderer::graph::core::node::PassNode;
 use myth::renderer::graph::core::types::{RenderTargetOps, TextureNodeId};
 use myth::renderer::graph::core::{GraphBlackboard, HookStage};
 use myth::resources::Input;
-use myth_editor::animation_preview::{PreviewCommand, PreviewController};
-use myth_editor::session::EditorSession;
-use myth_editor::ui::{self, DockTab, UiInput, UiState};
-use myth_editor::viewport::Viewport;
-use myth_editor::workflow;
+use myth_editor::animation::preview::PreviewCommand;
+use myth_editor::animation::preview::PreviewController;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::ui;
+use myth_editor::ui::DockTab;
+use myth_editor::ui::UiInput;
+use myth_editor::ui::UiState;
+use myth_editor::viewport::controller::Viewport;
+use myth_editor::scene::workflow;
 use myth_egui::{Renderer, RendererOptions, ScreenDescriptor};
 use myth_scene_io::LoadedScene;
 
@@ -80,8 +84,8 @@ fn main() -> ProbeResult<()> {
     node.transform.translation = [10.0, 0.0, 0.0];
     node.transform.scale = [3.0; 3];
     session.apply_document("Move and scale imported object", document)?;
-    if myth_editor::runtime_sync::can_patch(&before, &session.document) {
-        myth_editor::runtime_sync::patch(&mut authored, &before, &session.document)?;
+    if myth_editor::scene::runtime_sync::can_patch(&before, &session.document) {
+        myth_editor::scene::runtime_sync::patch(&mut authored, &before, &session.document)?;
         println!(
             "Patched authored transform: node={edited_node} translation=[10,0,0] scale=[3,3,3]"
         );
@@ -262,8 +266,8 @@ fn install_history_document(
     session: &EditorSession,
     loaded: &mut LoadedScene,
 ) -> ProbeResult<()> {
-    if myth_editor::runtime_sync::can_patch(before, &session.document) {
-        myth_editor::runtime_sync::patch(loaded, before, &session.document)?;
+    if myth_editor::scene::runtime_sync::can_patch(before, &session.document) {
+        myth_editor::scene::runtime_sync::patch(loaded, before, &session.document)?;
         println!("history installation: patched scene={}", loaded.scene.id());
     } else {
         *loaded = pollster::block_on(workflow::instantiate_document(

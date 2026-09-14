@@ -2,9 +2,14 @@
 //! Commands are inspected at the app boundary; no build or executable is started.
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
-use myth_editor::behavior_code_editor::{BehaviorCodeCommand, SourceView};
-use myth_editor::project_runtime::RuntimeCommand;
-use myth_editor::ui::{self, UiAction, UiInput, UiOutput, UiState};
+use myth_editor::behavior::code_editor::BehaviorCodeCommand;
+use myth_editor::behavior::code_editor::SourceView;
+use myth_editor::project::runtime::RuntimeCommand;
+use myth_editor::ui;
+use myth_editor::ui::UiAction;
+use myth_editor::ui::UiInput;
+use myth_editor::ui::UiOutput;
+use myth_editor::ui::UiState;
 use myth_project::{ProjectDocument, ProjectRustSettings, ProjectSession};
 use myth_scene_io::{BehaviorOwnerPolicy, NodeDocument, SceneDocument};
 

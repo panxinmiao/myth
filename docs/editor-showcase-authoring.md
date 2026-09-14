@@ -239,7 +239,7 @@ Key 的完整位置公式是 `(sin(-0.55) × 7.5, 8, cos(-0.55) × 7.5)`。环�
 2. GPU 灯场由项目代码创建：构造发光几何、自定义材质、节点和行为，注册对应 codec，并在宿主中显式接入 Lumen 渲染适配器。可以参考共享 Lumen 实现及 `myth_editor::demo_support` 的代码工厂；普通 Add 和 Object 不提供 Lumen/Grid/Volume 创作入口。直接打开 File 演示模板可以查看效果，但不能作为此步骤已经由用户从零完成的证明。
 3. 原始桌面代码参数为 Preset `Tide`、Count `2048`、Loop time `0`、Speed `1`、Pause motion 关闭、Local illumination 开启。Count `512` 是移动端档位。已有组件可通过通用 SceneLogic schema 查看和修改暴露的参数；新的生成逻辑和渲染行为仍由代码定义。
 4. 在 Inspector 中修改已有光场节点的 Transform，可同时移动、旋转、缩放该实现的 GPU 灯与可见发光标记。若先移动了建筑，应对光场采用匹配的坐标变换。
-5. 创建相机、Sun、HDR 和渲染设置，按下面配置。`myth_gpu_lights` 的 Grid/Volume 是另行提供的代码组件，不是编辑器的固定 GPU 模式；如何显式接入这类组件可参考 [GPU 代码宿主示例](../demo_apps/editor/examples/gpu_field_host.rs)。Lumen 的河流与拱顶编排使用自己的实现。
+5. 创建相机、Sun、HDR 和渲染设置，按下面配置。编辑器私有的 [`myth_editor_gpu_lights`](../demo_apps/editor/crates/gpu_lights/README.md) 提供 Grid/Volume 代码示例，不是编辑器的固定 GPU 模式或引擎 SDK；如何显式接入这类组件可参考 [GPU 代码宿主示例](../demo_apps/editor/examples/gpu_field_host.rs)。Lumen 的河流与拱顶编排使用自己的实现。
 
 Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴影开启，map size `2048`、cascade `1`、normal bias `0.008`、max distance `75`。
 
@@ -268,11 +268,13 @@ Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴
 
 资源回归入口包括 [`gaussian_import`](../demo_apps/editor/tests/gaussian_import.rs) 和 [`content_library`](../demo_apps/editor/tests/content_library.rs)。[`showcase_authoring`](../demo_apps/editor/tests/showcase_authoring.rs) 验证的是演示支持中的代码工厂；它从空文档构造对象，但不再代表普通 UI 有这些专用入口。本轮具体测试结果以对应构建日志为准。
 
-### 当前验证：2026-09-15 的编辑器与项目扩展边界
+### 此前验证：2026-09-15 的扩展边界（目录整理前）
+
+以下记录对应编辑器按职责拆分目录、GPU 示例迁入私有 crate 之前的版本。记录中的旧包名 `myth_gpu_lights` 现为 [`myth_editor_gpu_lights`](../demo_apps/editor/crates/gpu_lights/README.md)，场景 type ID 与载荷未变。这些结果不代表目录调整后的编译和运行已验证；当前代码归属与 Rust 路径见[编辑器架构](../demo_apps/editor/ARCHITECTURE.md)。
 
 Windows / MSVC 上，编辑器与预览宿主的 168 项单元测试通过；23 项集成测试通过，覆盖真实 egui 菜单、通用行为表单、项目目录优先级、旧 GPU 场景保存重载、代码工厂及演示工程。默认创建列表仅含标准行为，打开旧组件不扩大该列表；项目显式提供的类型仍可创建。普通项目模板在没有 Showcase SDK 目录的情况下也能生成，其实际源码在测试中参与编译。
 
-Release 的代码灯场验收通过 24 项实际 GPU 图像比较，使用编辑器当前的 `PreviewAdapter` 检查保存重开、运动、可见性、变换以及 Lumen / Grid 交接和离场恢复；预期相同的画面逐像素一致。`myth_editor`、`myth_preview`、`myth_gpu_lights` 的所有 targets 通过严格 Clippy，Release 编辑器和显式 GPU 宿主示例构建成功。
+Release 的代码灯场验收通过 24 项实际 GPU 图像比较，使用当时的 `PreviewAdapter` 检查保存重开、运动、可见性、变换以及 Lumen / Grid 交接和离场恢复；预期相同的画面逐像素一致。`myth_editor`、`myth_preview`、`myth_gpu_lights`（旧包名）的所有 targets 通过严格 Clippy，Release 编辑器和显式 GPU 宿主示例构建成功。
 
 新普通项目完成独立 Cargo 构建，导出 4 个标准行为加项目 Spinner；显式 GPU 示例宿主导出同样的标准行为加 GPU 组件，均不含 Showcase 类型。普通项目 Spinner、代码宿主 Grid / Volume 分别通过 120 帧模拟、窗口渲染和暂停 / 单步 / 继续 / 停止控制验证。
 
@@ -290,7 +292,7 @@ Release 的代码灯场验收通过 24 项实际 GPU 图像比较，使用编辑
 | GPU 灯场 | 3 项制作流程测试通过；Debug、Release 各 24 项实际 GPU 图像比较通过，覆盖参数、变换、可见性、保存重开、切换生成器和离场恢复 |
 | 新建普通项目宿主 | 实际 Cargo 构建成功，目录包含 10 个行为类型；项目 Spinner、Grid、Volume、Prism、Grove、Lumen 均通过 120 帧模拟和窗口渲染，暂停/单步/继续/停止均有确认 |
 
-该历史版本的资源恢复、重新导入、项目场景管理及 Showcase 回归通过，`myth_scene_io`、`myth_gpu_lights`、`myth_preview`、`showcase` 和 `myth_editor` 的所有 targets 通过严格 Clippy。其 GPU 回归程序保留为代码组件验证，可运行：
+该历史版本的资源恢复、重新导入、项目场景管理及 Showcase 回归通过，`myth_scene_io`、`myth_gpu_lights`（旧包名）、`myth_preview`、`showcase` 和 `myth_editor` 的所有 targets 通过严格 Clippy。其 GPU 回归程序保留为代码组件验证，可运行：
 
 ```sh
 cargo run -p myth_editor --example gpu_field_authoring -j 1

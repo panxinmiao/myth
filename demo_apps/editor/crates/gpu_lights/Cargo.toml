@@ -1,0 +1,22 @@
+[package]
+name = "myth_editor_gpu_lights"
+description = "Editor-private code examples of fixed GPU light fields and scene persistence."
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+myth = { workspace = true, features = ["scene-io"] }
+myth_resources.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+parking_lot.workspace = true
+
+[lints]
+workspace = true

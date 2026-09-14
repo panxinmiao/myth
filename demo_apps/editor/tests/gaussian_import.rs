@@ -3,11 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use myth_editor::{
-    gaussian_import::{self, GaussianImportFormat},
-    session::EditorSession,
-    workflow,
-};
+use myth_editor::assets::gaussian::import as gaussian_import;
+use myth_editor::assets::gaussian::import::GaussianImportFormat;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, GaussianSourceDocument, SceneDocument};
 
 struct Directory(PathBuf);

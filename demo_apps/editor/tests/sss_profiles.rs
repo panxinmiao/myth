@@ -5,10 +5,13 @@ use std::path::Path;
 
 use egui::{Event, PointerButton, Pos2, Rect, Vec2};
 use myth::resources::PhysicalFeatures;
-use myth_editor::material_editor::{self, MaterialCommand, MaterialUiState};
-use myth_editor::session::EditorSession;
-use myth_editor::sss_profiles::{self, ProfileBrowserState};
-use myth_editor::workflow::instantiate_document;
+use myth_editor::assets::materials::editor as material_editor;
+use myth_editor::assets::materials::editor::MaterialCommand;
+use myth_editor::assets::materials::editor::MaterialUiState;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::assets::materials::sss_profiles;
+use myth_editor::assets::materials::sss_profiles::ProfileBrowserState;
+use myth_editor::scene::workflow::instantiate_document;
 use myth_scene_io::{AssetDocument, MaterialDocument, SceneDocument, SssProfileDocument};
 
 fn scene_with_material() -> SceneDocument {

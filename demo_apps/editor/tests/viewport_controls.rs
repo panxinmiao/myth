@@ -1,11 +1,16 @@
 //! Real egui pointer input checks for controls layered over the scene viewport.
 
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
-use myth_editor::camera_editor::CameraView;
-use myth_editor::ui::{
-    self, DockTab, TransformMode, TransformSpace, UiAction, UiInput, UiOutput, UiState,
-};
-use myth_editor::viewport_controls::ViewportPreferences;
+use myth_editor::viewport::camera::CameraView;
+use myth_editor::ui;
+use myth_editor::ui::DockTab;
+use myth_editor::ui::TransformMode;
+use myth_editor::ui::TransformSpace;
+use myth_editor::ui::UiAction;
+use myth_editor::ui::UiInput;
+use myth_editor::ui::UiOutput;
+use myth_editor::ui::UiState;
+use myth_editor::viewport::controls::ViewportPreferences;
 use myth_scene_io::{NodeDocument, SceneDocument};
 
 struct Harness {
@@ -173,7 +178,7 @@ fn scene_playback_and_material_preview_hide_transform_tools_but_pose_keeps_them(
     let mut harness = Harness::new();
     let viewport = harness.warm().viewport;
     assert!(harness.has_text("Local"));
-    harness.state.pose = Some(myth_editor::animation_pose::PoseSession::new(
+    harness.state.pose = Some(myth_editor::animation::pose::PoseSession::new(
         "target", "action", 0.0,
     ));
     harness.warm();

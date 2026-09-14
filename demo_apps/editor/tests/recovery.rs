@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 
 use myth::assets::native_geometry::encode_geometry;
 use myth::resources::{Geometry, Image};
-use myth_editor::recovery::{self, RecoveryManifest, RecoverySnapshot};
-use myth_editor::session::EditorSession;
-use myth_editor::workflow;
+use myth_editor::scene::recovery;
+use myth_editor::scene::recovery::RecoveryManifest;
+use myth_editor::scene::recovery::RecoverySnapshot;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{
     AssetDocument, GeometryDocument, MaterialDocument, SceneDocument, TextureColorSpace,
     TextureDocument, TextureSlotDocument,
@@ -67,7 +69,7 @@ fn native_uris(document: &SceneDocument) -> Vec<String> {
 
 #[tokio::test]
 async fn native_animation_recovery_owns_restores_and_protects_its_payloads() {
-    use myth_editor::animation_editor;
+    use myth_editor::animation::editor as animation_editor;
     use myth_scene_io::SceneFileDocument;
     let directory = Directory::new();
     let mut session = EditorSession::new(directory.0.clone()).unwrap();

@@ -73,7 +73,7 @@ PLY / MGS 外部源继续按 URI 引用，保存不重写源文件。原生 `.my
 
 新生成的普通项目宿主只注册标准行为和项目自己的示例行为，不依赖 GPU 灯场或 Showcase。演示项目模板显式注册 Showcase codec 和渲染适配器。`myth_preview` 不自动注册 GPU 实现；需要它的项目应在源码中显式接入。已有用户项目的代码不会被重写，更新依赖后的适配由项目代码管理。
 
-若旧宿主依赖历史版本自动注入 Grid/Volume GPU 实现，升级后应在项目代码中补充注册和适配器。可参考[纯代码 GPU 预览宿主](examples/gpu_field_host.rs)：它显式注册 `myth_gpu_lights`，并通过 `PreviewRenderExtension` 接入渲染。该示例支持 `--describe` 导出目录，以及 `--request <preview-request.json>` 启动已保存的代码组件场景；它不是一个新的编辑器制作模式。
+若旧宿主依赖历史版本自动注入 Grid/Volume GPU 实现，升级后应在项目代码中补充注册和适配器。可参考[纯代码 GPU 预览宿主](examples/gpu_field_host.rs)：它显式注册编辑器私有的 [`myth_editor_gpu_lights`](crates/gpu_lights/README.md)，并通过 `PreviewRenderExtension` 接入渲染。该示例支持 `--describe` 导出目录，以及 `--request <preview-request.json>` 启动已保存的代码组件场景；它不是一个新的编辑器制作模式。
 
 SceneLogic 默认新建目录只包含标准通用类型。项目 **Build / refresh behaviors** 导出的类型目录仍可补充项目组件并创建实例；兼容层能识别已有演示组件，不代表这些类型自动加入普通项目的新建目录。修改项目 Rust 后重新 Build 并启动播放会话，无需重启编辑器。
 
@@ -433,37 +433,20 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 ## 代码结构
 
+`src/lib.rs` 按制作职责公开 9 个模块，面板与操作规则归入各自领域。详细拆分、状态边界、模板归属和扩展落点见[编辑器架构](ARCHITECTURE.md)。
+
 | 模块 | 职责 |
 | --- | --- |
-| `session.rs` | 场景文档、选择、撤销历史、修改状态和文档编辑规则 |
-| `ui.rs` | 面板布局及基于文档的属性编辑；返回操作请求，不执行文件 I/O |
-| `animation_editor.rs` / `animation_preview.rs` | 动画配置、Morph/骨骼检查及隔离的预览控制 |
-| `animation_authoring.rs` / `keyframe_editor.rs` | 关键帧、轨道与片段操作、曲线显示及草稿事务 |
-| `animation_workbench.rs` / `animation_pose.rs` | 对象与相机录帧界面、隔离的制作姿态与动画采样 |
-| `keyframe_timeline.rs` / `keyframe_operations.rs` | 多轨时间轴、批量关键帧选择和原子编辑 |
-| `animation_selection.rs` | 动画面板选择联动与未提交草稿保护 |
-| `viewport_controls.rs` | 视口工具图标、相机/辅助显示菜单和输入隔离 |
-| `animation_curves.rs` | 插值转换、Cubic 帧值/切线编辑与曲线采样 |
-| `animation_runtime_sync.rs` | 动画事务准备与安装，保留已加载场景及资源 |
-| `material_editor.rs` / `material_assets.rs` | 内置材质参数、纹理、材质库与隔离预览 |
-| `sss_profiles.rs` | SSS profile 资产、散射参数、材质绑定与引用保护 |
-| `showcase_scenes.rs` | 复用 Showcase rig 创建可保存的示例场景 |
-| `demo_support/` | 显式演示/旧场景 codec 与渲染兼容、纯代码示例工厂 |
-| `logic_editor.rs` / `behavior_inspector.rs` | 行为组件、schema 表单、稳定选择与草稿事务 |
-| `project_runtime.rs` | Rust 工程模板、Cargo 构建、目录刷新和独立宿主控制 |
-| `myth_preview` crate | 项目链接的运行宿主、严格加载、渲染与控制协议 |
-| `render_settings.rs` | 环境、IBL、灯光阴影、相机抗锯齿和场景后处理的文档编辑 |
-| `viewport.rs` / `camera_editor.rs` | 导航与场景镜头、镜头对齐、拾取、Gizmo 和视口交互 |
-| `editor_camera.rs` / `renderer_preferences.rs` | 项目内编辑器相机 AA/镜头偏好与全局过滤设置 |
-| `runtime_sync.rs` | 将可直接同步的文档属性修改应用到运行时 |
-| `workflow.rs` | 后台加载、导入、保存和运行时重建流程 |
-| `display_name.rs` | 显示名称省略、完整提示与稳定的选择标识 |
-| `project_assets.rs` / `project_panel.rs` | 磁盘索引、依赖诊断、路径替换与项目面板 |
-| `project_catalog.rs` / `project_workspace.rs` | 工程场景清单界面、隔离加载与场景/清单文件事务 |
-| `myth_project` crate | 独立版本的工程清单、稳定 ID、路径边界和原子保存 |
-| `project_config.rs` / `source_watch.rs` | 项目设置持久化及来源文件变化检测 |
-| `reimport.rs` / `review_panel.rs` | 导入基线、三方合并与变更/清理审查 |
-| `recovery.rs` | 作者快照、完整性验证、发现、恢复及受保护的历史清理 |
-| `app.rs` | 引擎生命周期、交互协调、预览切换和确认对话框 |
+| [`app`](src/app/mod.rs) | 引擎生命周期、命令协调、后台任务、文件操作与预览切换 |
+| [`ui`](src/ui/mod.rs) | 工作区布局、菜单、层级树、通用 Inspector、界面状态与操作请求 |
+| [`scene`](src/scene/mod.rs) | 场景文档会话、选择与撤销历史、加载保存、运行时同步与恢复 |
+| [`project`](src/project/mod.rs) | 工程场景清单、资源诊断、工作区偏好、Rust 构建与独立宿主 |
+| [`assets`](src/assets/mod.rs) | 内容库、来源重新导入、Gaussian 导入与编辑、材质和 SSS 资产 |
+| [`animation`](src/animation/mod.rs) | 动画配置、制作姿态、录帧、时间轴、关键帧事务与隔离预览 |
+| [`behavior`](src/behavior/mod.rs) | SceneLogic 实例与 schema 表单、Rust 源文件生成、定位和编辑 |
+| [`viewport`](src/viewport/mod.rs) | 导航、拾取、Gizmo、镜头与编辑器相机设置、工具和输入路由 |
+| [`demo_support`](src/demo_support/mod.rs) | 演示场景与模板、已有示例组件的 codec 和渲染兼容、代码工厂 |
 
-编辑器依赖引擎与 Scene IO；引擎 crate 不依赖编辑器。未来拆分项目时，可以保留这条依赖方向，并将 workspace 路径依赖替换为独立发布的引擎依赖。
+`app` 与 `ui` 的内部文件按协调流程和面板职责拆分；外部使用 `myth_editor::app::EditorApp`、`myth_editor::ui::UiState` 等模块入口。原先平铺的 Rust 路径已迁入职责域，例如 `myth_editor::session` 改为 `myth_editor::scene::session`；旧根路径不保留 `pub use` 别名。
+
+编辑器依赖引擎、Scene IO、[`myth_project`](../../crates/myth_project/Cargo.toml) 和 [`myth_preview`](../../crates/myth_preview/Cargo.toml)；引擎 crate 不反向依赖编辑器。Grid/Volume 代码示例存放在本应用的 [`crates/gpu_lights`](crates/gpu_lights/README.md)，包名为 `myth_editor_gpu_lights`，设置 `publish = false`，不属于引擎 SDK。目录与 Rust 包名调整不改变场景格式、组件 type ID 或用户项目的 `code/src` 布局。

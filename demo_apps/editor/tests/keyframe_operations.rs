@@ -5,11 +5,15 @@
 use std::path::PathBuf;
 
 use glam::Quat;
-use myth_editor::animation_authoring::make_clip_unique;
-use myth_editor::animation_pose::PoseSession;
-use myth_editor::keyframe_operations::{KeyRef, copy_keys, delete_keys, move_keys, paste_keys};
-use myth_editor::session::EditorSession;
-use myth_editor::workflow;
+use myth_editor::animation::authoring::make_clip_unique;
+use myth_editor::animation::pose::PoseSession;
+use myth_editor::animation::keyframes::operations::KeyRef;
+use myth_editor::animation::keyframes::operations::copy_keys;
+use myth_editor::animation::keyframes::operations::delete_keys;
+use myth_editor::animation::keyframes::operations::move_keys;
+use myth_editor::animation::keyframes::operations::paste_keys;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{
     AnimationActionDocument, AnimationClipDocument, AnimationEventDocument, AnimationInterpolation,
     AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument, AnimationValues,

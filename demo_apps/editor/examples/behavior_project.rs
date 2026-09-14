@@ -1,6 +1,7 @@
 //! Create a real project with a project-owned Rust behavior for acceptance.
 //! Then open the printed manifest in Myth Editor and choose Build / Play.
-use myth_editor::{project_runtime, session::EditorSession};
+use myth_editor::project::runtime as project_runtime;
+use myth_editor::scene::session::EditorSession;
 use myth_project::{ProjectDocument, ProjectScene, ProjectSession};
 use myth_scene_io::{BehaviorDocument, BehaviorOwner, BehaviorPhase};
 use std::path::{Path, PathBuf};

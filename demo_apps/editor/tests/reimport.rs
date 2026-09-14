@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use myth_editor::reimport::{self, ReimportPlan};
+use myth_editor::assets::reimport;
+use myth_editor::assets::reimport::ReimportPlan;
 use myth_scene_io::{
     AnimationActionDocument, AnimationClipDocument, AnimationInterpolation,
     AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument, AnimationValues,
@@ -1110,7 +1111,7 @@ async fn ordinary_source_parameter_changes_do_not_block_authoring_reload() {
     json["materials"] = serde_json::json!([{"pbrMetallicRoughness": {"roughnessFactor": 0.2}}]);
     std::fs::write(&fixture.source, serde_json::to_vec(&json).unwrap()).unwrap();
     reimport::validate_source_layout(&document).unwrap();
-    myth_editor::workflow::instantiate_document(&document, &fixture.directory)
+    myth_editor::scene::workflow::instantiate_document(&document, &fixture.directory)
         .await
         .unwrap();
 }
@@ -1132,7 +1133,7 @@ async fn changed_source_layout_blocks_historical_indices_but_reviewed_candidate_
         .to_string();
     assert!(error.contains("Source layout changed"));
     assert!(
-        myth_editor::workflow::instantiate_document(&document, &fixture.directory)
+        myth_editor::scene::workflow::instantiate_document(&document, &fixture.directory)
             .await
             .is_err()
     );
@@ -1143,7 +1144,7 @@ async fn changed_source_layout_blocks_historical_indices_but_reviewed_candidate_
     let candidate = plan.apply(&document).unwrap();
     assert_eq!(node_id(&candidate, "A"), a);
     reimport::validate_source_layout(&candidate).unwrap();
-    myth_editor::workflow::instantiate_document(&candidate, &fixture.directory)
+    myth_editor::scene::workflow::instantiate_document(&candidate, &fixture.directory)
         .await
         .unwrap();
     // The old authoring document is what Undo would try to reconstruct. It must

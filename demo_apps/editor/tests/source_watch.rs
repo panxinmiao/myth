@@ -5,8 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
-use myth_editor::project_assets::scene_dependencies;
-use myth_editor::source_watch::{SourceState, capture, poll};
+use myth_editor::project::assets::scene_dependencies;
+use myth_editor::project::source_watch::SourceState;
+use myth_editor::project::source_watch::capture;
+use myth_editor::project::source_watch::poll;
 use myth_scene_io::{AssetDocument, SceneDocument, TextureColorSpace, TextureDocument};
 
 struct Directory(PathBuf);
@@ -192,7 +194,7 @@ fn recapturing_after_relink_replaces_watched_paths_without_reporting_stale_sourc
     let original = document_with_sources(&["old.png"]);
     let original_snapshot = capture(&scene_dependencies(&original, &directory.0));
     let replacement =
-        myth_editor::project_assets::relink_document(&original, "old.png", &new, &directory.0)
+        myth_editor::project::assets::relink_document(&original, "old.png", &new, &directory.0)
             .unwrap();
     let next = capture(&scene_dependencies(&replacement, &directory.0));
     assert!(original_snapshot.entries.contains_key("old.png"));

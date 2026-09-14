@@ -1,0 +1,10 @@
+//! Project catalogs, source files, preferences and native host sessions.
+
+pub mod assets;
+pub mod catalog;
+pub mod config;
+pub mod panel;
+pub mod renderer_preferences;
+pub mod runtime;
+pub mod source_watch;
+pub mod workspace;

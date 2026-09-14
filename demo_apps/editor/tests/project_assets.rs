@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 
 use myth::assets::native_image::NativeTextureSettings;
 use myth::resources::{ImageHandle, Texture};
-use myth_editor::animation_editor;
-use myth_editor::project_assets::{
-    DependencyStatus, ProjectAssetKind, ScanLimits, relink_document, scan_project,
-    scene_dependencies, scene_file_dependencies,
-};
-use myth_editor::session::EditorSession;
+use myth_editor::animation::editor as animation_editor;
+use myth_editor::project::assets::DependencyStatus;
+use myth_editor::project::assets::ProjectAssetKind;
+use myth_editor::project::assets::ScanLimits;
+use myth_editor::project::assets::relink_document;
+use myth_editor::project::assets::scan_project;
+use myth_editor::project::assets::scene_dependencies;
+use myth_editor::project::assets::scene_file_dependencies;
+use myth_editor::scene::session::EditorSession;
 use myth_scene_io::{
     AssetDocument, CustomMaterialDocument, GaussianSourceDocument, GeometryDocument,
     MaterialDocument, MaterialSettingsDocument, SceneDocument, ShaderMaterialContract,

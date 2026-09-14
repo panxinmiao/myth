@@ -205,6 +205,8 @@ registries.behaviors.set_source(
 
 编辑器生成的演示工程在 `code/src/behaviors.rs` 中示范这一模式：注册共享 Showcase codec，用 `LumenRenderer` 为 Lumen Tides 注入 GPU 灯光。main 调用 `behaviors::run`；新增 Rust Behavior 会保留这个入口。手工修改入口时也应保留 adapter，否则 CPU 行为虽能运行，GPU 专有效果却不会渲染。GPU 扩展目前需要宿主显式编译接入，不通过场景 JSON 加载可执行模块。
 
+普通项目和演示项目分别使用 [`project/templates/project_behaviors.rs`](../demo_apps/editor/src/project/templates/project_behaviors.rs) 与 [`demo_support/templates/showcase_behaviors.rs`](../demo_apps/editor/src/demo_support/templates/showcase_behaviors.rs)。这些是编辑器内部模板的位置，用户项目的 `code/src` 路径保持不变。Grid/Volume 的显式接线见 [GPU 宿主示例](../demo_apps/editor/examples/gpu_field_host.rs)；它使用未发布的编辑器私有 crate [`myth_editor_gpu_lights`](../demo_apps/editor/crates/gpu_lights/README.md)，普通项目不会自动依赖它。源码模块和模板的完整归属见[编辑器架构](../demo_apps/editor/ARCHITECTURE.md)。
+
 ## 开发者自动回归
 
 `verify_native_behaviors` 使用同一个长时间存活的编辑会话，实际生成并构建项目、读取类型目录、执行原生行为，再修改生成的 Rust 源码并验证新逻辑生效。它还检查作者文档和 Undo 历史保留，故意制造编译错误、验证错误日志，恢复源码并重新构建；随后连续创建两个节点类型和一个场景类型，验证源码定位、原文件保留，以及同类型多个实例使用独立参数共同执行。此验证使用无窗口模拟。

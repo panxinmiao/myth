@@ -5,9 +5,10 @@
 use std::path::PathBuf;
 
 use myth::resources::Input;
-use myth_editor::animation_preview::{PreviewCommand, PreviewController};
-use myth_editor::session::EditorSession;
-use myth_editor::workflow;
+use myth_editor::animation::preview::PreviewCommand;
+use myth_editor::animation::preview::PreviewController;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{LoadedScene, TransformDocument};
 
 async fn imported_fixture(relative_path: &str) -> (EditorSession, String) {
@@ -263,7 +264,7 @@ async fn selecting_one_imported_clip_solos_its_player_and_scrubbing_can_resume()
 #[tokio::test]
 #[ignore = "requires MYTH_EDITOR_REGRESSION_GLB; exercises large-model save and recovery"]
 async fn large_local_import_saves_recovers_and_keeps_authoring_during_play() {
-    use myth_editor::recovery;
+    use myth_editor::scene::recovery;
     use sha2::{Digest, Sha256};
 
     let source = PathBuf::from(
@@ -288,7 +289,7 @@ async fn large_local_import_saves_recovers_and_keeps_authoring_during_play() {
     session
         .apply_document("Place imported model", edited)
         .unwrap();
-    myth_editor::runtime_sync::patch(&mut authored_runtime, &before_edit, &session.document)
+    myth_editor::scene::runtime_sync::patch(&mut authored_runtime, &before_edit, &session.document)
         .unwrap();
     let action = session.document.animation.players[&player]
         .actions

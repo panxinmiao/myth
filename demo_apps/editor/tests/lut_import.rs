@@ -6,10 +6,9 @@
 use std::path::PathBuf;
 
 use myth::resources::{ColorSpace, ImageDimension, PixelFormat};
-use myth_editor::{
-    session::{AddKind, EditorSession},
-    workflow,
-};
+use myth_editor::scene::session::AddKind;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, LoadedScene, TextureDocument};
 
 const RED_PIXEL: [u8; 8] = [0, 60, 0, 0, 0, 0, 0, 60];

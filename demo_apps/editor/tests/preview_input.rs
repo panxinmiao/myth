@@ -1,8 +1,11 @@
 use egui::{Context, Pos2, Rect};
 use glam::Vec2;
 use myth::resources::{ButtonState, Input, Key, MouseButton};
-use myth_editor::camera_editor::{CameraAspect, CameraView};
-use myth_editor::preview_input::{PreviewInputRouter, RoutedPreviewInput, process_window_event};
+use myth_editor::viewport::camera::CameraAspect;
+use myth_editor::viewport::camera::CameraView;
+use myth_editor::viewport::input::PreviewInputRouter;
+use myth_editor::viewport::input::RoutedPreviewInput;
+use myth_editor::viewport::input::process_window_event;
 use myth_scene_io::{CameraDocument, LoadedScene, NodeDocument, SceneDocument};
 
 struct Harness {
@@ -355,7 +358,7 @@ async fn routed_secondary_camera_controls_do_not_change_the_authored_main_camera
             myth_scene_io::create_orbit_camera_behavior(&document, camera, None).unwrap();
         document.behaviors.push(behavior);
     }
-    h.scene = myth_editor::workflow::instantiate_preview(&document, std::path::Path::new("."))
+    h.scene = myth_editor::scene::workflow::instantiate_preview(&document, std::path::Path::new("."))
         .await
         .unwrap();
     h.raw.inject_mouse_position(300.0, 220.0);

@@ -2,10 +2,15 @@
 
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
 use myth_editor::demo_support::gpu_fields;
-use myth_editor::gaussian_import::GaussianImportFormat;
-use myth_editor::session::AddKind;
-use myth_editor::ui::{self, InspectorTab, UiAction, UiInput, UiOutput, UiState};
-use myth_editor::workflow;
+use myth_editor::assets::gaussian::import::GaussianImportFormat;
+use myth_editor::scene::session::AddKind;
+use myth_editor::ui;
+use myth_editor::ui::InspectorTab;
+use myth_editor::ui::UiAction;
+use myth_editor::ui::UiInput;
+use myth_editor::ui::UiOutput;
+use myth_editor::ui::UiState;
+use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, CameraDocument, MaterialDocument, NodeDocument, SceneDocument};
 
 struct Harness {
@@ -349,7 +354,7 @@ fn legacy_gpu_behavior_uses_generic_inspector_without_becoming_a_global_creation
     let mut h = Harness::new();
     h.size.y = 2300.0;
     let (document, node) =
-        gpu_fields::create(&h.document, &myth_gpu_lights::Parameters::default()).unwrap();
+        gpu_fields::create(&h.document, &myth_editor_gpu_lights::Parameters::default()).unwrap();
     h.document = document;
     h.selection = Some(node.clone());
     h.warm();
@@ -413,7 +418,7 @@ fn explicit_project_catalog_can_create_a_gpu_behavior_through_generic_references
     let mut h = Harness::new();
     h.size.y = 1500.0;
     let (mut document, node) =
-        gpu_fields::create(&h.document, &myth_gpu_lights::Parameters::default()).unwrap();
+        gpu_fields::create(&h.document, &myth_editor_gpu_lights::Parameters::default()).unwrap();
     let previous = document.behaviors.pop().unwrap();
     let material_id = &previous.asset_refs["emitters"].asset;
     let material = document.assets.remove(material_id).unwrap();
@@ -435,7 +440,7 @@ fn explicit_project_catalog_can_create_a_gpu_behavior_through_generic_references
         .catalog()
         .types
         .into_iter()
-        .find(|entry| entry.type_id == myth_gpu_lights::TYPE_ID)
+        .find(|entry| entry.type_id == myth_editor_gpu_lights::TYPE_ID)
         .unwrap();
     h.state
         .set_behavior_catalog(myth_scene_io::BehaviorCatalog {
@@ -464,7 +469,7 @@ fn explicit_project_catalog_can_create_a_gpu_behavior_through_generic_references
         })
         .expect("an explicitly registered project type should be creatable");
     assert_eq!(added.behaviors.len(), 1);
-    assert_eq!(added.behaviors[0].type_id, myth_gpu_lights::TYPE_ID);
+    assert_eq!(added.behaviors[0].type_id, myth_editor_gpu_lights::TYPE_ID);
     assert_eq!(
         added.behaviors[0].owner,
         myth_scene_io::BehaviorOwner::Node(node)

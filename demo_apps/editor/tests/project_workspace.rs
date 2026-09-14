@@ -5,10 +5,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use myth_editor::project_assets;
-use myth_editor::project_workspace::{self, WorkspaceInstall};
-use myth_editor::session::EditorSession;
-use myth_editor::{animation_editor, showcase_scenes, workflow};
+use myth_editor::project::assets as project_assets;
+use myth_editor::project::workspace as project_workspace;
+use myth_editor::project::workspace::WorkspaceInstall;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::animation::editor as animation_editor;
+use myth_editor::demo_support::scenes as showcase_scenes;
+use myth_editor::scene::workflow;
 use myth_project::{ProjectRendererSettings, ProjectSession, SceneId};
 use myth_scene_io::{
     AssetDocument, LightDocument, SceneDocument, SceneSettingsDocument, TextureColorSpace,

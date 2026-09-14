@@ -4,11 +4,10 @@
 use std::path::PathBuf;
 
 use myth::resources::{ButtonState, Input, Key};
-use myth_editor::{
-    session::EditorSession,
-    showcase_scenes::{self, ShowcasePreset},
-    workflow,
-};
+use myth_editor::scene::session::EditorSession;
+use myth_editor::demo_support::scenes as showcase_scenes;
+use myth_editor::demo_support::scenes::ShowcasePreset;
+use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, BehaviorCodec, LoadedScene, MaterialDocument, SceneDocument};
 use showcase::{
     editor_support::{lantern as sequence, prism as optics},

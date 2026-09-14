@@ -1,7 +1,11 @@
 //! Baselines must survive real editor saves and recovery, and remain undoable.
 use std::path::PathBuf;
 
-use myth_editor::{content_library, recovery, reimport, session::EditorSession, workflow};
+use myth_editor::assets::browser as content_library;
+use myth_editor::scene::recovery;
+use myth_editor::assets::reimport;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::SceneDocument;
 
 const ORIGINAL: &str = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,2]}],"nodes":[{"name":"Assembly","children":[1]},{"name":"Wheel"},{"name":"Flag"}]}"#;
@@ -184,13 +188,13 @@ async fn deleting_an_import_root_removes_baseline_but_retains_library_source_and
     assert_eq!(sources[0].key, source_key);
     assert!(sources[0].instances.is_empty());
     let dependencies =
-        myth_editor::project_assets::scene_dependencies(&session.document, &session.asset_base);
+        myth_editor::project::assets::scene_dependencies(&session.document, &session.asset_base);
     assert_eq!(dependencies.len(), 1);
     assert_eq!(dependencies[0].path, Some(directory.source()));
     assert_eq!(dependencies[0].assets, [source_key]);
     assert_eq!(
         dependencies[0].status,
-        myth_editor::project_assets::DependencyStatus::Available
+        myth_editor::project::assets::DependencyStatus::Available
     );
     workflow::instantiate_document(&session.document, &session.asset_base)
         .await

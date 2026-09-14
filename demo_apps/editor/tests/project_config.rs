@@ -4,10 +4,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use myth_editor::project_config::{
-    CONFIG_SCHEMA_VERSION, MAX_RECOVERY_KEEP, ProjectConfig, WorkspaceConfig, load_project,
-    load_workspace, remember_manifest, remember_project, save_project, save_workspace,
-};
+use myth_editor::project::config::CONFIG_SCHEMA_VERSION;
+use myth_editor::project::config::MAX_RECOVERY_KEEP;
+use myth_editor::project::config::ProjectConfig;
+use myth_editor::project::config::WorkspaceConfig;
+use myth_editor::project::config::load_project;
+use myth_editor::project::config::load_workspace;
+use myth_editor::project::config::remember_manifest;
+use myth_editor::project::config::remember_project;
+use myth_editor::project::config::save_project;
+use myth_editor::project::config::save_workspace;
 
 struct Directory(PathBuf);
 
@@ -225,7 +231,7 @@ fn project_preferences_replace_atomically_and_remain_project_local() {
     let expected = ProjectConfig {
         auto_recovery: false,
         recovery_keep: 7,
-        viewport: myth_editor::viewport_controls::ViewportPreferences {
+        viewport: myth_editor::viewport::controls::ViewportPreferences {
             show_grid: false,
             show_bounds: false,
         },

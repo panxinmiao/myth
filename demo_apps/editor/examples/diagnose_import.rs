@@ -1,7 +1,9 @@
 //! Opt-in diagnostics for a local glTF model: MYTH_EDITOR_REGRESSION_GLB=path.
 use myth::resources::Input;
-use myth_editor::animation_preview::{PreviewCommand, PreviewController};
-use myth_editor::{session::EditorSession, workflow};
+use myth_editor::animation::preview::PreviewCommand;
+use myth_editor::animation::preview::PreviewController;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 
 fn bounds(loaded: &myth_scene_io::LoadedScene, root: &str) -> String {
     format!(

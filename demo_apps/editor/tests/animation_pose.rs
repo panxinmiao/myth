@@ -12,10 +12,11 @@ use std::sync::{
 use glam::{Mat4, Quat, Vec3, Vec4};
 use myth::resources::{Attribute, Geometry, Material, Mesh, VertexFormat};
 use myth::scene::Camera;
-use myth_editor::animation_pose::{
-    PoseSession, pose_document, set_transform, update_pose_document,
-};
-use myth_editor::workflow;
+use myth_editor::animation::pose::PoseSession;
+use myth_editor::animation::pose::pose_document;
+use myth_editor::animation::pose::set_transform;
+use myth_editor::animation::pose::update_pose_document;
+use myth_editor::scene::workflow;
 use myth_scene_io::{
     AnimationActionDocument, AnimationClipDocument, AnimationEventDocument, AnimationInterpolation,
     AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument, AnimationValues,

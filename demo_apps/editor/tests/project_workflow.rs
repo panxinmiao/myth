@@ -1,7 +1,9 @@
 //! Source path repair must finish loading before it can replace an editor session.
 use std::path::PathBuf;
 
-use myth_editor::{project_assets, session::EditorSession, workflow};
+use myth_editor::project::assets as project_assets;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, MaterialDocument};
 
 struct Directory(PathBuf);
@@ -141,7 +143,7 @@ async fn repairing_a_source_alias_then_repairing_again_updates_assets_and_baseli
         panic!("source alias fixture failed: {error}");
     }
     let (repaired, _) = workflow::relink(session, &uri, &alias).await.unwrap();
-    let imports = myth_editor::reimport::imports(&repaired.document);
+    let imports = myth_editor::assets::reimport::imports(&repaired.document);
     assert_eq!(imports[0].source, second);
     let dependencies = project_assets::scene_dependencies(&repaired.document, &repaired.asset_base);
     assert_eq!(dependencies.len(), 1);
@@ -150,7 +152,7 @@ async fn repairing_a_source_alias_then_repairing_again_updates_assets_and_baseli
         .await
         .unwrap();
     assert_eq!(
-        myth_editor::reimport::imports(&repaired.document)[0].source,
+        myth_editor::assets::reimport::imports(&repaired.document)[0].source,
         third
     );
     let dependencies = project_assets::scene_dependencies(&repaired.document, &repaired.asset_base);

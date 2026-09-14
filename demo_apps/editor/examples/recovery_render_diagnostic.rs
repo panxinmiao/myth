@@ -22,7 +22,10 @@ use myth::{
     gizmos::{GizmoMode, GizmoSpace},
     prelude::Engine,
 };
-use myth_editor::{runtime_sync, session::EditorSession, viewport::Viewport, workflow};
+use myth_editor::scene::runtime_sync;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::viewport::controller::Viewport;
+use myth_editor::scene::workflow;
 use myth_scene_io::{LoadedScene, SceneDocument};
 
 const WIDTH: u32 = 1280;

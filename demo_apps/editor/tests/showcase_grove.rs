@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use myth::assets::native_gaussian::{decode_gaussian, encode_gaussian};
 use myth::prelude::GaussianReveal;
-use myth_editor::{session::EditorSession, showcase_scenes, workflow};
+use myth_editor::scene::session::EditorSession;
+use myth_editor::demo_support::scenes as showcase_scenes;
+use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, BehaviorCodec, GaussianSourceDocument, SceneDocument};
 use sha2::{Digest, Sha256};
 use showcase::editor_support::grove::{GroveCodec, GroveParams, GroveShadows, GroveState, TYPE_ID};

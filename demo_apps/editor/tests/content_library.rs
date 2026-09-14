@@ -5,10 +5,18 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use myth_editor::content_library::{self, BrowserState, Category, Command, Grouping};
-use myth_editor::project_assets::{ProjectAsset, ProjectAssetKind, ProjectIndex};
-use myth_editor::project_panel::{ProjectCommand, ProjectUiState};
-use myth_editor::{session::EditorSession, workflow};
+use myth_editor::assets::browser as content_library;
+use myth_editor::assets::browser::BrowserState;
+use myth_editor::assets::browser::Category;
+use myth_editor::assets::browser::Command;
+use myth_editor::assets::browser::Grouping;
+use myth_editor::project::assets::ProjectAsset;
+use myth_editor::project::assets::ProjectAssetKind;
+use myth_editor::project::assets::ProjectIndex;
+use myth_editor::project::panel::ProjectCommand;
+use myth_editor::project::panel::ProjectUiState;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{
     AssetDocument, GeometryDocument, MaterialDocument, MeshDocument, NodeDocument, SceneDocument,
     TextureColorSpace, TextureDocument,
@@ -240,7 +248,8 @@ fn write_locator(path: &Path) {
 
 #[tokio::test]
 async fn retained_model_sources_rebase_history_move_with_project_and_remain_repairable() {
-    use myth_editor::project_assets::{DependencyStatus, scene_dependencies};
+    use myth_editor::project::assets::DependencyStatus;
+    use myth_editor::project::assets::scene_dependencies;
 
     let directory = Directory::new();
     let project = directory.0.join("original");
@@ -257,7 +266,7 @@ async fn retained_model_sources_rebase_history_move_with_project_and_remain_repa
         .clone();
     session.delete_selected().unwrap();
     assert!(session.document.nodes.is_empty());
-    assert!(myth_editor::reimport::imports(&session.document).is_empty());
+    assert!(myth_editor::assets::reimport::imports(&session.document).is_empty());
     let (mut saved, _) = workflow::save(session, scenes.join("empty.mythscene"))
         .await
         .unwrap();
@@ -352,7 +361,7 @@ async fn imported_model_relink_updates_library_and_survives_project_relocation()
         .await
         .unwrap();
     assert!(
-        myth_editor::reimport::imports(&opened.document)
+        myth_editor::assets::reimport::imports(&opened.document)
             .iter()
             .all(|import| { import.source == moved.join("Replacement.gltf") })
     );
@@ -367,8 +376,9 @@ async fn imported_model_relink_updates_library_and_survives_project_relocation()
 
 #[tokio::test]
 async fn recovery_restores_retained_model_source_against_original_asset_base() {
-    use myth_editor::project_assets::{DependencyStatus, scene_dependencies};
-    use myth_editor::recovery;
+    use myth_editor::project::assets::DependencyStatus;
+    use myth_editor::project::assets::scene_dependencies;
+    use myth_editor::scene::recovery;
 
     let directory = Directory::new();
     let assets = directory.0.join("assets");
@@ -383,7 +393,7 @@ async fn recovery_restores_retained_model_source_against_original_asset_base() {
         .remove(0);
     session.delete_selected().unwrap();
     assert!(session.document.nodes.is_empty());
-    assert!(myth_editor::reimport::imports(&session.document).is_empty());
+    assert!(myth_editor::assets::reimport::imports(&session.document).is_empty());
     let original = session.document.clone();
     let snapshot = recovery::create(&directory.0, &session).await.unwrap();
     assert_eq!(session.document, original);
@@ -418,7 +428,7 @@ async fn recovery_restores_retained_model_source_against_original_asset_base() {
 #[tokio::test]
 async fn real_animated_and_skinned_models_place_with_independent_bindings_and_saved_collection() {
     let directory = Directory::new();
-    let assets = myth_editor::showcase_scenes::bundled_asset_root();
+    let assets = myth_editor::demo_support::scenes::bundled_asset_root();
     for (file, expect_skin) in [
         (showcase::prism::MODEL_FILE, false),
         ("cute_girl.glb", true),

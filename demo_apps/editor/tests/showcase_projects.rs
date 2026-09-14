@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 
-use myth_editor::behavior_sources::{self, NewBehaviorSpec};
-use myth_editor::project_workspace;
-use myth_editor::showcase_scenes::{self, ShowcaseProject};
+use myth_editor::behavior::sources as behavior_sources;
+use myth_editor::behavior::sources::NewBehaviorSpec;
+use myth_editor::project::workspace as project_workspace;
+use myth_editor::demo_support::scenes as showcase_scenes;
+use myth_editor::demo_support::scenes::ShowcaseProject;
 use myth_project::{ProjectRendererSettings, ProjectSession};
 use myth_scene_io::{
     AssetDocument, BehaviorOwnerPolicy, GaussianSourceDocument, GeometryDocument, TextureDocument,

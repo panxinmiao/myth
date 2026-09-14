@@ -12,7 +12,8 @@ use myth_scene_io::{
 use showcase::editor_support::{lantern as sequence, prism as optics};
 use showcase::{lantern, prism};
 
-use crate::{session::EditorSession, workflow};
+use crate::scene::session::EditorSession;
+use crate::scene::workflow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComponentKind {

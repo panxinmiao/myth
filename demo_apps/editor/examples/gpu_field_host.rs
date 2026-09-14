@@ -5,7 +5,7 @@
 use myth::assets::AssetServer;
 use myth::prelude::Scene;
 use myth::renderer::graph::composer::FrameComposer;
-use myth_gpu_lights::GpuLightRenderer;
+use myth_editor_gpu_lights::GpuLightRenderer;
 use myth_preview::scene_io::{SceneRegistries, register_standard_behaviors};
 use myth_preview::{PreviewRenderExtension, Result, myth};
 
@@ -31,6 +31,6 @@ impl PreviewRenderExtension for ExampleGpuAdapter {
 fn main() -> Result<()> {
     let mut registries = SceneRegistries::default();
     register_standard_behaviors(&mut registries.behaviors)?;
-    myth_gpu_lights::register(&mut registries)?;
+    myth_editor_gpu_lights::register(&mut registries)?;
     myth_preview::run_with_extension(registries, ExampleGpuAdapter::default())
 }

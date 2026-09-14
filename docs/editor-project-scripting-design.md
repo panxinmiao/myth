@@ -12,6 +12,8 @@
 | `myth_preview` | 项目链接的独立宿主，严格加载场景，执行并渲染，接收 Pause / Step / Stop | 单个运行场景，画面显示在独立窗口 |
 | Editor | 场景与行为制作、构建配置、Cargo 结果与日志、目录导入、运行快照和进程控制 | 不把项目 Rust 类型动态装入编辑器进程 |
 
+编辑器内部，`project` 负责项目和构建宿主，`behavior` 负责行为参数与源码制作，`scene` 负责作者文档事务与 IO，`app` 协调执行。普通项目模板归 `project/templates`，演示模板归 `demo_support/templates`；已有用户项目的 `code/src` 布局不随应用源码目录调整而改变。其余职责、公开 Rust 路径和私有示例的依赖方向见[编辑器架构](../demo_apps/editor/ARCHITECTURE.md)。
+
 原生 `SceneLogic` 仍是引擎扩展入口。现有 `update(&mut Scene, &Input, dt)` 实现继续工作；新实现可使用 `update_context(&mut BehaviorContext) -> BehaviorResult` 和 `on_start` / `on_stop`。每个实例选择 `BeforeAnimation` 或 `AfterAnimation`，不要求再实现一个 `late_update`。
 
 ## 项目、场景与工作区

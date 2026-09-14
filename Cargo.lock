@@ -2221,8 +2221,8 @@ dependencies = [
  "image",
  "log",
  "myth-engine",
+ "myth_editor_gpu_lights",
  "myth_egui",
- "myth_gpu_lights",
  "myth_preview",
  "myth_project",
  "myth_scene_io",
@@ -2239,6 +2239,19 @@ dependencies = [
  "wgpu",
  "winit",
  "zstd",
+]
+
+[[package]]
+name = "myth_editor_gpu_lights"
+version = "0.3.0"
+dependencies = [
+ "bytemuck",
+ "myth-engine",
+ "myth_resources",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -2279,19 +2292,6 @@ version = "0.3.0"
 dependencies = [
  "bytemuck",
  "glam",
-]
-
-[[package]]
-name = "myth_gpu_lights"
-version = "0.3.0"
-dependencies = [
- "bytemuck",
- "myth-engine",
- "myth_resources",
- "parking_lot",
- "serde",
- "serde_json",
- "wgpu",
 ]
 
 [[package]]

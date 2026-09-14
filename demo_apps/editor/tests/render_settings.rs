@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use egui::{Event, PointerButton, Pos2, Rect, Vec2};
 use myth::scene::{Camera, Light, Scene};
-use myth_editor::render_settings::{self, EnvironmentImportTarget};
+use myth_editor::ui::render_settings;
+use myth_editor::ui::render_settings::EnvironmentImportTarget;
 use myth_scene_io::{
     AntiAliasingDocument, AssetDocument, BackgroundDocument, CameraDocument, FxaaQualityDocument,
     LightDocument, SceneSettingsDocument, SsgiQualityDocument, SsrQualityDocument, TextureDocument,
@@ -631,7 +632,7 @@ async fn texture_edits_update_only_requested_runtime_uniforms() {
     document.settings.background_uniforms.rotation = 0.75;
     document.settings.background_uniforms.intensity = 2.0;
     let mut loaded =
-        myth_editor::workflow::instantiate_document(&document, std::path::Path::new("."))
+        myth_editor::scene::workflow::instantiate_document(&document, std::path::Path::new("."))
             .await
             .unwrap();
     let original = document.clone();
@@ -648,7 +649,7 @@ async fn texture_edits_update_only_requested_runtime_uniforms() {
         document.settings, expected,
         "rotation and colors remain independent"
     );
-    myth_editor::runtime_sync::patch(&mut loaded, &original, &document).unwrap();
+    myth_editor::scene::runtime_sync::patch(&mut loaded, &original, &document).unwrap();
     assert_eq!(
         loaded.scene.background.uniforms.read().intensity.to_bits(),
         5.0_f32.to_bits()
@@ -667,7 +668,7 @@ async fn texture_edits_update_only_requested_runtime_uniforms() {
         *rotation = 1.25;
     }
     assert_eq!(document.settings, expected);
-    myth_editor::runtime_sync::patch(&mut loaded, &before_rotation, &document).unwrap();
+    myth_editor::scene::runtime_sync::patch(&mut loaded, &before_rotation, &document).unwrap();
     assert_eq!(
         loaded.scene.background.uniforms.read().rotation.to_bits(),
         1.25_f32.to_bits()
@@ -681,7 +682,9 @@ async fn texture_edits_update_only_requested_runtime_uniforms() {
 
 #[tokio::test]
 async fn settings_light_and_camera_changes_roundtrip_and_undo_without_asset_reload() {
-    use myth_editor::{runtime_sync, session::EditorSession, workflow};
+    use myth_editor::scene::runtime_sync;
+    use myth_editor::scene::session::EditorSession;
+    use myth_editor::scene::workflow;
     let mut session = EditorSession::new(std::path::PathBuf::from(".")).unwrap();
     let before = session.document.clone();
     let mut loaded = workflow::instantiate_document(&before, std::path::Path::new("."))

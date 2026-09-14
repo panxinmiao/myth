@@ -10,11 +10,14 @@ use std::sync::{
 
 use glam::{Mat4, Vec4};
 use myth::resources::{Attribute, Geometry, Material, Mesh, VertexFormat};
-use myth_editor::animation_authoring::{KeyValue, create_clip_for_node, upsert_key};
-use myth_editor::animation_pose::{PoseSession, pose_document};
-use myth_editor::animation_runtime_sync::prepare;
-use myth_editor::session::EditorSession;
-use myth_editor::workflow;
+use myth_editor::animation::authoring::KeyValue;
+use myth_editor::animation::authoring::create_clip_for_node;
+use myth_editor::animation::authoring::upsert_key;
+use myth_editor::animation::pose::PoseSession;
+use myth_editor::animation::pose::pose_document;
+use myth_editor::animation::runtime_sync::prepare;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{
     AnimationActionDocument, AnimationClipDocument, AnimationInterpolation,
     AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument, AnimationValues,

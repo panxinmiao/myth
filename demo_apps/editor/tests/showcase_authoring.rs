@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use myth::prelude::{Camera, Quat, Vec3};
 use myth_editor::demo_support::showcase_authoring::{self, ComponentKind};
-use myth_editor::{session::EditorSession, workflow};
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{
     AssetDocument, CameraDocument, GeometryDocument, MaterialDocument, MeshDocument, NodeDocument,
     SceneDocument,
@@ -303,7 +304,7 @@ async fn missing_or_ambiguous_component_names_fail_before_scene_changes() {
 #[tokio::test]
 async fn recipes_work_on_freshly_imported_original_models_without_demo_scene_builders() {
     let directory = Directory::new();
-    let assets = myth_editor::showcase_scenes::bundled_asset_root();
+    let assets = myth_editor::demo_support::scenes::bundled_asset_root();
     for (file, kind, expected) in [
         (
             showcase::prism::MODEL_FILE,

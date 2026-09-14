@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use myth::prelude::*;
 use myth::resources::Input;
 use myth_editor::demo_support::gpu_fields as gpu_lights;
-use myth_editor::session::EditorSession;
-use myth_editor::workflow;
-use myth_gpu_lights::{FieldLogic, Palette, Parameters, Pattern};
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
+use myth_editor_gpu_lights::{FieldLogic, Palette, Parameters, Pattern};
 use myth_scene_io::{AssetDocument, BehaviorOwner, GeometryDocument, SceneDocument};
 use showcase::editor_support::lumen::{LumenLogic, LumenParameters};
 
@@ -68,7 +68,7 @@ async fn blank_scene_field_is_an_undoable_component_and_saves_without_showcase_r
             created.behaviors[0].owner,
             BehaviorOwner::Node(node.clone())
         );
-        assert_eq!(created.behaviors[0].type_id, myth_gpu_lights::TYPE_ID);
+        assert_eq!(created.behaviors[0].type_id, myth_editor_gpu_lights::TYPE_ID);
         assert!(
             created
                 .nodes
@@ -195,7 +195,7 @@ async fn incompatible_producers_are_rejected_before_allocation_and_material_bind
         .await
         .unwrap();
     let mut engine = Engine::new(RendererInitConfig::default(), RendererSettings::default());
-    let mut renderer = myth_gpu_lights::GpuLightRenderer::default();
+    let mut renderer = myth_editor_gpu_lights::GpuLightRenderer::default();
     let error = renderer
         .prepare(&mut engine.renderer, &loaded.scene, &loaded.assets)
         .unwrap_err()

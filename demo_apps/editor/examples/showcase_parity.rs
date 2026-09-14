@@ -10,11 +10,13 @@ use myth::assets::{AssetServer, GltfLoader};
 use myth::gizmos::{GizmoMode, GizmoSpace};
 use myth::prelude::{Engine, RendererInitConfig, Scene, SceneExt};
 use myth::resources::Input;
-use myth_editor::camera_editor::{CameraAspect, CameraView};
-use myth_editor::session::EditorSession;
-use myth_editor::showcase_scenes::{self, ShowcasePreset};
-use myth_editor::viewport::Viewport;
-use myth_editor::workflow;
+use myth_editor::viewport::camera::CameraAspect;
+use myth_editor::viewport::camera::CameraView;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::demo_support::scenes as showcase_scenes;
+use myth_editor::demo_support::scenes::ShowcasePreset;
+use myth_editor::viewport::controller::Viewport;
+use myth_editor::scene::workflow;
 use myth_scene_io::{
     CameraDocument, LightDocument, LoadedScene, SceneDocument, SceneSettingsDocument,
 };
@@ -46,10 +48,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         |_| {},
     );
-    for &preset in myth_editor::showcase_scenes::ShowcaseProject::Portrait
+    for &preset in myth_editor::demo_support::scenes::ShowcaseProject::Portrait
         .presets()
         .iter()
-        .chain(myth_editor::showcase_scenes::ShowcaseProject::Orrery.presets())
+        .chain(myth_editor::demo_support::scenes::ShowcaseProject::Orrery.presets())
     {
         println!("Preparing {}", preset.label());
         let (mut native, assets) = pollster::block_on(native_scene(&root, preset))?;
@@ -136,7 +138,7 @@ fn editor_free_camera(
     context: &egui::Context,
     destination: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    use myth_editor::editor_camera::EditorCameraSettings;
+    use myth_editor::viewport::settings::EditorCameraSettings;
     use myth_scene_io::{AntiAliasingDocument, BackgroundDocument};
 
     let base = std::env::current_dir()?;

@@ -164,8 +164,10 @@ retain damping state, while ordinary editor saves retain authoring defaults.
 A host must provide input in the camera viewport's pixel coordinates and size.
 
 GPU content is authored in application code. For example, the Grid/Volume code
-examples in `myth_gpu_lights` require explicit registration of behavior and
-material codecs, plus a host render extension that installs `GpuLightRenderer`.
+examples in [`myth_editor_gpu_lights`](../../demo_apps/editor/crates/gpu_lights/README.md)
+require explicit registration of behavior and material codecs, plus a host render
+extension that installs `GpuLightRenderer`. This unpublished crate lives inside
+the editor application; it is not an engine SDK package.
 `myth_preview` does not automatically register or select a GPU implementation.
 Showcase hosts explicitly install their demonstration adapters. New ordinary
 project hosts contain standard behaviors and project code; existing user

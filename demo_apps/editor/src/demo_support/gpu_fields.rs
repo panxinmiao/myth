@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use myth::prelude::Vec4;
-use myth_gpu_lights::{Parameters, Pattern};
+use myth_editor_gpu_lights::{Parameters, Pattern};
 use myth_scene_io::{
     AssetDocument, BehaviorAssetKind, BehaviorAssetReference, BehaviorDocument, BehaviorOwner,
     BehaviorPhase, GeometryDocument, MaterialDocument, MeshDocument, NodeDocument, Result,
@@ -20,7 +20,7 @@ use showcase::editor_support::lumen::LumenParameters;
 pub fn is_field_type(type_id: &str) -> bool {
     matches!(
         type_id,
-        myth_gpu_lights::TYPE_ID | showcase::editor_support::lumen::TYPE_ID
+        myth_editor_gpu_lights::TYPE_ID | showcase::editor_support::lumen::TYPE_ID
     )
 }
 
@@ -63,9 +63,9 @@ pub fn create(
 ) -> Result<(SceneDocument, String)> {
     require_available(document)?;
     parameters.validate()?;
-    let material = myth_gpu_lights::emitter_material(parameters)?;
+    let material = myth_editor_gpu_lights::emitter_material(parameters)?;
     let mut registries = myth_scene_io::SceneRegistries::default();
-    myth_gpu_lights::register(&mut registries)?;
+    myth_editor_gpu_lights::register(&mut registries)?;
     let custom = registries.materials.capture(&material, &mut |_| {
         Err(invalid("GPU field materials have no textures"))
     })?;
@@ -76,9 +76,9 @@ pub fn create(
                 Pattern::Grid => "GPU Grid light field",
                 Pattern::Volume => "GPU Volume light field",
             },
-            geometry: myth_gpu_lights::emitter_geometry(),
+            geometry: myth_editor_gpu_lights::emitter_geometry(),
             material: MaterialDocument::Custom(Box::new(custom)),
-            type_id: myth_gpu_lights::TYPE_ID,
+            type_id: myth_editor_gpu_lights::TYPE_ID,
             params: behavior_json_value(parameters)?,
             lumen: false,
         },
@@ -209,7 +209,7 @@ pub fn update(
     replace_parameters(
         document,
         node,
-        myth_gpu_lights::TYPE_ID,
+        myth_editor_gpu_lights::TYPE_ID,
         behavior_json_value(parameters)?,
     )
 }

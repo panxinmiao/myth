@@ -8,13 +8,20 @@ use std::path::PathBuf;
 use glam::Quat;
 use myth::prelude::Camera;
 use myth::resources::Input;
-use myth_editor::animation_authoring::{
-    TrsChannels, clip_references, create_transform_clip, delete_clip, duplicate_action,
-    make_clip_unique, record_transform, remove_action, rename_action, rename_clip,
-};
-use myth_editor::animation_preview::{PreviewCommand, PreviewController};
-use myth_editor::session::EditorSession;
-use myth_editor::workflow;
+use myth_editor::animation::authoring::TrsChannels;
+use myth_editor::animation::authoring::clip_references;
+use myth_editor::animation::authoring::create_transform_clip;
+use myth_editor::animation::authoring::delete_clip;
+use myth_editor::animation::authoring::duplicate_action;
+use myth_editor::animation::authoring::make_clip_unique;
+use myth_editor::animation::authoring::record_transform;
+use myth_editor::animation::authoring::remove_action;
+use myth_editor::animation::authoring::rename_action;
+use myth_editor::animation::authoring::rename_clip;
+use myth_editor::animation::preview::PreviewCommand;
+use myth_editor::animation::preview::PreviewController;
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_scene_io::{
     AnimationEventDocument, AnimationInterpolation, AnimationLoopMode, AnimationProperty,
     AnimationValues, CameraDocument, NodeDocument, SceneDocument, SceneFileDocument,

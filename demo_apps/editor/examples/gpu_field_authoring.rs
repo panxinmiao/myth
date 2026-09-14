@@ -8,8 +8,9 @@ use myth::prelude::*;
 use myth::render::ClusteredShadingMode;
 use myth::resources::Input;
 use myth_editor::demo_support::{PreviewAdapter, gpu_fields as gpu_lights};
-use myth_editor::{session::EditorSession, workflow};
-use myth_gpu_lights::{Parameters, Pattern};
+use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
+use myth_editor_gpu_lights::{Parameters, Pattern};
 use myth_preview::PreviewRenderExtension;
 use myth_scene_io::{
     AssetDocument, BackgroundDocument, CameraDocument, GeometryDocument, LoadedScene,
@@ -88,7 +89,7 @@ fn main() -> Outcome<()> {
         let behavior = document
             .behaviors
             .iter()
-            .find(|behavior| behavior.type_id == myth_gpu_lights::TYPE_ID)
+            .find(|behavior| behavior.type_id == myth_editor_gpu_lights::TYPE_ID)
             .unwrap();
         assert!(loaded.scene.set_behavior_enabled(&behavior.id, false));
         loaded.scene.update(&Input::default(), 1.0);
