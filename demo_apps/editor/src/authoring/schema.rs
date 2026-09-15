@@ -321,7 +321,10 @@ pub fn edit_request_schema() -> Value {
         vec![
             (
                 "base_revision",
-                json!({"type":"integer","minimum":0,"maximum":u64::MAX}),
+                // Some model APIs reject u64::MAX as an oversized schema
+                // literal. Serde and the exact revision check enforce the
+                // full u64 domain without advertising that redundant bound.
+                json!({"type":"integer","minimum":0}),
             ),
             (
                 "label",

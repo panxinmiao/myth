@@ -204,8 +204,9 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
             .clicked()
             || (can_send(state)
                 && prompt.has_focus()
-                && ui
-                    .input(|input| input.modifiers.command && input.key_pressed(egui::Key::Enter)));
+                && ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                }));
         if send {
             commands.push(AgentCommand::Send);
         }
@@ -717,7 +718,6 @@ mod tests {
 
     impl ConnectionHarness {
         fn frame(&mut self, elapsed: f64, events: Vec<egui::Event>) -> Vec<AgentCommand> {
-            self.time += elapsed;
             let modifiers = events
                 .iter()
                 .find_map(|event| {
@@ -728,6 +728,16 @@ mod tests {
                     }
                 })
                 .unwrap_or(egui::Modifiers::NONE);
+            self.frame_with_modifiers(elapsed, events, modifiers)
+        }
+
+        fn frame_with_modifiers(
+            &mut self,
+            elapsed: f64,
+            events: Vec<egui::Event>,
+            modifiers: egui::Modifiers,
+        ) -> Vec<AgentCommand> {
+            self.time += elapsed;
             let before = self.state.clone();
             let mut result = None;
             let output = self.context.run_ui(
@@ -1006,5 +1016,72 @@ mod tests {
             let commands = harness.enter();
             assert_eq!(matches!(commands.as_slice(), [AgentCommand::Send]), allowed);
         }
+    }
+
+    #[test]
+    fn focused_prompt_sends_when_control_is_released_before_the_frame_ends() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.config.model = "test-model".into();
+        harness.state.prompt = "Build a box".into();
+        harness.settle();
+        assert!(harness.click("Build a box").is_empty());
+        assert!(harness.context.memory(|memory| memory.focused().is_some()));
+
+        // The native adapter queues the chord with its own modifier snapshot,
+        // then reports Control already released in the frame's final state.
+        let events = [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..egui::Modifiers::NONE
+                },
+            })
+            .collect();
+        let commands = harness.frame_with_modifiers(0.01, events, egui::Modifiers::NONE);
+        assert!(matches!(commands.as_slice(), [AgentCommand::Send]));
+        assert_eq!(harness.state.prompt, "Build a box");
+        assert!(harness.frame(0.01, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn focused_prompt_keeps_plain_enter_when_control_is_pressed_later_in_the_frame() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.config.model = "test-model".into();
+        harness.state.prompt = "Build a box".into();
+        harness.settle();
+        assert!(harness.click("Build a box").is_empty());
+        assert!(harness.context.memory(|memory| memory.focused().is_some()));
+
+        // Enter preceded Control, so the event must remain a normal newline
+        // even though Control is held by the time the editor renders.
+        let events = [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect();
+        let commands = harness.frame_with_modifiers(
+            0.01,
+            events,
+            egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..egui::Modifiers::NONE
+            },
+        );
+        assert!(commands.is_empty());
+        assert_eq!(harness.state.prompt.matches('\n').count(), 1);
+        assert_eq!(harness.state.prompt.replace('\n', ""), "Build a box");
+        assert!(harness.frame(0.01, Vec::new()).is_empty());
     }
 }

@@ -507,6 +507,62 @@ fn tool_schemas_have_explicit_value_shapes_and_typed_discriminators() {
 }
 
 #[test]
+fn tool_schemas_avoid_oversized_numeric_literals() {
+    fn check(value: &Value) {
+        match value {
+            Value::Number(number) => {
+                let number = number.as_f64().unwrap();
+                assert!(
+                    number.is_finite() && number.abs() <= 9_007_199_254_740_991.0,
+                    "schema numeric literal exceeds the interoperable integer range: {number}"
+                );
+            }
+            Value::Object(fields) => {
+                for value in fields.values() {
+                    check(value);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    check(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let schema = edit_request_schema();
+    check(&schema);
+    check(&query_request_schema());
+    assert_eq!(schema["properties"]["base_revision"]["type"], "integer");
+    assert_eq!(schema["properties"]["base_revision"]["minimum"], 0);
+    assert!(
+        schema["properties"]["base_revision"]
+            .get("maximum")
+            .is_none()
+    );
+}
+
+#[test]
+fn revision_wire_format_preserves_the_full_u64_domain() {
+    for revision in [0, 1, u64::MAX - 1, u64::MAX] {
+        let wire = format!(
+            r#"{{"base_revision":{revision},"label":"Revision boundary","operations":[]}}"#
+        );
+        let request: EditRequest = serde_json::from_str(&wire).unwrap();
+        assert_eq!(request.base_revision, revision);
+        let round_trip: EditRequest =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert_eq!(round_trip.base_revision, revision);
+    }
+    for revision in ["18446744073709551616", "-1", "1.5"] {
+        let wire = format!(
+            r#"{{"base_revision":{revision},"label":"Revision boundary","operations":[]}}"#
+        );
+        assert!(serde_json::from_str::<EditRequest>(&wire).is_err());
+    }
+}
+
+#[test]
 fn tagged_unions_remain_exclusive_with_any_of() {
     let schema = edit_request_schema();
     for (pointer, tag) in [

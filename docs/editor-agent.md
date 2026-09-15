@@ -36,6 +36,8 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
 
 例如，400/422 提示检查模型 ID 与参数，401 提示检查密钥，402 提示检查服务账户余额，429 提示额度或频率限制。模型目录查询成功只证明目录接口可用；创作请求还包含工具定义，上游也会校验其 Schema。工具调用明确采用非 strict 模式，以保留创作参数的可选字段和自定义 Behavior 的任意 JSON 参数；引擎仍负责最终语义校验。部分服务会以 HTTP 200 返回错误对象，编辑器同样按失败处理。OpenRouter 的错误格式见[官方错误说明](https://openrouter.ai/docs/api_reference/errors-and-debugging)。
 
+若详情中的 `upstream.code` 为 `invalid_function_parameters`，并指向 `tools[n].parameters`，应检查或报告编辑器发出的工具定义。例如，`a numeric value in the function parameters is too large` 表示 Schema 中存在服务无法接受的数值；反复更换密钥不能修复这类错误。工具 Schema 不声明 `u64::MAX` 这样的超大整数边界，实际请求仍经过 Rust 类型及场景版本校验。
+
 连接配置保存在项目的 `.myth-editor/project.json` 中，属于本机编辑器偏好。其 `agent` 字段示意如下，其他偏好字段保持原样：
 
 ```json
