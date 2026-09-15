@@ -302,7 +302,16 @@ impl EditorApp {
                     conversation,
                     tools: tool_definitions(),
                 };
-                match AgentRunner::start(self.ui_state.agent.config.clone(), input) {
+                let api_key = self
+                    .ui_state
+                    .agent
+                    .session_key
+                    .resolve_for(&self.ui_state.agent.config.base_url);
+                match AgentRunner::start_with_api_key(
+                    self.ui_state.agent.config.clone(),
+                    input,
+                    api_key,
+                ) {
                     Ok(runner) => {
                         self.agent.origin = Some(self.agent_stamp());
                         self.agent.runner = Some(runner);

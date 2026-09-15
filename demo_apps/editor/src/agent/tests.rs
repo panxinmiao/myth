@@ -263,6 +263,35 @@ fn no_tools(_request: ToolRequest) {
 }
 
 #[test]
+fn session_key_overrides_environment_without_entering_messages_config_or_debug() {
+    let marker = "test-only-session-token";
+    let server = Server::new(vec![final_turn("Done")]);
+    let mut config = server.config();
+    // No environment variables are inspected or modified by this test.
+    config.api_key_env = "MYTH_AGENT_SESSION_KEY_TEST_UNUSED_ENVIRONMENT".into();
+    let mut state = super::panel::AgentUiState {
+        config: config.clone(),
+        ..Default::default()
+    };
+    *state.session_key.edit_for(&config.base_url) = marker.into();
+    let runner = AgentRunner::start_with_api_key(
+        config.clone(),
+        input(),
+        state.session_key.resolve_for(&config.base_url),
+    )
+    .unwrap();
+    run_to_end(&runner, no_tools).0.unwrap();
+    let request = server.request();
+    assert_eq!(
+        request.authorization.as_deref(),
+        Some("Bearer test-only-session-token")
+    );
+    assert!(!request.body.to_string().contains(marker));
+    assert!(!serde_json::to_string(&config).unwrap().contains(marker));
+    assert!(!format!("{state:?}").contains(marker));
+}
+
+#[test]
 fn http_loop_preserves_tool_ids_proposal_receipt_and_image_observation() {
     let server = Server::new(vec![
         tool_turn(vec![call("query-1", "query_scene", "{}")]),

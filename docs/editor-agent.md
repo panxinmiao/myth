@@ -12,10 +12,15 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 | --- | --- |
 | Base URL | 提供 OpenAI 兼容 Chat Completions 接口的服务地址，例如服务的 `/v1` 根地址。也接受完整的 `/chat/completions` 地址。 |
 | Model | 服务提供的模型 ID。编辑器没有预选模型；所选模型需要支持工具调用。 |
-| API key environment variable | 保存 API 密钥的环境变量名称，例如 `OPENAI_API_KEY`。编辑器从自己的进程环境读取其值；这里填写变量名，不填写密钥。无需鉴权的本地服务可留空。 |
+| API key (this session) | 可直接粘贴密钥的密码框。优先使用此密钥；仅保留在本次编辑器进程中，切换服务地址或项目时清除。Clear 可立即清除。 |
+| Key environment variable | 未填写会话密钥时，从编辑器进程环境读取的变量名称，例如 `OPENROUTER_API_KEY` 或 `OPENAI_API_KEY`。这里填写变量名，不填写密钥。无需鉴权的本地服务可将两处都留空。 |
 | Allow this conversation to send viewport images | 允许本次 Send 发起的运行调用视口截图工具；所选模型需要支持图片输入。 |
 
-请在启动编辑器的环境中设置密钥变量。如果在另一个终端或系统设置中修改环境变量，已经运行的编辑器进程不会自动获得这个变化；从配置好环境的终端重新启动编辑器即可。
+原生编辑器支持系统剪贴板：文本框获得焦点后可用 **Ctrl+V** 粘贴、**Ctrl+C** 复制、**Ctrl+X** 剪切（macOS 使用 Command）。密码框支持粘贴，但不将密码复制到剪贴板。输入会话密钥后即可 Send，无需重启编辑器。
+
+如果选用环境变量方式，请在启动编辑器的环境中设置密钥变量。在另一个终端或系统设置中修改环境变量，已经运行的编辑器进程不会自动获得这个变化；从配置好环境的终端重新启动编辑器即可。
+
+使用 OpenRouter 时，Base URL 填写 `https://openrouter.ai/api/v1`，Model 填写其模型页面提供的完整模型 ID，并将密钥粘贴到 **API key (this session)**。所选模型需要支持工具调用；若允许视口图片，还需要支持图片输入。接口地址与 Bearer 鉴权遵循 [OpenRouter 官方接入方式](https://openrouter.ai/docs/quickstart)。
 
 连接配置保存在项目的 `.myth-editor/project.json` 中，属于本机编辑器偏好。其 `agent` 字段示意如下，其他偏好字段保持原样：
 
@@ -29,7 +34,7 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 }
 ```
 
-密钥值不会写入该配置、项目清单或场景文件。未打开正式项目时，配置跟随当前编辑器选定的项目/资产根目录。项目目录和本机偏好的区别见[项目目录与开发指南](editor-projects.md)。
+密钥值不会写入该配置、项目清单或场景文件；会话密钥也不会包含在模型消息或 UI 调试输出中。未打开正式项目时，配置跟随当前编辑器选定的项目/资产根目录。项目目录和本机偏好的区别见[项目目录与开发指南](editor-projects.md)。
 
 当前使用非流式 Chat Completions 和函数工具调用。OpenAI 兼容服务仍可能在模型 ID、工具 schema、图片输入或请求参数上存在差异。本版本的协议验证采用本机 HTTP 测试服务，尚未完成真实云端模型调用验收；应分别确认自己的服务支持文本工具调用和可选图片输入。
 

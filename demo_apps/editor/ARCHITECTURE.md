@@ -161,7 +161,7 @@ Grid/Volume 代码示例位于 [`demo_apps/editor/crates/gpu_lights`](crates/gpu
 
 模型请求和候选准备在后台执行。候选的基础项目、场景路径、资源根和文档 revision 在加载完成与最终 Apply 时复核；未 Apply 面板、拖动、播放和文件任务阻止提交。原始场景在候选审查期间保留，Apply 创建一条 Undo。工具无法自行 Apply、保存、执行 shell 或生成源码。停止模型会使排队中的旧工具失效；源码和磁盘写入不属于场景 Undo。
 
-视口观察使用渲染器 final-LDR 单帧回读，仅编码场景图像范围。请求与帧绑定 revision、proposal ID、相机与帧时间；错误渲染、过期候选与超时不会返回冒充有效场景的图片。图像编码在后台完成，最长边 1280，完整 data URL 至多 4 MiB。模型连接配置属于 `.myth-editor` 本地偏好，API key 仅在显式 Send 时从环境读取。
+视口观察使用渲染器 final-LDR 单帧回读，仅编码场景图像范围。请求与帧绑定 revision、proposal ID、相机与帧时间；错误渲染、过期候选与超时不会返回冒充有效场景的图片。图像编码在后台完成，最长边 1280，完整 data URL 至多 4 MiB。模型连接配置属于 `.myth-editor` 本地偏好；API key 可来自不持久化且 Debug 脱敏的会话密码框，或在显式 Send 时从环境读取。会话密钥绑定服务地址，切换服务或项目时清除。
 
 | 需求 | 首选落点 |
 | --- | --- |
