@@ -17,6 +17,9 @@ pub struct AgentUiState {
     pub models_revision: u64,
     /// Set only by a user credential edit, never by opening the editor.
     pub models_auto_refresh_at: Option<f64>,
+    pub saved_connections: Vec<AgentConfig>,
+    pub connection_status: String,
+    pub connection_busy: bool,
     pub prompt: String,
     pub messages: Vec<ConversationMessage>,
     pub events: Vec<String>,
@@ -46,6 +49,10 @@ pub enum AgentCommand {
     Inspect(String),
     RefreshModels,
     CancelModels,
+    SelectConnection(AgentConfig),
+    SaveConnection,
+    RestoreKey,
+    ForgetKey,
 }
 
 impl AgentUiState {
@@ -135,10 +142,10 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
         .default_open(state.config.model.is_empty())
         .open(state.running.then_some(false))
         .show(ui, |ui| {
-            ui.add_enabled_ui(!state.running, |ui| {
+            ui.add_enabled_ui(!state.running && !state.connection_busy, |ui| {
                 key_lost_focus = connection_controls(ui, state, &mut commands);
             });
-            ui.weak("Keys stay in memory. Model lookup sends no scene data; Send shares your prompt and requested scene context.");
+            ui.weak("Save connection remembers this service and model on this computer. On Windows, its key is stored in Credential Manager. Model lookup sends no scene data.");
         });
     poll_model_refresh(ui, state, key_lost_focus, &mut commands);
     if let Some(proposal) = &state.proposal {
@@ -238,6 +245,7 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
 
 fn can_send(state: &AgentUiState) -> bool {
     !state.running
+        && !state.connection_busy
         && !state.prompt.trim().is_empty()
         && state.config.validate_for_run().is_ok()
         && state.model_blocker().is_none()
@@ -249,6 +257,23 @@ fn connection_controls(
     commands: &mut Vec<AgentCommand>,
 ) -> bool {
     let mut key_lost_focus = false;
+    if !state.saved_connections.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label("Saved connections");
+            egui::ComboBox::from_id_salt("assistant_saved_connections")
+                .selected_text("Choose a saved service…")
+                .width(420.0)
+                .show_ui(ui, |ui| {
+                    for config in &state.saved_connections {
+                        let label = format!("{} · {}", config.base_url, config.model);
+                        if ui.selectable_label(false, &label).clicked() {
+                            commands.push(AgentCommand::SelectConnection(config.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    }
     egui::Grid::new("agent_model_configuration")
         .num_columns(2)
         .show(ui, |ui| {
@@ -265,12 +290,20 @@ fn connection_controls(
                         }
                     });
                 if preset != previous {
-                    preset.apply(&mut state.config);
+                    let mut config = state.config.clone();
+                    preset.apply(&mut config);
+                    if let Some(saved) = state.saved_connections.iter().find(|saved| {
+                        super::credential_store::normalize_endpoint(&saved.base_url).ok()
+                            == super::credential_store::normalize_endpoint(&config.base_url).ok()
+                            && !config.base_url.is_empty()
+                    }) {
+                        config.clone_from(saved);
+                    }
+                    state.config = config.clone();
                     state.session_key.clear();
                     state.reset_models();
-                    if preset != ServicePreset::Custom {
-                        commands.push(AgentCommand::RefreshModels);
-                    }
+                    state.connection_status.clear();
+                    commands.push(AgentCommand::SelectConnection(config));
                 }
                 if preset != ServicePreset::Custom {
                     ui.add(egui::Label::new(&state.config.base_url).truncate())
@@ -291,11 +324,12 @@ fn connection_controls(
                 {
                     state.session_key.clear();
                     state.reset_models();
+                    state.connection_status.clear();
                 }
                 ui.end_row();
             }
 
-            ui.label("API key (this session)");
+            ui.label("API key");
             let (key, cleared) = ui
                 .horizontal(|ui| {
                     let key =
@@ -347,6 +381,44 @@ fn connection_controls(
         }
     });
     model_capabilities(ui, state);
+    ui.horizontal_wrapped(|ui| {
+        let valid = state.config.validate().is_ok();
+        if ui
+            .add_enabled(valid, egui::Button::new("Save connection"))
+            .clicked()
+        {
+            commands.push(AgentCommand::SaveConnection);
+        }
+        let supported = super::credential_store::is_supported();
+        let valid_endpoint = state.config.validate_connection().is_ok();
+        if ui
+            .add_enabled(
+                valid_endpoint && supported,
+                egui::Button::new("Restore saved key"),
+            )
+            .clicked()
+        {
+            commands.push(AgentCommand::RestoreKey);
+        }
+        if ui
+            .add_enabled(
+                valid_endpoint && supported,
+                egui::Button::new("Forget saved key"),
+            )
+            .clicked()
+        {
+            commands.push(AgentCommand::ForgetKey);
+        }
+        if state.connection_busy {
+            ui.spinner();
+        }
+    });
+    if !super::credential_store::is_supported() {
+        ui.weak("Persistent keys are currently supported on Windows. Connection settings still save locally; use a session key or environment variable here.");
+    }
+    if !state.connection_status.is_empty() {
+        ui.label(&state.connection_status);
+    }
     if state.models.is_empty() {
         ui.weak("If model discovery is unavailable, use Advanced connection to enter a model ID.");
     }
@@ -477,7 +549,7 @@ fn poll_model_refresh(
     let Some(deadline) = state.models_auto_refresh_at else {
         return;
     };
-    if state.running || state.models_loading {
+    if state.running || state.models_loading || state.connection_busy {
         state.models_auto_refresh_at = None;
         return;
     }
@@ -512,7 +584,7 @@ fn session_key_editor(
         .id(id)
         .password(true)
         .desired_width(350.0)
-        .hint_text("Paste API key; not saved")
+        .hint_text("Paste key, then Save connection to remember it")
         .show(ui);
     output.state.clear_undoer();
     output.state.store(ui.ctx(), id);
@@ -855,7 +927,10 @@ mod tests {
         assert!(harness.frame(10.0, Vec::new()).is_empty());
         assert!(harness.click(ServicePreset::Custom.label()).is_empty());
         let commands = harness.click(ServicePreset::OpenRouter.label());
-        assert!(matches!(commands.as_slice(), [AgentCommand::RefreshModels]));
+        assert!(matches!(
+            commands.as_slice(),
+            [AgentCommand::SelectConnection(_)]
+        ));
         let mut expected = AgentConfig::default();
         ServicePreset::OpenRouter.apply(&mut expected);
         assert_eq!(harness.state.config, expected);
@@ -876,7 +951,11 @@ mod tests {
     fn pasted_credentials_query_once_after_debounce_and_clear_cancels_pending_query() {
         let mut harness = ConnectionHarness::default();
         harness.settle();
-        assert!(harness.click("Paste API key; not saved").is_empty());
+        assert!(
+            harness
+                .click("Paste key, then Save connection to remember it")
+                .is_empty()
+        );
         assert!(
             harness
                 .frame(0.01, vec![egui::Event::Paste(TEST_KEY.into())])
@@ -1016,6 +1095,66 @@ mod tests {
             let commands = harness.enter();
             assert_eq!(matches!(commands.as_slice(), [AgentCommand::Send]), allowed);
         }
+    }
+
+    #[test]
+    fn saving_a_connection_is_explicit_and_does_not_put_the_key_in_commands() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.config.model = "test-model".into();
+        *harness.state.session_key.edit_for(SERVICE) = TEST_KEY.into();
+        harness.settle();
+        assert!(harness.frame(10.0, Vec::new()).is_empty());
+        assert!(harness.click("Model connection").is_empty());
+        let animation_time = f64::from(harness.context.global_style().animation_time);
+        assert!(harness.frame(animation_time + 0.01, Vec::new()).is_empty());
+        let commands = harness.click("Save connection");
+        assert!(matches!(
+            commands.as_slice(),
+            [AgentCommand::SaveConnection]
+        ));
+        assert!(!format!("{commands:?} {:?}", harness.state).contains(TEST_KEY));
+        assert!(harness.click("Clear").is_empty());
+        assert!(harness.state.session_key.resolve_for(SERVICE).is_none());
+        assert!(harness.frame(10.0, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn saved_service_selection_restores_model_without_reusing_current_key() {
+        let mut harness = ConnectionHarness::default();
+        let mut saved = AgentConfig::default();
+        ServicePreset::OpenRouter.apply(&mut saved);
+        saved.model = "saved/model".into();
+        harness.state.saved_connections.push(saved.clone());
+        *harness.state.session_key.edit_for(SERVICE) = TEST_KEY.into();
+        harness.settle();
+        assert!(harness.click(ServicePreset::Custom.label()).is_empty());
+        let commands = harness.click(ServicePreset::OpenRouter.label());
+        assert!(
+            matches!(commands.as_slice(), [AgentCommand::SelectConnection(config)] if config == &saved)
+        );
+        assert_eq!(harness.state.config, saved);
+        assert!(harness.state.session_key.resolve_for(SERVICE).is_none());
+        assert!(
+            harness
+                .state
+                .session_key
+                .resolve_for(&saved.base_url)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pending_local_connection_blocks_save_and_send() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.config.model = "test-model".into();
+        harness.state.prompt = "Build a box".into();
+        harness.settle();
+        assert!(harness.click("Model connection").is_empty());
+        harness.state.connection_busy = true;
+        harness.settle();
+        assert!(!can_send(&harness.state));
+        assert!(harness.click("Save connection").is_empty());
+        assert!(harness.click("Send").is_empty());
     }
 
     #[test]

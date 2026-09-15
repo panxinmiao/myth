@@ -36,5 +36,8 @@ base64 = { workspace = true }
 zstd = { workspace = true }
 same-file = "1.0.6"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
 [lints]
 workspace = true

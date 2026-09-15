@@ -43,7 +43,9 @@ impl EditorApp {
             recent_scenes.insert(project.document().project_id, scene);
         }
         ProjectConfig {
-            agent: self.ui_state.agent.config.clone(),
+            // Retain legacy data for compatibility; new model connections are
+            // user preferences, independent of the project being edited.
+            agent: self.saved_settings.agent.clone(),
             auto_recovery: self.ui_state.project.auto_recovery,
             recovery_keep: self.ui_state.project.recovery_keep,
             editor_camera: self.ui_state.editor_camera.clone(),
@@ -365,9 +367,6 @@ impl EditorApp {
                     self.ui_state.project.auto_recovery = config.config.auto_recovery;
                     self.ui_state.project.recovery_keep = config.config.recovery_keep;
                     self.ui_state.editor_camera = config.config.editor_camera.clone();
-                    self.ui_state.agent.config = config.config.agent.clone();
-                    self.ui_state.agent.session_key.clear();
-                    self.reset_agent_models();
                     self.ui_state.viewport_preferences = config.config.viewport.clone();
                     self.saved_settings = config.config;
                     if let Some(warning) = config.warning {
@@ -402,8 +401,6 @@ impl EditorApp {
                 self.saved_settings = self.current_settings();
                 self.project = None;
                 self.active_project_scene = None;
-                self.ui_state.agent.session_key.clear();
-                self.reset_agent_models();
                 self.ui_state.renderer = self.saved_settings.renderer.clone();
                 self.remember_project_selection(None);
                 self.ui_state
@@ -488,9 +485,6 @@ impl EditorApp {
                 self.ui_state.project.auto_recovery = config.auto_recovery;
                 self.ui_state.project.recovery_keep = config.recovery_keep;
                 self.ui_state.editor_camera = config.editor_camera.clone();
-                self.ui_state.agent.config = config.agent.clone();
-                self.ui_state.agent.session_key.clear();
-                self.reset_agent_models();
                 self.ui_state.renderer = config.renderer.clone();
                 self.ui_state.viewport_preferences = config.viewport.clone();
                 self.saved_settings = config;

@@ -361,13 +361,42 @@ pub fn run() -> myth::Result<()> {
                 &session,
                 crate::authoring::EditRequest {
                     base_revision: session.revision(),
-                    label: "Add a display sphere".into(),
-                    operations: vec![crate::authoring::EditOperation::CreateNode {
-                        alias: "display".into(),
-                        kind: crate::authoring::NodeKind::Sphere,
-                        name: "Display sphere".into(),
-                        parent: None,
-                    }],
+                    label: "Add a display sphere and grade the scene".into(),
+                    operations: vec![
+                        crate::authoring::EditOperation::CreateNode {
+                            alias: "display".into(),
+                            kind: crate::authoring::NodeKind::Sphere,
+                            name: "Display sphere".into(),
+                            parent: None,
+                        },
+                        crate::authoring::EditOperation::SetEnvironmentLighting {
+                            ambient: [0.03, 0.04, 0.06],
+                            intensity: 0.8,
+                            rotation_radians: 0.3,
+                        },
+                        crate::authoring::EditOperation::SetBackground {
+                            background: crate::authoring::BackgroundParameters::Gradient {
+                                top: [0.025, 0.05, 0.12, 1.0],
+                                bottom: [0.15, 0.18, 0.22, 1.0],
+                            },
+                        },
+                        crate::authoring::EditOperation::SetToneMapping {
+                            parameters: crate::authoring::ToneMappingParameters {
+                                mode: myth_scene_io::ToneMappingDocumentMode::AcesFilmic,
+                                exposure: 1.2,
+                                gamma: 1.0,
+                                contrast: 1.0,
+                                saturation: 1.0,
+                            },
+                        },
+                        crate::authoring::EditOperation::SetBloom {
+                            parameters: crate::authoring::BloomParameters {
+                                enabled: true,
+                                strength: 0.12,
+                                radius: 0.6,
+                            },
+                        },
+                    ],
                 },
             )
             .expect("prepare a real typed assistant candidate");
@@ -393,7 +422,7 @@ pub fn run() -> myth::Result<()> {
             state.agent.status = "Candidate ready for review".into();
             state.agent.message(
                 crate::agent::ConversationRole::User,
-                "请给场景添加一个展示球。".into(),
+                "请给场景添加一个展示球，并设置深蓝渐变背景和柔和 Bloom。".into(),
             );
             state.agent.message(
                 crate::agent::ConversationRole::Assistant,

@@ -3,6 +3,10 @@ use std::collections::BTreeMap;
 use myth_scene_io::{BehaviorPhase, LightKindDocument, SceneDocument, TransformDocument};
 use serde::{Deserialize, Serialize};
 
+use super::visual_settings::{
+    BackgroundParameters, BloomParameters, SceneSettingsSummary, ToneMappingParameters,
+};
+
 pub const AUTHORING_API_VERSION: u32 = 1;
 pub const MAX_OPERATIONS: usize = 128;
 pub const MAX_QUERY_LIMIT: u16 = 100;
@@ -153,6 +157,32 @@ pub enum EditOperation {
         node: EntityRef,
         parameters: CameraParameters,
     },
+    /// Changes only the authored scene camera, not editor navigation preferences.
+    SetCameraAa {
+        node: EntityRef,
+        #[serde(deserialize_with = "super::visual_settings::deserialize_camera_aa")]
+        anti_aliasing: myth_scene_io::AntiAliasingDocument,
+    },
+    /// Linear ambient RGB and IBL multiplier/rotation; source and bake sizes stay.
+    SetEnvironmentLighting {
+        ambient: [f32; 3],
+        intensity: f32,
+        rotation_radians: f32,
+    },
+    /// Select or clear an existing 2D texture ID. This never imports a file.
+    SetIblTexture {
+        #[serde(deserialize_with = "required_nullable_texture_id")]
+        texture_id: Option<String>,
+    },
+    SetBackground {
+        background: BackgroundParameters,
+    },
+    SetToneMapping {
+        parameters: ToneMappingParameters,
+    },
+    SetBloom {
+        parameters: BloomParameters,
+    },
     SetActiveCamera {
         node: EntityRef,
     },
@@ -199,6 +229,15 @@ pub enum EditOperation {
     },
 }
 
+// A missing field must not accidentally clear an IBL binding. Explicit null
+// expresses clearing; the public schema therefore keeps this field required.
+fn required_nullable_texture_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditRequest {
@@ -232,6 +271,8 @@ pub struct PreparedEdit {
 pub enum QueryKind {
     Nodes,
     Assets,
+    Textures,
+    SceneSettings,
     Animations,
     Behaviors,
 }
@@ -284,6 +325,18 @@ pub enum QueryItem {
         asset_kind: String,
         material_users: Option<usize>,
     },
+    Texture {
+        id: String,
+        name: Option<String>,
+        source_kind: String,
+        dimension: String,
+        /// Uses supported by the current authoring tools, not all engine uses.
+        allowed_uses: Vec<String>,
+    },
+    SceneSettings {
+        id: String,
+        settings: Box<SceneSettingsSummary>,
+    },
     Animation {
         id: String,
         name: String,
@@ -308,6 +361,8 @@ impl QueryItem {
         match self {
             Self::Node { id, .. }
             | Self::Asset { id, .. }
+            | Self::Texture { id, .. }
+            | Self::SceneSettings { id, .. }
             | Self::Animation { id, .. }
             | Self::Behavior { id, .. } => id,
         }

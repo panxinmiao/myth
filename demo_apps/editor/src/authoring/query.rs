@@ -4,6 +4,7 @@ use myth_scene_io::{AssetDocument, Result, SceneDocument};
 
 use super::operations::invalid;
 use super::types::{MAX_QUERY_LIMIT, QueryItem, QueryKind, QueryPage, QueryRequest};
+use super::visual_settings;
 
 /// Stable-ID pagination over bounded summaries. Callers attach the session
 /// revision to the response and reject cursors from another document revision.
@@ -44,6 +45,22 @@ pub fn query(document: &SceneDocument, request: &QueryRequest) -> Result<QueryPa
                 (id.as_str(), name.unwrap_or_default())
             })
             .collect(),
+        QueryKind::Textures => document
+            .assets
+            .iter()
+            .filter_map(|(id, asset)| {
+                let AssetDocument::Texture(texture) = asset else {
+                    return None;
+                };
+                Some((
+                    id.as_str(),
+                    visual_settings::texture_name(texture).unwrap_or_default(),
+                ))
+            })
+            .collect(),
+        QueryKind::SceneSettings => {
+            vec![(visual_settings::SCENE_SETTINGS_ID, "Scene visual settings")]
+        }
         QueryKind::Animations => document
             .animation
             .clips
@@ -150,6 +167,31 @@ fn summarize(document: &SceneDocument, kind: QueryKind, id: &str) -> QueryItem {
                 material_users: users,
             }
         }
+        QueryKind::Textures => {
+            let AssetDocument::Texture(texture) = &document.assets[id] else {
+                unreachable!("texture query includes only textures");
+            };
+            QueryItem::Texture {
+                id: id.into(),
+                name: visual_settings::texture_name(texture)
+                    .map(|name| name.chars().take(256).collect()),
+                source_kind: visual_settings::texture_source_kind(texture).into(),
+                dimension: visual_settings::texture_dimension(texture).into(),
+                allowed_uses: if texture.view_dimension() == wgpu::TextureViewDimension::D2 {
+                    vec![
+                        "ibl".into(),
+                        "background_equirectangular".into(),
+                        "background_planar".into(),
+                    ]
+                } else {
+                    Vec::new()
+                },
+            }
+        }
+        QueryKind::SceneSettings => QueryItem::SceneSettings {
+            id: id.into(),
+            settings: Box::new(visual_settings::settings_summary(document)),
+        },
         QueryKind::Animations => {
             let clip = &document.animation.clips[id];
             QueryItem::Animation {

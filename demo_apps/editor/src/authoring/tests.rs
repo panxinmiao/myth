@@ -414,7 +414,7 @@ fn wire_contract_rejects_unknown_fields_and_bounded_work() {
             )
         })
         .collect();
-    assert_eq!(advertised.len(), 16);
+    assert_eq!(advertised.len(), 22);
     assert!(advertised.contains_key("camera_look_at"));
     assert_eq!(
         catalog.query_request_schema["properties"]["limit"]["maximum"],
@@ -572,6 +572,8 @@ fn tagged_unions_remain_exclusive_with_any_of() {
         ("/$defs/light/properties/kind/anyOf", "kind"),
         ("/$defs/owner/anyOf", "type"),
         ("/$defs/key/anyOf", "type"),
+        ("/$defs/camera_aa/anyOf", "mode"),
+        ("/$defs/background/anyOf", "mode"),
     ] {
         let variants = schema.pointer(pointer).unwrap().as_array().unwrap();
         let mut tags = std::collections::BTreeSet::new();

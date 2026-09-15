@@ -14,6 +14,7 @@ use super::types::{
     MAX_OPERATIONS, NodeKind, OwnerRef, PreparedEdit, StandardMaterialParameters, TrsChannel,
     TrsKeyValue,
 };
+use super::visual_settings;
 
 pub(super) fn invalid(message: impl std::fmt::Display) -> SceneIoError {
     SceneIoError::Invalid(format!("Authoring: {message}"))
@@ -342,6 +343,89 @@ fn apply_operation(
                 "set_camera",
                 vec![id],
                 "Set lens parameters; retain anti-aliasing and debug settings",
+            ))
+        }
+        EditOperation::SetCameraAa {
+            node,
+            anti_aliasing,
+        } => {
+            anti_aliasing.validate()?;
+            if let myth_scene_io::AntiAliasingDocument::Msaa { samples }
+            | myth_scene_io::AntiAliasingDocument::MsaaFxaa { samples, .. } = &anti_aliasing
+                && !matches!(samples, 1 | 4)
+            {
+                return Err(invalid(
+                    "camera AA tools allow only MSAA samples 1 or 4, guaranteed by the editor render attachments; adapter-specific counts require separate capability validation",
+                ));
+            }
+            let id = node_id(document, &node, aliases)?;
+            let camera = node_mut(document, &id)?
+                .camera
+                .as_mut()
+                .ok_or_else(|| invalid("node has no camera"))?;
+            camera.anti_aliasing = anti_aliasing;
+            camera.validate()?;
+            Ok(summary(
+                "set_camera_aa",
+                vec![id],
+                "Set scene camera anti-aliasing; retain lens, pose and editor camera preferences",
+            ))
+        }
+        EditOperation::SetEnvironmentLighting {
+            ambient,
+            intensity,
+            rotation_radians,
+        } => {
+            visual_settings::set_environment_lighting(
+                document,
+                ambient,
+                intensity,
+                rotation_radians,
+            )?;
+            Ok(summary(
+                "set_environment_lighting",
+                vec![visual_settings::SCENE_SETTINGS_ID.into()],
+                "Set ambient and IBL intensity/rotation; retain texture, background and bake quality",
+            ))
+        }
+        EditOperation::SetIblTexture { texture_id } => {
+            visual_settings::set_ibl_texture(document, texture_id)?;
+            Ok(summary(
+                "set_ibl_texture",
+                vec![visual_settings::SCENE_SETTINGS_ID.into()],
+                "Set the stored IBL map from an existing 2D texture ID; preserve intensity and background",
+            ))
+        }
+        EditOperation::SetBackground { background } => {
+            let gradient = matches!(
+                &background,
+                visual_settings::BackgroundParameters::Gradient { .. }
+            );
+            visual_settings::set_background(document, background)?;
+            Ok(summary(
+                "set_background",
+                vec![visual_settings::SCENE_SETTINGS_ID.into()],
+                if gradient {
+                    "Set gradient colors and background intensity to 1; preserve IBL"
+                } else {
+                    "Set background and its rendered uniforms; preserve IBL and unrelated settings"
+                },
+            ))
+        }
+        EditOperation::SetToneMapping { parameters } => {
+            visual_settings::set_tone_mapping(document, &parameters)?;
+            Ok(summary(
+                "set_tone_mapping",
+                vec![visual_settings::SCENE_SETTINGS_ID.into()],
+                "Set basic tone mapping; retain LUT, vignette, grain and other lens effects",
+            ))
+        }
+        EditOperation::SetBloom { parameters } => {
+            visual_settings::set_bloom(document, &parameters)?;
+            Ok(summary(
+                "set_bloom",
+                vec![visual_settings::SCENE_SETTINGS_ID.into()],
+                "Set bloom enabled/strength/radius; retain mip count and Karis averaging",
             ))
         }
         EditOperation::SetActiveCamera { node } => {

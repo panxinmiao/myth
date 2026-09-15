@@ -95,6 +95,8 @@ struct PendingModelList {
 
 #[derive(Default)]
 pub(super) struct AgentWorkspace {
+    pub(super) connections: super::agent_connections::ConnectionWorkspace,
+    render_path: Option<String>,
     models: Option<PendingModelList>,
     runner: Option<AgentRunner>,
     origin: Option<SceneStamp>,
@@ -163,6 +165,9 @@ Tools never approve their own proposals. Do not claim the scene is saved/applied
 Camera forward is -Z, up is +Y; rotations are normalized XYZW quaternions, angles are radians, colors are linear RGB. \
 Use camera_look_at and bounds to compute sensible framing instead of guessing orientations. \
 Prefer existing assets and registered behaviors; arbitrary code, shell, downloads and file writes are unavailable. \
+For lighting and image quality, query scene_settings and textures first. Texture references must use listed texture IDs, never paths. \
+Preserve procedural sky and advanced render settings unless an advertised operation explicitly edits them. \
+Scene camera AA is distinct from the editor camera override; inspect viewport context or frame_view through the authored camera before judging it. MSAA can disable screen-space GI/reflections. \
 Keep changes within the user's task, preserve unrelated objects, and finish with a concise explanation of the proposal and any limitations.";
 
 impl EditorApp {
@@ -172,6 +177,10 @@ impl EditorApp {
     }
 
     fn refresh_agent_models(&mut self) {
+        if self.ui_state.agent.connection_busy {
+            self.agent.connections.refresh_models = true;
+            return;
+        }
         if self.agent.runner.is_some() {
             return;
         }
@@ -336,6 +345,27 @@ impl EditorApp {
 
     fn agent_context(&self) -> Value {
         let doc = self.agent_document();
+        let view = match &self.ui_state.camera_view {
+            CameraView::Editor => json!({"mode":"editor"}),
+            CameraView::ActiveScene => json!({"mode":"active_scene"}),
+            CameraView::Camera(id) => json!({"mode":"camera","node":id}),
+        };
+        let camera = |id: Option<&String>| {
+            id.and_then(|id| doc.nodes.iter().find(|node| &node.id == id))
+                .and_then(|node| node.camera.as_ref())
+        };
+        let configured_aa = match &self.ui_state.camera_view {
+            CameraView::Editor => Some(
+                self.ui_state
+                    .editor_camera
+                    .effective(camera(doc.active_camera.as_ref()))
+                    .anti_aliasing,
+            ),
+            CameraView::ActiveScene => {
+                camera(doc.active_camera.as_ref()).map(|camera| camera.anti_aliasing.clone())
+            }
+            CameraView::Camera(id) => camera(Some(id)).map(|camera| camera.anti_aliasing.clone()),
+        };
         json!({"api_version":authoring::AUTHORING_API_VERSION,"base_revision":self.session.revision(),
             "project_name":self.project.as_ref().map(|p| &p.document().name),
             "scene_name":self.session.path.as_ref().and_then(|p|p.file_name()).map(|s|s.to_string_lossy()),
@@ -344,11 +374,19 @@ impl EditorApp {
             "proposal_id":self.agent.proposal.as_ref().map(|p| &p.id),
             "proposal_label":self.agent.proposal.as_ref().map(|p| &p.edit.label),
             "images_enabled":self.agent.images_allowed,"editable":self.agent_edit_guard().is_ok(),
+            "viewport":{"view":view,"editor_camera_preferences":self.ui_state.editor_camera,
+                "configured_anti_aliasing":configured_aa,"render_path":self.agent.render_path,
+                "project_anisotropy_clamp":self.ui_state.renderer.anisotropy_clamp,
+                "note":"Editor camera and project renderer preferences are read-only context, not scene edits. Configured AA follows the chosen view; runtime camera fallback and render-path support may affect the actual frame."},
             "pending_panels":self.ui_state.pending_panels(),"capability_notes":authoring::capabilities().limitations})
     }
 
     pub(super) fn agent_action(&mut self, command: AgentCommand) {
         match command {
+            AgentCommand::SelectConnection(config) => self.select_agent_connection(config),
+            AgentCommand::SaveConnection => self.save_agent_connection(),
+            AgentCommand::RestoreKey => self.restore_agent_key(),
+            AgentCommand::ForgetKey => self.forget_agent_key(),
             AgentCommand::RefreshModels => self.refresh_agent_models(),
             AgentCommand::CancelModels => {
                 self.agent.models = None;
@@ -368,7 +406,10 @@ impl EditorApp {
                 }
             }
             AgentCommand::Send => {
-                if self.agent.runner.is_some() || self.ui_state.agent.prompt.trim().is_empty() {
+                if self.agent.runner.is_some()
+                    || self.ui_state.agent.connection_busy
+                    || self.ui_state.agent.prompt.trim().is_empty()
+                {
                     return;
                 }
                 if let Some(reason) = self.ui_state.agent.model_blocker() {
@@ -539,6 +580,8 @@ impl EditorApp {
     }
 
     pub(super) fn poll_agent(&mut self, engine: &mut Engine) {
+        self.agent.render_path = Some(format!("{:?}", engine.renderer.render_path()));
+        self.poll_agent_connection();
         self.poll_agent_models();
         let stamp = self.agent_stamp();
         if self
@@ -1244,7 +1287,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "query_scene",
-            "Paged stable-ID summaries of nodes, assets, animations and behaviors in the visible candidate or authoring document.",
+            "Paged stable-ID summaries of nodes, assets, textures, scene settings, animations and behaviors in the visible candidate or authoring document.",
             authoring::query_request_schema(),
         ),
         tool(

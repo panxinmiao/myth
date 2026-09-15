@@ -1,6 +1,7 @@
 //! Native frontend state shared by lifecycle, editing, project and file operations.
 
 mod agent;
+mod agent_connections;
 mod background;
 mod editing;
 mod files;

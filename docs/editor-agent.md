@@ -2,22 +2,27 @@
 
 Scene assistant 根据自然语言使用编辑器的结构化工具查询场景、准备修改，并把候选结果显示在视口中。场景仍由同一份 `SceneDocument`、资源引用规则和 Undo 历史管理；模型不会直接改写场景文件，也不拥有另一套场景表示。
 
-当前版本适合搭建简单展示场景、调整已有对象的布局和标准材质、布置灯光和镜头，以及制作单个对象或相机的 TRS 动画。它是一个有明确能力范围的创作助手，暂不覆盖编辑器的全部功能。
+当前版本适合搭建展示场景、调整对象布局和标准材质、布置灯光与镜头、制作对象或相机的 TRS 动画，以及设置环境照明、背景和基本后处理。它是一个有明确能力范围的创作助手，暂不覆盖编辑器的全部功能。
 
 ## 连接模型服务
 
 打开底部的 **Assistant** 标签，或使用 **Window → Scene assistant**。展开 **Model connection**：
 
 1. 在 **Service** 中选择 **OpenRouter**、**OpenAI** 或 **DeepSeek**，编辑器自动填写接口地址。其他兼容服务和本机服务使用 **Custom / local**。
-2. 将密钥粘贴到 **API key (this session)**。输入稳定约 0.6 秒或离开密码框后，编辑器自动查询模型列表；也可以点击 **Refresh models**。查询过程不阻塞场景编辑，可用 **Cancel model query** 取消。
+2. 将密钥粘贴到 **API key**。输入稳定约 0.6 秒或离开密码框后，编辑器自动查询模型列表；也可以点击 **Refresh models**。查询过程不阻塞场景编辑，可用 **Cancel model query** 取消。
 3. 打开 **Available models**，按名称或 ID 搜索并选择模型。选择后使用服务返回的完整 ID；编辑器不会自动替您挑选或切换模型。
-4. 输入创作要求并点击 **Send**。需要视口观察时再勾选图片权限。
+4. 点击 **Save connection**，在本机记住该服务的地址、模型、环境变量名和密码框中的密钥。下次启动恢复最后保存的连接，切换项目不会改变它。修改模型或连接参数后，再次点击此按钮更新保存值。
+5. 输入创作要求并点击 **Send**。需要视口观察时再勾选图片权限。
 
 | 设置 | 含义 |
 | --- | --- |
 | Service / Base URL | 预设提供固定服务地址；Custom 可填写 OpenAI 兼容 Chat Completions 的 API 根地址，也接受完整的 `/chat/completions` 地址。模型查询使用同一根地址的 `/models`。 |
 | Available models | 服务实时返回的模型，可按名称或 ID 搜索。已明确不支持工具调用的模型不可选择；模型能力未提供时显示未知，不凭名称推断。 |
-| API key (this session) | 可直接粘贴密钥的密码框。优先使用此密钥；仅保留在本次编辑器进程中，切换服务地址或项目时清除。Clear 可立即清除。 |
+| API key | 可直接粘贴密钥的密码框，也显示从本机恢复的密钥（掩码）。优先于环境变量。没有点击 Save connection 时，粘贴值只存于本次进程。Clear 只清空当前输入，不删除已保存密钥。 |
+| Saved connections | 选择已经保存的服务，恢复该地址的模型设置和对应密钥；不同服务地址的密钥互不复用。最多保存 32 个端点。 |
+| Save connection | 保存本机连接；Windows 同时将密码框中的密钥存入当前用户的 Credential Manager。密码框为空时保留已有密钥，不会把环境变量的值复制到凭据存储。 |
+| Restore saved key | 为当前地址重新读取本机密钥，不发起网络请求。自定义地址填写完成后可使用。 |
+| Forget saved key | 删除当前地址的本机密钥并清空输入；保留服务配置和环境变量。若仍配置了环境变量，后续请求可以继续使用该变量。 |
 | Advanced connection → Key environment variable | 未填写会话密钥时，从编辑器进程环境读取的变量名称，例如 `OPENROUTER_API_KEY` 或 `OPENAI_API_KEY`。这里填写变量名，不填写密钥。修改后点击 Refresh models。无需鉴权的本地服务可将两处都留空。 |
 | Advanced connection → Manual model ID | 服务未实现模型列表接口、列表缺少别名或希望手动指定模型时使用。保留已有配置的模型 ID；查询失败不会自动替换它。 |
 | Allow this conversation to send viewport images | 允许本次 Send 发起的运行调用视口截图工具；所选模型需要支持图片输入。 |
@@ -28,7 +33,7 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 
 OpenRouter 预设使用 `https://openrouter.ai/api/v1`，按其[模型列表接口](https://openrouter.ai/docs/api/api-reference/models/get-models)读取 ID、显示名称、工具调用与图片输入能力和上下文长度。[OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list) 与 [DeepSeek](https://api-docs.deepseek.com/api/list-models/) 的基本模型目录可能不包含完整能力信息；此时需要自行确认所选模型支持 Chat Completions 和工具调用。
 
-获取模型目录仅发送鉴权信息，不发送场景、对话或视口图片。选择服务或粘贴会话密钥会触发查询；启动编辑器不会自动联系服务。模型目录是会话内缓存，切换服务、密钥或项目后失效。目录中的模型不保证当前账户拥有调用权限、余额或可用额度。
+获取模型目录仅发送鉴权信息，不发送场景、对话或视口图片。选择服务或粘贴密钥会触发查询；启动编辑器仅恢复本机配置与密钥，不会自动联系服务。模型目录是会话内缓存，切换服务或密钥后失效。目录中的模型不保证当前账户拥有调用权限、余额或可用额度。
 
 如果服务明确标注所选模型不支持工具调用，编辑器会阻止 Send；如果明确不支持图片输入，则需要取消图片权限或选择其他模型。手动填写或能力未知的模型仍可尝试调用。模型查询失败时，可以重试或展开 Advanced connection 手动填写 ID。
 
@@ -38,21 +43,27 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
 
 若详情中的 `upstream.code` 为 `invalid_function_parameters`，并指向 `tools[n].parameters`，应检查或报告编辑器发出的工具定义。例如，`a numeric value in the function parameters is too large` 表示 Schema 中存在服务无法接受的数值；反复更换密钥不能修复这类错误。工具 Schema 不声明 `u64::MAX` 这样的超大整数边界，实际请求仍经过 Rust 类型及场景版本校验。
 
-连接配置保存在项目的 `.myth-editor/project.json` 中，属于本机编辑器偏好。其 `agent` 字段示意如下，其他偏好字段保持原样：
+连接配置属于本机用户，与项目和启动目录无关。非秘密配置位置：Windows 为 `%LOCALAPPDATA%/MythEditor/agent-connections.json`，macOS 为 `~/Library/Application Support/MythEditor/agent-connections.json`，Linux 为 `$XDG_CONFIG_HOME/MythEditor/agent-connections.json`（未设置时使用 `~/.config`）。示例：
 
 ```json
 {
-  "agent": {
-    "base_url": "https://api.openai.com/v1",
-    "model": "填写服务提供的模型ID",
-    "api_key_env": "OPENAI_API_KEY"
+  "schema_version": 1,
+  "active_endpoint": "https://openrouter.ai/api/v1/chat/completions",
+  "connections": {
+    "https://openrouter.ai/api/v1/chat/completions": {
+      "base_url": "https://openrouter.ai/api/v1",
+      "model": "填写服务提供的模型ID",
+      "api_key_env": "OPENROUTER_API_KEY"
+    }
   }
 }
 ```
 
-密钥值不会写入该配置、项目清单或场景文件；会话密钥也不会包含在模型消息或 UI 调试输出中。未打开正式项目时，配置跟随当前编辑器选定的项目/资产根目录。项目目录和本机偏好的区别见[项目目录与开发指南](editor-projects.md)。
+密钥值不会写入 JSON、项目清单或场景文件，也不会包含在模型消息或 UI 调试输出中。Windows 使用当前用户的 Credential Manager，并限定在本机持久化；凭据按规范化端点分别保存，相同服务的 API 根地址与完整 chat 地址视为同一端点，不同协议、端口和 API 路径保持隔离。macOS/Linux 本版可以保存非秘密配置，密钥仍使用会话输入或环境变量，界面会明确提示。
 
-当前使用非流式 Chat Completions 和函数工具调用。OpenAI 兼容服务仍可能在模型 ID、工具 schema、图片输入或请求参数上存在差异。协议与鉴权回归使用本机 HTTP 测试服务，并使用 OpenRouter 实际返回的公开目录验证模型解析；尚未完成带用户密钥的云端场景创作验收。
+配置通过临时文件完整发布，损坏或来自未来版本的配置不会被默认值覆盖。若保存密钥失败，界面会分别说明连接参数与密钥的保存结果。没有本机连接记录时，首次启动仍接受旧 `.myth-editor/project.json` 中的 `agent` 配置作为初始值；点击 Save connection 后使用新的本机配置。项目切换不会再加载另一项目的模型服务地址。项目目录与本机偏好的区别见[项目目录与开发指南](editor-projects.md)。
+
+当前使用非流式 Chat Completions 和函数工具调用。OpenAI 兼容服务仍可能在模型 ID、工具 schema、图片输入或请求参数上存在差异。协议与鉴权回归使用本机 HTTP 测试服务；已完成 OpenRouter 云端查询、Box 旋转与相机推进候选生成、应用后自动播放及一次 Undo 的实测。该结果不代表所有模型或高级工具组合均已完成云端验收。
 
 ## 从描述到可保存的场景
 
@@ -81,6 +92,10 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
 
 > 从已导入的模型来源再放置一个实例，排在现有模型右侧，并根据两个模型的包围盒留出间距。
 
+> 先查询场景环境设置。把背景改成深蓝色渐变，降低环境光，稍微提高曝光并启用柔和 Bloom；保留已有贴图和高级后处理参数，生成候选供我审核。
+
+> 查询已经导入的纹理，选择其中适合作为 IBL 的 HDR 纹理；调整环境强度和旋转，同时将主相机改为 TAA。检查当前视口是否使用编辑器相机的 AA 覆盖。
+
 这里的“材质修改”作用于共享的场景资产。如果只想改变一个对象，可以要求助手先为该对象创建独立材质，再修改副本。独立化会完整保留原材质的贴图绑定、glTF 来源和高级参数，并仅重新绑定指定对象；其他使用者保持原样。也可以要求创建一个全新的标准材质并仅应用到该对象。
 
 动画工具能够制作数据，但本版 Agent 工具没有播放、Seek 或逐帧观察接口。助手对初始画面的截图检查不代表已经验证整个动画。应用后，请使用动画面板或 **Viewport preview** 检查镜头运动；自定义 Rust 行为使用 **Play project** 运行。
@@ -96,16 +111,22 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
 | 标准材质 | 创建、应用 Physical/Phong/Unlit；将对象的材质独立化；修改颜色及对应的粗糙度、金属度，或镜面颜色、光泽度。独立化和编辑保留纹理绑定、其他高级参数和 glTF 来源。 |
 | 灯光 | 修改同类灯光的线性颜色、强度、距离、聚光锥或矩形面积尺寸，并设置投射阴影开关。 |
 | 相机 | 修改透视/正交投影、FOV、宽高比、近远裁剪面、正交尺寸；设置场景主相机；根据世界空间目标点生成 LookAt 旋转。 |
+| 环境与背景 | 查询场景设置和纹理用途；修改环境光、IBL 强度及旋转；绑定或清除已有 2D 纹理作为 IBL；设置纯色、渐变或已有 2D 背景纹理。 |
+| 画质 | 修改场景基本色调映射、曝光乘数、Gamma、对比度、饱和度和 Bloom；设置场景相机 None/FXAA/MSAA/MSAA+FXAA/TAA/TAA+FXAA。MSAA 工具仅提供跨附件保证支持的 1x/4x。 |
 | 行为 | 查询当前项目提供的类型/版本及参数描述；按描述绑定场景或节点行为、参数、节点/资产引用及执行阶段。只使用已经注册的类型。 |
 | 动画 | 创建单个节点的 TRS clip/action；插入或替换位置、旋转、缩放关键帧；直接捕捉对象当前本地 TRS，包括 LookAt 计算出的相机姿态。 |
 | 画面观察 | 查询世界空间子树包围盒；使用编辑相机框选对象，或切换到指定场景相机；可选地截取下一帧视口。 |
 
 包围盒是构图辅助信息，不是精确碰撞几何。蒙皮、Morph、3DGS 等内容的边界可能是近似值。LookAt 当前支持根相机或仅包含平移的父节点链；父链含旋转或缩放时会明确拒绝，避免错误转换坐标空间。
 
+纹理工具只接受当前场景资产表中的稳定 ID，不接受任意路径或 URL。先用编辑器导入资源，再让助手查询 `textures`。背景的外观参数与实际渲染 uniform 会同时更新；切换到渐变时将背景倍率设为 `1`，避免继承旧 HDR 背景的强度。纯色背景查询另外返回实际硬件清屏颜色。IBL 照明和背景显示分别设置。程序化天空生效时，本版拒绝替换背景或 IBL 贴图，需先在编辑器中关闭天空。环境光与 IBL 相互独立，将 IBL 强度设为零不会自动清空环境光。
+
+色调映射与 Bloom 修改保留 LUT、暗角、颗粒等高级设置。曝光使用乘数；Gamma 是艺术调整，`1` 表示不调整，应保留当前值，不能把显示器的 sRGB 转换值直接填入。后处理、FXAA、TAA 需要 High Fidelity 渲染路径；多重采样会使该视口的 SSGI/SSR 不生效，但不改写这些效果的场景开关。助手可以查询当前视口、编辑器相机 AA 继承设置和渲染路径；这些本机偏好不随场景候选修改。精确检查场景相机画质时，可要求助手使用该相机查看候选。
+
 本版尚未开放以下工具能力：
 
-- 环境光、IBL、环境贴图、渲染器和后处理设置。
-- 相机 AA 和高级阴影参数。镜头、灯光编辑会保留这些已有设置。
+- 程序化天空创作、立方体背景贴图、SSAO/SSGI/SSR 的编辑和高级后处理；这些已有设置会被保留，其中屏幕空间效果提供只读摘要。
+- 项目渲染器参数、编辑器相机偏好和高级阴影参数的编辑。
 - 自定义 shader/材质参数、SSSS 注册表、GPU 灯光创作和任意组件扩展。
 - 已有对象重新设置父节点、任意复杂子树或 prefab override 复制。删除不会自动移除其他对象的引用；存在这些依赖时会拒绝操作。
 - 共享 clip、多节点歧义轨道、CubicSpline、骨骼和 Morph 关键帧制作；当前 TRS 工具会拒绝不支持的情况。

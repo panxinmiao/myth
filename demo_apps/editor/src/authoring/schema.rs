@@ -31,6 +31,9 @@ fn nonnegative() -> Value {
 fn unit() -> Value {
     json!({"type":"number","minimum":0,"maximum":1})
 }
+fn range(minimum: f32, maximum: f32) -> Value {
+    json!({"type":"number","minimum":minimum,"maximum":maximum})
+}
 fn vector(size: u8, component: Value) -> Value {
     let mut schema = json!({"type":"array","minItems":size,"maxItems":size});
     schema["items"] = component;
@@ -145,7 +148,7 @@ pub fn edit_request_schema() -> Value {
         tagged("type","rotation",vec![("value",vector(4,scalar()))],&[]),
         tagged("type","scale",vec![("value",vector(3,scalar()))],&[])
     ]});
-    let operations = vec![
+    let mut operations = vec![
         operation(
             "create_node",
             vec![
@@ -317,6 +320,7 @@ pub fn edit_request_schema() -> Value {
             "Capture the current local node pose as keys, including a rotation computed by camera_look_at. Requires a private single-node action; preserves existing rest defaults.",
         ),
     ];
+    operations.extend(visual_operation_schemas());
     let mut schema = object(
         vec![
             (
@@ -339,8 +343,116 @@ pub fn edit_request_schema() -> Value {
     );
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["title"] = json!("Myth editor authoring edit request v1");
-    schema["$defs"] = json!({"entity_ref":entity_ref,"transform":transform,"material":material,"light":light,"camera":camera,"owner":owner,"key":key,"json_value":json_value()});
+    schema["$defs"] = json!({"entity_ref":entity_ref,"transform":transform,"material":material,"light":light,"camera":camera,"owner":owner,"key":key,"json_value":json_value(),"camera_aa":camera_aa_schema(),"background":background_schema(),"tone_mapping":tone_mapping_schema(),"bloom":bloom_schema()});
     schema
+}
+
+fn camera_aa_schema() -> Value {
+    let quality = || enumeration(&["low", "medium", "high"]);
+    let samples = || json!({"type":"integer","enum":[1,4]});
+    json!({"anyOf":[
+        tagged("mode","none",vec![],&[]),
+        tagged("mode","fxaa",vec![("quality",quality())],&[]),
+        tagged("mode","msaa",vec![("samples",samples())],&[]),
+        tagged("mode","msaa_fxaa",vec![("samples",samples()),("quality",quality())],&[]),
+        tagged("mode","taa",vec![("feedback_weight",unit()),("sharpen_intensity",unit())],&[]),
+        tagged("mode","taa_fxaa",vec![("feedback_weight",unit()),("sharpen_intensity",unit()),("quality",quality())],&[])
+    ]})
+}
+
+fn rotation_radians_schema() -> Value {
+    range(-std::f32::consts::TAU, std::f32::consts::TAU)
+}
+
+fn background_schema() -> Value {
+    json!({"anyOf":[
+        tagged("mode","color",vec![("color",vector(4,unit()))],&[]),
+        tagged("mode","gradient",vec![("top",vector(4,unit())),("bottom",vector(4,unit()))],&[]),
+        tagged("mode","texture",vec![("texture_id",text()),("mapping",enumeration(&["equirectangular","planar"])),("intensity",range(0.0,1.0e6)),("rotation_radians",rotation_radians_schema())],&[])
+    ]})
+}
+
+fn tone_mapping_schema() -> Value {
+    object(
+        vec![
+            (
+                "mode",
+                enumeration(&[
+                    "linear",
+                    "neutral",
+                    "reinhard",
+                    "cineon",
+                    "aces_filmic",
+                    "agx_none",
+                    "agx_punchy",
+                ]),
+            ),
+            ("exposure", range(0.0, 1.0e6)),
+            ("gamma", range(0.01, 10.0)),
+            ("contrast", range(0.0, 10.0)),
+            ("saturation", range(0.0, 10.0)),
+        ],
+        &[],
+    )
+}
+
+fn bloom_schema() -> Value {
+    object(
+        vec![
+            ("enabled", json!({"type":"boolean"})),
+            ("strength", range(0.0, 100.0)),
+            ("radius", unit()),
+        ],
+        &[],
+    )
+}
+
+fn visual_operation_schemas() -> Vec<Value> {
+    vec![
+        operation(
+            "set_environment_lighting",
+            vec![
+                ("ambient", vector(3, range(0.0, 1.0e6))),
+                ("intensity", range(0.0, 1.0e6)),
+                ("rotation_radians", rotation_radians_schema()),
+            ],
+            &[],
+            "Set linear ambient RGB and IBL multiplier/rotation in radians. Zero ambient removes constant fill; zero intensity disables IBL. Preserve map, background and bake sizes; no new light or texture is created.",
+        ),
+        operation(
+            "set_ibl_texture",
+            vec![("texture_id", optional(text()))],
+            &[],
+            "Bind an existing 2D texture ID from query kind textures, or explicit null to clear the stored map. Preserve IBL intensity/rotation and background. Paths, cubemaps, arrays and LUTs are rejected. Disable procedural sky in the editor before assigning a map.",
+        ),
+        operation(
+            "set_background",
+            vec![("background", reference("background"))],
+            &[],
+            "Set a solid/gradient background or existing 2D texture and synchronize rendered values. Gradient sets background intensity to 1 so the specified linear colors are not multiplied by a previous HDR gain; solid color preserves its inactive intensity. Preserve IBL and unrelated settings. Texture mapping is equirectangular or planar; this tool does not disable/edit an active procedural sky.",
+        ),
+        operation(
+            "set_tone_mapping",
+            vec![("parameters", reference("tone_mapping"))],
+            &[],
+            "Set scene-wide basic tone mapping: exposure is a multiplier, not EV. Gamma is an artistic adjustment (1 is neutral), not the display's sRGB transfer; preserve its current value unless asked to change it. Preserve LUT, vignette, grain and other advanced lens settings. Requires the High Fidelity render path.",
+        ),
+        operation(
+            "set_bloom",
+            vec![("parameters", reference("bloom"))],
+            &[],
+            "Set scene bloom enabled, strength and radius. Preserve mip count and Karis averaging. Requires the High Fidelity render path.",
+        ),
+        operation(
+            "set_camera_aa",
+            vec![
+                ("node", reference("entity_ref")),
+                ("anti_aliasing", reference("camera_aa")),
+            ],
+            &[],
+            "Set one scene camera's AA, retaining its lens, pose and debug settings. Editor camera preferences remain unchanged. Only guaranteed MSAA counts 1 and 4 are offered. FXAA/TAA require High Fidelity; MSAA above one sample disables SSGI/SSR in that view without changing their authored switches.",
+        ),
+    ]
 }
 
 #[must_use]
@@ -349,7 +461,14 @@ pub fn query_request_schema() -> Value {
         vec![
             (
                 "kind",
-                enumeration(&["nodes", "assets", "animations", "behaviors"]),
+                enumeration(&[
+                    "nodes",
+                    "assets",
+                    "textures",
+                    "scene_settings",
+                    "animations",
+                    "behaviors",
+                ]),
             ),
             ("after_id", optional(text())),
             (
@@ -366,6 +485,9 @@ pub fn query_request_schema() -> Value {
     );
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["title"] = json!("Myth editor authoring query request v1");
+    schema["description"] = json!(
+        "Stable-ID summaries. scene_settings returns one item, ID scene-settings, with authored environment/background/tone/bloom/AA and read-only screen-space effects. textures lists existing texture IDs, basenames, dimensions and uses supported by these tools, without URIs or pixels."
+    );
     schema
 }
 
@@ -380,11 +502,14 @@ pub fn capabilities() -> CapabilityCatalog {
             "References use stable document IDs or unique aliases from earlier create operations in the same request; display names are never identifiers.".into(),
             "Names and labels are bounded by UTF-8 byte length; schema structural checks are followed by authoritative scene and semantic validation.".into(),
             "A prepared proposal does not mutate the active scene or save files. Runtime loading, project/scene identity, pending draft checks and final revision checks belong to the application.".into(),
+            "Query scene_settings before appearance edits and textures before assigning maps. Background edits synchronize rendered uniforms; basic appearance edits retain advanced fields. Exposure is a multiplier, not EV.".into(),
         ],
         limitations: vec![
             "No file access, source-code execution, import, GPU-light authoring, arbitrary JSON replacement or reparenting of existing objects. Deletion retains shared assets and rejects dangling references.".into(),
             "Material editing supports selected standard parameters only and affects all asset users. Make a material unique to edit one mesh independently; custom parameter schemas and material type conversion are unsupported.".into(),
-            "Light kind conversion, advanced shadow editing and camera AA editing are not exposed by this API.".into(),
+            "Light kind conversion and advanced shadow editing are not exposed by this API.".into(),
+            "Appearance tools accept only existing 2D texture IDs. Procedural sky, cubemap assignment, LUT/lens-effect editing, SSSS registries and SSAO/SSGI/SSR editing are not exposed. Disable active procedural sky in the editor before replacing its map or background.".into(),
+            "Scene camera AA is authored scene data; editor camera overrides and renderer/device preferences are separate. Tools allow only guaranteed MSAA counts 1/4. High Fidelity is required for post-processing/FXAA/TAA; MSAA above one sample prevents SSGI/SSR for that view.".into(),
             "TRS key tools reject shared clips, ambiguous tracks and CubicSpline; Morph and skeletal track authoring are not exposed.".into(),
             "Behavior metadata validates configuration; project-specific behavior execution still requires the compiled project preview host.".into(),
         ],

@@ -104,6 +104,7 @@ impl AppHandler for EditorApp {
         app.ui_state.project.recovery_keep = config.config.recovery_keep;
         app.ui_state.editor_camera = config.config.editor_camera.clone();
         app.ui_state.agent.config = config.config.agent.clone();
+        app.initialize_agent_connections();
         app.ui_state.renderer = config.config.renderer.clone();
         app.ui_state.viewport_preferences = config.config.viewport.clone();
         if let Some(warning) = warning {
@@ -242,7 +243,6 @@ impl AppHandler for EditorApp {
         });
         self.ui_pass.end_frame(native_window(window), rendered);
         if state.project.auto_recovery != self.ui_state.project.auto_recovery
-            || state.agent.config != self.ui_state.agent.config
             || state.project.recovery_keep != self.ui_state.project.recovery_keep
             || state.editor_camera != self.ui_state.editor_camera
             || state.renderer != self.ui_state.renderer

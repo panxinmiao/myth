@@ -2,6 +2,8 @@
 //! main thread may inspect or apply them after the user's review.
 
 mod client;
+pub(crate) mod connections;
+pub(crate) mod credential_store;
 mod credentials;
 mod discovery;
 pub mod observation;

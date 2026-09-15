@@ -284,3 +284,92 @@ async fn invalid_intermediate_reference_preserves_active_document_and_loaded_sce
     assert_eq!(loaded.snapshot().unwrap(), original_runtime);
     assert!(!session.can_undo());
 }
+
+#[tokio::test]
+async fn appearance_proposal_loads_saves_reopens_and_restores_in_one_undo() {
+    let directory = Directory::new();
+    let mut document = SceneDocument::new();
+    document.assets.insert(
+        "existing-environment".into(),
+        AssetDocument::Texture(myth_scene_io::TextureDocument::Checkerboard {
+            size: 16,
+            squares: 4,
+        }),
+    );
+    let mut session = EditorSession::from_document(document, directory.0.clone(), None).unwrap();
+    let original = session.document.clone();
+    let prepared = authoring::prepare_builtin(
+        &session,
+        request(
+            &session,
+            json!([
+                {"op":"create_node","alias":"camera","kind":"camera","name":"Appearance camera"},
+                {"op":"set_active_camera","node":alias("camera")},
+                {"op":"set_environment_lighting","ambient":[0.02,0.03,0.04],"intensity":0.7,"rotation_radians":0.2},
+                {"op":"set_ibl_texture","texture_id":"existing-environment"},
+                {"op":"set_background","background":{"mode":"texture","texture_id":"existing-environment","mapping":"planar","intensity":0.6,"rotation_radians":-0.4}},
+                {"op":"set_tone_mapping","parameters":{"mode":"aces_filmic","exposure":1.3,"gamma":1.1,"contrast":1.2,"saturation":0.8}},
+                {"op":"set_bloom","parameters":{"enabled":true,"strength":0.25,"radius":0.45}},
+                {"op":"set_camera_aa","node":alias("camera"),"anti_aliasing":{"mode":"taa_fxaa","feedback_weight":0.9,"sharpen_intensity":0.2,"quality":"high"}}
+            ]),
+        ),
+    )
+    .unwrap();
+    let camera_id = prepared.created_ids["camera"].clone();
+    let expected_settings = prepared.document.settings.clone();
+    let expected_camera = prepared.document.nodes[0].camera.clone();
+    let mut candidate = workflow::instantiate_document(&prepared.document, &session.asset_base)
+        .await
+        .unwrap();
+    assert_eq!(candidate.snapshot().unwrap().settings, expected_settings);
+    assert_eq!(session.document, original);
+    assert!(!session.can_undo());
+    drop(candidate);
+    assert!(
+        session
+            .apply_document(&prepared.label, prepared.document)
+            .unwrap()
+    );
+    let path = directory.0.join("appearance.myth-scene.json");
+    let (mut saved, loaded) = workflow::save(session, path.clone()).await.unwrap();
+    drop(loaded);
+    let (reopened, mut loaded) = workflow::open(path).await.unwrap();
+    assert_eq!(reopened.document.settings, expected_settings);
+    assert_eq!(loaded.snapshot().unwrap().settings, expected_settings);
+    assert_eq!(
+        reopened
+            .document
+            .nodes
+            .iter()
+            .find(|node| node.id == camera_id)
+            .unwrap()
+            .camera,
+        expected_camera
+    );
+    let page = authoring::query(
+        &reopened.document,
+        &QueryRequest {
+            kind: QueryKind::SceneSettings,
+            after_id: None,
+            limit: 1,
+            ids: Vec::new(),
+            search: None,
+        },
+    )
+    .unwrap();
+    let query = serde_json::to_value(page).unwrap();
+    assert_eq!(
+        query["items"][0]["settings"]["environment"]["texture"],
+        "existing-environment"
+    );
+    assert_eq!(
+        query["items"][0]["settings"]["background"]["mapping"],
+        "planar"
+    );
+    drop(loaded);
+    assert!(saved.undo());
+    assert_eq!(saved.document, original);
+    assert!(!saved.can_undo());
+    assert!(saved.redo());
+    assert_eq!(saved.document.settings, expected_settings);
+}
