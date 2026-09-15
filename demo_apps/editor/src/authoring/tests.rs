@@ -402,7 +402,7 @@ fn wire_contract_rejects_unknown_fields_and_bounded_work() {
     };
     assert!(prepare_builtin(&session, request).is_err());
     let catalog = capabilities();
-    let variants = catalog.edit_request_schema["properties"]["operations"]["items"]["oneOf"]
+    let variants = catalog.edit_request_schema["properties"]["operations"]["items"]["anyOf"]
         .as_array()
         .unwrap();
     let advertised: BTreeMap<_, _> = variants
@@ -466,6 +466,122 @@ fn schema_refs_resolve_and_optional_wire_fields_match_serde() {
         null_parent,
         EditOperation::CreateNode { parent: None, .. }
     ));
+}
+
+#[test]
+fn tool_schemas_have_explicit_value_shapes_and_typed_discriminators() {
+    fn check(schema: &Value) {
+        let fields = schema.as_object().expect("schema object");
+        assert!(
+            fields.contains_key("type")
+                || fields.contains_key("anyOf")
+                || fields.contains_key("$ref"),
+            "provider schema has no value shape: {schema}"
+        );
+        assert!(!fields.contains_key("oneOf"));
+        if fields.contains_key("const") {
+            assert_eq!(schema["type"], "string");
+            assert!(schema["const"].is_string());
+        }
+        for keyword in ["properties", "$defs"] {
+            if let Some(children) = fields.get(keyword).and_then(Value::as_object) {
+                for child in children.values() {
+                    check(child);
+                }
+            }
+        }
+        for keyword in ["items", "additionalProperties"] {
+            if let Some(child) = fields.get(keyword).filter(|child| child.is_object()) {
+                check(child);
+            }
+        }
+        if let Some(variants) = fields.get("anyOf").and_then(Value::as_array) {
+            assert!(!variants.is_empty());
+            for child in variants {
+                check(child);
+            }
+        }
+    }
+    check(&edit_request_schema());
+    check(&query_request_schema());
+}
+
+#[test]
+fn tagged_unions_remain_exclusive_with_any_of() {
+    let schema = edit_request_schema();
+    for (pointer, tag) in [
+        ("/properties/operations/items/anyOf", "op"),
+        ("/$defs/entity_ref/anyOf", "type"),
+        ("/$defs/material/anyOf", "type"),
+        ("/$defs/light/properties/kind/anyOf", "kind"),
+        ("/$defs/owner/anyOf", "type"),
+        ("/$defs/key/anyOf", "type"),
+    ] {
+        let variants = schema.pointer(pointer).unwrap().as_array().unwrap();
+        let mut tags = std::collections::BTreeSet::new();
+        for variant in variants {
+            let required = variant["required"].as_array().unwrap();
+            assert!(required.iter().any(|field| field == tag));
+            assert!(tags.insert(variant["properties"][tag]["const"].as_str().unwrap()));
+        }
+        assert_eq!(tags.len(), variants.len());
+    }
+}
+
+#[test]
+fn behavior_params_keep_arbitrary_recursive_json_and_optional_defaults() {
+    let schema = edit_request_schema();
+    let operation = schema["properties"]["operations"]["items"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|operation| operation["properties"]["op"]["const"] == "attach_behavior")
+        .unwrap();
+    assert_eq!(
+        operation["properties"]["params"]["$ref"],
+        "#/$defs/json_value"
+    );
+    assert!(
+        !operation["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("params"))
+    );
+    let shapes: BTreeMap<_, _> = schema["$defs"]["json_value"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|shape| (shape["type"].as_str().unwrap(), shape))
+        .collect();
+    assert_eq!(
+        shapes.keys().copied().collect::<Vec<_>>(),
+        ["array", "boolean", "null", "number", "object", "string"]
+    );
+    assert_eq!(shapes["array"]["items"]["$ref"], "#/$defs/json_value");
+    assert_eq!(
+        shapes["object"]["additionalProperties"]["$ref"],
+        "#/$defs/json_value"
+    );
+    for params in [
+        Value::Null,
+        json!(true),
+        json!(-1.25),
+        json!(""),
+        json!([]),
+        json!({}),
+        json!({"custom property":[null,false,2,"text",{"nested":[1,2,3]}]}),
+    ] {
+        let mut wire = json!({"op":"attach_behavior","alias":"custom","type_id":"example",
+            "version":1,"owner":{"type":"scene"},"node_refs":{},"asset_refs":{},"enabled":true});
+        let defaults: EditOperation = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            defaults,
+            EditOperation::AttachBehavior { params: None, .. }
+        ));
+        wire["params"] = params.clone();
+        let parsed: EditOperation = serde_json::from_value(wire).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap()["params"], params);
+    }
 }
 
 #[test]

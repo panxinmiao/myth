@@ -470,6 +470,154 @@ fn structured_provider_errors_are_actionable_bounded_and_redacted_even_with_http
 }
 
 #[test]
+fn routed_upstream_schema_errors_are_useful_and_redacted_for_http_400_and_200() {
+    let secret = "test-upstream-credential";
+    for status in [400, 200] {
+        for raw_as_string in [false, true] {
+            let request_input = input();
+            let private_text = request_input.conversation[0].text.clone();
+            let upstream = json!({
+                "error": {
+                    "message": format!("Invalid schema for function 'prepare_scene_edit': In context=('properties', 'operations', 'items'), 'oneOf' is not permitted. Echo: {private_text}; {secret}; sk-or-v1-other-private-key"),
+                    "type": "invalid_request_error",
+                    "code": "invalid_function_parameters",
+                    "param": "tools[7].function.parameters",
+                    "details": "raw-details-must-not-display"
+                },
+                "request": "raw-request-must-not-display",
+                "headers": {"Authorization": "raw-headers-must-not-display"},
+                "id": "raw-record-must-not-display"
+            });
+            let raw = if raw_as_string {
+                Value::String(upstream.to_string())
+            } else {
+                upstream
+            };
+            let response = json!({"error": {
+                "code": 400,
+                "message": "Provider returned error",
+                "metadata": {
+                    "provider_name": format!("OpenAI {secret}"),
+                    "error_type": format!("invalid_json_schema {private_text}"),
+                    "provider_code": "invalid_function_parameters",
+                    "raw": raw,
+                    "internal": "outer-metadata-must-not-display"
+                }
+            }});
+            let server = Server::new(vec![Response::raw(status, response.to_string())]);
+            let runner = AgentRunner::start_with_api_key(
+                server.config(),
+                request_input,
+                Some(secret.into()),
+            )
+            .unwrap();
+            let error = run_to_end(&runner, no_tools).0.unwrap_err();
+            for detail in [
+                "Provider returned error",
+                "provider_name: OpenAI",
+                "error_type: invalid_json_schema",
+                "provider_code: invalid_function_parameters",
+                "upstream.message: Invalid schema for function 'prepare_scene_edit'",
+                "'oneOf' is not permitted",
+                "upstream.type: invalid_request_error",
+                "upstream.code: invalid_function_parameters",
+                "upstream.param: tools[7].function.parameters",
+                "[request text]",
+            ] {
+                assert!(
+                    error.contains(detail),
+                    "missing useful nested diagnostic: {detail}"
+                );
+            }
+            for hidden in [
+                secret,
+                private_text.as_str(),
+                "sk-or-v1-other-private-key",
+                "raw-details-must-not-display",
+                "raw-request-must-not-display",
+                "raw-headers-must-not-display",
+                "raw-record-must-not-display",
+                "outer-metadata-must-not-display",
+            ] {
+                assert!(
+                    !error.contains(hidden),
+                    "nested error leaked protected data"
+                );
+            }
+            assert!(error.contains(&format!("HTTP {status}")));
+            assert!(error.len() <= 4 * 1024);
+        }
+    }
+}
+
+#[test]
+fn unstructured_or_oversized_upstream_raw_is_not_displayed_or_traversed() {
+    let oversized = json!({
+        "error": {"message": "must-not-parse-oversized-raw"},
+        "unused": "x".repeat(8 * 1024)
+    })
+    .to_string();
+    assert!(oversized.len() > 8 * 1024);
+    let cases = [
+        json!("raw-private-text with no JSON"),
+        json!("{\"error\":{\"message\":\"raw-private-truncated"),
+        json!([{"error": {"message": "raw-private-array"}}]),
+        json!({"headers": "raw-private-headers", "request": "raw-private-request"}),
+        json!({"error": "raw-private-unstructured-error"}),
+        json!({"error": {"message": {"text": "raw-private-object"}, "type": ["raw-private-type"]}}),
+        Value::String(oversized),
+    ];
+    for raw in cases {
+        let body = json!({"error": {
+            "code": 400,
+            "message": "Provider returned error",
+            "metadata": {"provider_name": "Example provider", "provider_code": 123, "raw": raw}
+        }});
+        let server = Server::new(vec![Response::json(&body)]);
+        let discovery = super::ModelDiscovery::start(server.config(), None).unwrap();
+        let error = discovered(&discovery).unwrap_err();
+        assert!(error.contains("Provider returned error"));
+        assert!(error.contains("provider_name: Example provider"));
+        assert!(error.contains("provider_code: 123"));
+        assert!(!error.contains("raw-private"));
+        assert!(!error.contains("must-not-parse-oversized-raw"));
+        assert!(!error.contains("upstream."));
+    }
+}
+
+#[test]
+fn nested_error_display_has_one_utf8_safe_total_byte_limit() {
+    let secret = "test-bounded-upstream-key";
+    for status in [400, 200] {
+        let long_message = format!("{secret} {}", "诊断".repeat(1000));
+        assert!(long_message.len() < 8 * 1024);
+        let body = json!({"error": {
+            "code": 400,
+            "message": long_message,
+            "metadata": {
+                "provider_name": "Example provider",
+                "error_type": "invalid_json_schema",
+                "raw": {"error": {
+                    "message": long_message,
+                    "type": "invalid_request_error",
+                    "code": "invalid_function_parameters",
+                    "param": "tools[7].function.parameters"
+                }}
+            }
+        }})
+        .to_string();
+        assert!(body.len() < 16 * 1024);
+        let server = Server::new(vec![Response::raw(status, body)]);
+        let discovery = super::ModelDiscovery::start(server.config(), Some(secret.into())).unwrap();
+        let error = discovered(&discovery).unwrap_err();
+        assert!(error.len() <= 4 * 1024);
+        assert!(error.ends_with('…'));
+        assert!(error.contains("诊断"));
+        assert!(!error.contains(secret));
+    }
+}
+
+#[test]
 fn oversized_or_unstructured_error_bodies_are_not_shown() {
     for response in [
         Response::raw(400, "private document".repeat(2000)),

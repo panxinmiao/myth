@@ -55,7 +55,7 @@ fn object(fields: Vec<(&str, Value)>, optional: &[&str]) -> Value {
     schema
 }
 fn tagged(tag: &str, value: &str, fields: Vec<(&str, Value)>, optional: &[&str]) -> Value {
-    let mut all = vec![(tag, json!({"const":value}))];
+    let mut all = vec![(tag, json!({"type":"string","const":value}))];
     all.extend(fields);
     object(all, optional)
 }
@@ -70,7 +70,20 @@ fn operation(
     schema
 }
 fn refs() -> Value {
-    json!({"type":"object","additionalProperties":reference("entity_ref")})
+    json!({"type":"object","properties":{},"additionalProperties":reference("entity_ref")})
+}
+
+fn json_value() -> Value {
+    // Behavior descriptors accept arbitrary JSON. Describe every value type
+    // explicitly because model providers may reject an unconstrained `{}`.
+    json!({"anyOf":[
+        {"type":"null"},
+        {"type":"boolean"},
+        {"type":"number"},
+        {"type":"string"},
+        {"type":"array","items":reference("json_value")},
+        {"type":"object","properties":{},"additionalProperties":reference("json_value")}
+    ]})
 }
 
 /// Structural JSON Schema for the serialized request. Scene reference, catalog,
@@ -78,7 +91,9 @@ fn refs() -> Value {
 /// `prepare`; a schema alone cannot establish a valid scene transaction.
 #[must_use]
 pub fn edit_request_schema() -> Value {
-    let entity_ref = json!({"oneOf":[
+    // Tags are distinct, so `anyOf` has the same semantics as `oneOf` while
+    // using the composition keyword supported by model tool schemas.
+    let entity_ref = json!({"anyOf":[
         tagged("type","id",vec![("id",text())],&[]),
         tagged("type","alias",vec![("alias",alias())],&[])
     ]});
@@ -90,13 +105,13 @@ pub fn edit_request_schema() -> Value {
         ],
         &[],
     );
-    let material = json!({"oneOf":[
+    let material = json!({"anyOf":[
         tagged("type","physical",vec![("color",vector(4,unit())),("roughness",unit()),("metalness",unit())],&[]),
         tagged("type","phong",vec![("color",vector(4,unit())),("specular",vector(3,unit())),("shininess",nonnegative())],&[]),
         tagged("type","unlit",vec![("color",vector(4,unit()))],&[])
     ]});
     let positive = || json!({"type":"number","exclusiveMinimum":0});
-    let light_kind = json!({"oneOf":[
+    let light_kind = json!({"anyOf":[
         tagged("kind","directional",vec![],&[]),
         tagged("kind","point",vec![("range",positive())],&[]),
         tagged("kind","spot",vec![("range",positive()),("inner_cone",nonnegative()),("outer_cone",positive())],&[]),
@@ -122,10 +137,10 @@ pub fn edit_request_schema() -> Value {
         ],
         &["far"],
     );
-    let owner = json!({"oneOf":[tagged("type","scene",vec![],&[]),
+    let owner = json!({"anyOf":[tagged("type","scene",vec![],&[]),
         tagged("type","node",vec![("node",reference("entity_ref"))],&[])]});
     let phase = enumeration(&["before_animation", "after_animation"]);
-    let key = json!({"oneOf":[
+    let key = json!({"anyOf":[
         tagged("type","translation",vec![("value",vector(3,scalar()))],&[]),
         tagged("type","rotation",vec![("value",vector(4,scalar()))],&[]),
         tagged("type","scale",vec![("value",vector(3,scalar()))],&[])
@@ -254,7 +269,7 @@ pub fn edit_request_schema() -> Value {
                     json!({"type":"integer","minimum":1,"maximum":u32::MAX}),
                 ),
                 ("owner", reference("owner")),
-                ("params", json!({})),
+                ("params", reference("json_value")),
                 ("node_refs", refs()),
                 ("asset_refs", refs()),
                 ("enabled", json!({"type":"boolean"})),
@@ -314,14 +329,14 @@ pub fn edit_request_schema() -> Value {
             ),
             (
                 "operations",
-                json!({"type":"array","minItems":1,"maxItems":MAX_OPERATIONS,"items":{"oneOf":operations}}),
+                json!({"type":"array","minItems":1,"maxItems":MAX_OPERATIONS,"items":{"anyOf":operations}}),
             ),
         ],
         &[],
     );
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["title"] = json!("Myth editor authoring edit request v1");
-    schema["$defs"] = json!({"entity_ref":entity_ref,"transform":transform,"material":material,"light":light,"camera":camera,"owner":owner,"key":key});
+    schema["$defs"] = json!({"entity_ref":entity_ref,"transform":transform,"material":material,"light":light,"camera":camera,"owner":owner,"key":key,"json_value":json_value()});
     schema
 }
 

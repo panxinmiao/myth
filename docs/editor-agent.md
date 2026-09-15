@@ -32,7 +32,9 @@ OpenRouter 预设使用 `https://openrouter.ai/api/v1`，按其[模型列表接�
 
 如果服务明确标注所选模型不支持工具调用，编辑器会阻止 Send；如果明确不支持图片输入，则需要取消图片权限或选择其他模型。手动填写或能力未知的模型仍可尝试调用。模型查询失败时，可以重试或展开 Advanced connection 手动填写 ID。
 
-HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密钥脱敏的 `error.message`、`error.code`、`error.param`，并尝试遮除回显的消息原文。例如，400/422 提示检查模型 ID 与参数，401 提示检查密钥，402 提示检查服务账户余额，429 提示额度或频率限制。原始响应、请求头和供应商内部错误元数据不显示。部分服务会以 HTTP 200 返回错误对象，编辑器同样按失败处理。OpenRouter 的错误格式见[官方错误说明](https://openrouter.ai/docs/api_reference/errors-and-debugging)。
+HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密钥脱敏的错误消息、类型、代码和参数，并尝试遮除回显的消息原文。OpenRouter 的 `Provider returned error` 只是外层提示：编辑器还会读取服务名称、错误分类，以及结构化 `metadata.raw` 中的上游 `error.message/type/code/param`，以 `upstream.*` 显示真正的参数或工具 Schema 错误。完整原始响应、请求头、请求正文及其他元数据不显示；诊断文本总计不超过 4 KiB。
+
+例如，400/422 提示检查模型 ID 与参数，401 提示检查密钥，402 提示检查服务账户余额，429 提示额度或频率限制。模型目录查询成功只证明目录接口可用；创作请求还包含工具定义，上游也会校验其 Schema。工具调用明确采用非 strict 模式，以保留创作参数的可选字段和自定义 Behavior 的任意 JSON 参数；引擎仍负责最终语义校验。部分服务会以 HTTP 200 返回错误对象，编辑器同样按失败处理。OpenRouter 的错误格式见[官方错误说明](https://openrouter.ai/docs/api_reference/errors-and-debugging)。
 
 连接配置保存在项目的 `.myth-editor/project.json` 中，属于本机编辑器偏好。其 `agent` 字段示意如下，其他偏好字段保持原样：
 

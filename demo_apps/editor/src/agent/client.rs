@@ -4,6 +4,7 @@
 //! Protocol checked against the official reference:
 //! https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -11,6 +12,9 @@ use serde_json::Value;
 
 use super::discovery::{AvailableModel, MAX_MODELS_BYTES, parse_models};
 use super::protocol::{AgentConfig, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
+
+const MAX_ERROR_FIELD_BYTES: usize = 8 * 1024;
+const MAX_ERROR_DISPLAY_BYTES: usize = 4 * 1024;
 
 pub(crate) struct ModelClient {
     client: reqwest::Client,
@@ -118,8 +122,8 @@ impl ModelClient {
 
     async fn response_error(&self, response: reqwest::Response, request: Option<&Value>) -> String {
         let status = response.status().as_u16();
-        // Read only a small structured envelope, never raw upstream metadata,
-        // request bodies or headers. An error body must not delay the UI retry.
+        // Read only a small structured envelope. The display path extracts
+        // allowlisted fields, never raw bodies or headers. Bound read latency.
         let body = tokio::time::timeout(
             Duration::from_secs(5),
             read_bounded(response, 16 * 1024, "Error response too large."),
@@ -156,37 +160,36 @@ impl ModelClient {
         );
         if let Some(error) = error {
             let mut details = Vec::new();
-            for field in ["message", "code", "param"] {
-                let Some(value) = error.get(field) else {
-                    continue;
-                };
-                let mut raw = match value {
-                    Value::String(text) => text.clone(),
-                    Value::Number(number) if field == "code" => number.to_string(),
-                    _ => continue,
-                };
-                if let Some(messages) = request
-                    .and_then(|request| request.get("messages"))
-                    .and_then(Value::as_array)
-                {
-                    // Preserve useful model IDs and parameter/schema names in
-                    // diagnostics, while suppressing echoed conversation data.
-                    for message in messages {
-                        if let Some(content) = message.get("content") {
-                            redact_request_text(&mut raw, content);
-                        }
-                        if let Some(calls) = message.get("tool_calls") {
-                            redact_request_text(&mut raw, calls);
-                        }
-                    }
-                }
-                let safe = safe_display(
-                    &raw,
+            add_error_fields(
+                &mut details,
+                error,
+                "",
+                &["message", "type", "code", "param"],
+                self.secret.as_deref(),
+                request,
+            );
+            if let Some(metadata) = error.get("metadata").and_then(Value::as_object) {
+                // OpenRouter documents these diagnostic fields separately from
+                // request/routing metadata; do not traverse arbitrary metadata.
+                add_error_fields(
+                    &mut details,
+                    metadata,
+                    "",
+                    &["provider_name", "error_type", "provider_code"],
                     self.secret.as_deref(),
-                    if field == "message" { 700 } else { 128 },
+                    request,
                 );
-                if !safe.is_empty() {
-                    details.push(format!("{field}: {safe}"));
+                if let Some(raw) = metadata.get("raw").and_then(upstream_error_json)
+                    && let Some(upstream) = raw.get("error").and_then(Value::as_object)
+                {
+                    add_error_fields(
+                        &mut details,
+                        upstream,
+                        "upstream.",
+                        &["message", "type", "code", "param"],
+                        self.secret.as_deref(),
+                        request,
+                    );
                 }
             }
             if !details.is_empty() {
@@ -194,7 +197,66 @@ impl ModelClient {
                 message.push_str(&details.join("; "));
             }
         }
+        if message.len() > MAX_ERROR_DISPLAY_BYTES {
+            let mut boundary = MAX_ERROR_DISPLAY_BYTES - '…'.len_utf8();
+            while !message.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            message.truncate(boundary);
+            message.push('…');
+        }
         message
+    }
+}
+
+fn add_error_fields(
+    details: &mut Vec<String>,
+    object: &serde_json::Map<String, Value>,
+    prefix: &str,
+    fields: &[&str],
+    secret: Option<&str>,
+    request: Option<&Value>,
+) {
+    for &field in fields {
+        let mut raw = match object.get(field) {
+            Some(Value::String(text)) if text.len() <= MAX_ERROR_FIELD_BYTES => text.clone(),
+            Some(Value::Number(number)) if matches!(field, "code" | "provider_code") => {
+                number.to_string()
+            }
+            _ => continue,
+        };
+        if let Some(messages) = request
+            .and_then(|request| request.get("messages"))
+            .and_then(Value::as_array)
+        {
+            // Preserve parameter/schema names while suppressing conversation
+            // text or tool payloads echoed in any allowlisted diagnostic field.
+            for message in messages {
+                if let Some(content) = message.get("content") {
+                    redact_request_text(&mut raw, content);
+                }
+                if let Some(calls) = message.get("tool_calls") {
+                    redact_request_text(&mut raw, calls);
+                }
+            }
+        }
+        let safe = safe_display(&raw, secret, if field == "message" { 700 } else { 128 });
+        if !safe.is_empty() {
+            details.push(format!("{prefix}{field}: {safe}"));
+        }
+    }
+}
+
+fn upstream_error_json(raw: &Value) -> Option<Cow<'_, Value>> {
+    match raw {
+        Value::Object(_) => Some(Cow::Borrowed(raw)),
+        Value::String(text) if text.len() <= MAX_ERROR_FIELD_BYTES => {
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .filter(Value::is_object)
+                .map(Cow::Owned)
+        }
+        _ => None,
     }
 }
 

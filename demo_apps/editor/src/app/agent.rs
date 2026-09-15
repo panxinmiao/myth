@@ -1224,7 +1224,9 @@ fn proposal_report(proposal: &Proposal) -> Value {
 }
 
 fn tool(name: &str, description: &str, parameters: Value) -> Value {
-    let mut function = json!({"name":name,"description":description});
+    // Authoring operations have optional fields and open behavior parameter
+    // maps. Keep those semantics explicit when routers adapt the tool schema.
+    let mut function = json!({"name":name,"description":description,"strict":false});
     function["parameters"] = parameters;
     json!({"type":"function","function":function})
 }
@@ -1338,6 +1340,7 @@ mod tests {
     #[test]
     fn tools_expose_no_arbitrary_file_or_document_replacement() {
         let tools = tool_definitions();
+        assert!(tools.iter().all(|tool| tool["function"]["strict"] == false));
         let names: Vec<_> = tools
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
