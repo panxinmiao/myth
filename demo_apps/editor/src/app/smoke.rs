@@ -152,7 +152,13 @@ pub fn run() -> myth::Result<()> {
     let mut source_authoring_document = None;
     let mut assistant_capture = None;
     let mut assistant_observed = false;
-    for frame_index in 0..248 {
+    let mut animation_sampler = crate::animation::inspection::AnimationInspection::default();
+    let mut animation_source = None;
+    let mut animation_candidate = None;
+    let mut animation_display = None;
+    let mut animation_selections = Vec::new();
+    let mut animation_images = Vec::new();
+    for frame_index in 0..280 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -432,6 +438,119 @@ pub fn run() -> myth::Result<()> {
         if frame_index == 233 {
             state.agent.running = false;
         }
+        if frame_index == 248 {
+            // The long-timeline fixture binds the Box and scene camera in one
+            // action. Add real camera motion, then retain an untouched candidate.
+            let player = session
+                .document
+                .animation
+                .players
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            let (action, binding) = session.document.animation.players[&player]
+                .actions
+                .iter()
+                .next()
+                .unwrap();
+            let action = action.clone();
+            let clip = binding.clip.clone();
+            let camera = session.document.active_camera.clone().unwrap();
+            let track = binding
+                .targets
+                .iter()
+                .enumerate()
+                .find(|(index, target)| {
+                    **target == camera
+                        && session.document.animation.clips[&clip].tracks[*index].property
+                            == myth_scene_io::AnimationProperty::Translation
+                })
+                .unwrap()
+                .0;
+            let mut endpoint = session
+                .document
+                .nodes
+                .iter()
+                .find(|node| node.id == camera)
+                .unwrap()
+                .transform
+                .translation;
+            endpoint[0] += 2.0;
+            session.document = animation_authoring::upsert_key(
+                &session.document,
+                &clip,
+                track,
+                180.0,
+                KeyValue::Vector3(endpoint),
+            )
+            .unwrap();
+            loaded = pollster::block_on(workflow::instantiate_document(
+                &session.document,
+                &session.asset_base,
+            ))
+            .unwrap();
+            let isolated = pollster::block_on(workflow::instantiate_document(
+                &session.document,
+                &session.asset_base,
+            ))
+            .unwrap();
+            animation_candidate = Some(std::mem::replace(&mut loaded, isolated));
+            animation_source = Some(session.document.clone());
+            animation_selections
+                .push(crate::animation::inspection::ActionSelection { player, action });
+            viewport.set_camera_view(crate::viewport::camera::CameraView::ActiveScene);
+            state.camera_view = crate::viewport::camera::CameraView::ActiveScene;
+        }
+        if frame_index == 248 || frame_index == 260 {
+            let time = if frame_index == 248 { 90.0 } else { 180.0 };
+            let sample = animation_sampler
+                .sample(&mut loaded, &animation_selections, time)
+                .unwrap();
+            assert_eq!(sample.actions[0].effective_time.to_bits(), time.to_bits());
+            assert_eq!(session.document, *animation_source.as_ref().unwrap());
+            let source = animation_source.as_ref().unwrap();
+            let candidate = animation_candidate.as_ref().unwrap();
+            for node in &source.nodes {
+                let runtime = candidate
+                    .scene
+                    .node(candidate.node(&node.id).unwrap())
+                    .unwrap();
+                assert_eq!(
+                    runtime.transform.position.to_array().map(f32::to_bits),
+                    node.transform.translation.map(f32::to_bits),
+                    "animation observations must not alter the runtime installed by Apply"
+                );
+            }
+            let camera = source.active_camera.clone().unwrap();
+            let observed =
+                crate::animation::inspection::read_nodes(&loaded, std::slice::from_ref(&camera))
+                    .unwrap();
+            let authored = source.nodes.iter().find(|node| node.id == camera).unwrap();
+            assert!(
+                (observed[0].local.translation[0]
+                    - authored.transform.translation[0]
+                    - time / 90.0)
+                    .abs()
+                    < 1e-4
+            );
+            animation_display = Some(crate::animation::pose::pose_document(source, &loaded));
+            state.agent.animation_inspection = Some(crate::agent::panel::AnimationInspectionUi {
+                time_seconds: time,
+                action_labels: vec![animation_selections[0].action.clone()],
+                loading: false,
+            });
+            viewport.invalidate_scene_history();
+        }
+        if frame_index == 272 {
+            assert_eq!(session.document, *animation_source.as_ref().unwrap());
+            loaded = animation_candidate.take().unwrap();
+            animation_display = None;
+            state.agent.animation_inspection = None;
+            viewport.set_camera_view(crate::viewport::camera::CameraView::Editor);
+            state.camera_view = crate::viewport::camera::CameraView::Editor;
+            viewport.invalidate_scene_history();
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -453,13 +572,14 @@ pub fn run() -> myth::Result<()> {
                     root,
                     &mut next_state,
                     UiInput {
-                        document: &session.document,
+                        document: animation_display.as_ref().unwrap_or(&session.document),
                         selection: session.selected.as_deref(),
                         path: session.path.as_deref(),
                         dirty: session.is_dirty(),
                         busy: reimport_review.is_some()
                             || cleanup_review.is_some()
-                            || state_before.agent.proposal.is_some(),
+                            || state_before.agent.proposal.is_some()
+                            || state_before.agent.animation_inspection.is_some(),
                         playing,
                         can_undo: session.can_undo(),
                         can_redo: session.can_redo(),
@@ -535,7 +655,7 @@ pub fn run() -> myth::Result<()> {
             );
         }
         viewport.set_helper_visibility(
-            !playing,
+            !playing && state.agent.animation_inspection.is_none(),
             state.viewport_preferences.show_grid,
             state.viewport_preferences.show_bounds,
         );
@@ -556,7 +676,7 @@ pub fn run() -> myth::Result<()> {
             false,
         );
         let camera = viewport.render_camera().expect("editor navigation camera");
-        if frame_index == 240 {
+        if [240, 252, 264].contains(&frame_index) {
             assistant_capture = Some(
                 engine
                     .renderer
@@ -619,9 +739,17 @@ pub fn run() -> myth::Result<()> {
             let captured = image::load_from_memory(&bytes).unwrap();
             assert_eq!([captured.width(), captured.height()], dimensions);
             assert!(dimensions[0] <= 1280 && dimensions[1] <= 1280 && dimensions[0] < WIDTH);
-            captured
-                .save(base.join("target/editor-agent-viewport.png"))
-                .unwrap();
+            let image_name = if frame_index >= 260 {
+                "editor-agent-animation-end-viewport.png"
+            } else if frame_index >= 248 {
+                "editor-agent-animation-mid-viewport.png"
+            } else {
+                "editor-agent-viewport.png"
+            };
+            if frame_index >= 248 {
+                animation_images.push(bytes);
+            }
+            captured.save(base.join("target").join(image_name)).unwrap();
             assistant_capture = None;
             assistant_observed = true;
             println!("Assistant final-LDR viewport capture passed: {dimensions:?}");
@@ -633,6 +761,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
+            255, 267, 279,
         ]
         .contains(&frame_index)
         {
@@ -654,6 +783,9 @@ pub fn run() -> myth::Result<()> {
                 199 => "editor-new-behavior.png",
                 223 => "editor-behavior-source.png",
                 231 => "editor-agent-settings.png",
+                255 => "editor-agent-animation-mid.png",
+                267 => "editor-agent-animation-end.png",
+                279 => "editor-agent-animation-restored.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -677,6 +809,15 @@ pub fn run() -> myth::Result<()> {
     assert!(
         assistant_observed,
         "Assistant GPU capture must complete without consuming the render camera twice"
+    );
+    assert_eq!(
+        animation_images.len(),
+        2,
+        "both sampled camera frames must be captured"
+    );
+    assert_ne!(
+        animation_images[0], animation_images[1],
+        "different animation poses must produce different viewport observations"
     );
     Ok(())
 }

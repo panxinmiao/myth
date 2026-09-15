@@ -154,6 +154,7 @@ enum UnsavedChoice {
 pub struct EditorApp {
     agent: agent::AgentWorkspace,
     agent_preview: Option<LoadedScene>,
+    agent_animation_preview: Option<LoadedScene>,
     render_extension: Box<dyn myth_preview::PreviewRenderExtension>,
     render_error_scene: Scene,
     project_runtime: crate::project::runtime::ProjectRuntime,

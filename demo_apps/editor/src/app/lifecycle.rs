@@ -58,6 +58,7 @@ impl AppHandler for EditorApp {
         let mut app = Self {
             agent: super::agent::AgentWorkspace::default(),
             agent_preview: None,
+            agent_animation_preview: None,
             render_extension: Box::<crate::demo_support::PreviewAdapter>::default(),
             render_error_scene: Scene::new(),
             project_runtime: crate::project::runtime::ProjectRuntime::default(),
@@ -187,8 +188,9 @@ impl AppHandler for EditorApp {
             self.ui_state.pose_document = None;
         }
         let visible = self
-            .agent_preview
+            .agent_animation_preview
             .as_ref()
+            .or(self.agent_preview.as_ref())
             .or(self.material_preview.as_ref())
             .or(self.preview.as_ref())
             .or(self.pose.as_ref().map(|pose| &pose.loaded))
@@ -215,7 +217,7 @@ impl AppHandler for EditorApp {
                 root,
                 &mut state,
                 UiInput {
-                    document: self.agent_document(),
+                    document: self.agent_display_document(),
                     selection: self.agent_selection(),
                     path: self.session.path.as_deref(),
                     dirty: self.session.is_dirty(),
@@ -305,6 +307,9 @@ impl AppHandler for EditorApp {
         if let Some(candidate) = &mut self.agent_preview {
             candidate.assets.process_loading_events();
         }
+        if let Some(sample) = &mut self.agent_animation_preview {
+            sample.assets.process_loading_events();
+        }
         if let Some(material) = &mut self.material_preview {
             material.assets.process_loading_events();
         }
@@ -379,8 +384,9 @@ impl AppHandler for EditorApp {
             });
         let pose_interactive = self.pose.as_ref().is_none_or(|pose| !pose.session.playing);
         let visible = self
-            .agent_preview
+            .agent_animation_preview
             .as_mut()
+            .or(self.agent_preview.as_mut())
             .or(self.material_preview.as_mut())
             .or(self.preview.as_mut())
             .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
@@ -502,8 +508,9 @@ impl AppHandler for EditorApp {
         };
         self.begin_agent_capture(engine, &camera);
         let loaded = self
-            .agent_preview
+            .agent_animation_preview
             .as_mut()
+            .or(self.agent_preview.as_mut())
             .or(self.material_preview.as_mut())
             .or(self.preview.as_mut())
             .or(self.pose.as_mut().map(|pose| &mut pose.loaded))

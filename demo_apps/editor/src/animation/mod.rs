@@ -3,9 +3,10 @@
 pub mod authoring;
 pub mod curves;
 pub mod editor;
+pub mod inspection;
+pub mod keyframes;
 pub mod pose;
 pub mod preview;
 pub mod runtime_sync;
 pub mod selection;
 pub mod workbench;
-pub mod keyframes;

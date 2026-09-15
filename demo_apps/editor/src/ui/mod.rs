@@ -61,7 +61,12 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             .agent
             .proposal
             .as_ref()
-            .is_some_and(|proposal| proposal.ready);
+            .is_some_and(|proposal| proposal.ready)
+        && state
+            .agent
+            .animation_inspection
+            .as_ref()
+            .is_none_or(|inspection| inspection.loading);
     if !freeze_panels
         && let Some(selection) = state.pending_animation_selection.take()
         && selection.clip(input.document).is_some()
@@ -116,6 +121,19 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             }
             if state.project.reviewing {
                 ui.colored_label(ACCENT, "Review changes");
+            } else if let Some(inspection) = &state.agent.animation_inspection {
+                ui.colored_label(
+                    ACCENT,
+                    format!("Animation inspection · {:.3} s", inspection.time_seconds),
+                );
+                if inspection.loading {
+                    ui.spinner();
+                }
+                if ui.small_button("Restore authored pose").clicked() {
+                    actions.push(UiAction::Agent(
+                        crate::agent::panel::AgentCommand::RestoreAnimationView,
+                    ));
+                }
             } else if state
                 .agent
                 .proposal

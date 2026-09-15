@@ -27,7 +27,15 @@ pub struct AgentUiState {
     pub running: bool,
     pub allow_images: bool,
     pub proposal: Option<ProposalUi>,
+    pub animation_inspection: Option<AnimationInspectionUi>,
     pub can_undo: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AnimationInspectionUi {
+    pub time_seconds: f32,
+    pub action_labels: Vec<String>,
+    pub loading: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +55,7 @@ pub enum AgentCommand {
     Undo,
     Clear,
     Inspect(String),
+    RestoreAnimationView,
     RefreshModels,
     CancelModels,
     SelectConnection(AgentConfig),
@@ -148,6 +157,33 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
             ui.weak("Save connection remembers this service and model on this computer. On Windows, its key is stored in Credential Manager. Model lookup sends no scene data.");
         });
     poll_model_refresh(ui, state, key_lost_focus, &mut commands);
+    if let Some(inspection) = &state.animation_inspection {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Animation inspection");
+                ui.label(format!("Time: {:.3} s", inspection.time_seconds));
+                if inspection.loading {
+                    ui.spinner();
+                    ui.label("Sampling…");
+                }
+                // Restoration can cancel a pending sample or an assistant run.
+                // The app owns both cancellation and authored-pose restoration.
+                if ui.button("Restore authored pose").clicked() {
+                    commands.push(AgentCommand::RestoreAnimationView);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for label in inspection.action_labels.iter().take(4) {
+                    ui.label(crate::ui::display_name::compact_name(label, 28))
+                        .on_hover_text(label);
+                }
+                if inspection.action_labels.len() > 4 {
+                    ui.weak(format!("+{} more", inspection.action_labels.len() - 4));
+                }
+            });
+            ui.weak("Read-only animation sample. SceneLogic is not executed.");
+        });
+    }
     if let Some(proposal) = &state.proposal {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -594,7 +630,8 @@ fn session_key_editor(
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentCommand, AgentConfig, AgentUiState, AvailableModel, ServicePreset, SessionApiKey,
+        AgentCommand, AgentConfig, AgentUiState, AnimationInspectionUi, AvailableModel, ProposalUi,
+        ServicePreset, SessionApiKey,
         can_send, draw, session_key_editor,
     };
 
@@ -910,6 +947,61 @@ mod tests {
             tools,
             vision,
             context_length: Some(32_768),
+        }
+    }
+
+    #[test]
+    fn animation_inspection_restores_during_loading_or_running_without_changing_proposal() {
+        for (loading, running) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut harness = ConnectionHarness::default();
+            harness.state.config.model = "test-model".into();
+            harness.state.prompt = "Continue reviewing the animation".into();
+            harness.state.running = running;
+            harness.state.proposal = Some(ProposalUi {
+                label: "Camera animation proposal".into(),
+                summary: "Retain the proposed camera track changes".into(),
+                ready: true,
+                objects: vec![("camera-id".into(), "Camera".into())],
+            });
+            let proposal_before = format!("{:?}", harness.state.proposal);
+            let labels: Vec<_> = (0..6)
+                .map(|index| format!("Action {index}: imported camera animation with a long source name"))
+                .collect();
+            harness.state.animation_inspection = Some(AnimationInspectionUi {
+                time_seconds: 1.25,
+                action_labels: labels.clone(),
+                loading,
+            });
+            harness.settle();
+            for text in [
+                "Animation inspection",
+                "Time: 1.250 s",
+                "+2 more",
+                "Read-only animation sample. SceneLogic is not executed.",
+            ] {
+                assert!(harness.shapes.iter().any(|shape| contains_text(&shape.shape, text)));
+            }
+            for (index, label) in labels.iter().enumerate() {
+                let compact = crate::ui::display_name::compact_name(label, 28);
+                assert_eq!(
+                    harness.shapes.iter().any(|shape| contains_text(&shape.shape, &compact)),
+                    index < 4,
+                );
+            }
+            assert!(matches!(
+                harness.click("Restore authored pose").as_slice(),
+                [AgentCommand::RestoreAnimationView]
+            ));
+            assert_eq!(format!("{:?}", harness.state.proposal), proposal_before);
+            // The status block emits an intent; it neither discards the proposal
+            // nor clears inspection before the application handles restoration.
+            assert!(harness.state.animation_inspection.is_some());
+            assert!(matches!(harness.click("Discard proposal").as_slice(), [AgentCommand::Discard]));
+            if !running {
+                assert!(matches!(harness.click("Apply proposal").as_slice(), [AgentCommand::Apply]));
+                assert!(matches!(harness.click("Send").as_slice(), [AgentCommand::Send]));
+            }
+            assert_eq!(format!("{:?}", harness.state.proposal), proposal_before);
         }
     }
 

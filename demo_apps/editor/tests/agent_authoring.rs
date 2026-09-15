@@ -373,3 +373,313 @@ async fn appearance_proposal_loads_saves_reopens_and_restores_in_one_undo() {
     assert!(saved.redo());
     assert_eq!(saved.document.settings, expected_settings);
 }
+
+/// Follow the same bounded inspection pages available to the agent. The action
+/// identity is resolved from its binding, never inferred from a clip label.
+#[allow(clippy::float_cmp)] // These are authored key times, not computed samples.
+fn inspect_trs_action(
+    document: &SceneDocument,
+    clip_id: &str,
+    node_id: &str,
+    duration: f32,
+    endpoints: [&myth_scene_io::TransformDocument; 2],
+) -> myth_editor::animation::inspection::ActionSelection {
+    use myth_editor::authoring::{AnimationInspectionPage, InspectedAnimationValue};
+    use myth_scene_io::AnimationProperty;
+
+    let inspect = |wire: Value| {
+        authoring::inspect_animation(document, &serde_json::from_value(wire).unwrap()).unwrap()
+    };
+    let binding_page = inspect(json!({"view":"bindings","clip_id":clip_id,"limit":1}));
+    assert_eq!(binding_page.clip.duration, duration);
+    assert_eq!(binding_page.clip.track_count, 3);
+    assert_eq!(binding_page.clip.key_count, 6);
+    let AnimationInspectionPage::Bindings {
+        mut bindings,
+        total,
+        next_offset,
+        ..
+    } = binding_page.page
+    else {
+        panic!("expected binding page");
+    };
+    assert_eq!(total, 1);
+    assert!(next_offset.is_none());
+    let selector = bindings.remove(0).selector;
+    assert_eq!(selector.player, node_id);
+    let mut offset = 0;
+    loop {
+        let page = inspect(json!({"view":"tracks","clip_id":clip_id,
+            "selector":selector,"offset":offset,"limit":1}));
+        let AnimationInspectionPage::Tracks {
+            tracks,
+            total,
+            next_offset,
+            ..
+        } = page.page
+        else {
+            panic!("expected track page");
+        };
+        assert_eq!(total, 3);
+        assert_eq!(tracks.len(), 1);
+        let track = &tracks[0];
+        assert_eq!(track.target_node.as_deref(), Some(node_id));
+        assert_eq!(track.index, offset);
+        let mut key_index = 0;
+        loop {
+            let page = inspect(json!({"view":"keys","clip_id":clip_id,
+                "selector":selector,"track_index":track.index,
+                "start_key":key_index,"limit":1}));
+            let AnimationInspectionPage::Keys {
+                keys,
+                next_start_key,
+                ..
+            } = page.page
+            else {
+                panic!("expected key page");
+            };
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].index, key_index);
+            assert_eq!(keys[0].time, [0.0, duration][key_index]);
+            let expected = endpoints[key_index];
+            match (&keys[0].value, track.property) {
+                (InspectedAnimationValue::Vector3(value), AnimationProperty::Translation) => {
+                    assert_eq!(*value, expected.translation);
+                }
+                (InspectedAnimationValue::Vector3(value), AnimationProperty::Scale) => {
+                    assert_eq!(*value, expected.scale);
+                }
+                (InspectedAnimationValue::Quaternion(value), AnimationProperty::Rotation) => {
+                    assert!(
+                        glam::Quat::from_array(*value)
+                            .dot(glam::Quat::from_array(expected.rotation))
+                            .abs()
+                            > 1.0 - 1e-5
+                    );
+                }
+                _ => panic!("unexpected TRS key type"),
+            }
+            if let Some(next) = next_start_key {
+                assert_eq!(next, key_index + 1);
+                key_index = next;
+            } else {
+                assert_eq!(key_index, 1);
+                break;
+            }
+        }
+        if let Some(next) = next_offset {
+            assert_eq!(next, offset + 1);
+            offset = next;
+        } else {
+            assert_eq!(offset, 2);
+            break;
+        }
+    }
+    myth_editor::animation::inspection::ActionSelection {
+        player: selector.player,
+        action: selector.action,
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::float_cmp)] // Requested/effective cursors are exact API values.
+async fn animation_inspection_isolates_authored_camera_and_object_through_apply_save_and_undo() {
+    use glam::{Mat4, Quat, Vec3};
+    use myth_editor::animation::inspection::{AnimationInspection, read_nodes};
+    use myth_scene_io::TransformDocument;
+
+    let directory = Directory::new();
+    let mut session =
+        EditorSession::from_document(SceneDocument::new(), directory.0.clone(), None).unwrap();
+    let empty = session.document.clone();
+    let original_revision = session.revision();
+    let parent = TransformDocument {
+        translation: [10.0, 1.0, -3.0],
+        rotation: Quat::from_rotation_y(0.25).to_array(),
+        scale: [2.0; 3],
+    };
+    let object_start = TransformDocument {
+        translation: [1.0, 0.0, 0.0],
+        ..Default::default()
+    };
+    let object_end = TransformDocument {
+        translation: [5.0, 0.0, 0.0],
+        rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2).to_array(),
+        scale: [3.0; 3],
+    };
+    let camera_start = TransformDocument {
+        translation: [0.0, 2.0, 8.0],
+        ..Default::default()
+    };
+    let camera_end = TransformDocument {
+        translation: [0.0, 4.0, 4.0],
+        rotation: Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2).to_array(),
+        ..Default::default()
+    };
+    // Authored poses differ from both clip endpoints. Saving a sampled runtime
+    // would therefore be observable even when inspection ends at time zero.
+    let object_authored = TransformDocument {
+        translation: [7.0, 1.0, 0.0],
+        scale: [0.5; 3],
+        ..Default::default()
+    };
+    let camera_authored = TransformDocument {
+        translation: [0.0, 5.0, 10.0],
+        ..Default::default()
+    };
+    let prepared = authoring::prepare_builtin(
+        &session,
+        request(
+            &session,
+            json!([
+                {"op":"create_node","alias":"stage","kind":"empty","name":"Transformed parent"},
+                {"op":"set_transform","node":alias("stage"),"local":parent},
+                {"op":"create_node","alias":"object","kind":"box","name":"Animated object","parent":alias("stage")},
+                {"op":"set_transform","node":alias("object"),"local":object_start},
+                {"op":"create_trs_clip","alias":"object_clip","node":alias("object"),"name":"Shared display label","channels":["translation","rotation","scale"]},
+                {"op":"set_transform","node":alias("object"),"local":object_end},
+                {"op":"record_trs_key","clip":alias("object_clip"),"node":alias("object"),"time":2,"channels":["translation","rotation","scale"]},
+                {"op":"set_transform","node":alias("object"),"local":object_authored},
+                {"op":"create_node","alias":"camera","kind":"camera","name":"Animated camera","parent":alias("stage")},
+                {"op":"set_transform","node":alias("camera"),"local":camera_start},
+                {"op":"set_active_camera","node":alias("camera")},
+                {"op":"create_trs_clip","alias":"camera_clip","node":alias("camera"),"name":"Shared display label","channels":["translation","rotation","scale"]},
+                {"op":"set_transform","node":alias("camera"),"local":camera_end},
+                {"op":"record_trs_key","clip":alias("camera_clip"),"node":alias("camera"),"time":4,"channels":["translation","rotation","scale"]},
+                {"op":"set_transform","node":alias("camera"),"local":camera_authored}
+            ]),
+        ),
+    )
+    .unwrap();
+    let ids = &prepared.created_ids;
+    let object_id = ids["object"].clone();
+    let camera_id = ids["camera"].clone();
+    let clip_ids = [ids["object_clip"].clone(), ids["camera_clip"].clone()];
+    assert_ne!(clip_ids[0], clip_ids[1]);
+    let authored = prepared.document.clone();
+    let selections = [
+        inspect_trs_action(
+            &authored,
+            &clip_ids[0],
+            &object_id,
+            2.0,
+            [&object_start, &object_end],
+        ),
+        inspect_trs_action(
+            &authored,
+            &clip_ids[1],
+            &camera_id,
+            4.0,
+            [&camera_start, &camera_end],
+        ),
+    ];
+    let candidate = workflow::instantiate_document(&authored, &session.asset_base)
+        .await
+        .unwrap();
+    let mut observation = workflow::instantiate_document(&authored, &session.asset_base)
+        .await
+        .unwrap();
+    assert_ne!(candidate.scene.id(), observation.scene.id());
+    let node_ids = [object_id.clone(), camera_id.clone()];
+    let original_poses = read_nodes(&candidate, &node_ids).unwrap();
+    assert_eq!(original_poses[0].local, object_authored);
+    assert_eq!(original_poses[1].local, camera_authored);
+    let parent_matrix = Mat4::from_scale_rotation_translation(
+        Vec3::from_array(parent.scale),
+        Quat::from_array(parent.rotation),
+        Vec3::from_array(parent.translation),
+    );
+    let mut sampler = AnimationInspection::default();
+    for time in [0.0_f32, 1.0, 2.0, 4.0, 9.0, 0.0] {
+        let report = sampler.sample(&mut observation, &selections, time).unwrap();
+        assert_eq!(report.requested_time, time);
+        let poses = read_nodes(&observation, &node_ids).unwrap();
+        for (index, (start, end, duration)) in [
+            (&object_start, &object_end, 2.0),
+            (&camera_start, &camera_end, 4.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let effective = time.min(duration);
+            assert_eq!(report.actions[index].effective_time, effective);
+            assert_eq!(report.actions[index].clip, clip_ids[index]);
+            assert_eq!(report.actions[index].player, selections[index].player);
+            assert_eq!(report.actions[index].action, selections[index].action);
+            let fraction = effective / duration;
+            let translation = Vec3::from_array(start.translation)
+                .lerp(Vec3::from_array(end.translation), fraction);
+            let rotation =
+                Quat::from_array(start.rotation).slerp(Quat::from_array(end.rotation), fraction);
+            let scale = Vec3::from_array(start.scale).lerp(Vec3::from_array(end.scale), fraction);
+            let pose = &poses[index];
+            assert!(Vec3::from_array(pose.local.translation).abs_diff_eq(translation, 1e-5));
+            assert!(Vec3::from_array(pose.local.scale).abs_diff_eq(scale, 1e-5));
+            assert!(Quat::from_array(pose.local.rotation).dot(rotation).abs() > 1.0 - 1e-5);
+            let local_matrix = Mat4::from_scale_rotation_translation(scale, rotation, translation);
+            assert!(
+                Mat4::from_cols_array(&pose.world_matrix)
+                    .abs_diff_eq(parent_matrix * local_matrix, 1e-4)
+            );
+        }
+        assert_eq!(read_nodes(&candidate, &node_ids).unwrap(), original_poses);
+        assert_eq!(prepared.document, authored);
+        assert_eq!(observation.bindings.animation, authored.animation);
+        assert_eq!(session.document, empty);
+        assert_eq!(session.revision(), original_revision);
+        assert!(!session.can_undo());
+    }
+    // Applying uses the authored proposal; the independently sampled runtime is
+    // discarded and must never become the editor's authoring scene.
+    drop(observation);
+    assert!(
+        session
+            .apply_document(&prepared.label, prepared.document)
+            .unwrap()
+    );
+    assert_eq!(session.document.nodes, authored.nodes);
+    assert_eq!(session.document.animation, authored.animation);
+    let path = directory.0.join("animated-study.myth-scene.json");
+    let (mut saved, saved_runtime) = workflow::save(session, path.clone()).await.unwrap();
+    assert_eq!(
+        read_nodes(&saved_runtime, &node_ids).unwrap(),
+        original_poses
+    );
+    let (reopened, reopened_runtime) = workflow::open(path).await.unwrap();
+    assert_eq!(reopened.document.nodes, authored.nodes);
+    assert_eq!(reopened.document.animation, authored.animation);
+    assert_eq!(
+        read_nodes(&reopened_runtime, &node_ids).unwrap(),
+        original_poses
+    );
+    assert_eq!(
+        reopened.document.active_camera.as_deref(),
+        Some(camera_id.as_str())
+    );
+
+    let before_edit = saved.document.clone();
+    let edit = authoring::prepare_builtin(
+        &saved,
+        request(
+            &saved,
+            json!([
+                {"op":"set_transform","node":id(&camera_id),"local":trs([50.0,0.0,0.0],[1.0;3])}
+            ]),
+        ),
+    )
+    .unwrap();
+    assert!(saved.apply_document(&edit.label, edit.document).unwrap());
+    assert!(saved.undo());
+    assert_eq!(saved.document, before_edit);
+    assert_eq!(saved.document.animation, authored.animation);
+    let restored = workflow::instantiate_document(&saved.document, &saved.asset_base)
+        .await
+        .unwrap();
+    assert_eq!(read_nodes(&restored, &node_ids).unwrap(), original_poses);
+    assert!(saved.undo());
+    assert_eq!(saved.document, empty);
+    assert!(!saved.can_undo());
+    assert!(saved.redo());
+    assert_eq!(saved.document.nodes, authored.nodes);
+    assert_eq!(saved.document.animation, authored.animation);
+}

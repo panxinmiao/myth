@@ -34,7 +34,7 @@ impl EditorApp {
         }
         if !self.project_runtime.active() && self.task.is_none()
             && let Some((command, revision)) = self.deferred_viewport.take() {
-                if revision == self.session.revision() && self.modal.is_none() && self.review.is_none() && self.ui_state.pending_panels().is_empty() {
+                if revision == self.session.revision() && self.modal.is_none() && self.review.is_none() && !self.agent_reviewing() && self.ui_state.pending_panels().is_empty() {
                     match command {
                         DeferredPreview::Scene(command) => self.start_preview(command),
                         DeferredPreview::Pose(session) => self.start_pose(*session),
@@ -60,7 +60,7 @@ impl EditorApp {
             }
             _ => (),
         }
-        if self.task.is_some() || self.review.is_some() || self.modal.is_some() || self.viewport.is_dragging() || self.block_unapplied() { return; }
+        if self.task.is_some() || self.review.is_some() || self.modal.is_some() || self.agent_reviewing() || self.viewport.is_dragging() || self.block_unapplied() { return; }
         self.finish_inspector();
         let Some(project) = self.project.as_ref() else {
             self.error = Some("Create or open a project before configuring a Rust host.".into());

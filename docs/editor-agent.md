@@ -98,7 +98,60 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
 
 这里的“材质修改”作用于共享的场景资产。如果只想改变一个对象，可以要求助手先为该对象创建独立材质，再修改副本。独立化会完整保留原材质的贴图绑定、glTF 来源和高级参数，并仅重新绑定指定对象；其他使用者保持原样。也可以要求创建一个全新的标准材质并仅应用到该对象。
 
-动画工具能够制作数据，但本版 Agent 工具没有播放、Seek 或逐帧观察接口。助手对初始画面的截图检查不代表已经验证整个动画。应用后，请使用动画面板或 **Viewport preview** 检查镜头运动；自定义 Rust 行为使用 **Play project** 运行。
+动画工具现在可以查询具体绑定、轨道和关键帧，并在明确指定的时刻检查对象与相机的动画姿态。检查结果只证明已经采样的那些时刻；完整连续运动、启动时混合和行为逻辑仍应使用动画面板、**Viewport preview** 或 **Play project** 验证。
+
+## 检查动画与采样姿态
+
+可以这样要求助手：
+
+> 检查相机推进和 Box 旋转这两个动作的实际绑定及关键帧。把它们放在同一个时间点，分别检查 0、2.5 和 5 秒时的对象位置、相机姿态与画面构图。说明检查了哪些时刻，结束后恢复创作姿态，保留候选供我审核。
+
+助手先通过 `get_editor_context` 获取当前 `base_revision` 和 `proposal_id`，再查询 clip 并选择完整的 `player` / `action` 标识。没有候选时，`proposal_id` 为 `null` 或省略；已有候选时必须传其准确 ID。它们与文档版本共同限定本次查询和采样的来源，旧版本的轨道索引不能继续用于新候选。clip 的显示名称和导入来源路径只是提示，不作为绑定身份。
+
+`inspect_animation` 只读取作者数据，分为三种视图：
+
+| 视图 | 返回内容与分页方式 |
+| --- | --- |
+| `bindings` | 指定 `clip_id`，列出引用它的 player/action、启用状态、权重、速度、起始时间、循环设置和目标数量。用 `offset` / `limit` 翻页。 |
+| `tracks` | 指定 `clip_id`，读取轨道属性、插值、关键帧数和时间范围。只有显式提供 `selector: {player, action}` 才解析实际目标节点；不提供时只查看来源轨道。用 `offset` / `limit` 翻页。 |
+| `keys` | 指定 `clip_id` 和 `track_index`，从 `start_key` 读取关键帧，可用 `time_range: {start, end}` 按包含两端的 clip 秒数过滤。`start_key` 始终是原轨道中的绝对索引；沿返回的 `next_start_key` 继续查询。 |
+
+每页默认 16 项、最多 32 项，单次结果最多 64 KiB；超限时应缩小分页。CubicSpline 的入切线、值和出切线分别返回；四元数切线是导数，不应当作单位旋转。Morph 数据用 `component_offset` / `component_limit` 再按分量分页，每次最多 16 个分量，值与切线使用同一个窗口。读取这些内容不会扩展关键帧制作工具的能力，也不返回整条密集曲线或动画事件载荷。
+
+`preview_animation` 将当前作者文档或候选重新加载到隔离的动画运行时，只采样选定时刻。请求包含：
+
+```json
+{
+  "base_revision": 12,
+  "proposal_id": "使用当前候选返回的ID",
+  "actions": [
+    { "player": "使用已查询到的对象player ID", "action": "该player上的完整action键" },
+    { "player": "使用已查询到的相机player ID", "action": "该player上的完整action键" }
+  ],
+  "time_seconds": 2.5
+}
+```
+
+这里的 ID 和版本是占位示例，实际请求必须使用查询结果。采样规则如下：
+
+- 每次明确选择 **1～16 个 action**，每个 player 最多一个；同一目标节点的同一动画属性不能被多个选中轨道同时驱动。存在重叠时，应分别检查这些动作。
+- 所有动作使用同一个 `time_seconds`，单位为 clip 秒，允许有限的非负值，工具上限为 1,000,000 秒。每个 clip 分别使用 `min(time_seconds, duration)`，超过末帧后保持末帧，不按循环设置绕回起点。返回的 `effective_time` 说明每个动作实际采样到的时刻。
+- 选中动作按权重 `1`、速度 `1` 采样，其他动作停止；不会用禁用、暂停、起始时间或零权重等启动配置来抑制本次检查。这些覆盖只存在于隔离运行时，不改写原动画设置。
+- 不推进场景模拟，不执行 SceneLogic、Behavior 生命周期或更新，不派发动画事件，也不验证多个动作的混合、过渡和运行时调度。骨骼和 Morph 等已有动画可以随运行时采样，但这不等于开放了对应的关键帧制作工具。
+
+采样成功后返回一个新的 `sample_id`。随后使用：
+
+| 工具 | 观察身份与结果 |
+| --- | --- |
+| `get_animation_pose` | 必须传准确的 `sample_id` 和 1～32 个不重复的节点 ID；返回运行时本地 TRS、列主序世界矩阵，以及最多前 32 个 Morph 权重和是否截断的标志。父节点缩放或剪切通过世界矩阵保留。 |
+| `capture_viewport` | 检查特定动画时传入该 `sample_id`，确保下一帧属于当前采样；仍需该次 Send 已启用图片权限。普通非动画截图可以省略此字段。截图元数据包含动画采样、场景/候选身份及渲染帧信息。 |
+| `restore_animation_view` | 使用空对象 `{}`；取消待完成采样并清除当前动画观察，返回未采样的候选或原作者姿态。保留候选和对话，不应用、不丢弃文档修改。 |
+
+每次成功的新采样、候选变化或恢复姿态都会使旧 `sample_id` 失效。加载中、ID 不匹配或文档已变化时，姿态查询和带该 ID 的截图会明确拒绝；需要重新获取当前观察身份。即使再次采样相同时间，成功后也不能沿用前一次的 ID。新采样失败时，已有的成功观察可以继续保留。
+
+**作者属性与运行时姿态需要区分。** `query_scene`、`get_node_properties` 和 `inspect_animation` 仍返回作者文档或候选中的属性及关键帧；`get_animation_pose` 才返回采样后的姿态。动画检查期间视口和只读检查器可以显示采样结果，但不会把相机移动后的位置写成初始 TRS，也不会改变关键帧、dirty 状态或 Undo 历史。
+
+Assistant 的 **Animation inspection** 区域显示时间、加载状态和动作名，长名称省略显示、悬停可见全名；底部状态栏也提供 **Restore authored pose**。用户可以在加载或模型运行期间点击恢复，编辑器会取消当前助手运行和待完成采样，并保留已有候选。工具版 `restore_animation_view` 则允许助手恢复后继续对话。**Apply proposal** 安装未经动画采样的候选文档与运行时；采样姿态不会混入应用结果。**Discard proposal** 和继续 **Send** 仍遵循原有审核流程。
 
 ## 当前工具能力
 
@@ -114,8 +167,9 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
 | 环境与背景 | 查询场景设置和纹理用途；修改环境光、IBL 强度及旋转；绑定或清除已有 2D 纹理作为 IBL；设置纯色、渐变或已有 2D 背景纹理。 |
 | 画质 | 修改场景基本色调映射、曝光乘数、Gamma、对比度、饱和度和 Bloom；设置场景相机 None/FXAA/MSAA/MSAA+FXAA/TAA/TAA+FXAA。MSAA 工具仅提供跨附件保证支持的 1x/4x。 |
 | 行为 | 查询当前项目提供的类型/版本及参数描述；按描述绑定场景或节点行为、参数、节点/资产引用及执行阶段。只使用已经注册的类型。 |
-| 动画 | 创建单个节点的 TRS clip/action；插入或替换位置、旋转、缩放关键帧；直接捕捉对象当前本地 TRS，包括 LookAt 计算出的相机姿态。 |
-| 画面观察 | 查询世界空间子树包围盒；使用编辑相机框选对象，或切换到指定场景相机；可选地截取下一帧视口。 |
+| 动画制作 | 创建单个节点的 TRS clip/action；插入或替换位置、旋转、缩放关键帧；直接捕捉对象当前本地 TRS，包括 LookAt 计算出的相机姿态。 |
+| 动画检查 | 按绑定、轨道、关键帧分页读取；显式选择不重叠的动作，在共同时间点隔离采样；查询带 `sample_id` 的运行时姿态并恢复作者姿态。 |
+| 画面观察 | 查询世界空间子树包围盒；使用编辑相机框选对象，或切换到指定场景相机；可选地截取下一帧视口，动画观察可要求匹配具体 `sample_id`。 |
 
 包围盒是构图辅助信息，不是精确碰撞几何。蒙皮、Morph、3DGS 等内容的边界可能是近似值。LookAt 当前支持根相机或仅包含平移的父节点链；父链含旋转或缩放时会明确拒绝，避免错误转换坐标空间。
 
@@ -131,7 +185,7 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
 - 已有对象重新设置父节点、任意复杂子树或 prefab override 复制。删除不会自动移除其他对象的引用；存在这些依赖时会拒绝操作。
 - 共享 clip、多节点歧义轨道、CubicSpline、骨骼和 Morph 关键帧制作；当前 TRS 工具会拒绝不支持的情况。
 - 任意路径导入、自动下载资源、生成模型/纹理文件、写入 Rust 源码、运行 shell 或启动项目构建。
-- Agent 自行应用、保存、导出场景，或自动执行 Play 会话。
+- Agent 自行应用、保存、导出场景，或自动执行 Play 会话；动画检查仅采样指定时刻，不替代连续播放、混合或行为模拟。
 
 需要这些能力时仍可使用现有编辑器面板和项目代码。编辑器的 **Behavior source** 窗口只读；使用 **Open externally** 在外部编辑器中修改和保存 Rust 源码，再执行 **Build / refresh behaviors**。行为描述只是可编辑配置的 schema，不会把编译型 Rust 实现自动装载进编辑器；完整的项目行为仍由独立预览宿主执行。
 
@@ -154,7 +208,7 @@ let proposal = myth_editor::authoring::prepare(&session, edit_request, &behavior
 
 编辑请求携带 `base_revision`、用户可读的 label 和一组 typed operations。引用使用已存在的稳定 ID，或同一批次较早的创建操作声明的 alias。后续批次使用返回的实际 `created_ids`，不把临时 alias 当作跨请求身份。
 
-一次请求最多包含 128 个操作，单页查询最多 100 项。`capabilities()`、`edit_request_schema()` 和 `query_request_schema()` 提供机器可读的能力与 wire schema。Schema 描述结构；引用、四元数、材质类别、行为参数和动画绑定的最终有效性仍由引擎与领域操作校验。
+一次编辑请求最多包含 128 个操作，通用场景查询单页最多 100 项；动画检查使用独立的 32 项 / 64 KiB 上限。`capabilities()`、`edit_request_schema()`、`query_request_schema()` 和 `animation_inspection_schema()` 提供机器可读的能力与 wire schema。Schema 描述结构；引用、四元数、材质类别、行为参数和动画绑定的最终有效性仍由引擎与领域操作校验。
 
 整个批次在文档副本上执行。任何操作失败都不改变活动 session；成功时得到 `PreparedEdit`。编辑器随后负责资源加载、项目/场景身份、草稿与拖拽状态、最终 revision 检查，以及一次 Undo 安装。`PreparedEdit` 是进程内候选，不是接受外部完整文档替换的入口。
 
@@ -165,5 +219,8 @@ let proposal = myth_editor::authoring::prepare(&session, edit_request, &behavior
 - [Typed authoring API](../demo_apps/editor/src/authoring/mod.rs)
 - [操作 schema 与能力目录](../demo_apps/editor/src/authoring/schema.rs)
 - [编辑器候选、版本检查与运行时安装](../demo_apps/editor/src/app/agent.rs)
+- [动画绑定、轨道和关键帧分页](../demo_apps/editor/src/authoring/animation_inspection.rs)
+- [隔离动画采样与运行时姿态查询](../demo_apps/editor/src/animation/inspection.rs)
+- [动画观察身份、加载和恢复](../demo_apps/editor/src/app/agent/animation_inspection.rs)
 - [模型调用与工具桥接](../demo_apps/editor/src/agent/mod.rs)
 - [确定性场景创作回归用例](../demo_apps/editor/tests/agent_authoring.rs)

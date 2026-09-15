@@ -1,5 +1,7 @@
 //! Main-thread scene tools, candidate installation and GPU observation.
 
+mod animation_inspection;
+
 use super::EditorApp;
 use crate::{
     agent::{
@@ -57,16 +59,21 @@ struct PendingCapture {
     readback: Option<myth::renderer::core::FrameReadbackRequestId>,
     metadata: Option<Value>,
     crop: [u32; 4],
-    revision: u64,
-    proposal: Option<String>,
+    version: ObservationVersion,
 }
 
 struct PendingEncoding {
     task: JoinHandle<Result<(String, [u32; 2]), String>>,
     reply: oneshot::Sender<ToolReply>,
     metadata: Option<Value>,
-    revision: u64,
+    version: ObservationVersion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservationVersion {
+    scene: SceneStamp,
     proposal: Option<String>,
+    animation_epoch: u64,
 }
 
 /// Discovery belongs to a connection and credential revision, never a model or
@@ -96,6 +103,7 @@ struct PendingModelList {
 #[derive(Default)]
 pub(super) struct AgentWorkspace {
     pub(super) connections: super::agent_connections::ConnectionWorkspace,
+    inspection: animation_inspection::Workspace,
     render_path: Option<String>,
     models: Option<PendingModelList>,
     runner: Option<AgentRunner>,
@@ -135,7 +143,7 @@ impl AgentWorkspace {
             .map(|_| id)
     }
     pub(super) fn loading(&self) -> bool {
-        self.preparing.is_some()
+        self.preparing.is_some() || self.inspection.loading()
     }
     pub(super) fn fail_capture(&mut self, engine: &mut Engine) {
         if let Some(pending) = self.capture.take() {
@@ -160,6 +168,10 @@ When a proposal exists, queries inspect that proposal; to refine it pass its exa
 To start over omit proposal_id; edits then begin from the original authoring document. \
 Use returned created_ids for subsequent requests, and aliases only within their own request. \
 Use frame_view and capture_viewport to inspect results when images are enabled. Images reflect the visible candidate or authoring scene and include their identity. \
+For animation, query clips then inspect_animation with the current base_revision/proposal_id to choose exact player/action bindings and inspect tracks/keys. \
+Use preview_animation at selected clip times to inspect up to 16 non-overlapping actions together. This isolated audition forces weight/speed 1 and does not simulate startup blending, SceneLogic, events or Rust behaviors. \
+Use get_animation_pose with the returned sample_id for runtime local/world poses; get_node_properties and query_scene still report authored data. Capture with that sample_id and inspect frame metadata before claiming a visual animation check. \
+Only the sampled instants are checked, not an entire continuous motion. Use restore_animation_view before finishing or editing; sampled poses are never applied as scene data. \
 If images are unavailable say visual verification was unavailable; parameter validation is not visual verification. \
 Tools never approve their own proposals. Do not claim the scene is saved/applied or custom Rust behavior ran. \
 Camera forward is -Z, up is +Y; rotations are normalized XYZW quaternions, angles are radians, colors are linear RGB. \
@@ -245,7 +257,9 @@ impl EditorApp {
     }
 
     pub(super) fn agent_reviewing(&self) -> bool {
-        self.agent.preparing.is_some() || self.agent.proposal.is_some()
+        self.agent.preparing.is_some()
+            || self.agent.proposal.is_some()
+            || self.agent.inspection.active()
     }
 
     fn agent_edit_guard(&self) -> Result<(), String> {
@@ -277,16 +291,34 @@ impl EditorApp {
             .map_or(&self.session.document, |p| &p.edit.document)
     }
 
+    pub(super) fn agent_display_document(&self) -> &SceneDocument {
+        self.agent
+            .inspection
+            .display_document()
+            .unwrap_or_else(|| self.agent_document())
+    }
+
     pub(super) fn agent_selection(&self) -> Option<&str> {
-        if self.agent.proposal.is_some() {
-            self.agent.selection()
+        if self.agent.proposal.is_some() || self.agent.inspection.active() {
+            self.agent.selection.as_deref().filter(|id| {
+                self.agent_document()
+                    .nodes
+                    .iter()
+                    .any(|node| node.id == *id)
+            })
         } else {
             self.session.selected.as_deref()
         }
     }
 
     pub(super) fn inspect_agent_action(&mut self, action: crate::ui::UiAction) {
-        if self.agent.proposal.is_none() || self.agent.loading() {
+        if matches!(action, crate::ui::UiAction::ClearError) {
+            self.error = None;
+            return;
+        }
+        if (self.agent.proposal.is_none() && !self.agent.inspection.active())
+            || self.agent.loading()
+        {
             return;
         }
         match action {
@@ -328,7 +360,7 @@ impl EditorApp {
                 }
             }
             crate::ui::UiAction::FrameSelected => {
-                if let Some(id) = self.agent.selection()
+                if let Some(id) = self.agent_selection()
                     && let Ok(bounds) = self.agent_node_bounds(id)
                 {
                     self.ui_state.camera_view = CameraView::Editor;
@@ -340,7 +372,10 @@ impl EditorApp {
     }
 
     fn agent_loaded(&self) -> &LoadedScene {
-        self.agent_preview.as_ref().unwrap_or(&self.loaded)
+        self.agent_animation_preview
+            .as_ref()
+            .or(self.agent_preview.as_ref())
+            .unwrap_or(&self.loaded)
     }
 
     fn agent_context(&self) -> Value {
@@ -374,6 +409,7 @@ impl EditorApp {
             "proposal_id":self.agent.proposal.as_ref().map(|p| &p.id),
             "proposal_label":self.agent.proposal.as_ref().map(|p| &p.edit.label),
             "images_enabled":self.agent.images_allowed,"editable":self.agent_edit_guard().is_ok(),
+            "animation_inspection":self.agent.inspection.metadata(),
             "viewport":{"view":view,"editor_camera_preferences":self.ui_state.editor_camera,
                 "configured_anti_aliasing":configured_aa,"render_path":self.agent.render_path,
                 "project_anisotropy_clamp":self.ui_state.renderer.anisotropy_clamp,
@@ -383,6 +419,12 @@ impl EditorApp {
 
     pub(super) fn agent_action(&mut self, command: AgentCommand) {
         match command {
+            AgentCommand::RestoreAnimationView => {
+                self.cancel_agent();
+                self.restore_agent_animation_view();
+                self.ui_state.agent.status =
+                    "Authored pose restored; scene and proposal were kept.".into();
+            }
             AgentCommand::SelectConnection(config) => self.select_agent_connection(config),
             AgentCommand::SaveConnection => self.save_agent_connection(),
             AgentCommand::RestoreKey => self.restore_agent_key(),
@@ -511,12 +553,14 @@ impl EditorApp {
                 "Candidate preparation cancelled.",
             ));
         }
+        self.cancel_agent_animation_load();
         self.ui_state.agent.running = false;
         self.ui_state.agent.status = "Stopped".into();
         self.refresh_agent_proposal_ui();
     }
 
     fn discard_agent_proposal(&mut self) {
+        self.restore_agent_animation_view();
         self.agent.proposal = None;
         self.agent_preview = None;
         self.ui_state.agent.proposal = None;
@@ -538,8 +582,9 @@ impl EditorApp {
         }
         let mut session = commit_candidate(&self.session, proposal, &self.agent_stamp())?;
         session.selected = self.agent.selection().map(str::to_owned);
-        let loaded = self.agent_preview.take().expect("checked ready runtime");
         let label = proposal.edit.label.clone();
+        self.restore_agent_animation_view();
+        let loaded = self.agent_preview.take().expect("checked ready runtime");
         self.agent.proposal = None;
         self.agent.selection = None;
         self.install_scene(session, loaded, false);
@@ -606,6 +651,7 @@ impl EditorApp {
             self.discard_agent_proposal();
             self.ui_state.agent.status = "Scene changed; outdated proposal discarded.".into();
         }
+        self.poll_agent_animation_inspection();
         self.poll_agent_capture(engine);
         if self
             .agent
@@ -625,6 +671,7 @@ impl EditorApp {
                     {
                         pending.proposal.edit = edit;
                         let report = proposal_report(&pending.proposal);
+                        self.restore_agent_animation_view();
                         if self.agent.proposal.is_none() {
                             self.agent.selection = self.session.selected.clone();
                         }
@@ -696,8 +743,8 @@ impl EditorApp {
 
     fn proposal_source(&self, args: &mut Value) -> Result<EditorSession, String> {
         self.agent_edit_guard()?;
-        if self.agent.preparing.is_some() {
-            return Err("Another candidate is still loading.".into());
+        if self.agent.loading() {
+            return Err("Another candidate or animation inspection is still loading.".into());
         }
         let id = args
             .as_object_mut()
@@ -897,6 +944,10 @@ impl EditorApp {
             reply,
             ..
         } = request;
+        if name == "preview_animation" {
+            self.start_agent_animation_inspection(args, reply);
+            return;
+        }
         if name == "prepare_place_asset" {
             self.prepare_asset_proposal(args, reply);
             return;
@@ -922,6 +973,19 @@ impl EditorApp {
             return;
         }
         if name == "capture_viewport" {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CaptureRequest {
+                #[serde(default)]
+                sample_id: Option<String>,
+            }
+            let valid = serde_json::from_value::<CaptureRequest>(args)
+                .map_err(|error| error.to_string())
+                .and_then(|args| self.require_agent_animation_sample(args.sample_id.as_deref()));
+            if let Err(error) = valid {
+                let _ = reply.send(ToolReply::error("invalid_capture", &error));
+                return;
+            }
             if !self.agent.images_allowed {
                 let _ = reply.send(ToolReply::error(
                     "images_disabled",
@@ -929,7 +993,7 @@ impl EditorApp {
                 ));
             } else if self.agent.capture.is_some()
                 || self.agent.encoding.is_some()
-                || self.agent.preparing.is_some()
+                || self.agent.loading()
                 || self.agent_edit_guard().is_err()
             {
                 let _ = reply.send(ToolReply::error(
@@ -943,8 +1007,7 @@ impl EditorApp {
                     readback: None,
                     metadata: None,
                     crop: [0; 4],
-                    revision: self.session.revision(),
-                    proposal: self.agent.proposal.as_ref().map(|p| p.id.clone()),
+                    version: self.agent_observation_version(),
                 });
             }
             return;
@@ -953,9 +1016,28 @@ impl EditorApp {
         let _ = reply.send(match result { Ok(value) => ToolReply::json(json!({"ok":true,"base_revision":self.session.revision(),"proposal_id":self.agent.proposal.as_ref().map(|p| &p.id),"result":value})), Err(error) => ToolReply::error("tool_error", &error) });
     }
 
-    fn agent_read_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
+    fn agent_read_tool(&mut self, name: &str, mut args: Value) -> Result<Value, String> {
         match name {
             "get_editor_context" => Ok(self.agent_context()),
+            "inspect_animation" => {
+                self.animation_inspection_scope(&mut args)?;
+                let request = serde_json::from_value(args).map_err(|e| e.to_string())?;
+                serde_json::to_value(
+                    authoring::inspect_animation(self.agent_document(), &request)
+                        .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())
+            }
+            "get_animation_pose" => self.agent_animation_pose(args),
+            "restore_animation_view" => {
+                if args.as_object().is_none_or(|fields| !fields.is_empty()) {
+                    return Err("restore_animation_view takes an empty object.".into());
+                }
+                self.restore_agent_animation_view();
+                Ok(
+                    json!({"navigation_only":true,"message":"Authored pose restored; candidate and scene data unchanged."}),
+                )
+            }
             "query_scene" => {
                 let query = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 serde_json::to_value(
@@ -972,7 +1054,7 @@ impl EditorApp {
                     .find(|n| n.id == id)
                     .ok_or("Node ID not found.")?;
                 Ok(
-                    json!({"id":node.id,"name":node.name,"local":node.transform,"visible":node.visible,
+                    json!({"id":node.id,"name":node.name,"local":node.transform,"visible":node.visible,"pose_source":"authored_document",
                     "camera":node.camera,"light":node.light,"mesh":node.mesh,"children":node.children.iter().take(100).collect::<Vec<_>>(),"children_total":node.children.len()}),
                 )
             }
@@ -992,6 +1074,7 @@ impl EditorApp {
                 let bounds = self.agent_node_bounds(required_string(&args, "id")?)?;
                 Ok(
                     json!({"space":"world","min":bounds.min.to_array(),"max":bounds.max.to_array(),"center":bounds.center().to_array(),
+                    "animation_inspection":self.agent.inspection.metadata(),
                     "precision":"Subtree bounds; deformed meshes and Gaussian content may be approximate. Not collision geometry."}),
                 )
             }
@@ -1031,7 +1114,7 @@ impl EditorApp {
                 )
             }
             "frame_view" => {
-                if self.viewport.is_dragging() || self.agent.preparing.is_some() {
+                if self.viewport.is_dragging() || self.agent.loading() {
                     return Err("Viewport is busy.".into());
                 }
                 if let Some(id) = args.get("camera_id").and_then(Value::as_str) {
@@ -1077,7 +1160,7 @@ impl EditorApp {
         engine: &mut Engine,
         camera: &myth::scene::RenderCamera,
     ) {
-        if self.agent_edit_guard().is_err()
+        if (self.agent_edit_guard().is_err() || self.agent.loading())
             && self.agent.capture.as_ref().is_some_and(|pending| {
                 pending.readback.is_none_or(|id| {
                     !engine
@@ -1126,7 +1209,8 @@ impl EditorApp {
         let bottom = ((rect.bottom() * ppp).floor().max(0.0) as u32).min(size.1);
         pending.crop = [x, y, right.saturating_sub(x), bottom.saturating_sub(y)];
         pending.metadata = Some(
-            json!({"base_revision":pending.revision,"proposal_id":pending.proposal,"time_seconds":engine.frame_time().time,"frame":engine.frame_time().frame_count,
+            json!({"base_revision":pending.version.scene.revision,"proposal_id":pending.version.proposal,"time_seconds":engine.frame_time().time,"frame":engine.frame_time().frame_count,
+            "animation_inspection":self.agent.inspection.metadata(),
             "runtime_camera_id":camera.camera_id.to_string(),"camera_view":format!("{:?}",self.ui_state.camera_view),"camera_position":camera.position.to_array(),"view_matrix":camera.view_matrix.to_cols_array(),
             "projection_matrix":camera.unjittered_projection.to_cols_array(),"viewport_pixels":pending.crop,
             "aa_mode":format!("{:?}",camera.aa_mode),"source":"Myth final-LDR viewport; no desktop or editor panels"}),
@@ -1152,10 +1236,7 @@ impl EditorApp {
             let pending = self.agent.encoding.take().expect("encoding");
             if pending.reply.is_closed() {
                 pending.task.abort();
-            } else if pending.revision != self.session.revision()
-                || pending.proposal.as_deref()
-                    != self.agent.proposal.as_ref().map(|p| p.id.as_str())
-            {
+            } else if pending.version != self.agent_observation_version() {
                 pending.task.abort();
                 let _ = pending.reply.send(ToolReply::error(
                     "conflict",
@@ -1176,8 +1257,7 @@ impl EditorApp {
         let Some(pending) = &self.agent.capture else {
             return;
         };
-        let stale = pending.revision != self.session.revision()
-            || pending.proposal.as_deref() != self.agent.proposal.as_ref().map(|p| p.id.as_str());
+        let stale = pending.version != self.agent_observation_version();
         if pending.reply.is_closed() || pending.started.elapsed() > Duration::from_secs(20) || stale
         {
             let pending = self.agent.capture.take().expect("pending");
@@ -1205,8 +1285,7 @@ impl EditorApp {
                             }),
                             reply: pending.reply,
                             metadata: pending.metadata,
-                            revision: pending.revision,
-                            proposal: pending.proposal,
+                            version: pending.version,
                         });
                     }
                     Err(error) => {
@@ -1217,6 +1296,14 @@ impl EditorApp {
                     Ok(None) => unreachable!("handled pending frame"),
                 }
             }
+        }
+    }
+
+    fn agent_observation_version(&self) -> ObservationVersion {
+        ObservationVersion {
+            scene: self.agent_stamp(),
+            proposal: self.agent.proposal.as_ref().map(|p| p.id.clone()),
+            animation_epoch: self.agent.inspection.epoch,
         }
     }
 }
@@ -1291,8 +1378,31 @@ pub(super) fn tool_definitions() -> Vec<Value> {
             authoring::query_request_schema(),
         ),
         tool(
+            "inspect_animation",
+            "Inspect bounded clip binding, track or keyframe pages. Supply current base_revision and proposal_id. Exact player/action binding determines target nodes; source paths and clip display names are not binding IDs. Cubic keys report tangents separately; Morph values are component-paged.",
+            animation_inspection::inspect_schema(),
+        ),
+        tool(
+            "preview_animation",
+            "Show an isolated animation pose at the requested clip time. Select 1..16 explicit player/action bindings, one action per player, with no overlapping target properties. Forces weight/speed 1, holds each clip at its end, stops other actions. No scene-logic updates, event dispatch or authored changes. Returns sample_id; then query its runtime poses or capture its next rendered frame.",
+            animation_inspection::preview_schema(),
+        ),
+        tool(
+            "get_animation_pose",
+            "Read local TRS, world matrices and bounded Morph weights for specific nodes in the current animation sample. Requires its exact sample_id; source document queries still return authored values.",
+            json!({"type":"object","additionalProperties":false,"required":["sample_id","node_ids"],"properties":{
+                "sample_id":{"type":"string","minLength":1,"maxLength":128},
+                "node_ids":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}}
+            }}),
+        ),
+        tool(
+            "restore_animation_view",
+            "Clear the temporary animation observation and return to the unchanged candidate or authored pose. Does not discard/apply a proposal or stop the model conversation.",
+            empty.clone(),
+        ),
+        tool(
             "get_node_properties",
-            "Read exact local TRS, light, camera and mesh properties of a node.",
+            "Read authored local TRS, light, camera and mesh properties of a node. For an animation sample's runtime pose use get_animation_pose.",
             id.clone(),
         ),
         tool(
@@ -1332,8 +1442,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "capture_viewport",
-            "Capture the next rendered scene viewport with revision/camera metadata. Only when images_enabled is true. Does not capture editor panels or desktop.",
-            empty,
+            "Capture the next rendered scene viewport with revision, camera and animation-sample metadata. Pass sample_id to require a specific current animation observation. Only when images_enabled is true. Does not capture editor panels or desktop.",
+            json!({"type":"object","additionalProperties":false,"properties":{"sample_id":{"type":["string","null"],"maxLength":128}}}),
         ),
     ]
 }
@@ -1397,6 +1507,51 @@ mod tests {
             .find(|t| t["function"]["name"] == "prepare_scene_edit")
             .unwrap()["function"]["parameters"];
         assert!(edit["properties"]["proposal_id"].is_object());
+    }
+
+    #[test]
+    fn animation_tools_keep_provider_object_roots_and_observation_identity() {
+        let definitions = tool_definitions();
+        for name in [
+            "inspect_animation",
+            "preview_animation",
+            "get_animation_pose",
+            "restore_animation_view",
+            "capture_viewport",
+        ] {
+            let parameters = &definitions
+                .iter()
+                .find(|tool| tool["function"]["name"] == name)
+                .unwrap()["function"]["parameters"];
+            assert_eq!(
+                parameters["type"], "object",
+                "provider schema root for {name}"
+            );
+            assert_eq!(parameters["additionalProperties"], false);
+            assert!(parameters.get("anyOf").is_none());
+        }
+        let pose = &definitions
+            .iter()
+            .find(|tool| tool["function"]["name"] == "get_animation_pose")
+            .unwrap()["function"]["parameters"];
+        assert!(
+            pose["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("sample_id"))
+        );
+        assert_eq!(pose["properties"]["node_ids"]["maxItems"], 32);
+        let query = animation_inspection::inspect_schema();
+        assert!(
+            query["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("base_revision"))
+        );
+        assert_eq!(
+            query["properties"]["view"]["enum"],
+            json!(["bindings", "tracks", "keys"])
+        );
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub struct PoseSession {
 }
 
 #[derive(Clone, Debug)]
-struct PoseBaseline {
+pub(super) struct PoseBaseline {
     scene_id: u32,
     transforms: BTreeMap<NodeHandle, TransformDocument>,
     morph_weights: BTreeMap<NodeHandle, Vec<f32>>,
@@ -68,40 +68,11 @@ impl PoseSession {
             return Err("The pose scene structure changed; rebuild its authoring runtime".into());
         }
 
-        // Clear each mixer's restoration history before restoring the baseline.
-        // Otherwise an old action could restore its rest TRS over authored
-        // defaults on a subsequent sample. Morph requires explicit restoration:
-        // the mixer currently tracks lost influences only for TRS properties.
-        let mut mixers = std::mem::take(&mut loaded.scene.animation_mixers);
-        for (_, mixer) in &mut mixers {
-            let names = mixer.list_animations();
-            for name in names {
-                mixer.stop(&name);
-            }
-            mixer.enabled = true;
-            mixer.time_scale = 1.0;
-            mixer.update(0.0, &mut loaded.scene);
-            let _ = mixer.drain_events();
-            mixer.enabled = false;
-        }
-        baseline.restore(loaded);
-        let mixer = mixers.get_mut(player).expect("validated animation player");
-        mixer.enabled = true;
-        mixer.time = self.time.min(duration);
-        mixer
-            .action(&self.action)
-            .expect("validated animation action")
-            .play()
-            .set_time_scale(1.0)
-            .set_weight(1.0)
-            .set_time(self.time.min(duration))
-            .pause();
-        // Pausing before update is essential: a Loop action otherwise wraps an
-        // exact duration back to zero even when the delta is zero.
-        mixer.update(0.0, &mut loaded.scene);
-        let _ = mixer.drain_events();
-        loaded.scene.animation_mixers = mixers;
-        loaded.scene.prepare_render();
+        sample_poses(
+            loaded,
+            baseline,
+            &[(player, &self.action, self.time.min(duration))],
+        );
         Ok(())
     }
 
@@ -150,7 +121,22 @@ impl PoseSession {
 }
 
 impl PoseBaseline {
-    fn capture(loaded: &LoadedScene) -> Result<Self, String> {
+    pub(super) fn belongs_to(&self, loaded: &LoadedScene) -> bool {
+        self.scene_id == loaded.scene.id()
+    }
+
+    pub(super) fn validate_structure(&self, loaded: &LoadedScene) -> Result<(), String> {
+        if self.transforms.len() != loaded.bindings.nodes.len()
+            || loaded.bindings.nodes.values().any(|handle| {
+                !self.transforms.contains_key(handle) || loaded.scene.node(*handle).is_none()
+            })
+        {
+            return Err("The pose scene structure changed; rebuild its inspection runtime".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn capture(loaded: &LoadedScene) -> Result<Self, String> {
         let mut transforms = BTreeMap::new();
         let mut morph_weights = BTreeMap::new();
         for &handle in loaded.bindings.nodes.values() {
@@ -185,6 +171,51 @@ impl PoseBaseline {
             loaded.scene.set_morph_weights(handle, weights.clone());
         }
     }
+}
+
+/// The caller validates every action and target before entering this mutation.
+/// All selected actions share one restoration pass, allowing disjoint players
+/// to contribute to a single observed pose without erasing one another.
+pub(super) fn sample_poses(
+    loaded: &mut LoadedScene,
+    baseline: &PoseBaseline,
+    actions: &[(NodeHandle, &str, f32)],
+) {
+    // Clear each mixer's restoration history before restoring the baseline.
+    // Otherwise an old action could restore its rest TRS over authored
+    // defaults on a subsequent sample. Morph requires explicit restoration:
+    // the mixer currently tracks lost influences only for TRS properties.
+    let mut mixers = std::mem::take(&mut loaded.scene.animation_mixers);
+    for (_, mixer) in &mut mixers {
+        let names = mixer.list_animations();
+        for name in names {
+            mixer.stop(&name);
+        }
+        mixer.enabled = true;
+        mixer.time_scale = 1.0;
+        mixer.update(0.0, &mut loaded.scene);
+        let _ = mixer.drain_events();
+        mixer.enabled = false;
+    }
+    baseline.restore(loaded);
+    for &(player, action, time) in actions {
+        let mixer = mixers.get_mut(player).expect("validated animation player");
+        mixer.enabled = true;
+        mixer.time = time;
+        mixer
+            .action(action)
+            .expect("validated animation action")
+            .play()
+            .set_time_scale(1.0)
+            .set_weight(1.0)
+            .set_time(time)
+            .pause();
+        // Pause before update so an exact Loop endpoint does not wrap to zero.
+        mixer.update(0.0, &mut loaded.scene);
+        let _ = mixer.drain_events();
+    }
+    loaded.scene.animation_mixers = mixers;
+    loaded.scene.prepare_render();
 }
 
 fn validate_time(time: f32, label: &str) -> Result<(), String> {

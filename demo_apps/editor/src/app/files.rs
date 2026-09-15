@@ -19,7 +19,7 @@ impl EditorApp {
                 self.agent_action(crate::agent::panel::AgentCommand::Discard);
             } else {
                 self.error =
-                    Some("Apply or discard the assistant proposal before changing scenes.".into());
+                    Some("Restore the animation view and apply or discard any assistant proposal before changing scenes.".into());
                 return;
             }
         }
@@ -608,7 +608,7 @@ impl EditorApp {
     pub(super) fn block_unapplied(&mut self) -> bool {
         if self.agent_reviewing() {
             self.error =
-                Some("Apply or discard the assistant proposal before editing the scene.".into());
+                Some("Restore the animation view and apply or discard any assistant proposal before editing the scene.".into());
             return true;
         }
         let pending = self.ui_state.pending_panels();
